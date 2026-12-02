@@ -142,9 +142,11 @@ struct base_src {
 struct base_src base_src_slice(const cn_slice *bytes);
 
 /* Borrowed for the statement or task; the owners are the modules that made each object. */
+struct mem_runtime;
 struct tmp_space;
 struct buf_pool;
 struct run_ctx {
+    struct mem_runtime *runtime;
     uint16_t account;
     struct tmp_space *temp;
     struct buf_pool *pool;
