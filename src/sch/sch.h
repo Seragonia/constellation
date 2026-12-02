@@ -157,7 +157,7 @@ void sch_gate_release(struct sch_gate *gate);
  * with an edit open traps. */
 [[nodiscard]] cn_status sch_edit_begin(struct sch *sch, struct sch_gate *gate, struct sch_wait_desc *wait);
 void sch_edit_end(struct sch *sch, struct sch_gate *gate);
-/* Marks a freeze pending, waits for no open edit, then holds the gate exclusively. */
+/* Marks a freeze pending, waits for no open edit, then holds the gate exclusively with no edit open. */
 void sch_gate_freeze(struct sch_gate *gate);
 
 #endif

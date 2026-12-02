@@ -159,10 +159,17 @@ void sch_edit_end(struct sch *sch, struct sch_gate *gate)
 
 void sch_gate_freeze(struct sch_gate *gate)
 {
-    atomic_store_explicit(&gate->freeze_pending, SCH_FREEZE_WAITING, memory_order_seq_cst);
-    uint32_t open_edits = 0;
-    while ((open_edits = atomic_load_explicit(&gate->open_edits, memory_order_seq_cst)) != 0)
-        os_park(&gate->open_edits, open_edits, UINT32_MAX);
-    sch_gate_excl(gate);
+    for (;;) {
+        atomic_store_explicit(&gate->freeze_pending, SCH_FREEZE_WAITING, memory_order_seq_cst);
+        uint32_t open_edits = 0;
+        while ((open_edits = atomic_load_explicit(&gate->open_edits, memory_order_seq_cst)) != 0)
+            os_park(&gate->open_edits, open_edits, UINT32_MAX);
+        sch_gate_excl(gate);
+        // A freezer that held the gate meanwhile ended the pending mark on release, so edits may have begun: the mark
+        // goes up again and the count is read once more under the gate.
+        atomic_store_explicit(&gate->freeze_pending, SCH_FREEZE_WAITING, memory_order_seq_cst);
+        if (atomic_load_explicit(&gate->open_edits, memory_order_seq_cst) == 0) break;
+        sch_latch_release_excl(&gate->latch_word, OS_RANK_FREEZE_GATE);
+    }
     atomic_store_explicit(&gate->freeze_pending, SCH_FREEZE_HELD, memory_order_seq_cst);
 }

@@ -123,3 +123,60 @@ CN_TEST(u_sch_freeze_gate)
     os_thread_join(0);
     CN_CHECK(gate.latch_word == 0 && gate.freeze_pending == 0 && gate.open_edits == 0);
 }
+
+struct two_freezers {
+    struct sch_gate gate;
+    _Atomic uint32_t frozen;     /* freezers that took the gate */
+    _Atomic uint32_t edit_open;  /* the first freezer's edit, between its begin and its end */
+    _Atomic uint32_t violations; /* a freeze held while that edit was open */
+};
+
+static void spin_ms(uint32_t millis)
+{
+    uint64_t end = os_now_monotonic_ns() + (uint64_t)millis * 1000000;
+    while (os_now_monotonic_ns() < end) {
+    }
+}
+
+/* The first freezer begins an edit the moment it releases, before the second, parked on the gate, wakes. */
+static DWORD WINAPI two_freezers_thread(void *arg)
+{
+    struct two_freezers *run = arg;
+    sch_gate_freeze(&run->gate);
+    bool first = atomic_fetch_add_explicit(&run->frozen, 1, memory_order_acq_rel) == 0;
+    if (!first) {
+        spin_ms(5);
+        if (atomic_load_explicit(&run->edit_open, memory_order_acquire) != 0)
+            atomic_fetch_add_explicit(&run->violations, 1, memory_order_relaxed);
+    }
+    sch_gate_release(&run->gate);
+    struct sch_wait_desc wait = {0};
+    if (first && sch_edit_begin(nullptr, &run->gate, &wait) == CN_OK) {
+        atomic_store_explicit(&run->edit_open, 1, memory_order_release);
+        spin_ms(20);
+        atomic_store_explicit(&run->edit_open, 0, memory_order_release);
+        sch_edit_end(nullptr, &run->gate);
+    }
+    return 0;
+}
+
+CN_TEST(u_sch_freeze_two)
+{
+    // Host threads, so the edits are not counted against a worker. Both freezers pass the open-edit check while a view
+    // replacement holds the gate, then queue for it.
+    for (uint32_t round = 0; round < 20; round++) {
+        static struct two_freezers run;
+        run = (struct two_freezers){0};
+        sch_gate_excl(&run.gate);
+        HANDLE threads[2];
+        for (uint32_t i = 0; i < 2; i++) threads[i] = CreateThread(nullptr, 0, two_freezers_thread, &run, 0, nullptr);
+        CN_CHECK(threads[0] != nullptr && threads[1] != nullptr);
+        // Holding the gate, the host may not park.
+        spin_ms(20);
+        sch_gate_release(&run.gate);
+        CN_CHECK(WaitForMultipleObjects(2, threads, TRUE, 10000) == WAIT_OBJECT_0);
+        for (uint32_t i = 0; i < 2; i++) CloseHandle(threads[i]);
+        CN_CHECK(run.frozen == 2 && run.violations == 0);
+        CN_CHECK(run.gate.latch_word == 0 && run.gate.freeze_pending == 0 && run.gate.open_edits == 0);
+    }
+}
