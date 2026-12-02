@@ -8,6 +8,8 @@ struct fault_run {
     uint32_t policy;
     uint64_t choice;
     uint32_t sector;
+    uint32_t block;   /* the block a crash spoiled */
+    uint32_t spoiled; /* runs whose block read back unreadable */
 };
 
 /* Sets the run's case; compound literals of the whole run would not fit a test's stack frame. */
@@ -41,7 +43,7 @@ static void fault_stop(struct fault_run *run)
 static bool scan_holds(struct log_test *test, uint32_t batches, struct base_error *err, cn_status *status)
 {
     struct log_scan scan;
-    *status = log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, err);
+    *status = log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE, err);
     if (*status != CN_OK || scan.batches != batches) return false;
     for (uint32_t i = 0; i < batches; i++)
         if (!log_test_read_txn(&scan, i, test->root.ckpt_csn + 1 + i)) return false;
@@ -180,7 +182,8 @@ static void reuse_scan_body(void *arg, uint32_t, int *failed)
     struct fault_run *run = arg;
     struct log_scan scan;
     struct log_test *test = &run->test;
-    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, nullptr) == CN_OK);
+    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE,
+                            nullptr) == CN_OK);
     CN_CHECK(scan.batches >= 1 && log_test_read_txn(&scan, 0, test->root.ckpt_csn + 1));
 }
 
@@ -223,7 +226,8 @@ static void sync_scan_body(void *arg, uint32_t, int *failed)
     struct fault_run *run = arg;
     struct log_scan scan;
     struct log_test *test = &run->test;
-    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, nullptr) == CN_OK);
+    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE,
+                            nullptr) == CN_OK);
     // A partial sync may have made the whole batch durable; it was never acknowledged, so present is allowed.
     CN_CHECK(scan.batches == 1 || (run->policy == OS_SIM_SYNC_PARTIAL && scan.batches == 2));
     for (uint32_t i = 0; i < scan.batches; i++) CN_CHECK(log_test_read_txn(&scan, i, test->root.ckpt_csn + 1 + i));
@@ -306,14 +310,23 @@ static void read_fail_body(void *arg, uint32_t, int *failed)
             CN_CHECK(scan_holds(test, 3, &err, &status));
         }
     }
-    // The first block of the run, then the last block of the last batch: the scan reads windows of a slab in order.
-    for (uint32_t i = 0; i < 2; i++) {
-        uint32_t block = i == 0 ? 0 : test->log.next_block - 1;
+    // The first block of the run, then the last block of the last batch: the scan reads windows of a slab in order. A
+    // slab read that fails twice is read again block by block, so the scan passes; when the block's own reads fail
+    // twice too, that block is unreadable and lies in the candidate batch: the open fails naming it.
+    for (uint32_t i = 0; i < 4; i++) {
+        uint32_t block = i % 2 == 0 ? 0 : test->log.next_block - 1;
         uint64_t next = os_sim_calls(OS_SIM_CALL_READ) + block / LOG_SLAB_BLOCKS + 1;
         os_sim_fail_nth(OS_SIM_CALL_READ, next, OS_SIM_FAIL, CN_ERR_IO, false);
         os_sim_fail_nth(OS_SIM_CALL_READ, next + 1, OS_SIM_FAIL, CN_ERR_IO, false);
         uint64_t writes = os_sim_calls(OS_SIM_CALL_WRITE);
-        CN_CHECK(!scan_holds(test, 3, &err, &status) && status == CN_ERR_IO);
+        if (i < 2) {
+            CN_CHECK(scan_holds(test, 3, &err, &status));
+            continue;
+        }
+        uint64_t single = next + 2 + block % LOG_SLAB_BLOCKS;
+        os_sim_fail_nth(OS_SIM_CALL_READ, single, OS_SIM_FAIL, CN_ERR_IO, false);
+        os_sim_fail_nth(OS_SIM_CALL_READ, single + 1, OS_SIM_FAIL, CN_ERR_IO, false);
+        CN_CHECK(!scan_holds(test, 3, &err, &status) && status == CN_ERR_IO && err.position == block);
         CN_CHECK(os_sim_calls(OS_SIM_CALL_WRITE) == writes && scan_holds(test, 3, &err, &status));
     }
     // A port that refuses the read is not a bad block: its error ends the scan.
@@ -324,22 +337,23 @@ static void read_fail_body(void *arg, uint32_t, int *failed)
     CN_CHECK(!scan_holds(test, 3, &err, &status) && status == CN_ERR_IO);
     CN_CHECK(os_file_resize(test->file, log_block_offset(LOG_TEST_BLOCKS)) == CN_OK);
 
-    // Reads that fail twice in the transaction pass, in a record head and in a value end it with the error, never with
-    // a clean end, and the error stays. Transaction 5 is longer than a slab, so its records are read again.
+    // Reads that fail twice in the transaction pass, as a slab and then as a block, in a record head and in a value end
+    // it with the error, never with a clean end, and the error stays. Transaction 5 is longer than a slab, so its
+    // records are read again.
     CN_CHECK(write_batches(test, 3, MULTI_BUFFER_TXN - 2) == CN_OK);
     for (uint32_t step = 0; step < 3; step++) {
         struct log_scan scan;
         struct log_txn_view view;
         struct fmt_log_record head;
         struct base_src value;
-        CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, &err) == CN_OK);
+        CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE,
+                                &err) == CN_OK);
         for (uint64_t txn = 0; step > 0 && txn < MULTI_BUFFER_TXN; txn++)
             CN_CHECK(log_test_read_txn(&scan, txn, test->root.ckpt_csn + 1 + txn));
         CN_CHECK(step == 0 || log_scan_next_txn(&scan, &view) == CN_OK);
         CN_CHECK(step < 2 || log_scan_next_record(&scan, &head, &value) == CN_OK);
         uint64_t next = os_sim_calls(OS_SIM_CALL_READ) + 1;
-        os_sim_fail_nth(OS_SIM_CALL_READ, next, OS_SIM_FAIL, CN_ERR_IO, false);
-        os_sim_fail_nth(OS_SIM_CALL_READ, next + 1, OS_SIM_FAIL, CN_ERR_IO, false);
+        for (uint64_t k = 0; k < 4; k++) os_sim_fail_nth(OS_SIM_CALL_READ, next + k, OS_SIM_FAIL, CN_ERR_IO, false);
         if (step == 0) {
             CN_CHECK(log_scan_next_txn(&scan, &view) == CN_ERR_IO && log_scan_next_txn(&scan, &view) == CN_ERR_IO);
         } else if (step == 1) {
@@ -372,4 +386,88 @@ CN_TEST(f_log_write_fail)
     CN_CHECK(fault_start(&run, 6, "read_fail", log_test_root(2, LOG_TEST_BLOCKS, 0)));
     CN_CHECK(log_test_run(&run.test, 1, read_fail_body, &run));
     fault_stop(&run);
+}
+
+/* The unreadable-block cases: in run->choice, 0 a block after the candidate, 1 block p, 2 the first block of batch 4
+ * of 5, which batch 5 proves synced. */
+static void spoil_body(void *arg, uint32_t, int *failed)
+{
+    struct fault_run *run = arg;
+    struct log_test *test = &run->test;
+    CN_CHECK(write_batches(test, 0, 3) == CN_OK);
+    uint32_t next = test->log.next_block, target = run->choice == 0 ? next + 1 : next;
+    if (run->choice == 2) CN_CHECK(write_batches(test, 3, 2) == CN_OK);
+    run->block = target;
+    // A write in flight when the power fails can leave its sectors unreadable.
+    memset(test->scratch, 0, FMT_PAGE_SIZE);
+    os_io req = {.file = test->file,
+                 .offset = log_block_offset(target),
+                 .buf = test->scratch,
+                 .len = FMT_PAGE_SIZE,
+                 .op = OS_IO_WRITE};
+    os_io *one = &req;
+    CN_CHECK(os_io_submit(&one, 1) == CN_OK);
+    os_sim_crash(OS_SIM_CRASH_KEEP | OS_SIM_CRASH_UNREADABLE, 0);
+    sch_wait_io(test->sch, &req);
+}
+
+static bool spoiled(struct log_test *test, uint32_t block)
+{
+    // Read twice, as the scan does: a passing read error is not spoiled.
+    for (uint32_t attempt = 0; attempt < 2; attempt++)
+        if (log_test_io(test, OS_IO_READ, log_block_offset(block), test->scratch) != CN_ERR_IO) return false;
+    return true;
+}
+
+static void unreadable_scan_body(void *arg, uint32_t, int *failed)
+{
+    struct fault_run *run = arg;
+    struct log_test *test = &run->test;
+    uint32_t block = run->block;
+    if (!spoiled(test, block)) return; // the seed's coins left every sector readable
+    run->spoiled++;
+    struct log_scan scan;
+    struct base_error err;
+    cn_status status;
+    uint64_t writes = os_sim_calls(OS_SIM_CALL_WRITE);
+    if (run->choice == 0) {
+        // Outside the candidate batch: invalid and counted, never a refused open.
+        CN_CHECK(scan_holds(test, 3, &err, &status));
+        CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE,
+                                &err) == CN_OK);
+        CN_CHECK(scan.unreadable_blocks == 1 && scan.unreadable_first == block && scan.unreadable_end == block + 1);
+        CN_CHECK(scan.tail_blocks == 0 && scan.dropped_from_block == LOG_SCAN_ACCEPT_NONE);
+    } else {
+        // In the candidate batch: refused, naming the block; accepting another block changes nothing.
+        CN_CHECK(!scan_holds(test, 3, &err, &status) && status == CN_ERR_IO && err.position == block);
+        CN_CHECK(strstr(err.message, "CN_OPEN_ACCEPT_LOG_LOSS") != nullptr);
+        CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, block + 1, &err) ==
+                     CN_ERR_IO &&
+                 err.position == block);
+        CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, block, &err) == CN_OK);
+        CN_CHECK(scan.batches == 3 && scan.dropped_from_block == block && scan.unreadable_blocks == 1);
+        CN_CHECK(scan.lost_acknowledged == (run->choice == 2) && (scan.tail_blocks > 0) == (run->choice == 2));
+        for (uint32_t i = 0; i < 3; i++) CN_CHECK(log_test_read_txn(&scan, i, test->root.ckpt_csn + 1 + i));
+        struct log_txn_view view;
+        CN_CHECK(log_scan_next_txn(&scan, &view) == CN_EOF);
+    }
+    CN_CHECK(os_sim_calls(OS_SIM_CALL_WRITE) == writes);
+}
+
+CN_TEST(f_log_scan_unreadable)
+{
+    static struct fault_run run;
+    for (uint64_t which = 0; which < 3; which++) {
+        uint32_t found = 0;
+        for (uint64_t seed = 0; seed < 8; seed++) {
+            fault_case(&run, 0, which, 0);
+            CN_CHECK(fault_start(&run, 100 + which * 8 + seed, "unreadable", log_test_root(2, LOG_TEST_BLOCKS, 0)));
+            CN_CHECK(log_test_run(&run.test, 1, spoil_body, &run));
+            CN_CHECK(log_test_reopen(&run.test) == CN_OK);
+            CN_CHECK(log_test_run(&run.test, 1, unreadable_scan_body, &run));
+            found += run.spoiled;
+            fault_stop(&run);
+        }
+        CN_CHECK(found > 0);
+    }
 }

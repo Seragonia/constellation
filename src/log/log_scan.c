@@ -17,57 +17,86 @@ static uint64_t scan_block_of(const struct log_scan *scan, uint64_t pos)
     return scan->batch_first + pos / LOG_PAYLOAD_BYTES;
 }
 
-/* Points scan->block at block, reading the window of blocks from it when it is not loaded. A read that fails is tried
- * once more; a second failure is the scan's error, never a torn block: an acknowledged batch behind a passing device
- * fault must not be dropped, and the next open can try again. */
-static cn_status scan_read(struct log_scan *scan, uint32_t block)
+/* Reads count blocks from block into the window, trying twice; *failed when both reads failed. A refused submit
+ * returns its own error. */
+static cn_status scan_read_twice(struct log_scan *scan, uint32_t block, uint32_t count, bool *failed)
+{
+    for (uint32_t attempt = 0; attempt < 2; attempt++) {
+        os_io req = {.file = scan->file,
+                     .offset = log_block_offset(block),
+                     .buf = scan->window,
+                     .len = count * FMT_PAGE_SIZE,
+                     .op = OS_IO_READ};
+        os_io *one = &req;
+        CN_TRY(os_io_submit(&one, 1));
+        sch_wait_io(scan->sch, &req);
+        if (req.status == CN_OK) {
+            *failed = false;
+            return CN_OK;
+        }
+    }
+    *failed = true;
+    return CN_OK;
+}
+
+/* Points scan->block at block, reading the window of blocks from it when it is not loaded. A slab whose read fails
+ * twice is read again block by block, so one bad sector costs only its block. A block whose own read failed twice is
+ * unreadable (*unreadable, may be nullptr) and gives CN_ERR_IO: never a torn block, since an acknowledged batch behind
+ * a passing device fault must not be dropped. */
+static cn_status scan_read(struct log_scan *scan, uint32_t block, bool *unreadable)
 {
     if (block - scan->window_first >= scan->window_blocks) {
         uint32_t left = scan->log_blocks - block;
+        uint32_t count = left < LOG_SLAB_BLOCKS ? left : LOG_SLAB_BLOCKS;
+        bool failed = true;
         scan->window_first = block;
         scan->window_blocks = 0;
-        uint32_t count = left < LOG_SLAB_BLOCKS ? left : LOG_SLAB_BLOCKS;
-        cn_status status = CN_OK;
-        for (uint32_t attempt = 0; attempt < 2; attempt++) {
-            os_io req = {.file = scan->file,
-                         .offset = log_block_offset(block),
-                         .buf = scan->window,
-                         .len = count * FMT_PAGE_SIZE,
-                         .op = OS_IO_READ};
-            os_io *one = &req;
-            CN_TRY(os_io_submit(&one, 1));
-            sch_wait_io(scan->sch, &req);
-            status = req.status;
-            if (status == CN_OK) break;
+        if (block >= scan->slow_end) {
+            CN_TRY(scan_read_twice(scan, block, count, &failed));
+            if (failed)
+                scan->slow_end = block + count;
+            else
+                scan->window_blocks = count;
         }
-        // Past the end of the file too: the open has one error for a run it cannot read.
-        if (status != CN_OK) return CN_ERR_IO;
-        scan->window_blocks = count;
+        if (failed) {
+            CN_TRY(scan_read_twice(scan, block, 1, &failed));
+            if (unreadable != nullptr) *unreadable = failed;
+            if (failed) return CN_ERR_IO;
+            scan->window_blocks = 1;
+        }
     }
     scan->block = scan->window + (size_t)(block - scan->window_first) * FMT_PAGE_SIZE;
     return CN_OK;
 }
 
-/* Whether the block passes its checksum and header checks for the root's epoch. */
-static cn_status scan_probe(struct log_scan *scan, uint32_t block, struct fmt_log_hdr *hdr, bool *valid)
+/* Whether the block passes its checksum and header checks for the root's epoch; *unreadable when its read failed
+ * twice. */
+static cn_status scan_probe(struct log_scan *scan, uint32_t block, struct fmt_log_hdr *hdr, bool *valid,
+                            bool *unreadable)
 {
     *valid = false;
-    CN_TRY(scan_read(scan, block));
+    *unreadable = false;
+    cn_status status = scan_read(scan, block, unreadable);
+    if (*unreadable) return CN_OK;
+    CN_TRY(status);
     *valid =
         fmt_log_block_check(scan->block, FMT_PAGE_SIZE, scan->seed, hdr, nullptr) == CN_OK && hdr->epoch == scan->epoch;
     return CN_OK;
 }
 
-/* The complete batches from block 0: valid, chained blocks of consecutive batches. Returns the first block after
- * them. */
-static cn_status scan_complete_batches(struct log_scan *scan, uint32_t *after)
+/* The complete batches from block 0: valid, chained blocks of consecutive batches, ending at the first block that is
+ * invalid or unreadable. Returns the first block after them, and the unreadable block that ended them or UINT32_MAX:
+ * a block once judged unreadable is not read again, so a second read cannot change the verdict. */
+static cn_status scan_complete_batches(struct log_scan *scan, uint32_t *after, uint32_t *stop_unreadable)
 {
+    *stop_unreadable = UINT32_MAX;
     uint32_t prev_crc = 0, batch_start = 0;
     uint16_t blocks_in_batch = 0;
     for (uint32_t block = 0; block < scan->log_blocks; block++) {
         struct fmt_log_hdr hdr;
-        bool valid = false;
-        CN_TRY(scan_probe(scan, block, &hdr, &valid));
+        bool valid = false, unreadable = false;
+        CN_TRY(scan_probe(scan, block, &hdr, &valid, &unreadable));
+        if (unreadable) *stop_unreadable = block;
         if (!valid) break;
         scan->seen = true;
         uint32_t index = block - batch_start;
@@ -85,8 +114,61 @@ static cn_status scan_complete_batches(struct log_scan *scan, uint32_t *after)
     return CN_OK;
 }
 
+/* Block p and, when it starts batch k + 1, the rest of that batch. */
+static cn_status scan_candidate_end(struct log_scan *scan, uint32_t first, uint32_t stop_unreadable, uint32_t *end)
+{
+    struct fmt_log_hdr hdr;
+    bool valid = false, unreadable = false;
+    *end = first + 1;
+    if (first == stop_unreadable) return CN_OK;
+    CN_TRY(scan_probe(scan, first, &hdr, &valid, &unreadable));
+    if (valid && hdr.batch_seq == scan->batches + 1 && hdr.block_in_batch == 0 &&
+        hdr.blocks_in_batch <= scan->log_blocks - first && hdr.blocks_in_batch > 0)
+        *end = first + hdr.blocks_in_batch;
+    return CN_OK;
+}
+
+/* Everything from p on: an unreadable block of the candidate batch refuses the open unless accepted; any other one is
+ * invalid and counted. A later batch proves batch k + 1 was synced: rule 1 of the writer never starts a batch before
+ * the last sync. */
+static cn_status scan_tail(struct log_scan *scan, uint32_t first, uint32_t stop_unreadable, uint64_t accept_block)
+{
+    uint32_t candidate_end = first;
+    if (first < scan->log_blocks) CN_TRY(scan_candidate_end(scan, first, stop_unreadable, &candidate_end));
+    bool accepted = false;
+    for (uint32_t block = first; block < scan->log_blocks; block++) {
+        struct fmt_log_hdr hdr;
+        bool valid = false, unreadable = block == stop_unreadable;
+        if (!unreadable) CN_TRY(scan_probe(scan, block, &hdr, &valid, &unreadable));
+        if (unreadable) {
+            if (block < candidate_end && !accepted) {
+                if (block != accept_block) {
+                    base_error_set(scan->err, CN_ERR_IO, 0,
+                                   "log: a block of the next batch is unreadable; CN_OPEN_ACCEPT_LOG_LOSS naming it "
+                                   "drops that batch and every later one");
+                    if (scan->err != nullptr) scan->err->position = block;
+                    return CN_ERR_IO;
+                }
+                accepted = true;
+                scan->dropped_from_block = first;
+            }
+            if (scan->unreadable_blocks++ == 0) scan->unreadable_first = block;
+            scan->unreadable_end = block + 1;
+            continue;
+        }
+        if (!valid) continue;
+        scan->seen = true;
+        scan->tail_blocks++;
+        if (hdr.batch_seq > scan->batches + 1) {
+            if (!accepted) return scan_corrupt(scan, block, "log: a synced batch is damaged");
+            scan->lost_acknowledged = true;
+        }
+    }
+    return CN_OK;
+}
+
 cn_status log_scan_begin(struct log_scan *scan, struct sch *sch, os_file *file, const struct fmt_root *root,
-                         uint8_t *block_buf, struct base_error *err)
+                         uint8_t *block_buf, uint64_t accept_block, struct base_error *err)
 {
     *scan = (struct log_scan){.sch = sch,
                               .file = file,
@@ -94,22 +176,19 @@ cn_status log_scan_begin(struct log_scan *scan, struct sch *sch, os_file *file, 
                               .epoch = root->log_epoch,
                               .seed = log_block_seed(log_db_seed(root), root->log_epoch),
                               .log_blocks = root->log_blocks,
-                              .matched = UINT32_MAX};
+                              .matched = UINT32_MAX,
+                              .dropped_from_block = LOG_SCAN_ACCEPT_NONE};
     scan->window = block_buf;
     scan->block = block_buf;
     if (ckd_add(&scan->next_csn, root->ckpt_csn, 1)) scan->next_csn = UINT64_MAX;
-    uint32_t after = 0;
-    cn_status status = scan_complete_batches(scan, &after);
+    uint64_t size = 0;
+    cn_status status = os_file_size(file, &size);
+    // Past the end of the file: the open has one error for a run it cannot read, not unreadable blocks to drop.
+    if (status == CN_OK && size < log_block_offset(scan->log_blocks)) status = CN_ERR_IO;
+    uint32_t after = 0, stop_unreadable = UINT32_MAX;
+    if (status == CN_OK) status = scan_complete_batches(scan, &after, &stop_unreadable);
     scan->checked_end = after;
-    // A later batch proves batch k + 1 was synced: rule 1 of the writer never starts a batch before the last sync.
-    for (uint32_t block = after; status == CN_OK && block < scan->log_blocks; block++) {
-        struct fmt_log_hdr hdr;
-        bool valid = false;
-        status = scan_probe(scan, block, &hdr, &valid);
-        if (status != CN_OK || !valid) continue;
-        scan->seen = true;
-        if (hdr.batch_seq > scan->batches + 1) status = scan_corrupt(scan, block, "log: a synced batch is damaged");
-    }
+    if (status == CN_OK) status = scan_tail(scan, after, stop_unreadable, accept_block);
     scan->failed = status;
     return status;
 }
@@ -141,7 +220,7 @@ static cn_status scan_block_matches(struct log_scan *scan, uint32_t index, struc
 
 static cn_status scan_batch_block(struct log_scan *scan, uint32_t index)
 {
-    CN_TRY(scan_read(scan, scan->batch_first + index));
+    CN_TRY(scan_read(scan, scan->batch_first + index, nullptr));
     if (scan->matched == scan->batch_first + index) return CN_OK;
     struct fmt_log_hdr hdr;
     return scan_block_matches(scan, index, &hdr);
@@ -155,7 +234,7 @@ static cn_status scan_open_batch(struct log_scan *scan)
     scan->batch_blocks = 0;
     scan->batch_len = 0;
     scan->pos = 0;
-    CN_TRY(scan_read(scan, scan->batch_first));
+    CN_TRY(scan_read(scan, scan->batch_first, nullptr));
     struct fmt_log_hdr hdr;
     if (fmt_log_block_check(scan->block, FMT_PAGE_SIZE, scan->seed, &hdr, nullptr) != CN_OK)
         return scan_corrupt(scan, scan->batch_first, "log: block changed since the run was checked");
@@ -168,7 +247,7 @@ static cn_status scan_open_batch(struct log_scan *scan)
     CN_TRY(scan_block_matches(scan, 0, &hdr));
     uint32_t last = scan->batch_blocks - 1;
     if (last > 0) {
-        CN_TRY(scan_read(scan, scan->batch_first + last));
+        CN_TRY(scan_read(scan, scan->batch_first + last, nullptr));
         CN_TRY(scan_block_matches(scan, last, &hdr));
     }
     scan->batch_len = (uint64_t)last * LOG_PAYLOAD_BYTES + hdr.payload_len;

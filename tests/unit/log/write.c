@@ -56,7 +56,7 @@ static void round_trip_body(void *arg, uint32_t, int *failed)
     CN_CHECK(end.batch_seq == 9 && end.block_in_batch == 2 && end.blocks_in_batch == 3 && end.payload_len == 1);
 
     struct log_scan scan;
-    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, nullptr) == CN_OK);
+    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE, nullptr) == CN_OK);
     CN_CHECK(log_scan_seen(&scan) && scan.batches == 9);
     for (uint64_t txn = 0; txn < txn_number; txn++) CN_CHECK(log_test_read_txn(&scan, txn, 101 + txn));
     struct log_txn_view view;
@@ -70,13 +70,13 @@ static void round_trip_body(void *arg, uint32_t, int *failed)
     CN_CHECK(log_test_write_batch(&test->log, 50, 2, 500, 4096) == CN_OK);
     test->root.log_epoch = 6;
     test->root.ckpt_csn = 499;
-    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, nullptr) == CN_OK);
+    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE, nullptr) == CN_OK);
     CN_CHECK(scan.batches == 1 && log_test_read_txn(&scan, 50, 500) && log_test_read_txn(&scan, 51, 501));
     CN_CHECK(log_scan_next_txn(&scan, &view) == CN_EOF);
 
     // A run that holds no block of the root's epoch is empty and unseen.
     test->root.log_epoch = 9;
-    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, nullptr) == CN_OK);
+    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE, nullptr) == CN_OK);
     CN_CHECK(!log_scan_seen(&scan) && log_scan_next_txn(&scan, &view) == CN_EOF);
 
     // A torn first block leaves no complete batch, yet the epoch was seen in the block after it.
@@ -85,7 +85,7 @@ static void round_trip_body(void *arg, uint32_t, int *failed)
     memset(test->scratch, 0, FMT_PAGE_SIZE);
     CN_CHECK(log_test_io(test, OS_IO_WRITE, log_block_offset(0), test->scratch) == CN_OK);
     test->root.log_epoch = 7;
-    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, nullptr) == CN_OK);
+    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE, nullptr) == CN_OK);
     CN_CHECK(log_scan_seen(&scan) && scan.batches == 0 && log_scan_next_txn(&scan, &view) == CN_EOF);
 }
 

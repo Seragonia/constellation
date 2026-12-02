@@ -24,7 +24,7 @@ struct log_test {
     struct log log;
 };
 
-static inline uint64_t log_test_fixed_bytes(uint32_t, uint32_t n_workers, void *)
+static inline uint64_t log_test_fixed_bytes(uint32_t, uint32_t n_workers, uint32_t, void *)
 {
     return (2ull << 20) + (2ull * n_workers + 4) * MEM_SLAB_BYTES;
 }

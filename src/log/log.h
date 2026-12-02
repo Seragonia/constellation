@@ -16,6 +16,9 @@ enum : uint32_t {
     LOG_SLAB_BLOCKS = MEM_SLAB_BYTES / FMT_PAGE_SIZE,
 };
 
+/* log_scan_begin's accept_block when the open accepts no loss. */
+enum : uint64_t { LOG_SCAN_ACCEPT_NONE = UINT64_MAX };
+
 /* Plain data owned by the engine; fields are the log's, read by the caller only where stated. */
 struct log {
     struct sch *sch;
@@ -75,12 +78,22 @@ struct log_scan {
     uint32_t log_blocks;
     uint32_t window_first;
     uint32_t window_blocks;
+    uint32_t slow_end; /* blocks below it, in a slab whose read failed twice, are read one at a time */
     uint32_t matched;
     uint32_t batches;
     uint32_t batch;
     uint32_t batch_first;
     uint32_t batch_blocks;
     uint32_t checked_end;
+    /* Found by log_scan_begin, read by the caller: unreadable blocks counted as invalid lie in [unreadable_first,
+     * unreadable_end); tail_blocks pass the checksum for the epoch from the first block after the complete batches;
+     * dropped_from_block is that block when an accepted loss dropped batches, else LOG_SCAN_ACCEPT_NONE. */
+    uint32_t unreadable_blocks;
+    uint32_t unreadable_first;
+    uint32_t unreadable_end;
+    uint32_t tail_blocks;
+    uint64_t dropped_from_block;
+    bool lost_acknowledged;
     bool seen;
     bool in_txn;
     uint8_t head[LOG_HEAD_MAX];
@@ -110,10 +123,14 @@ void log_batch_abort(struct log_batch *batch);
 void log_restart(struct log *log, uint64_t new_epoch);
 
 /* Worker: checks the whole run against root (block_buf: one slab, page-aligned, borrowed by the scan) and counts its
- * complete batches. CN_ERR_CORRUPT_LOG when a synced batch is damaged, with the block in err (may be nullptr);
- * CN_ERR_IO when a read fails twice. */
+ * complete batches. A slab whose read fails twice is read block by block, each block twice; a block that still fails
+ * is unreadable. CN_ERR_IO with the block in err when the candidate batch (the first block after the complete batches
+ * and, if it starts batch k + 1, the rest of it) has an unreadable block, unless that first unreadable block is
+ * accept_block: then it and every later batch are dropped. CN_ERR_CORRUPT_LOG when a synced batch is damaged, with the
+ * block in err (may be nullptr); CN_ERR_IO for a run past the end of the file or a refused read. */
 [[nodiscard]] cn_status log_scan_begin(struct log_scan *scan, struct sch *sch, os_file *file,
-                                       const struct fmt_root *root, uint8_t *block_buf, struct base_error *err);
+                                       const struct fmt_root *root, uint8_t *block_buf, uint64_t accept_block,
+                                       struct base_error *err);
 /* Worker: the next transaction, verified whole (checksum, csn chain, change count) before it is returned. CN_EOF after
  * the last; CN_ERR_CORRUPT_LOG, CN_ERR_IO. */
 [[nodiscard]] cn_status log_scan_next_txn(struct log_scan *scan, struct log_txn_view *out);

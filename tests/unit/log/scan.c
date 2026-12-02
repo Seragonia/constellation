@@ -117,7 +117,7 @@ static bool refused_after(struct log_test *test, uint32_t good, const char *rule
     struct log_txn_view view;
     struct fmt_log_record head;
     struct base_src value;
-    bool passed = log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, &err) == CN_OK;
+    bool passed = log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE, &err) == CN_OK;
     for (uint32_t i = 0; i < good && passed; i++) passed = log_scan_next_txn(&scan, &view) == CN_OK;
     if (!passed || log_scan_next_txn(&scan, &view) != CN_ERR_CORRUPT_LOG) {
         printf("  expected: %s\n", rule);
@@ -251,7 +251,7 @@ static void refuse_body(void *arg, uint32_t, int *failed)
     struct log_scan scan;
     struct base_error err;
     struct log_txn_view view;
-    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, &err) == CN_OK);
+    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE, &err) == CN_OK);
     CN_CHECK(scan.batches == 1 && log_scan_next_txn(&scan, &view) == CN_ERR_CORRUPT_LOG);
     CN_CHECK(strcmp(err.message, "log: block not full before the last of its batch") == 0 && err.position == 0);
 
@@ -261,7 +261,7 @@ static void refuse_body(void *arg, uint32_t, int *failed)
     add_txn(&stream, 1, 1);
     hdr = (struct fmt_log_hdr){.batch_seq = 1, .blocks_in_batch = 1, .payload_len = (uint16_t)stream.len};
     CN_CHECK(write_raw_block(test, 39, hdr, stream.bytes, &crc) == CN_OK);
-    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, &err) == CN_OK);
+    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE, &err) == CN_OK);
     CN_CHECK(scan.batches == 1 && log_scan_next_txn(&scan, &view) == CN_ERR_CORRUPT_LOG);
     CN_CHECK(strcmp(err.message, "log: batch without its end record") == 0 && err.position == 0);
 
@@ -285,7 +285,7 @@ static void refuse_body(void *arg, uint32_t, int *failed)
                                    .prev_crc = crc};
         CN_CHECK(write_raw_block(test, 38, hdr, stream.bytes + (size_t)block * LOG_PAYLOAD_BYTES, &crc) == CN_OK);
     }
-    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, &err) == CN_OK);
+    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE, &err) == CN_OK);
     CN_CHECK(scan.batches == 1 && log_scan_next_txn(&scan, &view) == CN_ERR_CORRUPT_LOG);
     CN_CHECK(strcmp(err.message, "log: block not full before the last of its batch") == 0 && err.position == 1);
 
@@ -302,7 +302,7 @@ static void refuse_body(void *arg, uint32_t, int *failed)
         memset(test->scratch + (size_t)2 * FMT_PAGE_SIZE, 0, FMT_PAGE_SIZE);
         CN_CHECK(write_raw_block(test, 41, hdr, test->scratch + (size_t)2 * FMT_PAGE_SIZE, &crc) == CN_OK);
     }
-    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, &err) == CN_OK);
+    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE, &err) == CN_OK);
     CN_CHECK(scan.batches == 1 && log_scan_next_txn(&scan, &view) == CN_ERR_CORRUPT_LOG);
     CN_CHECK(strcmp(err.message, "log: batch longer than the largest batch") == 0 && err.position == 0);
 
@@ -320,7 +320,7 @@ static void refuse_body(void *arg, uint32_t, int *failed)
             CN_CHECK(write_stream(&test->log, &stream) == CN_OK);
         }
         CN_CHECK(change_block(test, 50 + i, 1, change) == CN_OK);
-        CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, &err) ==
+        CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE, &err) ==
                  CN_ERR_CORRUPT_LOG);
         CN_CHECK(strcmp(err.message, "log: a synced batch is damaged") == 0 &&
                  err.position == (change == CHANGE_BATCH ? 1 : 2));
@@ -333,7 +333,7 @@ static void refuse_body(void *arg, uint32_t, int *failed)
     add_txn(&stream, 1, 1);
     CN_CHECK(write_stream(&test->log, &stream) == CN_OK);
     test->root.log_epoch = 60;
-    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, &err) == CN_OK);
+    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE, &err) == CN_OK);
     CN_CHECK(scan.batches == 0 && !log_scan_seen(&scan) && log_scan_next_txn(&scan, &view) == CN_EOF);
 
     // Blocks changed on disk after the run check are still refused: a batch length, then a record read again once its
@@ -345,7 +345,7 @@ static void refuse_body(void *arg, uint32_t, int *failed)
         add_txn(&stream, csn, csn);
         CN_CHECK(write_stream(&test->log, &stream) == CN_OK);
     }
-    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, &err) == CN_OK);
+    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE, &err) == CN_OK);
     CN_CHECK(change_block(test, 62, 1, CHANGE_LENGTH) == CN_OK);
     CN_CHECK(log_scan_next_txn(&scan, &view) == CN_OK);
     CN_CHECK(log_scan_next_txn(&scan, &view) == CN_ERR_CORRUPT_LOG);
@@ -360,7 +360,7 @@ static void refuse_body(void *arg, uint32_t, int *failed)
     add_bytes(&stream, value, sizeof(value));
     add_commit(&stream, 1, 1, 1, 0);
     CN_CHECK(write_stream(&test->log, &stream) == CN_OK);
-    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, &err) == CN_OK);
+    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE, &err) == CN_OK);
     CN_CHECK(log_scan_next_txn(&scan, &view) == CN_OK);
     CN_CHECK(change_block(test, 61, 0, CHANGE_VALUE_LEN) == CN_OK);
     struct fmt_log_record head;
