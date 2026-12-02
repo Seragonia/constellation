@@ -23,7 +23,7 @@ cn_status os_sim_file_place(struct os_sim_found *found, uint32_t flags, bool cre
 void os_sim_file_release(uint32_t node)
 {
     struct os_sim_node *entry = &os_sim.nodes[node];
-    if (entry->handles != 0) return;
+    if (entry->handles + entry->requests != 0) return;
     if (entry->temp) {
         // Delete on close is a removal like any other: until the directory is flushed a crash may bring it back.
         entry->temp = false;
@@ -78,10 +78,15 @@ cn_status os_file_open(const char *utf8_path, uint32_t flags, os_file **out, str
     *out = nullptr;
     os_sim_step(OS_SIM_KIND_OTHER, flags, true);
     struct os_sim_found found = {0};
-    cn_status status = os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_OPEN));
+    const struct os_sim_fault_slot *fault = os_sim_fault_take(OS_SIM_CALL_OPEN);
+    cn_status status = os_sim_fault_status(fault);
     if (status == CN_OK && os_sim.files_used == UINT64_MAX) status = CN_ERR_BUSY;
-    if (status == CN_OK) status = os_sim_walk(utf8_path, (flags & OS_NO_FOLLOW) == 0, &found);
-    if (status == CN_OK) status = os_sim_file_place(&found, flags, (flags & (OS_CREATE_NEW | OS_TEMP)) != 0);
+    bool create = (flags & (OS_CREATE_NEW | OS_TEMP)) != 0;
+    uint32_t mode = (flags & OS_NO_FOLLOW) != 0 ? OS_SIM_WALK_NO_FOLLOW : 0;
+    if (create) mode |= OS_SIM_WALK_CREATE;
+    if (os_sim_fault_kind(fault) == OS_SIM_REPLACE) mode |= OS_SIM_WALK_SWAP;
+    if (status == CN_OK) status = os_sim_walk(utf8_path, mode, &found);
+    if (status == CN_OK) status = os_sim_file_place(&found, flags, create);
     if (status == CN_OK) status = os_sim_file_adopt(found.node, flags, (flags & OS_TEMP) != 0, out);
     if (status != CN_OK) return os_sim_error(error, status, utf8_path);
     return CN_OK;
@@ -230,10 +235,10 @@ cn_status os_file_overwrite_ok(os_file *file, bool *safe)
 cn_status os_file_create_durable(os_file *file, const char *utf8_path, bool *verified)
 {
     *verified = false;
-    struct os_sim_found found = {0};
-    os_sim_step(OS_SIM_KIND_OTHER, file->node, false);
-    CN_TRY(os_sim_walk(utf8_path, true, &found));
-    if (found.node != file->node) return CN_ERR_ARGUMENT;
+    os_file_id named, opened;
+    CN_TRY(os_path_identity(utf8_path, &named));
+    os_sim_identity(file->node, &opened);
+    if (memcmp(&named, &opened, sizeof(named)) != 0) return CN_ERR_ARGUMENT;
     CN_TRY(os_file_sync(file));
     os_sim_make_durable(file->node);
     return CN_OK; // verified stays false, as the real layer verifies no file system yet

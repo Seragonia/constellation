@@ -17,13 +17,14 @@ static cn_status os_sim_dir_adopt(uint32_t node, os_dir **out)
     return CN_OK;
 }
 
-/* Checks dir and name before a directory-relative call and looks the name up without following it. */
-static cn_status os_sim_dir_entry(const os_dir *dir, const char *name, struct os_sim_found *found)
+/* Checks dir and name before a directory-relative call and looks the name up without following it; listed admits
+ * every name os_dir_next returns. */
+static cn_status os_sim_dir_entry(const os_dir *dir, const char *name, bool listed, struct os_sim_found *found)
 {
     found->parent = dir->node;
     found->node = OS_SIM_NONE;
     if (dir->dead) return CN_ERR_IO;
-    CN_TRY(os_sim_name_check(name));
+    CN_TRY(os_sim_name_check(name, listed));
     found->node = os_sim_child(dir->node, name, strlen(name));
     memcpy(found->leaf, name, strlen(name) + 1);
     return CN_OK;
@@ -34,8 +35,10 @@ cn_status os_dir_open(const char *utf8_dir, os_dir **out, struct base_error *err
     *out = nullptr;
     os_sim_step(OS_SIM_KIND_OTHER, 0, true);
     struct os_sim_found found = {0};
-    cn_status status = os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_OPEN));
-    if (status == CN_OK) status = os_sim_walk(utf8_dir, true, &found);
+    const struct os_sim_fault_slot *fault = os_sim_fault_take(OS_SIM_CALL_OPEN);
+    cn_status status = os_sim_fault_status(fault);
+    uint32_t mode = os_sim_fault_kind(fault) == OS_SIM_REPLACE ? OS_SIM_WALK_SWAP : 0;
+    if (status == CN_OK) status = os_sim_walk(utf8_dir, mode, &found);
     if (status == CN_OK && found.node == OS_SIM_NONE) status = CN_ERR_NOT_FOUND;
     if (status == CN_OK && os_sim.nodes[found.node].kind != OS_SIM_DIR) status = CN_ERR_ARGUMENT;
     if (status == CN_OK) status = os_sim_dir_adopt(found.node, out);
@@ -61,7 +64,7 @@ static cn_status os_sim_dir_file(const os_dir *dir, const char *name, uint32_t f
     struct os_sim_found found = {0};
     cn_status status = os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_OPEN));
     if (status == CN_OK && os_sim.files_used == UINT64_MAX) status = CN_ERR_BUSY;
-    if (status == CN_OK) status = os_sim_dir_entry(dir, name, &found);
+    if (status == CN_OK) status = os_sim_dir_entry(dir, name, false, &found);
     if (status == CN_OK) status = os_sim_file_place(&found, flags, create);
     // Only a created file has the delete access a publish renames it through.
     if (status == CN_OK) status = os_sim_file_adopt(found.node, flags, create, out);
@@ -86,7 +89,7 @@ cn_status os_dir_entry_identity(const os_dir *dir, const char *name, os_file_id 
     os_sim_step(OS_SIM_KIND_OTHER, dir->node, true);
     CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_PROBE)));
     struct os_sim_found found = {0};
-    CN_TRY(os_sim_dir_entry(dir, name, &found));
+    CN_TRY(os_sim_dir_entry(dir, name, true, &found));
     if (found.node == OS_SIM_NONE) return CN_ERR_NOT_FOUND;
     os_sim_identity(found.node, out);
     return CN_OK;
@@ -98,7 +101,7 @@ cn_status os_dir_publish(const os_dir *dir, os_file *staged, const char *final_n
     os_sim_step(OS_SIM_KIND_OTHER, dir->node, true);
     CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_NAME)));
     struct os_sim_found found = {0};
-    CN_TRY(os_sim_dir_entry(dir, final_name, &found));
+    CN_TRY(os_sim_dir_entry(dir, final_name, false, &found));
     if (staged->dead) return CN_ERR_IO;
     if (!staged->renamable) return CN_ERR_FILE_ACCESS_DENIED; // opened without delete access
     if (found.node != OS_SIM_NONE) return CN_ERR_FILE_EXISTS;
@@ -125,7 +128,7 @@ cn_status os_dir_create_dir(const os_dir *parent, const char *name, os_dir **out
     struct os_sim_found found = {0};
     cn_status status = os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_OPEN));
     if (status == CN_OK && os_sim.dirs_used == (1u << OS_SIM_DIRS_MAX) - 1) status = CN_ERR_BUSY;
-    if (status == CN_OK) status = os_sim_dir_entry(parent, name, &found);
+    if (status == CN_OK) status = os_sim_dir_entry(parent, name, false, &found);
     if (status == CN_OK && found.node != OS_SIM_NONE) status = CN_ERR_FILE_EXISTS;
     if (status == CN_OK)
         status = os_sim_node_create(OS_SIM_DIR, parent->node, os_sim.nodes[parent->node].volume, name, &found.node);
@@ -140,10 +143,11 @@ cn_status os_dir_open_dir(const os_dir *parent, const char *name, os_dir **out)
     os_sim_step(OS_SIM_KIND_OTHER, parent->node, true);
     CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_OPEN)));
     struct os_sim_found found = {0};
-    CN_TRY(os_sim_dir_entry(parent, name, &found));
+    CN_TRY(os_sim_dir_entry(parent, name, false, &found));
     if (found.node == OS_SIM_NONE) return CN_ERR_NOT_FOUND;
     uint8_t kind = os_sim.nodes[found.node].kind;
-    if (kind == OS_SIM_LINK) return CN_ERR_FILE_ACCESS_DENIED;
+    // A link to a file opens as no directory; a link to a directory opens, then is refused as a link.
+    if (kind == OS_SIM_LINK) return os_sim.nodes[found.node].to_file ? CN_ERR_ARGUMENT : CN_ERR_FILE_ACCESS_DENIED;
     if (kind != OS_SIM_DIR) return CN_ERR_ARGUMENT;
     return os_sim_dir_adopt(found.node, out);
 }
@@ -176,7 +180,7 @@ cn_status os_dir_remove(const os_dir *dir, const char *name)
     os_sim_step(OS_SIM_KIND_OTHER, dir->node, true);
     CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_NAME)));
     struct os_sim_found found = {0};
-    CN_TRY(os_sim_dir_entry(dir, name, &found));
+    CN_TRY(os_sim_dir_entry(dir, name, true, &found));
     if (found.node == OS_SIM_NONE) return CN_ERR_NOT_FOUND;
     // No open handle shares delete access, so any holder refuses the removal before emptiness is checked.
     if (os_sim.nodes[found.node].handles != 0) return CN_ERR_LOCKED;
@@ -213,11 +217,14 @@ cn_status os_dir_clear(const os_dir *dir)
             uint32_t level =
                 os_sim.nodes[i].kind == OS_SIM_FREE || i == dir->node ? OS_SIM_NONE : os_sim_level(i, dir->node);
             if (level == OS_SIM_NONE) continue;
-            if (level > OS_SIM_CLEAR_DEPTH + 1) return CN_ERR_ARGUMENT; // as deep as the real walk goes
+            // The real walk refuses to descend into a directory past its depth, even an empty one.
+            if (level > OS_SIM_CLEAR_DEPTH && os_sim.nodes[i].kind == OS_SIM_DIR) return CN_ERR_ARGUMENT;
             found = true;
             if (children[i] != 0) continue;
             CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_NAME)));
-            if (os_sim.nodes[i].handles != 0) return CN_ERR_LOCKED;
+            // Opening a held entry, or any directory on the way to it, for removal is refused.
+            for (uint32_t at = i; at != dir->node; at = os_sim.nodes[at].parent)
+                if (os_sim.nodes[at].handles != 0) return CN_ERR_LOCKED;
             os_sim_node_remove(i);
         }
         if (!found) return CN_OK;

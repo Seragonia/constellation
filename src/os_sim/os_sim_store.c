@@ -176,17 +176,18 @@ cn_status os_sim_store_write(uint32_t node, uint64_t offset, const uint8_t *src,
         uint64_t sector = offset / OS_SIM_SECTOR;
         uint32_t within = (uint32_t)(offset % OS_SIM_SECTOR);
         uint32_t piece = OS_SIM_SECTOR - within < len ? OS_SIM_SECTOR - within : len;
-        uint32_t block = os_sim_block_alloc();
-        if (block == OS_SIM_NONE) return CN_ERR_DISK_FULL;
         // Allocation may write back other versions but never changes which version is newest.
         uint32_t older = os_sim_newest(node, sector);
+        // Part of a sector is written by reading the rest first, which fails on an unreadable sector.
+        bool merge = piece < OS_SIM_SECTOR && older != OS_SIM_NONE && !store.blocks[older].hidden;
+        if (merge && store.blocks[older].unreadable) return CN_ERR_IO;
+        uint32_t block = os_sim_block_alloc();
+        if (block == OS_SIM_NONE) return CN_ERR_DISK_FULL;
         uint8_t *bytes = store.data + (uint64_t)block * OS_SIM_SECTOR;
-        if (piece < OS_SIM_SECTOR) {
-            if (older == OS_SIM_NONE || store.blocks[older].hidden)
-                memset(bytes, 0, OS_SIM_SECTOR);
-            else
-                memcpy(bytes, store.data + (uint64_t)older * OS_SIM_SECTOR, OS_SIM_SECTOR);
-        }
+        if (merge)
+            memcpy(bytes, store.data + (uint64_t)older * OS_SIM_SECTOR, OS_SIM_SECTOR);
+        else if (piece < OS_SIM_SECTOR)
+            memset(bytes, 0, OS_SIM_SECTOR);
         memcpy(bytes + within, src, piece);
         store.blocks[block] = (struct os_sim_block){
             .sector = sector,
@@ -212,25 +213,6 @@ cn_status os_sim_store_write(uint32_t node, uint64_t offset, const uint8_t *src,
         len -= piece;
     }
     return CN_OK;
-}
-
-bool os_sim_store_read(uint32_t node, uint64_t offset, uint8_t *dst, uint32_t len)
-{
-    while (len > 0) {
-        uint32_t within = (uint32_t)(offset % OS_SIM_SECTOR);
-        uint32_t piece = OS_SIM_SECTOR - within < len ? OS_SIM_SECTOR - within : len;
-        uint32_t block = os_sim_newest(node, offset / OS_SIM_SECTOR);
-        if (block == OS_SIM_NONE || store.blocks[block].hidden)
-            memset(dst, 0, piece);
-        else if (store.blocks[block].unreadable)
-            return false;
-        else
-            memcpy(dst, store.data + (uint64_t)block * OS_SIM_SECTOR + within, piece);
-        offset += piece;
-        dst += piece;
-        len -= piece;
-    }
-    return true;
 }
 
 void os_sim_store_spoil(uint32_t node, uint64_t offset, uint32_t len)
@@ -271,6 +253,31 @@ static uint32_t os_sim_durable_base(uint32_t version)
 {
     while (version != OS_SIM_NONE && store.blocks[version].pending) version = store.blocks[version].older;
     return version;
+}
+
+bool os_sim_store_read(uint32_t node, uint64_t offset, uint8_t *dst, uint32_t len)
+{
+    while (len > 0) {
+        uint32_t within = (uint32_t)(offset % OS_SIM_SECTOR);
+        uint32_t piece = OS_SIM_SECTOR - within < len ? OS_SIM_SECTOR - within : len;
+        uint32_t block = os_sim_newest(node, offset / OS_SIM_SECTOR);
+        // The cache may evict a dropped page, which is clean, so a read can bring back what the disk holds.
+        if (block != OS_SIM_NONE && store.blocks[block].dropped && (os_sim_random() & 1) != 0) {
+            uint32_t on_disk = os_sim_durable_base(block);
+            os_sim_chain_resolve(block, on_disk);
+            block = on_disk;
+        }
+        if (block == OS_SIM_NONE || store.blocks[block].hidden)
+            memset(dst, 0, piece);
+        else if (store.blocks[block].unreadable)
+            return false;
+        else
+            memcpy(dst, store.data + (uint64_t)block * OS_SIM_SECTOR + within, piece);
+        offset += piece;
+        dst += piece;
+        len -= piece;
+    }
+    return true;
 }
 
 void os_sim_store_sync(uint32_t node, uint8_t settle)

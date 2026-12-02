@@ -10,7 +10,7 @@ struct os_sim_request {
     uint32_t node;
     cn_status fault_status;
     uint8_t fault;
-    bool writable;
+    bool readable, writable;
     bool dead;   /* in flight at a crash */
     bool landed; /* a write that reached the disk at a crash */
 };
@@ -62,11 +62,12 @@ cn_status os_io_submit(os_io **reqs, uint32_t n)
             .node = file->node,
             .fault_status = os_sim_fault_status(fault),
             .fault = os_sim_fault_kind(fault),
+            .readable = file->readable,
             .writable = file->writable,
             .dead = file->dead,
         };
         // Like an open handle, a request keeps its file alive until it completes.
-        if (!sim->dead) os_sim.nodes[sim->node].handles++;
+        if (!sim->dead) os_sim.nodes[sim->node].requests++;
         os_sim.inflight[os_sim.inflight_count++] = req;
     }
     (void)os_sim_wake(OS_SIM_WAIT_COLLECT, nullptr, true);
@@ -75,6 +76,10 @@ cn_status os_io_submit(os_io **reqs, uint32_t n)
 
 static void os_sim_complete_read(os_io *req, const struct os_sim_request *sim, uint32_t want)
 {
+    if (!sim->readable) {
+        req->status = CN_ERR_IO;
+        return;
+    }
     uint64_t size = os_sim.nodes[sim->node].size;
     bool past_end = req->offset >= size || req->len > size - req->offset;
     uint32_t got = req->offset >= size ? 0 : (size - req->offset < want ? (uint32_t)(size - req->offset) : want);
@@ -156,7 +161,7 @@ uint32_t os_io_collect(os_io **done, uint32_t cap, uint32_t timeout_ms)
                 const struct os_sim_request *sim = os_sim_request_of(req);
                 os_sim_complete(req);
                 if (!sim->dead) {
-                    os_sim.nodes[sim->node].handles--;
+                    os_sim.nodes[sim->node].requests--;
                     os_sim_file_release(sim->node);
                 }
                 os_sim_finish(req);
@@ -172,7 +177,9 @@ uint32_t os_io_collect(os_io **done, uint32_t cap, uint32_t timeout_ms)
             os_sim.wake_tokens--;
             return 0;
         }
-        if (timeout_ms == 0 || !os_sim_block(OS_SIM_WAIT_COLLECT, nullptr, deadline)) return 0;
+        // The real wait may end early with nothing: an alert meant for another reason, or a collector's 50 ms slice.
+        if (timeout_ms == 0 || os_sim_random() % 16 == 0) return 0;
+        if (!os_sim_block(OS_SIM_WAIT_COLLECT, nullptr, deadline)) return 0;
     }
 }
 

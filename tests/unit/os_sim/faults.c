@@ -25,7 +25,16 @@ CN_TEST(f_os_sim_io_faults)
     os_sim_fail_nth(OS_SIM_CALL_SYNC, next_call(OS_SIM_CALL_SYNC), OS_SIM_SYNC_DROP, CN_ERR_IO, false);
     CN_CHECK(os_file_sync(file) == CN_ERR_IO);
     CN_CHECK(os_file_sync(file) == CN_OK);
-    CN_CHECK(sim_test_io(file, OS_IO_READ, 0, slab, 4096, nullptr) == CN_OK && sim_test_filled(slab, 4096, 0xB2));
+    // The cache may evict those clean pages, and a read then sees what the disk holds.
+    bool evicted = false;
+    for (uint32_t round = 0; round < 16 && !evicted; round++) {
+        CN_CHECK(sim_test_io(file, OS_IO_READ, 0, slab, 4096, nullptr) == CN_OK);
+        for (uint32_t at = 0; at < 4096; at += 512) {
+            CN_CHECK(sim_test_filled(slab + at, 512, 0xB2) || sim_test_filled(slab + at, 512, 0xA1));
+            evicted = evicted || slab[at] == 0xA1;
+        }
+    }
+    CN_CHECK(evicted);
     // A lying sync loses the data at the next crash too.
     memset(slab, 0xC3, 4096);
     CN_CHECK(sim_test_io(file, OS_IO_WRITE, 4096, slab, 4096, nullptr) == CN_OK);
@@ -61,6 +70,11 @@ CN_TEST(f_os_sim_io_faults)
     CN_CHECK(os_file_open("C:\\f.db", OS_READ, &reader, nullptr) == CN_OK && os_file_sync(reader) == CN_ERR_IO);
     CN_CHECK(os_file_create_durable(reader, "C:\\f.db", &verified) == CN_ERR_IO && !verified);
     os_file_close(reader);
+    // An asynchronous read needs read access.
+    os_file *writer = nullptr;
+    CN_CHECK(os_file_open("C:\\f.db", OS_WRITE | OS_DIRECT, &writer, nullptr) == CN_OK);
+    CN_CHECK(sim_test_io(writer, OS_IO_READ, 0, slab, 4096, nullptr) == CN_ERR_IO);
+    os_file_close(writer);
     os_file_close(file);
 
     // A request is bound to its file: one still in flight when its handle closes completes into that file, never into
@@ -143,7 +157,16 @@ CN_TEST(f_os_sim_resource_faults)
     CN_CHECK(os_file_open("C:\\r.db", OS_READ | OS_WRITE | OS_CREATE_NEW, &file, nullptr) == CN_OK);
     bool verified = true;
     CN_CHECK(os_file_create_durable(file, "C:\\r.db", &verified) == CN_OK && !verified);
+    // The path is probed as os_path_identity probes it: it must name this file, and probe faults reach it.
+    os_file *other = nullptr;
+    CN_CHECK(os_file_create_durable(file, "C:\\other.db", &verified) == CN_ERR_NOT_FOUND);
+    CN_CHECK(os_file_open("C:\\other.db", OS_WRITE | OS_CREATE_NEW, &other, nullptr) == CN_OK);
     CN_CHECK(os_file_create_durable(file, "C:\\other.db", &verified) == CN_ERR_ARGUMENT);
+    os_file_close(other);
+    uint64_t probes = os_sim_calls(OS_SIM_CALL_PROBE);
+    os_sim_fail_nth(OS_SIM_CALL_PROBE, probes + 1, OS_SIM_FAIL, CN_ERR_IO, false);
+    CN_CHECK(os_file_create_durable(file, "C:\\r.db", &verified) == CN_ERR_IO);
+    CN_CHECK(os_sim_calls(OS_SIM_CALL_PROBE) == probes + 1);
     // A path replaced between the identity probe and the open: the opened file has another identity, and a crash
     // before the replacer flushed the directory brings the durable original back.
     os_file_id probed, opened;
@@ -182,4 +205,55 @@ CN_TEST(f_os_sim_resource_faults)
     uint8_t entropy[16];
     CN_CHECK(os_random(entropy, sizeof(entropy)) == CN_ERR_NO_ENTROPY);
     CN_CHECK(os_random(entropy, sizeof(entropy)) == CN_OK);
+}
+
+CN_TEST(f_os_sim_keepalive)
+{
+    os_sim_reset(19);
+    uint8_t *slab = sim_test_slab();
+    os_dir *root = nullptr;
+    os_file_id id;
+    uint64_t size = 1;
+    CN_CHECK(slab != nullptr && os_dir_open("C:\\", &root, nullptr) == CN_OK);
+    // A temp file closed with a write in flight lives until the write completes, so no new file takes its place.
+    os_file *temp = nullptr;
+    CN_CHECK(os_file_open("C:\\t.tmp", OS_READ | OS_WRITE | OS_TEMP, &temp, nullptr) == CN_OK);
+    memset(slab, 0xAB, 4096);
+    os_io req = {.file = temp, .offset = 0, .buf = slab, .len = 4096, .op = OS_IO_WRITE};
+    os_io *batch = &req, *collected = nullptr;
+    CN_CHECK(os_io_submit(&batch, 1) == CN_OK);
+    os_file_close(temp);
+    os_file *fresh = sim_test_open("C:\\n1.db", true);
+    CN_CHECK(fresh != nullptr && os_io_collect(&collected, 1, 0) == 1 && req.status == CN_OK);
+    CN_CHECK(os_file_size(fresh, &size) == CN_OK && size == 0);
+    os_file_close(fresh);
+    CN_CHECK(os_path_identity("C:\\t.tmp", &id) == CN_ERR_NOT_FOUND);
+
+    // A file whose last handle closed is removed at once, though a write on it is still in flight.
+    os_file *file = sim_test_open("C:\\k.db", true);
+    CN_CHECK(file != nullptr);
+    req = (os_io){.file = file, .offset = 0, .buf = slab, .len = 4096, .op = OS_IO_WRITE};
+    CN_CHECK(os_io_submit(&batch, 1) == CN_OK);
+    os_file_close(file);
+    CN_CHECK(os_dir_remove(root, "k.db") == CN_OK);
+    CN_CHECK(os_io_collect(&collected, 1, 0) == 1 && req.status == CN_OK);
+    CN_CHECK(os_path_identity("C:\\k.db", &id) == CN_ERR_NOT_FOUND);
+
+    // A removal that a directory flush made durable leaves a file that is still open alive.
+    bool verified = true;
+    os_file *held = sim_test_open("C:\\r.db", true);
+    CN_CHECK(held != nullptr && os_file_create_durable(held, "C:\\r.db", &verified) == CN_OK);
+    CN_CHECK(os_dir_remove(root, "r.db") == CN_ERR_LOCKED);
+    os_sim_fail_nth(OS_SIM_CALL_PROBE, os_sim_calls(OS_SIM_CALL_PROBE) + 1, OS_SIM_REPLACE, CN_OK, false);
+    CN_CHECK(os_path_identity("C:\\r.db", &id) == CN_OK);
+    os_file *other = sim_test_open("C:\\o.db", true);
+    CN_CHECK(other != nullptr && os_file_create_durable(other, "C:\\o.db", &verified) == CN_OK);
+    os_file_close(other);
+    fresh = sim_test_open("C:\\n2.db", true);
+    CN_CHECK(fresh != nullptr && sim_test_io(held, OS_IO_WRITE, 0, slab, 4096, nullptr) == CN_OK);
+    CN_CHECK(os_file_size(fresh, &size) == CN_OK && size == 0);
+    os_file_close(fresh);
+    os_file_close(held);
+    os_dir_close(root);
+    os_mem_release(slab, SIM_TEST_SLAB);
 }

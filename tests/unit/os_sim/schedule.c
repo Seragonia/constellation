@@ -215,3 +215,52 @@ CN_TEST(u_os_sim_determinism)
     os_sim_reset(7);
     CN_CHECK(os_random(second, 8) == CN_OK && memcmp(first, second, 8) == 0);
 }
+
+/* Starts writer_a, then runs call with the schedule points; returns how many marks the writer left by then. */
+static uint32_t marks_after(void (*call)(void), const uint8_t *points, uint32_t n)
+{
+    os_sim_reset(20);
+    static struct shared state;
+    state = (struct shared){0};
+    os_mutex_init(&state.mutex, OS_RANK_RUN_QUEUE);
+    if (os_thread_start(0, writer_a, &state, 262144) != CN_OK) return UINT32_MAX;
+    os_sim_schedule(points, n);
+    call();
+    uint32_t marks = state.used;
+    os_thread_join(0);
+    os_mutex_deinit(&state.mutex);
+    return marks;
+}
+
+static void latch_round_trip(void)
+{
+    os_rank_enter(OS_RANK_TREE_LATCH, true);
+    os_rank_leave(OS_RANK_TREE_LATCH);
+}
+
+static void clock_read(void)
+{
+    (void)os_now_monotonic_ns();
+}
+
+CN_TEST(u_os_sim_switch_points)
+{
+    // Leaving a latch and reading the clock are switch points too: here the enter runs on and the leave switches.
+    const uint8_t enter_then_leave[2] = {0, 1}, now[1] = {1};
+    CN_CHECK(marks_after(latch_round_trip, enter_then_leave, 2) == 3);
+    CN_CHECK(marks_after(clock_read, now, 1) == 3);
+}
+
+CN_TEST(u_os_sim_collect_early)
+{
+    // A collect may return 0 before its timeout with no completion and no wake token, as an alerted real one does.
+    os_sim_reset(21);
+    uint32_t early = 0;
+    os_io *done = nullptr;
+    for (uint32_t i = 0; i < 64; i++) {
+        uint64_t start = os_now_monotonic_ns();
+        CN_CHECK(os_io_collect(&done, 1, 50) == 0);
+        early += os_now_monotonic_ns() - start < 50000000;
+    }
+    CN_CHECK(early > 0 && early < 64);
+}

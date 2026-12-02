@@ -54,7 +54,8 @@ struct os_sim_node {
     uint32_t durable_parent;
     uint32_t blocks; /* every stored version of the file's sectors */
     uint32_t pending_head, pending_tail;
-    uint32_t handles; /* open handles and requests in flight, which keep the file alive after a close */
+    uint32_t handles;  /* open handles: what share modes and removals see */
+    uint32_t requests; /* requests in flight, which keep the file alive after its last close */
     uint32_t readers, writers, deleters, deny_read, deny_write;
     uint8_t kind;
     uint8_t volume;
@@ -62,6 +63,7 @@ struct os_sim_node {
     bool name_durable;
     bool doomed;
     bool removed; /* gone from its directory, back at a crash until that directory is flushed */
+    bool to_file; /* a link made to a file, which a directory open finds is no directory */
     char name[OS_SIM_NAME];
     char durable_name[OS_SIM_NAME];
     char target[OS_SIM_NAME];
@@ -203,8 +205,15 @@ struct os_sim_found {
     uint32_t node;   /* OS_SIM_NONE when the last component does not exist */
     char leaf[OS_SIM_NAME];
 };
-cn_status os_sim_walk(const char *utf8_path, bool follow_last, struct os_sim_found *found);
-cn_status os_sim_name_check(const char *name);
+/* How os_sim_walk treats a last component that exists; 0 follows a link there. */
+enum : uint32_t {
+    OS_SIM_WALK_NO_FOLLOW = 1, /* a link there is refused with CN_ERR_FILE_ACCESS_DENIED */
+    OS_SIM_WALK_CREATE = 2,    /* found as it is, a link included, for the caller to refuse */
+    OS_SIM_WALK_SWAP = 4,      /* a link to the volume root takes the name between the probe and the open */
+};
+cn_status os_sim_walk(const char *utf8_path, uint32_t mode, struct os_sim_found *found);
+/* A name for a directory-relative call; unless listed, it must also be one a Win32 path reaches, as a new name must. */
+cn_status os_sim_name_check(const char *name, bool listed);
 uint32_t os_sim_child(uint32_t dir, const char *name, size_t len);
 cn_status os_sim_node_create(uint8_t kind, uint32_t parent, uint32_t volume, const char *name, uint32_t *out);
 void os_sim_node_free(uint32_t node);

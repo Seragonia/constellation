@@ -195,6 +195,13 @@ CN_TEST(f_os_sim_crash_names)
         os_file_close(file);
     }
     CN_CHECK(spoiled);
+    // A buffered write of part of a sector reads the rest first, so it fails there; a whole sector heals it.
+    CN_CHECK(os_file_open("C:\\synced.db", OS_READ | OS_WRITE, &file, nullptr) == CN_OK);
+    uint32_t got = 0, bad = 0;
+    while (bad < 4096 && os_file_read_at(file, bad, slab, 512, &got) == CN_OK) bad += 512;
+    CN_CHECK(bad < 4096 && os_file_write_at(file, bad + 100, slab, 10) == CN_ERR_IO);
+    CN_CHECK(os_file_write_at(file, bad, slab, 512) == CN_OK && os_file_read_at(file, bad, slab, 512, &got) == CN_OK);
+    os_file_close(file);
     CN_CHECK(put("C:\\synced.db", false, 0, 6, true) && sectors_equal("C:\\synced.db", 6, &size) == 8);
 
     // A crash armed on a sync: the sync fails and its data is gone.

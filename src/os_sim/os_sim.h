@@ -30,9 +30,9 @@ enum os_sim_fault : uint8_t {
     OS_SIM_LOST,         /* a write reports success and changes nothing */
     OS_SIM_MISDIRECT,    /* a write lands one length past its offset */
     OS_SIM_SYNC_PARTIAL, /* a sync makes some unsynced sectors durable, then returns the status */
-    OS_SIM_SYNC_DROP,    /* a sync returns the status; reads still see the unsynced writes, no sync saves them */
+    OS_SIM_SYNC_DROP,    /* a sync returns the status; reads see the unsynced writes until the cache evicts them */
     OS_SIM_SYNC_LIE,     /* a sync returns CN_OK and makes nothing durable */
-    OS_SIM_REPLACE,      /* after a probe, a new empty file takes the probed name */
+    OS_SIM_REPLACE,      /* after a probe, a new empty file takes the name; in an open's walk, a link to the root */
 };
 
 /* Which unsynced writes and names survive a crash. */
