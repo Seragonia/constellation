@@ -1,22 +1,8 @@
 /* Resource waits on one worker: a waiting task parks instead of blocking the worker. */
-#ifndef CN_MODEL_BROKEN
-#define CN_MODEL_BROKEN 0
-#endif
-
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdio.h>
 
-enum {
-    NT = 6,
-    POOL = 3,
-    TXN_MAX = 2,
-    PC_DONE = 14,
-    PC_ERR = 15,
-    MAX_OPS = 10,
-    MAX_NODES = 1 << 20,
-    HASH_SLOTS = 1 << 21,
-};
+enum { NT = 6, POOL = 3, TXN_MAX = 2, PC_DONE = 14, PC_ERR = 15, MAX_OPS = 10 };
 
 enum op {
     OP_TXN, OP_GRANT, OP_RUN, OP_SYS, OP_IO, OP_HOST, OP_CTAKE, OP_CREL,
@@ -25,9 +11,7 @@ enum op {
 
 enum task { T_A, T_B, T_D, T_C, T_S, T_E };
 
-struct step { int op; int n; };
-
-static const struct step prog[NT][MAX_OPS] = {
+static const struct { uint8_t op, n; } prog[NT][MAX_OPS] = {
     [T_A] = { {OP_TXN, 0}, {OP_GRANT, 2}, {OP_RUN, 0}, {OP_SYS, 0}, {OP_RUN, 0},
               {OP_REL, 0}, {OP_CTAKE, 0}, {OP_RUN, 0}, {OP_CREL, 0}, {OP_DONE, 0} },
     [T_B] = { {OP_TXN, 0}, {OP_GRANT, 2}, {OP_RUN, 0}, {OP_HOST, 0}, {OP_RUN, 0},
@@ -53,15 +37,16 @@ static const char *const op_name[] = {
     "takes the system transaction reserve", "acknowledges the system transaction",
 };
 
-struct state {
-    int pc[NT], sub[NT], grant[NT], txn[NT];
-    int pool, txn_free, c_owner, s_owner, sys_req, sys_done;
-};
+typedef struct {
+    int8_t pc[NT], sub[NT], grant[NT], txn[NT];
+    int8_t pool, txn_free, c_owner, s_owner, sys_req, sys_done;
+} model_state;
 
-/* kind 0: the task's current op; 1: host returns credit; 2: worker collects an I/O. */
-struct act { int task, kind; };
-
-struct node { struct state s; int parent; struct act via; };
+/* An action is task * 3 + kind. Kind 0: the task's current op; 1: host returns credit; 2: worker collects an I/O. */
+#define MODEL_NAME "m6"
+#define MODEL_MAX_ACTS NT
+#define MODEL_MAX_STATES (1u << 20)
+#include "bfs.h"
 
 static int op_rank(int op)
 {
@@ -74,7 +59,7 @@ static int op_rank(int op)
     }
 }
 
-static int held_rank(const struct state *s, int t)
+static int held_rank(const model_state *s, int t)
 {
     int r = 0;
     if (s->txn[t]) r = 1;
@@ -84,7 +69,7 @@ static int held_rank(const struct state *s, int t)
     return r;
 }
 
-static bool worker_free(const struct state *s)
+static bool worker_free(const model_state *s)
 {
 #if CN_MODEL_BROKEN
     /* Broken rule: a statement blocks the one worker until its system transaction is acknowledged, instead of parking. */
@@ -95,19 +80,17 @@ static bool worker_free(const struct state *s)
 #endif
 }
 
-static int enabled_acts(const struct state *s, struct act *out)
+static int model_acts(const model_state *s, uint32_t *out)
 {
     bool wf = worker_free(s);
     int n = 0;
     for (int t = 0; t < NT; t++) {
-        int p = s->pc[t];
-        int op, arg, kind = 0;
+        int p = s->pc[t], arg, kind = 0;
         bool ok;
         if (p == PC_DONE || p == PC_ERR) continue;
-        op = prog[t][p].op;
         arg = prog[t][p].n;
-        switch (op) {
-        case OP_HOST: kind = s->sub[t] ? 1 : 0; ok = s->sub[t] ? true : wf; break;
+        switch (prog[t][p].op) {
+        case OP_HOST: kind = s->sub[t] ? 1 : 0; ok = s->sub[t] || wf; break;
         case OP_IO: kind = s->sub[t] ? 2 : 0; ok = wf; break;
         case OP_SYS: ok = wf && (s->sub[t] == 0 || s->sys_done); break;
         case OP_TXN: ok = wf && s->txn_free > 0; break;
@@ -117,22 +100,18 @@ static int enabled_acts(const struct state *s, struct act *out)
         case OP_CTAKE: ok = wf && s->c_owner < 0; break;
         default: ok = wf; break;
         }
-        if (ok) {
-            out[n].task = t;
-            out[n].kind = kind;
-            n++;
-        }
+        if (ok) out[n++] = (uint32_t)(t * 3 + kind);
     }
     return n;
 }
 
-static void release_grant(struct state *o, int t)
+static void release_grant(model_state *o, int t)
 {
     o->pool += o->grant[t];
     o->grant[t] = 0;
 }
 
-static void release_txn(struct state *o, int t)
+static void release_txn(model_state *o, int t)
 {
     if (o->txn[t]) {
         o->txn[t] = 0;
@@ -140,15 +119,14 @@ static void release_txn(struct state *o, int t)
     }
 }
 
-static void apply_act(const struct state *s, struct act a, struct state *o)
+static const char *model_apply(const model_state *s, uint32_t a, model_state *o)
 {
-    int t = a.task;
-    int p = s->pc[t];
+    int t = (int)(a / 3), p = s->pc[t];
     *o = *s;
-    if (a.kind != 0) {
+    if (a % 3 != 0) {
         o->sub[t] = 0;
-        o->pc[t] = p + 1;
-        return;
+        o->pc[t] = (int8_t)(p + 1);
+        return NULL;
     }
     switch (prog[t][p].op) {
     case OP_TXN:
@@ -162,8 +140,8 @@ static void apply_act(const struct state *s, struct act a, struct state *o)
             release_txn(o, t);
             o->pc[t] = PC_ERR;
         } else {
-            o->pool -= prog[t][p].n;
-            o->grant[t] = prog[t][p].n;
+            o->pool = (int8_t)(o->pool - prog[t][p].n);
+            o->grant[t] = (int8_t)prog[t][p].n;
             o->pc[t]++;
         }
         break;
@@ -188,7 +166,7 @@ static void apply_act(const struct state *s, struct act a, struct state *o)
         o->pc[t]++;
         break;
     case OP_CTAKE:
-        o->c_owner = t;
+        o->c_owner = (int8_t)t;
         o->pc[t]++;
         break;
     case OP_CREL:
@@ -204,7 +182,7 @@ static void apply_act(const struct state *s, struct act a, struct state *o)
         o->pc[t]++;
         break;
     case OP_SYSRES:
-        o->s_owner = t;
+        o->s_owner = (int8_t)t;
         o->pc[t]++;
         break;
     case OP_SYSDONE:
@@ -215,10 +193,11 @@ static void apply_act(const struct state *s, struct act a, struct state *o)
     default:
         break;
     }
+    return NULL;
 }
 
 /* Invariants of every reached state, and the final-state checks when nothing is enabled. */
-static const char *check_state(const struct state *s, const struct act *acts, int na)
+static const char *model_check(const model_state *s, const uint32_t *acts, int na)
 {
     int held = 0, txns = 0;
     for (int t = 0; t < NT; t++) {
@@ -238,7 +217,7 @@ static const char *check_state(const struct state *s, const struct act *acts, in
         if (p == PC_DONE || p == PC_ERR) continue;
         rank = op_rank(prog[t][p].op);
         for (int i = 0; i < na; i++)
-            if (acts[i].task == t) parked = false;
+            if ((int)(acts[i] / 3) == t) parked = false;
         if (rank > 0 && parked && held_rank(s, t) >= rank)
             return "a task waits for a resource while holding a later one";
     }
@@ -254,105 +233,22 @@ static const char *check_state(const struct state *s, const struct act *acts, in
     return NULL;
 }
 
-static uint64_t pack(const struct state *s)
+static void model_print(const model_state *before, uint32_t a)
 {
-    uint64_t k = 0;
-    int sh = 0;
-    for (int t = 0; t < NT; t++, sh += 4) k |= (uint64_t)s->pc[t] << sh;
-    for (int t = 0; t < NT; t++, sh += 1) k |= (uint64_t)s->sub[t] << sh;
-    for (int t = 0; t < NT; t++, sh += 2) k |= (uint64_t)s->grant[t] << sh;
-    for (int t = 0; t < NT; t++, sh += 1) k |= (uint64_t)s->txn[t] << sh;
-    k |= (uint64_t)s->pool << sh;
-    sh += 2;
-    k |= (uint64_t)s->txn_free << sh;
-    sh += 2;
-    k |= (uint64_t)(s->c_owner + 1) << sh;
-    sh += 3;
-    k |= (uint64_t)(s->s_owner + 1) << sh;
-    sh += 3;
-    k |= (uint64_t)s->sys_req << sh;
-    sh += 1;
-    k |= (uint64_t)s->sys_done << sh;
-    return k | (UINT64_C(1) << 63);
-}
-
-static bool seen_insert(uint64_t *table, uint64_t key)
-{
-    uint64_t mask = HASH_SLOTS - 1;
-    uint64_t i = ((key * UINT64_C(0x9E3779B97F4A7C15)) >> 40) & mask;
-    while (table[i] != 0) {
-        if (table[i] == key) return false;
-        i = (i + 1) & mask;
-    }
-    table[i] = key;
-    return true;
-}
-
-static void print_act(const struct state *before, struct act a)
-{
-    int t = a.task;
-    int p = before->pc[t];
-    if (a.kind == 1)
+    int t = (int)(a / 3);
+    if (a % 3 == 1)
         printf("%s: the host returns the credit", task_name[t]);
-    else if (a.kind == 2)
+    else if (a % 3 == 2)
         printf("%s: the worker collects the I/O completion", task_name[t]);
     else
-        printf("%s: %s", task_name[t], op_name[prog[t][p].op]);
-}
-
-static int trace_fail(const struct node *nodes, int idx, const char *msg)
-{
-    static int path[MAX_NODES];
-    int depth = 0;
-    for (int i = idx; nodes[i].parent >= 0; i = nodes[i].parent) path[depth++] = i;
-    printf("FAIL m6: %s\n", msg);
-    printf("trace (%d steps):\n", depth);
-    for (int k = depth - 1, n = 1; k >= 0; k--, n++) {
-        int i = path[k];
-        printf("  %3d. ", n);
-        print_act(&nodes[nodes[i].parent].s, nodes[i].via);
-        printf("\n");
-    }
-    return 1;
+        printf("%s: %s", task_name[t], op_name[prog[t][before->pc[t]].op]);
 }
 
 int main(void)
 {
-    static struct node nodes[MAX_NODES];
-    static uint64_t seen[HASH_SLOTS];
-    struct state init = {0};
-    int head = 0, tail = 1;
-
-    init.pool = POOL;
-    init.txn_free = TXN_MAX;
-    init.c_owner = -1;
-    init.s_owner = -1;
-    nodes[0].s = init;
-    nodes[0].parent = -1;
-    nodes[0].via.task = 0;
-    nodes[0].via.kind = 0;
-    seen_insert(seen, pack(&init));
-
-    while (head < tail) {
-        struct act acts[NT];
-        int na = enabled_acts(&nodes[head].s, acts);
-        const char *msg = check_state(&nodes[head].s, acts, na);
-        if (msg) return trace_fail(nodes, head, msg);
-        for (int i = 0; i < na; i++) {
-            struct state ns;
-            apply_act(&nodes[head].s, acts[i], &ns);
-            if (!seen_insert(seen, pack(&ns))) continue;
-            if (tail == MAX_NODES) {
-                printf("FAIL m6: state table full at %d states\n", tail);
-                return 2;
-            }
-            nodes[tail].s = ns;
-            nodes[tail].parent = head;
-            nodes[tail].via = acts[i];
-            tail++;
-        }
-        head++;
-    }
-    printf("m6: %d states explored, no violation\n", tail);
-    return 0;
+    model_state init = {.pool = POOL, .txn_free = TXN_MAX, .c_owner = -1, .s_owner = -1};
+    uint32_t n;
+    int r = bfs_run(&init, &n);
+    if (r == 0) printf("m6: %u states explored, no violation\n", n);
+    return r;
 }
