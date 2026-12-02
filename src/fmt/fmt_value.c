@@ -126,19 +126,21 @@ bool fmt_value_body_valid(uint8_t tag, cn_slice body)
     case FMT_TAG_STRING:
     case FMT_TAG_BYTES:
     case FMT_TAG_IRI: return rest == head.count;
-    // Each item takes at least one byte.
+    // Each item takes at least one byte, and no items take none.
     case FMT_TAG_LIST:
     case FMT_TAG_MAP:
-    case FMT_TAG_SET: return rest == head.byte_len && head.count <= head.byte_len;
+    case FMT_TAG_SET:
+        return rest == head.byte_len && head.count <= head.byte_len && (head.count == 0) == (head.byte_len == 0);
     case FMT_TAG_DECIMAL: return decimal_limbs_valid(&head, &cur);
     case FMT_TAG_VECTOR: {
         base_cursor dim_bytes = {head.fixed.ptr + 1, head.fixed.ptr + head.fixed.len};
         uint32_t dim = 0;
         return base_rd_u32le(&dim_bytes, &dim) && rest == (uint64_t)dim * elem_bytes[head.fixed.ptr[0]];
     }
+    // A value of 1,000 encoded bytes or fewer is stored inline; len counts the bytes after the tag.
     case FMT_TAG_LOB_REF: {
         base_cursor lob_bytes = {head.fixed.ptr, head.fixed.ptr + head.fixed.len};
-        return rest == 0 && fmt_lob_decode(&lob_bytes, &lob);
+        return rest == 0 && fmt_lob_decode(&lob_bytes, &lob) && lob.len >= FMT_INLINE_VALUE_MAX;
     }
     case FMT_TAG_RDF_LITERAL: return rdf_literal_valid(&head, &cur);
     case FMT_TAG_PROPERTY: return property_valid(&cur);

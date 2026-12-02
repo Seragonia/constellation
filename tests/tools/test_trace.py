@@ -107,6 +107,34 @@ class TraceTest(unittest.TestCase):
             ["09-other.md:5: u_b_two is not listed in the Tests section of registry.md"],
         )
 
+    def test_listed_id_without_a_test_fails_unless_a_later_layer_runs_it(self):
+        architecture = self.directory / "docs" / "architecture"
+        architecture.mkdir(parents=True)
+        for name, text in {
+            "src/fmt/fmt.c": "",
+            "tests/unit/fmt/codec.c": "CN_TEST(u_fmt_codec)\n",
+            "tests/unit/fmt/fuzz/z_fmt_page.c": "",
+            "tests/models/commit_queue.c": "",
+        }.items():
+            (self.directory / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.directory / name).write_text(text, encoding="utf-8")
+        listed = ["u_fmt_codec", "z_fmt_page", "m_commit_queue", "u_fmt_missing", "m_gone", "u_bt_unbuilt", "x_fmt_run"]
+        write_architecture(
+            architecture,
+            "| R1 | Engine | 00-overview.md | `u_fmt_codec` |\n",
+            "| 04-format.md | " + ", ".join(f"`{test_id}`" for test_id in [*listed, "u_fmt_owned"]) + " |\n",
+            {"04-format.md": listed},
+        )
+        with (architecture / "04-format.md").open("a", encoding="utf-8") as owner:
+            owner.write("`u_fmt_owned` (later layer: needs trees)\n")
+        self.assertEqual(
+            trace.check(architecture),
+            [
+                "04-format.md:8: u_fmt_missing is listed but no test defines it",
+                "04-format.md:9: m_gone is listed but no test defines it",
+            ],
+        )
+
     def test_missing_sections_fail_with_one_message(self):
         (self.directory / "registry.md").write_text("# Registry\n", encoding="utf-8")
         self.assertEqual(

@@ -1,4 +1,5 @@
-"""Check that every requirement in the architecture registry names an executable test."""
+"""Check that every requirement in the architecture registry names an executable test, and that tests define the
+ids the subsystem files list."""
 
 import functools
 import re
@@ -10,6 +11,7 @@ CN_TEST = re.compile(r"CN_TEST\(([a-z0-9_]+)\)")
 RECORD_ONLY = frozenset(f"R{number}" for number in range(47, 52))
 REQUIREMENT_ID = re.compile(r"R\d+")
 TEST_ID = re.compile(r"`([ufzsxbcm]_[a-z0-9_]+)`")
+LATER_LAYER = "later layer"
 OWNER_IDS_COLUMN = 1
 REQUIREMENT_TESTS_COLUMN = 3
 
@@ -115,6 +117,39 @@ def code_problems(tests_dir, owners):
     return problems
 
 
+def defined_test_ids(tests_dir):
+    """Return the ids tests define: CN_TEST names, fuzz target files (z_) and model files (m_)."""
+    ids = set()
+    for path in tests_dir.rglob("*.c"):
+        ids.update(CN_TEST.findall(path.read_text(encoding="utf-8")))
+        if path.stem.startswith("z_"):
+            ids.add(path.stem)
+    ids.update(f"m_{path.stem}" for path in (tests_dir / "models").glob("*.c"))
+    return ids
+
+
+def undefined_problems(architecture_dir, tests_dir, src_dir):
+    """Report ids a Tests section lists that no test defines. A u_ or z_ id is checked once its module (the word after
+    the prefix) has code in src; a line that says "later layer" names ids that a layer built later runs. Other kinds
+    run in harnesses outside tests/*.c."""
+    defined = defined_test_ids(tests_dir)
+    modules = {path.name for path in src_dir.iterdir() if path.is_dir() and any(path.glob("*.c"))}
+    problems = []
+    for path in sorted(architecture_dir.glob("*.md")):
+        if path.name in HISTORY_FILES or path.name == "registry.md":
+            continue
+        section = split_sections(path.read_text(encoding="utf-8").splitlines()).get("Tests", [])
+        for number, line in section:
+            if LATER_LAYER in line:
+                continue
+            for test_id in TEST_ID.findall(line):
+                kind, module = test_id.split("_")[:2]
+                checked = kind == "m" or (kind in ("u", "z") and module in modules)
+                if checked and test_id not in defined:
+                    problems.append(f"{path.name}:{number}: {test_id} is listed but no test defines it")
+    return problems
+
+
 def check(architecture_dir):
     """Return one message per problem; an empty list means the registry is accepted."""
     lines = (architecture_dir / "registry.md").read_text(encoding="utf-8").splitlines()
@@ -126,8 +161,11 @@ def check(architecture_dir):
     problems += owner_problems(owners, architecture_dir)
     problems += named_problems(architecture_dir, owners)
     tests_dir = architecture_dir.parent.parent / "tests"
+    src_dir = architecture_dir.parent.parent / "src"
     if tests_dir.is_dir():
         problems += code_problems(tests_dir, owners)
+        if src_dir.is_dir():
+            problems += undefined_problems(architecture_dir, tests_dir, src_dir)
     return problems
 
 
