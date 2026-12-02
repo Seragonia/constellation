@@ -323,8 +323,12 @@ static void index_read_body(void *, uint32_t, int *failed)
     CN_CHECK(buf_pages_detach(pool, test->space->slot, (stream.root[0] - 1) * TMP_EXTENT_PAGES, 1));
     CN_CHECK(fault_read_at(&stream, 9ull * TMP_PAYLOAD_BYTES) == CN_ERR_CORRUPT_TEMP);
     CN_CHECK(strcmp(test->error.message, "temp index entry missing") == 0);
+    // A release that returns nothing leaves the statement's error alone.
+    test->error = (struct base_error){0};
     tmp_stream_release_below(&stream, 10ull * TMP_PAYLOAD_BYTES);
-    CN_CHECK(stream.released == 9 && stream.status == CN_OK);
+    CN_CHECK(stream.released == 9 && stream.status == CN_OK && test->error.code == CN_OK &&
+             test->error.message[0] == 0);
+    CN_CHECK(fault_read_at(&stream, 9ull * TMP_PAYLOAD_BYTES) == CN_ERR_CORRUPT_TEMP);
     CN_CHECK(strcmp(test->error.message, "temp index entry missing") == 0);
     used = tmp_test_stats(test).extents_used;
     tmp_stream_drop(&stream);
@@ -561,6 +565,27 @@ CN_TEST(f_tmp_index_faults)
 {
     CN_CHECK(fault_start(0));
     CN_CHECK(buf_test_run(&faults.base, 1, index_read_body, nullptr));
+    tmp_test_stop(&faults);
+}
+
+/* Stream ids pass 2^32: the stream that shares the dropped one's low 32 bits still refuses its index page. */
+static void index_wrap_body(void *, uint32_t, int *failed)
+{
+    struct tmp_test *test = &faults;
+    struct tmp_stream stream;
+    atomic_store(&test->space->next_stream, (1ull << 32) - 2);
+    CN_CHECK(page_stream(test, &stream, TMP_REWINDABLE));
+    page_clean(test);
+    uint64_t page = stream.root[0] - 1, id = stream.id;
+    tmp_stream_drop(&stream);
+    atomic_store(&test->space->next_stream, id + (1ull << 32));
+    CN_CHECK(index_stale(test, page));
+}
+
+CN_TEST(f_tmp_index_wrap)
+{
+    CN_CHECK(fault_start(0));
+    CN_CHECK(buf_test_run(&faults.base, 1, index_wrap_body, nullptr));
     tmp_test_stop(&faults);
 }
 

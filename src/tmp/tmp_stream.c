@@ -230,7 +230,12 @@ cn_status tmp_stream_read_at(struct tmp_stream *stream, uint64_t offset, uint8_t
 void tmp_stream_release_below(struct tmp_stream *stream, uint64_t offset)
 {
     CN_ASSERT(stream->mode == TMP_FORWARD && offset <= stream->length);
-    if (stream->status == CN_OK) (void)tmp_release_to(stream, offset / TMP_PAYLOAD_BYTES);
+    if (stream->status != CN_OK) return;
+    // A release that fails changes nothing and returns nothing, and the next read or drop meets the fault itself.
+    struct base_error *error = stream->ctx.error;
+    stream->ctx.error = nullptr;
+    (void)tmp_release_to(stream, offset / TMP_PAYLOAD_BYTES);
+    stream->ctx.error = error;
 }
 
 cn_status tmp_stream_rewind(struct tmp_reader *reader)

@@ -9,10 +9,16 @@ static uint64_t tmp_span(uint32_t level)
     return span;
 }
 
-/* Index pages carry the stream's id as their tree, so a page another stream left at the same place is refused. */
+/* Index pages carry the stream's id, so a page another stream left at the same place is refused. The header's tree
+ * holds only its low 32 bits, which repeat once ids pass 2^32, so the whole id ends the page. */
 static uint32_t tmp_tree(const struct tmp_stream *stream)
 {
     return (uint32_t)stream->id;
+}
+
+static uint8_t *tmp_page_owner(uint8_t *page)
+{
+    return page + FMT_PAGE_HDR_BYTES + 8 * (size_t)TMP_FANOUT;
 }
 
 /* error is nullptr in a drop, which keeps the statement's first error. */
@@ -24,11 +30,10 @@ static cn_status tmp_index_fix(struct tmp_stream *stream, struct base_error *err
                                tmp_tree(stream), mode, out);
     if (status == CN_ERR_CORRUPT_PAGE || status == CN_ERR_CORRUPT_TRUNCATED) status = CN_ERR_CORRUPT_TEMP;
     if (status != CN_OK) return base_error_set(error, status, 0, "temp read failed");
-    // buf checks neither for temp pages: the header's type is byte 4 and its tree id bytes 24 to 27.
-    base_cursor cur = {buf_data(*out) + 24, buf_data(*out) + FMT_PAGE_HDR_BYTES};
-    uint32_t tree = 0;
-    if (buf_data(*out)[4] == FMT_PAGE_TEMP_INDEX && base_rd_u32le(&cur, &tree) && tree == tmp_tree(stream))
-        return CN_OK;
+    // buf checks neither the type nor the owner of temp pages: the header's type is byte 4.
+    base_cursor cur = {tmp_page_owner(buf_data(*out)), buf_data(*out) + FMT_PAGE_SIZE};
+    uint64_t id = 0;
+    if (buf_data(*out)[4] == FMT_PAGE_TEMP_INDEX && base_rd_u64le(&cur, &id) && id == stream->id) return CN_OK;
     buf_unfix(space->pool, *out, mode);
     *out = nullptr;
     return base_error_set(error, CN_ERR_CORRUPT_TEMP, 0, "temp index page of another stream");
@@ -118,12 +123,12 @@ static cn_status tmp_index_page_new(struct tmp_stream *stream, const uint64_t *e
         tmp_extent_give(space, extent);
         return base_error_set(stream->ctx.error, status, 0, "temp write failed");
     }
-    if (entries != nullptr) {
-        base_wcursor cur = {buf_data(frame) + FMT_PAGE_HDR_BYTES, buf_data(frame) + FMT_PAGE_SIZE};
-        bool written = true;
-        for (uint32_t i = 0; i < TMP_ROOT_ENTRIES; i++) written = written && base_wr_u64le(&cur, entries[i]);
-        CN_ASSERT(written);
-    }
+    base_wcursor cur = {tmp_page_owner(buf_data(frame)), buf_data(frame) + FMT_PAGE_SIZE};
+    bool written = base_wr_u64le(&cur, stream->id);
+    cur = (base_wcursor){buf_data(frame) + FMT_PAGE_HDR_BYTES, buf_data(frame) + FMT_PAGE_SIZE};
+    for (uint32_t i = 0; entries != nullptr && i < TMP_ROOT_ENTRIES; i++)
+        written = written && base_wr_u64le(&cur, entries[i]);
+    CN_ASSERT(written);
     buf_unfix(space->pool, frame, BUF_EXCLUSIVE);
     *out = extent;
     return CN_OK;

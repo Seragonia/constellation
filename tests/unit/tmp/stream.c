@@ -349,7 +349,7 @@ static void save_body(void *arg, uint32_t, int *failed)
     CN_CHECK(tmp_test_read_all(&stream, 1, 7000, bytes) && tmp_test_read_all(&stream, 1, TMP_PAYLOAD_BYTES, bytes));
     tmp_stream_drop(&stream);
     CN_CHECK(tmp_test_balanced(test, 0));
-    // A forward stream read past its first index page's 508 extents goes on from retained.
+    // A forward stream read past its first index page's extents goes on from retained.
     CN_CHECK(tmp_stream_create(&test->ctx, TMP_FORWARD, &stream) == CN_OK);
     CN_CHECK(tmp_test_append(&stream, 2, 600ull * TMP_PAYLOAD_BYTES + 5, TMP_PAYLOAD_BYTES, bytes) == CN_OK);
     CN_CHECK(tmp_stream_seal(&stream) == CN_OK && tmp_reader_open(&stream, &reader) == CN_OK);

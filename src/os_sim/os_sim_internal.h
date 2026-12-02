@@ -93,7 +93,8 @@ struct os_sim_thread {
     void (*entry)(void *);
     void *arg;
     const void *wait_key;
-    uint64_t deadline; /* simulated ns; UINT64_MAX waits forever */
+    const os_io *finishing; /* the request whose handler ran and whose done word is not yet stored */
+    uint64_t deadline;      /* simulated ns; UINT64_MAX waits forever */
     uint64_t wait_seq;
     uint64_t stack_bytes;
     uint32_t held_ranks;   /* bit r set while a mutex of rank r is held */

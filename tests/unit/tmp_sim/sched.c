@@ -50,3 +50,33 @@ CN_TEST(u_tmp_trunk_schedules)
         tmp_test_stop(&run.test);
     }
 }
+
+enum : uint32_t { PING_SEEDS = 200, PING_TASKS = 2, PING_ROUNDS = 60 };
+
+/* Once a spill leaves one id in ram, taking two loads a trunk and giving two spills it again. */
+static void ping_body(void *arg, uint32_t index, int *failed)
+{
+    struct tmp_test *test = arg;
+    static uint64_t held[PING_TASKS][TMP_RAM_IDS + 1];
+    uint64_t *mine = held[index];
+    uint32_t setup = index == 0 ? TMP_RAM_IDS + 1 : 0;
+    for (uint32_t i = 0; i < setup; i++) CN_CHECK(tmp_extent_take(test->space, &test->error, &mine[i]) == CN_OK);
+    for (uint32_t i = 0; i < setup; i++) tmp_extent_give(test->space, mine[i]);
+    for (uint32_t round = 0; round < PING_ROUNDS; round++) {
+        for (uint32_t i = 0; i < 2; i++) CN_CHECK(tmp_extent_take(test->space, &test->error, &mine[i]) == CN_OK);
+        for (uint32_t i = 0; i < 2; i++) tmp_extent_give(test->space, mine[i]);
+    }
+}
+
+/* A transfer starts as soon as the last one's handler ran, while its collector may still hold the request. */
+CN_TEST(u_tmp_trunk_reuse_schedules)
+{
+    static struct tmp_test test;
+    for (uint64_t seed = 1; seed <= PING_SEEDS; seed++) {
+        os_sim_reset(seed);
+        CN_CHECK(tmp_test_start(&test, 3, 0) == CN_OK);
+        CN_CHECK(buf_test_run(&test.base, PING_TASKS, ping_body, &test));
+        CN_CHECK(tmp_test_balanced(&test, 0) && test.space->trunk_seq > PING_ROUNDS);
+        tmp_test_stop(&test);
+    }
+}

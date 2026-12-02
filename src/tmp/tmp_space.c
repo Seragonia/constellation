@@ -39,7 +39,7 @@ cn_status tmp_space_open(mem_runtime *runtime, mem_account account, struct sch *
 void tmp_space_close(struct tmp_space *space)
 {
     if (space == nullptr) return;
-    // The completion marks the transfer done before the collector lets go of the request.
+    // As before a new transfer: the collector lets go of the request only once it stored done.
     if (space->trunk_io.owner != nullptr) sch_wait_io(space->sch, &space->trunk_io);
     buf_discard_file(space->pool, space->slot);
     os_mutex_deinit(&space->lock);
@@ -111,6 +111,10 @@ static void tmp_trunk_wait(struct tmp_space *space)
 /* Holding the lock with no transfer in flight: moves the trunk buffer to or from extent, then waits for it. */
 static void tmp_trunk_start(struct tmp_space *space, uint8_t direction, uint64_t extent)
 {
+    atomic_store_explicit(&space->trunk_state, TMP_TRUNK_BUSY, memory_order_relaxed);
+    os_mutex_unlock(&space->lock);
+    // The last transfer's collector stores its done word after the handler's signal, so it may still hold the request.
+    if (space->trunk_io.owner != nullptr) sch_wait_io(space->sch, &space->trunk_io);
     space->trunk_io = (os_io){.file = space->file,
                               .offset = extent * TMP_EXTENT_BYTES,
                               .buf = space->trunk,
@@ -118,8 +122,6 @@ static void tmp_trunk_start(struct tmp_space *space, uint8_t direction, uint64_t
                               .op = direction,
                               .complete = tmp_trunk_complete,
                               .owner = space};
-    atomic_store_explicit(&space->trunk_state, TMP_TRUNK_BUSY, memory_order_relaxed);
-    os_mutex_unlock(&space->lock);
     os_io *batch = &space->trunk_io;
     cn_status status = os_io_submit(&batch, 1);
     if (status != CN_OK) {

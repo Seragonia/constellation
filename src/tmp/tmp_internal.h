@@ -16,7 +16,7 @@ enum : uint32_t {
     TMP_TRUNK_BYTES = FMT_PAGE_SIZE,
     TMP_TRUNK_IDS = (TMP_TRUNK_BYTES - 24) / 8,
     TMP_RAM_IDS = TMP_TRUNK_IDS + 1,
-    TMP_FANOUT = (FMT_PAGE_SIZE - FMT_PAGE_HDR_BYTES) / 8,
+    TMP_FANOUT = (FMT_PAGE_SIZE - FMT_PAGE_HDR_BYTES) / 8 - 1, /* the last u64 is the stream's id */
     TMP_HEIGHT_MAX = 3,
 };
 

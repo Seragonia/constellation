@@ -23,11 +23,16 @@ static struct os_sim_request *os_sim_request_of(os_io *req)
     return (struct os_sim_request *)req->os_private;
 }
 
-// The handler sees the final status; the release store publishes status, done_len and the handler's work.
+// The handler sees the final status; the release store publishes status, done_len and the handler's work. Another
+// thread may run between the two, as on the real OS, where the handler's own signals reach waiters first.
 static void os_sim_finish(os_io *req)
 {
     if (req->complete != nullptr) req->complete(req);
+    struct os_sim_thread *self = os_sim_self != 0 ? &os_sim.threads[os_sim_self - 1] : nullptr;
+    if (self != nullptr) self->finishing = req;
+    os_sim_preempt();
     atomic_store_explicit(&req->done, 1, memory_order_release);
+    if (self != nullptr) self->finishing = nullptr;
     os_sim.counters.calls[OS_SIM_KIND_WAKE]++;
     (void)os_sim_wake(OS_SIM_WAIT_PARK, (const void *)&req->done, true);
 }
@@ -44,6 +49,9 @@ cn_status os_io_submit(os_io **reqs, uint32_t n)
         if (file->direct)
             CN_ASSERT(req->offset % file->align == 0 && req->len % file->align == 0 &&
                       (uintptr_t)req->buf % file->align == 0);
+        // The collector of its last transfer would store done into this one.
+        for (uint32_t slot = 0; slot < OS_SIM_SLOTS; slot++)
+            if (os_sim.threads[slot].finishing == req) os_sim_trap("a request reused before its done word was stored");
         req->done_len = 0;
         atomic_store_explicit(&req->done, 0, memory_order_relaxed);
         struct os_sim_request *sim = os_sim_request_of(req);
@@ -160,7 +168,12 @@ uint32_t os_io_collect(os_io **done, uint32_t cap, uint32_t timeout_ms)
         if (n == 0 && os_sim.inflight_count > 0 && !late) {
             uint32_t most = cap < os_sim.inflight_count ? cap : os_sim.inflight_count;
             n = 1 + (uint32_t)(os_sim_random() % most);
+            // A thread that runs between a handler and its done store may collect the rest.
             for (uint32_t i = 0; i < n; i++) {
+                if (os_sim.inflight_count == 0) {
+                    n = i;
+                    break;
+                }
                 uint32_t pick = (uint32_t)(os_sim_random() % os_sim.inflight_count);
                 os_io *req = os_sim.inflight[pick];
                 os_sim.inflight[pick] = os_sim.inflight[--os_sim.inflight_count];
