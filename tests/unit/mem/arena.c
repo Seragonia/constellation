@@ -1,5 +1,6 @@
 /* The minimum limit, runtime scopes, slab get and put, and the lock-free free stack under threads. */
 #include "mem_test.h"
+#include "os/os_test.h"
 
 #include <stdio.h>
 
@@ -23,10 +24,42 @@ static uint64_t mem_test_unbounded_bytes(uint32_t arena_slabs, uint32_t n_worker
     return (uint64_t)arena_slabs * MEM_SLAB_BYTES;
 }
 
+/* The minimum arena by brute force: the smallest s whose tables, overhead and floors fit in s slabs. Overhead is
+ * 16 frames of 72 bytes plus 7 bytes of slab tables per slab; the account table holds 64 + 4 x 4 entries. */
+static uint32_t mem_test_min_slabs(const struct mem_terms *terms, uint32_t n_workers)
+{
+    uint64_t floors = 8 + (96 + 12ull * n_workers + 15) / 16 + 2ull * n_workers + 33 + terms->cli_slabs;
+    for (uint32_t slabs = 1; slabs < 100000; slabs++) {
+        uint64_t tables = terms->fixed_bytes(slabs, n_workers, terms->ctx) + 80ull * 32;
+        uint64_t needed = (tables + 65535) / 65536 + ((uint64_t)slabs * 1159 + 65535) / 65536 + floors;
+        if (needed <= slabs) return slabs;
+    }
+    return 0;
+}
+
 CN_TEST(u_mem_min_formula)
 {
+    struct mem_terms growing = {.fixed_bytes = mem_test_growing_bytes};
+    struct mem_terms cli = {.fixed_bytes = mem_test_fixed_bytes, .cli_slabs = 4};
+    const struct mem_terms *cases[] = {&mem_test_terms, &cli, &growing};
+    for (uint32_t workers = 1; workers <= 64; workers++) {
+        for (uint32_t i = 0; i < 3; i++) {
+            uint32_t min_slabs = 0;
+            CN_CHECK(mem_min_arena_slabs(cases[i], workers, &min_slabs));
+            CN_CHECK(min_slabs != 0 && min_slabs == mem_test_min_slabs(cases[i], workers));
+            uint64_t minimum = mem_test_min_limit(cases[i], workers);
+            mem_runtime *runtime = nullptr;
+            struct base_error err;
+            CN_CHECK(mem_runtime_init(minimum - MEM_SLAB_BYTES, workers, MEM_SCOPE_ENGINE, cases[i], &runtime, &err) ==
+                     CN_ERR_LIMIT_TOO_SMALL);
+            CN_CHECK(mem_runtime_init(minimum, workers, MEM_SCOPE_ENGINE, cases[i], &runtime, &err) == CN_OK);
+            CN_CHECK(runtime->slab_count == min_slabs && mem_test_invariants(runtime));
+            mem_runtime_deinit(runtime);
+        }
+    }
+
+    // The checkpoints of the minimum-limit table.
     for (uint32_t i = 0; i < 3; i++) {
-        struct mem_terms cli = {.fixed_bytes = mem_test_fixed_bytes, .cli_slabs = 4};
         uint32_t library_slabs = 0, cli_slabs = 0;
         CN_CHECK(mem_min_arena_slabs(&mem_test_terms, mem_test_minimums[i].n_workers, &library_slabs));
         CN_CHECK(mem_min_arena_slabs(&cli, mem_test_minimums[i].n_workers, &cli_slabs));
@@ -34,9 +67,6 @@ CN_TEST(u_mem_min_formula)
         CN_CHECK(mem_test_min_limit(&cli, mem_test_minimums[i].n_workers) == mem_test_minimums[i].cli_limit);
     }
 
-    struct mem_terms growing = {.fixed_bytes = mem_test_growing_bytes};
-    struct mem_terms cli = {.fixed_bytes = mem_test_fixed_bytes, .cli_slabs = 4};
-    const struct mem_terms *cases[] = {&mem_test_terms, &cli, &growing};
     for (uint32_t i = 0; i < 3; i++) {
         uint64_t minimum = mem_test_min_limit(cases[i], 1);
         mem_runtime *runtime = nullptr;
@@ -78,8 +108,33 @@ CN_TEST(u_mem_min_formula)
     mem_runtime_deinit(runtime);
 }
 
+/* A child run: puts a slab to an account that did not get it, or puts it twice. Exits 0 only if nothing traps. */
+static uint32_t mem_test_bad_put(const char *mode)
+{
+    mem_runtime *runtime = mem_test_runtime(8);
+    mem_account first = 0, second = 0;
+    mem_slab slab, other;
+    if (runtime == nullptr || mem_account_open(runtime, 2, 2, &first) != CN_OK ||
+        mem_account_open(runtime, 2, 2, &second) != CN_OK || mem_slab_get(runtime, first, &slab) != CN_OK ||
+        mem_slab_get(runtime, second, &other) != CN_OK)
+        return 2;
+    if (strcmp(mode, "wrong_account") == 0) {
+        mem_slab_put(runtime, second, slab);
+    } else {
+        mem_slab_put(runtime, first, slab);
+        mem_slab_put(runtime, second, slab);
+    }
+    return 0;
+}
+
 CN_TEST(u_mem_slab)
 {
+    const char *mode = os_test_mode();
+    if (mode[0] != 0) ExitProcess(mem_test_bad_put(mode));
+    // Invariant 2: a slab goes back only to the account that holds it.
+    CN_CHECK(os_test_child("u_mem_slab", "wrong_account", "") != 0);
+    CN_CHECK(os_test_child("u_mem_slab", "stale_put", "") != 0);
+
     mem_runtime *runtime = mem_test_runtime(8);
     CN_CHECK(runtime != nullptr);
     mem_account account = 0;
@@ -141,6 +196,11 @@ CN_TEST(u_mem_process_scope)
     CN_CHECK(stats.scope == MEM_SCOPE_PROCESS && stats.arena_committed == stats.arena_bytes);
     CN_CHECK(stats.arena_bytes <= limit - private_bytes - 262144);
     mem_slab slab;
+#if MEM_ASAN
+    // Slabs no one has taken stay poisoned, though committed.
+    CN_CHECK(__asan_address_is_poisoned(runtime->base + (uint64_t)runtime->header_slabs * MEM_SLAB_BYTES));
+    CN_CHECK(__asan_address_is_poisoned(runtime->base + runtime->arena_bytes - 1));
+#endif
     CN_CHECK(mem_slab_get(runtime, MEM_ACC_CACHE, &slab) == CN_OK);
     // The free stack hands out the lowest address first.
     CN_CHECK((uint8_t *)slab.ptr == runtime->base + (uint64_t)runtime->header_slabs * MEM_SLAB_BYTES);

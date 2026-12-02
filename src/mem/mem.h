@@ -42,11 +42,13 @@ typedef struct mem_chunk {
     mem_account account;
 } mem_chunk;
 
+/* stride is object_size rounded up to 16 bytes, the distance between objects. */
 typedef struct mem_pool {
     mem_runtime *runtime;
     void *slabs;
     void *free_objects;
     uint32_t object_size;
+    uint32_t stride;
     uint32_t count;
     mem_account account;
 } mem_pool;
@@ -59,7 +61,8 @@ struct mem_admission {
     struct mem_admission *prev;
     struct mem_admission *next;
     uint32_t value;
-    uint32_t queued;
+    bool queued;
+    bool background;
 };
 
 /* What the caller sizes for the minimum limit: fixed_bytes returns the bytes of every fixed table but mem's own at an
@@ -70,7 +73,8 @@ struct mem_terms {
     uint32_t cli_slabs;
 };
 
-/* used_slabs and peak_slabs are per fixed account; the last entry sums every dynamic account. */
+/* used_slabs and peak_slabs are per fixed account; the last entry sums every dynamic account. os_cap_hits stays 0
+ * here: the CLI, which sets the process cap, fills it. */
 struct mem_stats {
     uint64_t limit;
     uint64_t arena_bytes;
@@ -90,12 +94,15 @@ struct mem_stats {
 /* Single owner, after every worker stopped. */
 void mem_runtime_deinit(mem_runtime *runtime);
 
+/* Never waits: CN_ERR_NO_GRANT while an admission waits, CN_ERR_MEMORY_LIMIT below min, CN_ERR_BUSY when the
+ * account table is full. */
 [[nodiscard]] cn_status mem_account_open(mem_runtime *runtime, uint32_t min_slabs, uint32_t want_slabs,
                                          mem_account *out);
 /* Returns every slab; traps if any is still in use. */
 void mem_account_close(mem_runtime *runtime, mem_account account);
 
-/* CN_ERR_NO_GRANT when the account is at its grant. */
+/* CN_ERR_NO_GRANT when the account is at its grant, CN_ERR_OS_COMMIT when the OS refuses to commit a new slab. A put
+ * traps unless the slab is held by that account. */
 [[nodiscard]] cn_status mem_slab_get(mem_runtime *runtime, mem_account account, mem_slab *out);
 void mem_slab_put(mem_runtime *runtime, mem_account account, mem_slab slab);
 /* Never waits; false means spill. */
@@ -103,8 +110,9 @@ bool mem_grant_grow(mem_runtime *runtime, mem_account account, uint32_t extra_sl
 /* Slabs the scheduler asks the account to give back at its next morsel boundary. */
 uint32_t mem_grant_shrink_request(mem_runtime *runtime, mem_account account);
 
+/* Chunk and pool calls that take a slab fail as mem_slab_get does. */
 [[nodiscard]] cn_status mem_chunk_init(mem_runtime *runtime, mem_account account, mem_chunk *chunk);
-/* size at most MEM_CHUNK_ALLOC_MAX; the memory lives until the chunk is reset. */
+/* size at most MEM_CHUNK_ALLOC_MAX, align a power of two up to 64; the memory lives until the chunk is reset. */
 [[nodiscard]] cn_status mem_chunk_alloc(mem_chunk *chunk, uint32_t size, uint32_t align, void **out);
 /* Returns every slab but the first. */
 void mem_chunk_reset(mem_chunk *chunk);

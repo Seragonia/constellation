@@ -8,19 +8,36 @@ struct mem_chunk_header {
 static_assert(sizeof(struct mem_chunk_header) <= MEM_CHUNK_HEADER_BYTES);
 
 enum : uint32_t {
-    MEM_REDZONE_BYTES = MEM_ASAN ? 16 : 0,
+    /* Left after every chunk allocation in every build, poisoned under ASan, so both builds use the same slabs. */
+    MEM_CHUNK_GAP_BYTES = 16,
     MEM_POOL_HEADER_BYTES = 16,
     MEM_POOL_ALIGN = 16,
     MEM_TP_ALIGN = 16,
 };
 
+// Headers and free objects stay poisoned; each access opens only the bytes it touches.
+static struct mem_chunk_header mem_chunk_header_read(const void *slab)
+{
+    mem_unpoison(slab, sizeof(struct mem_chunk_header));
+    struct mem_chunk_header header = *(const struct mem_chunk_header *)slab;
+    mem_poison(slab, MEM_CHUNK_HEADER_BYTES);
+    return header;
+}
+
+static void mem_chunk_header_write(void *slab, struct mem_chunk_header header)
+{
+    mem_unpoison(slab, sizeof(struct mem_chunk_header));
+    *(struct mem_chunk_header *)slab = header;
+    mem_poison(slab, MEM_CHUNK_HEADER_BYTES);
+}
+
 static cn_status mem_chunk_slab(mem_runtime *runtime, mem_account account, uint8_t **out)
 {
     mem_slab slab;
     CN_TRY(mem_slab_take(runtime, account, MEM_SLAB_OWNED, &slab));
+    mem_poison(slab.ptr, MEM_SLAB_BYTES);
+    mem_chunk_header_write(slab.ptr, (struct mem_chunk_header){.runtime = runtime});
     *out = slab.ptr;
-    *(struct mem_chunk_header *)slab.ptr = (struct mem_chunk_header){.runtime = runtime};
-    mem_poison((uint8_t *)slab.ptr + MEM_CHUNK_HEADER_BYTES, MEM_CHUNK_ALLOC_MAX);
     return CN_OK;
 }
 
@@ -38,47 +55,48 @@ cn_status mem_chunk_init(mem_runtime *runtime, mem_account account, mem_chunk *c
 cn_status mem_chunk_alloc(mem_chunk *chunk, uint32_t size, uint32_t align, void **out)
 {
     *out = nullptr;
-    if (size > MEM_CHUNK_ALLOC_MAX || align == 0 || align > MEM_CHUNK_HEADER_BYTES || (align & (align - 1)) != 0)
+    if (size > MEM_CHUNK_ALLOC_MAX || align == 0 || align > MEM_CHUNK_ALIGN_MAX || (align & (align - 1)) != 0)
         return CN_ERR_ARGUMENT;
     CN_ASSERT(chunk->current != nullptr);
     uint32_t start = (chunk->offset + align - 1) & ~(align - 1);
-    if (start + size > MEM_SLAB_BYTES) {
-        struct mem_chunk_header *current = chunk->current;
+    // Even a zero-size allocation needs a byte of this slab, so its address never names the next slab.
+    if (start + (size == 0 ? 1 : size) > MEM_SLAB_BYTES) {
+        struct mem_chunk_header current = mem_chunk_header_read(chunk->current);
         uint8_t *next = nullptr;
-        CN_TRY(mem_chunk_slab(current->runtime, chunk->account, &next));
-        current->next = next;
+        CN_TRY(mem_chunk_slab(current.runtime, chunk->account, &next));
+        current.next = next;
+        mem_chunk_header_write(chunk->current, current);
         chunk->current = next;
         start = MEM_CHUNK_HEADER_BYTES;
     }
     uint8_t *ptr = (uint8_t *)chunk->current + start;
     mem_unpoison(ptr, size);
-    chunk->offset = start + size + MEM_REDZONE_BYTES;
+    chunk->offset = start + size + MEM_CHUNK_GAP_BYTES;
     *out = ptr;
     return CN_OK;
 }
 
 void mem_chunk_reset(mem_chunk *chunk)
 {
-    struct mem_chunk_header *first = chunk->first;
-    if (first == nullptr) return;
-    uint8_t *next = first->next;
-    while (next != nullptr) {
-        uint8_t *after = ((struct mem_chunk_header *)next)->next;
-        mem_slab_give(first->runtime, chunk->account, next, MEM_SLAB_OWNED);
-        next = after;
+    if (chunk->first == nullptr) return;
+    struct mem_chunk_header first = mem_chunk_header_read(chunk->first);
+    for (uint8_t *slab = first.next; slab != nullptr;) {
+        uint8_t *next = mem_chunk_header_read(slab).next;
+        mem_slab_give(first.runtime, chunk->account, slab, MEM_SLAB_OWNED);
+        slab = next;
     }
-    first->next = nullptr;
-    chunk->current = first;
+    mem_chunk_header_write(chunk->first, (struct mem_chunk_header){.runtime = first.runtime});
+    chunk->current = chunk->first;
     chunk->offset = MEM_CHUNK_HEADER_BYTES;
-    mem_poison((uint8_t *)first + MEM_CHUNK_HEADER_BYTES, MEM_CHUNK_ALLOC_MAX);
+    mem_poison((uint8_t *)chunk->first + MEM_CHUNK_HEADER_BYTES, MEM_CHUNK_ALLOC_MAX);
 }
 
 void mem_chunk_deinit(mem_chunk *chunk)
 {
-    struct mem_chunk_header *first = chunk->first;
-    if (first == nullptr) return;
+    if (chunk->first == nullptr) return;
+    mem_runtime *runtime = mem_chunk_header_read(chunk->first).runtime;
     mem_chunk_reset(chunk);
-    mem_slab_give(first->runtime, chunk->account, first, MEM_SLAB_OWNED);
+    mem_slab_give(runtime, chunk->account, chunk->first, MEM_SLAB_OWNED);
     *chunk = (mem_chunk){0};
 }
 
@@ -98,35 +116,45 @@ void mem_tp_free(void *opaque_chunk, void *ptr)
     (void)ptr;
 }
 
+static void *mem_link_read(void *object)
+{
+    mem_unpoison(object, sizeof(void *));
+    return *(void **)object;
+}
+
+/* Writes the free-list link into a free object and poisons all of it. */
+static void mem_pool_push(mem_pool *pool, void *object)
+{
+    mem_unpoison(object, sizeof(void *));
+    *(void **)object = pool->free_objects;
+    pool->free_objects = object;
+    mem_poison(object, pool->stride);
+}
+
 cn_status mem_pool_init(mem_runtime *runtime, mem_account account, uint32_t object_size, uint32_t count, mem_pool *pool)
 {
     *pool = (mem_pool){.runtime = runtime, .count = count, .account = account};
     if (object_size == 0 || object_size > MEM_SLAB_BYTES - MEM_POOL_HEADER_BYTES) return CN_ERR_ARGUMENT;
     uint32_t stride = (object_size + MEM_POOL_ALIGN - 1) & ~(MEM_POOL_ALIGN - 1);
     uint32_t per_slab = (MEM_SLAB_BYTES - MEM_POOL_HEADER_BYTES) / stride;
-    pool->object_size = stride;
-    // Objects are threaded in address order, so the first gets come from the lowest slab.
-    void **tail = &pool->free_objects;
+    pool->object_size = object_size;
+    pool->stride = stride;
     for (uint32_t remaining = count; remaining != 0;) {
         mem_slab slab;
         cn_status status = mem_slab_take(runtime, account, MEM_SLAB_POOL, &slab);
         if (status != CN_OK) {
-            *tail = nullptr;
             mem_pool_deinit(pool);
             return status;
         }
         *(void **)slab.ptr = pool->slabs;
         pool->slabs = slab.ptr;
+        mem_poison(slab.ptr, MEM_SLAB_BYTES);
         uint32_t n = remaining < per_slab ? remaining : per_slab;
-        uint8_t *object = (uint8_t *)slab.ptr + MEM_POOL_HEADER_BYTES;
-        for (uint32_t i = 0; i < n; i++, object += stride) {
-            *tail = object;
-            tail = (void **)object;
-            mem_poison(object + sizeof(void *), stride - sizeof(void *));
-        }
+        // Pushed from the end, so gets run through each slab in address order.
+        for (uint32_t i = n; i > 0; i--)
+            mem_pool_push(pool, (uint8_t *)slab.ptr + MEM_POOL_HEADER_BYTES + (uint64_t)(i - 1) * stride);
         remaining -= n;
     }
-    *tail = nullptr;
     return CN_OK;
 }
 
@@ -134,24 +162,22 @@ void *mem_pool_get(mem_pool *pool)
 {
     void *object = pool->free_objects;
     if (object == nullptr) return nullptr;
-    pool->free_objects = *(void **)object;
+    pool->free_objects = mem_link_read(object);
     mem_unpoison(object, pool->object_size);
+    mem_poison((uint8_t *)object + pool->object_size, pool->stride - pool->object_size);
     return object;
 }
 
 void mem_pool_put(mem_pool *pool, void *object)
 {
     CN_ASSERT(object != nullptr);
-    *(void **)object = pool->free_objects;
-    pool->free_objects = object;
-    mem_poison((uint8_t *)object + sizeof(void *), pool->object_size - sizeof(void *));
+    mem_pool_push(pool, object);
 }
 
 void mem_pool_deinit(mem_pool *pool)
 {
-    void *slab = pool->slabs;
-    while (slab != nullptr) {
-        void *next = *(void **)slab;
+    for (void *slab = pool->slabs; slab != nullptr;) {
+        void *next = mem_link_read(slab);
         mem_slab_give(pool->runtime, pool->account, slab, MEM_SLAB_POOL);
         slab = next;
     }

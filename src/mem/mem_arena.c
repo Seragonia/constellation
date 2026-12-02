@@ -5,14 +5,14 @@ enum : uint32_t {
     MEM_PAGE_BYTES = 4096,
     MEM_OS_SLACK = 262144,
     MEM_FRAME_TABLE_BYTES = 72, /* frame header and page-table entry per frame */
-    MEM_SLAB_TABLE_BYTES = 5,   /* state byte and free-stack link per slab */
+    MEM_SLAB_TABLE_BYTES = 7,   /* state byte, owning account and free-stack link per slab */
     MEM_ACCOUNTS_BASE = 64,
     MEM_STATEMENTS_FLOOR = 4,
     MEM_STATEMENTS_CAP = 4096,
     MEM_SIZING_ROUNDS = 256,
 };
 
-static const uint32_t mem_reserve_grants[MEM_ACC_FIRST_DYNAMIC] = {
+static const uint32_t mem_reserve_grants[MEM_ACC_PLANCACHE] = {
     [MEM_ACC_RES_COMMIT] = 3, [MEM_ACC_RES_CKPT] = 2,   [MEM_ACC_RES_CLEAN] = 1,
     [MEM_ACC_RES_ERROR] = 1,  [MEM_ACC_RES_SYSTXN] = 1,
 };
@@ -130,7 +130,7 @@ static cn_status mem_commit_next(mem_runtime *runtime, uint32_t *index)
     uint32_t fresh = atomic_load_explicit(&runtime->fresh_slabs, memory_order_relaxed);
     cn_status status = CN_EOF;
     if (fresh < runtime->slab_count) {
-        status = os_mem_commit(runtime->base + (uint64_t)fresh * MEM_SLAB_BYTES, MEM_SLAB_BYTES);
+        status = runtime->commit(runtime->base + (uint64_t)fresh * MEM_SLAB_BYTES, MEM_SLAB_BYTES);
         if (status == CN_OK) {
             *index = fresh;
             atomic_store_explicit(&runtime->fresh_slabs, fresh + 1, memory_order_relaxed);
@@ -153,9 +153,6 @@ cn_status mem_slab_take(mem_runtime *runtime, mem_account account, uint8_t state
     } while (!atomic_compare_exchange_weak_explicit(&entry->grant_used, &word, word + 1, memory_order_seq_cst,
                                                     memory_order_relaxed));
     uint32_t used = mem_word_used(word) + 1;
-    uint32_t peak = atomic_load_explicit(&entry->peak, memory_order_relaxed);
-    while (peak < used && !atomic_compare_exchange_weak_explicit(&entry->peak, &peak, used, memory_order_relaxed,
-                                                                 memory_order_relaxed));
     // Grants never exceed the arena and a slab is pushed before its use is dropped, so one is free or above the
     // high-water mark; a pusher still in flight is waited out by retrying.
     uint32_t index = 0;
@@ -164,11 +161,18 @@ cn_status mem_slab_take(mem_runtime *runtime, mem_account account, uint8_t state
         cn_status status = mem_commit_next(runtime, &index);
         if (status == CN_OK) break;
         if (status != CN_EOF) {
+            // Gives the use back like a put, so a shrink request it was holding up is met.
             atomic_fetch_sub_explicit(&entry->grant_used, 1, memory_order_seq_cst);
+            if (atomic_load_explicit(&entry->shrink_wanted, memory_order_seq_cst) != 0)
+                mem_grant_reclaim(runtime, account);
             return status;
         }
     }
+    uint32_t peak = atomic_load_explicit(&entry->peak, memory_order_relaxed);
+    while (peak < used && !atomic_compare_exchange_weak_explicit(&entry->peak, &peak, used, memory_order_relaxed,
+                                                                 memory_order_relaxed));
     runtime->slab_state[index] = state;
+    runtime->slab_owner[index] = account;
     out->ptr = runtime->base + (uint64_t)index * MEM_SLAB_BYTES;
     mem_unpoison(out->ptr, MEM_SLAB_BYTES);
     return CN_OK;
@@ -180,7 +184,8 @@ void mem_slab_give(mem_runtime *runtime, mem_account account, void *ptr, uint8_t
     uint64_t offset = (uint64_t)((uint8_t *)ptr - runtime->base);
     CN_ASSERT((uint8_t *)ptr >= runtime->base && offset % MEM_SLAB_BYTES == 0);
     uint32_t index = (uint32_t)(offset / MEM_SLAB_BYTES);
-    CN_ASSERT(index >= runtime->header_slabs && index < runtime->slab_count && runtime->slab_state[index] == state);
+    CN_ASSERT(index >= runtime->header_slabs && index < runtime->slab_count && runtime->slab_state[index] == state &&
+              runtime->slab_owner[index] == account);
     runtime->slab_state[index] = MEM_SLAB_FREE;
     mem_poison(ptr, MEM_SLAB_BYTES);
     mem_free_push(runtime, index);
@@ -205,12 +210,13 @@ void mem_slab_put(mem_runtime *runtime, mem_account account, mem_slab slab)
     mem_slab_give(runtime, account, slab.ptr, mem_slab_state_of(account));
 }
 
-static void mem_account_fix(mem_runtime *runtime, mem_account account, uint32_t granted, uint32_t used)
+static void mem_fixed_account_init(mem_runtime *runtime, mem_account account, uint32_t granted, uint32_t used,
+                                   uint8_t state)
 {
     struct mem_account_entry *entry = &runtime->accounts[account];
     atomic_init(&entry->grant_used, (uint64_t)granted << 32 | used);
     atomic_init(&entry->peak, used);
-    entry->state = MEM_ACCOUNT_FIXED;
+    entry->state = state;
     runtime->granted_total += granted;
 }
 
@@ -224,9 +230,12 @@ static mem_runtime *mem_runtime_place(uint8_t *base, uint32_t slab_count, uint32
     offset += (uint64_t)account_count * sizeof(struct mem_account_entry);
     runtime->free_next = (_Atomic uint32_t *)(base + offset);
     offset += (uint64_t)slab_count * sizeof(uint32_t);
+    runtime->slab_owner = (mem_account *)(base + offset);
+    offset += (uint64_t)slab_count * sizeof(mem_account);
     runtime->slab_state = base + offset;
     memset(runtime->accounts, 0, (uint64_t)account_count * sizeof(struct mem_account_entry));
     memset(runtime->slab_state, MEM_SLAB_FREE, slab_count);
+    memset(runtime->slab_owner, 0, (uint64_t)slab_count * sizeof(mem_account));
     for (uint32_t id = MEM_ACC_FIRST_DYNAMIC; id < account_count; id++)
         runtime->accounts[id].next_closed = (mem_account)(id + 1 < account_count ? id + 1 : 0);
     runtime->closed_head = MEM_ACC_FIRST_DYNAMIC;
@@ -237,7 +246,7 @@ static mem_runtime *mem_runtime_place(uint8_t *base, uint32_t slab_count, uint32
 static uint64_t mem_header_bytes(uint32_t slab_count, uint32_t account_count)
 {
     return (sizeof(mem_runtime) + 63) / 64 * 64 + (uint64_t)account_count * sizeof(struct mem_account_entry) +
-           (uint64_t)slab_count * (sizeof(uint32_t) + 1);
+           (uint64_t)slab_count * (sizeof(uint32_t) + sizeof(mem_account) + 1);
 }
 
 cn_status mem_runtime_init(uint64_t limit, uint32_t n_workers, uint32_t scope, const struct mem_terms *terms,
@@ -295,6 +304,7 @@ cn_status mem_runtime_init(uint64_t limit, uint32_t n_workers, uint32_t scope, c
     runtime->engine_fixed_bytes = engine_fixed_bytes;
     runtime->header_slabs = header_slabs;
     runtime->scope = scope;
+    runtime->commit = os_mem_commit;
     runtime->statements_max = statements_max;
     runtime->cache_floor = mem_cache_floor(n_workers);
     runtime->plancache_max = slab_count / 64;
@@ -302,11 +312,14 @@ cn_status mem_runtime_init(uint64_t limit, uint32_t n_workers, uint32_t scope, c
     atomic_init(&runtime->fresh_slabs, committed_slabs);
     // Pushed from the top, so the lowest addresses come out first.
     for (uint32_t i = committed_slabs; i > header_slabs; i--) mem_free_push(runtime, i - 1);
-    mem_account_fix(runtime, MEM_ACC_FIXED, (uint32_t)fixed_slabs, header_slabs);
-    mem_account_fix(runtime, MEM_ACC_CACHE, runtime->cache_floor, 0);
+    mem_poison(runtime->base + (uint64_t)header_slabs * MEM_SLAB_BYTES,
+               (uint64_t)(committed_slabs - header_slabs) * MEM_SLAB_BYTES);
+    mem_fixed_account_init(runtime, MEM_ACC_FIXED, (uint32_t)fixed_slabs, header_slabs, MEM_ACCOUNT_FIXED);
+    mem_fixed_account_init(runtime, MEM_ACC_CACHE, runtime->cache_floor, 0, MEM_ACCOUNT_GROWABLE);
     runtime->accounts[MEM_ACC_CACHE].floor = runtime->cache_floor;
-    for (mem_account id = MEM_ACC_RES_COMMIT; id < MEM_ACC_FIRST_DYNAMIC; id++)
-        mem_account_fix(runtime, id, mem_reserve_grants[id], 0);
+    for (mem_account id = MEM_ACC_RES_COMMIT; id < MEM_ACC_PLANCACHE; id++)
+        mem_fixed_account_init(runtime, id, mem_reserve_grants[id], 0, MEM_ACCOUNT_FIXED);
+    mem_fixed_account_init(runtime, MEM_ACC_PLANCACHE, 0, 0, MEM_ACCOUNT_GROWABLE);
     runtime->admit_ceiling = slab_count - runtime->granted_total;
     CN_ASSERT(runtime->granted_total <= slab_count);
     *out = runtime;
@@ -316,6 +329,8 @@ cn_status mem_runtime_init(uint64_t limit, uint32_t n_workers, uint32_t scope, c
 void mem_runtime_deinit(mem_runtime *runtime)
 {
     if (runtime == nullptr) return;
+    CN_ASSERT(runtime->queue_head[MEM_LANE_STATEMENT] == nullptr &&
+              runtime->queue_head[MEM_LANE_BACKGROUND] == nullptr);
     for (uint32_t id = 0; id < runtime->account_count; id++) {
         uint64_t word = atomic_load_explicit(&runtime->accounts[id].grant_used, memory_order_relaxed);
         CN_ASSERT(id < MEM_ACC_FIRST_DYNAMIC ? mem_word_used(word) == (id == MEM_ACC_FIXED ? runtime->header_slabs : 0)

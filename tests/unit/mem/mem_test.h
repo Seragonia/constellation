@@ -45,17 +45,24 @@ static inline uint32_t mem_test_granted(mem_runtime *runtime, mem_account accoun
 }
 
 /* Used slabs fit the commit, the commit fits the arena, no account is above its grant, the grants fit the arena,
- * and exactly the used slabs are out of the free state. */
+ * the runtime's totals match the accounts, and exactly the used slabs are out of the free state. */
 static inline bool mem_test_invariants(mem_runtime *runtime)
 {
-    uint64_t used_total = 0, granted_total = 0;
-    for (mem_account id = 0; id < runtime->account_high; id++) {
-        if (runtime->accounts[id].state == MEM_ACCOUNT_CLOSED) continue;
-        uint32_t used = mem_test_used(runtime, id), granted = mem_test_granted(runtime, id);
+    uint64_t used_total = 0, granted_total = 0, admitted_total = 0, background_total = 0, wanted_total = 0;
+    for (uint32_t id = 0; id < runtime->account_high; id++) {
+        const struct mem_account_entry *entry = &runtime->accounts[id];
+        if (entry->state == MEM_ACCOUNT_CLOSED) continue;
+        uint32_t used = mem_test_used(runtime, (mem_account)id), granted = mem_test_granted(runtime, (mem_account)id);
         if (used > granted) return false;
         used_total += used;
         granted_total += granted;
+        admitted_total += entry->state == MEM_ACCOUNT_ADMITTED || entry->state == MEM_ACCOUNT_BACKGROUND ? granted : 0;
+        background_total += entry->state == MEM_ACCOUNT_BACKGROUND ? granted : 0;
+        wanted_total += atomic_load_explicit(&entry->shrink_wanted, memory_order_relaxed);
     }
+    if (admitted_total != runtime->admitted_total || background_total != runtime->background_granted ||
+        wanted_total != runtime->shrink_outstanding)
+        return false;
     uint64_t taken = 0;
     for (uint32_t i = 0; i < runtime->slab_count; i++) taken += runtime->slab_state[i] != MEM_SLAB_FREE;
     struct mem_stats stats;
@@ -71,6 +78,16 @@ static inline uint32_t mem_test_next(uint64_t *state)
     *state ^= *state >> 7;
     *state ^= *state << 17;
     return (uint32_t)(*state >> 32);
+}
+
+static inline uint32_t mem_test_free(const mem_runtime *runtime)
+{
+    return runtime->slab_count - runtime->granted_total;
+}
+
+static inline void mem_test_put_all(mem_runtime *runtime, mem_account account, mem_slab *slabs, uint32_t *count)
+{
+    while (*count > 0) mem_slab_put(runtime, account, slabs[--*count]);
 }
 
 #endif

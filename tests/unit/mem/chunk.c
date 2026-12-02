@@ -30,11 +30,29 @@ CN_TEST(u_mem_chunk)
     CN_CHECK(mem_chunk_alloc(&chunk, MEM_CHUNK_ALLOC_MAX, 8, &ptr) == CN_OK);
     CN_CHECK(mem_test_used(runtime, account) == 3);
     CN_CHECK(mem_chunk_alloc(&chunk, MEM_CHUNK_ALLOC_MAX, 8, &ptr) == CN_ERR_NO_GRANT && ptr == nullptr);
+#if MEM_ASAN
+    // The header and the gap after every allocation stay poisoned.
+    CN_CHECK(__asan_address_is_poisoned(chunk.first) && __asan_address_is_poisoned(chunk.current));
+    CN_CHECK(__asan_address_is_poisoned((uint8_t *)previous + 1 + 99 * 7));
+#endif
 
     mem_chunk_reset(&chunk);
     CN_CHECK(mem_test_used(runtime, account) == 1);
     CN_CHECK(mem_chunk_alloc(&chunk, 16, 16, &ptr) == CN_OK && (uint8_t *)ptr < previous);
     CN_CHECK(mem_test_invariants(runtime));
+    // An allocation and its gap that end the slab exactly leave no byte, so even a zero-size allocation moves
+    // to a new slab instead of naming the next slab's first byte.
+    mem_chunk_reset(&chunk);
+    CN_CHECK(mem_chunk_alloc(&chunk, MEM_CHUNK_ALLOC_MAX - 16, 64, &ptr) == CN_OK && chunk.offset == MEM_SLAB_BYTES);
+    void *empty = nullptr;
+    CN_CHECK(mem_chunk_alloc(&chunk, 0, 1, &empty) == CN_OK && mem_test_used(runtime, account) == 2);
+    CN_CHECK((uint8_t *)empty == (uint8_t *)chunk.current + (MEM_SLAB_BYTES - MEM_CHUNK_ALLOC_MAX));
+    // One byte less leaves the last byte for one more allocation in the same slab.
+    mem_chunk_reset(&chunk);
+    CN_CHECK(mem_chunk_alloc(&chunk, MEM_CHUNK_ALLOC_MAX - 17, 1, &ptr) == CN_OK);
+    CN_CHECK(mem_chunk_alloc(&chunk, 1, 1, &empty) == CN_OK && mem_test_used(runtime, account) == 1);
+    CN_CHECK((uint8_t *)empty == (uint8_t *)chunk.first + MEM_SLAB_BYTES - 1);
+    CN_CHECK(mem_chunk_alloc(&chunk, 0, 1, &empty) == CN_OK && mem_test_used(runtime, account) == 2);
     mem_chunk_deinit(&chunk);
     mem_chunk_deinit(&chunk);
     CN_CHECK(mem_test_used(runtime, account) == 0 && chunk.first == nullptr);
@@ -77,19 +95,32 @@ CN_TEST(u_mem_pool)
     CN_CHECK(mem_test_used(runtime, account) == 0 && pool.slabs == nullptr);
 
     CN_CHECK(mem_pool_init(runtime, account, 1000, 200, &pool) == CN_OK);
-    CN_CHECK(pool.object_size == 1008 && mem_test_used(runtime, account) == 4);
+    CN_CHECK(pool.object_size == 1000 && pool.stride == 1008 && mem_test_used(runtime, account) == 4);
+#if MEM_ASAN
+    // Free objects are poisoned whole, the slab header too.
+    CN_CHECK(__asan_address_is_poisoned(pool.free_objects) && __asan_address_is_poisoned(pool.slabs));
+    CN_CHECK(__asan_address_is_poisoned((uint8_t *)pool.free_objects + 999));
+#endif
     void *objects[200];
     for (uint32_t i = 0; i < 200; i++) {
         objects[i] = mem_pool_get(&pool);
         CN_CHECK(objects[i] != nullptr && (uintptr_t)objects[i] % 16 == 0);
         // Objects never straddle a slab.
-        CN_CHECK((uintptr_t)objects[i] % MEM_SLAB_BYTES + pool.object_size <= MEM_SLAB_BYTES);
+        CN_CHECK((uintptr_t)objects[i] % MEM_SLAB_BYTES + pool.stride <= MEM_SLAB_BYTES);
         CN_CHECK(i == 0 || objects[i] != objects[i - 1]);
         memset(objects[i], (int)i, 1000);
+#if MEM_ASAN
+        // The padding up to the stride stays poisoned.
+        CN_CHECK(__asan_region_is_poisoned(objects[i], 1000) == nullptr);
+        CN_CHECK(__asan_address_is_poisoned((uint8_t *)objects[i] + 1000));
+#endif
     }
     CN_CHECK(mem_pool_get(&pool) == nullptr);
     mem_pool_put(&pool, objects[17]);
     mem_pool_put(&pool, objects[42]);
+#if MEM_ASAN
+    CN_CHECK(__asan_address_is_poisoned(objects[42]) && __asan_address_is_poisoned((uint8_t *)objects[42] + 999));
+#endif
     CN_CHECK(mem_pool_get(&pool) == objects[42] && mem_pool_get(&pool) == objects[17]);
     for (uint32_t i = 0; i < 200; i++) mem_pool_put(&pool, objects[i]);
     CN_CHECK(runtime->slab_state[((uint8_t *)objects[0] - runtime->base) / MEM_SLAB_BYTES] == MEM_SLAB_POOL);

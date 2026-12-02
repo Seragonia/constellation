@@ -23,14 +23,18 @@ enum : uint32_t {
     /* Slabs only admissions may take: one running statement, the parked floors and one background task. */
     MEM_ADMISSION_FLOOR_SLABS = MEM_STATEMENT_MIN_SLABS + MEM_PARKED_FLOOR_SLABS + MEM_BACKGROUND_MIN_SLABS,
     MEM_CHUNK_HEADER_BYTES = MEM_SLAB_BYTES - MEM_CHUNK_ALLOC_MAX,
+    MEM_CHUNK_ALIGN_MAX = MEM_CHUNK_HEADER_BYTES,
     MEM_WORKERS_MAX = 256,
 };
+
+enum : uint32_t { MEM_LANE_STATEMENT, MEM_LANE_BACKGROUND, MEM_LANES };
 
 enum mem_slab_state : uint8_t { MEM_SLAB_FREE, MEM_SLAB_FRAMES, MEM_SLAB_OWNED, MEM_SLAB_POOL };
 
 enum mem_account_state : uint8_t {
     MEM_ACCOUNT_CLOSED,
-    MEM_ACCOUNT_FIXED,
+    MEM_ACCOUNT_FIXED,    /* the fixed tables and the reserves: never grow */
+    MEM_ACCOUNT_GROWABLE, /* the cache and the plan cache */
     MEM_ACCOUNT_OPEN,
     MEM_ACCOUNT_ADMITTED,
     MEM_ACCOUNT_BACKGROUND,
@@ -50,19 +54,22 @@ static_assert(sizeof(struct mem_account_entry) == 32);
 struct mem_runtime {
     /* tag << 32 | (slab index + 1); 0 when empty. Alone on its cache line: every get and put swings it. */
     alignas(64) _Atomic uint64_t free_head;
-    uint8_t free_head_line[56];
+    uint8_t free_head_padding[56];
     os_mutex budget_lock;
     uint8_t *base;
     uint8_t *slab_state;
+    mem_account *slab_owner;
     _Atomic uint32_t *free_next;
     struct mem_account_entry *accounts;
     uint64_t limit;
     uint64_t arena_bytes;
     uint64_t engine_fixed_bytes; /* image and worker stacks */
     _Atomic uint64_t commit_failures;
-    /* Under the budget lock: the admission queue in arrival order, linked through the callers' objects. */
-    struct mem_admission *queue_head;
-    struct mem_admission *queue_tail;
+    cn_status (*commit)(void *addr, uint64_t bytes); /* os_mem_commit; tests make it fail */
+    /* Under the budget lock: one FIFO lane for statements, one for background tasks, linked through the callers'
+     * objects. */
+    struct mem_admission *queue_head[MEM_LANES];
+    struct mem_admission *queue_tail[MEM_LANES];
     uint32_t slab_count;
     uint32_t header_slabs;
     uint32_t account_count;
@@ -76,7 +83,7 @@ struct mem_runtime {
     /* Under the budget lock. */
     uint32_t granted_total;
     uint32_t admitted_total;
-    uint32_t background_count;
+    uint32_t background_granted;
     uint32_t shrink_outstanding;
     uint32_t waiting;
     uint32_t account_high;
