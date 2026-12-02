@@ -14,7 +14,6 @@ import importlib.resources
 import itertools
 import re
 import struct
-import zoneinfo
 from pathlib import Path
 
 import tzdata
@@ -78,32 +77,35 @@ def posix_rule(footer: str) -> tuple:
     return standard, daylight, posix_date(match.group(3)), posix_date(match.group(4))
 
 
-def offset_at(zone: zoneinfo.ZoneInfo, utc: int) -> int:
-    moment = (EPOCH + datetime.timedelta(seconds=utc)).astimezone(zone)
-    offset = moment.utcoffset()
-    return int(offset.total_seconds()) if offset else 0
+def rule_day(year: int, date: tuple[int, ...]) -> datetime.date:
+    """The day of an Mm.w.d rule date: weekday d (0 Sunday) of week w of month m, week 5 being the last."""
+    _, month, week, weekday, _, _, _ = date
+    first = datetime.date(year, month, 1)
+    day = first + datetime.timedelta(days=(weekday - (first.weekday() + 1)) % 7 + 7 * (week - 1))
+    while day.month != month:
+        day -= datetime.timedelta(days=7)
+    return day
 
 
-def rule_changes(name: str, after: int) -> list[int]:
-    """The UTC seconds of the offset changes in the two years after `after`, which the footer rule gives."""
-    zone = zoneinfo.ZoneInfo(name)
-    step = 6 * 3600
+def rule_changes(footer: str, after: int) -> list[int]:
+    """The UTC seconds of the footer rule's offset changes in the three years from the one holding `after`, read from
+    the rule dates themselves, so two changes close together are both listed."""
+    standard, daylight, start, end = posix_rule(footer)
+    if standard == daylight:
+        return []
+    first_year = (EPOCH + datetime.timedelta(seconds=after)).year
     changes = []
-    for start in range(after, after + 2 * 366 * 86400, step):
-        low, high = start, start + step
-        if offset_at(zone, low) == offset_at(zone, high):
-            continue
-        while high - low > 1:
-            middle = (low + high) // 2
-            low, high = (middle, high) if offset_at(zone, middle) == offset_at(zone, low) else (low, middle)
-        changes.append(high)
-    return changes
+    for year in range(first_year, first_year + 3):
+        for date, offset in ((start, standard), (end, daylight)):
+            local = datetime.datetime.combine(rule_day(year, date), datetime.time(), datetime.UTC)
+            changes.append(int((local - EPOCH).total_seconds()) + date[6] - offset)
+    return sorted(at for at in changes if at > after)
 
 
-def check_one_change(name: str, changes: list[tuple[int, int]], before: int) -> None:
+def check_one_change(name: str, changes: list[tuple[int, int]], before: int, footer: str) -> None:
     previous = ([before] + [offset for _, offset in changes])[: len(changes)]
     times = [at for (at, offset), last in zip(changes, previous, strict=True) if offset != last]
-    times += [at for at in rule_changes(name, changes[-1][0] + 1 if changes else 0) if not times or at > times[-1]]
+    times += rule_changes(footer, changes[-1][0] if changes else 0)
     for first, second in itertools.pairwise(times):
         if second - first <= ONE_CHANGE_WINDOW:
             raise ValueError(f"{name}: offset changes at {first} and {second} are too close for val_tz_local")
@@ -121,7 +123,7 @@ def main() -> None:
         name_rows.append((name, zone_of.setdefault(data, len(zone_of))))
         if len(zones) < len(zone_of):
             zones.append(data)
-            check_one_change(name, *tzif(data)[:2])
+            check_one_change(name, *tzif(data))
     version = tzdata.IANA_VERSION.encode()
     out = bytearray(HEADER.pack(b"CNTZ", version, len(names), len(zones)))
     names_size = NAME.size * len(names)

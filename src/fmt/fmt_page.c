@@ -67,20 +67,32 @@ void fmt_page_seal(uint8_t *page, uint32_t page_size, uint32_t db_seed)
     CN_ASSERT(ok);
 }
 
+/* A leaf counts at most its own pages; first_free is FMT_SM_LEAF_PAGES when none is free. */
+static bool sm_leaf_hdr_valid(const struct fmt_sm_leaf_hdr *hdr)
+{
+    return hdr->free_count <= FMT_SM_LEAF_PAGES && hdr->first_free <= FMT_SM_LEAF_PAGES;
+}
+
 bool fmt_sm_leaf_hdr_encode(const struct fmt_sm_leaf_hdr *hdr, base_wcursor *out)
 {
     base_wcursor cur = *out;
-    bool ok = base_wr_u32le(&cur, hdr->free_count) && base_wr_u32le(&cur, hdr->first_free) &&
+    bool ok = sm_leaf_hdr_valid(hdr) && base_wr_u32le(&cur, hdr->free_count) && base_wr_u32le(&cur, hdr->first_free) &&
               fmt_wr_zeros(&cur, FMT_SM_LEAF_HDR_BYTES - 2 * sizeof(uint32_t));
     return fmt_wr_commit(out, cur, ok);
 }
 
-/* A hint above a leaf's page count would let a pass expect pages no leaf has. */
+/* A hint above a leaf's page count would let a pass expect pages no leaf has; an entry without a child has hint 0, so
+ * an empty entry has one form. */
+static bool sm_index_entry_valid(const struct fmt_sm_index_entry *entry)
+{
+    return entry->free_hint <= FMT_SM_LEAF_PAGES && (entry->child.page_id != 0 || entry->free_hint == 0);
+}
+
 bool fmt_sm_index_entry_encode(const struct fmt_sm_index_entry *entry, base_wcursor *out)
 {
     base_wcursor cur = *out;
-    bool ok = entry->free_hint <= FMT_SM_LEAF_PAGES && fmt_pref_encode(&entry->child, &cur) &&
-              base_wr_u16le(&cur, entry->free_hint);
+    bool ok =
+        sm_index_entry_valid(entry) && fmt_pref_encode(&entry->child, &cur) && base_wr_u16le(&cur, entry->free_hint);
     return fmt_wr_commit(out, cur, ok);
 }
 
@@ -88,8 +100,7 @@ bool fmt_sm_index_entry_decode(base_cursor *input, struct fmt_sm_index_entry *ou
 {
     *out = (struct fmt_sm_index_entry){0};
     base_cursor cur = *input;
-    bool ok = fmt_pref_decode(&cur, &out->child) && base_rd_u16le(&cur, &out->free_hint) &&
-              out->free_hint <= FMT_SM_LEAF_PAGES;
+    bool ok = fmt_pref_decode(&cur, &out->child) && base_rd_u16le(&cur, &out->free_hint) && sm_index_entry_valid(out);
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);
 }
 
@@ -98,6 +109,6 @@ bool fmt_sm_leaf_hdr_decode(base_cursor *input, struct fmt_sm_leaf_hdr *out)
     *out = (struct fmt_sm_leaf_hdr){0};
     base_cursor cur = *input;
     bool ok = base_rd_u32le(&cur, &out->free_count) && base_rd_u32le(&cur, &out->first_free) &&
-              fmt_rd_zeros(&cur, FMT_SM_LEAF_HDR_BYTES - 2 * sizeof(uint32_t));
+              sm_leaf_hdr_valid(out) && fmt_rd_zeros(&cur, FMT_SM_LEAF_HDR_BYTES - 2 * sizeof(uint32_t));
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);
 }

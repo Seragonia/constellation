@@ -535,6 +535,14 @@ static void sparql_value_mode(int *failed)
     };
     for (uint32_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
         CN_CHECK(mode_case_holds(VAL_CMP_SPARQL_VALUE, &cases[i]));
+    // Equal after promotion to double, yet the keys stay exact and differ: SPARQL = never goes through keys.
+    static uint8_t integer_key[LIT_BYTES];
+    static uint8_t double_key[LIT_BYTES];
+    val_ref integer = lit("9007199254740993");
+    val_ref promoted = lit("9007199254740992.0");
+    uint32_t integer_len = lit_key_in(VAL_CMP_SPARQL_VALUE, &integer, integer_key, sizeof integer_key);
+    uint32_t double_len = lit_key_in(VAL_CMP_SPARQL_VALUE, &promoted, double_key, sizeof double_key);
+    CN_CHECK(lit_bytes_order(integer_key, integer_len, double_key, double_len) == 1);
     // ORDER BY: unbound, blank nodes, IRIs, then literals.
     static const char *const texts[] = {"unbound", "bn(1)",        "i'a'",    "false",        "1",
                                         "d1.0",    "1.5",          "date(0)", "dt(0,0,0)",    "ldt(0,0)",

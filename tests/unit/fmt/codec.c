@@ -79,7 +79,7 @@ CODEC_CASE(inner_cell, struct fmt_inner_cell, {.key = {pattern, 0}, .summary = {
 CODEC_CASE(leaf_cell, struct fmt_leaf_cell, {{pattern, 0}, {pattern, 0}, false}, {{pattern, 3}, {pattern, 32}, true},
            {{pattern, 3}, {pattern, 33}, true},
            {{pattern, FMT_LEAF_KEY_MAX}, {pattern, FMT_INLINE_VALUE_MAX + 1}, false})
-CODEC_CASE(sm_leaf_hdr, struct fmt_sm_leaf_hdr, {0, 0}, {UINT32_MAX, 32255})
+CODEC_CASE(sm_leaf_hdr, struct fmt_sm_leaf_hdr, {0, 0}, {FMT_SM_LEAF_PAGES, FMT_SM_LEAF_PAGES - 1})
 CODEC_CASE(sm_index_entry, struct fmt_sm_index_entry, {{0, 0}, 0}, {{big, UINT64_MAX}, FMT_SM_LEAF_PAGES})
 CODEC_CASE(summary, struct fmt_summary, {.kind = FMT_SUMMARY_NONE},
            {.min = (uint64_t)INT64_MIN, .max = INT64_MAX, .type_mask = FMT_CLASS_INTEGER, .kind = FMT_SUMMARY_INT},
@@ -692,11 +692,23 @@ CN_TEST(u_fmt_codec_rules)
     CN_CHECK(decode_fails(sm_leaf_hdr_decode, sm_leaf, sizeof sm_leaf));
     CN_CHECK(!decode_fails(sm_leaf_hdr_decode, zero, FMT_SM_LEAF_HDR_BYTES));
 
-    // A free hint above a leaf's page count.
-    uint8_t index_entry[FMT_SM_INDEX_ENTRY_BYTES] = {0};
-    index_entry[16] = (FMT_SM_LEAF_PAGES + 1) & 0xFF;
-    index_entry[17] = (FMT_SM_LEAF_PAGES + 1) >> 8;
-    CN_CHECK(decode_fails(sm_index_entry_decode, index_entry, sizeof index_entry));
-    struct fmt_sm_index_entry over = {.free_hint = FMT_SM_LEAF_PAGES + 1};
-    CN_CHECK(!fmt_sm_index_entry_encode(&over, &out) && out.p == bytes);
+    // Counts above a leaf's page count, and a free hint without a child.
+    static const struct fmt_sm_leaf_hdr bad_leaves[] = {{FMT_SM_LEAF_PAGES + 1, 0}, {0, FMT_SM_LEAF_PAGES + 1}};
+    for (uint32_t i = 0; i < 2; i++) {
+        uint8_t raw[FMT_SM_LEAF_HDR_BYTES] = {0};
+        base_wcursor fields = {raw, raw + sizeof raw};
+        CN_CHECK(base_wr_u32le(&fields, bad_leaves[i].free_count) && base_wr_u32le(&fields, bad_leaves[i].first_free));
+        CN_CHECK(decode_fails(sm_leaf_hdr_decode, raw, sizeof raw));
+        CN_CHECK(!fmt_sm_leaf_hdr_encode(&bad_leaves[i], &out) && out.p == bytes);
+    }
+    static const struct fmt_sm_index_entry bad_entries[] = {{{7, 1}, FMT_SM_LEAF_PAGES + 1}, {{0, 0}, 1}};
+    for (uint32_t i = 0; i < 2; i++) {
+        uint8_t raw[FMT_SM_INDEX_ENTRY_BYTES] = {0};
+        base_wcursor fields = {raw, raw + sizeof raw};
+        CN_CHECK(base_wr_u64le(&fields, bad_entries[i].child.page_id) &&
+                 base_wr_u64le(&fields, bad_entries[i].child.write_gen) &&
+                 base_wr_u16le(&fields, bad_entries[i].free_hint));
+        CN_CHECK(decode_fails(sm_index_entry_decode, raw, sizeof raw));
+        CN_CHECK(!fmt_sm_index_entry_encode(&bad_entries[i], &out) && out.p == bytes);
+    }
 }
