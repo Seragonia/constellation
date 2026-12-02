@@ -1,0 +1,84 @@
+/* The command-line program's parts that need no engine: options, statement ends, and output text. */
+#ifndef CN_CLI_H
+#define CN_CLI_H
+
+#include <stdint.h>
+
+#include "constellation.h"
+
+/* Buffered output with a sticky status: after a failed flush nothing more is written. */
+struct cli_out {
+    uint8_t *buf;
+    uint32_t cap, len;
+    cn_status (*flush)(void *ctx, const uint8_t *bytes, uint32_t n);
+    void *ctx;
+    cn_status status;
+};
+void cli_out_bytes(struct cli_out *out, const void *bytes, uint64_t n);
+cn_status cli_out_flush(struct cli_out *out);
+
+/* UTF-8 text with every C0 and C1 control, DEL, bidirectional and zero-width control shown as \u{XX}, and a byte that
+ * is not well-formed UTF-8 as \x{XX}: for a terminal. */
+void cli_out_terminal(struct cli_out *out, const uint8_t *text, uint64_t n);
+/* One CSV or TSV field (RFC 4180 quoting); null is an empty unquoted field, an empty string "". */
+void cli_out_csv(struct cli_out *out, const uint8_t *text, uint64_t n, uint8_t delimiter, bool null);
+/* A JSON string with its quotes; ill-formed UTF-8 becomes U+FFFD. */
+void cli_out_json_string(struct cli_out *out, const uint8_t *text, uint64_t n);
+
+/* Statement ends. ';' outside strings, names and comments for openCypher, GQL and SQL/PGQ; a blank line outside a
+ * triple-quoted string for Gremlin, GraphQL and SPARQL, where ';' is inside one request. */
+struct cli_split {
+    uint32_t lang;
+    uint8_t state;
+    uint8_t quote;
+    uint8_t run;  /* quote characters seen in a row, for triple quotes */
+    uint8_t prev; /* the character before, for two-character comment marks */
+    bool line_text;
+    bool statement_text;
+    bool after_backslash;
+};
+void cli_split_init(struct cli_split *split, uint32_t lang);
+/* Scans bytes[0, len) continuing the statement so far. Returns true at a statement end, with *body the bytes of this
+ * call that belong to the statement and *used the bytes consumed (the terminator included); false with both len when
+ * the statement goes on. A statement holding only blanks and comments is reported like any other. */
+bool cli_split_scan(struct cli_split *split, const uint8_t *bytes, uint64_t len, uint64_t *body, uint64_t *used);
+/* At the end of input: true when text is pending, which is the last statement. */
+bool cli_split_pending(const struct cli_split *split);
+
+enum : uint32_t { CLI_FORMAT_TABLE = 1, CLI_FORMAT_CSV, CLI_FORMAT_TSV, CLI_FORMAT_JSON, CLI_FORMAT_JSONL };
+enum : uint32_t { CLI_REPEAT_PARAM = 1, CLI_REPEAT_ALLOW_READ, CLI_REPEAT_ALLOW_WRITE, CLI_REPEAT_TEMPLATE };
+
+struct cli_options {
+    const char *db;
+    const char *statement;
+    const char *file;
+    const char *output;
+    const char *temp_dir;
+    uint64_t memory;     /* 0: 1/4 of RAM */
+    uint64_t temp_limit; /* 0: the disk */
+    uint64_t accept_log_loss_block;
+    uint32_t threads;
+    uint32_t scope; /* CN_LIMIT_* */
+    uint32_t open_flags;
+    uint32_t lang;
+    uint32_t format; /* 0: table on a terminal, jsonl otherwise */
+    uint32_t file_access;
+    uint32_t busy_timeout_ms;
+    uint32_t statement_flags; /* CN_EXPLAIN, CN_PROFILE */
+    uint32_t conn_restrict;   /* CN_CONN_* */
+    bool continue_on_error, escape_controls, no_history, json_typed, version, help;
+};
+
+/* Parses argv[1..argc). repeat, when set, is called for each repeatable option in order with its value. CN_OK, or
+ * CN_ERR_ARGUMENT with *message a static sentence and *bad the argument it is about (exit code 2). */
+cn_status cli_args_parse(uint32_t argc, const char *const *argv, struct cli_options *out,
+                         void (*repeat)(void *ctx, uint32_t kind, const char *value), void *ctx, const char **message,
+                         const char **bad);
+/* A size with an optional k, m, g or t suffix (powers of 1,024), at least 1. */
+bool cli_size_parse(const char *text, uint64_t *out);
+/* A language name to CN_LANG_*, 0 when unknown. */
+uint32_t cli_lang_parse(const char *name);
+/* name=type:value: the name, the CN_TYPE_* the engine parses the value as, and the value. */
+bool cli_param_parse(const char *text, const char **name, uint32_t *name_len, uint32_t *type, const char **value);
+
+#endif

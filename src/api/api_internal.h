@@ -1,0 +1,122 @@
+/* Private to api/: the runtime, the handle table and the objects behind the public handles. */
+#ifndef CN_API_INTERNAL_H
+#define CN_API_INTERNAL_H
+
+#include "api_engine.h"
+#include "base.h"
+#include "constellation.h"
+#include "mem.h"
+#include "os.h"
+#include "sch.h"
+
+/* Handle value: slot index (bits 0-19), kind (20-23), generation (24-63). */
+enum : uint32_t { API_SLOT_BITS = 20, API_KIND_BITS = 4, API_SLOTS_MAX = (1u << API_SLOT_BITS) - 1 };
+enum : uint64_t { API_GEN_MAX = (1ull << 40) - 1, API_CLOSING = 1, API_REF = 2, API_REFS = ((1ull << 23) - 1) << 1 };
+#define API_HANDLE(slot, kind, gen) ((uint64_t)(slot) | (uint64_t)(kind) << API_SLOT_BITS | (gen) << 24)
+
+/* State word of a slot: generation (bits 24-63), references (1-23), closing (bit 0). A free slot has no reference. */
+struct api_slot {
+    _Atomic uint64_t state;
+    void *object;
+    uint32_t parent; /* slot index of the parent, or UINT32_MAX */
+    uint32_t next_free;
+    uint8_t kind;
+    uint8_t pad[7];
+};
+static_assert(sizeof(struct api_slot) == 32);
+
+enum : uint32_t { API_SLOTS_PER_PAGE = MEM_SLAB_BYTES / sizeof(struct api_slot), API_PAGES_MAX = 512 };
+
+/* The open options after defaults; also what a later open must match. */
+struct api_open {
+    const char *path; /* null for an in-memory database */
+    uint64_t path_len;
+    cn_open_options options; /* busy_timeout_ms resolved, memory_limit and threads resolved */
+};
+
+struct api_db {
+    struct api_engine *engine;
+    uint32_t busy_timeout_ms;
+    uint32_t file_access;
+    struct cn_recovery_info recovery;
+};
+
+/* cancel: call_seq << 2 | running << 1 | cancelled. */
+enum : uint32_t { API_CANCELLED = 1, API_RUNNING = 2, API_SEQ_SHIFT = 2 };
+struct api_conn {
+    _Atomic uint32_t cancel;
+    _Atomic uint32_t busy;
+    _Atomic uint32_t state; /* CN_PROGRESS_* */
+    _Atomic uint32_t restrict_mode;
+    uint32_t db_slot;
+    uint32_t interrupt_ms;
+    cn_poll_fn poll;
+    void *poll_ctx;
+    _Atomic uint64_t call_start_ns;
+};
+
+struct api_runtime {
+    mem_runtime *mem;
+    struct sch *sch;
+    uint32_t pid;
+    uint32_t threads;
+    uint32_t scope;
+    uint32_t db_count;
+    uint64_t limit;
+    os_mutex lock; /* the free list and the object pools */
+    struct api_slot *pages[API_PAGES_MAX];
+    uint32_t page_count;
+    uint32_t slot_count;
+    uint32_t free_head, free_tail; /* oldest freed first; UINT32_MAX when empty */
+    uint64_t gen_max;              /* highest generation issued */
+    mem_pool dbs, conns;
+};
+
+/* The highest generation any runtime of this process issued; the next table starts above it. */
+extern uint64_t api_gen_floor;
+
+/* Nonzero while the calling thread runs a host callback (provider, allocator, poll): every entry point refuses. */
+extern thread_local uint32_t api_t_callback_depth;
+
+/* Every entry point but cn_open: CN_ERR_MISUSE on a worker or inside a callback, CN_ERR_FORKED in a child,
+ * CN_ERR_HANDLE_CLOSED with no runtime. On CN_OK the caller must call api_leave. */
+[[nodiscard]] cn_status api_enter(struct api_runtime **out);
+void api_leave(void);
+
+/* Takes a reference on a live, not closing handle of kind; *object set. CN_ERR_HANDLE_CLOSED otherwise. */
+[[nodiscard]] cn_status api_acquire(struct api_runtime *runtime, uint64_t handle, uint8_t kind, void **object);
+/* Drops one reference of the slot; the last one destroys the object and frees the slot. */
+void api_release(struct api_runtime *runtime, uint32_t slot);
+static inline uint32_t api_slot_of(uint64_t handle)
+{
+    return (uint32_t)(handle & API_SLOTS_MAX);
+}
+/* A new handle with one reference, holding one on parent (UINT32_MAX: none); CN_ERR_BUSY when the table is full. */
+[[nodiscard]] cn_status api_handle_new(struct api_runtime *runtime, uint8_t kind, void *object, uint32_t parent,
+                                       uint64_t *out);
+/* Idempotent close: the first call sets closing, runs on_close and drops the owner's reference. */
+cn_status api_handle_close(uint64_t handle, uint8_t kind, void (*on_close)(struct api_runtime *runtime, void *object));
+struct api_slot *api_slot_at(struct api_runtime *runtime, uint32_t slot);
+
+cn_status api_table_init(struct api_runtime *runtime, uint64_t gen_floor);
+void api_table_deinit(struct api_runtime *runtime);
+/* Bytes of the table and the object pools at an arena of arena_slabs, for mem's fixed tables. */
+uint64_t api_table_bytes(uint32_t arena_slabs);
+uint32_t api_connections_max(uint32_t arena_slabs);
+
+/* Per-kind destruction, run by the thread that drops the last reference. */
+void api_db_destroy(struct api_runtime *runtime, struct api_db *database);
+void api_conn_destroy(struct api_runtime *runtime, struct api_conn *conn);
+
+/* A call on a connection: CN_ERR_BUSY_CONNECTION while another runs; publishes a new call_seq with the cancel bit
+ * clear. api_call_end clears the running bit, so a late cn_cancel reaches nothing. */
+[[nodiscard]] cn_status api_call_begin(struct api_conn *conn);
+void api_call_end(struct api_conn *conn);
+
+/* Copies an engine error into caller memory (null: dropped) and returns its code. */
+cn_status api_error_out(cn_error *out, const struct base_error *error);
+
+/* Output struct: zeroes the caller's struct_size bytes; CN_ERR_ARGUMENT for a null out or a size below 4. */
+[[nodiscard]] cn_status api_out_begin(void *out, uint32_t *struct_size);
+
+#endif

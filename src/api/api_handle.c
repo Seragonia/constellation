@@ -1,0 +1,197 @@
+#include "api_internal.h"
+
+static uint64_t api_state_gen(uint64_t state)
+{
+    return state >> 24;
+}
+
+static uint64_t api_handle_gen(uint64_t handle)
+{
+    return handle >> 24;
+}
+
+struct api_slot *api_slot_at(struct api_runtime *runtime, uint32_t slot)
+{
+    return &runtime->pages[slot / API_SLOTS_PER_PAGE][slot % API_SLOTS_PER_PAGE];
+}
+
+uint32_t api_connections_max(uint32_t arena_slabs)
+{
+    uint32_t mib = arena_slabs / (1u << 20 >> 16);
+    return mib < 4 ? 4 : mib > 1024 ? 1024 : mib;
+}
+
+/* A statement needs at least MEM_STATEMENT_MIN_SLABS, so the arena bounds statements_max from above. */
+static uint32_t api_slots_for(uint32_t arena_slabs, uint32_t statements_max)
+{
+    uint64_t slots = api_connections_max(arena_slabs) + (uint64_t)statements_max * (3 + 3 * CN_CREDIT_BATCHES_MAX) + 64;
+    return slots > API_SLOTS_MAX ? API_SLOTS_MAX : (uint32_t)slots;
+}
+
+enum : uint32_t { API_DBS_MAX = 64, API_OBJECT_STRIDE = 256 };
+
+static uint64_t api_pool_bytes(uint32_t count)
+{
+    uint32_t per_slab = MEM_SLAB_BYTES / API_OBJECT_STRIDE;
+    return (uint64_t)((count + per_slab - 1) / per_slab) * MEM_SLAB_BYTES;
+}
+
+uint64_t api_table_bytes(uint32_t arena_slabs)
+{
+    uint32_t slots = api_slots_for(arena_slabs, arena_slabs / MEM_STATEMENT_MIN_SLABS);
+    uint64_t pages = (slots + API_SLOTS_PER_PAGE - 1) / API_SLOTS_PER_PAGE;
+    return pages * MEM_SLAB_BYTES + api_pool_bytes(API_DBS_MAX) + api_pool_bytes(api_connections_max(arena_slabs));
+}
+
+static void api_free_push(struct api_runtime *runtime, uint32_t slot)
+{
+    api_slot_at(runtime, slot)->next_free = UINT32_MAX;
+    if (runtime->free_tail == UINT32_MAX)
+        runtime->free_head = slot;
+    else
+        api_slot_at(runtime, runtime->free_tail)->next_free = slot;
+    runtime->free_tail = slot;
+}
+
+cn_status api_table_init(struct api_runtime *runtime, uint64_t gen_floor)
+{
+    struct mem_stats stats;
+    mem_stats_read(runtime->mem, &stats);
+    uint32_t arena_slabs = (uint32_t)(stats.arena_bytes / MEM_SLAB_BYTES);
+    runtime->slot_count = api_slots_for(arena_slabs, mem_statements_max(runtime->mem));
+    runtime->page_count = (runtime->slot_count + API_SLOTS_PER_PAGE - 1) / API_SLOTS_PER_PAGE;
+    runtime->free_head = runtime->free_tail = UINT32_MAX;
+    runtime->gen_max = gen_floor;
+    for (uint32_t page = 0; page < runtime->page_count; page++) {
+        mem_slab slab;
+        cn_status status = mem_slab_get(runtime->mem, MEM_ACC_FIXED, &slab);
+        if (status != CN_OK) {
+            runtime->page_count = page;
+            api_table_deinit(runtime);
+            return status;
+        }
+        runtime->pages[page] = slab.ptr;
+    }
+    for (uint32_t slot = 0; slot < runtime->slot_count; slot++) {
+        struct api_slot *entry = api_slot_at(runtime, slot);
+        *entry = (struct api_slot){.parent = UINT32_MAX};
+        atomic_init(&entry->state, gen_floor << 24);
+        api_free_push(runtime, slot);
+    }
+    cn_status status = mem_pool_init(runtime->mem, MEM_ACC_FIXED, API_OBJECT_STRIDE, API_DBS_MAX, &runtime->dbs);
+    if (status == CN_OK) {
+        status = mem_pool_init(runtime->mem, MEM_ACC_FIXED, API_OBJECT_STRIDE, api_connections_max(arena_slabs),
+                               &runtime->conns);
+        if (status != CN_OK) mem_pool_deinit(&runtime->dbs);
+    }
+    if (status != CN_OK) api_table_deinit(runtime);
+    return status;
+}
+
+void api_table_deinit(struct api_runtime *runtime)
+{
+    for (uint32_t page = 0; page < runtime->page_count; page++)
+        mem_slab_put(runtime->mem, MEM_ACC_FIXED, (mem_slab){runtime->pages[page]});
+    runtime->page_count = 0;
+}
+
+cn_status api_handle_new(struct api_runtime *runtime, uint8_t kind, void *object, uint32_t parent, uint64_t *out)
+{
+    *out = 0;
+    os_mutex_lock(&runtime->lock);
+    uint32_t slot = runtime->free_head;
+    if (slot == UINT32_MAX) {
+        os_mutex_unlock(&runtime->lock);
+        return CN_ERR_BUSY;
+    }
+    struct api_slot *entry = api_slot_at(runtime, slot);
+    runtime->free_head = entry->next_free;
+    if (runtime->free_head == UINT32_MAX) runtime->free_tail = UINT32_MAX;
+    uint64_t gen = api_state_gen(atomic_load_explicit(&entry->state, memory_order_relaxed)) + 1;
+    if (gen > runtime->gen_max) runtime->gen_max = gen;
+    os_mutex_unlock(&runtime->lock);
+
+    if (parent != UINT32_MAX)
+        atomic_fetch_add_explicit(&api_slot_at(runtime, parent)->state, API_REF, memory_order_relaxed);
+    entry->object = object;
+    entry->kind = kind;
+    entry->parent = parent;
+    atomic_store_explicit(&entry->state, gen << 24 | API_REF, memory_order_release);
+    *out = API_HANDLE(slot, kind, gen);
+    return CN_OK;
+}
+
+cn_status api_acquire(struct api_runtime *runtime, uint64_t handle, uint8_t kind, void **object)
+{
+    *object = nullptr;
+    uint32_t slot = api_slot_of(handle);
+    if (slot >= runtime->slot_count || (handle >> API_SLOT_BITS & 15) != kind) return CN_ERR_HANDLE_CLOSED;
+    struct api_slot *entry = api_slot_at(runtime, slot);
+    uint64_t state = atomic_load_explicit(&entry->state, memory_order_acquire);
+    do {
+        if (api_state_gen(state) != api_handle_gen(handle) || (state & API_CLOSING) || (state & API_REFS) == 0)
+            return CN_ERR_HANDLE_CLOSED;
+    } while (!atomic_compare_exchange_weak_explicit(&entry->state, &state, state + API_REF, memory_order_acquire,
+                                                    memory_order_acquire));
+    // The kind is part of the handle value, so a matching generation also matches the kind.
+    *object = entry->object;
+    return CN_OK;
+}
+
+static void api_destroy(struct api_runtime *runtime, uint8_t kind, void *object)
+{
+    switch (kind) {
+    case CN_KIND_DB: api_db_destroy(runtime, object); break;
+    case CN_KIND_CONN: api_conn_destroy(runtime, object); break;
+    default: CN_ASSERT(false);
+    }
+}
+
+void api_release(struct api_runtime *runtime, uint32_t slot)
+{
+    while (slot != UINT32_MAX) {
+        struct api_slot *entry = api_slot_at(runtime, slot);
+        uint64_t before = atomic_fetch_sub_explicit(&entry->state, API_REF, memory_order_acq_rel);
+        CN_ASSERT((before & API_REFS) != 0);
+        if ((before & API_REFS) != API_REF) return;
+        // Last reference: nobody else can reach the object; free it, then the slot, then let go of the parent.
+        uint32_t parent = entry->parent;
+        api_destroy(runtime, entry->kind, entry->object);
+        uint64_t gen = api_state_gen(before);
+        os_mutex_lock(&runtime->lock);
+        atomic_store_explicit(&entry->state, gen << 24, memory_order_release);
+        entry->object = nullptr;
+        if (gen < API_GEN_MAX) api_free_push(runtime, slot); // a slot at the last generation is retired
+        os_mutex_unlock(&runtime->lock);
+        slot = parent;
+    }
+}
+
+cn_status api_handle_close(uint64_t handle, uint8_t kind, void (*on_close)(struct api_runtime *runtime, void *object))
+{
+    struct api_runtime *runtime = nullptr;
+    CN_TRY(api_enter(&runtime));
+    void *object = nullptr;
+    cn_status status = api_acquire(runtime, handle, kind, &object);
+    if (status != CN_OK) {
+        // Closing again, or a handle this table issued and already freed, is the idempotent success.
+        uint32_t slot = api_slot_of(handle);
+        if (slot < runtime->slot_count && (handle >> API_SLOT_BITS & 15) == kind && api_handle_gen(handle) != 0) {
+            uint64_t state = atomic_load_explicit(&api_slot_at(runtime, slot)->state, memory_order_acquire);
+            if (api_handle_gen(handle) < api_state_gen(state) ||
+                (api_handle_gen(handle) == api_state_gen(state) && ((state & API_CLOSING) || !(state & API_REFS))))
+                status = CN_OK;
+        }
+        api_leave();
+        return status;
+    }
+    struct api_slot *entry = api_slot_at(runtime, api_slot_of(handle));
+    uint64_t prior = atomic_fetch_or_explicit(&entry->state, API_CLOSING, memory_order_acq_rel);
+    if (!(prior & API_CLOSING)) {
+        if (on_close != nullptr) on_close(runtime, object);
+        api_release(runtime, api_slot_of(handle));
+    }
+    api_release(runtime, api_slot_of(handle));
+    api_leave();
+    return CN_OK;
+}
