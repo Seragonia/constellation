@@ -108,7 +108,7 @@ static cn_status buf_fix_at(buf_pool *pool, uint8_t file, bool leased, uint32_t 
             break;
         }
         frame = buf_lookup(pool, bucket, file, expect.page_id);
-        cn_status lost = buf_miss_status(slot);
+        cn_status lost = buf_miss_status(slot, expect.page_id);
         if (frame != nullptr) {
             uint32_t state = atomic_load_explicit(&frame->state, memory_order_acquire);
             if ((state & BUF_LOST) != 0 || (buf_residency(state) == BUF_DOOMED && lost != CN_OK)) {
@@ -442,13 +442,12 @@ void buf_prefetch(buf_pool *pool, uint8_t file, const fmt_pref *prefs, uint32_t 
 {
     CN_ASSERT(n <= BUF_PREFETCH_MAX);
     const struct buf_slot *slot = buf_slot_of(pool, file);
-    if (buf_miss_status(slot) != CN_OK) return;
     struct buf_request *batch[BUF_PREFETCH_MAX];
     uint32_t count = 0;
     uint64_t room = buf_read_ahead_room(pool);
     for (uint32_t i = 0; i < n && count < room; i++) {
         uint64_t offset = 0;
-        if (!buf_offset(prefs[i].page_id, &offset)) continue;
+        if (!buf_offset(prefs[i].page_id, &offset) || buf_miss_status(slot, prefs[i].page_id) != CN_OK) continue;
         uint32_t bucket = buf_bucket(pool, file, prefs[i].page_id);
         os_mutex *stripe = buf_stripe(pool, bucket);
         os_mutex_lock(stripe);
@@ -464,7 +463,7 @@ void buf_prefetch(buf_pool *pool, uint8_t file, const fmt_pref *prefs, uint32_t 
         os_mutex_lock(stripe);
         resident = buf_lookup(pool, bucket, file, prefs[i].page_id) != nullptr;
         // Rechecked under the stripe: a lost page evicted since the entry leaves only a stale image on disk.
-        bool gone = !resident && buf_miss_status(slot) != CN_OK;
+        bool gone = !resident && buf_miss_status(slot, prefs[i].page_id) != CN_OK;
         if (!resident && !gone) {
             buf_expect(frame, file, prefs[i].page_id, prefs[i], 0, 0);
             buf_link(pool, bucket, frame);
@@ -473,7 +472,6 @@ void buf_prefetch(buf_pool *pool, uint8_t file, const fmt_pref *prefs, uint32_t 
         if (resident || gone) {
             buf_frame_free(pool, frame);
             atomic_store_explicit(&req->io.done, 1, memory_order_release);
-            if (gone) break;
             continue;
         }
         buf_read_prepare(pool, req, frame);

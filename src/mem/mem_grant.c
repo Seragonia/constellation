@@ -27,11 +27,17 @@ static uint32_t mem_background_floor(const mem_runtime *runtime)
     return mem_saturating_sub(MEM_BACKGROUND_MIN_SLABS, runtime->background_granted);
 }
 
+/* The part of the transaction floor that transaction accounts do not hold stays free for the next one. */
+static uint32_t mem_txn_floor(const mem_runtime *runtime)
+{
+    return mem_saturating_sub(MEM_TXN_SLABS, runtime->txn_granted);
+}
+
 /* Free slabs an admission may take. While statements wait, a background task takes only the floor, which is why it
  * never waits behind them for it. */
 static uint32_t mem_admit_available(const mem_runtime *runtime, bool background)
 {
-    uint32_t free = mem_free_slabs(runtime);
+    uint32_t free = mem_saturating_sub(mem_free_slabs(runtime), mem_txn_floor(runtime));
     if (!background) return mem_saturating_sub(free, mem_background_floor(runtime));
     if (runtime->queue_head[MEM_LANE_STATEMENT] != nullptr) return mem_min(free, mem_background_floor(runtime));
     return free;
@@ -43,12 +49,13 @@ static uint32_t mem_grow_available(const mem_runtime *runtime)
     if (mem_anyone_waits(runtime)) return 0;
     uint32_t kept = mem_saturating_sub(MEM_ADMISSION_FLOOR_SLABS, runtime->admitted_total);
     if (kept < mem_background_floor(runtime)) kept = mem_background_floor(runtime);
-    return mem_saturating_sub(mem_free_slabs(runtime), kept);
+    return mem_saturating_sub(mem_free_slabs(runtime), kept + mem_txn_floor(runtime));
 }
 
 static bool mem_is_admitted(const struct mem_account_entry *entry)
 {
-    return entry->state == MEM_ACCOUNT_ADMITTED || entry->state == MEM_ACCOUNT_BACKGROUND;
+    return entry->state == MEM_ACCOUNT_ADMITTED || entry->state == MEM_ACCOUNT_BACKGROUND ||
+           entry->state == MEM_ACCOUNT_TXN;
 }
 
 /* The runtime's totals for a grant that changed by added and removed slabs. */
@@ -59,6 +66,7 @@ static void mem_grant_count(mem_runtime *runtime, const struct mem_account_entry
     if (mem_is_admitted(entry)) runtime->admitted_total = runtime->admitted_total + added - removed;
     if (entry->state == MEM_ACCOUNT_BACKGROUND)
         runtime->background_granted = runtime->background_granted + added - removed;
+    if (entry->state == MEM_ACCOUNT_TXN) runtime->txn_granted = runtime->txn_granted + added - removed;
 }
 
 static void mem_grant_change(mem_runtime *runtime, struct mem_account_entry *entry, uint32_t added, uint32_t removed)
@@ -176,7 +184,7 @@ bool mem_grant_grow(mem_runtime *runtime, mem_account account, uint32_t extra_sl
     struct mem_account_entry *entry = mem_account_entry(runtime, account);
     uint32_t granted = mem_word_granted(atomic_load_explicit(&entry->grant_used, memory_order_relaxed));
     // An account asked to shrink does not grow.
-    bool grown = entry->state != MEM_ACCOUNT_FIXED &&
+    bool grown = entry->state != MEM_ACCOUNT_FIXED && entry->state != MEM_ACCOUNT_TXN &&
                  atomic_load_explicit(&entry->shrink_wanted, memory_order_relaxed) == 0 &&
                  extra_slabs <= mem_grow_available(runtime) &&
                  (account != MEM_ACC_PLANCACHE || extra_slabs <= runtime->plancache_max - granted);
@@ -263,7 +271,8 @@ static uint64_t mem_releasable(const mem_runtime *runtime, bool background)
         mem_saturating_sub(mem_word_granted(atomic_load_explicit(&cache->grant_used, memory_order_relaxed)),
                            cache->floor);
     if (!background) releasable -= releasable < MEM_BACKGROUND_MIN_SLABS ? releasable : MEM_BACKGROUND_MIN_SLABS;
-    return releasable;
+    // Slabs the transaction floor holds or gets back go to transactions only.
+    return releasable > MEM_TXN_SLABS ? releasable - MEM_TXN_SLABS : 0;
 }
 
 /* Serves the head of a lane now, or returns CN_WAIT after asking holders for the missing slabs. Sets *gave_back when
@@ -326,12 +335,18 @@ cn_status mem_admit(mem_runtime *runtime, uint32_t min_slabs, uint32_t want_slab
     *out = 0;
     bool background = (flags & MEM_ADMIT_BACKGROUND) != 0;
     os_mutex_lock(&runtime->budget_lock);
-    uint32_t ceiling = runtime->admit_ceiling - (background ? 0 : MEM_BACKGROUND_MIN_SLABS);
+    bool txn = (flags & MEM_ADMIT_TXN) != 0;
+    uint32_t ceiling = runtime->admit_ceiling - (background ? 0 : MEM_BACKGROUND_MIN_SLABS) - MEM_TXN_SLABS;
     cn_status status = CN_WAIT;
     bool gave_back = false;
-    if (min_slabs == 0 || min_slabs > want_slabs || (flags & ~MEM_ADMIT_BACKGROUND) != 0 ||
-        (background && min_slabs > MEM_BACKGROUND_MIN_SLABS) || (queue->queued && queue->background != background)) {
+    if (min_slabs == 0 || min_slabs > want_slabs || (flags & ~(MEM_ADMIT_BACKGROUND | MEM_ADMIT_TXN)) != 0 ||
+        (background && (txn || min_slabs > MEM_BACKGROUND_MIN_SLABS)) || (txn && want_slabs > MEM_TXN_SLABS) ||
+        (queue->queued && queue->background != background)) {
         status = CN_ERR_ARGUMENT;
+    } else if (txn && min_slabs <= mem_txn_floor(runtime)) {
+        // The floor no other grant takes: one transaction account is always grantable, ahead of any queue.
+        status =
+            mem_account_take(runtime, min_slabs, mem_min(want_slabs, mem_txn_floor(runtime)), MEM_ACCOUNT_TXN, out);
     } else if (min_slabs > ceiling) {
         status = CN_ERR_MEMORY_LIMIT;
     } else if (!queue->queued && runtime->closed_head == 0) {

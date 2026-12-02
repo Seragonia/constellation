@@ -8,6 +8,12 @@ from pathlib import Path
 
 ARCHITECTURE_DIR = Path(__file__).resolve().parent.parent / "docs" / "architecture"
 CN_TEST = re.compile(r"CN_TEST\(([a-z0-9_]+)\)")
+# Java and Python tests carry their ids as CN_TEST markers in comments.
+TEST_MARKERS = {
+    ".c": CN_TEST,
+    ".java": re.compile(r"(?://|/\*|^\s*\*).*?CN_TEST\(([a-z0-9_]+)\)"),
+    ".py": re.compile(r"#.*?CN_TEST\(([a-z0-9_]+)\)"),
+}
 RECORD_ONLY = frozenset(f"R{number}" for number in range(47, 52))
 REQUIREMENT_ID = re.compile(r"R\d+")
 TEST_ID = re.compile(r"`([ufzsxbcm]_[a-z0-9_]+)`")
@@ -104,12 +110,18 @@ def named_problems(architecture_dir, owners):
     return problems
 
 
+def test_files(tests_dir):
+    """Return (path, marker pattern) for each test source, in path order."""
+    paths = (path for suffix in TEST_MARKERS for path in tests_dir.rglob(f"*{suffix}"))
+    return [(path, TEST_MARKERS[path.suffix]) for path in sorted(paths)]
+
+
 def code_problems(tests_dir, owners):
     problems = []
-    for path in sorted(tests_dir.rglob("*.c")):
+    for path, marker in test_files(tests_dir):
         text = path.read_text(encoding="utf-8")
         for number, line in enumerate(text.splitlines(), start=1):
-            for test_id in CN_TEST.findall(line):
+            for test_id in marker.findall(line):
                 if test_id not in owners:
                     problems.append(
                         f"{path.as_posix()}:{number}: {test_id} is not listed in the Tests section of registry.md"
@@ -120,9 +132,10 @@ def code_problems(tests_dir, owners):
 def defined_test_ids(tests_dir):
     """Return the ids tests define: CN_TEST names, fuzz target files (z_) and model files (m_)."""
     ids = set()
-    for path in tests_dir.rglob("*.c"):
-        ids.update(CN_TEST.findall(path.read_text(encoding="utf-8")))
-        if path.stem.startswith("z_"):
+    for path, marker in test_files(tests_dir):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            ids.update(marker.findall(line))
+        if path.suffix == ".c" and path.stem.startswith("z_"):
             ids.add(path.stem)
     ids.update(f"m_{path.stem}" for path in (tests_dir / "models").glob("*.c"))
     return ids
@@ -130,7 +143,7 @@ def defined_test_ids(tests_dir):
 
 # The module that runs each test-id word; a word missing here is reported, so no id goes unchecked.
 MODULES = "base os os_sim fmt mem sch buf tmp sm bt sort pc log txn ckpt val store plan exec opt lang alg fts vec io ld"
-MODULES += " api"
+MODULES += " api cli bindings"
 MODULE_OF = {m: m for m in MODULES.split()} | {
     "lob": "bt",
     "tree": "bt",
@@ -142,13 +155,18 @@ MODULE_OF = {m: m for m in MODULES.split()} | {
     "model": "store",
     "op": "exec",
     "path": "exec",
+    "job": "alg",
     "sparql": "lang",
+    "gremlin": "lang",
+    "graphql": "lang",
+    "cypher": "lang",
+    "opencypher": "lang",
+    "pgq": "lang",
     "bind": "lang",
     "search": "fts",
     "stats": "opt",
-    "py": "api",
-    "java": "api",
-    "cli": "api",
+    "py": "bindings",
+    "java": "bindings",
 }
 # Words whose tests run in harnesses outside tests/*.c.
 HARNESS_WORDS = {"reuse", "sec", "tgen", "bench"}

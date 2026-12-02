@@ -135,6 +135,36 @@ class TraceTest(unittest.TestCase):
             ],
         )
 
+    def test_java_and_python_ids_come_from_comment_markers(self):
+        architecture = self.directory / "docs" / "architecture"
+        architecture.mkdir(parents=True)
+        for name, text in {
+            "src/api/api.c": "",
+            "src/bindings/jni.c": "",
+            "src/cli/cli.c": "",
+            "src/lang/lang.c": "",
+            "tests/bindings/ConnTest.java": "// CN_TEST(u_java_open)\nclass ConnTest {}\n",
+            "tests/bindings/test_conn.py": "# CN_TEST(u_py_open)\nTEXT = 'CN_TEST(u_py_quoted)'\n",
+            "tests/unit/cli/shell.c": "CN_TEST(u_cli_history)\n",
+        }.items():
+            (self.directory / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.directory / name).write_text(text, encoding="utf-8")
+        listed = ["u_java_open", "u_py_open", "u_cli_history", "u_cli_missing", "u_gremlin_missing", "u_py_quoted"]
+        write_architecture(
+            architecture,
+            "| R1 | Engine | 00-overview.md | `u_java_open` |\n",
+            "| 20-c-api.md | " + ", ".join(f"`{test_id}`" for test_id in listed) + " |\n",
+            {"20-c-api.md": listed},
+        )
+        self.assertEqual(
+            trace.check(architecture),
+            [
+                "20-c-api.md:8: u_cli_missing is listed but no test defines it",
+                "20-c-api.md:9: u_gremlin_missing is listed but no test defines it",
+                "20-c-api.md:10: u_py_quoted is listed but no test defines it",
+            ],
+        )
+
     def test_missing_sections_fail_with_one_message(self):
         (self.directory / "registry.md").write_text("# Registry\n", encoding="utf-8")
         self.assertEqual(

@@ -21,6 +21,8 @@ enum : uint32_t {
 
 enum : uint32_t {
     BUF_FILES = 64,
+    /* Evicted lost temp pages a file lists by id before every miss of it fails. */
+    BUF_GONE_MAX = 64,
     BUF_STRIPES = 64,
     BUF_WORKERS_MAX = 256,
     BUF_GROUP_FRAMES = MEM_SLAB_BYTES / FMT_PAGE_SIZE,
@@ -84,11 +86,13 @@ struct buf_slot {
     _Atomic uint32_t halted;     /* the status write paths return once a write of the file failed */
     _Atomic uint32_t lost;       /* temp pages lost to a failed write and not yet dropped by their owner */
     _Atomic cn_status lost_with; /* the last such write's status */
-    _Atomic uint32_t lost_gone;  /* 1 once a lost page was evicted, until the file is discarded */
+    _Atomic uint32_t lost_gone;  /* 1 once a lost page was evicted with gone full, until the file is discarded */
+    _Atomic uint32_t gone_count; /* entries of gone in use */
     _Atomic uint32_t lease;      /* advanced when a discard starts, so a reference to an earlier binding fails */
     _Atomic uint64_t dirty;      /* the file's share of frames_dirty */
     _Atomic uint64_t written;    /* the file's share of pages_written since it was attached */
     uint32_t seed;
+    _Atomic uint64_t gone[BUF_GONE_MAX]; /* page id + 1 of each evicted lost page not yet detached, 0 when free */
     uint32_t reserve_groups[BUF_RESERVE_GROUPS]; /* first frames of a database's reserve slabs, under the clock lock */
 };
 
@@ -131,13 +135,14 @@ struct buf_pool {
     _Atomic uint64_t evictions;
     _Atomic uint64_t frames_resident;
     _Atomic uint64_t frames_dirty;
-    struct buf_slot slots[BUF_FILES];
+    struct buf_slot *slots; /* BUF_FILES entries, in a slab of their own */
     struct buf_request clean_reqs[BUF_BATCH];
     struct buf_request prefetch_reqs[BUF_PREFETCH_MAX];
     uint32_t *bucket_slabs[BUF_BUCKET_SLABS_MAX];
     struct buf_worker workers[BUF_WORKERS_MAX];
 };
 static_assert(sizeof(struct buf_pool) <= MEM_SLAB_BYTES);
+static_assert(sizeof(struct buf_slot) * BUF_FILES <= MEM_SLAB_BYTES);
 
 static inline buf_frame *buf_frame_at(const buf_pool *pool, uint32_t index)
 {
@@ -171,13 +176,16 @@ static inline cn_status buf_lost_status(const struct buf_slot *slot)
                : atomic_load_explicit(&slot->lost_with, memory_order_relaxed);
 }
 
-/* Once a lost page was evicted, the temp file's misses get the write's status too: that page must not be read back
- * from the stale bytes on disk. A lost page still linked answers its own fixes. */
-static inline cn_status buf_miss_status(const struct buf_slot *slot)
+/* A miss of an evicted lost page gets the write's status: the page must not be read back from the stale bytes on disk.
+ * Once more were evicted than gone holds, every miss of the file does. A lost page still linked answers its own fixes.
+ * Exact under the page's stripe, under which its eviction lists it. */
+static inline cn_status buf_miss_status(const struct buf_slot *slot, uint64_t page_id)
 {
-    return atomic_load_explicit(&slot->lost_gone, memory_order_acquire) == 0
-               ? CN_OK
-               : atomic_load_explicit(&slot->lost_with, memory_order_relaxed);
+    bool gone = atomic_load_explicit(&slot->lost_gone, memory_order_acquire) != 0;
+    if (!gone && atomic_load_explicit(&slot->gone_count, memory_order_acquire) != 0)
+        for (uint32_t i = 0; i < BUF_GONE_MAX && !gone; i++)
+            gone = atomic_load_explicit(&slot->gone[i], memory_order_acquire) == page_id + 1;
+    return gone ? atomic_load_explicit(&slot->lost_with, memory_order_relaxed) : CN_OK;
 }
 
 /* Space-map pages rank above tree pages; the caller holds a pin on a linked, settled frame, whose type is stable. */
@@ -208,8 +216,9 @@ void buf_frame_free(buf_pool *pool, buf_frame *frame);
  * list (BUF_LIST_CACHE for none); with may_clean, after cleaning batches until the hand passed every frame. Else
  * CN_ERR_NO_FRAME, or CN_ERR_IO_HALTED when only unwritable dirty frames block. */
 [[nodiscard]] cn_status buf_frame_take(buf_pool *pool, bool may_clean, uint32_t reserve, buf_frame **out);
-/* Last resort after buf_frame_take failed: a frame evicted from a lost temp page, which keeps its file's count of lost
- * pages up and fails its misses until buf_discard_file; or nullptr. */
+/* Last resort after buf_frame_take failed: a frame evicted from a lost temp page, whose misses then fail and which
+ * stays counted until it is detached, or with the file's list full fails every miss until buf_discard_file; or
+ * nullptr. */
 buf_frame *buf_frame_take_lost(buf_pool *pool);
 /* Replaces the residency bits, keeping the flags; release. */
 void buf_settle(buf_frame *frame, uint32_t residency);

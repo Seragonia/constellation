@@ -208,11 +208,19 @@ static void disk_full_body(void *arg, uint32_t, int *failed)
     CN_CHECK(buf_test_new(test, &run->db, 2, 1, &created) == CN_OK);
     if (created != nullptr) buf_unfix(pool, created, BUF_EXCLUSIVE);
     atomic_fetch_sub_explicit(&frame->pins, 1, memory_order_relaxed);
+    // The lost pages evicted for the database are listed, and a miss of one fails.
+    struct buf_slot *slot = &pool->slots[run->temp.slot];
+    CN_CHECK(atomic_load(&slot->gone_count) >= 1 && atomic_load(&slot->lost_gone) == 0);
+    for (uint32_t i = 0; i < BUF_GONE_MAX; i++) {
+        uint64_t entry = atomic_load(&slot->gone[i]);
+        if (entry != 0) CN_CHECK(buf_test_fix(test, &run->temp, entry - 1, 0, BUF_SHARED, &frame) == CN_ERR_DISK_FULL);
+    }
     os_sim_disk_limit(UINT64_MAX);
     CN_CHECK(buf_clean_step(pool, 0) == CN_OK && buf_pages_detach(pool, run->temp.slot, 1, id));
-    // A lost page evicted for the database keeps the file's misses and new pages failing until it is discarded.
-    CN_CHECK(buf_test_fix(test, &run->temp, 1, 0, BUF_SHARED, &frame) == CN_ERR_DISK_FULL);
-    CN_CHECK(buf_test_new(test, &run->temp, 1, 1, &frame) == CN_ERR_DISK_FULL);
+    // Once its lost pages are detached, the file spills again.
+    CN_CHECK(atomic_load(&slot->gone_count) == 0 && atomic_load(&slot->lost) == 0);
+    CN_CHECK(buf_test_new(test, &run->temp, 1, 1, &frame) == CN_OK);
+    if (frame != nullptr) buf_unfix(pool, frame, BUF_EXCLUSIVE);
     buf_discard_file(pool, run->temp.slot);
 }
 
@@ -246,5 +254,73 @@ CN_TEST(f_buf_temp_disk_full)
     CN_CHECK(buf_test_run(&run.test, 1, disk_full_again_body, &run));
     buf_test_file_close(&run.temp);
     buf_test_file_close(&run.db);
+    buf_test_stop(&run.test);
+}
+
+/* Takes one lost temp page's frame, as a database caller that finds no other frame would. */
+static void lost_evict(int *failed, buf_pool *pool)
+{
+    buf_frame *frame = buf_frame_take_lost(pool);
+    CN_CHECK(frame != nullptr);
+    if (frame != nullptr) buf_frame_free(pool, frame);
+}
+
+/* Evicted lost pages are listed: a listed page's miss fails, another page still reads, a detach frees its entries, and
+ * an eviction with the list full fails every miss of the file. */
+static void lost_list_body(void *arg, uint32_t, int *failed)
+{
+    struct fault_run *run = arg;
+    struct buf_test *test = &run->test;
+    buf_pool *pool = test->pool;
+    struct buf_slot *slot = &pool->slots[run->temp.slot];
+    buf_frame *frame = nullptr;
+    CN_CHECK(buf_test_put(test, &run->temp, 1, 0, 7) == CN_OK);
+    enum : uint32_t { LOST_PAGES = BUF_GONE_MAX + 2 };
+    for (uint64_t id = 2; id < 2 + LOST_PAGES; id++) {
+        CN_CHECK(buf_test_new(test, &run->temp, id, 1, &frame) == CN_OK);
+        if (frame != nullptr) buf_unfix(pool, frame, BUF_EXCLUSIVE);
+    }
+    os_sim_disk_limit(FMT_PAGE_SIZE);
+    for (uint32_t i = 0; i < 64 && buf_test_stats(test).frames_dirty != 0; i++)
+        CN_CHECK(buf_clean_step(pool, BUF_BATCH) == CN_OK && buf_clean_step(pool, 0) == CN_OK);
+    CN_CHECK(buf_test_stats(test).frames_dirty == 0 && atomic_load(&slot->lost) == LOST_PAGES);
+    for (uint32_t i = 0; i < BUF_GONE_MAX; i++) lost_evict(failed, pool);
+    CN_CHECK(atomic_load(&slot->gone_count) == BUF_GONE_MAX && atomic_load(&slot->lost_gone) == 0);
+    uint64_t listed = atomic_load(&slot->gone[0]) - 1;
+    CN_CHECK(buf_test_fix(test, &run->temp, listed, 0, BUF_SHARED, &frame) == CN_ERR_DISK_FULL);
+    CN_CHECK(buf_test_fix(test, &run->temp, 1, 0, BUF_SHARED, &frame) == CN_OK);
+    if (frame != nullptr) {
+        CN_CHECK(buf_data(frame)[BUF_TEST_FILL_AT] == 7);
+        buf_unfix(pool, frame, BUF_SHARED);
+    }
+    CN_CHECK(buf_test_evicts(pool, run->temp.slot, 1));
+    CN_CHECK(buf_test_new(test, &run->temp, 1000, 1, &frame) == CN_ERR_DISK_FULL);
+    // A detached page leaves the list and the count, and the next evicted page takes its entry.
+    CN_CHECK(buf_pages_detach(pool, run->temp.slot, listed, 1));
+    CN_CHECK(atomic_load(&slot->gone_count) == BUF_GONE_MAX - 1 && atomic_load(&slot->lost) == LOST_PAGES - 1);
+    lost_evict(failed, pool);
+    CN_CHECK(atomic_load(&slot->gone_count) == BUF_GONE_MAX && atomic_load(&slot->lost_gone) == 0);
+    CN_CHECK(buf_test_fix(test, &run->temp, 1, 0, BUF_SHARED, &frame) == CN_OK);
+    if (frame != nullptr) buf_unfix(pool, frame, BUF_SHARED);
+    CN_CHECK(buf_test_evicts(pool, run->temp.slot, 1));
+    // The 65th page evicted at once has no entry: every miss of the file fails until it is discarded.
+    lost_evict(failed, pool);
+    CN_CHECK(atomic_load(&slot->lost_gone) == 1);
+    CN_CHECK(buf_test_fix(test, &run->temp, 1, 0, BUF_SHARED, &frame) == CN_ERR_DISK_FULL);
+    os_sim_disk_limit(UINT64_MAX);
+    CN_CHECK(buf_pages_detach(pool, run->temp.slot, 2, LOST_PAGES));
+    CN_CHECK(atomic_load(&slot->gone_count) == 0 && atomic_load(&slot->lost) == 1);
+    CN_CHECK(buf_test_fix(test, &run->temp, 1, 0, BUF_SHARED, &frame) == CN_ERR_DISK_FULL);
+    buf_discard_file(pool, run->temp.slot);
+}
+
+CN_TEST(f_buf_temp_lost_list)
+{
+    static struct fault_run run;
+    os_sim_reset(12);
+    CN_CHECK(buf_test_start(&run.test, 1, 16ull << 20) == CN_OK);
+    CN_CHECK(buf_test_file_open(&run.test, &run.temp, "lost_list", true, BUF_TEST_SEED));
+    CN_CHECK(buf_test_run(&run.test, 1, lost_list_body, &run));
+    buf_test_file_close(&run.temp);
     buf_test_stop(&run.test);
 }

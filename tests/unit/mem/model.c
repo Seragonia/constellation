@@ -44,10 +44,16 @@ static uint32_t mem_model_floor(const mem_runtime *runtime)
                : MEM_BACKGROUND_MIN_SLABS - runtime->background_granted;
 }
 
+static uint32_t mem_model_txn_floor(const mem_runtime *runtime)
+{
+    return runtime->txn_granted >= MEM_TXN_SLABS ? 0 : MEM_TXN_SLABS - runtime->txn_granted;
+}
+
 /* What a lane's head could take now without asking anyone. */
 static uint32_t mem_model_available(const mem_runtime *runtime, bool background)
 {
-    uint32_t free = mem_test_free(runtime), floor = mem_model_floor(runtime);
+    uint32_t free = mem_test_free(runtime), floor = mem_model_floor(runtime), txn_floor = mem_model_txn_floor(runtime);
+    free = free > txn_floor ? free - txn_floor : 0;
     if (!background) return free > floor ? free - floor : 0;
     if (runtime->queue_head[MEM_LANE_STATEMENT] != nullptr) return free < floor ? free : floor;
     return free;
@@ -61,7 +67,7 @@ static uint64_t mem_model_releasable(mem_runtime *runtime, bool background)
     uint32_t cache = mem_test_granted(runtime, MEM_ACC_CACHE), floor = runtime->accounts[MEM_ACC_CACHE].floor;
     releasable += cache > floor ? cache - floor : 0;
     if (!background) releasable = releasable > MEM_BACKGROUND_MIN_SLABS ? releasable - MEM_BACKGROUND_MIN_SLABS : 0;
-    return releasable;
+    return releasable > MEM_TXN_SLABS ? releasable - MEM_TXN_SLABS : 0;
 }
 
 static uint32_t mem_model_grant(mem_runtime *runtime, uint32_t id)
@@ -86,14 +92,28 @@ static bool mem_model_unchanged(const struct mem_model *model)
 static bool mem_model_admit(struct mem_model *model, struct mem_model_holder *holder)
 {
     mem_runtime *runtime = model->runtime;
-    bool background = holder->flags != 0;
+    bool background = (holder->flags & MEM_ADMIT_BACKGROUND) != 0;
+    // A transaction the transaction floor covers is served at once, ahead of every queue, or finds the table full.
+    if ((holder->flags & MEM_ADMIT_TXN) != 0 && holder->min_slabs <= mem_model_txn_floor(runtime)) {
+        bool full = runtime->closed_head == 0;
+        uint32_t txn_floor = mem_model_txn_floor(runtime);
+        cn_status status =
+            mem_admit(runtime, holder->min_slabs, holder->want_slabs, holder->flags, &holder->queue, &holder->account);
+        holder->waiting = false;
+        if (holder->queue.queued) return false;
+        if (status == CN_ERR_BUSY) return full;
+        model->served += status == CN_OK;
+        return status == CN_OK && mem_test_granted(runtime, holder->account) >= holder->min_slabs &&
+               mem_test_granted(runtime, holder->account) <=
+                   (holder->want_slabs < txn_floor ? holder->want_slabs : txn_floor);
+    }
     uint32_t lane = background ? MEM_LANE_BACKGROUND : MEM_LANE_STATEMENT;
     bool head = runtime->queue_head[lane] == nullptr || runtime->queue_head[lane] == &holder->queue;
     bool newcomer = !holder->queue.queued;
     bool capped = background && runtime->queue_head[MEM_LANE_STATEMENT] != nullptr;
     bool full = runtime->closed_head == 0;
     uint32_t floor = mem_model_floor(runtime), available = mem_model_available(runtime, background);
-    uint32_t ceiling = runtime->admit_ceiling - (background ? 0 : MEM_BACKGROUND_MIN_SLABS);
+    uint32_t ceiling = runtime->admit_ceiling - (background ? 0 : MEM_BACKGROUND_MIN_SLABS) - MEM_TXN_SLABS;
     uint64_t releasable = mem_model_releasable(runtime, background);
     uint32_t requested = runtime->shrink_outstanding;
     mem_model_snapshot(model);
@@ -187,11 +207,12 @@ static bool mem_model_step(struct mem_model *model)
                                : status == CN_ERR_MEMORY_LIMIT || (status == CN_ERR_NO_GRANT && waiting) ||
                                      (status == CN_ERR_BUSY && full);
     } else if (holder->account == 0) {
-        bool background = action < 6;
-        holder->flags = background ? MEM_ADMIT_BACKGROUND : 0;
-        holder->min_slabs =
-            1 + mem_test_next(&model->seed) % (background ? MEM_BACKGROUND_MIN_SLABS : MEM_MODEL_STATEMENT_MIN);
-        holder->want_slabs = holder->min_slabs + mem_test_next(&model->seed) % 20;
+        bool background = action < 6, txn = action == 11;
+        holder->flags = background ? MEM_ADMIT_BACKGROUND : txn ? MEM_ADMIT_TXN : 0;
+        uint32_t most = background ? MEM_BACKGROUND_MIN_SLABS : txn ? MEM_TXN_SLABS : MEM_MODEL_STATEMENT_MIN;
+        holder->min_slabs = 1 + mem_test_next(&model->seed) % most;
+        holder->want_slabs =
+            holder->min_slabs + mem_test_next(&model->seed) % (txn ? 1 + most - holder->min_slabs : 20);
         holder->queue = (struct mem_admission){0};
         fine = mem_model_admit(model, holder);
     } else if (holder->held_count != 0 && (action < 3 || mem_grant_shrink_request(runtime, holder->account) != 0)) {
@@ -213,7 +234,9 @@ static bool mem_model_step(struct mem_model *model)
         model->cache_count--;
         mem_slab_put(runtime, model->cache_owner[model->cache_count], model->cache[model->cache_count]);
     }
-    if (!fine || !mem_test_invariants(runtime) || mem_test_free(runtime) < mem_model_floor(runtime)) return false;
+    if (!fine || !mem_test_invariants(runtime) ||
+        mem_test_free(runtime) < mem_model_floor(runtime) + mem_model_txn_floor(runtime))
+        return false;
     if (runtime->waiting == 0 && runtime->shrink_outstanding != 0) return false;
     // A head whose word did not move must not be servable without asking anyone: that is a lost wake-up.
     for (uint32_t lane = 0; lane < MEM_LANES; lane++) {

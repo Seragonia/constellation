@@ -38,6 +38,7 @@ enum mem_account_state : uint8_t {
     MEM_ACCOUNT_OPEN,
     MEM_ACCOUNT_ADMITTED,
     MEM_ACCOUNT_BACKGROUND,
+    MEM_ACCOUNT_TXN, /* a transaction's account from the transaction floor: admitted, never shrunk */
 };
 
 struct mem_account_entry {
@@ -84,6 +85,7 @@ struct mem_runtime {
     uint32_t granted_total;
     uint32_t admitted_total;
     uint32_t background_granted;
+    uint32_t txn_granted; /* slabs of MEM_ACCOUNT_TXN accounts */
     uint32_t shrink_outstanding;
     uint32_t waiting;
     uint32_t account_high;

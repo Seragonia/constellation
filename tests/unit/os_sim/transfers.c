@@ -100,3 +100,34 @@ CN_TEST(u_os_sim_write_buffer_late)
     }
     os_mem_release(slab, SIM_TEST_SLAB);
 }
+
+CN_TEST(u_os_offset_near_max)
+{
+    // The largest NTFS file on 4 KiB clusters, which also bounds the format's largest database file on Windows.
+    static const uint64_t cap = (1ull << 44) - 65536;
+    static const uint64_t offsets[] = {(1ull << 32) - 4096, 1ull << 32, cap - 4096};
+    os_sim_reset(6);
+    uint8_t *slab = sim_test_slab();
+    CN_CHECK(slab != nullptr);
+    os_file *file = sim_test_open("C:\\near_max.db", true);
+    CN_CHECK(file != nullptr);
+    CN_CHECK(os_file_resize(file, cap) == CN_OK);
+    for (uint32_t i = 0; i < 3; i++) {
+        memset(slab, 0xA0 + (int)i, 4096);
+        CN_CHECK(sim_test_io(file, OS_IO_WRITE, offsets[i], slab, 4096, nullptr) == CN_OK);
+    }
+    for (uint32_t i = 0; i < 3; i++) {
+        CN_CHECK(sim_test_io(file, OS_IO_READ, offsets[i], slab, 4096, nullptr) == CN_OK);
+        CN_CHECK(sim_test_filled(slab, 4096, (uint8_t)(0xA0 + i)));
+    }
+    // One page past the cap fails whole; cut to 32 bits, these would land on pages 0 and 2^32 - 64 KiB.
+    CN_CHECK(os_file_resize(file, cap + 4096) == CN_ERR_IO);
+    memset(slab, 0xEE, 4096);
+    CN_CHECK(sim_test_io(file, OS_IO_WRITE, cap, slab, 4096, nullptr) == CN_ERR_IO);
+    CN_CHECK(sim_test_io(file, OS_IO_READ, cap, slab, 4096, nullptr) == CN_ERR_IO);
+    CN_CHECK(sim_test_io(file, OS_IO_READ, 0, slab, 4096, nullptr) == CN_OK && sim_test_filled(slab, 4096, 0));
+    CN_CHECK(sim_test_io(file, OS_IO_READ, (1ull << 32) - 65536, slab, 4096, nullptr) == CN_OK);
+    CN_CHECK(sim_test_filled(slab, 4096, 0));
+    os_file_close(file);
+    os_mem_release(slab, SIM_TEST_SLAB);
+}

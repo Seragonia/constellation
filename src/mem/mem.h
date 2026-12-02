@@ -10,10 +10,11 @@ enum : uint32_t {
     MEM_STACK_BYTES = 262144,
     MEM_STATEMENT_MIN_SLABS = 13,
     MEM_BACKGROUND_MIN_SLABS = 8,
+    MEM_TXN_SLABS = 3, /* X: one read-write transaction's account at its serializable size */
 };
 
 enum : uint32_t { MEM_SCOPE_ENGINE = 0, MEM_SCOPE_PROCESS = 1 };
-enum : uint32_t { MEM_ADMIT_BACKGROUND = 1 };
+enum : uint32_t { MEM_ADMIT_BACKGROUND = 1, MEM_ADMIT_TXN = 2 };
 
 typedef struct mem_runtime mem_runtime;
 typedef uint16_t mem_account;
@@ -141,8 +142,9 @@ void *mem_tp_alloc(void *opaque_chunk, uint32_t items, uint32_t size);
 void mem_tp_free(void *opaque_chunk, void *ptr);
 
 /* All of a grant between min and want, CN_ERR_MEMORY_LIMIT, CN_ERR_BUSY when the account table is full, or CN_WAIT
- * with queue armed; never blocks. A background min is at most MEM_BACKGROUND_MIN_SLABS. Call holding no latch, pin or
- * grant. */
+ * with queue armed; never blocks. A background min is at most MEM_BACKGROUND_MIN_SLABS. MEM_ADMIT_TXN asks for a
+ * transaction account of at most MEM_TXN_SLABS: while no other transaction holds the transaction floor it is granted
+ * at once from that floor, never queued; else it queues as a statement. Call holding no latch, pin or grant. */
 [[nodiscard]] cn_status mem_admit(mem_runtime *runtime, uint32_t min_slabs, uint32_t want_slabs, uint32_t flags,
                                   struct mem_admission *queue, mem_account *out);
 /* Leaves the queue without a grant and wakes the next waiter; nothing happens if queue is not queued. */

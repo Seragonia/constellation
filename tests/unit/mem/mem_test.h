@@ -5,14 +5,24 @@
 #include "cn_test.h"
 #include "mem_internal.h"
 
-/* The fixed tables of the minimum-limit table, 138,688 bytes at N = 1 growing by 896 per worker and 212,912 at
- * N = 64, less mem's own 80-entry account table. */
+static inline uint64_t mem_test_clamp(uint64_t value, uint64_t low, uint64_t high)
+{
+    return value < low ? low : value > high ? high : value;
+}
+
+/* The tables of T at this arena, as 01-memory.md lists them, with statements_max at its floor of 4 and one open
+ * database; mem adds its own account table. */
 static inline uint64_t mem_test_fixed_bytes(uint32_t arena_slabs, uint32_t n_workers, void *ctx)
 {
-    (void)arena_slabs;
     (void)ctx;
-    uint64_t table_bytes = n_workers == 64 ? 212912 : 137792 + 896ull * n_workers;
-    return table_bytes - 80 * sizeof(struct mem_account_entry);
+    uint64_t arena = (uint64_t)arena_slabs * MEM_SLAB_BYTES, statements = 4;
+    uint64_t txn = mem_test_clamp(arena / 524288, 16, 1024), connections = mem_test_clamp(arena / 1048576, 4, 1024);
+    uint64_t views = txn + statements + 2;
+    return txn * 1024 + txn * 2 * 8 + (txn + statements) * 16 + views * 256 +
+           mem_test_clamp(arena / 262144, 256, 65536) * 32 + 1024 * 4 + 64 * 32 +
+           mem_test_clamp(arena / 65536, 256, 65536) * 256 + 32 * 512 + txn * 32 + 5ull * MEM_SLAB_BYTES +
+           (connections + 4 * statements + 64) * 32 + 512 + connections * (256 + 256) + 2ull * MEM_SLAB_BYTES +
+           mem_test_clamp(arena / 262144, 64, 4096) * 32 + (statements + 16) * 48 + 896ull * n_workers;
 }
 
 static const struct mem_terms mem_test_terms = {.fixed_bytes = mem_test_fixed_bytes};
@@ -48,7 +58,8 @@ static inline uint32_t mem_test_granted(mem_runtime *runtime, mem_account accoun
  * the runtime's totals match the accounts, and exactly the used slabs are out of the free state. */
 static inline bool mem_test_invariants(mem_runtime *runtime)
 {
-    uint64_t used_total = 0, granted_total = 0, admitted_total = 0, background_total = 0, wanted_total = 0;
+    uint64_t used_total = 0, granted_total = 0, admitted_total = 0, background_total = 0, wanted_total = 0,
+             txn_total = 0;
     for (uint32_t id = 0; id < runtime->account_high; id++) {
         const struct mem_account_entry *entry = &runtime->accounts[id];
         if (entry->state == MEM_ACCOUNT_CLOSED) continue;
@@ -56,12 +67,16 @@ static inline bool mem_test_invariants(mem_runtime *runtime)
         if (used > granted) return false;
         used_total += used;
         granted_total += granted;
-        admitted_total += entry->state == MEM_ACCOUNT_ADMITTED || entry->state == MEM_ACCOUNT_BACKGROUND ? granted : 0;
+        admitted_total += entry->state == MEM_ACCOUNT_ADMITTED || entry->state == MEM_ACCOUNT_BACKGROUND ||
+                                  entry->state == MEM_ACCOUNT_TXN
+                              ? granted
+                              : 0;
         background_total += entry->state == MEM_ACCOUNT_BACKGROUND ? granted : 0;
+        txn_total += entry->state == MEM_ACCOUNT_TXN ? granted : 0;
         wanted_total += atomic_load_explicit(&entry->shrink_wanted, memory_order_relaxed);
     }
     if (admitted_total != runtime->admitted_total || background_total != runtime->background_granted ||
-        wanted_total != runtime->shrink_outstanding)
+        txn_total != runtime->txn_granted || wanted_total != runtime->shrink_outstanding)
         return false;
     uint64_t taken = 0;
     for (uint32_t i = 0; i < runtime->slab_count; i++) taken += runtime->slab_state[i] != MEM_SLAB_FREE;

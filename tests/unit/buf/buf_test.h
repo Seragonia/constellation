@@ -24,11 +24,11 @@ struct buf_test_file {
     uint8_t slot;
 };
 
-/* The scheduler's tables and worker scratch, and buf's pool slab, frame-table directory and the rounding of its two
- * tables. */
+/* The scheduler's tables and worker scratch, and buf's pool and slot-table slabs, frame-table directory and the
+ * rounding of its two tables. */
 static inline uint64_t buf_test_fixed_bytes(uint32_t, uint32_t n_workers, void *)
 {
-    return (2ull << 20) + (2ull * n_workers + 4) * MEM_SLAB_BYTES;
+    return (2ull << 20) + (2ull * n_workers + 5) * MEM_SLAB_BYTES;
 }
 
 static inline cn_status buf_test_start(struct buf_test *test, uint32_t n_workers, uint64_t limit)

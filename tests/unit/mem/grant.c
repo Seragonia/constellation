@@ -5,8 +5,8 @@ CN_TEST(u_mem_account)
 {
     mem_runtime *runtime = mem_test_runtime(0);
     CN_CHECK(runtime != nullptr);
-    // At the minimum only the worker scratch is left beside the admission floors.
-    CN_CHECK(mem_test_free(runtime) == 2 + MEM_ADMISSION_FLOOR_SLABS);
+    // At the minimum only the worker scratch is left beside the admission and transaction floors.
+    CN_CHECK(mem_test_free(runtime) == 2 + MEM_ADMISSION_FLOOR_SLABS + MEM_TXN_SLABS);
     mem_account scratch = 0, other = 0;
     CN_CHECK(mem_account_open(runtime, 3, 2, &scratch) == CN_ERR_ARGUMENT);
     CN_CHECK(mem_account_open(runtime, 1, 9, &scratch) == CN_OK && mem_test_granted(runtime, scratch) == 2);
@@ -14,10 +14,10 @@ CN_TEST(u_mem_account)
     CN_CHECK(!mem_grant_grow(runtime, scratch, 1));
     mem_account_close(runtime, scratch);
 
-    // Fixed tables and reserves never grow; the plan cache stays within 1/64 of the arena, 0 here.
+    // Fixed tables and reserves never grow; the plan cache stays within 1/64 of the arena.
     CN_CHECK(!mem_grant_grow(runtime, MEM_ACC_FIXED, 1));
     CN_CHECK(!mem_grant_grow(runtime, MEM_ACC_RES_COMMIT, 1));
-    CN_CHECK(!mem_grant_grow(runtime, MEM_ACC_PLANCACHE, 1));
+    CN_CHECK(!mem_grant_grow(runtime, MEM_ACC_PLANCACHE, runtime->plancache_max + 1));
     CN_CHECK(mem_grant_grow(runtime, MEM_ACC_CACHE, 2) && !mem_grant_grow(runtime, MEM_ACC_CACHE, 1));
     CN_CHECK(mem_test_granted(runtime, MEM_ACC_CACHE) == runtime->cache_floor + 2);
     CN_CHECK(mem_grant_shrink_request(runtime, MEM_ACC_CACHE) == 0);
@@ -39,7 +39,7 @@ CN_TEST(u_mem_account)
     struct mem_admission filler_queue = {0}, queue = {0};
     mem_account filler = 0, waiter = 0;
     CN_CHECK(mem_admit(runtime, available, available, 0, &filler_queue, &filler) == CN_OK);
-    CN_CHECK(mem_test_free(runtime) == MEM_BACKGROUND_MIN_SLABS);
+    CN_CHECK(mem_test_free(runtime) == MEM_BACKGROUND_MIN_SLABS + MEM_TXN_SLABS);
     CN_CHECK(mem_account_open(runtime, 1, 1, &other) == CN_ERR_MEMORY_LIMIT);
     CN_CHECK(mem_account_open(runtime, 0, 4, &other) == CN_OK && mem_test_granted(runtime, other) == 0);
     CN_CHECK(!mem_grant_grow(runtime, other, 1) && !mem_grant_grow(runtime, MEM_ACC_CACHE, 1));
@@ -307,7 +307,7 @@ CN_TEST(u_mem_admit_background)
     CN_CHECK(runtime != nullptr);
     available = mem_admit_preview(runtime, 1, UINT32_MAX);
     filler = mem_test_admit_now(runtime, available - 5, available - 5, 0);
-    CN_CHECK(filler != 0 && mem_test_free(runtime) == MEM_BACKGROUND_MIN_SLABS + 5);
+    CN_CHECK(filler != 0 && mem_test_free(runtime) == MEM_BACKGROUND_MIN_SLABS + MEM_TXN_SLABS + 5);
     CN_CHECK(mem_admit(runtime, 13, 13, 0, &statement_queue, &statement) == CN_WAIT);
     task = mem_test_admit_now(runtime, 1, 100, MEM_ADMIT_BACKGROUND);
     CN_CHECK(task != 0 && mem_test_granted(runtime, task) == MEM_BACKGROUND_MIN_SLABS);
@@ -373,18 +373,18 @@ CN_TEST(u_mem_admit_limit)
     mem_account account = 0;
     CN_CHECK(mem_admit(runtime, 0, 1, 0, &queue, &account) == CN_ERR_ARGUMENT);
     CN_CHECK(mem_admit(runtime, 2, 1, 0, &queue, &account) == CN_ERR_ARGUMENT);
-    CN_CHECK(mem_admit(runtime, 1, 1, 2, &queue, &account) == CN_ERR_ARGUMENT);
+    CN_CHECK(mem_admit(runtime, 1, 1, 4, &queue, &account) == CN_ERR_ARGUMENT);
     // A background task's minimum is at most the background floor.
     CN_CHECK(mem_admit(runtime, MEM_BACKGROUND_MIN_SLABS + 1, 20, MEM_ADMIT_BACKGROUND, &queue, &account) ==
              CN_ERR_ARGUMENT);
     // Above the arena less fixed tables, reserves, cache floor and background floor: fails at once.
-    uint32_t ceiling = runtime->admit_ceiling - MEM_BACKGROUND_MIN_SLABS;
+    uint32_t ceiling = runtime->admit_ceiling - MEM_BACKGROUND_MIN_SLABS - MEM_TXN_SLABS;
     CN_CHECK(mem_admit(runtime, ceiling + 1, ceiling + 1, 0, &queue, &account) == CN_ERR_MEMORY_LIMIT);
     CN_CHECK(queue.queued == 0);
 
-    // Statements leave the background floor; a background task takes it.
+    // Statements leave the background and transaction floors; a background task takes its floor.
     uint32_t available = mem_admit_preview(runtime, 1, UINT32_MAX);
-    CN_CHECK(available == mem_test_free(runtime) - MEM_BACKGROUND_MIN_SLABS);
+    CN_CHECK(available == mem_test_free(runtime) - MEM_BACKGROUND_MIN_SLABS - MEM_TXN_SLABS);
     mem_account statement = mem_test_admit_now(runtime, available, available, 0);
     CN_CHECK(statement != 0 && mem_admit_preview(runtime, 1, 1) == 0);
     mem_account task = mem_test_admit_now(runtime, MEM_BACKGROUND_MIN_SLABS, 100, MEM_ADMIT_BACKGROUND);
@@ -394,7 +394,7 @@ CN_TEST(u_mem_admit_limit)
     // Memory held by open accounts never returns to admissions, so a request above the rest fails at the head.
     mem_account_close(runtime, statement);
     mem_account held = 0;
-    uint32_t spare = mem_test_free(runtime) - MEM_ADMISSION_FLOOR_SLABS;
+    uint32_t spare = mem_test_free(runtime) - MEM_ADMISSION_FLOOR_SLABS - MEM_TXN_SLABS;
     CN_CHECK(mem_account_open(runtime, spare, spare, &held) == CN_OK);
     uint32_t rest = mem_admit_preview(runtime, 1, UINT32_MAX);
     CN_CHECK(rest + 1 <= ceiling);
@@ -540,5 +540,36 @@ CN_TEST(u_mem_reserve_db)
     mem_reserve_db_remove(runtime);
     mem_reserve_db_remove(runtime);
     CN_CHECK(mem_test_free(runtime) == free_slabs && mem_test_invariants(runtime));
+    mem_runtime_deinit(runtime);
+}
+
+/* With every slab a statement may take admitted and a statement queued, a transaction account still comes at once
+ * from the transaction floor; a second waits like a statement and takes the floor once the first gives it back. */
+CN_TEST(u_mem_txn_floor)
+{
+    mem_runtime *runtime = mem_test_runtime(0);
+    CN_CHECK(runtime != nullptr);
+    if (runtime == nullptr) return;
+    uint32_t available = mem_admit_preview(runtime, 1, UINT32_MAX);
+    mem_account filler = mem_test_admit_now(runtime, available, available, 0);
+    mem_account open = 0, first = 0, second = 0, refused = 0;
+    CN_CHECK(filler != 0 && mem_account_open(runtime, 1, 1, &open) == CN_ERR_MEMORY_LIMIT);
+    struct mem_admission statement_queue = {0}, first_queue = {0}, second_queue = {0}, bad_queue = {0};
+    mem_account statement = 0;
+    CN_CHECK(mem_admit(runtime, 1, 1, 0, &statement_queue, &statement) == CN_WAIT);
+    CN_CHECK(mem_admit(runtime, 1, 1, MEM_ADMIT_TXN | MEM_ADMIT_BACKGROUND, &bad_queue, &refused) == CN_ERR_ARGUMENT);
+    CN_CHECK(mem_admit(runtime, 1, MEM_TXN_SLABS + 1, MEM_ADMIT_TXN, &bad_queue, &refused) == CN_ERR_ARGUMENT);
+    CN_CHECK(mem_admit(runtime, 2, MEM_TXN_SLABS, MEM_ADMIT_TXN, &first_queue, &first) == CN_OK);
+    CN_CHECK(!first_queue.queued && mem_test_granted(runtime, first) == MEM_TXN_SLABS);
+    CN_CHECK(runtime->txn_granted == MEM_TXN_SLABS && !mem_grant_grow(runtime, first, 1));
+    CN_CHECK(mem_admit(runtime, 1, 1, MEM_ADMIT_TXN, &second_queue, &second) == CN_WAIT && second_queue.queued);
+    mem_account_close(runtime, first);
+    CN_CHECK(atomic_load_explicit(second_queue.word, memory_order_acquire) != second_queue.value);
+    CN_CHECK(mem_admit(runtime, 1, 1, MEM_ADMIT_TXN, &second_queue, &second) == CN_OK && !second_queue.queued);
+    CN_CHECK(runtime->txn_granted == 1 && mem_test_invariants(runtime));
+    mem_account_close(runtime, second);
+    mem_admit_cancel(runtime, &statement_queue);
+    mem_account_close(runtime, filler);
+    CN_CHECK(mem_test_invariants(runtime));
     mem_runtime_deinit(runtime);
 }

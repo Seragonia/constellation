@@ -95,15 +95,17 @@ static void mem_test_put_top(struct mem_test_shared *shared, mem_account account
     mem_slab_put(shared->runtime, account, *top);
 }
 
-/* Waits for an admission like the scheduler: parks on the word and calls again, or gives up now and then. Returns
- * the last status, CN_WAIT when it gave up. */
-static cn_status mem_test_wait(struct mem_test_shared *shared, struct mem_test_holder *holder, uint64_t *seed)
+/* Waits for an admission like the scheduler: parks on the word and calls again, or gives up now and then, always on
+ * the worker's first wait. Returns the last status, CN_WAIT when it gave up. */
+static cn_status mem_test_wait(struct mem_test_shared *shared, struct mem_test_holder *holder, uint64_t *seed,
+                               bool *first_wait)
 {
     for (;;) {
         cn_status status = mem_admit(shared->runtime, holder->min_slabs, holder->want_slabs, holder->flags,
                                      &holder->queue, &holder->account);
         if (status != CN_WAIT) return status;
-        if (mem_test_next(seed) % 50 == 0) {
+        if (*first_wait || mem_test_next(seed) % 50 == 0) {
+            *first_wait = false;
             mem_admit_cancel(shared->runtime, &holder->queue);
             mem_test_count(&shared->cancels);
             return CN_WAIT;
@@ -124,12 +126,13 @@ static void mem_test_worker(void *arg)
     struct mem_test_shared *shared = arg;
     uint64_t seed = 0x9E3779B97F4A7C15ull ^ (uint64_t)(uintptr_t)&seed;
     struct mem_test_holder holder = {0};
+    bool first_wait = true;
     for (uint32_t round = 0; round < MEM_TEST_ROUNDS; round++) {
         bool background = mem_test_next(&seed) % 6 == 0;
         holder.flags = background ? MEM_ADMIT_BACKGROUND : 0;
         holder.min_slabs = background ? MEM_BACKGROUND_MIN_SLABS : 1 + mem_test_next(&seed) % 13;
         holder.want_slabs = holder.min_slabs + mem_test_next(&seed) % 10;
-        cn_status status = mem_test_wait(shared, &holder, &seed);
+        cn_status status = mem_test_wait(shared, &holder, &seed, &first_wait);
         if (status == CN_WAIT || status == CN_ERR_MEMORY_LIMIT) continue;
         if (status != CN_OK || holder.queue.queued) {
             mem_test_count(&shared->bad);
@@ -199,7 +202,8 @@ static void mem_test_checker(void *arg)
             if (entry->state == MEM_ACCOUNT_CLOSED) continue;
             uint64_t word = atomic_load_explicit(&entry->grant_used, memory_order_seq_cst);
             granted += mem_word_granted(word);
-            admitted += entry->state == MEM_ACCOUNT_ADMITTED || entry->state == MEM_ACCOUNT_BACKGROUND
+            admitted += entry->state == MEM_ACCOUNT_ADMITTED || entry->state == MEM_ACCOUNT_BACKGROUND ||
+                                entry->state == MEM_ACCOUNT_TXN
                             ? mem_word_granted(word)
                             : 0;
             wanted += atomic_load_explicit(&entry->shrink_wanted, memory_order_relaxed);
@@ -216,8 +220,19 @@ static void mem_test_bound_threads(int *failed)
 {
     struct mem_test_shared shared = {.runtime = mem_test_runtime(120)};
     CN_CHECK(shared.runtime != nullptr && shared.runtime->plancache_max >= 2);
+    // Every slab a statement may take is held until a worker has waited and one has cancelled, so the threads
+    // contend however the machine schedules them.
+    uint32_t available = mem_admit_preview(shared.runtime, 1, UINT32_MAX);
+    mem_account filler = mem_test_admit_now(shared.runtime, available, available, 0);
+    CN_CHECK(filler != 0);
     for (uint32_t i = 0; i < MEM_TEST_HOLDERS; i++)
         CN_CHECK(os_thread_start(i + 1, mem_test_worker, &shared, MEM_STACK_BYTES) == CN_OK);
+    uint64_t deadline = os_now_monotonic_ns() + 10000000000ull;
+    while ((atomic_load_explicit(&shared.waits, memory_order_relaxed) == 0 ||
+            atomic_load_explicit(&shared.cancels, memory_order_relaxed) == 0) &&
+           os_now_monotonic_ns() < deadline) {
+    }
+    if (filler != 0) mem_account_close(shared.runtime, filler);
     CN_CHECK(os_thread_start(MEM_TEST_HOLDERS + 1, mem_test_caches, &shared, MEM_STACK_BYTES) == CN_OK);
     CN_CHECK(os_thread_start(MEM_TEST_HOLDERS + 2, mem_test_checker, &shared, MEM_STACK_BYTES) == CN_OK);
     for (uint32_t i = 0; i < MEM_TEST_HOLDERS; i++) os_thread_join(i + 1);

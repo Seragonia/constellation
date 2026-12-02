@@ -42,11 +42,11 @@ static uint32_t mem_cache_floor(uint32_t n_workers)
     return (uint32_t)mem_slabs_for((96ull + 12ull * n_workers) * MEM_PAGE_BYTES);
 }
 
-/* Slabs held besides T and O: reserves, cache floor, worker scratch, the admission floors and the CLI. */
+/* Slabs held besides T and O: reserves, cache floor, worker scratch, the admission and transaction floors, the CLI. */
 static uint64_t mem_floor_slabs(const struct mem_terms *terms, uint32_t n_workers)
 {
     return (uint64_t)MEM_RESERVE_SLABS + mem_cache_floor(n_workers) + 2ull * n_workers + MEM_ADMISSION_FLOOR_SLABS +
-           terms->cli_slabs;
+           MEM_TXN_SLABS + terms->cli_slabs;
 }
 
 bool mem_min_arena_slabs(const struct mem_terms *terms, uint32_t n_workers, uint32_t *out)

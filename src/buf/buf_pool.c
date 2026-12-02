@@ -177,10 +177,17 @@ cn_status buf_pool_init(mem_runtime *runtime, const struct buf_config *config, b
     if (config->sch == nullptr || config->page_size != FMT_PAGE_SIZE || config->n_workers == 0 ||
         config->n_workers > BUF_WORKERS_MAX)
         return CN_ERR_ARGUMENT;
-    mem_slab slab = {0};
+    mem_slab slab = {0}, slots = {0};
     CN_TRY(mem_slab_get(runtime, MEM_ACC_FIXED, &slab));
+    cn_status taken = mem_slab_get(runtime, MEM_ACC_FIXED, &slots);
+    if (taken != CN_OK) {
+        mem_slab_put(runtime, MEM_ACC_FIXED, slab);
+        return taken;
+    }
     buf_pool *pool = slab.ptr;
     memset(pool, 0, sizeof *pool);
+    pool->slots = slots.ptr;
+    memset(pool->slots, 0, sizeof(struct buf_slot) * BUF_FILES);
     pool->runtime = runtime;
     pool->sch = config->sch;
     pool->self_slab = slab.ptr;
@@ -235,6 +242,7 @@ void buf_pool_deinit(buf_pool *pool)
     os_mutex_deinit(&pool->clock_lock);
     os_mutex_deinit(&pool->clean_lock);
     mem_runtime *runtime = pool->runtime;
+    mem_slab_put(runtime, MEM_ACC_FIXED, (mem_slab){pool->slots});
     mem_slab_put(runtime, MEM_ACC_FIXED, (mem_slab){pool->self_slab});
 }
 
@@ -254,6 +262,9 @@ cn_status buf_file_attach(buf_pool *pool, os_file *file, bool temp, uint32_t db_
         atomic_store_explicit(&slot->halted, CN_OK, memory_order_relaxed);
         atomic_store_explicit(&slot->lost, 0, memory_order_relaxed);
         atomic_store_explicit(&slot->lost_gone, 0, memory_order_relaxed);
+        atomic_store_explicit(&slot->gone_count, 0, memory_order_relaxed);
+        for (uint32_t entry = 0; entry < BUF_GONE_MAX; entry++)
+            atomic_store_explicit(&slot->gone[entry], 0, memory_order_relaxed);
         atomic_store_explicit(&slot->written, 0, memory_order_relaxed);
         atomic_store_explicit(&slot->kind, temp ? BUF_FILE_TEMP : BUF_FILE_DB, memory_order_release);
         *out = i;
@@ -407,7 +418,7 @@ void buf_drop(buf_pool *pool, uint32_t bucket, buf_frame *frame)
     os_mutex_unlock(buf_stripe(pool, bucket));
     uint32_t state = atomic_load_explicit(&frame->state, memory_order_relaxed);
     if ((state & BUF_DIRTY) != 0) buf_dirty_count(pool, frame, -1);
-    // The owner dropped a lost page; one evicted instead keeps the file's count up until the file is discarded.
+    // The owner dropped a lost page; one evicted instead keeps the file's count up until it is detached.
     if ((state & BUF_LOST) != 0)
         atomic_fetch_sub_explicit(&pool->slots[atomic_load_explicit(&frame->file, memory_order_relaxed)].lost, 1,
                                   memory_order_release);
@@ -444,6 +455,20 @@ static bool buf_evictable(const buf_frame *frame, uint32_t state, uint32_t keep)
            atomic_load_explicit(&frame->pins, memory_order_acquire) == 1;
 }
 
+/* Lists an evicted lost page; with the list full, every miss of its file fails from then on. */
+static void buf_gone_add(struct buf_slot *slot, uint64_t page_id)
+{
+    atomic_fetch_add_explicit(&slot->gone_count, 1, memory_order_relaxed);
+    for (uint32_t i = 0; i < BUF_GONE_MAX; i++) {
+        uint64_t empty = 0;
+        if (atomic_compare_exchange_strong_explicit(&slot->gone[i], &empty, page_id + 1, memory_order_release,
+                                                    memory_order_relaxed))
+            return;
+    }
+    atomic_fetch_sub_explicit(&slot->gone_count, 1, memory_order_relaxed);
+    atomic_store_explicit(&slot->lost_gone, 1, memory_order_release);
+}
+
 /* buf_evict_grabbed, also taking a lost temp page when take_lost. */
 static bool buf_evict_held(buf_pool *pool, uint32_t bucket, buf_frame *frame, bool take_lost)
 {
@@ -452,8 +477,8 @@ static bool buf_evict_held(buf_pool *pool, uint32_t bucket, buf_frame *frame, bo
     bool evicted = buf_evictable(frame, state, keep);
     // Set before the unlink, under the same stripe, so no miss of the page finds it gone and reads the disk.
     if (evicted && (state & BUF_LOST) != 0)
-        atomic_store_explicit(&pool->slots[atomic_load_explicit(&frame->file, memory_order_relaxed)].lost_gone, 1,
-                              memory_order_release);
+        buf_gone_add(&pool->slots[atomic_load_explicit(&frame->file, memory_order_relaxed)],
+                     atomic_load_explicit(&frame->page_id, memory_order_relaxed));
     if (evicted) buf_unlink(pool, bucket, frame);
     os_mutex_unlock(buf_stripe(pool, bucket));
     if (!evicted) {

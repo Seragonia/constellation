@@ -8,7 +8,7 @@
 static const struct {
     uint32_t n_workers, library_slabs, cli_slabs;
     uint64_t cli_limit;
-} mem_test_minimums[] = {{1, 54, 59, 9371648}, {8, 74, 78, 12451840}, {64, 232, 236, 37486592}};
+} mem_test_minimums[] = {{1, 64, 68, 9961472}, {8, 84, 88, 13107200}, {64, 242, 246, 38141952}};
 
 /* Fixed tables that grow with the arena, like the caches. */
 static uint64_t mem_test_growing_bytes(uint32_t arena_slabs, uint32_t n_workers, void *ctx)
@@ -28,7 +28,7 @@ static uint64_t mem_test_unbounded_bytes(uint32_t arena_slabs, uint32_t n_worker
  * 16 frames of 72 bytes plus 7 bytes of slab tables per slab; the account table holds 64 + 4 x 4 entries. */
 static uint32_t mem_test_min_slabs(const struct mem_terms *terms, uint32_t n_workers)
 {
-    uint64_t floors = 8 + (96 + 12ull * n_workers + 15) / 16 + 2ull * n_workers + 33 + terms->cli_slabs;
+    uint64_t floors = 8 + (96 + 12ull * n_workers + 15) / 16 + 2ull * n_workers + 33 + 3 + terms->cli_slabs;
     for (uint32_t slabs = 1; slabs < 100000; slabs++) {
         uint64_t tables = terms->fixed_bytes(slabs, n_workers, terms->ctx) + 80ull * 32;
         uint64_t needed = (tables + 65535) / 65536 + ((uint64_t)slabs * 1159 + 65535) / 65536 + floors;
@@ -80,7 +80,8 @@ CN_TEST(u_mem_min_formula)
         CN_CHECK(mem_runtime_init(minimum, 1, MEM_SCOPE_ENGINE, cases[i], &runtime, &err) == CN_OK);
         // At the minimum every floor is exactly held and statements_max is at its floor.
         CN_CHECK(mem_statements_max(runtime) == 4 && runtime->account_count == 80);
-        CN_CHECK(runtime->slab_count - runtime->granted_total == 2 + MEM_ADMISSION_FLOOR_SLABS + cases[i]->cli_slabs);
+        CN_CHECK(runtime->slab_count - runtime->granted_total ==
+                 2 + MEM_ADMISSION_FLOOR_SLABS + MEM_TXN_SLABS + cases[i]->cli_slabs);
         struct mem_stats stats;
         mem_stats_read(runtime, &stats);
         CN_CHECK(stats.limit == minimum && stats.scope == MEM_SCOPE_ENGINE && stats.engine_peak <= minimum);

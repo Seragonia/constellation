@@ -59,9 +59,9 @@ void buf_file_halt(buf_pool *pool, uint8_t file, cn_status status);
 
 /* Pin and latch; a miss waits serving I/O, so the caller holds no latch. Errors: CN_ERR_IO and the other read
  * errors of os_io, CN_ERR_CORRUPT_PAGE, CN_ERR_NO_FRAME, CN_ERR_IO_HALTED, and on a temp file the status of a failed
- * write for the page it lost, or for any miss once one of its lost pages was evicted. buf only returns
- * CN_ERR_CORRUPT_PAGE: a stale reference gets it on a healthy database, so the caller judges whether it is corruption.
- */
+ * write for the page it lost, also once its frame was evicted, or for any miss of the file, until it is discarded,
+ * once more than 64 of its lost pages were evicted at once. buf only returns CN_ERR_CORRUPT_PAGE: a stale reference
+ * gets it on a healthy database, so the caller judges whether it is corruption. */
 [[nodiscard]] cn_status buf_fix(buf_pool *pool, uint8_t file, fmt_pref expect, uint8_t expect_type,
                                 uint32_t expect_tree, enum buf_mode mode, buf_frame **out);
 /* buf_fix through a reference that may outlive its file's binding: CN_ERR_HANDLE_CLOSED once the slot's lease is no
@@ -82,7 +82,8 @@ uint8_t *buf_data(buf_frame *frame);
 
 /* Zeroed frame in the file's epoch, exclusive, dirty, header prefilled. The caller may hold latches: then a frame
  * that cleaning or a read in flight would free gives CN_ERR_NO_FRAME. Errors as buf_fix, or for a temp file whose
- * pages a failed write lost, that write's status until the file's owner dropped them. */
+ * pages a failed write lost, that write's status until the file's owner dropped them, or until it is discarded once
+ * more than 64 of them were evicted. */
 [[nodiscard]] cn_status buf_new(buf_pool *pool, uint8_t file, uint64_t page_id, uint8_t type, uint32_t tree,
                                 buf_frame **out);
 /* Copy of old under new_page_id, exclusive, dirty; old stays fixed and unchanged, the caller frees its id in sm. */

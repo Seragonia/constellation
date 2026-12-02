@@ -368,11 +368,23 @@ static bool buf_detach_pass(buf_pool *pool, uint8_t file, uint64_t first, uint64
 
 bool buf_pages_detach(buf_pool *pool, uint8_t file, uint64_t first_page, uint64_t n)
 {
-    (void)buf_slot_of(pool, file);
+    struct buf_slot *slot = buf_slot_of(pool, file);
     uint64_t end = 0;
     bool in_range = !ckd_add(&end, first_page, n);
     CN_ASSERT(in_range);
-    return buf_detach_pass(pool, file, first_page, end, false) && buf_detach_pass(pool, file, first_page, end, true);
+    if (!buf_detach_pass(pool, file, first_page, end, false) || !buf_detach_pass(pool, file, first_page, end, true))
+        return false;
+    // The run's evicted lost pages leave the list and the file's count.
+    for (uint32_t i = 0; i < BUF_GONE_MAX && atomic_load_explicit(&slot->gone_count, memory_order_relaxed) != 0; i++) {
+        uint64_t entry = atomic_load_explicit(&slot->gone[i], memory_order_relaxed);
+        if (entry == 0 || entry - 1 < first_page || entry - 1 >= end ||
+            !atomic_compare_exchange_strong_explicit(&slot->gone[i], &entry, 0, memory_order_relaxed,
+                                                     memory_order_relaxed))
+            continue;
+        atomic_fetch_sub_explicit(&slot->gone_count, 1, memory_order_relaxed);
+        atomic_fetch_sub_explicit(&slot->lost, 1, memory_order_release);
+    }
+    return true;
 }
 
 void buf_pages_detach_wait(buf_pool *pool, uint8_t file, uint64_t first_page, uint64_t n)
