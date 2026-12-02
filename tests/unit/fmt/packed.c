@@ -744,6 +744,23 @@ CN_TEST(u_fmt_packed_payload_forms)
     CN_CHECK(decode_in(FMT_KS_NPROP, encoded, len, 1) == CN_ERR_CORRUPT_PAGE && rule_is(err.message, entry_rule));
     block.values[0] = lob_value(0, 9, FMT_INLINE_VALUE_MAX - 1, FMT_TAG_STRING);
     CN_CHECK(refused(FMT_KS_NPROP));
+    // A temp large value may be short and start at temp page 0: its head round trips, but no database entry holds it.
+    uint8_t temp_head[33] = {FMT_TAG_LOB_REF};
+    block.values[0] = lob_value(0, 0, FMT_INLINE_VALUE_MAX - 1, FMT_TAG_STRING);
+    memcpy(temp_head + 1, lob_slots[0], 32);
+    base_cursor head_in = {temp_head, temp_head + sizeof temp_head};
+    struct fmt_value_head head;
+    uint8_t head_out[33];
+    base_wcursor head_wr = {head_out, head_out + sizeof head_out};
+    CN_CHECK(fmt_value_head_decode(&head_in, &head) && head_in.p == head_in.end &&
+             fmt_value_head_encode(&head, &head_wr) && memcmp(head_out, temp_head, sizeof temp_head) == 0);
+    CN_CHECK(refused(FMT_KS_NPROP));
+    block.values[0] = lob_value(0, 0, 5000, FMT_TAG_STRING);
+    CN_CHECK(refused(FMT_KS_NPROP));
+    block.values[0] = lob_value(0, 9, 5000, FMT_TAG_STRING);
+    len = round_trip();
+    encoded[len - 32] = 0;
+    CN_CHECK(decode_in(FMT_KS_NPROP, encoded, len, 1) == CN_ERR_CORRUPT_PAGE && rule_is(err.message, entry_rule));
     // Its 32 bytes end the entry: one more is refused.
     uint8_t lob_entry[7 + 34] = {1, 0, FMT_VENC_VAR, 0, 0, 34, 0, FMT_TAG_LOB_REF};
     lob_value(1, 9, 5000, FMT_TAG_STRING);

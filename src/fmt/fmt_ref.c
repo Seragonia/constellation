@@ -31,42 +31,45 @@ static uint32_t lob_depth(uint64_t len)
     return depth;
 }
 
-/* A large value has content and a root page; page 0 is a root slot. Its depth is the one its length needs, or for a
- * freed one any depth from that up to the largest length's: release shortens it from its end and keeps its index
- * pages. The content is a value whose encoding can pass 1,000 bytes: one with a count, or a vector. */
-static bool lob_valid(const struct fmt_lob *lob, bool freed)
+/* A large value has content. Its depth is the one its length needs, or for a freed one any depth from that up to the
+ * largest length's: release shortens it from its end and keeps its index pages. In the database file page 0 is a root
+ * slot, and 1,000 bytes or fewer are stored inline. The content is a value whose encoding can pass 1,000 bytes: one
+ * with a count, or a vector. */
+static bool lob_valid(const struct fmt_lob *lob, enum fmt_lob_place place)
 {
     uint32_t depth = lob_depth(lob->len);
-    return lob->len != 0 && lob->root.page_id != 0 &&
+    bool freed = place == FMT_LOB_FREED;
+    return lob->len != 0 && (place == FMT_LOB_HEAD || lob->root.page_id != 0) &&
+           (place != FMT_LOB_DB || lob->len >= FMT_INLINE_VALUE_MAX) &&
            (freed ? lob->depth >= depth && lob->depth <= lob_depth(UINT64_MAX) : lob->depth == depth) &&
            ((fmt_value_head_layout(lob->inner_tag) & FMT_HEAD_COUNT) || lob->inner_tag == FMT_TAG_VECTOR);
 }
 
-bool fmt_lob_write(const struct fmt_lob *lob, bool freed, base_wcursor *out)
+bool fmt_lob_write(const struct fmt_lob *lob, enum fmt_lob_place place, base_wcursor *out)
 {
     base_wcursor cur = *out;
-    bool ok = lob_valid(lob, freed) && fmt_pref_encode(&lob->root, &cur) && base_wr_u64le(&cur, lob->len) &&
+    bool ok = lob_valid(lob, place) && fmt_pref_encode(&lob->root, &cur) && base_wr_u64le(&cur, lob->len) &&
               base_wr_u8(&cur, lob->depth) && base_wr_u8(&cur, lob->inner_tag) && fmt_wr_zeros(&cur, sizeof lob->pad);
     return fmt_wr_commit(out, cur, ok);
 }
 
-bool fmt_lob_read(base_cursor *input, bool freed, struct fmt_lob *out)
+bool fmt_lob_read(base_cursor *input, enum fmt_lob_place place, struct fmt_lob *out)
 {
     *out = (struct fmt_lob){0};
     base_cursor cur = *input;
     bool ok = fmt_pref_decode(&cur, &out->root) && base_rd_u64le(&cur, &out->len) && base_rd_u8(&cur, &out->depth) &&
-              base_rd_u8(&cur, &out->inner_tag) && fmt_rd_zeros(&cur, sizeof out->pad) && lob_valid(out, freed);
+              base_rd_u8(&cur, &out->inner_tag) && fmt_rd_zeros(&cur, sizeof out->pad) && lob_valid(out, place);
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);
 }
 
 bool fmt_lob_encode(const struct fmt_lob *lob, base_wcursor *out)
 {
-    return fmt_lob_write(lob, false, out);
+    return fmt_lob_write(lob, FMT_LOB_DB, out);
 }
 
 bool fmt_lob_decode(base_cursor *input, struct fmt_lob *out)
 {
-    return fmt_lob_read(input, false, out);
+    return fmt_lob_read(input, FMT_LOB_DB, out);
 }
 
 /* No tree is the all-zero reference. A tree has slotted or packed leaves, 1 to 35 levels and no flag; a slotted tree

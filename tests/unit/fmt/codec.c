@@ -46,7 +46,7 @@ static const uint8_t no_summary[1] = {FMT_SUMMARY_NONE};
 static const uint8_t wide_summary[FMT_INNER_SUMMARY_MAX] = {FMT_SUMMARY_SIGNATURE + 1};
 
 CODEC_CASE(pref, fmt_pref, {0, 0}, {1, UINT64_MAX}, {big + 5, (uint64_t)1 << 62})
-CODEC_CASE(lob, struct fmt_lob, {{1, 0}, 1, 0, FMT_TAG_PATH, {0}}, {{7, 9}, 4064, 0, FMT_TAG_BYTES, {0}},
+CODEC_CASE(lob, struct fmt_lob, {{1, 0}, 1000, 0, FMT_TAG_PATH, {0}}, {{7, 9}, 4064, 0, FMT_TAG_BYTES, {0}},
            {{7, 9}, 4065, 1, FMT_TAG_LIST, {0}}, {{7, 9}, UINT64_MAX, 7, FMT_TAG_STRING, {0}})
 CODEC_CASE(tree_ref, struct fmt_tree_ref, {.arity = 0},
            {{3, 4}, 2, FMT_PAGE_LEAF_PACKED, FMT_ARITY_MAX, 0, 4, {0}, big, UINT64_MAX},
@@ -365,37 +365,41 @@ static bool freed_run_refused(uint64_t start_page, uint64_t n_pages)
 
 CN_TEST(u_fmt_field_rules)
 {
-    // A large value has content and a root past page 0; its depth is the one its length needs; its content tag is one
-    // whose value can pass 1,000 bytes, so never null, unbound, a fixed-size value or a large-value reference.
+    // A database large value holds at least 1,000 bytes and has a root past page 0; its depth is the one its length
+    // needs; its content tag is one whose value can pass 1,000 bytes, so never null, unbound, a fixed-size value or a
+    // large-value reference.
     static const struct fmt_lob bad_lobs[] = {
         {{1, 0}, 4064, 1, FMT_TAG_BYTES, {0}},       {{1, 0}, 4065, 0, FMT_TAG_BYTES, {0}},
-        {{1, 0}, UINT64_MAX, 8, FMT_TAG_BYTES, {0}}, {{1, 0}, 1, 0, FMT_TAG_LOB_REF, {0}},
-        {{1, 0}, 1, 0, FMT_TAG_RDF_TRIPLE, {0}},     {{1, 0}, 1, 0, FMT_TAG_MERGE_SUM + 1, {0}},
-        {{1, 0}, 0, 0, FMT_TAG_BYTES, {0}},          {{0, 9}, 1, 0, FMT_TAG_BYTES, {0}},
-        {{1, 0}, 1, 0, FMT_TAG_NULL, {0}},           {{1, 0}, 1, 0, FMT_TAG_UNBOUND, {0}},
-        {{1, 0}, 4000, 0, FMT_TAG_INTEGER, {0}},     {{1, 0}, 4000, 0, FMT_TAG_PROPERTY, {0}}};
+        {{1, 0}, UINT64_MAX, 8, FMT_TAG_BYTES, {0}}, {{1, 0}, 1000, 0, FMT_TAG_LOB_REF, {0}},
+        {{1, 0}, 1000, 0, FMT_TAG_RDF_TRIPLE, {0}},  {{1, 0}, 1000, 0, FMT_TAG_MERGE_SUM + 1, {0}},
+        {{1, 0}, 0, 0, FMT_TAG_BYTES, {0}},          {{0, 9}, 1000, 0, FMT_TAG_BYTES, {0}},
+        {{1, 0}, 1000, 0, FMT_TAG_NULL, {0}},        {{1, 0}, 1000, 0, FMT_TAG_UNBOUND, {0}},
+        {{1, 0}, 4000, 0, FMT_TAG_INTEGER, {0}},     {{1, 0}, 4000, 0, FMT_TAG_PROPERTY, {0}},
+        {{1, 0}, 999, 0, FMT_TAG_BYTES, {0}}};
     for (uint32_t i = 0; i < sizeof bad_lobs / sizeof bad_lobs[0]; i++) CN_CHECK(lob_refused(&bad_lobs[i]));
     static const uint8_t large_tags[] = {FMT_TAG_STRING, FMT_TAG_BYTES,   FMT_TAG_LIST, FMT_TAG_MAP,
                                          FMT_TAG_PATH,   FMT_TAG_DECIMAL, FMT_TAG_IRI,  FMT_TAG_RDF_LITERAL,
                                          FMT_TAG_VECTOR, FMT_TAG_SET};
     for (uint32_t i = 0; i < sizeof large_tags; i++)
-        CN_CHECK(!lob_refused(&(struct fmt_lob){{1, 0}, 1, 0, large_tags[i], {0}}));
+        CN_CHECK(!lob_refused(&(struct fmt_lob){{1, 0}, 1000, 0, large_tags[i], {0}}));
     // The 6 pad bytes are 0.
     uint8_t padded[32] = {1};
-    padded[16] = 1;
+    padded[16] = 0xE8;
+    padded[17] = 0x03;
     padded[25] = FMT_TAG_BYTES;
     base_cursor padded_in = {padded, padded + sizeof padded};
     struct fmt_lob padded_lob;
     CN_CHECK(fmt_lob_decode(&padded_in, &padded_lob));
     padded[31] = 1;
     CN_CHECK(decode_fails(lob_decode, padded, sizeof padded));
-    // A freed large value shrinks from its end and keeps its index pages: a KS_FREED row takes any
-    // depth from the one its length needs up to 7, the depth of the largest length.
+    // A freed large value shrinks from its end, below 1,000 bytes too, and keeps its index pages: a KS_FREED row takes
+    // any depth from the one its length needs up to 7, the depth of the largest length.
     static const struct {
         uint64_t len;
         uint8_t depth;
         bool valid;
-    } freed_lobs[] = {{3000, 1, true}, {3000, 7, true}, {UINT64_MAX, 7, true}, {3000, 8, false}, {5000, 0, false}};
+    } freed_lobs[] = {{3000, 1, true},       {3000, 7, true},  {500, 1, true},
+                      {UINT64_MAX, 7, true}, {3000, 8, false}, {5000, 0, false}};
     for (uint32_t i = 0; i < sizeof freed_lobs / sizeof freed_lobs[0]; i++) {
         struct fmt_freed_row row = {.lob = {{1, 0}, freed_lobs[i].len, freed_lobs[i].depth, FMT_TAG_BYTES, {0}},
                                     .kind = FMT_FREED_LOB};
@@ -537,7 +541,7 @@ CN_TEST(u_fmt_field_rules)
     out = (base_wcursor){written, written + sizeof written};
     CN_CHECK(!fmt_vec_cent_tail_encode(&(struct fmt_vec_cent_tail){1, 2}, &out) && out.p == written);
 
-    // A large-value reference head holds a valid fmt_lob of at least 1,000 bytes.
+    // A large-value reference head holds a structurally valid fmt_lob; a temp one may be short or start at page 0.
     uint8_t lob_head[33] = {FMT_TAG_LOB_REF};
     memcpy(lob_head + 1, lob_5000, 32);
     CN_CHECK(!decode_fails(value_head_decode, lob_head, sizeof lob_head));
@@ -548,9 +552,11 @@ CN_TEST(u_fmt_field_rules)
              out.p == written);
     lob_head[17] = 0xE7;
     lob_head[18] = 0x03;
-    CN_CHECK(decode_fails(value_head_decode, lob_head, sizeof lob_head));
-    lob_head[17] = 0xE8;
+    lob_head[1] = 0;
     CN_CHECK(!decode_fails(value_head_decode, lob_head, sizeof lob_head));
+    lob_head[17] = 0;
+    lob_head[18] = 0;
+    CN_CHECK(decode_fails(value_head_decode, lob_head, sizeof lob_head));
 
     // An inner cell's summary is exactly one summary: kind 0 alone for none, never 0 bytes, nothing after a known kind.
     static const struct {

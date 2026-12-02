@@ -73,8 +73,11 @@ static inline uint32_t fmt_block_crc(const uint8_t *block, uint32_t size, uint32
     return base_crc32c(seed, block + sizeof(uint32_t), size - sizeof(uint32_t));
 }
 
-/* fmt_lob codecs; freed rows take any depth from the one their length needs up to the largest length's. */
-[[nodiscard]] bool fmt_lob_write(const struct fmt_lob *lob, bool freed, base_wcursor *out);
-[[nodiscard]] bool fmt_lob_read(base_cursor *input, bool freed, struct fmt_lob *out);
+/* Where a large-value reference lives. A value head may name a temp large value, which can be short and start at temp
+ * page 0; a database reference holds at least 1,000 bytes past the root slots; a freed one has shrunk from its end. */
+enum fmt_lob_place : uint8_t { FMT_LOB_HEAD, FMT_LOB_DB, FMT_LOB_FREED };
+
+[[nodiscard]] bool fmt_lob_write(const struct fmt_lob *lob, enum fmt_lob_place place, base_wcursor *out);
+[[nodiscard]] bool fmt_lob_read(base_cursor *input, enum fmt_lob_place place, struct fmt_lob *out);
 
 #endif

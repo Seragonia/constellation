@@ -40,8 +40,8 @@ uint16_t fmt_value_head_layout(uint8_t tag)
 }
 
 /* A vector's raw values follow its head, so the element type must be one whose size is known. A decimal's sign is 0 or
- * 1 and its scale is never INT64_MIN, so the scale can be negated. A large value holds what does not fit inline: len
- * counts the bytes after the tag, and 1,000 encoded bytes or fewer are stored inline. */
+ * 1 and its scale is never INT64_MIN, so the scale can be negated. A large value may be a temp one, so only its
+ * structure is checked here. */
 static bool fixed_valid(uint8_t tag, cn_slice fixed)
 {
     base_cursor cur = {fixed.ptr, fixed.ptr + fixed.len};
@@ -52,7 +52,7 @@ static bool fixed_valid(uint8_t tag, cn_slice fixed)
     case FMT_TAG_VECTOR: return base_rd_u8(&cur, &first) && first >= FMT_VEC_F16 && first <= FMT_VEC_I8;
     case FMT_TAG_DECIMAL:
         return base_rd_u8(&cur, &first) && first <= 1 && base_rd_u64le(&cur, &scale) && scale != (uint64_t)INT64_MIN;
-    case FMT_TAG_LOB_REF: return fmt_lob_decode(&cur, &lob) && lob.len >= FMT_INLINE_VALUE_MAX;
+    case FMT_TAG_LOB_REF: return fmt_lob_read(&cur, FMT_LOB_HEAD, &lob);
     default: return true;
     }
 }
