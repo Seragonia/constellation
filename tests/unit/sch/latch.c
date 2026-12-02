@@ -92,8 +92,8 @@ CN_TEST(u_sch_freeze_gate)
 {
     static struct sch_gate gate;
     struct sch_wait_desc wait = {0};
-    CN_CHECK(sch_edit_begin(&gate, &wait) == CN_OK && gate.open_edits == 1);
-    sch_edit_end(&gate);
+    CN_CHECK(sch_edit_begin(nullptr, &gate, &wait) == CN_OK && gate.open_edits == 1);
+    sch_edit_end(nullptr, &gate);
     sch_gate_shared(&gate);
     sch_gate_shared(&gate);
     CN_CHECK(gate.latch_word == 2);
@@ -109,17 +109,17 @@ CN_TEST(u_sch_freeze_gate)
     // A freeze waits for the open edit; edits that begin while it waits or holds the gate back out.
     static struct freeze_run run;
     run.gate = &gate;
-    CN_CHECK(sch_edit_begin(&gate, &wait) == CN_OK);
+    CN_CHECK(sch_edit_begin(nullptr, &gate, &wait) == CN_OK);
     CN_CHECK(os_thread_start(0, freeze_thread, &run, 65536) == CN_OK);
     while (atomic_load_explicit(&gate.freeze_pending, memory_order_acquire) == 0) os_park(&gate.freeze_pending, 0, 1);
-    CN_CHECK(sch_edit_begin(&gate, &wait) == CN_WAIT);
+    CN_CHECK(sch_edit_begin(nullptr, &gate, &wait) == CN_WAIT);
     _Atomic uint32_t pause = 0;
     os_park(&pause, 0, 20);
     CN_CHECK(atomic_load_explicit(&run.frozen, memory_order_acquire) == 0);
-    sch_edit_end(&gate);
+    sch_edit_end(nullptr, &gate);
     while (atomic_load_explicit(&run.frozen, memory_order_acquire) == 0) os_park(&run.frozen, 0, UINT32_MAX);
     CN_CHECK(gate.latch_word == SCH_LATCH_EXCLUSIVE);
-    CN_CHECK(sch_edit_begin(&gate, &wait) == CN_WAIT && gate.open_edits == 0);
+    CN_CHECK(sch_edit_begin(nullptr, &gate, &wait) == CN_WAIT && gate.open_edits == 0);
     CN_CHECK(wait.word == &gate.freeze_pending && wait.value == gate.freeze_pending);
     atomic_store_explicit(&run.thaw, 1, memory_order_release);
     os_thread_join(0);

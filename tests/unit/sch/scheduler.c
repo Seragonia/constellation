@@ -1,4 +1,5 @@
-/* Workers, stride shares, the background share, cancellation with a full task table and housekeeping periods. */
+/* Workers, stride shares, the wake bound, urgent tasks, the background share, cancellation, host requests and their
+ * polls, the watchdog, frame waits and housekeeping periods. */
 #include "sch_test.h"
 
 struct concurrency {
@@ -46,63 +47,235 @@ CN_TEST(u_sch_n_threads)
     }
 }
 
-/* Each owner's turns add their measured time; the I/O-bound one waits most of its turn. */
+/* Each owner adds its measured turn time; the I/O-bound one reads 4 pages per turn through sch_wait_io_many. */
 struct share {
+    struct sch *sch;
+    const struct sch_test_file *pages;
     _Atomic uint32_t *start;
     _Atomic uint32_t *stop;
     _Atomic uint32_t *done;
     uint64_t busy_ns;
-    uint64_t wait_ms;
     uint64_t turn_ns;
+    uint32_t turns;
+    uint32_t reads;
+    bool read_failed;
+    os_io reqs[4];
 };
+
+static void share_read(struct share *share)
+{
+    os_io *batch[4];
+    for (uint32_t i = 0; i < 4; i++) {
+        share->reqs[i] = sch_test_read(share->pages, i, nullptr, nullptr);
+        batch[i] = &share->reqs[i];
+    }
+    if (os_io_submit(batch, 4) != CN_OK) {
+        share->read_failed = true;
+        return;
+    }
+    sch_wait_io_many(share->sch, batch, 4);
+    for (uint32_t i = 0; i < 4; i++) share->read_failed |= share->reqs[i].status != CN_OK;
+    share->reads += 4;
+}
 
 static enum sch_turn_result share_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
 {
     struct share *share = state;
-    if (sch_test_held(share->start, wait)) return SCH_WAIT;
+    if (share->start != nullptr && sch_test_held(share->start, wait)) return SCH_WAIT;
     if (atomic_load_explicit(share->stop, memory_order_acquire) != 0) {
         atomic_fetch_add_explicit(share->done, 1, memory_order_release);
         *status = CN_OK;
         return SCH_DONE;
     }
     uint64_t begin = os_now_monotonic_ns();
-    if (share->wait_ms != 0) {
-        _Atomic uint32_t never = 0;
-        os_park(&never, 0, (uint32_t)share->wait_ms);
-    }
+    if (share->pages != nullptr && !share->read_failed) share_read(share);
     sch_test_busy(share->busy_ns);
     share->turn_ns += os_now_monotonic_ns() - begin;
+    share->turns++;
     return SCH_AGAIN;
+}
+
+/* Runs one task per share for run_ms; false when a task could not start or did not stop. */
+static bool share_run(struct sch *sch, struct share **shares, const uint32_t *tickets, uint32_t n, uint32_t run_ms)
+{
+    _Atomic uint32_t *stop = shares[0]->stop, *done = shares[0]->done;
+    struct sch_owner *owners[3] = {nullptr};
+    struct sch_task *task = nullptr;
+    bool started = true;
+    for (uint32_t i = 0; i < n; i++)
+        started = started && sch_owner_open(sch, tickets[i], nullptr, &owners[i]) == CN_OK &&
+                  sch_task_spawn(sch, owners[i], SCH_CLASS_STATEMENT, share_turn, shares[i], &task) == CN_OK;
+    if (shares[0]->start != nullptr) sch_test_open(sch, shares[0]->start);
+    _Atomic uint32_t pause = 0;
+    os_park(&pause, 0, run_ms);
+    atomic_store_explicit(stop, 1, memory_order_release);
+    bool stopped = started && sch_test_wait_count(done, n);
+    for (uint32_t i = 0; i < n && stopped; i++) sch_owner_close(sch, owners[i]);
+    return stopped;
 }
 
 CN_TEST(u_sch_stride_fair)
 {
     static _Atomic uint32_t start, stop, done;
-    static struct share cpu, io_bound, cpu_triple;
-    static const uint32_t tickets[3] = {100, 100, 300};
-    struct share *shares[3] = {&cpu, &io_bound, &cpu_triple};
+    static struct share cpu, io_bound, cpu_triple, empty, short_turns;
+    static struct sch_test_file pages;
+    static const uint32_t tickets[3] = {100, 100, 300}, ticket_gap[2] = {1000, 100};
+    struct sch_test test;
+    CN_CHECK(sch_test_file_open(&pages, "sch_stride"));
+    CN_CHECK(sch_test_start(&test, 1) == CN_OK);
     start = stop = done = 0;
-    cpu = (struct share){.start = &start, .stop = &stop, .done = &done, .busy_ns = 200000};
-    io_bound = (struct share){.start = &start, .stop = &stop, .done = &done, .wait_ms = 2, .busy_ns = 20000};
+    cpu = (struct share){.sch = test.sch, .start = &start, .stop = &stop, .done = &done, .busy_ns = 300000};
+    io_bound = cpu;
+    io_bound.pages = &pages;
+    io_bound.busy_ns = 20000;
     cpu_triple = cpu;
+    CN_CHECK(share_run(test.sch, (struct share *[]){&cpu, &io_bound, &cpu_triple}, tickets, 3, 1000));
+    // Equal tickets get equal cost: the I/O-bound owner's time plus 100 us per read matches the CPU-bound one's.
+    uint64_t charged = io_bound.turn_ns + 100000ull * io_bound.reads;
+    CN_CHECK(!io_bound.read_failed && io_bound.reads > 0);
+    CN_CHECK(charged * 100 > cpu.turn_ns * 65 && charged * 100 < cpu.turn_ns * 135);
+    CN_CHECK(cpu_triple.turn_ns > 2 * cpu.turn_ns && cpu_triple.turn_ns < 4 * cpu.turn_ns);
+
+    // Empty turns of a 1,000-ticket owner still cost a little, so a 100-ticket owner keeps about 1/11 of the time.
+    stop = done = 0;
+    empty = (struct share){.sch = test.sch, .stop = &stop, .done = &done};
+    short_turns = empty;
+    short_turns.busy_ns = 100000;
+    CN_CHECK(share_run(test.sch, (struct share *[]){&empty, &short_turns}, ticket_gap, 2, 300));
+    CN_CHECK(short_turns.turns > 100);
+    sch_test_stop(&test);
+    sch_test_file_close(&pages);
+}
+
+/* Invariant 4 at N = 1: B wakes next to A and a background owner whose share has run its pass far ahead; B gets a
+ * turn within owners x 8 turns. */
+struct wake_bound {
+    struct sch *sch;
+    _Atomic uint32_t open;
+    _Atomic uint32_t stop;
+    _Atomic uint32_t done;
+    uint64_t open_at_ns;
+    uint32_t turns;
+    uint32_t opened_turn;
+    uint32_t first_turn;
+};
+
+static enum sch_turn_result bound_end(struct wake_bound *run, cn_status *status)
+{
+    atomic_fetch_add_explicit(&run->done, 1, memory_order_release);
+    *status = CN_OK;
+    return SCH_DONE;
+}
+
+static enum sch_turn_result bound_background_turn(void *state, struct sch_wait_desc *, cn_status *status)
+{
+    struct wake_bound *run = state;
+    run->turns++;
+    if (atomic_load_explicit(&run->stop, memory_order_acquire) != 0) return bound_end(run, status);
+    sch_test_busy(1000000);
+    if (run->opened_turn == 0 && os_now_monotonic_ns() >= run->open_at_ns) {
+        run->opened_turn = run->turns;
+        sch_test_open(run->sch, &run->open);
+    }
+    return SCH_AGAIN;
+}
+
+static enum sch_turn_result bound_busy_turn(void *state, struct sch_wait_desc *, cn_status *status)
+{
+    struct wake_bound *run = state;
+    run->turns++;
+    if (atomic_load_explicit(&run->stop, memory_order_acquire) != 0) return bound_end(run, status);
+    sch_test_busy(1000000);
+    return SCH_AGAIN;
+}
+
+static enum sch_turn_result bound_woken_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
+{
+    struct wake_bound *run = state;
+    run->turns++;
+    if (sch_test_held(&run->open, wait)) return SCH_WAIT;
+    run->first_turn = run->turns;
+    atomic_store_explicit(&run->stop, 1, memory_order_release);
+    return bound_end(run, status);
+}
+
+CN_TEST(u_sch_wake_bound)
+{
+    static struct wake_bound run;
+    static sch_turn_fn *const turns[3] = {bound_woken_turn, bound_busy_turn, bound_background_turn};
+    static const uint32_t tickets[3] = {SCH_TICKETS_DEFAULT, SCH_TICKETS_DEFAULT, SCH_TICKETS_MIN};
+    static const uint8_t classes[3] = {SCH_CLASS_STATEMENT, SCH_CLASS_STATEMENT, SCH_CLASS_BACKGROUND_JOB};
     struct sch_test test;
     struct sch_owner *owners[3] = {nullptr};
     struct sch_task *task = nullptr;
     CN_CHECK(sch_test_start(&test, 1) == CN_OK);
+    run = (struct wake_bound){.sch = test.sch, .open_at_ns = os_now_monotonic_ns() + 400000000};
     for (uint32_t i = 0; i < 3; i++) {
         CN_CHECK(sch_owner_open(test.sch, tickets[i], nullptr, &owners[i]) == CN_OK);
-        CN_CHECK(sch_task_spawn(test.sch, owners[i], SCH_CLASS_STATEMENT, share_turn, shares[i], &task) == CN_OK);
+        CN_CHECK(sch_task_spawn(test.sch, owners[i], classes[i], turns[i], &run, &task) == CN_OK);
     }
-    sch_test_open(test.sch, &start);
-    _Atomic uint32_t pause = 0;
-    os_park(&pause, 0, 1500);
-    atomic_store_explicit(&stop, 1, memory_order_release);
-    CN_CHECK(sch_test_wait_count(&done, 3));
+    CN_CHECK(sch_test_wait_count(&run.done, 3));
     for (uint32_t i = 0; i < 3; i++) sch_owner_close(test.sch, owners[i]);
     sch_test_stop(&test);
-    // Equal tickets get equal time whatever the turn waits on; three times the tickets get three times the time.
-    CN_CHECK(io_bound.turn_ns * 2 > cpu.turn_ns && cpu.turn_ns * 2 > io_bound.turn_ns);
-    CN_CHECK(cpu_triple.turn_ns > 2 * cpu.turn_ns && cpu_triple.turn_ns < 4 * cpu.turn_ns);
+    CN_CHECK(run.opened_turn != 0 && run.first_turn - run.opened_turn <= 3 * 8);
+}
+
+/* A task marked urgent runs before the turns already queued; a turn of its owner's other task wakes it. */
+struct urgent_run {
+    struct sch *sch;
+    _Atomic uint32_t go;
+    _Atomic uint32_t done;
+    uint32_t turns;
+    uint32_t turns_after_wake;
+    bool woken;
+    bool urgent_ran;
+};
+
+static enum sch_turn_result urgent_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
+{
+    struct urgent_run *run = state;
+    if (sch_test_held(&run->go, wait)) return SCH_WAIT;
+    run->urgent_ran = true;
+    atomic_fetch_add_explicit(&run->done, 1, memory_order_release);
+    *status = CN_OK;
+    return SCH_DONE;
+}
+
+static enum sch_turn_result queued_turn(void *state, struct sch_wait_desc *, cn_status *status)
+{
+    struct urgent_run *run = state;
+    if (run->urgent_ran) {
+        atomic_fetch_add_explicit(&run->done, 1, memory_order_release);
+        *status = CN_OK;
+        return SCH_DONE;
+    }
+    run->turns_after_wake += run->woken;
+    if (++run->turns == 10) {
+        sch_test_open(run->sch, &run->go);
+        run->woken = true;
+    }
+    sch_test_busy(1000000);
+    return SCH_AGAIN;
+}
+
+CN_TEST(u_sch_urgent)
+{
+    static struct urgent_run run;
+    struct sch_test test;
+    struct sch_owner *owner = nullptr;
+    struct sch_task *urgent = nullptr, *task = nullptr;
+    CN_CHECK(sch_test_start(&test, 1) == CN_OK);
+    run = (struct urgent_run){.sch = test.sch};
+    CN_CHECK(sch_owner_open(test.sch, SCH_TICKETS_DEFAULT, nullptr, &owner) == CN_OK);
+    CN_CHECK(sch_task_spawn(test.sch, owner, SCH_CLASS_STATEMENT, urgent_turn, &run, &urgent) == CN_OK);
+    sch_task_set_urgent(test.sch, urgent, true);
+    for (uint32_t i = 0; i < 2; i++)
+        CN_CHECK(sch_task_spawn(test.sch, owner, SCH_CLASS_STATEMENT, queued_turn, &run, &task) == CN_OK);
+    CN_CHECK(sch_test_wait_count(&run.done, 3));
+    sch_owner_close(test.sch, owner);
+    sch_test_stop(&test);
+    // Without the mark, the other task, queued first, would take one more turn.
+    CN_CHECK(run.urgent_ran && run.turns_after_wake == 0);
 }
 
 enum { SHARE_TURNS = 400 };
@@ -184,6 +357,23 @@ static enum sch_turn_result cancellable_turn(void *state, struct sch_wait_desc *
     return SCH_DONE;
 }
 
+struct commit_wait {
+    _Atomic uint32_t acknowledged;
+    _Atomic uint32_t turns;
+};
+
+static enum sch_turn_result commit_wait_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
+{
+    struct commit_wait *run = state;
+    if (sch_test_held(&run->acknowledged, wait)) {
+        atomic_fetch_add_explicit(&run->turns, 1, memory_order_release);
+        return SCH_WAIT;
+    }
+    *status = CN_OK;
+    atomic_fetch_add_explicit(&run->turns, 1, memory_order_release);
+    return SCH_DONE;
+}
+
 CN_TEST(u_sch_cancel_full_queue)
 {
     static _Atomic uint32_t cancel;
@@ -207,6 +397,24 @@ CN_TEST(u_sch_cancel_full_queue)
     CN_CHECK(sch_task_spawn(test.sch, run.owner, SCH_CLASS_STATEMENT, cancellable_turn, &run, &task) == CN_OK);
     CN_CHECK(sch_test_wait_count(&run.cancelled, spawned + 1));
     sch_owner_close(test.sch, run.owner);
+
+    // A task that keeps waiting after the cancel woke it, as a commit already queued does, stays parked.
+    static _Atomic uint32_t commit_cancel;
+    static struct commit_wait commit;
+    commit_cancel = 0;
+    commit = (struct commit_wait){0};
+    struct sch_owner *owner = nullptr;
+    _Atomic uint32_t pause = 0;
+    CN_CHECK(sch_owner_open(test.sch, SCH_TICKETS_DEFAULT, &commit_cancel, &owner) == CN_OK);
+    CN_CHECK(sch_task_spawn(test.sch, owner, SCH_CLASS_STATEMENT, commit_wait_turn, &commit, &task) == CN_OK);
+    CN_CHECK(sch_test_wait_count(&commit.turns, 1));
+    atomic_store_explicit(&commit_cancel, 1, memory_order_release);
+    sch_wake(test.sch, &commit_cancel);
+    os_park(&pause, 0, 200);
+    CN_CHECK(commit.turns == 2);
+    sch_test_open(test.sch, &commit.acknowledged);
+    CN_CHECK(sch_test_wait_count(&commit.turns, 3));
+    sch_owner_close(test.sch, owner);
     sch_test_stop(&test);
 }
 
@@ -259,6 +467,13 @@ static enum sch_turn_result three_turns(void *state, struct sch_wait_desc *, cn_
     return SCH_DONE;
 }
 
+// cppcheck-suppress constParameterCallback ; sch_poll_fn fixes the signature
+static int cancel_at_third_poll(void *ctx)
+{
+    uint32_t *polls = ctx;
+    return ++*polls == 3;
+}
+
 CN_TEST(u_sch_request_run)
 {
     static struct counted_turns run;
@@ -268,21 +483,60 @@ CN_TEST(u_sch_request_run)
     CN_CHECK(sch_test_start(&test, 2) == CN_OK);
     CN_CHECK(sch_owner_open(test.sch, SCH_TICKETS_DEFAULT, nullptr, &request.owner) == CN_OK);
     // The host parks until the task's last turn, then gets the status that turn set.
-    CN_CHECK(sch_request_run(test.sch, &request) == CN_ERR_CANCELLED);
-    CN_CHECK(run.turns == 3 && request.done == 1);
+    CN_CHECK(sch_request_run(test.sch, &request, 0, nullptr, nullptr) == CN_ERR_CANCELLED);
+    CN_CHECK(run.turns == 3);
     sch_owner_close(test.sch, request.owner);
+
+    // The host polls every 5 ms; the third answer cancels the waiting task, which then ends.
+    static _Atomic uint32_t cancel;
+    static struct cancel_run waiting;
+    cancel = 0;
+    waiting = (struct cancel_run){0};
+    uint32_t polls = 0;
+    struct sch_request cancelled = {.turn = cancellable_turn, .state = &waiting};
+    CN_CHECK(sch_owner_open(test.sch, SCH_TICKETS_DEFAULT, &cancel, &cancelled.owner) == CN_OK);
+    waiting.owner = cancelled.owner;
+    CN_CHECK(sch_request_run(test.sch, &cancelled, 5, cancel_at_third_poll, &polls) == CN_ERR_CANCELLED);
+    CN_CHECK(polls >= 3 && waiting.cancelled == 1);
+    sch_owner_close(test.sch, cancelled.owner);
     sch_test_stop(&test);
+}
+
+struct frame_wait {
+    struct sch *sch;
+    _Atomic uint32_t frame;
+    _Atomic uint32_t done;
+};
+
+static enum sch_turn_result frame_wait_turn(void *state, struct sch_wait_desc *, cn_status *status)
+{
+    struct frame_wait *run = state;
+    sch_wait_frame(run->sch, &run->frame, 1, 0);
+    atomic_store_explicit(&run->done, 1, memory_order_release);
+    *status = CN_OK;
+    return SCH_DONE;
 }
 
 CN_TEST(u_sch_turn_watchdog)
 {
     static struct counted_turns run;
+    static struct frame_wait frame;
     run = (struct counted_turns){.overrun_ms = 60};
     struct sch_test test;
     struct sch_request request = {.turn = three_turns, .state = &run};
+    struct sch_task *task = nullptr;
     CN_CHECK(sch_test_start(&test, 1) == CN_OK);
     CN_CHECK(sch_owner_open(test.sch, SCH_TICKETS_DEFAULT, nullptr, &request.owner) == CN_OK);
-    CN_CHECK(sch_request_run(test.sch, &request) == CN_ERR_CANCELLED);
+    // A turn that waits 60 ms for a frame is not counted: the wait is not its own time.
+    frame = (struct frame_wait){.sch = test.sch};
+    CN_CHECK(sch_task_spawn(test.sch, request.owner, SCH_CLASS_STATEMENT, frame_wait_turn, &frame, &task) == CN_OK);
+    _Atomic uint32_t pause = 0;
+    os_park(&pause, 0, 60);
+    atomic_store_explicit(&frame.frame, 1, memory_order_release);
+    os_io_wake(0);
+    CN_CHECK(sch_test_wait_count(&frame.done, 1));
+    CN_CHECK(sch_turn_overruns(test.sch, SCH_CLASS_STATEMENT) == 0);
+    CN_CHECK(sch_request_run(test.sch, &request, 0, nullptr, nullptr) == CN_ERR_CANCELLED);
     CN_CHECK(sch_turn_overruns(test.sch, SCH_CLASS_STATEMENT) == 3);
     CN_CHECK(sch_turn_overruns(test.sch, SCH_CLASS_COMPILE) == 0);
     sch_owner_close(test.sch, request.owner);
@@ -317,7 +571,59 @@ CN_TEST(u_sch_worker_scratch)
     CN_CHECK(sch_test_start(&test, 2) == CN_OK);
     check.sch = test.sch;
     CN_CHECK(sch_owner_open(test.sch, SCH_TICKETS_DEFAULT, nullptr, &request.owner) == CN_OK);
-    CN_CHECK(sch_request_run(test.sch, &request) == CN_OK && check.distinct);
+    CN_CHECK(sch_request_run(test.sch, &request, 0, nullptr, nullptr) == CN_OK && check.distinct);
     sch_owner_close(test.sch, request.owner);
     sch_test_stop(&test);
+}
+
+/* A prefetch handler sets the frame's state bit; the turn serves completions until it does. */
+struct frame_read {
+    struct sch *sch;
+    os_io req;
+    _Atomic uint32_t frame;
+    _Atomic uint32_t done;
+    cn_status status;
+    bool loaded;
+};
+
+// cppcheck-suppress constParameterCallback ; os_io.complete fixes the signature
+static void frame_read_complete(os_io *req)
+{
+    struct frame_read *read = req->owner;
+    atomic_fetch_or_explicit(&read->frame, 1, memory_order_release);
+}
+
+static enum sch_turn_result frame_read_turn(void *state, struct sch_wait_desc *, cn_status *status)
+{
+    struct frame_read *read = state;
+    os_io *batch = &read->req;
+    read->status = os_io_submit(&batch, 1);
+    if (read->status == CN_OK) {
+        sch_wait_frame(read->sch, &read->frame, 1, 0);
+        read->loaded = (atomic_load_explicit(&read->frame, memory_order_acquire) & 1) != 0;
+        sch_wait_io(read->sch, &read->req);
+        read->status = read->req.status;
+    }
+    atomic_store_explicit(&read->done, 1, memory_order_release);
+    *status = CN_OK;
+    return SCH_DONE;
+}
+
+CN_TEST(u_sch_wait_frame)
+{
+    static struct sch_test_file pages;
+    static struct frame_read read;
+    struct sch_test test;
+    struct sch_owner *owner = nullptr;
+    struct sch_task *task = nullptr;
+    CN_CHECK(sch_test_file_open(&pages, "sch_frame"));
+    CN_CHECK(sch_test_start(&test, 1) == CN_OK);
+    read = (struct frame_read){.sch = test.sch, .req = sch_test_read(&pages, 0, frame_read_complete, &read)};
+    CN_CHECK(sch_owner_open(test.sch, SCH_TICKETS_DEFAULT, nullptr, &owner) == CN_OK);
+    CN_CHECK(sch_task_spawn(test.sch, owner, SCH_CLASS_STATEMENT, frame_read_turn, &read, &task) == CN_OK);
+    CN_CHECK(sch_test_wait_count(&read.done, 1));
+    CN_CHECK(read.status == CN_OK && read.loaded);
+    sch_owner_close(test.sch, owner);
+    sch_test_stop(&test);
+    sch_test_file_close(&pages);
 }

@@ -32,10 +32,12 @@ enum sch_handoff_direction : uint8_t { SCH_HANDOFF_FROM_HOST, SCH_HANDOFF_TO_HOS
 /* SCH_WAIT parks the task on its armed wait descriptor; SCH_DONE ends it with *status. */
 enum sch_turn_result : uint8_t { SCH_AGAIN, SCH_WAIT, SCH_DONE };
 
-/* One per task; the code that returns CN_WAIT arms it. */
+/* One per task; the code that returns CN_WAIT arms it. A polled wait is for a word whose writer never calls
+ * sch_wake. */
 struct sch_wait_desc {
     _Atomic uint32_t *word;
     uint32_t value;
+    bool polled;
 };
 
 /* One bounded turn, about 1 ms; returns holding no latch, pin, mutex or open edit. */
@@ -48,11 +50,13 @@ struct sch_gate {
     _Atomic uint32_t freeze_pending;
 };
 
-/* One per statement that reads or writes a host stream; the slab is charged to the statement's account. */
+/* One per statement that reads or writes a host stream; the slab is charged to the statement's account. The slot
+ * outlives the sch_request_run that serves it. */
 struct sch_handoff {
     mem_runtime *runtime;
     mem_slab slab;
     _Atomic uint32_t word;
+    _Atomic uint32_t *host_word;
     uint32_t len;
     mem_account account;
     uint8_t direction;
@@ -65,13 +69,20 @@ struct sch;
 struct sch_owner;
 struct sch_task;
 
-/* Filled by the host thread; sch_request_run runs turn as a statement task of owner and returns its status. */
+/* The host's interrupt poll: nonzero cancels the running request. */
+typedef int sch_poll_fn(void *ctx);
+
+/* Filled by the host thread; sch_request_run runs turn as a statement task of owner and returns its status. handoff,
+ * when set, is the statement's slot, served with provider on the host thread. */
 struct sch_request {
     sch_turn_fn *turn;
     void *state;
     struct sch_owner *owner;
+    struct sch_handoff *handoff;
+    sch_handoff_fn *provider;
+    void *provider_ctx;
     cn_status status;
-    _Atomic uint32_t done;
+    _Atomic uint32_t host_word;
 };
 
 enum : uint32_t { SCH_SCRATCH_EXPRESSION, SCH_SCRATCH_DECODE };
@@ -86,18 +97,23 @@ mem_slab sch_worker_scratch(struct sch *sch, uint32_t which);
 uint32_t sch_turn_overruns(struct sch *sch, uint8_t task_class);
 
 /* cancel is the connection's flag, borrowed for the owner's life; CN_ERR_BUSY when the owner table is full. */
-[[nodiscard]] cn_status sch_owner_open(struct sch *sch, uint32_t tickets, const _Atomic uint32_t *cancel,
+[[nodiscard]] cn_status sch_owner_open(struct sch *sch, uint32_t tickets, _Atomic uint32_t *cancel,
                                        struct sch_owner **out);
 void sch_owner_close(struct sch *sch, struct sch_owner *owner);
 void sch_owner_set_tickets(struct sch_owner *owner, uint32_t tickets);
 bool sch_cancelled(const struct sch_owner *owner);
 
-/* state is borrowed until the task returns SCH_DONE; CN_ERR_BUSY when the task table is full. */
+/* state and *out stay valid until the task returns SCH_DONE; CN_ERR_BUSY when the task table is full. */
 [[nodiscard]] cn_status sch_task_spawn(struct sch *sch, struct sch_owner *owner, uint8_t task_class, sch_turn_fn *turn,
                                        void *state, struct sch_task **out);
-/* Any thread: makes runnable every task parked on word. */
+/* From the task's next time it becomes runnable, it runs ahead of every owner, like the commit leader. */
+void sch_task_set_urgent(struct sch *sch, struct sch_task *task, bool urgent);
+/* Any thread: makes runnable every task parked on word. On an owner's cancel word it also wakes each task of that
+ * owner, once in the task's life; a task that then waits again stays parked. */
 void sch_wake(struct sch *sch, _Atomic uint32_t *word);
 void sch_wait_arm(struct sch_wait_desc *wait, _Atomic uint32_t *word, uint32_t value);
+/* For a word that changes without sch_wake (memory admission): rechecked about once per millisecond. */
+void sch_wait_arm_polled(struct sch_wait_desc *wait, _Atomic uint32_t *word, uint32_t value);
 
 /* Worker inside a turn, no latch held: serves I/O completions until req completes. */
 void sch_wait_io(struct sch *sch, os_io *req);
@@ -107,15 +123,19 @@ void sch_wait_frame(struct sch *sch, const _Atomic uint32_t *state, uint32_t mas
 
 /* CN_ERR_NO_GRANT when the account cannot take one more slab. */
 [[nodiscard]] cn_status sch_handoff_init(mem_runtime *runtime, mem_account account, struct sch_handoff *slot);
+/* Any thread; while the host holds the slab, the host returns it when its provider is done. */
 void sch_handoff_deinit(struct sch_handoff *slot);
 /* Worker: hands slot->len bytes over and returns CN_WAIT with wait armed until the host gives the slab back. */
-[[nodiscard]] cn_status sch_handoff(struct sch *sch, struct sch_handoff *slot, uint8_t direction,
-                                    struct sch_wait_desc *wait);
-/* Host thread blocked in the statement's call: waits for the worker's handover, runs provider, wakes the task. */
+[[nodiscard]] cn_status sch_handoff(struct sch_handoff *slot, uint8_t direction, struct sch_wait_desc *wait);
+/* Host thread: waits for the worker's handover, runs provider and wakes the task; CN_ERR_CANCELLED once the request's
+ * task has ended. */
 [[nodiscard]] cn_status sch_handoff_host(struct sch *sch, struct sch_handoff *slot, sch_handoff_fn *provider,
                                          void *ctx);
-/* Host thread: queues the request and parks until its task is done; CN_ERR_BUSY when the task table is full. */
-[[nodiscard]] cn_status sch_request_run(struct sch *sch, struct sch_request *request);
+/* Host thread: queues the request and parks until its task is done, serving its handoffs. Every interrupt_ms (0: never)
+ * it calls poll, and a nonzero answer sets the owner's cancel flag, as does a provider error. Returns the first
+ * provider error, else the task's status; CN_ERR_BUSY when the task table is full. */
+[[nodiscard]] cn_status sch_request_run(struct sch *sch, struct sch_request *request, uint32_t interrupt_ms,
+                                        sch_poll_fn *poll, void *poll_ctx);
 
 /* Blocking acquires are allowed only toward a higher rank than every latch held. */
 void sch_latch_shared(_Atomic uint32_t *latch_word, enum os_lock_rank rank);
@@ -129,9 +149,10 @@ void sch_latch_release_excl(_Atomic uint32_t *latch_word, enum os_lock_rank rank
 void sch_gate_shared(struct sch_gate *gate);
 void sch_gate_excl(struct sch_gate *gate);
 void sch_gate_release(struct sch_gate *gate);
-/* Called holding nothing: CN_OK, or CN_WAIT with wait armed while a freeze is pending. */
-[[nodiscard]] cn_status sch_edit_begin(struct sch_gate *gate, struct sch_wait_desc *wait);
-void sch_edit_end(struct sch_gate *gate);
+/* Called holding nothing: CN_OK, or CN_WAIT with wait armed while a freeze is pending. A worker's turn that ends
+ * with an edit open traps. */
+[[nodiscard]] cn_status sch_edit_begin(struct sch *sch, struct sch_gate *gate, struct sch_wait_desc *wait);
+void sch_edit_end(struct sch *sch, struct sch_gate *gate);
 /* Marks a freeze pending, waits for no open edit, then holds the gate exclusively. */
 void sch_gate_freeze(struct sch_gate *gate);
 

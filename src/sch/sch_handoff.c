@@ -1,8 +1,8 @@
 /* Handoff slots: a worker task and the host thread of its statement pass one slab back and forth. */
-#include "sch.h"
+#include "sch_internal.h"
 
-/* The slot's word says who owns the slab. */
-enum : uint32_t { SCH_HANDOFF_WORKER = 0, SCH_HANDOFF_HOST = 1 };
+/* Who holds the slab; a dropped slot was deinitialised while the host held it, so the host returns the slab. */
+enum : uint32_t { SCH_SLAB_WITH_WORKER, SCH_SLAB_WITH_HOST, SCH_SLOT_CLOSED, SCH_SLOT_DROPPED };
 
 cn_status sch_handoff_init(mem_runtime *runtime, mem_account account, struct sch_handoff *slot)
 {
@@ -10,30 +10,59 @@ cn_status sch_handoff_init(mem_runtime *runtime, mem_account account, struct sch
     return mem_slab_get(runtime, account, &slot->slab);
 }
 
-void sch_handoff_deinit(struct sch_handoff *slot)
+static void sch_handoff_put(struct sch_handoff *slot)
 {
-    if (slot->slab.ptr != nullptr) {
-        CN_ASSERT(atomic_load_explicit(&slot->word, memory_order_acquire) == SCH_HANDOFF_WORKER);
-        mem_slab_put(slot->runtime, slot->account, slot->slab);
-    }
-    *slot = (struct sch_handoff){0};
+    mem_slab_put(slot->runtime, slot->account, slot->slab);
+    slot->slab = (mem_slab){0};
+    atomic_store_explicit(&slot->word, SCH_SLOT_CLOSED, memory_order_release);
 }
 
-cn_status sch_handoff(struct sch *, struct sch_handoff *slot, uint8_t direction, struct sch_wait_desc *wait)
+void sch_handoff_deinit(struct sch_handoff *slot)
+{
+    if (slot->slab.ptr == nullptr) return;
+    uint32_t state = SCH_SLAB_WITH_HOST;
+    if (atomic_compare_exchange_strong_explicit(&slot->word, &state, SCH_SLOT_DROPPED, memory_order_acq_rel,
+                                                memory_order_acquire))
+        return;
+    if (state != SCH_SLOT_DROPPED) sch_handoff_put(slot);
+}
+
+cn_status sch_handoff(struct sch_handoff *slot, uint8_t direction, struct sch_wait_desc *wait)
 {
     CN_ASSERT(direction == SCH_HANDOFF_FROM_HOST || direction == SCH_HANDOFF_TO_HOST);
     CN_ASSERT(direction == SCH_HANDOFF_FROM_HOST || slot->len <= MEM_SLAB_BYTES);
+    CN_ASSERT(atomic_load_explicit(&slot->word, memory_order_relaxed) == SCH_SLAB_WITH_WORKER);
     slot->direction = direction;
-    atomic_store_explicit(&slot->word, SCH_HANDOFF_HOST, memory_order_release);
+    atomic_store_explicit(&slot->word, SCH_SLAB_WITH_HOST, memory_order_release);
     os_unpark_all(&slot->word);
-    sch_wait_arm(wait, &slot->word, SCH_HANDOFF_HOST);
+    if (slot->host_word != nullptr) {
+        atomic_fetch_xor_explicit(slot->host_word, SCH_REQUEST_HANDOVER, memory_order_release);
+        os_unpark_all(slot->host_word);
+    }
+    sch_wait_arm(wait, &slot->word, SCH_SLAB_WITH_HOST);
     return CN_WAIT;
+}
+
+/* True when the slab went back to the worker; a dropped slot's slab goes back to its account instead. */
+static bool sch_handoff_return(struct sch_handoff *slot)
+{
+    uint32_t state = SCH_SLAB_WITH_HOST;
+    if (atomic_compare_exchange_strong_explicit(&slot->word, &state, SCH_SLAB_WITH_WORKER, memory_order_acq_rel,
+                                                memory_order_acquire))
+        return true;
+    if (state == SCH_SLOT_DROPPED) sch_handoff_put(slot);
+    return false;
 }
 
 cn_status sch_handoff_host(struct sch *sch, struct sch_handoff *slot, sch_handoff_fn *provider, void *ctx)
 {
-    while (atomic_load_explicit(&slot->word, memory_order_acquire) != SCH_HANDOFF_HOST)
-        os_park(&slot->word, SCH_HANDOFF_WORKER, UINT32_MAX);
+    uint32_t state = 0;
+    while ((state = atomic_load_explicit(&slot->word, memory_order_acquire)) == SCH_SLAB_WITH_WORKER)
+        os_park(&slot->word, SCH_SLAB_WITH_WORKER, UINT32_MAX);
+    if (state != SCH_SLAB_WITH_HOST) {
+        (void)sch_handoff_return(slot);
+        return CN_ERR_CANCELLED;
+    }
     if (slot->direction == SCH_HANDOFF_FROM_HOST) slot->len = 0;
     cn_status status = provider(ctx, slot->slab.ptr, &slot->len);
     // The slab goes back to the task even on failure, so it never stays parked; the caller cancels the statement.
@@ -41,7 +70,24 @@ cn_status sch_handoff_host(struct sch *sch, struct sch_handoff *slot, sch_handof
         slot->len = 0;
         if (status == CN_OK) status = CN_ERR_ARGUMENT;
     }
-    atomic_store_explicit(&slot->word, SCH_HANDOFF_WORKER, memory_order_release);
-    sch_wake(sch, &slot->word);
+    if (sch_handoff_return(slot)) sch_wake(sch, &slot->word);
     return status;
+}
+
+bool sch_handoff_pending(const struct sch_handoff *slot)
+{
+    return atomic_load_explicit(&slot->word, memory_order_acquire) == SCH_SLAB_WITH_HOST;
+}
+
+void sch_handoff_close(struct sch_handoff *slot)
+{
+    uint32_t state = SCH_SLAB_WITH_WORKER;
+    if (atomic_compare_exchange_strong_explicit(&slot->word, &state, SCH_SLOT_CLOSED, memory_order_acq_rel,
+                                                memory_order_relaxed))
+        os_unpark_all(&slot->word);
+}
+
+void sch_handoff_reclaim(struct sch_handoff *slot)
+{
+    (void)sch_handoff_return(slot);
 }

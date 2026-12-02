@@ -1,5 +1,5 @@
 /* Latches on a 32-bit word that park through os_park, and the freeze gate built on one. */
-#include "sch.h"
+#include "sch_internal.h"
 
 enum : uint32_t { SCH_LATCH_HELD = SCH_LATCH_EXCLUSIVE | SCH_LATCH_SHARED_MASK };
 enum : uint32_t { SCH_FREEZE_NONE = 0, SCH_FREEZE_WAITING = 1, SCH_FREEZE_HELD = 2 };
@@ -126,25 +126,35 @@ void sch_gate_release(struct sch_gate *gate)
     sch_latch_release_excl(&gate->latch_word, OS_RANK_FREEZE_GATE);
 }
 
-cn_status sch_edit_begin(struct sch_gate *gate, struct sch_wait_desc *wait)
+static void sch_edit_leave(struct sch_gate *gate)
+{
+    uint32_t before = atomic_fetch_sub_explicit(&gate->open_edits, 1, memory_order_seq_cst);
+    CN_ASSERT(before != 0);
+    if (before == 1 && atomic_load_explicit(&gate->freeze_pending, memory_order_seq_cst) != SCH_FREEZE_NONE)
+        os_unpark_all(&gate->open_edits);
+}
+
+/* The freezer never calls sch_wake, so the wait on its pending word is polled. */
+cn_status sch_edit_begin(struct sch *sch, struct sch_gate *gate, struct sch_wait_desc *wait)
 {
     CN_ASSERT(os_rank_held() == 0);
     // The count goes up before the pending word is read, and the freeze does the reverse, so one of them sees the
     // other.
     atomic_fetch_add_explicit(&gate->open_edits, 1, memory_order_seq_cst);
     uint32_t pending = atomic_load_explicit(&gate->freeze_pending, memory_order_seq_cst);
-    if (pending == SCH_FREEZE_NONE) return CN_OK;
-    sch_edit_end(gate);
-    sch_wait_arm(wait, &gate->freeze_pending, pending);
+    if (pending == SCH_FREEZE_NONE) {
+        sch_count_edit(sch, 1);
+        return CN_OK;
+    }
+    sch_edit_leave(gate);
+    sch_wait_arm_polled(wait, &gate->freeze_pending, pending);
     return CN_WAIT;
 }
 
-void sch_edit_end(struct sch_gate *gate)
+void sch_edit_end(struct sch *sch, struct sch_gate *gate)
 {
-    uint32_t before = atomic_fetch_sub_explicit(&gate->open_edits, 1, memory_order_seq_cst);
-    CN_ASSERT(before != 0);
-    if (before == 1 && atomic_load_explicit(&gate->freeze_pending, memory_order_seq_cst) != SCH_FREEZE_NONE)
-        os_unpark_all(&gate->open_edits);
+    sch_count_edit(sch, -1);
+    sch_edit_leave(gate);
 }
 
 void sch_gate_freeze(struct sch_gate *gate)
