@@ -1,6 +1,7 @@
 /* A base_src over borrowed contiguous bytes. */
 #include "base.h"
 
+/* cppcheck-suppress constParameterCallback ; the base_src callback type takes a mutable context */
 static cn_status slice_read_at(void *ctx, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
 {
     const cn_slice *bytes = ctx;
