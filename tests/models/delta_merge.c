@@ -1,25 +1,34 @@
-/* Drain, trim and page release of two base trees and the delta, against readers pinned to frozen views. */
+/* Drain, trim, purge and page release of the base trees and the delta, against readers, a scan, checkpoints and
+   crashes. */
 #include <stdbool.h>
 #include <stdint.h>
 
-enum key { KEY_A, KEY_C, KEY_D, KEY_B };
+enum key { KEY_A, KEY_C, KEY_D, KEY_B, KEY_COUNT };
 enum entry_kind { ENTRY_PUT, ENTRY_TOMBSTONE, ENTRY_ADD };
 enum tree { TREE_PLAIN, TREE_SUM, TREE_COUNT };
-enum root { ROOT_META, ROOT_DELTA, ROOT_BASE_PLAIN, ROOT_BASE_SUM, ROOT_COUNT };
+enum root { ROOT_META, ROOT_DELTA, ROOT_BASE_PLAIN, ROOT_BASE_SUM, ROOT_GRAPH, ROOT_COUNT };
 enum page_status { PAGE_FREE, PAGE_LIVE, PAGE_FREED };
 enum writer_state { WRITER_IDLE, WRITER_ACTIVE, WRITER_COMMITTED, WRITER_ABORTED };
 enum reader_phase { READER_IDLE, READER_ACTIVE, READER_ENDED };
 enum reader_step { READER_START, READER_END, READER_READ_ISSUE, READER_READ_COMPLETE, READER_STEP_COUNT };
+enum drain_phase { DRAIN_IDLE, DRAIN_FROZEN, DRAIN_BUILT, DRAIN_SPLICED };
+/* Each scenario is searched apart: their states add up instead of multiplying. */
+enum scenario { SCENARIO_RECOVERY, SCENARIO_SCAN, SCENARIO_READERS, SCENARIO_COUNT };
 
 enum {
-    WRITER_COUNT = 4, /* writer w commits with csn w; index 0 is unused */
+    WRITER_COUNT = 4, /* writer w has transaction id w and commits with csn w; index 0 is unused */
     READER_COUNT = 2,
     FROZEN_MAX = 2,
     PAGE_COUNT = 16,
     DRAIN_STEP_MAX = 2,
     OLD_TXN_SNAPSHOT = 1,
+    GRAPH_REPLACED_CSN = 2,
+    GRAPH_ROWS = 1,
+    OUTCOME_WINDOW = 1, /* later checkpointed commits a status entry outlives */
+    PLAIN_KEY_COUNT = KEY_B,
     NO_PAGE = 0xff,
-    NO_DRAIN = 0xff,
+    NO_BLOCK = 0xff,
+    OLD_TXN_ENDED = 0xff,
     VIEW_CURRENT = 0,
     LARGE_VALUE_WRITER = 2,
     ENTRY_COUNT = 9,
@@ -29,14 +38,29 @@ enum {
     BASE_A_MASK = 0x3,
     BASE_C_BIT = 0x4,
     BASE_D_BIT = 0x8,
+    BASE_KEYS_MASK = 0xf,
     BASE_LOB_SHIFT = 4,
     SUM_MASK = 0x7,
     FOLDED_SHIFT = 3,
     PAGE_ID_MASK = 0xf,
 };
 
-/* W1 is committed at csn 1 before the run; W2 inserts C (a large value), updates A, deletes D at csn 2; W3 updates
-   A inside the drained range during a drain. B is a MERGE_SUM key with one increment per writer. */
+/* CN_MODEL_BROKEN=1 breaks every rule; CN_MODEL_BROKEN=rule breaks that one alone. */
+enum broken_rule {
+    RULE_RELEASE_AFTER_VIEWS = 2,
+    RULE_RELEASE_AFTER_ROOTS,
+    RULE_DRAIN_ROW_IN_SPLICE,
+    RULE_PUBLISH_IN_SPLICE,
+    RULE_SCAN_RESEEK,
+    RULE_PURGE_FREEZES,
+    RULE_STATUS_WINDOW,
+    RULE_FLOOR_BEFORE_REMOVAL,
+};
+
+/* W1 is committed at csn 1 before the run; W2 inserts C (a large value), updates A, deletes D and replaces graph G
+   at csn 2 through the log; W3 updates A inside the drained range during a drain and commits at csn 3, through the log
+   except in the recovery scenario, where it takes the checkpoint path. B is a MERGE_SUM key with one increment per
+   writer. */
 static const struct {
     uint8_t writer, key, kind, amount;
 } delta_entry[ENTRY_COUNT] = {
@@ -55,10 +79,16 @@ enum action {
     ACT_W3_COMMIT,
     ACT_W3_ABORT,
     ACT_OLD_TXN_END,
+    ACT_SCAN_DECODE,
+    ACT_SCAN_EMIT,
+    ACT_DRAIN_BUILD,
+    ACT_DRAIN_SPLICE,
+    ACT_DRAIN_PUBLISH,
+    ACT_PURGE,
+    ACT_CRASH,
     ACT_READER,
     ACT_DRAIN_FREEZE = ACT_READER + READER_COUNT * READER_STEP_COUNT,
-    ACT_DRAIN_SPLICE = ACT_DRAIN_FREEZE + TREE_COUNT,
-    ACT_TRIM,
+    ACT_TRIM = ACT_DRAIN_FREEZE + TREE_COUNT,
     ACT_STATUS_REMOVE = ACT_TRIM + TREE_COUNT, /* + writer id */
     ACT_RELEASE = ACT_STATUS_REMOVE + WRITER_COUNT,
     ACTION_COUNT = ACT_RELEASE + PAGE_COUNT,
@@ -78,44 +108,37 @@ typedef struct {
     uint8_t phase, snapshot, view, inflight_page;
 } reader_slot;
 
+/* The durable_ fields are what the last checkpoint's root holds; a crash keeps only them and the log. */
 typedef struct {
     page_slot page[PAGE_COUNT];
     frozen_view frozen[FROZEN_MAX];
     reader_slot reader[READER_COUNT];
-    uint8_t current_roots[ROOT_COUNT];
+    uint8_t current_roots[ROOT_COUNT], durable_roots[ROOT_COUNT];
     uint8_t writer_state[WRITER_COUNT];
-    uint8_t drain_row_horizon[TREE_COUNT]; /* the KS_DRAIN row of each tree, 0 when none */
-    uint8_t epoch, published_csn, old_txn_active, drain_steps, drain_tree, drain_horizon;
+    uint8_t drain_row_horizon[TREE_COUNT], durable_drain_row_horizon[TREE_COUNT]; /* the KS_DRAIN rows, 0 for none */
+    uint8_t epoch, published_csn, old_txn_scan_key, drain_steps; /* the old transaction's next scan key, or ended */
+    uint8_t drain_phase, drain_tree, drain_horizon, drain_staged;
+    uint8_t durable_epoch, checkpoint_csn, durable_staged, scan_block, scan_fold_moved, scenario;
 } model_state;
-static_assert(sizeof(model_state) ==
-                  4 * PAGE_COUNT + 6 * FROZEN_MAX + 4 * READER_COUNT + ROOT_COUNT + WRITER_COUNT + TREE_COUNT + 6,
+static_assert(sizeof(model_state) == 4 * PAGE_COUNT + (2 + ROOT_COUNT) * FROZEN_MAX + 4 * READER_COUNT +
+                                         2 * ROOT_COUNT + WRITER_COUNT + 2 * TREE_COUNT + 14,
               "model_state must have no padding");
 
 #define MODEL_NAME       "delta_merge"
 #define MODEL_MAX_ACTS   ACTION_COUNT
-#define MODEL_MAX_STATES (1u << 20)
+#define MODEL_MAX_STATES (1u << 21)
 #include "state_search.h"
 
-typedef struct {
-    uint8_t a_writer, b_sum;
-    bool c_present, d_present;
-} key_values;
+#define RULE_BROKEN(rule) (CN_MODEL_BROKEN == 1 || CN_MODEL_BROKEN == (rule))
 
-static key_values expected_values(uint8_t snapshot)
+static uint8_t expected_value(uint8_t snapshot, uint8_t key)
 {
-    return (key_values){
-        .a_writer = snapshot >= 3   ? 3
-                    : snapshot >= 2 ? 2
-                                    : 1,
-        .b_sum = (uint8_t)(1 + (snapshot >= 2 ? 2 : 0) + (snapshot >= 3 ? 4 : 0)),
-        .c_present = snapshot >= 2,
-        .d_present = snapshot < 2,
-    };
-}
-
-static uint8_t entry_tree(int entry)
-{
-    return delta_entry[entry].key == KEY_B ? TREE_SUM : TREE_PLAIN;
+    switch (key) {
+    case KEY_A: return snapshot >= 3 ? 3 : snapshot >= 2 ? 2 : 1;
+    case KEY_C: return snapshot >= 2;
+    case KEY_D: return snapshot < 2;
+    default: return (uint8_t)(1 + (snapshot >= 2 ? 2 : 0) + (snapshot >= 3 ? 4 : 0));
+    }
 }
 
 /* The transaction table answers first, then the KS_STATUS rows of the reader's own meta; an id found nowhere is
@@ -126,75 +149,81 @@ static uint8_t committed_csn(const model_state *state, uint16_t meta_content, ui
     return (meta_content >> writer) & 1u ? writer : 0;
 }
 
+/* Merged stream for A, C or D: the newest visible delta entry, else the base. Returns A's writer, or 1 when C or D
+   is present, 0 when absent; lob_page names the large value of a present C. */
+static uint8_t plain_value(const model_state *state, uint16_t meta, uint16_t delta, uint16_t base_plain,
+                           uint8_t snapshot, uint8_t key, uint8_t *lob_page)
+{
+    *lob_page = NO_PAGE;
+    for (int i = ENTRY_COUNT - 1; i >= 0; i--) {
+        uint8_t csn = committed_csn(state, meta, delta_entry[i].writer);
+        if (delta_entry[i].key != key || !((delta >> i) & 1u) || csn == 0 || csn > snapshot) continue;
+        if (delta_entry[i].kind == ENTRY_TOMBSTONE) return 0;
+        if (key == KEY_C) *lob_page = (uint8_t)((delta >> DELTA_LOB_SHIFT) & PAGE_ID_MASK);
+        return key == KEY_A ? delta_entry[i].writer : 1;
+    }
+    if (key == KEY_A) return (uint8_t)(base_plain & BASE_A_MASK);
+    uint16_t bit = key == KEY_C ? BASE_C_BIT : BASE_D_BIT;
+    if (key == KEY_C && (base_plain & bit)) *lob_page = (uint8_t)((base_plain >> BASE_LOB_SHIFT) & PAGE_ID_MASK);
+    return (base_plain & bit) != 0;
+}
+
+/* MERGE_SUM: the base sum plus every visible increment above its folded_csn. */
+static uint8_t sum_value(const model_state *state, uint16_t meta, uint16_t delta, uint16_t base_sum, uint8_t snapshot)
+{
+    uint8_t sum = (uint8_t)(base_sum & SUM_MASK), folded_csn = (uint8_t)(base_sum >> FOLDED_SHIFT);
+    for (int i = 0; i < ENTRY_COUNT; i++) {
+        uint8_t csn = committed_csn(state, meta, delta_entry[i].writer);
+        if (delta_entry[i].key == KEY_B && ((delta >> i) & 1u) && csn > folded_csn && csn <= snapshot)
+            sum = (uint8_t)(sum + delta_entry[i].amount);
+    }
+    return sum;
+}
+
 static const char *page_reached(const model_state *state, uint8_t page_id)
 {
     return state->page[page_id].status == PAGE_FREE ? "a snapshot reaches a released page" : NULL;
 }
 
-static const char *read_large_value(const model_state *state, uint8_t page_id)
-{
-    const char *msg = page_reached(state, page_id);
-    if (msg) return msg;
-    return state->page[page_id].content == LARGE_VALUE_WRITER ? NULL : "a large value reads the wrong bytes";
-}
-
-/* The merged stream: newest visible delta entry, else the base; a sum adds visible increments above folded_csn. */
-static const char *view_read(const model_state *state, const uint8_t *roots, uint8_t snapshot, key_values *out)
+static const char *view_read(const model_state *state, const uint8_t *roots, uint8_t snapshot, uint8_t *values)
 {
     for (int i = 0; i < ROOT_COUNT; i++) {
-        const char *msg = page_reached(state, roots[i]);
+        const char *msg = roots[i] == NO_PAGE ? NULL : page_reached(state, roots[i]);
         if (msg) return msg;
     }
+    /* A snapshot below the replacement resolves the graph's name to the old instance G. */
+    if (snapshot < GRAPH_REPLACED_CSN &&
+        (roots[ROOT_GRAPH] == NO_PAGE || state->page[roots[ROOT_GRAPH]].content != GRAPH_ROWS))
+        return "a reader that resolved graph G before its replacement finds G purged";
     uint16_t meta = state->page[roots[ROOT_META]].content, delta = state->page[roots[ROOT_DELTA]].content;
-    uint16_t base_plain = state->page[roots[ROOT_BASE_PLAIN]].content;
-    uint16_t base_sum = state->page[roots[ROOT_BASE_SUM]].content;
-    bool decided[KEY_B] = {false, false, false};
-    uint8_t folded_csn = (uint8_t)(base_sum >> FOLDED_SHIFT);
-    *out = (key_values){.b_sum = (uint8_t)(base_sum & SUM_MASK)};
-    for (int i = ENTRY_COUNT - 1; i >= 0; i--) {
-        uint8_t key = delta_entry[i].key, csn = committed_csn(state, meta, delta_entry[i].writer);
-        if (!((delta >> i) & 1u) || csn == 0 || csn > snapshot) continue;
-        if (key == KEY_B) {
-            if (csn > folded_csn) out->b_sum = (uint8_t)(out->b_sum + delta_entry[i].amount);
-            continue;
-        }
-        if (decided[key]) continue;
-        decided[key] = true;
-        bool present = delta_entry[i].kind == ENTRY_PUT;
-        if (key == KEY_A) out->a_writer = present ? delta_entry[i].writer : 0;
-        if (key == KEY_D) out->d_present = present;
-        if (key == KEY_C && present) {
-            const char *msg = read_large_value(state, (uint8_t)((delta >> DELTA_LOB_SHIFT) & PAGE_ID_MASK));
-            if (msg) return msg;
-        }
-        if (key == KEY_C) out->c_present = present;
-    }
-    if (!decided[KEY_A]) out->a_writer = (uint8_t)(base_plain & BASE_A_MASK);
-    if (!decided[KEY_D]) out->d_present = base_plain & BASE_D_BIT;
-    if (!decided[KEY_C] && (base_plain & BASE_C_BIT)) {
-        const char *msg = read_large_value(state, (uint8_t)((base_plain >> BASE_LOB_SHIFT) & PAGE_ID_MASK));
+    for (int key = 0; key < PLAIN_KEY_COUNT; key++) {
+        uint8_t lob_page;
+        values[key] = plain_value(state, meta, delta, state->page[roots[ROOT_BASE_PLAIN]].content, snapshot,
+                                  (uint8_t)key, &lob_page);
+        if (lob_page == NO_PAGE) continue;
+        const char *msg = page_reached(state, lob_page);
         if (msg) return msg;
-        out->c_present = true;
+        if (state->page[lob_page].content != LARGE_VALUE_WRITER) return "a large value reads the wrong bytes";
     }
+    values[KEY_B] = sum_value(state, meta, delta, state->page[roots[ROOT_BASE_SUM]].content, snapshot);
     return NULL;
 }
 
 static const char *check_snapshot(const model_state *state, const uint8_t *roots, uint8_t snapshot,
                                   const char *wrong_value)
 {
-    key_values got, want = expected_values(snapshot);
-    const char *msg = view_read(state, roots, snapshot, &got);
+    uint8_t values[KEY_COUNT];
+    const char *msg = view_read(state, roots, snapshot, values);
     if (msg) return msg;
-    if (got.a_writer != want.a_writer || got.b_sum != want.b_sum || got.c_present != want.c_present ||
-        got.d_present != want.d_present)
-        return wrong_value;
+    for (int key = 0; key < KEY_COUNT; key++)
+        if (values[key] != expected_value(snapshot, (uint8_t)key)) return wrong_value;
     return NULL;
 }
 
 static uint8_t merge_horizon(const model_state *state)
 {
     uint8_t horizon = state->published_csn;
-    if (state->old_txn_active && OLD_TXN_SNAPSHOT < horizon) horizon = OLD_TXN_SNAPSHOT;
+    if (state->old_txn_scan_key != OLD_TXN_ENDED && OLD_TXN_SNAPSHOT < horizon) horizon = OLD_TXN_SNAPSHOT;
     for (int writer = 1; writer < WRITER_COUNT; writer++)
         if (state->writer_state[writer] == WRITER_ACTIVE && writer_snapshot[writer] < horizon)
             horizon = writer_snapshot[writer];
@@ -217,7 +246,7 @@ static void page_free(model_state *state, uint8_t page_id)
     state->page[page_id].epoch = state->epoch;
 }
 
-/* Copy-on-write: a page written before the current epoch may be reached by a frozen view. */
+/* Copy-on-write: a page written before the current epoch may be reached by a frozen view or a durable root. */
 static uint8_t root_for_write(model_state *state, int root)
 {
     uint8_t old_page = state->current_roots[root];
@@ -250,54 +279,67 @@ static const char *publish_view(model_state *state)
     return NULL;
 }
 
-static const char *drain_splice_plain(model_state *state)
+/* Every splice and trim step moves fold_gen; the model keeps only whether it moved since the scan decoded a block. */
+static void fold_gen_advance(model_state *state)
+{
+    if (state->scan_block != NO_BLOCK) state->scan_fold_moved = 1;
+}
+
+/* Writes the folded tree into pages of the step's staging owner, which no root reaches yet. */
+static const char *drain_build(model_state *state)
 {
     uint16_t meta = state->page[state->current_roots[ROOT_META]].content;
     uint16_t delta = state->page[state->current_roots[ROOT_DELTA]].content;
-    uint8_t old_base = state->current_roots[ROOT_BASE_PLAIN];
-    uint16_t base = state->page[old_base].content;
-    bool decided[KEY_B] = {false, false, false};
-    uint16_t folded = base & (BASE_A_MASK | BASE_C_BIT | BASE_D_BIT);
-    for (int i = ENTRY_COUNT - 1; i >= 0; i--) {
-        uint8_t key = delta_entry[i].key, csn = committed_csn(state, meta, delta_entry[i].writer);
-        if (key == KEY_B || decided[key] || !((delta >> i) & 1u) || csn == 0 || csn > state->drain_horizon) continue;
-        decided[key] = true;
-        bool present = delta_entry[i].kind == ENTRY_PUT;
-        uint16_t bits = key == KEY_A ? (present ? delta_entry[i].writer : 0) : key == KEY_C ? BASE_C_BIT : BASE_D_BIT;
-        uint16_t mask = key == KEY_A ? BASE_A_MASK : bits;
-        folded = (uint16_t)((folded & ~mask) | (present ? bits : 0));
+    uint8_t horizon = state->drain_horizon, lob_page;
+    uint16_t content;
+    if (state->drain_tree == TREE_PLAIN) {
+        uint16_t base = state->page[state->current_roots[ROOT_BASE_PLAIN]].content;
+        content = plain_value(state, meta, delta, base, horizon, KEY_A, &lob_page);
+        if (plain_value(state, meta, delta, base, horizon, KEY_D, &lob_page)) content |= BASE_D_BIT;
+        if (plain_value(state, meta, delta, base, horizon, KEY_C, &lob_page)) {
+            /* A large value that stays in the base is copied into the step's own pages; the old copy is freed. */
+            uint8_t copy = page_alloc(state, LARGE_VALUE_WRITER);
+            if (copy == NO_PAGE) return "model sizing: page pool exhausted";
+            content = (uint16_t)(content | BASE_C_BIT | copy << BASE_LOB_SHIFT);
+        }
+    } else {
+        uint16_t base = state->page[state->current_roots[ROOT_BASE_SUM]].content;
+        content = (uint16_t)(sum_value(state, meta, delta, base, horizon) | horizon << FOLDED_SHIFT);
     }
-    /* A large value that stays in the base is copied into the new leaves' own pages; the old copy is freed. */
-    if (folded & BASE_C_BIT) {
-        uint8_t lob = page_alloc(state, LARGE_VALUE_WRITER);
-        if (lob == NO_PAGE) return "model sizing: page pool exhausted";
-        folded = (uint16_t)(folded | lob << BASE_LOB_SHIFT);
-    }
-    uint8_t new_base = page_alloc(state, folded);
-    if (new_base == NO_PAGE) return "model sizing: page pool exhausted";
-    if (base & BASE_C_BIT) page_free(state, (uint8_t)((base >> BASE_LOB_SHIFT) & PAGE_ID_MASK));
-    page_free(state, old_base);
-    state->current_roots[ROOT_BASE_PLAIN] = new_base;
+    state->drain_staged = page_alloc(state, content);
+    if (state->drain_staged == NO_PAGE) return "model sizing: page pool exhausted";
+    /* Broken rule: the KS_DRAIN row is written before the splice, so a trim can remove versions the base lacks. */
+    if (RULE_BROKEN(RULE_DRAIN_ROW_IN_SPLICE)) state->drain_row_horizon[state->drain_tree] = horizon;
+    state->drain_phase = DRAIN_BUILT;
     return NULL;
 }
 
-static const char *drain_splice_sum(model_state *state)
+static void drain_finish(model_state *state)
 {
-    uint16_t meta = state->page[state->current_roots[ROOT_META]].content;
-    uint16_t delta = state->page[state->current_roots[ROOT_DELTA]].content;
-    uint8_t old_base = state->current_roots[ROOT_BASE_SUM];
+    state->drain_phase = DRAIN_IDLE;
+    state->drain_tree = 0;
+    state->drain_horizon = 0;
+    state->drain_staged = NO_PAGE;
+}
+
+/* One edit: link the staged pages, free the replaced ones, write the KS_DRAIN row and publish the staging owner. */
+static void drain_splice(model_state *state)
+{
+    int root = state->drain_tree == TREE_PLAIN ? ROOT_BASE_PLAIN : ROOT_BASE_SUM;
+    uint8_t old_base = state->current_roots[root];
     uint16_t base = state->page[old_base].content;
-    uint8_t sum = (uint8_t)(base & SUM_MASK), folded_csn = (uint8_t)(base >> FOLDED_SHIFT);
-    for (int i = 0; i < ENTRY_COUNT; i++) {
-        uint8_t csn = committed_csn(state, meta, delta_entry[i].writer);
-        if (delta_entry[i].key == KEY_B && ((delta >> i) & 1u) && csn > folded_csn && csn <= state->drain_horizon)
-            sum = (uint8_t)(sum + delta_entry[i].amount);
-    }
-    uint8_t new_base = page_alloc(state, (uint16_t)(sum | state->drain_horizon << FOLDED_SHIFT));
-    if (new_base == NO_PAGE) return "model sizing: page pool exhausted";
+    fold_gen_advance(state);
+    if (root == ROOT_BASE_PLAIN && (base & BASE_C_BIT))
+        page_free(state, (uint8_t)((base >> BASE_LOB_SHIFT) & PAGE_ID_MASK));
     page_free(state, old_base);
-    state->current_roots[ROOT_BASE_SUM] = new_base;
-    return NULL;
+    state->current_roots[root] = state->drain_staged;
+    if (!RULE_BROKEN(RULE_DRAIN_ROW_IN_SPLICE)) state->drain_row_horizon[state->drain_tree] = state->drain_horizon;
+    /* Broken rule: the owner is published by a later edit, so a checkpoint can capture it unpublished but linked. */
+    if (RULE_BROKEN(RULE_PUBLISH_IN_SPLICE)) {
+        state->drain_phase = DRAIN_SPLICED;
+        return;
+    }
+    drain_finish(state);
 }
 
 /* Removes the tree's delta entries committed at or before its drain horizon, and aborted ones, with their large
@@ -307,11 +349,13 @@ static const char *trim(model_state *state, int tree)
     uint16_t meta = state->page[state->current_roots[ROOT_META]].content;
     uint8_t delta_page = root_for_write(state, ROOT_DELTA);
     if (delta_page == NO_PAGE) return "model sizing: page pool exhausted";
+    fold_gen_advance(state);
     uint16_t delta = state->page[delta_page].content;
     for (int i = 0; i < ENTRY_COUNT; i++) {
         uint8_t writer = delta_entry[i].writer, csn = committed_csn(state, meta, writer);
         bool covered = csn != 0 && csn <= state->drain_row_horizon[tree];
-        if (entry_tree(i) != tree || !((delta >> i) & 1u)) continue;
+        bool entry_tree_matches = (delta_entry[i].key == KEY_B) == (tree == TREE_SUM);
+        if (!entry_tree_matches || !((delta >> i) & 1u)) continue;
         if (!covered && state->writer_state[writer] != WRITER_ABORTED) continue;
         delta = (uint16_t)(delta & ~(1u << i));
         if (i == LARGE_ENTRY) {
@@ -324,6 +368,24 @@ static const char *trim(model_state *state, int tree)
     return NULL;
 }
 
+/* The old read-write transaction's scan emits its next key from its decoded base block and a fresh delta read. */
+static const char *scan_emit(model_state *state)
+{
+    /* Broken rule: the scan ignores fold_gen and pairs a block decoded before a drain with a delta read after its
+       trim. */
+    if (state->scan_fold_moved && !RULE_BROKEN(RULE_SCAN_RESEEK))
+        state->scan_block = (uint8_t)(state->page[state->current_roots[ROOT_BASE_PLAIN]].content & BASE_KEYS_MASK);
+    state->scan_fold_moved = 0;
+    uint8_t key = state->old_txn_scan_key, lob_page;
+    uint8_t value = plain_value(state, state->page[state->current_roots[ROOT_META]].content,
+                                state->page[state->current_roots[ROOT_DELTA]].content, state->scan_block,
+                                OLD_TXN_SNAPSHOT, key, &lob_page);
+    if (value != expected_value(OLD_TXN_SNAPSHOT, key))
+        return "a read-write scan resumed after a drain reads a wrong value";
+    if (++state->old_txn_scan_key == PLAIN_KEY_COUNT) state->scan_block = NO_BLOCK;
+    return NULL;
+}
+
 static bool writer_has_delta_entry(const model_state *state, uint8_t writer)
 {
     uint16_t delta = state->page[state->current_roots[ROOT_DELTA]].content;
@@ -332,14 +394,25 @@ static bool writer_has_delta_entry(const model_state *state, uint8_t writer)
     return false;
 }
 
+static bool status_removable(const model_state *state, uint8_t writer)
+{
+    uint16_t meta = state->page[state->current_roots[ROOT_META]].content;
+    if (writer == 0 || !((meta >> writer) & 1u) || writer_has_delta_entry(state, writer)) return false;
+    /* Broken rule: the entry goes as soon as the delta no longer needs it, inside the outcome window. */
+    return writer + OUTCOME_WINDOW <= state->checkpoint_csn || RULE_BROKEN(RULE_STATUS_WINDOW);
+}
+
 static bool release_allowed(const model_state *state, uint8_t page_id)
 {
     if (state->page[page_id].status != PAGE_FREED) return false;
     for (int i = 0; i < READER_COUNT; i++)
         if (state->reader[i].inflight_page == page_id) return false;
+    /* Broken rule: release ignores the last checkpoint's root, which a crash recovers. */
+    if (state->page[page_id].epoch > state->durable_epoch && !RULE_BROKEN(RULE_RELEASE_AFTER_ROOTS)) return false;
     for (int i = 0; i < FROZEN_MAX; i++)
         /* Broken rule: release ignores the referenced views, so a reader pinned to a frozen view loses its pages. */
-        if (!CN_MODEL_BROKEN && state->frozen[i].refs && state->frozen[i].epoch < state->page[page_id].epoch)
+        if (!RULE_BROKEN(RULE_RELEASE_AFTER_VIEWS) && state->frozen[i].refs &&
+            state->frozen[i].epoch < state->page[page_id].epoch)
             return false;
     return true;
 }
@@ -358,14 +431,9 @@ static bool reader_step_enabled(const model_state *state, int reader, int step)
 static bool action_enabled(const model_state *state, int act)
 {
     if (act >= ACT_RELEASE) return release_allowed(state, (uint8_t)(act - ACT_RELEASE));
-    if (act >= ACT_STATUS_REMOVE) {
-        uint8_t writer = (uint8_t)(act - ACT_STATUS_REMOVE);
-        uint16_t meta = state->page[state->current_roots[ROOT_META]].content;
-        return writer > 0 && ((meta >> writer) & 1u) && !writer_has_delta_entry(state, writer);
-    }
+    if (act >= ACT_STATUS_REMOVE) return status_removable(state, (uint8_t)(act - ACT_STATUS_REMOVE));
     if (act >= ACT_TRIM) return state->drain_row_horizon[act - ACT_TRIM] != 0;
-    if (act == ACT_DRAIN_SPLICE) return state->drain_tree != NO_DRAIN;
-    if (act >= ACT_DRAIN_FREEZE) return state->drain_tree == NO_DRAIN && state->drain_steps < DRAIN_STEP_MAX;
+    if (act >= ACT_DRAIN_FREEZE) return state->drain_phase == DRAIN_IDLE && state->drain_steps < DRAIN_STEP_MAX;
     if (act >= ACT_READER)
         return reader_step_enabled(state, (act - ACT_READER) / READER_STEP_COUNT,
                                    (act - ACT_READER) % READER_STEP_COUNT);
@@ -375,7 +443,16 @@ static bool action_enabled(const model_state *state, int act)
     case ACT_W3_INSTALL: return state->writer_state[3] == WRITER_IDLE && state->writer_state[2] == WRITER_COMMITTED;
     case ACT_W3_COMMIT:
     case ACT_W3_ABORT: return state->writer_state[3] == WRITER_ACTIVE;
-    default: return state->old_txn_active;
+    case ACT_OLD_TXN_END: return state->old_txn_scan_key != OLD_TXN_ENDED;
+    case ACT_SCAN_DECODE: return state->scan_block == NO_BLOCK && state->old_txn_scan_key < PLAIN_KEY_COUNT;
+    case ACT_SCAN_EMIT: return state->scan_block != NO_BLOCK;
+    case ACT_DRAIN_BUILD: return state->drain_phase == DRAIN_FROZEN;
+    case ACT_DRAIN_SPLICE: return state->drain_phase == DRAIN_BUILT;
+    case ACT_DRAIN_PUBLISH: return state->drain_phase == DRAIN_SPLICED;
+    case ACT_PURGE:
+        return state->scenario == SCENARIO_READERS && state->current_roots[ROOT_GRAPH] != NO_PAGE &&
+               merge_horizon(state) > GRAPH_REPLACED_CSN;
+    default: return state->scenario == SCENARIO_RECOVERY;
     }
 }
 
@@ -394,7 +471,8 @@ static const char *install(model_state *state, uint8_t writer)
     uint16_t added = 0;
     for (int i = 0; i < ENTRY_COUNT; i++)
         if (delta_entry[i].writer == writer) added = (uint16_t)(added | 1u << i);
-    if (added & (1u << LARGE_ENTRY)) {
+    /* Replay finds the large value already installed when the checkpoint captured its entry. */
+    if ((added & (1u << LARGE_ENTRY)) && !((state->page[delta_page].content >> LARGE_ENTRY) & 1u)) {
         uint8_t lob = page_alloc(state, LARGE_VALUE_WRITER);
         if (lob == NO_PAGE) return "model sizing: page pool exhausted";
         added = (uint16_t)(added | lob << DELTA_LOB_SHIFT);
@@ -413,6 +491,37 @@ static const char *commit(model_state *state, uint8_t writer)
     state->writer_state[writer] = WRITER_COMMITTED;
     state->published_csn = writer;
     return NULL;
+}
+
+static const char *remove_status(model_state *state, uint8_t writer)
+{
+    uint8_t meta_page = root_for_write(state, ROOT_META);
+    if (meta_page == NO_PAGE) return "model sizing: page pool exhausted";
+    state->page[meta_page].content &= (uint16_t)~(1u << writer);
+    return NULL;
+}
+
+/* Captures the root, then publishes a new view in the next epoch. */
+static const char *checkpoint(model_state *state)
+{
+    memcpy(state->durable_roots, state->current_roots, ROOT_COUNT);
+    memcpy(state->durable_drain_row_horizon, state->drain_row_horizon, TREE_COUNT);
+    state->durable_epoch = state->epoch;
+    state->checkpoint_csn = state->published_csn;
+    state->durable_staged = state->drain_staged;
+    return publish_view(state);
+}
+
+/* Runs once M passes the replacement, so no later snapshot resolves G; ends by committing the removal of G's catalog
+   tombstone on the checkpoint path. */
+static const char *purge(model_state *state)
+{
+    /* Broken rule: purge reads M without freezing the view, so it frees a page a pinned reader still reads. */
+    const char *msg = RULE_BROKEN(RULE_PURGE_FREEZES) ? NULL : publish_view(state);
+    if (msg) return msg;
+    page_free(state, state->current_roots[ROOT_GRAPH]);
+    state->current_roots[ROOT_GRAPH] = NO_PAGE;
+    return checkpoint(state);
 }
 
 static const char *reader_step(model_state *state, int reader, int step)
@@ -443,25 +552,29 @@ typedef struct {
     uint8_t new_id[PAGE_COUNT], kind[PAGE_COUNT], count;
 } page_renaming;
 
-static void rename_page(page_renaming *renaming, uint8_t page_id, uint8_t kind)
+static void rename_one(page_renaming *renaming, uint8_t page_id, uint8_t kind)
 {
     if (page_id == NO_PAGE || renaming->new_id[page_id] != NO_PAGE) return;
     renaming->new_id[page_id] = renaming->count++;
     renaming->kind[page_id] = kind;
 }
 
-/* Each root, then the large value its page names. */
+/* The page, then the large value it names. */
+static void rename_page(page_renaming *renaming, const model_state *state, uint8_t page_id, uint8_t kind)
+{
+    rename_one(renaming, page_id, kind);
+    if (page_id == NO_PAGE) return;
+    uint16_t content = state->page[page_id].content;
+    if (kind == KIND_DELTA && ((content >> LARGE_ENTRY) & 1u))
+        rename_one(renaming, (uint8_t)((content >> DELTA_LOB_SHIFT) & PAGE_ID_MASK), KIND_PLAIN);
+    if (kind == KIND_BASE_PLAIN && (content & BASE_C_BIT))
+        rename_one(renaming, (uint8_t)((content >> BASE_LOB_SHIFT) & PAGE_ID_MASK), KIND_PLAIN);
+}
+
 static void rename_roots(page_renaming *renaming, const model_state *state, const uint8_t *roots)
 {
-    static const uint8_t root_kind[ROOT_COUNT] = {KIND_PLAIN, KIND_DELTA, KIND_BASE_PLAIN, KIND_PLAIN};
-    for (int i = 0; i < ROOT_COUNT; i++) {
-        uint16_t content = state->page[roots[i]].content;
-        rename_page(renaming, roots[i], root_kind[i]);
-        if (i == ROOT_DELTA && ((content >> LARGE_ENTRY) & 1u))
-            rename_page(renaming, (uint8_t)((content >> DELTA_LOB_SHIFT) & PAGE_ID_MASK), KIND_PLAIN);
-        if (i == ROOT_BASE_PLAIN && (content & BASE_C_BIT))
-            rename_page(renaming, (uint8_t)((content >> BASE_LOB_SHIFT) & PAGE_ID_MASK), KIND_PLAIN);
-    }
+    static const uint8_t root_kind[ROOT_COUNT] = {KIND_PLAIN, KIND_DELTA, KIND_BASE_PLAIN, KIND_PLAIN, KIND_PLAIN};
+    for (int i = 0; i < ROOT_COUNT; i++) rename_page(renaming, state, roots[i], root_kind[i]);
 }
 
 static void apply_renaming(const page_renaming *renaming, uint8_t *page_id)
@@ -469,10 +582,29 @@ static void apply_renaming(const page_renaming *renaming, uint8_t *page_id)
     if (*page_id != NO_PAGE) *page_id = renaming->new_id[*page_id];
 }
 
+/* Epochs matter only by their order, so they are numbered densely from 1; 0 stays "written before this epoch". */
+static void canonicalize_epochs(model_state *state)
+{
+    bool used[UINT8_MAX + 1] = {false};
+    uint8_t rank[UINT8_MAX + 1], n = 0;
+    used[state->epoch] = used[state->durable_epoch] = true;
+    for (int i = 0; i < FROZEN_MAX; i++)
+        if (state->frozen[i].refs) used[state->frozen[i].epoch] = true;
+    for (int i = 0; i < PAGE_COUNT; i++) used[state->page[i].epoch] = true;
+    for (int value = 0; value <= UINT8_MAX; value++) {
+        n = (uint8_t)(n + (value != 0 && used[value]));
+        rank[value] = n;
+    }
+    state->epoch = rank[state->epoch];
+    state->durable_epoch = rank[state->durable_epoch];
+    for (int i = 0; i < FROZEN_MAX; i++) state->frozen[i].epoch = rank[state->frozen[i].epoch];
+    for (int i = 0; i < PAGE_COUNT; i++) state->page[i].epoch = rank[state->page[i].epoch];
+}
+
 /* Page ids carry no meaning, so states that differ only by them are one state: number pages in the order the
-   current view, frozen views and reads in flight reach them. A freed page nothing reaches is
-   dropped as if released: no one can read it again, so only the release of a reachable page can go wrong. A live
-   page's write epoch matters only as "written in this epoch", the test for an in-place change. */
+   current view, frozen views, the durable root, staged runs and reads in flight reach them. A freed page nothing
+   reaches is dropped as if released: no one can read it again, so only the release of a reachable page can go
+   wrong. A live page's write epoch matters only as "written in this epoch", the test for an in-place change. */
 static void canonicalize_pages(model_state *state)
 {
     page_renaming renaming = {0};
@@ -480,7 +612,10 @@ static void canonicalize_pages(model_state *state)
     rename_roots(&renaming, state, state->current_roots);
     for (int i = 0; i < FROZEN_MAX; i++)
         if (state->frozen[i].refs) rename_roots(&renaming, state, state->frozen[i].roots);
-    for (int i = 0; i < READER_COUNT; i++) rename_page(&renaming, state->reader[i].inflight_page, KIND_PLAIN);
+    rename_roots(&renaming, state, state->durable_roots);
+    rename_page(&renaming, state, state->drain_staged, state->drain_tree == TREE_PLAIN ? KIND_BASE_PLAIN : KIND_PLAIN);
+    rename_page(&renaming, state, state->durable_staged, KIND_PLAIN);
+    for (int i = 0; i < READER_COUNT; i++) rename_page(&renaming, state, state->reader[i].inflight_page, KIND_PLAIN);
     page_slot renamed[PAGE_COUNT];
     memset(renamed, 0, sizeof renamed);
     for (int i = 0; i < PAGE_COUNT; i++) {
@@ -491,7 +626,7 @@ static void canonicalize_pages(model_state *state)
             content = (uint16_t)((content & DELTA_ENTRY_MASK) |
                                  renaming.new_id[(content >> DELTA_LOB_SHIFT) & PAGE_ID_MASK] << DELTA_LOB_SHIFT);
         if (renaming.kind[i] == KIND_BASE_PLAIN && (content & BASE_C_BIT))
-            content = (uint16_t)((content & (BASE_A_MASK | BASE_C_BIT | BASE_D_BIT)) |
+            content = (uint16_t)((content & BASE_KEYS_MASK) |
                                  renaming.new_id[(content >> BASE_LOB_SHIFT) & PAGE_ID_MASK] << BASE_LOB_SHIFT);
         page.content = content;
         if (page.status == PAGE_LIVE && page.epoch != state->epoch) page.epoch = 0;
@@ -500,10 +635,54 @@ static void canonicalize_pages(model_state *state)
     memcpy(state->page, renamed, sizeof renamed);
     for (int i = 0; i < ROOT_COUNT; i++) {
         apply_renaming(&renaming, &state->current_roots[i]);
+        apply_renaming(&renaming, &state->durable_roots[i]);
         for (int j = 0; j < FROZEN_MAX; j++)
             if (state->frozen[j].refs) apply_renaming(&renaming, &state->frozen[j].roots[i]);
     }
+    apply_renaming(&renaming, &state->drain_staged);
+    apply_renaming(&renaming, &state->durable_staged);
     for (int i = 0; i < READER_COUNT; i++) apply_renaming(&renaming, &state->reader[i].inflight_page);
+    canonicalize_epochs(state);
+}
+
+/* Recovery: the last checkpoint's image with its unpublished staged runs reclaimed, then the logged commits after
+   it replayed, then a new root written. Views, readers and transactions in progress are gone. */
+static const char *crash(model_state *state)
+{
+    page_renaming durable = {0};
+    memset(durable.new_id, NO_PAGE, sizeof durable.new_id);
+    rename_roots(&durable, state, state->durable_roots);
+    for (int i = 0; i < PAGE_COUNT; i++) {
+        if (durable.new_id[i] == NO_PAGE) {
+            state->page[i] = (page_slot){0};
+            continue;
+        }
+        if (state->page[i].status == PAGE_FREE) return "after a crash, the recovered root reaches a released page";
+        state->page[i].status = PAGE_LIVE;
+        state->page[i].epoch = 0;
+    }
+    if (state->durable_staged != NO_PAGE) state->page[state->durable_staged] = (page_slot){0};
+    memcpy(state->current_roots, state->durable_roots, ROOT_COUNT);
+    memcpy(state->drain_row_horizon, state->durable_drain_row_horizon, TREE_COUNT);
+    memset(state->frozen, 0, sizeof state->frozen);
+    for (int i = 0; i < READER_COUNT; i++) state->reader[i] = (reader_slot){READER_IDLE, 0, VIEW_CURRENT, NO_PAGE};
+    for (int writer = 1; writer < WRITER_COUNT; writer++)
+        if (state->writer_state[writer] == WRITER_ACTIVE) state->writer_state[writer] = WRITER_ABORTED;
+    state->old_txn_scan_key = OLD_TXN_ENDED;
+    state->scan_block = NO_BLOCK;
+    state->scan_fold_moved = 0;
+    drain_finish(state);
+    state->durable_staged = NO_PAGE;
+    state->epoch = (uint8_t)(state->durable_epoch + 1);
+    for (int writer = state->checkpoint_csn + 1, last_csn = state->published_csn; writer <= last_csn; writer++) {
+        const char *msg = install(state, (uint8_t)writer);
+        if (!msg) msg = commit(state, (uint8_t)writer);
+        if (msg) return msg;
+    }
+    const char *lost = "after a crash, a committed version is lost";
+    const char *msg = check_snapshot(state, state->current_roots, state->published_csn, lost);
+    if (msg) return msg == lost ? lost : "after a crash, the recovered root reaches a released page";
+    return checkpoint(state);
 }
 
 static const char *apply_action(const model_state *state, int act, model_state *next)
@@ -513,21 +692,10 @@ static const char *apply_action(const model_state *state, int act, model_state *
         next->page[act - ACT_RELEASE] = (page_slot){0};
         return NULL;
     }
-    if (act >= ACT_STATUS_REMOVE) {
-        uint8_t meta_page = root_for_write(next, ROOT_META);
-        if (meta_page == NO_PAGE) return "model sizing: page pool exhausted";
-        next->page[meta_page].content &= (uint16_t)~(1u << (act - ACT_STATUS_REMOVE));
-        return NULL;
-    }
+    if (act >= ACT_STATUS_REMOVE) return remove_status(next, (uint8_t)(act - ACT_STATUS_REMOVE));
     if (act >= ACT_TRIM) return trim(next, act - ACT_TRIM);
-    if (act == ACT_DRAIN_SPLICE) {
-        const char *msg = next->drain_tree == TREE_PLAIN ? drain_splice_plain(next) : drain_splice_sum(next);
-        next->drain_row_horizon[next->drain_tree] = next->drain_horizon;
-        next->drain_tree = NO_DRAIN;
-        next->drain_horizon = 0;
-        return msg;
-    }
     if (act >= ACT_DRAIN_FREEZE) {
+        next->drain_phase = DRAIN_FROZEN;
         next->drain_tree = (uint8_t)(act - ACT_DRAIN_FREEZE);
         next->drain_horizon = merge_horizon(next);
         next->drain_steps++;
@@ -539,9 +707,30 @@ static const char *apply_action(const model_state *state, int act, model_state *
     case ACT_W2_INSTALL: return install(next, 2);
     case ACT_W2_COMMIT: return commit(next, 2);
     case ACT_W3_INSTALL: return install(next, 3);
-    case ACT_W3_COMMIT: return commit(next, 3);
+    case ACT_W3_COMMIT: {
+        const char *msg = commit(next, 3);
+        return msg || next->scenario != SCENARIO_RECOVERY ? msg : checkpoint(next);
+    }
     case ACT_W3_ABORT: next->writer_state[3] = WRITER_ABORTED; return NULL;
-    default: next->old_txn_active = 0; return NULL;
+    case ACT_OLD_TXN_END:
+        next->old_txn_scan_key = OLD_TXN_ENDED;
+        next->scan_block = NO_BLOCK;
+        next->scan_fold_moved = 0;
+        return NULL;
+    case ACT_SCAN_DECODE:
+        next->scan_block = (uint8_t)(next->page[next->current_roots[ROOT_BASE_PLAIN]].content & BASE_KEYS_MASK);
+        return NULL;
+    case ACT_SCAN_EMIT: return scan_emit(next);
+    case ACT_DRAIN_BUILD: {
+        /* Only a checkpoint can tell the staged output from the spliced one, and only the recovery scenario crashes. */
+        const char *msg = drain_build(next);
+        if (!msg && next->scenario != SCENARIO_RECOVERY) drain_splice(next);
+        return msg;
+    }
+    case ACT_DRAIN_SPLICE: drain_splice(next); return NULL;
+    case ACT_DRAIN_PUBLISH: drain_finish(next); return NULL;
+    case ACT_PURGE: return purge(next);
+    default: return crash(next);
     }
 }
 
@@ -550,6 +739,36 @@ static const char *model_apply(const model_state *state, uint32_t act_id, model_
     const char *msg = apply_action(state, (int)act_id, next);
     canonicalize_pages(next);
     return msg;
+}
+
+/* outcome_floor_txn: one above the largest committed id, up to last_csn, whose entry the meta no longer holds. */
+static uint8_t outcome_floor(const model_state *state, uint16_t meta, uint8_t last_csn)
+{
+    uint8_t floor = 1;
+    for (int writer = 1; writer <= last_csn; writer++)
+        if (state->writer_state[writer] == WRITER_COMMITTED && !((meta >> writer) & 1u)) floor = (uint8_t)(writer + 1);
+    return floor;
+}
+
+/* cn_commit_outcome on the current meta: an entry answers committed, else the floor splits not committed from
+   expired. */
+static const char *outcome_check(const model_state *state)
+{
+    uint16_t meta = state->page[state->current_roots[ROOT_META]].content;
+    /* The floor moves when an entry is removed: an id at or above it with no entry answers not committed. Every
+       active write transaction's id is above it, as a removable entry has csn <= M. Broken rule: only a checkpoint
+       raises the floor, to what its image removed. */
+    uint8_t floor =
+        RULE_BROKEN(RULE_FLOOR_BEFORE_REMOVAL)
+            ? outcome_floor(state, state->page[state->durable_roots[ROOT_META]].content, state->checkpoint_csn)
+            : outcome_floor(state, meta, state->published_csn);
+    for (int writer = 1; writer < WRITER_COUNT; writer++) {
+        if (state->writer_state[writer] != WRITER_COMMITTED || ((meta >> writer) & 1u)) continue;
+        if (writer >= floor) return "the outcome of a committed transaction answers not committed";
+        if (writer + OUTCOME_WINDOW > state->checkpoint_csn)
+            return "a commit inside the outcome window answers expired";
+    }
+    return NULL;
 }
 
 static const char *model_check(const model_state *state, const uint32_t *, int)
@@ -566,23 +785,30 @@ static const char *model_check(const model_state *state, const uint32_t *, int)
                                                "a read-only reader on a frozen view reads a wrong value");
         if (msg) return msg;
     }
-    if (state->old_txn_active) {
+    if (state->old_txn_scan_key != OLD_TXN_ENDED) {
         const char *msg = check_snapshot(state, state->current_roots, OLD_TXN_SNAPSHOT,
                                          "the old read-write transaction reads a wrong value");
         if (msg) return msg;
     }
-    return NULL;
+    return outcome_check(state);
 }
 
 static void model_print(const model_state *before, uint32_t act_id)
 {
-    static const char *const fixed_name[] = {
-        "W2 installs A=2, C=large value, D tombstone, B+=2",
+    static const char *const fixed_name[ACT_READER] = {
+        "W2 installs A=2, C=large value, D tombstone, B+=2 and a replacement of graph G",
         "W2 commits at csn 2",
         "W3 begins at S=2 and installs A=3, B+=4",
-        "W3 commits at csn 3",
+        "W3 commits at csn 3 (on the checkpoint path in the recovery scenario)",
         "W3 aborts",
         "the old read-write transaction (S=1) ends",
+        "the old read-write transaction's scan decodes the base block",
+        "the scan reads the delta and emits its next key",
+        "drain writes its output into staged pages",
+        "drain splices its output into the base tree",
+        "drain publishes its staging owner",
+        "purge freezes the view, frees graph G and commits on the checkpoint path",
+        "crash, then recovery from the last checkpoint and the log",
     };
     static const char *const reader_name[READER_STEP_COUNT] = {
         "starts and pins the current view",
@@ -599,8 +825,6 @@ static void model_print(const model_state *before, uint32_t act_id)
     else if (act >= ACT_TRIM)
         printf("trim the %s tree's delta entries up to csn %u", tree_name[act - ACT_TRIM],
                before->drain_row_horizon[act - ACT_TRIM]);
-    else if (act == ACT_DRAIN_SPLICE)
-        printf("drain splices the %s base tree at horizon %u", tree_name[before->drain_tree], before->drain_horizon);
     else if (act >= ACT_DRAIN_FREEZE)
         printf("drain of the %s tree freezes epoch %u, horizon %u", tree_name[act - ACT_DRAIN_FREEZE], before->epoch,
                merge_horizon(before));
@@ -613,23 +837,42 @@ static void model_print(const model_state *before, uint32_t act_id)
 
 int main(void)
 {
-    /* Before the run: W1 committed at csn 1 in an earlier epoch, the base trees are empty. */
-    model_state init;
-    memset(&init, 0, sizeof init);
-    init.page[ROOT_META] = (page_slot){PAGE_LIVE, 0, 1u << 1};
-    init.page[ROOT_DELTA] = (page_slot){PAGE_LIVE, 0, 0x7};
-    init.page[ROOT_BASE_PLAIN] = (page_slot){PAGE_LIVE, 0, 0};
-    init.page[ROOT_BASE_SUM] = (page_slot){PAGE_LIVE, 0, 0};
-    for (int i = 0; i < ROOT_COUNT; i++) init.current_roots[i] = (uint8_t)i;
-    init.writer_state[1] = WRITER_COMMITTED;
-    init.reader[0] = (reader_slot){READER_ACTIVE, 1, VIEW_CURRENT, NO_PAGE};
-    init.reader[1] = (reader_slot){READER_IDLE, 0, VIEW_CURRENT, NO_PAGE};
-    init.epoch = 2;
-    init.published_csn = 1;
-    init.old_txn_active = 1;
-    init.drain_tree = NO_DRAIN;
-    uint32_t explored = 0;
-    int result = search_run(&init, &explored);
-    if (result == 0) printf("delta_merge: %u states explored, no violation\n", explored);
-    return result;
+    static const char *const scenario_name[SCENARIO_COUNT] = {
+        "checkpoints and crashes",
+        "a read-write scan across drains",
+        "readers on frozen views and a purge",
+    };
+    uint32_t total = 0;
+    for (int scenario = 0; scenario < SCENARIO_COUNT; scenario++) {
+        /* W1 committed at csn 1 in an earlier epoch and was checkpointed, the base trees are empty and graph G has
+           its own base tree. Reader R1 is pinned at S=1 and R2 is to come in the readers' scenario, and only after a
+           crash in the recovery one; only the scan's scenario has the old transaction scan. */
+        model_state init;
+        memset(&init, 0, sizeof init);
+        init.page[ROOT_META] = (page_slot){PAGE_LIVE, 0, 1u << 1};
+        init.page[ROOT_DELTA] = (page_slot){PAGE_LIVE, 0, 0x7};
+        init.page[ROOT_BASE_PLAIN] = (page_slot){PAGE_LIVE, 0, 0};
+        init.page[ROOT_BASE_SUM] = (page_slot){PAGE_LIVE, 0, 0};
+        init.page[ROOT_GRAPH] = (page_slot){PAGE_LIVE, 0, GRAPH_ROWS};
+        for (int i = 0; i < ROOT_COUNT; i++) init.current_roots[i] = init.durable_roots[i] = (uint8_t)i;
+        init.writer_state[1] = WRITER_COMMITTED;
+        bool readers = scenario == SCENARIO_READERS;
+        init.reader[0] = (reader_slot){readers ? READER_ACTIVE : READER_ENDED, 1, VIEW_CURRENT, NO_PAGE};
+        init.reader[1] = (reader_slot){readers ? READER_IDLE : READER_ENDED, 0, VIEW_CURRENT, NO_PAGE};
+        init.epoch = 2;
+        init.durable_epoch = 1;
+        init.published_csn = init.checkpoint_csn = 1;
+        init.drain_staged = init.durable_staged = NO_PAGE;
+        init.scan_block = NO_BLOCK;
+        init.old_txn_scan_key = scenario == SCENARIO_SCAN ? KEY_A : PLAIN_KEY_COUNT;
+        init.scenario = (uint8_t)scenario;
+        canonicalize_pages(&init);
+        uint32_t explored = 0;
+        int result = search_run(&init, &explored);
+        if (result != 0) return result;
+        printf("delta_merge, %s: %u states explored, no violation\n", scenario_name[scenario], explored);
+        total += explored;
+    }
+    printf("delta_merge: %u states explored in all, no violation\n", total);
+    return 0;
 }
