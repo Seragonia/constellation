@@ -45,3 +45,8 @@ foreach(src IN LISTS CN_MODEL_SRCS)
   add_test(NAME model_${name}_broken COMMAND model_${name}_broken)
   set_tests_properties(model_${name}_broken PROPERTIES WILL_FAIL TRUE)
 endforeach()
+
+# Test data generator, used by unit tests and the harness.
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/harness/gen/CMakeLists.txt)
+  add_subdirectory(tests/harness/gen)
+endif()
