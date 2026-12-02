@@ -110,7 +110,8 @@ void log_batch_abort(struct log_batch *batch);
 void log_restart(struct log *log, uint64_t new_epoch);
 
 /* Worker: checks the whole run against root (block_buf: one slab, page-aligned, borrowed by the scan) and counts its
- * complete batches. CN_ERR_CORRUPT_LOG when a synced batch is damaged, with the block in err (may be nullptr). */
+ * complete batches. CN_ERR_CORRUPT_LOG when a synced batch is damaged, with the block in err (may be nullptr);
+ * CN_ERR_IO when a read fails twice. */
 [[nodiscard]] cn_status log_scan_begin(struct log_scan *scan, struct sch *sch, os_file *file,
                                        const struct fmt_root *root, uint8_t *block_buf, struct base_error *err);
 /* Worker: the next transaction, verified whole (checksum, csn chain, change count) before it is returned. CN_EOF after

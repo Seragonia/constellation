@@ -319,6 +319,40 @@ static void read_fail_body(void *arg, uint32_t, int *failed)
     // A port that refuses the read is not a bad block: its error ends the scan.
     os_sim_fail_nth(OS_SIM_CALL_PORT, os_sim_calls(OS_SIM_CALL_PORT) + 1, OS_SIM_FAIL, CN_ERR_IO, false);
     CN_CHECK(!scan_holds(test, 3, &err, &status) && status == CN_ERR_IO);
+    // A run that reaches past the end of the file fails with the same error.
+    CN_CHECK(os_file_resize(test->file, log_block_offset(LOG_TEST_BLOCKS - 1)) == CN_OK);
+    CN_CHECK(!scan_holds(test, 3, &err, &status) && status == CN_ERR_IO);
+    CN_CHECK(os_file_resize(test->file, log_block_offset(LOG_TEST_BLOCKS)) == CN_OK);
+
+    // Reads that fail twice in the transaction pass, in a record head and in a value end it with the error, never with
+    // a clean end, and the error stays. Transaction 5 is longer than a slab, so its records are read again.
+    CN_CHECK(write_batches(test, 3, MULTI_BUFFER_TXN - 2) == CN_OK);
+    for (uint32_t step = 0; step < 3; step++) {
+        struct log_scan scan;
+        struct log_txn_view view;
+        struct fmt_log_record head;
+        struct base_src value;
+        CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, &err) == CN_OK);
+        for (uint64_t txn = 0; step > 0 && txn < MULTI_BUFFER_TXN; txn++)
+            CN_CHECK(log_test_read_txn(&scan, txn, test->root.ckpt_csn + 1 + txn));
+        CN_CHECK(step == 0 || log_scan_next_txn(&scan, &view) == CN_OK);
+        CN_CHECK(step < 2 || log_scan_next_record(&scan, &head, &value) == CN_OK);
+        uint64_t next = os_sim_calls(OS_SIM_CALL_READ) + 1;
+        os_sim_fail_nth(OS_SIM_CALL_READ, next, OS_SIM_FAIL, CN_ERR_IO, false);
+        os_sim_fail_nth(OS_SIM_CALL_READ, next + 1, OS_SIM_FAIL, CN_ERR_IO, false);
+        if (step == 0) {
+            CN_CHECK(log_scan_next_txn(&scan, &view) == CN_ERR_IO && log_scan_next_txn(&scan, &view) == CN_ERR_IO);
+        } else if (step == 1) {
+            CN_CHECK(log_scan_next_record(&scan, &head, &value) == CN_ERR_IO);
+        } else {
+            uint8_t bytes[16];
+            uint32_t n = 0;
+            CN_CHECK(value.len == 70000 && value.read_at(&value, 69000, bytes, sizeof(bytes), &n) == CN_ERR_IO);
+        }
+        CN_CHECK(log_scan_next_record(&scan, &head, &value) == CN_ERR_IO);
+        CN_CHECK(log_scan_next_txn(&scan, &view) == CN_ERR_IO);
+    }
+    CN_CHECK(scan_holds(test, MULTI_BUFFER_TXN + 1, &err, &status));
 }
 
 CN_TEST(f_log_write_fail)

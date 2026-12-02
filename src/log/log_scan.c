@@ -40,7 +40,8 @@ static cn_status scan_read(struct log_scan *scan, uint32_t block)
             status = req.status;
             if (status == CN_OK) break;
         }
-        CN_TRY(status);
+        // Past the end of the file too: the open has one error for a run it cannot read.
+        if (status != CN_OK) return CN_ERR_IO;
         scan->window_blocks = count;
     }
     scan->block = scan->window + (size_t)(block - scan->window_first) * FMT_PAGE_SIZE;
