@@ -1,0 +1,267 @@
+/* The simulated machine: reset, seeded randomness, trace, faults, clock, entropy, process and standard streams. */
+#include "os_sim_internal.h"
+
+struct os_sim_state os_sim;
+thread_local uint32_t os_sim_self;
+
+enum : uint64_t {
+    OS_SIM_TICK_NS = 1000,
+    OS_SIM_EPOCH_NS = 1767225600000000000, /* 2026-01-01 UTC */
+    OS_SIM_GOLDEN = 0x9E3779B97F4A7C15,
+    OS_SIM_NS_PER_MS = 1000000,
+};
+
+uint64_t os_sim_mix(uint64_t value)
+{
+    value ^= value >> 30;
+    value *= 0xBF58476D1CE4E5B9;
+    value ^= value >> 27;
+    value *= 0x94D049BB133111EB;
+    return value ^ (value >> 31);
+}
+
+uint64_t os_sim_random(void)
+{
+    os_sim.rng += OS_SIM_GOLDEN;
+    return os_sim_mix(os_sim.rng);
+}
+
+uint64_t os_sim_deadline(uint32_t timeout_ms)
+{
+    return timeout_ms == INFINITE ? UINT64_MAX : os_sim.clock_ns + (uint64_t)timeout_ms * OS_SIM_NS_PER_MS;
+}
+
+void os_sim_reset(uint64_t seed)
+{
+    if (os_sim.ready)
+        for (uint32_t i = 1; i < OS_SIM_SLOTS; i++) CN_ASSERT(os_sim.threads[i].handle == nullptr);
+    memset(&os_sim, 0, sizeof(os_sim));
+    os_sim_store_reset();
+    os_sim.rng = seed;
+    os_sim.pid = 1000 + (uint32_t)(os_sim_mix(seed) % 60000);
+    os_sim.disk_limit = UINT64_MAX;
+    os_sim.threads[0].state = OS_SIM_RUNNABLE;
+    os_sim_self = 1;
+    os_sim.ready = true;
+    const struct os_sim_volume local = {0};
+    cn_status added = os_sim_volume_add('C', &local);
+    CN_ASSERT(added == CN_OK);
+}
+
+void os_sim_enter(void)
+{
+    // Tests that never reset run on a machine seeded with 0, entered by their first os call.
+    if (!os_sim.ready) os_sim_reset(0);
+    CN_ASSERT(os_sim_self != 0);
+}
+
+void os_sim_step(uint8_t kind, uint64_t arg, bool switch_point)
+{
+    os_sim_enter();
+    if (kind < OS_SIM_KIND_UNCOUNTED) os_sim.counters.calls[kind]++;
+    os_sim.clock_ns += OS_SIM_TICK_NS;
+    os_sim.trace_count++;
+    os_sim.trace_hash = os_sim_mix(os_sim.trace_hash ^ (kind | (uint64_t)os_sim_self << 8 | os_sim.trace_count << 20));
+    os_sim.trace_hash = os_sim_mix(os_sim.trace_hash ^ arg);
+    if (switch_point) os_sim_preempt();
+}
+
+static void os_sim_arm(const struct os_sim_fault_slot *fault)
+{
+    os_sim_enter();
+    CN_ASSERT(fault->call_class < OS_SIM_CALLS && fault->nth >= 1);
+    for (uint32_t i = 0; i < OS_SIM_FAULTS; i++) {
+        if (os_sim.faults[i].armed) continue;
+        os_sim.faults[i] = *fault;
+        os_sim.faults[i].armed = true;
+        return;
+    }
+    CN_ASSERT(false); // more armed faults than the table holds
+}
+
+void os_sim_fail_nth(uint32_t call_class, uint64_t nth, enum os_sim_fault fault, cn_status status, bool and_later)
+{
+    os_sim_arm(&(struct os_sim_fault_slot){
+        .call_class = call_class, .nth = nth, .fault = fault, .status = status, .and_later = and_later});
+}
+
+void os_sim_crash_at(uint32_t call_class, uint64_t nth, uint32_t policy, uint64_t choice)
+{
+    os_sim_arm(&(struct os_sim_fault_slot){
+        .call_class = call_class, .nth = nth, .policy = policy, .choice = choice, .crash = true});
+}
+
+const struct os_sim_fault_slot *os_sim_fault_take(uint32_t call_class)
+{
+    uint64_t number = ++os_sim.calls[call_class];
+    for (uint32_t i = 0; i < OS_SIM_FAULTS; i++) {
+        struct os_sim_fault_slot *fault = &os_sim.faults[i];
+        if (!fault->armed || fault->call_class != call_class) continue;
+        if (number != fault->nth && !(fault->and_later && number > fault->nth)) continue;
+        if (fault->crash) {
+            fault->armed = false;
+            os_sim_crash(fault->policy, fault->choice);
+        }
+        return fault;
+    }
+    return nullptr;
+}
+
+cn_status os_sim_fault_status(const struct os_sim_fault_slot *fault)
+{
+    if (fault == nullptr) return CN_OK;
+    if (fault->crash) return CN_ERR_IO;
+    return fault->fault == OS_SIM_FAIL ? fault->status : CN_OK;
+}
+
+cn_status os_sim_error(struct base_error *error, cn_status code, const char *utf8_path)
+{
+    base_error_set(error, code, 0, utf8_path);
+    return code;
+}
+
+void os_sim_schedule(const uint8_t *switch_points, uint32_t n)
+{
+    os_sim_enter();
+    CN_ASSERT(n <= OS_SIM_SCHEDULE_MAX);
+    if (n != 0) memcpy(os_sim.schedule, switch_points, n);
+    os_sim.schedule_len = n;
+    os_sim.schedule_pos = 0;
+    os_sim.scripted = true;
+}
+
+uint64_t os_sim_trace_hash(void)
+{
+    os_sim_enter();
+    return os_sim.trace_hash;
+}
+
+uint64_t os_sim_calls(uint32_t call_class)
+{
+    os_sim_enter();
+    CN_ASSERT(call_class < OS_SIM_CALLS);
+    return os_sim.calls[call_class];
+}
+
+void os_sim_disk_limit(uint64_t bytes)
+{
+    os_sim_enter();
+    os_sim.disk_limit = bytes;
+}
+
+void os_counter_lock_wait(enum os_lock_rank rank, uint64_t nanoseconds)
+{
+    os_sim_enter();
+    CN_ASSERT(rank >= 1 && rank <= OS_SIM_RANKS);
+    os_sim.counters.lock_waits[rank - 1]++;
+    os_sim.counters.lock_wait_ns[rank - 1] += nanoseconds;
+}
+
+void os_counters_read(struct os_counters *sum)
+{
+    os_sim_step(OS_SIM_KIND_UNCOUNTED, 0, false);
+    *sum = os_sim.counters;
+}
+
+uint64_t os_now_monotonic_ns(void)
+{
+    os_sim_step(OS_SIM_KIND_UNCOUNTED, 0, false);
+    return os_sim.clock_ns;
+}
+
+uint64_t os_now_wall_ns(void)
+{
+    os_sim_step(OS_SIM_KIND_UNCOUNTED, 0, false);
+    return OS_SIM_EPOCH_NS + os_sim.clock_ns;
+}
+
+cn_status os_random(void *buf, uint32_t len)
+{
+    os_sim_step(OS_SIM_KIND_OTHER, len, true);
+    CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_RANDOM)));
+    uint8_t *bytes = buf;
+    for (uint32_t at = 0; at < len; at += 8) {
+        uint64_t word = os_sim_random();
+        uint32_t piece = len - at < 8 ? len - at : 8;
+        memcpy(bytes + at, &word, piece);
+    }
+    return CN_OK;
+}
+
+uint32_t os_process_id(void)
+{
+    os_sim_step(OS_SIM_KIND_OTHER, 0, false);
+    return os_sim.pid;
+}
+
+cn_status os_process_memory(uint64_t *private_bytes, uint64_t *peak_bytes)
+{
+    *private_bytes = 0;
+    *peak_bytes = 0;
+    os_sim_step(OS_SIM_KIND_OTHER, 0, true);
+    CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_INFO)));
+    *private_bytes = os_sim.committed;
+    *peak_bytes = os_sim.peak;
+    return CN_OK;
+}
+
+cn_status os_process_cap_set(uint64_t bytes)
+{
+    os_sim_step(OS_SIM_KIND_OTHER, bytes, true);
+    os_sim.cap = bytes;
+    return CN_OK;
+}
+
+cn_status os_std_write(uint8_t stream, const void *buf, uint32_t len)
+{
+    os_sim_step(OS_SIM_KIND_WRITE, len, true);
+    CN_ASSERT(stream == 1 || stream == 2);
+    CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_INFO)));
+    uint32_t *used = &os_sim.std_used[stream - 1];
+    uint32_t room = OS_SIM_STD_BYTES - *used;
+    uint32_t piece = len < room ? len : room;
+    if (piece != 0) memcpy(os_sim.std_out[stream - 1] + *used, buf, piece);
+    *used += piece;
+    return CN_OK;
+}
+
+cn_status os_std_read(void *buf, uint32_t cap, uint32_t *n)
+{
+    *n = 0;
+    os_sim_step(OS_SIM_KIND_READ, cap, true);
+    CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_INFO)));
+    uint32_t left = os_sim.std_in_len - os_sim.std_in_pos;
+    uint32_t piece = cap < left ? cap : left;
+    if (piece != 0) memcpy(buf, os_sim.std_in + os_sim.std_in_pos, piece);
+    os_sim.std_in_pos += piece;
+    *n = piece;
+    return CN_OK;
+}
+
+bool os_std_is_terminal(uint8_t stream)
+{
+    os_sim_step(OS_SIM_KIND_OTHER, stream, false);
+    return false;
+}
+
+cn_status os_term_raw(bool enabled)
+{
+    os_sim_step(OS_SIM_KIND_OTHER, enabled, false);
+    return CN_ERR_UNSUPPORTED; // simulated streams are pipes, never a terminal
+}
+
+void os_sim_std_input(const uint8_t *bytes, uint32_t len)
+{
+    os_sim_enter();
+    os_sim.std_in = bytes;
+    os_sim.std_in_len = len;
+    os_sim.std_in_pos = 0;
+}
+
+uint32_t os_sim_std_output(uint8_t stream, const uint8_t **bytes)
+{
+    os_sim_enter();
+    CN_ASSERT(stream == 1 || stream == 2);
+    *bytes = os_sim.std_out[stream - 1];
+    return os_sim.std_used[stream - 1];
+}

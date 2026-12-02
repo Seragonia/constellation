@@ -1,0 +1,185 @@
+/* Simulated directory handles: files and directories created, listed, published and removed relative to a held
+ * directory, never through a link. */
+#include "os_sim_internal.h"
+
+// cppcheck-suppress-begin constParameterPointer ; os.h fixes these signatures; the state they change is the node's
+
+static cn_status os_sim_dir_adopt(uint32_t node, os_dir **out)
+{
+    *out = nullptr;
+    if (os_sim.dirs_used == (1u << OS_SIM_DIRS_MAX) - 1) return CN_ERR_BUSY;
+    uint32_t index = (uint32_t)__builtin_ctz(~os_sim.dirs_used);
+    os_sim.dirs_used |= 1u << index;
+    os_sim.dirs[index] = (struct os_dir){.node = node};
+    os_sim.dir_cursor[index] = 0;
+    os_sim.nodes[node].handles++;
+    *out = &os_sim.dirs[index];
+    return CN_OK;
+}
+
+/* Checks dir and name before a directory-relative call and looks the name up without following it. */
+static cn_status os_sim_dir_entry(const os_dir *dir, const char *name, struct os_sim_found *found)
+{
+    found->parent = dir->node;
+    found->node = OS_SIM_NONE;
+    if (dir->dead) return CN_ERR_IO;
+    CN_TRY(os_sim_name_check(name));
+    found->node = os_sim_child(dir->node, name, strlen(name));
+    memcpy(found->leaf, name, strlen(name) + 1);
+    return CN_OK;
+}
+
+cn_status os_dir_open(const char *utf8_dir, os_dir **out, struct base_error *error)
+{
+    *out = nullptr;
+    os_sim_step(OS_SIM_KIND_OTHER, 0, true);
+    struct os_sim_found found = {0};
+    cn_status status = os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_OPEN));
+    if (status == CN_OK) status = os_sim_walk(utf8_dir, true, &found);
+    if (status == CN_OK && found.node == OS_SIM_NONE) status = CN_ERR_NOT_FOUND;
+    if (status == CN_OK && os_sim.nodes[found.node].kind != OS_SIM_DIR) status = CN_ERR_ARGUMENT;
+    if (status == CN_OK) status = os_sim_dir_adopt(found.node, out);
+    if (status != CN_OK) return os_sim_error(error, status, utf8_dir);
+    return CN_OK;
+}
+
+cn_status os_dir_canonical(const os_dir *dir, char *out, uint32_t cap)
+{
+    if (cap != 0) out[0] = 0;
+    os_sim_step(OS_SIM_KIND_OTHER, dir->node, true);
+    if (dir->dead) return CN_ERR_IO;
+    CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_INFO)));
+    return os_sim_canonical(dir->node, out, cap);
+}
+
+static cn_status os_sim_dir_file(const os_dir *dir, const char *name, uint32_t flags, bool create, os_file **out,
+                                 struct base_error *error)
+{
+    *out = nullptr;
+    os_sim_step(OS_SIM_KIND_OTHER, flags, true);
+    CN_ASSERT((flags & (OS_DIRECT | OS_TEMP)) == 0);
+    struct os_sim_found found = {0};
+    cn_status status = os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_OPEN));
+    if (status == CN_OK) status = os_sim_dir_entry(dir, name, &found);
+    if (status == CN_OK) status = os_sim_file_place(&found, flags, create);
+    if (status == CN_OK) status = os_sim_file_adopt(found.node, flags, true, out);
+    if (status != CN_OK) return os_sim_error(error, status, name);
+    return CN_OK;
+}
+
+cn_status os_dir_create_file(const os_dir *dir, const char *name, uint32_t flags, os_file **out,
+                             struct base_error *error)
+{
+    return os_sim_dir_file(dir, name, flags, true, out, error);
+}
+
+cn_status os_dir_open_file(const os_dir *dir, const char *name, uint32_t flags, os_file **out, struct base_error *error)
+{
+    return os_sim_dir_file(dir, name, flags, false, out, error);
+}
+
+cn_status os_dir_entry_identity(const os_dir *dir, const char *name, os_file_id *out)
+{
+    *out = (os_file_id){0};
+    os_sim_step(OS_SIM_KIND_OTHER, dir->node, true);
+    CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_PROBE)));
+    struct os_sim_found found = {0};
+    CN_TRY(os_sim_dir_entry(dir, name, &found));
+    if (found.node == OS_SIM_NONE) return CN_ERR_NOT_FOUND;
+    os_sim_identity(found.node, out);
+    return CN_OK;
+}
+
+cn_status os_dir_publish(const os_dir *dir, os_file *staged, const char *final_name)
+{
+    os_sim_step(OS_SIM_KIND_OTHER, dir->node, true);
+    CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_NAME)));
+    struct os_sim_found found = {0};
+    CN_TRY(os_sim_dir_entry(dir, final_name, &found));
+    if (staged->dead) return CN_ERR_IO;
+    if (!staged->renamable) return CN_ERR_FILE_ACCESS_DENIED; // opened without delete access
+    if (found.node != OS_SIM_NONE) return CN_ERR_FILE_EXISTS;
+    struct os_sim_node *file = &os_sim.nodes[staged->node];
+    if (file->volume != os_sim.nodes[dir->node].volume) return CN_ERR_IO;
+    file->parent = dir->node;
+    memcpy(file->name, found.leaf, OS_SIM_NAME);
+    file->name_durable = false;
+    return CN_OK;
+}
+
+cn_status os_dir_create_dir(const os_dir *parent, const char *name, os_dir **out, struct base_error *error)
+{
+    *out = nullptr;
+    os_sim_step(OS_SIM_KIND_OTHER, parent->node, true);
+    struct os_sim_found found = {0};
+    cn_status status = os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_OPEN));
+    if (status == CN_OK) status = os_sim_dir_entry(parent, name, &found);
+    if (status == CN_OK && found.node != OS_SIM_NONE) status = CN_ERR_FILE_EXISTS;
+    if (status == CN_OK)
+        status = os_sim_node_create(OS_SIM_DIR, parent->node, os_sim.nodes[parent->node].volume, name, &found.node);
+    if (status == CN_OK) status = os_sim_dir_adopt(found.node, out);
+    if (status != CN_OK) return os_sim_error(error, status, name);
+    return CN_OK;
+}
+
+cn_status os_dir_open_dir(const os_dir *parent, const char *name, os_dir **out)
+{
+    *out = nullptr;
+    os_sim_step(OS_SIM_KIND_OTHER, parent->node, true);
+    CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_OPEN)));
+    struct os_sim_found found = {0};
+    CN_TRY(os_sim_dir_entry(parent, name, &found));
+    if (found.node == OS_SIM_NONE) return CN_ERR_NOT_FOUND;
+    uint8_t kind = os_sim.nodes[found.node].kind;
+    if (kind == OS_SIM_LINK) return CN_ERR_FILE_ACCESS_DENIED;
+    if (kind != OS_SIM_DIR) return CN_ERR_ARGUMENT;
+    return os_sim_dir_adopt(found.node, out);
+}
+
+cn_status os_dir_next(const os_dir *dir, bool restart, char *name, uint32_t cap, bool *is_dir)
+{
+    *is_dir = false;
+    os_sim_step(OS_SIM_KIND_OTHER, dir->node, true);
+    if (cap < 2) return CN_ERR_ARGUMENT;
+    name[0] = 0;
+    if (dir->dead) return CN_ERR_IO;
+    CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_INFO)));
+    uint32_t *cursor = &os_sim.dir_cursor[(uint32_t)(dir - os_sim.dirs)];
+    if (restart) *cursor = 0;
+    for (; *cursor < OS_SIM_NODES; (*cursor)++) {
+        const struct os_sim_node *entry = &os_sim.nodes[*cursor];
+        if (entry->kind == OS_SIM_FREE || entry->parent != dir->node) continue;
+        size_t len = strlen(entry->name);
+        if (len + 1 > cap) return CN_ERR_ARGUMENT;
+        memcpy(name, entry->name, len + 1);
+        *is_dir = entry->kind == OS_SIM_DIR;
+        (*cursor)++;
+        return CN_OK;
+    }
+    return CN_EOF;
+}
+
+cn_status os_dir_remove(const os_dir *dir, const char *name)
+{
+    os_sim_step(OS_SIM_KIND_OTHER, dir->node, true);
+    CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_NAME)));
+    struct os_sim_found found = {0};
+    CN_TRY(os_sim_dir_entry(dir, name, &found));
+    if (found.node == OS_SIM_NONE) return CN_ERR_NOT_FOUND;
+    // No open handle shares delete access, so any holder refuses the removal before emptiness is checked.
+    if (os_sim.nodes[found.node].handles != 0) return CN_ERR_LOCKED;
+    for (uint32_t i = 0; i < OS_SIM_NODES; i++)
+        if (os_sim.nodes[i].kind != OS_SIM_FREE && os_sim.nodes[i].parent == found.node) return CN_ERR_BUSY;
+    // shortcut: a removal is durable at once, as no os call could make it durable; add pending removals if needed
+    os_sim_node_free(found.node);
+    return CN_OK;
+}
+
+void os_dir_close(os_dir *dir)
+{
+    if (dir == nullptr) return;
+    os_sim_step(OS_SIM_KIND_OTHER, dir->node, true);
+    if (!dir->dead) os_sim.nodes[dir->node].handles--;
+    os_sim.dirs_used &= ~(1u << (uint32_t)(dir - os_sim.dirs));
+}
+// cppcheck-suppress-end constParameterPointer

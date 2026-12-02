@@ -1,0 +1,137 @@
+/* The simulated namespace: share-mode locks, directory-relative calls, temp files, pools and the local walk. */
+#include "sim_test.h"
+
+#include <string.h>
+
+static bool same_identity(const os_file_id *left, const os_file_id *right)
+{
+    return memcmp(left->bytes, right->bytes, sizeof(left->bytes)) == 0;
+}
+
+CN_TEST(u_os_sim_files)
+{
+    os_sim_reset(1);
+    os_file *file = nullptr, *other = nullptr;
+    os_dir *root = nullptr, *db_dir = nullptr, *again = nullptr;
+    CN_CHECK(os_file_open("C:\\db\\x.db", OS_READ | OS_WRITE | OS_CREATE_NEW, &file, nullptr) == CN_ERR_NOT_FOUND);
+    CN_CHECK(os_dir_open("C:\\", &root, nullptr) == CN_OK);
+    CN_CHECK(os_dir_create_dir(root, "db", &db_dir, nullptr) == CN_OK);
+    CN_CHECK(os_dir_create_dir(root, "DB", &again, nullptr) == CN_ERR_FILE_EXISTS);
+    uint32_t exclusive = OS_READ | OS_WRITE | OS_LOCK_EXCLUSIVE;
+    CN_CHECK(os_file_open("C:\\db\\x.db", exclusive | OS_CREATE_NEW, &file, nullptr) == CN_OK);
+    CN_CHECK(os_file_open("C:\\db\\x.db", exclusive | OS_CREATE_NEW, &other, nullptr) == CN_ERR_FILE_EXISTS);
+    struct base_error error;
+    CN_CHECK(os_file_open("c:/DB/./X.DB", OS_READ, &other, &error) == CN_ERR_LOCKED);
+    CN_CHECK(error.code == CN_ERR_LOCKED && strstr(error.message, "X.DB") != nullptr);
+    os_file_id by_path, by_handle;
+    CN_CHECK(os_path_identity("C:\\db\\..\\db\\x.db", &by_path) == CN_OK);
+    CN_CHECK(os_file_identity(file, &by_handle) == CN_OK && same_identity(&by_path, &by_handle));
+    char canonical[64];
+    CN_CHECK(os_file_canonical(file, canonical, sizeof(canonical)) == CN_OK && strcmp(canonical, "C:\\db\\x.db") == 0);
+    CN_CHECK(os_file_canonical(file, canonical, 5) == CN_ERR_ARGUMENT);
+    os_file_close(file);
+
+    // Shared opens admit each other and refuse a writer.
+    CN_CHECK(os_file_open("C:\\db\\x.db", OS_READ | OS_LOCK_SHARED, &file, nullptr) == CN_OK);
+    CN_CHECK(os_file_open("C:\\db\\x.db", OS_READ | OS_LOCK_SHARED, &other, nullptr) == CN_OK);
+    os_file *writer = nullptr;
+    CN_CHECK(os_file_open("C:\\db\\x.db", OS_READ | OS_WRITE, &writer, nullptr) == CN_ERR_LOCKED);
+    os_file_close(other);
+    os_file_close(file);
+
+    // A staged file is published without replacing anything, then listed and removed.
+    os_file *staged = nullptr;
+    CN_CHECK(os_dir_create_file(db_dir, "stage", OS_WRITE, &staged, nullptr) == CN_OK);
+    CN_CHECK(os_dir_publish(db_dir, staged, "x.db") == CN_ERR_FILE_EXISTS);
+    CN_CHECK(os_dir_publish(db_dir, staged, "y.db") == CN_OK);
+    CN_CHECK(os_dir_entry_identity(db_dir, "stage", &by_path) == CN_ERR_NOT_FOUND);
+    CN_CHECK(os_dir_entry_identity(db_dir, "y.db", &by_path) == CN_OK);
+    CN_CHECK(os_file_identity(staged, &by_handle) == CN_OK && same_identity(&by_path, &by_handle));
+    char name[16];
+    bool is_dir = true;
+    uint32_t listed = 0;
+    for (cn_status status = os_dir_next(db_dir, true, name, sizeof(name), &is_dir); status == CN_OK;
+         status = os_dir_next(db_dir, false, name, sizeof(name), &is_dir))
+        listed += !is_dir && (strcmp(name, "x.db") == 0 || strcmp(name, "y.db") == 0) ? 1 : 100;
+    CN_CHECK(listed == 2);
+    CN_CHECK(os_dir_next(root, true, name, sizeof(name), &is_dir) == CN_OK && is_dir && strcmp(name, "db") == 0);
+    CN_CHECK(os_dir_remove(db_dir, "y.db") == CN_ERR_LOCKED);
+    os_file_close(staged);
+    CN_CHECK(os_dir_remove(db_dir, "y.db") == CN_OK);
+    CN_CHECK(os_dir_remove(db_dir, "y.db") == CN_ERR_NOT_FOUND);
+    CN_CHECK(os_dir_remove(root, "db") == CN_ERR_LOCKED);
+    CN_CHECK(os_dir_remove(db_dir, "a/b") == CN_ERR_ARGUMENT);
+
+    // A temp file lives while open.
+    CN_CHECK(os_file_open("C:\\db\\t.tmp", OS_READ | OS_WRITE | OS_TEMP, &file, nullptr) == CN_OK);
+    CN_CHECK(os_dir_entry_identity(db_dir, "t.tmp", &by_path) == CN_OK);
+    os_file_close(file);
+    CN_CHECK(os_dir_entry_identity(db_dir, "t.tmp", &by_path) == CN_ERR_NOT_FOUND);
+    os_dir_close(db_dir);
+    CN_CHECK(os_dir_remove(root, "db") == CN_ERR_BUSY);
+    os_dir_close(root);
+}
+
+CN_TEST(u_os_sim_pools)
+{
+    os_sim_reset(2);
+    os_file *files[65];
+    CN_CHECK(os_file_open("C:\\pool", OS_READ | OS_CREATE_NEW, &files[0], nullptr) == CN_OK);
+    for (uint32_t i = 1; i < 64; i++) CN_CHECK(os_file_open("C:\\pool", OS_READ, &files[i], nullptr) == CN_OK);
+    CN_CHECK(os_file_open("C:\\pool", OS_READ, &files[64], nullptr) == CN_ERR_BUSY);
+    os_file_close(files[7]);
+    CN_CHECK(os_file_open("C:\\pool", OS_READ, &files[7], nullptr) == CN_OK);
+    for (uint32_t i = 0; i < 64; i++) os_file_close(files[i]);
+    os_dir *dirs[9];
+    for (uint32_t i = 0; i < 8; i++) CN_CHECK(os_dir_open("C:\\", &dirs[i], nullptr) == CN_OK);
+    CN_CHECK(os_dir_open("C:\\", &dirs[8], nullptr) == CN_ERR_BUSY);
+    os_dir_close(dirs[3]);
+    CN_CHECK(os_dir_open("C:\\", &dirs[3], nullptr) == CN_OK);
+    for (uint32_t i = 0; i < 8; i++) os_dir_close(dirs[i]);
+    CN_CHECK(os_thread_start(256, nullptr, nullptr, 262144) == CN_ERR_ARGUMENT);
+}
+
+CN_TEST(u_os_path_local_walk)
+{
+    os_sim_reset(3);
+    CN_CHECK(os_sim_volume_add('R', &(struct os_sim_volume){.remote = true}) == CN_OK);
+    CN_CHECK(os_sim_volume_add('D', &(struct os_sim_volume){0}) == CN_OK);
+    os_dir *root = nullptr, *data = nullptr, *target = nullptr;
+    CN_CHECK(os_dir_open("C:\\", &root, nullptr) == CN_OK && os_dir_create_dir(root, "data", &data, nullptr) == CN_OK);
+    os_dir_close(root);
+    CN_CHECK(os_dir_open("D:\\", &root, nullptr) == CN_OK);
+    CN_CHECK(os_dir_create_dir(root, "target", &target, nullptr) == CN_OK);
+    os_file *file = nullptr;
+    CN_CHECK(os_dir_create_file(target, "db", OS_READ | OS_WRITE, &file, nullptr) == CN_OK);
+    os_file_close(file);
+    // A symbolic link, a junction, a mount point and an automount trigger, all leading off the machine.
+    CN_CHECK(os_sim_link("C:\\data\\sym", "R:\\db") == CN_OK);
+    CN_CHECK(os_sim_link("C:\\data\\junction", "R:\\") == CN_OK);
+    CN_CHECK(os_sim_link("C:\\data\\mount", "R:\\volume") == CN_OK);
+    CN_CHECK(os_sim_link("C:\\data\\autofs", "\\\\server\\share") == CN_OK);
+    const char *remote[] = {"C:\\data\\sym",        "C:\\data\\junction\\db", "C:\\data\\mount\\db",
+                            "C:\\data\\autofs\\db", "\\\\server\\share\\db",  "R:\\db"};
+    for (uint32_t i = 0; i < 6; i++) {
+        CN_CHECK(os_file_open(remote[i], OS_READ | OS_WRITE | OS_CREATE_NEW, &file, nullptr) == CN_ERR_NOT_LOCAL);
+        CN_CHECK(os_dir_open(remote[i], &root, nullptr) == CN_ERR_NOT_LOCAL);
+    }
+    CN_CHECK(os_sim_volume_walks('R') == 0);
+
+    // The same kinds of link to a local volume open the target.
+    os_file_id direct_id, linked_id;
+    CN_CHECK(os_path_identity("D:\\target\\db", &direct_id) == CN_OK);
+    CN_CHECK(os_sim_link("C:\\data\\local", "D:\\target") == CN_OK);
+    CN_CHECK(os_sim_link("C:\\data\\rel", "local\\db") == CN_OK);
+    CN_CHECK(os_file_open("C:\\data\\local\\db", OS_READ, &file, nullptr) == CN_OK);
+    CN_CHECK(os_file_identity(file, &linked_id) == CN_OK && same_identity(&direct_id, &linked_id));
+    os_file_close(file);
+    CN_CHECK(os_path_identity("C:\\data\\rel", &linked_id) == CN_OK && same_identity(&direct_id, &linked_id));
+    CN_CHECK(os_file_open("C:\\data\\rel", OS_READ | OS_NO_FOLLOW, &file, nullptr) == CN_ERR_FILE_ACCESS_DENIED);
+    CN_CHECK(os_dir_open_dir(data, "local", &root) == CN_ERR_FILE_ACCESS_DENIED);
+    CN_CHECK(os_sim_link("C:\\data\\loop", "C:\\data\\loop") == CN_OK);
+    CN_CHECK(os_path_identity("C:\\data\\loop", &linked_id) == CN_ERR_ARGUMENT);
+    // Removing a link leaves its target.
+    CN_CHECK(os_dir_remove(data, "local") == CN_OK && os_path_identity("D:\\target\\db", &linked_id) == CN_OK);
+    os_dir_close(target);
+    os_dir_close(data);
+}

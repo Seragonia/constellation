@@ -1,0 +1,345 @@
+/* The simulated namespace: volumes, directories, files and links, and the local walk over them. */
+#include "os_sim_internal.h"
+
+static bool os_sim_sep(char character)
+{
+    return character == '\\' || character == '/';
+}
+
+static char os_sim_fold(char character)
+{
+    return character >= 'A' && character <= 'Z' ? (char)(character + ('a' - 'A')) : character;
+}
+
+static uint32_t os_sim_volume_index(char letter)
+{
+    char folded = os_sim_fold(letter);
+    return folded >= 'a' && folded <= 'z' ? (uint32_t)(folded - 'a') : OS_SIM_NONE;
+}
+
+bool os_sim_is_root(uint32_t node)
+{
+    return os_sim.volumes[os_sim.nodes[node].volume].root == node && os_sim.nodes[node].kind == OS_SIM_DIR;
+}
+
+/* Names compare without ASCII case, as on NTFS. */
+uint32_t os_sim_child(uint32_t dir, const char *name, size_t len)
+{
+    for (uint32_t i = 0; i < OS_SIM_NODES; i++) {
+        const struct os_sim_node *node = &os_sim.nodes[i];
+        if (node->kind == OS_SIM_FREE || node->parent != dir) continue;
+        size_t same = 0;
+        while (same < len && node->name[same] != 0 && os_sim_fold(node->name[same]) == os_sim_fold(name[same])) same++;
+        if (same == len && node->name[len] == 0) return i;
+    }
+    return OS_SIM_NONE;
+}
+
+cn_status os_sim_name_check(const char *name)
+{
+    size_t len = strnlen(name, OS_SIM_NAME);
+    if (len == 0 || len == OS_SIM_NAME || strpbrk(name, "\\/:") != nullptr) return CN_ERR_ARGUMENT;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return CN_ERR_ARGUMENT;
+    return base_utf8_check((const uint8_t *)name, len) == len ? CN_OK : CN_ERR_ARGUMENT;
+}
+
+cn_status os_sim_node_create(uint8_t kind, uint32_t parent, uint32_t volume, const char *name, uint32_t *out)
+{
+    *out = OS_SIM_NONE;
+    for (uint32_t i = 0; i < OS_SIM_NODES; i++) {
+        struct os_sim_node *node = &os_sim.nodes[i];
+        if (node->kind != OS_SIM_FREE) continue;
+        memset(node, 0, sizeof(*node));
+        node->ident = ++os_sim.next_ident;
+        node->kind = kind;
+        node->volume = (uint8_t)volume;
+        node->parent = parent;
+        node->durable_parent = OS_SIM_NONE;
+        node->blocks = node->pending_head = node->pending_tail = OS_SIM_NONE;
+        memcpy(node->name, name, strnlen(name, OS_SIM_NAME - 1));
+        *out = i;
+        return CN_OK;
+    }
+    return CN_ERR_DISK_FULL; // the simulated disk has no room for another entry
+}
+
+void os_sim_node_free(uint32_t node)
+{
+    struct os_sim_node *entry = &os_sim.nodes[node];
+    if (entry->kind == OS_SIM_FILE) {
+        os_sim_store_truncate(node, 0);
+        os_sim.disk_used -= entry->size;
+    }
+    entry->kind = OS_SIM_FREE;
+}
+
+void os_sim_make_durable(uint32_t node)
+{
+    for (uint32_t ancestor = node; ancestor != OS_SIM_NONE && !os_sim_is_root(ancestor);
+         ancestor = os_sim.nodes[ancestor].parent) {
+        struct os_sim_node *entry = &os_sim.nodes[ancestor];
+        entry->name_durable = true;
+        entry->durable_parent = entry->parent;
+        memcpy(entry->durable_name, entry->name, OS_SIM_NAME);
+    }
+}
+
+void os_sim_identity(uint32_t node, os_file_id *out)
+{
+    uint64_t serial = 0x51A0000000000000 | os_sim.nodes[node].volume;
+    *out = (os_file_id){0};
+    memcpy(out->bytes, &serial, sizeof(serial));
+    memcpy(out->bytes + sizeof(serial), &os_sim.nodes[node].ident, sizeof(uint64_t));
+}
+
+cn_status os_sim_canonical(uint32_t node, char *out, uint32_t cap)
+{
+    if (cap == 0) return CN_ERR_ARGUMENT;
+    out[0] = 0;
+    size_t total = 2;
+    if (os_sim_is_root(node)) total = 3;
+    for (uint32_t ancestor = node; !os_sim_is_root(ancestor); ancestor = os_sim.nodes[ancestor].parent) {
+        if (os_sim.nodes[ancestor].parent == OS_SIM_NONE) return CN_ERR_IO; // removed while open
+        total += 1 + strlen(os_sim.nodes[ancestor].name);
+    }
+    if (total + 1 > cap) return CN_ERR_ARGUMENT;
+    out[total] = 0;
+    size_t end = total;
+    for (uint32_t ancestor = node; !os_sim_is_root(ancestor); ancestor = os_sim.nodes[ancestor].parent) {
+        size_t len = strlen(os_sim.nodes[ancestor].name);
+        end -= len;
+        memcpy(out + end, os_sim.nodes[ancestor].name, len);
+        out[--end] = '\\';
+    }
+    out[0] = (char)('A' + os_sim.nodes[node].volume);
+    out[1] = ':';
+    out[2] = '\\';
+    return CN_OK;
+}
+
+/* Starts a walk of text: the volume's root, after checking the volume is present and local. */
+static cn_status os_sim_anchor(const char *text, uint32_t *dir, size_t *start)
+{
+    if (os_sim_sep(text[0]) && os_sim_sep(text[1])) return CN_ERR_NOT_LOCAL; // UNC and device paths
+    uint32_t volume = 'c' - 'a';
+    uint32_t named = os_sim_volume_index(text[0]);
+    *start = 0;
+    if (named < OS_SIM_VOLUMES && text[1] == ':') {
+        if (!os_sim_sep(text[2])) return CN_ERR_ARGUMENT;
+        volume = named;
+        *start = 3;
+    }
+    struct os_sim_volume_state *state = &os_sim.volumes[volume];
+    if (!state->present) return CN_ERR_NOT_FOUND;
+    if (state->config.remote) return CN_ERR_NOT_LOCAL;
+    state->walks++;
+    *dir = state->root;
+    return CN_OK;
+}
+
+static void os_sim_leaf(struct os_sim_found *found, const char *name, size_t len)
+{
+    memcpy(found->leaf, name, len);
+    found->leaf[len] = 0;
+}
+
+/* Walks text's components from dir; stops at the first link to follow, returned in *link with its component's
+ * bounds, or fills found. */
+static cn_status os_sim_components(const char *text, size_t start, uint32_t dir, bool follow_last,
+                                   struct os_sim_found *found, uint32_t *link, size_t *link_start, size_t *link_end)
+{
+    *link = OS_SIM_NONE;
+    for (;;) {
+        while (os_sim_sep(text[start])) start++;
+        if (text[start] == 0) {
+            found->parent = os_sim.nodes[dir].parent;
+            found->node = dir;
+            os_sim_leaf(found, os_sim.nodes[dir].name, strlen(os_sim.nodes[dir].name));
+            return CN_OK;
+        }
+        size_t end = start;
+        while (text[end] != 0 && !os_sim_sep(text[end])) end++;
+        size_t after = end;
+        while (os_sim_sep(text[after])) after++;
+        bool last = text[after] == 0;
+        size_t len = end - start;
+        bool dots = text[start] == '.' && (len == 1 || (len == 2 && text[start + 1] == '.'));
+        if (dots) {
+            if (len == 2 && !os_sim_is_root(dir)) dir = os_sim.nodes[dir].parent;
+            start = end;
+            continue;
+        }
+        if (len >= OS_SIM_NAME || memchr(text + start, ':', len) != nullptr) return CN_ERR_ARGUMENT;
+        uint32_t child = os_sim_child(dir, text + start, len);
+        if (child == OS_SIM_NONE) {
+            if (!last) return CN_ERR_NOT_FOUND;
+            found->parent = dir;
+            os_sim_leaf(found, text + start, len);
+            return CN_OK;
+        }
+        if (os_sim.nodes[child].kind == OS_SIM_LINK) {
+            if (last && !follow_last) return CN_ERR_FILE_ACCESS_DENIED;
+            *link = child;
+            *link_start = start;
+            *link_end = end;
+            return CN_OK;
+        }
+        if (last) {
+            found->parent = dir;
+            found->node = child;
+            os_sim_leaf(found, text + start, len);
+            return CN_OK;
+        }
+        if (os_sim.nodes[child].kind != OS_SIM_DIR) return CN_ERR_NOT_FOUND;
+        dir = child;
+        start = end;
+    }
+}
+
+/* Writes into out the path text with the component [start, end) replaced by target; a relative target keeps what
+ * came before the component. */
+static cn_status os_sim_substitute(const char *text, size_t start, size_t end, const char *target, char *out)
+{
+    size_t target_len = strlen(target);
+    size_t rest_len = strlen(text + end);
+    bool absolute = os_sim_sep(target[0]) || (os_sim_volume_index(target[0]) != OS_SIM_NONE && target[1] == ':');
+    size_t kept = absolute ? 0 : start;
+    if (kept + target_len + rest_len + 1 > OS_SIM_PATH) return CN_ERR_ARGUMENT;
+    memcpy(out, text, kept);
+    memcpy(out + kept, target, target_len + 1);
+    memcpy(out + kept + target_len, text + end, rest_len + 1);
+    return CN_OK;
+}
+
+cn_status os_sim_walk(const char *utf8_path, bool follow_last, struct os_sim_found *found)
+{
+    found->parent = OS_SIM_NONE;
+    found->node = OS_SIM_NONE;
+    found->leaf[0] = 0;
+    size_t len = strnlen(utf8_path, OS_SIM_PATH);
+    if (len == 0 || len == OS_SIM_PATH || base_utf8_check((const uint8_t *)utf8_path, len) != len)
+        return CN_ERR_ARGUMENT;
+    memcpy(os_sim.scratch[0], utf8_path, len + 1);
+    uint32_t current = 0;
+    for (uint32_t links = 0; links <= OS_SIM_LINKS_MAX; links++) {
+        const char *text = os_sim.scratch[current];
+        uint32_t dir = OS_SIM_NONE, link = OS_SIM_NONE;
+        size_t start = 0, link_start = 0, link_end = 0;
+        CN_TRY(os_sim_anchor(text, &dir, &start));
+        CN_TRY(os_sim_components(text, start, dir, follow_last, found, &link, &link_start, &link_end));
+        if (link == OS_SIM_NONE) return CN_OK;
+        CN_TRY(os_sim_substitute(text, link_start, link_end, os_sim.nodes[link].target, os_sim.scratch[current ^ 1]));
+        current ^= 1;
+    }
+    return CN_ERR_ARGUMENT;
+}
+
+cn_status os_path_identity(const char *utf8_path, os_file_id *out)
+{
+    *out = (os_file_id){0};
+    os_sim_step(OS_SIM_KIND_OTHER, 0, true);
+    const struct os_sim_fault_slot *fault = os_sim_fault_take(OS_SIM_CALL_PROBE);
+    CN_TRY(os_sim_fault_status(fault));
+    struct os_sim_found found = {0};
+    CN_TRY(os_sim_walk(utf8_path, true, &found));
+    if (found.node == OS_SIM_NONE) return CN_ERR_NOT_FOUND;
+    os_sim_identity(found.node, out);
+    struct os_sim_node *probed = &os_sim.nodes[found.node];
+    if (fault == nullptr || fault->fault != OS_SIM_REPLACE || probed->kind != OS_SIM_FILE) return CN_OK;
+    // Another program replaces the file between this probe and the caller's open.
+    uint32_t replacement = OS_SIM_NONE;
+    CN_TRY(os_sim_node_create(OS_SIM_FILE, probed->parent, probed->volume, probed->name, &replacement));
+    probed->parent = OS_SIM_NONE;
+    if (probed->handles == 0) os_sim_node_free(found.node);
+    return CN_OK;
+}
+
+cn_status os_sim_volume_add(char letter, const struct os_sim_volume *config)
+{
+    os_sim_enter();
+    uint32_t index = os_sim_volume_index(letter);
+    if (index == OS_SIM_NONE) return CN_ERR_ARGUMENT;
+    struct os_sim_volume_state *state = &os_sim.volumes[index];
+    if (state->present) return CN_ERR_FILE_EXISTS;
+    struct os_sim_volume chosen = *config;
+    if (chosen.logical_sector == 0) chosen.logical_sector = OS_SIM_SECTOR;
+    if (chosen.physical_sector == 0) chosen.physical_sector = 4096;
+    bool powers = (chosen.logical_sector & (chosen.logical_sector - 1)) == 0 &&
+                  (chosen.physical_sector & (chosen.physical_sector - 1)) == 0;
+    if (!powers || chosen.logical_sector < OS_SIM_SECTOR || chosen.physical_sector < chosen.logical_sector)
+        return CN_ERR_ARGUMENT;
+    uint32_t root = OS_SIM_NONE;
+    CN_TRY(os_sim_node_create(OS_SIM_DIR, OS_SIM_NONE, index, "", &root));
+    os_sim.nodes[root].name_durable = true;
+    *state = (struct os_sim_volume_state){.config = chosen, .root = root, .present = true};
+    return CN_OK;
+}
+
+uint64_t os_sim_volume_walks(char letter)
+{
+    os_sim_enter();
+    uint32_t index = os_sim_volume_index(letter);
+    CN_ASSERT(index != OS_SIM_NONE);
+    return os_sim.volumes[index].walks;
+}
+
+cn_status os_sim_link(const char *utf8_path, const char *target)
+{
+    os_sim_enter();
+    size_t len = strnlen(target, OS_SIM_NAME);
+    if (len == 0 || len == OS_SIM_NAME) return CN_ERR_ARGUMENT;
+    struct os_sim_found found = {0};
+    CN_TRY(os_sim_walk(utf8_path, false, &found));
+    if (found.node != OS_SIM_NONE) return CN_ERR_FILE_EXISTS;
+    uint32_t link = OS_SIM_NONE;
+    CN_TRY(os_sim_node_create(OS_SIM_LINK, found.parent, os_sim.nodes[found.parent].volume, found.leaf, &link));
+    memcpy(os_sim.nodes[link].target, target, len);
+    os_sim_make_durable(link);
+    return CN_OK;
+}
+
+/* Whether a crash keeps the name of node that was never made durable. */
+static bool os_sim_name_kept(const struct os_sim_node *node, uint32_t policy, uint64_t choice)
+{
+    if (policy == OS_SIM_CRASH_KEEP) return true;
+    return policy == OS_SIM_CRASH_RANDOM && (os_sim_mix(choice ^ os_sim_mix(node->ident)) & 1) != 0;
+}
+
+void os_sim_crash_names(uint32_t policy, uint64_t choice)
+{
+    for (uint32_t i = 0; i < OS_SIM_NODES; i++) {
+        struct os_sim_node *node = &os_sim.nodes[i];
+        node->doomed = false;
+        if (node->kind == OS_SIM_FREE || os_sim_is_root(i)) continue;
+        // A removed file that was still open dies with its handles.
+        node->doomed = node->parent == OS_SIM_NONE;
+        if (node->doomed || node->name_durable || os_sim_name_kept(node, policy, choice)) continue;
+        node->doomed = node->durable_parent == OS_SIM_NONE;
+        // A rename that did not reach the disk goes back, unless a later durable name took the old place.
+        uint32_t holder = node->doomed
+                              ? OS_SIM_NONE
+                              : os_sim_child(node->durable_parent, node->durable_name, strlen(node->durable_name));
+        if (!node->doomed && holder == OS_SIM_NONE) {
+            node->parent = node->durable_parent;
+            memcpy(node->name, node->durable_name, OS_SIM_NAME);
+        }
+    }
+    for (uint32_t i = 0; i < OS_SIM_NODES; i++) {
+        struct os_sim_node *node = &os_sim.nodes[i];
+        if (node->kind == OS_SIM_FREE) continue;
+        for (uint32_t at = node->parent; at != OS_SIM_NONE && !node->doomed; at = os_sim.nodes[at].parent)
+            node->doomed = os_sim.nodes[at].doomed;
+    }
+    for (uint32_t i = 0; i < OS_SIM_NODES; i++) {
+        struct os_sim_node *node = &os_sim.nodes[i];
+        if (node->kind == OS_SIM_FREE) continue;
+        node->handles = node->readers = node->writers = node->deny_read = node->deny_write = 0;
+        node->temp = false;
+        if (node->doomed)
+            os_sim_node_free(i);
+        else if (node->kind != OS_SIM_LINK)
+            os_sim_make_durable(i);
+    }
+    for (uint32_t i = 0; i < OS_SIM_FILES_MAX; i++) os_sim.files[i].dead = true;
+    for (uint32_t i = 0; i < OS_SIM_DIRS_MAX; i++) os_sim.dirs[i].dead = true;
+}

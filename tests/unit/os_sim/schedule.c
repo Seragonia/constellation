@@ -1,0 +1,167 @@
+﻿/* Simulated threads: schedules, parking on simulated time, mutex handoff, wake tokens and seed replay. */
+#include "sim_test.h"
+
+struct shared {
+    os_mutex mutex;
+    _Atomic uint32_t word;
+    char log[16];
+    uint32_t used;
+};
+
+static void append_thrice(struct shared *state, char mark)
+{
+    for (uint32_t i = 0; i < 3; i++) {
+        os_mutex_lock(&state->mutex);
+        state->log[state->used++] = mark;
+        os_mutex_unlock(&state->mutex);
+    }
+}
+
+static void writer_a(void *arg)
+{
+    append_thrice(arg, 'A');
+}
+
+static void writer_b(void *arg)
+{
+    append_thrice(arg, 'B');
+}
+
+/* Two writers under one schedule; returns the log they leave. */
+static bool run_writers(const uint8_t *points, uint32_t n, char log[16])
+{
+    os_sim_reset(12);
+    os_sim_schedule(points, n);
+    static struct shared state;
+    state = (struct shared){0};
+    os_mutex_init(&state.mutex, OS_RANK_RUN_QUEUE);
+    if (os_thread_start(0, writer_a, &state, 262144) != CN_OK) return false;
+    if (os_thread_start(1, writer_b, &state, 262144) != CN_OK) return false;
+    bool counted = os_thread_count() == 3;
+    os_thread_join(0);
+    os_thread_join(1);
+    os_mutex_deinit(&state.mutex);
+    memcpy(log, state.log, 16);
+    return counted && os_thread_count() == 1 && state.used == 6;
+}
+
+static void park_until_set(void *arg)
+{
+    struct shared *state = arg;
+    while (atomic_load_explicit(&state->word, memory_order_acquire) == 0) os_park(&state->word, 0, UINT32_MAX);
+    state->used = os_thread_slot();
+}
+
+static void collect_once(void *arg)
+{
+    struct shared *state = arg;
+    os_io *done = nullptr;
+    state->used = os_io_collect(&done, 1, UINT32_MAX) + 100;
+}
+
+CN_TEST(u_os_sim_threads)
+{
+    char quiet[16], busy[16], again[16];
+    uint8_t never[64] = {0}, always[64];
+    memset(always, 1, sizeof(always));
+    // Without switches each writer runs until it ends; switching at every point interleaves them, the same way twice.
+    CN_CHECK(run_writers(never, sizeof(never), quiet) && memcmp(quiet, "AAABBB", 6) == 0);
+    CN_CHECK(run_writers(always, sizeof(always), busy) && memcmp(busy, "AAABBB", 6) != 0);
+    CN_CHECK(run_writers(always, sizeof(always), again) && memcmp(busy, again, 6) == 0);
+    CN_CHECK(os_thread_slot() == OS_THREAD_HOST);
+
+    // A timed park alone moves the simulated clock by its timeout.
+    os_sim_reset(13);
+    static struct shared state;
+    state = (struct shared){0};
+    uint64_t start = os_now_monotonic_ns();
+    os_park(&state.word, 0, 50);
+    CN_CHECK(os_now_monotonic_ns() - start >= 50000000);
+    CN_CHECK(os_thread_start(5, park_until_set, &state, 262144) == CN_OK);
+    os_park(&state.word, 0, 10); // lets the thread run and park
+    atomic_store_explicit(&state.word, 1, memory_order_release);
+    os_unpark_all(&state.word);
+    os_thread_join(5);
+    CN_CHECK(state.used == 5);
+
+    // A wake token ends a collect that has nothing to wait for.
+    state.used = 0;
+    CN_CHECK(os_thread_start(6, collect_once, &state, 262144) == CN_OK);
+    os_park(&state.word, 1, 10);
+    os_io_wake(0);
+    os_thread_join(6);
+    CN_CHECK(state.used == 100);
+    CN_CHECK(os_io_queue_depth() == 32);
+
+    // Latches nest within a rank and show in the held set.
+    os_rank_enter(OS_RANK_TREE_LATCH, true);
+    os_rank_enter(OS_RANK_TREE_LATCH, true);
+    os_rank_leave(OS_RANK_TREE_LATCH);
+    CN_CHECK(os_rank_held() == 1u << OS_RANK_TREE_LATCH);
+    os_rank_leave(OS_RANK_TREE_LATCH);
+    CN_CHECK(os_rank_held() == 0);
+}
+
+struct workload {
+    os_file *file;
+    uint8_t *slab;
+};
+
+// cppcheck-suppress constParameterCallback ; os_thread_start fixes the entry signature
+static void io_worker(void *arg)
+{
+    const struct workload *work = arg;
+    for (size_t i = 0; i < 4; i++) {
+        uint8_t random_byte = 0;
+        if (os_random(&random_byte, 1) != CN_OK) return;
+        memset(work->slab + i * 4096, random_byte, 4096);
+        os_io req = {.file = work->file,
+                     .offset = (uint64_t)i * 4096,
+                     .buf = work->slab + i * 4096,
+                     .len = 4096,
+                     .op = OS_IO_WRITE};
+        os_io *batch = &req, *done = nullptr;
+        if (os_io_submit(&batch, 1) != CN_OK) return;
+        while (atomic_load_explicit(&req.done, memory_order_acquire) == 0)
+            if (os_io_collect(&done, 1, 5) == 0) os_park(&req.done, 0, 1);
+    }
+}
+
+/* A run with two writing threads, random bytes and a crash; returns its trace hash. */
+static uint64_t replay(uint64_t seed, uint64_t *content)
+{
+    os_sim_reset(seed);
+    *content = 0;
+    uint8_t *slab = sim_test_slab();
+    os_file *file = sim_test_open("C:\\replay.db", true);
+    // The synced name survives the crash; the unsynced writes are what the crash picks from.
+    if (slab == nullptr || file == nullptr || os_file_sync(file) != CN_OK) return 0;
+    struct workload first = {file, slab}, second = {file, slab + 32768};
+    if (os_thread_start(0, io_worker, &first, 262144) != CN_OK) return 0;
+    if (os_thread_start(1, io_worker, &second, 262144) != CN_OK) return 0;
+    os_thread_join(0);
+    os_thread_join(1);
+    os_sim_crash(OS_SIM_CRASH_RANDOM, seed);
+    os_file_close(file);
+    uint32_t got = 0;
+    // The crash may cut the file on any sector, so it is read back buffered.
+    if (os_file_open("C:\\replay.db", OS_READ, &file, nullptr) != CN_OK) return 0;
+    if (os_file_read_at(file, 0, slab, 16384, &got) != CN_OK) return 0;
+    for (uint32_t i = 0; i < got; i += 512) *content = *content * 31 + slab[i];
+    os_file_close(file);
+    os_mem_release(slab, SIM_TEST_SLAB);
+    return os_sim_trace_hash();
+}
+
+CN_TEST(u_os_sim_determinism)
+{
+    uint64_t content = 0, content_again = 0, content_other = 0;
+    uint64_t trace = replay(42, &content);
+    CN_CHECK(trace != 0 && trace == replay(42, &content_again) && content == content_again);
+    CN_CHECK(replay(43, &content_other) != trace);
+    uint8_t first[8], second[8];
+    os_sim_reset(7);
+    CN_CHECK(os_random(first, 8) == CN_OK && os_now_wall_ns() > 1767225600000000000ull);
+    os_sim_reset(7);
+    CN_CHECK(os_random(second, 8) == CN_OK && memcmp(first, second, 8) == 0);
+}

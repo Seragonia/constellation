@@ -1,0 +1,48 @@
+/* Helpers for the os_sim tests: an aligned buffer and one asynchronous transfer at a time. */
+#ifndef CN_SIM_TEST_H
+#define CN_SIM_TEST_H
+
+#include "cn_test.h"
+#include "os_sim.h"
+
+enum { SIM_TEST_SLAB = 65536 };
+
+/* A committed 64 KiB buffer, released with os_mem_release(buf, SIM_TEST_SLAB). */
+static inline uint8_t *sim_test_slab(void)
+{
+    void *slab = nullptr;
+    if (os_mem_reserve(SIM_TEST_SLAB, &slab) != CN_OK) return nullptr;
+    if (os_mem_commit(slab, SIM_TEST_SLAB) != CN_OK) return nullptr;
+    return slab;
+}
+
+/* Submits one request and collects it; returns its status, its byte count in *done when done is not nullptr. */
+static inline cn_status sim_test_io(os_file *file, uint8_t op, uint64_t offset, uint8_t *buf, uint32_t len,
+                                    uint32_t *done)
+{
+    os_io req = {.file = file, .offset = offset, .buf = buf, .len = len, .op = op};
+    os_io *batch = &req, *collected = nullptr;
+    if (os_io_submit(&batch, 1) != CN_OK) return CN_ERR_INTERNAL;
+    while (os_io_collect(&collected, 1, 1000) == 0) {
+    }
+    if (done != nullptr) *done = req.done_len;
+    return req.status;
+}
+
+/* Opens path for asynchronous read and write, creating it when create. */
+static inline os_file *sim_test_open(const char *path, bool create)
+{
+    os_file *file = nullptr;
+    uint32_t flags = OS_READ | OS_WRITE | OS_DIRECT | (create ? OS_CREATE_NEW : 0);
+    return os_file_open(path, flags, &file, nullptr) == CN_OK ? file : nullptr;
+}
+
+/* Whether every byte of buf[0, len) equals value. */
+static inline bool sim_test_filled(const uint8_t *buf, uint32_t len, uint8_t value)
+{
+    for (uint32_t i = 0; i < len; i++)
+        if (buf[i] != value) return false;
+    return true;
+}
+
+#endif

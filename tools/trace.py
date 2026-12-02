@@ -109,7 +109,9 @@ def code_problems(tests_dir, owners):
         for number, line in enumerate(text.splitlines(), start=1):
             for test_id in CN_TEST.findall(line):
                 if test_id not in owners:
-                    problems.append(f"{path.as_posix()}:{number}: {test_id} is not listed in the Tests section of registry.md")
+                    problems.append(
+                        f"{path.as_posix()}:{number}: {test_id} is not listed in the Tests section of registry.md"
+                    )
     return problems
 
 
