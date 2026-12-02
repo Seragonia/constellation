@@ -1,0 +1,105 @@
+/* Chunks, the third-party hooks and object pools. */
+#include "mem_test.h"
+
+CN_TEST(u_mem_chunk)
+{
+    mem_runtime *runtime = mem_test_runtime(8);
+    CN_CHECK(runtime != nullptr);
+    mem_account account = 0;
+    CN_CHECK(mem_account_open(runtime, 3, 3, &account) == CN_OK);
+    mem_chunk chunk;
+    CN_CHECK(mem_chunk_init(runtime, account, &chunk) == CN_OK && mem_test_used(runtime, account) == 1);
+
+    void *ptr = nullptr;
+    CN_CHECK(mem_chunk_alloc(&chunk, MEM_CHUNK_ALLOC_MAX + 1, 8, &ptr) == CN_ERR_ARGUMENT && ptr == nullptr);
+    CN_CHECK(mem_chunk_alloc(&chunk, 8, 3, &ptr) == CN_ERR_ARGUMENT);
+    CN_CHECK(mem_chunk_alloc(&chunk, 8, 128, &ptr) == CN_ERR_ARGUMENT);
+    uint8_t *previous = nullptr;
+    for (uint32_t i = 0; i < 100; i++) {
+        uint32_t align = 1u << (i % 7);
+        CN_CHECK(mem_chunk_alloc(&chunk, 1 + i * 7, align, &ptr) == CN_OK);
+        CN_CHECK((uintptr_t)ptr % align == 0 && (uint8_t *)ptr > previous);
+        memset(ptr, 0xA5, 1 + i * 7);
+        previous = ptr;
+    }
+    CN_CHECK(mem_test_used(runtime, account) == 1);
+    // A largest allocation takes a slab of its own, after the slab's header.
+    CN_CHECK(mem_chunk_alloc(&chunk, MEM_CHUNK_ALLOC_MAX, 64, &ptr) == CN_OK);
+    CN_CHECK((uintptr_t)ptr % MEM_SLAB_BYTES == MEM_SLAB_BYTES - MEM_CHUNK_ALLOC_MAX);
+    memset(ptr, 0x5A, MEM_CHUNK_ALLOC_MAX);
+    CN_CHECK(mem_chunk_alloc(&chunk, MEM_CHUNK_ALLOC_MAX, 8, &ptr) == CN_OK);
+    CN_CHECK(mem_test_used(runtime, account) == 3);
+    CN_CHECK(mem_chunk_alloc(&chunk, MEM_CHUNK_ALLOC_MAX, 8, &ptr) == CN_ERR_NO_GRANT && ptr == nullptr);
+
+    mem_chunk_reset(&chunk);
+    CN_CHECK(mem_test_used(runtime, account) == 1);
+    CN_CHECK(mem_chunk_alloc(&chunk, 16, 16, &ptr) == CN_OK && (uint8_t *)ptr < previous);
+    CN_CHECK(mem_test_invariants(runtime));
+    mem_chunk_deinit(&chunk);
+    mem_chunk_deinit(&chunk);
+    CN_CHECK(mem_test_used(runtime, account) == 0 && chunk.first == nullptr);
+    mem_account_close(runtime, account);
+    mem_runtime_deinit(runtime);
+}
+
+CN_TEST(u_mem_tp)
+{
+    mem_runtime *runtime = mem_test_runtime(8);
+    CN_CHECK(runtime != nullptr);
+    mem_account account = 0;
+    CN_CHECK(mem_account_open(runtime, 2, 2, &account) == CN_OK);
+    mem_chunk chunk;
+    CN_CHECK(mem_chunk_init(runtime, account, &chunk) == CN_OK);
+    void *ptr = mem_tp_alloc(&chunk, 3, 100);
+    CN_CHECK(ptr != nullptr && (uintptr_t)ptr % 16 == 0);
+    mem_tp_free(&chunk, ptr);
+    CN_CHECK(mem_tp_alloc(&chunk, 65536, 65536) == nullptr);
+    CN_CHECK(mem_tp_alloc(&chunk, 1, MEM_CHUNK_ALLOC_MAX + 1) == nullptr);
+    CN_CHECK(mem_tp_alloc(&chunk, 1, MEM_CHUNK_ALLOC_MAX) != nullptr);
+    // Over the grant.
+    CN_CHECK(mem_tp_alloc(&chunk, 1, MEM_CHUNK_ALLOC_MAX) == nullptr);
+    mem_chunk_deinit(&chunk);
+    mem_account_close(runtime, account);
+    mem_runtime_deinit(runtime);
+}
+
+CN_TEST(u_mem_pool)
+{
+    mem_runtime *runtime = mem_test_runtime(8);
+    CN_CHECK(runtime != nullptr);
+    mem_account account = 0;
+    CN_CHECK(mem_account_open(runtime, 4, 4, &account) == CN_OK);
+    mem_pool pool;
+    CN_CHECK(mem_pool_init(runtime, account, 0, 1, &pool) == CN_ERR_ARGUMENT);
+    CN_CHECK(mem_pool_init(runtime, account, MEM_SLAB_BYTES, 1, &pool) == CN_ERR_ARGUMENT);
+    // Over the grant: the slabs taken so far go back.
+    CN_CHECK(mem_pool_init(runtime, account, 1000, 1000, &pool) == CN_ERR_NO_GRANT);
+    CN_CHECK(mem_test_used(runtime, account) == 0 && pool.slabs == nullptr);
+
+    CN_CHECK(mem_pool_init(runtime, account, 1000, 200, &pool) == CN_OK);
+    CN_CHECK(pool.object_size == 1008 && mem_test_used(runtime, account) == 4);
+    void *objects[200];
+    for (uint32_t i = 0; i < 200; i++) {
+        objects[i] = mem_pool_get(&pool);
+        CN_CHECK(objects[i] != nullptr && (uintptr_t)objects[i] % 16 == 0);
+        // Objects never straddle a slab.
+        CN_CHECK((uintptr_t)objects[i] % MEM_SLAB_BYTES + pool.object_size <= MEM_SLAB_BYTES);
+        CN_CHECK(i == 0 || objects[i] != objects[i - 1]);
+        memset(objects[i], (int)i, 1000);
+    }
+    CN_CHECK(mem_pool_get(&pool) == nullptr);
+    mem_pool_put(&pool, objects[17]);
+    mem_pool_put(&pool, objects[42]);
+    CN_CHECK(mem_pool_get(&pool) == objects[42] && mem_pool_get(&pool) == objects[17]);
+    for (uint32_t i = 0; i < 200; i++) mem_pool_put(&pool, objects[i]);
+    CN_CHECK(runtime->slab_state[((uint8_t *)objects[0] - runtime->base) / MEM_SLAB_BYTES] == MEM_SLAB_POOL);
+    CN_CHECK(mem_test_invariants(runtime));
+    mem_pool_deinit(&pool);
+    CN_CHECK(mem_test_used(runtime, account) == 0);
+
+    mem_pool empty;
+    CN_CHECK(mem_pool_init(runtime, account, 64, 0, &empty) == CN_OK && mem_pool_get(&empty) == nullptr);
+    mem_pool_deinit(&empty);
+    mem_account_close(runtime, account);
+    mem_runtime_deinit(runtime);
+}

@@ -52,11 +52,22 @@ typedef struct mem_pool {
 } mem_pool;
 
 /* An admission's place in the FIFO queue: zero before the first call. After CN_WAIT the caller parks until
- * *word != value, then calls again with the same object. */
+ * *word != value, then calls mem_admit again with the same object, or mem_admit_cancel; the queue links it in place
+ * until then. */
 struct mem_admission {
     _Atomic uint32_t *word;
+    struct mem_admission *prev;
+    struct mem_admission *next;
     uint32_t value;
-    uint64_t ticket;
+    uint32_t queued;
+};
+
+/* What the caller sizes for the minimum limit: fixed_bytes returns the bytes of every fixed table but mem's own at an
+ * arena of arena_slabs, never less for a larger arena; cli_slabs is the CLI's account, 0 for a library. */
+struct mem_terms {
+    uint64_t (*fixed_bytes)(uint32_t arena_slabs, uint32_t n_workers, void *ctx);
+    void *ctx;
+    uint32_t cli_slabs;
 };
 
 /* used_slabs and peak_slabs are per fixed account; the last entry sums every dynamic account. */
@@ -73,9 +84,9 @@ struct mem_stats {
     uint32_t admissions_waiting;
 };
 
-/* Any thread unless stated. */
-[[nodiscard]] cn_status mem_runtime_init(uint64_t limit, uint32_t n_workers, uint32_t scope, mem_runtime **out,
-                                         struct base_error *err);
+/* Any thread unless stated. terms is read during the call only. */
+[[nodiscard]] cn_status mem_runtime_init(uint64_t limit, uint32_t n_workers, uint32_t scope,
+                                         const struct mem_terms *terms, mem_runtime **out, struct base_error *err);
 /* Single owner, after every worker stopped. */
 void mem_runtime_deinit(mem_runtime *runtime);
 
@@ -115,8 +126,12 @@ void mem_tp_free(void *opaque_chunk, void *ptr);
  * holding no latch, pin or grant. */
 [[nodiscard]] cn_status mem_admit(mem_runtime *runtime, uint32_t min_slabs, uint32_t want_slabs, uint32_t flags,
                                   struct mem_admission *queue, mem_account *out);
+/* Leaves the queue without a grant and wakes the next waiter; nothing happens if queue is not queued. */
+void mem_admit_cancel(mem_runtime *runtime, struct mem_admission *queue);
 /* The grant an admission would get now. */
 uint32_t mem_admit_preview(mem_runtime *runtime, uint32_t min_slabs, uint32_t want_slabs);
 void mem_stats_read(mem_runtime *runtime, struct mem_stats *out);
+/* Open statements and cursors the arena holds at their parked floor, fixed at init. */
+uint32_t mem_statements_max(const mem_runtime *runtime);
 
 #endif

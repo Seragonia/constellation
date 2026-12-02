@@ -1,4 +1,5 @@
-add_library(mem INTERFACE)
-target_include_directories(mem INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(mem INTERFACE base os)
+add_library(mem STATIC mem_arena.c mem_chunk.c mem_grant.c)
+target_include_directories(mem PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(mem PUBLIC base os)
+cn_trap_ubsan(mem)
 cn_unit_tests(mem)
