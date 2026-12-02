@@ -182,28 +182,30 @@ void mem_grant_reclaim(mem_runtime *runtime, mem_account account)
     mem_unlock_and_wake(runtime, freed != 0 && mem_queue_bump(runtime));
 }
 
-/* Asks one holder for up to deficit more slabs and takes what it holds unused at once. Returns the slabs asked. */
-static uint32_t mem_ask(mem_runtime *runtime, struct mem_account_entry *entry, uint32_t deficit)
+/* Asks one holder for up to *deficit more slabs, lowers *deficit by what it asked, and takes what the holder has
+ * unused at once. Returns the slabs taken. */
+static uint32_t mem_ask(mem_runtime *runtime, struct mem_account_entry *entry, uint32_t *deficit)
 {
     uint32_t wanted = atomic_load_explicit(&entry->shrink_wanted, memory_order_relaxed);
     uint32_t granted = mem_word_granted(atomic_load_explicit(&entry->grant_used, memory_order_relaxed));
-    uint32_t asked = mem_min(mem_saturating_sub(granted, entry->floor + wanted), deficit);
+    uint32_t asked = mem_min(mem_saturating_sub(granted, entry->floor + wanted), *deficit);
     if (asked == 0) return 0;
     atomic_store_explicit(&entry->shrink_wanted, wanted + asked, memory_order_seq_cst);
     runtime->shrink_outstanding += asked;
-    mem_reclaim_locked(runtime, entry);
-    return asked;
+    *deficit -= asked;
+    return mem_reclaim_locked(runtime, entry);
 }
 
 /* Asks for the deficit beyond what is already asked, in order: plan cache, cache above its floor, then running
- * statements and tasks above their minimum. */
-static void mem_request_shrink(mem_runtime *runtime, uint32_t deficit)
+ * statements and tasks above their minimum. Returns the slabs taken back at once. */
+static uint32_t mem_request_shrink(mem_runtime *runtime, uint32_t deficit)
 {
     deficit = mem_saturating_sub(deficit, runtime->shrink_outstanding);
-    deficit -= mem_ask(runtime, &runtime->accounts[MEM_ACC_PLANCACHE], deficit);
-    deficit -= mem_ask(runtime, &runtime->accounts[MEM_ACC_CACHE], deficit);
+    uint32_t taken = mem_ask(runtime, &runtime->accounts[MEM_ACC_PLANCACHE], &deficit);
+    taken += mem_ask(runtime, &runtime->accounts[MEM_ACC_CACHE], &deficit);
     for (uint32_t id = MEM_ACC_FIRST_DYNAMIC; deficit != 0 && id < runtime->account_high; id++)
-        if (mem_is_admitted(&runtime->accounts[id])) deficit -= mem_ask(runtime, &runtime->accounts[id], deficit);
+        if (mem_is_admitted(&runtime->accounts[id])) taken += mem_ask(runtime, &runtime->accounts[id], &deficit);
+    return taken;
 }
 
 static void mem_clear_shrink_requests(mem_runtime *runtime)
@@ -215,20 +217,10 @@ static void mem_clear_shrink_requests(mem_runtime *runtime)
     }
 }
 
-/* Serves the head of a lane now, or returns CN_WAIT after asking holders for the missing slabs. */
-static cn_status mem_admit_head(mem_runtime *runtime, uint32_t min_slabs, uint32_t want_slabs, bool background,
-                                mem_account *out)
+/* Slabs that free slabs and every grant that ends or shrinks can give an admission: once all admitted accounts end
+ * and both caches are at their floors, nothing more ever comes back. */
+static uint64_t mem_releasable(const mem_runtime *runtime, bool background)
 {
-    uint32_t available = mem_admit_available(runtime, background);
-    // A background task behind waiting statements can use only the floor, so asking holders would not help it.
-    if (available < min_slabs && (!background || runtime->queue_head[MEM_LANE_STATEMENT] == nullptr)) {
-        mem_request_shrink(runtime, min_slabs - available);
-        available = mem_admit_available(runtime, background);
-    }
-    if (available >= min_slabs)
-        return mem_account_take(runtime, min_slabs, mem_min(want_slabs, available),
-                                background ? MEM_ACCOUNT_BACKGROUND : MEM_ACCOUNT_ADMITTED, out);
-    // Everything admitted ends and gives its grant back; if even that is short, waiting never ends.
     const struct mem_account_entry *cache = &runtime->accounts[MEM_ACC_CACHE];
     uint64_t releasable =
         (uint64_t)mem_free_slabs(runtime) + runtime->admitted_total +
@@ -236,7 +228,26 @@ static cn_status mem_admit_head(mem_runtime *runtime, uint32_t min_slabs, uint32
         mem_saturating_sub(mem_word_granted(atomic_load_explicit(&cache->grant_used, memory_order_relaxed)),
                            cache->floor);
     if (!background) releasable -= releasable < MEM_BACKGROUND_MIN_SLABS ? releasable : MEM_BACKGROUND_MIN_SLABS;
-    return releasable < min_slabs ? CN_ERR_MEMORY_LIMIT : CN_WAIT;
+    return releasable;
+}
+
+/* Serves the head of a lane now, or returns CN_WAIT after asking holders for the missing slabs. Sets *gave_back when
+ * an ask took slabs back at once, which may serve the other lane's head. Fails before asking anyone when the
+ * account table is full or no release can ever serve it, so no holder is cut for nothing. */
+static cn_status mem_admit_head(mem_runtime *runtime, uint32_t min_slabs, uint32_t want_slabs, bool background,
+                                mem_account *out, bool *gave_back)
+{
+    if (runtime->closed_head == 0) return CN_ERR_BUSY;
+    uint32_t available = mem_admit_available(runtime, background);
+    if (available < min_slabs && mem_releasable(runtime, background) < min_slabs) return CN_ERR_MEMORY_LIMIT;
+    // A background task behind waiting statements can use only the floor, so asking holders would not help it.
+    if (available < min_slabs && (!background || runtime->queue_head[MEM_LANE_STATEMENT] == nullptr)) {
+        *gave_back = mem_request_shrink(runtime, min_slabs - available) != 0;
+        available = mem_admit_available(runtime, background);
+    }
+    if (available < min_slabs) return CN_WAIT;
+    return mem_account_take(runtime, min_slabs, mem_min(want_slabs, available),
+                            background ? MEM_ACCOUNT_BACKGROUND : MEM_ACCOUNT_ADMITTED, out);
 }
 
 /* Unlinks queue and clears it. True when a lane's head changed: the requests of a head that asked are dropped and
@@ -282,23 +293,27 @@ cn_status mem_admit(mem_runtime *runtime, uint32_t min_slabs, uint32_t want_slab
     os_mutex_lock(&runtime->budget_lock);
     uint32_t ceiling = runtime->admit_ceiling - (background ? 0 : MEM_BACKGROUND_MIN_SLABS);
     cn_status status = CN_WAIT;
+    bool gave_back = false;
     if (min_slabs == 0 || min_slabs > want_slabs || (flags & ~MEM_ADMIT_BACKGROUND) != 0 ||
-        (queue->queued && queue->background != background)) {
+        (background && min_slabs > MEM_BACKGROUND_MIN_SLABS) || (queue->queued && queue->background != background)) {
         status = CN_ERR_ARGUMENT;
     } else if (min_slabs > ceiling) {
         status = CN_ERR_MEMORY_LIMIT;
+    } else if (!queue->queued && runtime->closed_head == 0) {
+        status = CN_ERR_BUSY;
     } else {
         if (!queue->queued) mem_queue_join(runtime, queue, background);
         if (runtime->queue_head[background ? MEM_LANE_BACKGROUND : MEM_LANE_STATEMENT] == queue)
-            status = mem_admit_head(runtime, min_slabs, want_slabs, background, out);
+            status = mem_admit_head(runtime, min_slabs, want_slabs, background, out, &gave_back);
     }
+    // Slabs an ask took back may serve the other lane's head: move the word before the caller reads it.
+    bool wake = gave_back && mem_queue_bump(runtime);
     // Only CN_WAIT leaves the object queued.
-    bool wake = false;
     if (status == CN_WAIT) {
         queue->word = &runtime->admission_word;
         queue->value = atomic_load_explicit(&runtime->admission_word, memory_order_acquire);
     } else if (queue->queued) {
-        wake = mem_queue_leave(runtime, queue);
+        wake = mem_queue_leave(runtime, queue) || wake;
     }
     mem_unlock_and_wake(runtime, wake);
     return status;

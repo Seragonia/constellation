@@ -85,6 +85,16 @@ static inline uint32_t mem_test_free(const mem_runtime *runtime)
     return runtime->slab_count - runtime->granted_total;
 }
 
+/* Admits min_slabs to want_slabs that must succeed on the first call; 0 otherwise. */
+static inline mem_account mem_test_admit_now(mem_runtime *runtime, uint32_t min_slabs, uint32_t want_slabs,
+                                             uint32_t flags)
+{
+    struct mem_admission queue = {0};
+    mem_account account = 0;
+    if (mem_admit(runtime, min_slabs, want_slabs, flags, &queue, &account) != CN_OK) return 0;
+    return account;
+}
+
 static inline void mem_test_put_all(mem_runtime *runtime, mem_account account, mem_slab *slabs, uint32_t *count)
 {
     while (*count > 0) mem_slab_put(runtime, account, slabs[--*count]);

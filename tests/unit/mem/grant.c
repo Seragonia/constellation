@@ -50,17 +50,19 @@ CN_TEST(u_mem_account)
     mem_account_close(runtime, filler);
     CN_CHECK(mem_account_open(runtime, 1, 1, &other) == CN_OK);
     mem_account_close(runtime, other);
+
+    // Growth takes nothing while anyone waits, even with free slabs above every floor.
+    filler = mem_test_admit_now(runtime, MEM_STATEMENT_MIN_SLABS, MEM_STATEMENT_MIN_SLABS, 0);
+    CN_CHECK(filler != 0);
+    uint32_t free_slabs = mem_test_free(runtime);
+    CN_CHECK(free_slabs > MEM_ADMISSION_FLOOR_SLABS - MEM_STATEMENT_MIN_SLABS);
+    CN_CHECK(mem_admit(runtime, free_slabs - 7, free_slabs - 7, 0, &queue, &waiter) == CN_WAIT);
+    CN_CHECK(!mem_grant_grow(runtime, MEM_ACC_CACHE, 1));
+    mem_admit_cancel(runtime, &queue);
+    CN_CHECK(mem_grant_grow(runtime, MEM_ACC_CACHE, 1));
+    mem_account_close(runtime, filler);
     CN_CHECK(mem_test_invariants(runtime));
     mem_runtime_deinit(runtime);
-}
-
-/* Admits min_slabs to want_slabs that must succeed on the first call. */
-static mem_account mem_test_admit_now(mem_runtime *runtime, uint32_t min_slabs, uint32_t want_slabs, uint32_t flags)
-{
-    struct mem_admission queue = {0};
-    mem_account account = 0;
-    if (mem_admit(runtime, min_slabs, want_slabs, flags, &queue, &account) != CN_OK) return 0;
-    return account;
 }
 
 CN_TEST(s_mem_two_queries)
@@ -298,6 +300,69 @@ CN_TEST(u_mem_admit_background)
     mem_account_close(runtime, filler);
     CN_CHECK(mem_test_invariants(runtime));
     mem_runtime_deinit(runtime);
+
+    // With more free slabs than the floor, a background task behind a waiting statement still gets only the floor,
+    // and a background head behind it asks no holder.
+    runtime = mem_test_runtime(20);
+    CN_CHECK(runtime != nullptr);
+    available = mem_admit_preview(runtime, 1, UINT32_MAX);
+    filler = mem_test_admit_now(runtime, available - 5, available - 5, 0);
+    CN_CHECK(filler != 0 && mem_test_free(runtime) == MEM_BACKGROUND_MIN_SLABS + 5);
+    CN_CHECK(mem_admit(runtime, 13, 13, 0, &statement_queue, &statement) == CN_WAIT);
+    task = mem_test_admit_now(runtime, 1, 100, MEM_ADMIT_BACKGROUND);
+    CN_CHECK(task != 0 && mem_test_granted(runtime, task) == MEM_BACKGROUND_MIN_SLABS);
+    held_count = 0;
+    while (held_count < MEM_BACKGROUND_MIN_SLABS && mem_slab_get(runtime, task, &held[held_count]) == CN_OK)
+        held_count++;
+    CN_CHECK(mem_admit(runtime, 5, 5, MEM_ADMIT_BACKGROUND, &second_queue, &second) == CN_WAIT);
+    CN_CHECK(mem_grant_shrink_request(runtime, task) == 0 && runtime->shrink_outstanding == 0);
+    mem_admit_cancel(runtime, &second_queue);
+    mem_admit_cancel(runtime, &statement_queue);
+    mem_test_put_all(runtime, task, held, &held_count);
+    mem_account_close(runtime, task);
+    mem_account_close(runtime, filler);
+    CN_CHECK(mem_test_invariants(runtime));
+    mem_runtime_deinit(runtime);
+}
+
+CN_TEST(u_mem_admit_background_wake)
+{
+    mem_runtime *runtime = mem_test_runtime(40);
+    CN_CHECK(runtime != nullptr);
+    // The cache holds 5 slabs above its floor, a statement holds the rest the statements may take.
+    CN_CHECK(mem_grant_grow(runtime, MEM_ACC_CACHE, 5));
+    mem_slab frames[64];
+    uint32_t frame_count = 0;
+    while (frame_count < 64 && mem_slab_get(runtime, MEM_ACC_CACHE, &frames[frame_count]) == CN_OK) frame_count++;
+    uint32_t available = mem_admit_preview(runtime, 1, UINT32_MAX);
+    mem_account filler = mem_test_admit_now(runtime, available, available, 0);
+    mem_account task = mem_test_admit_now(runtime, 1, MEM_BACKGROUND_MIN_SLABS, MEM_ADMIT_BACKGROUND);
+    CN_CHECK(filler != 0 && task != 0 && mem_test_granted(runtime, task) == MEM_BACKGROUND_MIN_SLABS);
+    mem_slab held[MEM_BACKGROUND_MIN_SLABS];
+    uint32_t held_count = 0;
+    while (held_count < MEM_BACKGROUND_MIN_SLABS) {
+        CN_CHECK(mem_slab_get(runtime, task, &held[held_count]) == CN_OK);
+        held_count++;
+    }
+    // A background head waits; the task then leaves 7 slabs of its grant unused.
+    struct mem_admission background_queue = {0}, statement_queue = {0};
+    mem_account background = 0, statement = 0;
+    CN_CHECK(mem_admit(runtime, 5, 5, MEM_ADMIT_BACKGROUND, &background_queue, &background) == CN_WAIT);
+    for (uint32_t i = 0; i < 7; i++) mem_slab_put(runtime, task, held[--held_count]);
+    // A statement head's ask takes that unused grant back at once: the background floor grows, so the word moves.
+    CN_CHECK(mem_admit(runtime, 13, 13, 0, &statement_queue, &statement) == CN_WAIT);
+    CN_CHECK(mem_test_granted(runtime, task) == 1 && runtime->background_granted == 1);
+    CN_CHECK(atomic_load_explicit(background_queue.word, memory_order_acquire) != background_queue.value);
+    CN_CHECK(atomic_load_explicit(statement_queue.word, memory_order_acquire) == statement_queue.value);
+    CN_CHECK(mem_admit(runtime, 5, 5, MEM_ADMIT_BACKGROUND, &background_queue, &background) == CN_OK);
+    mem_account_close(runtime, background);
+    mem_admit_cancel(runtime, &statement_queue);
+    mem_test_put_all(runtime, task, held, &held_count);
+    mem_test_put_all(runtime, MEM_ACC_CACHE, frames, &frame_count);
+    mem_account_close(runtime, task);
+    mem_account_close(runtime, filler);
+    CN_CHECK(mem_test_invariants(runtime));
+    mem_runtime_deinit(runtime);
 }
 
 CN_TEST(u_mem_admit_limit)
@@ -309,6 +374,9 @@ CN_TEST(u_mem_admit_limit)
     CN_CHECK(mem_admit(runtime, 0, 1, 0, &queue, &account) == CN_ERR_ARGUMENT);
     CN_CHECK(mem_admit(runtime, 2, 1, 0, &queue, &account) == CN_ERR_ARGUMENT);
     CN_CHECK(mem_admit(runtime, 1, 1, 2, &queue, &account) == CN_ERR_ARGUMENT);
+    // A background task's minimum is at most the background floor.
+    CN_CHECK(mem_admit(runtime, MEM_BACKGROUND_MIN_SLABS + 1, 20, MEM_ADMIT_BACKGROUND, &queue, &account) ==
+             CN_ERR_ARGUMENT);
     // Above the arena less fixed tables, reserves, cache floor and background floor: fails at once.
     uint32_t ceiling = runtime->admit_ceiling - MEM_BACKGROUND_MIN_SLABS;
     CN_CHECK(mem_admit(runtime, ceiling + 1, ceiling + 1, 0, &queue, &account) == CN_ERR_MEMORY_LIMIT);
@@ -330,13 +398,60 @@ CN_TEST(u_mem_admit_limit)
     CN_CHECK(mem_account_open(runtime, spare, spare, &held) == CN_OK);
     uint32_t rest = mem_admit_preview(runtime, 1, UINT32_MAX);
     CN_CHECK(rest + 1 <= ceiling);
+    // A head that can never be served fails before asking anyone: the unused grant of a holder stays.
+    mem_account unused = mem_test_admit_now(runtime, 1, rest, 0);
+    CN_CHECK(unused != 0 && mem_test_granted(runtime, unused) == rest);
     CN_CHECK(mem_admit(runtime, rest + 1, rest + 1, 0, &queue, &account) == CN_ERR_MEMORY_LIMIT);
     CN_CHECK(queue.queued == 0 && account == 0);
+    CN_CHECK(mem_test_granted(runtime, unused) == rest && runtime->shrink_outstanding == 0);
+    mem_account_close(runtime, unused);
     struct mem_stats stats;
     mem_stats_read(runtime, &stats);
     CN_CHECK(stats.admissions_waiting == 0);
     mem_account_close(runtime, held);
     CN_CHECK(mem_test_invariants(runtime));
+    mem_runtime_deinit(runtime);
+}
+
+CN_TEST(u_mem_admit_busy)
+{
+    mem_runtime *runtime = mem_test_runtime(40);
+    CN_CHECK(runtime != nullptr);
+    uint32_t available = mem_admit_preview(runtime, 1, UINT32_MAX);
+    mem_account big = mem_test_admit_now(runtime, 1, available, 0);
+    CN_CHECK(big != 0);
+    mem_account accounts[200];
+    uint32_t opened = 0;
+    while (opened < 200 && mem_account_open(runtime, 0, 0, &accounts[opened]) == CN_OK) opened++;
+    CN_CHECK(opened > 0 && opened < 200);
+    // A full account table fails at once: no holder is asked, and nobody queues for an entry.
+    struct mem_admission queue = {0};
+    mem_account account = 0;
+    CN_CHECK(mem_admit(runtime, 13, 13, 0, &queue, &account) == CN_ERR_BUSY && !queue.queued);
+    CN_CHECK(mem_test_granted(runtime, big) == available && runtime->shrink_outstanding == 0);
+    mem_slab held[128];
+    uint32_t held_count = 0;
+    while (held_count < 128 && mem_slab_get(runtime, big, &held[held_count]) == CN_OK) held_count++;
+    CN_CHECK(mem_admit(runtime, 13, 13, MEM_ADMIT_BACKGROUND, &queue, &account) == CN_ERR_ARGUMENT);
+    CN_CHECK(mem_admit(runtime, 8, 8, MEM_ADMIT_BACKGROUND, &queue, &account) == CN_ERR_BUSY);
+    CN_CHECK(mem_admit(runtime, 13, 13, 0, &queue, &account) == CN_ERR_BUSY && runtime->waiting == 0);
+    CN_CHECK(mem_grant_shrink_request(runtime, big) == 0);
+    // A statement head whose last entry went to a background task fails the same way and drops its requests.
+    mem_account_close(runtime, accounts[--opened]);
+    struct mem_admission head = {0};
+    mem_account task = 0;
+    CN_CHECK(mem_admit(runtime, 13, 13, 0, &head, &account) == CN_WAIT && mem_grant_shrink_request(runtime, big) == 13);
+    CN_CHECK(mem_admit(runtime, 1, 1, MEM_ADMIT_BACKGROUND, &queue, &task) == CN_OK);
+    // A newcomer behind the head does not queue for an entry.
+    struct mem_admission tail = {0};
+    CN_CHECK(mem_admit(runtime, 2, 2, 0, &tail, &account) == CN_ERR_BUSY && !tail.queued && head.next == nullptr);
+    CN_CHECK(mem_admit(runtime, 13, 13, 0, &head, &account) == CN_ERR_BUSY && !head.queued);
+    CN_CHECK(runtime->waiting == 0 && runtime->shrink_outstanding == 0 && mem_grant_shrink_request(runtime, big) == 0);
+    mem_account_close(runtime, task);
+    mem_test_put_all(runtime, big, held, &held_count);
+    while (opened > 0) mem_account_close(runtime, accounts[--opened]);
+    mem_account_close(runtime, big);
+    CN_CHECK(runtime->waiting == 0 && mem_test_invariants(runtime));
     mem_runtime_deinit(runtime);
 }
 

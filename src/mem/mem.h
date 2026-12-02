@@ -112,7 +112,8 @@ uint32_t mem_grant_shrink_request(mem_runtime *runtime, mem_account account);
 
 /* Chunk and pool calls that take a slab fail as mem_slab_get does. */
 [[nodiscard]] cn_status mem_chunk_init(mem_runtime *runtime, mem_account account, mem_chunk *chunk);
-/* size at most MEM_CHUNK_ALLOC_MAX, align a power of two up to 64; the memory lives until the chunk is reset. */
+/* size at most MEM_CHUNK_ALLOC_MAX, align a power of two up to 64; every start is aligned to at least 8 bytes. The
+ * memory lives until the chunk is reset. */
 [[nodiscard]] cn_status mem_chunk_alloc(mem_chunk *chunk, uint32_t size, uint32_t align, void **out);
 /* Returns every slab but the first. */
 void mem_chunk_reset(mem_chunk *chunk);
@@ -130,8 +131,9 @@ void mem_pool_deinit(mem_pool *pool);
 void *mem_tp_alloc(void *opaque_chunk, uint32_t items, uint32_t size);
 void mem_tp_free(void *opaque_chunk, void *ptr);
 
-/* All of a grant between min and want, CN_ERR_MEMORY_LIMIT, or CN_WAIT with queue armed; never blocks. Call
- * holding no latch, pin or grant. */
+/* All of a grant between min and want, CN_ERR_MEMORY_LIMIT, CN_ERR_BUSY when the account table is full, or CN_WAIT
+ * with queue armed; never blocks. A background min is at most MEM_BACKGROUND_MIN_SLABS. Call holding no latch, pin or
+ * grant. */
 [[nodiscard]] cn_status mem_admit(mem_runtime *runtime, uint32_t min_slabs, uint32_t want_slabs, uint32_t flags,
                                   struct mem_admission *queue, mem_account *out);
 /* Leaves the queue without a grant and wakes the next waiter; nothing happens if queue is not queued. */

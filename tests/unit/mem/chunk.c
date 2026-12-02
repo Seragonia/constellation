@@ -47,12 +47,21 @@ CN_TEST(u_mem_chunk)
     void *empty = nullptr;
     CN_CHECK(mem_chunk_alloc(&chunk, 0, 1, &empty) == CN_OK && mem_test_used(runtime, account) == 2);
     CN_CHECK((uint8_t *)empty == (uint8_t *)chunk.current + (MEM_SLAB_BYTES - MEM_CHUNK_ALLOC_MAX));
-    // One byte less leaves the last byte for one more allocation in the same slab.
+    // Eight bytes less leave one 8-byte start for one more allocation in the same slab.
     mem_chunk_reset(&chunk);
-    CN_CHECK(mem_chunk_alloc(&chunk, MEM_CHUNK_ALLOC_MAX - 17, 1, &ptr) == CN_OK);
+    CN_CHECK(mem_chunk_alloc(&chunk, MEM_CHUNK_ALLOC_MAX - 24, 1, &ptr) == CN_OK);
     CN_CHECK(mem_chunk_alloc(&chunk, 1, 1, &empty) == CN_OK && mem_test_used(runtime, account) == 1);
-    CN_CHECK((uint8_t *)empty == (uint8_t *)chunk.first + MEM_SLAB_BYTES - 1);
+    CN_CHECK((uint8_t *)empty == (uint8_t *)chunk.first + MEM_SLAB_BYTES - 8);
     CN_CHECK(mem_chunk_alloc(&chunk, 0, 1, &empty) == CN_OK && mem_test_used(runtime, account) == 2);
+    // Starts are rounded to 8 bytes, so the whole 16-byte gap after an odd size stays poisoned.
+    mem_chunk_reset(&chunk);
+    void *odd = nullptr, *next = nullptr;
+    CN_CHECK(mem_chunk_alloc(&chunk, 5, 1, &odd) == CN_OK && mem_chunk_alloc(&chunk, 8, 1, &next) == CN_OK);
+    CN_CHECK((uint8_t *)next == (uint8_t *)odd + 24 && (uintptr_t)odd % 8 == 0);
+#if MEM_ASAN
+    CN_CHECK(__asan_region_is_poisoned(odd, 5) == nullptr && __asan_region_is_poisoned(next, 8) == nullptr);
+    for (uint32_t i = 5; i < 21; i++) CN_CHECK(__asan_address_is_poisoned((uint8_t *)odd + i));
+#endif
     mem_chunk_deinit(&chunk);
     mem_chunk_deinit(&chunk);
     CN_CHECK(mem_test_used(runtime, account) == 0 && chunk.first == nullptr);
@@ -131,6 +140,18 @@ CN_TEST(u_mem_pool)
     mem_pool empty;
     CN_CHECK(mem_pool_init(runtime, account, 64, 0, &empty) == CN_OK && mem_pool_get(&empty) == nullptr);
     mem_pool_deinit(&empty);
+
+    // An object smaller than the free-list link: the link's bytes past the object are padding again once taken.
+    mem_pool small;
+    CN_CHECK(mem_pool_init(runtime, account, 5, 4, &small) == CN_OK && small.stride == 16);
+    uint8_t *object = mem_pool_get(&small);
+    CN_CHECK(object != nullptr);
+#if MEM_ASAN
+    CN_CHECK(__asan_region_is_poisoned(object, 5) == nullptr);
+    for (uint32_t i = 5; i < 16; i++) CN_CHECK(__asan_address_is_poisoned(object + i));
+#endif
+    mem_pool_put(&small, object);
+    mem_pool_deinit(&small);
     mem_account_close(runtime, account);
     mem_runtime_deinit(runtime);
 }

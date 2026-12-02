@@ -45,7 +45,7 @@ static void mem_test_bound_steps(int *failed)
             CN_CHECK(mem_test_holder_admit(runtime, holder));
         } else if (holder->account == 0) {
             holder->flags = action == 0 ? MEM_ADMIT_BACKGROUND : 0;
-            holder->min_slabs = 1 + mem_test_next(&seed) % 13;
+            holder->min_slabs = 1 + mem_test_next(&seed) % (action == 0 ? MEM_BACKGROUND_MIN_SLABS : 13);
             holder->want_slabs = holder->min_slabs + mem_test_next(&seed) % 20;
             CN_CHECK(mem_test_holder_admit(runtime, holder));
             waits += holder->waiting;

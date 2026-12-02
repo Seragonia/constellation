@@ -10,6 +10,9 @@ static_assert(sizeof(struct mem_chunk_header) <= MEM_CHUNK_HEADER_BYTES);
 enum : uint32_t {
     /* Left after every chunk allocation in every build, poisoned under ASan, so both builds use the same slabs. */
     MEM_CHUNK_GAP_BYTES = 16,
+    /* Every allocation starts on an ASan granule, so unpoisoning it never opens the gap before it. Every build rounds,
+     * so both builds still use the same slabs. */
+    MEM_CHUNK_START_ALIGN = 8,
     MEM_POOL_HEADER_BYTES = 16,
     MEM_POOL_ALIGN = 16,
     MEM_TP_ALIGN = 16,
@@ -58,6 +61,7 @@ cn_status mem_chunk_alloc(mem_chunk *chunk, uint32_t size, uint32_t align, void 
     if (size > MEM_CHUNK_ALLOC_MAX || align == 0 || align > MEM_CHUNK_ALIGN_MAX || (align & (align - 1)) != 0)
         return CN_ERR_ARGUMENT;
     CN_ASSERT(chunk->current != nullptr);
+    if (align < MEM_CHUNK_START_ALIGN) align = MEM_CHUNK_START_ALIGN;
     uint32_t start = (chunk->offset + align - 1) & ~(align - 1);
     // Even a zero-size allocation needs a byte of this slab, so its address never names the next slab.
     if (start + (size == 0 ? 1 : size) > MEM_SLAB_BYTES) {
