@@ -2,19 +2,19 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define NREAD 2
-#define NWRIT 2
-#define NCLEAN 2
-#define NTH (NREAD + NWRIT + NCLEAN)
-#define WIDX0 NREAD
-#define CIDX0 (NREAD + NWRIT)
+#define NREAD        2
+#define NWRIT        2
+#define NCLEAN       2
+#define NTH          (NREAD + NWRIT + NCLEAN)
+#define WIDX0        NREAD
+#define CIDX0        (NREAD + NWRIT)
 #define WRITER_TURNS 2
-#define NACT (NTH + 1)
-#define EXCL (1u << 31)
-#define WAITERS (1u << 30)
-#define WWAIT (1u << 29)
-#define COUNT_MASK (WWAIT - 1)
-#define HOLD_MASK (EXCL | COUNT_MASK)
+#define NACT         (NTH + 1)
+#define EXCL         (1u << 31)
+#define WAITERS      (1u << 30)
+#define WWAIT        (1u << 29)
+#define COUNT_MASK   (WWAIT - 1)
+#define HOLD_MASK    (EXCL | COUNT_MASK)
 
 enum { P_TRY, P_PARK, P_PARKED, P_HOLD, P_REL, P_CLAIM, P_DONE };
 
@@ -29,14 +29,23 @@ typedef struct {
 static_assert(sizeof(model_state) == 4 + 4 * NTH + 2 * NTH + 5 + 3, "model_state must have no padding");
 
 /* Actions 0..NTH-1 step a thread; NTH completes the write in flight. */
-#define MODEL_NAME "m7"
-#define MODEL_MAX_ACTS NACT
+#define MODEL_NAME       "frame_latch"
+#define MODEL_MAX_ACTS   NACT
 #define MODEL_MAX_STATES (1u << 21)
-#include "bfs.h"
+#include "state_search.h"
 
-static bool is_writer(int t) { return t >= WIDX0 && t < CIDX0; }
-static bool can_share(const model_state *s) { return (s->latch & (EXCL | WWAIT)) == 0; }
-static bool can_excl(const model_state *s) { return (s->latch & HOLD_MASK) == 0; }
+static bool is_writer(int t)
+{
+    return t >= WIDX0 && t < CIDX0;
+}
+static bool can_share(const model_state *s)
+{
+    return (s->latch & (EXCL | WWAIT)) == 0;
+}
+static bool can_excl(const model_state *s)
+{
+    return (s->latch & HOLD_MASK) == 0;
+}
 
 static void wake_all(model_state *s)
 {
@@ -55,7 +64,8 @@ static void step_thread(model_state *s, int t)
                 s->pc[t] = P_HOLD;
             } else {
 #if CN_MODEL_BROKEN
-                /* Broken: a failed exclusive acquire does not set bit 29, so a parked writer can have both bits clear. */
+                /* Broken: a failed exclusive acquire does not set bit 29, so a parked writer can have both bits clear.
+                 */
                 s->latch |= WAITERS;
 #else
                 s->latch |= WAITERS | WWAIT;
@@ -94,8 +104,10 @@ static void step_thread(model_state *s, int t)
         s->pc[t] = P_REL;
         break;
     case P_REL:
-        if (is_writer(t)) s->latch &= ~EXCL;
-        else s->latch -= 1;
+        if (is_writer(t))
+            s->latch &= ~EXCL;
+        else
+            s->latch -= 1;
         if ((s->latch & HOLD_MASK) == 0 && (s->latch & WAITERS)) wake_all(s);
         if (is_writer(t) && s->left[t] > 0) {
             s->left[t]--;
@@ -104,8 +116,7 @@ static void step_thread(model_state *s, int t)
             s->pc[t] = P_DONE;
         }
         break;
-    default:
-        break;
+    default: break;
     }
 }
 
@@ -150,13 +161,16 @@ static const char *model_check(const model_state *s, const uint32_t *, int n)
     if (((s->latch & EXCL) != 0) != (xh == 1)) return "exclusive bit differs from the writer";
     uint32_t parked = 0, live = 0;
     for (int t = 0; t < NTH; t++) {
-        if (s->pc[t] == P_PARKED) parked++;
-        else if (s->pc[t] != P_DONE) live++;
+        if (s->pc[t] == P_PARKED)
+            parked++;
+        else if (s->pc[t] != P_DONE)
+            live++;
         if (s->pc[t] == P_PARKED && (s->latch & WAITERS) == 0) return "parked without the waiters bit";
         if (s->pc[t] == P_PARKED && is_writer(t) && (s->latch & (EXCL | WWAIT)) == 0)
             return "parked writer with neither bit 31 nor bit 29 set";
     }
-    if (parked != 0 && live == 0 && (s->latch & HOLD_MASK) == 0) return "lost wake-up: every live thread is parked and the latch is free";
+    if (parked != 0 && live == 0 && (s->latch & HOLD_MASK) == 0)
+        return "lost wake-up: every live thread is parked and the latch is free";
     if (!s->dirty && !s->io && s->disk != s->ver) return "clean frame differs from disk: a change was lost";
     if (n == 0)
         for (int t = 0; t < NTH; t++)
@@ -172,9 +186,12 @@ static void model_print(const model_state *before, uint32_t act)
         const char *verb = "none";
         switch (before->pc[a]) {
         case P_TRY:
-            if (is_writer(a)) verb = "try exclusive";
-            else if (a < NREAD) verb = "try shared";
-            else verb = "try shared, skip if busy";
+            if (is_writer(a))
+                verb = "try exclusive";
+            else if (a < NREAD)
+                verb = "try shared";
+            else
+                verb = "try shared, skip if busy";
             break;
         case P_PARK: verb = "park on the latch word"; break;
         case P_HOLD: verb = is_writer(a) ? "change the frame (DIRTY, new version)" : "hold shared"; break;
@@ -191,11 +208,11 @@ static void model_print(const model_state *before, uint32_t act)
 int main(void)
 {
     model_state init;
-    uint32_t n;
+    uint32_t n = 0;
     memset(&init, 0, sizeof init);
     for (int t = 0; t < NTH; t++) init.pc[t] = P_TRY;
     for (int t = WIDX0; t < CIDX0; t++) init.left[t] = WRITER_TURNS - 1;
-    int r = bfs_run(&init, &n);
-    if (r == 0) printf("m7: %u states explored, no violation\n", n);
+    int r = search_run(&init, &n);
+    if (r == 0) printf("frame_latch: %u states explored, no violation\n", n);
     return r;
 }

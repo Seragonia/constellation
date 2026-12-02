@@ -1,0 +1,8 @@
+line-length = 120
+target-version = "py312"
+
+[lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF", "PL", "N", "S", "PTH", "C4", "RET", "ARG"]
+
+[format]
+quote-style = "double"

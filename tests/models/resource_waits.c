@@ -5,36 +5,70 @@
 enum { NT = 6, POOL = 3, TXN_MAX = 2, PC_DONE = 14, PC_ERR = 15, MAX_OPS = 10 };
 
 enum op {
-    OP_TXN, OP_GRANT, OP_RUN, OP_SYS, OP_IO, OP_HOST, OP_CTAKE, OP_CREL,
-    OP_REL, OP_DONE, OP_WAITREQ, OP_SYSRES, OP_SYSDONE,
+    OP_TXN,
+    OP_GRANT,
+    OP_RUN,
+    OP_SYS,
+    OP_IO,
+    OP_HOST,
+    OP_CTAKE,
+    OP_CREL,
+    OP_REL,
+    OP_DONE,
+    OP_WAITREQ,
+    OP_SYSRES,
+    OP_SYSDONE,
 };
 
 enum task { T_A, T_B, T_D, T_C, T_S, T_E };
 
-static const struct { uint8_t op, n; } prog[NT][MAX_OPS] = {
-    [T_A] = { {OP_TXN, 0}, {OP_GRANT, 2}, {OP_RUN, 0}, {OP_SYS, 0}, {OP_RUN, 0},
-              {OP_REL, 0}, {OP_CTAKE, 0}, {OP_RUN, 0}, {OP_CREL, 0}, {OP_DONE, 0} },
-    [T_B] = { {OP_TXN, 0}, {OP_GRANT, 2}, {OP_RUN, 0}, {OP_HOST, 0}, {OP_RUN, 0},
-              {OP_REL, 0}, {OP_CTAKE, 0}, {OP_RUN, 0}, {OP_CREL, 0}, {OP_DONE, 0} },
-    [T_D] = { {OP_GRANT, 2}, {OP_RUN, 0}, {OP_IO, 0}, {OP_REL, 0}, {OP_DONE, 0} },
-    [T_C] = { {OP_RUN, 0}, {OP_IO, 0}, {OP_CTAKE, 0}, {OP_RUN, 0}, {OP_CREL, 0},
-              {OP_DONE, 0} },
-    [T_S] = { {OP_WAITREQ, 0}, {OP_SYSRES, 0}, {OP_CTAKE, 0}, {OP_RUN, 0}, {OP_CREL, 0},
-              {OP_SYSDONE, 0}, {OP_DONE, 0} },
-    [T_E] = { {OP_GRANT, POOL + 1}, {OP_DONE, 0} },
+static const struct {
+    uint8_t op, n;
+} prog[NT][MAX_OPS] = {
+    [T_A] = {{OP_TXN, 0},
+             {OP_GRANT, 2},
+             {OP_RUN, 0},
+             {OP_SYS, 0},
+             {OP_RUN, 0},
+             {OP_REL, 0},
+             {OP_CTAKE, 0},
+             {OP_RUN, 0},
+             {OP_CREL, 0},
+             {OP_DONE, 0}},
+    [T_B] = {{OP_TXN, 0},
+             {OP_GRANT, 2},
+             {OP_RUN, 0},
+             {OP_HOST, 0},
+             {OP_RUN, 0},
+             {OP_REL, 0},
+             {OP_CTAKE, 0},
+             {OP_RUN, 0},
+             {OP_CREL, 0},
+             {OP_DONE, 0}},
+    [T_D] = {{OP_GRANT, 2}, {OP_RUN, 0}, {OP_IO, 0}, {OP_REL, 0}, {OP_DONE, 0}},
+    [T_C] = {{OP_RUN, 0}, {OP_IO, 0}, {OP_CTAKE, 0}, {OP_RUN, 0}, {OP_CREL, 0}, {OP_DONE, 0}},
+    [T_S] = {{OP_WAITREQ, 0}, {OP_SYSRES, 0}, {OP_CTAKE, 0}, {OP_RUN, 0}, {OP_CREL, 0}, {OP_SYSDONE, 0}, {OP_DONE, 0}},
+    [T_E] = {{OP_GRANT, POOL + 1}, {OP_DONE, 0}},
 };
 
 static const char *const task_name[NT] = {
-    "statement A", "statement B", "drain D", "checkpoint C", "system transaction S",
-    "statement E",
+    "statement A", "statement B", "drain D", "checkpoint C", "system transaction S", "statement E",
 };
 
 static const char *const op_name[] = {
-    "takes an ordinary transaction slot", "takes its grant", "runs one turn",
-    "asks for a system transaction and waits for its ack", "issues an I/O",
-    "waits for host credit", "takes the commit reserve", "releases the commit reserve",
-    "releases its grant", "finishes", "waits for a system transaction request",
-    "takes the system transaction reserve", "acknowledges the system transaction",
+    "takes an ordinary transaction slot",
+    "takes its grant",
+    "runs one turn",
+    "asks for a system transaction and waits for its ack",
+    "issues an I/O",
+    "waits for host credit",
+    "takes the commit reserve",
+    "releases the commit reserve",
+    "releases its grant",
+    "finishes",
+    "waits for a system transaction request",
+    "takes the system transaction reserve",
+    "acknowledges the system transaction",
 };
 
 typedef struct {
@@ -43,10 +77,10 @@ typedef struct {
 } model_state;
 
 /* An action is task * 3 + kind. Kind 0: the task's current op; 1: host returns credit; 2: worker collects an I/O. */
-#define MODEL_NAME "m6"
-#define MODEL_MAX_ACTS NT
+#define MODEL_NAME       "resource_waits"
+#define MODEL_MAX_ACTS   NT
 #define MODEL_MAX_STATES (1u << 20)
-#include "bfs.h"
+#include "state_search.h"
 
 static int op_rank(int op)
 {
@@ -72,7 +106,8 @@ static int held_rank(const model_state *s, int t)
 static bool worker_free(const model_state *s)
 {
 #if CN_MODEL_BROKEN
-    /* Broken rule: a statement blocks the one worker until its system transaction is acknowledged, instead of parking. */
+    /* Broken rule: a statement blocks the one worker until its system transaction is acknowledged, instead of parking.
+     */
     return !(s->sys_req && !s->sys_done);
 #else
     (void)s;
@@ -90,8 +125,14 @@ static int model_acts(const model_state *s, uint32_t *out)
         if (p == PC_DONE || p == PC_ERR) continue;
         arg = prog[t][p].n;
         switch (prog[t][p].op) {
-        case OP_HOST: kind = s->sub[t] ? 1 : 0; ok = s->sub[t] || wf; break;
-        case OP_IO: kind = s->sub[t] ? 2 : 0; ok = wf; break;
+        case OP_HOST:
+            kind = s->sub[t] ? 1 : 0;
+            ok = s->sub[t] || wf;
+            break;
+        case OP_IO:
+            kind = s->sub[t] ? 2 : 0;
+            ok = wf;
+            break;
         case OP_SYS: ok = wf && (s->sub[t] == 0 || s->sys_done); break;
         case OP_TXN: ok = wf && s->txn_free > 0; break;
         case OP_GRANT: ok = wf && (arg > POOL || s->pool >= arg); break;
@@ -145,9 +186,7 @@ static const char *model_apply(const model_state *s, uint32_t a, model_state *o)
             o->pc[t]++;
         }
         break;
-    case OP_RUN:
-        o->pc[t]++;
-        break;
+    case OP_RUN: o->pc[t]++; break;
     case OP_SYS:
         if (s->sub[t] == 0) {
             o->sub[t] = 1;
@@ -158,9 +197,7 @@ static const char *model_apply(const model_state *s, uint32_t a, model_state *o)
         }
         break;
     case OP_IO:
-    case OP_HOST:
-        o->sub[t] = 1;
-        break;
+    case OP_HOST: o->sub[t] = 1; break;
     case OP_REL:
         release_grant(o, t);
         o->pc[t]++;
@@ -178,9 +215,7 @@ static const char *model_apply(const model_state *s, uint32_t a, model_state *o)
         release_txn(o, t);
         o->pc[t] = PC_DONE;
         break;
-    case OP_WAITREQ:
-        o->pc[t]++;
-        break;
+    case OP_WAITREQ: o->pc[t]++; break;
     case OP_SYSRES:
         o->s_owner = (int8_t)t;
         o->pc[t]++;
@@ -190,8 +225,7 @@ static const char *model_apply(const model_state *s, uint32_t a, model_state *o)
         o->sys_done = 1;
         o->pc[t]++;
         break;
-    default:
-        break;
+    default: break;
     }
     return NULL;
 }
@@ -204,12 +238,9 @@ static const char *model_check(const model_state *s, const uint32_t *acts, int n
         held += s->grant[t];
         txns += s->txn[t];
     }
-    if (s->pool < 0 || held + s->pool != POOL)
-        return "grant pool does not add up (a slab was lost or lent)";
-    if (s->txn_free < 0 || txns + s->txn_free != TXN_MAX)
-        return "transaction slots do not add up";
-    if (s->c_owner < -1 || s->c_owner >= NT || s->s_owner < -1 || s->s_owner >= NT)
-        return "reserve owner out of range";
+    if (s->pool < 0 || held + s->pool != POOL) return "grant pool does not add up (a slab was lost or lent)";
+    if (s->txn_free < 0 || txns + s->txn_free != TXN_MAX) return "transaction slots do not add up";
+    if (s->c_owner < -1 || s->c_owner >= NT || s->s_owner < -1 || s->s_owner >= NT) return "reserve owner out of range";
     for (int t = 0; t < NT; t++) {
         int p = s->pc[t];
         int rank;
@@ -223,12 +254,10 @@ static const char *model_check(const model_state *s, const uint32_t *acts, int n
     }
     if (na == 0) {
         for (int t = 0; t < NT; t++)
-            if (s->pc[t] != PC_DONE && s->pc[t] != PC_ERR)
-                return "deadlock: no task can advance";
+            if (s->pc[t] != PC_DONE && s->pc[t] != PC_ERR) return "deadlock: no task can advance";
         if (s->pool != POOL || s->txn_free != TXN_MAX || s->c_owner >= 0 || s->s_owner >= 0)
             return "run ended without returning every slab, slot and reserve";
-        if (s->sys_req != s->sys_done)
-            return "system transaction requested but not acknowledged";
+        if (s->sys_req != s->sys_done) return "system transaction requested but not acknowledged";
     }
     return NULL;
 }
@@ -247,8 +276,8 @@ static void model_print(const model_state *before, uint32_t a)
 int main(void)
 {
     model_state init = {.pool = POOL, .txn_free = TXN_MAX, .c_owner = -1, .s_owner = -1};
-    uint32_t n;
-    int r = bfs_run(&init, &n);
-    if (r == 0) printf("m6: %u states explored, no violation\n", n);
+    uint32_t n = 0;
+    int r = search_run(&init, &n);
+    if (r == 0) printf("resource_waits: %u states explored, no violation\n", n);
     return r;
 }

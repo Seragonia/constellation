@@ -2,10 +2,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define GMAX 2
-#define DRAINS_MAX 2
+#define GMAX        2
+#define DRAINS_MAX  2
 #define CRASHES_MAX 2
-#define NROWS 3
+#define NROWS       3
 
 enum { PH_IDLE, PH_FROZEN, PH_SYNCED, PH_ROOT_A, PH_RUNNING };
 
@@ -43,10 +43,10 @@ typedef struct {
     uint8_t rows[NROWS];
 } model_state;
 
-#define MODEL_NAME "m8"
-#define MODEL_MAX_ACTS A_COUNT
+#define MODEL_NAME       "algorithm_jobs"
+#define MODEL_MAX_ACTS   A_COUNT
 #define MODEL_MAX_STATES (1u << 20)
-#include "bfs.h"
+#include "state_search.h"
 
 static uint8_t row_of(uint8_t snap, uint8_t p)
 {
@@ -56,14 +56,10 @@ static uint8_t row_of(uint8_t snap, uint8_t p)
 static bool enabled(const model_state *s, int a)
 {
     switch (a) {
-    case A_COMMIT:
-        return (s->phase == PH_IDLE || s->phase == PH_RUNNING) && s->g < GMAX;
-    case A_DRAIN:
-        return s->drains < DRAINS_MAX;
-    case A_HOLD:
-        return s->phase == PH_IDLE && !s->sub_tried;
-    case A_SYNC:
-        return s->phase == PH_FROZEN;
+    case A_COMMIT: return (s->phase == PH_IDLE || s->phase == PH_RUNNING) && s->g < GMAX;
+    case A_DRAIN: return s->drains < DRAINS_MAX;
+    case A_HOLD: return s->phase == PH_IDLE && !s->sub_tried;
+    case A_SYNC: return s->phase == PH_FROZEN;
     case A_ROOT_A:
 #if CN_MODEL_BROKEN
         /* Broken rule: the first root with the pin is written before the frozen view is synced. */
@@ -71,16 +67,11 @@ static bool enabled(const model_state *s, int a)
 #else
         return s->phase == PH_SYNCED && s->rdirty == 0;
 #endif
-    case A_ROOT_B:
-        return s->phase == PH_ROOT_A;
-    case A_DELIVER:
-        return s->phase == PH_RUNNING && !s->inflight && s->pos < NROWS;
-    case A_ACK:
-        return s->phase == PH_RUNNING && s->inflight;
-    case A_CRASH:
-        return s->crashes < CRASHES_MAX;
-    default:
-        return false;
+    case A_ROOT_B: return s->phase == PH_ROOT_A;
+    case A_DELIVER: return s->phase == PH_RUNNING && !s->inflight && s->pos < NROWS;
+    case A_ACK: return s->phase == PH_RUNNING && s->inflight;
+    case A_CRASH: return s->crashes < CRASHES_MAX;
+    default: return false;
     }
 }
 
@@ -131,6 +122,7 @@ static const char *model_apply(const model_state *s, uint32_t act, model_state *
         n.pin_g = s->ref_g;
         break;
     case A_DELIVER:
+        if (s->pos >= NROWS) return "a row was delivered past the last position";
         if (n.rows[s->pos] == 0) {
             n.rows[s->pos] = row_of(s->pin_g, s->pos);
         } else if (n.rows[s->pos] != row_of(s->pin_g, s->pos)) {
@@ -150,8 +142,7 @@ static const char *model_apply(const model_state *s, uint32_t act, model_state *
         n.phase = s->slot_pin[s->last] ? PH_RUNNING : PH_IDLE;
         n.pin_g = s->slot_pin[s->last] ? s->slot_g[s->last] : 0;
         break;
-    default:
-        break;
+    default: break;
     }
     *out = n;
     return NULL;
@@ -205,8 +196,8 @@ static void model_print(const model_state *, uint32_t act)
 int main(void)
 {
     model_state init = {.slot_dur = {1, 1}};
-    uint32_t n;
-    int r = bfs_run(&init, &n);
-    if (r == 0) printf("m8: %u states explored, no violation\n", n);
+    uint32_t n = 0;
+    int r = search_run(&init, &n);
+    if (r == 0) printf("algorithm_jobs: %u states explored, no violation\n", n);
     return r;
 }

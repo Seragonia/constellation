@@ -43,25 +43,13 @@ typedef struct {
 
 static const Cfg cfgs[NCFG] = {
     /* serializable, write skew in one batch */
-    { { ISO_SER, ISO_SER, ISO_SER },
-      { KEY(K_Y), KEY(K_X), KEY(K_CAT) },
-      { KEY(K_X), KEY(K_Y), KEY(K_Z) },
-      { 0, 0, 0 } },
+    {{ISO_SER, ISO_SER, ISO_SER}, {KEY(K_Y), KEY(K_X), KEY(K_CAT)}, {KEY(K_X), KEY(K_Y), KEY(K_Z)}, {0, 0, 0}},
     /* serializable, catalog change between reads and commit */
-    { { ISO_SER, ISO_SER, ISO_SER },
-      { KEY(K_CAT), 0, KEY(K_X) },
-      { KEY(K_X), KEY(K_CAT), KEY(K_Z) },
-      { 0, 1, 0 } },
+    {{ISO_SER, ISO_SER, ISO_SER}, {KEY(K_CAT), 0, KEY(K_X)}, {KEY(K_X), KEY(K_CAT), KEY(K_Z)}, {0, 1, 0}},
     /* mixed isolation, history Q31 */
-    { { ISO_SER, ISO_SNAP, ISO_SNAP },
-      { KEY(K_X), KEY(K_Y), 0 },
-      { KEY(K_Y), KEY(K_X), KEY(K_Z) },
-      { 0, 0, 0 } },
+    {{ISO_SER, ISO_SNAP, ISO_SNAP}, {KEY(K_X), KEY(K_Y), 0}, {KEY(K_Y), KEY(K_X), KEY(K_Z)}, {0, 0, 0}},
     /* mixed isolation, checkpoint-path commit */
-    { { ISO_SNAP, ISO_SER, ISO_SNAP },
-      { KEY(K_Y), KEY(K_X), KEY(K_CAT) },
-      { KEY(K_X), KEY(K_Y), KEY(K_Z) },
-      { 0, 1, 0 } },
+    {{ISO_SNAP, ISO_SER, ISO_SNAP}, {KEY(K_Y), KEY(K_X), KEY(K_CAT)}, {KEY(K_X), KEY(K_Y), KEY(K_Z)}, {0, 1, 0}},
 };
 
 typedef struct {
@@ -88,10 +76,10 @@ typedef struct {
     uint8_t kind, t, arg;
 } Act;
 
-#define MODEL_NAME "m2"
-#define MODEL_MAX_ACTS (A_NKIND * NT * (BBMAX + 1))
+#define MODEL_NAME       "commit_queue"
+#define MODEL_MAX_ACTS   (A_NKIND * NT * (BBMAX + 1))
 #define MODEL_MAX_STATES (1u << 21)
-#include "bfs.h"
+#include "state_search.h"
 
 static const Cfg *cfg;
 
@@ -104,34 +92,37 @@ static const char *MSG_OUTCOME = "outcome reports committed before publication";
 static const char *MSG_SERIAL = "committed history is not serial in csn order";
 
 static const char *const act_names[A_NKIND] = {
-    "BEGIN", "COMMIT", "TAKE", "ACCEPT", "ACCEPT_FAIL", "END_ACCEPT",
-    "P4_OK", "P4_FAIL", "P5_OK", "P5_FAIL", "PUBLISH",
-    "CKPT_OK", "CKPT_FAIL_OLD", "CKPT_FAIL_NEW", "CHECKPOINT",
+    "BEGIN", "COMMIT",  "TAKE",    "ACCEPT",  "ACCEPT_FAIL",   "END_ACCEPT",    "P4_OK",      "P4_FAIL",
+    "P5_OK", "P5_FAIL", "PUBLISH", "CKPT_OK", "CKPT_FAIL_OLD", "CKPT_FAIL_NEW", "CHECKPOINT",
 };
 
-static int uses_t(int kind) {
+static int uses_t(int kind)
+{
     return kind == A_BEGIN || kind == A_COMMIT || kind == A_ACCEPT || kind == A_ACCEPT_FAIL;
 }
 
-static int is_assigned(uint8_t ph) {
+static int is_assigned(uint8_t ph)
+{
     return ph == PH_COMMITTING || ph == PH_COMMITTED;
 }
 
-static uint32_t act_pack(Act a) {
+static uint32_t act_pack(Act a)
+{
     return (uint32_t)a.kind << 16 | (uint32_t)a.t << 8 | a.arg;
 }
 
-static Act act_unpack(uint32_t v) {
-    Act a = { (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v };
+static Act act_unpack(uint32_t v)
+{
+    Act a = {(uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v};
     return a;
 }
 
-static uint8_t visible(const model_state *s, uint8_t snap, int k) {
+static uint8_t visible(const model_state *s, uint8_t snap, int k)
+{
     uint8_t best = 0;
     uint8_t bestcsn = 0;
     for (int u = 0; u < NT; u++) {
-        if (s->ph[u] == PH_COMMITTED && (cfg->ws[u] & KEY(k)) && s->csn[u] <= snap &&
-            s->csn[u] > bestcsn) {
+        if (s->ph[u] == PH_COMMITTED && (cfg->ws[u] & KEY(k)) && s->csn[u] <= snap && s->csn[u] > bestcsn) {
             bestcsn = s->csn[u];
             best = (uint8_t)(u + 1);
         }
@@ -139,7 +130,8 @@ static uint8_t visible(const model_state *s, uint8_t snap, int k) {
     return best;
 }
 
-static uint8_t image_mask(const model_state *s, uint8_t upto) {
+static uint8_t image_mask(const model_state *s, uint8_t upto)
+{
     uint8_t m = 0;
     for (int u = 0; u < NT; u++) {
         if (is_assigned(s->ph[u]) && s->csn[u] >= 1 && s->csn[u] <= upto) {
@@ -149,17 +141,19 @@ static uint8_t image_mask(const model_state *s, uint8_t upto) {
     return m;
 }
 
-static int pre_conflict(const model_state *s, int t) {
+static int pre_conflict(const model_state *s, int t)
+{
     for (int u = 0; u < NT; u++) {
-        if (u != t && s->ph[u] == PH_COMMITTED && s->csn[u] > s->snap[t] &&
-            s->csn[u] <= s->pub && (cfg->ws[u] & cfg->rs[t])) {
+        if (u != t && s->ph[u] == PH_COMMITTED && s->csn[u] > s->snap[t] && s->csn[u] <= s->pub &&
+            (cfg->ws[u] & cfg->rs[t])) {
             return 1;
         }
     }
     return 0;
 }
 
-static int valid(const model_state *s, int t) {
+static int valid(const model_state *s, int t)
+{
     if (cfg->iso[t] == ISO_SNAP) {
         return 1;
     }
@@ -181,42 +175,31 @@ static int valid(const model_state *s, int t) {
     return 1;
 }
 
-static int can(const model_state *s, Act a) {
+static int can(const model_state *s, Act a)
+{
     int t = a.t;
     switch (a.kind) {
-    case A_BEGIN:
-        return s->ph[t] == PH_NONE;
-    case A_COMMIT:
-        return s->ph[t] == PH_ACTIVE;
-    case A_TAKE:
-        return s->ldr == LD_IDLE && !s->halted && s->qn > 0;
-    case A_ACCEPT:
-        return s->ldr == LD_ACCEPT && s->bproc < s->bn && s->bt[s->bproc] == t &&
-               valid(s, t);
-    case A_ACCEPT_FAIL:
-        return s->ldr == LD_ACCEPT && s->bproc < s->bn && s->bt[s->bproc] == t;
-    case A_END_ACCEPT:
-        return s->ldr == LD_ACCEPT && s->bproc == s->bn;
+    case A_BEGIN: return s->ph[t] == PH_NONE;
+    case A_COMMIT: return s->ph[t] == PH_ACTIVE;
+    case A_TAKE: return s->ldr == LD_IDLE && !s->halted && s->qn > 0;
+    case A_ACCEPT: return s->ldr == LD_ACCEPT && s->bproc < s->bn && s->bt[s->bproc] == t && valid(s, t);
+    case A_ACCEPT_FAIL: return s->ldr == LD_ACCEPT && s->bproc < s->bn && s->bt[s->bproc] == t;
+    case A_END_ACCEPT: return s->ldr == LD_ACCEPT && s->bproc == s->bn;
     case A_P4_OK:
-    case A_P4_FAIL:
-        return s->ldr == LD_P4;
+    case A_P4_FAIL: return s->ldr == LD_P4;
     case A_P5_OK:
-    case A_P5_FAIL:
-        return s->ldr == LD_P5;
-    case A_PUBLISH:
-        return s->ldr == LD_PUBLISH;
+    case A_P5_FAIL: return s->ldr == LD_P5;
+    case A_PUBLISH: return s->ldr == LD_PUBLISH;
     case A_CKPT_OK:
     case A_CKPT_FAIL_OLD:
-    case A_CKPT_FAIL_NEW:
-        return s->ldr == LD_CKPT;
-    case A_CHECKPOINT:
-        return s->ldr == LD_IDLE && !s->halted;
-    default:
-        return 0;
+    case A_CKPT_FAIL_NEW: return s->ldr == LD_CKPT;
+    case A_CHECKPOINT: return s->ldr == LD_IDLE && !s->halted;
+    default: return 0;
     }
 }
 
-static const char *model_apply(const model_state *s, uint32_t packed, model_state *ns) {
+static const char *model_apply(const model_state *s, uint32_t packed, model_state *ns)
+{
     Act a = act_unpack(packed);
     int t = a.t;
     *ns = *s;
@@ -287,12 +270,8 @@ static const char *model_apply(const model_state *s, uint32_t packed, model_stat
             ns->ldr = LD_P4;
         }
         break;
-    case A_P4_OK:
-        ns->ldr = LD_P5;
-        break;
-    case A_P5_OK:
-        ns->ldr = LD_PUBLISH;
-        break;
+    case A_P4_OK: ns->ldr = LD_P5; break;
+    case A_P5_OK: ns->ldr = LD_PUBLISH; break;
     case A_P4_FAIL:
     case A_P5_FAIL:
     case A_CKPT_FAIL_OLD:
@@ -332,13 +311,13 @@ static const char *model_apply(const model_state *s, uint32_t packed, model_stat
         ns->ckpt_csn = s->pub;
         ns->img = image_mask(ns, s->pub);
         break;
-    default:
-        break;
+    default: break;
     }
     return NULL;
 }
 
-static const char *model_check(const model_state *s, const uint32_t *acts, int n) {
+static const char *model_check(const model_state *s, const uint32_t *acts, int n)
+{
     (void)acts;
     if (n == 0 && !s->halted)
         for (int t = 0; t < NT; t++)
@@ -423,7 +402,7 @@ static const char *model_check(const model_state *s, const uint32_t *acts, int n
     }
 
     if (all_ser) {
-        uint8_t last[NK] = { 0 };
+        uint8_t last[NK] = {0};
         for (int k = 1; k <= s->pub; k++) {
             for (int t = 0; t < NT; t++) {
                 if (s->ph[t] != PH_COMMITTED || s->csn[t] != k) {
@@ -445,15 +424,16 @@ static const char *model_check(const model_state *s, const uint32_t *acts, int n
     return NULL;
 }
 
-static int model_acts(const model_state *s, uint32_t *acts) {
+static int model_acts(const model_state *s, uint32_t *acts)
+{
     int n = 0;
-    for (uint8_t kind = 0; kind < A_NKIND; kind++) {
-        int tmax = uses_t(kind) ? NT : 1;
+    for (int kind = 0; kind < A_NKIND; kind++) {
+        uint8_t tmax = uses_t(kind) ? NT : 1;
         uint8_t amin = kind == A_COMMIT ? 1 : 0;
         uint8_t amax = kind == A_COMMIT ? BBMAX : 0;
         for (uint8_t t = 0; t < tmax; t++) {
             for (uint8_t arg = amin; arg <= amax; arg++) {
-                Act a = { kind, t, arg };
+                Act a = {(uint8_t)kind, t, arg};
                 if (can(s, a)) {
                     acts[n++] = act_pack(a);
                 }
@@ -463,7 +443,8 @@ static int model_acts(const model_state *s, uint32_t *acts) {
     return n;
 }
 
-static void model_print(const model_state *before, uint32_t packed) {
+static void model_print(const model_state *before, uint32_t packed)
+{
     Act a = act_unpack(packed);
     (void)before;
     if (a.kind == A_COMMIT) {
@@ -475,19 +456,20 @@ static void model_print(const model_state *before, uint32_t packed) {
     }
 }
 
-int main(void) {
-    model_state init = { .next = 1 };
+int main(void)
+{
+    model_state init = {.next = 1};
     uint32_t total = 0;
     for (int ci = 0; ci < NCFG; ci++) {
         uint32_t n = 0;
         cfg = &cfgs[ci];
-        int r = bfs_run(&init, &n);
+        int r = search_run(&init, &n);
         if (r != 0) {
             printf("in configuration %d\n", ci);
             return r;
         }
         total += n;
     }
-    printf("m2: %u states explored, no violation\n", total);
+    printf("commit_queue: %u states explored, no violation\n", total);
     return 0;
 }

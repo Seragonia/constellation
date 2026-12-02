@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.28)
 project(constellation C)
 set(CN_SANITIZE "" CACHE STRING "Sanitizer build: empty or asan")
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 include(build/flags.cmake)
 enable_testing()
 
@@ -22,8 +23,8 @@ function(cn_unit_tests module)
   endif()
 endfunction()
 
-# Models: tests/models/mN.c, self-contained; mN_broken.c (if present) must fail.
-file(GLOB CN_MODEL_SRCS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/models/m[1-8].c)
+# Models: each tests/models/<name>.c runs twice; the CN_MODEL_BROKEN build must fail.
+file(GLOB CN_MODEL_SRCS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/models/*.c)
 foreach(src IN LISTS CN_MODEL_SRCS)
   get_filename_component(name ${src} NAME_WE)
   add_executable(model_${name} ${src})

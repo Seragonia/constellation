@@ -1,5 +1,5 @@
 @echo off
-rem Usage: build\model.cmd m3   Builds tests\models\m3.c twice (correct and broken) under ASan+UBSan and runs both.
+rem Usage: build\model.cmd frame_latch   Builds tests\models\frame_latch.c twice (correct and broken) under ASan+UBSan and runs both.
 setlocal
 cd /d "%~dp0.."
 call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1 || exit /b 1

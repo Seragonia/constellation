@@ -1,0 +1,35 @@
+Checks: >
+  bugprone-*,
+  cert-*,
+  clang-analyzer-*,
+  concurrency-*,
+  misc-*,
+  performance-*,
+  portability-*,
+  readability-*,
+  -bugprone-easily-swappable-parameters,
+  -readability-magic-numbers,
+  -readability-identifier-length,
+  -readability-braces-around-statements,
+  -readability-function-cognitive-complexity,
+  -readability-avoid-unconditional-preprocessor-if,
+  -cert-err33-c,
+  -misc-include-cleaner,
+  -readability-uppercase-literal-suffix,
+  -readability-isolate-declaration,
+  -readability-implicit-bool-conversion,
+  -readability-trailing-comma,
+  -readability-math-missing-parentheses,
+  -readability-avoid-nested-conditional-operator,
+  -readability-named-parameter,
+  -bugprone-signed-bitwise,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
+  -cert-dcl37-c,
+  -cert-int09-c,
+  -readability-enum-initial-value,
+  -cert-dcl51-cpp
+WarningsAsErrors: '*'
+HeaderFilterRegex: '(src|tests|include)/.*'
+CheckOptions:
+  - { key: readability-function-size.LineThreshold, value: 120 }
+  - { key: misc-no-recursion.Enabled, value: true }
