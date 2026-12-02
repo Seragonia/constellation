@@ -128,6 +128,32 @@ def defined_test_ids(tests_dir):
     return ids
 
 
+# The module that runs each test-id word; a word missing here is reported, so no id goes unchecked.
+MODULES = "base os os_sim fmt mem sch buf tmp sm bt sort pc log txn ckpt val store plan exec opt lang alg fts vec io ld"
+MODULES += " api"
+MODULE_OF = {m: m for m in MODULES.split()} | {
+    "lob": "bt",
+    "tree": "bt",
+    "drain": "bt",
+    "seq": "ckpt",
+    "outcome": "ckpt",
+    "recover": "ckpt",
+    "recovery": "ckpt",
+    "model": "store",
+    "op": "exec",
+    "path": "exec",
+    "sparql": "lang",
+    "bind": "lang",
+    "search": "fts",
+    "stats": "opt",
+    "py": "api",
+    "java": "api",
+    "cli": "api",
+}
+# Words whose tests run in harnesses outside tests/*.c.
+HARNESS_WORDS = {"reuse", "sec", "tgen", "bench"}
+
+
 def undefined_problems(architecture_dir, tests_dir, src_dir):
     """Report ids a Tests section lists that no test defines. A u_ or z_ id is checked once its module (the word after
     the prefix) has code in src; a line that says "later layer" names ids that a layer built later runs. Other kinds
@@ -143,8 +169,10 @@ def undefined_problems(architecture_dir, tests_dir, src_dir):
             if LATER_LAYER in line:
                 continue
             for test_id in TEST_ID.findall(line):
-                kind, module = test_id.split("_")[:2]
-                checked = kind == "m" or (kind in ("u", "z") and module in modules)
+                kind, word = test_id.split("_")[:2]
+                if kind in ("u", "z") and word not in MODULE_OF and word not in HARNESS_WORDS:
+                    problems.append(f"{path.name}:{number}: {test_id} names no module; add its word to MODULE_OF")
+                checked = kind == "m" or (kind in ("u", "z") and MODULE_OF.get(word) in modules)
                 if checked and test_id not in defined:
                     problems.append(f"{path.name}:{number}: {test_id} is listed but no test defines it")
     return problems
