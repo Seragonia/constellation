@@ -9,7 +9,10 @@ enum : uint64_t {
     OS_SIM_EPOCH_NS = 1767225600000000000, /* 2026-01-01 UTC */
     OS_SIM_GOLDEN = 0x9E3779B97F4A7C15,
     OS_SIM_NS_PER_MS = 1000000,
+    OS_SIM_STEP_BUDGET = (uint64_t)1 << 32,
 };
+
+enum : uint32_t { OS_SIM_STALL_MS = 10000 };
 
 uint64_t os_sim_mix(uint64_t value)
 {
@@ -40,6 +43,8 @@ void os_sim_reset(uint64_t seed)
     os_sim.rng = seed;
     os_sim.pid = 1000 + (uint32_t)(os_sim_mix(seed) % 60000);
     os_sim.disk_limit = UINT64_MAX;
+    os_sim.step_budget = OS_SIM_STEP_BUDGET;
+    os_sim.stall_ms = OS_SIM_STALL_MS;
     os_sim.threads[0].state = OS_SIM_RUNNABLE;
     os_sim_self = 1;
     os_sim.ready = true;
@@ -61,6 +66,8 @@ void os_sim_step(uint8_t kind, uint64_t arg, bool switch_point)
     if (kind < OS_SIM_KIND_UNCOUNTED) os_sim.counters.calls[kind]++;
     os_sim.clock_ns += OS_SIM_TICK_NS;
     os_sim.trace_count++;
+    atomic_store_explicit(&os_sim.heartbeat, os_sim.trace_count, memory_order_relaxed);
+    if (os_sim.trace_count > os_sim.step_budget) os_sim_trap("the run made more os calls than its step budget");
     os_sim.trace_hash = os_sim_mix(os_sim.trace_hash ^ (kind | (uint64_t)os_sim_self << 8 | os_sim.trace_count << 20));
     os_sim.trace_hash = os_sim_mix(os_sim.trace_hash ^ arg);
     if (switch_point) os_sim_preempt();
@@ -118,6 +125,24 @@ cn_status os_sim_error(struct base_error *error, cn_status code, const char *utf
 {
     base_error_set(error, code, 0, utf8_path);
     return code;
+}
+
+void os_sim_trap(const char *message)
+{
+    HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+    DWORD written = 0;
+    // Best effort: the trap comes whether or not standard error takes the message.
+    (void)WriteFile(err, "os_sim: ", 8, &written, nullptr);
+    (void)WriteFile(err, message, (DWORD)strlen(message), &written, nullptr);
+    (void)WriteFile(err, "\n", 1, &written, nullptr);
+    __builtin_trap();
+}
+
+void os_sim_budget(uint64_t steps, uint32_t stall_ms)
+{
+    os_sim_enter();
+    os_sim.step_budget = steps;
+    os_sim.stall_ms = stall_ms;
 }
 
 void os_sim_schedule(const uint8_t *switch_points, uint32_t n)

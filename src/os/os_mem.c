@@ -19,8 +19,10 @@ cn_status os_mem_reserve(uint64_t bytes, void **base)
 {
     os_count(OS_CALL_OTHER);
     if (VirtualAlloc(addr, bytes, MEM_COMMIT, PAGE_READWRITE) == nullptr) return CN_ERR_OS_COMMIT;
-    const volatile uint8_t *page = addr;
-    for (uint64_t at = 0; at < bytes; at += OS_PAGE_BYTES) (void)page[at];
+    // From the start of addr's page, so an unaligned range also touches its last page.
+    uint64_t lead = (uintptr_t)addr % OS_PAGE_BYTES;
+    const volatile uint8_t *page = (const uint8_t *)addr - lead;
+    for (uint64_t at = 0; at < lead + bytes; at += OS_PAGE_BYTES) (void)page[at];
     return CN_OK;
 }
 

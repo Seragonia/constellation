@@ -68,6 +68,7 @@ struct os_path_slot {
     SRWLOCK lock;
     wchar_t path[2][OS_PATH_CHARS];
     alignas(8) uint8_t reparse[OS_REPARSE_BYTES];
+    wchar_t link[OS_REPARSE_BYTES / sizeof(wchar_t)]; /* a link target copied out of reparse, aligned */
 };
 
 struct os_state {
@@ -82,6 +83,9 @@ struct os_state {
     HANDLE port;
     INIT_ONCE term_once;
     DWORD term_modes[2]; /* stdin and stdout console modes before raw mode */
+    SRWLOCK refused_lock;
+    os_io *refused;         /* requests the port could not take, for the next os_io_collect; under refused_lock */
+    _Atomic bool cap_taken; /* os_process_cap_set ran or runs */
 };
 
 struct os_thread_local {
@@ -135,7 +139,8 @@ NTSTATUS os_nt_open(HANDLE root, const wchar_t *name, size_t chars, const struct
  * failure. The caller closes *out. */
 cn_status os_path_open(const char *utf8_path, const struct os_open_request *req, HANDLE *out, DWORD *os_err);
 
-/* Checks that name is one path component and converts it into wide[OS_NAME_CHARS]; CN_ERR_ARGUMENT otherwise. */
+/* Checks that name is one path component and converts it into wide[OS_NAME_CHARS + 1], NUL-terminated;
+ * CN_ERR_ARGUMENT otherwise. */
 cn_status os_name_convert(const char *name, wchar_t *wide, size_t *chars);
 
 /* Writes the final path of handle as UTF-8 into out[cap], NUL-terminated; CN_ERR_ARGUMENT when it does not fit. */
@@ -145,7 +150,8 @@ cn_status os_handle_identity(HANDLE handle, os_file_id *out);
 /* The NtCreateFile request for os_file_open flags. */
 struct os_open_request os_file_request(uint32_t flags);
 
-/* Puts an opened handle into a pool slot and onto the completion port when overlapped; closes it on failure. */
-cn_status os_file_adopt(HANDLE handle, uint32_t flags, bool direct, os_file **out);
+/* Puts an opened handle into pool slot index, taken before the open so a full pool creates nothing, and onto the
+ * completion port when overlapped. On failure closes the handle and gives the slot back. */
+cn_status os_file_adopt(uint32_t index, HANDLE handle, uint32_t flags, bool direct, os_file **out);
 
 #endif

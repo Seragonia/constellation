@@ -1,6 +1,7 @@
 /* Memory reservation and commit, the process cap, clocks and entropy. */
 #include "os_test.h"
 
+#include <psapi.h>
 #include <time.h>
 
 enum : uint64_t { MIB = 1 << 20 };
@@ -27,6 +28,12 @@ CN_TEST(u_os_mem_commit)
     CN_CHECK(os_mem_commit(base, 8 * MIB) == CN_OK && bytes[0] == 1 && bytes[8 * MIB - 1] == 2);
     os_mem_release(base, 16 * MIB);
     os_mem_release(nullptr, 0);
+
+    // An unaligned range is touched up to its last page.
+    CN_CHECK(os_mem_reserve(65536, &base) == CN_OK && os_mem_commit((uint8_t *)base + 100, 4096) == CN_OK);
+    PSAPI_WORKING_SET_EX_INFORMATION page = {.VirtualAddress = (uint8_t *)base + 4096};
+    CN_CHECK(K32QueryWorkingSetEx(GetCurrentProcess(), &page, sizeof(page)) && page.VirtualAttributes.Valid);
+    os_mem_release(base, 65536);
 }
 
 CN_TEST(u_os_process_cap)
@@ -38,6 +45,8 @@ CN_TEST(u_os_process_cap)
         if (os_process_memory(&private_bytes, &peak) != CN_OK) ExitProcess(10);
         if (os_mem_reserve(512 * MIB, &base) != CN_OK) ExitProcess(11);
         if (os_process_cap_set(private_bytes + 64 * MIB) != CN_OK) ExitProcess(12);
+        // A second cap could only lower the first, so it is refused.
+        if (os_process_cap_set(private_bytes + 512 * MIB) != CN_ERR_ARGUMENT) ExitProcess(17);
         if (os_mem_commit(base, 256 * MIB) != CN_ERR_OS_COMMIT) ExitProcess(13);
         if (os_mem_commit(base, 8 * MIB) != CN_OK) ExitProcess(14);
         // A stack larger than the cap leaves is refused at start; a normal one still starts.

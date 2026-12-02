@@ -33,7 +33,7 @@ struct os_open_request os_file_request(uint32_t flags)
     return req;
 }
 
-cn_status os_file_adopt(HANDLE handle, uint32_t flags, bool direct, os_file **out)
+cn_status os_file_adopt(uint32_t index, HANDLE handle, uint32_t flags, bool direct, os_file **out)
 {
     *out = nullptr;
     bool overlapped = (flags & (OS_DIRECT | OS_TEMP)) != 0;
@@ -46,15 +46,11 @@ cn_status os_file_adopt(HANDLE handle, uint32_t flags, bool direct, os_file **ou
         os_count(OS_CALL_OTHER);
         if (!ok || CreateIoCompletionPort(handle, port, OS_KEY_FILE, 0) == nullptr) {
             CloseHandle(handle);
+            os_pool_give(&os_state.files_used, index);
             return CN_ERR_IO;
         }
         align = storage.PhysicalBytesPerSectorForAtomicity > OS_ALIGN_MIN ? storage.PhysicalBytesPerSectorForAtomicity
                                                                           : OS_ALIGN_MIN;
-    }
-    uint32_t index = 0;
-    if (!os_pool_take(&os_state.files_used, OS_FILES_MAX, &index)) {
-        CloseHandle(handle);
-        return CN_ERR_BUSY;
     }
     os_state.files[index] =
         (struct os_file){.handle = handle, .align = align, .direct = direct, .overlapped = overlapped};
@@ -65,6 +61,9 @@ cn_status os_file_adopt(HANDLE handle, uint32_t flags, bool direct, os_file **ou
 cn_status os_file_open(const char *utf8_path, uint32_t flags, os_file **out, struct base_error *error)
 {
     *out = nullptr;
+    uint32_t index = 0;
+    if (!os_pool_take(&os_state.files_used, OS_FILES_MAX, &index))
+        return os_error_set(error, CN_ERR_BUSY, 0, utf8_path);
     struct os_open_request req = os_file_request(flags);
     HANDLE handle = nullptr;
     DWORD os_err = 0;
@@ -76,7 +75,10 @@ cn_status os_file_open(const char *utf8_path, uint32_t flags, os_file **out, str
         direct = false;
         status = os_path_open(utf8_path, &req, &handle, &os_err);
     }
-    if (status == CN_OK) status = os_file_adopt(handle, flags, direct, out);
+    if (status == CN_OK)
+        status = os_file_adopt(index, handle, flags, direct, out);
+    else
+        os_pool_give(&os_state.files_used, index);
     if (status != CN_OK) return os_error_set(error, status, os_err, utf8_path);
     return CN_OK;
 }
@@ -160,8 +162,12 @@ cn_status os_file_overwrite_ok(os_file *file, bool *safe)
 
 cn_status os_file_create_durable(os_file *file, const char *utf8_path, bool *verified)
 {
-    (void)utf8_path; // the name is made durable through the file's own flush on Windows
     *verified = false;
+    // On Windows the file's own flush carries its name, so the path is only checked to name this file.
+    os_file_id named, opened;
+    CN_TRY(os_path_identity(utf8_path, &named));
+    CN_TRY(os_handle_identity(file->handle, &opened));
+    if (memcmp(&named, &opened, sizeof(named)) != 0) return CN_ERR_ARGUMENT;
     // shortcut: no (file system, Windows build) pair is verified yet; add the pairs x_os_powercut_create passes
     return os_file_sync(file);
 }

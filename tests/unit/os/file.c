@@ -63,6 +63,12 @@ CN_TEST(u_os_sync_call)
     CN_CHECK(os_test_calls(OS_CALL_SYNC) == syncs + 1);
     bool verified = true;
     CN_CHECK(os_file_create_durable(file, path, &verified) == CN_OK && !verified);
+    // The path must name the file whose name is made durable.
+    os_test_join(path, dir, "other.db");
+    os_file *other = nullptr;
+    CN_CHECK(os_file_open(path, OS_WRITE | OS_CREATE_NEW, &other, nullptr) == CN_OK);
+    os_file_close(other);
+    CN_CHECK(os_file_create_durable(file, path, &verified) == CN_ERR_ARGUMENT && !verified);
     os_file_close(file);
     os_test_remove(dir);
 }
@@ -159,7 +165,23 @@ CN_TEST(u_os_file_pool)
     uint32_t opened = 1;
     while (opened < OS_FILES_MAX && os_file_open(path, OS_READ, &files[opened], nullptr) == CN_OK) opened++;
     cn_status full = os_file_open(path, OS_READ, &files[OS_FILES_MAX], nullptr);
+    // A create while the pool is full fails before anything is made, by path and inside a directory.
+    os_test_join(path, dir, "made.db");
+    cn_status created = os_file_open(path, OS_WRITE | OS_CREATE_NEW, &files[OS_FILES_MAX], nullptr);
+    os_file_id id;
+    cn_status left = os_path_identity(path, &id);
     for (uint32_t i = 0; i < opened; i++) os_file_close(files[i]);
     CN_CHECK(opened == OS_FILES_MAX && full == CN_ERR_BUSY && files[OS_FILES_MAX] == nullptr);
+    CN_CHECK(created == CN_ERR_BUSY && left == CN_ERR_NOT_FOUND);
+    os_dir *held = nullptr;
+    CN_CHECK(os_dir_open(dir, &held, nullptr) == CN_OK);
+    os_test_join(path, dir, "pooled.db");
+    opened = 0;
+    while (opened < OS_FILES_MAX && os_file_open(path, OS_READ, &files[opened], nullptr) == CN_OK) opened++;
+    created = os_dir_create_file(held, "made.db", OS_WRITE, &files[OS_FILES_MAX], nullptr);
+    left = os_dir_entry_identity(held, "made.db", &id);
+    for (uint32_t i = 0; i < opened; i++) os_file_close(files[i]);
+    os_dir_close(held);
+    CN_CHECK(created == CN_ERR_BUSY && left == CN_ERR_NOT_FOUND);
     os_test_remove(dir);
 }

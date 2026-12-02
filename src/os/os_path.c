@@ -1,7 +1,11 @@
 /* The local walk: every path is opened one component at a time from a local anchor, links substituted. */
 #include "os_internal.h"
 
-enum { OS_LINKS_MAX = 40, OS_ROOT_CHARS = 64 };
+enum { OS_LINKS_MAX = 40, OS_ROOT_CHARS = 64, OS_NT_PREFIX = 4, OS_FS_DEVICE_INFORMATION = 4 };
+
+// ntdll's volume query, which winternl.h does not declare.
+NTSYSAPI NTSTATUS NTAPI NtQueryVolumeInformationFile( // NOLINT(readability-identifier-naming): ntdll's own name
+    HANDLE file, PIO_STATUS_BLOCK io_status, PVOID info, ULONG len, ULONG info_class);
 
 NTSTATUS os_nt_open(HANDLE root, const wchar_t *name, size_t chars, const struct os_open_request *req, HANDLE *out)
 {
@@ -37,8 +41,22 @@ static size_t os_anchor_length(const wchar_t *path, bool volume_allowed)
     return letter && path[1] == L':' && path[2] == L'\\' ? 3 : 0;
 }
 
-static bool os_local_file_system(HANDLE root)
+/* True when the opened volume root is a local device with a local file system. The drive type was checked by name
+ * before the open; this asks the volume itself, so a mount point cannot reach a redirector. */
+static bool os_local_volume(HANDLE root)
 {
+    struct {
+        ULONG device_type;
+        ULONG characteristics;
+    } device = {0};
+    enum : ULONG { OS_REMOTE_DEVICE = 0x10, OS_DEVICE_NETWORK_FILE_SYSTEM = 0x14 };
+    IO_STATUS_BLOCK io_status;
+    os_count(OS_CALL_OTHER);
+    NTSTATUS queried =
+        NtQueryVolumeInformationFile(root, &io_status, &device, sizeof(device), OS_FS_DEVICE_INFORMATION);
+    if (!NT_SUCCESS(queried) || (device.characteristics & OS_REMOTE_DEVICE) != 0 ||
+        device.device_type == OS_DEVICE_NETWORK_FILE_SYSTEM)
+        return false;
     static const wchar_t *const local[] = {L"NTFS", L"ReFS", L"FAT", L"FAT32", L"exFAT"};
     wchar_t name[MAX_PATH + 1];
     os_count(OS_CALL_OTHER);
@@ -48,29 +66,29 @@ static bool os_local_file_system(HANDLE root)
     return false;
 }
 
-/* Opens the anchor of path after checking that its drive is fixed and its file system local. */
+/* Opens the anchor of path after checking that its drive is fixed and its volume local. */
 static cn_status os_open_anchor(const wchar_t *path, size_t anchor, HANDLE *out, DWORD *os_err)
 {
     wchar_t root[OS_ROOT_CHARS];
-    if (anchor + 5 > OS_ROOT_CHARS) return CN_ERR_NOT_LOCAL;
+    if (OS_NT_PREFIX + anchor + 1 > OS_ROOT_CHARS) return CN_ERR_NOT_LOCAL;
     wmemcpy(root, path, anchor);
     root[anchor] = 0;
     os_count(OS_CALL_OTHER);
     if (GetDriveTypeW(root) != DRIVE_FIXED) return CN_ERR_NOT_LOCAL;
     // The NT name of "C:\" is "\??\C:\"; a volume path "\\?\Volume{...}\" becomes "\??\Volume{...}\".
     wchar_t nt_name[OS_ROOT_CHARS];
-    size_t skip = path[0] == L'\\' ? 4 : 0;
-    wmemcpy(nt_name, L"\\??\\", 4);
-    wmemcpy(nt_name + 4, path + skip, anchor - skip);
+    size_t skip = path[0] == L'\\' ? OS_NT_PREFIX : 0;
+    wmemcpy(nt_name, L"\\??\\", OS_NT_PREFIX);
+    wmemcpy(nt_name + OS_NT_PREFIX, path + skip, anchor - skip);
     const struct os_open_request req = {
         .access = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
         .share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         .disposition = FILE_OPEN,
         .options = FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
     };
-    NTSTATUS status = os_nt_open(nullptr, nt_name, 4 + anchor - skip, &req, out);
+    NTSTATUS status = os_nt_open(nullptr, nt_name, OS_NT_PREFIX + anchor - skip, &req, out);
     if (!NT_SUCCESS(status)) return os_nt_status(status, os_err);
-    if (!os_local_file_system(*out)) {
+    if (!os_local_volume(*out)) {
         CloseHandle(*out);
         *out = nullptr;
         return CN_ERR_NOT_LOCAL;
@@ -78,10 +96,9 @@ static cn_status os_open_anchor(const wchar_t *path, size_t anchor, HANDLE *out,
     return CN_OK;
 }
 
-/* Reads the link at handle; sets the target (not NUL-terminated) and whether it is relative to the link's parent.
- * Any other reparse tag than a symbolic link or a mount point is not local. */
-static cn_status os_read_link(HANDLE handle, struct os_path_slot *slot, const wchar_t **target, size_t *chars,
-                              bool *relative)
+/* Reads the link at handle into slot->link; sets its length and whether it is relative to the link's parent. Any
+ * other reparse tag than a symbolic link or a mount point is not local. */
+static cn_status os_read_link(HANDLE handle, struct os_path_slot *slot, size_t *chars, bool *relative)
 {
     DWORD got = 0;
     os_count(OS_CALL_OTHER);
@@ -100,72 +117,81 @@ static cn_status os_read_link(HANDLE handle, struct os_path_slot *slot, const wc
     base_cursor names = {reader.p, reader.end};
     if (name_len % 2 != 0 || !base_rd_bytes(&names, name_offset, &name) || !base_rd_bytes(&names, name_len, &name))
         return CN_ERR_NOT_LOCAL;
-    *target = (const wchar_t *)name;
+    // The offsets come from the file system unchecked, so the name may sit at an odd address.
+    memcpy(slot->link, name, name_len);
     *chars = name_len / 2u;
     *relative = tag == IO_REPARSE_TAG_SYMLINK && (flags & 1u) != 0; // SYMLINK_FLAG_RELATIVE
     return CN_OK;
 }
 
-/* Rewrites the path in from[0..] as the link target followed by the rest after component_end, into rewritten. An
- * absolute target must be a local drive or volume name; *volume says whether the result starts with a volume name, and
- * a relative target keeps the anchor of from. */
-static cn_status os_substitute(const wchar_t *from, size_t component_start, size_t component_end, const wchar_t *target,
-                               size_t chars, bool relative, wchar_t *rewritten, bool *volume)
+/* Rewrites the path in from as the link target followed by the rest after component_end, into rewritten. An absolute
+ * target must be a local drive or volume name, and *volume says whether the result starts with a volume name. A
+ * relative target replaces the component; one that starts with a separator starts at the root of the link's volume,
+ * the anchor of from, as Windows resolves it. */
+static cn_status os_substitute(const wchar_t *from, size_t anchor, size_t component_start, size_t component_end,
+                               const wchar_t *target, size_t chars, bool relative, wchar_t *rewritten, bool *volume)
 {
     size_t used = 0;
     if (relative) {
-        wmemcpy(rewritten, from, component_start);
-        used = component_start;
+        used = chars > 0 && os_is_sep(target[0]) ? anchor - 1 : component_start;
+        wmemcpy(rewritten, from, used);
     } else {
-        if (chars < 4 || wcsncmp(target, L"\\??\\", 4) != 0) return CN_ERR_NOT_LOCAL;
-        target += 4;
-        chars -= 4;
+        if (chars < OS_NT_PREFIX || wcsncmp(target, L"\\??\\", OS_NT_PREFIX) != 0) return CN_ERR_NOT_LOCAL;
+        target += OS_NT_PREFIX;
+        chars -= OS_NT_PREFIX;
         *volume = false;
         if (chars >= 7 && wcsncmp(target, L"Volume{", 7) == 0) {
-            wmemcpy(rewritten, L"\\\\?\\", 4);
-            used = 4;
+            wmemcpy(rewritten, L"\\\\?\\", OS_NT_PREFIX);
+            used = OS_NT_PREFIX;
             *volume = true;
         } else if (chars < 3 || target[1] != L':' || target[2] != L'\\') {
             return CN_ERR_NOT_LOCAL; // UNC and device targets
         }
     }
-    while (chars > 0 && os_is_sep(target[chars - 1])) chars--;
+    // The rest starts with its own separator. Without a rest, one trailing separator stays, so a link to "D:\" never
+    // becomes "D:", the current directory of drive D.
     size_t rest = wcslen(from + component_end);
-    if (used + chars + rest + 1 > OS_PATH_CHARS) return CN_ERR_ARGUMENT;
-    wmemcpy(rewritten + used, target, chars);
-    wmemcpy(rewritten + used + chars, from + component_end, rest + 1);
+    size_t kept = chars;
+    while (kept > 0 && os_is_sep(target[kept - 1])) kept--;
+    if (rest == 0 && kept < chars) kept++;
+    if (used + kept + rest + 1 > OS_PATH_CHARS) return CN_ERR_ARGUMENT;
+    wmemcpy(rewritten + used, target, kept);
+    wmemcpy(rewritten + used + kept, from + component_end, rest + 1);
     return CN_OK;
 }
+
+/* Every component but the last is opened only to pass through it. */
+static const struct os_open_request os_traverse = {
+    .access = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+    .share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    .disposition = FILE_OPEN,
+    .options = FILE_SYNCHRONOUS_IO_NONALERT,
+};
 
 static cn_status os_walk(struct os_path_slot *slot, const struct os_open_request *req, HANDLE *out, DWORD *os_err)
 {
     uint32_t current = 0;
     bool volume = false;
     for (uint32_t links = 0; links <= OS_LINKS_MAX; links++) {
-        wchar_t *raw = slot->path[current];
-        wchar_t *path = slot->path[current ^ 1u];
+        const wchar_t *given = slot->path[current];
+        wchar_t *full = slot->path[current ^ 1u];
         os_count(OS_CALL_OTHER);
-        DWORD length = GetFullPathNameW(raw, OS_PATH_CHARS, path, nullptr);
+        DWORD length = GetFullPathNameW(given, OS_PATH_CHARS, full, nullptr);
         if (length == 0 || length >= OS_PATH_CHARS) return CN_ERR_ARGUMENT;
         current ^= 1u;
-        size_t anchor = os_anchor_length(path, volume);
+        size_t anchor = os_anchor_length(full, volume);
         if (anchor == 0) return CN_ERR_NOT_LOCAL;
+        // A colon after the anchor names an alternate data stream, which shares the file's identity but not its lock.
+        if (wcschr(full + anchor, L':') != nullptr) return CN_ERR_ARGUMENT;
         HANDLE parent = nullptr;
-        CN_TRY(os_open_anchor(path, anchor, &parent, os_err));
+        CN_TRY(os_open_anchor(full, anchor, &parent, os_err));
         size_t start = anchor;
-        bool substituted = false;
-        while (!substituted) {
+        for (;;) {
             size_t end = start;
-            while (path[end] != 0 && !os_is_sep(path[end])) end++;
-            bool last = path[end] == 0 || path[end + 1] == 0;
-            static const struct os_open_request step = {
-                .access = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                .share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                .disposition = FILE_OPEN,
-                .options = FILE_SYNCHRONOUS_IO_NONALERT,
-            };
+            while (full[end] != 0 && !os_is_sep(full[end])) end++;
+            bool last = full[end] == 0 || full[end + 1] == 0;
             HANDLE opened = nullptr;
-            NTSTATUS status = os_nt_open(parent, path + start, end - start, last ? req : &step, &opened);
+            NTSTATUS status = os_nt_open(parent, full + start, end - start, last ? req : &os_traverse, &opened);
             CloseHandle(parent);
             if (!NT_SUCCESS(status)) return os_nt_status(status, os_err);
             FILE_ATTRIBUTE_TAG_INFO tag;
@@ -185,16 +211,16 @@ static cn_status os_walk(struct os_path_slot *slot, const struct os_open_request
                 start = end + 1;
                 continue;
             }
-            const wchar_t *target = nullptr;
             size_t chars = 0;
             bool relative = false;
-            cn_status read = os_read_link(opened, slot, &target, &chars, &relative);
+            cn_status read = os_read_link(opened, slot, &chars, &relative);
             CloseHandle(opened);
             CN_TRY(read);
             if (last && !req->follow_last) return CN_ERR_FILE_ACCESS_DENIED;
-            CN_TRY(os_substitute(path, start, end, target, chars, relative, slot->path[current ^ 1u], &volume));
+            CN_TRY(os_substitute(full, anchor, start, end, slot->link, chars, relative, slot->path[current ^ 1u],
+                                 &volume));
             current ^= 1u;
-            substituted = true;
+            break;
         }
     }
     return CN_ERR_ARGUMENT;
@@ -255,6 +281,7 @@ cn_status os_handle_canonical(HANDLE handle, char *out, uint32_t cap)
     cn_status status = CN_ERR_IO;
     os_count(OS_CALL_OTHER);
     DWORD chars = GetFinalPathNameByHandleW(handle, wide, OS_PATH_CHARS, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (chars >= OS_PATH_CHARS) status = CN_ERR_ARGUMENT; // the required size: longer than any path the engine takes
     if (chars > 0 && chars < OS_PATH_CHARS) {
         // "\\?\C:\x" is shown as "C:\x"; a path without a drive letter keeps its prefix.
         size_t skip = chars > 6 && wcsncmp(wide, L"\\\\?\\", 4) == 0 && wide[5] == L':' ? 4 : 0;

@@ -51,7 +51,8 @@ cn_status os_std_write(uint8_t stream, const void *buf, uint32_t len)
     while (len > 0) {
         DWORD put = 0;
         os_count(OS_CALL_WRITE);
-        if (!WriteFile(handle, bytes, len, &put, nullptr) || put == 0) return os_io_status(GetLastError());
+        if (!WriteFile(handle, bytes, len, &put, nullptr)) return os_io_status(GetLastError());
+        if (put == 0) return CN_ERR_IO; // a success that moved nothing leaves no error code to classify
         bytes += put;
         len -= put;
     }
@@ -64,13 +65,19 @@ cn_status os_std_read(void *buf, uint32_t cap, uint32_t *n)
     HANDLE handle = os_std_handle(0);
     if (handle == nullptr || handle == INVALID_HANDLE_VALUE) return CN_ERR_IO;
     if (os_is_console(handle)) {
-        // At most 3 UTF-8 bytes per UTF-16 unit, so the converted text always fits cap.
+        // At most 3 UTF-8 bytes per UTF-16 unit, so the converted text always fits cap. One unit is kept back for the
+        // low half of a surrogate pair, so a chunk never ends inside a character.
         wchar_t wide[OS_CONSOLE_CHARS];
         DWORD want = cap / 3 < OS_CONSOLE_CHARS ? cap / 3 : OS_CONSOLE_CHARS;
-        DWORD got = 0;
-        if (want == 0) return CN_ERR_ARGUMENT;
+        DWORD got = 0, low = 0;
+        if (want < 2) return CN_ERR_ARGUMENT;
         os_count(OS_CALL_READ);
-        if (!ReadConsoleW(handle, wide, want, &got, nullptr)) return CN_ERR_IO;
+        if (!ReadConsoleW(handle, wide, want - 1, &got, nullptr)) return CN_ERR_IO;
+        if (got > 0 && IS_HIGH_SURROGATE(wide[got - 1])) {
+            os_count(OS_CALL_READ);
+            if (!ReadConsoleW(handle, wide + got, 1, &low, nullptr)) return CN_ERR_IO;
+            got += low;
+        }
         if (got == 0 || wide[0] == 0x1A) return CN_OK; // Ctrl+Z ends console input
         int bytes = WideCharToMultiByte(CP_UTF8, 0, wide, (int)got, buf, (int)(cap < INT32_MAX ? cap : INT32_MAX),
                                         nullptr, nullptr);

@@ -25,19 +25,25 @@ cn_status os_process_memory(uint64_t *private_bytes, uint64_t *peak_bytes)
 
 cn_status os_process_cap_set(uint64_t bytes)
 {
+    // A second job nested in the first could only lower the cap, never raise it, so the cap is set once.
+    if (atomic_exchange_explicit(&os_state.cap_taken, true, memory_order_acq_rel)) return CN_ERR_ARGUMENT;
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit = {
         .BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY,
         .ProcessMemoryLimit = (SIZE_T)bytes,
     };
     os_count(OS_CALL_OTHER);
     HANDLE job = CreateJobObjectW(nullptr, nullptr);
-    if (job == nullptr) return CN_ERR_UNSUPPORTED;
+    if (job == nullptr) {
+        atomic_store_explicit(&os_state.cap_taken, false, memory_order_release);
+        return CN_ERR_UNSUPPORTED;
+    }
     os_count(OS_CALL_OTHER);
     bool ok = SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limit, sizeof(limit));
     os_count(OS_CALL_OTHER);
     ok = ok && AssignProcessToJobObject(job, GetCurrentProcess());
     // The process keeps its job alive; the handle is not needed once it is assigned.
     CloseHandle(job);
+    if (!ok) atomic_store_explicit(&os_state.cap_taken, false, memory_order_release);
     return ok ? CN_OK : CN_ERR_UNSUPPORTED;
 }
 

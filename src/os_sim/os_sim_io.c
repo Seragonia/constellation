@@ -5,6 +5,7 @@ enum { OS_SIM_QD_MAX = 32 };
 
 /* What os_sim keeps in a request's os_private while it is in flight. */
 struct os_sim_request {
+    os_io *next_refused;
     cn_status fault_status;
     uint8_t fault;
     bool dead; /* in flight at a crash */
@@ -41,12 +42,11 @@ cn_status os_io_submit(os_io **reqs, uint32_t n)
         req->done_len = 0;
         atomic_store_explicit(&req->done, 0, memory_order_relaxed);
         if (os_sim.inflight_count == OS_SIM_INFLIGHT) {
-            // Requests the simulated port cannot take finish here, as when the real port refuses a post.
-            for (uint32_t j = i; j < n; j++) {
-                reqs[j]->status = CN_ERR_IO;
-                os_sim_finish(reqs[j]);
-            }
-            return CN_ERR_IO;
+            // A request the simulated port cannot take comes back failed, as when the real port refuses a post.
+            req->status = CN_ERR_IO;
+            os_sim_request_of(req)->next_refused = os_sim.refused;
+            os_sim.refused = req;
+            continue;
         }
         bool read = req->op == OS_IO_READ;
         os_sim.counters.calls[read ? OS_SIM_KIND_READ : OS_SIM_KIND_WRITE]++;
@@ -56,6 +56,7 @@ cn_status os_io_submit(os_io **reqs, uint32_t n)
             .fault_status = os_sim_fault_status(fault),
             .fault = fault == nullptr || fault->crash ? OS_SIM_FAIL : fault->fault,
             .dead = file->dead,
+            .next_refused = nullptr,
         };
         os_sim.inflight[os_sim.inflight_count++] = req;
     }
@@ -122,12 +123,19 @@ uint32_t os_io_collect(os_io **done, uint32_t cap, uint32_t timeout_ms)
 {
     os_sim_step(OS_SIM_KIND_COLLECT, cap, true);
     os_sim_no_latch();
-    CN_ASSERT(cap > 0);
+    if (cap == 0) return 0;
     uint64_t deadline = os_sim_deadline(timeout_ms);
     for (;;) {
-        if (os_sim.inflight_count > 0) {
+        uint32_t n = 0;
+        for (; n < cap && os_sim.refused != nullptr; n++) {
+            os_io *req = os_sim.refused;
+            os_sim.refused = os_sim_request_of(req)->next_refused;
+            os_sim_finish(req);
+            done[n] = req;
+        }
+        if (n == 0 && os_sim.inflight_count > 0) {
             uint32_t most = cap < os_sim.inflight_count ? cap : os_sim.inflight_count;
-            uint32_t n = 1 + (uint32_t)(os_sim_random() % most);
+            n = 1 + (uint32_t)(os_sim_random() % most);
             for (uint32_t i = 0; i < n; i++) {
                 uint32_t pick = (uint32_t)(os_sim_random() % os_sim.inflight_count);
                 os_io *req = os_sim.inflight[pick];
@@ -136,6 +144,8 @@ uint32_t os_io_collect(os_io **done, uint32_t cap, uint32_t timeout_ms)
                 os_sim_finish(req);
                 done[i] = req;
             }
+        }
+        if (n > 0) {
             // A wake token queued with completions is taken with them, as from one completion port.
             if (os_sim.wake_tokens > 0 && n < cap) os_sim.wake_tokens--;
             return n;
@@ -183,7 +193,9 @@ void os_sim_crash(uint32_t policy, uint64_t choice)
                      (policy == OS_SIM_CRASH_RANDOM && (os_sim_mix(choice ^ file->ident) & 1) != 0);
         uint64_t kept = file->crash_end < file->size ? file->crash_end : file->size;
         uint64_t size = whole ? file->size : (kept > file->durable_size ? kept : file->durable_size);
-        os_sim_file_resized(i, size);
+        os_sim_store_settle(i, size, whole);
+        os_sim.disk_used = os_sim.disk_used - file->size + size;
+        file->size = size;
         file->durable_size = size;
     }
     os_sim_crash_names(policy, choice);

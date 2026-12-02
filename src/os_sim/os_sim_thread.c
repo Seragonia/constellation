@@ -13,7 +13,7 @@ static_assert(sizeof(struct os_sim_mutex) + 3 <= sizeof(os_mutex));
 // cppcheck-suppress constParameterPointer ; the state is written through the result
 static struct os_sim_mutex *os_sim_mutex_of(os_mutex *mutex)
 {
-    return (struct os_sim_mutex *)(mutex->b + ((4 - (uintptr_t)mutex->b % 4) % 4));
+    return (struct os_sim_mutex *)(mutex->bytes + ((4 - (uintptr_t)mutex->bytes % 4) % 4));
 }
 
 static struct os_sim_thread *os_sim_current(void)
@@ -24,9 +24,15 @@ static struct os_sim_thread *os_sim_current(void)
 static void os_sim_await(uint32_t slot)
 {
     AcquireSRWLockExclusive(&os_sim.baton_lock);
+    uint64_t seen = atomic_load_explicit(&os_sim.heartbeat, memory_order_relaxed);
     while (os_sim.running != slot) {
-        BOOL woke = SleepConditionVariableSRW(&os_sim.baton_turn, &os_sim.baton_lock, INFINITE, 0);
-        CN_ASSERT(woke);
+        if (SleepConditionVariableSRW(&os_sim.baton_turn, &os_sim.baton_lock, os_sim.stall_ms, 0)) continue;
+        CN_ASSERT(GetLastError() == ERROR_TIMEOUT);
+        uint64_t now = atomic_load_explicit(&os_sim.heartbeat, memory_order_relaxed);
+        if (now == seen)
+            os_sim_trap("the running simulated thread made no os call within the stall limit; a loop "
+                        "that never calls the os keeps every other simulated thread waiting");
+        seen = now;
     }
     ReleaseSRWLockExclusive(&os_sim.baton_lock);
 }

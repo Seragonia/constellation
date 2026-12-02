@@ -67,6 +67,10 @@ void os_sim_crash_at(uint32_t call_class, uint64_t nth, uint32_t policy, uint64_
 
 /* Decisions for the next n points where another thread could run (copied, n at most 4,096): 0 runs on, k switches
  * to the k-th other runnable thread. Afterwards a thread runs until it blocks. Without a schedule the seed decides. */
+/* A run traps after steps os calls, and when the running thread makes no os call for stall_ms of real time while
+ * another simulated thread waits: a loop without an os call never lets the others run. Defaults 2^32 and 10,000. */
+void os_sim_budget(uint64_t steps, uint32_t stall_ms);
+
 void os_sim_schedule(const uint8_t *switch_points, uint32_t n);
 
 uint64_t os_sim_trace_hash(void);

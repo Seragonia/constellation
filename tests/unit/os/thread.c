@@ -40,20 +40,45 @@ CN_TEST(u_os_counters)
     CN_CHECK(os_test_child("u_os_counters", "order", "") != 0);
     CN_CHECK(os_test_child("u_os_counters", "recursive", "") != 0);
 
+    // A scripted sequence on this host thread gives exact counts for every call kind.
+    char dir[OS_TEST_PATH], path[OS_TEST_PATH];
+    os_test_dir("counters", dir);
+    os_test_join(path, dir, "plain.db");
+    os_file *plain = nullptr, *direct = nullptr;
+    CN_CHECK(os_file_open(path, OS_READ | OS_WRITE | OS_CREATE_NEW, &plain, nullptr) == CN_OK);
+    os_test_join(path, dir, "direct.db");
+    CN_CHECK(os_file_open(path, OS_READ | OS_WRITE | OS_CREATE_NEW | OS_DIRECT, &direct, nullptr) == CN_OK);
+    void *slab = nullptr;
+    CN_CHECK(os_mem_reserve(65536, &slab) == CN_OK && os_mem_commit(slab, 65536) == CN_OK);
     struct os_counters before, after;
     os_counters_read(&before);
+    uint32_t got = 0;
+    uint64_t size = 0;
+    CN_CHECK(os_file_write_at(plain, 0, "counted", 7) == CN_OK); // write
+    CN_CHECK(os_file_read_at(plain, 0, slab, 7, &got) == CN_OK); // read
+    CN_CHECK(os_file_sync(plain) == CN_OK);                      // sync
+    CN_CHECK(os_file_size(plain, &size) == CN_OK);               // other
     _Atomic uint32_t word = 1;
-    os_park(&word, 2, 0); // the word differs: returns at once
-    os_unpark_one(&word);
-    os_unpark_all(&word);
-    os_io_wake(0);
+    os_park(&word, 2, 0); // park; the word differs
+    os_unpark_one(&word); // wake
+    os_unpark_all(&word); // wake
+    os_io_wake(0);        // wake
     os_io *done[1];
-    CN_CHECK(os_io_collect(done, 1, 1000) == 0);
+    CN_CHECK(os_io_collect(done, 1, 1000) == 0); // collect: the token
+    os_io req = {.file = direct, .buf = slab, .len = 4096, .op = OS_IO_WRITE};
+    os_io *batch = &req;
+    CN_CHECK(os_io_submit(&batch, 1) == CN_OK);                          // submit and write
+    CN_CHECK(os_io_collect(done, 1, 10000) == 1 && req.status == CN_OK); // collect, and a wake for done
     os_counters_read(&after);
-    CN_CHECK(after.calls[OS_CALL_PARK] == before.calls[OS_CALL_PARK] + 1);
-    CN_CHECK(after.calls[OS_CALL_WAKE] == before.calls[OS_CALL_WAKE] + 3);
-    CN_CHECK(after.calls[OS_CALL_COLLECT] == before.calls[OS_CALL_COLLECT] + 1);
-    CN_CHECK(after.calls[OS_CALL_SYNC] == before.calls[OS_CALL_SYNC]);
+    static const uint64_t expected[8] = {
+        [OS_CALL_READ] = 1,    [OS_CALL_WRITE] = 2, [OS_CALL_SYNC] = 1, [OS_CALL_SUBMIT] = 1,
+        [OS_CALL_COLLECT] = 2, [OS_CALL_PARK] = 1,  [OS_CALL_WAKE] = 4, [OS_CALL_OTHER] = 1,
+    };
+    for (uint32_t kind = 0; kind < 8; kind++) CN_CHECK(after.calls[kind] - before.calls[kind] == expected[kind]);
+    os_file_close(plain);
+    os_file_close(direct);
+    os_mem_release(slab, 65536);
+    os_test_remove(dir);
 
     // One forced contended acquire per rank, made by an engine thread: exactly one wait counted per rank.
     os_mutex mutexes[OS_RANKS];

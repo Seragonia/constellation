@@ -17,6 +17,7 @@ struct os_sim_block {
     uint32_t node_prev, node_next;
     uint32_t pend_prev, pend_next; /* the node's unsynced versions in write order */
     bool pending;
+    bool hidden; /* a durable version past an unsynced shrink: reads as zeros */
 };
 
 static struct {
@@ -171,7 +172,7 @@ cn_status os_sim_store_write(uint32_t node, uint64_t offset, const uint8_t *src,
         uint32_t older = os_sim_newest(node, sector);
         uint8_t *bytes = store.data + (uint64_t)block * OS_SIM_SECTOR;
         if (piece < OS_SIM_SECTOR) {
-            if (older == OS_SIM_NONE)
+            if (older == OS_SIM_NONE || store.blocks[older].hidden)
                 memset(bytes, 0, OS_SIM_SECTOR);
             else
                 memcpy(bytes, store.data + (uint64_t)older * OS_SIM_SECTOR, OS_SIM_SECTOR);
@@ -209,7 +210,7 @@ void os_sim_store_read(uint32_t node, uint64_t offset, uint8_t *dst, uint32_t le
         uint32_t within = (uint32_t)(offset % OS_SIM_SECTOR);
         uint32_t piece = OS_SIM_SECTOR - within < len ? OS_SIM_SECTOR - within : len;
         uint32_t block = os_sim_newest(node, offset / OS_SIM_SECTOR);
-        if (block == OS_SIM_NONE)
+        if (block == OS_SIM_NONE || store.blocks[block].hidden)
             memset(dst, 0, piece);
         else
             memcpy(dst, store.data + (uint64_t)block * OS_SIM_SECTOR + within, piece);
@@ -238,6 +239,13 @@ static void os_sim_chain_resolve(uint32_t newest, uint32_t survivor)
     if (store.blocks[survivor].pending) os_sim_pending_unlink(survivor);
 }
 
+static bool os_sim_all_zero(const uint8_t *bytes, uint32_t len)
+{
+    for (uint32_t i = 0; i < len; i++)
+        if (bytes[i] != 0) return false;
+    return true;
+}
+
 static uint32_t os_sim_durable_base(uint32_t version)
 {
     while (version != OS_SIM_NONE && store.blocks[version].pending) version = store.blocks[version].older;
@@ -254,6 +262,16 @@ void os_sim_store_sync(uint32_t node, uint8_t settle)
                 os_sim_chain_resolve(block, block);
             else if (settle == OS_SIM_SETTLE_DROP)
                 os_sim_chain_resolve(block, os_sim_durable_base(block));
+        }
+        block = next;
+    }
+    if (settle != OS_SIM_SETTLE_ALL) return;
+    // The shrinks are durable now: what they hid is gone.
+    for (uint32_t block = os_sim.nodes[node].blocks; block != OS_SIM_NONE;) {
+        uint32_t next = store.blocks[block].node_next;
+        if (store.blocks[block].hidden) {
+            os_sim_index_remove(node, store.blocks[block].sector);
+            os_sim_block_free(block);
         }
         block = next;
     }
@@ -277,6 +295,49 @@ void os_sim_store_truncate(uint32_t node, uint64_t size)
     for (uint32_t version = os_sim_newest(node, size / OS_SIM_SECTOR); version != OS_SIM_NONE;
          version = store.blocks[version].older)
         memset(store.data + (uint64_t)version * OS_SIM_SECTOR + tail, 0, OS_SIM_SECTOR - tail);
+}
+
+cn_status os_sim_store_shrink(uint32_t node, uint64_t size)
+{
+    uint64_t kept_sectors = (size + OS_SIM_SECTOR - 1) / OS_SIM_SECTOR;
+    const struct os_sim_node *file = &os_sim.nodes[node];
+    // Unsynced versions past the cut go, in write order, so a sector's older versions are already passed.
+    for (uint32_t block = file->pending_head; block != OS_SIM_NONE;) {
+        uint32_t next = store.blocks[block].pend_next;
+        uint64_t sector = store.blocks[block].sector;
+        if (sector >= kept_sectors && os_sim_newest(node, sector) == block)
+            os_sim_chain_resolve(block, os_sim_durable_base(block));
+        block = next;
+    }
+    for (uint32_t block = file->blocks; block != OS_SIM_NONE; block = store.blocks[block].node_next)
+        if (store.blocks[block].sector >= kept_sectors) store.blocks[block].hidden = true;
+    uint32_t tail = (uint32_t)(size % OS_SIM_SECTOR);
+    uint32_t newest = tail == 0 ? OS_SIM_NONE : os_sim_newest(node, size / OS_SIM_SECTOR);
+    if (newest == OS_SIM_NONE || store.blocks[newest].hidden) return CN_OK;
+    if (store.blocks[newest].pending) {
+        memset(store.data + (uint64_t)newest * OS_SIM_SECTOR + tail, 0, OS_SIM_SECTOR - tail);
+        return CN_OK;
+    }
+    // The durable tail stays for a crash; a zeroed copy above it is what the file now holds.
+    static const uint8_t zeros[OS_SIM_SECTOR];
+    const uint8_t *bytes = store.data + (uint64_t)newest * OS_SIM_SECTOR;
+    if (os_sim_all_zero(bytes + tail, OS_SIM_SECTOR - tail)) return CN_OK;
+    return os_sim_store_write(node, size, zeros, OS_SIM_SECTOR - tail, ++os_sim.write_seq);
+}
+
+void os_sim_store_settle(uint32_t node, uint64_t size, bool shrinks_kept)
+{
+    for (uint32_t block = os_sim.nodes[node].blocks; block != OS_SIM_NONE;) {
+        uint32_t next = store.blocks[block].node_next;
+        if (store.blocks[block].hidden && shrinks_kept) {
+            os_sim_index_remove(node, store.blocks[block].sector);
+            os_sim_block_free(block);
+        } else {
+            store.blocks[block].hidden = false;
+        }
+        block = next;
+    }
+    os_sim_store_truncate(node, size);
 }
 
 static bool os_sim_kept(const struct os_sim_block *version, uint32_t policy, uint64_t choice, uint64_t first_seq)

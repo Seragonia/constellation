@@ -1,4 +1,4 @@
-﻿/* Simulated threads: schedules, parking on simulated time, mutex handoff, wake tokens and seed replay. */
+/* Simulated threads: schedules, parking on simulated time, mutex handoff, wake tokens and seed replay. */
 #include "sim_test.h"
 
 struct shared {
@@ -100,6 +100,35 @@ CN_TEST(u_os_sim_threads)
     CN_CHECK(os_rank_held() == 1u << OS_RANK_TREE_LATCH);
     os_rank_leave(OS_RANK_TREE_LATCH);
     CN_CHECK(os_rank_held() == 0);
+}
+
+// cppcheck-suppress constParameterCallback ; os_thread_start fixes the entry signature
+static void spin(void *arg)
+{
+    const volatile uint32_t *flag = arg;
+    while (*flag == 0) {
+    }
+}
+
+CN_TEST(u_os_sim_budget)
+{
+    const char *mode = sim_test_mode();
+    if (mode[0] != 0) {
+        os_sim_reset(14);
+        static volatile uint32_t never_set;
+        if (strcmp(mode, "stall") == 0) {
+            os_sim_budget(UINT64_MAX, 200);
+            if (os_thread_start(0, spin, (void *)&never_set, 262144) != CN_OK) ExitProcess(2);
+            os_thread_join(0); // traps: the spinning thread holds the baton without an os call
+        }
+        os_sim_budget(1000, 10000);
+        uint32_t calls = strcmp(mode, "steps") == 0 ? 2000 : 100;
+        for (uint32_t i = 0; i < calls; i++) (void)os_now_monotonic_ns();
+        ExitProcess(0);
+    }
+    CN_CHECK(sim_test_child("u_os_sim_budget", "stall") != 0);
+    CN_CHECK(sim_test_child("u_os_sim_budget", "steps") != 0);
+    CN_CHECK(sim_test_child("u_os_sim_budget", "within") == 0);
 }
 
 struct workload {

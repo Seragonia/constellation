@@ -109,6 +109,8 @@ CN_TEST(u_os_io_wake)
     CN_CHECK(os_io_collect(done, 2, 5000) == 0);
     CN_CHECK(os_now_monotonic_ns() - start < 2000000000ull);
     CN_CHECK(os_io_collect(done, 2, 0) == 0);
+    // No room for a completion takes none and returns at once.
+    CN_CHECK(os_io_collect(done, 0, 5000) == 0);
 }
 
 static void count_completion(os_io *req)

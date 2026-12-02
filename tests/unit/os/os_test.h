@@ -56,7 +56,8 @@ static inline uint32_t os_test_child(const char *id, const char *mode, const cha
     STARTUPINFOA startup = {.cb = sizeof(startup)};
     PROCESS_INFORMATION child = {0};
     DWORD code = UINT32_MAX;
-    if (CreateProcessA(exe, line, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &child)) {
+    // Each child gets its own console without a window, so a console test can type into it.
+    if (CreateProcessA(exe, line, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child)) {
         WaitForSingleObject(child.hProcess, INFINITE);
         GetExitCodeProcess(child.hProcess, &code);
         CloseHandle(child.hProcess);

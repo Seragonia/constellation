@@ -1,6 +1,9 @@
 /* Directory handles: pinned directory, exclusive create, publish without replacing. */
 #include "os_test.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+
 static bool child_rename_mode(void)
 {
     return strcmp(os_test_mode(), "rename") == 0;
@@ -34,7 +37,10 @@ CN_TEST(u_os_dir_ops)
     CN_CHECK(os_file_sync(staged) == CN_OK);
     os_file_id staged_id, entry_id;
     CN_CHECK(os_file_identity(staged, &staged_id) == CN_OK);
+    // The publish flushes the directory, so the new name is durable on return.
+    uint64_t syncs = os_test_calls(OS_CALL_SYNC);
     CN_CHECK(os_dir_publish(held, staged, "out.csv") == CN_OK);
+    CN_CHECK(os_test_calls(OS_CALL_SYNC) == syncs + 1);
     CN_CHECK(os_dir_entry_identity(held, "out.csv", &entry_id) == CN_OK);
     CN_CHECK(memcmp(&staged_id, &entry_id, sizeof(entry_id)) == 0);
     CN_CHECK(os_dir_entry_identity(held, "out.csv.tmp", &entry_id) == CN_ERR_NOT_FOUND);
@@ -48,6 +54,18 @@ CN_TEST(u_os_dir_ops)
     CN_CHECK(os_dir_entry_identity(held, "out.csv", &entry_id) == CN_OK);
     CN_CHECK(memcmp(&staged_id, &entry_id, sizeof(entry_id)) == 0);
     CN_CHECK(os_dir_entry_identity(held, "late.tmp", &entry_id) == CN_OK);
+    // Also when the final name is a database another connection holds exclusively.
+    os_file *database = nullptr;
+    os_test_join(path, dir, "held.db");
+    CN_CHECK(os_file_open(path, OS_READ | OS_WRITE | OS_CREATE_NEW | OS_LOCK_EXCLUSIVE, &database, nullptr) == CN_OK);
+    CN_CHECK(os_dir_create_file(held, "late2.tmp", OS_READ | OS_WRITE, &second, nullptr) == CN_OK);
+    CN_CHECK(os_dir_publish(held, second, "held.db") == CN_ERR_FILE_EXISTS);
+    os_file_close(second);
+    os_file_id held_id;
+    CN_CHECK(os_file_identity(database, &held_id) == CN_OK);
+    CN_CHECK(os_dir_entry_identity(held, "held.db", &entry_id) == CN_OK);
+    CN_CHECK(memcmp(&held_id, &entry_id, sizeof(entry_id)) == 0);
+    os_file_close(database);
 
     // Creation never follows a link and names are single components.
     os_test_join(path, dir, "link.csv");
@@ -74,8 +92,13 @@ CN_TEST(u_os_dir_pool)
     uint32_t opened = 0;
     while (opened < OS_DIRS_MAX && os_dir_open(dir, &dirs[opened], nullptr) == CN_OK) opened++;
     cn_status full = os_dir_open(dir, &dirs[OS_DIRS_MAX], nullptr);
+    // A create while the pool is full fails before anything is made.
+    cn_status created = os_dir_create_dir(dirs[0], "made", &dirs[OS_DIRS_MAX], nullptr);
+    os_file_id id;
+    cn_status left = os_dir_entry_identity(dirs[0], "made", &id);
     for (uint32_t i = 0; i < opened; i++) os_dir_close(dirs[i]);
     CN_CHECK(opened == OS_DIRS_MAX && full == CN_ERR_BUSY && dirs[OS_DIRS_MAX] == nullptr);
+    CN_CHECK(created == CN_ERR_BUSY && left == CN_ERR_NOT_FOUND);
     os_test_remove(dir);
 }
 
@@ -97,7 +120,7 @@ static bool owner_only(const char *path)
 /* Counts the entries of dir and whether one called name is a directory. */
 static uint32_t list(os_dir *dir, const char *name, bool *name_is_dir)
 {
-    char entry[OS_NAME_CHARS * 3 + 1];
+    char entry[OS_DIR_NAME_BYTES];
     bool is_dir = false;
     uint32_t n = 0;
     *name_is_dir = false;
@@ -107,6 +130,26 @@ static uint32_t list(os_dir *dir, const char *name, bool *name_is_dir)
         if (strcmp(entry, name) == 0) *name_is_dir = is_dir;
     }
     return n;
+}
+
+enum { MANY = 300 };
+
+/* Lists dir, which holds the files f0 .. f<MANY-1> and maybe others; true when each f<i> came exactly once. */
+static bool each_once(os_dir *dir)
+{
+    char entry[OS_DIR_NAME_BYTES];
+    bool is_dir = false;
+    static uint8_t seen[MANY];
+    memset(seen, 0, sizeof(seen));
+    for (cn_status status = os_dir_next(dir, true, entry, sizeof(entry), &is_dir); status == CN_OK;
+         status = os_dir_next(dir, false, entry, sizeof(entry), &is_dir)) {
+        char *end = nullptr;
+        unsigned long index = entry[0] == 'f' ? strtoul(entry + 1, &end, 10) : MANY;
+        if (end != nullptr && *end == 0 && index < MANY) seen[index]++;
+    }
+    for (uint32_t i = 0; i < MANY; i++)
+        if (seen[i] != 1) return false;
+    return true;
 }
 
 CN_TEST(u_os_temp_dirs)
@@ -132,8 +175,63 @@ CN_TEST(u_os_temp_dirs)
     bool is_dir = false;
     CN_CHECK(list(temp, "cn-00ff-1", &is_dir) == 1 && is_dir);
     CN_CHECK(list(private_dir, "owner", &is_dir) == 1 && !is_dir);
-    char tiny[2];
-    CN_CHECK(os_dir_next(private_dir, true, tiny, sizeof(tiny), &is_dir) == CN_ERR_ARGUMENT);
+
+    // A read-only open does not ask for deletion, so a handle that does not share it leaves the open possible.
+    os_test_join(path, root, "cn-00ff-1\\owner");
+    HANDLE keeper =
+        CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    CN_CHECK(keeper != INVALID_HANDLE_VALUE);
+    CN_CHECK(os_dir_open_file(private_dir, "owner", OS_READ, &other, nullptr) == CN_OK);
+    os_file_close(other);
+    CloseHandle(keeper);
+
+    // Many entries come once each; a too small buffer is refused before the scan moves, and nothing is written.
+    os_dir *crowd = nullptr;
+    CN_CHECK(os_dir_create_dir(temp, "crowd", &crowd, nullptr) == CN_OK);
+    char name[16];
+    for (uint32_t i = 0; i < MANY; i++) {
+        snprintf(name, sizeof(name), "f%u", i);
+        CN_CHECK(os_dir_create_file(crowd, name, OS_WRITE, &other, nullptr) == CN_OK);
+        os_file_close(other);
+    }
+    CN_CHECK(each_once(crowd));
+    // A long name, one that is not valid UTF-16 (skipped, since no UTF-8 name reaches it) and a read-only file.
+    static char long_name[3 * 200 + 1];
+    for (uint32_t i = 0; i < 200; i++) memcpy(long_name + (size_t)i * 3, "\xe2\x9c\x93", 3);
+    CN_CHECK(os_dir_create_file(crowd, long_name, OS_WRITE, &other, nullptr) == CN_OK);
+    os_file_close(other);
+    static wchar_t wide[OS_TEST_PATH];
+    MultiByteToWideChar(CP_UTF8, 0, root, -1, wide, OS_TEST_PATH);
+    wcscat(wide, L"\\crowd\\bad\xD800");
+    HANDLE bad = CreateFileW(wide, GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+    CN_CHECK(bad != INVALID_HANDLE_VALUE);
+    CloseHandle(bad);
+    os_dir *fresh = nullptr;
+    CN_CHECK(os_dir_open_dir(temp, "crowd", &fresh) == CN_OK);
+    char small[OS_DIR_NAME_BYTES - 1];
+    memset(small, 'x', sizeof(small));
+    CN_CHECK(os_dir_next(fresh, true, small, sizeof(small), &is_dir) == CN_ERR_ARGUMENT && small[0] == 'x');
+    CN_CHECK(list(fresh, long_name, &is_dir) == MANY + 1);
+    os_dir_close(fresh);
+    CN_CHECK(DeleteFileW(wide));
+    os_test_join(path, root, "crowd\\f0");
+    CN_CHECK(SetFileAttributesA(path, FILE_ATTRIBUTE_READONLY));
+    CN_CHECK(os_dir_remove(crowd, "f0") == CN_OK);
+    // A file another handle keeps open, sharing deletion, loses its name at once.
+    os_test_join(path, root, "crowd\\f1");
+    keeper = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                         OPEN_EXISTING, 0, nullptr);
+    CN_CHECK(keeper != INVALID_HANDLE_VALUE);
+    os_file_id gone;
+    CN_CHECK(os_dir_remove(crowd, "f1") == CN_OK && os_dir_entry_identity(crowd, "f1", &gone) == CN_ERR_NOT_FOUND);
+    CloseHandle(keeper);
+    for (uint32_t i = 2; i < MANY; i++) {
+        snprintf(name, sizeof(name), "f%u", i);
+        CN_CHECK(os_dir_remove(crowd, name) == CN_OK);
+    }
+    CN_CHECK(os_dir_remove(crowd, long_name) == CN_OK);
+    os_dir_close(crowd);
+    CN_CHECK(os_dir_remove(temp, "crowd") == CN_OK);
 
     // A held directory and a non-empty one stay; a link goes without its target, and no open follows it.
     CN_CHECK(os_dir_remove(temp, "cn-00ff-1") == CN_ERR_LOCKED);
@@ -142,6 +240,8 @@ CN_TEST(u_os_temp_dirs)
                                  SYMBOLIC_LINK_FLAG_DIRECTORY | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE));
     CN_CHECK(os_dir_open_dir(temp, "link", &again) == CN_ERR_FILE_ACCESS_DENIED && again == nullptr);
     CN_CHECK(os_dir_remove(temp, "link") == CN_OK);
+    os_file_id kept;
+    CN_CHECK(os_dir_entry_identity(private_dir, "owner", &kept) == CN_OK);
     os_dir_close(private_dir);
     CN_CHECK(os_dir_remove(temp, "cn-00ff-1") == CN_ERR_BUSY);
     CN_CHECK(os_dir_open_dir(temp, "cn-00ff-1", &private_dir) == CN_OK);

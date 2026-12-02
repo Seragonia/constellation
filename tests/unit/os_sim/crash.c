@@ -69,6 +69,26 @@ CN_TEST(f_os_sim_crash_data)
         CN_CHECK(put("T:\\t.db", false, 0, 0, true) && put("C:\\u.db", false, 0, 0, true));
     }
     CN_CHECK(torn);
+
+    // A shrink is durable only once synced: until then a crash may bring back the old size and bytes.
+    CN_CHECK(put("C:\\s.db", true, 0, 0x5A, true) && put("C:\\s.db", false, 4096, 0x5A, true));
+    os_file *cut = sim_test_open("C:\\s.db", false);
+    CN_CHECK(cut != nullptr && os_file_resize(cut, 100) == CN_OK && os_file_resize(cut, 8192) == CN_OK);
+    CN_CHECK(sectors_equal("C:\\s.db", 0, &size) == 15 && size == 8192);
+    os_sim_crash(OS_SIM_CRASH_LOSE, 0);
+    os_file_close(cut);
+    CN_CHECK(sectors_equal("C:\\s.db", 0x5A, &size) == 16 && size == 8192);
+    cut = sim_test_open("C:\\s.db", false);
+    CN_CHECK(cut != nullptr && os_file_resize(cut, 4096) == CN_OK && os_file_sync(cut) == CN_OK);
+    CN_CHECK(os_file_resize(cut, 512) == CN_OK);
+    os_sim_crash(OS_SIM_CRASH_LOSE, 0);
+    os_file_close(cut);
+    CN_CHECK(sectors_equal("C:\\s.db", 0x5A, &size) == 8 && size == 4096);
+    cut = sim_test_open("C:\\s.db", false);
+    CN_CHECK(cut != nullptr && os_file_resize(cut, 0) == CN_OK);
+    os_sim_crash(OS_SIM_CRASH_KEEP, 0);
+    os_file_close(cut);
+    CN_CHECK(sectors_equal("C:\\s.db", 0x5A, &size) == 0 && size == 0);
 }
 
 CN_TEST(f_os_sim_crash_names)
@@ -88,7 +108,20 @@ CN_TEST(f_os_sim_crash_names)
     os_dir_close(root);
     CN_CHECK(os_path_identity("C:\\never.db", &id) == CN_ERR_NOT_FOUND);
     CN_CHECK(sectors_equal("C:\\synced.db", 2, &size) == 8);
-    CN_CHECK(os_path_identity("C:\\stage", &id) == CN_OK && os_path_identity("C:\\final", &id) == CN_ERR_NOT_FOUND);
+    CN_CHECK(os_path_identity("C:\\final", &id) == CN_OK && os_path_identity("C:\\stage", &id) == CN_ERR_NOT_FOUND);
+
+    // A removal is durable only once its directory is flushed, here by a sync of another file in it.
+    CN_CHECK(put("C:\\gone.db", true, 0, 5, true));
+    CN_CHECK(os_dir_open("C:\\", &root, nullptr) == CN_OK && os_dir_remove(root, "gone.db") == CN_OK);
+    CN_CHECK(os_path_identity("C:\\gone.db", &id) == CN_ERR_NOT_FOUND);
+    os_sim_crash(OS_SIM_CRASH_LOSE, 0);
+    os_dir_close(root);
+    CN_CHECK(sectors_equal("C:\\gone.db", 5, &size) == 8);
+    CN_CHECK(os_dir_open("C:\\", &root, nullptr) == CN_OK && os_dir_remove(root, "gone.db") == CN_OK);
+    CN_CHECK(put("C:\\synced.db", false, 0, 2, true));
+    os_sim_crash(OS_SIM_CRASH_LOSE, 0);
+    os_dir_close(root);
+    CN_CHECK(os_path_identity("C:\\gone.db", &id) == CN_ERR_NOT_FOUND);
 
     // A write still in flight at a crash fails, and under KEEP it reached the disk.
     uint8_t *slab = sim_test_slab();

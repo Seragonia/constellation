@@ -35,6 +35,29 @@ static bool symlink_to(const char *link, const char *target, bool directory)
     return CreateSymbolicLinkA(link, target, flags) != 0;
 }
 
+/* Makes a new directory dir a mount point (a junction) to the NT name target. */
+static bool mount_point(const char *dir, const wchar_t *target)
+{
+    alignas(8) static uint8_t buffer[1024];
+    memset(buffer, 0, sizeof(buffer));
+    uint16_t bytes = (uint16_t)(wcslen(target) * sizeof(wchar_t));
+    uint32_t tag = IO_REPARSE_TAG_MOUNT_POINT;
+    uint16_t data_len = (uint16_t)(8 + bytes + 4); // four name fields, the name, two empty terminators
+    uint16_t fields[4] = {0, bytes, (uint16_t)(bytes + 2), 0};
+    memcpy(buffer, &tag, sizeof(tag));
+    memcpy(buffer + 4, &data_len, sizeof(data_len));
+    memcpy(buffer + 8, fields, sizeof(fields));
+    memcpy(buffer + 16, target, bytes + sizeof(wchar_t)); // with the terminator
+    if (!CreateDirectoryA(dir, nullptr)) return false;
+    HANDLE handle = CreateFileA(dir, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    DWORD got = 0;
+    bool set = DeviceIoControl(handle, FSCTL_SET_REPARSE_POINT, buffer, 8u + data_len, nullptr, 0, &got, nullptr);
+    CloseHandle(handle);
+    return set;
+}
+
 CN_TEST(u_os_identity_alias)
 {
     char dir[OS_TEST_PATH], path[OS_TEST_PATH], alias[OS_TEST_PATH], text[OS_TEST_PATH];
@@ -61,6 +84,15 @@ CN_TEST(u_os_identity_alias)
     CN_CHECK(symlink_to(alias, path, false) && identity_is(alias, &id));
     os_test_join(alias, dir, "relative.db");
     CN_CHECK(symlink_to(alias, "identity_target_long_name.db", false) && identity_is(alias, &id));
+    // A relative target that starts with a separator starts at the root of the link's volume.
+    os_test_join(alias, dir, "rooted.db");
+    CN_CHECK(symlink_to(alias, path + 2, false) && identity_is(alias, &id));
+    // An alternate data stream shares the file's identity but not its lock, so no path may name one.
+    snprintf(alias, sizeof(alias), "%s:log", path);
+    os_file *stream = nullptr;
+    CN_CHECK(os_file_open(alias, OS_READ | OS_WRITE | OS_CREATE_NEW, &stream, nullptr) == CN_ERR_ARGUMENT);
+    CN_CHECK(os_path_identity(alias, &id) == CN_ERR_ARGUMENT && stream == nullptr);
+    CN_CHECK(os_file_identity(file, &id) == CN_OK);
     CN_CHECK(GetShortPathNameA(path, alias, OS_TEST_PATH) > 0 && identity_is(alias, &id));
 
     // The canonical name is the final path, also through a link.
@@ -83,6 +115,7 @@ CN_TEST(u_os_identity_alias)
     CN_CHECK(!identity_is(alias, &id));
     os_test_join(alias, dir, "absent.db");
     CN_CHECK(os_path_identity(alias, &id) == CN_ERR_NOT_FOUND);
+
     os_test_remove(dir);
 }
 
@@ -126,18 +159,46 @@ CN_TEST(u_os_not_local)
     CN_CHECK(os_dir_open(link, &dir_handle, nullptr) == CN_OK);
     os_dir_close(dir_handle);
 
-    // A link to a share is refused at the link, without contacting the share.
+    // A link to a share is refused at the link: the walk makes exactly the calls that reading the link takes, and
+    // none toward the share.
     os_test_join(link, dir, "remote");
     CN_CHECK(symlink_to(link, "\\\\192.0.2.1\\share", true));
     os_test_join(path, link, "x.db");
-    uint64_t start = os_now_monotonic_ns();
+    // A local directory as deep as the link costs the same walk plus one identity query, where the refused walk
+    // reads the link instead.
+    uint64_t before = os_test_calls(OS_CALL_OTHER);
+    CN_CHECK(os_path_identity(inner, &id) == CN_OK);
+    uint64_t local = os_test_calls(OS_CALL_OTHER) - before;
+    before = os_test_calls(OS_CALL_OTHER);
     CN_CHECK(os_path_identity(path, &id) == CN_ERR_NOT_LOCAL);
-    CN_CHECK(os_now_monotonic_ns() - start < 1000000000ull);
+    CN_CHECK(os_test_calls(OS_CALL_OTHER) - before == local);
 
-    // A chain longer than 40 links ends the walk.
+    // Mount points to a drive root and to a volume name, also as the last component, reach that root.
+    char root[4] = {dir[0], ':', '\\', 0};
+    os_file_id root_id;
+    CN_CHECK(os_path_identity(root, &root_id) == CN_OK);
+    static wchar_t nt_name[OS_TEST_PATH];
+    wcscpy(nt_name, L"\\??\\");
+    nt_name[4] = (wchar_t)dir[0];
+    wcscpy(nt_name + 5, L":\\");
+    os_test_join(link, dir, "drive_root");
+    CN_CHECK(mount_point(link, nt_name) && identity_is(link, &root_id));
+    CN_CHECK(os_dir_open(link, &dir_handle, nullptr) == CN_OK);
+    char text[OS_TEST_PATH];
+    CN_CHECK(os_dir_canonical(dir_handle, text, OS_TEST_PATH) == CN_OK && _stricmp(text, root) == 0);
+    os_dir_close(dir_handle);
+    wchar_t wide_root[4] = {(wchar_t)dir[0], L':', L'\\', 0};
+    CN_CHECK(GetVolumeNameForVolumeMountPointW(wide_root, nt_name, OS_TEST_PATH));
+    nt_name[1] = L'?'; // "\\?\Volume{...}\" as the NT name "\??\Volume{...}\"
+    os_test_join(link, dir, "volume");
+    CN_CHECK(mount_point(link, nt_name) && identity_is(link, &root_id));
+    snprintf(path, sizeof(path), "%s%s\\x.db", link, inner + 2);
+    CN_CHECK(identity_is(path, &target));
+
+    // A chain of 40 links is walked; one more ends the walk.
     char previous[OS_TEST_PATH];
     os_test_join(previous, inner, "x.db");
-    for (uint32_t i = 0; i < 42; i++) {
+    for (uint32_t i = 0; i <= 40; i++) {
         snprintf(link, sizeof(link), "%s\\chain%u.db", dir, i);
         CN_CHECK(symlink_to(link, previous, false));
         snprintf(previous, sizeof(previous), "%s", link);

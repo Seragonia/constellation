@@ -73,11 +73,20 @@ void os_sim_node_free(uint32_t node)
     entry->kind = OS_SIM_FREE;
 }
 
+/* A flush of dir writes its removals too. */
+static void os_sim_flush_removals(uint32_t dir)
+{
+    for (uint32_t i = 0; i < OS_SIM_NODES; i++)
+        if (os_sim.nodes[i].kind != OS_SIM_FREE && os_sim.nodes[i].removed && os_sim.nodes[i].durable_parent == dir)
+            os_sim_node_free(i);
+}
+
 void os_sim_make_durable(uint32_t node)
 {
     for (uint32_t ancestor = node; ancestor != OS_SIM_NONE && !os_sim_is_root(ancestor);
          ancestor = os_sim.nodes[ancestor].parent) {
         struct os_sim_node *entry = &os_sim.nodes[ancestor];
+        os_sim_flush_removals(entry->parent);
         entry->name_durable = true;
         entry->durable_parent = entry->parent;
         memcpy(entry->durable_name, entry->name, OS_SIM_NAME);
@@ -311,8 +320,9 @@ void os_sim_crash_names(uint32_t policy, uint64_t choice)
         struct os_sim_node *node = &os_sim.nodes[i];
         node->doomed = false;
         if (node->kind == OS_SIM_FREE || os_sim_is_root(i)) continue;
-        // A removed file that was still open dies with its handles.
-        node->doomed = node->parent == OS_SIM_NONE;
+        // A file replaced while open dies with its handles; a removal not yet flushed may come back.
+        node->doomed = node->parent == OS_SIM_NONE && (!node->removed || os_sim_name_kept(node, policy, choice));
+        node->removed = false;
         if (node->doomed || node->name_durable || os_sim_name_kept(node, policy, choice)) continue;
         node->doomed = node->durable_parent == OS_SIM_NONE;
         // A rename that did not reach the disk goes back, unless a later durable name took the old place.
@@ -323,6 +333,7 @@ void os_sim_crash_names(uint32_t policy, uint64_t choice)
             node->parent = node->durable_parent;
             memcpy(node->name, node->durable_name, OS_SIM_NAME);
         }
+        node->doomed = node->doomed || node->parent == OS_SIM_NONE; // a removed name another entry took since
     }
     for (uint32_t i = 0; i < OS_SIM_NODES; i++) {
         struct os_sim_node *node = &os_sim.nodes[i];

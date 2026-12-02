@@ -5,6 +5,7 @@ struct os_state os_state = {
     .port_once = INIT_ONCE_STATIC_INIT,
     .term_once = INIT_ONCE_STATIC_INIT,
     .paths = {{.lock = SRWLOCK_INIT}, {.lock = SRWLOCK_INIT}},
+    .refused_lock = SRWLOCK_INIT,
 };
 thread_local struct os_thread_local os_tls;
 

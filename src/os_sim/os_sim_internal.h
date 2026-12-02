@@ -57,6 +57,7 @@ struct os_sim_node {
     bool temp;
     bool name_durable;
     bool doomed;
+    bool removed; /* gone from its directory, back at a crash until that directory is flushed */
     char name[OS_SIM_NAME];
     char durable_name[OS_SIM_NAME];
     char target[OS_SIM_NAME];
@@ -128,6 +129,9 @@ struct os_sim_state {
     uint64_t clock_ns;
     uint64_t trace_hash;
     uint64_t trace_count;
+    uint64_t step_budget;
+    uint32_t stall_ms;
+    _Atomic uint64_t heartbeat; /* os calls so far, read by waiting threads without the baton */
     uint64_t wait_seq;
     uint64_t write_seq;
     uint64_t next_ident;
@@ -150,6 +154,7 @@ struct os_sim_state {
     uint32_t dir_cursor[OS_SIM_DIRS_MAX];
     uint32_t inflight_count, wake_tokens;
     os_io *inflight[OS_SIM_INFLIGHT];
+    os_io *refused; /* requests the port could not take, chained through os_private */
     struct os_sim_reservation reservations[OS_SIM_RESERVATIONS];
     const uint8_t *std_in;
     uint32_t std_in_len, std_in_pos;
@@ -172,6 +177,8 @@ const struct os_sim_fault_slot *os_sim_fault_take(uint32_t call_class);
 /* The status a fault makes the call return: CN_OK for none and for faults the caller applies itself. */
 cn_status os_sim_fault_status(const struct os_sim_fault_slot *fault);
 cn_status os_sim_error(struct base_error *error, cn_status code, const char *utf8_path);
+/* Writes message to standard error and traps. */
+[[noreturn]] void os_sim_trap(const char *message);
 
 /* Scheduler: only the baton holder touches the state. */
 void os_sim_preempt(void);
@@ -194,6 +201,7 @@ uint32_t os_sim_child(uint32_t dir, const char *name, size_t len);
 cn_status os_sim_node_create(uint8_t kind, uint32_t parent, uint32_t volume, const char *name, uint32_t *out);
 void os_sim_node_free(uint32_t node);
 bool os_sim_is_root(uint32_t node);
+/* Makes node's name and its ancestors' names durable, with the removals in each directory flushed on the way. */
 void os_sim_make_durable(uint32_t node);
 void os_sim_identity(uint32_t node, os_file_id *out);
 cn_status os_sim_canonical(uint32_t node, char *out, uint32_t cap);
@@ -205,7 +213,7 @@ void os_sim_crash_names(uint32_t policy, uint64_t choice);
 cn_status os_sim_file_place(struct os_sim_found *found, uint32_t flags, bool create);
 cn_status os_sim_file_adopt(uint32_t node, uint32_t flags, bool renamable, os_file **out);
 [[nodiscard]] cn_status os_sim_file_write(uint32_t node, uint64_t offset, const void *src, uint32_t len);
-void os_sim_file_resized(uint32_t node, uint64_t new_size);
+[[nodiscard]] cn_status os_sim_file_resized(uint32_t node, uint64_t new_size);
 
 /* Sector store: every version of every written 512-byte sector, durable or not. */
 enum os_sim_settle : uint8_t { OS_SIM_SETTLE_ALL, OS_SIM_SETTLE_SOME, OS_SIM_SETTLE_DROP };
@@ -215,6 +223,10 @@ void os_sim_store_reset(void);
 void os_sim_store_read(uint32_t node, uint64_t offset, uint8_t *dst, uint32_t len);
 void os_sim_store_sync(uint32_t node, uint8_t settle);
 void os_sim_store_truncate(uint32_t node, uint64_t size);
+/* An unsynced shrink: sectors past size read as zeros, while their durable versions stay for a crash to bring back. */
+[[nodiscard]] cn_status os_sim_store_shrink(uint32_t node, uint64_t size);
+/* After a crash chose the file's size and whether its unsynced shrinks stay: what they hid goes or comes back. */
+void os_sim_store_settle(uint32_t node, uint64_t size, bool shrinks_kept);
 void os_sim_store_crash(uint32_t policy, uint64_t choice);
 
 /* Address space for the store, outside the simulated process memory. */

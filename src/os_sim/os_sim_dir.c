@@ -103,7 +103,7 @@ cn_status os_dir_publish(const os_dir *dir, os_file *staged, const char *final_n
     if (file->volume != os_sim.nodes[dir->node].volume) return CN_ERR_IO;
     file->parent = dir->node;
     memcpy(file->name, found.leaf, OS_SIM_NAME);
-    file->name_durable = false;
+    os_sim_make_durable(staged->node);
     return CN_OK;
 }
 
@@ -170,8 +170,14 @@ cn_status os_dir_remove(const os_dir *dir, const char *name)
     if (os_sim.nodes[found.node].handles != 0) return CN_ERR_LOCKED;
     for (uint32_t i = 0; i < OS_SIM_NODES; i++)
         if (os_sim.nodes[i].kind != OS_SIM_FREE && os_sim.nodes[i].parent == found.node) return CN_ERR_BUSY;
-    // shortcut: a removal is durable at once, as no os call could make it durable; add pending removals if needed
-    os_sim_node_free(found.node);
+    struct os_sim_node *entry = &os_sim.nodes[found.node];
+    if (entry->durable_parent == OS_SIM_NONE) {
+        os_sim_node_free(found.node); // never on disk, so no crash can bring it back
+        return CN_OK;
+    }
+    entry->parent = OS_SIM_NONE;
+    entry->removed = true;
+    entry->name_durable = false;
     return CN_OK;
 }
 

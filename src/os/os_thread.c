@@ -14,7 +14,7 @@ static_assert(sizeof(struct os_mutex_state) + 7 <= sizeof(os_mutex));
 // cppcheck-suppress constParameterCallback ; the lock is written through the result
 static struct os_mutex_state *os_mutex_state(os_mutex *mutex)
 {
-    return (struct os_mutex_state *)(mutex->b + ((8 - (uintptr_t)mutex->b % 8) % 8));
+    return (struct os_mutex_state *)(mutex->bytes + ((8 - (uintptr_t)mutex->bytes % 8) % 8));
 }
 
 static DWORD WINAPI os_thread_main(void *param)

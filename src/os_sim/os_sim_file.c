@@ -138,16 +138,13 @@ static bool os_sim_room(uint64_t growth)
     return !ckd_add(&used, os_sim.disk_used, growth) && used <= os_sim.disk_limit;
 }
 
-void os_sim_file_resized(uint32_t node, uint64_t new_size)
+cn_status os_sim_file_resized(uint32_t node, uint64_t new_size)
 {
     struct os_sim_node *entry = &os_sim.nodes[node];
-    if (new_size < entry->size) {
-        // shortcut: a shrink is durable at once; model it as a pending change if a test needs a crash to undo it
-        os_sim_store_truncate(node, new_size);
-        if (entry->durable_size > new_size) entry->durable_size = new_size;
-    }
+    if (new_size < entry->size) CN_TRY(os_sim_store_shrink(node, new_size));
     os_sim.disk_used = os_sim.disk_used - entry->size + new_size;
     entry->size = new_size;
+    return CN_OK;
 }
 
 cn_status os_file_resize(os_file *file, uint64_t new_size)
@@ -158,8 +155,7 @@ cn_status os_file_resize(os_file *file, uint64_t new_size)
     if (!file->writable) return CN_ERR_IO;
     uint64_t size = os_sim.nodes[file->node].size;
     if (new_size > size && !os_sim_room(new_size - size)) return CN_ERR_DISK_FULL;
-    os_sim_file_resized(file->node, new_size);
-    return CN_OK;
+    return os_sim_file_resized(file->node, new_size);
 }
 
 cn_status os_sim_file_write(uint32_t node, uint64_t offset, const void *src, uint32_t len)
@@ -174,11 +170,12 @@ cn_status os_sim_file_write(uint32_t node, uint64_t offset, const void *src, uin
         return CN_ERR_DISK_FULL;
     cn_status status = os_sim_store_write(node, offset, src, len, ++os_sim.write_seq);
     if (status != CN_OK) {
-        os_sim_store_truncate(node, entry->size);
+        // Taking back the pieces past the end needs no new space: the bytes there already read as zeros.
+        cn_status undone = os_sim_store_shrink(node, entry->size);
+        CN_ASSERT(undone == CN_OK);
         return status;
     }
-    if (growth != 0) os_sim_file_resized(node, end);
-    return CN_OK;
+    return growth == 0 ? CN_OK : os_sim_file_resized(node, end);
 }
 
 cn_status os_file_sync(os_file *file)
@@ -227,8 +224,12 @@ cn_status os_file_overwrite_ok(os_file *file, bool *safe)
 
 cn_status os_file_create_durable(os_file *file, const char *utf8_path, bool *verified)
 {
-    (void)utf8_path; // the name is made durable through the file's own sync, as on Windows
     *verified = false;
+    struct os_sim_found found = {0};
+    os_sim_step(OS_SIM_KIND_OTHER, file->node, false);
+    CN_TRY(os_sim_walk(utf8_path, true, &found));
+    if (found.node != file->node) return CN_ERR_ARGUMENT;
+    // As on Windows, the file's own sync makes its name durable.
     CN_TRY(os_file_sync(file));
     *verified = true; // the simulated file system keeps every synced name across a crash
     return CN_OK;

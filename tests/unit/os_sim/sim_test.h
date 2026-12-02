@@ -5,6 +5,9 @@
 #include "cn_test.h"
 #include "os_sim.h"
 
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
 enum { SIM_TEST_SLAB = 65536 };
 
 /* A committed 64 KiB buffer, released with os_mem_release(buf, SIM_TEST_SLAB). */
@@ -35,6 +38,35 @@ static inline os_file *sim_test_open(const char *path, bool create)
     os_file *file = nullptr;
     uint32_t flags = OS_READ | OS_WRITE | OS_DIRECT | (create ? OS_CREATE_NEW : 0);
     return os_file_open(path, flags, &file, nullptr) == CN_OK ? file : nullptr;
+}
+
+/* Runs this test binary on test id alone with CN_SIM_CHILD=mode; returns its exit code. */
+static inline uint32_t sim_test_child(const char *id, const char *mode)
+{
+    char exe[MAX_PATH], line[MAX_PATH + 64];
+    GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    snprintf(line, sizeof(line), "\"%s\" %s", exe, id);
+    SetEnvironmentVariableA("CN_SIM_CHILD", mode);
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX); // a trapping child opens no dialog
+    STARTUPINFOA startup = {.cb = sizeof(startup)};
+    PROCESS_INFORMATION child = {0};
+    DWORD code = UINT32_MAX;
+    if (CreateProcessA(exe, line, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &child)) {
+        WaitForSingleObject(child.hProcess, INFINITE);
+        GetExitCodeProcess(child.hProcess, &code);
+        CloseHandle(child.hProcess);
+        CloseHandle(child.hThread);
+    }
+    SetEnvironmentVariableA("CN_SIM_CHILD", nullptr);
+    return code;
+}
+
+/* The child mode of this process, or "" in a normal run. */
+static inline const char *sim_test_mode(void)
+{
+    static char mode[32];
+    if (GetEnvironmentVariableA("CN_SIM_CHILD", mode, sizeof(mode)) == 0) mode[0] = 0;
+    return mode;
 }
 
 /* Whether every byte of buf[0, len) equals value. */

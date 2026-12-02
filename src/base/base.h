@@ -128,14 +128,17 @@ typedef struct cn_slice {
     uint64_t len;
 } cn_slice;
 
+/* read_at gets its own source, so a source copied by value stays whole: it never points at itself or at a caller's
+ * descriptor. */
 struct base_src {
     uint64_t len;
-    cn_status (*read_at)(void *ctx, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n);
+    cn_status (*read_at)(const struct base_src *src, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n);
     void *ctx;
 };
 
-/* Returns a source reading bytes->ptr[0, bytes->len). The source borrows bytes, which must outlive it; read_at sets
- * *n to min(cap, len - off), traps on off > len, and returns only CN_OK. Any thread. */
+/* Returns a source reading bytes->ptr[0, bytes->len). It copies the pointer and length, so the cn_slice itself may
+ * end at once; the bytes it points at must outlive the source. read_at sets *n to min(cap, len - off), traps on
+ * off > len, and returns only CN_OK. Any thread. */
 struct base_src base_src_slice(const cn_slice *bytes);
 
 /* Borrowed for the statement or task; the owners are the modules that made each object. */
