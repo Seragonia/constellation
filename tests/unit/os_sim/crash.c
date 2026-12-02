@@ -254,6 +254,15 @@ CN_TEST(f_os_sim_crash_names)
     uint32_t got = 0, bad = 0;
     while (bad < 4096 && os_file_read_at(file, bad, slab, 512, &got) == CN_OK) bad += 512;
     CN_CHECK(bad < 4096 && os_file_write_at(file, bad + 100, slab, 10) == CN_ERR_IO);
+    // A cut inside it fails the same way and changes nothing: the size and the sectors past the cut stay.
+    uint8_t past_bytes[512], again[512];
+    uint32_t past = bad + 512;
+    uint64_t size_before = 0, size_after = 0;
+    while (past < 8192 && os_file_read_at(file, past, past_bytes, 512, &got) != CN_OK) past += 512;
+    CN_CHECK(past < 8192 && os_file_size(file, &size_before) == CN_OK);
+    CN_CHECK(os_file_resize(file, bad + 100) == CN_ERR_IO);
+    CN_CHECK(os_file_size(file, &size_after) == CN_OK && size_after == size_before);
+    CN_CHECK(os_file_read_at(file, past, again, 512, &got) == CN_OK && memcmp(again, past_bytes, 512) == 0);
     CN_CHECK(os_file_write_at(file, bad, slab, 512) == CN_OK && os_file_read_at(file, bad, slab, 512, &got) == CN_OK);
     os_file_close(file);
     CN_CHECK(put("C:\\synced.db", false, 0, 6, true) && sectors_equal("C:\\synced.db", 6, &size) == 8);

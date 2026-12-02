@@ -328,6 +328,15 @@ cn_status os_sim_store_shrink(uint32_t node, uint64_t size)
 {
     uint64_t kept_sectors = (size + OS_SIM_SECTOR - 1) / OS_SIM_SECTOR;
     const struct os_sim_node *file = &os_sim.nodes[node];
+    // The cut leaves the tail sector's versions as they are, so its zeroing write is judged first: one that fails on
+    // an unreadable sector fails the shrink before anything past the cut changes.
+    uint32_t tail = (uint32_t)(size % OS_SIM_SECTOR);
+    uint32_t newest = tail == 0 ? OS_SIM_NONE : os_sim_newest(node, size / OS_SIM_SECTOR);
+    if (newest != OS_SIM_NONE && store.blocks[newest].hidden) newest = OS_SIM_NONE;
+    uint8_t *bytes = newest == OS_SIM_NONE ? nullptr : store.data + (uint64_t)newest * OS_SIM_SECTOR;
+    bool rewrite =
+        bytes != nullptr && !store.blocks[newest].pending && !os_sim_all_zero(bytes + tail, OS_SIM_SECTOR - tail);
+    if (rewrite && store.blocks[newest].unreadable) return CN_ERR_IO;
     // Unsynced versions past the cut go, in write order, so a sector's older versions are already passed.
     for (uint32_t block = file->pending_head; block != OS_SIM_NONE;) {
         uint32_t next = store.blocks[block].pend_next;
@@ -338,18 +347,17 @@ cn_status os_sim_store_shrink(uint32_t node, uint64_t size)
     }
     for (uint32_t block = file->blocks; block != OS_SIM_NONE; block = store.blocks[block].node_next)
         if (store.blocks[block].sector >= kept_sectors) store.blocks[block].hidden = true;
-    uint32_t tail = (uint32_t)(size % OS_SIM_SECTOR);
-    uint32_t newest = tail == 0 ? OS_SIM_NONE : os_sim_newest(node, size / OS_SIM_SECTOR);
-    if (newest == OS_SIM_NONE || store.blocks[newest].hidden) return CN_OK;
+    if (bytes == nullptr) return CN_OK;
     if (store.blocks[newest].pending) {
-        memset(store.data + (uint64_t)newest * OS_SIM_SECTOR + tail, 0, OS_SIM_SECTOR - tail);
+        memset(bytes + tail, 0, OS_SIM_SECTOR - tail);
         return CN_OK;
     }
     // The durable tail stays for a crash; a zeroed copy above it is what the file now holds.
     static const uint8_t zeros[OS_SIM_SECTOR];
-    const uint8_t *bytes = store.data + (uint64_t)newest * OS_SIM_SECTOR;
-    if (os_sim_all_zero(bytes + tail, OS_SIM_SECTOR - tail)) return CN_OK;
-    return os_sim_store_write(node, size, zeros, OS_SIM_SECTOR - tail, ++os_sim.write_seq);
+    if (!rewrite) return CN_OK;
+    cn_status written = os_sim_store_write(node, size, zeros, OS_SIM_SECTOR - tail, ++os_sim.write_seq);
+    CN_ASSERT(written == CN_OK);
+    return CN_OK;
 }
 
 void os_sim_store_settle(uint32_t node, uint64_t size, bool shrinks_kept)
