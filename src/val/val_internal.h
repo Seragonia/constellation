@@ -50,8 +50,21 @@ void val_walk_init(struct val_walk *walk, const val_ref *v);
 /* Reads one value at the cursor; a nested one may not be a large-value reference, unbound or a MERGE_SUM pair. */
 [[nodiscard]] bool val_value_read(base_cursor *cur, bool nested, val_ref *out);
 
-/* The Cypher rank byte of a tag, 0 for a type that mode does not order. */
-uint8_t val_cypher_rank(uint8_t tag);
+/* The rank byte of a tag in a mode, 0 for a type the mode does not order or a mode that does not exist. */
+uint8_t val_rank(uint8_t mode, uint8_t tag);
+
+/* An RDF literal's parts, borrowed from its decoded body. */
+struct val_literal {
+    cn_slice lexical;
+    cn_slice language;
+    uint64_t datatype;
+    uint8_t direction;
+};
+
+void val_literal_of(cn_slice body, struct val_literal *literal);
+
+/* Days in a month of the proleptic Gregorian calendar. */
+uint32_t val_month_days(int64_t year, uint32_t month);
 
 /* Temporal fixed bodies hold values inside the year range; durations keep nanoseconds in [0, 10^9). */
 [[nodiscard]] bool val_temporal_valid(uint8_t tag, const uint8_t *fixed);
@@ -76,6 +89,29 @@ struct val_num {
 [[nodiscard]] bool val_num_from_ref(const val_ref *v, struct val_num *num);
 /* The duration's approximate length in nanoseconds: months of 30.436875 days, days of 24 hours. */
 void val_num_from_duration(const uint8_t *fixed, struct val_num *num);
+
+/* A duration as SQL intervals and XPath durations see it: months, and an exact day-time length in nanoseconds with
+ * days of 24 hours. order_class sorts negative year-month, negative day-time, zero, positive year-month, positive
+ * day-time, then durations with both parts. */
+enum : uint8_t {
+    VAL_INTERVAL_NEGATIVE_MONTHS = 1,
+    VAL_INTERVAL_NEGATIVE_DAYTIME,
+    VAL_INTERVAL_ZERO,
+    VAL_INTERVAL_POSITIVE_MONTHS,
+    VAL_INTERVAL_POSITIVE_DAYTIME,
+    VAL_INTERVAL_MIXED,
+};
+struct val_interval {
+    int64_t months;
+    uint8_t order_class;
+    struct val_num daytime;
+};
+
+void val_interval_of(const uint8_t *fixed, struct val_interval *interval);
+/* The sign of memcmp of the two intervals' keys. */
+int val_interval_compare(const struct val_interval *left, const struct val_interval *right);
+/* A float -0.0. */
+bool val_negative_zero(const val_ref *value);
 /* The sign of memcmp of the two numbers' keys. */
 int val_num_compare(const struct val_num *left, const struct val_num *right);
 

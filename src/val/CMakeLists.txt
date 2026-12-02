@@ -1,4 +1,4 @@
-add_library(val STATIC val_cmp.c val_decimal.c val_decode.c val_key.c val_num.c val_temporal.c val_walk.c)
+add_library(val STATIC val_cmp.c val_decimal.c val_decode.c val_float.c val_key.c val_num.c val_temporal.c val_tz.c val_walk.c)
 target_include_directories(val PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(val PUBLIC base fmt)
 cn_trap_ubsan(val)

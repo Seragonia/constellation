@@ -94,7 +94,8 @@ static const char *args_read(const char *text, int64_t *args, uint32_t max, uint
     return nullptr;
 }
 
-static const char *string_read(const char *text, struct writer *writer)
+/* 'text' with \0 for a zero byte, as a string, or as bytes or an IRI after a b or i prefix. */
+static const char *quoted_read(const char *text, struct writer *writer, uint8_t tag)
 {
     uint8_t content[1024];
     uint32_t len = 0;
@@ -107,7 +108,7 @@ static const char *string_read(const char *text, struct writer *writer)
         }
     }
     if (*text != '\'') return nullptr;
-    put_byte(writer, FMT_TAG_STRING);
+    put_byte(writer, tag);
     put_leb(writer, len);
     put(writer, content, len);
     return text + 1;
@@ -143,6 +144,33 @@ static const char *decimal_read(const char *text, struct writer *writer)
     return text + span;
 }
 
+/* L('lexical', datatype, 'language', direction): an RDF literal. */
+static const char *literal_read(const char *text, struct writer *writer)
+{
+    uint8_t parts[2][256];
+    uint32_t lens[2] = {0, 0};
+    int64_t numbers[2] = {0, 0};
+    text += 2;
+    for (uint32_t part = 0; part < 2; part++) {
+        struct writer scratch = {parts[part], sizeof parts[part], 0, true};
+        text = quoted_read(skip_space(text), &scratch, FMT_TAG_STRING);
+        if (text == nullptr || !scratch.ok) return nullptr;
+        lens[part] = scratch.len;
+        char *end = nullptr;
+        text = skip_space(text);
+        if (*text++ != ',') return nullptr;
+        numbers[part] = strtoll(skip_space(text), &end, 10);
+        text = skip_space(end);
+        if (*text++ != (part == 0 ? ',' : ')')) return nullptr;
+    }
+    put_byte(writer, FMT_TAG_RDF_LITERAL);
+    put(writer, parts[0] + 1, lens[0] - 1);
+    put_le(writer, (uint64_t)numbers[0], 8);
+    put(writer, parts[1] + 1, lens[1] - 1);
+    put_byte(writer, (uint8_t)numbers[1]);
+    return text;
+}
+
 struct fixed_kind {
     const char *name;
     uint8_t tag;
@@ -158,6 +186,8 @@ static const struct fixed_kind fixed_kinds[] = {
     {"dt", FMT_TAG_DATETIME, {8, 4, 4, 2}},
     {"dur", FMT_TAG_DURATION, {8, 8, 8, 4}},
     {"t", FMT_TAG_TIME, {8, 4}},
+    {"U", FMT_TAG_UUID, {8, 8}},
+    {"bn", FMT_TAG_BLANK_NODE, {8}},
 };
 
 /* A fixed-size value; inside a path a node or relationship goes without its tag, a relationship with its direction. */
@@ -189,6 +219,7 @@ static const char *scalar_read(const char *text, struct writer *writer, bool in_
     } words[] = {{"null", FMT_TAG_NULL, 0},
                  {"true", FMT_TAG_TRUE, 0},
                  {"false", FMT_TAG_FALSE, 0},
+                 {"unbound", FMT_TAG_UNBOUND, 0},
                  {"NaN", FMT_TAG_FLOAT, (double)NAN},
                  {"-Inf", FMT_TAG_FLOAT, -(double)INFINITY},
                  {"Inf", FMT_TAG_FLOAT, (double)INFINITY}};
@@ -202,7 +233,10 @@ static const char *scalar_read(const char *text, struct writer *writer, bool in_
         }
         return text + strlen(words[i].word);
     }
-    if (*text == '\'') return string_read(text, writer);
+    if (*text == '\'') return quoted_read(text, writer, FMT_TAG_STRING);
+    if ((*text == 'b' || *text == 'i') && text[1] == '\'')
+        return quoted_read(text + 1, writer, *text == 'b' ? FMT_TAG_BYTES : FMT_TAG_IRI);
+    if (starts(text, "L(")) return literal_read(text, writer);
     if (*text == 'd' && text[1] != 'a' && text[1] != 't' && text[1] != 'u') return decimal_read(text + 1, writer);
     if ((*text >= '0' && *text <= '9') || *text == '-' || *text == '+') return number_read(text, writer);
     return fixed_read(text, writer, in_path);
@@ -323,8 +357,13 @@ val_ref lit(const char *text)
 
 uint32_t lit_key(const val_ref *value, uint8_t *key, uint32_t cap)
 {
+    return lit_key_in(VAL_CMP_CYPHER, value, key, cap);
+}
+
+uint32_t lit_key_in(uint8_t mode, const val_ref *value, uint8_t *key, uint32_t cap)
+{
     struct test_sink sink = test_sink_of(key, cap);
-    cn_status status = val_key(value, VAL_CMP_CYPHER, &sink.sink);
+    cn_status status = val_key(value, mode, &sink.sink);
     CN_ASSERT(status == CN_OK);
     return sink.len;
 }

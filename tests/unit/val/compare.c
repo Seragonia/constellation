@@ -269,8 +269,440 @@ static void refusals(int *failed)
     CN_CHECK(val_dec_mul(&short_value, &short_value, &refusing) == CN_ERR_MEMORY_LIMIT);
 }
 
+struct mode_case {
+    const char *left;
+    const char *right;
+    int8_t eq;
+    uint8_t rel;
+};
+
+/* eq and rel of a mode; the key order agrees with the order, swapped sides agree. */
+static bool mode_case_holds(uint8_t mode, const struct mode_case *test_case)
+{
+    static uint8_t left_key[LIT_BYTES];
+    static uint8_t right_key[LIT_BYTES];
+    val_ref first = lit(test_case->left);
+    val_ref second = lit(test_case->right);
+    int8_t tri = 2;
+    int8_t back_tri = 2;
+    int8_t ord = 0;
+    int8_t back = 0;
+    uint8_t rel = 0;
+    uint8_t back_rel = 0;
+    bool ok = val_equal(&first, &second, mode, &ctx, &tri) == CN_OK &&
+              val_equal(&second, &first, mode, &ctx, &back_tri) == CN_OK &&
+              val_compare(&first, &second, mode, &ctx, &ord, &rel) == CN_OK &&
+              val_compare(&second, &first, mode, &ctx, &back, &back_rel) == CN_OK;
+    uint32_t left_len = ok ? lit_key_in(mode, &first, left_key, sizeof left_key) : 0;
+    uint32_t right_len = ok ? lit_key_in(mode, &second, right_key, sizeof right_key) : 0;
+    static const uint8_t mirror[] = {VAL_REL_GT, VAL_REL_EQ, VAL_REL_LT, VAL_REL_UNORDERED, VAL_REL_NULL};
+    ok = ok && tri == test_case->eq && back_tri == tri && rel == test_case->rel && back_rel == mirror[rel] &&
+         back == -ord && lit_bytes_order(left_key, left_len, right_key, right_len) == ord;
+    if (!ok)
+        printf("  mode %u: %s vs %s: eq %d rel %u ord %d\n", mode, test_case->left, test_case->right, tri, rel, ord);
+    return ok;
+}
+
+/* The values are listed in the mode's total order; ties are equivalent. */
+static bool ordered_in(uint8_t mode, const char *const *texts, const int8_t *group, uint32_t n)
+{
+    static uint8_t left_key[LIT_BYTES];
+    static uint8_t right_key[LIT_BYTES];
+    for (uint32_t i = 0; i < n; i++) {
+        for (uint32_t j = 0; j < n; j++) {
+            val_ref first = lit(texts[i]);
+            val_ref second = lit(texts[j]);
+            int8_t ord = 0;
+            uint8_t rel = 0;
+            if (val_compare(&first, &second, mode, &ctx, &ord, &rel) != CN_OK) return false;
+            uint32_t left_len = lit_key_in(mode, &first, left_key, sizeof left_key);
+            uint32_t right_len = lit_key_in(mode, &second, right_key, sizeof right_key);
+            int want = (group[i] > group[j]) - (group[i] < group[j]);
+            if (ord != want || lit_bytes_order(left_key, left_len, right_key, right_len) != want) {
+                printf("  mode %u: %s vs %s: ord %d\n", mode, texts[i], texts[j], ord);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static cn_status status_in(uint8_t mode, const char *left, const char *right)
+{
+    static uint8_t key[LIT_BYTES];
+    val_ref first = lit(left);
+    val_ref second = lit(right);
+    int8_t tri = 0;
+    int8_t ord = 0;
+    uint8_t rel = 0;
+    struct test_sink sink = test_sink_of(key, sizeof key);
+    cn_status key_status = val_key(&first, mode, &sink.sink);
+    cn_status eq_status = val_equal(&first, &second, mode, &ctx, &tri);
+    cn_status cmp_status = val_compare(&first, &second, mode, &ctx, &ord, &rel);
+    if (eq_status != cmp_status) return CN_ERR_INTERNAL;
+    return eq_status != CN_OK ? eq_status : key_status;
+}
+
+enum : uint8_t { LT = VAL_REL_LT, EQ = VAL_REL_EQ, GT = VAL_REL_GT, UN = VAL_REL_UNORDERED, NL = VAL_REL_NULL };
+
+/* SQL: numbers by value with NaN equal to itself and above every number, intervals by class, other families refused. */
+static void sql_mode(int *failed)
+{
+    static const struct mode_case cases[] = {
+        {"1", "1.0", 1, EQ},
+        {"d1.00", "1", 1, EQ},
+        {"NaN", "NaN", 1, EQ},
+        {"NaN", "Inf", 0, GT},
+        {"null", "1", -1, NL},
+        {"null", "null", -1, NL},
+        {"'a'", "'b'", 0, LT},
+        {"b'a'", "b'a\\0'", 0, LT},
+        {"[1, null]", "[1, null]", -1, NL},
+        {"[1, 2]", "[1, 3]", 0, LT},
+        {"[1]", "[1, 0]", 0, LT},
+        {"t(3600000000000,3600)", "t(0,0)", 1, EQ},
+        {"dt(0,0,3600)", "dt(0,0,0)", 1, EQ},
+        {"dur(0,1,0,0)", "dur(0,0,86400,0)", 1, EQ},
+        {"dur(0,0,-1,0)", "dur(0,0,0,0)", 0, LT},
+        {"dur(12,0,0,0)", "dur(13,0,0,0)", 0, LT},
+        {"dur(-1,0,0,0)", "dur(0,0,0,0)", 0, LT},
+        {"N(1,1)", "N(1,1)", 1, NL},
+        {"N(1,1)", "N(1,2)", 0, NL},
+        {"false", "true", 0, LT},
+    };
+    for (uint32_t i = 0; i < sizeof cases / sizeof cases[0]; i++) CN_CHECK(mode_case_holds(VAL_CMP_SQL, &cases[i]));
+    static const char *const refused[][2] = {
+        {"1", "'1'"},
+        {"true", "1"},
+        {"date(0)", "ldt(0,0)"},
+        {"t(0,0)", "lt(0)"},
+        {"dur(1,0,0,0)", "dur(0,1,0,0)"},
+        {"dur(1,1,0,0)", "dur(1,1,0,0)"},
+        {"[1]", "['a']"},
+        {"{a: 1}", "{a: 1}"},
+        {"P(N(1,1))", "P(N(1,1))"},
+        {"U(1,2)", "U(1,2)"},
+    };
+    for (uint32_t i = 0; i < sizeof refused / sizeof refused[0]; i++)
+        CN_CHECK(status_in(VAL_CMP_SQL, refused[i][0], refused[i][1]) == CN_ERR_TYPE);
+    // Year-month and day-time intervals each sort around zero.
+    static const char *const months[] = {"dur(-2,0,0,0)", "dur(-1,0,0,0)", "dur(0,0,0,0)", "dur(1,0,0,0)"};
+    static const int8_t month_groups[] = {0, 1, 2, 3};
+    CN_CHECK(ordered_in(VAL_CMP_SQL, months, month_groups, 4));
+    static const char *const day_times[] = {"dur(0,-1,0,0)", "dur(0,0,-1,0)", "dur(0,0,0,0)",
+                                            "dur(0,0,1,0)",  "dur(0,1,0,0)",  "dur(0,0,86400,0)"};
+    static const int8_t day_time_groups[] = {0, 1, 2, 3, 4, 4};
+    CN_CHECK(ordered_in(VAL_CMP_SQL, day_times, day_time_groups, 6));
+}
+
+/* Gremlin: equality by value across number types, equivalence by type; null equal to null; NaN equal to nothing yet
+ * one group; collections and elements equal or not, never less or greater. */
+static void gremlin_mode(int *failed)
+{
+    static const struct mode_case cases[] = {
+        {"1", "1.0", 1, EQ},
+        {"1", "d1.00", 1, EQ},
+        {"d1.0", "d1.00", 1, EQ},
+        {"-0.0", "0.0", 1, EQ},
+        {"NaN", "NaN", 0, UN},
+        {"NaN", "1", 0, UN},
+        {"null", "null", 1, EQ},
+        {"null", "1", 0, NL},
+        {"'a'", "1", 0, NL},
+        {"'a'", "'b'", 0, LT},
+        {"[1, null]", "[1, null]", 1, NL},
+        {"[1]", "[2]", 0, NL},
+        {"{a: null}", "{a: null}", 1, NL},
+        {"N(1,1)", "N(1,1)", 1, NL},
+        {"N(1,1)", "N(1,2)", 0, NL},
+        {"U(1,2)", "U(1,3)", 0, LT},
+        {"b'a'", "b'b'", 0, NL},
+        {"date(0)", "date(1)", 0, LT},
+        {"date(0)", "ldt(0,0)", 0, NL},
+        {"dur(0,1,0,0)", "dur(0,2,0,0)", 0, NL},
+        {"P(N(1,1))", "P(N(1,1))", 1, NL},
+    };
+    for (uint32_t i = 0; i < sizeof cases / sizeof cases[0]; i++) CN_CHECK(mode_case_holds(VAL_CMP_GREMLIN, &cases[i]));
+    // TinkerPop's type order; equal numbers of other types are apart, an integer first.
+    static const char *const texts[] = {"null",      "false",        "true",    "1",      "1.0",    "d1.0",
+                                        "d1.00",     "NaN",          "date(0)", "lt(0)",  "t(0,0)", "ldt(0,0)",
+                                        "dt(0,0,0)", "dur(0,0,0,0)", "'a'",     "U(0,0)", "N(1,1)", "R(1,1,7,2,0)",
+                                        "P(N(1,1))", "[1]",          "{a: 1}",  "b'a'"};
+    static const int8_t groups[] = {0, 1, 2, 3, 4, 5, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+    CN_CHECK(ordered_in(VAL_CMP_GREMLIN, texts, groups, sizeof texts / sizeof texts[0]));
+    CN_CHECK(status_in(VAL_CMP_GREMLIN, "unbound", "1") == CN_ERR_TYPE);
+}
+
+/* SPARQL terms: one term per datatype and canonical value; blank nodes, IRIs and literals in ORDER BY's order. */
+static void sparql_term_mode(int *failed)
+{
+    static const struct mode_case cases[] = {
+        {"1", "d1", 0, LT},
+        {"d1.0", "d1.00", 1, EQ},
+        {"-0.0", "0.0", 0, LT},
+        {"NaN", "NaN", 1, EQ},
+        {"'a'", "L('a',5,'en',0)", 0, LT},
+        {"i'x'", "i'x'", 1, EQ},
+        {"bn(1)", "bn(2)", 0, LT},
+        {"unbound", "unbound", -1, NL},
+        {"unbound", "bn(1)", -1, NL},
+        {"dt(0,0,0)", "dt(0,0,3600)", 0, LT},
+        {"t(0,0)", "t(0,3600)", 0, LT},
+        {"dur(0,1,0,0)", "dur(0,0,86400,0)", 1, EQ},
+        {"L('a',5,'en',0)", "L('a',5,'en',1)", 0, LT},
+        {"L('a',5,'en',0)", "L('a',6,'en',0)", 0, LT},
+        {"L('a',5,'en',0)", "L('a',5,'fr',0)", 0, LT},
+    };
+    for (uint32_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
+        CN_CHECK(mode_case_holds(VAL_CMP_SPARQL_TERM, &cases[i]));
+    static const char *const texts[] = {"unbound", "bn(1)", "i'a'",    "false", "1",
+                                        "d1",      "1.0",   "date(0)", "'a'",   "L('a',1,'',0)"};
+    static const int8_t groups[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    CN_CHECK(ordered_in(VAL_CMP_SPARQL_TERM, texts, groups, sizeof texts / sizeof texts[0]));
+    static const char *const refused[] = {"null", "[1]", "{a: 1}", "N(1,1)", "U(1,2)", "b'a'"};
+    for (uint32_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
+        CN_CHECK(status_in(VAL_CMP_SPARQL_TERM, refused[i], "1") == CN_ERR_TYPE);
+        CN_CHECK(status_in(VAL_CMP_SPARQL_VALUE, refused[i], "1") == CN_ERR_TYPE);
+    }
+}
+
+/* SPARQL values: XPath's operators, RDFterm-equal for the rest, a zoned and a local time 14 hours apart at least. */
+static void sparql_value_mode(int *failed)
+{
+    static const struct mode_case cases[] = {
+        {"1", "d1.0", 1, EQ},
+        {"1", "1.0", 1, EQ},
+        {"NaN", "NaN", 0, UN},
+        {"'a'", "'a'", 1, EQ},
+        {"'a'", "'b'", 0, LT},
+        {"'a'", "1", -1, NL},
+        {"true", "1", -1, NL},
+        {"i'x'", "i'y'", 0, NL},
+        {"i'x'", "1", 0, NL},
+        {"bn(1)", "bn(1)", 1, NL},
+        {"L('chat',5,'en',0)", "L('chat',5,'en',0)", 1, NL},
+        {"L('chat',5,'en',0)", "L('chat',5,'fr',0)", -1, NL},
+        {"L('chat',5,'en',0)", "'chat'", -1, NL},
+        {"L('chat',5,'en',0)", "i'chat'", 0, NL},
+        {"unbound", "1", -1, NL},
+        {"unbound", "unbound", -1, NL},
+        {"dt(0,0,0)", "dt(0,0,3600)", 1, EQ},
+        {"dt(0,0,0)", "ldt(0,0)", -1, NL},
+        {"dt(-50400,0,0)", "ldt(0,0)", -1, NL},
+        {"dt(-50400,0,0)", "ldt(0,1)", 0, LT},
+        {"dt(-50401,0,0)", "ldt(0,0)", 0, LT},
+        {"ldt(0,0)", "dt(50401,0,0)", 0, LT},
+        {"dt(50400,1,0)", "ldt(0,0)", 0, GT},
+        {"t(0,0)", "lt(0)", -1, NL},
+        {"t(0,0)", "lt(50401000000000)", 0, LT},
+        {"t(0,0)", "lt(3600000000000)", -1, NL},
+        {"t(3600000000000,3600)", "t(0,0)", 1, EQ},
+        {"date(0)", "date(1)", 0, LT},
+        {"date(0)", "ldt(0,0)", -1, NL},
+        {"dur(0,1,0,0)", "dur(0,0,86400,0)", 1, EQ},
+        {"dur(1,0,0,0)", "dur(0,30,0,0)", 0, NL},
+        {"dur(1,0,0,0)", "dur(2,0,0,0)", 0, LT},
+        {"dur(0,1,0,0)", "dur(0,2,0,0)", 0, LT},
+        {"dur(1,1,0,0)", "dur(1,1,0,0)", 1, NL},
+        {"false", "true", 0, LT},
+    };
+    for (uint32_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
+        CN_CHECK(mode_case_holds(VAL_CMP_SPARQL_VALUE, &cases[i]));
+    // ORDER BY: unbound, blank nodes, IRIs, then literals.
+    static const char *const texts[] = {"unbound", "bn(1)",        "i'a'",    "false",        "1",
+                                        "d1.0",    "1.5",          "date(0)", "dt(0,0,0)",    "ldt(0,0)",
+                                        "lt(0)",   "dur(0,0,0,0)", "'a'",     "L('a',1,'',0)"};
+    static const int8_t groups[] = {0, 1, 2, 3, 4, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    CN_CHECK(ordered_in(VAL_CMP_SPARQL_VALUE, texts, groups, sizeof texts / sizeof texts[0]));
+}
+
+/* Random scalars of each mode: the key order is the order, swapped sides agree, a decided relation agrees with it. */
+static void modes_random(int *failed)
+{
+    static const char *const values[] = {
+        "null",
+        "true",
+        "false",
+        "0",
+        "1",
+        "-1",
+        "1.0",
+        "1.5",
+        "-0.0",
+        "NaN",
+        "Inf",
+        "-Inf",
+        "d1.00",
+        "d-2.5",
+        "'a'",
+        "'ab'",
+        "b'a'",
+        "i'a'",
+        "bn(3)",
+        "unbound",
+        "U(1,2)",
+        "L('a',5,'en',0)",
+        "L('a',5,'',0)",
+        "date(-1)",
+        "date(0)",
+        "lt(5)",
+        "t(0,3600)",
+        "t(3600000000000,7200)",
+        "ldt(-1,5)",
+        "ldt(3600,0)",
+        "dt(0,0,0)",
+        "dt(-3600,0,3600)",
+        "dt(60000,0,0)",
+        "dur(0,1,0,0)",
+        "dur(0,0,86400,0)",
+        "dur(1,0,0,0)",
+        "dur(-1,0,0,0)",
+        "dur(0,0,-1,500000000)",
+        "dur(1,1,0,0)",
+        "N(1,1)",
+        "R(1,1,7,2,0)",
+        "[1, null]",
+        "[1.0]",
+        "{a: 1}",
+        "P(N(1,1))",
+    };
+    enum { N_VALUES = sizeof values / sizeof values[0] };
+    static uint8_t left_key[LIT_BYTES];
+    static uint8_t right_key[LIT_BYTES];
+    for (uint8_t mode = VAL_CMP_SQL; mode <= VAL_CMP_SPARQL_VALUE; mode++) {
+        for (uint32_t i = 0; i < N_VALUES; i++) {
+            val_ref first = lit(values[i]);
+            struct test_sink sink = test_sink_of(left_key, sizeof left_key);
+            if (val_key(&first, mode, &sink.sink) != CN_OK) continue;
+            for (uint32_t j = 0; j < N_VALUES; j++) {
+                first = lit(values[i]);
+                val_ref second = lit(values[j]);
+                int8_t ord = 0;
+                int8_t back = 0;
+                int8_t tri = 0;
+                uint8_t rel = 0;
+                uint8_t back_rel = 0;
+                struct test_sink right_sink = test_sink_of(right_key, sizeof right_key);
+                if (val_key(&second, mode, &right_sink.sink) != CN_OK) continue;
+                cn_status status = val_compare(&first, &second, mode, &ctx, &ord, &rel);
+                if (status == CN_ERR_TYPE && mode == VAL_CMP_SQL) continue;
+                if (status != CN_OK) printf("  mode %u: %s vs %s: %d\n", mode, values[i], values[j], (int)status);
+                CN_CHECK(status == CN_OK && val_compare(&second, &first, mode, &ctx, &back, &back_rel) == CN_OK);
+                CN_CHECK(val_equal(&first, &second, mode, &ctx, &tri) == CN_OK);
+                int key_order = lit_bytes_order(left_key, sink.len, right_key, right_sink.len);
+                if (key_order != ord || back != -ord) printf("  mode %u: %s vs %s\n", mode, values[i], values[j]);
+                CN_CHECK(key_order == ord && back == -ord);
+                // Gremlin's equality crosses number types that its order keeps apart.
+                if (mode != VAL_CMP_GREMLIN) CN_CHECK((tri != 1 && rel != VAL_REL_EQ) || ord == 0);
+                CN_CHECK(rel != VAL_REL_LT || ord < 0);
+                CN_CHECK(rel != VAL_REL_GT || ord > 0);
+            }
+        }
+    }
+    static uint8_t key[16];
+    val_ref one = lit("1");
+    int8_t tri = 0;
+    struct test_sink sink = test_sink_of(key, sizeof key);
+    CN_CHECK(val_key(&one, 0, &sink.sink) == CN_ERR_ARGUMENT);
+    CN_CHECK(val_key(&one, VAL_CMP_SPARQL_VALUE + 1, &sink.sink) == CN_ERR_ARGUMENT);
+    CN_CHECK(val_equal(&one, &one, VAL_CMP_SPARQL_VALUE + 1, &ctx, &tri) == CN_ERR_ARGUMENT);
+}
+
+/* Gremlin's property values: equal by owner, key and ordinal, never less or greater. */
+static void property_values(int *failed)
+{
+    static const uint8_t node_owned[] = {FMT_TAG_PROPERTY,
+                                         FMT_TAG_NODE,
+                                         1,
+                                         0,
+                                         0,
+                                         0,
+                                         0,
+                                         0,
+                                         0,
+                                         0,
+                                         2,
+                                         0,
+                                         0,
+                                         0,
+                                         0,
+                                         0,
+                                         0,
+                                         0,
+                                         5,
+                                         0,
+                                         0,
+                                         0,
+                                         0,
+                                         0,
+                                         0,
+                                         0,
+                                         0,
+                                         0,
+                                         0,
+                                         0,
+                                         0,
+                                         0,
+                                         0,
+                                         0};
+    static const uint8_t later[] = {FMT_TAG_PROPERTY,
+                                    FMT_TAG_NODE,
+                                    1,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    2,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    5,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    1,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0};
+    val_ref first = raw_value(node_owned, sizeof node_owned);
+    val_ref second = raw_value(later, sizeof later);
+    int8_t tri = 0;
+    int8_t ord = 0;
+    uint8_t rel = 0;
+    CN_CHECK(val_equal(&first, &first, VAL_CMP_GREMLIN, &ctx, &tri) == CN_OK && tri == 1);
+    CN_CHECK(val_equal(&first, &second, VAL_CMP_GREMLIN, &ctx, &tri) == CN_OK && tri == 0);
+    CN_CHECK(val_compare(&first, &second, VAL_CMP_GREMLIN, &ctx, &ord, &rel) == CN_OK && ord == -1 && rel == NL);
+    static uint8_t left_key[64];
+    static uint8_t right_key[64];
+    uint32_t left_len = lit_key_in(VAL_CMP_GREMLIN, &first, left_key, sizeof left_key);
+    uint32_t right_len = lit_key_in(VAL_CMP_GREMLIN, &second, right_key, sizeof right_key);
+    CN_CHECK(lit_bytes_order(left_key, left_len, right_key, right_len) == -1);
+    CN_CHECK(val_equal(&first, &first, VAL_CMP_CYPHER, &ctx, &tri) == CN_ERR_TYPE);
+}
+
 CN_TEST(u_val_modes)
 {
+    sql_mode(failed);
+    gremlin_mode(failed);
+    sparql_term_mode(failed);
+    sparql_value_mode(failed);
+    modes_random(failed);
+    property_values(failed);
     // Comparison1[6], [7], [9], [14], [15]: equality of lists, maps, numbers and strings, paths in either direction.
     static const struct case3 equal[] = {
         {"[1, 2]", "[1]", 0},
@@ -357,4 +789,102 @@ CN_TEST(u_val_modes)
     random_agreement(failed);
     if (*failed) return;
     refusals(failed);
+}
+
+/* Composite sort keys concatenate value keys and a descending column complements its key: both need prefix-free keys.
+ */
+CN_TEST(u_val_key_prefix_free)
+{
+    static const char *const values[] = {
+        "null",
+        "unbound",
+        "true",
+        "false",
+        "0",
+        "1",
+        "-1",
+        "1.5",
+        "-0.0",
+        "NaN",
+        "Inf",
+        "-Inf",
+        "d1.00",
+        "d-2.5",
+        "''",
+        "'a'",
+        "'a\\0'",
+        "'a\\0\\0'",
+        "'a\\0b'",
+        "'ab'",
+        "b''",
+        "b'\xff'",
+        "b'\\0\xff'",
+        "b'\xff\\0'",
+        "b'a\xff'",
+        "i'a'",
+        "i'a\\0'",
+        "bn(3)",
+        "U(1,2)",
+        "L('a',5,'en',0)",
+        "L('a\\0',5,'',0)",
+        "L('a',5,'',0)",
+        "date(0)",
+        "lt(5)",
+        "t(0,3600)",
+        "ldt(-1,5)",
+        "dt(0,0,0)",
+        "dur(0,1,0,0)",
+        "dur(1,0,0,0)",
+        "dur(0,0,-1,0)",
+        "dur(0,0,0,0)",
+        "N(1,1)",
+        "R(1,1,7,2,0)",
+        "P(N(1,1))",
+        "[]",
+        "[1]",
+        "[1, 2]",
+        "[[1], 'a']",
+        "[[]]",
+        "[['a']]",
+        "['a\\0']",
+        "['a', null]",
+        "{}",
+        "{a: 1}",
+        "{a: 1, b: 2}",
+        "{a: [1]}",
+        "{ab: 1}",
+    };
+    enum { N_VALUES = sizeof values / sizeof values[0] };
+    static uint8_t keys[N_VALUES][256];
+    static uint32_t lens[N_VALUES];
+    for (uint8_t mode = VAL_CMP_CYPHER; mode <= VAL_CMP_SPARQL_VALUE; mode++) {
+        uint32_t keyed = 0;
+        for (uint32_t i = 0; i < N_VALUES; i++) {
+            val_ref value = lit(values[i]);
+            struct test_sink sink = test_sink_of(keys[i], sizeof keys[i]);
+            lens[i] = val_key(&value, mode, &sink.sink) == CN_OK ? sink.len : 0;
+            keyed += lens[i] != 0;
+        }
+        CN_CHECK(keyed >= 20);
+        for (uint32_t i = 0; i < N_VALUES; i++) {
+            for (uint32_t j = 0; j < N_VALUES; j++) {
+                if (lens[i] == 0 || lens[j] == 0 || lens[i] >= lens[j]) continue;
+                bool prefix = memcmp(keys[i], keys[j], lens[i]) == 0;
+                if (prefix) printf("  mode %u: key of %s prefixes key of %s\n", mode, values[i], values[j]);
+                CN_CHECK(!prefix);
+            }
+        }
+        // Complemented keys order in reverse.
+        static uint8_t left[256];
+        static uint8_t right[256];
+        for (uint32_t i = 0; i < N_VALUES; i++) {
+            for (uint32_t j = 0; j < N_VALUES; j++) {
+                if (lens[i] == 0 || lens[j] == 0) continue;
+                for (uint32_t k = 0; k < lens[i]; k++) left[k] = (uint8_t)~keys[i][k];
+                for (uint32_t k = 0; k < lens[j]; k++) right[k] = (uint8_t)~keys[j][k];
+                CN_CHECK(lit_bytes_order(left, lens[i], right, lens[j]) ==
+                         -lit_bytes_order(keys[i], lens[i], keys[j], lens[j]));
+            }
+        }
+    }
 }

@@ -171,6 +171,38 @@ void val_num_from_duration(const uint8_t *fixed, struct val_num *num)
     num_finish(num, negative, 0);
 }
 
+void val_interval_of(const uint8_t *fixed, struct val_interval *interval)
+{
+    uint8_t daytime[28];
+    memcpy(daytime, fixed, sizeof daytime);
+    memset(daytime, 0, 8);
+    interval->months = val_rd_i64(fixed);
+    val_num_from_duration(daytime, &interval->daytime);
+    bool has_daytime = interval->daytime.number_class != FMT_NUM_ZERO;
+    bool negative = interval->months < 0 || interval->daytime.number_class == FMT_NUM_NEGATIVE;
+    if (interval->months != 0 && has_daytime)
+        interval->order_class = VAL_INTERVAL_MIXED;
+    else if (interval->months == 0 && !has_daytime)
+        interval->order_class = VAL_INTERVAL_ZERO;
+    else
+        interval->order_class =
+            (uint8_t)((negative ? VAL_INTERVAL_NEGATIVE_MONTHS : VAL_INTERVAL_POSITIVE_MONTHS) + has_daytime);
+}
+
+int val_interval_compare(const struct val_interval *left, const struct val_interval *right)
+{
+    int order = val_sign(left->order_class, right->order_class);
+    if (order == 0) order = val_sign(left->months, right->months);
+    return order != 0 ? order : val_num_compare(&left->daytime, &right->daytime);
+}
+
+bool val_negative_zero(const val_ref *value)
+{
+    uint64_t bits = 0;
+    memcpy(&bits, &value->u.f, sizeof bits);
+    return value->tag == FMT_TAG_FLOAT && bits == UINT64_C(1) << 63;
+}
+
 int val_num_compare(const struct val_num *left, const struct val_num *right)
 {
     if (left->number_class != right->number_class) return left->number_class < right->number_class ? -1 : 1;

@@ -1,31 +1,81 @@
-/* Normalized keys: a rank byte per value, then its order-preserving component. */
+/* Normalized keys: a rank byte per value, then its order-preserving component, both chosen by the mode. */
 #include "val_internal.h"
 
-enum : uint8_t { ITEM_MARK = 0x01, END_MARK = 0x00, ESCAPE = 0xFF };
+enum : uint8_t { ITEM_MARK = 0x01, END_MARK = 0x00, ESCAPE = 0xFF, TAG_COUNT = FMT_TAG_MERGE_SUM + 1 };
 
-uint8_t val_cypher_rank(uint8_t tag)
+/* Ranks of the other modes; Cypher's are fmt's. A rank of 0 marks a type the mode does not order. */
+static const uint8_t cypher_ranks[TAG_COUNT] = {
+    [FMT_TAG_NULL] = FMT_RANK_NULL,
+    [FMT_TAG_FALSE] = FMT_RANK_BOOLEAN,
+    [FMT_TAG_TRUE] = FMT_RANK_BOOLEAN,
+    [FMT_TAG_INTEGER] = FMT_RANK_NUMBER,
+    [FMT_TAG_FLOAT] = FMT_RANK_NUMBER,
+    [FMT_TAG_DECIMAL] = FMT_RANK_NUMBER,
+    [FMT_TAG_STRING] = FMT_RANK_STRING,
+    [FMT_TAG_LIST] = FMT_RANK_LIST,
+    [FMT_TAG_MAP] = FMT_RANK_MAP,
+    [FMT_TAG_NODE] = FMT_RANK_NODE,
+    [FMT_TAG_RELATIONSHIP] = FMT_RANK_RELATIONSHIP,
+    [FMT_TAG_PATH] = FMT_RANK_PATH,
+    [FMT_TAG_DATE] = FMT_RANK_DATE,
+    [FMT_TAG_LOCAL_TIME] = FMT_RANK_LOCAL_TIME,
+    [FMT_TAG_TIME] = FMT_RANK_TIME,
+    [FMT_TAG_LOCAL_DATETIME] = FMT_RANK_LOCAL_DATETIME,
+    [FMT_TAG_DATETIME] = FMT_RANK_DATETIME,
+    [FMT_TAG_DURATION] = FMT_RANK_DURATION,
+};
+
+static const uint8_t sql_ranks[TAG_COUNT] = {
+    [FMT_TAG_FALSE] = 0x10,        [FMT_TAG_TRUE] = 0x10,           [FMT_TAG_INTEGER] = 0x11,
+    [FMT_TAG_FLOAT] = 0x11,        [FMT_TAG_DECIMAL] = 0x11,        [FMT_TAG_STRING] = 0x12,
+    [FMT_TAG_BYTES] = 0x13,        [FMT_TAG_DATE] = 0x14,           [FMT_TAG_LOCAL_TIME] = 0x15,
+    [FMT_TAG_TIME] = 0x16,         [FMT_TAG_LOCAL_DATETIME] = 0x17, [FMT_TAG_DATETIME] = 0x18,
+    [FMT_TAG_DURATION] = 0x19,     [FMT_TAG_LIST] = 0x1A,           [FMT_TAG_NODE] = 0x1B,
+    [FMT_TAG_RELATIONSHIP] = 0x1C, [FMT_TAG_NULL] = 0x2F,
+};
+
+/* TinkerPop's type order: null, boolean, number, date, string, UUID, vertex, edge, property, path, list, map. */
+static const uint8_t gremlin_ranks[TAG_COUNT] = {
+    [FMT_TAG_NULL] = 0x10,           [FMT_TAG_FALSE] = 0x11,      [FMT_TAG_TRUE] = 0x11,
+    [FMT_TAG_INTEGER] = 0x12,        [FMT_TAG_FLOAT] = 0x12,      [FMT_TAG_DECIMAL] = 0x12,
+    [FMT_TAG_DATE] = 0x13,           [FMT_TAG_LOCAL_TIME] = 0x14, [FMT_TAG_TIME] = 0x15,
+    [FMT_TAG_LOCAL_DATETIME] = 0x16, [FMT_TAG_DATETIME] = 0x17,   [FMT_TAG_DURATION] = 0x18,
+    [FMT_TAG_STRING] = 0x19,         [FMT_TAG_UUID] = 0x1A,       [FMT_TAG_NODE] = 0x1B,
+    [FMT_TAG_RELATIONSHIP] = 0x1C,   [FMT_TAG_PROPERTY] = 0x1D,   [FMT_TAG_PATH] = 0x1E,
+    [FMT_TAG_LIST] = 0x1F,           [FMT_TAG_MAP] = 0x20,        [FMT_TAG_BYTES] = 0x21,
+};
+
+/* SPARQL's ORDER BY: unbound, blank nodes, IRIs, then literals; a dateTime or time with or without zone share a rank.
+ */
+static const uint8_t sparql_value_ranks[TAG_COUNT] = {
+    [FMT_TAG_UNBOUND] = 0x10,     [FMT_TAG_BLANK_NODE] = 0x11,     [FMT_TAG_IRI] = 0x12,
+    [FMT_TAG_FALSE] = 0x13,       [FMT_TAG_TRUE] = 0x13,           [FMT_TAG_INTEGER] = 0x14,
+    [FMT_TAG_FLOAT] = 0x14,       [FMT_TAG_DECIMAL] = 0x14,        [FMT_TAG_DATE] = 0x15,
+    [FMT_TAG_DATETIME] = 0x16,    [FMT_TAG_LOCAL_DATETIME] = 0x16, [FMT_TAG_TIME] = 0x17,
+    [FMT_TAG_LOCAL_TIME] = 0x17,  [FMT_TAG_DURATION] = 0x18,       [FMT_TAG_STRING] = 0x19,
+    [FMT_TAG_RDF_LITERAL] = 0x1A,
+};
+
+/* Term identity: each native type stands for the literals of one datatype. */
+static const uint8_t sparql_term_ranks[TAG_COUNT] = {
+    [FMT_TAG_UNBOUND] = 0x10,     [FMT_TAG_BLANK_NODE] = 0x11,     [FMT_TAG_IRI] = 0x12,
+    [FMT_TAG_FALSE] = 0x13,       [FMT_TAG_TRUE] = 0x13,           [FMT_TAG_INTEGER] = 0x14,
+    [FMT_TAG_DECIMAL] = 0x15,     [FMT_TAG_FLOAT] = 0x16,          [FMT_TAG_DATE] = 0x17,
+    [FMT_TAG_DATETIME] = 0x18,    [FMT_TAG_LOCAL_DATETIME] = 0x19, [FMT_TAG_TIME] = 0x1A,
+    [FMT_TAG_LOCAL_TIME] = 0x1B,  [FMT_TAG_DURATION] = 0x1C,       [FMT_TAG_STRING] = 0x1D,
+    [FMT_TAG_RDF_LITERAL] = 0x1E,
+};
+
+uint8_t val_rank(uint8_t mode, uint8_t tag)
 {
-    switch (tag) {
-    case FMT_TAG_MAP: return FMT_RANK_MAP;
-    case FMT_TAG_NODE: return FMT_RANK_NODE;
-    case FMT_TAG_RELATIONSHIP: return FMT_RANK_RELATIONSHIP;
-    case FMT_TAG_LIST: return FMT_RANK_LIST;
-    case FMT_TAG_PATH: return FMT_RANK_PATH;
-    case FMT_TAG_DATETIME: return FMT_RANK_DATETIME;
-    case FMT_TAG_LOCAL_DATETIME: return FMT_RANK_LOCAL_DATETIME;
-    case FMT_TAG_DATE: return FMT_RANK_DATE;
-    case FMT_TAG_TIME: return FMT_RANK_TIME;
-    case FMT_TAG_LOCAL_TIME: return FMT_RANK_LOCAL_TIME;
-    case FMT_TAG_DURATION: return FMT_RANK_DURATION;
-    case FMT_TAG_STRING: return FMT_RANK_STRING;
-    case FMT_TAG_FALSE:
-    case FMT_TAG_TRUE: return FMT_RANK_BOOLEAN;
-    case FMT_TAG_INTEGER:
-    case FMT_TAG_FLOAT:
-    case FMT_TAG_DECIMAL: return FMT_RANK_NUMBER;
-    case FMT_TAG_NULL: return FMT_RANK_NULL;
-    default: return 0;
-    }
+    static const uint8_t *const ranks[] = {
+        [VAL_CMP_CYPHER] = cypher_ranks,
+        [VAL_CMP_SQL] = sql_ranks,
+        [VAL_CMP_GREMLIN] = gremlin_ranks,
+        [VAL_CMP_SPARQL_TERM] = sparql_term_ranks,
+        [VAL_CMP_SPARQL_VALUE] = sparql_value_ranks,
+    };
+    return tag < TAG_COUNT && mode < sizeof ranks / sizeof ranks[0] && ranks[mode] ? ranks[mode][tag] : 0;
 }
 
 static void put_be(struct val_out *out, uint64_t value, uint32_t size)
@@ -67,12 +117,15 @@ static void put_string(struct val_out *out, cn_slice text)
     val_out_put(out, end, sizeof end);
 }
 
-static void put_number(struct val_out *out, const val_ref *value)
+/* Gremlin keeps the numeric type after the value, so 1 and 1.0 are not equivalent; a term keeps -0.0 apart. */
+static void put_number(struct val_out *out, uint8_t mode, const val_ref *value)
 {
     struct val_num num;
     bool ok = val_num_from_ref(value, &num);
     CN_ASSERT(ok);
     val_num_key(&num, out);
+    if (mode == VAL_CMP_GREMLIN) val_out_byte(out, value->tag);
+    if (mode == VAL_CMP_SPARQL_TERM && value->tag == FMT_TAG_FLOAT) val_out_byte(out, !val_negative_zero(value));
 }
 
 static void put_duration(struct val_out *out, const uint8_t *raw)
@@ -86,36 +139,86 @@ static void put_duration(struct val_out *out, const uint8_t *raw)
     put_i32(out, (int32_t)val_rd_u32(raw + 24));
 }
 
-/* Times key by their UTC time of day and datetimes by their instant, so other offsets of one instant are equivalent. */
-static void put_scalar(struct val_out *out, const val_ref *value)
+static void put_interval(struct val_out *out, const uint8_t *raw)
+{
+    struct val_interval interval;
+    val_interval_of(raw, &interval);
+    val_out_byte(out, interval.order_class);
+    put_i64(out, interval.months);
+    val_num_key(&interval.daytime, out);
+}
+
+/* SPARQL values put a dateTime or time with a zone and one without on one time line, the zoned one first on a tie. */
+static void put_temporal(struct val_out *out, uint8_t mode, uint8_t tag, const uint8_t *raw)
+{
+    int64_t first = val_rd_i64(raw);
+    int32_t offset = (int32_t)val_rd_u32(raw + (tag == FMT_TAG_TIME ? 8 : 12));
+    bool term = mode == VAL_CMP_SPARQL_TERM;
+    switch (tag) {
+    case FMT_TAG_TIME: put_i64(out, term ? first : first - (int64_t)offset * 1000000000); break;
+    case FMT_TAG_LOCAL_DATETIME:
+    case FMT_TAG_DATETIME:
+        put_i64(out, first);
+        put_be(out, val_rd_u32(raw + 8), 4);
+        break;
+    default: put_i64(out, first); break;
+    }
+    if (term && (tag == FMT_TAG_TIME || tag == FMT_TAG_DATETIME)) put_i32(out, offset);
+    if (mode == VAL_CMP_SPARQL_VALUE && tag != FMT_TAG_DATE)
+        val_out_byte(out, tag == FMT_TAG_LOCAL_TIME || tag == FMT_TAG_LOCAL_DATETIME);
+}
+
+static void put_literal(struct val_out *out, cn_slice body)
+{
+    struct val_literal literal;
+    val_literal_of(body, &literal);
+    put_string(out, literal.lexical);
+    put_string(out, literal.language);
+    put_be(out, literal.datatype, 8);
+    val_out_byte(out, literal.direction);
+}
+
+static void put_property(struct val_out *out, cn_slice body)
+{
+    uint64_t ids = body.ptr[0] == FMT_TAG_NODE ? 2 : 5;
+    val_out_byte(out, body.ptr[0]);
+    put_ids(out, body.ptr + 1, ids + 2);
+}
+
+static void put_scalar(struct val_out *out, uint8_t mode, const val_ref *value)
 {
     const uint8_t *raw = value->u.raw;
-    val_out_byte(out, val_cypher_rank(value->tag));
+    val_out_byte(out, val_rank(mode, value->tag));
     switch (value->tag) {
+    case FMT_TAG_NULL:
+    case FMT_TAG_UNBOUND: break;
     case FMT_TAG_FALSE: val_out_byte(out, 0); break;
     case FMT_TAG_TRUE: val_out_byte(out, 1); break;
     case FMT_TAG_INTEGER:
     case FMT_TAG_FLOAT:
-    case FMT_TAG_DECIMAL: put_number(out, value); break;
-    case FMT_TAG_STRING: put_string(out, value->u.s); break;
-    case FMT_TAG_DATE:
-    case FMT_TAG_LOCAL_TIME: put_i64(out, val_rd_i64(raw)); break;
-    case FMT_TAG_TIME: put_i64(out, val_rd_i64(raw) - (int64_t)(int32_t)val_rd_u32(raw + 8) * 1000000000); break;
-    case FMT_TAG_LOCAL_DATETIME:
-    case FMT_TAG_DATETIME:
-        put_i64(out, val_rd_i64(raw));
-        put_be(out, val_rd_u32(raw + 8), 4);
+    case FMT_TAG_DECIMAL: put_number(out, mode, value); break;
+    case FMT_TAG_STRING:
+    case FMT_TAG_BYTES:
+    case FMT_TAG_IRI: put_string(out, value->u.s); break;
+    case FMT_TAG_DURATION:
+        if (mode == VAL_CMP_CYPHER || mode == VAL_CMP_GREMLIN)
+            put_duration(out, raw);
+        else
+            put_interval(out, raw);
         break;
-    case FMT_TAG_DURATION: put_duration(out, raw); break;
     case FMT_TAG_NODE: put_ids(out, raw, 2); break;
     case FMT_TAG_RELATIONSHIP: put_ids(out, raw, 5); break;
-    default: break;
+    case FMT_TAG_UUID: val_out_put(out, raw, 16); break;
+    case FMT_TAG_BLANK_NODE: put_ids(out, raw, 1); break;
+    case FMT_TAG_RDF_LITERAL: put_literal(out, value->u.s); break;
+    case FMT_TAG_PROPERTY: put_property(out, value->u.s); break;
+    default: put_temporal(out, mode, value->tag, raw); break;
     }
 }
 
 cn_status val_key(const val_ref *value, uint8_t mode, struct val_sink *key_out)
 {
-    CN_ASSERT(mode == VAL_CMP_CYPHER);
+    if (mode < VAL_CMP_CYPHER || mode > VAL_CMP_SPARQL_VALUE) return CN_ERR_ARGUMENT;
     // shortcut: a large value is keyed through val_reader, which comes with lob; until then it is refused.
     if (value->tag == FMT_TAG_LOB_REF) return CN_ERR_UNSUPPORTED;
     struct val_out out = {.sink = key_out};
@@ -127,10 +230,10 @@ cn_status val_key(const val_ref *value, uint8_t mode, struct val_sink *key_out)
         if (item.ev == VAL_EV_DONE) break;
         if ((item.ev == VAL_EV_SCALAR || item.ev == VAL_EV_BEGIN) && item.in != VAL_IN_NONE && item.in != VAL_IN_MAP)
             val_out_byte(&out, ITEM_MARK);
-        if (item.ev != VAL_EV_KEY && item.ev != VAL_EV_END && val_cypher_rank(item.v.tag) == 0) return CN_ERR_TYPE;
+        if (item.ev != VAL_EV_KEY && item.ev != VAL_EV_END && val_rank(mode, item.v.tag) == 0) return CN_ERR_TYPE;
         switch (item.ev) {
-        case VAL_EV_SCALAR: put_scalar(&out, &item.v); break;
-        case VAL_EV_BEGIN: val_out_byte(&out, val_cypher_rank(item.v.tag)); break;
+        case VAL_EV_SCALAR: put_scalar(&out, mode, &item.v); break;
+        case VAL_EV_BEGIN: val_out_byte(&out, val_rank(mode, item.v.tag)); break;
         case VAL_EV_KEY:
             val_out_byte(&out, ITEM_MARK);
             put_string(&out, item.v.u.s);

@@ -1,0 +1,163 @@
+"""Writes float_cases.inc: text to double from Python's correctly rounded float(), and double to text as the shortest of
+15, 16 or 17 significant digits that reads back, from Python's correctly rounded %e."""
+
+import math
+import random
+import struct
+from decimal import Decimal, localcontext
+from pathlib import Path
+
+PARSE_CASES = 600
+PRINT_CASES = 600
+HALFWAY_CASES = 120
+PLAIN_LOW = -3
+PLAIN_HIGH = 7
+HALF = 0.5
+BARE_SHARE = 0.3
+
+
+def bits_of(value: float) -> int:
+    return struct.unpack("<Q", struct.pack("<d", value))[0]
+
+
+def float_of(bits: int) -> float:
+    return struct.unpack("<d", struct.pack("<Q", bits))[0]
+
+
+def layout(value: float) -> str:
+    """Plain from 10^-3 to below 10^7, otherwise d.dddE[-]x, always a digit after the point."""
+    if math.isnan(value):
+        return "NaN"
+    sign = "-" if math.copysign(1.0, value) < 0 else ""
+    if math.isinf(value):
+        return sign + "Infinity"
+    if value == 0:
+        return sign + "0.0"
+    for keep in (15, 16, 17):
+        text = f"{abs(value):.{keep - 1}e}"
+        if float(text) == abs(value):
+            break
+    mantissa, exponent = text.split("e")
+    digits = mantissa.replace(".", "").rstrip("0") or "0"
+    exp10 = int(exponent)
+    point = exp10 + 1
+    if PLAIN_LOW <= exp10 < PLAIN_HIGH:
+        if point <= 0:
+            return f"{sign}0.{'0' * -point}{digits}"
+        whole = digits[:point].ljust(point, "0")
+        fraction = digits[point:] or "0"
+        return f"{sign}{whole}.{fraction}"
+    return f"{sign}{digits[0]}.{digits[1:] or '0'}E{exp10}"
+
+
+def random_text(rng: random.Random) -> str:
+    width = rng.choice([1, 2, 15, 16, 17, 18, 19, 20, 40, rng.randint(1, 120), rng.randint(700, 1200)])
+    digits = "".join(rng.choice("0123456789") for _ in range(width))
+    sign = rng.choice(["", "", "-", "+"])
+    exponent = rng.choice([0, rng.randint(-30, 30), rng.randint(-340, 320), rng.randint(-400, 400)])
+    point = rng.randint(0, width)
+    body = f"{digits[:point]}.{digits[point:]}" if rng.random() < HALF else digits
+    return f"{sign}{body}e{exponent}" if exponent != 0 or rng.random() < BARE_SHARE else f"{sign}{body}"
+
+
+def halfway_texts(rng: random.Random) -> list[str]:
+    """The exact midpoint between two neighbouring doubles, a hair above and below it, and past 800 digits."""
+    bits = rng.choice([rng.getrandbits(63), rng.randint(1, 1 << 52), rng.randint(0x7FE << 52, (0x7FF << 52) - 2)])
+    low = Decimal(float_of(bits))
+    high = Decimal(float_of(bits + 1))
+    with localcontext() as context:
+        context.prec = 2000
+        middle = (low + high) / 2
+    exact = format(middle, "f")
+    digits_after = 900 - len(exact.replace(".", "").lstrip("0"))
+    padded = exact + ("" if "." in exact else ".") + "0" * max(digits_after, 1)
+    return [exact, padded + "1", padded[:-1] + "0", exact[:-1]]
+
+
+def literal(text: str) -> str:
+    return '"' + text + '"'
+
+
+def main() -> None:
+    rng = random.Random(20261204)  # noqa: S311 - a fixed seed keeps the cases reproducible; nothing here is secret
+    parse_lines = []
+    texts = [random_text(rng) for _ in range(PARSE_CASES)]
+    for _ in range(HALFWAY_CASES // 4):
+        texts += halfway_texts(rng)
+    texts += [
+        "0",
+        "-0",
+        "0e999999999999999999999",
+        "1e-400",
+        "2.4703282292062327e-324",
+        "2.4703282292062328e-324",
+        "4.9406564584124654e-324",
+        "1.7976931348623157e308",
+        "1.7976931348623158e308",
+        "1.7976931348623159e308",
+        "1e400",
+        "-1e400",
+        "9007199254740993",
+        "123456789012345678901234567890",
+        ".5",
+        "5.",
+        "1E5",
+        "+1e+5",
+        "1e-5",
+        "0.000000000000000000000000000001e30",
+        "1" + "0" * 400 + "e-400",
+    ]
+    for text in texts:
+        value = float(text)
+        status = "CN_ERR_ARGUMENT" if math.isinf(value) else "CN_OK"
+        parse_lines.append(f"{{{literal(text)}, 0x{bits_of(value):016X}ull, {status}}},")
+    print_bits = [rng.getrandbits(64) for _ in range(PRINT_CASES)]
+    print_bits += [rng.randint(1, (1 << 52) - 1) for _ in range(40)]
+    specials = [
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        0.1,
+        0.2,
+        0.3,
+        1 / 3,
+        2 / 3,
+        100.0,
+        1e7,
+        9999999.0,
+        9999999.999999999,
+        1e-3,
+        0.00099999999999999,
+        1e23,
+        1e22,
+        5e-324,
+        2.2250738585072014e-308,
+        1.7976931348623157e308,
+        123456789012345.5,
+        1234567890123456.5,
+        9007199254740993.0,
+        2.0**60,
+        1.5e-4,
+        12345.678,
+        math.pi,
+        math.e,
+        math.inf,
+        -math.inf,
+        math.nan,
+    ]
+    print_bits += [bits_of(value) for value in specials]
+    print_lines = [f"{{0x{bits:016X}ull, {literal(layout(float_of(bits)))}}}," for bits in print_bits]
+    out = [
+        "/* Generated by float_cases.py from Python's float() and %e; do not edit. */",
+        "#define FLOAT_PARSE_CASES \\",
+    ]
+    out += [f"    {line} \\" for line in parse_lines]
+    out += ["", "#define FLOAT_PRINT_CASES \\"]
+    out += [f"    {line} \\" for line in print_lines]
+    out.append("")
+    Path(__file__).with_name("float_cases.inc").write_text("\n".join(out) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

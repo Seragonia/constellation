@@ -59,6 +59,121 @@ static int64_t scale_of(const val_ref *value)
     return scale;
 }
 
+static const struct {
+    const char *left;
+    const char *right;
+    int64_t scale;
+    uint8_t rounding;
+    const char *quotient;
+} divisions[] = {
+#include "division_cases.inc"
+};
+
+/* left / right at scale is the encoding of want, scale included. */
+static bool quotient_is(const char *left, const char *right, int64_t scale, uint8_t rounding, const char *want)
+{
+    static uint8_t left_bytes[LIT_BYTES];
+    static uint8_t right_bytes[LIT_BYTES];
+    static uint8_t want_bytes[LIT_BYTES];
+    static uint8_t got[LIT_BYTES];
+    uint32_t left_len = 0;
+    uint32_t right_len = 0;
+    uint32_t want_len = 0;
+    if (parse(left, left_bytes, sizeof left_bytes, &left_len) != CN_OK ||
+        parse(right, right_bytes, sizeof right_bytes, &right_len) != CN_OK ||
+        parse(want, want_bytes, sizeof want_bytes, &want_len) != CN_OK)
+        return false;
+    val_ref first = decode(left_bytes, left_len);
+    val_ref second = decode(right_bytes, right_len);
+    struct test_sink sink = test_sink_of(got, sizeof got);
+    cn_status status = val_dec_div(&first, &second, scale, rounding, &sink.sink);
+    bool same = status == CN_OK && sink.len == want_len && memcmp(got, want_bytes, want_len) == 0;
+    if (!same) printf("  %.40s / %.40s at %lld: status %d\n", left, right, (long long)scale, (int)status);
+    return same;
+}
+
+static cn_status divide(const char *left, const char *right, int64_t scale)
+{
+    static uint8_t out[LIT_BYTES];
+    val_ref first = lit(left);
+    val_ref second = lit(right);
+    struct test_sink sink = test_sink_of(out, sizeof out);
+    return val_dec_div(&first, &second, scale, VAL_ROUND_HALF_EVEN, &sink.sink);
+}
+
+/* Quotients against exact integer division, ties under each rounding, and the limits. */
+static void division_checks(int *failed)
+{
+    for (uint32_t i = 0; i < sizeof divisions / sizeof divisions[0]; i++)
+        CN_CHECK(quotient_is(divisions[i].left, divisions[i].right, divisions[i].scale, divisions[i].rounding,
+                             divisions[i].quotient));
+    // Ties under each rounding, both signs.
+    static const struct {
+        const char *left;
+        const char *right;
+        const char *down;
+        const char *half_up;
+        const char *half_even;
+    } ties[] = {
+        {"5", "2", "2", "3", "2"},
+        {"-5", "2", "-2", "-3", "-2"},
+        {"7", "2", "3", "4", "4"},
+        {"-7", "2", "-3", "-4", "-4"},
+        {"1", "3", "0", "0", "0"},
+        {"2", "3", "0", "1", "1"},
+        {"1999999999.5", "1", "1999999999", "2000000000", "2000000000"},
+        {"999999999.5", "1", "999999999", "1000000000", "1000000000"},
+        {"1", "2000000000", "0", "0", "0"},
+        {"1", "1999999999", "0", "0", "0"},
+        {"0.5e-30", "1e-30", "0", "1", "0"},
+    };
+    for (uint32_t i = 0; i < sizeof ties / sizeof ties[0]; i++) {
+        CN_CHECK(quotient_is(ties[i].left, ties[i].right, 0, VAL_ROUND_DOWN, ties[i].down));
+        CN_CHECK(quotient_is(ties[i].left, ties[i].right, 0, VAL_ROUND_HALF_UP, ties[i].half_up));
+        CN_CHECK(quotient_is(ties[i].left, ties[i].right, 0, VAL_ROUND_HALF_EVEN, ties[i].half_even));
+    }
+    // Long divisors, a quotient of 247 limbs, and one that needs paged arrays.
+    static char long_text[2300];
+    memset(long_text, '9', 2223);
+    long_text[2223] = 0;
+    CN_CHECK(quotient_is(long_text, long_text, 5, VAL_ROUND_DOWN, "100000e-5"));
+    CN_CHECK(quotient_is("1", long_text, 2223, VAL_ROUND_DOWN, "1e-2223"));
+    CN_CHECK(quotient_is("1", long_text, 2222, VAL_ROUND_DOWN, "0e-2222"));
+    CN_CHECK(quotient_is("1", long_text, 2222, VAL_ROUND_HALF_UP, "0e-2222"));
+    static char long_left[2300] = "d";
+    static char long_right[2100] = "d1";
+    memset(long_left + 1, '9', 2223);
+    memset(long_right + 2, '0', 2000);
+    CN_CHECK(divide(long_left, long_right, 3000) == CN_ERR_UNSUPPORTED);
+    // The estimated quotient limb is one too large and the divisor is added back.
+    CN_CHECK(quotient_is("520601109511752620327497145228649402", "572136254611178002999999999", 0, VAL_ROUND_DOWN,
+                         "909925048e0"));
+    CN_CHECK(quotient_is("520601109511752620327497145228649402", "572136254611178002999999999", 0, VAL_ROUND_HALF_UP,
+                         "909925049e0"));
+    CN_CHECK(divide("1", "3", 2232) == CN_OK);
+    CN_CHECK(divide("1", "3", 2233) == CN_ERR_UNSUPPORTED);
+    CN_CHECK(divide("9", "1", 2231) == CN_OK);
+    CN_CHECK(divide("10", "1", 2231) == CN_ERR_UNSUPPORTED);
+    CN_CHECK(divide("1", "3", 9223372036854775807) == CN_ERR_UNSUPPORTED);
+    CN_CHECK(divide("d1e-9223372036854775807", "d1e9223372036854775807", 9223372036854775807) == CN_OK);
+    // Scales whose partial sums leave int64 while the shift does not.
+    CN_CHECK(quotient_is("1e4611686018427387905", "1e9223372036854775807", 4611686018427387905, VAL_ROUND_DOWN,
+                         "1000e-4611686018427387905"));
+    CN_CHECK(
+        quotient_is("1e-9223372036854775807", "1e-1", 9223372036854775807, VAL_ROUND_DOWN, "10e-9223372036854775807"));
+    CN_CHECK(quotient_is("1e-9223372036854775807", "1e9223372036854775807", -9223372036854775807, VAL_ROUND_HALF_UP,
+                         "0e9223372036854775807"));
+    // Zero divisors, other roundings and scales, other types.
+    CN_CHECK(divide("1", "d0.00", 2) == CN_ERR_ARGUMENT);
+    CN_CHECK(divide("1", "2", INT64_MIN) == CN_ERR_ARGUMENT);
+    CN_CHECK(divide("'1'", "2", 0) == CN_ERR_TYPE);
+    CN_CHECK(divide("1", "1.5", 0) == CN_ERR_TYPE);
+    static uint8_t out[16];
+    val_ref one = lit("1");
+    struct test_sink sink = test_sink_of(out, sizeof out);
+    CN_CHECK(val_dec_div(&one, &one, 0, VAL_ROUND_HALF_EVEN + 1, &sink.sink) == CN_ERR_ARGUMENT);
+}
+
 typedef cn_status operation(const val_ref *, const val_ref *, struct val_sink *);
 
 static bool result_is(operation *operate, const val_ref *first, const val_ref *second, const char *want)
@@ -148,6 +263,7 @@ CN_TEST(u_val_decimal)
     CN_CHECK(val_dec_mul(&huge, &ten, &sink.sink) == CN_ERR_ARGUMENT);
     CN_CHECK(val_dec_add(&tiny, &huge, &sink.sink) == CN_ERR_ARGUMENT);
     CN_CHECK(val_dec_add(&tiny, &half, &sink.sink) == CN_ERR_ARGUMENT);
+    division_checks(failed);
 }
 
 /* "0." then 2,147,483,647 zeros then "1", made as it is read. */

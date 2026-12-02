@@ -7,7 +7,13 @@ enum : uint64_t {
     LIMBS_MAX = 1ull << 32,
     SCALE_MAX = INT64_MAX,
 };
-enum : uint32_t { CHUNK = 256, OWN_LIMBS = 3, PRODUCT_LIMBS = 2 * (FMT_INLINE_VALUE_MAX / 4) };
+enum : uint32_t {
+    CHUNK = 256,
+    OWN_LIMBS = 3,
+    PRODUCT_LIMBS = 2 * (FMT_INLINE_VALUE_MAX / 4),
+    /* One limb more than an inline decimal holds; a longer quotient needs paged arrays. */
+    QUOTIENT_LIMBS = (FMT_INLINE_VALUE_MAX - 12) / 4 + 1,
+};
 
 static const uint32_t pow10[9] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000};
 
@@ -43,6 +49,7 @@ static bool dec_from_ref(const val_ref *value, struct dec *number)
 static uint32_t dec_limb(const struct dec *number, uint64_t index)
 {
     if (index >= number->n) return 0;
+    CN_ASSERT(number->limb_bytes || index < OWN_LIMBS);
     return number->limb_bytes ? val_rd_u32(number->limb_bytes + 4 * index) : number->own[index];
 }
 
@@ -177,6 +184,158 @@ cn_status val_dec_mul(const val_ref *left, const val_ref *right, struct val_sink
     struct val_out out = {.sink = sink};
     put_head(&out, left_dec.negative != right_dec.negative, scale, n);
     for (uint64_t pos = 0; pos < n; pos++) put_limb(&out, limbs[pos]);
+    return val_out_flush(&out);
+}
+
+/* The sum of three, adding two of opposite signs first so only a true overflow fails; then *sum keeps its sign. */
+static bool sum3(int64_t one, int64_t two, int64_t three, int64_t *sum)
+{
+    if ((one < 0) == (two < 0) && (one < 0) != (three < 0)) {
+        int64_t swap = three;
+        three = two;
+        two = swap;
+    }
+    if (!ckd_add(sum, one, two) && !ckd_add(sum, *sum, three)) return true;
+    *sum = three < 0 ? INT64_MIN : INT64_MAX;
+    return false;
+}
+
+/* Long division (Knuth's algorithm D in base 10^9) of a numerator and a divisor that fit one inline value each. */
+struct division {
+    uint32_t num_n;
+    uint32_t div_n;
+    uint32_t num[2 * QUOTIENT_LIMBS + 3];
+    uint32_t div[QUOTIENT_LIMBS + 3];
+};
+
+/* number x 10^digits into limbs; false when it needs more than cap limbs. */
+static bool scaled_limbs(const struct dec *number, uint64_t digits, uint32_t *limbs, uint32_t cap, uint32_t *n)
+{
+    struct aligned shifted = {number, digits / 9, pow10[digits % 9], number->n + 1 + digits / 9};
+    *n = 0;
+    if (shifted.len > cap) return false;
+    for (uint64_t pos = 0; pos < shifted.len; pos++) {
+        limbs[pos] = aligned_limb(&shifted, pos);
+        if (limbs[pos] != 0) *n = (uint32_t)pos + 1;
+    }
+    return true;
+}
+
+static void multiply_small(uint32_t *limbs, uint32_t n, uint32_t factor)
+{
+    uint64_t carry = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t value = (uint64_t)limbs[i] * factor + carry;
+        limbs[i] = (uint32_t)(value % VAL_LIMB_BASE);
+        carry = value / VAL_LIMB_BASE;
+    }
+    limbs[n] = (uint32_t)carry;
+}
+
+/* Subtracts digit x div from num[place ...]; false when that went below zero, which adds div back. */
+static bool subtract_product(struct division *work, uint32_t place, uint64_t digit)
+{
+    int64_t borrow = 0;
+    uint64_t carry = 0;
+    for (uint32_t i = 0; i <= work->div_n; i++) {
+        uint64_t product = (i < work->div_n ? digit * work->div[i] : 0) + carry;
+        carry = product / VAL_LIMB_BASE;
+        int64_t limb = (int64_t)work->num[place + i] - (int64_t)(product % VAL_LIMB_BASE) - borrow;
+        borrow = limb < 0;
+        work->num[place + i] = (uint32_t)(limb + borrow * VAL_LIMB_BASE);
+    }
+    if (borrow == 0) return true;
+    uint64_t sum_carry = 0;
+    for (uint32_t i = 0; i <= work->div_n; i++) {
+        uint64_t sum = (uint64_t)work->num[place + i] + (i < work->div_n ? work->div[i] : 0) + sum_carry;
+        work->num[place + i] = (uint32_t)(sum % VAL_LIMB_BASE);
+        sum_carry = sum / VAL_LIMB_BASE;
+    }
+    return false;
+}
+
+/* Leaves quotient limb j in num[j + div_n] and the remainder, times the normalizing factor, in num[0, div_n). */
+static void long_divide(struct division *work)
+{
+    CN_ASSERT(work->num_n <= 2 * QUOTIENT_LIMBS + 1 && work->div_n > 0 && work->div_n <= QUOTIENT_LIMBS + 2);
+    uint32_t factor = VAL_LIMB_BASE / (work->div[work->div_n - 1] + 1);
+    multiply_small(work->num, work->num_n, factor);
+    multiply_small(work->div, work->div_n, factor);
+    uint64_t top = work->div[work->div_n - 1];
+    uint64_t next = work->div_n > 1 ? work->div[work->div_n - 2] : 0;
+    for (uint32_t j = work->num_n - work->div_n + 1; j-- > 0;) {
+        uint64_t high = (uint64_t)work->num[j + work->div_n] * VAL_LIMB_BASE + work->num[j + work->div_n - 1];
+        uint64_t digit = high / top;
+        uint64_t rest = high % top;
+        uint64_t below = work->div_n > 1 ? work->num[j + work->div_n - 2] : 0;
+        while (digit >= VAL_LIMB_BASE || digit * next > rest * VAL_LIMB_BASE + below) {
+            digit--;
+            rest += top;
+            if (rest >= VAL_LIMB_BASE) break;
+        }
+        if (!subtract_product(work, j, digit)) digit--;
+        work->num[j + work->div_n] = (uint32_t)digit;
+    }
+}
+
+/* Twice the remainder against the divisor: -1, 0 or 1. */
+static int half_order(const struct division *work)
+{
+    uint32_t carry = 0;
+    int order = 0;
+    for (uint32_t i = 0; i < work->div_n; i++) {
+        uint64_t twice = 2 * (uint64_t)work->num[i] + carry;
+        carry = twice >= VAL_LIMB_BASE;
+        int limb_order = val_sign((int64_t)(twice % VAL_LIMB_BASE), work->div[i]);
+        if (limb_order != 0) order = limb_order;
+    }
+    return carry != 0 ? 1 : order;
+}
+
+cn_status val_dec_div(const val_ref *left, const val_ref *right, int64_t scale, uint8_t rounding, struct val_sink *sink)
+{
+    struct dec left_dec;
+    struct dec right_dec;
+    if (!dec_from_ref(left, &left_dec) || !dec_from_ref(right, &right_dec)) return CN_ERR_TYPE;
+    if (right_dec.n == 0 || scale == INT64_MIN || rounding > VAL_ROUND_HALF_EVEN) return CN_ERR_ARGUMENT;
+    // quotient x 10^scale = left limbs x 10^shift / right limbs.
+    int64_t shift = 0;
+    bool in_range = sum3(scale, -left_dec.scale, right_dec.scale, &shift);
+    struct val_out out = {.sink = sink};
+    uint64_t drop = shift < 0 ? 0 - (uint64_t)shift : 0;
+    if (left_dec.n == 0 || (shift < 0 && (!in_range || drop > 9 * (left_dec.n + 1)))) {
+        put_head(&out, false, scale, 0);
+        return val_out_flush(&out);
+    }
+    if (shift > 0 && (!in_range || (uint64_t)shift > 9 * (QUOTIENT_LIMBS + right_dec.n + 1))) return CN_ERR_UNSUPPORTED;
+    struct division work = {0};
+    bool fits =
+        scaled_limbs(&left_dec, shift > 0 ? (uint64_t)shift : 0, work.num, 2 * QUOTIENT_LIMBS + 1, &work.num_n) &&
+        scaled_limbs(&right_dec, drop, work.div, QUOTIENT_LIMBS + 2, &work.div_n);
+    // A divisor longer than the numerator plus one limb leaves a quotient below 0.1, so it rounds to zero.
+    if (!fits && shift > 0) return CN_ERR_UNSUPPORTED;
+    if (!fits || work.div_n > work.num_n + 1) {
+        put_head(&out, false, scale, 0);
+        return val_out_flush(&out);
+    }
+    if (work.num_n < work.div_n) work.num_n = work.div_n;
+    long_divide(&work);
+    uint32_t *quotient = work.num + work.div_n;
+    uint32_t quotient_n = work.num_n - work.div_n + 1;
+    int half = half_order(&work);
+    bool carry_up = rounding == VAL_ROUND_HALF_UP     ? half >= 0
+                    : rounding == VAL_ROUND_HALF_EVEN ? half > 0 || (half == 0 && quotient[0] % 2 == 1)
+                                                      : false;
+    quotient[quotient_n] = 0;
+    for (uint32_t i = 0; carry_up; i++) {
+        carry_up = ++quotient[i] == VAL_LIMB_BASE;
+        if (carry_up) quotient[i] = 0;
+        if (i == quotient_n) quotient_n++;
+    }
+    while (quotient_n > 0 && quotient[quotient_n - 1] == 0) quotient_n--;
+    if (quotient_n > QUOTIENT_LIMBS) return CN_ERR_UNSUPPORTED;
+    put_head(&out, left_dec.negative != right_dec.negative, scale, quotient_n);
+    for (uint32_t i = 0; i < quotient_n; i++) put_limb(&out, quotient[i]);
     return val_out_flush(&out);
 }
 

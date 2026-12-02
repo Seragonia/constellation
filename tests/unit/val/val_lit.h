@@ -3,7 +3,8 @@
  * null true false 12 -3 1.5 -0.0 NaN Inf -Inf d1.50 (decimal) 'text' ('\0' is a zero byte) [items] {key: value}
  * N(graph,id) R(graph,src,type,dst,rank) P(N(..) R(..) N(..) ..) with <R(..) for a step against the relationship
  * date(days) lt(nanos) t(nanos,offset) ldt(seconds,nanos) dt(seconds,nanos,offset[,zone])
- * dur(months,days,seconds,nanos)
+ * dur(months,days,seconds,nanos) U(high,low) (UUID) b'bytes' i'iri' bn(id) L('lexical',datatype,'language',direction)
+ * unbound
  */
 #ifndef VAL_LIT_H
 #define VAL_LIT_H
@@ -29,6 +30,7 @@ val_ref lit(const char *text);
 
 /* The Cypher key of v into key, its length returned; traps on failure. */
 uint32_t lit_key(const val_ref *value, uint8_t *key, uint32_t cap);
+uint32_t lit_key_in(uint8_t mode, const val_ref *value, uint8_t *key, uint32_t cap);
 
 int lit_bytes_order(const uint8_t *left, uint32_t left_len, const uint8_t *right, uint32_t right_len);
 

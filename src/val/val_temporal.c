@@ -26,7 +26,7 @@ static bool is_leap(int64_t year)
     return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
 }
 
-static uint32_t month_days(int64_t year, uint32_t month)
+uint32_t val_month_days(int64_t year, uint32_t month)
 {
     static const uint8_t days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
     return month == 2 && is_leap(year) ? 29 : days[month - 1];
@@ -36,7 +36,7 @@ static uint32_t month_days(int64_t year, uint32_t month)
 bool val_date_from_civil(int64_t year, uint32_t month, uint32_t day, int64_t *days)
 {
     *days = 0;
-    if (year < -YEAR_MAX || year > YEAR_MAX || month < 1 || month > 12 || day < 1 || day > month_days(year, month))
+    if (year < -YEAR_MAX || year > YEAR_MAX || month < 1 || month > 12 || day < 1 || day > val_month_days(year, month))
         return false;
     int64_t shifted = month <= 2 ? year - 1 : year;
     int64_t era = floor_div(shifted, 400);
@@ -123,7 +123,7 @@ static bool add_months(int64_t *days, int64_t months)
     int64_t new_year = floor_div(total, 12);
     if (new_year < -YEAR_MAX || new_year > YEAR_MAX) return false;
     uint32_t new_month = (uint32_t)floor_mod(total, 12) + 1;
-    uint32_t last = month_days(new_year, new_month);
+    uint32_t last = val_month_days(new_year, new_month);
     return val_date_from_civil(new_year, new_month, day < last ? day : last, days);
 }
 
@@ -172,9 +172,35 @@ static cn_status local_add(int64_t seconds, uint32_t nanos, const struct duratio
     return CN_OK;
 }
 
+/* One calendar step (months or days) of a zoned datetime: the local time moves, then the zone resolves it. */
+static cn_status zoned_step(const struct val_tz *zones, uint16_t zone, const struct duration *step, int64_t *utc,
+                            uint32_t nanos, int32_t *offset)
+{
+    int64_t local = 0;
+    uint32_t local_nanos = 0;
+    CN_TRY(local_add(*utc + *offset, nanos, step, &local, &local_nanos));
+    return val_tz_local(zones, zone, local, *offset, utc, offset);
+}
+
+static cn_status zoned_add(const uint8_t *raw, const struct duration *amount, const struct val_tz *zones,
+                           uint8_t *result)
+{
+    uint16_t zone = (uint16_t)(raw[16] | raw[17] << 8);
+    int64_t utc = val_rd_i64(raw);
+    uint32_t nanos = val_rd_u32(raw + 8);
+    int32_t offset = (int32_t)val_rd_u32(raw + 12);
+    CN_TRY(zoned_step(zones, zone, &(struct duration){.months = amount->months}, &utc, nanos, &offset));
+    CN_TRY(zoned_step(zones, zone, &(struct duration){.days = amount->days}, &utc, nanos, &offset));
+    CN_TRY(local_add(utc, nanos, &(struct duration){.seconds = amount->seconds, .nanos = amount->nanos}, &utc, &nanos));
+    CN_TRY(val_tz_offset(zones, zone, utc, &offset));
+    put_i64(result, utc);
+    put_u32(result + 8, nanos);
+    put_u32(result + 12, (uint32_t)offset);
+    return val_temporal_valid(FMT_TAG_DATETIME, result) ? CN_OK : CN_ERR_ARGUMENT;
+}
+
 cn_status val_temporal_add(const val_ref *temporal, const val_ref *dur, const struct val_tz *zones, val_ref *out)
 {
-    (void)zones;
     *out = (val_ref){0};
     if (dur->tag != FMT_TAG_DURATION) return CN_ERR_TYPE;
     const uint8_t *raw = temporal->u.raw;
@@ -198,10 +224,13 @@ cn_status val_temporal_add(const val_ref *temporal, const val_ref *dur, const st
         put_i64(result.u.raw, seconds);
         put_u32(result.u.raw + 8, nanos);
         break;
-    // Offset only: the arithmetic runs on the local datetime and the offset stays. A named zone needs its rules.
+    // Offset only: the arithmetic runs on the local datetime and the offset stays.
     case FMT_TAG_DATETIME: {
         int32_t offset = (int32_t)val_rd_u32(raw + 12);
-        if (raw[16] != 0 || raw[17] != 0) return CN_ERR_UNKNOWN_ZONE;
+        if (raw[16] != 0 || raw[17] != 0) {
+            CN_TRY(zoned_add(raw, &amount, zones, result.u.raw));
+            break;
+        }
         CN_TRY(local_add(val_rd_i64(raw) + offset, val_rd_u32(raw + 8), &amount, &seconds, &nanos));
         put_i64(result.u.raw, seconds - offset);
         put_u32(result.u.raw + 8, nanos);
