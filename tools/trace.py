@@ -1,0 +1,130 @@
+"""Check that every requirement in the architecture registry names an executable test."""
+
+import functools
+import re
+import sys
+from pathlib import Path
+
+ARCHITECTURE_DIR = Path(__file__).resolve().parent.parent / "docs" / "architecture"
+RECORD_ONLY = frozenset(f"R{number}" for number in range(47, 52))
+REQUIREMENT_ID = re.compile(r"R\d+")
+TEST_ID = re.compile(r"`([ufzsxbcm]_[a-z0-9_]+)`")
+OWNER_IDS_COLUMN = 1
+REQUIREMENT_TESTS_COLUMN = 3
+
+
+def split_sections(lines):
+    """Map each level-two heading to the (line number, text) pairs below it."""
+    sections = {}
+    current = None
+    for number, line in enumerate(lines, start=1):
+        if line.startswith("## "):
+            current = sections.setdefault(line[3:].strip(), [])
+        elif current is not None:
+            current.append((number, line))
+    return sections
+
+
+def table_rows(section):
+    """Return (line number, cells) for each table row, leaving out the separator rows."""
+    rows = []
+    for number, line in section:
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        if not all(cell and set(cell) <= set("-:") for cell in cells):
+            rows.append((number, cells))
+    return rows
+
+
+def owners_by_test(section):
+    """Map each test id of the registry's Tests section to the (owner file, line) pairs that list it."""
+    owners = {}
+    for number, cells in table_rows(section):
+        if len(cells) > OWNER_IDS_COLUMN and cells[0].endswith(".md"):
+            for test_id in TEST_ID.findall(cells[OWNER_IDS_COLUMN]):
+                owners.setdefault(test_id, []).append((cells[0], number))
+    return owners
+
+
+def requirement_problems(section):
+    problems = []
+    for number, cells in table_rows(section):
+        if len(cells) <= REQUIREMENT_TESTS_COLUMN or not REQUIREMENT_ID.fullmatch(cells[0]):
+            continue
+        requirement, tests = cells[0], cells[REQUIREMENT_TESTS_COLUMN]
+        if requirement in RECORD_ONLY:
+            if not tests.startswith("Record:"):
+                problems.append(f"registry.md:{number}: {requirement} must name a record")
+        elif not TEST_ID.search(tests):
+            problems.append(f"registry.md:{number}: {requirement} has no executable test id")
+    return problems
+
+
+@functools.cache
+def owner_test_ids(path):
+    """Return the test ids named in the Tests section of one subsystem file."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    section = split_sections(lines).get("Tests", [])
+    return frozenset(test_id for _, line in section for test_id in TEST_ID.findall(line))
+
+
+def owner_problems(owners, architecture_dir):
+    problems = []
+    for test_id, entries in sorted(owners.items()):
+        if len(entries) > 1:
+            names = ", ".join(owner for owner, _ in entries)
+            problems.append(f"registry.md:{entries[1][1]}: {test_id} has more than one owner file: {names}")
+        for owner, number in entries:
+            if test_id not in owner_test_ids(architecture_dir / owner):
+                problems.append(f"registry.md:{number}: {test_id} is missing from the Tests section of {owner}")
+    return problems
+
+
+# Review records keep the ids of tests that later decisions removed.
+HISTORY_FILES = {"decisions.md"}
+
+
+def named_problems(architecture_dir, owners):
+    problems = []
+    for path in sorted(architecture_dir.glob("*.md")):
+        if path.name in HISTORY_FILES:
+            continue
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for number, line in enumerate(lines, start=1):
+            for test_id in TEST_ID.findall(line):
+                if test_id not in owners:
+                    problems.append(
+                        f"{path.name}:{number}: {test_id} is not listed in the Tests section of registry.md"
+                    )
+    return problems
+
+
+def check(architecture_dir):
+    """Return one message per problem; an empty list means the registry is accepted."""
+    lines = (architecture_dir / "registry.md").read_text(encoding="utf-8").splitlines()
+    sections = split_sections(lines)
+    if "Requirements" not in sections or "Tests" not in sections:
+        return ["registry.md: the Requirements or the Tests section is missing"]
+    owners = owners_by_test(sections["Tests"])
+    problems = requirement_problems(sections["Requirements"])
+    problems += owner_problems(owners, architecture_dir)
+    problems += named_problems(architecture_dir, owners)
+    return problems
+
+
+def main(argv):
+    architecture_dir = Path(argv[1]) if len(argv) > 1 else ARCHITECTURE_DIR
+    problems = check(architecture_dir)
+    for problem in problems:
+        print(problem)
+    if problems:
+        print(f"trace: {len(problems)} problem(s)")
+        return 1
+    print("trace: registry.md accepted")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
