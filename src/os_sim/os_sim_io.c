@@ -1,7 +1,7 @@
 /* Simulated asynchronous I/O: requests complete when collected, in an order and number the seed picks. */
 #include "os_sim_internal.h"
 
-enum { OS_SIM_QD_MAX = 32 };
+enum { OS_SIM_QD_MAX = 32, OS_SIM_COLLECT_BATCH = 64 /* completions one real collect takes from the port */ };
 
 /* What os_sim keeps in a request's os_private while it is in flight. The request is bound to the file itself, not
  * the handle, which its submitter may close and reuse before the request completes. */
@@ -76,7 +76,8 @@ cn_status os_io_submit(os_io **reqs, uint32_t n)
 
 static void os_sim_complete_read(os_io *req, const struct os_sim_request *sim, uint32_t want)
 {
-    if (!sim->readable) {
+    uint64_t end = 0;
+    if (!sim->readable || ckd_add(&end, req->offset, req->len) || end > INT64_MAX) {
         req->status = CN_ERR_IO;
         return;
     }
@@ -142,6 +143,7 @@ uint32_t os_io_collect(os_io **done, uint32_t cap, uint32_t timeout_ms)
     os_sim_step(OS_SIM_KIND_COLLECT, cap, true);
     os_sim_no_latch();
     if (cap == 0) return 0;
+    if (cap > OS_SIM_COLLECT_BATCH) cap = OS_SIM_COLLECT_BATCH;
     uint64_t deadline = os_sim_deadline(timeout_ms);
     for (;;) {
         uint32_t n = 0;
@@ -151,7 +153,9 @@ uint32_t os_io_collect(os_io **done, uint32_t cap, uint32_t timeout_ms)
             os_sim_finish(req);
             done[n] = req;
         }
-        if (n == 0 && os_sim.inflight_count > 0) {
+        // A wait with a timeout may end before any request in flight completes; the seed decides.
+        bool late = os_sim.inflight_count > 0 && timeout_ms != INFINITE && os_sim_random() % 4 == 0;
+        if (n == 0 && os_sim.inflight_count > 0 && !late) {
             uint32_t most = cap < os_sim.inflight_count ? cap : os_sim.inflight_count;
             n = 1 + (uint32_t)(os_sim_random() % most);
             for (uint32_t i = 0; i < n; i++) {
@@ -206,10 +210,13 @@ void os_sim_crash(uint32_t policy, uint64_t choice)
     for (uint32_t i = 0; i < os_sim.inflight_count; i++) {
         os_io *req = os_sim.inflight[i];
         struct os_sim_request *sim = os_sim_request_of(req);
+        // A request still in flight from an earlier crash lands at none after it.
+        bool landed = false;
         if (req->op == OS_IO_WRITE && !sim->dead) {
             os_sim_complete(req);
-            sim->landed = req->status == CN_OK && sim->fault != OS_SIM_LOST;
+            landed = req->status == CN_OK && sim->fault != OS_SIM_LOST;
         }
+        sim->landed = landed;
         sim->dead = true;
     }
     for (uint32_t i = 0; i < OS_SIM_NODES; i++) os_sim.nodes[i].crash_end = 0;

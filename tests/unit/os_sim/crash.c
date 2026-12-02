@@ -49,7 +49,61 @@ static bool submit_write(os_io *req, os_file *file, uint8_t *slab, uint64_t offs
 static bool collect_one(void)
 {
     os_io *collected = nullptr;
-    return os_io_collect(&collected, 1, 0) == 1;
+    return sim_test_collect(&collected);
+}
+
+/* Writes 64 KiB of value through a buffered handle over the start of path and syncs it. */
+static bool put_synced(const char *path, uint8_t *slab, uint8_t value)
+{
+    os_file *file = nullptr;
+    if (os_file_open(path, OS_READ | OS_WRITE, &file, nullptr) != CN_OK) return false;
+    memset(slab, value, SIM_TEST_SLAB);
+    bool ok = os_file_write_at(file, 0, slab, SIM_TEST_SLAB) == CN_OK && os_file_sync(file) == CN_OK;
+    os_file_close(file);
+    return ok;
+}
+
+/* Whether the first 64 KiB of path read back as value. */
+static bool reads_back(const char *path, uint8_t *slab, uint8_t value)
+{
+    os_file *file = nullptr;
+    uint32_t got = 0;
+    if (os_file_open(path, OS_READ, &file, nullptr) != CN_OK) return false;
+    bool ok = os_file_read_at(file, 0, slab, SIM_TEST_SLAB, &got) == CN_OK && got == SIM_TEST_SLAB &&
+              sim_test_filled(slab, SIM_TEST_SLAB, value);
+    os_file_close(file);
+    return ok;
+}
+
+CN_TEST(f_os_sim_crash_landed)
+{
+    // Only a write that reached the disk at a power cut leaves its sectors unreadable: not a read in flight, not a
+    // write the cut found still in flight from an earlier cut.
+    os_sim_reset(28);
+    uint8_t *slab = sim_test_slab(), *other = sim_test_slab();
+    CN_CHECK(slab != nullptr && other != nullptr && put("C:\\land.db", true, 0, 1, true));
+    CN_CHECK(put_synced("C:\\land.db", slab, 0x11));
+    os_file *file = sim_test_open("C:\\land.db", false);
+    os_io req = {.file = file, .offset = 0, .buf = other, .len = SIM_TEST_SLAB, .op = OS_IO_READ};
+    os_io *batch = &req, *collected = nullptr;
+    CN_CHECK(file != nullptr && os_io_submit(&batch, 1) == CN_OK);
+    os_sim_crash(OS_SIM_CRASH_KEEP | OS_SIM_CRASH_UNREADABLE, 1);
+    CN_CHECK(sim_test_collect(&collected) && req.status == CN_ERR_IO);
+    os_file_close(file);
+    CN_CHECK(reads_back("C:\\land.db", slab, 0x11));
+    // This write lands at the first cut and may spoil its sectors; rewritten and synced, they survive the second.
+    file = sim_test_open("C:\\land.db", false);
+    memset(other, 0x22, SIM_TEST_SLAB);
+    req = (os_io){.file = file, .offset = 0, .buf = other, .len = SIM_TEST_SLAB, .op = OS_IO_WRITE};
+    CN_CHECK(file != nullptr && os_io_submit(&batch, 1) == CN_OK);
+    os_sim_crash(OS_SIM_CRASH_KEEP | OS_SIM_CRASH_UNREADABLE, 2);
+    os_file_close(file);
+    CN_CHECK(put_synced("C:\\land.db", slab, 0x33));
+    os_sim_crash(OS_SIM_CRASH_KEEP | OS_SIM_CRASH_UNREADABLE, 3);
+    CN_CHECK(reads_back("C:\\land.db", slab, 0x33));
+    CN_CHECK(sim_test_collect(&collected) && req.status == CN_ERR_IO);
+    os_mem_release(other, SIM_TEST_SLAB);
+    os_mem_release(slab, SIM_TEST_SLAB);
 }
 
 CN_TEST(f_os_sim_crash_data)
@@ -163,7 +217,7 @@ CN_TEST(f_os_sim_crash_names)
     CN_CHECK(submit_write(&req, file, slab, 4096, 3));
     os_sim_crash(OS_SIM_CRASH_KEEP, 0);
     os_io *collected = nullptr;
-    CN_CHECK(os_io_collect(&collected, 1, 0) == 1 && collected == &req && req.status == CN_ERR_IO);
+    CN_CHECK(sim_test_collect(&collected) && collected == &req && req.status == CN_ERR_IO);
     os_file_close(file);
     CN_CHECK(sectors_equal("C:\\synced.db", 3, &size) == 8 && size == 8192);
 

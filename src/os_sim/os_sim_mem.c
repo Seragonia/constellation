@@ -21,7 +21,7 @@ cn_status os_mem_reserve(uint64_t bytes, void **base)
     struct os_sim_reservation *entry = nullptr;
     for (uint32_t i = 0; entry == nullptr && i < OS_SIM_RESERVATIONS; i++)
         if (os_sim.reservations[i].base == nullptr) entry = &os_sim.reservations[i];
-    if (entry == nullptr) return CN_ERR_OS_COMMIT;
+    if (entry == nullptr) os_sim_trap("more than 256 reservations at once, a test-only bound");
     void *reserved = VirtualAlloc(nullptr, bytes, MEM_RESERVE, PAGE_NOACCESS);
     if (reserved == nullptr) return CN_ERR_OS_COMMIT;
     *entry = (struct os_sim_reservation){.base = reserved};

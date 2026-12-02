@@ -5,6 +5,10 @@
 
 enum { OS_SIM_SYNC_IO_MAX = 65536, OS_SIM_ALIGN_MIN = 4096 };
 
+enum : uint64_t {
+    OS_SIM_FILE_MAX = ((uint64_t)1 << 44) - 65536
+}; /* the largest NTFS file, measured on 4 KiB clusters */
+
 cn_status os_sim_file_place(struct os_sim_found *found, uint32_t flags, bool create)
 {
     if (!create) {
@@ -19,16 +23,17 @@ cn_status os_sim_file_place(struct os_sim_found *found, uint32_t flags, bool cre
     return CN_OK;
 }
 
-/* When nobody holds node any more: a temp file is removed, and a file that lost its name is freed. */
+/* A temp file loses its name with its last handle, also with requests in flight; a file without a name is freed once
+ * neither handles nor requests hold it. */
 void os_sim_file_release(uint32_t node)
 {
     struct os_sim_node *entry = &os_sim.nodes[node];
-    if (entry->handles + entry->requests != 0) return;
+    if (entry->handles != 0) return;
     if (entry->temp) {
         // Delete on close is a removal like any other: until the directory is flushed a crash may bring it back.
         entry->temp = false;
         os_sim_node_remove(node);
-    } else if (entry->parent == OS_SIM_NONE && !entry->removed) {
+    } else if (entry->requests == 0 && entry->parent == OS_SIM_NONE && !entry->removed) {
         os_sim_node_free(node);
     }
 }
@@ -38,13 +43,13 @@ cn_status os_sim_file_adopt(uint32_t node, uint32_t flags, bool renamable, os_fi
     *out = nullptr;
     struct os_sim_node *entry = &os_sim.nodes[node];
     bool readable = (flags & OS_READ) != 0, writable = (flags & OS_WRITE) != 0;
-    bool share_read = (flags & (OS_TEMP | OS_LOCK_EXCLUSIVE)) == 0;
-    bool share_write = share_read && (flags & OS_LOCK_SHARED) == 0;
-    // Windows share modes: the new handle must allow every open access, and every open handle must allow it. No
-    // open shares deletion, so a handle with delete access excludes all others.
-    if ((readable && entry->deny_read != 0) || (writable && entry->deny_write != 0) ||
-        (!share_read && entry->readers != 0) || (!share_write && entry->writers != 0) || entry->deleters != 0 ||
-        (renamable && entry->handles != 0))
+    // Windows share modes bind only handles with data access: the new handle must allow every open access, and every
+    // open handle must allow it. No open shares deletion, so a handle with delete access excludes all others.
+    bool data = readable || writable || renamable;
+    bool share_read = !data || (flags & (OS_TEMP | OS_LOCK_EXCLUSIVE)) == 0;
+    bool share_write = share_read && (!data || (flags & OS_LOCK_SHARED) == 0);
+    if (data && ((readable && entry->deny_read != 0) || (writable && entry->deny_write != 0) ||
+                 (!share_read && entry->readers != 0) || (!share_write && entry->writers != 0) || entry->deleters != 0))
         return CN_ERR_LOCKED;
     CN_ASSERT(os_sim.files_used != UINT64_MAX); // the caller checked for a slot before creating anything
     uint32_t index = (uint32_t)__builtin_ctzll(~os_sim.files_used);
@@ -73,6 +78,22 @@ cn_status os_sim_file_adopt(uint32_t node, uint32_t flags, bool renamable, os_fi
     return CN_OK;
 }
 
+/* Gives back file's handle, without the os call a close makes. */
+static void os_sim_file_drop(os_file *file)
+{
+    if (!file->dead) {
+        struct os_sim_node *entry = &os_sim.nodes[file->node];
+        entry->handles--;
+        entry->readers -= file->readable;
+        entry->writers -= file->writable;
+        entry->deleters -= file->renamable;
+        entry->deny_read -= file->deny_read;
+        entry->deny_write -= file->deny_write;
+        os_sim_file_release(file->node);
+    }
+    os_sim.files_used &= ~(1ull << (uint32_t)(file - os_sim.files));
+}
+
 cn_status os_file_open(const char *utf8_path, uint32_t flags, os_file **out, struct base_error *error)
 {
     *out = nullptr;
@@ -88,6 +109,15 @@ cn_status os_file_open(const char *utf8_path, uint32_t flags, os_file **out, str
     if (status == CN_OK) status = os_sim_walk(utf8_path, mode, &found);
     if (status == CN_OK) status = os_sim_file_place(&found, flags, create);
     if (status == CN_OK) status = os_sim_file_adopt(found.node, flags, (flags & OS_TEMP) != 0, out);
+    if (status == CN_OK && (flags & (OS_DIRECT | OS_TEMP)) != 0) {
+        // The handle joins the completion port; when it cannot, the file the open created goes with it.
+        status = os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_PORT));
+        if (status != CN_OK) {
+            os_sim.nodes[found.node].temp |= create;
+            os_sim_file_drop(*out);
+            *out = nullptr;
+        }
+    }
     if (status != CN_OK) return os_sim_error(error, status, utf8_path);
     return CN_OK;
 }
@@ -96,17 +126,7 @@ void os_file_close(os_file *file)
 {
     if (file == nullptr) return;
     os_sim_step(OS_SIM_KIND_OTHER, file->node, true);
-    if (!file->dead) {
-        struct os_sim_node *entry = &os_sim.nodes[file->node];
-        entry->handles--;
-        entry->readers -= file->readable;
-        entry->writers -= file->writable;
-        entry->deleters -= file->renamable;
-        entry->deny_read -= file->deny_read;
-        entry->deny_write -= file->deny_write;
-        os_sim_file_release(file->node);
-    }
-    os_sim.files_used &= ~(1ull << (uint32_t)(file - os_sim.files));
+    os_sim_file_drop(file);
 }
 
 /* The status of a metadata query on file: CN_ERR_IO after a crash, else what an armed fault says. */
@@ -164,7 +184,7 @@ cn_status os_file_resize(os_file *file, uint64_t new_size)
     os_sim_step(OS_SIM_KIND_OTHER, new_size, true);
     if (new_size > INT64_MAX) return CN_ERR_ARGUMENT;
     CN_TRY(os_sim_query(file, OS_SIM_CALL_RESIZE));
-    if (!file->writable) return CN_ERR_IO;
+    if (!file->writable || new_size > OS_SIM_FILE_MAX) return CN_ERR_IO;
     uint64_t size = os_sim.nodes[file->node].size;
     if (new_size > size && !os_sim_room(new_size - size)) return CN_ERR_DISK_FULL;
     return os_sim_file_resized(file->node, new_size);
@@ -174,7 +194,7 @@ cn_status os_sim_file_write(uint32_t node, uint64_t offset, const void *src, uin
 {
     const struct os_sim_node *entry = &os_sim.nodes[node];
     uint64_t end = 0;
-    if (ckd_add(&end, offset, len) || end > INT64_MAX) return CN_ERR_IO;
+    if (ckd_add(&end, offset, len) || end > OS_SIM_FILE_MAX) return CN_ERR_IO;
     uint64_t growth = end > entry->size ? end - entry->size : 0;
     if (!os_sim_room(growth)) return CN_ERR_DISK_FULL;
     // Copy-on-write file systems need new space even to overwrite in place.
@@ -190,8 +210,10 @@ cn_status os_sim_file_write(uint32_t node, uint64_t offset, const void *src, uin
     return growth == 0 ? CN_OK : os_sim_file_resized(node, end);
 }
 
-cn_status os_file_sync(os_file *file)
+/* os_file_sync; *settled says whether the flush really wrote, which a lying one did not. */
+static cn_status os_sim_file_flush(os_file *file, bool *settled)
 {
+    *settled = false;
     os_sim_step(OS_SIM_KIND_SYNC, file->node, true);
     if (file->dead) return CN_ERR_IO;
     const struct os_sim_fault_slot *fault = os_sim_fault_take(OS_SIM_CALL_SYNC);
@@ -206,7 +228,14 @@ cn_status os_file_sync(os_file *file)
     struct os_sim_node *entry = &os_sim.nodes[file->node];
     os_sim_store_sync(file->node, OS_SIM_SETTLE_ALL);
     entry->durable_size = entry->size;
+    *settled = true;
     return CN_OK;
+}
+
+cn_status os_file_sync(os_file *file)
+{
+    bool settled = false;
+    return os_sim_file_flush(file, &settled);
 }
 
 cn_status os_file_io_geometry(os_file *file, uint32_t *logical_sector, uint32_t *physical_sector, bool *direct)
@@ -237,10 +266,13 @@ cn_status os_file_create_durable(os_file *file, const char *utf8_path, bool *ver
     *verified = false;
     os_file_id named, opened;
     CN_TRY(os_path_identity(utf8_path, &named));
+    if (file->dead) return CN_ERR_IO; // the handle's own identity query fails after a crash
     os_sim_identity(file->node, &opened);
     if (memcmp(&named, &opened, sizeof(named)) != 0) return CN_ERR_ARGUMENT;
-    CN_TRY(os_file_sync(file));
-    os_sim_make_durable(file->node);
+    // The file's own flush carries its name on Windows, so only a flush that really wrote makes the name durable.
+    bool settled = false;
+    CN_TRY(os_sim_file_flush(file, &settled));
+    if (settled) os_sim_make_durable(file->node);
     return CN_OK; // verified stays false, as the real layer verifies no file system yet
 }
 
@@ -262,6 +294,8 @@ cn_status os_file_read_at(os_file *file, uint64_t offset, void *buf, uint32_t le
     const struct os_sim_fault_slot *fault = os_sim_fault_take(OS_SIM_CALL_READ);
     if (file->dead) return CN_ERR_IO;
     CN_TRY(os_sim_fault_status(fault));
+    uint64_t end = 0;
+    if (ckd_add(&end, offset, len) || end > INT64_MAX) return CN_ERR_IO;
     uint64_t size = os_sim.nodes[file->node].size;
     uint32_t want = os_sim_moved(fault, len);
     uint32_t got = offset >= size ? 0 : (size - offset < want ? (uint32_t)(size - offset) : want);

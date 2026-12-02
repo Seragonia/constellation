@@ -12,16 +12,18 @@ enum : uint32_t {
     OS_SIM_DIRS_MAX = 8,
     OS_SIM_THREADS_MAX = 256,
     OS_SIM_SLOTS = OS_SIM_THREADS_MAX + 1, /* slot 0 is the host thread */
-    OS_SIM_NODES = 1024,
-    OS_SIM_NAME = 256,
-    OS_SIM_PATH = 1024,
+    OS_SIM_NODES = 1024,                   /* names, a test-only bound that traps when passed */
+    OS_SIM_NAME_UNITS = 255,               /* UTF-16 units in a name, as NTFS */
+    OS_SIM_NAME = OS_DIR_NAME_BYTES,       /* bytes of the longest name and its NUL */
+    OS_SIM_PATH_UNITS = 32767,             /* UTF-16 units Win32 path parsing refuses a path at, NUL included */
+    OS_SIM_PATH = 3 * OS_SIM_PATH_UNITS,   /* bytes of the longest path and its NUL */
     OS_SIM_LINKS_MAX = 40,
     OS_SIM_VOLUMES = 26,
     OS_SIM_FAULTS = 16,
     OS_SIM_INFLIGHT = 256,
     OS_SIM_SCHEDULE_MAX = 4096,
     OS_SIM_SECTOR = 512,
-    OS_SIM_RESERVATIONS = 256,
+    OS_SIM_RESERVATIONS = 256, /* a test-only bound that traps when passed */
     OS_SIM_STD_BYTES = 65536,
     OS_SIM_RANKS = 12,
     OS_SIM_CLEAR_DEPTH = 32, /* subdirectory levels os_dir_clear empties, as the real layer */
@@ -144,6 +146,7 @@ struct os_sim_state {
     uint64_t next_ident;
     uint64_t disk_limit, disk_used;
     uint64_t committed, peak, cap;
+    uint64_t wall_offset; /* added to the wall clock, wrapping: the sum of its seeded jumps */
     bool cap_taken;
     uint64_t calls[OS_SIM_CALLS];
     struct os_sim_fault_slot faults[OS_SIM_FAULTS];

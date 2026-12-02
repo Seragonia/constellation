@@ -43,6 +43,12 @@ uint32_t os_sim_child(uint32_t dir, const char *name, size_t len)
     return OS_SIM_NONE;
 }
 
+/* UTF-16 units of len bytes of valid UTF-8. */
+static size_t os_sim_units(const char *text, size_t len)
+{
+    return len == 0 ? 0 : (size_t)MultiByteToWideChar(CP_UTF8, 0, text, (int)len, nullptr, 0);
+}
+
 /* Whether a name component has a character NtCreateFile refuses: separators, the stream colon, wildcards, controls. */
 static bool os_sim_bad_chars(const char *name, size_t len)
 {
@@ -73,7 +79,8 @@ cn_status os_sim_name_check(const char *name, bool listed)
     size_t len = strnlen(name, OS_SIM_NAME);
     if (len == 0 || len == OS_SIM_NAME || os_sim_bad_chars(name, len)) return CN_ERR_ARGUMENT;
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return CN_ERR_ARGUMENT;
-    if (base_utf8_check((const uint8_t *)name, len) != len) return CN_ERR_ARGUMENT;
+    if (base_utf8_check((const uint8_t *)name, len) != len || os_sim_units(name, len) > OS_SIM_NAME_UNITS)
+        return CN_ERR_ARGUMENT;
     bool unreachable = name[len - 1] == '.' || name[len - 1] == ' ' || os_sim_device_name(name, len);
     return listed || !unreachable ? CN_OK : CN_ERR_ARGUMENT;
 }
@@ -97,7 +104,7 @@ cn_status os_sim_node_create(uint8_t kind, uint32_t parent, uint32_t volume, con
         *out = i;
         return CN_OK;
     }
-    return CN_ERR_DISK_FULL; // the simulated disk has no room for another entry
+    os_sim_trap("more than 1,024 names at once, a test-only bound");
 }
 
 void os_sim_node_free(uint32_t node)
@@ -182,7 +189,8 @@ cn_status os_sim_canonical(uint32_t node, char *out, uint32_t cap)
     return CN_OK;
 }
 
-/* Starts a walk of text: the volume's root, after checking the volume is present and local. */
+/* Starts a walk of text: the volume's root, after checking the volume is present and local. A path without a drive
+ * starts on C:, and one such as "C:x" in the drive's current directory, which is the root here. */
 static cn_status os_sim_anchor(const char *text, uint32_t *dir, size_t *start)
 {
     if (os_sim_sep(text[0]) && os_sim_sep(text[1])) return CN_ERR_NOT_LOCAL; // UNC and device paths
@@ -190,9 +198,8 @@ static cn_status os_sim_anchor(const char *text, uint32_t *dir, size_t *start)
     uint32_t named = os_sim_volume_index(text[0]);
     *start = 0;
     if (named < OS_SIM_VOLUMES && text[1] == ':') {
-        if (!os_sim_sep(text[2])) return CN_ERR_ARGUMENT;
         volume = named;
-        *start = 3;
+        *start = os_sim_sep(text[2]) ? 3 : 2;
     }
     struct os_sim_volume_state *state = &os_sim.volumes[volume];
     if (!state->present || state->config.remote) return CN_ERR_NOT_LOCAL; // only a fixed local drive passes
@@ -227,7 +234,8 @@ static cn_status os_sim_components(const char *text, size_t start, uint32_t dir,
         while (os_sim_sep(text[after])) after++;
         bool last = text[after] == 0;
         size_t len = end - start;
-        if (len >= OS_SIM_NAME || os_sim_bad_chars(text + start, len)) return CN_ERR_ARGUMENT;
+        if (os_sim_units(text + start, len) > OS_SIM_NAME_UNITS || os_sim_bad_chars(text + start, len))
+            return CN_ERR_ARGUMENT;
         uint32_t child = os_sim_child(dir, text + start, len);
         if (child == OS_SIM_NONE) {
             if (!last) return CN_ERR_NOT_FOUND;
@@ -242,10 +250,12 @@ static cn_status os_sim_components(const char *text, size_t start, uint32_t dir,
             return CN_OK;
         }
         uint32_t swapped = OS_SIM_NONE;
+        // Another program renames a link over the name, without flushing the directory; no rename replaces a name an
+        // engine handle holds, as none shares deletion.
         if (last && (*mode & OS_SIM_WALK_SWAP) != 0 && os_sim.nodes[child].kind != OS_SIM_LINK &&
+            os_sim.nodes[child].handles == 0 &&
             os_sim_node_create(OS_SIM_LINK, dir, os_sim.nodes[dir].volume, os_sim.nodes[child].name, &swapped) ==
                 CN_OK) {
-            // Another program renames a link over the name, without flushing the directory.
             os_sim.nodes[swapped].target[0] = '\\';
             os_sim_node_remove(child);
             child = swapped;
@@ -272,8 +282,8 @@ static cn_status os_sim_components(const char *text, size_t start, uint32_t dir,
 
 /* Rewrites text after its anchor without looking at the disk, as GetFullPathNameW does before the real walk: resolves
  * "." and "..", so a ".." after a link leaves the link's own directory, and drops the trailing dots and spaces Win32
- * parsing drops. Returns true when the path then names the NUL device, which a last component "nul" does on Windows
- * 11; the other device names stay plain names in a full path there. */
+ * parsing drops. Returns true when the path then names the NUL device, which a last component "nul", also with one
+ * colon after it, does on Windows 11; the other device names stay plain names in a full path there. */
 static bool os_sim_lexical(char *text, size_t anchor)
 {
     size_t out = anchor, read = anchor;
@@ -289,10 +299,13 @@ static bool os_sim_lexical(char *text, size_t anchor)
             while (out > anchor && !os_sim_sep(text[out - 1])) out--;
             if (out > anchor) out--;
         } else if (len != 1 || text[read] != '.') {
-            // A last component loses every trailing dot and space; any other loses one trailing dot, not of "..".
+            // A last component loses every trailing dot and space; any other loses one trailing dot. Windows keeps
+            // both dots of an inner "x..", which only names a missing directory either way, as no name ends in a dot.
             while (last && len > 0 && (text[read + len - 1] == '.' || text[read + len - 1] == ' ')) len--;
-            if (!last && text[end - 1] == '.' && text[end - 2] != '.') len--;
-            device = last && len == 3 && os_sim_fold(text[read]) == 'n' && os_sim_fold(text[read + 1]) == 'u' &&
+            if (!last && text[end - 1] == '.') len--;
+            size_t base = len > 0 && text[read + len - 1] == ':' ? len - 1 : len;
+            while (last && base > 0 && (text[read + base - 1] == '.' || text[read + base - 1] == ' ')) base--;
+            device = last && base == 3 && os_sim_fold(text[read]) == 'n' && os_sim_fold(text[read + 1]) == 'u' &&
                      os_sim_fold(text[read + 2]) == 'l';
             if (len > 0 && out > anchor) text[out++] = text[read - 1];
             memmove(text + out, text + read, len);
@@ -335,8 +348,11 @@ cn_status os_sim_walk(const char *utf8_path, uint32_t mode, struct os_sim_found 
         char *text = os_sim.scratch[current];
         uint32_t dir = OS_SIM_NONE, link = OS_SIM_NONE;
         size_t start = 0, link_start = 0, link_end = 0;
+        if (os_sim_units(text, strlen(text)) >= OS_SIM_PATH_UNITS) return CN_ERR_ARGUMENT;
         CN_TRY(os_sim_anchor(text, &dir, &start));
         if (os_sim_lexical(text, start)) return CN_ERR_NOT_LOCAL;
+        // A colon after the anchor names a stream; the real walk refuses it before opening anything.
+        if (strchr(text + start, ':') != nullptr) return CN_ERR_ARGUMENT;
         CN_TRY(os_sim_components(text, start, dir, &mode, found, &link, &link_start, &link_end));
         if (link == OS_SIM_NONE) return CN_OK;
         CN_TRY(os_sim_substitute(text, start, link_start, link_end, os_sim.nodes[link].target,
@@ -357,8 +373,9 @@ cn_status os_path_identity(const char *utf8_path, os_file_id *out)
     if (found.node == OS_SIM_NONE) return CN_ERR_NOT_FOUND;
     os_sim_identity(found.node, out);
     const struct os_sim_node *probed = &os_sim.nodes[found.node];
-    if (os_sim_fault_kind(fault) != OS_SIM_REPLACE || probed->kind != OS_SIM_FILE) return CN_OK;
-    // Another program replaces the file between this probe and the caller's open, without flushing the directory.
+    if (os_sim_fault_kind(fault) != OS_SIM_REPLACE || probed->kind != OS_SIM_FILE || probed->handles != 0) return CN_OK;
+    // Another program replaces the file between this probe and the caller's open, without flushing the directory. It
+    // cannot while an engine handle holds the file, as none shares deletion.
     uint32_t replacement = OS_SIM_NONE;
     CN_TRY(os_sim_node_create(OS_SIM_FILE, probed->parent, probed->volume, probed->name, &replacement));
     os_sim_node_remove(found.node);

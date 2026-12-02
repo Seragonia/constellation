@@ -3,7 +3,7 @@
 #include "os_sim_internal.h"
 
 enum : uint32_t {
-    OS_SIM_STORE_BLOCKS = 2097152, /* 1 GiB of simulated disk */
+    OS_SIM_STORE_BLOCKS = 2097152, /* 1 GiB of written sectors, a test-only bound that traps when passed */
     OS_SIM_INDEX_SLOTS = 2 * OS_SIM_STORE_BLOCKS,
     OS_SIM_COMMIT_STEP = 2048,
 };
@@ -182,7 +182,7 @@ cn_status os_sim_store_write(uint32_t node, uint64_t offset, const uint8_t *src,
         bool merge = piece < OS_SIM_SECTOR && older != OS_SIM_NONE && !store.blocks[older].hidden;
         if (merge && store.blocks[older].unreadable) return CN_ERR_IO;
         uint32_t block = os_sim_block_alloc();
-        if (block == OS_SIM_NONE) return CN_ERR_DISK_FULL;
+        if (block == OS_SIM_NONE) os_sim_trap("more than 1 GiB of written sectors, a test-only bound");
         uint8_t *bytes = store.data + (uint64_t)block * OS_SIM_SECTOR;
         if (merge)
             memcpy(bytes, store.data + (uint64_t)older * OS_SIM_SECTOR, OS_SIM_SECTOR);

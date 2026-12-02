@@ -87,7 +87,7 @@ CN_TEST(f_os_sim_io_faults)
     CN_CHECK(os_io_submit(&batch, 1) == CN_OK);
     os_file_close(first);
     os_file *second = sim_test_open("C:\\second.db", true);
-    CN_CHECK(second == first && os_io_collect(&collected, 1, 0) == 1 && req.status == CN_OK);
+    CN_CHECK(second == first && sim_test_collect(&collected) && req.status == CN_OK);
     uint64_t size = 0;
     CN_CHECK(os_file_size(second, &size) == CN_OK && size == 0);
     os_file_close(second);
@@ -133,10 +133,13 @@ CN_TEST(f_os_sim_disk_full)
     CN_CHECK(sim_test_io(cow, OS_IO_WRITE, 0, slab, 4096, nullptr) == CN_ERR_DISK_FULL);
     // Freeing space lets growth go on.
     CN_CHECK(os_file_resize(file, 0) == CN_OK && sim_test_io(cow, OS_IO_WRITE, 4096, slab, 4096, nullptr) == CN_OK);
-    // Sparse growth near the largest offset costs no storage until the limit refuses it.
+    // Sparse growth up to the largest NTFS file costs no storage; past it, growth is an I/O error.
     os_sim_disk_limit(UINT64_MAX);
-    CN_CHECK(os_file_resize(file, (uint64_t)1 << 51) == CN_OK);
-    CN_CHECK(sim_test_io(file, OS_IO_WRITE, ((uint64_t)1 << 51) - 4096, slab, 4096, nullptr) == CN_OK);
+    uint64_t largest = ((uint64_t)1 << 44) - 65536;
+    CN_CHECK(os_file_resize(file, largest) == CN_OK);
+    CN_CHECK(sim_test_io(file, OS_IO_WRITE, largest - 4096, slab, 4096, nullptr) == CN_OK);
+    CN_CHECK(sim_test_io(file, OS_IO_WRITE, largest, slab, 4096, nullptr) == CN_ERR_IO);
+    CN_CHECK(os_file_resize(file, largest + 1) == CN_ERR_IO);
     CN_CHECK(os_file_resize(file, (uint64_t)INT64_MAX + 1) == CN_ERR_ARGUMENT);
     os_file_close(cow);
     os_file_close(file);
@@ -170,9 +173,9 @@ CN_TEST(f_os_sim_resource_faults)
     // A path replaced between the identity probe and the open: the opened file has another identity, and a crash
     // before the replacer flushed the directory brings the durable original back.
     os_file_id probed, opened;
+    os_file_close(file);
     os_sim_fail_nth(OS_SIM_CALL_PROBE, next_call(OS_SIM_CALL_PROBE), OS_SIM_REPLACE, CN_OK, false);
     CN_CHECK(os_path_identity("C:\\r.db", &probed) == CN_OK);
-    os_file_close(file);
     CN_CHECK(os_file_open("C:\\r.db", OS_READ, &file, nullptr) == CN_OK && os_file_identity(file, &opened) == CN_OK);
     CN_CHECK(memcmp(probed.bytes, opened.bytes, sizeof(probed.bytes)) != 0);
     os_file_close(file);
@@ -217,6 +220,69 @@ CN_TEST(f_os_sim_resource_faults)
     CN_CHECK(os_random(entropy, sizeof(entropy)) == CN_OK);
 }
 
+CN_TEST(f_os_sim_fault_slots)
+{
+    // A one-shot fault frees its slot when it fires, so a long campaign never runs out of the 16.
+    os_sim_reset(25);
+    uint8_t entropy[16];
+    for (uint32_t i = 0; i < 40; i++) {
+        os_sim_fail_nth(OS_SIM_CALL_RANDOM, next_call(OS_SIM_CALL_RANDOM), OS_SIM_FAIL, CN_ERR_NO_ENTROPY, false);
+        CN_CHECK(os_random(entropy, sizeof(entropy)) == CN_ERR_NO_ENTROPY);
+    }
+    CN_CHECK(os_random(entropy, sizeof(entropy)) == CN_OK);
+}
+
+static void idle_stack(void *arg)
+{
+    (void)arg;
+}
+
+CN_TEST(f_os_sim_thread_memory)
+{
+    // A thread's stack counts as private bytes while it runs and goes back when it ends.
+    os_sim_reset(26);
+    uint64_t before = 0, during = 0, after = 0, peak = 0;
+    CN_CHECK(os_process_memory(&before, &peak) == CN_OK);
+    CN_CHECK(os_thread_start(0, idle_stack, nullptr, 1 << 20) == CN_OK);
+    CN_CHECK(os_process_memory(&during, &peak) == CN_OK && during == before + (1 << 20));
+    os_thread_join(0);
+    CN_CHECK(os_process_memory(&after, &peak) == CN_OK && after == before && peak == during);
+}
+
+CN_TEST(f_os_sim_test_bounds)
+{
+    // Bounds only the simulation has trap rather than return a status the real OS could give; a thread started while
+    // a latch is held traps as on the real layer.
+    const char *mode = sim_test_mode();
+    if (mode[0] != 0) {
+        os_sim_reset(27);
+        if (strcmp(mode, "names") == 0)
+            for (uint32_t i = 0; i < 1100; i++) {
+                char path[32];
+                os_file *file = nullptr;
+                snprintf(path, sizeof(path), "C:\\n%u", i);
+                if (os_file_open(path, OS_WRITE | OS_CREATE_NEW, &file, nullptr) != CN_OK) ExitProcess(2);
+                os_file_close(file);
+            }
+        if (strcmp(mode, "reservations") == 0)
+            for (uint32_t i = 0; i < 300; i++) {
+                void *base = nullptr;
+                if (os_mem_reserve(65536, &base) != CN_OK) ExitProcess(2);
+            }
+        if (strcmp(mode, "latch") == 0) {
+            os_rank_enter(OS_RANK_TREE_LATCH, true);
+            (void)os_thread_start(0, idle_stack, nullptr, 262144);
+        }
+        ExitProcess(0);
+    }
+    for (uint32_t i = 0; i < 3; i++) {
+        const char *modes[] = {"names", "reservations", "latch"};
+        uint32_t code = sim_test_child("f_os_sim_test_bounds", modes[i]);
+        CN_CHECK(code != 0 && code != 2);
+    }
+    CN_CHECK(sim_test_child("f_os_sim_test_bounds", "none") == 0);
+}
+
 CN_TEST(f_os_sim_keepalive)
 {
     os_sim_reset(19);
@@ -225,19 +291,25 @@ CN_TEST(f_os_sim_keepalive)
     os_file_id id;
     uint64_t size = 1;
     CN_CHECK(slab != nullptr && os_dir_open("C:\\", &root, nullptr) == CN_OK);
-    // A temp file closed with a write in flight lives until the write completes, so no new file takes its place.
+    // A temp file loses its name at its last close, but lives until its last write in flight completes, so no new
+    // file takes its place.
     os_file *temp = nullptr;
     CN_CHECK(os_file_open("C:\\t.tmp", OS_READ | OS_WRITE | OS_TEMP, &temp, nullptr) == CN_OK);
-    memset(slab, 0xAB, 4096);
-    os_io req = {.file = temp, .offset = 0, .buf = slab, .len = 4096, .op = OS_IO_WRITE};
-    os_io *batch = &req, *collected = nullptr;
-    CN_CHECK(os_io_submit(&batch, 1) == CN_OK);
+    memset(slab, 0xAB, 8192);
+    os_io pair[2] = {{.file = temp, .offset = 0, .buf = slab, .len = 4096, .op = OS_IO_WRITE},
+                     {.file = temp, .offset = 4096, .buf = slab + 4096, .len = 4096, .op = OS_IO_WRITE}};
+    os_io *both[2] = {&pair[0], &pair[1]}, *collected = nullptr;
+    CN_CHECK(os_io_submit(both, 2) == CN_OK);
     os_file_close(temp);
+    CN_CHECK(os_path_identity("C:\\t.tmp", &id) == CN_ERR_NOT_FOUND);
+    CN_CHECK(sim_test_collect(&collected));
     os_file *fresh = sim_test_open("C:\\n1.db", true);
-    CN_CHECK(fresh != nullptr && os_io_collect(&collected, 1, 0) == 1 && req.status == CN_OK);
+    CN_CHECK(fresh != nullptr && sim_test_collect(&collected));
+    CN_CHECK(pair[0].status == CN_OK && pair[1].status == CN_OK);
     CN_CHECK(os_file_size(fresh, &size) == CN_OK && size == 0);
     os_file_close(fresh);
-    CN_CHECK(os_path_identity("C:\\t.tmp", &id) == CN_ERR_NOT_FOUND);
+    os_io req = {0};
+    os_io *batch = &req;
 
     // A file whose last handle closed is removed at once, though a write on it is still in flight.
     os_file *file = sim_test_open("C:\\k.db", true);
@@ -246,24 +318,25 @@ CN_TEST(f_os_sim_keepalive)
     CN_CHECK(os_io_submit(&batch, 1) == CN_OK);
     os_file_close(file);
     CN_CHECK(os_dir_remove(root, "k.db") == CN_OK);
-    CN_CHECK(os_io_collect(&collected, 1, 0) == 1 && req.status == CN_OK);
+    CN_CHECK(sim_test_collect(&collected) && req.status == CN_OK);
     CN_CHECK(os_path_identity("C:\\k.db", &id) == CN_ERR_NOT_FOUND);
 
-    // A removal that a directory flush made durable leaves a file that is still open alive.
+    // A removal that a directory flush made durable leaves a file with a write in flight alive.
     bool verified = true;
     os_file *held = sim_test_open("C:\\r.db", true);
     CN_CHECK(held != nullptr && os_file_create_durable(held, "C:\\r.db", &verified) == CN_OK);
     CN_CHECK(os_dir_remove(root, "r.db") == CN_ERR_LOCKED);
-    os_sim_fail_nth(OS_SIM_CALL_PROBE, os_sim_calls(OS_SIM_CALL_PROBE) + 1, OS_SIM_REPLACE, CN_OK, false);
-    CN_CHECK(os_path_identity("C:\\r.db", &id) == CN_OK);
+    req = (os_io){.file = held, .offset = 0, .buf = slab, .len = 4096, .op = OS_IO_WRITE};
+    CN_CHECK(os_io_submit(&batch, 1) == CN_OK);
+    os_file_close(held);
+    CN_CHECK(os_dir_remove(root, "r.db") == CN_OK);
     os_file *other = sim_test_open("C:\\o.db", true);
     CN_CHECK(other != nullptr && os_file_create_durable(other, "C:\\o.db", &verified) == CN_OK);
     os_file_close(other);
     fresh = sim_test_open("C:\\n2.db", true);
-    CN_CHECK(fresh != nullptr && sim_test_io(held, OS_IO_WRITE, 0, slab, 4096, nullptr) == CN_OK);
+    CN_CHECK(fresh != nullptr && sim_test_collect(&collected) && req.status == CN_OK);
     CN_CHECK(os_file_size(fresh, &size) == CN_OK && size == 0);
     os_file_close(fresh);
-    os_file_close(held);
     os_dir_close(root);
     os_mem_release(slab, SIM_TEST_SLAB);
 }

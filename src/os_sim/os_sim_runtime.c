@@ -13,6 +13,7 @@ enum : uint64_t {
     OS_SIM_PAGE = 4096,
     OS_SIM_PROCESS_PAGES = 308,       /* 1.2 MiB: the C runtime and image a real process holds before the engine */
     OS_SIM_PROCESS_EXTRA_PAGES = 256, /* up to 1 MiB more, from the seed */
+    OS_SIM_WALL_JUMP_NS = 3600000000000,
 };
 
 enum : uint32_t { OS_SIM_STALL_MS = 600000 };
@@ -112,10 +113,9 @@ const struct os_sim_fault_slot *os_sim_fault_take(uint32_t call_class)
         struct os_sim_fault_slot *fault = &os_sim.faults[i];
         if (!fault->armed || fault->call_class != call_class) continue;
         if (number != fault->nth && !(fault->and_later && number > fault->nth)) continue;
-        if (fault->crash) {
-            fault->armed = false;
-            os_sim_crash(fault->policy, fault->choice);
-        }
+        // A fired one-shot fault frees its slot; the caller reads it before anything can arm another.
+        if (!fault->and_later) fault->armed = false;
+        if (fault->crash) os_sim_crash(fault->policy, fault->choice);
         return fault;
     }
     return nullptr;
@@ -210,7 +210,12 @@ uint64_t os_now_monotonic_ns(void)
 uint64_t os_now_wall_ns(void)
 {
     os_sim_step(OS_SIM_KIND_UNCOUNTED, 0, false);
-    return OS_SIM_EPOCH_NS + os_sim.clock_ns;
+    // The wall clock is set now and then, by up to an hour either way, as time sync and users set a real one.
+    if (os_sim_random() % 64 == 0) {
+        uint64_t jump = os_sim_random() % OS_SIM_WALL_JUMP_NS;
+        os_sim.wall_offset += os_sim_random() % 2 == 0 ? jump : -jump;
+    }
+    return OS_SIM_EPOCH_NS + os_sim.clock_ns + os_sim.wall_offset;
 }
 
 cn_status os_random(void *buf, uint32_t len)
@@ -246,7 +251,8 @@ cn_status os_process_memory(uint64_t *private_bytes, uint64_t *peak_bytes)
 cn_status os_process_cap_set(uint64_t bytes)
 {
     os_sim_step(OS_SIM_KIND_OTHER, bytes, true);
-    if (os_sim.cap_taken) return CN_ERR_ARGUMENT; // the real job object can only be set once
+    if (os_sim.cap_taken) return CN_ERR_ARGUMENT;                     // the real job object can only be set once
+    CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_INFO))); // no job object; the cap stays free
     os_sim.cap_taken = true;
     os_sim.cap = bytes;
     return CN_OK;

@@ -13,12 +13,14 @@ enum os_sim_call : uint32_t {
     OS_SIM_CALL_SYNC,  /* os_file_sync, os_file_create_durable, the directory flush of os_dir_publish */
     OS_SIM_CALL_RESIZE,
     OS_SIM_CALL_NAME, /* the rename of os_dir_publish, os_dir_remove, each removal of os_dir_clear */
-    OS_SIM_CALL_INFO, /* size, identity, canonical path, geometry, overwrite check, listing, memory, streams */
+    OS_SIM_CALL_INFO, /* size, identity, canonical path, geometry, overwrite check, listing, memory, streams, thread
+                         count (a failure gives 0), process cap (a failure leaves the cap unset) */
     OS_SIM_CALL_RESERVE,
     OS_SIM_CALL_COMMIT,
     OS_SIM_CALL_RANDOM,
     OS_SIM_CALL_THREAD,
-    OS_SIM_CALL_PORT, /* os_io_submit: a failure is the completion port that cannot be created */
+    OS_SIM_CALL_PORT, /* os_io_submit, and each OS_DIRECT or OS_TEMP open: a failure is the completion port that
+                         cannot be created or take the file, whose open then fails and removes what it created */
     OS_SIM_CALLS,
 };
 
@@ -32,7 +34,8 @@ enum os_sim_fault : uint8_t {
     OS_SIM_SYNC_PARTIAL, /* a sync makes some unsynced sectors durable, then returns the status */
     OS_SIM_SYNC_DROP,    /* a sync returns the status; reads see the unsynced writes until the cache evicts them */
     OS_SIM_SYNC_LIE,     /* a sync returns CN_OK and makes nothing durable */
-    OS_SIM_REPLACE,      /* after a probe, a new empty file takes the name; in an open's walk, a link to the root */
+    OS_SIM_REPLACE,      /* after a probe, a new empty file takes the name; in an open's walk, a link to the root;
+                            never a name an open handle holds, as no handle shares deletion */
 };
 
 /* Which unsynced writes and names survive a crash. */
@@ -64,7 +67,8 @@ struct os_sim_volume {
  * plus a seeded 0 to 1 MiB of private bytes, the runtime and image a real one holds, which count against its cap. */
 void os_sim_reset(uint64_t seed);
 
-/* Arms fault for call number nth of call_class, and for every later one when and_later. At most 16 armed. */
+/* Arms fault for call number nth of call_class, and for every later one when and_later. At most 16 armed; a fault
+ * without and_later frees its slot when it fires. */
 void os_sim_fail_nth(uint32_t call_class, uint64_t nth, enum os_sim_fault fault, cn_status status, bool and_later);
 
 /* Crashes now: the disk keeps what policy and choice select; open files and directories then fail with CN_ERR_IO,
@@ -76,8 +80,8 @@ void os_sim_crash_at(uint32_t call_class, uint64_t nth, uint32_t policy, uint64_
 
 /* Decisions for the next n points where another thread could run (copied, n at most 4,096): 0 runs on, k switches
  * to the k-th other runnable thread. Afterwards a thread runs until it blocks. Without a schedule the seed decides.
- * As on an SRW lock, an unlock hands the mutex to nobody: the woken waiter retries, and the switch point right after
- * the unlock decides whether it, the unlocker or a newcomer takes it first. */
+ * As on an SRW lock, an unlock hands the mutex to nobody: the woken waiter retries, and the next switch point decides
+ * whether it, the unlocker or a newcomer takes it first. */
 void os_sim_schedule(const uint8_t *switch_points, uint32_t n);
 
 /* A run traps after steps os calls (default 2^32), the deterministic limit. As a guard against hangs only, and not

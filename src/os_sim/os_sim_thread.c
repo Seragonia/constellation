@@ -156,6 +156,7 @@ static DWORD WINAPI os_sim_thread_main(void *param)
 cn_status os_thread_start(uint32_t index, void (*entry)(void *), void *arg, uint32_t stack_bytes)
 {
     os_sim_step(OS_SIM_KIND_OTHER, index, true);
+    os_sim_no_latch();
     if (index >= OS_SIM_THREADS_MAX) return CN_ERR_ARGUMENT;
     struct os_sim_thread *thread = &os_sim.threads[index + 1];
     CN_ASSERT(thread->handle == nullptr);
@@ -192,6 +193,8 @@ void os_thread_join(uint32_t index)
 uint32_t os_thread_count(void)
 {
     os_sim_step(OS_SIM_KIND_OTHER, 0, false);
+    // A failed thread snapshot gives 0, never a count.
+    if (os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_INFO)) != CN_OK) return 0;
     return 1 + os_sim.live;
 }
 
@@ -271,10 +274,10 @@ void os_mutex_unlock(os_mutex *mutex)
     os_sim_step(OS_SIM_KIND_UNCOUNTED, state->rank, true);
     CN_ASSERT(state->owner == os_sim_self);
     os_sim_current()->held_ranks &= ~(1u << state->rank);
-    // The mutex goes to nobody: the seed decides whether the woken waiter or the unlocker, or a newcomer, gets it.
+    // The mutex goes to nobody: the next switch point decides whether the woken waiter, the unlocker or a newcomer
+    // gets it.
     state->owner = 0;
     (void)os_sim_wake(OS_SIM_WAIT_MUTEX, state, false);
-    os_sim_preempt();
 }
 
 void os_mutex_deinit(os_mutex *mutex)

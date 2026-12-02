@@ -38,6 +38,8 @@ cn_status os_dir_open(const char *utf8_dir, os_dir **out, struct base_error *err
     const struct os_sim_fault_slot *fault = os_sim_fault_take(OS_SIM_CALL_OPEN);
     cn_status status = os_sim_fault_status(fault);
     uint32_t mode = os_sim_fault_kind(fault) == OS_SIM_REPLACE ? OS_SIM_WALK_SWAP : 0;
+    // The real layer takes a pool slot before it walks, so a full pool answers first.
+    if (status == CN_OK && os_sim.dirs_used == (1u << OS_SIM_DIRS_MAX) - 1) status = CN_ERR_BUSY;
     if (status == CN_OK) status = os_sim_walk(utf8_dir, mode, &found);
     if (status == CN_OK && found.node == OS_SIM_NONE) status = CN_ERR_NOT_FOUND;
     if (status == CN_OK && os_sim.nodes[found.node].kind != OS_SIM_DIR) status = CN_ERR_ARGUMENT;
@@ -104,7 +106,8 @@ cn_status os_dir_publish(const os_dir *dir, os_file *staged, const char *final_n
     CN_TRY(os_sim_dir_entry(dir, final_name, false, &found));
     if (staged->dead) return CN_ERR_IO;
     if (!staged->renamable) return CN_ERR_FILE_ACCESS_DENIED; // opened without delete access
-    if (found.node != OS_SIM_NONE) return CN_ERR_FILE_EXISTS;
+    // Its own name, in any case, is no other file: the rename succeeds and may change the case.
+    if (found.node != OS_SIM_NONE && found.node != staged->node) return CN_ERR_FILE_EXISTS;
     struct os_sim_node *file = &os_sim.nodes[staged->node];
     if (file->volume != os_sim.nodes[dir->node].volume) return CN_ERR_IO;
     if (os_sim.disk_used >= os_sim.disk_limit) return CN_ERR_DISK_FULL; // the new entry may need index space
@@ -117,7 +120,10 @@ cn_status os_dir_publish(const os_dir *dir, os_file *staged, const char *final_n
     const struct os_sim_fault_slot *fault = os_sim_fault_take(OS_SIM_CALL_SYNC);
     if (dir->dead) return CN_ERR_IO;
     CN_TRY(os_sim_fault_status(fault));
-    os_sim_dir_flush(dir->node);
+    uint8_t fault_kind = os_sim_fault_kind(fault);
+    // A failed or lying flush leaves the new name to the crash policy.
+    if (fault_kind == OS_SIM_SYNC_DROP || fault_kind == OS_SIM_SYNC_PARTIAL) return fault->status;
+    if (fault_kind != OS_SIM_SYNC_LIE) os_sim_dir_flush(dir->node);
     return CN_OK;
 }
 
@@ -142,6 +148,7 @@ cn_status os_dir_open_dir(const os_dir *parent, const char *name, os_dir **out)
     *out = nullptr;
     os_sim_step(OS_SIM_KIND_OTHER, parent->node, true);
     CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_OPEN)));
+    if (os_sim.dirs_used == (1u << OS_SIM_DIRS_MAX) - 1) return CN_ERR_BUSY;
     struct os_sim_found found = {0};
     CN_TRY(os_sim_dir_entry(parent, name, false, &found));
     if (found.node == OS_SIM_NONE) return CN_ERR_NOT_FOUND;

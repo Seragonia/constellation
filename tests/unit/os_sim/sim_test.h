@@ -32,6 +32,14 @@ static inline cn_status sim_test_io(os_file *file, uint8_t op, uint64_t offset, 
     return req.status;
 }
 
+/* Collects one completion into *done, waiting as long as a real collector would; false if none came. */
+static inline bool sim_test_collect(os_io **done)
+{
+    for (uint32_t tries = 0; tries < 100; tries++)
+        if (os_io_collect(done, 1, 100) == 1) return true;
+    return false;
+}
+
 /* Opens path for asynchronous read and write, creating it when create. */
 static inline os_file *sim_test_open(const char *path, bool create)
 {

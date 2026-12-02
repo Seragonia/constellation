@@ -265,6 +265,50 @@ CN_TEST(u_os_sim_collect_early)
     CN_CHECK(early > 0 && early < 64);
 }
 
+CN_TEST(u_os_sim_collect_late)
+{
+    // A collect with a timeout may end with requests still in flight, which later collects return; one collect takes
+    // at most 64 completions, as from the real port.
+    os_sim_reset(23);
+    uint8_t *slab = sim_test_slab();
+    os_file *file = sim_test_open("C:\\late.db", true);
+    CN_CHECK(slab != nullptr && file != nullptr);
+    static os_io reqs[100];
+    static os_io *batch[100], *done[128];
+    for (uint32_t i = 0; i < 100; i++) {
+        reqs[i] = (os_io){.file = file, .offset = (uint64_t)i * 4096, .buf = slab, .len = 4096, .op = OS_IO_WRITE};
+        batch[i] = &reqs[i];
+    }
+    CN_CHECK(os_io_submit(batch, 100) == CN_OK);
+    uint32_t got = 0, late = 0, most = 0;
+    for (uint32_t tries = 0; got < 100 && tries < 1000; tries++) {
+        uint32_t n = os_io_collect(done, 128, 50);
+        late += n == 0;
+        most = n > most ? n : most;
+        got += n;
+    }
+    CN_CHECK(got == 100 && late > 0 && most <= 64);
+    os_file_close(file);
+    os_mem_release(slab, SIM_TEST_SLAB);
+}
+
+CN_TEST(u_os_sim_wall_jumps)
+{
+    // The wall clock is set back and forth now and then, while the monotonic one only moves forward.
+    os_sim_reset(24);
+    uint32_t back = 0, ahead = 0;
+    uint64_t wall = os_now_wall_ns(), mono = os_now_monotonic_ns();
+    for (uint32_t i = 0; i < 4096; i++) {
+        uint64_t next_wall = os_now_wall_ns(), next_mono = os_now_monotonic_ns();
+        CN_CHECK(next_mono > mono);
+        back += next_wall < wall;
+        ahead += next_wall > wall + 1000000000;
+        wall = next_wall;
+        mono = next_mono;
+    }
+    CN_CHECK(back > 0 && ahead > 0);
+}
+
 static void lock_and_mark(void *arg)
 {
     struct shared *state = arg;
@@ -273,9 +317,10 @@ static void lock_and_mark(void *arg)
     os_mutex_unlock(&state->mutex);
 }
 
-/* The host holds the mutex while a worker blocks on it, then unlocks it and locks it again at once; after_unlock is
- * the decision at the switch point right after the unlock. Writes the order the two took the mutex in. */
-static bool relock_order(uint8_t after_unlock, char order[2])
+/* The host holds the mutex while a worker blocks on it, then unlocks it and locks it again at once. The first two
+ * points start the worker and let it block; the third is the relock's switch point, the first at which the woken
+ * worker can run, and a fourth the host's next unlock. Writes the order the two took the mutex in. */
+static bool relock_order(const uint8_t *points, uint32_t n, char order[2])
 {
     os_sim_reset(22);
     static struct shared state;
@@ -284,8 +329,7 @@ static bool relock_order(uint8_t after_unlock, char order[2])
     os_mutex_lock(&state.mutex);
     if (os_thread_start(0, lock_and_mark, &state, 262144) != CN_OK) return false;
     // The clock read switches to the worker, which runs on until it blocks on the held mutex.
-    const uint8_t points[3] = {1, 0, after_unlock};
-    os_sim_schedule(points, 3);
+    os_sim_schedule(points, n);
     (void)os_now_monotonic_ns();
     os_mutex_unlock(&state.mutex);
     os_mutex_lock(&state.mutex);
@@ -301,7 +345,10 @@ CN_TEST(u_os_sim_mutex_barging)
 {
     // As with an SRW lock, an unlock hands the mutex to nobody: the woken waiter retries, and the unlocker may take
     // it back first.
+    // A woken waiter that runs while the host holds the mutex again blocks again.
     char order[2];
-    CN_CHECK(relock_order(0, order) && memcmp(order, "HB", 2) == 0);
-    CN_CHECK(relock_order(1, order) && memcmp(order, "BH", 2) == 0);
+    const uint8_t host_first[3] = {1, 0, 0}, worker_first[3] = {1, 0, 1}, woken_meanwhile[4] = {1, 0, 0, 1};
+    CN_CHECK(relock_order(host_first, 3, order) && memcmp(order, "HB", 2) == 0);
+    CN_CHECK(relock_order(worker_first, 3, order) && memcmp(order, "BH", 2) == 0);
+    CN_CHECK(relock_order(woken_meanwhile, 4, order) && memcmp(order, "HB", 2) == 0);
 }
