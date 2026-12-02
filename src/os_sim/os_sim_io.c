@@ -47,9 +47,10 @@ cn_status os_io_submit(os_io **reqs, uint32_t n)
         req->done_len = 0;
         atomic_store_explicit(&req->done, 0, memory_order_relaxed);
         struct os_sim_request *sim = os_sim_request_of(req);
-        // A request past the largest file, or one the simulated port cannot take, comes back failed, as the real
-        // layer refuses it or its port refuses the post.
-        if (os_sim.inflight_count == OS_SIM_INFLIGHT || !os_sim_in_range(req->offset, req->len)) {
+        if (os_sim.inflight_count == OS_SIM_INFLIGHT)
+            os_sim_trap("more than 256 requests in flight, a test-only bound");
+        // A request past the largest file comes back failed, as the real layer refuses it.
+        if (!os_sim_in_range(req->offset, req->len)) {
             req->status = CN_ERR_IO;
             sim->next_refused = os_sim.refused;
             os_sim.refused = req;

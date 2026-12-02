@@ -36,6 +36,12 @@ static void os_case_crash(void)
     CN_ASSERT(false); // only rows marked OS_CASE_SIM_ONLY crash
 }
 
+static bool os_case_link(const char *path, const char *target, bool directory)
+{
+    DWORD flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE | (directory ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0);
+    return CreateSymbolicLinkA(path, target, flags) != 0;
+}
+
 CN_TEST(u_os_conformance)
 {
     os_test_dir("cases", os_case_scratch);

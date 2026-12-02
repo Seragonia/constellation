@@ -44,6 +44,12 @@ static void os_case_crash(void)
     os_sim_crash(OS_SIM_CRASH_LOSE, 0);
 }
 
+static bool os_case_link(const char *path, const char *target, bool directory)
+{
+    (void)directory; // os_sim_link takes the kind of the target
+    return os_sim_link(path, target) == CN_OK;
+}
+
 CN_TEST(u_os_sim_conformance)
 {
     os_case_run_all(failed);

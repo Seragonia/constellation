@@ -278,14 +278,25 @@ CN_TEST(f_os_sim_test_bounds)
                 void *base = nullptr;
                 if (os_mem_reserve(65536, &base) != CN_OK) ExitProcess(2);
             }
+        if (strcmp(mode, "requests") == 0) {
+            os_file *file = nullptr;
+            (void)os_file_open("C:\\t.tmp", OS_READ | OS_WRITE | OS_TEMP, &file, nullptr);
+            static uint8_t byte[1];
+            static os_io reqs[300];
+            for (uint32_t i = 0; i < 300; i++) {
+                reqs[i] = (os_io){.file = file, .offset = i, .buf = byte, .len = 1, .op = OS_IO_READ};
+                os_io *batch = &reqs[i];
+                if (file == nullptr || os_io_submit(&batch, 1) != CN_OK) ExitProcess(2);
+            }
+        }
         if (strcmp(mode, "latch") == 0) {
             os_rank_enter(OS_RANK_TREE_LATCH, true);
             (void)os_thread_start(0, idle_stack, nullptr, 262144);
         }
         ExitProcess(0);
     }
-    for (uint32_t i = 0; i < 3; i++) {
-        const char *modes[] = {"names", "reservations", "latch"};
+    for (uint32_t i = 0; i < 4; i++) {
+        const char *modes[] = {"names", "reservations", "requests", "latch"};
         uint32_t code = sim_test_child("f_os_sim_test_bounds", modes[i]);
         CN_CHECK(code != 0 && code != 2);
     }

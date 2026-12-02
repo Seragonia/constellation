@@ -180,6 +180,13 @@ CN_TEST(u_os_io_refused)
     os_test_fault(OS_FAULT_PORT_POST);
     os_io_wake(0);
     CN_CHECK(blocked_ended(&run) && run.got == 0);
+    // Refused with no collector to alert, the read is returned by the next collect at once.
+    os_test_fault(OS_FAULT_PORT_POST);
+    CN_CHECK(os_io_submit(&batch, 1) == CN_OK && os_test_fault_used(OS_FAULT_PORT_POST));
+    os_io *done[2];
+    uint64_t start = os_now_monotonic_ns();
+    CN_CHECK(os_io_collect(done, 2, 5000) == 1 && done[0] == &req);
+    CN_CHECK(os_now_monotonic_ns() - start < 2000000000ull);
     os_file_close(file);
     os_test_remove(dir);
 }

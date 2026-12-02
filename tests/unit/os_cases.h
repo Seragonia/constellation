@@ -57,6 +57,8 @@ static void os_case_arm(enum os_case_fault fault);
 static void os_case_disarm(void);
 /* Simulated power cut that keeps only what was made durable. */
 static void os_case_crash(void);
+/* A symbolic link at path to target, made as a directory link when directory is set. */
+static bool os_case_link(const char *path, const char *target, bool directory);
 
 static const char *os_case_at(struct os_case_ctx *ctx, const char *rest)
 {
@@ -377,6 +379,26 @@ static cn_status os_case_remove_held(const struct os_case *row, struct os_case_c
     return os_dir_remove(ctx->dir, "sub");
 }
 
+/* A file held only for its lock: no share mode binds a handle without data or delete access, so the name can go. */
+static cn_status os_case_remove_lock_held(const struct os_case *row, struct os_case_ctx *ctx)
+{
+    if (os_file_open(os_case_at(ctx, row->arg), OS_LOCK_EXCLUSIVE, &ctx->file, nullptr) != CN_OK)
+        return CN_ERR_INTERNAL;
+    return row->flags == 0 ? os_dir_remove(ctx->dir, row->arg) : os_dir_clear(ctx->dir);
+}
+
+/* A link to arg is listed as a directory exactly when flags makes it a directory link. */
+static cn_status os_case_link_listed(const struct os_case *row, struct os_case_ctx *ctx)
+{
+    if (!os_case_link(os_case_at(ctx, "link"), row->arg, row->flags != 0)) return CN_ERR_INTERNAL;
+    char name[OS_DIR_NAME_BYTES];
+    bool is_dir = false;
+    for (cn_status next = os_dir_next(ctx->dir, true, name, sizeof(name), &is_dir); next == CN_OK;
+         next = os_dir_next(ctx->dir, false, name, sizeof(name), &is_dir))
+        if (strcmp(name, "link") == 0) return is_dir == (row->flags != 0) ? CN_OK : CN_ERR_INTERNAL;
+    return CN_ERR_NOT_FOUND;
+}
+
 /* A name another program replaces between a probe and an open: never one an engine handle holds without delete
  * sharing. */
 static cn_status os_case_replace_held(const struct os_case *row, struct os_case_ctx *ctx)
@@ -534,6 +556,12 @@ static const struct os_case os_cases[] = {
     {"read on a write-only handle", OS_CASE_BOTH, os_case_handle_call, "x0", OS_WRITE, CN_ERR_IO, nullptr},
     {"remove an open file", OS_CASE_BOTH, os_case_remove_held, "big", 0, CN_ERR_LOCKED, os_case_big_there},
     {"remove an empty directory held open", OS_CASE_BOTH, os_case_remove_held, "", 1, CN_ERR_LOCKED, nullptr},
+    {"remove a file held for its lock only", OS_CASE_BOTH, os_case_remove_lock_held, "big", 0, CN_OK, os_case_arg_gone},
+    {"clear around a file held for its lock only", OS_CASE_BOTH, os_case_remove_lock_held, "sub\\big", 1, CN_OK,
+     os_case_arg_gone},
+    // Links.
+    {"list a directory link", OS_CASE_BOTH, os_case_link_listed, "sub", 1, CN_OK, nullptr},
+    {"list a file link", OS_CASE_BOTH, os_case_link_listed, "big", 0, CN_OK, nullptr},
     {"replace a held name after its probe", OS_CASE_SIM_ONLY, os_case_replace_held, "big", OS_CASE_PROBE_REPLACE, CN_OK,
      os_case_still_held},
     {"replace a held name during an open", OS_CASE_SIM_ONLY, os_case_replace_held, "big", OS_CASE_OPEN_REPLACE, CN_OK,

@@ -175,11 +175,18 @@ cn_status os_dir_next(const os_dir *dir, bool restart, char *name, uint32_t cap,
         size_t len = strlen(entry->name);
         if (len + 1 > cap) return CN_ERR_ARGUMENT;
         memcpy(name, entry->name, len + 1);
-        *is_dir = entry->kind == OS_SIM_DIR;
+        *is_dir = entry->kind == OS_SIM_DIR || (entry->kind == OS_SIM_LINK && !entry->to_file);
         (*cursor)++;
         return CN_OK;
     }
     return CN_EOF;
+}
+
+/* Whether a handle on node refuses its removal: none shares deletion, but share modes bind only handles with data or
+ * delete access, which every directory handle has and a file handle held for its lock alone lacks. */
+static bool os_sim_held(const struct os_sim_node *node)
+{
+    return node->kind == OS_SIM_DIR ? node->handles != 0 : node->readers + node->writers + node->deleters != 0;
 }
 
 cn_status os_dir_remove(const os_dir *dir, const char *name)
@@ -189,8 +196,8 @@ cn_status os_dir_remove(const os_dir *dir, const char *name)
     struct os_sim_found found = {0};
     CN_TRY(os_sim_dir_entry(dir, name, true, &found));
     if (found.node == OS_SIM_NONE) return CN_ERR_NOT_FOUND;
-    // No open handle shares delete access, so any holder refuses the removal before emptiness is checked.
-    if (os_sim.nodes[found.node].handles != 0) return CN_ERR_LOCKED;
+    // A holder refuses the removal before emptiness is checked.
+    if (os_sim_held(&os_sim.nodes[found.node])) return CN_ERR_LOCKED;
     for (uint32_t i = 0; i < OS_SIM_NODES; i++)
         if (os_sim.nodes[i].kind != OS_SIM_FREE && os_sim.nodes[i].parent == found.node) return CN_ERR_BUSY;
     os_sim_node_remove(found.node);
@@ -231,7 +238,7 @@ cn_status os_dir_clear(const os_dir *dir)
             CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_NAME)));
             // Opening a held entry, or any directory on the way to it, for removal is refused.
             for (uint32_t at = i; at != dir->node; at = os_sim.nodes[at].parent)
-                if (os_sim.nodes[at].handles != 0) return CN_ERR_LOCKED;
+                if (os_sim_held(&os_sim.nodes[at])) return CN_ERR_LOCKED;
             os_sim_node_remove(i);
         }
         if (!found) return CN_OK;
