@@ -294,10 +294,11 @@ static void sch_turn_end(struct sch *sch, struct sch_task *task, enum sch_turn_r
     uint64_t turn_cost = sch_turn_cost(end - start, worker->turn_io_requests);
     if (turn_cost > SCH_PASS_WINDOW >> SCH_PASS_SHIFT) turn_cost = SCH_PASS_WINDOW >> SCH_PASS_SHIFT;
     uint64_t stride = (turn_cost << SCH_PASS_SHIFT) / atomic_load_explicit(&owner->tickets, memory_order_relaxed);
+    // Unsigned: a pass left behind during a long turn starts at virtual time, and forced background picks, which run an
+    // owner ahead without bound, stop at the window's edge.
+    if (owner->pass - sch->virtual_time > SCH_PASS_WINDOW) owner->pass = sch->virtual_time;
     owner->pass += stride == 0 ? 1 : stride;
-    // Forced background picks run an owner ahead of virtual time without bound; its lead stops at the window.
-    if (sch_pass_before(sch->virtual_time + SCH_PASS_WINDOW, owner->pass))
-        owner->pass = sch->virtual_time + SCH_PASS_WINDOW;
+    if (owner->pass - sch->virtual_time > SCH_PASS_WINDOW) owner->pass = sch->virtual_time + SCH_PASS_WINDOW;
     if (end - start - worker->turn_parked_ns > SCH_OVERRUN_NS) sch->overruns[task->task_class]++;
     switch (result) {
     case SCH_AGAIN:

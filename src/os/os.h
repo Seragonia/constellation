@@ -105,8 +105,8 @@ cn_status os_thread_start(uint32_t index, void (*entry)(void *), void *arg, uint
 void os_thread_join(uint32_t index);
 /* The index the calling engine thread was started with, or OS_THREAD_HOST. */
 uint32_t os_thread_slot(void);
-/* Returns at once if *addr != expected, checked atomically with the wait. Traps while a latch is held, as do
- * os_io_submit and os_io_collect. */
+/* Returns at once if *addr != expected, checked atomically with the wait, and may also return early, so callers
+ * recheck their condition. Traps while a latch is held, as do os_io_submit and os_io_collect. */
 void os_park(_Atomic uint32_t *addr, uint32_t expected, uint32_t timeout_ms);
 /* os_park inside a blocking latch acquire, which os_rank_enter already checked: the latches held stay held. */
 void os_park_latch(_Atomic uint32_t *addr, uint32_t expected);

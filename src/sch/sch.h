@@ -51,8 +51,9 @@ struct sch_gate {
     _Atomic uint32_t freeze_pending;
 };
 
-/* One per statement that reads or writes a host stream; the slab is charged to the statement's account. The slot
- * outlives the sch_request_run that serves it, which sets host_word and cancel meanwhile. */
+/* One per statement that reads or writes a host stream, serving one request; the slab is charged to the statement's
+ * account, which must outlive sch_request_run. The slot outlives the sch_request_run that serves it, which sets
+ * host_word and cancel meanwhile. */
 struct sch_handoff {
     mem_runtime *runtime;
     mem_slab slab;
@@ -127,9 +128,9 @@ void sch_wait_frame(struct sch *sch, const _Atomic uint32_t *state, uint32_t mas
 
 /* CN_ERR_NO_GRANT when the account cannot take one more slab. */
 [[nodiscard]] cn_status sch_handoff_init(mem_runtime *runtime, mem_account account, struct sch_handoff *slot);
-/* Any thread. A slot dropped while handed over sets its request's cancel flag and wakes the parked task, which must
- * not touch the slab again; the host returns a slab it still holds once its provider is done. */
-void sch_handoff_deinit(struct sch *sch, struct sch_handoff *slot);
+/* Only from the request's own task or once sch_request_run has returned; any other thread cancels the request and
+ * waits for it. */
+void sch_handoff_deinit(struct sch_handoff *slot);
 /* Worker inside a request's task: hands slot->len bytes over and returns CN_WAIT with wait armed until the host gives
  * the slab back. */
 [[nodiscard]] cn_status sch_handoff(struct sch_handoff *slot, uint8_t direction, struct sch_wait_desc *wait);

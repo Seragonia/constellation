@@ -10,7 +10,7 @@ enum : uint32_t { SCH_REQUEST_DONE = 1u << 31, SCH_REQUEST_HANDOVER = 1 };
 /* True while the worker has handed the slab over and the host has not taken it yet. */
 bool sch_handoff_pending(const struct sch_handoff *slot);
 /* Host thread inside sch_request_run, whose cancel flag a provider error sets: runs provider on the handed-over slab
- * and wakes the task; CN_ERR_CANCELLED when the slot was dropped or closed instead. */
+ * and wakes the task; CN_ERR_CANCELLED once the slot is closed. */
 [[nodiscard]] cn_status sch_handoff_host(struct sch *sch, struct sch_handoff *slot, sch_handoff_fn *provider,
                                          void *ctx);
 /* Host, once the request's task ended: closes the slot, so a later sch_handoff_host returns at once. */
