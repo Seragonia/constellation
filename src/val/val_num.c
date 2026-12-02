@@ -25,6 +25,14 @@ static uint32_t decimal_digit(const struct val_num *num, int64_t index)
     return limb_at(num, num->n_limbs - 2 - pos / 9) / pow10[8 - pos % 9] % 10;
 }
 
+uint32_t val_num_decimal_digits(const struct val_num *num, uint8_t *dst, uint32_t cap, bool *more)
+{
+    uint32_t n = num->n_digits < cap ? (uint32_t)num->n_digits : cap;
+    for (uint32_t i = 0; i < n; i++) dst[i] = (uint8_t)decimal_digit(num, i);
+    *more = num->n_digits > cap;
+    return n;
+}
+
 static uint8_t base100_digit(const struct val_num *num, uint64_t index)
 {
     int64_t first = (int64_t)(2 * index) - (int64_t)num->shift;

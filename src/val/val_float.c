@@ -146,6 +146,24 @@ static bool digits_to_bits(struct digits *num, bool negative, uint64_t *bits)
     return true;
 }
 
+double val_num_to_double(const struct val_num *num)
+{
+    enum : uint64_t { EXP100_CLAMP = 1000 };
+    struct digits value = {0};
+    uint64_t bits = 0;
+    double result = 0;
+    if (num->number_class != FMT_NUM_ZERO) {
+        value.n = val_num_decimal_digits(num, value.d, DIGITS_MAX, &value.truncated);
+        // Past 10^2000 either way the double is already an infinity or zero.
+        int64_t exp100 = (int64_t)(num->exp_abs < EXP100_CLAMP ? num->exp_abs : EXP100_CLAMP);
+        value.point = 2 * (num->exp_negative ? -exp100 : exp100) - (int64_t)num->shift;
+        trim(&value);
+        (void)digits_to_bits(&value, num->number_class == FMT_NUM_NEGATIVE, &bits);
+    }
+    memcpy(&result, &bits, sizeof result);
+    return result;
+}
+
 /* Matches word at off, ASCII case kept. */
 static cn_status text_is(const struct base_src *text, uint64_t off, const char *word, bool *match)
 {

@@ -1,6 +1,7 @@
 /* Decimal parse, text, sum, difference, product and order against Python's decimal; scales past 2^32. */
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "cn_test.h"
 #include "val_lit.h"
@@ -221,6 +222,15 @@ CN_TEST(u_val_decimal)
     CN_CHECK(result_is(val_dec_add, &nines, &tick, "1.000000000"));
     CN_CHECK(result_is(val_dec_add, &billion_less, &one, "1000000000"));
     CN_CHECK(result_is(val_dec_sub, &tick, &nines, "-0.999999998"));
+    // Zero limbs between the operands: crossed by a borrow, or left zero.
+    val_ref high = lit("d1e20");
+    val_ref low_part = lit("d1e-20");
+    CN_CHECK(result_is(val_dec_sub, &high, &low_part, "99999999999999999999.99999999999999999999"));
+    CN_CHECK(result_is(val_dec_add, &high, &low_part, "100000000000000000000.00000000000000000001"));
+    CN_CHECK(result_is(val_dec_sub, &low_part, &high, "-99999999999999999999.99999999999999999999"));
+    val_ref limb_high = lit("d1e18");
+    val_ref limb_low = lit("d1e-18");
+    CN_CHECK(result_is(val_dec_sub, &limb_high, &limb_low, "999999999999999999.999999999999999999"));
     val_ref text = lit("'1'");
     static uint8_t out[64];
     struct test_sink sink = test_sink_of(out, sizeof out);
@@ -281,6 +291,14 @@ static cn_status long_read(const struct base_src *src, uint64_t off, uint8_t *ds
     return CN_OK;
 }
 
+static cn_status refusing_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
+{
+    (void)sink;
+    (void)bytes;
+    (void)n;
+    return CN_ERR_MEMORY_LIMIT;
+}
+
 struct counting_sink {
     struct val_sink sink;
     uint64_t len;
@@ -323,4 +341,14 @@ CN_TEST(u_val_decimal_scale_past_2_32)
     CN_CHECK(counter.len == LONG_TEXT && memcmp(counter.first, "0.00", 4) == 0 && counter.last == '1');
     // A scale of 2^63 is refused.
     CN_CHECK(parse("1e-9223372036854775808", bytes, sizeof bytes, &len) == CN_ERR_ARGUMENT);
+    // A sum 2^32 limbs long stops at once on a sink error, as nothing runs over the gap before the first write.
+    CN_CHECK(parse("1e-38654705000", bytes, sizeof bytes, &len) == CN_OK);
+    val_ref far = decode(bytes, len);
+    val_ref one = lit("1");
+    struct val_sink refusing = {refusing_write};
+    clock_t start = clock();
+    CN_CHECK(val_dec_add(&one, &far, &refusing) == CN_ERR_MEMORY_LIMIT);
+    CN_CHECK(val_dec_sub(&far, &one, &refusing) == CN_ERR_MEMORY_LIMIT);
+    CN_CHECK(val_dec_text(&far, &refusing) == CN_ERR_MEMORY_LIMIT);
+    CN_CHECK(clock() - start < CLOCKS_PER_SEC);
 }

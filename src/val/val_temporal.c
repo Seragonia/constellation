@@ -172,12 +172,15 @@ static cn_status local_add(int64_t seconds, uint32_t nanos, const struct duratio
     return CN_OK;
 }
 
-/* One calendar step (months or days) of a zoned datetime: the local time moves, then the zone resolves it. */
+/* One calendar step (months or days) of a zoned datetime: the local time moves, then the zone resolves it. A zero
+ * step keeps the instant, as java.time's plusMonths(0) does, also when the zone table changed since the value was
+ * written. */
 static cn_status zoned_step(const struct val_tz *zones, uint16_t zone, const struct duration *step, int64_t *utc,
                             uint32_t nanos, int32_t *offset)
 {
     int64_t local = 0;
     uint32_t local_nanos = 0;
+    if (step->months == 0 && step->days == 0) return CN_OK;
     CN_TRY(local_add(*utc + *offset, nanos, step, &local, &local_nanos));
     return val_tz_local(zones, zone, local, *offset, utc, offset);
 }
@@ -191,7 +194,10 @@ static cn_status zoned_add(const uint8_t *raw, const struct duration *amount, co
     int32_t offset = (int32_t)val_rd_u32(raw + 12);
     CN_TRY(zoned_step(zones, zone, &(struct duration){.months = amount->months}, &utc, nanos, &offset));
     CN_TRY(zoned_step(zones, zone, &(struct duration){.days = amount->days}, &utc, nanos, &offset));
-    CN_TRY(local_add(utc, nanos, &(struct duration){.seconds = amount->seconds, .nanos = amount->nanos}, &utc, &nanos));
+    // The time part moves the instant; the UTC datetime may lie past the year range where the local one does not.
+    int64_t sum = (int64_t)nanos + amount->nanos;
+    if (ckd_add(&utc, utc, amount->seconds) || ckd_add(&utc, utc, sum / SECOND_NANOS)) return CN_ERR_ARGUMENT;
+    nanos = (uint32_t)(sum % SECOND_NANOS);
     CN_TRY(val_tz_offset(zones, zone, utc, &offset));
     put_i64(result, utc);
     put_u32(result + 8, nanos);

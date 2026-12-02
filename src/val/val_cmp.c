@@ -158,10 +158,21 @@ static int ids_order(const uint8_t *left, const uint8_t *right, uint64_t count)
     return order;
 }
 
+/* A relationship's identity is its graph, then its rel_id, as in its key. */
+static int relationship_order(const uint8_t *left, const uint8_t *right)
+{
+    int order = ids_order(left, right, 1);
+    return order != 0 ? order : ids_order(left + VAL_REL_ID_OFFSET, right + VAL_REL_ID_OFFSET, 1);
+}
+
 static int property_order(cn_slice left, cn_slice right)
 {
+    const uint8_t *left_owner = left.ptr + 1;
+    const uint8_t *right_owner = right.ptr + 1;
     int order = val_sign(left.ptr[0], right.ptr[0]);
-    return order != 0 ? order : ids_order(left.ptr + 1, right.ptr + 1, left.ptr[0] == FMT_TAG_NODE ? 4 : 7);
+    if (order != 0 || left.ptr[0] == FMT_TAG_NODE) return order != 0 ? order : ids_order(left_owner, right_owner, 4);
+    order = relationship_order(left_owner, right_owner);
+    return order != 0 ? order : ids_order(left_owner + VAL_REL_BYTES, right_owner + VAL_REL_BYTES, 2);
 }
 
 static int literal_order(cn_slice left, cn_slice right)
@@ -191,7 +202,15 @@ static struct outcome number_pair(uint8_t mode, const val_ref *left, const val_r
     if (mode == VAL_CMP_GREMLIN) tie = val_sign(left->tag, right->tag);
     if (mode == VAL_CMP_SPARQL_TERM) tie = val_sign(!val_negative_zero(left), !val_negative_zero(right));
     if (mode == VAL_CMP_SQL || mode == VAL_CMP_SPARQL_TERM) return ordered(order != 0 ? order : tie);
-    struct outcome out = nan ? outcome_of(EQ_FALSE, VAL_REL_UNORDERED, order) : ordered(order);
+    if (nan) return outcome_of(EQ_FALSE, VAL_REL_UNORDERED, order);
+    // XPath's op:numeric-equal and op:numeric-less-than promote an integer or decimal to double against a double.
+    if (mode == VAL_CMP_SPARQL_VALUE && (left->tag == FMT_TAG_FLOAT) != (right->tag == FMT_TAG_FLOAT)) {
+        double first = left->tag == FMT_TAG_FLOAT ? left->u.f : val_num_to_double(&left_num);
+        double second = right->tag == FMT_TAG_FLOAT ? right->u.f : val_num_to_double(&right_num);
+        int promoted = (first > second) - (first < second);
+        return outcome_of(promoted == 0 ? EQ_TRUE : EQ_FALSE, rel_of(promoted), order);
+    }
+    struct outcome out = ordered(order);
     if (order == 0 && tie != 0) out.ord = ord_of(tie);
     return out;
 }
@@ -248,7 +267,8 @@ static cn_status rank_pair(uint8_t mode, const val_ref *left, const val_ref *rig
     }
     case FMT_TAG_NODE:
     case FMT_TAG_RELATIONSHIP: {
-        int order = ids_order(left->u.raw, right->u.raw, left->tag == FMT_TAG_NODE ? 2 : 5);
+        int order = left->tag == FMT_TAG_NODE ? ids_order(left->u.raw, right->u.raw, 2)
+                                              : relationship_order(left->u.raw, right->u.raw);
         *out = mode == VAL_CMP_CYPHER ? ordered(order) : unordered(order);
         break;
     }
@@ -372,8 +392,7 @@ static cn_status ranked(uint8_t mode, const val_ref *value)
     for (;;) {
         if (!val_walk_next(&walk, &item)) return CN_ERR_INTERNAL;
         if (item.ev == VAL_EV_DONE) return CN_OK;
-        if ((item.ev == VAL_EV_SCALAR || item.ev == VAL_EV_BEGIN) && val_rank(mode, item.v.tag) == 0)
-            return CN_ERR_TYPE;
+        if ((item.ev == VAL_EV_SCALAR || item.ev == VAL_EV_BEGIN) && !val_keyable(mode, &item.v)) return CN_ERR_TYPE;
     }
 }
 

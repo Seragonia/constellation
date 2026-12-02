@@ -9,9 +9,12 @@ two 12-byte dates (start of daylight time in standard time, its end in daylight 
 seconds and i32 offset after it; then the name texts.
 """
 
+import datetime
 import importlib.resources
+import itertools
 import re
 import struct
+import zoneinfo
 from pathlib import Path
 
 import tzdata
@@ -22,6 +25,10 @@ ZONE = struct.Struct("<IIiii")
 RULE_DATE = struct.Struct("<BBBBHHi")
 TRANSITION = struct.Struct("<qi")
 NO_DATE = (0, 0, 0, 0, 0, 0, 0)
+# val_tz_local reads the offsets 18 hours and one second before a local time and 18 hours after it, so no window that
+# long may hold two offset changes.
+ONE_CHANGE_WINDOW = 2 * 18 * 3600 + 1
+EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.UTC)
 
 
 def tzif(data: bytes) -> tuple[list[tuple[int, int]], int, str]:
@@ -71,6 +78,37 @@ def posix_rule(footer: str) -> tuple:
     return standard, daylight, posix_date(match.group(3)), posix_date(match.group(4))
 
 
+def offset_at(zone: zoneinfo.ZoneInfo, utc: int) -> int:
+    moment = (EPOCH + datetime.timedelta(seconds=utc)).astimezone(zone)
+    offset = moment.utcoffset()
+    return int(offset.total_seconds()) if offset else 0
+
+
+def rule_changes(name: str, after: int) -> list[int]:
+    """The UTC seconds of the offset changes in the two years after `after`, which the footer rule gives."""
+    zone = zoneinfo.ZoneInfo(name)
+    step = 6 * 3600
+    changes = []
+    for start in range(after, after + 2 * 366 * 86400, step):
+        low, high = start, start + step
+        if offset_at(zone, low) == offset_at(zone, high):
+            continue
+        while high - low > 1:
+            middle = (low + high) // 2
+            low, high = (middle, high) if offset_at(zone, middle) == offset_at(zone, low) else (low, middle)
+        changes.append(high)
+    return changes
+
+
+def check_one_change(name: str, changes: list[tuple[int, int]], before: int) -> None:
+    previous = ([before] + [offset for _, offset in changes])[: len(changes)]
+    times = [at for (at, offset), last in zip(changes, previous, strict=True) if offset != last]
+    times += [at for at in rule_changes(name, changes[-1][0] + 1 if changes else 0) if not times or at > times[-1]]
+    for first, second in itertools.pairwise(times):
+        if second - first <= ONE_CHANGE_WINDOW:
+            raise ValueError(f"{name}: offset changes at {first} and {second} are too close for val_tz_local")
+
+
 def main() -> None:
     root = importlib.resources.files("tzdata").joinpath("zoneinfo")
     names = sorted(name.strip() for name in importlib.resources.files("tzdata").joinpath("zones").read_text().split())
@@ -83,6 +121,7 @@ def main() -> None:
         name_rows.append((name, zone_of.setdefault(data, len(zone_of))))
         if len(zones) < len(zone_of):
             zones.append(data)
+            check_one_change(name, *tzif(data)[:2])
     version = tzdata.IANA_VERSION.encode()
     out = bytearray(HEADER.pack(b"CNTZ", version, len(names), len(zones)))
     names_size = NAME.size * len(names)

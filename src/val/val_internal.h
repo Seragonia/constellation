@@ -10,6 +10,7 @@ enum : uint32_t {
     VAL_WALK_DEPTH = FMT_INLINE_VALUE_MAX / 3,
     VAL_NODE_BYTES = 16,
     VAL_REL_BYTES = 40,
+    VAL_REL_ID_OFFSET = 32,
     VAL_PATH_STEP_BYTES = VAL_REL_BYTES + 1 + VAL_NODE_BYTES,
 };
 
@@ -52,6 +53,8 @@ void val_walk_init(struct val_walk *walk, const val_ref *v);
 
 /* The rank byte of a tag in a mode, 0 for a type the mode does not order or a mode that does not exist. */
 uint8_t val_rank(uint8_t mode, uint8_t tag);
+/* Whether an item has a key in the mode: a rank, and in SQL a duration that is one kind of interval. */
+bool val_keyable(uint8_t mode, const val_ref *item);
 
 /* An RDF literal's parts, borrowed from its decoded body. */
 struct val_literal {
@@ -85,6 +88,10 @@ struct val_num {
     uint32_t own[VAL_NUM_OWN_LIMBS];
 };
 
+/* Up to cap significant decimal digits, most significant first; *more when a later one, never zero, was left out. */
+uint32_t val_num_decimal_digits(const struct val_num *num, uint8_t *dst, uint32_t cap, bool *more);
+/* A finite number rounded half to even to the nearest double, as XPath promotes integers and decimals. */
+double val_num_to_double(const struct val_num *num);
 /* false when v is not an integer, float or decimal. */
 [[nodiscard]] bool val_num_from_ref(const val_ref *v, struct val_num *num);
 /* The duration's approximate length in nanoseconds: months of 30.436875 days, days of 24 hours. */

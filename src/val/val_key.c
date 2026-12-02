@@ -178,11 +178,23 @@ static void put_literal(struct val_out *out, cn_slice body)
     val_out_byte(out, literal.direction);
 }
 
+/* A relationship is its graph and rel_id; its endpoints and type do not take part in its identity. */
+static void put_relationship(struct val_out *out, const uint8_t *raw)
+{
+    put_ids(out, raw, 1);
+    put_ids(out, raw + VAL_REL_ID_OFFSET, 1);
+}
+
 static void put_property(struct val_out *out, cn_slice body)
 {
-    uint64_t ids = body.ptr[0] == FMT_TAG_NODE ? 2 : 5;
+    const uint8_t *owner = body.ptr + 1;
     val_out_byte(out, body.ptr[0]);
-    put_ids(out, body.ptr + 1, ids + 2);
+    if (body.ptr[0] == FMT_TAG_NODE) {
+        put_ids(out, owner, 4);
+        return;
+    }
+    put_relationship(out, owner);
+    put_ids(out, owner + VAL_REL_BYTES, 2);
 }
 
 static void put_scalar(struct val_out *out, uint8_t mode, const val_ref *value)
@@ -207,13 +219,22 @@ static void put_scalar(struct val_out *out, uint8_t mode, const val_ref *value)
             put_interval(out, raw);
         break;
     case FMT_TAG_NODE: put_ids(out, raw, 2); break;
-    case FMT_TAG_RELATIONSHIP: put_ids(out, raw, 5); break;
+    case FMT_TAG_RELATIONSHIP: put_relationship(out, raw); break;
     case FMT_TAG_UUID: val_out_put(out, raw, 16); break;
     case FMT_TAG_BLANK_NODE: put_ids(out, raw, 1); break;
     case FMT_TAG_RDF_LITERAL: put_literal(out, value->u.s); break;
     case FMT_TAG_PROPERTY: put_property(out, value->u.s); break;
     default: put_temporal(out, mode, value->tag, raw); break;
     }
+}
+
+bool val_keyable(uint8_t mode, const val_ref *item)
+{
+    if (val_rank(mode, item->tag) == 0) return false;
+    if (mode != VAL_CMP_SQL || item->tag != FMT_TAG_DURATION) return true;
+    struct val_interval interval;
+    val_interval_of(item->u.raw, &interval);
+    return interval.order_class != VAL_INTERVAL_MIXED;
 }
 
 cn_status val_key(const val_ref *value, uint8_t mode, struct val_sink *key_out)
@@ -230,7 +251,7 @@ cn_status val_key(const val_ref *value, uint8_t mode, struct val_sink *key_out)
         if (item.ev == VAL_EV_DONE) break;
         if ((item.ev == VAL_EV_SCALAR || item.ev == VAL_EV_BEGIN) && item.in != VAL_IN_NONE && item.in != VAL_IN_MAP)
             val_out_byte(&out, ITEM_MARK);
-        if (item.ev != VAL_EV_KEY && item.ev != VAL_EV_END && val_rank(mode, item.v.tag) == 0) return CN_ERR_TYPE;
+        if (item.ev != VAL_EV_KEY && item.ev != VAL_EV_END && !val_keyable(mode, &item.v)) return CN_ERR_TYPE;
         switch (item.ev) {
         case VAL_EV_SCALAR: put_scalar(&out, mode, &item.v); break;
         case VAL_EV_BEGIN: val_out_byte(&out, val_rank(mode, item.v.tag)); break;

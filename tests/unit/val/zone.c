@@ -166,4 +166,12 @@ CN_TEST(u_val_zones)
     // The year range still holds.
     val_ref late = zoned("Europe/Paris", local_of(999999999, 12, 31, 12, 0), 3600);
     CN_CHECK(val_temporal_add(&late, &day, zones, &out) == CN_ERR_ARGUMENT);
+    // A local datetime in range whose UTC one is past it still takes a time part.
+    int64_t last_evening = local_of(999999999, 12, 31, 20, 0);
+    CN_CHECK(adds_to(zoned("America/New_York", last_evening, -18000), "dur(0,0,1,0)",
+                     zoned("America/New_York", last_evening + 1, -18000)));
+    // An offset the zone table no longer gives: a zero duration keeps the instant and takes the zone's offset.
+    int64_t winter = local_of(2021, 1, 1, 12, 0);
+    CN_CHECK(adds_to(zoned("Europe/Paris", winter, 18000), "dur(0,0,0,0)",
+                     zoned_at("Europe/Paris", winter - 18000, 0, 3600)));
 }

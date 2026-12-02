@@ -26,7 +26,8 @@ struct dec {
     uint32_t own[OWN_LIMBS];
 };
 
-static bool dec_from_ref(const val_ref *value, struct dec *number)
+/* A large value is refused as key and compare refuse it, until lob lands. */
+static cn_status dec_from_ref(const val_ref *value, struct dec *number)
 {
     *number = (struct dec){0};
     if (value->tag == FMT_TAG_INTEGER) {
@@ -34,16 +35,17 @@ static bool dec_from_ref(const val_ref *value, struct dec *number)
         for (; magnitude != 0; magnitude /= VAL_LIMB_BASE)
             number->own[number->n++] = (uint32_t)(magnitude % VAL_LIMB_BASE);
         number->negative = value->u.i < 0;
-        return true;
+        return CN_OK;
     }
-    if (value->tag != FMT_TAG_DECIMAL) return false;
+    if (value->tag == FMT_TAG_LOB_REF) return CN_ERR_UNSUPPORTED;
+    if (value->tag != FMT_TAG_DECIMAL) return CN_ERR_TYPE;
     base_cursor body = {value->u.s.ptr + 9, value->u.s.ptr + value->u.s.len};
     bool ok = base_rd_leb128(&body, &number->n);
     CN_ASSERT(ok && base_cursor_remaining(&body) == 4 * number->n);
     number->limb_bytes = body.p;
     number->negative = value->u.s.ptr[0] != 0;
     number->scale = val_rd_i64(value->u.s.ptr + 1);
-    return true;
+    return CN_OK;
 }
 
 static uint32_t dec_limb(const struct dec *number, uint64_t index)
@@ -108,24 +110,45 @@ static void put_limb(struct val_out *out, uint32_t limb)
     val_out_put(out, bytes, sizeof bytes);
 }
 
-/* |big| + |small| or |big| - |small| (big not smaller), in two passes: the first finds the top non-zero limb. */
+static bool in_window(const struct aligned *shifted, uint64_t pos)
+{
+    return pos >= shifted->q && pos < shifted->len;
+}
+
+static uint32_t sum_limb(const struct aligned *big, const struct aligned *small, bool subtract, uint64_t pos,
+                         int64_t *carry)
+{
+    int64_t limb = (int64_t)aligned_limb(big, pos) + *carry;
+    limb += subtract ? -(int64_t)aligned_limb(small, pos) : (int64_t)aligned_limb(small, pos);
+    *carry = limb < 0 ? -1 : limb >= VAL_LIMB_BASE ? 1 : 0;
+    return (uint32_t)(limb - *carry * VAL_LIMB_BASE);
+}
+
+/* |big| + |small| or |big| - |small| (big not smaller). The first pass finds the top non-zero limb and crosses a gap
+ * where both are zero in one step, as it writes nothing a sink could stop: a borrow fills the gap with 999999999, and
+ * no carry reaches one, as a window's top limb holds the high part of a shift, below 10^8. The second pass writes the
+ * limbs. */
 static void put_sum(struct val_out *out, const struct aligned *big, const struct aligned *small, bool subtract,
                     bool negative, int64_t scale)
 {
     uint64_t len = big->len + 1;
     uint64_t top = 0;
-    for (uint32_t pass = 0; pass < 2; pass++) {
-        if (pass == 1) put_head(out, negative, scale, top);
-        int64_t carry = 0;
-        for (uint64_t pos = 0; pos < (pass == 0 ? len : top) && out->status == CN_OK; pos++) {
-            int64_t limb = (int64_t)aligned_limb(big, pos) + carry;
-            limb += subtract ? -(int64_t)aligned_limb(small, pos) : (int64_t)aligned_limb(small, pos);
-            carry = limb < 0 ? -1 : limb >= VAL_LIMB_BASE ? 1 : 0;
-            limb -= carry * VAL_LIMB_BASE;
-            if (pass == 0 && limb != 0) top = pos + 1;
-            if (pass == 1) put_limb(out, (uint32_t)limb);
+    int64_t carry = 0;
+    for (uint64_t pos = 0; pos < len; pos++) {
+        if (in_window(big, pos) || in_window(small, pos)) {
+            if (sum_limb(big, small, subtract, pos, &carry) != 0) top = pos + 1;
+            continue;
         }
+        uint64_t end = len;
+        if (big->q > pos && big->q < end) end = big->q;
+        if (small->q > pos && small->q < end) end = small->q;
+        if (carry < 0) top = end;
+        pos = end - 1;
     }
+    put_head(out, negative, scale, top);
+    carry = 0;
+    for (uint64_t pos = 0; pos < top && out->status == CN_OK; pos++)
+        put_limb(out, sum_limb(big, small, subtract, pos, &carry));
 }
 
 static cn_status add_signed(const val_ref *left, const val_ref *right, bool flip_b, struct val_sink *sink)
@@ -134,7 +157,8 @@ static cn_status add_signed(const val_ref *left, const val_ref *right, bool flip
     struct dec right_dec;
     struct aligned left_aligned;
     struct aligned right_aligned;
-    if (!dec_from_ref(left, &left_dec) || !dec_from_ref(right, &right_dec)) return CN_ERR_TYPE;
+    CN_TRY(dec_from_ref(left, &left_dec));
+    CN_TRY(dec_from_ref(right, &right_dec));
     right_dec.negative ^= flip_b;
     int64_t scale = left_dec.scale > right_dec.scale ? left_dec.scale : right_dec.scale;
     if (!align(&left_dec, scale, &left_aligned) || !align(&right_dec, scale, &right_aligned)) return CN_ERR_ARGUMENT;
@@ -162,7 +186,8 @@ cn_status val_dec_mul(const val_ref *left, const val_ref *right, struct val_sink
     struct dec left_dec;
     struct dec right_dec;
     int64_t scale = 0;
-    if (!dec_from_ref(left, &left_dec) || !dec_from_ref(right, &right_dec)) return CN_ERR_TYPE;
+    CN_TRY(dec_from_ref(left, &left_dec));
+    CN_TRY(dec_from_ref(right, &right_dec));
     if (ckd_add(&scale, left_dec.scale, right_dec.scale) || scale == INT64_MIN) return CN_ERR_ARGUMENT;
     CN_ASSERT(left_dec.n + right_dec.n <= PRODUCT_LIMBS);
     uint32_t limbs[PRODUCT_LIMBS];
@@ -296,7 +321,8 @@ cn_status val_dec_div(const val_ref *left, const val_ref *right, int64_t scale, 
 {
     struct dec left_dec;
     struct dec right_dec;
-    if (!dec_from_ref(left, &left_dec) || !dec_from_ref(right, &right_dec)) return CN_ERR_TYPE;
+    CN_TRY(dec_from_ref(left, &left_dec));
+    CN_TRY(dec_from_ref(right, &right_dec));
     if (right_dec.n == 0 || scale == INT64_MIN || rounding > VAL_ROUND_HALF_EVEN) return CN_ERR_ARGUMENT;
     // quotient x 10^scale = left limbs x 10^shift / right limbs.
     int64_t shift = 0;
@@ -475,7 +501,7 @@ static void put_zeros(struct val_out *out, uint64_t count)
 cn_status val_dec_text(const val_ref *value, struct val_sink *sink)
 {
     struct dec number;
-    if (!dec_from_ref(value, &number)) return CN_ERR_TYPE;
+    CN_TRY(dec_from_ref(value, &number));
     struct val_out out = {.sink = sink};
     if (number.negative) val_out_byte(&out, '-');
     uint64_t limbs = number.n == 0 ? 1 : number.n;

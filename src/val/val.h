@@ -84,12 +84,13 @@ struct val_ctx {
 [[nodiscard]] cn_status val_dec_parse(const struct base_src *text, struct val_sink *sink);
 
 /* A decimal or integer as plain text: sign, digits, a point before the last scale digits, zeros for a negative scale.
- */
+ * The text has no length limit; it stops at the sink's first error, so a sink that checks cancel bounds it. */
 [[nodiscard]] cn_status val_dec_text(const val_ref *value, struct val_sink *sink);
 
 /* Exact decimal arithmetic on decimals and integers, writing the result's value encoding. Sum and difference take the
- * larger scale, the product the sum of scales. CN_ERR_TYPE for another type, CN_ERR_ARGUMENT for a scale out of range
- * or a sum over 2^32 limbs. */
+ * larger scale, the product the sum of scales. CN_ERR_TYPE for another type, CN_ERR_UNSUPPORTED for a large value
+ * (LOB_REF) until lob lands, CN_ERR_ARGUMENT for a scale out of range or a sum over 2^32 limbs. Work before the first
+ * write is bounded by the operands' limbs, so a long result also stops at the sink's first error. */
 [[nodiscard]] cn_status val_dec_add(const val_ref *left, const val_ref *right, struct val_sink *sink);
 [[nodiscard]] cn_status val_dec_sub(const val_ref *left, const val_ref *right, struct val_sink *sink);
 [[nodiscard]] cn_status val_dec_mul(const val_ref *left, const val_ref *right, struct val_sink *sink);

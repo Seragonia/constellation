@@ -94,6 +94,10 @@ CN_TEST(u_val_cypher_nan)
     enum { N_ORDERED = sizeof ordered / sizeof ordered[0] };
     for (uint32_t i = 0; i < N_ORDERED; i++)
         for (uint32_t j = 0; j < N_ORDERED; j++) CN_CHECK(ord_of(ordered[i], ordered[j]) == (i > j) - (i < j));
+    // A relationship is its graph and rel_id: endpoints and type never decide its order, equality or key.
+    CN_CHECK(ord_of("R(1,9,7,9,5)", "R(1,1,3,2,5)") == 0 && eq_of("R(1,9,7,9,5)", "R(1,1,3,2,5)") == 1);
+    CN_CHECK(ord_of("R(1,9,7,9,4)", "R(1,1,3,2,5)") == -1);
+    CN_CHECK(ord_of("R(2,1,1,1,0)", "R(1,9,9,9,9)") == 1);
     // DISTINCT: NaN is one group, with every NaN payload.
     CN_CHECK(ord_of("NaN", "NaN") == 0);
     CN_CHECK(ord_of("[NaN]", "[NaN]") == 0);
@@ -256,6 +260,12 @@ static void refusals(int *failed)
     CN_CHECK(val_key(&large, VAL_CMP_CYPHER, &sink.sink) == CN_ERR_UNSUPPORTED);
     CN_CHECK(val_equal(&large, &one, VAL_CMP_CYPHER, &ctx, &tri) == CN_ERR_UNSUPPORTED);
     CN_CHECK(val_compare(&one, &large, VAL_CMP_CYPHER, &ctx, &ord, &rel) == CN_ERR_UNSUPPORTED);
+    val_ref two = lit("2");
+    CN_CHECK(val_dec_add(&large, &two, &sink.sink) == CN_ERR_UNSUPPORTED);
+    CN_CHECK(val_dec_sub(&two, &large, &sink.sink) == CN_ERR_UNSUPPORTED);
+    CN_CHECK(val_dec_mul(&large, &two, &sink.sink) == CN_ERR_UNSUPPORTED);
+    CN_CHECK(val_dec_div(&two, &large, 0, VAL_ROUND_DOWN, &sink.sink) == CN_ERR_UNSUPPORTED);
+    CN_CHECK(val_dec_text(&large, &sink.sink) == CN_ERR_UNSUPPORTED);
     struct val_sink refusing = {refusing_write};
     val_ref short_value = lit("1");
     val_ref long_value =
@@ -385,6 +395,19 @@ static void sql_mode(int *failed)
     };
     for (uint32_t i = 0; i < sizeof refused / sizeof refused[0]; i++)
         CN_CHECK(status_in(VAL_CMP_SQL, refused[i][0], refused[i][1]) == CN_ERR_TYPE);
+    // An interval with both parts has no SQL key, as it compares with nothing.
+    static uint8_t key[LIT_BYTES];
+    static const char *const keyless[] = {"dur(1,1,0,0)", "[1, dur(-1,0,0,1)]"};
+    for (uint32_t i = 0; i < sizeof keyless / sizeof keyless[0]; i++) {
+        val_ref value = lit(keyless[i]);
+        struct test_sink sink = test_sink_of(key, sizeof key);
+        CN_CHECK(val_key(&value, VAL_CMP_SQL, &sink.sink) == CN_ERR_TYPE);
+    }
+    val_ref decided_early = lit("[1, dur(1,1,0,0)]");
+    val_ref two = lit("[2]");
+    int8_t ord = 0;
+    uint8_t rel = 0;
+    CN_CHECK(val_compare(&decided_early, &two, VAL_CMP_SQL, &ctx, &ord, &rel) == CN_ERR_TYPE);
     // Year-month and day-time intervals each sort around zero.
     static const char *const months[] = {"dur(-2,0,0,0)", "dur(-1,0,0,0)", "dur(0,0,0,0)", "dur(1,0,0,0)"};
     static const int8_t month_groups[] = {0, 1, 2, 3};
@@ -505,6 +528,10 @@ static void sparql_value_mode(int *failed)
         {"dur(0,1,0,0)", "dur(0,2,0,0)", 0, LT},
         {"dur(1,1,0,0)", "dur(1,1,0,0)", 1, NL},
         {"false", "true", 0, LT},
+        {"d0.1", "0.1", 1, EQ},
+        {"9007199254740993", "9007199254740992.0", 1, EQ},
+        {"9007199254740993", "9007199254740994.0", 0, LT},
+        {"d0.1", "d0.10000000000000001", 0, LT},
     };
     for (uint32_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
         CN_CHECK(mode_case_holds(VAL_CMP_SPARQL_VALUE, &cases[i]));
@@ -693,6 +720,27 @@ static void property_values(int *failed)
     uint32_t right_len = lit_key_in(VAL_CMP_GREMLIN, &second, right_key, sizeof right_key);
     CN_CHECK(lit_bytes_order(left_key, left_len, right_key, right_len) == -1);
     CN_CHECK(val_equal(&first, &first, VAL_CMP_CYPHER, &ctx, &tri) == CN_ERR_TYPE);
+
+    // A relationship's property belongs to its graph and rel_id, whatever endpoints the owner value carries.
+    static const uint64_t owners[3][5] = {{1, 9, 7, 9, 5}, {1, 1, 3, 2, 5}, {1, 9, 9, 9, 4}};
+    static uint8_t rel_owned[3][2 + 40 + 16];
+    val_ref owned[3];
+    for (uint32_t i = 0; i < 3; i++) {
+        rel_owned[i][0] = FMT_TAG_PROPERTY;
+        rel_owned[i][1] = FMT_TAG_RELATIONSHIP;
+        for (uint32_t id = 0; id < 5; id++)
+            for (uint32_t byte = 0; byte < 8; byte++)
+                rel_owned[i][2 + 8 * id + byte] = (uint8_t)(owners[i][id] >> (8 * byte));
+        rel_owned[i][42] = 2;
+        owned[i] = raw_value(rel_owned[i], sizeof rel_owned[i]);
+    }
+    CN_CHECK(val_equal(&owned[0], &owned[1], VAL_CMP_GREMLIN, &ctx, &tri) == CN_OK && tri == 1);
+    left_len = lit_key_in(VAL_CMP_GREMLIN, &owned[0], left_key, sizeof left_key);
+    right_len = lit_key_in(VAL_CMP_GREMLIN, &owned[1], right_key, sizeof right_key);
+    CN_CHECK(lit_bytes_order(left_key, left_len, right_key, right_len) == 0);
+    CN_CHECK(val_compare(&owned[2], &owned[0], VAL_CMP_GREMLIN, &ctx, &ord, &rel) == CN_OK && ord == -1);
+    right_len = lit_key_in(VAL_CMP_GREMLIN, &owned[2], right_key, sizeof right_key);
+    CN_CHECK(lit_bytes_order(left_key, left_len, right_key, right_len) == 1);
 }
 
 CN_TEST(u_val_modes)
