@@ -6,6 +6,13 @@ endforeach()
 set(CN_WARN -std=c23 -Wall -Wextra -Wpedantic -Werror -Wconversion -Wsign-conversion -Wshadow
     -Wstrict-prototypes -Wmissing-prototypes -Wvla -Wframe-larger-than=4096
     -fno-strict-aliasing -fno-common -fvisibility=hidden -fstack-usage)
+# x86-64-v2 (SSE4.2, POPCNT) is required by every supported x64 Windows and Linux CPU since 2009; it gives CRC32C in one
+# instruction per 8 bytes. ARM64 builds use the CRC extension of ARMv8.1.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
+  list(APPEND CN_WARN -march=x86-64-v2)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|aarch64")
+  list(APPEND CN_WARN -march=armv8.1-a+crc)
+endif()
 set(CN_TRAP_UBSAN -fsanitize=signed-integer-overflow,bounds,shift,pointer-overflow -fsanitize-trap)
 
 if(WIN32)

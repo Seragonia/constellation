@@ -1,17 +1,17 @@
 cmake_minimum_required(VERSION 3.28)
+# The LLVM Windows archive ships the archiver only as llvm-lib, the same program under another name.
+set(CN_LLVM_BIN ${CMAKE_SOURCE_DIR}/tools/llvm/bin)
+if(WIN32 AND NOT EXISTS ${CN_LLVM_BIN}/llvm-ar.exe AND EXISTS ${CN_LLVM_BIN}/llvm-lib.exe)
+  file(COPY_FILE ${CN_LLVM_BIN}/llvm-lib.exe ${CN_LLVM_BIN}/llvm-ar.exe)
+endif()
+if(EXISTS ${CN_LLVM_BIN}/llvm-ar.exe)
+  set(CMAKE_AR ${CN_LLVM_BIN}/llvm-ar.exe CACHE FILEPATH "" FORCE)
+endif()
 project(constellation C)
 set(CN_SANITIZE "" CACHE STRING "Sanitizer build: empty or asan")
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 include(build/flags.cmake)
 enable_testing()
-
-# One library per module directory under src/, added once the module exists.
-set(CN_MODULES base os os_sim mem sch buf fmt sm bt tmp sort pc val lob log txn ckpt store exec plan opt lang alg fts vec ld io api cli)
-foreach(m IN LISTS CN_MODULES)
-  if(EXISTS ${CMAKE_SOURCE_DIR}/src/${m}/CMakeLists.txt)
-    add_subdirectory(src/${m})
-  endif()
-endforeach()
 
 # Unit tests: tests/unit/<module>/*.c build one executable per module, linked to the module.
 function(cn_unit_tests module)
@@ -23,6 +23,15 @@ function(cn_unit_tests module)
     add_test(NAME unit_${module} COMMAND unit_${module})
   endif()
 endfunction()
+
+# One library per module directory under src/, added once the module exists.
+set(CN_MODULES base os os_sim mem sch buf fmt sm bt tmp sort pc val lob log txn ckpt store exec plan opt lang alg fts vec ld io api cli)
+foreach(m IN LISTS CN_MODULES)
+  if(EXISTS ${CMAKE_SOURCE_DIR}/src/${m}/CMakeLists.txt)
+    add_subdirectory(src/${m})
+  endif()
+endforeach()
+
 
 # Models: each tests/models/<name>.c runs twice; the CN_MODEL_BROKEN build must fail.
 file(GLOB CN_MODEL_SRCS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/models/*.c)
