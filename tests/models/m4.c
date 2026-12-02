@@ -1,23 +1,10 @@
 /* Write-then-check conflicts between graph operations, and dictionary interning. */
 #include <stdbool.h>
-#include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-#ifndef CN_MODEL_BROKEN
-#define CN_MODEL_BROKEN 0
-#endif
 
 #define NTX 3u
 #define NKEY 14u
 #define MAXV 3u
-#define MAXACT 32u
-#define NONE32 0xFFFFFFFFu
-/* Sizes: about 0.5 GB for the state queue at CAP; the search stops with an error above it. */
-#define CAP (1u << 22)
-#define HCAP (1u << 23)
 
 enum { K_N1, K_N2, K_P1, K_E0, K_E1, K_UK, K_PAR, K_CH0, K_CH1, K_GR, K_Q0, K_Q1, K_X, K_DICT };
 enum { PH_IDLE, PH_RUN, PH_COMMIT, PH_ABORT };
@@ -72,7 +59,12 @@ typedef struct {
     uint8_t clock;
     uint8_t nver[NKEY];
     uint8_t wr[NKEY][MAXV], val[NKEY][MAXV];
-} state;
+} model_state;
+
+#define MODEL_NAME "m4"
+#define MODEL_MAX_ACTS 32
+#define MODEL_MAX_STATES (1u << 20)
+#include "bfs.h"
 
 static bool conflicts(uint8_t a, uint8_t b) {
     for (size_t i = 0; i < sizeof conflict_pairs / sizeof conflict_pairs[0]; i++) {
@@ -84,7 +76,7 @@ static bool conflicts(uint8_t a, uint8_t b) {
 }
 
 /* The value transaction r sees for key k: its own version, or the newest version committed at or before its snapshot. */
-static uint8_t view(const state *s, uint8_t r, uint8_t k) {
+static uint8_t view(const model_state *s, uint8_t r, uint8_t k) {
     for (int i = s->nver[k]; i > 0; i--) {
         uint8_t w = s->wr[k][i - 1];
         if (w == r || (s->ph[w] == PH_COMMIT && s->csn[w] <= s->snap[r]))
@@ -93,8 +85,8 @@ static uint8_t view(const state *s, uint8_t r, uint8_t k) {
     return base[k];
 }
 
-/* The newest committed value of k, whatever the snapshot: used by dictionary lookups and by invariant 5. */
-static uint8_t latest(const state *s, uint8_t k) {
+/* The newest committed value of k, whatever the snapshot: used by dictionary lookups and by the invariants. */
+static uint8_t latest(const model_state *s, uint8_t k) {
     uint8_t v = base[k], best = 0;
     for (uint8_t i = 0; i < s->nver[k]; i++) {
         uint8_t w = s->wr[k][i];
@@ -106,7 +98,7 @@ static uint8_t latest(const state *s, uint8_t k) {
     return v;
 }
 
-static uint8_t count_present(const state *s, uint8_t k) {
+static uint8_t count_present(const model_state *s, uint8_t k) {
     uint8_t n = (uint8_t)(base[k] != 0);
     for (uint8_t i = 0; i < s->nver[k]; i++) {
         if (s->ph[s->wr[k][i]] == PH_COMMIT && s->val[k][i] != 0)
@@ -116,11 +108,11 @@ static uint8_t count_present(const state *s, uint8_t k) {
 }
 
 /* A version of another transaction that t's write or check must respect: still running, or committed after t's snapshot. */
-static bool blocks(const state *s, uint8_t t, uint8_t w) {
+static bool blocks(const model_state *s, uint8_t t, uint8_t w) {
     return w != t && (s->ph[w] == PH_RUN || (s->ph[w] == PH_COMMIT && s->csn[w] > s->snap[t]));
 }
 
-static bool same_key_block(const state *s, uint8_t t, uint8_t k, uint8_t *who) {
+static bool same_key_block(const model_state *s, uint8_t t, uint8_t k, uint8_t *who) {
     if (s->nver[k] == 0)
         return false;
     uint8_t w = s->wr[k][s->nver[k] - 1];
@@ -128,7 +120,7 @@ static bool same_key_block(const state *s, uint8_t t, uint8_t k, uint8_t *who) {
     return blocks(s, t, w);
 }
 
-static bool other_live(const state *s, uint8_t t, uint8_t k, uint8_t *who) {
+static bool other_live(const model_state *s, uint8_t t, uint8_t k, uint8_t *who) {
     for (uint8_t i = 0; i < s->nver[k]; i++) {
         if (blocks(s, t, s->wr[k][i])) {
             *who = s->wr[k][i];
@@ -143,7 +135,7 @@ static bool endpoint_broken(uint8_t k, uint8_t v) {
     return k == K_N1 ? (v & 3u) != 3u : (v & 1u) == 0;
 }
 
-static bool other_breaking(const state *s, uint8_t t, uint8_t k, uint8_t *who) {
+static bool other_breaking(const model_state *s, uint8_t t, uint8_t k, uint8_t *who) {
     for (uint8_t i = 0; i < s->nver[k]; i++) {
         if (blocks(s, t, s->wr[k][i]) && endpoint_broken(k, s->val[k][i])) {
             *who = s->wr[k][i];
@@ -153,11 +145,11 @@ static bool other_breaking(const state *s, uint8_t t, uint8_t k, uint8_t *who) {
     return false;
 }
 
-static bool edge_visible(const state *s, uint8_t t) {
+static bool edge_visible(const model_state *s, uint8_t t) {
     return view(s, t, K_E0) == 1 || view(s, t, K_E1) == 1;
 }
 
-static bool pre_ok(const state *s, uint8_t t, uint8_t op) {
+static bool pre_ok(const model_state *s, uint8_t t, uint8_t op) {
     switch (op) {
     case OP_EDGE: return (view(s, t, K_N1) & 3) == 3 && (view(s, t, K_N2) & 1) != 0;
     case OP_N1DEL: return (view(s, t, K_N1) & 1) != 0;
@@ -172,7 +164,7 @@ static bool pre_ok(const state *s, uint8_t t, uint8_t op) {
     }
 }
 
-static uint8_t value_for(const state *s, uint8_t t, uint8_t op, uint8_t k) {
+static uint8_t value_for(const model_state *s, uint8_t t, uint8_t op, uint8_t k) {
     switch (op) {
     case OP_SETP: return view(s, t, k);
     case OP_LBLRM: return (uint8_t)(view(s, t, K_N1) & 1u);
@@ -211,7 +203,7 @@ static uint8_t endpos(uint8_t op) {
 }
 
 /* The checks run after the writes of the operation, so each side writes before it reads the other. */
-static int check(const state *s, uint8_t t, uint8_t op, uint8_t *who) {
+static int check(const model_state *s, uint8_t t, uint8_t op, uint8_t *who) {
     switch (op) {
     case OP_EDGE:
         if (other_breaking(s, t, K_N1, who) || other_breaking(s, t, K_N2, who))
@@ -259,15 +251,18 @@ static int check(const state *s, uint8_t t, uint8_t op, uint8_t *who) {
     }
 }
 
-static void install(state *s, uint8_t t, uint8_t k, uint8_t v) {
+static bool install(model_state *s, uint8_t t, uint8_t k, uint8_t v) {
     uint8_t n = s->nver[k];
+    if (n == MAXV)
+        return false;
     s->wr[k][n] = t;
     s->val[k][n] = v;
     s->nver[k] = (uint8_t)(n + 1u);
+    return true;
 }
 
 /* Rollback removes the transaction's versions, so an aborted version never affects a later check. */
-static void abort_txn(state *s, uint8_t t) {
+static void abort_txn(model_state *s, uint8_t t) {
     s->ph[t] = PH_ABORT;
     for (uint8_t k = 0; k < NKEY; k++) {
         uint8_t n = 0;
@@ -287,13 +282,36 @@ static void abort_txn(state *s, uint8_t t) {
 }
 
 /* A conflict is legal only between operations the table names; anything else is a false conflict. */
-static const char *conflict_result(const state *s, uint8_t t, uint8_t who) {
+static const char *conflict_result(const model_state *s, uint8_t t, uint8_t who) {
     if (conflicts(s->op[t], s->op[who]))
         return NULL;
     return "conflict between operations the conflict table does not relate";
 }
 
-static const char *apply(const state *in, uint8_t kind, uint8_t t, uint8_t arg, state *out) {
+static uint32_t encode(uint8_t kind, uint8_t t, uint8_t arg) {
+    return (uint32_t)kind << 16 | (uint32_t)t << 8 | arg;
+}
+
+static int model_acts(const model_state *s, uint32_t *out) {
+    int n = 0;
+    for (uint8_t t = 0; t < NTX; t++) {
+        if (s->ph[t] == PH_IDLE) {
+            uint8_t first = t < 2 ? 0 : OP_X;
+            uint8_t last = t < 2 ? OP_INTERN : OP_X;
+            for (uint8_t op = first; op <= last; op++)
+                out[n++] = encode(ACT_BEGIN, t, op);
+        } else if (s->ph[t] == PH_RUN) {
+            uint8_t code = prog[s->op[t]][s->pc[t]];
+            out[n++] = code == ST_END ? encode(ACT_COMMIT, t, 0) : encode(ACT_STEP, t, code);
+            if (t < 2)
+                out[n++] = encode(ACT_ROLLBACK, t, 0);
+        }
+    }
+    return n;
+}
+
+static const char *model_apply(const model_state *in, uint32_t a, model_state *out) {
+    uint8_t kind = (uint8_t)(a >> 16), t = (uint8_t)(a >> 8), arg = (uint8_t)a;
     *out = *in;
     if (kind == ACT_BEGIN) {
         out->ph[t] = PH_RUN;
@@ -361,14 +379,15 @@ static const char *apply(const state *in, uint8_t kind, uint8_t t, uint8_t arg, 
         return NULL;
     }
     uint8_t v = value_for(in, t, op, k);
-    install(out, t, k, v);
+    if (!install(out, t, k, v))
+        return "a key needs more version slots than the model holds";
     if (op == OP_INTERN)
         out->got[t] = v;
     out->pc[t]++;
     return NULL;
 }
 
-static bool wrote(const state *s, uint8_t t) {
+static bool wrote(const model_state *s, uint8_t t) {
     for (uint8_t k = 0; k < NKEY; k++) {
         for (uint8_t i = 0; i < s->nver[k]; i++) {
             if (s->wr[k][i] == t)
@@ -378,7 +397,7 @@ static bool wrote(const state *s, uint8_t t) {
     return false;
 }
 
-static const char *invariants(const state *s) {
+static const char *invariants(const model_state *s) {
     if (s->ph[2] == PH_ABORT)
         return "non-conflicting writer was aborted";
 
@@ -418,158 +437,28 @@ static const char *invariants(const state *s) {
     return NULL;
 }
 
-static unsigned enum_actions(const state *s, uint8_t out[MAXACT][3]) {
-    unsigned n = 0;
-    for (uint8_t t = 0; t < NTX; t++) {
-        if (s->ph[t] == PH_IDLE) {
-            uint8_t first = t < 2 ? 0 : OP_X;
-            uint8_t last = t < 2 ? OP_INTERN : OP_X;
-            for (uint8_t op = first; op <= last; op++) {
-                out[n][0] = ACT_BEGIN;
-                out[n][1] = t;
-                out[n][2] = op;
-                n++;
-            }
-        } else if (s->ph[t] == PH_RUN) {
-            if (prog[s->op[t]][s->pc[t]] == ST_END) {
-                out[n][0] = ACT_COMMIT;
-                out[n][1] = t;
-                out[n][2] = 0;
-                n++;
-            } else {
-                out[n][0] = ACT_STEP;
-                out[n][1] = t;
-                out[n][2] = prog[s->op[t]][s->pc[t]];
-                n++;
-            }
-            if (t < 2) {
-                out[n][0] = ACT_ROLLBACK;
-                out[n][1] = t;
-                out[n][2] = 0;
-                n++;
-            }
-        }
-    }
-    return n;
+static const char *model_check(const model_state *s, const uint32_t *acts, int n) {
+    (void)acts;
+    if (n == 0 && s->ph[2] != PH_COMMIT)
+        return "search ended with the non-conflicting writer not committed";
+    return invariants(s);
 }
 
-static void act_name(const uint8_t a[3], char *buf, size_t len) {
-    switch (a[0]) {
-    case ACT_BEGIN: snprintf(buf, len, "T%u begin %s", (unsigned)a[1], opname[a[2]]); break;
-    case ACT_STEP: snprintf(buf, len, "T%u %s", (unsigned)a[1], stepname[a[2]]); break;
-    case ACT_COMMIT: snprintf(buf, len, "T%u commit", (unsigned)a[1]); break;
-    default: snprintf(buf, len, "T%u rollback", (unsigned)a[1]); break;
+static void model_print(const model_state *before, uint32_t a) {
+    (void)before;
+    uint8_t kind = (uint8_t)(a >> 16), t = (uint8_t)(a >> 8), arg = (uint8_t)a;
+    switch (kind) {
+    case ACT_BEGIN: printf("T%u begin %s", t, opname[arg]); break;
+    case ACT_STEP: printf("T%u %s", t, stepname[arg]); break;
+    case ACT_COMMIT: printf("T%u commit", t); break;
+    default: printf("T%u rollback", t); break;
     }
-}
-
-static uint32_t hash_state(const state *s) {
-    const uint8_t *p = (const uint8_t *)s;
-    uint32_t h = 2166136261u;
-    for (size_t i = 0; i < sizeof *s; i++) {
-        h ^= p[i];
-        h *= 16777619u;
-    }
-    return h;
-}
-
-/* Returns the table slot: the match if found, else the empty slot where the state goes. */
-static uint32_t probe(const uint32_t *tab, const state *q, const state *s, bool *found) {
-    uint32_t h = hash_state(s) & (HCAP - 1u);
-    for (;;) {
-        uint32_t e = tab[h];
-        if (e == NONE32) {
-            *found = false;
-            return h;
-        }
-        if (memcmp(&q[e], s, sizeof *s) == 0) {
-            *found = true;
-            return h;
-        }
-        h = (h + 1u) & (HCAP - 1u);
-    }
-}
-
-static void report(const uint8_t (*act)[3], const uint32_t *par, uint32_t from, const uint8_t *extra,
-                   const char *msg) {
-    uint32_t depth = 0;
-    for (uint32_t i = from; i != NONE32; i = par[i])
-        depth++;
-    uint32_t *chain = malloc((depth + 1u) * sizeof *chain);
-    if (chain == NULL)
-        exit(1);
-    uint32_t j = 0;
-    for (uint32_t i = from; i != NONE32; i = par[i])
-        chain[j++] = i;
-    printf("violation: %s\n", msg);
-    printf("trace:\n");
-    unsigned steps = 0;
-    char buf[96];
-    for (uint32_t k = j; k-- > 0;) {
-        if (chain[k] == 0)
-            continue;
-        act_name(act[chain[k]], buf, sizeof buf);
-        printf("  %u. %s\n", ++steps, buf);
-    }
-    if (extra != NULL) {
-        act_name(extra, buf, sizeof buf);
-        printf("  %u. %s\n", ++steps, buf);
-    }
-    printf("trace length: %u\n", steps);
-    free(chain);
-    exit(1);
 }
 
 int main(void) {
-    state *q = calloc(CAP, sizeof *q);
-    uint32_t *par = calloc(CAP, sizeof *par);
-    uint8_t(*act)[3] = calloc(CAP, sizeof *act);
-    uint32_t *tab = malloc(HCAP * sizeof *tab);
-    if (q == NULL || par == NULL || act == NULL || tab == NULL) {
-        puts("out of memory");
-        return 1;
-    }
-    memset(tab, 0xFF, HCAP * sizeof *tab);
-
-    state init;
-    memset(&init, 0, sizeof init);
-    q[0] = init;
-    par[0] = NONE32;
-    bool found = false;
-    tab[probe(tab, q, &init, &found)] = 0;
-    uint32_t nq = 1;
-
-    for (uint32_t head = 0; head < nq; head++) {
-        state cur = q[head];
-        uint8_t acts[MAXACT][3];
-        unsigned na = enum_actions(&cur, acts);
-        if (na == 0 && cur.ph[2] != PH_COMMIT)
-            report(act, par, head, NULL, "search ended with the non-conflicting writer not committed");
-        for (unsigned i = 0; i < na; i++) {
-            state nxt;
-            const char *err = apply(&cur, acts[i][0], acts[i][1], acts[i][2], &nxt);
-            if (err == NULL)
-                err = invariants(&nxt);
-            if (err != NULL)
-                report(act, par, head, acts[i], err);
-            uint32_t slot = probe(tab, q, &nxt, &found);
-            if (found)
-                continue;
-            if (nq >= CAP) {
-                puts("state space exceeds the queue; shrink the model");
-                return 1;
-            }
-            q[nq] = nxt;
-            tab[slot] = nq;
-            par[nq] = head;
-            memcpy(act[nq], acts[i], 3);
-            nq++;
-        }
-    }
-
-    printf("m4 graph conflicts: %u states explored, invariants checked in every state, no violation\n", nq);
-    free(q);
-    free(par);
-    free(act);
-    free(tab);
-    return 0;
+    model_state init = {0};
+    uint32_t n;
+    int r = bfs_run(&init, &n);
+    if (r == 0) printf("m4: %u states explored, no violation\n", n);
+    return r;
 }
