@@ -1,4 +1,4 @@
-/* Layer 2: the arena, slabs, accounts, grants, admission, chunks, pools, and the engine's lock ranks. */
+/* Layer 2: the arena, slabs, accounts, grants, admission, chunks and pools. */
 #ifndef CN_MEM_H
 #define CN_MEM_H
 
@@ -10,22 +10,6 @@ enum : uint32_t {
     MEM_STACK_BYTES = 262144,
     MEM_STATEMENT_MIN_SLABS = 13,
     MEM_BACKGROUND_MIN_SLABS = 8,
-};
-
-/* Locks are taken only in increasing rank; os_mutex_init, the latches and the gates take these. */
-enum mem_lock_rank : uint8_t {
-    MEM_RANK_KEY_GUARD = 1,
-    MEM_RANK_FREEZE_GATE = 2,
-    MEM_RANK_TREE_LATCH = 3,
-    MEM_RANK_SPACE_MAP_LATCH = 4,
-    MEM_RANK_PAGE_TABLE_STRIPE = 5,
-    MEM_RANK_CLOCK = 6,
-    MEM_RANK_SM_STATE = 7,
-    MEM_RANK_COMMIT_QUEUE = 8,
-    MEM_RANK_TXN_TABLES = 9,
-    MEM_RANK_MEMORY_BUDGET = 10,
-    MEM_RANK_RUN_QUEUE = 11,
-    MEM_RANK_IO_POOL = 12,
 };
 
 enum : uint32_t { MEM_SCOPE_ENGINE = 0, MEM_SCOPE_PROCESS = 1 };
