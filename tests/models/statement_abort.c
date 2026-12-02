@@ -86,7 +86,7 @@ static bool step(const model_state *current, uint32_t action, model_state *next)
         return true;
     }
 
-    if (action >= ACTION_STMT_BEGIN && action < ACTION_APPEND) {
+    if (action < ACTION_APPEND) { /* the statement-begin actions, one per statement kind */
         if (!current->txn_active || current->stmt_open || current->stmt_count >= 2 || current->txn_abort_only)
             return false;
         next->stmt_open = 1;

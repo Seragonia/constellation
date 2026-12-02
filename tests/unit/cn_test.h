@@ -5,7 +5,7 @@
 #include <stdio.h>
 
 typedef void cn_test_fn(int *failed);
-void cn_test_register(const char *id, cn_test_fn *fn);
+void cn_test_register(const char *id, cn_test_fn *run);
 
 #define CN_TEST(id)                                                                                                    \
     static void id(int *failed);                                                                                       \

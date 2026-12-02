@@ -7,18 +7,18 @@ enum { MAX_TESTS = 1024 };
 
 static struct {
     const char *id;
-    cn_test_fn *fn;
+    cn_test_fn *run;
 } tests[MAX_TESTS];
 static int test_count;
 
-void cn_test_register(const char *id, cn_test_fn *fn)
+void cn_test_register(const char *id, cn_test_fn *run)
 {
     if (test_count == MAX_TESTS) {
         printf("too many tests: raise MAX_TESTS\n");
         return;
     }
     tests[test_count].id = id;
-    tests[test_count].fn = fn;
+    tests[test_count].run = run;
     test_count++;
 }
 
@@ -30,7 +30,7 @@ int main(int argc, char **argv)
     for (int i = 0; i < test_count; i++) {
         if (strncmp(tests[i].id, prefix, strlen(prefix)) != 0) continue;
         int failed = 0;
-        tests[i].fn(&failed);
+        tests[i].run(&failed);
         run++;
         if (failed) {
             printf("FAIL %s\n", tests[i].id);
