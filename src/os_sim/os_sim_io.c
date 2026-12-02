@@ -111,6 +111,7 @@ static void os_sim_complete_write(os_io *req, const struct os_sim_request *sim, 
         return;
     }
     uint64_t target = sim->fault == OS_SIM_MISDIRECT ? req->offset + req->len : req->offset;
+    // The buffer is read now, at completion: the device, or the cache for a buffered file, may read it until then.
     req->status = os_sim_file_write(sim->node, target, req->buf, want);
     if (req->status != CN_OK) return;
     req->done_len = want;

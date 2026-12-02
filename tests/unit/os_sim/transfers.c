@@ -74,3 +74,29 @@ CN_TEST(u_os_sim_buffered_fallback)
     os_file_close(file);
     os_mem_release(slab, SIM_TEST_SLAB);
 }
+
+CN_TEST(u_os_sim_write_buffer_late)
+{
+    // The device or the cache reads a write's buffer until the write completes, so bytes changed after the submit
+    // can land, on a direct file and on a buffered one alike.
+    os_sim_reset(6);
+    CN_CHECK(os_sim_volume_add('E', &(struct os_sim_volume){.direct_refused = true}) == CN_OK);
+    uint8_t *slab = sim_test_slab();
+    CN_CHECK(slab != nullptr);
+    const char *paths[] = {"C:\\late.db", "E:\\late.db"};
+    for (uint32_t i = 0; i < 2; i++) {
+        os_file *file = sim_test_open(paths[i], true);
+        CN_CHECK(file != nullptr);
+        memset(slab, 0xAA, 4096);
+        os_io req = {.file = file, .buf = slab, .len = 4096, .op = OS_IO_WRITE};
+        os_io *batch = &req, *collected = nullptr;
+        CN_CHECK(os_io_submit(&batch, 1) == CN_OK);
+        memset(slab, 0xBB, 4096);
+        CN_CHECK(sim_test_collect(&collected) && collected == &req && req.status == CN_OK);
+        memset(slab, 0, 4096);
+        CN_CHECK(sim_test_io(file, OS_IO_READ, 0, slab, 4096, nullptr) == CN_OK);
+        CN_CHECK(sim_test_filled(slab, 4096, 0xBB));
+        os_file_close(file);
+    }
+    os_mem_release(slab, SIM_TEST_SLAB);
+}
