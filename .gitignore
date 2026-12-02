@@ -1,5 +1,8 @@
 /downloads/
 /refs/
-/tools/
+/tools/llvm/
+/tools/cmake/
+/tools/ninja/
+/tools/cppcheck/
 /tmp/
 out/
