@@ -9,7 +9,6 @@ Checks: >
   readability-*,
   -bugprone-easily-swappable-parameters,
   -readability-magic-numbers,
-  -readability-identifier-length,
   -readability-braces-around-statements,
   -readability-function-cognitive-complexity,
   -readability-avoid-unconditional-preprocessor-if,
@@ -31,5 +30,16 @@ Checks: >
 WarningsAsErrors: '*'
 HeaderFilterRegex: '(src|tests|include)/.*'
 CheckOptions:
+  - { key: readability-identifier-length.MinimumVariableNameLength, value: 3 }
+  - { key: readability-identifier-length.MinimumParameterNameLength, value: 3 }
+  - { key: readability-identifier-length.IgnoredVariableNames, value: '^(i|j|n|id|ok|fd)$' }
+  - { key: readability-identifier-length.IgnoredParameterNames, value: '^(n|id)$' }
+  - { key: readability-identifier-naming.FunctionCase, value: lower_case }
+  - { key: readability-identifier-naming.VariableCase, value: lower_case }
+  - { key: readability-identifier-naming.ParameterCase, value: lower_case }
+  - { key: readability-identifier-naming.StructCase, value: lower_case }
+  - { key: readability-identifier-naming.TypedefCase, value: lower_case }
+  - { key: readability-identifier-naming.EnumConstantCase, value: UPPER_CASE }
+  - { key: readability-identifier-naming.MacroDefinitionCase, value: UPPER_CASE }
   - { key: readability-function-size.LineThreshold, value: 120 }
   - { key: misc-no-recursion.Enabled, value: true }
