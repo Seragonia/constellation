@@ -1,0 +1,170 @@
+/* Calls and layouts shared by the buffer pool's sources. */
+#ifndef CN_BUF_INTERNAL_H
+#define CN_BUF_INTERNAL_H
+
+#include "buf.h"
+
+/* Frame state word: residency in bits 0-1, then the DIRTY and IO flags and the CLOCK hint. */
+enum : uint32_t {
+    BUF_FREE = 0,
+    BUF_READING = 1,
+    BUF_VALID = 2,
+    BUF_DOOMED = 3,
+    BUF_RESIDENCY = 3,
+    BUF_DIRTY = 1u << 2,
+    BUF_IO = 1u << 3,
+    BUF_REF = 1u << 4,
+};
+
+enum : uint32_t {
+    BUF_FILES = 64,
+    BUF_STRIPES = 64,
+    BUF_WORKERS_MAX = 256,
+    BUF_GROUP_FRAMES = MEM_SLAB_BYTES / FMT_PAGE_SIZE,
+    BUF_BATCH = MEM_SLAB_BYTES / FMT_PAGE_SIZE,
+    BUF_FRAMES_PER_SLAB = MEM_SLAB_BYTES / 64,
+    BUF_BUCKETS_PER_SLAB = MEM_SLAB_BYTES / sizeof(uint32_t),
+    /* One directory slab of frame-table slabs: 2^23 frames, a 32 GiB cache. */
+    BUF_FRAMES_MAX = MEM_SLAB_BYTES / sizeof(void *) * BUF_FRAMES_PER_SLAB,
+    BUF_BUCKET_SLABS_MAX = 2 * BUF_FRAMES_MAX / BUF_BUCKETS_PER_SLAB,
+};
+
+enum : uint32_t { BUF_FILE_NONE, BUF_FILE_DB, BUF_FILE_TEMP };
+
+/* Links between frames hold index + 1, so 0 ends a chain. Key fields are atomic because scanners read them before
+ * they know the frame is linked; they change only while the frame is linked nowhere. data, type, tree and error are
+ * read only by holders of a pin taken on a linked frame. */
+struct buf_frame {
+    alignas(64) _Atomic uint64_t page_id;
+    _Atomic uint64_t write_gen;
+    uint8_t *data;
+    _Atomic uint32_t latch;
+    _Atomic uint32_t pins;
+    _Atomic uint32_t state;
+    _Atomic uint32_t file;
+    uint32_t index;
+    uint32_t hash_next; /* under the stripe lock while linked; the free list's next under the clock lock while free */
+    uint32_t free_prev; /* under the clock lock */
+    uint32_t tree;
+    cn_status error; /* why the read failed, set before the frame turns DOOMED */
+    uint8_t type;    /* 0 while a prefetch does not know it yet */
+    bool listed;     /* on the free list; under the clock lock */
+};
+static_assert(sizeof(struct buf_frame) == 64);
+
+/* A request whose completion finds its pool through io.owner and its frame here. */
+struct buf_request {
+    os_io io;
+    buf_frame *frame;
+};
+
+struct buf_slot {
+    _Atomic uint64_t epoch;
+    os_file *file;
+    _Atomic uint32_t kind;
+    _Atomic uint32_t halted; /* the status write paths return once a write of the file failed */
+    uint32_t seed;
+};
+
+/* Written only by its own worker. */
+struct buf_worker {
+    alignas(64) _Atomic uint64_t hits;
+    _Atomic uint64_t misses;
+    _Atomic uint32_t pins;
+};
+
+struct buf_pool {
+    mem_runtime *runtime;
+    struct sch *sch;
+    void *self_slab;
+    buf_frame **frame_slabs; /* one slab of pointers to slabs of 1,024 frames */
+    uint8_t *copies;         /* one cleaning batch of stable page copies */
+    uint32_t frames_max;     /* frames the table holds, a multiple of BUF_GROUP_FRAMES */
+    uint32_t frame_slab_count;
+    uint32_t bucket_slab_count;
+    uint32_t bucket_bits;
+    uint32_t n_workers;
+    uint32_t floor_frames;
+    os_mutex stripes[BUF_STRIPES];
+    os_mutex clock_lock; /* hand, free list, groups and the slot table's binding */
+    os_mutex clean_lock; /* the cleaning batch, its copies and clean_hand */
+    uint32_t hand;
+    uint32_t free_head;
+    uint32_t group_free_head; /* index + 1 of a detached group's first frame, linked through hash_next */
+    uint32_t clean_hand;
+    _Atomic uint32_t shrink_hand;
+    _Atomic uint32_t frames_used;     /* groups ever attached, in frames; scanners stop here */
+    _Atomic uint32_t frames_attached; /* frames of the groups attached now */
+    _Atomic uint32_t free_count;
+    _Atomic uint64_t pages_read;
+    _Atomic uint64_t pages_written;
+    _Atomic uint64_t evictions;
+    _Atomic uint64_t frames_resident;
+    _Atomic uint64_t frames_dirty;
+    struct buf_slot slots[BUF_FILES];
+    struct buf_request clean_reqs[BUF_BATCH];
+    struct buf_request prefetch_reqs[BUF_PREFETCH_MAX];
+    uint32_t *bucket_slabs[BUF_BUCKET_SLABS_MAX];
+    struct buf_worker workers[BUF_WORKERS_MAX];
+};
+static_assert(sizeof(struct buf_pool) <= MEM_SLAB_BYTES);
+
+static inline buf_frame *buf_frame_at(const buf_pool *pool, uint32_t index)
+{
+    return &pool->frame_slabs[index / BUF_FRAMES_PER_SLAB][index % BUF_FRAMES_PER_SLAB];
+}
+
+static inline struct buf_slot *buf_slot_of(buf_pool *pool, uint32_t file)
+{
+    CN_ASSERT(file < BUF_FILES && atomic_load_explicit(&pool->slots[file].kind, memory_order_acquire) != BUF_FILE_NONE);
+    return &pool->slots[file];
+}
+
+static inline uint32_t buf_residency(uint32_t state)
+{
+    return state & BUF_RESIDENCY;
+}
+
+/* Space-map pages rank above tree pages; the caller holds a pin on a linked, settled frame, whose type is stable. */
+static inline enum os_lock_rank buf_rank(const buf_frame *frame)
+{
+    return frame->type == FMT_PAGE_SM_INDEX || frame->type == FMT_PAGE_SM_LEAF ? OS_RANK_SPACE_MAP_LATCH
+                                                                               : OS_RANK_TREE_LATCH;
+}
+
+/* Page-table calls; the caller holds the stripe of the bucket. */
+uint32_t buf_bucket(const buf_pool *pool, uint32_t file, uint64_t page_id);
+os_mutex *buf_stripe(buf_pool *pool, uint32_t bucket);
+buf_frame *buf_lookup(const buf_pool *pool, uint32_t bucket, uint32_t file, uint64_t page_id);
+void buf_link(buf_pool *pool, uint32_t bucket, buf_frame *frame);
+void buf_unlink(buf_pool *pool, uint32_t bucket, const buf_frame *frame);
+
+/* Pins frame and locks the stripe of its key: true, holding it, if the frame is linked; else false, unpinned and
+ * unlocked. Its key is stable while it stays linked. */
+bool buf_grab(buf_pool *pool, buf_frame *frame, uint32_t *bucket);
+void buf_unpin(buf_frame *frame);
+/* Unlinks a frame the caller grabbed and holds the stripe of, unlocks, and frees it. */
+void buf_drop(buf_pool *pool, uint32_t bucket, buf_frame *frame);
+/* Same hold: unlinks the frame when clean and pinned only by the caller, who then owns it; else unpins. Unlocks. */
+bool buf_evict_grabbed(buf_pool *pool, uint32_t bucket, buf_frame *frame);
+/* Returns a frame linked nowhere, pinned once by the caller, to the free list. */
+void buf_frame_free(buf_pool *pool, buf_frame *frame);
+/* A frame linked nowhere and pinned once by the caller: from the free list, a new cache slab or eviction; with
+ * may_clean, after a cleaning batch. CN_ERR_NO_FRAME, or CN_ERR_IO_HALTED when only unwritable dirty frames block. */
+[[nodiscard]] cn_status buf_frame_take(buf_pool *pool, bool may_clean, buf_frame **out);
+/* Replaces the residency bits, keeping the flags; release. */
+void buf_settle(buf_frame *frame, uint32_t residency);
+
+/* Gives back the cache slabs mem asked for, as far as whole groups of frames are out of use. */
+void buf_shrink(buf_pool *pool);
+/* Unbinds a slot buf_discard_file emptied. */
+void buf_slot_free(buf_pool *pool, uint8_t file);
+
+/* I/O: completions, cleaning and the waits. */
+void buf_read_done(os_io *req);
+/* Submits n requests; a refused batch runs each completion with the error, as a failed transfer would. */
+void buf_submit(struct buf_request **reqs, uint32_t n);
+/* Holding no latch: one cleaning batch, then a wait until no cleaning write is in flight. */
+void buf_clean_and_wait(buf_pool *pool);
+
+#endif

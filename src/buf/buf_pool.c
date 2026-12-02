@@ -1,0 +1,457 @@
+/* The pool: its tables, file slots, epochs, page table, free list, cache groups and CLOCK eviction. */
+#include "buf_internal.h"
+
+/* What a CLOCK sweep met besides victims: frames that may free up, and dirty frames no write can clean. */
+struct buf_sweep {
+    uint32_t budget;
+    bool busy;
+    bool stuck;
+};
+
+static cn_status buf_slab_take(buf_pool *pool, mem_account account, void **out)
+{
+    mem_slab slab = {0};
+    cn_status status = mem_slab_get(pool->runtime, account, &slab);
+    *out = slab.ptr;
+    if (status == CN_OK) memset(slab.ptr, 0, MEM_SLAB_BYTES);
+    return status;
+}
+
+static void buf_slab_give(buf_pool *pool, mem_account account, void *ptr)
+{
+    if (ptr != nullptr) mem_slab_put(pool->runtime, account, (mem_slab){ptr});
+}
+
+/* The frame table and the page table, slab by slab, sized by the arena alone. */
+static cn_status buf_tables_init(buf_pool *pool, uint64_t arena_bytes)
+{
+    uint64_t frames = arena_bytes / FMT_PAGE_SIZE;
+    if (frames > BUF_FRAMES_MAX) frames = BUF_FRAMES_MAX; // shortcut: the cache stops at 32 GiB, add a level above
+    pool->frames_max = (uint32_t)frames / BUF_GROUP_FRAMES * BUF_GROUP_FRAMES;
+    while ((1ull << pool->bucket_bits) < pool->frames_max) pool->bucket_bits++;
+    void *directory = nullptr;
+    CN_TRY(buf_slab_take(pool, MEM_ACC_FIXED, &directory));
+    pool->frame_slabs = (buf_frame **)directory;
+    uint32_t frame_slabs = (pool->frames_max + BUF_FRAMES_PER_SLAB - 1) / BUF_FRAMES_PER_SLAB;
+    for (; pool->frame_slab_count < frame_slabs; pool->frame_slab_count++) {
+        void *slab = nullptr;
+        CN_TRY(buf_slab_take(pool, MEM_ACC_FIXED, &slab));
+        pool->frame_slabs[pool->frame_slab_count] = slab;
+    }
+    uint32_t bucket_slabs = (uint32_t)(((1ull << pool->bucket_bits) + BUF_BUCKETS_PER_SLAB - 1) / BUF_BUCKETS_PER_SLAB);
+    for (; pool->bucket_slab_count < bucket_slabs; pool->bucket_slab_count++) {
+        void *slab = nullptr;
+        CN_TRY(buf_slab_take(pool, MEM_ACC_FIXED, &slab));
+        pool->bucket_slabs[pool->bucket_slab_count] = slab;
+    }
+    for (uint32_t i = 0; i < pool->frames_max; i++) buf_frame_at(pool, i)->index = i;
+    void *copies = nullptr;
+    CN_TRY(buf_slab_take(pool, MEM_ACC_RES_CLEAN, &copies));
+    pool->copies = copies;
+    return CN_OK;
+}
+
+cn_status buf_pool_init(mem_runtime *runtime, const struct buf_config *config, buf_pool **out)
+{
+    *out = nullptr;
+    if (config->sch == nullptr || config->page_size != FMT_PAGE_SIZE || config->n_workers == 0 ||
+        config->n_workers > BUF_WORKERS_MAX)
+        return CN_ERR_ARGUMENT;
+    mem_slab slab = {0};
+    CN_TRY(mem_slab_get(runtime, MEM_ACC_FIXED, &slab));
+    buf_pool *pool = slab.ptr;
+    memset(pool, 0, sizeof *pool);
+    pool->runtime = runtime;
+    pool->sch = config->sch;
+    pool->self_slab = slab.ptr;
+    pool->n_workers = config->n_workers;
+    pool->floor_frames = BUF_PIN_MAX * config->n_workers + 24;
+    for (uint32_t i = 0; i < BUF_STRIPES; i++) os_mutex_init(&pool->stripes[i], OS_RANK_PAGE_TABLE_STRIPE);
+    os_mutex_init(&pool->clock_lock, OS_RANK_CLOCK);
+    // Below the stripes, which the cleaner takes to pin its batch.
+    os_mutex_init(&pool->clean_lock, OS_RANK_SPACE_MAP_LATCH);
+    // A request is in flight while bit 0 of done is clear; 1 is idle and 3 is a prefetch slot claimed.
+    for (uint32_t i = 0; i < BUF_BATCH; i++)
+        atomic_store_explicit(&pool->clean_reqs[i].io.done, 1, memory_order_relaxed);
+    for (uint32_t i = 0; i < BUF_PREFETCH_MAX; i++)
+        atomic_store_explicit(&pool->prefetch_reqs[i].io.done, 1, memory_order_relaxed);
+    struct mem_stats stats;
+    mem_stats_read(runtime, &stats);
+    cn_status status = buf_tables_init(pool, stats.arena_bytes);
+    if (status != CN_OK) {
+        buf_pool_deinit(pool);
+        return status;
+    }
+    *out = pool;
+    return CN_OK;
+}
+
+void buf_pool_deinit(buf_pool *pool)
+{
+    if (pool == nullptr) return;
+    for (uint32_t i = 0; i < BUF_FILES; i++)
+        CN_ASSERT(atomic_load_explicit(&pool->slots[i].kind, memory_order_relaxed) == BUF_FILE_NONE);
+    uint32_t used = atomic_load_explicit(&pool->frames_used, memory_order_relaxed);
+    for (uint32_t i = 0; i < used; i++) {
+        const buf_frame *frame = buf_frame_at(pool, i);
+        CN_ASSERT(buf_residency(atomic_load_explicit(&frame->state, memory_order_relaxed)) == BUF_FREE);
+        if (i % BUF_GROUP_FRAMES == 0) buf_slab_give(pool, MEM_ACC_CACHE, frame->data);
+    }
+    buf_slab_give(pool, MEM_ACC_RES_CLEAN, pool->copies);
+    for (uint32_t i = 0; i < pool->bucket_slab_count; i++) buf_slab_give(pool, MEM_ACC_FIXED, pool->bucket_slabs[i]);
+    for (uint32_t i = 0; i < pool->frame_slab_count; i++) buf_slab_give(pool, MEM_ACC_FIXED, pool->frame_slabs[i]);
+    buf_slab_give(pool, MEM_ACC_FIXED, (void *)pool->frame_slabs);
+    for (uint32_t i = 0; i < BUF_STRIPES; i++) os_mutex_deinit(&pool->stripes[i]);
+    os_mutex_deinit(&pool->clock_lock);
+    os_mutex_deinit(&pool->clean_lock);
+    mem_runtime *runtime = pool->runtime;
+    mem_slab_put(runtime, MEM_ACC_FIXED, (mem_slab){pool->self_slab});
+}
+
+cn_status buf_file_attach(buf_pool *pool, os_file *file, bool temp, uint32_t db_seed, uint8_t *out)
+{
+    *out = 0;
+    cn_status status = CN_ERR_BUSY;
+    os_mutex_lock(&pool->clock_lock);
+    for (uint8_t i = 0; i < BUF_FILES; i++) {
+        struct buf_slot *slot = &pool->slots[i];
+        if (atomic_load_explicit(&slot->kind, memory_order_relaxed) != BUF_FILE_NONE) continue;
+        slot->file = file;
+        slot->seed = db_seed;
+        atomic_store_explicit(&slot->epoch, 0, memory_order_relaxed);
+        atomic_store_explicit(&slot->halted, CN_OK, memory_order_relaxed);
+        atomic_store_explicit(&slot->kind, temp ? BUF_FILE_TEMP : BUF_FILE_DB, memory_order_release);
+        *out = i;
+        status = CN_OK;
+        break;
+    }
+    os_mutex_unlock(&pool->clock_lock);
+    return status;
+}
+
+void buf_slot_free(buf_pool *pool, uint8_t file)
+{
+    struct buf_slot *slot = buf_slot_of(pool, file);
+    os_mutex_lock(&pool->clock_lock);
+    slot->file = nullptr;
+    atomic_store_explicit(&slot->kind, BUF_FILE_NONE, memory_order_release);
+    os_mutex_unlock(&pool->clock_lock);
+}
+
+uint64_t buf_epoch(buf_pool *pool, uint8_t file)
+{
+    return atomic_load_explicit(&buf_slot_of(pool, file)->epoch, memory_order_acquire);
+}
+
+void buf_epoch_set(buf_pool *pool, uint8_t file, uint64_t epoch)
+{
+    struct buf_slot *slot = buf_slot_of(pool, file);
+    CN_ASSERT(atomic_load_explicit(&slot->kind, memory_order_relaxed) == BUF_FILE_DB);
+    atomic_store_explicit(&slot->epoch, epoch, memory_order_release);
+}
+
+void buf_epoch_advance(buf_pool *pool, uint8_t file)
+{
+    struct buf_slot *slot = buf_slot_of(pool, file);
+    CN_ASSERT(atomic_load_explicit(&slot->kind, memory_order_relaxed) == BUF_FILE_DB);
+    atomic_fetch_add_explicit(&slot->epoch, 1, memory_order_acq_rel);
+}
+
+void buf_stats_read(buf_pool *pool, struct buf_stats *out)
+{
+    *out = (struct buf_stats){
+        .pages_read = atomic_load_explicit(&pool->pages_read, memory_order_relaxed),
+        .pages_written = atomic_load_explicit(&pool->pages_written, memory_order_relaxed),
+        .evictions = atomic_load_explicit(&pool->evictions, memory_order_relaxed),
+        .frames_resident = atomic_load_explicit(&pool->frames_resident, memory_order_relaxed),
+        .frames_dirty = atomic_load_explicit(&pool->frames_dirty, memory_order_relaxed),
+    };
+    for (uint32_t i = 0; i < pool->n_workers; i++) {
+        out->hits += atomic_load_explicit(&pool->workers[i].hits, memory_order_relaxed);
+        out->misses += atomic_load_explicit(&pool->workers[i].misses, memory_order_relaxed);
+    }
+}
+
+uint32_t buf_bucket(const buf_pool *pool, uint32_t file, uint64_t page_id)
+{
+    // Page ids are engine-chosen, so a multiply-shift spreads them without a keyed hash.
+    uint64_t hash = (page_id + file * 0xD6E8FEB86659FD93ull) * 0x9E3779B97F4A7C15ull;
+    return (uint32_t)(hash >> (64 - pool->bucket_bits));
+}
+
+os_mutex *buf_stripe(buf_pool *pool, uint32_t bucket)
+{
+    return &pool->stripes[bucket % BUF_STRIPES];
+}
+
+static uint32_t *buf_bucket_head(const buf_pool *pool, uint32_t bucket)
+{
+    return &pool->bucket_slabs[bucket / BUF_BUCKETS_PER_SLAB][bucket % BUF_BUCKETS_PER_SLAB];
+}
+
+buf_frame *buf_lookup(const buf_pool *pool, uint32_t bucket, uint32_t file, uint64_t page_id)
+{
+    for (uint32_t link = *buf_bucket_head(pool, bucket); link != 0;) {
+        buf_frame *frame = buf_frame_at(pool, link - 1);
+        if (atomic_load_explicit(&frame->page_id, memory_order_relaxed) == page_id &&
+            atomic_load_explicit(&frame->file, memory_order_relaxed) == file)
+            return frame;
+        link = frame->hash_next;
+    }
+    return nullptr;
+}
+
+void buf_link(buf_pool *pool, uint32_t bucket, buf_frame *frame)
+{
+    uint32_t *head = buf_bucket_head(pool, bucket);
+    frame->hash_next = *head;
+    *head = frame->index + 1;
+    atomic_fetch_add_explicit(&pool->frames_resident, 1, memory_order_relaxed);
+}
+
+void buf_unlink(buf_pool *pool, uint32_t bucket, const buf_frame *frame)
+{
+    uint32_t *link = buf_bucket_head(pool, bucket);
+    while (*link != frame->index + 1) {
+        CN_ASSERT(*link != 0);
+        link = &buf_frame_at(pool, *link - 1)->hash_next;
+    }
+    *link = frame->hash_next;
+    atomic_fetch_sub_explicit(&pool->frames_resident, 1, memory_order_relaxed);
+}
+
+bool buf_grab(buf_pool *pool, buf_frame *frame, uint32_t *bucket)
+{
+    atomic_fetch_add_explicit(&frame->pins, 1, memory_order_acq_rel);
+    uint32_t file = atomic_load_explicit(&frame->file, memory_order_relaxed);
+    uint64_t page_id = atomic_load_explicit(&frame->page_id, memory_order_relaxed);
+    *bucket = buf_bucket(pool, file, page_id);
+    os_mutex_lock(buf_stripe(pool, *bucket));
+    if (buf_lookup(pool, *bucket, file, page_id) == frame) return true;
+    os_mutex_unlock(buf_stripe(pool, *bucket));
+    buf_unpin(frame);
+    return false;
+}
+
+void buf_unpin(buf_frame *frame)
+{
+    uint32_t before = atomic_fetch_sub_explicit(&frame->pins, 1, memory_order_release);
+    CN_ASSERT(before != 0);
+}
+
+void buf_settle(buf_frame *frame, uint32_t residency)
+{
+    uint32_t state = atomic_load_explicit(&frame->state, memory_order_relaxed);
+    while (!atomic_compare_exchange_weak_explicit(&frame->state, &state, (state & ~BUF_RESIDENCY) | residency,
+                                                  memory_order_release, memory_order_relaxed)) {
+    }
+}
+
+/* Free-list calls; the caller holds the clock lock. */
+static void buf_free_push(buf_pool *pool, buf_frame *frame)
+{
+    frame->listed = true;
+    frame->free_prev = 0;
+    frame->hash_next = pool->free_head;
+    if (pool->free_head != 0) buf_frame_at(pool, pool->free_head - 1)->free_prev = frame->index + 1;
+    pool->free_head = frame->index + 1;
+    atomic_fetch_add_explicit(&pool->free_count, 1, memory_order_relaxed);
+}
+
+/* Takes a listed frame off the list, pinned once by the caller. */
+static void buf_free_take(buf_pool *pool, buf_frame *frame)
+{
+    if (frame->free_prev != 0)
+        buf_frame_at(pool, frame->free_prev - 1)->hash_next = frame->hash_next;
+    else
+        pool->free_head = frame->hash_next;
+    if (frame->hash_next != 0) buf_frame_at(pool, frame->hash_next - 1)->free_prev = frame->free_prev;
+    frame->listed = false;
+    atomic_fetch_sub_explicit(&pool->free_count, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&frame->pins, 1, memory_order_acq_rel);
+}
+
+void buf_frame_free(buf_pool *pool, buf_frame *frame)
+{
+    atomic_store_explicit(&frame->state, BUF_FREE, memory_order_relaxed);
+    os_mutex_lock(&pool->clock_lock);
+    buf_free_push(pool, frame);
+    buf_unpin(frame);
+    os_mutex_unlock(&pool->clock_lock);
+}
+
+void buf_drop(buf_pool *pool, uint32_t bucket, buf_frame *frame)
+{
+    buf_unlink(pool, bucket, frame);
+    os_mutex_unlock(buf_stripe(pool, bucket));
+    if ((atomic_load_explicit(&frame->state, memory_order_relaxed) & BUF_DIRTY) != 0)
+        atomic_fetch_sub_explicit(&pool->frames_dirty, 1, memory_order_relaxed);
+    buf_frame_free(pool, frame);
+}
+
+/* Attaches one more cache slab as a group of frames, keeps the first and lists the rest. Caller holds the clock lock.
+ */
+static buf_frame *buf_grow(buf_pool *pool)
+{
+    uint32_t used = atomic_load_explicit(&pool->frames_used, memory_order_relaxed);
+    if (pool->group_free_head == 0 && used == pool->frames_max) return nullptr;
+    mem_slab slab = {0};
+    if (mem_slab_get(pool->runtime, MEM_ACC_CACHE, &slab) != CN_OK &&
+        !(mem_grant_grow(pool->runtime, MEM_ACC_CACHE, 1) &&
+          mem_slab_get(pool->runtime, MEM_ACC_CACHE, &slab) == CN_OK))
+        return nullptr;
+    uint32_t first = used;
+    if (pool->group_free_head != 0) {
+        first = pool->group_free_head - 1;
+        pool->group_free_head = buf_frame_at(pool, first)->hash_next;
+    } else {
+        atomic_store_explicit(&pool->frames_used, used + BUF_GROUP_FRAMES, memory_order_release);
+    }
+    for (uint32_t i = 0; i < BUF_GROUP_FRAMES; i++) {
+        buf_frame *frame = buf_frame_at(pool, first + i);
+        frame->data = (uint8_t *)slab.ptr + (size_t)i * FMT_PAGE_SIZE;
+        if (i != 0) buf_free_push(pool, frame);
+    }
+    atomic_fetch_add_explicit(&pool->frames_attached, BUF_GROUP_FRAMES, memory_order_relaxed);
+    buf_frame *kept = buf_frame_at(pool, first);
+    atomic_fetch_add_explicit(&kept->pins, 1, memory_order_acq_rel);
+    return kept;
+}
+
+static bool buf_evictable(const buf_frame *frame, uint32_t state)
+{
+    uint32_t residency = buf_residency(state);
+    return (residency == BUF_VALID || residency == BUF_DOOMED) && (state & (BUF_DIRTY | BUF_IO)) == 0 &&
+           atomic_load_explicit(&frame->pins, memory_order_acquire) == 1;
+}
+
+bool buf_evict_grabbed(buf_pool *pool, uint32_t bucket, buf_frame *frame)
+{
+    bool evicted = buf_evictable(frame, atomic_load_explicit(&frame->state, memory_order_acquire));
+    if (evicted) buf_unlink(pool, bucket, frame);
+    os_mutex_unlock(buf_stripe(pool, bucket));
+    if (!evicted) {
+        buf_unpin(frame);
+        return false;
+    }
+    atomic_store_explicit(&frame->state, BUF_FREE, memory_order_relaxed);
+    atomic_fetch_add_explicit(&pool->evictions, 1, memory_order_relaxed);
+    return true;
+}
+
+/* The next frame CLOCK would evict, or nullptr when the sweep's budget runs out. Referenced frames get a second pass;
+ * a dirty one is left to the cleaner. */
+static buf_frame *buf_clock_pick(buf_pool *pool, struct buf_sweep *sweep)
+{
+    buf_frame *picked = nullptr;
+    os_mutex_lock(&pool->clock_lock);
+    uint32_t used = atomic_load_explicit(&pool->frames_used, memory_order_relaxed);
+    while (picked == nullptr && sweep->budget > 0 && used > 0) {
+        sweep->budget--;
+        buf_frame *frame = buf_frame_at(pool, pool->hand);
+        pool->hand = pool->hand + 1 < used ? pool->hand + 1 : 0;
+        uint32_t state = atomic_load_explicit(&frame->state, memory_order_acquire);
+        uint32_t residency = buf_residency(state);
+        if (residency == BUF_FREE) continue;
+        if (residency == BUF_READING || (state & BUF_IO) != 0 ||
+            atomic_load_explicit(&frame->pins, memory_order_relaxed) != 0) {
+            sweep->busy = true;
+        } else if ((state & BUF_REF) != 0) {
+            atomic_fetch_and_explicit(&frame->state, ~BUF_REF, memory_order_relaxed);
+            sweep->busy = true;
+        } else if ((state & BUF_DIRTY) != 0) {
+            uint32_t file = atomic_load_explicit(&frame->file, memory_order_relaxed);
+            bool halted = atomic_load_explicit(&pool->slots[file].halted, memory_order_relaxed) != CN_OK;
+            sweep->stuck |= halted;
+            sweep->busy |= !halted;
+        } else {
+            picked = frame;
+        }
+    }
+    os_mutex_unlock(&pool->clock_lock);
+    return picked;
+}
+
+static buf_frame *buf_evict(buf_pool *pool, struct buf_sweep *sweep)
+{
+    for (buf_frame *frame = nullptr; (frame = buf_clock_pick(pool, sweep)) != nullptr;) {
+        uint32_t bucket = 0;
+        if (buf_grab(pool, frame, &bucket) && buf_evict_grabbed(pool, bucket, frame)) return frame;
+        sweep->busy = true;
+    }
+    return nullptr;
+}
+
+cn_status buf_frame_take(buf_pool *pool, bool may_clean, buf_frame **out)
+{
+    *out = nullptr;
+    for (uint32_t round = 0;; round++) {
+        os_mutex_lock(&pool->clock_lock);
+        buf_frame *frame = nullptr;
+        if (pool->free_head != 0) {
+            frame = buf_frame_at(pool, pool->free_head - 1);
+            buf_free_take(pool, frame);
+        } else {
+            frame = buf_grow(pool);
+        }
+        os_mutex_unlock(&pool->clock_lock);
+        struct buf_sweep sweep = {.budget = 2 * atomic_load_explicit(&pool->frames_used, memory_order_relaxed)};
+        if (frame == nullptr) frame = buf_evict(pool, &sweep);
+        if (frame != nullptr) {
+            *out = frame;
+            return CN_OK;
+        }
+        // Retrying cannot free a frame whose file can no longer be written.
+        if (!may_clean || round > 0) return !sweep.busy && sweep.stuck ? CN_ERR_IO_HALTED : CN_ERR_NO_FRAME;
+        buf_clean_and_wait(pool);
+    }
+}
+
+/* Takes one frame of a group out of use, off the free list or evicted; false when it is in use. */
+static bool buf_group_take(buf_pool *pool, buf_frame *frame)
+{
+    os_mutex_lock(&pool->clock_lock);
+    bool listed = frame->listed;
+    if (listed) buf_free_take(pool, frame);
+    os_mutex_unlock(&pool->clock_lock);
+    uint32_t bucket = 0;
+    return listed || (buf_grab(pool, frame, &bucket) && buf_evict_grabbed(pool, bucket, frame));
+}
+
+/* Gives a group's slab back to mem once all its frames are out of use; else puts back what it took. */
+static bool buf_group_release(buf_pool *pool, uint32_t first)
+{
+    os_mutex_lock(&pool->clock_lock);
+    bool attached = buf_frame_at(pool, first)->data != nullptr;
+    os_mutex_unlock(&pool->clock_lock);
+    uint32_t taken = 0;
+    while (attached && taken < BUF_GROUP_FRAMES && buf_group_take(pool, buf_frame_at(pool, first + taken))) taken++;
+    if (taken < BUF_GROUP_FRAMES) {
+        for (uint32_t i = 0; i < taken; i++) buf_frame_free(pool, buf_frame_at(pool, first + i));
+        return false;
+    }
+    buf_frame *head = buf_frame_at(pool, first);
+    void *slab = head->data;
+    os_mutex_lock(&pool->clock_lock);
+    for (uint32_t i = 0; i < BUF_GROUP_FRAMES; i++) {
+        buf_frame *frame = buf_frame_at(pool, first + i);
+        frame->data = nullptr;
+        buf_unpin(frame);
+    }
+    head->hash_next = pool->group_free_head;
+    pool->group_free_head = first + 1;
+    atomic_fetch_sub_explicit(&pool->frames_attached, BUF_GROUP_FRAMES, memory_order_relaxed);
+    os_mutex_unlock(&pool->clock_lock);
+    mem_slab_put(pool->runtime, MEM_ACC_CACHE, (mem_slab){slab});
+    return true;
+}
+
+void buf_shrink(buf_pool *pool)
+{
+    uint32_t wanted = mem_grant_shrink_request(pool->runtime, MEM_ACC_CACHE);
+    uint32_t groups = atomic_load_explicit(&pool->frames_used, memory_order_relaxed) / BUF_GROUP_FRAMES;
+    for (uint32_t tried = 0; wanted > 0 && tried < groups; tried++) {
+        uint32_t group = atomic_fetch_add_explicit(&pool->shrink_hand, 1, memory_order_relaxed) % groups;
+        if (buf_group_release(pool, group * BUF_GROUP_FRAMES)) wanted--;
+    }
+}
