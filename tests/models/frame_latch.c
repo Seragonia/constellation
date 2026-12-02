@@ -2,204 +2,210 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define NREAD        2
-#define NWRIT        2
-#define NCLEAN       2
-#define NTH          (NREAD + NWRIT + NCLEAN)
-#define WIDX0        NREAD
-#define CIDX0        (NREAD + NWRIT)
-#define WRITER_TURNS 2
-#define NACT         (NTH + 1)
-#define EXCL         (1u << 31)
-#define WAITERS      (1u << 30)
-#define WWAIT        (1u << 29)
-#define COUNT_MASK   (WWAIT - 1)
-#define HOLD_MASK    (EXCL | COUNT_MASK)
+#define NREADERS        2
+#define NWRITERS        2
+#define NCLEANERS       2
+#define NTHREADS        (NREADERS + NWRITERS + NCLEANERS)
+#define FIRST_WRITER    NREADERS
+#define FIRST_CLEANER   (NREADERS + NWRITERS)
+#define WRITER_TURNS    2
+#define NACTIONS        (NTHREADS + 1)
+#define EXCL_BIT        (1u << 31)
+#define WAITERS_BIT     (1u << 30)
+#define WRITER_WAIT_BIT (1u << 29)
+#define COUNT_MASK      (WRITER_WAIT_BIT - 1)
+#define HOLD_MASK       (EXCL_BIT | COUNT_MASK)
 
-enum { P_TRY, P_PARK, P_PARKED, P_HOLD, P_REL, P_CLAIM, P_DONE };
+enum { PHASE_TRY, PHASE_PARK, PHASE_PARKED, PHASE_HOLD, PHASE_RELEASE, PHASE_CLAIM, PHASE_DONE };
 
 typedef struct {
     uint32_t latch;
-    uint32_t expect[NTH];
-    uint8_t pc[NTH];
-    uint8_t left[NTH];
-    uint8_t dirty, io, ver, disk, img;
-    uint8_t pad[3]; /* no trailing padding: states compare as bytes */
+    uint32_t latch_at_park[NTHREADS];
+    uint8_t phase[NTHREADS];
+    uint8_t writes_left[NTHREADS];
+    uint8_t dirty, write_in_flight, frame_version, disk_version, write_image_version;
+    uint8_t padding[3]; /* no trailing padding: states compare as bytes */
 } model_state;
-static_assert(sizeof(model_state) == 4 + 4 * NTH + 2 * NTH + 5 + 3, "model_state must have no padding");
+static_assert(sizeof(model_state) == 4 + 4 * NTHREADS + 2 * NTHREADS + 5 + 3, "model_state must have no padding");
 
-/* Actions 0..NTH-1 step a thread; NTH completes the write in flight. */
+/* Actions 0..NTHREADS-1 step a thread; action NTHREADS completes the write in flight. */
 #define MODEL_NAME       "frame_latch"
-#define MODEL_MAX_ACTS   NACT
+#define MODEL_MAX_ACTS   NACTIONS
 #define MODEL_MAX_STATES (1u << 21)
 #include "state_search.h"
 
-static bool is_writer(int t)
+static bool is_writer(int thread)
 {
-    return t >= WIDX0 && t < CIDX0;
+    return thread >= FIRST_WRITER && thread < FIRST_CLEANER;
 }
-static bool can_share(const model_state *s)
+static bool can_take_shared(const model_state *state)
 {
-    return (s->latch & (EXCL | WWAIT)) == 0;
+    return (state->latch & (EXCL_BIT | WRITER_WAIT_BIT)) == 0;
 }
-static bool can_excl(const model_state *s)
+static bool can_take_exclusive(const model_state *state)
 {
-    return (s->latch & HOLD_MASK) == 0;
-}
-
-static void wake_all(model_state *s)
-{
-    s->latch &= ~WAITERS;
-    for (int u = 0; u < NTH; u++)
-        if (s->pc[u] == P_PARKED) s->pc[u] = P_TRY;
+    return (state->latch & HOLD_MASK) == 0;
 }
 
-static void step_thread(model_state *s, int t)
+static void wake_all(model_state *state)
 {
-    switch (s->pc[t]) {
-    case P_TRY:
-        if (is_writer(t)) {
-            if (can_excl(s)) {
-                s->latch = (s->latch | EXCL) & ~WWAIT;
-                s->pc[t] = P_HOLD;
+    state->latch &= ~WAITERS_BIT;
+    for (int i = 0; i < NTHREADS; i++)
+        if (state->phase[i] == PHASE_PARKED) state->phase[i] = PHASE_TRY;
+}
+
+static void step_thread(model_state *state, int thread)
+{
+    switch (state->phase[thread]) {
+    case PHASE_TRY:
+        if (is_writer(thread)) {
+            if (can_take_exclusive(state)) {
+                state->latch = (state->latch | EXCL_BIT) & ~WRITER_WAIT_BIT;
+                state->phase[thread] = PHASE_HOLD;
             } else {
 #if CN_MODEL_BROKEN
                 /* Broken: a failed exclusive acquire does not set bit 29, so a parked writer can have both bits clear.
                  */
-                s->latch |= WAITERS;
+                state->latch |= WAITERS_BIT;
 #else
-                s->latch |= WAITERS | WWAIT;
+                state->latch |= WAITERS_BIT | WRITER_WAIT_BIT;
 #endif
-                s->expect[t] = s->latch;
-                s->pc[t] = P_PARK;
+                state->latch_at_park[thread] = state->latch;
+                state->phase[thread] = PHASE_PARK;
             }
-        } else if (can_share(s)) {
-            s->latch += 1;
-            s->pc[t] = t < NREAD ? P_HOLD : P_CLAIM;
-        } else if (t < NREAD) {
-            s->latch |= WAITERS;
-            s->expect[t] = s->latch;
-            s->pc[t] = P_PARK;
+        } else if (can_take_shared(state)) {
+            state->latch += 1;
+            state->phase[thread] = thread < NREADERS ? PHASE_HOLD : PHASE_CLAIM;
+        } else if (thread < NREADERS) {
+            state->latch |= WAITERS_BIT;
+            state->latch_at_park[thread] = state->latch;
+            state->phase[thread] = PHASE_PARK;
         } else {
-            s->pc[t] = P_DONE;
+            /* cppcheck-suppress arrayIndexOutOfBoundsCond ; model_apply passes only thread < NTHREADS */
+            state->phase[thread] = PHASE_DONE;
         }
         break;
-    case P_PARK:
-        s->pc[t] = s->latch == s->expect[t] ? P_PARKED : P_TRY;
-        s->expect[t] = 0;
+    case PHASE_PARK:
+        state->phase[thread] = state->latch == state->latch_at_park[thread] ? PHASE_PARKED : PHASE_TRY;
+        state->latch_at_park[thread] = 0;
         break;
-    case P_HOLD:
-        if (is_writer(t)) {
-            s->dirty = 1;
-            s->ver++;
+    case PHASE_HOLD:
+        if (is_writer(thread)) {
+            state->dirty = 1;
+            state->frame_version++;
         }
-        s->pc[t] = P_REL;
+        state->phase[thread] = PHASE_RELEASE;
         break;
-    case P_CLAIM:
-        if (s->dirty && !s->io) {
-            s->dirty = 0;
-            s->io = 1;
-            s->img = s->ver;
+    case PHASE_CLAIM:
+        if (state->dirty && !state->write_in_flight) {
+            state->dirty = 0;
+            state->write_in_flight = 1;
+            state->write_image_version = state->frame_version;
         }
-        s->pc[t] = P_REL;
+        state->phase[thread] = PHASE_RELEASE;
         break;
-    case P_REL:
-        if (is_writer(t))
-            s->latch &= ~EXCL;
+    case PHASE_RELEASE:
+        if (is_writer(thread))
+            state->latch &= ~EXCL_BIT;
         else
-            s->latch -= 1;
-        if ((s->latch & HOLD_MASK) == 0 && (s->latch & WAITERS)) wake_all(s);
-        if (is_writer(t) && s->left[t] > 0) {
-            s->left[t]--;
-            s->pc[t] = P_TRY;
+            state->latch -= 1;
+        if ((state->latch & HOLD_MASK) == 0 && (state->latch & WAITERS_BIT)) wake_all(state);
+        if (is_writer(thread) && state->writes_left[thread] > 0) {
+            state->writes_left[thread]--;
+            state->phase[thread] = PHASE_TRY;
         } else {
-            s->pc[t] = P_DONE;
+            state->phase[thread] = PHASE_DONE;
         }
         break;
     default: break;
     }
 }
 
-static int model_acts(const model_state *s, uint32_t *acts)
+static int model_acts(const model_state *state, uint32_t *acts)
 {
     int n = 0;
-    for (int a = 0; a < NACT; a++) {
-        bool on = a < NTH ? s->pc[a] != P_PARKED && s->pc[a] != P_DONE : s->io;
-        if (on) acts[n++] = (uint32_t)a;
+    for (int i = 0; i < NACTIONS; i++) {
+        bool enabled =
+            i < NTHREADS ? state->phase[i] != PHASE_PARKED && state->phase[i] != PHASE_DONE : state->write_in_flight;
+        if (enabled) acts[n++] = (uint32_t)i;
     }
     return n;
 }
 
-static const char *model_apply(const model_state *s, uint32_t act, model_state *out)
+static const char *model_apply(const model_state *state, uint32_t act, model_state *next)
 {
-    int a = (int)act;
-    *out = *s;
-    if (a < NTH) {
-        step_thread(out, a);
+    *next = *state;
+    if (act < NTHREADS) {
+        step_thread(next, (int)act);
     } else {
-        out->disk = out->img;
-        out->io = 0;
-        out->img = 0;
+        next->disk_version = next->write_image_version;
+        next->write_in_flight = 0;
+        next->write_image_version = 0;
     }
     return NULL;
 }
 
-static const char *model_check(const model_state *s, const uint32_t *, int n)
+static const char *model_check(const model_state *state, const uint32_t *, int n)
 {
-    uint32_t sh = 0, xh = 0;
-    for (int t = 0; t < NTH; t++) {
-        uint8_t p = s->pc[t];
-        if (is_writer(t)) {
-            if (p == P_HOLD || p == P_REL) xh++;
-        } else if (p == P_HOLD || p == P_REL || p == P_CLAIM) {
-            sh++;
+    uint32_t shared_holders = 0, exclusive_holders = 0;
+    for (int thread = 0; thread < NTHREADS; thread++) {
+        uint8_t phase = state->phase[thread];
+        if (is_writer(thread)) {
+            if (phase == PHASE_HOLD || phase == PHASE_RELEASE) exclusive_holders++;
+        } else if (phase == PHASE_HOLD || phase == PHASE_RELEASE || phase == PHASE_CLAIM) {
+            shared_holders++;
         }
     }
-    if (xh > 1) return "two writers hold the latch";
-    if (xh == 1 && sh != 0) return "a reader holds the latch together with the writer";
-    if ((s->latch & COUNT_MASK) != sh) return "shared count differs from the shared holders";
-    if (((s->latch & EXCL) != 0) != (xh == 1)) return "exclusive bit differs from the writer";
+    if (exclusive_holders > 1) return "two writers hold the latch";
+    if (exclusive_holders == 1 && shared_holders != 0) return "a reader holds the latch together with the writer";
+    if ((state->latch & COUNT_MASK) != shared_holders) return "shared count differs from the shared holders";
+    if (((state->latch & EXCL_BIT) != 0) != (exclusive_holders == 1)) return "exclusive bit differs from the writer";
     uint32_t parked = 0, live = 0;
-    for (int t = 0; t < NTH; t++) {
-        if (s->pc[t] == P_PARKED)
+    for (int thread = 0; thread < NTHREADS; thread++) {
+        if (state->phase[thread] == PHASE_PARKED)
             parked++;
-        else if (s->pc[t] != P_DONE)
+        else if (state->phase[thread] != PHASE_DONE)
             live++;
-        if (s->pc[t] == P_PARKED && (s->latch & WAITERS) == 0) return "parked without the waiters bit";
-        if (s->pc[t] == P_PARKED && is_writer(t) && (s->latch & (EXCL | WWAIT)) == 0)
+        if (state->phase[thread] == PHASE_PARKED && (state->latch & WAITERS_BIT) == 0)
+            return "parked without the waiters bit";
+        if (state->phase[thread] == PHASE_PARKED && is_writer(thread) &&
+            (state->latch & (EXCL_BIT | WRITER_WAIT_BIT)) == 0)
             return "parked writer with neither bit 31 nor bit 29 set";
     }
-    if (parked != 0 && live == 0 && (s->latch & HOLD_MASK) == 0)
+    if (parked != 0 && live == 0 && (state->latch & HOLD_MASK) == 0)
         return "lost wake-up: every live thread is parked and the latch is free";
-    if (!s->dirty && !s->io && s->disk != s->ver) return "clean frame differs from disk: a change was lost";
+    if (!state->dirty && !state->write_in_flight && state->disk_version != state->frame_version)
+        return "clean frame differs from disk: a change was lost";
     if (n == 0)
-        for (int t = 0; t < NTH; t++)
-            if (s->pc[t] != P_DONE) return "deadlock: a thread is parked and nothing can run";
+        for (int thread = 0; thread < NTHREADS; thread++)
+            if (state->phase[thread] != PHASE_DONE) return "deadlock: a thread is parked and nothing can run";
     return NULL;
 }
 
 static void model_print(const model_state *before, uint32_t act)
 {
-    static const char *const who[NTH] = {"R0", "R1", "W0", "W1", "C0", "C1"};
-    int a = (int)act;
-    if (a < NTH) {
+    static const char *const thread_names[NTHREADS] = {"R0", "R1", "W0", "W1", "C0", "C1"};
+    int action = (int)act;
+    if (action < NTHREADS) {
         const char *verb = "none";
-        switch (before->pc[a]) {
-        case P_TRY:
-            if (is_writer(a))
+        switch (before->phase[action]) {
+        case PHASE_TRY:
+            if (is_writer(action))
                 verb = "try exclusive";
-            else if (a < NREAD)
+            else if (action < NREADERS)
                 verb = "try shared";
             else
                 verb = "try shared, skip if busy";
             break;
-        case P_PARK: verb = "park on the latch word"; break;
-        case P_HOLD: verb = is_writer(a) ? "change the frame (DIRTY, new version)" : "hold shared"; break;
-        case P_CLAIM: verb = "copy the frame and claim it for a write"; break;
-        case P_REL: verb = is_writer(a) ? "release exclusive, unpark waiters" : "release shared, unpark waiters"; break;
+        case PHASE_PARK: verb = "park on the latch word"; break;
+        case PHASE_HOLD: verb = is_writer(action) ? "change the frame (DIRTY, new version)" : "hold shared"; break;
+        case PHASE_CLAIM: verb = "copy the frame and claim it for a write"; break;
+        case PHASE_RELEASE:
+            verb = is_writer(action) ? "release exclusive, unpark waiters" : "release shared, unpark waiters";
+            break;
         default: break;
         }
-        printf("%s %s", who[a], verb);
+        printf("%s %s", thread_names[action], verb);
     } else {
         printf("write completion (clears IO)");
     }
@@ -207,12 +213,13 @@ static void model_print(const model_state *before, uint32_t act)
 
 int main(void)
 {
-    model_state init;
-    uint32_t n = 0;
-    memset(&init, 0, sizeof init);
-    for (int t = 0; t < NTH; t++) init.pc[t] = P_TRY;
-    for (int t = WIDX0; t < CIDX0; t++) init.left[t] = WRITER_TURNS - 1;
-    int r = search_run(&init, &n);
-    if (r == 0) printf("frame_latch: %u states explored, no violation\n", n);
-    return r;
+    model_state initial_state;
+    uint32_t explored = 0;
+    memset(&initial_state, 0, sizeof initial_state);
+    for (int thread = 0; thread < NTHREADS; thread++) initial_state.phase[thread] = PHASE_TRY;
+    for (int thread = FIRST_WRITER; thread < FIRST_CLEANER; thread++)
+        initial_state.writes_left[thread] = WRITER_TURNS - 1;
+    int result = search_run(&initial_state, &explored);
+    if (result == 0) printf("frame_latch: %u states explored, no violation\n", explored);
+    return result;
 }
