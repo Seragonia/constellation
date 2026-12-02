@@ -1,0 +1,239 @@
+/* Layer 6: copy-on-write B+ trees with slotted and packed leaves, cursors, point writes, bulk builds, large values,
+ * and the meta-tree bookkeeping of the space map. Engine workers. */
+#ifndef CN_BT_H
+#define CN_BT_H
+
+#include "base.h"
+#include "buf.h"
+#include "fmt.h"
+#include "sch.h"
+#include "sm.h"
+
+enum : uint32_t {
+    BT_PUT_UPSERT = 0,
+    BT_PUT_ADD = 1,
+    BT_PUT_LOB = 2,
+    BT_CURSOR_BYTES = 2304,
+    /* Rows one retirement or reclaim step handles at most. */
+    BT_STEP_ROWS = 64,
+    /* Pages a free plan lists at most. */
+    BT_PLAN_PAGES = 64,
+    BT_TREE_ID_META = 1,
+    BT_TREE_ID_DELTA = 2,
+};
+
+enum bt_seek : uint8_t { BT_GE, BT_GT, BT_LE, BT_LT };
+
+/* ref.n_pages and ref.n_entries are statistics kept in the two atomics and copied into ref under the exclusive freeze
+ * gate. root_latch guards ref.root and ref.height (rank 3, the root's parent). */
+typedef struct bt_tree {
+    struct fmt_tree_ref ref;
+    uint32_t tree_id;
+    uint16_t keyspace; /* packed trees: the keyspace of their blocks */
+    _Atomic uint32_t root_latch;
+    _Atomic uint64_t n_pages;
+    _Atomic uint64_t n_entries;
+} bt_tree;
+
+/* Caller-allocated; holds no pin between calls except the leaf of the block bt_block decoded last. */
+typedef struct bt_cursor {
+    alignas(8) uint8_t opaque[BT_CURSOR_BYTES];
+} bt_cursor;
+
+/* A zone-map test on one column (FMT_ARITY_MAX names the value): low and high are inclusive bounds as normalized key
+ * components, empty for an open end. */
+typedef struct bt_pred {
+    uint16_t column;
+    uint8_t pad[6];
+    cn_slice low, high;
+} bt_pred;
+
+/* The meta tree and the counters of its KS_FREED rows: bt owns KS_FREED, KS_STAGED and KS_OWNER, sm only bits. */
+struct bt_meta {
+    struct sm *sm;
+    bt_tree tree;
+    _Atomic uint64_t seq;
+    _Atomic uint64_t freed_rows;
+};
+
+void bt_tree_init(bt_tree *tree, const struct fmt_tree_ref *ref, uint32_t tree_id, uint16_t keyspace);
+/* Host or worker; the meta tree's reference and the root's freed_runs. */
+void bt_meta_init(struct bt_meta *meta, struct sm *map, const struct fmt_tree_ref *ref, uint64_t freed_runs);
+
+/* Starts the cursor afresh, whatever it held: close one that bt_block left holding a leaf first. */
+cn_status bt_seek(bt_cursor *cur, buf_pool *pool, struct sm *map, const bt_tree *tree, cn_slice key, uint8_t mode);
+/* CN_EOF at the end. */
+cn_status bt_next(bt_cursor *cur);
+cn_status bt_prev(bt_cursor *cur);
+/* Slotted: copies held by the cursor, valid until the next bt_ call. */
+cn_status bt_entry(bt_cursor *cur, cn_slice *key, cn_slice *val, bool *val_is_lob);
+/* Packed: decodes the current block into caller memory; its value bytes stay valid until the next bt_ call. */
+cn_status bt_block(bt_cursor *cur, struct fmt_block *out);
+/* True if the zone map of the current leaf proves no row matches; the cursor then stands after that leaf. */
+bool bt_skip_child(bt_cursor *cur, const struct bt_pred *pred);
+void bt_cursor_close(bt_cursor *cur);
+/* Under the prefix's key guard: the group's entries in order. A page that is not resident is not read: no I/O starts,
+ * nothing changes, and CN_MISS returns holding no pin; the caller releases its guards, calls bt_miss_wait holding
+ * nothing, retakes them in order and calls again. */
+cn_status bt_group_first(bt_cursor *cur, buf_pool *pool, struct sm *map, const bt_tree *tree, cn_slice prefix);
+/* CN_EOF after the group's last entry. */
+cn_status bt_group_next(bt_cursor *cur, cn_slice prefix);
+/* On a cursor bt_group_first opened on the tree, in any state: the group's first entry after after_key, which starts
+ * with prefix and need not exist, with the CN_MISS rules of bt_group_first; CN_EOF if there is none. A resumed check
+ * costs one descent instead of a walk from the group's start. */
+cn_status bt_group_seek(bt_cursor *cur, cn_slice prefix, cn_slice after_key);
+/* Holding nothing: reads the page the last CN_MISS named. */
+cn_status bt_miss_wait(bt_cursor *cur);
+
+/* Inside the caller's edit, holding no pin or latch; miss is null except under a key guard (an install or a trim),
+ * where a page that is not resident gives CN_MISS as for bt_group_first, and the copies and splits made before it are
+ * not logical changes. BT_PUT_ADD takes the delta flag 0x02 and an i64 (little-endian) and adds it to an entry of the
+ * same key, which must have the same form; CN_ERR_ARGUMENT on an overflow or another form, before any change. A
+ * replaced or deleted large value goes to sm_free_lob. bt_del returns CN_EOF when the key is absent. */
+cn_status bt_put(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_tree *tree, cn_slice key, cn_slice val,
+                 uint32_t flags, bt_cursor *miss);
+cn_status bt_del(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_tree *tree, cn_slice key, bt_cursor *miss);
+/* Pages one bt_put or bt_del may take from the edit's reservation, copies of the space map included. */
+uint32_t bt_op_pages(const bt_tree *tree, const struct sm *map);
+
+/* Inside the edit, between operations, holding nothing. */
+cn_status bt_meta_flush_frees(struct bt_meta *meta, struct sm *map, struct sm_edit *edit);
+/* The steps below open and end their own edit in edit, the caller's zeroed task state, and return CN_WAIT while a
+ * freeze is pending. n_pages at most 64; the row and the bits in one edit (rule 10). */
+cn_status bt_meta_stage_run(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t owner,
+                            uint32_t n_pages, struct sch_wait_desc *wait, uint64_t *first_page);
+/* Gives back the unused tail of a run, which has no frame. */
+cn_status bt_meta_stage_trim(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t owner,
+                             uint64_t first_page, uint32_t used, struct sch_wait_desc *wait);
+/* Inserts KS_OWNER(owner) inside the publishing edit. */
+cn_status bt_meta_publish(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t owner);
+/* A published owner: rows only, bits kept. */
+cn_status bt_meta_retire_step(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t owner,
+                              uint32_t max_rows, struct sch_wait_desc *wait, bool *done);
+/* view_epochs: sorted, every referenced view and durable pin (txn_view_epochs). durable_epoch: the older epoch of the
+ * two root slots. */
+cn_status bt_meta_release_step(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t durable_epoch,
+                               const uint64_t *view_epochs, uint32_t n_views, uint32_t max_runs,
+                               struct sch_wait_desc *wait);
+/* An unpublished owner. */
+cn_status bt_meta_reclaim_step(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t owner,
+                               uint32_t max_runs, struct sch_wait_desc *wait, bool *done);
+/* The root's freed_runs, read under the exclusive freeze gate. */
+uint64_t bt_meta_freed_rows(const struct bt_meta *meta);
+
+/* Bulk build from sorted input into staged runs of owner: pages written once, full, bottom-up. In two slabs of ctx's
+ * account; holds at most one pin. */
+struct bt_builder {
+    const struct run_ctx *ctx;
+    struct bt_meta *meta;
+    struct sm *sm;
+    mem_slab slabs[2];
+    uint64_t owner;
+    uint64_t run_first;
+    uint32_t run_pages;
+    uint32_t run_used;
+    uint32_t tree_id;
+    uint32_t n_cells; /* leaves_only: cells of sealed leaves not yet taken */
+    uint32_t cells_taken;
+    uint32_t resume; /* rows of an interrupted bt_build_add_block already taken */
+    uint64_t n_entries;
+    uint64_t n_pages;
+    uint64_t leaf_rows;
+    uint16_t keyspace;
+    uint8_t leaf_kind;
+    uint8_t arity;
+    uint8_t key_cols;
+    uint8_t levels; /* open inner levels */
+    bool leaves_only;
+    bool started;
+    struct sch_wait_desc wait;
+};
+
+cn_status bt_build_begin(struct bt_builder *bld, const struct run_ctx *ctx, struct bt_meta *meta, struct sm *map,
+                         uint64_t owner, uint16_t keyspace, uint8_t leaf_kind, uint8_t arity, uint8_t key_cols,
+                         uint32_t tree_id, bool leaves_only);
+cn_status bt_build_add(struct bt_builder *bld, cn_slice key, cn_slice val, bool val_is_lob);
+/* CN_WAIT while a freeze is pending, with part of the block taken: wait on b->wait and call again with the same block.
+ * After any other error the builder only aborts. */
+cn_status bt_build_add_block(struct bt_builder *bld, const struct fmt_block *block);
+/* leaves_only: the inner cells of sealed leaves, key and summary borrowed until the next call. */
+uint32_t bt_build_take_cells(struct bt_builder *bld, struct fmt_inner_cell *out, uint32_t max);
+/* An empty input gives the empty reference. In leaves_only mode the cells stay to take until bt_build_abort. */
+cn_status bt_build_end(struct bt_builder *bld, bt_tree *out);
+/* Safe on a zeroed or half-built builder; the staged runs stay with owner for reclaim. */
+void bt_build_abort(struct bt_builder *bld);
+
+/* Drain splice: the child references of [from, to) in the level-1 parent holding from become cells, which fit in half
+ * an inner page, inside the caller's edit; the first cell takes the key of the entry it replaces. The replaced children
+ * are the caller's to free. CN_ERR_ARGUMENT, before any logical change, when the cells do not fit. */
+cn_status bt_splice(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_tree *tree, cn_slice from, cn_slice dst,
+                    const struct fmt_inner_cell *cells, uint32_t n);
+
+/* Up to BT_PLAN_PAGES pages from the left of a tree and the large values of their entries, read before the edit. */
+struct bt_free_plan {
+    mem_slab slab;
+    const struct run_ctx *ctx;
+    uint32_t n_pages;
+    uint32_t n_lobs;
+    uint32_t n_parents_freed; /* inner pages emptied, the last ones of pages */
+    bool whole;               /* the plan frees the whole tree */
+    fmt_pref parent;          /* the level-1 page whose children are listed, or the root */
+    fmt_pref pages[BT_PLAN_PAGES];
+};
+
+cn_status bt_free_tree_plan(const struct run_ctx *ctx, const bt_tree *tree, struct sm *map, uint32_t max_pages,
+                            struct bt_free_plan *out);
+void bt_free_plan_drop(struct bt_free_plan *plan);
+/* Inside the edit, holding nothing: unlinks the plan's pages, then frees them and its large values, flushing through
+ * meta as the pending buffer fills; done once the tree is empty. */
+cn_status bt_free_tree_step(buf_pool *pool, struct sm *map, struct bt_meta *meta, struct sm_edit *edit, bt_tree *tree,
+                            const struct bt_free_plan *plan, bool *done);
+
+/* Large values: the locator bound to the file slot and its open generation, which lob_read checks. */
+typedef struct lob_loc {
+    struct fmt_lob lob;
+    uint8_t file;
+    uint8_t pad[3];
+    uint32_t lease;
+} lob_loc;
+
+/* A database target names meta, sm and a staging owner; a temp target has meta null and takes ctx's temp space. */
+struct lob_target {
+    const struct run_ctx *ctx;
+    struct bt_meta *meta;
+    struct sm *sm;
+    uint64_t owner;
+    uint8_t file;
+};
+
+/* A database value takes its pages from staged runs of its owner, a temp one from temp extents, data and index pages
+ * from separate ones so that a drop frees each extent once. */
+struct lob_writer {
+    struct lob_target target;
+    mem_slab slab; /* the open data page, the open index page of each level and the staging edit */
+    uint64_t len;
+    uint64_t resume; /* bytes of an interrupted lob_write already taken */
+    uint64_t run_first[2];
+    uint32_t run_pages[2];
+    uint32_t run_used[2];
+    uint32_t data_used; /* bytes in the open data page */
+    uint32_t n_index[FMT_LOB_DEPTH_MAX];
+    uint8_t file;
+    uint8_t inner_tag;
+    bool started;
+    struct sch_wait_desc wait;
+};
+
+cn_status lob_write_begin(struct lob_writer *writer, const struct lob_target *target, uint8_t inner_tag);
+/* CN_WAIT while a freeze is pending, with part of bytes taken: wait on w->wait and call again with the same bytes. */
+cn_status lob_write(struct lob_writer *writer, cn_slice bytes);
+cn_status lob_write_end(struct lob_writer *writer, lob_loc *out);
+/* Safe on a zeroed or half-written writer; a temp value is dropped, a database one stays with its owner. */
+void lob_write_abort(struct lob_writer *writer);
+/* CN_EOF with *n 0 at len; off above len is CN_ERR_ARGUMENT. */
+cn_status lob_read(buf_pool *pool, struct sm *map, const lob_loc *loc, uint64_t off, uint8_t *dst, uint32_t cap,
+                   uint32_t *n);
+/* Every page of a temp value back to its space. */
+void lob_drop_temp(const struct run_ctx *ctx, const lob_loc *loc);
+
+#endif

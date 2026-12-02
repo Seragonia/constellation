@@ -1,0 +1,412 @@
+/* Cursors: shared latch coupling from the root, a copy of the current entry, and the separator that bounds the leaf,
+ * so that leaving a leaf re-seeks from the root and never follows a saved reference that may be stale. */
+#include "bt_internal.h"
+
+enum cur_state : uint8_t { CUR_NONE, CUR_ON, CUR_EOF };
+
+struct bt_cur {
+    buf_pool *pool;
+    struct sm *sm;
+    const bt_tree *tree;
+    buf_frame *held; /* the packed leaf whose block bt_block decoded */
+    uint64_t release_gen;
+    fmt_pref leaf;
+    fmt_pref miss;
+    uint16_t pos;
+    uint16_t key_len;
+    uint16_t bound_len;
+    uint16_t val_len;
+    uint8_t state;
+    uint8_t miss_type;
+    bool forward;
+    bool has_bound; /* forward: the next leaf starts at bound; backward: the previous one ends below it */
+    bool val_lob;
+    bool guard;
+    bool resume_bound; /* bt_skip_child left the leaf: the next step starts at the bound */
+    uint8_t sum_len;
+    uint8_t summary[FMT_INNER_SUMMARY_MAX];
+    uint8_t key[KEY_BUF];
+    uint8_t bound[KEY_BUF];
+    uint8_t val[VAL_MAX + 1];
+};
+
+static_assert(sizeof(struct bt_cur) <= BT_CURSOR_BYTES);
+
+static struct bt_cur *cur_of(bt_cursor *cursor)
+{
+    return (struct bt_cur *)cursor->opaque;
+}
+
+void cursor_set_miss(bt_cursor *cursor, buf_pool *pool, struct sm *map, const bt_tree *tree, fmt_pref pref,
+                     uint8_t type)
+{
+    struct bt_cur *cur = cur_of(cursor);
+    cur->pool = pool;
+    cur->sm = map;
+    cur->tree = tree;
+    cur->miss = pref;
+    cur->miss_type = type;
+}
+
+static void cur_release(struct bt_cur *cur)
+{
+    if (cur->held != nullptr) buf_unfix(cur->pool, cur->held, BUF_PIN);
+    cur->held = nullptr;
+}
+
+static bool packed(const struct bt_cur *cur)
+{
+    return cur->tree->ref.leaf_kind == FMT_PAGE_LEAF_PACKED;
+}
+
+/* The key of position i in a leaf: a slotted entry's key, or a packed block's first-row key. */
+static bool leaf_key(const struct bt_cur *cur, const uint8_t *leaf, uint32_t idx, uint8_t *buf, cn_slice *key)
+{
+    if (packed(cur)) {
+        uint32_t len = 0;
+        if (!packed_first_key(leaf, idx, cur->tree->ref.key_cols, buf, &len)) return false;
+        *key = (cn_slice){buf, len};
+        return true;
+    }
+    struct fmt_leaf_cell cell;
+    if (!leaf_cell(leaf, idx, &cell)) return false;
+    *key = cell.key;
+    return true;
+}
+
+/* Packed leaves are searched by block: the block that may hold key is the last whose first key is <= key. */
+static bool leaf_position(const struct bt_cur *cur, const uint8_t *leaf, cn_slice key, uint8_t mode, int64_t *pos)
+{
+    uint32_t n = pg_n(leaf);
+    if (!packed(cur)) {
+        uint32_t slot = 0;
+        bool equal = false;
+        if (!leaf_find(leaf, key, mode == BT_GT || mode == BT_LE, &slot, &equal)) return false;
+        *pos = mode == BT_GE || mode == BT_GT ? (int64_t)slot : (int64_t)slot - 1;
+        return true;
+    }
+    uint8_t buf[8 * FMT_ARITY_MAX];
+    int64_t last_le = -1, last_lt = -1;
+    for (uint32_t i = 0; i < n; i++) {
+        cn_slice here;
+        if (!leaf_key(cur, leaf, i, buf, &here)) return false;
+        int cmp = key_cmp(here, key);
+        if (cmp <= 0) last_le = i;
+        if (cmp < 0) last_lt = i;
+    }
+    if (mode == BT_GE) *pos = last_le < 0 ? 0 : last_le;
+    if (mode == BT_GT) *pos = last_le + 1;
+    if (mode == BT_LE) *pos = last_le;
+    if (mode == BT_LT) *pos = last_lt;
+    return true;
+}
+
+/* Copies position pos of the latched leaf into the cursor. */
+static bool cur_take(struct bt_cur *cur, const uint8_t *leaf, uint32_t pos)
+{
+    cur->leaf = pg_pref(leaf);
+    cur->pos = (uint16_t)pos;
+    cur->state = CUR_ON;
+    if (packed(cur)) {
+        uint32_t len = 0;
+        if (!packed_first_key(leaf, pos, cur->tree->ref.key_cols, cur->key, &len)) return false;
+        cur->key_len = (uint16_t)len;
+        return true;
+    }
+    struct fmt_leaf_cell cell;
+    if (!leaf_cell(leaf, pos, &cell)) return false;
+    memcpy(cur->key, cell.key.ptr, cell.key.len);
+    memcpy(cur->val, cell.value.ptr, cell.value.len);
+    cur->key_len = (uint16_t)cell.key.len;
+    cur->val_len = (uint16_t)cell.value.len;
+    cur->val_lob = cell.value_is_lob;
+    return true;
+}
+
+/* One descent for key in mode, then the moves past empty or exhausted leaves through their bounds. */
+static cn_status cur_seek(struct bt_cur *cur, cn_slice key, uint8_t mode)
+{
+    uint8_t want[KEY_BUF];
+    memcpy(want, key.ptr, key.len);
+    key.ptr = want;
+    bool forward = mode == BT_GE || mode == BT_GT;
+    for (;;) {
+        struct bt_fix fix = {.pool = cur->pool,
+                             .sm = cur->sm,
+                             .tree = cur->tree,
+                             .miss = cur->guard ? (bt_cursor *)cur : nullptr,
+                             .release_gen = sm_release_gen(cur->sm)};
+        cur->release_gen = fix.release_gen;
+        cur->forward = forward;
+        cur->has_bound = false;
+        cur->sum_len = 0;
+        fmt_pref pref;
+        uint32_t height = 0;
+        _Atomic uint32_t *latch = (_Atomic uint32_t *)&cur->tree->root_latch;
+        sch_latch_shared(latch, OS_RANK_TREE_LATCH);
+        pref = cur->tree->ref.root;
+        height = cur->tree->ref.height;
+        if (pref.page_id == 0) {
+            sch_latch_release_shared(latch, OS_RANK_TREE_LATCH);
+            cur->state = CUR_EOF;
+            return CN_EOF;
+        }
+        uint32_t level = height - 1;
+        buf_frame *node = nullptr;
+        bool resident = false;
+        cn_status status = fix_resident(&fix, pref, level, BUF_SHARED, &node, &resident);
+        sch_latch_release_shared(latch, OS_RANK_TREE_LATCH);
+        while (status == CN_OK && resident && level > 0) {
+            const uint8_t *page = buf_data(node);
+            uint32_t entry = 0;
+            struct fmt_inner_cell cell, edge;
+            if (!inner_find(page, key, mode == BT_LT, &entry) || !inner_cell(page, entry, &cell)) {
+                status = CN_ERR_CORRUPT_PAGE;
+                break;
+            }
+            // The deepest separator beside the chosen child bounds its leaf in the direction of travel.
+            uint32_t side = forward ? entry + 1 : entry;
+            if ((forward ? side < pg_n(page) : side > 0) && inner_cell(page, side, &edge)) {
+                memcpy(cur->bound, edge.key.ptr, edge.key.len);
+                cur->bound_len = (uint16_t)edge.key.len;
+                cur->has_bound = true;
+            }
+            if (level == 1) {
+                memcpy(cur->summary, cell.summary.ptr, cell.summary.len);
+                cur->sum_len = (uint8_t)cell.summary.len;
+            }
+            buf_frame *child = nullptr;
+            status = fix_resident(&fix, cell.child, level - 1, BUF_SHARED, &child, &resident);
+            if (status == CN_OK && !resident) pref = cell.child;
+            buf_unfix(cur->pool, node, BUF_SHARED);
+            node = child;
+            level--;
+        }
+        if (status == CN_ERR_CORRUPT_PAGE && node != nullptr) {
+            fmt_pref here = pg_pref(buf_data(node));
+            buf_unfix(cur->pool, node, BUF_SHARED);
+            node = nullptr;
+            if (sm_release_gen(cur->sm) != cur->release_gen)
+                status = BT_RESTART;
+            else
+                sm_corruption_seen(cur->sm, here.page_id);
+        }
+        if (status == CN_OK && !resident) status = fix_missing(&fix, pref, level);
+        if (status == BT_RESTART) continue;
+        if (status != CN_OK) return status;
+        const uint8_t *leaf = buf_data(node);
+        int64_t pos = 0;
+        bool ok = leaf_position(cur, leaf, key, mode, &pos);
+        bool inside = ok && pos >= 0 && pos < (int64_t)pg_n(leaf);
+        if (inside) ok = cur_take(cur, leaf, (uint32_t)pos);
+        fmt_pref here = pg_pref(leaf);
+        buf_unfix(cur->pool, node, BUF_SHARED);
+        if (!ok) {
+            if (sm_release_gen(cur->sm) != cur->release_gen) continue;
+            sm_corruption_seen(cur->sm, here.page_id);
+            return CN_ERR_CORRUPT_PAGE;
+        }
+        if (inside) return CN_OK;
+        if (!cur->has_bound) {
+            cur->state = CUR_EOF;
+            return CN_EOF;
+        }
+        // An empty or exhausted leaf: the next one starts at the bound, the previous one ends below it.
+        memcpy(want, cur->bound, cur->bound_len);
+        key = (cn_slice){want, cur->bound_len};
+        mode = forward ? BT_GE : BT_LT;
+    }
+}
+
+static cn_status cur_open(bt_cursor *cursor, buf_pool *pool, struct sm *map, const bt_tree *tree, bool guard)
+{
+    struct bt_cur *cur = cur_of(cursor);
+    memset(cur, 0, offsetof(struct bt_cur, key));
+    cur->pool = pool;
+    cur->sm = map;
+    cur->tree = tree;
+    cur->guard = guard;
+    return CN_OK;
+}
+
+cn_status bt_seek(bt_cursor *cursor, buf_pool *pool, struct sm *map, const bt_tree *tree, cn_slice key, uint8_t mode)
+{
+    if (key.len > FMT_INNER_KEY_MAX || mode > BT_LT) return CN_ERR_ARGUMENT;
+    CN_TRY(cur_open(cursor, pool, map, tree, false));
+    return cur_seek(cur_of(cursor), key, mode);
+}
+
+/* The next or previous position: inside the saved leaf when it is still resident and unchanged in id and generation,
+ * found again by the last key since a same-epoch change may shift slots; else a re-seek from the root. */
+static cn_status cur_step(struct bt_cur *cur, bool forward)
+{
+    cur_release(cur);
+    if (cur->state == CUR_EOF) return CN_EOF;
+    if (cur->state != CUR_ON) return CN_ERR_ARGUMENT;
+    if (cur->resume_bound) {
+        cur->resume_bound = false;
+        if (!cur->has_bound || !cur->forward) {
+            cur->state = CUR_EOF;
+            return CN_EOF;
+        }
+        return cur_seek(cur, (cn_slice){cur->bound, cur->bound_len}, BT_GE);
+    }
+    cn_slice last = {cur->key, cur->key_len};
+    buf_frame *frame = nullptr;
+    bool same = cur->forward == forward && sm_release_gen(cur->sm) == cur->release_gen &&
+                buf_try_fix_resident(cur->pool, cur->sm->slot, cur->leaf, BUF_SHARED, &frame);
+    if (same) {
+        const uint8_t *leaf = buf_data(frame);
+        int64_t pos = 0;
+        bool ok = page_valid(leaf, page_type_at(cur->tree, 0), cur->tree->tree_id, 0) &&
+                  leaf_position(cur, leaf, last, forward ? BT_GT : BT_LT, &pos);
+        bool inside = ok && pos >= 0 && pos < (int64_t)pg_n(leaf);
+        if (inside) ok = cur_take(cur, leaf, (uint32_t)pos);
+        buf_unfix(cur->pool, frame, BUF_SHARED);
+        if (inside && ok) return CN_OK;
+    }
+    return cur_seek(cur, last, forward ? BT_GT : BT_LT);
+}
+
+cn_status bt_next(bt_cursor *cursor)
+{
+    return cur_step(cur_of(cursor), true);
+}
+
+cn_status bt_prev(bt_cursor *cursor)
+{
+    return cur_step(cur_of(cursor), false);
+}
+
+cn_status bt_entry(bt_cursor *cursor, cn_slice *key, cn_slice *val, bool *val_is_lob)
+{
+    struct bt_cur *cur = cur_of(cursor);
+    if (cur->state != CUR_ON || packed(cur)) return cur->state == CUR_EOF ? CN_EOF : CN_ERR_ARGUMENT;
+    *key = (cn_slice){cur->key, cur->key_len};
+    *val = (cn_slice){cur->val, cur->val_len};
+    *val_is_lob = cur->val_lob;
+    return CN_OK;
+}
+
+cn_status bt_block(bt_cursor *cursor, struct fmt_block *out)
+{
+    struct bt_cur *cur = cur_of(cursor);
+    cur_release(cur);
+    if (cur->state != CUR_ON || !packed(cur)) return cur->state == CUR_EOF ? CN_EOF : CN_ERR_ARGUMENT;
+    for (;;) {
+        // Packed leaves are never changed in place: the saved reference is the page, or a release re-seeks.
+        uint64_t gen = sm_release_gen(cur->sm);
+        buf_frame *frame = nullptr;
+        cn_status status =
+            buf_fix(cur->pool, cur->sm->slot, cur->leaf, FMT_PAGE_LEAF_PACKED, cur->tree->tree_id, BUF_PIN, &frame);
+        bool moved = sm_release_gen(cur->sm) != gen || gen != cur->release_gen;
+        if (status == CN_OK && moved) buf_unfix(cur->pool, frame, BUF_PIN);
+        if (moved && (status == CN_OK || status == CN_ERR_CORRUPT_PAGE)) {
+            CN_TRY(cur_seek(cur, (cn_slice){cur->key, cur->key_len}, BT_GE));
+            continue;
+        }
+        if (status == CN_ERR_CORRUPT_PAGE) sm_corruption_seen(cur->sm, cur->leaf.page_id);
+        CN_TRY(status);
+        const uint8_t *leaf = buf_data(frame);
+        uint32_t off = 0, rows = 0, len = 0;
+        const struct fmt_tree_ref *ref = &cur->tree->ref;
+        bool ok = page_valid(leaf, FMT_PAGE_LEAF_PACKED, cur->tree->tree_id, 0) &&
+                  packed_block(leaf, cur->pos, &off, &rows, &len);
+        const struct packed_form *form = packed_form_of(cur->tree->keyspace);
+        status = ok && form != nullptr
+                     ? fmt_packed_block_decode((base_cursor){leaf + off, leaf + off + len}, cur->tree->keyspace, rows,
+                                               ref->arity, ref->key_cols, form->has_value, out, nullptr)
+                     : CN_ERR_CORRUPT_PAGE;
+        if (status != CN_OK) {
+            buf_unfix(cur->pool, frame, BUF_PIN);
+            sm_corruption_seen(cur->sm, cur->leaf.page_id);
+            return CN_ERR_CORRUPT_PAGE;
+        }
+        cur->held = frame;
+        return CN_OK;
+    }
+}
+
+/* Kind 4: a signature of the summarized column's ids mod 64; kind 3: the first 8 bytes of the normalized keys. */
+bool bt_skip_child(bt_cursor *cursor, const struct bt_pred *pred)
+{
+    struct bt_cur *cur = cur_of(cursor);
+    if (cur->state != CUR_ON || cur->sum_len == 0) return false;
+    struct fmt_summary sum;
+    base_cursor src = {cur->summary, cur->summary + cur->sum_len};
+    if (!fmt_summary_decode(&src, &sum)) return false;
+    bool skip = false;
+    if (sum.kind == 4 && pred->low.len == 8 && pred->high.len == 8 && memcmp(pred->low.ptr, pred->high.ptr, 8) == 0) {
+        uint64_t id = 0;
+        for (uint32_t i = 0; i < 8; i++) id = id << 8 | pred->low.ptr[i];
+        skip = (sum.sig >> (id % 64) & 1) == 0;
+    } else if (sum.kind == 3) {
+        uint8_t low[8] = {0}, high[8] = {0}, min[8], max[8];
+        for (uint32_t i = 0; i < 8; i++) {
+            min[i] = (uint8_t)(sum.min >> (56 - 8 * i));
+            max[i] = (uint8_t)(sum.max >> (56 - 8 * i));
+        }
+        memcpy(low, pred->low.ptr, pred->low.len < 8 ? pred->low.len : 8);
+        memcpy(high, pred->high.ptr, pred->high.len < 8 ? pred->high.len : 8);
+        // Only whole 8-byte prefixes order like their keys; a shorter bound never skips.
+        skip = (pred->high.len >= 8 && memcmp(high, min, 8) < 0) || (pred->low.len >= 8 && memcmp(low, max, 8) > 0);
+    }
+    if (skip) cur->resume_bound = true;
+    return skip;
+}
+
+void bt_cursor_close(bt_cursor *cursor)
+{
+    struct bt_cur *cur = cur_of(cursor);
+    cur_release(cur);
+    cur->state = CUR_NONE;
+}
+
+static cn_status group_check(struct bt_cur *cur, cn_status status, cn_slice prefix)
+{
+    if (status != CN_OK) return status;
+    if (cur->key_len < prefix.len || memcmp(cur->key, prefix.ptr, prefix.len) != 0) {
+        cur->state = CUR_EOF;
+        return CN_EOF;
+    }
+    return CN_OK;
+}
+
+cn_status bt_group_first(bt_cursor *cursor, buf_pool *pool, struct sm *map, const bt_tree *tree, cn_slice prefix)
+{
+    if (prefix.len > FMT_INNER_KEY_MAX) return CN_ERR_ARGUMENT;
+    CN_TRY(cur_open(cursor, pool, map, tree, true));
+    struct bt_cur *cur = cur_of(cursor);
+    return group_check(cur, cur_seek(cur, prefix, BT_GE), prefix);
+}
+
+cn_status bt_group_next(bt_cursor *cursor, cn_slice prefix)
+{
+    struct bt_cur *cur = cur_of(cursor);
+    return group_check(cur, cur_step(cur, true), prefix);
+}
+
+cn_status bt_group_seek(bt_cursor *cursor, cn_slice prefix, cn_slice after_key)
+{
+    if (after_key.len > FMT_INNER_KEY_MAX || after_key.len < prefix.len ||
+        memcmp(after_key.ptr, prefix.ptr, prefix.len) != 0)
+        return CN_ERR_ARGUMENT;
+    struct bt_cur *cur = cur_of(cursor);
+    cur_release(cur);
+    return group_check(cur, cur_seek(cur, after_key, BT_GT), prefix);
+}
+
+cn_status bt_miss_wait(bt_cursor *cursor)
+{
+    struct bt_cur *cur = cur_of(cursor);
+    if (cur->miss.page_id == 0) return CN_OK;
+    uint64_t gen = sm_release_gen(cur->sm);
+    buf_frame *frame = nullptr;
+    cn_status status =
+        buf_fix(cur->pool, cur->sm->slot, cur->miss, cur->miss_type, cur->tree->tree_id, BUF_PIN, &frame);
+    cur->miss = (fmt_pref){0};
+    if (status == CN_OK) buf_unfix(cur->pool, frame, BUF_PIN);
+    // The retried call re-seeks from the current root; only a failure the counter does not explain is reported.
+    if (status == CN_ERR_CORRUPT_PAGE && sm_release_gen(cur->sm) != gen) return CN_OK;
+    return status;
+}
