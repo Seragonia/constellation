@@ -1,0 +1,141 @@
+/* os.h — layer 1. No function allocates from the heap. */
+#ifndef CN_OS_H
+#define CN_OS_H
+
+#include "base.h"
+
+typedef struct os_file os_file; /* opaque, from a fixed pool of OS_FILES_MAX = 64 */
+typedef struct os_dir os_dir;   /* an open directory, from a pool of 8 */
+typedef struct {
+    uint8_t bytes[24];
+} os_file_id; /* volume + file identity */
+
+enum os_open_flags : uint32_t {
+    OS_READ = 1,
+    OS_WRITE = 2,
+    OS_CREATE_NEW = 4,
+    OS_TEMP = 8,
+    OS_DIRECT = 16,
+    OS_LOCK_SHARED = 32,
+    OS_LOCK_EXCLUSIVE = 64,
+    OS_NO_FOLLOW = 128,
+};
+
+/* Every call that takes a path resolves it by the local walk: CN_ERR_NOT_LOCAL before any remote object is touched. */
+/* Without opening for data; works on a file another handle holds exclusively. */
+cn_status os_path_identity(const char *utf8_path, os_file_id *out);
+cn_status os_file_open(const char *utf8_path, uint32_t flags, os_file **out, struct base_error *error);
+void os_file_close(os_file *file); /* releases the lock last */
+cn_status os_file_identity(os_file *file, os_file_id *out);
+cn_status os_file_canonical(os_file *file, char *out, uint32_t cap); /* final path of the opened object */
+cn_status os_file_size(os_file *file, uint64_t *out);
+cn_status os_file_resize(os_file *file, uint64_t new_size);
+cn_status os_file_sync(os_file *file); /* documented durable call; blocks the caller */
+cn_status os_file_io_geometry(os_file *file, uint32_t *logical_sector, uint32_t *physical_sector, bool *direct);
+/* True only if overwriting an allocated block never needs new space. */
+cn_status os_file_overwrite_ok(os_file *file, bool *safe);
+/* Makes the new name durable; see "Durability rules". */
+cn_status os_file_create_durable(os_file *file, const char *utf8_path, bool *verified);
+/* Synchronous positioned I/O on a buffered file, at most 65,536 bytes per call: the CLI's own files only. */
+cn_status os_file_read_at(os_file *file, uint64_t offset, void *buf, uint32_t len, uint32_t *done);
+cn_status os_file_write_at(os_file *file, uint64_t offset, const void *buf, uint32_t len);
+
+/* Directory-relative operations, for files that statements create and for temp directories. None follows a link
+ * in the name, and a name is one path component. */
+cn_status os_dir_open(const char *utf8_dir, os_dir **out, struct base_error *error); /* pins the directory object */
+cn_status os_dir_canonical(const os_dir *dir, char *out, uint32_t cap);
+/* Exclusive create; CN_ERR_FILE_EXISTS if the name exists. */
+cn_status os_dir_create_file(const os_dir *dir, const char *name, uint32_t flags, os_file **out,
+                             struct base_error *error);
+cn_status os_dir_open_file(const os_dir *dir, const char *name, uint32_t flags, os_file **out,
+                           struct base_error *error);
+cn_status os_dir_entry_identity(const os_dir *dir, const char *name, os_file_id *out); /* CN_ERR_NOT_FOUND if absent */
+/* Publishes a staged file, still open, under final_name. Never replaces anything: an existing name fails with
+ * CN_ERR_FILE_EXISTS. */
+cn_status os_dir_publish(const os_dir *dir, os_file *staged, const char *final_name);
+/* Creates a directory only its owner can open, pinned like os_dir_open; CN_ERR_FILE_EXISTS if the name exists. */
+cn_status os_dir_create_dir(const os_dir *parent, const char *name, os_dir **out, struct base_error *error);
+cn_status os_dir_open_dir(const os_dir *parent, const char *name, os_dir **out);
+/* One entry per call, "." and ".." skipped, from the first entry when restart; CN_EOF after the last. */
+cn_status os_dir_next(const os_dir *dir, bool restart, char *name, uint32_t cap, bool *is_dir);
+/* Removes a file, a link (never its target) or an empty directory that nobody holds open. */
+cn_status os_dir_remove(const os_dir *dir, const char *name);
+void os_dir_close(os_dir *dir);
+
+/* Asynchronous positioned I/O. A request object comes from a fixed pool and is charged to ACC_FIXED. */
+enum : uint8_t { OS_IO_READ = 1, OS_IO_WRITE = 2 };
+typedef struct os_io {
+    os_file *file;
+    uint64_t offset;
+    void *buf;
+    uint32_t len;
+    uint8_t op; /* OS_IO_READ / OS_IO_WRITE */
+    cn_status status;
+    uint32_t done_len;
+    void *owner; /* status and done_len are set at completion */
+    uint8_t os_private[64];
+} os_io;
+cn_status os_io_submit(os_io **reqs, uint32_t n);
+uint32_t os_io_collect(os_io **done, uint32_t cap, uint32_t timeout_ms); /* a wake token ends the wait */
+void os_io_wake(uint32_t worker);
+uint32_t os_io_queue_depth(void); /* requests the backend can have in flight: QD_MAX, or N when synchronous */
+
+/* Threads and waits. */
+cn_status os_thread_start(uint32_t index, void (*entry)(void *), void *arg, uint32_t stack_bytes);
+void os_thread_join(uint32_t index);
+/* Returns at once if *addr != expected, checked atomically with the wait. */
+void os_park(_Atomic uint32_t *addr, uint32_t expected, uint32_t timeout_ms);
+void os_unpark_one(_Atomic uint32_t *addr);
+void os_unpark_all(_Atomic uint32_t *addr);
+/* Locks are taken only in increasing rank; os mutexes, sch latches and gates take these. */
+enum os_lock_rank : uint8_t {
+    OS_RANK_KEY_GUARD = 1,
+    OS_RANK_FREEZE_GATE = 2,
+    OS_RANK_TREE_LATCH = 3,
+    OS_RANK_SPACE_MAP_LATCH = 4,
+    OS_RANK_PAGE_TABLE_STRIPE = 5,
+    OS_RANK_CLOCK = 6,
+    OS_RANK_SM_STATE = 7,
+    OS_RANK_COMMIT_QUEUE = 8,
+    OS_RANK_TXN_TABLES = 9,
+    OS_RANK_MEMORY_BUDGET = 10,
+    OS_RANK_RUN_QUEUE = 11,
+    OS_RANK_IO_POOL = 12,
+};
+
+typedef struct os_mutex {
+    uint8_t b[64];
+} os_mutex; /* keeps its lock rank */
+void os_mutex_init(os_mutex *mutex, enum os_lock_rank rank);
+void os_mutex_lock(os_mutex *mutex);
+void os_mutex_unlock(os_mutex *mutex);
+void os_mutex_deinit(os_mutex *mutex);
+
+/* Counters: one block per thread, written without a lock, summed on read. */
+struct os_counters {
+    uint64_t calls[8];
+    uint64_t lock_waits[12];
+    uint64_t lock_wait_ns[12];
+}; /* 256 bytes */
+void os_counter_lock_wait(enum os_lock_rank rank, uint64_t nanoseconds); /* called by the latches and gates of sch */
+void os_counters_read(struct os_counters *sum);
+
+/* Memory, time, entropy, process. */
+cn_status os_mem_reserve(uint64_t bytes, void **base);
+cn_status os_mem_commit(void *addr, uint64_t bytes); /* touched and counted on return */
+void os_mem_release(void *base, uint64_t bytes);
+uint64_t os_now_monotonic_ns(void);
+uint64_t os_now_wall_ns(void);                /* since 1970-01-01 UTC */
+cn_status os_random(void *buf, uint32_t len); /* OS entropy; failure aborts open */
+uint32_t os_process_id(void);
+cn_status os_process_memory(uint64_t *private_bytes, uint64_t *peak_bytes);
+cn_status os_process_cap_set(uint64_t bytes); /* CN_ERR_UNSUPPORTED where no enforceable cap exists */
+uint32_t os_thread_count(void);
+
+/* Standard streams and the terminal: used by the CLI only. */
+cn_status os_std_write(uint8_t stream /* 1 out, 2 err */, const void *buf, uint32_t len);
+cn_status os_std_read(void *buf, uint32_t cap, uint32_t *n); /* 0 bytes at end of input */
+bool os_std_is_terminal(uint8_t stream);
+cn_status os_term_raw(bool enabled); /* line editing; restored at exit and on signals */
+
+#endif

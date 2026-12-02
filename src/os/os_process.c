@@ -1,0 +1,56 @@
+/* The process: id, memory counters, the memory cap and the thread count. */
+#include "os_internal.h"
+
+#include <psapi.h>
+#include <tlhelp32.h>
+
+uint32_t os_process_id(void)
+{
+    os_count(OS_CALL_OTHER);
+    return GetCurrentProcessId();
+}
+
+cn_status os_process_memory(uint64_t *private_bytes, uint64_t *peak_bytes)
+{
+    *private_bytes = 0;
+    *peak_bytes = 0;
+    PROCESS_MEMORY_COUNTERS_EX counters = {.cb = sizeof(counters)};
+    os_count(OS_CALL_OTHER);
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&counters, sizeof(counters)))
+        return CN_ERR_IO;
+    *private_bytes = counters.PrivateUsage;
+    *peak_bytes = counters.PeakPagefileUsage;
+    return CN_OK;
+}
+
+cn_status os_process_cap_set(uint64_t bytes)
+{
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit = {
+        .BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+        .ProcessMemoryLimit = (SIZE_T)bytes,
+    };
+    os_count(OS_CALL_OTHER);
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (job == nullptr) return CN_ERR_UNSUPPORTED;
+    os_count(OS_CALL_OTHER);
+    bool ok = SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limit, sizeof(limit));
+    os_count(OS_CALL_OTHER);
+    ok = ok && AssignProcessToJobObject(job, GetCurrentProcess());
+    // The process keeps its job alive; the handle is not needed once it is assigned.
+    CloseHandle(job);
+    return ok ? CN_OK : CN_ERR_UNSUPPORTED;
+}
+
+uint32_t os_thread_count(void)
+{
+    os_count(OS_CALL_OTHER);
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    CN_ASSERT(snapshot != INVALID_HANDLE_VALUE);
+    DWORD self = GetCurrentProcessId();
+    uint32_t n = 0;
+    THREADENTRY32 entry = {.dwSize = sizeof(entry)};
+    for (BOOL more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry))
+        if (entry.th32OwnerProcessID == self) n++;
+    CloseHandle(snapshot);
+    return n;
+}

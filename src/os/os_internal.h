@@ -1,0 +1,148 @@
+/* Private to os/: the process-wide state kept in os_runtime.c and the helpers the os files share. */
+#ifndef CN_OS_INTERNAL_H
+#define CN_OS_INTERNAL_H
+
+#include "os.h"
+
+#include <wchar.h>
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <winioctl.h>
+#include <winternl.h>
+
+enum {
+    OS_FILES_MAX = 64,
+    OS_DIRS_MAX = 8,
+    OS_THREADS_MAX = 256,
+    OS_RANKS = OS_RANK_IO_POOL,
+    OS_QD_MAX = 32,
+    OS_PATH_SLOTS = 2,
+    OS_PATH_CHARS = 32768,
+    OS_REPARSE_BYTES = 16384,
+    OS_NAME_CHARS = 255,
+};
+
+enum os_call_kind : uint8_t {
+    OS_CALL_READ,
+    OS_CALL_WRITE,
+    OS_CALL_SYNC,
+    OS_CALL_SUBMIT,
+    OS_CALL_COLLECT,
+    OS_CALL_PARK,
+    OS_CALL_WAKE,
+    OS_CALL_OTHER,
+};
+
+/* Completion keys on the one completion port. */
+enum : uintptr_t { OS_KEY_FILE = 1, OS_KEY_WAKE = 2, OS_KEY_FAILED = 3 };
+
+struct os_file {
+    HANDLE handle;
+    uint32_t align; /* transfer alignment of an overlapped file */
+    bool direct;
+    bool overlapped;
+};
+
+struct os_dir {
+    HANDLE handle;
+};
+
+struct os_counter_block {
+    _Atomic uint64_t calls[8];
+    _Atomic uint64_t lock_waits[OS_RANKS];
+    _Atomic uint64_t lock_wait_ns[OS_RANKS];
+};
+
+enum : uint32_t { OS_THREAD_STARTING = 1, OS_THREAD_READY = 2, OS_THREAD_FAILED = 3 };
+
+struct os_thread_slot {
+    HANDLE handle;
+    void (*entry)(void *);
+    void *arg;
+    _Atomic uint32_t start_state;
+    struct os_counter_block counters; /* kept after the thread ends, so a reader never sees a dead stack */
+};
+
+struct os_path_slot {
+    SRWLOCK lock;
+    wchar_t path[2][OS_PATH_CHARS];
+    alignas(8) uint8_t reparse[OS_REPARSE_BYTES];
+};
+
+struct os_state {
+    struct os_file files[OS_FILES_MAX];
+    _Atomic uint64_t files_used;
+    struct os_dir dirs[OS_DIRS_MAX];
+    _Atomic uint64_t dirs_used;
+    struct os_thread_slot threads[OS_THREADS_MAX];
+    struct os_counter_block host_counters;
+    struct os_path_slot paths[OS_PATH_SLOTS];
+    INIT_ONCE port_once;
+    HANDLE port;
+    INIT_ONCE term_once;
+    DWORD term_modes[2]; /* stdin and stdout console modes before raw mode */
+};
+
+struct os_thread_local {
+    struct os_counter_block *counters; /* the engine thread's block; nullptr on host threads */
+    uint32_t held_ranks;               /* bit r set while a mutex of rank r is held */
+};
+
+extern struct os_state os_state;
+extern thread_local struct os_thread_local os_tls;
+
+/* Counts one OS call of kind on the calling thread's block. Any thread. */
+void os_count(enum os_call_kind kind);
+
+/* The completion port, created on first use; nullptr if the OS refused it. Any thread. */
+HANDLE os_port(void);
+
+/* Takes a free slot of a pool whose used bits are in *used, holding count entries; false when all are taken. */
+bool os_pool_take(_Atomic uint64_t *used, uint32_t count, uint32_t *index);
+void os_pool_give(_Atomic uint64_t *used, uint32_t index);
+
+/* Error classes: os_io_status for data transfers and syncs, os_open_status for names and opens. */
+cn_status os_io_status(DWORD err);
+cn_status os_open_status(DWORD err);
+cn_status os_nt_status(NTSTATUS status, DWORD *err);
+
+/* Sets *err to code with the path as message and the OS error. Returns code. */
+cn_status os_error_set(struct base_error *err, cn_status code, DWORD os_err, const char *utf8_path);
+
+/* A path scratch slot, held by one caller at a time. */
+struct os_path_slot *os_path_slot_take(void);
+void os_path_slot_give(struct os_path_slot *slot);
+
+/* What NtCreateFile is asked for the last component of a path. */
+struct os_open_request {
+    ACCESS_MASK access;
+    ULONG attributes;
+    ULONG share;
+    ULONG disposition;
+    ULONG options;
+    bool follow_last;
+    const void *security; /* a self-relative security descriptor for a created object, or nullptr */
+};
+
+/* Opens one name relative to root (nullptr for an absolute NT name) without following a reparse point. */
+NTSTATUS os_nt_open(HANDLE root, const wchar_t *name, size_t chars, const struct os_open_request *req, HANDLE *out);
+
+/* Resolves utf8_path by the local walk and opens its last component as req asks. *os_err is the OS error on
+ * failure. The caller closes *out. */
+cn_status os_path_open(const char *utf8_path, const struct os_open_request *req, HANDLE *out, DWORD *os_err);
+
+/* Checks that name is one path component and converts it into wide[OS_NAME_CHARS]; CN_ERR_ARGUMENT otherwise. */
+cn_status os_name_convert(const char *name, wchar_t *wide, size_t *chars);
+
+/* Writes the final path of handle as UTF-8 into out[cap], NUL-terminated; CN_ERR_ARGUMENT when it does not fit. */
+cn_status os_handle_canonical(HANDLE handle, char *out, uint32_t cap);
+cn_status os_handle_identity(HANDLE handle, os_file_id *out);
+
+/* The NtCreateFile request for os_file_open flags. */
+struct os_open_request os_file_request(uint32_t flags);
+
+/* Puts an opened handle into a pool slot and onto the completion port when overlapped; closes it on failure. */
+cn_status os_file_adopt(HANDLE handle, uint32_t flags, bool direct, os_file **out);
+
+#endif

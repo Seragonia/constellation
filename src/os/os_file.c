@@ -1,0 +1,192 @@
+/* Files: opening with direct I/O and its buffered fallback, identity, size, sync and synchronous transfers. */
+#include "os_internal.h"
+
+enum { OS_SYNC_IO_MAX = 65536, OS_ALIGN_MIN = 4096 };
+
+struct os_open_request os_file_request(uint32_t flags)
+{
+    // Direct and temp files take the completion port; the CLI's own files stay synchronous.
+    bool overlapped = (flags & (OS_DIRECT | OS_TEMP)) != 0;
+    struct os_open_request req = {
+        .access = FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        .attributes = FILE_ATTRIBUTE_NORMAL,
+        .share = FILE_SHARE_READ | FILE_SHARE_WRITE,
+        .disposition = (flags & (OS_CREATE_NEW | OS_TEMP)) != 0 ? FILE_CREATE : FILE_OPEN,
+        .options = FILE_NON_DIRECTORY_FILE | (overlapped ? 0 : FILE_SYNCHRONOUS_IO_NONALERT),
+        .follow_last = (flags & OS_NO_FOLLOW) == 0,
+    };
+    if (flags & OS_READ) req.access |= FILE_GENERIC_READ;
+    if (flags & OS_WRITE) req.access |= FILE_GENERIC_WRITE;
+    if (flags & OS_LOCK_SHARED) req.share = FILE_SHARE_READ;
+    if (flags & OS_LOCK_EXCLUSIVE) req.share = 0;
+    // Unbuffered handles refuse append access.
+    if (flags & OS_DIRECT) {
+        req.access &= ~(ACCESS_MASK)FILE_APPEND_DATA;
+        req.options |= FILE_NO_INTERMEDIATE_BUFFERING;
+    }
+    if (flags & OS_TEMP) {
+        req.access |= DELETE;
+        req.attributes = FILE_ATTRIBUTE_TEMPORARY;
+        req.share = 0;
+        req.options |= FILE_DELETE_ON_CLOSE;
+    }
+    return req;
+}
+
+cn_status os_file_adopt(HANDLE handle, uint32_t flags, bool direct, os_file **out)
+{
+    *out = nullptr;
+    bool overlapped = (flags & (OS_DIRECT | OS_TEMP)) != 0;
+    uint32_t align = 0;
+    if (overlapped) {
+        FILE_STORAGE_INFO storage;
+        HANDLE port = os_port();
+        os_count(OS_CALL_OTHER);
+        bool ok = port != nullptr && GetFileInformationByHandleEx(handle, FileStorageInfo, &storage, sizeof(storage));
+        os_count(OS_CALL_OTHER);
+        if (!ok || CreateIoCompletionPort(handle, port, OS_KEY_FILE, 0) == nullptr) {
+            CloseHandle(handle);
+            return CN_ERR_IO;
+        }
+        align = storage.PhysicalBytesPerSectorForAtomicity > OS_ALIGN_MIN ? storage.PhysicalBytesPerSectorForAtomicity
+                                                                          : OS_ALIGN_MIN;
+    }
+    uint32_t index = 0;
+    if (!os_pool_take(&os_state.files_used, OS_FILES_MAX, &index)) {
+        CloseHandle(handle);
+        return CN_ERR_BUSY;
+    }
+    os_state.files[index] =
+        (struct os_file){.handle = handle, .align = align, .direct = direct, .overlapped = overlapped};
+    *out = &os_state.files[index];
+    return CN_OK;
+}
+
+cn_status os_file_open(const char *utf8_path, uint32_t flags, os_file **out, struct base_error *error)
+{
+    *out = nullptr;
+    struct os_open_request req = os_file_request(flags);
+    HANDLE handle = nullptr;
+    DWORD os_err = 0;
+    cn_status status = os_path_open(utf8_path, &req, &handle, &os_err);
+    bool direct = (flags & OS_DIRECT) != 0;
+    // A file system that refuses unbuffered I/O gets the same file buffered, reported by os_file_io_geometry.
+    if (direct && os_err == ERROR_INVALID_PARAMETER) {
+        req.options &= ~(ULONG)FILE_NO_INTERMEDIATE_BUFFERING;
+        direct = false;
+        status = os_path_open(utf8_path, &req, &handle, &os_err);
+    }
+    if (status == CN_OK) status = os_file_adopt(handle, flags, direct, out);
+    if (status != CN_OK) return os_error_set(error, status, os_err, utf8_path);
+    return CN_OK;
+}
+
+void os_file_close(os_file *file)
+{
+    if (file == nullptr) return;
+    os_count(OS_CALL_OTHER);
+    BOOL closed = CloseHandle(file->handle);
+    CN_ASSERT(closed);
+    os_pool_give(&os_state.files_used, (uint32_t)(file - os_state.files));
+}
+
+cn_status os_file_identity(os_file *file, os_file_id *out)
+{
+    return os_handle_identity(file->handle, out);
+}
+
+cn_status os_file_canonical(os_file *file, char *out, uint32_t cap)
+{
+    return os_handle_canonical(file->handle, out, cap);
+}
+
+cn_status os_file_size(os_file *file, uint64_t *out)
+{
+    *out = 0;
+    LARGE_INTEGER size;
+    os_count(OS_CALL_OTHER);
+    if (!GetFileSizeEx(file->handle, &size)) return os_io_status(GetLastError());
+    *out = (uint64_t)size.QuadPart;
+    return CN_OK;
+}
+
+cn_status os_file_resize(os_file *file, uint64_t new_size)
+{
+    if (new_size > INT64_MAX) return CN_ERR_ARGUMENT;
+    FILE_END_OF_FILE_INFO end = {.EndOfFile.QuadPart = (LONGLONG)new_size};
+    os_count(OS_CALL_OTHER);
+    if (!SetFileInformationByHandle(file->handle, FileEndOfFileInfo, &end, sizeof(end)))
+        return os_io_status(GetLastError());
+    return CN_OK;
+}
+
+cn_status os_file_sync(os_file *file)
+{
+    os_count(OS_CALL_SYNC);
+    if (!FlushFileBuffers(file->handle)) return os_io_status(GetLastError());
+    return CN_OK;
+}
+
+cn_status os_file_io_geometry(os_file *file, uint32_t *logical_sector, uint32_t *physical_sector, bool *direct)
+{
+    *logical_sector = 0;
+    *physical_sector = 0;
+    *direct = false;
+    FILE_STORAGE_INFO storage;
+    os_count(OS_CALL_OTHER);
+    if (!GetFileInformationByHandleEx(file->handle, FileStorageInfo, &storage, sizeof(storage)))
+        return os_io_status(GetLastError());
+    *logical_sector = storage.LogicalBytesPerSector;
+    *physical_sector = storage.PhysicalBytesPerSectorForAtomicity;
+    *direct = file->direct;
+    return CN_OK;
+}
+
+cn_status os_file_overwrite_ok(os_file *file, bool *safe)
+{
+    *safe = false;
+    wchar_t file_system[MAX_PATH + 1];
+    FILE_BASIC_INFO basic;
+    os_count(OS_CALL_OTHER);
+    if (!GetVolumeInformationByHandleW(file->handle, nullptr, 0, nullptr, nullptr, nullptr, file_system, MAX_PATH + 1))
+        return os_io_status(GetLastError());
+    os_count(OS_CALL_OTHER);
+    if (!GetFileInformationByHandleEx(file->handle, FileBasicInfo, &basic, sizeof(basic)))
+        return os_io_status(GetLastError());
+    DWORD moved = FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_ENCRYPTED;
+    *safe = wcscmp(file_system, L"NTFS") == 0 && (basic.FileAttributes & moved) == 0;
+    return CN_OK;
+}
+
+cn_status os_file_create_durable(os_file *file, const char *utf8_path, bool *verified)
+{
+    (void)utf8_path; // the name is made durable through the file's own flush on Windows
+    *verified = false;
+    // shortcut: no (file system, Windows build) pair is verified yet; add the pairs x_os_powercut_create passes
+    return os_file_sync(file);
+}
+
+cn_status os_file_read_at(os_file *file, uint64_t offset, void *buf, uint32_t len, uint32_t *done)
+{
+    *done = 0;
+    CN_ASSERT(!file->overlapped && len <= OS_SYNC_IO_MAX);
+    OVERLAPPED position = {.Offset = (DWORD)offset, .OffsetHigh = (DWORD)(offset >> 32)};
+    DWORD got = 0;
+    os_count(OS_CALL_READ);
+    if (!ReadFile(file->handle, buf, len, &got, &position)) {
+        DWORD err = GetLastError();
+        if (err != ERROR_HANDLE_EOF) return os_io_status(err);
+    }
+    *done = got;
+    return CN_OK;
+}
+
+cn_status os_file_write_at(os_file *file, uint64_t offset, const void *buf, uint32_t len)
+{
+    CN_ASSERT(!file->overlapped && len <= OS_SYNC_IO_MAX);
+    OVERLAPPED position = {.Offset = (DWORD)offset, .OffsetHigh = (DWORD)(offset >> 32)};
+    DWORD put = 0;
+    os_count(OS_CALL_WRITE);
+    if (!WriteFile(file->handle, buf, len, &put, &position)) return os_io_status(GetLastError());
+    return put == len ? CN_OK : CN_ERR_IO;
+}

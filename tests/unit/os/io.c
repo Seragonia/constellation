@@ -1,0 +1,112 @@
+/* Asynchronous I/O through the completion port: aligned transfers and short transfers. */
+#include "os_test.h"
+
+enum { SLAB = 65536 };
+
+static uint32_t file_align(os_file *file)
+{
+    uint32_t logical = 0, physical = 0;
+    bool direct = false;
+    if (os_file_io_geometry(file, &logical, &physical, &direct) != CN_OK) return 0;
+    return physical > 4096 ? physical : 4096;
+}
+
+static os_io request(os_file *file, uint8_t kind, uint64_t offset, void *buf, uint32_t len)
+{
+    return (os_io){.file = file, .offset = offset, .buf = buf, .len = len, .op = kind};
+}
+
+CN_TEST(u_os_rw_align)
+{
+    char dir[OS_TEST_PATH], path[OS_TEST_PATH];
+    os_test_dir("rw_align", dir);
+    os_test_join(path, dir, "data.db");
+    void *slab = nullptr;
+    CN_CHECK(os_mem_reserve(SLAB, &slab) == CN_OK && os_mem_commit(slab, SLAB) == CN_OK);
+    uint8_t *out = slab, *back = out + SLAB / 2;
+    os_file *file = nullptr;
+    uint32_t flags = OS_READ | OS_WRITE | OS_CREATE_NEW | OS_DIRECT | OS_LOCK_EXCLUSIVE;
+    CN_CHECK(os_file_open(path, flags, &file, nullptr) == CN_OK);
+    uint32_t logical = 0, physical = 0;
+    bool direct = false;
+    CN_CHECK(os_file_io_geometry(file, &logical, &physical, &direct) == CN_OK);
+    CN_CHECK(direct && logical >= 512 && physical >= logical);
+    uint32_t align = file_align(file);
+    CN_CHECK(align * 4 <= SLAB / 2);
+    for (uint32_t i = 0; i < align * 4; i++) out[i] = (uint8_t)(i * 7 + i / align);
+    os_io writes[4], reads[4];
+    os_io *batch[4], *done[4];
+    for (uint32_t i = 0; i < 4; i++) {
+        writes[i] = request(file, OS_IO_WRITE, (uint64_t)i * align, out + (size_t)i * align, align);
+        batch[i] = &writes[i];
+    }
+    CN_CHECK(os_io_submit(batch, 4) == CN_OK && os_test_collect(done, 4));
+    for (uint32_t i = 0; i < 4; i++) CN_CHECK(done[i]->status == CN_OK && done[i]->done_len == align);
+    CN_CHECK(os_file_sync(file) == CN_OK);
+    for (uint32_t i = 0; i < 4; i++) {
+        reads[i] = request(file, OS_IO_READ, (uint64_t)i * align, back + (size_t)i * align, align);
+        batch[i] = &reads[i];
+    }
+    CN_CHECK(os_io_submit(batch, 4) == CN_OK && os_test_collect(done, 4));
+    for (uint32_t i = 0; i < 4; i++) CN_CHECK(done[i]->status == CN_OK && done[i]->done_len == align);
+    CN_CHECK(memcmp(back, out, (size_t)align * 4) == 0);
+    uint64_t size = 0;
+    CN_CHECK(os_file_size(file, &size) == CN_OK && size == (uint64_t)align * 4);
+    os_file_close(file);
+
+    // A temp file takes the same transfers and is gone after close.
+    os_test_join(path, dir, "spill.tmp");
+    CN_CHECK(os_file_open(path, OS_READ | OS_WRITE | OS_TEMP | OS_DIRECT, &file, nullptr) == CN_OK);
+    writes[0] = request(file, OS_IO_WRITE, 0, out, align);
+    batch[0] = &writes[0];
+    CN_CHECK(os_io_submit(batch, 1) == CN_OK && os_test_collect(done, 1) && done[0]->status == CN_OK);
+    os_file_close(file);
+    os_file_id id;
+    CN_CHECK(os_path_identity(path, &id) == CN_ERR_NOT_FOUND);
+    os_mem_release(slab, SLAB);
+    os_test_remove(dir);
+}
+
+CN_TEST(u_os_short_io)
+{
+    char dir[OS_TEST_PATH], path[OS_TEST_PATH];
+    os_test_dir("short_io", dir);
+    os_test_join(path, dir, "short.db");
+    void *slab = nullptr;
+    CN_CHECK(os_mem_reserve(SLAB, &slab) == CN_OK && os_mem_commit(slab, SLAB) == CN_OK);
+    os_file *file = nullptr;
+    CN_CHECK(os_file_open(path, OS_READ | OS_WRITE | OS_CREATE_NEW | OS_DIRECT, &file, nullptr) == CN_OK);
+    uint32_t align = file_align(file);
+    os_io req = request(file, OS_IO_WRITE, 0, slab, align);
+    os_io *batch = &req, *done = nullptr;
+    CN_CHECK(os_io_submit(&batch, 1) == CN_OK && os_test_collect(&done, 1) && done->status == CN_OK);
+    // Wholly past the end, and straddling it: both are truncation, never a short success.
+    req = request(file, OS_IO_READ, align, slab, align);
+    CN_CHECK(os_io_submit(&batch, 1) == CN_OK && os_test_collect(&done, 1));
+    CN_CHECK(done == &req && req.status == CN_ERR_CORRUPT_TRUNCATED);
+    req = request(file, OS_IO_READ, 0, slab, align * 2);
+    CN_CHECK(os_io_submit(&batch, 1) == CN_OK && os_test_collect(&done, 1));
+    CN_CHECK(req.status == CN_ERR_CORRUPT_TRUNCATED && req.done_len == align);
+    os_file_close(file);
+
+    // Buffered positioned reads report how much they got and 0 at the end.
+    CN_CHECK(os_file_open(path, OS_READ, &file, nullptr) == CN_OK);
+    uint32_t got = 0;
+    CN_CHECK(os_file_read_at(file, align - 10, slab, 100, &got) == CN_OK && got == 10);
+    CN_CHECK(os_file_read_at(file, align, slab, 100, &got) == CN_OK && got == 0);
+    os_file_close(file);
+    os_mem_release(slab, SLAB);
+    os_test_remove(dir);
+}
+
+CN_TEST(u_os_io_wake)
+{
+    os_io *done[2];
+    CN_CHECK(os_io_queue_depth() == 32);
+    // A wake token ends a wait without handing back a request.
+    os_io_wake(0);
+    uint64_t start = os_now_monotonic_ns();
+    CN_CHECK(os_io_collect(done, 2, 5000) == 0);
+    CN_CHECK(os_now_monotonic_ns() - start < 2000000000ull);
+    CN_CHECK(os_io_collect(done, 2, 0) == 0);
+}

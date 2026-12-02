@@ -35,6 +35,7 @@ typedef uint32_t cn_status;
 #define CN_ERR_OS_COMMIT          116u
 #define CN_ERR_NO_ENTROPY         117u
 #define CN_ERR_IO                 118u
+#define CN_ERR_FILE_EXISTS        119u
 
 #define CN_ERR_MEMORY_LIMIT  201u
 #define CN_ERR_TEMP_FULL     202u
