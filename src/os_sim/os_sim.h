@@ -60,7 +60,8 @@ struct os_sim_volume {
 };
 
 /* Starts a run: only volume C:, no faults, clock, trace and files empty, entropy and schedule from seed. The caller
- * becomes the host thread; every thread from os_thread_start must have been joined. */
+ * becomes the host thread; every thread from os_thread_start must have been joined. The process starts with 1.2 MiB
+ * plus a seeded 0 to 1 MiB of private bytes, the runtime and image a real one holds, which count against its cap. */
 void os_sim_reset(uint64_t seed);
 
 /* Arms fault for call number nth of call_class, and for every later one when and_later. At most 16 armed. */
@@ -74,7 +75,9 @@ void os_sim_crash(uint32_t policy, uint64_t choice);
 void os_sim_crash_at(uint32_t call_class, uint64_t nth, uint32_t policy, uint64_t choice);
 
 /* Decisions for the next n points where another thread could run (copied, n at most 4,096): 0 runs on, k switches
- * to the k-th other runnable thread. Afterwards a thread runs until it blocks. Without a schedule the seed decides. */
+ * to the k-th other runnable thread. Afterwards a thread runs until it blocks. Without a schedule the seed decides.
+ * As on an SRW lock, an unlock hands the mutex to nobody: the woken waiter retries, and the switch point right after
+ * the unlock decides whether it, the unlocker or a newcomer takes it first. */
 void os_sim_schedule(const uint8_t *switch_points, uint32_t n);
 
 /* A run traps after steps os calls (default 2^32), the deterministic limit. As a guard against hangs only, and not

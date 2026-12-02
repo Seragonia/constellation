@@ -10,6 +10,9 @@ enum : uint64_t {
     OS_SIM_GOLDEN = 0x9E3779B97F4A7C15,
     OS_SIM_NS_PER_MS = 1000000,
     OS_SIM_STEP_BUDGET = (uint64_t)1 << 32,
+    OS_SIM_PAGE = 4096,
+    OS_SIM_PROCESS_PAGES = 308,       /* 1.2 MiB: the C runtime and image a real process holds before the engine */
+    OS_SIM_PROCESS_EXTRA_PAGES = 256, /* up to 1 MiB more, from the seed */
 };
 
 enum : uint32_t { OS_SIM_STALL_MS = 600000 };
@@ -42,6 +45,10 @@ void os_sim_reset(uint64_t seed)
     os_sim_store_reset();
     os_sim.rng = seed;
     os_sim.pid = 1000 + (uint32_t)(os_sim_mix(seed) % 60000);
+    // A real process cap counts these private bytes too, so a cap only the engine's commits fit under fails.
+    uint64_t extra_pages = os_sim_mix(seed + 1) % (OS_SIM_PROCESS_EXTRA_PAGES + 1);
+    os_sim.committed = (OS_SIM_PROCESS_PAGES + extra_pages) * OS_SIM_PAGE;
+    os_sim.peak = os_sim.committed;
     os_sim.disk_limit = UINT64_MAX;
     os_sim.step_budget = OS_SIM_STEP_BUDGET;
     os_sim.stall_ms = OS_SIM_STALL_MS;

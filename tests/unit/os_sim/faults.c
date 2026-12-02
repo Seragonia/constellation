@@ -189,18 +189,28 @@ CN_TEST(f_os_sim_resource_faults)
     CN_CHECK(os_mem_commit(base, 65536) == CN_ERR_OS_COMMIT);
     os_mem_release(base, 1 << 20);
 
-    // Under a cap, a commit or a thread stack past it is refused.
+    // The process holds more than the engine's memory, the C runtime and its image at least, so a cap that only the
+    // engine's commits fit under is refused.
     os_sim_reset(11);
-    uint64_t private_bytes = 0, peak = 0;
-    CN_CHECK(os_process_cap_set(131072) == CN_OK && os_mem_reserve(1 << 20, &base) == CN_OK);
+    uint64_t private_bytes = 0, peak = 0, start_bytes = 0;
+    CN_CHECK(os_process_memory(&start_bytes, &peak) == CN_OK && start_bytes >= 1200000 && start_bytes <= 2400000);
+    CN_CHECK(os_process_cap_set(65536) == CN_OK && os_mem_reserve(1 << 20, &base) == CN_OK);
+    CN_CHECK(os_mem_commit(base, 65536) == CN_ERR_OS_COMMIT);
+    os_mem_release(base, 1 << 20);
+    // Under a cap, a commit or a thread stack past it is refused.
+    uint64_t other_seed_bytes = start_bytes;
+    os_sim_reset(12);
+    CN_CHECK(os_process_memory(&start_bytes, &peak) == CN_OK && start_bytes != other_seed_bytes); // seeded extra
+    CN_CHECK(os_process_cap_set(start_bytes + 131072) == CN_OK && os_mem_reserve(1 << 20, &base) == CN_OK);
     CN_CHECK(os_process_cap_set(1 << 30) == CN_ERR_ARGUMENT); // set once, like the real job object
     CN_CHECK(os_mem_commit(base, 65536) == CN_OK && os_mem_commit((uint8_t *)base + 65536, 131072) == CN_ERR_OS_COMMIT);
     // Committing pages again costs nothing more.
     CN_CHECK(os_mem_commit(base, 65536) == CN_OK && os_mem_commit((uint8_t *)base + 4096, 100) == CN_OK);
-    CN_CHECK(os_process_memory(&private_bytes, &peak) == CN_OK && private_bytes == 65536 && peak == 65536);
+    CN_CHECK(os_process_memory(&private_bytes, &peak) == CN_OK && private_bytes == start_bytes + 65536);
+    CN_CHECK(peak == start_bytes + 65536);
     CN_CHECK(os_thread_start(0, idle, nullptr, 262144) == CN_ERR_OS_COMMIT);
     os_mem_release(base, 1 << 20);
-    CN_CHECK(os_process_memory(&private_bytes, &peak) == CN_OK && private_bytes == 0);
+    CN_CHECK(os_process_memory(&private_bytes, &peak) == CN_OK && private_bytes == start_bytes);
     os_sim_fail_nth(OS_SIM_CALL_RANDOM, next_call(OS_SIM_CALL_RANDOM), OS_SIM_FAIL, CN_ERR_NO_ENTROPY, false);
     uint8_t entropy[16];
     CN_CHECK(os_random(entropy, sizeof(entropy)) == CN_ERR_NO_ENTROPY);

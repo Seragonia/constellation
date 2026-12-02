@@ -264,3 +264,44 @@ CN_TEST(u_os_sim_collect_early)
     }
     CN_CHECK(early > 0 && early < 64);
 }
+
+static void lock_and_mark(void *arg)
+{
+    struct shared *state = arg;
+    os_mutex_lock(&state->mutex);
+    state->log[state->used++] = 'B';
+    os_mutex_unlock(&state->mutex);
+}
+
+/* The host holds the mutex while a worker blocks on it, then unlocks it and locks it again at once; after_unlock is
+ * the decision at the switch point right after the unlock. Writes the order the two took the mutex in. */
+static bool relock_order(uint8_t after_unlock, char order[2])
+{
+    os_sim_reset(22);
+    static struct shared state;
+    state = (struct shared){0};
+    os_mutex_init(&state.mutex, OS_RANK_RUN_QUEUE);
+    os_mutex_lock(&state.mutex);
+    if (os_thread_start(0, lock_and_mark, &state, 262144) != CN_OK) return false;
+    // The clock read switches to the worker, which runs on until it blocks on the held mutex.
+    const uint8_t points[3] = {1, 0, after_unlock};
+    os_sim_schedule(points, 3);
+    (void)os_now_monotonic_ns();
+    os_mutex_unlock(&state.mutex);
+    os_mutex_lock(&state.mutex);
+    state.log[state.used++] = 'H';
+    os_mutex_unlock(&state.mutex);
+    os_thread_join(0);
+    os_mutex_deinit(&state.mutex);
+    memcpy(order, state.log, 2);
+    return state.used == 2;
+}
+
+CN_TEST(u_os_sim_mutex_barging)
+{
+    // As with an SRW lock, an unlock hands the mutex to nobody: the woken waiter retries, and the unlocker may take
+    // it back first.
+    char order[2];
+    CN_CHECK(relock_order(0, order) && memcmp(order, "HB", 2) == 0);
+    CN_CHECK(relock_order(1, order) && memcmp(order, "BH", 2) == 0);
+}

@@ -256,14 +256,12 @@ void os_mutex_lock(os_mutex *mutex)
     CN_ASSERT(state->rank >= 1);
     // Ranks only increase: holding this rank or a higher one is a wrong order or a recursive acquire.
     CN_ASSERT(((self->held_ranks | self->held_latches) >> state->rank) == 0);
-    if (state->owner == 0) {
-        state->owner = os_sim_self;
-    } else {
-        uint64_t start = os_sim.clock_ns;
-        bool woke = os_sim_block(OS_SIM_WAIT_MUTEX, state, UINT64_MAX);
-        CN_ASSERT(woke && state->owner == os_sim_self); // the unlocker handed the mutex over
-        os_counter_lock_wait(state->rank, os_sim.clock_ns - start);
-    }
+    uint64_t start = os_sim.clock_ns;
+    bool waited = false;
+    // A woken waiter retries, as on an SRW lock, and may find the mutex taken again.
+    for (; state->owner != 0; waited = true) (void)os_sim_block(OS_SIM_WAIT_MUTEX, state, UINT64_MAX);
+    if (waited) os_counter_lock_wait(state->rank, os_sim.clock_ns - start);
+    state->owner = os_sim_self;
     self->held_ranks |= 1u << state->rank;
 }
 
@@ -273,8 +271,10 @@ void os_mutex_unlock(os_mutex *mutex)
     os_sim_step(OS_SIM_KIND_UNCOUNTED, state->rank, true);
     CN_ASSERT(state->owner == os_sim_self);
     os_sim_current()->held_ranks &= ~(1u << state->rank);
-    uint32_t next = os_sim_wake(OS_SIM_WAIT_MUTEX, state, false);
-    state->owner = next == OS_SIM_NONE ? 0 : next + 1;
+    // The mutex goes to nobody: the seed decides whether the woken waiter or the unlocker, or a newcomer, gets it.
+    state->owner = 0;
+    (void)os_sim_wake(OS_SIM_WAIT_MUTEX, state, false);
+    os_sim_preempt();
 }
 
 void os_mutex_deinit(os_mutex *mutex)
