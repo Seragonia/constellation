@@ -1,6 +1,5 @@
 /* Latch word transitions, exclusion under threads, and the freeze gate with open edits. */
-#include "cn_test.h"
-#include "sch.h"
+#include "sch_test.h"
 
 enum { LATCH_THREADS = 4, LATCH_ROUNDS = 20000 };
 
@@ -113,8 +112,7 @@ CN_TEST(u_sch_freeze_gate)
     CN_CHECK(os_thread_start(0, freeze_thread, &run, 65536) == CN_OK);
     while (atomic_load_explicit(&gate.freeze_pending, memory_order_acquire) == 0) os_park(&gate.freeze_pending, 0, 1);
     CN_CHECK(sch_edit_begin(nullptr, &gate, &wait) == CN_WAIT);
-    _Atomic uint32_t pause = 0;
-    os_park(&pause, 0, 20);
+    sch_test_sleep(20);
     CN_CHECK(atomic_load_explicit(&run.frozen, memory_order_acquire) == 0);
     sch_edit_end(nullptr, &gate);
     while (atomic_load_explicit(&run.frozen, memory_order_acquire) == 0) os_park(&run.frozen, 0, UINT32_MAX);

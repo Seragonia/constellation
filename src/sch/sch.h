@@ -101,6 +101,8 @@ uint32_t sch_turn_overruns(struct sch *sch, uint8_t task_class);
 /* cancel is the connection's flag, borrowed for the owner's life; CN_ERR_BUSY when the owner table is full. */
 [[nodiscard]] cn_status sch_owner_open(struct sch *sch, uint32_t tickets, _Atomic uint32_t *cancel,
                                        struct sch_owner **out);
+/* Parks the host thread until the owner's last task has returned SCH_DONE, so a task may signal its end from inside
+ * its last turn. */
 void sch_owner_close(struct sch *sch, struct sch_owner *owner);
 void sch_owner_set_tickets(struct sch_owner *owner, uint32_t tickets);
 bool sch_cancelled(const struct sch_owner *owner);
@@ -125,14 +127,12 @@ void sch_wait_frame(struct sch *sch, const _Atomic uint32_t *state, uint32_t mas
 
 /* CN_ERR_NO_GRANT when the account cannot take one more slab. */
 [[nodiscard]] cn_status sch_handoff_init(mem_runtime *runtime, mem_account account, struct sch_handoff *slot);
-/* Any thread; while the host holds the slab, the host returns it when its provider is done. */
-void sch_handoff_deinit(struct sch_handoff *slot);
-/* Worker: hands slot->len bytes over and returns CN_WAIT with wait armed until the host gives the slab back. */
+/* Any thread. A slot dropped while handed over sets its request's cancel flag and wakes the parked task, which must
+ * not touch the slab again; the host returns a slab it still holds once its provider is done. */
+void sch_handoff_deinit(struct sch *sch, struct sch_handoff *slot);
+/* Worker inside a request's task: hands slot->len bytes over and returns CN_WAIT with wait armed until the host gives
+ * the slab back. */
 [[nodiscard]] cn_status sch_handoff(struct sch_handoff *slot, uint8_t direction, struct sch_wait_desc *wait);
-/* Host thread: waits for the worker's handover, runs provider and wakes the task; CN_ERR_CANCELLED once the request's
- * task has ended. A provider error empties the slab and sets the cancel flag before the task wakes. */
-[[nodiscard]] cn_status sch_handoff_host(struct sch *sch, struct sch_handoff *slot, sch_handoff_fn *provider,
-                                         void *ctx);
 /* Host thread: queues the request and parks until its task is done, serving its handoffs. Every interrupt_ms (0: never)
  * it calls poll, and a nonzero answer sets the owner's cancel flag, as does a provider error, after which the provider
  * is not called again. Returns the first provider error, else the task's status; CN_ERR_BUSY when the task table is

@@ -44,6 +44,15 @@ static inline bool sch_test_wait_count(_Atomic uint32_t *count, uint32_t target)
     return true;
 }
 
+/* Sleeps the host thread for ms milliseconds; a park alone may return early. */
+static inline void sch_test_sleep(uint32_t ms)
+{
+    _Atomic uint32_t never = 0;
+    uint64_t end = os_now_monotonic_ns() + (uint64_t)ms * 1000000;
+    for (uint64_t now = os_now_monotonic_ns(); now < end; now = os_now_monotonic_ns())
+        os_park(&never, 0, (uint32_t)((end - now + 999999) / 1000000));
+}
+
 /* Turns call this first: SCH_WAIT until the test opens the start word, so every task starts together. */
 static inline bool sch_test_held(_Atomic uint32_t *start, struct sch_wait_desc *wait)
 {

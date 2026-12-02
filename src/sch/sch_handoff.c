@@ -17,13 +17,25 @@ static void sch_handoff_put(struct sch_handoff *slot)
     atomic_store_explicit(&slot->word, SCH_SLOT_CLOSED, memory_order_release);
 }
 
-void sch_handoff_deinit(struct sch_handoff *slot)
+/* Sets the request's cancel flag, so the task sees it when it wakes; a slot outside a request has none. */
+static void sch_handoff_cancel(struct sch *sch, const struct sch_handoff *slot)
+{
+    if (slot->cancel == nullptr) return;
+    atomic_store_explicit(slot->cancel, 1, memory_order_release);
+    sch_wake(sch, slot->cancel);
+}
+
+void sch_handoff_deinit(struct sch *sch, struct sch_handoff *slot)
 {
     if (slot->slab.ptr == nullptr) return;
     uint32_t state = SCH_SLAB_WITH_HOST;
     if (atomic_compare_exchange_strong_explicit(&slot->word, &state, SCH_SLOT_DROPPED, memory_order_acq_rel,
-                                                memory_order_acquire))
+                                                memory_order_acquire)) {
+        // The task stays parked until it is woken, so the request and its cancel pointer live until then.
+        sch_handoff_cancel(sch, slot);
+        sch_wake(sch, &slot->word);
         return;
+    }
     if (state != SCH_SLOT_DROPPED) sch_handoff_put(slot);
 }
 
@@ -34,7 +46,6 @@ cn_status sch_handoff(struct sch_handoff *slot, uint8_t direction, struct sch_wa
     CN_ASSERT(atomic_load_explicit(&slot->word, memory_order_relaxed) == SCH_SLAB_WITH_WORKER);
     slot->direction = direction;
     atomic_store_explicit(&slot->word, SCH_SLAB_WITH_HOST, memory_order_release);
-    os_unpark_all(&slot->word);
     if (slot->host_word != nullptr) {
         atomic_fetch_xor_explicit(slot->host_word, SCH_REQUEST_HANDOVER, memory_order_release);
         os_unpark_all(slot->host_word);
@@ -57,10 +68,7 @@ static bool sch_handoff_return(struct sch_handoff *slot)
 
 cn_status sch_handoff_host(struct sch *sch, struct sch_handoff *slot, sch_handoff_fn *provider, void *ctx)
 {
-    uint32_t state = 0;
-    while ((state = atomic_load_explicit(&slot->word, memory_order_acquire)) == SCH_SLAB_WITH_WORKER)
-        os_park(&slot->word, SCH_SLAB_WITH_WORKER, UINT32_MAX);
-    if (state != SCH_SLAB_WITH_HOST) {
+    if (atomic_load_explicit(&slot->word, memory_order_acquire) != SCH_SLAB_WITH_HOST) {
         (void)sch_handoff_return(slot);
         return CN_ERR_CANCELLED;
     }
@@ -71,10 +79,7 @@ cn_status sch_handoff_host(struct sch *sch, struct sch_handoff *slot, sch_handof
     // failed stream never looks like a short one.
     if (status != CN_OK) {
         slot->len = 0;
-        if (slot->cancel != nullptr) {
-            atomic_store_explicit(slot->cancel, 1, memory_order_release);
-            sch_wake(sch, slot->cancel);
-        }
+        sch_handoff_cancel(sch, slot);
     }
     if (sch_handoff_return(slot)) sch_wake(sch, &slot->word);
     return status;
@@ -91,5 +96,4 @@ void sch_handoff_close(struct sch_handoff *slot)
         sch_handoff_put(slot);
     else
         atomic_store_explicit(&slot->word, SCH_SLOT_CLOSED, memory_order_release);
-    os_unpark_all(&slot->word);
 }

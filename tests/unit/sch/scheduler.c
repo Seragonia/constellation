@@ -1,5 +1,6 @@
-/* Workers, stride shares, the wake bound, urgent tasks, the background share, cancellation, host requests and their
- * polls, the watchdog, frame waits and housekeeping periods. */
+/* Workers, closing an owner, stride shares, the pass window, the wake bound, urgent tasks, the background share,
+ * cancellation, host requests and their polls, the watchdog, frame waits and housekeeping periods. */
+#include "sch_internal.h"
 #include "sch_test.h"
 
 struct concurrency {
@@ -45,6 +46,38 @@ CN_TEST(u_sch_n_threads)
         sch_owner_close(test.sch, owner);
         sch_test_stop(&test);
     }
+}
+
+/* The task reports its end inside its last turn and keeps running 30 ms; closing its owner waits for that turn. */
+struct late_end {
+    _Atomic uint32_t reported;
+    _Atomic uint32_t returning;
+};
+
+static enum sch_turn_result late_end_turn(void *state, struct sch_wait_desc *, cn_status *status)
+{
+    struct late_end *run = state;
+    atomic_store_explicit(&run->reported, 1, memory_order_release);
+    sch_test_busy(30000000);
+    atomic_store_explicit(&run->returning, 1, memory_order_release);
+    *status = CN_OK;
+    return SCH_DONE;
+}
+
+CN_TEST(u_sch_owner_close)
+{
+    static struct late_end run;
+    run = (struct late_end){0};
+    struct sch_test test;
+    struct sch_owner *owner = nullptr;
+    struct sch_task *task = nullptr;
+    CN_CHECK(sch_test_start(&test, 1) == CN_OK);
+    CN_CHECK(sch_owner_open(test.sch, SCH_TICKETS_DEFAULT, nullptr, &owner) == CN_OK);
+    CN_CHECK(sch_task_spawn(test.sch, owner, SCH_CLASS_STATEMENT, late_end_turn, &run, &task) == CN_OK);
+    CN_CHECK(sch_test_wait_count(&run.reported, 1));
+    sch_owner_close(test.sch, owner);
+    CN_CHECK(atomic_load_explicit(&run.returning, memory_order_acquire) == 1);
+    sch_test_stop(&test);
 }
 
 /* Each owner adds its measured turn time; the I/O-bound one reads 4 pages per turn through sch_wait_io_many. */
@@ -106,8 +139,7 @@ static bool share_run(struct sch *sch, struct share **shares, const uint32_t *ti
         started = started && sch_owner_open(sch, tickets[i], nullptr, &owners[i]) == CN_OK &&
                   sch_task_spawn(sch, owners[i], SCH_CLASS_STATEMENT, share_turn, shares[i], &task) == CN_OK;
     if (shares[0]->start != nullptr) sch_test_open(sch, shares[0]->start);
-    _Atomic uint32_t pause = 0;
-    os_park(&pause, 0, run_ms);
+    sch_test_sleep(run_ms);
     atomic_store_explicit(stop, 1, memory_order_release);
     bool stopped = started && sch_test_wait_count(done, n);
     for (uint32_t i = 0; i < n && stopped; i++) sch_owner_close(sch, owners[i]);
@@ -218,6 +250,128 @@ CN_TEST(u_sch_wake_bound)
     for (uint32_t i = 0; i < 3; i++) sch_owner_close(test.sch, owners[i]);
     sch_test_stop(&test);
     CN_CHECK(run.opened_turn != 0 && run.first_turn - run.opened_turn <= 3 * 8);
+}
+
+/* With a constant turn cost the passes move by known strides, so they drift past half the wrap in a few thousand
+ * turns. */
+static uint64_t pass_turn_cost;
+
+static uint64_t constant_turn_cost(uint64_t, uint32_t)
+{
+    return pass_turn_cost;
+}
+
+enum { SLEEPER_WAKE_TURN = 30720, SLEEPER_TURNS_MAX = SLEEPER_WAKE_TURN + 1000, RUNAWAY_TURNS = 4000 };
+
+/* A 10-ticket owner runs virtual time 3/4 of the wrap past a sleeping owner, then wakes it. */
+struct sleeper_run {
+    struct sch *sch;
+    _Atomic uint32_t wake;
+    _Atomic uint32_t done;
+    uint32_t busy_turns;
+    uint32_t turns_before_sleeper;
+    bool sleeper_ran;
+};
+
+static enum sch_turn_result sleeper_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
+{
+    struct sleeper_run *run = state;
+    if (sch_test_held(&run->wake, wait)) return SCH_WAIT;
+    run->turns_before_sleeper = run->busy_turns - SLEEPER_WAKE_TURN;
+    run->sleeper_ran = true;
+    atomic_fetch_add_explicit(&run->done, 1, memory_order_release);
+    *status = CN_OK;
+    return SCH_DONE;
+}
+
+static enum sch_turn_result drifting_turn(void *state, struct sch_wait_desc *, cn_status *status)
+{
+    struct sleeper_run *run = state;
+    if (++run->busy_turns == SLEEPER_WAKE_TURN) sch_test_open(run->sch, &run->wake);
+    if (!run->sleeper_ran && run->busy_turns < SLEEPER_TURNS_MAX) return SCH_AGAIN;
+    atomic_fetch_add_explicit(&run->done, 1, memory_order_release);
+    *status = CN_OK;
+    return SCH_DONE;
+}
+
+/* A 10-ticket background owner next to a 1,000-ticket one: every forced pick runs its pass further ahead. */
+struct runaway_run {
+    _Atomic uint32_t done;
+    uint32_t turns;
+    uint32_t background_turns;
+    uint32_t since[2]; /* turns since the foreground (0) and the background (1) owner last ran */
+    uint32_t longest_wait[2];
+};
+
+static enum sch_turn_result runaway_turn(struct runaway_run *run, uint32_t self, cn_status *status)
+{
+    if (run->turns == RUNAWAY_TURNS) {
+        atomic_fetch_add_explicit(&run->done, 1, memory_order_release);
+        *status = CN_OK;
+        return SCH_DONE;
+    }
+    run->turns++;
+    run->background_turns += self;
+    run->since[self] = 0;
+    if (++run->since[1 - self] > run->longest_wait[1 - self]) run->longest_wait[1 - self] = run->since[1 - self];
+    return SCH_AGAIN;
+}
+
+static enum sch_turn_result runaway_foreground_turn(void *state, struct sch_wait_desc *, cn_status *status)
+{
+    return runaway_turn(state, 0, status);
+}
+
+static enum sch_turn_result runaway_background_turn(void *state, struct sch_wait_desc *, cn_status *status)
+{
+    return runaway_turn(state, 1, status);
+}
+
+/* Spawns one task per owner at N = 1, *sch set first, and waits for both to end; false when one did not. */
+static bool pass_pair_run(sch_turn_fn *const turns[2], const uint32_t tickets[2], const uint8_t classes[2], void *state,
+                          _Atomic uint32_t *done, struct sch **sch)
+{
+    struct sch_test test;
+    struct sch_owner *owners[2] = {nullptr};
+    struct sch_task *task = nullptr;
+    bool ended = sch_test_start(&test, 1) == CN_OK;
+    *sch = test.sch;
+    for (uint32_t i = 0; i < 2 && ended; i++)
+        ended = sch_owner_open(test.sch, tickets[i], nullptr, &owners[i]) == CN_OK &&
+                sch_task_spawn(test.sch, owners[i], classes[i], turns[i], state, &task) == CN_OK;
+    ended = ended && sch_test_wait_count(done, 2);
+    for (uint32_t i = 0; i < 2 && ended; i++) sch_owner_close(test.sch, owners[i]);
+    sch_test_stop(&test);
+    return ended;
+}
+
+CN_TEST(u_sch_pass_window)
+{
+    static struct sleeper_run sleeper;
+    static struct runaway_run runaway;
+    static sch_turn_fn *const sleeper_turns[2] = {sleeper_turn, drifting_turn};
+    static sch_turn_fn *const runaway_turns[2] = {runaway_foreground_turn, runaway_background_turn};
+    static const uint32_t sleeper_tickets[2] = {SCH_TICKETS_DEFAULT, SCH_TICKETS_MIN};
+    static const uint32_t runaway_tickets[2] = {SCH_TICKETS_MAX, SCH_TICKETS_MIN};
+    static const uint8_t sleeper_classes[2] = {SCH_CLASS_STATEMENT, SCH_CLASS_STATEMENT};
+    static const uint8_t runaway_classes[2] = {SCH_CLASS_STATEMENT, SCH_CLASS_BACKGROUND_JOB};
+    struct sch *sch = nullptr;
+    uint64_t (*measured_cost)(uint64_t, uint32_t) = sch_turn_cost;
+    sch_turn_cost = constant_turn_cost;
+    sleeper = (struct sleeper_run){0};
+    runaway = (struct runaway_run){0};
+    pass_turn_cost = 1ull << 36;
+    bool sleeper_ended =
+        pass_pair_run(sleeper_turns, sleeper_tickets, sleeper_classes, &sleeper, &sleeper.done, &sleeper.sch);
+    // A cost whose stride would overflow 64 bits, then a background lead that would pass the window in 10 picks.
+    pass_turn_cost = 1ull << 48;
+    bool runaway_ended = pass_pair_run(runaway_turns, runaway_tickets, runaway_classes, &runaway, &runaway.done, &sch);
+    sch_turn_cost = measured_cost;
+    // Invariant 4: each runnable owner gets a turn within owners x 8 turns.
+    CN_CHECK(sleeper_ended && sleeper.sleeper_ran && sleeper.turns_before_sleeper <= 2 * 8);
+    CN_CHECK(runaway_ended && runaway.longest_wait[0] <= 2 * 8 && runaway.longest_wait[1] <= 8);
+    // At 10 tickets against 1,000 the background owner gets its forced share and no more.
+    CN_CHECK(runaway.background_turns <= RUNAWAY_TURNS / 8 + 1);
 }
 
 /* A task marked urgent runs before the turns already queued; a turn of its owner's other task wakes it. */
@@ -404,13 +558,12 @@ CN_TEST(u_sch_cancel_full_queue)
     commit_cancel = 0;
     commit = (struct commit_wait){0};
     struct sch_owner *owner = nullptr;
-    _Atomic uint32_t pause = 0;
     CN_CHECK(sch_owner_open(test.sch, SCH_TICKETS_DEFAULT, &commit_cancel, &owner) == CN_OK);
     CN_CHECK(sch_task_spawn(test.sch, owner, SCH_CLASS_STATEMENT, commit_wait_turn, &commit, &task) == CN_OK);
     CN_CHECK(sch_test_wait_count(&commit.turns, 1));
     atomic_store_explicit(&commit_cancel, 1, memory_order_release);
     sch_wake(test.sch, &commit_cancel);
-    os_park(&pause, 0, 200);
+    sch_test_sleep(200);
     CN_CHECK(commit.turns == 2);
     sch_test_open(test.sch, &commit.acknowledged);
     CN_CHECK(sch_test_wait_count(&commit.turns, 3));
@@ -530,8 +683,7 @@ CN_TEST(u_sch_turn_watchdog)
     // A turn that waits 60 ms for a frame is not counted: the wait is not its own time.
     frame = (struct frame_wait){.sch = test.sch};
     CN_CHECK(sch_task_spawn(test.sch, request.owner, SCH_CLASS_STATEMENT, frame_wait_turn, &frame, &task) == CN_OK);
-    _Atomic uint32_t pause = 0;
-    os_park(&pause, 0, 60);
+    sch_test_sleep(60);
     atomic_store_explicit(&frame.frame, 1, memory_order_release);
     os_io_wake(0);
     CN_CHECK(sch_test_wait_count(&frame.done, 1));
@@ -658,8 +810,7 @@ CN_TEST(u_sch_polled_wait)
     CN_CHECK(sch_test_start(&test, 2) == CN_OK);
     CN_CHECK(sch_owner_open(test.sch, SCH_TICKETS_DEFAULT, nullptr, &owner) == CN_OK);
     CN_CHECK(sch_task_spawn(test.sch, owner, SCH_CLASS_STATEMENT, polled_turn, &run, &task) == CN_OK);
-    _Atomic uint32_t pause = 0;
-    os_park(&pause, 0, 20);
+    sch_test_sleep(20);
     uint64_t changed = os_now_monotonic_ns();
     atomic_store_explicit(&run.word, 1, memory_order_release);
     CN_CHECK(sch_test_wait_count(&run.done, 1));

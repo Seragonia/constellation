@@ -9,9 +9,14 @@ enum : uint32_t { SCH_REQUEST_DONE = 1u << 31, SCH_REQUEST_HANDOVER = 1 };
 
 /* True while the worker has handed the slab over and the host has not taken it yet. */
 bool sch_handoff_pending(const struct sch_handoff *slot);
-/* Host, once the request's task ended: closes the slot, so a later sch_handoff_host returns at once, and returns a slab
- * dropped while the host held it. */
+/* Host thread inside sch_request_run, whose cancel flag a provider error sets: runs provider on the handed-over slab
+ * and wakes the task; CN_ERR_CANCELLED when the slot was dropped or closed instead. */
+[[nodiscard]] cn_status sch_handoff_host(struct sch *sch, struct sch_handoff *slot, sch_handoff_fn *provider,
+                                         void *ctx);
+/* Host, once the request's task ended: closes the slot, so a later sch_handoff_host returns at once. */
 void sch_handoff_close(struct sch_handoff *slot);
+/* Test hook, reassigned only by unit tests: the cost in nanoseconds a turn charges to its owner's pass. */
+extern uint64_t (*sch_turn_cost)(uint64_t turn_ns, uint32_t io_requests);
 /* Counts the calling worker's open edits; host threads are not counted. */
 void sch_count_edit(struct sch *sch, int32_t delta);
 

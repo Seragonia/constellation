@@ -16,8 +16,9 @@ enum : uint32_t {
     SCH_PASS_SHIFT = 16,
 };
 
-/* Passes start just below the wrap, as Linux jiffies do, so every run crosses it; they are compared by difference. */
-enum : uint64_t { SCH_PASS_START = ~0ull << 32 };
+/* Passes start just below the wrap, as Linux jiffies do, so every run crosses it; they are compared by difference,
+ * which holds only while every stored pass stays at most SCH_PASS_WINDOW ahead of virtual time. */
+enum : uint64_t { SCH_PASS_START = ~0ull << 32, SCH_PASS_WINDOW = 1ull << 52 };
 
 struct sch_task {
     sch_turn_fn *turn;
@@ -41,7 +42,7 @@ struct sch_owner {
     struct sch_task *run_tail;
     struct sch_owner *next_runnable;
     _Atomic uint32_t tickets;
-    uint32_t task_count;
+    _Atomic uint32_t task_count; /* changed under run_lock; sch_owner_close parks on it */
 };
 static_assert(sizeof(struct sch_owner) == 48);
 
@@ -170,8 +171,9 @@ static void sch_make_runnable(struct sch *sch, struct sch_task *task)
     } else {
         struct sch_owner *owner = task->owner;
         if (owner->run_head == nullptr) {
-            // An owner that slept does not bank the passes it missed.
-            if (sch_pass_before(owner->pass, sch->virtual_time)) owner->pass = sch->virtual_time;
+            // An owner that slept does not bank the passes it missed. Unsigned, so a pass left behind by more than half
+            // the wrap, which a signed difference would read as ahead, is caught too.
+            if (owner->pass - sch->virtual_time > SCH_PASS_WINDOW) owner->pass = sch->virtual_time;
             owner->run_head = task;
             owner->next_runnable = sch->runnable;
             sch->runnable = owner;
@@ -276,15 +278,26 @@ static void sch_request_finish(struct sch_request *request, cn_status status)
     os_unpark_all(&request->host_word);
 }
 
+/* A turn's measured time plus 100 us per I/O request, so an I/O-heavy owner cannot crowd out a CPU-bound one. */
+static uint64_t sch_turn_cost_measured(uint64_t turn_ns, uint32_t io_requests)
+{
+    return turn_ns + (uint64_t)io_requests * SCH_IO_COST_NS;
+}
+
+uint64_t (*sch_turn_cost)(uint64_t turn_ns, uint32_t io_requests) = sch_turn_cost_measured;
+
 static void sch_turn_end(struct sch *sch, struct sch_task *task, enum sch_turn_result result, uint64_t start,
                          uint64_t end, const struct sch_worker *worker)
 {
     struct sch_owner *owner = task->owner;
-    // An I/O costs more than its wait shows, so an I/O-heavy owner cannot crowd out a CPU-bound one. Fixed point, so a
-    // short turn of a many-ticket owner still costs something.
-    uint64_t turn_cost = end - start + (uint64_t)worker->turn_io_requests * SCH_IO_COST_NS;
+    // Fixed point, so a short turn of a many-ticket owner still costs something; capped, so a stride fits the window.
+    uint64_t turn_cost = sch_turn_cost(end - start, worker->turn_io_requests);
+    if (turn_cost > SCH_PASS_WINDOW >> SCH_PASS_SHIFT) turn_cost = SCH_PASS_WINDOW >> SCH_PASS_SHIFT;
     uint64_t stride = (turn_cost << SCH_PASS_SHIFT) / atomic_load_explicit(&owner->tickets, memory_order_relaxed);
     owner->pass += stride == 0 ? 1 : stride;
+    // Forced background picks run an owner ahead of virtual time without bound; its lead stops at the window.
+    if (sch_pass_before(sch->virtual_time + SCH_PASS_WINDOW, owner->pass))
+        owner->pass = sch->virtual_time + SCH_PASS_WINDOW;
     if (end - start - worker->turn_parked_ns > SCH_OVERRUN_NS) sch->overruns[task->task_class]++;
     switch (result) {
     case SCH_AGAIN:
@@ -300,8 +313,10 @@ static void sch_turn_end(struct sch *sch, struct sch_task *task, enum sch_turn_r
         sch_park(sch, task, end);
         break;
     case SCH_DONE:
+        // Booked before the request is told, and under run_lock, so the owner sch_owner_close frees outlives the wake.
+        if (atomic_fetch_sub_explicit(&owner->task_count, 1, memory_order_release) == 1)
+            os_unpark_all(&owner->task_count);
         if (task->request != nullptr) sch_request_finish(task->request, task->status);
-        owner->task_count--;
         mem_pool_put(&sch->task_pool, task);
         break;
     default: CN_ASSERT(false);
@@ -452,8 +467,13 @@ cn_status sch_owner_open(struct sch *sch, uint32_t tickets, _Atomic uint32_t *ca
 void sch_owner_close(struct sch *sch, struct sch_owner *owner)
 {
     if (owner == nullptr) return;
+    // A task may report its end from inside its last turn, so the owner goes only once that turn is booked.
+    uint32_t tasks = 0;
+    while ((tasks = atomic_load_explicit(&owner->task_count, memory_order_acquire)) != 0) {
+        CN_ASSERT(os_thread_slot() == OS_THREAD_HOST);
+        os_park(&owner->task_count, tasks, SCH_TIMEOUT_NONE);
+    }
     os_mutex_lock(&sch->run_lock);
-    CN_ASSERT(owner->task_count == 0);
     mem_pool_put(&sch->owner_pool, owner);
     os_mutex_unlock(&sch->run_lock);
 }
@@ -478,7 +498,7 @@ static struct sch_task *sch_task_add(struct sch *sch, struct sch_owner *owner, u
     if (task != nullptr) {
         *task = (struct sch_task){
             .turn = turn, .state = state, .owner = owner, .request = request, .task_class = task_class};
-        owner->task_count++;
+        atomic_fetch_add_explicit(&owner->task_count, 1, memory_order_relaxed);
         sch_make_runnable(sch, task);
     }
     os_mutex_unlock(&sch->run_lock);

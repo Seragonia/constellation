@@ -31,9 +31,28 @@ static void rank_checker_turn(sch_turn_fn *turn, void *state, struct sch **sch)
     *sch = test.sch;
     if (sch_owner_open(test.sch, SCH_TICKETS_DEFAULT, nullptr, &owner) == CN_OK &&
         sch_task_spawn(test.sch, owner, SCH_CLASS_STATEMENT, turn, state, &task) == CN_OK) {
-        _Atomic uint32_t never = 0;
-        os_park(&never, 0, 10000);
+        sch_test_sleep(10000);
     }
+}
+
+static enum sch_turn_result parked_turn(void *state, struct sch_wait_desc *wait, cn_status *)
+{
+    sch_wait_arm(wait, state, 0);
+    return SCH_WAIT;
+}
+
+/* An owner whose one task stays parked, so closing it parks the host. */
+static struct sch_owner *rank_checker_parked_owner(struct sch **sch)
+{
+    static _Atomic uint32_t never;
+    struct sch_test test;
+    struct sch_owner *owner = nullptr;
+    struct sch_task *task = nullptr;
+    if (sch_test_start(&test, 1) != CN_OK || sch_owner_open(test.sch, SCH_TICKETS_DEFAULT, nullptr, &owner) != CN_OK ||
+        sch_task_spawn(test.sch, owner, SCH_CLASS_STATEMENT, parked_turn, &never, &task) != CN_OK)
+        return nullptr;
+    *sch = test.sch;
+    return owner;
 }
 
 static void rank_checker_child(const char *mode)
@@ -48,8 +67,10 @@ static void rank_checker_child(const char *mode)
         sch_latch_shared(&path, OS_RANK_TREE_LATCH);
         (void)sch_edit_begin(nullptr, &gate, &wait); // traps
     } else if (strcmp(mode, "park_latched") == 0) {
+        struct sch *sch = nullptr;
+        struct sch_owner *owner = rank_checker_parked_owner(&sch);
         sch_latch_shared(&path, OS_RANK_TREE_LATCH);
-        (void)sch_handoff_host(nullptr, &(struct sch_handoff){0}, nullptr, nullptr); // traps in its park
+        if (owner != nullptr) sch_owner_close(sch, owner); // traps in its park
     } else if (strcmp(mode, "turn_latched") == 0) {
         struct sch *sch = nullptr;
         rank_checker_turn(latched_turn, &path, &sch);

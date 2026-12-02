@@ -1,5 +1,6 @@
 /* A worker task and host threads in sch_request_run pass one slab back and forth: a stream, cancels around a
  * handover, a provider error, polls between handovers, a slot dropped while the host holds it, and several hosts. */
+#include "sch_internal.h"
 #include "sch_test.h"
 
 static const uint8_t from_host[5] = {'g', 'r', 'a', 'p', 'h'};
@@ -33,6 +34,7 @@ struct handoff_run {
     bool ended_in_provider;
     _Atomic uint32_t cancel;
     _Atomic uint32_t never;
+    _Atomic uint32_t handed;
     _Atomic uint32_t ended;
 };
 
@@ -105,17 +107,16 @@ static enum sch_turn_result cancelled_turn(void *state, struct sch_wait_desc *wa
 static cn_status cancel_provider(void *ctx, uint8_t *, uint32_t *len)
 {
     struct handoff_run *run = ctx;
-    _Atomic uint32_t pause = 0;
     run->provider_calls++;
     *len = 5;
     if (run->mode == HANDOFF_FAILING || run->mode == HANDOFF_STUBBORN) return CN_ERR_IO;
     if (run->mode == HANDOFF_DURING) {
         atomic_store_explicit(&run->cancel, 1, memory_order_release);
         sch_wake(run->sch, &run->cancel);
-        os_park(&pause, 0, 30);
+        sch_test_sleep(30);
         run->ended_in_provider = atomic_load_explicit(&run->ended, memory_order_acquire) != 0;
     }
-    if (run->mode == HANDOFF_ENDLESS) os_park(&pause, 0, 1);
+    if (run->mode == HANDOFF_ENDLESS) sch_test_sleep(1);
     return CN_OK;
 }
 
@@ -151,6 +152,32 @@ static cn_status no_provider(void *, uint8_t *, uint32_t *)
     return CN_ERR_INTERNAL;
 }
 
+/* Hands the slab over once, then ends when woken, noting the word it woke to. */
+static enum sch_turn_result dropped_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
+{
+    struct handoff_run *run = state;
+    if (run->phase++ == 0) {
+        *status = sch_handoff(&run->slot, SCH_HANDOFF_FROM_HOST, wait);
+        run->handed_word = wait->value;
+        atomic_store_explicit(&run->handed, 1, memory_order_release);
+        return SCH_WAIT;
+    }
+    run->resumed_word = atomic_load_explicit(&run->slot.word, memory_order_acquire);
+    *status = sch_cancelled(run->owner) ? CN_ERR_CANCELLED : CN_OK;
+    atomic_store_explicit(&run->ended, 1, memory_order_release);
+    return SCH_DONE;
+}
+
+// cppcheck-suppress constParameterCallback ; sch_handoff_fn fixes the signature
+static cn_status dropping_provider(void *ctx, uint8_t *, uint32_t *len)
+{
+    struct handoff_run *run = ctx;
+    run->provider_calls++;
+    sch_handoff_deinit(run->sch, &run->slot);
+    *len = 5;
+    return CN_OK;
+}
+
 CN_TEST(u_sch_handoff)
 {
     static struct handoff_run run;
@@ -163,18 +190,49 @@ CN_TEST(u_sch_handoff)
     CN_CHECK(run.received && run.matched && run.provider_calls == 2);
     // The account holds one slab, which the slot has until deinit.
     CN_CHECK(sch_handoff_init(test.runtime, account, &spare) == CN_ERR_NO_GRANT);
-    sch_handoff_deinit(&spare);
-    sch_handoff_deinit(&run.slot);
+    sch_handoff_deinit(test.sch, &spare);
+    sch_handoff_deinit(test.sch, &run.slot);
 
     // A slot deinitialised while handed over keeps its slab until the host takes it, which then returns it.
     struct sch_wait_desc wait = {0};
     CN_CHECK(sch_handoff_init(test.runtime, account, &spare) == CN_OK);
     CN_CHECK(sch_handoff(&spare, SCH_HANDOFF_FROM_HOST, &wait) == CN_WAIT && wait.ignores_cancel);
-    sch_handoff_deinit(&spare);
+    sch_handoff_deinit(test.sch, &spare);
     CN_CHECK(spare.slab.ptr != nullptr);
     CN_CHECK(sch_handoff_host(test.sch, &spare, no_provider, nullptr) == CN_ERR_CANCELLED);
     CN_CHECK(sch_handoff_init(test.runtime, account, &spare) == CN_OK);
-    sch_handoff_deinit(&spare);
+    sch_handoff_deinit(test.sch, &spare);
+
+    // A slot dropped while its task is parked on it, before the host took the slab, wakes the task.
+    struct sch_task *task = nullptr;
+    run = (struct handoff_run){.sch = test.sch};
+    CN_CHECK(sch_handoff_init(test.runtime, account, &run.slot) == CN_OK);
+    CN_CHECK(sch_owner_open(test.sch, SCH_TICKETS_DEFAULT, &run.cancel, &run.owner) == CN_OK);
+    CN_CHECK(sch_task_spawn(test.sch, run.owner, SCH_CLASS_STATEMENT, dropped_turn, &run, &task) == CN_OK);
+    CN_CHECK(sch_test_wait_count(&run.handed, 1));
+    sch_test_sleep(20);
+    sch_handoff_deinit(test.sch, &run.slot);
+    CN_CHECK(sch_test_wait_count(&run.ended, 1) && run.resumed_word != run.handed_word);
+    sch_owner_close(test.sch, run.owner);
+    CN_CHECK(sch_handoff_host(test.sch, &run.slot, no_provider, nullptr) == CN_ERR_CANCELLED);
+    CN_CHECK(sch_handoff_init(test.runtime, account, &spare) == CN_OK);
+    sch_handoff_deinit(test.sch, &spare);
+
+    // Dropped while the host's provider runs: the task wakes cancelled, and the host returns the slab afterwards.
+    run = (struct handoff_run){.sch = test.sch};
+    CN_CHECK(sch_handoff_init(test.runtime, account, &run.slot) == CN_OK);
+    CN_CHECK(sch_owner_open(test.sch, SCH_TICKETS_DEFAULT, &run.cancel, &run.owner) == CN_OK);
+    struct sch_request request = {.turn = dropped_turn,
+                                  .state = &run,
+                                  .owner = run.owner,
+                                  .handoff = &run.slot,
+                                  .provider = dropping_provider,
+                                  .provider_ctx = &run};
+    CN_CHECK(sch_request_run(test.sch, &request, 0, nullptr, nullptr) == CN_ERR_CANCELLED);
+    CN_CHECK(run.provider_calls == 1 && run.ended == 1 && run.resumed_word != run.handed_word);
+    sch_owner_close(test.sch, run.owner);
+    CN_CHECK(sch_handoff_init(test.runtime, account, &spare) == CN_OK);
+    sch_handoff_deinit(test.sch, &spare);
     mem_account_close(test.runtime, account);
     sch_test_stop(&test);
 }
@@ -190,32 +248,32 @@ CN_TEST(u_sch_handoff_cancel)
     // Ended before any handover: the slot is closed, so a host that still waits on it returns.
     CN_CHECK(handoff_case(&test, account, HANDOFF_EARLY, &run) == CN_ERR_CANCELLED && run.provider_calls == 0);
     CN_CHECK(sch_handoff_host(test.sch, &run.slot, cancel_provider, &run) == CN_ERR_CANCELLED);
-    sch_handoff_deinit(&run.slot);
+    sch_handoff_deinit(test.sch, &run.slot);
 
     // Cancelled by the host's poll after the last handover.
     CN_CHECK(handoff_case(&test, account, HANDOFF_LATE, &run) == CN_ERR_CANCELLED && run.provider_calls == 1);
-    sch_handoff_deinit(&run.slot);
+    sch_handoff_deinit(test.sch, &run.slot);
 
     // A cancel while the host holds the slab ends the task only once the slab is back.
     CN_CHECK(handoff_case(&test, account, HANDOFF_DURING, &run) == CN_ERR_CANCELLED && run.provider_calls == 1);
     CN_CHECK(!run.ended_in_provider && run.resumed_word != run.handed_word);
     CN_CHECK(sch_handoff_host(test.sch, &run.slot, cancel_provider, &run) == CN_ERR_CANCELLED);
-    sch_handoff_deinit(&run.slot);
+    sch_handoff_deinit(test.sch, &run.slot);
 
     // Polls keep their period while handovers are always pending.
     CN_CHECK(handoff_case(&test, account, HANDOFF_ENDLESS, &run) == CN_ERR_CANCELLED);
     CN_CHECK(run.polls >= 3 && run.provider_calls < ENDLESS_HANDOVERS);
-    sch_handoff_deinit(&run.slot);
+    sch_handoff_deinit(test.sch, &run.slot);
 
     // After a provider error the task wakes already cancelled, with no bytes: never a short stream.
     for (uint32_t i = 0; i < 200; i++) {
         CN_CHECK(handoff_case(&test, account, HANDOFF_FAILING, &run) == CN_ERR_IO);
         CN_CHECK(run.phase == 1 && run.ended == 1 && run.resumed_len == 0);
-        sch_handoff_deinit(&run.slot);
+        sch_handoff_deinit(test.sch, &run.slot);
     }
     CN_CHECK(handoff_case(&test, account, HANDOFF_STUBBORN, &run) == CN_ERR_IO);
     CN_CHECK(run.provider_calls == 1 && run.phase == 4 && run.bytes_after_error == 0);
-    sch_handoff_deinit(&run.slot);
+    sch_handoff_deinit(test.sch, &run.slot);
     mem_account_close(test.runtime, account);
     sch_test_stop(&test);
 }
@@ -270,13 +328,13 @@ static enum sch_turn_result host_turn(void *state, struct sch_wait_desc *wait, c
         conn->anomalies += conn->failed && (!cancelled || conn->slot.len != 0);
     }
     if (cancelled) {
-        if (conn->drop_mode == 1 && !conn->dropped) sch_handoff_deinit(&conn->slot);
+        if (conn->drop_mode == 1 && !conn->dropped) sch_handoff_deinit(conn->sch, &conn->slot);
         conn->dropped |= conn->drop_mode == 1;
         *status = CN_ERR_CANCELLED;
         return SCH_DONE;
     }
     if (conn->dropped || conn->handovers_left == 0) {
-        if (conn->drop_mode == 2 && !conn->dropped) sch_handoff_deinit(&conn->slot);
+        if (conn->drop_mode == 2 && !conn->dropped) sch_handoff_deinit(conn->sch, &conn->slot);
         conn->dropped |= conn->drop_mode == 2;
         *status = CN_OK;
         return SCH_DONE;
@@ -295,8 +353,7 @@ static cn_status host_provider(void *ctx, uint8_t *slab, uint32_t *len)
     conn->anomalies += conn->failed;
     uint32_t call = conn->provider_calls++;
     if ((host_random(&conn->seed) & 7) == 0) {
-        _Atomic uint32_t pause = 0;
-        os_park(&pause, 0, 1);
+        sch_test_sleep(1);
     }
     memset(slab, (int)call, 16);
     *len = 16;
@@ -342,7 +399,7 @@ static void host_request(struct host_conn *conn)
     if (!conn->dropped)
         conn->anomalies += sch_handoff_host(conn->sch, &conn->slot, host_provider, conn) != CN_ERR_CANCELLED;
     sch_owner_close(conn->sch, conn->owner);
-    sch_handoff_deinit(&conn->slot);
+    sch_handoff_deinit(conn->sch, &conn->slot);
     conn->requests++;
 }
 
@@ -363,8 +420,7 @@ static DWORD WINAPI canceller_main(void *arg)
             atomic_store_explicit(&conn->cancel, 1, memory_order_release);
             sch_wake(sch, &conn->cancel);
         }
-        _Atomic uint32_t pause = 0;
-        os_park(&pause, 0, 1 + host_random(&seed) % 3);
+        sch_test_sleep(1 + host_random(&seed) % 3);
     }
     return 0;
 }
@@ -387,8 +443,7 @@ static bool hosts_run(struct sch_test *test, bool random, uint32_t run_ms)
         threads[started] = CreateThread(nullptr, 1 << 20, canceller_main, test->sch, 0, nullptr);
         started += threads[started] != nullptr;
     }
-    _Atomic uint32_t pause = 0;
-    os_park(&pause, 0, run_ms);
+    sch_test_sleep(run_ms);
     atomic_store_explicit(&hosts.stop, 1, memory_order_release);
     bool finished = WaitForMultipleObjects(started, threads, TRUE, 20000) == WAIT_OBJECT_0;
     for (uint32_t i = 0; i < started; i++) CloseHandle(threads[i]);
