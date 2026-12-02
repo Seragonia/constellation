@@ -41,7 +41,7 @@ function(cn_unit_tests module)
 endfunction()
 
 # One library per module directory under src/, added once the module exists.
-set(CN_MODULES third_party base os os_sim mem sch buf fmt sm bt tmp sort pc val lob log txn ckpt store exec plan opt lang alg fts vec ld io api cli)
+set(CN_MODULES third_party base os os_sim mem sch buf fmt sm bt tmp sort pc val lob log txn store ckpt exec plan opt lang alg fts vec ld io api cli)
 foreach(m IN LISTS CN_MODULES)
   if(EXISTS ${CMAKE_SOURCE_DIR}/src/${m}/CMakeLists.txt)
     add_subdirectory(src/${m})
@@ -78,3 +78,6 @@ endif()
 if(EXISTS ${CMAKE_SOURCE_DIR}/tests/harness/adapters/CMakeLists.txt)
   add_subdirectory(tests/harness/adapters)
 endif()
+
+# Java and Python bindings, built when a JDK or Python 3.11 is found.
+add_subdirectory(bindings)
