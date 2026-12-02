@@ -1,0 +1,52 @@
+/* os_sim schedules: tasks taking and freeing extents while trunks spill and load under them, and a stream beside. */
+#include "os_sim.h"
+#include "tmp_test.h"
+
+enum : uint32_t { SCHED_SEEDS = 40, SCHED_TASKS = 3, SCHED_HELD = 700 };
+
+struct sched_run {
+    struct tmp_test test;
+    _Atomic uint8_t owner[4096];
+};
+
+static void sched_body(void *arg, uint32_t index, int *failed)
+{
+    struct sched_run *run = arg;
+    static uint64_t held[SCHED_TASKS][SCHED_HELD];
+    uint64_t rng = index + 1;
+    if (index == SCHED_TASKS - 1) {
+        static uint8_t bytes[TMP_EXTENT_BYTES];
+        struct tmp_stream stream;
+        CN_CHECK(tmp_stream_create(&run->test.ctx, TMP_FORWARD, &stream) == CN_OK);
+        CN_CHECK(tmp_test_append(&stream, 9, 10ull * TMP_PAYLOAD_BYTES, TMP_PAYLOAD_BYTES, bytes) == CN_OK);
+        CN_CHECK(tmp_stream_seal(&stream) == CN_OK && tmp_test_read_all(&stream, 9, TMP_EXTENT_BYTES, bytes));
+        tmp_stream_drop(&stream);
+        return;
+    }
+    for (uint32_t round = 0; round < 3; round++) {
+        uint32_t count = TMP_RAM_IDS / 2 + (uint32_t)(tmp_test_next(&rng) % (SCHED_HELD - TMP_RAM_IDS / 2));
+        for (uint32_t i = 0; i < count; i++) {
+            uint64_t *extent = &held[index][i];
+            uint8_t none = 0;
+            CN_CHECK(tmp_extent_take(run->test.space, &run->test.error, extent) == CN_OK && *extent < 4096);
+            CN_CHECK(atomic_compare_exchange_strong(&run->owner[*extent], &none, 1));
+        }
+        for (uint32_t i = 0; i < count; i++) {
+            atomic_store(&run->owner[held[index][i]], 0);
+            tmp_extent_give(run->test.space, held[index][i]);
+        }
+    }
+}
+
+CN_TEST(u_tmp_trunk_schedules)
+{
+    static struct sched_run run;
+    for (uint64_t seed = 1; seed <= SCHED_SEEDS; seed++) {
+        os_sim_reset(seed);
+        memset(&run, 0, sizeof(run));
+        CN_CHECK(tmp_test_start(&run.test, 2, 0) == CN_OK);
+        CN_CHECK(buf_test_run(&run.test.base, SCHED_TASKS, sched_body, &run));
+        CN_CHECK(tmp_test_balanced(&run.test, 0) && run.test.space->trunk_seq > 0);
+        tmp_test_stop(&run.test);
+    }
+}

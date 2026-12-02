@@ -1,0 +1,92 @@
+/* Layer 5: the temp file's extents, byte streams over them and pages for paged state. Engine workers holding no latch
+ * and at most 8 pins, since every call may wait for I/O; one task at a time per stream or reader. */
+#ifndef CN_TMP_H
+#define CN_TMP_H
+
+#include "base.h"
+#include "buf.h"
+
+enum : uint32_t {
+    TMP_EXTENT_BYTES = 65536,
+    TMP_EXTENT_PAGES = TMP_EXTENT_BYTES / FMT_PAGE_SIZE,
+    TMP_ROOT_ENTRIES = 8,
+};
+
+enum tmp_mode : uint8_t { TMP_REWINDABLE, TMP_FORWARD };
+
+struct tmp_stats {
+    uint64_t extents_used; /* handed out, or lost to a failed trunk transfer */
+    uint64_t extents_peak;
+    uint64_t extents_free;
+    uint64_t file_extents;
+};
+
+/* One slab holding one extent of a stream. */
+struct tmp_window {
+    mem_slab slab;
+    uint64_t ordinal;
+    uint64_t next;
+};
+
+/* Plain data the caller owns; only tmp_ calls change it. */
+struct tmp_stream {
+    struct run_ctx ctx;
+    mem_slab tail;
+    struct tmp_window cache;
+    uint64_t id;
+    uint64_t length;
+    uint64_t released;
+    uint64_t completed;
+    uint64_t tail_extent;
+    uint64_t root[TMP_ROOT_ENTRIES];
+    cn_status status;
+    uint8_t mode;
+    uint8_t height;
+    bool sealed;
+};
+
+struct tmp_reader {
+    struct tmp_stream *stream;
+    struct tmp_window window;
+    uint64_t pos;
+};
+
+/* file is open for direct reads and writes; it is attached to pool here and the space takes one slab of account.
+ * temp_max_bytes 0 is the largest file. CN_ERR_SECTOR_SIZE for a sector above FMT_PAGE_SIZE, CN_ERR_BUSY when the
+ * pool has no slot left. */
+[[nodiscard]] cn_status tmp_space_open(mem_runtime *runtime, mem_account account, struct sch *sch, buf_pool *pool,
+                                       os_file *file, uint64_t temp_max_bytes, struct tmp_space **out);
+/* After every stream was dropped and every page freed; detaches the file, which the caller then closes. */
+void tmp_space_close(struct tmp_space *space);
+/* The pool slot of the temp file, where temp pages are fixed. */
+uint8_t tmp_space_slot(const struct tmp_space *space);
+void tmp_space_stats(struct tmp_space *space, struct tmp_stats *out);
+
+/* Errors of every stream call: CN_ERR_TEMP_FULL, CN_ERR_CORRUPT_TEMP, the I/O errors, CN_ERR_NO_FRAME, and slab errors
+ * of mem_slab_get. Once a write failed, every later call returns that error. Release with tmp_stream_drop. */
+[[nodiscard]] cn_status tmp_stream_create(struct run_ctx *ctx, enum tmp_mode mode, struct tmp_stream *stream);
+/* Buffered in one slab of the stream's account from the first byte to the seal. */
+[[nodiscard]] cn_status tmp_stream_append(struct tmp_stream *stream, cn_slice bytes);
+[[nodiscard]] cn_status tmp_stream_seal(struct tmp_stream *stream);
+/* The reader starts at the oldest readable byte and holds one slab until tmp_reader_close. */
+[[nodiscard]] cn_status tmp_reader_open(struct tmp_stream *stream, struct tmp_reader *reader);
+void tmp_reader_close(struct tmp_reader *reader);
+/* Reads min(cap, bytes left); CN_EOF with *n 0 only at the end of a sealed stream. In TMP_FORWARD mode it frees each
+ * extent it has passed. */
+[[nodiscard]] cn_status tmp_stream_read(struct tmp_reader *reader, uint8_t *dst, uint32_t cap, uint32_t *n);
+/* Reads min(cap, length - offset) for an offset in [retained, length]; the first call that reaches the disk takes one
+ * slab, held until the drop. */
+[[nodiscard]] cn_status tmp_stream_read_at(struct tmp_stream *stream, uint64_t offset, uint8_t *dst, uint32_t cap,
+                                           uint32_t *n);
+/* TMP_FORWARD only: frees the written extents that end at or below offset. */
+void tmp_stream_release_below(struct tmp_stream *stream, uint64_t offset);
+[[nodiscard]] cn_status tmp_stream_rewind(struct tmp_reader *reader);
+/* Frees every extent it still owns and its slabs, once its readers are closed; safe on a zeroed stream. */
+void tmp_stream_drop(struct tmp_stream *stream);
+
+/* n is 1 to TMP_EXTENT_PAGES: pages [first, first + n) of one extent of the temp file, for buf_new at
+ * tmp_space_slot. tmp_pages_free takes back the same first and n, with none of them fixed. */
+[[nodiscard]] cn_status tmp_pages_alloc(struct run_ctx *ctx, uint32_t n, uint64_t *first);
+void tmp_pages_free(struct run_ctx *ctx, uint64_t first, uint32_t n);
+
+#endif
