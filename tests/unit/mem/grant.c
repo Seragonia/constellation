@@ -491,3 +491,54 @@ CN_TEST(u_mem_grant_shrink)
     CN_CHECK(mem_test_invariants(runtime));
     mem_runtime_deinit(runtime);
 }
+
+/* Each open database holds its share of the commit and checkpoint reserves: the first in the floors, each later one
+ * taken all or nothing and given back at its close. */
+CN_TEST(u_mem_reserve_db)
+{
+    // The minimum arena holds one database's share and not a second.
+    mem_runtime *runtime = mem_test_runtime(0);
+    CN_CHECK(runtime != nullptr);
+    uint32_t free_slabs = mem_test_free(runtime);
+    CN_CHECK(mem_reserve_db_add(runtime) == CN_OK && mem_test_free(runtime) == free_slabs);
+    CN_CHECK(mem_reserve_db_add(runtime) == CN_ERR_MEMORY_LIMIT);
+    CN_CHECK(mem_test_granted(runtime, MEM_ACC_RES_COMMIT) == MEM_DB_RES_COMMIT_SLABS &&
+             mem_test_granted(runtime, MEM_ACC_RES_CKPT) == MEM_DB_RES_CKPT_SLABS);
+    mem_reserve_db_remove(runtime);
+    CN_CHECK(mem_test_free(runtime) == free_slabs && mem_test_invariants(runtime));
+    mem_runtime_deinit(runtime);
+
+    // With room, two databases hold two shares, and each slab of them can be taken.
+    runtime = mem_test_runtime(20);
+    CN_CHECK(runtime != nullptr);
+    free_slabs = mem_test_free(runtime);
+    CN_CHECK(mem_reserve_db_add(runtime) == CN_OK && mem_reserve_db_add(runtime) == CN_OK);
+    enum : uint32_t { COMMIT = 2 * MEM_DB_RES_COMMIT_SLABS, ALL = COMMIT + 2 * MEM_DB_RES_CKPT_SLABS };
+    mem_slab slabs[ALL], extra = {0};
+    uint32_t got = 0;
+    while (got < ALL &&
+           mem_slab_get(runtime, got < COMMIT ? MEM_ACC_RES_COMMIT : MEM_ACC_RES_CKPT, &slabs[got]) == CN_OK)
+        got++;
+    CN_CHECK(got == ALL && mem_slab_get(runtime, MEM_ACC_RES_CKPT, &extra) == CN_ERR_NO_GRANT);
+    while (got > 0) {
+        got--;
+        mem_slab_put(runtime, got < COMMIT ? MEM_ACC_RES_COMMIT : MEM_ACC_RES_CKPT, slabs[got]);
+    }
+    mem_reserve_db_remove(runtime);
+    CN_CHECK(mem_test_free(runtime) == free_slabs);
+
+    // No second share is taken while an admission waits.
+    uint32_t available = mem_admit_preview(runtime, 1, UINT32_MAX);
+    struct mem_admission filler_queue = {0}, queue = {0};
+    mem_account filler = 0, waiter = 0;
+    CN_CHECK(mem_admit(runtime, available, available, 0, &filler_queue, &filler) == CN_OK);
+    CN_CHECK(mem_admit(runtime, 1, 1, 0, &queue, &waiter) == CN_WAIT);
+    CN_CHECK(mem_reserve_db_add(runtime) == CN_ERR_NO_GRANT);
+    mem_admit_cancel(runtime, &queue);
+    mem_account_close(runtime, filler);
+    CN_CHECK(mem_reserve_db_add(runtime) == CN_OK);
+    mem_reserve_db_remove(runtime);
+    mem_reserve_db_remove(runtime);
+    CN_CHECK(mem_test_free(runtime) == free_slabs && mem_test_invariants(runtime));
+    mem_runtime_deinit(runtime);
+}

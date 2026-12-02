@@ -120,6 +120,41 @@ cn_status mem_account_open(mem_runtime *runtime, uint32_t min_slabs, uint32_t wa
     return status;
 }
 
+/* The first share is part of the floors, granted at init, so only the databases after it grow the reserves. */
+cn_status mem_reserve_db_add(mem_runtime *runtime)
+{
+    os_mutex_lock(&runtime->budget_lock);
+    cn_status status = CN_OK;
+    if (runtime->db_shares != 0)
+        status = mem_anyone_waits(runtime)                                                       ? CN_ERR_NO_GRANT
+                 : mem_grow_available(runtime) < MEM_DB_RES_COMMIT_SLABS + MEM_DB_RES_CKPT_SLABS ? CN_ERR_MEMORY_LIMIT
+                                                                                                 : CN_OK;
+    if (status == CN_OK && runtime->db_shares != 0) {
+        mem_grant_change(runtime, &runtime->accounts[MEM_ACC_RES_COMMIT], MEM_DB_RES_COMMIT_SLABS, 0);
+        mem_grant_change(runtime, &runtime->accounts[MEM_ACC_RES_CKPT], MEM_DB_RES_CKPT_SLABS, 0);
+    }
+    if (status == CN_OK) runtime->db_shares++;
+    os_mutex_unlock(&runtime->budget_lock);
+    return status;
+}
+
+void mem_reserve_db_remove(mem_runtime *runtime)
+{
+    static const uint32_t share[] = {[MEM_ACC_RES_COMMIT] = MEM_DB_RES_COMMIT_SLABS,
+                                     [MEM_ACC_RES_CKPT] = MEM_DB_RES_CKPT_SLABS};
+    os_mutex_lock(&runtime->budget_lock);
+    CN_ASSERT(runtime->db_shares != 0);
+    bool shrunk = runtime->db_shares > 1;
+    for (mem_account id = MEM_ACC_RES_COMMIT; id <= MEM_ACC_RES_CKPT; id++) {
+        struct mem_account_entry *entry = &runtime->accounts[id];
+        uint64_t word = atomic_load_explicit(&entry->grant_used, memory_order_relaxed);
+        CN_ASSERT(mem_word_granted(word) - mem_word_used(word) >= share[id]);
+        if (shrunk) mem_grant_change(runtime, entry, 0, share[id]);
+    }
+    runtime->db_shares--;
+    mem_unlock_and_wake(runtime, shrunk && mem_queue_bump(runtime));
+}
+
 void mem_account_close(mem_runtime *runtime, mem_account account)
 {
     CN_ASSERT(account >= MEM_ACC_FIRST_DYNAMIC);

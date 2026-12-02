@@ -87,6 +87,7 @@ struct mem_runtime {
     uint32_t shrink_outstanding;
     uint32_t waiting;
     uint32_t account_high;
+    uint32_t db_shares; /* databases holding their share of the commit and checkpoint reserves */
     mem_account closed_head;
 };
 

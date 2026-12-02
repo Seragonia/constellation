@@ -94,6 +94,15 @@ struct mem_stats {
 /* Single owner, after every worker stopped. */
 void mem_runtime_deinit(mem_runtime *runtime);
 
+/* One open database's share of MEM_ACC_RES_COMMIT and MEM_ACC_RES_CKPT, taken at its open: the first is granted at
+ * init with the floors, and each later one grows both accounts, all or nothing and never waiting: CN_ERR_NO_GRANT
+ * while an admission waits, CN_ERR_MEMORY_LIMIT when the free slabs above the admission and background floors cannot
+ * hold it. */
+enum : uint32_t { MEM_DB_RES_COMMIT_SLABS = 3, MEM_DB_RES_CKPT_SLABS = 2 };
+[[nodiscard]] cn_status mem_reserve_db_add(mem_runtime *runtime);
+/* Gives one database's share back at its close; traps when slabs of it are still in use. */
+void mem_reserve_db_remove(mem_runtime *runtime);
+
 /* Never waits: CN_ERR_NO_GRANT while an admission waits, CN_ERR_MEMORY_LIMIT below min, CN_ERR_BUSY when the
  * account table is full. */
 [[nodiscard]] cn_status mem_account_open(mem_runtime *runtime, uint32_t min_slabs, uint32_t want_slabs,
