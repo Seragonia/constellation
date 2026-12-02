@@ -69,11 +69,12 @@ uint64_t fmt_log_record_size(uint8_t type, uint64_t key_len, uint64_t val_len)
     case FMT_REC_ADD: break;
     default: return 0;
     }
-    if (!key_len_valid(key_len) || val_len > FMT_BATCH_PAYLOAD_MAX) return 0;
+    // A PUT carries one whole value encoding, at least its tag byte.
+    if (!key_len_valid(key_len) || (type == FMT_REC_PUT && (val_len == 0 || val_len > FMT_BATCH_PAYLOAD_MAX))) return 0;
     uint64_t size = 1 + base_leb128_size(key_len) + key_len;
     if (type == FMT_REC_PUT) size += base_leb128_size(val_len) + val_len;
     if (type == FMT_REC_ADD) size += sizeof(int64_t);
-    return size;
+    return size <= FMT_BATCH_PAYLOAD_MAX ? size : 0;
 }
 
 uint32_t fmt_batch_blocks_max(uint32_t log_blocks)
@@ -115,8 +116,8 @@ bool fmt_log_record_encode(const struct fmt_log_record *record, base_wcursor *ou
     case FMT_REC_END: break;
     case FMT_REC_TXN_BEGIN: ok = ok && base_wr_u64le(&cur, record->txn_id) && base_wr_u64le(&cur, record->nonce); break;
     case FMT_REC_PUT:
-        ok = ok && record->value_len <= FMT_BATCH_PAYLOAD_MAX && key_encode(record->key, &cur) &&
-             base_wr_leb128(&cur, record->value_len);
+        ok = ok && fmt_log_record_size(FMT_REC_PUT, record->key.len, record->value_len) != 0 &&
+             key_encode(record->key, &cur) && base_wr_leb128(&cur, record->value_len);
         break;
     case FMT_REC_DEL: ok = ok && key_encode(record->key, &cur); break;
     case FMT_REC_SEQ:
@@ -144,7 +145,7 @@ bool fmt_log_record_decode(base_cursor *input, struct fmt_log_record *out)
     case FMT_REC_TXN_BEGIN: ok = ok && base_rd_u64le(&cur, &out->txn_id) && base_rd_u64le(&cur, &out->nonce); break;
     case FMT_REC_PUT:
         ok = ok && key_decode(&cur, &out->key) && base_rd_leb128(&cur, &out->value_len) &&
-             out->value_len <= FMT_BATCH_PAYLOAD_MAX;
+             fmt_log_record_size(FMT_REC_PUT, out->key.len, out->value_len) != 0;
         break;
     case FMT_REC_DEL: ok = ok && key_decode(&cur, &out->key); break;
     case FMT_REC_SEQ:

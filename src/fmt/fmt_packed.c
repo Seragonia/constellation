@@ -250,8 +250,6 @@ static bool vector_read(base_cursor *cur, uint32_t n_rows, struct vector_view *v
     case FMT_VENC_INT_FOR:
         ok = ok && base_rd_u64le(cur, &view->min) && base_rd_u8(cur, &width) &&
              packed_read(cur, n_rows, width, &view->packed);
-        for (uint32_t i = 0; ok && i < n_rows; i++)
-            ok = bits_get(view->packed, i, width) <= (uint64_t)INT64_MAX - view->min;
         break;
     case FMT_VENC_F64_RAW: ok = ok && base_rd_bytes(cur, (uint64_t)n_rows * 8, &view->data); break;
     case FMT_VENC_BOOL_BITS: ok = ok && packed_read(cur, n_rows, 1, &view->packed); break;
@@ -314,10 +312,12 @@ static cn_slice value_body(const struct fmt_value_ref *value, uint8_t scalar[8])
     return (cn_slice){scalar, 8};
 }
 
+/* A stored value is never null or unbound; those exist only in result rows. */
 static bool value_valid(const struct fmt_value_ref *value)
 {
     uint8_t bytes[8];
-    return fmt_value_body_valid(value->tag, value_body(value, bytes));
+    return value->tag != FMT_TAG_NULL && value->tag != FMT_TAG_UNBOUND &&
+           fmt_value_body_valid(value->tag, value_body(value, bytes));
 }
 
 static bool value_same(const struct fmt_value_ref *left, const struct fmt_value_ref *right)
@@ -339,6 +339,30 @@ static bool value_scalar(const struct fmt_value_ref *value, uint8_t tag, uint64_
     return true;
 }
 
+/* The value vector encodings the payload table allows a keyspace, and the tag every value must have (NULL: any). */
+struct payload_form {
+    uint32_t vencs;
+    uint8_t tag;
+};
+
+static struct payload_form payload_form(uint16_t keyspace)
+{
+    enum : uint32_t { ANY = (2u << FMT_VENC_DICT) - (1u << FMT_VENC_INT_FOR) };
+    switch (keyspace) {
+    case FMT_KS_ID2TERM: return (struct payload_form){(1u << FMT_VENC_VAR) | (1u << FMT_VENC_DICT), FMT_TAG_NULL};
+    case FMT_KS_FT_POST:
+    case FMT_KS_FT_DOC: return (struct payload_form){1u << FMT_VENC_VAR, FMT_TAG_BYTES};
+    case FMT_KS_STATDELTA:
+    case FMT_KS_FT_STAT: return (struct payload_form){1u << FMT_VENC_FIXED, FMT_TAG_MERGE_SUM};
+    default: return (struct payload_form){ANY, FMT_TAG_NULL};
+    }
+}
+
+static bool form_holds(struct payload_form form, uint8_t tag)
+{
+    return form.tag == FMT_TAG_NULL || tag == form.tag;
+}
+
 struct vector_plan {
     uint64_t sizes[FMT_VENC_DICT + 1];
     int64_t min;
@@ -348,11 +372,13 @@ struct vector_plan {
     uint8_t codes[ROWS_MAX];
 };
 
-/* Sizes of the encodings that hold every value, none when a value is not a valid value encoding. DICT entries are in
- * first-use order. */
-static void vector_plan_make(const struct fmt_value_ref *values, uint32_t n_rows, struct vector_plan *plan)
+/* Sizes of the encodings the keyspace allows that hold every value, none when a value is not a valid value encoding or
+ * lacks the keyspace's tag. DICT entries are in first-use order. */
+static void vector_plan_make(const struct fmt_value_ref *values, uint32_t n_rows, uint16_t keyspace,
+                             struct vector_plan *plan)
 {
     *plan = (struct vector_plan){.min = INT64_MAX, .max = INT64_MIN};
+    struct payload_form form = payload_form(keyspace);
     uint8_t fixed_width = (uint8_t)(fmt_value_head_layout(values[0].tag) & FMT_HEAD_FIXED_MASK);
     bool all_int = true;
     bool all_float = true;
@@ -375,7 +401,7 @@ static void vector_plan_make(const struct fmt_value_ref *values, uint32_t n_rows
         all_bool = all_bool && (value->tag == FMT_TAG_FALSE || value->tag == FMT_TAG_TRUE) && value->body.len == 0;
         all_fixed = all_fixed && value->tag == values[0].tag && value->body.len == fixed_width;
         uint64_t body_len = value_body(value, bytes).len;
-        encodable = encodable && body_len < FMT_INLINE_VALUE_MAX && value_valid(value);
+        encodable = encodable && body_len < FMT_INLINE_VALUE_MAX && value_valid(value) && form_holds(form, value->tag);
         uint64_t entry = encodable ? 1 + body_len : 0;
         var_bytes += entry;
         uint32_t code = 0;
@@ -397,6 +423,8 @@ static void vector_plan_make(const struct fmt_value_ref *values, uint32_t n_rows
     if (dict_bytes <= UINT16_MAX)
         plan->sizes[FMT_VENC_DICT] =
             4 + 2 * ((uint64_t)plan->n_dict + 1) + dict_bytes + packed_bytes(n_rows, bit_width(plan->n_dict - 1));
+    for (uint32_t venc = 0; venc <= FMT_VENC_DICT; venc++)
+        if ((form.vencs >> venc & 1) == 0) plan->sizes[venc] = UINT64_MAX;
 }
 
 /* Offsets then value encodings of values[rows[i]], or of values[i] when rows is nullptr. */
@@ -417,11 +445,11 @@ static bool entries_write(base_wcursor *cur, const struct fmt_value_ref *values,
     return ok;
 }
 
-/* Writes the value vector in its smallest encoding; false when none holds the values. */
-static bool vector_encode(base_wcursor *cur, const struct fmt_value_ref *values, uint32_t n_rows)
+/* Writes the value vector in the smallest encoding the keyspace allows; false when none holds the values. */
+static bool vector_encode(base_wcursor *cur, const struct fmt_value_ref *values, uint32_t n_rows, uint16_t keyspace)
 {
     struct vector_plan plan;
-    vector_plan_make(values, n_rows, &plan);
+    vector_plan_make(values, n_rows, keyspace, &plan);
     uint8_t venc = (uint8_t)smallest(plan.sizes, FMT_VENC_DICT + 1);
     uint8_t *packed = nullptr;
     uint32_t width = 0;
@@ -462,12 +490,13 @@ static bool vector_encode(base_wcursor *cur, const struct fmt_value_ref *values,
 }
 
 /* A decoded vector of size bytes is the one vector_encode writes for its values: the same encoding and width, the
- * INT_FOR minimum, and DICT entries without duplicates or unused ones, in first-use order. */
+ * INT_FOR minimum, and DICT entries without duplicates or unused ones, in first-use order. An INT_FOR row whose
+ * min + v passes INT64_MAX wraps to min + v - 2^64, below min, so the minimum check refuses every overflow. */
 static bool vector_canonical(const struct vector_view *view, const struct fmt_value_ref *values, uint32_t n_rows,
-                             uint64_t size)
+                             uint16_t keyspace, uint64_t size)
 {
     struct vector_plan plan;
-    vector_plan_make(values, n_rows, &plan);
+    vector_plan_make(values, n_rows, keyspace, &plan);
     bool same = smallest(plan.sizes, FMT_VENC_DICT + 1) == view->venc && plan.sizes[view->venc] == size;
     if (view->venc == FMT_VENC_INT_FOR)
         same = same && view->min == (uint64_t)plan.min &&
@@ -496,8 +525,8 @@ static bool keys_increasing(const struct fmt_block *block, uint32_t n_rows, uint
 }
 
 /* Reads a block into out; returns the broken rule, or nullptr. */
-static const char *block_read(base_cursor *input, uint32_t n_rows, uint8_t arity, uint8_t key_cols, bool has_value,
-                              struct fmt_block *out)
+static const char *block_read(base_cursor *input, uint16_t keyspace, uint32_t n_rows, uint8_t arity, uint8_t key_cols,
+                              bool has_value, struct fmt_block *out)
 {
     if (!shape_valid(n_rows, arity, key_cols)) return "packed: n_rows, arity or key_cols out of range";
     for (uint32_t col = 0; col < arity; col++)
@@ -509,29 +538,35 @@ static const char *block_read(base_cursor *input, uint32_t n_rows, uint8_t arity
             return "packed: column body not in the encoding the writer picks";
     }
     if (!keys_increasing(out, n_rows, key_cols)) return "packed: key columns not strictly increasing";
-    if (!has_value) return nullptr;
-    struct vector_view view;
-    const uint8_t *vector = input->p;
-    if (!vector_read(input, n_rows, &view)) return "packed: value vector";
-    for (uint32_t i = 0; i < n_rows; i++) {
-        out->values[i] = vector_get(&view, i);
-        if (!value_valid(&out->values[i])) return "packed: value entry not a valid value encoding";
+    if (has_value) {
+        struct payload_form form = payload_form(keyspace);
+        struct vector_view view;
+        const uint8_t *vector = input->p;
+        if (!vector_read(input, n_rows, &view)) return "packed: value vector";
+        if ((form.vencs >> view.venc & 1) == 0) return "packed: value vector encoding not the keyspace's";
+        for (uint32_t i = 0; i < n_rows; i++) {
+            out->values[i] = vector_get(&view, i);
+            if (!value_valid(&out->values[i])) return "packed: value entry not a valid value encoding";
+            if (!form_holds(form, out->values[i].tag)) return "packed: value tag not the keyspace's";
+        }
+        if (!vector_canonical(&view, out->values, n_rows, keyspace, (uint64_t)(input->p - vector)))
+            return "packed: value vector not in the encoding the writer picks";
     }
-    if (!vector_canonical(&view, out->values, n_rows, (uint64_t)(input->p - vector)))
-        return "packed: value vector not in the encoding the writer picks";
-    return nullptr;
+    return input->p == input->end ? nullptr : "packed: bytes after the block's last part";
 }
 
-cn_status fmt_packed_block_decode(base_cursor input, uint32_t n_rows, uint8_t arity, uint8_t key_cols, bool has_value,
-                                  struct fmt_block *out, struct base_error *err)
+cn_status fmt_packed_block_decode(base_cursor input, uint16_t keyspace, uint32_t n_rows, uint8_t arity,
+                                  uint8_t key_cols, bool has_value, struct fmt_block *out, struct base_error *err)
 {
     out->n_rows = 0;
+    out->keyspace = 0;
     out->arity = 0;
     out->key_cols = 0;
     out->has_value = false;
-    const char *broken = block_read(&input, n_rows, arity, key_cols, has_value, out);
+    const char *broken = block_read(&input, keyspace, n_rows, arity, key_cols, has_value, out);
     if (broken != nullptr) return base_error_set(err, CN_ERR_CORRUPT_PAGE, 0, broken);
     out->n_rows = n_rows;
+    out->keyspace = keyspace;
     out->arity = arity;
     out->key_cols = key_cols;
     out->has_value = has_value;
@@ -548,7 +583,8 @@ cn_status fmt_packed_block_encode(const struct fmt_block *block, uint8_t *dst, u
     bool ok = true;
     for (uint32_t col = 0; ok && col < block->arity; col++) ok = base_wr_leb128(&cur, block->columns[col][0]);
     for (uint32_t col = 0; ok && col < block->arity; col++) ok = column_encode(&cur, block->columns[col], n_rows);
-    if (!ok || (block->has_value && !vector_encode(&cur, block->values, n_rows))) return CN_ERR_INTERNAL;
+    if (!ok || (block->has_value && !vector_encode(&cur, block->values, n_rows, block->keyspace)))
+        return CN_ERR_INTERNAL;
     *len = (uint32_t)(cur.p - dst);
     return CN_OK;
 }

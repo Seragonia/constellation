@@ -114,7 +114,7 @@ static const uint8_t key_bytes[FMT_KEY_MAX] = {1, 1};
 CN_TEST(u_fmt_log_sizes)
 {
     static const uint64_t key_lens[] = {2, 127, 128, FMT_KEY_MAX};
-    static const uint64_t value_lens[] = {0, 127, 128, FMT_BATCH_PAYLOAD_MAX};
+    static const uint64_t value_lens[] = {1, 127, 128, FMT_BATCH_PAYLOAD_MAX - 1 - 2 - FMT_KEY_MAX - 3};
     static const uint8_t types[] = {FMT_REC_END, FMT_REC_TXN_BEGIN,  FMT_REC_PUT, FMT_REC_DEL,
                                     FMT_REC_SEQ, FMT_REC_TXN_COMMIT, FMT_REC_ADD};
     uint8_t head[600];
@@ -141,6 +141,13 @@ CN_TEST(u_fmt_log_sizes)
              fmt_log_record_size(FMT_REC_DEL, UINT64_MAX, 0) == 0);
     CN_CHECK(fmt_log_record_size(FMT_REC_PUT, 2, FMT_BATCH_PAYLOAD_MAX + 1) == 0);
     CN_CHECK(fmt_log_record_size(FMT_REC_PUT, UINT64_MAX, UINT64_MAX) == 0);
+    CN_CHECK(fmt_log_record_size(FMT_REC_PUT, 2, 0) == 0);
+    // The largest PUT is a whole batch: type, key length, 2-byte key, 3-byte value length, value.
+    CN_CHECK(fmt_log_record_size(FMT_REC_PUT, 2, FMT_BATCH_PAYLOAD_MAX - 7) == FMT_BATCH_PAYLOAD_MAX);
+    CN_CHECK(fmt_log_record_size(FMT_REC_PUT, 2, FMT_BATCH_PAYLOAD_MAX - 6) == 0);
+    // DEL and ADD carry no value, so val_len does not count.
+    CN_CHECK(fmt_log_record_size(FMT_REC_DEL, 2, UINT64_MAX) == 4);
+    CN_CHECK(fmt_log_record_size(FMT_REC_ADD, 2, UINT64_MAX) == 12);
 
     uint32_t default_blocks = FMT_LOG_BYTES_DEFAULT / FMT_PAGE_SIZE;
     uint32_t min_blocks = FMT_LOG_BYTES_MIN / FMT_PAGE_SIZE;
@@ -152,7 +159,8 @@ CN_TEST(u_fmt_log_sizes)
 
     // One PUT sized so its transaction is exactly the batch limit fits; one byte more does not.
     uint64_t frame = FMT_TXN_BEGIN_BYTES + FMT_TXN_COMMIT_BYTES;
-    uint64_t value_len = payload_max - frame - fmt_log_record_size(FMT_REC_PUT, 20, 0) - 2;
+    // A PUT head is a DEL record of the same key, then the 3-byte value length.
+    uint64_t value_len = payload_max - frame - fmt_log_record_size(FMT_REC_DEL, 20, 0) - 3;
     uint64_t txn_bytes = frame + fmt_log_record_size(FMT_REC_PUT, 20, value_len);
     CN_CHECK(base_leb128_size(value_len) == 3 && txn_bytes == payload_max);
     CN_CHECK(frame + fmt_log_record_size(FMT_REC_PUT, 20, value_len + 1) > payload_max);

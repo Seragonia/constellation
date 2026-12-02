@@ -5,7 +5,8 @@ target_link_libraries(fmt PUBLIC base)
 cn_trap_ubsan(fmt)
 cn_unit_tests(fmt)
 
-# libFuzzer targets z_fmt_*: the fmt sources built again with coverage, each target run for a short while by ctest.
+# libFuzzer targets z_fmt_*: the fmt sources built again with coverage, each target run for a short while by ctest,
+# starting from its valid seeds in tests/unit/fmt/fuzz/seeds/<target without z_fmt_> when there are any.
 if(CN_SANITIZE STREQUAL "asan")
   set(CN_FUZZ_DEFAULT ON)
 else()
@@ -21,7 +22,14 @@ if(CN_FUZZ)
     target_link_libraries(${name} PRIVATE base)
     target_compile_options(${name} PRIVATE -fsanitize=fuzzer)
     target_link_options(${name} PRIVATE -fsanitize=fuzzer)
-    add_test(NAME ${name} COMMAND ${name} -seed=1 -runs=200000 -max_len=4200 -artifact_prefix=${CMAKE_CURRENT_BINARY_DIR}/
+    string(REPLACE "z_fmt_" "" corpus ${name})
+    set(seeds ${CMAKE_SOURCE_DIR}/tests/unit/fmt/fuzz/seeds/${corpus})
+    if(NOT IS_DIRECTORY ${seeds})
+      set(seeds "")
+    endif()
+    add_test(NAME ${name}
+             COMMAND ${CMAKE_COMMAND} -DFUZZER=$<TARGET_FILE:${name}> -DSEEDS=${seeds}
+                     -DWORK=${CMAKE_CURRENT_BINARY_DIR}/corpus_${corpus} -P ${CMAKE_SOURCE_DIR}/tests/unit/fmt/fuzz/run_fuzz.cmake
              WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
   endforeach()
 endif()

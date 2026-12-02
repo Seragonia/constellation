@@ -41,14 +41,14 @@ static const uint8_t zero_sign[9] = {0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
 static constexpr uint64_t leaf_pages = (uint64_t)(FMT_PAGE_SIZE - FMT_SM_LEAF_BITMAP_OFFSET) * 8;
 
 CODEC_CASE(pref, fmt_pref, {0, 0}, {1, UINT64_MAX}, {big + 5, (uint64_t)1 << 62})
-CODEC_CASE(lob, struct fmt_lob, {.depth = 0}, {{7, 9}, 4064, 0, FMT_TAG_BYTES, {0}},
+CODEC_CASE(lob, struct fmt_lob, {{1, 0}, 1, 0, FMT_TAG_NULL, {0}}, {{7, 9}, 4064, 0, FMT_TAG_BYTES, {0}},
            {{7, 9}, 4065, 1, FMT_TAG_LIST, {0}}, {{7, 9}, UINT64_MAX, 7, FMT_TAG_STRING, {0}})
 CODEC_CASE(tree_ref, struct fmt_tree_ref, {.arity = 0},
            {{3, 4}, 2, FMT_PAGE_LEAF_PACKED, FMT_ARITY_MAX, 1, 4, {0}, big, UINT64_MAX})
 CODEC_CASE(log_record, struct fmt_log_record, {.type = FMT_REC_END},
            {.type = FMT_REC_TXN_BEGIN, .txn_id = big, .nonce = UINT64_MAX},
-           {.type = FMT_REC_PUT, .key = {pattern, 2}, .value_len = 0},
-           {.type = FMT_REC_PUT, .key = {pattern, FMT_KEY_MAX}, .value_len = FMT_BATCH_PAYLOAD_MAX},
+           {.type = FMT_REC_PUT, .key = {pattern, 2}, .value_len = 1},
+           {.type = FMT_REC_PUT, .key = {pattern, FMT_KEY_MAX}, .value_len = FMT_BATCH_PAYLOAD_MAX - 518},
            {.type = FMT_REC_DEL, .key = {pattern, 128}},
            {.type = FMT_REC_SEQ, .seq = FMT_SEQ_TXN, .graph = big, .next = UINT64_MAX},
            {.type = FMT_REC_SEQ, .seq = FMT_SEQ_STAGING_OWNER},
@@ -165,7 +165,7 @@ CN_TEST(u_fmt_ids_past_2_32)
     base_wcursor out = {bytes, bytes + BUFFER_BYTES};
     struct fmt_tree_ref ref = {{past, past + 1}, 4, FMT_PAGE_LEAF_PACKED, 4, 0, 4, {0}, past + 2, past + 3};
     struct fmt_freed_row run = {.start_page = past, .n_pages = 1, .kind = FMT_FREED_RUN};
-    struct fmt_log_record put = {.type = FMT_REC_PUT, .key = {pattern, 12}, .value_len = FMT_BATCH_PAYLOAD_MAX};
+    struct fmt_log_record put = {.type = FMT_REC_PUT, .key = {pattern, 12}, .value_len = FMT_BATCH_PAYLOAD_MAX - 17};
     struct fmt_value_head decimal = {{pattern, 9}, .count = past, .tag = FMT_TAG_DECIMAL};
     struct fmt_inner_cell cell = {{past, past}, past, {pattern, 1}, {pattern, 0}};
     struct fmt_posting_head posting = {past, past + 1};
@@ -182,7 +182,7 @@ CN_TEST(u_fmt_ids_past_2_32)
     CN_CHECK(fmt_tree_ref_decode(&input, &ref_back) && ref_back.root.page_id == past &&
              ref_back.root.write_gen == past + 1 && ref_back.n_pages == past + 2 && ref_back.n_entries == past + 3);
     CN_CHECK(fmt_freed_row_decode(&input, &run_back) && run_back.start_page == past && run_back.n_pages == 1);
-    CN_CHECK(fmt_log_record_decode(&input, &put_back) && put_back.value_len == FMT_BATCH_PAYLOAD_MAX &&
+    CN_CHECK(fmt_log_record_decode(&input, &put_back) && put_back.value_len == FMT_BATCH_PAYLOAD_MAX - 17 &&
              put_back.key.len == 12);
     CN_CHECK(fmt_value_head_decode(&input, &decimal_back) && decimal_back.count == past);
     CN_CHECK(fmt_inner_cell_decode(&input, &cell_back) && cell_back.rows == past && cell_back.child.page_id == past);
@@ -219,7 +219,7 @@ CN_TEST(u_fmt_codec_layout)
         CN_CHECK(fmt_summary_encode(&summaries[i].summary, &out) && out.p == bytes + summaries[i].size);
     }
 
-    struct fmt_freed_row lob_row = {.lob = {.len = 5000, .depth = 1}, .kind = FMT_FREED_LOB};
+    struct fmt_freed_row lob_row = {.lob = {.root = {1, 0}, .len = 5000, .depth = 1}, .kind = FMT_FREED_LOB};
     struct fmt_status_row status = {1, 2, FMT_STATUS_OUTCOME_ONLY};
     struct fmt_vec_cent_tail tail = {3, 1};
     out = (base_wcursor){bytes, bytes + sizeof bytes};
@@ -305,16 +305,17 @@ static bool status_row_decode(base_cursor *input, void *out)
 static bool lob_refused(const struct fmt_lob *lob)
 {
     uint8_t bytes[32] = {0};
-    base_wcursor fields = {bytes + 16, bytes + sizeof bytes};
-    bool ok =
-        base_wr_u64le(&fields, lob->len) && base_wr_u8(&fields, lob->depth) && base_wr_u8(&fields, lob->inner_tag);
+    base_wcursor fields = {bytes, bytes + sizeof bytes};
+    bool ok = base_wr_u64le(&fields, lob->root.page_id) && base_wr_u64le(&fields, lob->root.write_gen) &&
+              base_wr_u64le(&fields, lob->len) && base_wr_u8(&fields, lob->depth) &&
+              base_wr_u8(&fields, lob->inner_tag);
     base_wcursor out = {bytes, bytes + sizeof bytes};
     return ok && !fmt_lob_encode(lob, &out) && out.p == bytes && decode_fails(lob_decode, bytes, sizeof bytes);
 }
 
 static bool record_refused(const struct fmt_log_record *record, const uint8_t *bytes, size_t len)
 {
-    uint8_t written[16];
+    uint8_t written[64];
     base_wcursor out = {written, written + sizeof written};
     return !fmt_log_record_encode(record, &out) && out.p == written && decode_fails(log_record_decode, bytes, len);
 }
@@ -332,11 +333,15 @@ static bool freed_run_refused(uint64_t start_page, uint64_t n_pages)
 
 CN_TEST(u_fmt_field_rules)
 {
-    // A large value's depth is the one its length needs; its content tag is known and not a large-value reference.
-    static const struct fmt_lob bad_lobs[] = {{.len = 4064, .depth = 1},         {.len = 4065, .depth = 0},
-                                              {.len = UINT64_MAX, .depth = 8},   {.inner_tag = FMT_TAG_LOB_REF},
-                                              {.inner_tag = FMT_TAG_RDF_TRIPLE}, {.inner_tag = FMT_TAG_MERGE_SUM + 1}};
+    // A large value has content and a root past page 0; its depth is the one its length needs; its content tag is
+    // known and not a large-value reference.
+    static const struct fmt_lob bad_lobs[] = {
+        {{1, 0}, 4064, 1, FMT_TAG_BYTES, {0}},       {{1, 0}, 4065, 0, FMT_TAG_BYTES, {0}},
+        {{1, 0}, UINT64_MAX, 8, FMT_TAG_BYTES, {0}}, {{1, 0}, 1, 0, FMT_TAG_LOB_REF, {0}},
+        {{1, 0}, 1, 0, FMT_TAG_RDF_TRIPLE, {0}},     {{1, 0}, 1, 0, FMT_TAG_MERGE_SUM + 1, {0}},
+        {{1, 0}, 0, 0, FMT_TAG_BYTES, {0}},          {{0, 9}, 1, 0, FMT_TAG_BYTES, {0}}};
     for (uint32_t i = 0; i < sizeof bad_lobs / sizeof bad_lobs[0]; i++) CN_CHECK(lob_refused(&bad_lobs[i]));
+    CN_CHECK(!lob_refused(&(struct fmt_lob){{1, 0}, 1, 0, FMT_TAG_BYTES, {0}}));
 
     // A large-value cell holds 32 bytes, 33 with the delta flag byte.
     uint8_t lob_cell[40] = {0, 0, 31, 0x80};
@@ -368,15 +373,18 @@ CN_TEST(u_fmt_field_rules)
     static const uint8_t short_key[4] = {FMT_REC_DEL, 1, 0x01};
     CN_CHECK(record_refused(&(struct fmt_log_record){.type = FMT_REC_PUT, .key = {pattern, 0}}, empty_key, 4));
     CN_CHECK(record_refused(&(struct fmt_log_record){.type = FMT_REC_DEL, .key = {pattern, 1}}, short_key, 4));
-    // value_len 1,038,321: LEB128 F1 AF 3F.
-    static const uint8_t big_put[8] = {FMT_REC_PUT, 2, 1, 1, 0xF1, 0xAF, 0x3F};
+    // A whole PUT record fits a batch: with a 2-byte key, value_len 1,038,314 (LEB128 EA AF 3F) is one byte too many.
+    static const uint8_t big_put[8] = {FMT_REC_PUT, 2, 1, 1, 0xEA, 0xAF, 0x3F};
     struct fmt_log_record big_value = {
-        .type = FMT_REC_PUT, .key = {pattern, 2}, .value_len = FMT_BATCH_PAYLOAD_MAX + 1};
+        .type = FMT_REC_PUT, .key = {pattern, 2}, .value_len = FMT_BATCH_PAYLOAD_MAX - 6};
     CN_CHECK(record_refused(&big_value, big_put, sizeof big_put));
-    uint8_t fits_put[8] = {FMT_REC_PUT, 2, 1, 1, 0xF0, 0xAF, 0x3F};
+    // A PUT holds a whole value encoding, so at least its tag byte.
+    static const uint8_t empty_put[5] = {FMT_REC_PUT, 2, 1, 1, 0};
+    CN_CHECK(record_refused(&(struct fmt_log_record){.type = FMT_REC_PUT, .key = {pattern, 2}}, empty_put, 5));
+    uint8_t fits_put[8] = {FMT_REC_PUT, 2, 1, 1, 0xE9, 0xAF, 0x3F};
     base_cursor input = {fits_put, fits_put + 7};
     struct fmt_log_record record;
-    CN_CHECK(fmt_log_record_decode(&input, &record) && record.value_len == FMT_BATCH_PAYLOAD_MAX);
+    CN_CHECK(fmt_log_record_decode(&input, &record) && record.value_len == FMT_BATCH_PAYLOAD_MAX - 7);
 
     // Unknown KS_GRAPHS and KS_STATUS flag bits.
     uint8_t graphs[FMT_GRAPHS_ROW_BYTES] = {4};
@@ -389,6 +397,17 @@ CN_TEST(u_fmt_field_rules)
     struct fmt_status_row status_row = {1, 2, 2};
     CN_CHECK(!fmt_graphs_row_encode(&graphs_row, &out) && !fmt_status_row_encode(&status_row, &out) &&
              out.p == written);
+
+    // Summary type_mask bits 12 to 15 name no class, in the min/max kinds and the prefix kind.
+    for (uint8_t kind = FMT_SUMMARY_INT; kind <= FMT_SUMMARY_PREFIX; kind++) {
+        uint8_t summary[FMT_SUMMARY_FLOAT_BYTES] = {kind, 0x00, 0x10};
+        CN_CHECK(decode_fails(summary_decode, summary, sizeof summary));
+        summary[2] = 0x0F;
+        CN_CHECK(!decode_fails(summary_decode, summary, sizeof summary));
+        out = (base_wcursor){written, written + sizeof written};
+        struct fmt_summary wide = {.type_mask = 0x1000, .kind = kind};
+        CN_CHECK(!fmt_summary_encode(&wide, &out) && out.p == written);
+    }
 
     // A freed run holds at least one page and lies inside one SM_LEAF.
     CN_CHECK(freed_run_refused(5, 0) && freed_run_refused(leaf_pages - 1, 2) && freed_run_refused(0, leaf_pages + 1));

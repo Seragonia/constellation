@@ -372,6 +372,7 @@ struct fmt_value_ref {
 /* One decoded packed block, in caller memory (too large for a stack frame). */
 struct fmt_block {
     uint32_t n_rows;
+    uint16_t keyspace;
     uint8_t arity;
     uint8_t key_cols;
     bool has_value;
@@ -518,17 +519,20 @@ void fmt_page_seal(uint8_t *page, uint32_t page_size, uint32_t db_seed);
 [[nodiscard]] cn_status fmt_log_block_check(const uint8_t *block, uint32_t page_size, uint32_t seed,
                                             struct fmt_log_hdr *out, struct base_error *err);
 void fmt_log_block_seal(uint8_t *block, uint32_t page_size, uint32_t seed);
-/* 0 for a record no batch can hold: an unknown type, a key outside 2 to 512 bytes or a value above
- * FMT_BATCH_PAYLOAD_MAX. */
+/* 0 for a record no batch can hold: an unknown type, a key outside 2 to 512 bytes, a PUT value of 0 bytes, or a
+ * record above FMT_BATCH_PAYLOAD_MAX bytes. val_len counts only for PUT. */
 uint64_t fmt_log_record_size(uint8_t type, uint64_t key_len, uint64_t val_len);
 uint32_t fmt_batch_blocks_max(uint32_t log_blocks);
 uint64_t fmt_batch_payload_max(uint32_t page_size, uint32_t log_blocks);
-/* n_rows is the block's n from the page directory. out borrows value bytes from the page under input; only its first
- * n_rows rows are set. CN_ERR_CORRUPT_PAGE on any broken rule, including bytes the encoder would not write. */
-[[nodiscard]] cn_status fmt_packed_block_decode(base_cursor input, uint32_t n_rows, uint8_t arity, uint8_t key_cols,
-                                                bool has_value, struct fmt_block *out, struct base_error *err);
-/* Writes each column and the value vector in its smallest encoding, the lower number on a tie. CN_ERR_INTERNAL on an
- * invalid block or value, a value no encoding holds, or a short dst. */
+/* input spans exactly the block and n_rows is its n, both from the page directory. out borrows value bytes from the
+ * page under input; only its first n_rows rows are set. CN_ERR_CORRUPT_PAGE on any broken rule, including a byte
+ * after the block's last part and bytes the encoder would not write. */
+[[nodiscard]] cn_status fmt_packed_block_decode(base_cursor input, uint16_t keyspace, uint32_t n_rows, uint8_t arity,
+                                                uint8_t key_cols, bool has_value, struct fmt_block *out,
+                                                struct base_error *err);
+/* Writes each column and the value vector in its smallest encoding, the lower number on a tie; the vector only in the
+ * encodings and with the tag that the keyspace's payload row names. CN_ERR_INTERNAL on an invalid block or value, a
+ * value no allowed encoding holds, or a short dst. */
 [[nodiscard]] cn_status fmt_packed_block_encode(const struct fmt_block *block, uint8_t *dst, uint32_t cap,
                                                 uint32_t *len);
 /* Writes the class byte, then for NEGATIVE and POSITIVE the base-100 exponent; the other classes take no digits. */

@@ -59,6 +59,12 @@ bool fmt_leaf_cell_decode(base_cursor *input, struct fmt_leaf_cell *out)
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);
 }
 
+/* Bits 12 to 15 name no tag class. */
+static bool mask_valid(uint16_t type_mask)
+{
+    return type_mask < 2 * FMT_CLASS_OTHER;
+}
+
 bool fmt_summary_encode(const struct fmt_summary *summary, base_wcursor *out)
 {
     base_wcursor cur = *out;
@@ -67,13 +73,13 @@ bool fmt_summary_encode(const struct fmt_summary *summary, base_wcursor *out)
     case FMT_SUMMARY_NONE: break;
     case FMT_SUMMARY_INT:
     case FMT_SUMMARY_FLOAT:
-        ok = ok && base_wr_u16le(&cur, summary->type_mask) && base_wr_u64le(&cur, summary->min) &&
-             base_wr_u64le(&cur, summary->max) &&
+        ok = ok && mask_valid(summary->type_mask) && base_wr_u16le(&cur, summary->type_mask) &&
+             base_wr_u64le(&cur, summary->min) && base_wr_u64le(&cur, summary->max) &&
              (summary->kind == FMT_SUMMARY_INT || base_wr_u8(&cur, summary->has_nan));
         break;
     case FMT_SUMMARY_PREFIX:
-        ok = ok && base_wr_u16le(&cur, summary->type_mask) && base_wr_u64be(&cur, summary->min) &&
-             base_wr_u64be(&cur, summary->max);
+        ok = ok && mask_valid(summary->type_mask) && base_wr_u16le(&cur, summary->type_mask) &&
+             base_wr_u64be(&cur, summary->min) && base_wr_u64be(&cur, summary->max);
         break;
     case FMT_SUMMARY_SIGNATURE: ok = ok && base_wr_u64le(&cur, summary->sig); break;
     default: ok = false;
@@ -91,14 +97,14 @@ bool fmt_summary_decode(base_cursor *input, struct fmt_summary *out)
     switch (out->kind) {
     case FMT_SUMMARY_INT:
     case FMT_SUMMARY_FLOAT:
-        ok = ok && base_rd_u16le(&cur, &out->type_mask) && base_rd_u64le(&cur, &out->min) &&
-             base_rd_u64le(&cur, &out->max) &&
+        ok = ok && base_rd_u16le(&cur, &out->type_mask) && mask_valid(out->type_mask) &&
+             base_rd_u64le(&cur, &out->min) && base_rd_u64le(&cur, &out->max) &&
              (out->kind == FMT_SUMMARY_INT || (base_rd_u8(&cur, &has_nan) && has_nan <= 1));
         out->has_nan = has_nan == 1;
         break;
     case FMT_SUMMARY_PREFIX:
-        ok = ok && base_rd_u16le(&cur, &out->type_mask) && base_rd_u64be(&cur, &out->min) &&
-             base_rd_u64be(&cur, &out->max);
+        ok = ok && base_rd_u16le(&cur, &out->type_mask) && mask_valid(out->type_mask) &&
+             base_rd_u64be(&cur, &out->min) && base_rd_u64be(&cur, &out->max);
         break;
     case FMT_SUMMARY_SIGNATURE: ok = ok && base_rd_u64le(&cur, &out->sig); break;
     default: break;

@@ -21,16 +21,17 @@ enum : uint64_t {
     LOB_FANOUT = (FMT_PAGE_SIZE - FMT_PAGE_HDR_BYTES) / (2 * sizeof(uint64_t)),
 };
 
-/* depth is the one the writer reaches for len bytes: 0 while one data page holds them, one more per index level. The
- * content is a value of a known tag, never a large-value reference itself. */
+/* A large value has content and a root page; page 0 is a root slot. depth is the one the writer reaches for len bytes:
+ * 0 while one data page holds them, one more per index level. The content is a value of a known tag, never a
+ * large-value reference itself. */
 static bool lob_valid(const struct fmt_lob *lob)
 {
     uint64_t reach = LOB_PAGE_BYTES;
     uint32_t depth = 0;
     for (; lob->len > reach; depth++)
         if (ckd_mul(&reach, reach, (uint64_t)LOB_FANOUT)) reach = UINT64_MAX;
-    return lob->depth == depth && (fmt_value_head_layout(lob->inner_tag) & FMT_HEAD_KNOWN) &&
-           lob->inner_tag != FMT_TAG_LOB_REF;
+    return lob->len != 0 && lob->root.page_id != 0 && lob->depth == depth &&
+           (fmt_value_head_layout(lob->inner_tag) & FMT_HEAD_KNOWN) && lob->inner_tag != FMT_TAG_LOB_REF;
 }
 
 bool fmt_lob_encode(const struct fmt_lob *lob, base_wcursor *out)

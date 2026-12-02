@@ -83,7 +83,7 @@ static_assert(offsetof(struct fmt_log_hdr, prev_crc) == 32);
 static_assert(offsetof(struct fmt_log_hdr, reserved) == 36);
 
 static_assert(sizeof(struct fmt_value_ref) == 32);
-static_assert(sizeof(struct fmt_block) == 10248);
+static_assert(sizeof(struct fmt_block) == 10256);
 static_assert(sizeof(struct fmt_log_record) == 88);
 static_assert(sizeof(struct fmt_value_head) == 40);
 static_assert(sizeof(struct fmt_inner_cell) == 56);

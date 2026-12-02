@@ -79,11 +79,18 @@ CN_TEST(u_fmt_root_decode)
     CN_CHECK(fmt_prologue_check((base_cursor){rec, rec + FMT_PROLOGUE_BYTES}, &prologue) == CN_OK);
     CN_CHECK(prologue.page_size == FMT_PAGE_SIZE && prologue.magic == FMT_ROOT_MAGIC);
     CN_CHECK(fmt_prologue_check((base_cursor){rec, rec + FMT_PROLOGUE_BYTES - 1}, &prologue) == CN_ERR_CORRUPT_ROOT);
-    CN_CHECK(decode(rec, FMT_ROOT_BYTES - 1, &back, &err) == CN_ERR_CORRUPT_ROOT && back.generation == 0);
+    CN_CHECK(decode(rec, FMT_ROOT_BYTES - 1, &back, &err) == CN_ERR_CORRUPT_ROOT && back.generation == 0 &&
+             strcmp(err.message, "root: slot shorter than the root record") == 0);
     CN_CHECK(decode(rec, sizeof rec, &back, nullptr) == CN_OK);
     CN_CHECK(fmt_root_decode((base_cursor){rec, rec + sizeof rec}, (uint64_t)FILE_PAGES * FMT_PAGE_SIZE - 1, &back,
-                             &err) == CN_ERR_CORRUPT_ROOT);
+                             &err) == CN_ERR_CORRUPT_ROOT &&
+             strcmp(err.message, "root: file_pages beyond the file size") == 0);
 }
+
+#define ROOT_RESERVED  "root: reserved byte not zero or tree reference invalid"
+#define ROOT_REFERENCE "root: page reference in the slot or log area or beyond file_pages"
+#define ROOT_VERSION   "root: unknown format_major or feature_incompat bit"
+#define ROOT_PROLOGUE  "root: prologue magic, checksum or reserved bytes"
 
 /* One broken rule per case, applied to the struct before encoding. */
 static void break_flags(struct fmt_root *root)
@@ -167,24 +174,27 @@ CN_TEST(u_fmt_root_rules)
     static const struct {
         void (*apply)(struct fmt_root *root);
         cn_status code;
-    } cases[] = {{break_flags, CN_ERR_CORRUPT_ROOT},
-                 {break_log_start, CN_ERR_CORRUPT_ROOT},
-                 {break_log_small, CN_ERR_CORRUPT_ROOT},
-                 {break_log_large, CN_ERR_CORRUPT_ROOT},
-                 {break_log_run, CN_ERR_CORRUPT_ROOT},
-                 {break_sm_low, CN_ERR_CORRUPT_ROOT},
-                 {break_sm_high, CN_ERR_CORRUPT_ROOT},
-                 {break_pins, CN_ERR_CORRUPT_ROOT},
-                 {break_meta, CN_ERR_CORRUPT_ROOT},
-                 {break_sm_root, CN_ERR_CORRUPT_ROOT},
-                 {break_pin, CN_ERR_CORRUPT_ROOT},
-                 {break_meta_in_slots, CN_ERR_CORRUPT_ROOT},
-                 {break_sm_root_in_log, CN_ERR_CORRUPT_ROOT},
-                 {break_pin_in_log, CN_ERR_CORRUPT_ROOT},
-                 {break_major, CN_ERR_FORMAT_VERSION},
-                 {break_incompat, CN_ERR_FORMAT_VERSION},
-                 {break_page_size, CN_ERR_FORMAT_FEATURE},
-                 {break_magic, CN_ERR_CORRUPT_ROOT}};
+        const char *message;
+    } cases[] = {
+        {break_flags, CN_ERR_CORRUPT_ROOT, ROOT_RESERVED},
+        {break_log_start, CN_ERR_CORRUPT_ROOT, "root: log_start_page"},
+        {break_log_small, CN_ERR_CORRUPT_ROOT, "root: log_blocks outside the log size limits"},
+        {break_log_large, CN_ERR_CORRUPT_ROOT, "root: log_blocks outside the log size limits"},
+        {break_log_run, CN_ERR_CORRUPT_ROOT, "root: log run beyond file_pages"},
+        {break_sm_low, CN_ERR_CORRUPT_ROOT, "root: sm_height"},
+        {break_sm_high, CN_ERR_CORRUPT_ROOT, "root: sm_height"},
+        {break_pins, CN_ERR_CORRUPT_ROOT, "root: n_pins"},
+        {break_meta, CN_ERR_CORRUPT_ROOT, ROOT_REFERENCE},
+        {break_sm_root, CN_ERR_CORRUPT_ROOT, ROOT_REFERENCE},
+        {break_pin, CN_ERR_CORRUPT_ROOT, ROOT_REFERENCE},
+        {break_meta_in_slots, CN_ERR_CORRUPT_ROOT, ROOT_REFERENCE},
+        {break_sm_root_in_log, CN_ERR_CORRUPT_ROOT, ROOT_REFERENCE},
+        {break_pin_in_log, CN_ERR_CORRUPT_ROOT, ROOT_REFERENCE},
+        {break_major, CN_ERR_FORMAT_VERSION, ROOT_VERSION},
+        {break_incompat, CN_ERR_FORMAT_VERSION, ROOT_VERSION},
+        {break_page_size, CN_ERR_FORMAT_FEATURE, "root: unsupported page_size"},
+        {break_magic, CN_ERR_CORRUPT_ROOT, ROOT_PROLOGUE},
+    };
     static struct fmt_root root;
     static struct fmt_root back;
     static uint8_t rec[FMT_ROOT_BYTES];
@@ -194,7 +204,7 @@ CN_TEST(u_fmt_root_rules)
         cases[i].apply(&root);
         fmt_root_encode(&root, rec);
         if (decode(rec, sizeof rec, &back, &err) != cases[i].code) printf("  case %u\n", i);
-        CN_CHECK(err.code == cases[i].code && err.message[0] != 0 && back.generation == 0);
+        CN_CHECK(err.code == cases[i].code && strcmp(err.message, cases[i].message) == 0 && back.generation == 0);
     }
 
     // A pin past n_pins is not checked.
@@ -211,19 +221,21 @@ CN_TEST(u_fmt_root_rules)
         rec[reserved_offsets[i]] = 1;
         reseal(rec);
         if (decode(rec, sizeof rec, &back, &err) != CN_ERR_CORRUPT_ROOT) printf("  offset %u\n", reserved_offsets[i]);
-        CN_CHECK(err.code == CN_ERR_CORRUPT_ROOT);
+        const char *rule = reserved_offsets[i] < FMT_PROLOGUE_BYTES ? ROOT_PROLOGUE : ROOT_RESERVED;
+        CN_CHECK(err.code == CN_ERR_CORRUPT_ROOT && strcmp(err.message, rule) == 0);
     }
     root_sample(&root);
     fmt_root_encode(&root, rec);
     rec[128 + 18] = FMT_ARITY_MAX + 1;
     reseal(rec);
-    CN_CHECK(decode(rec, sizeof rec, &back, &err) == CN_ERR_CORRUPT_ROOT);
+    CN_CHECK(decode(rec, sizeof rec, &back, &err) == CN_ERR_CORRUPT_ROOT && strcmp(err.message, ROOT_RESERVED) == 0);
     fmt_root_encode(&root, rec);
     rec[2000] ^= 0x40;
-    CN_CHECK(decode(rec, sizeof rec, &back, &err) == CN_ERR_CORRUPT_ROOT);
+    CN_CHECK(decode(rec, sizeof rec, &back, &err) == CN_ERR_CORRUPT_ROOT &&
+             strcmp(err.message, "root: body checksum") == 0);
     fmt_root_encode(&root, rec);
     rec[30] ^= 0x40;
-    CN_CHECK(decode(rec, sizeof rec, &back, &err) == CN_ERR_CORRUPT_ROOT);
+    CN_CHECK(decode(rec, sizeof rec, &back, &err) == CN_ERR_CORRUPT_ROOT && strcmp(err.message, ROOT_PROLOGUE) == 0);
 }
 
 /* Both slots of a file head, as read with one transfer of the sector size. */

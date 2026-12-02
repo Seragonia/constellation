@@ -80,6 +80,38 @@ bool fmt_value_head_decode(base_cursor *input, struct fmt_value_head *out)
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);
 }
 
+/* Limbs are base 10^9 digits; zero has no limbs and no sign, and the top limb of any other value is non-zero. */
+static bool decimal_limbs_valid(const struct fmt_value_head *head, base_cursor *cur)
+{
+    enum : uint32_t { LIMB_BASE = 1000000000 };
+    uint64_t want = 0;
+    if (ckd_mul(&want, head->count, sizeof(uint32_t)) || base_cursor_remaining(cur) != want) return false;
+    if (head->count == 0) return head->fixed.ptr[0] == 0;
+    uint32_t limb = 0;
+    for (uint64_t i = 0; i < head->count; i++)
+        if (!base_rd_u32le(cur, &limb) || limb >= LIMB_BASE) return false;
+    return limb != 0;
+}
+
+/* After the lexical form: the datatype term id, the language tag as a string body, the direction byte. */
+static bool rdf_literal_valid(const struct fmt_value_head *head, base_cursor *cur)
+{
+    uint64_t datatype = 0;
+    uint64_t lang_len = 0;
+    uint8_t direction = 0;
+    return fmt_rd_skip(cur, head->count) && base_rd_u64le(cur, &datatype) && base_rd_leb128(cur, &lang_len) &&
+           fmt_rd_skip(cur, lang_len) && base_rd_u8(cur, &direction) && base_cursor_remaining(cur) == 0;
+}
+
+/* The owner is a node or a relationship value, then key u64 and ordinal u64. */
+static bool property_valid(base_cursor *cur)
+{
+    uint8_t owner = 0;
+    return base_rd_u8(cur, &owner) && (owner == FMT_TAG_NODE || owner == FMT_TAG_RELATIONSHIP) &&
+           base_cursor_remaining(cur) ==
+               (uint64_t)(fmt_value_head_layout(owner) & FMT_HEAD_FIXED_MASK) + 2 * sizeof(uint64_t);
+}
+
 bool fmt_value_body_valid(uint8_t tag, cn_slice body)
 {
     static const uint8_t none[1] = {0};
@@ -87,26 +119,31 @@ bool fmt_value_body_valid(uint8_t tag, cn_slice body)
     const uint8_t *start = body.len == 0 ? none : body.ptr;
     base_cursor cur = {start, start + body.len};
     struct fmt_value_head head = {.tag = tag};
+    struct fmt_lob lob;
     if (!head_rest_read(&cur, &head)) return false;
     uint64_t rest = base_cursor_remaining(&cur);
-    uint64_t want = 0;
     switch (tag) {
     case FMT_TAG_STRING:
     case FMT_TAG_BYTES:
     case FMT_TAG_IRI: return rest == head.count;
+    // Each item takes at least one byte.
     case FMT_TAG_LIST:
     case FMT_TAG_MAP:
-    case FMT_TAG_SET: return rest == head.byte_len;
-    case FMT_TAG_DECIMAL: return !ckd_mul(&want, head.count, sizeof(uint32_t)) && rest == want;
+    case FMT_TAG_SET: return rest == head.byte_len && head.count <= head.byte_len;
+    case FMT_TAG_DECIMAL: return decimal_limbs_valid(&head, &cur);
     case FMT_TAG_VECTOR: {
         base_cursor dim_bytes = {head.fixed.ptr + 1, head.fixed.ptr + head.fixed.len};
         uint32_t dim = 0;
         return base_rd_u32le(&dim_bytes, &dim) && rest == (uint64_t)dim * elem_bytes[head.fixed.ptr[0]];
     }
-    // val walks the nested items of a path, an RDF literal's tail and a property's owner.
-    case FMT_TAG_PATH:
-    case FMT_TAG_RDF_LITERAL:
-    case FMT_TAG_PROPERTY: return true;
+    case FMT_TAG_LOB_REF: {
+        base_cursor lob_bytes = {head.fixed.ptr, head.fixed.ptr + head.fixed.len};
+        return rest == 0 && fmt_lob_decode(&lob_bytes, &lob);
+    }
+    case FMT_TAG_RDF_LITERAL: return rdf_literal_valid(&head, &cur);
+    case FMT_TAG_PROPERTY: return property_valid(&cur);
+    // val walks a path's nodes and relationships.
+    case FMT_TAG_PATH: return true;
     default: return rest == 0;
     }
 }
