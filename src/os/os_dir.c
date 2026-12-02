@@ -34,15 +34,16 @@ static const struct os_open_request os_dir_request = {
     .follow_last = true,
 };
 
-/* Opens name inside dir as req asks; a link in the name is opened itself, never followed. */
-static cn_status os_dir_name_open(const os_dir *dir, const char *name, const struct os_open_request *req, HANDLE *out,
-                                  DWORD *os_err)
+/* Opens name inside dir as req asks; a link in the name is opened itself, never followed. listed admits every name
+ * os_dir_next returns. */
+static cn_status os_dir_name_open(const os_dir *dir, const char *name, bool listed, const struct os_open_request *req,
+                                  HANDLE *out, DWORD *os_err)
 {
     *out = nullptr;
     *os_err = 0;
     wchar_t wide[OS_NAME_CHARS + 1];
     size_t chars = 0;
-    CN_TRY(os_name_convert(name, wide, &chars));
+    CN_TRY(os_name_convert(name, listed, wide, &chars));
     NTSTATUS opened = os_nt_open(dir->handle, wide, chars, req, out);
     return NT_SUCCESS(opened) ? CN_OK : os_nt_status(opened, os_err);
 }
@@ -51,7 +52,7 @@ static cn_status os_dir_name_open(const os_dir *dir, const char *name, const str
 static cn_status os_dir_entry_open(const os_dir *dir, const char *name, const struct os_open_request *req, HANDLE *out,
                                    DWORD *os_err)
 {
-    CN_TRY(os_dir_name_open(dir, name, req, out, os_err));
+    CN_TRY(os_dir_name_open(dir, name, false, req, out, os_err));
     if (req->disposition == FILE_CREATE) return CN_OK;
     FILE_ATTRIBUTE_TAG_INFO tag;
     os_count(OS_CALL_OTHER);
@@ -141,7 +142,7 @@ cn_status os_dir_entry_identity(const os_dir *dir, const char *name, os_file_id 
     };
     HANDLE handle = nullptr;
     DWORD os_err = 0;
-    CN_TRY(os_dir_name_open(dir, name, &req, &handle, &os_err));
+    CN_TRY(os_dir_name_open(dir, name, true, &req, &handle, &os_err));
     cn_status status = os_handle_identity(handle, out);
     CloseHandle(handle);
     return status;
@@ -174,7 +175,7 @@ cn_status os_dir_publish(const os_dir *dir, os_file *staged, const char *final_n
     alignas(FILE_RENAME_INFO) uint8_t buffer[sizeof(FILE_RENAME_INFO) + OS_NAME_CHARS * sizeof(wchar_t)] = {0};
     FILE_RENAME_INFO *rename = (FILE_RENAME_INFO *)buffer;
     size_t chars = 0;
-    CN_TRY(os_name_convert(final_name, rename->FileName, &chars));
+    CN_TRY(os_name_convert(final_name, false, rename->FileName, &chars));
     rename->ReplaceIfExists = FALSE;
     rename->RootDirectory = dir->handle;
     rename->FileNameLength = (DWORD)(chars * sizeof(wchar_t));
@@ -315,7 +316,7 @@ cn_status os_dir_remove(const os_dir *dir, const char *name)
     };
     HANDLE handle = nullptr;
     DWORD os_err = 0;
-    CN_TRY(os_dir_name_open(dir, name, &req, &handle, &os_err));
+    CN_TRY(os_dir_name_open(dir, name, true, &req, &handle, &os_err));
     cn_status status = os_handle_dispose(handle);
     CloseHandle(handle);
     return status;

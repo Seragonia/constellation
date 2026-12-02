@@ -213,3 +213,44 @@ CN_TEST(u_os_io_complete)
     os_mem_release(slab, SLAB);
     os_test_remove(dir);
 }
+
+CN_TEST(u_os_io_alert_process)
+{
+    if (strcmp(os_test_mode(), "alertable") == 0) {
+        // An APC that reaches this child ends its alertable wait (exit 1) or crashes it.
+        HANDLE ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, os_test_arg());
+        SetEvent(ready);
+        ExitProcess(SleepEx(1000, TRUE) == WAIT_IO_COMPLETION ? 1 : 0);
+    }
+    char exe[OS_TEST_PATH], line[OS_TEST_PATH * 2], event_name[64];
+    snprintf(event_name, sizeof(event_name), "cn_os_alert_%lu", GetCurrentProcessId());
+    HANDLE ready = CreateEventA(nullptr, TRUE, FALSE, event_name);
+    GetModuleFileNameA(nullptr, exe, OS_TEST_PATH);
+    snprintf(line, sizeof(line), "\"%s\" u_os_io_alert_process", exe);
+    SetEnvironmentVariableA("CN_OS_CHILD", "alertable");
+    SetEnvironmentVariableA("CN_OS_CHILD_ARG", event_name);
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    STARTUPINFOA startup = {.cb = sizeof(startup)};
+    PROCESS_INFORMATION child = {0};
+    bool started =
+        CreateProcessA(exe, line, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child);
+    SetEnvironmentVariableA("CN_OS_CHILD", nullptr);
+    SetEnvironmentVariableA("CN_OS_CHILD_ARG", nullptr);
+    CN_CHECK(started && WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0);
+    // A collector's thread id, read after the collector left, may name a thread of another process.
+    DWORD free_slot = 0;
+    CN_CHECK(atomic_compare_exchange_strong(&os_state.collectors[OS_COLLECTORS - 1], &free_slot, child.dwThreadId));
+    os_test_fault(OS_FAULT_PORT_POST);
+    os_io_wake(0);
+    atomic_store(&os_state.collectors[OS_COLLECTORS - 1], 0);
+    CN_CHECK(os_test_fault_used(OS_FAULT_PORT_POST));
+    os_io *done[1];
+    CN_CHECK(os_io_collect(done, 1, 0) == 0); // takes the wake that the port refused
+    DWORD code = UINT32_MAX;
+    WaitForSingleObject(child.hProcess, INFINITE);
+    GetExitCodeProcess(child.hProcess, &code);
+    CloseHandle(child.hProcess);
+    CloseHandle(child.hThread);
+    CloseHandle(ready);
+    CN_CHECK(code == 0);
+}

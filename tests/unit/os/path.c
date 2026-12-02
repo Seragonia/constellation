@@ -266,3 +266,24 @@ CN_TEST(u_os_not_local)
     os_test_remove(inner);
     os_test_remove(dir);
 }
+
+CN_TEST(u_os_path_link_race)
+{
+    char dir[OS_TEST_PATH], path[OS_TEST_PATH], alias[OS_TEST_PATH];
+    os_test_dir("link_race", dir);
+    os_test_join(path, dir, "target.db");
+    os_file *file = nullptr;
+    CN_CHECK(os_file_open(path, OS_READ | OS_WRITE | OS_CREATE_NEW, &file, nullptr) == CN_OK);
+    os_file_id id;
+    CN_CHECK(os_file_identity(file, &id) == CN_OK);
+    os_file_close(file);
+    os_test_join(alias, dir, "swapped.db");
+    CN_CHECK(symlink_to(alias, path, false));
+    // A link that replaced the name after the probe gets the probe's answer: refused without following, else followed.
+    os_test_fault(OS_FAULT_LINK_SWAP);
+    CN_CHECK(os_file_open(alias, OS_READ | OS_NO_FOLLOW, &file, nullptr) == CN_ERR_FILE_ACCESS_DENIED);
+    CN_CHECK(os_test_fault_used(OS_FAULT_LINK_SWAP));
+    os_test_fault(OS_FAULT_LINK_SWAP);
+    CN_CHECK(identity_is(alias, &id) && os_test_fault_used(OS_FAULT_LINK_SWAP));
+    os_test_remove(dir);
+}

@@ -27,13 +27,14 @@ enum {
 /* Failures the real OS cannot be made to produce on demand, armed by the os tests; each armed bit fails the next
  * call at its site once. Nothing outside the tests arms them. */
 enum os_fault : uint32_t {
-    OS_FAULT_PORT_POST = 1,  /* PostQueuedCompletionStatus */
-    OS_FAULT_PORT_ADD = 2,   /* CreateIoCompletionPort for a file */
-    OS_FAULT_DIR_FLUSH = 4,  /* the directory flush of os_dir_publish */
-    OS_FAULT_SNAPSHOT = 8,   /* the thread snapshot of os_thread_count */
-    OS_FAULT_LONG_NAME = 16, /* a final path longer than OS_PATH_CHARS */
-    OS_FAULT_REMOTE = 32,    /* a volume that reports a remote device */
-    OS_FAULT_ODD_LINK = 64,  /* a link target at an odd offset in the reparse data */
+    OS_FAULT_PORT_POST = 1,   /* PostQueuedCompletionStatus */
+    OS_FAULT_PORT_ADD = 2,    /* CreateIoCompletionPort for a file */
+    OS_FAULT_DIR_FLUSH = 4,   /* the directory flush of os_dir_publish */
+    OS_FAULT_SNAPSHOT = 8,    /* the thread snapshot of os_thread_count */
+    OS_FAULT_LONG_NAME = 16,  /* a final path longer than OS_PATH_CHARS */
+    OS_FAULT_REMOTE = 32,     /* a volume that reports a remote device */
+    OS_FAULT_ODD_LINK = 64,   /* a link target at an odd offset in the reparse data */
+    OS_FAULT_LINK_SWAP = 128, /* a link that replaced the last component after its probe */
 };
 
 enum os_call_kind : uint8_t {
@@ -159,8 +160,8 @@ NTSTATUS os_nt_open(HANDLE root, const wchar_t *name, size_t chars, const struct
 cn_status os_path_open(const char *utf8_path, const struct os_open_request *req, HANDLE *out, DWORD *os_err);
 
 /* Checks that name is one path component and converts it into wide[OS_NAME_CHARS + 1], NUL-terminated;
- * CN_ERR_ARGUMENT otherwise. */
-cn_status os_name_convert(const char *name, wchar_t *wide, size_t *chars);
+ * CN_ERR_ARGUMENT otherwise. Unless listed, the name must also stay reachable by Win32 paths, as a new name must. */
+cn_status os_name_convert(const char *name, bool listed, wchar_t *wide, size_t *chars);
 
 /* Writes the final path of handle as UTF-8 into out[cap], NUL-terminated; CN_ERR_ARGUMENT when it does not fit. */
 cn_status os_handle_canonical(HANDLE handle, char *out, uint32_t cap);

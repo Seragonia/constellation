@@ -198,23 +198,23 @@ static cn_status os_is_link(HANDLE handle, bool *link, DWORD *os_err)
     return CN_OK;
 }
 
-/* Opens the last component with the caller's request once the probe found no link there. A link found now replaced
- * the name between the probe and the open: CN_ERR_BUSY, which the caller may retry. */
+/* Opens the last component with the caller's request once the probe found no link there. *swapped is set, and
+ * nothing is opened, when a link replaced the name since the probe. */
 static cn_status os_open_last(HANDLE parent, const wchar_t *name, size_t chars, const struct os_open_request *req,
-                              HANDLE *out, DWORD *os_err)
+                              HANDLE *out, bool *swapped, DWORD *os_err)
 {
+    *swapped = false;
     NTSTATUS status = os_nt_open(parent, name, chars, req, out);
     if (!NT_SUCCESS(status)) {
         *out = nullptr;
         return os_nt_status(status, os_err);
     }
     if (req->disposition == FILE_CREATE) return CN_OK;
-    bool link = false;
-    cn_status tagged = os_is_link(*out, &link, os_err);
-    if (tagged == CN_OK && !link) return CN_OK;
+    cn_status tagged = os_is_link(*out, swapped, os_err);
+    if (tagged == CN_OK && !*swapped) return CN_OK;
     CloseHandle(*out);
     *out = nullptr;
-    return tagged != CN_OK ? tagged : CN_ERR_BUSY;
+    return tagged;
 }
 
 static cn_status os_walk(struct os_path_slot *slot, const struct os_open_request *req, HANDLE *out, DWORD *os_err)
@@ -243,8 +243,9 @@ static cn_status os_walk(struct os_path_slot *slot, const struct os_open_request
             HANDLE opened = nullptr;
             NTSTATUS status = os_nt_open(parent, name, end - start, last ? &os_probe : &os_traverse, &opened);
             bool create = last && req->disposition == FILE_CREATE;
+            bool swapped = false;
             if (create && status == OS_STATUS_NAME_NOT_FOUND) {
-                cn_status created = os_open_last(parent, name, end - start, req, out, os_err);
+                cn_status created = os_open_last(parent, name, end - start, req, out, &swapped, os_err);
                 CloseHandle(parent);
                 return created;
             }
@@ -254,15 +255,19 @@ static cn_status os_walk(struct os_path_slot *slot, const struct os_open_request
             }
             bool link = false;
             cn_status tagged = os_is_link(opened, &link, os_err);
+            if (last && link && os_fault(OS_FAULT_LINK_SWAP)) link = false;
             if (tagged != CN_OK || create || (last && !link)) {
                 // An existing name is never created over, a link included.
                 CloseHandle(opened);
                 if (tagged == CN_OK && create) *os_err = ERROR_FILE_EXISTS;
                 cn_status final = tagged != CN_OK ? tagged
                                   : create        ? CN_ERR_FILE_EXISTS
-                                                  : os_open_last(parent, name, end - start, req, out, os_err);
+                                                  : os_open_last(parent, name, end - start, req, out, &swapped, os_err);
                 CloseHandle(parent);
-                return final;
+                if (!swapped) return final;
+                // The swap gets the probe's answer: refused without following, else followed by walking again.
+                if (!req->follow_last) return CN_ERR_FILE_ACCESS_DENIED;
+                break;
             }
             CloseHandle(parent);
             if (!link) {
@@ -358,14 +363,31 @@ cn_status os_handle_canonical(HANDLE handle, char *out, uint32_t cap)
     return status;
 }
 
-cn_status os_name_convert(const char *name, wchar_t *wide, size_t *chars)
+/* True for a DOS device name, which Win32 paths map to a device in any directory, case or extension: the list of
+ * Go's filepath.IsLocal, plus COM0 and LPT0. */
+static bool os_name_is_device(const wchar_t *wide)
+{
+    int base = (int)wcscspn(wide, L".");
+    while (base > 0 && wide[base - 1] == L' ') base--;
+    static const wchar_t *const devices[] = {L"CON", L"PRN", L"AUX", L"NUL", L"CONIN$", L"CONOUT$"};
+    for (size_t i = 0; i < sizeof(devices) / sizeof(devices[0]); i++)
+        if (CompareStringOrdinal(wide, base, devices[i], -1, TRUE) == CSTR_EQUAL) return true;
+    if (base != 4) return false;
+    bool port = CompareStringOrdinal(wide, 3, L"COM", 3, TRUE) == CSTR_EQUAL ||
+                CompareStringOrdinal(wide, 3, L"LPT", 3, TRUE) == CSTR_EQUAL;
+    return port && ((wide[3] >= L'0' && wide[3] <= L'9') || wcschr(L"¹²³", wide[3]) != nullptr);
+}
+
+cn_status os_name_convert(const char *name, bool listed, wchar_t *wide, size_t *chars)
 {
     *chars = 0;
     int got = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, wide, OS_NAME_CHARS + 1);
     if (got <= 1) return CN_ERR_ARGUMENT;
     size_t length = (size_t)got - 1;
-    // A name ending in a dot or a space ("x.", "...") is one no Win32 path can reach, since path parsing strips them.
-    if (wcspbrk(wide, L"\\/:") != nullptr || wide[length - 1] == L'.' || wide[length - 1] == L' ')
+    if (wcspbrk(wide, L"\\/:") != nullptr || wcscmp(wide, L".") == 0 || wcscmp(wide, L"..") == 0)
+        return CN_ERR_ARGUMENT;
+    // Win32 path parsing strips a trailing dot or space ("x.", "...") and maps device names, so no path reaches these.
+    if (!listed && (wide[length - 1] == L'.' || wide[length - 1] == L' ' || os_name_is_device(wide)))
         return CN_ERR_ARGUMENT;
     *chars = length;
     return CN_OK;

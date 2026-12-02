@@ -60,9 +60,10 @@ static void os_io_alert(void)
         DWORD id = atomic_load_explicit(&os_state.collectors[i], memory_order_seq_cst);
         if (id == 0) continue;
         os_count(OS_CALL_WAKE);
-        HANDLE thread = OpenThread(THREAD_SET_CONTEXT, FALSE, id);
+        HANDLE thread = OpenThread(THREAD_SET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION, FALSE, id);
         if (thread == nullptr) continue; // the thread has ended
-        QueueUserAPC(os_io_alerted, thread, 0);
+        // The collector may have left and its id gone to another process's thread; one of ours only wakes early.
+        if (GetProcessIdOfThread(thread) == GetCurrentProcessId()) QueueUserAPC(os_io_alerted, thread, 0);
         CloseHandle(thread);
     }
 }

@@ -79,11 +79,13 @@ CN_TEST(u_os_dir_ops)
     CN_CHECK(os_dir_create_file(held, "link.csv", OS_WRITE, &second, nullptr) == CN_ERR_FILE_EXISTS);
     os_test_join(path, dir, "elsewhere.csv");
     CN_CHECK(GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES);
-    // Win32 paths drop trailing dots and spaces, so names ending in one are refused too.
-    const char *bad[] = {"", ".", "..", "...", "x.", "x ", "a\\b", "a/b", "c:x", "x.csv:stream"};
+    // Win32 paths drop trailing dots and spaces, so new names ending in one are refused too, but not lookups.
+    const char *bad[] = {"", ".", "..", "a\\b", "a/b", "c:x", "x.csv:stream", "...", "x.", "x "};
+    enum { NOT_ONE_COMPONENT = 7 };
     for (uint32_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         CN_CHECK(os_dir_create_file(held, bad[i], OS_WRITE, &second, nullptr) == CN_ERR_ARGUMENT);
-        CN_CHECK(os_dir_entry_identity(held, bad[i], &entry_id) == CN_ERR_ARGUMENT);
+        cn_status lookup = i < NOT_ONE_COMPONENT ? CN_ERR_ARGUMENT : CN_ERR_NOT_FOUND;
+        CN_CHECK(os_dir_entry_identity(held, bad[i], &entry_id) == lookup);
     }
     os_dir_close(held);
     CN_CHECK(os_test_child("u_os_dir_ops", "rename", dir) == 0);
@@ -268,4 +270,68 @@ CN_TEST(u_os_temp_dirs)
     CN_CHECK(os_dir_remove(temp, "..") == CN_ERR_ARGUMENT);
     os_dir_close(temp);
     os_test_remove(root);
+}
+
+/* Creates name in dir through its \\?\ path, which keeps a trailing dot or space and a device name. */
+static bool raw_create(const char *dir, const wchar_t *name)
+{
+    static wchar_t wide[OS_TEST_PATH];
+    wcscpy(wide, L"\\\\?\\");
+    MultiByteToWideChar(CP_UTF8, 0, dir, -1, wide + 4, OS_TEST_PATH - 4);
+    wcscat(wide, L"\\");
+    wcscat(wide, name);
+    HANDLE file = CreateFileW(wide, GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(file);
+    return true;
+}
+
+CN_TEST(u_os_dir_listed_names)
+{
+    char dir[OS_TEST_PATH], entry[OS_DIR_NAME_BYTES];
+    os_test_dir("listed_names", dir);
+    const wchar_t *raw[] = {L"x.", L"x ", L"...", L"nul", L"com1.txt"};
+    enum { RAW = sizeof(raw) / sizeof(raw[0]) };
+    for (uint32_t i = 0; i < RAW; i++) CN_CHECK(raw_create(dir, raw[i]));
+    os_dir *held = nullptr;
+    CN_CHECK(os_dir_open(dir, &held, nullptr) == CN_OK);
+    // Every listed name can be looked up and removed, also one that no Win32 path reaches.
+    bool is_dir = false;
+    uint32_t listed = 0;
+    os_file_id id;
+    for (; listed <= RAW && os_dir_next(held, true, entry, sizeof(entry), &is_dir) == CN_OK; listed++) {
+        CN_CHECK(os_dir_entry_identity(held, entry, &id) == CN_OK);
+        CN_CHECK(os_dir_remove(held, entry) == CN_OK);
+    }
+    CN_CHECK(listed == RAW);
+    os_dir_close(held);
+    os_test_remove(dir);
+}
+
+CN_TEST(u_os_dir_device_names)
+{
+    char dir[OS_TEST_PATH];
+    os_test_dir("device_names", dir);
+    os_dir *held = nullptr, *sub = nullptr;
+    os_file *file = nullptr;
+    CN_CHECK(os_dir_open(dir, &held, nullptr) == CN_OK);
+    // Win32 paths send these to a device in any directory, case or extension, so no new name may be one.
+    const char *devices[] = {"nul",  "CON",      "Prn.txt",     "aux.tar.gz",    "nul .csv", "com0",
+                             "COM9", "lpt1.log", "com\xc2\xb9", "LPT\xc2\xb3.x", "conin$",   "CONOUT$.log"};
+    for (uint32_t i = 0; i < sizeof(devices) / sizeof(devices[0]); i++)
+        CN_CHECK(os_dir_create_file(held, devices[i], OS_WRITE, &file, nullptr) == CN_ERR_ARGUMENT);
+    CN_CHECK(os_dir_create_dir(held, "lpt9", &sub, nullptr) == CN_ERR_ARGUMENT && sub == nullptr);
+    CN_CHECK(os_dir_create_file(held, "staged", OS_WRITE, &file, nullptr) == CN_OK);
+    bool published = false;
+    CN_CHECK(os_dir_publish(held, file, "Aux.db", &published) == CN_ERR_ARGUMENT && !published);
+    os_file_close(file);
+    CN_CHECK(os_dir_remove(held, "staged") == CN_OK);
+    const char *plain[] = {"nul1", "com10", "lpt", "connect", "conin", "xnul", "com\xc2\xb2x", "con$"};
+    for (uint32_t i = 0; i < sizeof(plain) / sizeof(plain[0]); i++) {
+        CN_CHECK(os_dir_create_file(held, plain[i], OS_WRITE, &file, nullptr) == CN_OK);
+        os_file_close(file);
+        CN_CHECK(os_dir_remove(held, plain[i]) == CN_OK);
+    }
+    os_dir_close(held);
+    os_test_remove(dir);
 }

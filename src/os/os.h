@@ -44,7 +44,8 @@ cn_status os_file_write_at(os_file *file, uint64_t offset, const void *buf, uint
  * in the name, and a name is one path component. */
 cn_status os_dir_open(const char *utf8_dir, os_dir **out, struct base_error *error); /* pins the directory object */
 cn_status os_dir_canonical(const os_dir *dir, char *out, uint32_t cap);
-/* Exclusive create; CN_ERR_FILE_EXISTS if the name exists. */
+/* Exclusive create; CN_ERR_FILE_EXISTS if the name exists. Like os_dir_publish and os_dir_create_dir, it refuses
+ * with CN_ERR_ARGUMENT a name no Win32 path reaches: one ending in a dot or a space, or a device name such as NUL. */
 cn_status os_dir_create_file(const os_dir *dir, const char *name, uint32_t flags, os_file **out,
                              struct base_error *error);
 cn_status os_dir_open_file(const os_dir *dir, const char *name, uint32_t flags, os_file **out,
@@ -59,7 +60,8 @@ cn_status os_dir_create_dir(const os_dir *parent, const char *name, os_dir **out
 cn_status os_dir_open_dir(const os_dir *parent, const char *name, os_dir **out);
 /* One entry per call, "." and ".." skipped, from the first entry when restart; CN_EOF after the last. cap is at least
  * OS_DIR_NAME_BYTES, so every name fits. A name that is not valid UTF-16 has no UTF-8 form and is skipped, so every
- * listed name can be passed back to os_dir_remove. The position lives in the handle: one thread lists a given dir. */
+ * listed name can be passed back to os_dir_remove and os_dir_entry_identity. The position lives in the handle: one
+ * thread lists a given dir. */
 enum : uint32_t { OS_DIR_NAME_BYTES = 766 }; /* 255 UTF-16 units as UTF-8, and the NUL */
 cn_status os_dir_next(const os_dir *dir, bool restart, char *name, uint32_t cap, bool *is_dir);
 /* Removes a file (also a read-only one), a link (never its target) or an empty directory that nobody holds open. The
