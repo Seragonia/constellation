@@ -86,6 +86,9 @@ static inline bool sch_test_file_open(struct sch_test_file *pages, const char *n
     char path[OS_TEST_PATH];
     void *buffers = nullptr;
     *pages = (struct sch_test_file){0};
+    // A directory left by a trapped run whose process id came back would refuse the new file.
+    os_test_dir(name, pages->dir);
+    os_test_remove(pages->dir);
     os_test_dir(name, pages->dir);
     os_test_join(path, pages->dir, "pages.db");
     if (os_mem_reserve(MEM_SLAB_BYTES, &buffers) != CN_OK) return false;

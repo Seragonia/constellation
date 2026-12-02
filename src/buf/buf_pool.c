@@ -254,6 +254,7 @@ cn_status buf_file_attach(buf_pool *pool, os_file *file, bool temp, uint32_t db_
         atomic_store_explicit(&slot->halted, CN_OK, memory_order_relaxed);
         atomic_store_explicit(&slot->lost, 0, memory_order_relaxed);
         atomic_store_explicit(&slot->lost_gone, 0, memory_order_relaxed);
+        atomic_store_explicit(&slot->written, 0, memory_order_relaxed);
         atomic_store_explicit(&slot->kind, temp ? BUF_FILE_TEMP : BUF_FILE_DB, memory_order_release);
         *out = i;
         status = CN_OK;
@@ -291,6 +292,14 @@ void buf_epoch_advance(buf_pool *pool, uint8_t file)
     struct buf_slot *slot = buf_slot_of(pool, file);
     CN_ASSERT(atomic_load_explicit(&slot->kind, memory_order_relaxed) == BUF_FILE_DB);
     atomic_fetch_add_explicit(&slot->epoch, 1, memory_order_acq_rel);
+}
+
+void buf_file_stats(buf_pool *pool, uint8_t file, struct buf_file_stats *out)
+{
+    const struct buf_slot *slot = buf_slot_of(pool, file);
+    *out = (struct buf_file_stats){.dirty = atomic_load_explicit(&slot->dirty, memory_order_relaxed),
+                                   .written = atomic_load_explicit(&slot->written, memory_order_relaxed),
+                                   .halted = atomic_load_explicit(&slot->halted, memory_order_acquire)};
 }
 
 void buf_stats_read(buf_pool *pool, struct buf_stats *out)
@@ -397,7 +406,7 @@ void buf_drop(buf_pool *pool, uint32_t bucket, buf_frame *frame)
     buf_unlink(pool, bucket, frame);
     os_mutex_unlock(buf_stripe(pool, bucket));
     uint32_t state = atomic_load_explicit(&frame->state, memory_order_relaxed);
-    if ((state & BUF_DIRTY) != 0) atomic_fetch_sub_explicit(&pool->frames_dirty, 1, memory_order_relaxed);
+    if ((state & BUF_DIRTY) != 0) buf_dirty_count(pool, frame, -1);
     // The owner dropped a lost page; one evicted instead keeps the file's count up until the file is discarded.
     if ((state & BUF_LOST) != 0)
         atomic_fetch_sub_explicit(&pool->slots[atomic_load_explicit(&frame->file, memory_order_relaxed)].lost, 1,

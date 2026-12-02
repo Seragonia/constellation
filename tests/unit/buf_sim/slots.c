@@ -55,6 +55,9 @@ static void halt_first_body(void *arg, uint32_t, int *failed)
     CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK && buf_clean_step(test->pool, 0) == CN_OK);
     CN_CHECK(buf_flush_gen(test->pool, run->db.slot, 1) == CN_ERR_DISK_FULL);
     CN_CHECK(os_sim_calls(OS_SIM_CALL_WRITE) == writes && buf_test_stats(test).frames_dirty == 2);
+    struct buf_file_stats stats;
+    buf_file_stats(test->pool, run->db.slot, &stats);
+    CN_CHECK(stats.halted == CN_ERR_DISK_FULL && stats.dirty == 2 && stats.written == 0);
 }
 
 CN_TEST(u_buf_file_halt)
@@ -271,4 +274,45 @@ CN_TEST(f_buf_attach_fail)
         buf_test_file_close(&second.db);
         slot_close(&run);
     }
+}
+
+/* Two databases share the pool: each file's dirty and written counts are its own. */
+static void file_stats_body(void *arg, uint32_t, int *failed)
+{
+    struct slot_run *run = arg;
+    struct buf_test *test = &run->test;
+    struct buf_test_file other;
+    buf_frame *frame = nullptr;
+    CN_CHECK(buf_test_file_open(test, &other, "file_stats_other", false, BUF_TEST_SEED));
+    for (uint64_t id = 1; id <= 3; id++) {
+        CN_CHECK(buf_test_new(test, id == 3 ? &other : &run->db, id, (uint8_t)id, &frame) == CN_OK);
+        buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
+    }
+    struct buf_file_stats own, others;
+    buf_file_stats(test->pool, run->db.slot, &own);
+    buf_file_stats(test->pool, other.slot, &others);
+    CN_CHECK(own.dirty == 2 && others.dirty == 1 && own.halted == CN_OK && others.halted == CN_OK);
+    CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK && buf_clean_step(test->pool, 0) == CN_OK);
+    buf_file_stats(test->pool, run->db.slot, &own);
+    buf_file_stats(test->pool, other.slot, &others);
+    CN_CHECK(own.dirty == 0 && own.written == 2 && others.dirty == 0 && others.written == 1);
+    // A dirty page dropped with its file leaves no count behind for the slot's next file.
+    CN_CHECK(buf_test_new(test, &other, 4, 4, &frame) == CN_OK);
+    buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
+    uint8_t slot = other.slot;
+    buf_discard_file(test->pool, slot);
+    buf_test_file_close(&other);
+    CN_CHECK(buf_test_file_open(test, &other, "file_stats_next", false, BUF_TEST_SEED) && other.slot == slot);
+    buf_file_stats(test->pool, other.slot, &others);
+    CN_CHECK(others.dirty == 0 && others.written == 0 && buf_test_stats(test).frames_dirty == 0);
+    buf_discard_file(test->pool, other.slot);
+    buf_test_file_close(&other);
+}
+
+CN_TEST(u_buf_file_stats)
+{
+    static struct slot_run run;
+    CN_CHECK(slot_open(&run, 23, 1, "file_stats") == CN_OK);
+    CN_CHECK(buf_test_run(&run.test, 1, file_stats_body, &run));
+    slot_close(&run);
 }

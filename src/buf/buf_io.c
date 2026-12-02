@@ -62,6 +62,7 @@ static void buf_write_done(os_io *req)
     struct buf_slot *slot = &pool->slots[atomic_load_explicit(&frame->file, memory_order_relaxed)];
     if (status == CN_OK) {
         atomic_fetch_add_explicit(&pool->pages_written, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&slot->written, 1, memory_order_relaxed);
     } else if (atomic_load_explicit(&slot->kind, memory_order_relaxed) == BUF_FILE_TEMP) {
         atomic_store_explicit(&frame->error, status, memory_order_relaxed);
         atomic_store_explicit(&slot->lost_with, status, memory_order_relaxed);
@@ -78,7 +79,7 @@ static void buf_write_done(os_io *req)
         }
     } else {
         uint32_t before = atomic_fetch_or_explicit(&frame->state, BUF_DIRTY, memory_order_relaxed);
-        if ((before & BUF_DIRTY) == 0) atomic_fetch_add_explicit(&pool->frames_dirty, 1, memory_order_relaxed);
+        if ((before & BUF_DIRTY) == 0) buf_dirty_count(pool, frame, 1);
         buf_slot_halt(slot, CN_ERR_IO_HALTED);
     }
     atomic_fetch_sub_explicit(&pool->frames_writing, 1, memory_order_relaxed);
@@ -123,7 +124,7 @@ static bool buf_claim(buf_pool *pool, buf_frame *frame)
         if ((state & (BUF_DIRTY | BUF_IO)) != BUF_DIRTY) return false;
     } while (!atomic_compare_exchange_weak_explicit(&frame->state, &state, (state & ~BUF_DIRTY) | BUF_IO,
                                                     memory_order_acq_rel, memory_order_relaxed));
-    atomic_fetch_sub_explicit(&pool->frames_dirty, 1, memory_order_relaxed);
+    buf_dirty_count(pool, frame, -1);
     atomic_fetch_add_explicit(&pool->frames_writing, 1, memory_order_relaxed);
     return true;
 }
@@ -381,7 +382,9 @@ void buf_pages_detach_wait(buf_pool *pool, uint8_t file, uint64_t first_page, ui
     bool in_range = !ckd_add(&end, first_page, n);
     CN_ASSERT(in_range);
     while (!buf_pages_detach(pool, file, first_page, n)) {
-        // Waits out the run's reads and writes; a pin alone is a scanner's, held for a moment.
+        // Waits out the run's reads and writes. A pin alone is a task's on another worker, held for one morsel; with
+        // one worker it can only be the caller's own, which would hold the run forever.
+        bool transfers = false;
         uint32_t used = atomic_load_explicit(&pool->frames_used, memory_order_acquire);
         for (uint32_t i = 0; i < used; i++) {
             buf_frame *frame = buf_frame_at(pool, i);
@@ -390,10 +393,16 @@ void buf_pages_detach_wait(buf_pool *pool, uint8_t file, uint64_t first_page, ui
                 !buf_in_run(frame, file, first_page, end) || !buf_grab(pool, frame, &bucket))
                 continue;
             os_mutex_unlock(buf_stripe(pool, bucket));
+            uint32_t state = atomic_load_explicit(&frame->state, memory_order_acquire);
+            transfers |= buf_residency(state) == BUF_READING || (state & BUF_IO) != 0;
             sch_wait_frame(pool->sch, &frame->state, BUF_RESIDENCY, BUF_READING);
             sch_wait_frame(pool->sch, &frame->state, BUF_IO, BUF_IO);
             buf_unpin(frame);
         }
+        if (transfers) continue;
+        CN_ASSERT(pool->n_workers > 1);
+        _Atomic uint32_t tick = 0;
+        os_park(&tick, 0, 1);
     }
 }
 

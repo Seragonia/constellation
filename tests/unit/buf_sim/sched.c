@@ -1,6 +1,6 @@
 /* os_sim schedules: metadata that depends on the arena alone, tasks sharing a page whose read pauses, read-ahead the
- * worker collects itself, frames for a task below its pin limit and from the reserves, and cleaners racing writers
- * and each other. */
+ * worker collects itself, frames for a task below its pin limit and from the reserves, cleaners racing writers and
+ * each other, and read-ahead racing a lost page's eviction. */
 #include "buf_test.h"
 #include "os_sim.h"
 
@@ -508,4 +508,73 @@ CN_TEST(s_buf_two_cleaners)
         CN_CHECK(buf_test_run(&run.test, 1, two_check_body, &run));
         sched_close(&run);
     }
+}
+
+/* Temp page 1 is on disk with fill 1, then rewritten with fill 2 by a write that fails: the cache holds the only good
+ * copy, as a lost page, and it is the one resident frame. */
+static void lost_setup_body(void *arg, uint32_t, int *failed)
+{
+    struct sched_run *run = arg;
+    struct buf_test *test = &run->test;
+    buf_frame *frame = nullptr;
+    CN_CHECK(buf_test_put(test, &run->other, 1, 0, 1) == CN_OK);
+    CN_CHECK(buf_test_new(test, &run->other, 1, 2, &frame) == CN_OK);
+    buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
+    os_sim_fail_nth(OS_SIM_CALL_WRITE, os_sim_calls(OS_SIM_CALL_WRITE) + 1, OS_SIM_FAIL, CN_ERR_DISK_FULL, false);
+    CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK && buf_clean_step(test->pool, 0) == CN_OK);
+    CN_CHECK(buf_test_stats(test).frames_resident == 1);
+}
+
+/* Task 0 prefetches page 1 while task 1 evicts the lost page for a database caller. */
+static void lost_race_body(void *arg, uint32_t index, int *)
+{
+    struct sched_run *run = arg;
+    if (index == 0) {
+        buf_prefetch(run->test.pool, run->other.slot, &(fmt_pref){1, 0}, 1);
+        return;
+    }
+    buf_frame *frame = buf_frame_take_lost(run->test.pool);
+    if (frame != nullptr) buf_frame_free(run->test.pool, frame);
+}
+
+static void lost_check_body(void *arg, uint32_t, int *failed)
+{
+    struct sched_run *run = arg;
+    struct buf_test *test = &run->test;
+    buf_frame *frame = nullptr;
+    cn_status status = buf_test_fix(test, &run->other, 1, 0, BUF_SHARED, &frame);
+    if (frame != nullptr) {
+        run->turns += buf_data(frame)[BUF_TEST_FILL_AT] == 1;
+        buf_unfix(test->pool, frame, BUF_SHARED);
+    }
+    CN_CHECK(status == CN_ERR_DISK_FULL);
+}
+
+static void lost_discard_body(void *arg, uint32_t, int *)
+{
+    struct sched_run *run = arg;
+    buf_discard_file(run->test.pool, run->other.slot);
+}
+
+/* A prefetch never links a temp page once a lost page of its file was evicted: the disk holds a stale image. */
+CN_TEST(s_buf_prefetch_lost_race)
+{
+    static struct sched_run run;
+    uint32_t stale = 0, broken = 0;
+    for (uint64_t seed = 1; seed <= 200; seed++) {
+        // Every seed closes what it opened, so a failure stays in this test.
+        if (sched_open(&run, seed, 2, "prefetch_lost") != CN_OK) {
+            broken++;
+            break;
+        }
+        bool opened = buf_test_file_open(&run.test, &run.other, "prefetch_lost_temp", true, BUF_TEST_SEED);
+        bool ran = opened && buf_test_run(&run.test, 1, lost_setup_body, &run) &&
+                   buf_test_run(&run.test, 2, lost_race_body, &run);
+        broken += !(ran && buf_test_run(&run.test, 1, lost_check_body, &run));
+        stale += run.turns;
+        if (opened) (void)buf_test_run(&run.test, 1, lost_discard_body, &run);
+        buf_test_file_close(&run.other);
+        sched_close(&run);
+    }
+    CN_CHECK(broken == 0 && stale == 0);
 }

@@ -338,7 +338,7 @@ static cn_status buf_create(buf_pool *pool, uint8_t file, uint64_t page_id, uint
     CN_ASSERT(latched);
     buf_link(pool, bucket, frame);
     os_mutex_unlock(stripe);
-    atomic_fetch_add_explicit(&pool->frames_dirty, 1, memory_order_relaxed);
+    buf_dirty_count(pool, frame, 1);
     buf_pins_add(worker, 1);
     *out = frame;
     return CN_OK;
@@ -404,7 +404,7 @@ void buf_mark_dirty(buf_pool *pool, buf_frame *frame)
     CN_ASSERT((atomic_load_explicit(&frame->latch, memory_order_relaxed) & SCH_LATCH_EXCLUSIVE) != 0);
     CN_ASSERT(!buf_needs_cow(pool, frame));
     uint32_t before = atomic_fetch_or_explicit(&frame->state, BUF_DIRTY, memory_order_release);
-    if ((before & BUF_DIRTY) == 0) atomic_fetch_add_explicit(&pool->frames_dirty, 1, memory_order_relaxed);
+    if ((before & BUF_DIRTY) == 0) buf_dirty_count(pool, frame, 1);
 }
 
 /* Reads read-ahead may start before free and clean unreferenced frames fall below the floor of the cache it has
@@ -441,7 +441,8 @@ static struct buf_request *buf_request_claim(buf_pool *pool)
 void buf_prefetch(buf_pool *pool, uint8_t file, const fmt_pref *prefs, uint32_t n)
 {
     CN_ASSERT(n <= BUF_PREFETCH_MAX);
-    if (buf_miss_status(buf_slot_of(pool, file)) != CN_OK) return;
+    const struct buf_slot *slot = buf_slot_of(pool, file);
+    if (buf_miss_status(slot) != CN_OK) return;
     struct buf_request *batch[BUF_PREFETCH_MAX];
     uint32_t count = 0;
     uint64_t room = buf_read_ahead_room(pool);
@@ -462,14 +463,17 @@ void buf_prefetch(buf_pool *pool, uint8_t file, const fmt_pref *prefs, uint32_t 
         }
         os_mutex_lock(stripe);
         resident = buf_lookup(pool, bucket, file, prefs[i].page_id) != nullptr;
-        if (!resident) {
+        // Rechecked under the stripe: a lost page evicted since the entry leaves only a stale image on disk.
+        bool gone = !resident && buf_miss_status(slot) != CN_OK;
+        if (!resident && !gone) {
             buf_expect(frame, file, prefs[i].page_id, prefs[i], 0, 0);
             buf_link(pool, bucket, frame);
         }
         os_mutex_unlock(stripe);
-        if (resident) {
+        if (resident || gone) {
             buf_frame_free(pool, frame);
             atomic_store_explicit(&req->io.done, 1, memory_order_release);
+            if (gone) break;
             continue;
         }
         buf_read_prepare(pool, req, frame);

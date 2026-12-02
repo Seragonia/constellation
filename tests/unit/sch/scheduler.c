@@ -81,14 +81,29 @@ CN_TEST(u_sch_owner_close)
 }
 
 /* Each owner adds its measured turn time; the I/O-bound one reads 4 pages per turn through sch_wait_io_many. */
+/* With a constant turn cost the passes move by known strides: fairness shows in turn counts whatever the machine
+ * load, and the passes drift past half the wrap in a few thousand turns. */
+static _Atomic uint64_t pass_turn_cost;
+static uint64_t (*measured_turn_cost)(uint64_t, uint32_t);
+
+static uint64_t constant_turn_cost(uint64_t, uint32_t)
+{
+    return atomic_load_explicit(&pass_turn_cost, memory_order_relaxed);
+}
+
+// The constant plus the real charge for the turn's I/O requests.
+static uint64_t constant_io_turn_cost(uint64_t, uint32_t io_requests)
+{
+    return atomic_load_explicit(&pass_turn_cost, memory_order_relaxed) + measured_turn_cost(0, io_requests);
+}
+
 struct share {
     struct sch *sch;
     const struct sch_test_file *pages;
     _Atomic uint32_t *start;
     _Atomic uint32_t *stop;
     _Atomic uint32_t *done;
-    uint64_t busy_ns;
-    uint64_t turn_ns;
+    uint32_t limit;
     uint32_t turns;
     uint32_t reads;
     bool read_failed;
@@ -120,30 +135,35 @@ static enum sch_turn_result share_turn(void *state, struct sch_wait_desc *wait, 
         *status = CN_OK;
         return SCH_DONE;
     }
-    uint64_t begin = os_now_monotonic_ns();
     if (share->pages != nullptr && !share->read_failed) share_read(share);
-    sch_test_busy(share->busy_ns);
-    share->turn_ns += os_now_monotonic_ns() - begin;
-    share->turns++;
+    if (++share->turns == share->limit) atomic_store_explicit(share->stop, 1, memory_order_release);
     return SCH_AGAIN;
 }
 
-/* Runs one task per share for run_ms; false when a task could not start or did not stop. */
-static bool share_run(struct sch *sch, struct share **shares, const uint32_t *tickets, uint32_t n, uint32_t run_ms)
+/* Runs one task per share until the first share reaches its turn limit; false when a task could not start or did not
+ * stop. */
+static bool share_run(struct sch *sch, struct share **shares, const uint32_t *tickets, uint32_t n)
 {
-    _Atomic uint32_t *stop = shares[0]->stop, *done = shares[0]->done;
+    _Atomic uint32_t *start = shares[0]->start, *stop = shares[0]->stop, *done = shares[0]->done;
     struct sch_owner *owners[3] = {nullptr};
     struct sch_task *task = nullptr;
-    bool started = true;
-    for (uint32_t i = 0; i < n; i++)
-        started = started && sch_owner_open(sch, tickets[i], nullptr, &owners[i]) == CN_OK &&
-                  sch_task_spawn(sch, owners[i], SCH_CLASS_STATEMENT, share_turn, shares[i], &task) == CN_OK;
-    if (shares[0]->start != nullptr) sch_test_open(sch, shares[0]->start);
-    sch_test_sleep(run_ms);
-    atomic_store_explicit(stop, 1, memory_order_release);
-    bool stopped = started && sch_test_wait_count(done, n);
-    for (uint32_t i = 0; i < n && stopped; i++) sch_owner_close(sch, owners[i]);
-    return stopped;
+    uint32_t opened = 0, spawned = 0;
+    *start = *stop = *done = 0;
+    for (; opened < n && sch_owner_open(sch, tickets[opened], nullptr, &owners[opened]) == CN_OK; opened++)
+        if (sch_task_spawn(sch, owners[opened], SCH_CLASS_STATEMENT, share_turn, shares[opened], &task) == CN_OK)
+            spawned++;
+    if (spawned < n) atomic_store_explicit(stop, 1, memory_order_release);
+    sch_test_open(sch, start);
+    bool stopped = sch_test_wait_count(done, spawned);
+    for (uint32_t i = 0; i < opened && stopped; i++) sch_owner_close(sch, owners[i]);
+    return spawned == n && stopped;
+}
+
+// True when part is within 5% of whole / ratio.
+static bool share_near(uint32_t part, uint32_t whole, uint32_t ratio)
+{
+    uint64_t scaled = (uint64_t)part * ratio;
+    return scaled * 20 >= (uint64_t)whole * 19 && scaled * 20 <= (uint64_t)whole * 21;
 }
 
 CN_TEST(u_sch_stride_fair)
@@ -154,33 +174,33 @@ CN_TEST(u_sch_stride_fair)
     static const uint32_t tickets[3] = {100, 100, 300}, ticket_gap[2] = {1000, 100};
     struct sch_test test;
     CN_CHECK(sch_test_file_open(&pages, "sch_stride"));
-    CN_CHECK(sch_test_start(&test, 1) == CN_OK);
-    start = stop = done = 0;
-    cpu = (struct share){.sch = test.sch, .start = &start, .stop = &stop, .done = &done, .busy_ns = 300000};
-    io_bound = cpu;
-    io_bound.pages = &pages;
-    io_bound.busy_ns = 20000;
-    cpu_triple = cpu;
-    CN_CHECK(share_run(test.sch, (struct share *[]){&cpu, &io_bound, &cpu_triple}, tickets, 3, 1000));
-    // Equal tickets get equal cost: the I/O-bound owner's time plus 100 us per read matches the CPU-bound one's.
-    uint64_t charged = io_bound.turn_ns + 100000ull * io_bound.reads;
-    CN_CHECK(!io_bound.read_failed && io_bound.reads > 0);
-    CN_CHECK(charged * 100 > cpu.turn_ns * 65 && charged * 100 < cpu.turn_ns * 135);
-    CN_CHECK(cpu_triple.turn_ns > 2 * cpu.turn_ns && cpu_triple.turn_ns < 4 * cpu.turn_ns);
-
-    // Empty turns of a 1,000-ticket owner still cost a little, so a 100-ticket owner keeps about 1/11 of the time.
-    stop = done = 0;
-    empty = (struct share){.sch = test.sch, .stop = &stop, .done = &done};
-    short_turns = empty;
-    short_turns.busy_ns = 100000;
-    CN_CHECK(share_run(test.sch, (struct share *[]){&empty, &short_turns}, ticket_gap, 2, 300));
-    CN_CHECK(short_turns.turns > 100);
+    if (sch_test_start(&test, 1) != CN_OK) {
+        sch_test_file_close(&pages);
+        CN_CHECK(false);
+    }
+    measured_turn_cost = sch_turn_cost;
+    sch_turn_cost = constant_io_turn_cost;
+    // A turn costs 400 us and each read 100 us more, so four reads a turn halve the I/O-bound owner's turns.
+    atomic_store_explicit(&pass_turn_cost, 400000, memory_order_relaxed);
+    cpu = (struct share){.sch = test.sch, .start = &start, .stop = &stop, .done = &done, .limit = 300};
+    io_bound = (struct share){.sch = test.sch, .pages = &pages, .start = &start, .stop = &stop, .done = &done};
+    cpu_triple = (struct share){.sch = test.sch, .start = &start, .stop = &stop, .done = &done};
+    bool shared = share_run(test.sch, (struct share *[]){&cpu, &io_bound, &cpu_triple}, tickets, 3);
+    // A 1 ns turn still moves a 1,000-ticket owner's pass, so it gets 10 turns to each of the 100-ticket owner's.
+    atomic_store_explicit(&pass_turn_cost, 1, memory_order_relaxed);
+    empty = (struct share){.sch = test.sch, .start = &start, .stop = &stop, .done = &done, .limit = 2000};
+    short_turns = (struct share){.sch = test.sch, .start = &start, .stop = &stop, .done = &done};
+    bool gap_shared = shared && share_run(test.sch, (struct share *[]){&empty, &short_turns}, ticket_gap, 2);
+    sch_turn_cost = measured_turn_cost;
     sch_test_stop(&test);
     sch_test_file_close(&pages);
+    CN_CHECK(shared && gap_shared);
+    CN_CHECK(!io_bound.read_failed && io_bound.reads == 4 * io_bound.turns);
+    CN_CHECK(share_near(io_bound.turns, cpu.turns, 2) && share_near(cpu.turns, cpu_triple.turns, 3));
+    CN_CHECK(share_near(short_turns.turns, empty.turns, 10));
+    CN_CHECK(measured_turn_cost(1000, 4) == 401000);
 }
 
-/* Invariant 4 at N = 1: B wakes next to A and a background owner whose share has run its pass far ahead; B gets a
- * turn within owners x 8 turns. */
 struct wake_bound {
     struct sch *sch;
     _Atomic uint32_t open;
@@ -250,15 +270,6 @@ CN_TEST(u_sch_wake_bound)
     for (uint32_t i = 0; i < 3; i++) sch_owner_close(test.sch, owners[i]);
     sch_test_stop(&test);
     CN_CHECK(run.opened_turn != 0 && run.first_turn - run.opened_turn <= 3 * 8);
-}
-
-/* With a constant turn cost the passes move by known strides, so they drift past half the wrap in a few thousand
- * turns. */
-static _Atomic uint64_t pass_turn_cost;
-
-static uint64_t constant_turn_cost(uint64_t, uint32_t)
-{
-    return atomic_load_explicit(&pass_turn_cost, memory_order_relaxed);
 }
 
 enum { SLEEPER_WAKE_TURN = 30720, SLEEPER_TURNS_MAX = SLEEPER_WAKE_TURN + 1000, RUNAWAY_TURNS = 4000 };

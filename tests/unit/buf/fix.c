@@ -189,6 +189,9 @@ static void detach_body(void *arg, uint32_t, int *failed)
     CN_CHECK(!buf_pages_detach(test->pool, run->db.slot, 0, UINT64_MAX / 2));
     CN_CHECK(buf_test_stats(test).frames_resident == 4);
     buf_unfix(test->pool, held, BUF_EXCLUSIVE);
+    // A caller holding a pin of its own, with no latch, could wait for itself forever.
+    if (strcmp(buf_test_mode(), "own_pin") == 0 && buf_test_fix(test, &run->db, 22, 0, BUF_PIN, &frame) == CN_OK)
+        buf_pages_detach_wait(test->pool, run->db.slot, 20, 4); // traps
     CN_CHECK(buf_pages_detach(test->pool, run->db.slot, 21, 2));
     struct buf_stats stats = buf_test_stats(test);
     CN_CHECK(stats.frames_resident == 2 && stats.frames_dirty == 2);
@@ -219,6 +222,7 @@ static void detach_body(void *arg, uint32_t, int *failed)
 CN_TEST(u_buf_pages_detach)
 {
     static struct fix_run run;
+    if (strcmp(buf_test_mode(), "") == 0) CN_CHECK(buf_test_child("u_buf_pages_detach", "own_pin") != 0);
     CN_CHECK(buf_test_start(&run.test, 1, 64ull << 20) == CN_OK);
     CN_CHECK(buf_test_file_open(&run.test, &run.db, "detach", false, BUF_TEST_SEED));
     CN_CHECK(buf_test_run(&run.test, 1, detach_body, &run));

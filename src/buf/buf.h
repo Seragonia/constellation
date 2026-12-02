@@ -32,6 +32,13 @@ struct buf_stats {
     uint64_t frames_dirty;
 };
 
+/* One file's share: its dirty frames, its pages written since it was attached, and its halt status (CN_OK if none). */
+struct buf_file_stats {
+    uint64_t dirty;
+    uint64_t written;
+    cn_status halted;
+};
+
 /* Host thread. Tables come from MEM_ACC_FIXED, frames from MEM_ACC_CACHE and stable copies from MEM_ACC_RES_CLEAN.
  * CN_ERR_ARGUMENT for a page size other than FMT_PAGE_SIZE or a worker count outside 1 to 256. */
 [[nodiscard]] cn_status buf_pool_init(mem_runtime *runtime, const struct buf_config *config, buf_pool **out);
@@ -107,11 +114,13 @@ void buf_epoch_advance(buf_pool *pool, uint8_t file);
 /* False if a frame of the run is pinned, being read or written; else unlinks every frame of it. A frame that a
  * cleaner pins while the call runs may leave the run partly unlinked, and false. */
 bool buf_pages_detach(buf_pool *pool, uint8_t file, uint64_t first_page, uint64_t n);
-/* Holding no latch: buf_pages_detach that waits for the reads, writes and pins holding the run. */
+/* Holding no latch and no pin of the run: buf_pages_detach that waits for the run's reads and writes and for the pins
+ * of tasks on other workers. With one worker a pin alone can only be the caller's, so it traps. */
 void buf_pages_detach_wait(buf_pool *pool, uint8_t file, uint64_t first_page, uint64_t n);
 /* Before the slot's os_file_close, with no frame of it fixed: advances its lease, waits for its I/O, drops its frames,
  * gives back a database's reserves and frees the slot. */
 void buf_discard_file(buf_pool *pool, uint8_t file);
 void buf_stats_read(buf_pool *pool, struct buf_stats *out);
+void buf_file_stats(buf_pool *pool, uint8_t file, struct buf_file_stats *out);
 
 #endif

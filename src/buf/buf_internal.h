@@ -86,6 +86,8 @@ struct buf_slot {
     _Atomic cn_status lost_with; /* the last such write's status */
     _Atomic uint32_t lost_gone;  /* 1 once a lost page was evicted, until the file is discarded */
     _Atomic uint32_t lease;      /* advanced when a discard starts, so a reference to an earlier binding fails */
+    _Atomic uint64_t dirty;      /* the file's share of frames_dirty */
+    _Atomic uint64_t written;    /* the file's share of pages_written since it was attached */
     uint32_t seed;
     uint32_t reserve_groups[BUF_RESERVE_GROUPS]; /* first frames of a database's reserve slabs, under the clock lock */
 };
@@ -146,6 +148,14 @@ static inline struct buf_slot *buf_slot_of(buf_pool *pool, uint32_t file)
 {
     CN_ASSERT(file < BUF_FILES && atomic_load_explicit(&pool->slots[file].kind, memory_order_acquire) != BUF_FILE_NONE);
     return &pool->slots[file];
+}
+
+/* A frame turned dirty (delta 1) or clean (-1), counted for the pool and its file. */
+static inline void buf_dirty_count(buf_pool *pool, const buf_frame *frame, int64_t delta)
+{
+    struct buf_slot *slot = buf_slot_of(pool, atomic_load_explicit(&frame->file, memory_order_relaxed));
+    atomic_fetch_add_explicit(&pool->frames_dirty, (uint64_t)delta, memory_order_relaxed);
+    atomic_fetch_add_explicit(&slot->dirty, (uint64_t)delta, memory_order_relaxed);
 }
 
 static inline uint32_t buf_residency(uint32_t state)
