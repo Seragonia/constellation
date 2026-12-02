@@ -1,0 +1,14 @@
+@echo off
+rem Usage: build\model.cmd m3   Builds tests\models\m3.c twice (correct and broken) under ASan+UBSan and runs both.
+setlocal
+cd /d "%~dp0.."
+call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1 || exit /b 1
+if not exist out\models mkdir out\models
+set F=-std=c23 -Wall -Wextra -Wpedantic -Werror -Wconversion -Wsign-conversion -Wshadow -Wstrict-prototypes -Wmissing-prototypes -Wvla -Wframe-larger-than=4096 -fno-strict-aliasing -fno-common -D_CRT_SECURE_NO_WARNINGS -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -fuse-ld=lld
+tools\llvm\bin\clang.exe %F% -DCN_MODEL_BROKEN=0 tests\models\%1.c -o out\models\%1.exe || exit /b 1
+tools\llvm\bin\clang.exe %F% -DCN_MODEL_BROKEN=1 tests\models\%1.c -o out\models\%1_broken.exe || exit /b 1
+echo == %1 correct
+out\models\%1.exe || (echo FAIL: correct model failed & exit /b 1)
+echo == %1 broken
+out\models\%1_broken.exe && (echo FAIL: broken model passed & exit /b 1)
+echo OK: %1 passes and its broken twin fails
