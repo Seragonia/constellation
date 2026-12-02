@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 ARCHITECTURE_DIR = Path(__file__).resolve().parent.parent / "docs" / "architecture"
+CN_TEST = re.compile(r"CN_TEST\(([a-z0-9_]+)\)")
 RECORD_ONLY = frozenset(f"R{number}" for number in range(47, 52))
 REQUIREMENT_ID = re.compile(r"R\d+")
 TEST_ID = re.compile(r"`([ufzsxbcm]_[a-z0-9_]+)`")
@@ -101,6 +102,17 @@ def named_problems(architecture_dir, owners):
     return problems
 
 
+def code_problems(tests_dir, owners):
+    problems = []
+    for path in sorted(tests_dir.rglob("*.c")):
+        text = path.read_text(encoding="utf-8")
+        for number, line in enumerate(text.splitlines(), start=1):
+            for test_id in CN_TEST.findall(line):
+                if test_id not in owners:
+                    problems.append(f"{path.as_posix()}:{number}: {test_id} is not listed in the Tests section of registry.md")
+    return problems
+
+
 def check(architecture_dir):
     """Return one message per problem; an empty list means the registry is accepted."""
     lines = (architecture_dir / "registry.md").read_text(encoding="utf-8").splitlines()
@@ -111,6 +123,9 @@ def check(architecture_dir):
     problems = requirement_problems(sections["Requirements"])
     problems += owner_problems(owners, architecture_dir)
     problems += named_problems(architecture_dir, owners)
+    tests_dir = architecture_dir.parent.parent / "tests"
+    if tests_dir.is_dir():
+        problems += code_problems(tests_dir, owners)
     return problems
 
 
