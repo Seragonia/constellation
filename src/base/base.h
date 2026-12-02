@@ -1,0 +1,384 @@
+/* Layer 0: status codes, errors, byte cursors, LEB128, narrowing, checksums, UTF-8, keyed hashing, byte sources. */
+#ifndef CN_BASE_H
+#define CN_BASE_H
+
+#include <stdatomic.h>
+#include <stdckdint.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+static_assert(ATOMIC_LLONG_LOCK_FREE == 2);
+
+typedef uint32_t cn_status;
+
+#define CN_OK      0u
+#define CN_EOF     1u
+#define CN_PENDING 2u
+#define CN_WAIT    3u
+
+#define CN_ERR_LOCKED             101u
+#define CN_ERR_ALREADY_OPEN       102u
+#define CN_ERR_RUNTIME_MISMATCH   103u
+#define CN_ERR_NOT_LOCAL          104u
+#define CN_ERR_FS_UNVERIFIED      105u
+#define CN_ERR_SECTOR_SIZE        106u
+#define CN_ERR_UNSUPPORTED_DEVICE 107u
+#define CN_ERR_FORMAT_VERSION     108u
+#define CN_ERR_FORMAT_FEATURE     109u
+#define CN_ERR_CORRUPT_ROOT       110u
+#define CN_ERR_CORRUPT_LOG        111u
+#define CN_ERR_CORRUPT_PAGE       112u
+#define CN_ERR_CORRUPT_TRUNCATED  113u
+#define CN_ERR_RECOVERY_REQUIRED  114u
+#define CN_ERR_LIMIT_TOO_SMALL    115u
+#define CN_ERR_OS_COMMIT          116u
+#define CN_ERR_NO_ENTROPY         117u
+#define CN_ERR_IO                 118u
+
+#define CN_ERR_MEMORY_LIMIT  201u
+#define CN_ERR_TEMP_FULL     202u
+#define CN_ERR_CORRUPT_TEMP  203u
+#define CN_ERR_DISK_FULL     204u
+#define CN_ERR_BUSY          205u
+#define CN_ERR_RESULT_CREDIT 206u
+#define CN_ERR_CATALOG_FULL  207u
+#define CN_ERR_ID_SPACE      208u
+
+#define CN_ERR_CONFLICT         301u
+#define CN_ERR_SERIALIZATION    302u
+#define CN_ERR_TXN_ABORTED      303u
+#define CN_ERR_SNAPSHOT_EXPIRED 304u
+#define CN_COMMIT_UNKNOWN       305u
+#define CN_ERR_IO_HALTED        306u
+#define CN_ERR_FOREIGN_TOKEN    307u
+
+#define CN_ERR_SYNTAX             401u
+#define CN_ERR_SEMANTIC           402u
+#define CN_ERR_TYPE               403u
+#define CN_ERR_ARGUMENT           404u
+#define CN_ERR_CONSTRAINT         405u
+#define CN_ERR_ENTITY_NOT_FOUND   406u
+#define CN_ERR_UNSUPPORTED        407u
+#define CN_ERR_UNKNOWN_ZONE       408u
+#define CN_ERR_INDEX_VERSION      409u
+#define CN_ERR_JOB_VERSION        410u
+#define CN_ERR_CANCELLED          411u
+#define CN_ERR_FILE_ACCESS_DENIED 412u
+
+#define CN_ERR_HANDLE_CLOSED        501u
+#define CN_ERR_MISUSE               502u
+#define CN_ERR_FORKED               503u
+#define CN_ERR_BUSY_CONNECTION      504u
+#define CN_ERR_ARROW_SCHEMA         505u
+#define CN_ERR_TYPE_UNREPRESENTABLE 506u
+
+#define CN_ERR_IMPORT_CORRUPT    601u
+#define CN_ERR_IMPORT_LIMIT      602u
+#define CN_ERR_EXPORT_LOSSY      603u
+#define CN_ERR_UNSUPPORTED_RDF12 604u
+
+/* Answered inside the engine, never returned to the host. */
+#define CN_ERR_NO_GRANT  801u
+#define CN_ERR_NO_FRAME  802u
+#define CN_ERR_LOG_FULL  803u
+#define CN_ERR_NOT_FOUND 804u
+
+#define CN_ERR_INTERNAL 901u
+
+#define CN_PHASE_COMPILE 1u
+#define CN_PHASE_RUNTIME 2u
+#define CN_PHASE_COMMIT  3u
+#define CN_PHASE_OPEN    4u
+
+#define CN_TRY(expr)                                                                                                   \
+    do {                                                                                                               \
+        cn_status cn_try_status = (expr);                                                                              \
+        if (cn_try_status != CN_OK) return cn_try_status;                                                              \
+    } while (0)
+
+#define CN_ASSERT(cond)                                                                                                \
+    do {                                                                                                               \
+        if (!(cond)) __builtin_trap();                                                                                 \
+    } while (0)
+
+enum { BASE_ERROR_MESSAGE_BYTES = 403 };
+
+/* The layout behind the public cn_error, which the api casts to this. */
+struct base_error {
+    uint64_t position;
+    int64_t os_error;
+    cn_status code;
+    uint32_t detail;
+    uint32_t phase;
+    uint8_t retryable;
+    uint8_t token[32];
+    char language_code[48];
+    char message[BASE_ERROR_MESSAGE_BYTES];
+};
+static_assert(sizeof(struct base_error) == 512 && alignof(struct base_error) <= 8);
+
+/* Returns code. Clears err (may be nullptr) and sets code, detail and message (borrowed NUL-terminated UTF-8, may be
+ * nullptr), cut to 402 bytes on a character boundary; position becomes UINT64_MAX. Never allocates. Any thread. */
+cn_status base_error_set(struct base_error *err, cn_status code, uint32_t detail, const char *message);
+
+typedef struct cn_slice {
+    const uint8_t *ptr;
+    uint64_t len;
+} cn_slice;
+
+struct base_src {
+    uint64_t len;
+    cn_status (*read_at)(void *ctx, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n);
+    void *ctx;
+};
+
+/* Returns a source reading bytes->ptr[0, bytes->len). The source borrows bytes, which must outlive it; read_at sets
+ * *n to min(cap, len - off), traps on off > len, and returns only CN_OK. Any thread. */
+struct base_src base_src_slice(const cn_slice *bytes);
+
+/* Borrowed for the statement or task; the owners are the modules that made each object. */
+struct tmp_space;
+struct buf_pool;
+struct run_ctx {
+    uint16_t account;
+    struct tmp_space *temp;
+    struct buf_pool *pool;
+    const _Atomic(uint32_t) *cancel;
+    struct base_error *error;
+};
+
+typedef struct base_cursor {
+    const uint8_t *p;
+    const uint8_t *end;
+} base_cursor;
+
+typedef struct base_wcursor {
+    uint8_t *p;
+    uint8_t *end;
+} base_wcursor;
+
+/* base_cursor_remaining, base_wcursor_remaining: bytes left before end. Any thread. */
+static inline size_t base_cursor_remaining(const base_cursor *cur)
+{
+    return (size_t)(cur->end - cur->p);
+}
+static inline size_t base_wcursor_remaining(const base_wcursor *cur)
+{
+    return (size_t)(cur->end - cur->p);
+}
+
+/* base_rd_u8, base_rd_u16le, base_rd_u32le, base_rd_u32be, base_rd_u64le, base_rd_u64be: true and the value with the
+ * cursor past it; false with *out zero and the cursor unchanged when too few bytes remain. Any thread. */
+[[nodiscard]] static inline bool base_rd_u8(base_cursor *cur, uint8_t *out)
+{
+    *out = 0;
+    if (cur->p == cur->end) return false;
+    *out = *cur->p++;
+    return true;
+}
+
+[[nodiscard]] static inline bool base_rd_u16le(base_cursor *cur, uint16_t *out)
+{
+    *out = 0;
+    if (base_cursor_remaining(cur) < 2) return false;
+    *out = (uint16_t)(cur->p[0] | cur->p[1] << 8);
+    cur->p += 2;
+    return true;
+}
+
+[[nodiscard]] static inline bool base_rd_u32le(base_cursor *cur, uint32_t *out)
+{
+    *out = 0;
+    if (base_cursor_remaining(cur) < 4) return false;
+    *out = (uint32_t)cur->p[0] | (uint32_t)cur->p[1] << 8 | (uint32_t)cur->p[2] << 16 | (uint32_t)cur->p[3] << 24;
+    cur->p += 4;
+    return true;
+}
+
+[[nodiscard]] static inline bool base_rd_u32be(base_cursor *cur, uint32_t *out)
+{
+    *out = 0;
+    if (base_cursor_remaining(cur) < 4) return false;
+    *out = (uint32_t)cur->p[0] << 24 | (uint32_t)cur->p[1] << 16 | (uint32_t)cur->p[2] << 8 | (uint32_t)cur->p[3];
+    cur->p += 4;
+    return true;
+}
+
+[[nodiscard]] static inline bool base_rd_u64le(base_cursor *cur, uint64_t *out)
+{
+    *out = 0;
+    if (base_cursor_remaining(cur) < 8) return false;
+    uint64_t value = 0;
+    for (uint32_t i = 0; i < 8; i++) value |= (uint64_t)cur->p[i] << (8 * i);
+    *out = value;
+    cur->p += 8;
+    return true;
+}
+
+[[nodiscard]] static inline bool base_rd_u64be(base_cursor *cur, uint64_t *out)
+{
+    *out = 0;
+    if (base_cursor_remaining(cur) < 8) return false;
+    uint64_t value = 0;
+    for (uint32_t i = 0; i < 8; i++) value = value << 8 | cur->p[i];
+    *out = value;
+    cur->p += 8;
+    return true;
+}
+
+/* Borrows the next n bytes of the cursor's buffer into *out (nullptr on failure); false when fewer remain. Any
+ * thread. */
+[[nodiscard]] static inline bool base_rd_bytes(base_cursor *cur, uint64_t n, const uint8_t **out)
+{
+    *out = nullptr;
+    if (base_cursor_remaining(cur) < n) return false;
+    *out = cur->p;
+    cur->p += n;
+    return true;
+}
+
+/* Unsigned LEB128 of at most 10 bytes; false, with *out zero and the cursor unchanged, when the input is truncated,
+ * overflows 64 bits or is longer than the shortest encoding. Any thread. */
+[[nodiscard]] static inline bool base_rd_leb128(base_cursor *cur, uint64_t *out)
+{
+    *out = 0;
+    uint64_t value = 0;
+    const uint8_t *next = cur->p;
+    for (uint32_t shift = 0; shift < 64; shift += 7) {
+        if (next == cur->end) return false;
+        uint8_t byte = *next++;
+        if (shift == 63 && byte > 1) return false;
+        value |= (uint64_t)(byte & 0x7F) << shift;
+        if (byte < 0x80) {
+            if (byte == 0 && shift != 0) return false;
+            *out = value;
+            cur->p = next;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* base_wr_u8, base_wr_u16le, base_wr_u32le, base_wr_u32be, base_wr_u64le, base_wr_u64be, base_wr_bytes, base_wr_leb128:
+ * true with the bytes written and the cursor past them; false with nothing written when too little room remains. src is
+ * borrowed for the call. Any thread. */
+[[nodiscard]] static inline bool base_wr_u8(base_wcursor *cur, uint8_t value)
+{
+    if (cur->p == cur->end) return false;
+    *cur->p++ = value;
+    return true;
+}
+
+[[nodiscard]] static inline bool base_wr_u16le(base_wcursor *cur, uint16_t value)
+{
+    if (base_wcursor_remaining(cur) < 2) return false;
+    cur->p[0] = (uint8_t)value;
+    cur->p[1] = (uint8_t)(value >> 8);
+    cur->p += 2;
+    return true;
+}
+
+[[nodiscard]] static inline bool base_wr_u32le(base_wcursor *cur, uint32_t value)
+{
+    if (base_wcursor_remaining(cur) < 4) return false;
+    for (uint32_t i = 0; i < 4; i++) cur->p[i] = (uint8_t)(value >> (8 * i));
+    cur->p += 4;
+    return true;
+}
+
+[[nodiscard]] static inline bool base_wr_u32be(base_wcursor *cur, uint32_t value)
+{
+    if (base_wcursor_remaining(cur) < 4) return false;
+    for (uint32_t i = 0; i < 4; i++) cur->p[i] = (uint8_t)(value >> (24 - 8 * i));
+    cur->p += 4;
+    return true;
+}
+
+[[nodiscard]] static inline bool base_wr_u64le(base_wcursor *cur, uint64_t value)
+{
+    if (base_wcursor_remaining(cur) < 8) return false;
+    for (uint32_t i = 0; i < 8; i++) cur->p[i] = (uint8_t)(value >> (8 * i));
+    cur->p += 8;
+    return true;
+}
+
+[[nodiscard]] static inline bool base_wr_u64be(base_wcursor *cur, uint64_t value)
+{
+    if (base_wcursor_remaining(cur) < 8) return false;
+    for (uint32_t i = 0; i < 8; i++) cur->p[i] = (uint8_t)(value >> (56 - 8 * i));
+    cur->p += 8;
+    return true;
+}
+
+[[nodiscard]] static inline bool base_wr_bytes(base_wcursor *cur, const uint8_t *src, size_t n)
+{
+    if (base_wcursor_remaining(cur) < n) return false;
+    if (n != 0) memcpy(cur->p, src, n);
+    cur->p += n;
+    return true;
+}
+
+/* Bytes in the shortest LEB128 encoding of value, 1 to 10. Any thread. */
+static inline uint32_t base_leb128_size(uint64_t value)
+{
+    return (uint32_t)(64 - __builtin_clzll(value | 1) + 6) / 7;
+}
+
+[[nodiscard]] static inline bool base_wr_leb128(base_wcursor *cur, uint64_t value)
+{
+    uint32_t size = base_leb128_size(value);
+    if (base_wcursor_remaining(cur) < size) return false;
+    for (uint32_t i = 0; i < size; i++, value >>= 7) cur->p[i] = (uint8_t)((value & 0x7F) | (i + 1 < size ? 0x80 : 0));
+    cur->p += size;
+    return true;
+}
+
+/* base_narrow_u32, base_narrow_u16, base_narrow_u8: true and *out = value when it fits; false and *out zero on loss.
+ * Any thread. */
+[[nodiscard]] static inline bool base_narrow_u32(uint64_t value, uint32_t *out)
+{
+    *out = value <= UINT32_MAX ? (uint32_t)value : 0;
+    return value <= UINT32_MAX;
+}
+
+[[nodiscard]] static inline bool base_narrow_u16(uint64_t value, uint16_t *out)
+{
+    *out = value <= UINT16_MAX ? (uint16_t)value : 0;
+    return value <= UINT16_MAX;
+}
+
+[[nodiscard]] static inline bool base_narrow_u8(uint64_t value, uint8_t *out)
+{
+    *out = value <= UINT8_MAX ? (uint8_t)value : 0;
+    return value <= UINT8_MAX;
+}
+
+/* CRC32C (Castagnoli) of bytes[0, n), continuing from crc: start with 0, and base_crc32c(base_crc32c(0, a), b) is
+ * the CRC of a then b. Uses the CPU instruction when the build target guarantees it. bytes is borrowed. Any thread. */
+uint32_t base_crc32c(uint32_t crc, const uint8_t *bytes, size_t n);
+
+/* Offset of the first byte of the first ill-formed UTF-8 sequence in bytes[0, n) (overlong, surrogate, above
+ * U+10FFFF, bad or missing continuation), or n when all is well-formed. bytes is borrowed. Any thread. */
+size_t base_utf8_check(const uint8_t *bytes, size_t n);
+
+typedef struct base_siphash {
+    uint64_t v0, v1, v2, v3;
+    uint64_t tail;
+    uint64_t len;
+    uint32_t c_rounds, d_rounds;
+    bool wide;
+} base_siphash;
+
+/* Starts SipHash-c-d under the 16-byte key (borrowed for the call), with a 128-bit output when wide (SipHash-2-4-128
+ * is c 2, d 4, wide; the per-open table hash is c 1, d 3). Single owner of state. */
+void base_siphash_init(base_siphash *state, const uint8_t key[16], uint32_t c_rounds, uint32_t d_rounds, bool wide);
+
+/* Absorbs bytes[0, n), borrowed for the call; feeding a message in any pieces gives the same hash. Single owner. */
+void base_siphash_update(base_siphash *state, const uint8_t *bytes, size_t n);
+
+/* Returns output bytes 0-7 as a little-endian integer and, when wide, stores bytes 8-15 in *high (which may be
+ * nullptr otherwise). Leaves state unchanged. Single owner. */
+uint64_t base_siphash_final(const base_siphash *state, uint64_t *high);
+
+#endif
