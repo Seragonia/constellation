@@ -73,7 +73,7 @@ bool fmt_freed_row_encode(const struct fmt_freed_row *row, base_wcursor *out)
         ok = ok && run_valid(row->start_page, row->n_pages) && base_wr_u64le(&cur, row->start_page) &&
              base_wr_u64le(&cur, row->n_pages);
     else
-        ok = ok && row->kind == FMT_FREED_LOB && fmt_lob_encode(&row->lob, &cur);
+        ok = ok && row->kind == FMT_FREED_LOB && fmt_lob_write(&row->lob, true, &cur);
     return fmt_wr_commit(out, cur, ok);
 }
 
@@ -86,7 +86,7 @@ bool fmt_freed_row_decode(base_cursor *input, struct fmt_freed_row *out)
         ok = ok && base_rd_u64le(&cur, &out->start_page) && base_rd_u64le(&cur, &out->n_pages) &&
              run_valid(out->start_page, out->n_pages);
     else
-        ok = ok && out->kind == FMT_FREED_LOB && fmt_lob_decode(&cur, &out->lob);
+        ok = ok && out->kind == FMT_FREED_LOB && fmt_lob_read(&cur, true, &out->lob);
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);
 }
 

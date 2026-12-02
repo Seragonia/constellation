@@ -214,15 +214,19 @@ CN_TEST(u_fmt_root_rules)
     CN_CHECK(decode(rec, sizeof rec, &back, &err) == CN_OK);
 
     // Reserved bytes, an invalid tree reference and torn bytes, with checksums recomputed or not.
-    static const uint32_t reserved_offsets[] = {48, 59, 124, 240, 271, 296, 304, 368, 623, 1048, 4091};
+    // Pads too: sm_height's (225, 231), n_pins' (300, 303), and those of the meta, delta and last pin's tree
+    // references.
+    static const uint32_t reserved_offsets[] = {48,  59,  124, 225, 231, 240, 271, 296,  300,
+                                                303, 304, 368, 623, 149, 191, 983, 1048, 4091};
     for (uint32_t i = 0; i < sizeof reserved_offsets / sizeof reserved_offsets[0]; i++) {
         root_sample(&root);
         fmt_root_encode(&root, rec);
         rec[reserved_offsets[i]] = 1;
         reseal(rec);
-        if (decode(rec, sizeof rec, &back, &err) != CN_ERR_CORRUPT_ROOT) printf("  offset %u\n", reserved_offsets[i]);
+        cn_status status = decode(rec, sizeof rec, &back, &err);
+        if (status != CN_ERR_CORRUPT_ROOT) printf("  offset %u\n", reserved_offsets[i]);
         const char *rule = reserved_offsets[i] < FMT_PROLOGUE_BYTES ? ROOT_PROLOGUE : ROOT_RESERVED;
-        CN_CHECK(err.code == CN_ERR_CORRUPT_ROOT && strcmp(err.message, rule) == 0);
+        CN_CHECK(status == CN_ERR_CORRUPT_ROOT && strcmp(err.message, rule) == 0);
     }
     root_sample(&root);
     fmt_root_encode(&root, rec);

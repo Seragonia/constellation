@@ -27,14 +27,46 @@ static bool same_value(const struct fmt_value_ref *left, const struct fmt_value_
            (left_body.len == 0 || memcmp(left_body.ptr, right_body.ptr, left_body.len) == 0);
 }
 
-static void block_shape(uint32_t n_rows, uint8_t arity, uint8_t key_cols, bool has_value)
+struct shape {
+    uint8_t arity;
+    uint8_t key_cols;
+    bool has_value;
+};
+
+/* Each packed keyspace's columns and value vector, from the packed payload table. */
+static struct shape shape_of(uint16_t keyspace)
+{
+    switch (keyspace) {
+    case FMT_KS_NODE: return (struct shape){3, 1, false};
+    case FMT_KS_OUT: return (struct shape){5, 4, false};
+    case FMT_KS_IN:
+    case FMT_KS_SPOG: return (struct shape){4, 4, false};
+    case FMT_KS_NPROP:
+    case FMT_KS_FT_POST:
+    case FMT_KS_FT_STAT: return (struct shape){2, 2, true};
+    case FMT_KS_EPROP: return (struct shape){5, 5, true};
+    case FMT_KS_ID2TERM:
+    case FMT_KS_FT_DOC: return (struct shape){1, 1, true};
+    case FMT_KS_STATDELTA: return (struct shape){4, 4, true};
+    default: return (struct shape){0};
+    }
+}
+
+/* Gives block the keyspace and its shape, keeping its rows. */
+static void use_keyspace(uint16_t keyspace)
+{
+    struct shape shape = shape_of(keyspace);
+    block.keyspace = keyspace;
+    block.arity = shape.arity;
+    block.key_cols = shape.key_cols;
+    block.has_value = shape.has_value;
+}
+
+static void block_shape(uint32_t n_rows, uint16_t keyspace)
 {
     memset(&block, 0, sizeof block);
     block.n_rows = n_rows;
-    block.keyspace = has_value ? FMT_KS_NPROP : FMT_KS_NODE;
-    block.arity = arity;
-    block.key_cols = key_cols;
-    block.has_value = has_value;
+    use_keyspace(keyspace);
 }
 
 /* Encodes block, decodes it back, checks every column and value and that re-encoding gives the same bytes. */
@@ -57,16 +89,20 @@ static uint32_t round_trip(void)
     return same ? len : 0;
 }
 
-/* The value vector encoding byte: it follows the column bodies, which encode the same in a keyspace without values. */
+/* The value vector encoding byte, after the column bodies. Those encode the same in KS_IN, whose four key columns take
+ * block's key columns and zeros, each zero column 2 bytes: its first value and a CONST body. */
 static uint8_t chosen_venc(uint32_t valued_len)
 {
+    static struct fmt_block columns;
     uint32_t columns_len = 0;
-    uint16_t keyspace = block.keyspace;
-    block.keyspace = FMT_KS_NODE;
-    block.has_value = false;
-    cn_status status = fmt_packed_block_encode(&block, again, BLOCK_BYTES, &columns_len);
-    block.keyspace = keyspace;
-    block.has_value = true;
+    columns = block;
+    for (uint32_t col = block.arity; col < 4; col++) memset(columns.columns[col], 0, sizeof columns.columns[col]);
+    columns.keyspace = FMT_KS_IN;
+    columns.arity = 4;
+    columns.key_cols = 4;
+    columns.has_value = false;
+    cn_status status = fmt_packed_block_encode(&columns, again, BLOCK_BYTES, &columns_len);
+    columns_len -= 2 * (4u - block.arity);
     return status == CN_OK && columns_len < valued_len ? encoded[columns_len] : 0;
 }
 
@@ -96,8 +132,7 @@ CN_TEST(u_fmt_roundtrip_packed)
 {
     bodies_used = 0;
     // KS_NODE: node; label_set, prop_set.
-    block_shape(128, 3, 1, false);
-    block.keyspace = FMT_KS_NODE;
+    block_shape(128, FMT_KS_NODE);
     for (uint32_t i = 0; i < 128; i++) {
         block.columns[0][i] = ((uint64_t)1 << 33) + i;
         block.columns[1][i] = i < 100 ? 7 : 9;
@@ -105,7 +140,7 @@ CN_TEST(u_fmt_roundtrip_packed)
     }
     CN_CHECK(round_trip() != 0);
     // KS_OUT: src, type, dst, rank; prop_set. KS_IN and the quad orders: four key columns.
-    block_shape(100, 5, 4, false);
+    block_shape(100, FMT_KS_OUT);
     for (uint32_t i = 0; i < 100; i++) {
         block.columns[0][i] = 42;
         block.columns[1][i] = i / 30;
@@ -114,11 +149,11 @@ CN_TEST(u_fmt_roundtrip_packed)
         block.columns[4][i] = i % 3 == 0 ? 0 : UINT64_MAX - i;
     }
     CN_CHECK(round_trip() != 0);
-    block.arity = 4;
+    use_keyspace(FMT_KS_IN);
     CN_CHECK(round_trip() != 0);
 
     // KS_NPROP and KS_EPROP: prop, node; each value vector form.
-    block_shape(64, 2, 2, true);
+    block_shape(64, FMT_KS_NPROP);
     for (uint32_t i = 0; i < 64; i++) {
         block.columns[0][i] = 5;
         block.columns[1][i] = 1000 + 3 * (uint64_t)i;
@@ -152,8 +187,7 @@ CN_TEST(u_fmt_roundtrip_packed)
     CN_CHECK(len != 0 && chosen_venc(len) == FMT_VENC_DICT);
 
     // KS_ID2TERM: term; IRIs, literals and blank nodes in VAR or DICT.
-    block_shape(30, 1, 1, true);
-    block.keyspace = FMT_KS_ID2TERM;
+    block_shape(30, FMT_KS_ID2TERM);
     static uint8_t blanks[30][8];
     for (uint32_t i = 0; i < 30; i++) {
         block.columns[0][i] = 77 + (uint64_t)i * 2;
@@ -168,23 +202,19 @@ CN_TEST(u_fmt_roundtrip_packed)
     CN_CHECK(len != 0 && chosen_venc(len) == FMT_VENC_VAR);
 
     // KS_FT_POST: term_id, doc; KS_FT_DOC: doc. Both a bytes value whose body is the registry's row value.
-    block_shape(20, 2, 2, true);
-    block.keyspace = FMT_KS_FT_POST;
+    block_shape(20, FMT_KS_FT_POST);
     for (uint32_t i = 0; i < 20; i++) {
         block.columns[0][i] = 3;
         block.columns[1][i] = (uint64_t)i * i;
         block.values[i] = (struct fmt_value_ref){string_body("\x02\x01\x05", i), 0, FMT_TAG_BYTES};
     }
     CN_CHECK(round_trip() != 0);
-    block.keyspace = FMT_KS_FT_DOC;
-    block.arity = 1;
-    block.key_cols = 1;
+    use_keyspace(FMT_KS_FT_DOC);
     for (uint32_t i = 0; i < 20; i++) block.columns[0][i] = block.columns[1][i];
     CN_CHECK(round_trip() != 0);
 
     // KS_STATDELTA and KS_FT_STAT: MERGE_SUM pairs in FIXED, w 16.
-    block_shape(10, 4, 4, true);
-    block.keyspace = FMT_KS_STATDELTA;
+    block_shape(10, FMT_KS_STATDELTA);
     static uint8_t pairs[10][16];
     for (uint32_t i = 0; i < 10; i++) {
         block.columns[0][i] = 2;
@@ -196,58 +226,63 @@ CN_TEST(u_fmt_roundtrip_packed)
     len = round_trip();
     CN_CHECK(len != 0 && chosen_venc(len) == FMT_VENC_FIXED);
 
-    // One-row blocks and the full 6 columns.
-    block_shape(1, FMT_ARITY_MAX, 3, false);
-    for (uint32_t col = 0; col < FMT_ARITY_MAX; col++) block.columns[col][0] = UINT64_MAX - col;
-    CN_CHECK(round_trip() == 10 * FMT_ARITY_MAX + FMT_ARITY_MAX);
+    // One-row blocks of the widest rows, 5 columns: KS_OUT, and KS_EPROP with its value.
+    block_shape(1, FMT_KS_OUT);
+    for (uint32_t col = 0; col < 5; col++) block.columns[col][0] = UINT64_MAX - col;
+    CN_CHECK(round_trip() == 10 * 5 + 5);
+    use_keyspace(FMT_KS_EPROP);
+    block.values[0] = (struct fmt_value_ref){{nullptr, 0}, 0, FMT_TAG_TRUE};
+    CN_CHECK(round_trip() == 10 * 5 + 5 + 2);
 }
 
-/* Column encoding byte of a one-column block without values. */
+/* Encoding byte of block's first column body, after the first tuple. */
 static uint8_t column_enc(void)
 {
     uint32_t len = round_trip();
-    return len == 0 ? 0xFF : encoded[base_leb128_size(block.columns[0][0])];
+    size_t first_tuple = 0;
+    for (uint32_t col = 0; col < block.arity; col++) first_tuple += base_leb128_size(block.columns[col][0]);
+    return len == 0 ? 0xFF : encoded[first_tuple];
 }
 
 CN_TEST(u_fmt_packed_columns)
 {
-    block_shape(128, 1, 1, false);
+    block_shape(128, FMT_KS_IN);
     for (uint32_t i = 0; i < 128; i++) block.columns[0][i] = 10 + (uint64_t)i * 5;
     CN_CHECK(column_enc() == FMT_ENC_DFOR);
     // Packed widths 1, 63 and 64 round trip.
     static const uint64_t spans[] = {1, ((uint64_t)1 << 62) + 1, UINT64_MAX - 1};
     for (uint32_t j = 0; j < 3; j++) {
-        block_shape(4, 2, 1, false);
+        block_shape(4, FMT_KS_NODE);
         for (uint32_t i = 0; i < 4; i++) {
             block.columns[0][i] = i;
             block.columns[1][i] = i % 2 ? spans[j] : 0;
         }
         CN_CHECK(round_trip() != 0);
     }
-    block_shape(60, 2, 1, false);
+    block_shape(60, FMT_KS_NODE);
     for (uint32_t i = 0; i < 60; i++) {
         block.columns[0][i] = i;
         block.columns[1][i] = (uint64_t)1 << (i % 64);
     }
     CN_CHECK(round_trip() != 0);
-    block_shape(3, 1, 1, false);
+    block_shape(3, FMT_KS_IN);
     block.columns[0][0] = 0;
     block.columns[0][1] = UINT64_MAX - 1;
     block.columns[0][2] = UINT64_MAX;
     CN_CHECK(column_enc() == FMT_ENC_FOR);
-    // A payload column of two long runs is RLE: first tuple (1 + 8 bytes), then the 3-byte DFOR key body.
-    block_shape(120, 2, 1, false);
+    // A payload column of two long runs is RLE: first tuple (1 + 8 + 1 bytes), then the 3-byte DFOR key body.
+    block_shape(120, FMT_KS_NODE);
     for (uint32_t i = 0; i < 120; i++) {
         block.columns[0][i] = i;
         block.columns[1][i] = i < 60 ? (uint64_t)1 << 50 : 3;
     }
-    CN_CHECK(round_trip() != 0 && encoded[9] == FMT_ENC_DFOR && encoded[12] == FMT_ENC_RLE);
+    CN_CHECK(round_trip() != 0 && encoded[10] == FMT_ENC_DFOR && encoded[13] == FMT_ENC_RLE);
     // An all-equal payload column is CONST; on a size tie the lower encoding number wins (DFOR before RLE).
-    block_shape(2, 2, 1, false);
+    block_shape(2, FMT_KS_NODE);
     block.columns[0][1] = 1;
     block.columns[1][0] = 8;
     block.columns[1][1] = 8;
-    CN_CHECK(round_trip() == 2 + 3 + 1 && encoded[2] == FMT_ENC_DFOR && encoded[5] == FMT_ENC_CONST);
+    CN_CHECK(round_trip() == 3 + 3 + 1 + 1 && encoded[3] == FMT_ENC_DFOR && encoded[6] == FMT_ENC_CONST);
 }
 
 CN_TEST(u_fmt_bit_exact_choice)
@@ -255,7 +290,7 @@ CN_TEST(u_fmt_bit_exact_choice)
     // -0.0 and 0.0, NaNs with different payloads and signs: a dictionary keeps every bit pattern apart.
     static const uint64_t floats[] = {0x8000000000000000, 0x0000000000000000, 0x7FF8000000000001,
                                       0x7FF8000000000002, 0xFFF8000000000001, 0x7FF0000000000000};
-    block_shape(120, 1, 1, true);
+    block_shape(120, FMT_KS_NPROP);
     for (uint32_t i = 0; i < 120; i++) {
         block.columns[0][i] = i;
         block.values[i] = (struct fmt_value_ref){{nullptr, 0}, floats[i % 6], FMT_TAG_FLOAT};
@@ -270,7 +305,7 @@ CN_TEST(u_fmt_bit_exact_choice)
     CN_CHECK(len != 0 && chosen_venc(len) == FMT_VENC_F64_RAW);
     // The integer minimum and maximum together need width 64; an integer given as an 8-byte body equals its scalar.
     static uint8_t minimum_body[8] = {0, 0, 0, 0, 0, 0, 0, 0x80};
-    block_shape(3, 1, 1, true);
+    block_shape(3, FMT_KS_NPROP);
     block.columns[0][1] = 1;
     block.columns[0][2] = 2;
     block.values[0] = (struct fmt_value_ref){{minimum_body, 8}, 0, FMT_TAG_INTEGER};
@@ -294,22 +329,37 @@ CN_TEST(u_fmt_bit_exact_choice)
 
 static struct base_error err;
 
-static cn_status decode_in(uint16_t keyspace, const uint8_t *bytes, size_t len, uint32_t n_rows, uint8_t arity,
-                           bool has_value)
+/* Decodes bytes as a block of keyspace in the shape its row names. */
+static cn_status decode_in(uint16_t keyspace, const uint8_t *bytes, size_t len, uint32_t n_rows)
 {
+    struct shape shape = shape_of(keyspace);
     base_cursor input = {bytes, bytes + len};
-    return fmt_packed_block_decode(input, keyspace, n_rows, arity, 1, has_value, &back, &err);
+    return fmt_packed_block_decode(input, keyspace, n_rows, shape.arity, shape.key_cols, shape.has_value, &back, &err);
 }
 
+/* Hand-made blocks spell only the columns a case is about, each first value one LEB128 byte: a key column, a key and
+ * a payload column, or a key column and values. Zero columns, each a first value 0 and a CONST body, fit them to a
+ * keyspace: KS_IN after the key column, KS_NODE after the payload column, KS_NPROP (prop 0) before the key column. */
 static cn_status decode_bytes(const uint8_t *bytes, size_t len, uint32_t n_rows, uint8_t arity, bool has_value)
 {
-    return decode_in(has_value ? FMT_KS_NPROP : FMT_KS_NODE, bytes, len, n_rows, arity, has_value);
+    static uint8_t fitted[BLOCK_BYTES];
+    uint32_t zeros = !has_value && arity == 1 ? 3 : 1;
+    size_t n = 0;
+    if (has_value) fitted[n++] = 0;
+    memcpy(fitted + n, bytes, arity);
+    n += arity;
+    for (uint32_t i = 0; !has_value && i < zeros; i++) fitted[n++] = 0;
+    if (has_value) fitted[n++] = FMT_ENC_CONST;
+    memcpy(fitted + n, bytes + arity, len - arity);
+    n += len - arity;
+    for (uint32_t i = 0; !has_value && i < zeros; i++) fitted[n++] = FMT_ENC_CONST;
+    return decode_in(has_value ? FMT_KS_NPROP : arity == 1 ? FMT_KS_IN : FMT_KS_NODE, fitted, n, n_rows);
 }
 
 CN_TEST(u_fmt_packed_corrupt)
 {
     // Every cut of a valid block fails.
-    block_shape(40, 2, 1, true);
+    block_shape(40, FMT_KS_NPROP);
     for (uint32_t i = 0; i < 40; i++) {
         block.columns[0][i] = i * (uint64_t)i;
         block.columns[1][i] = i % 4;
@@ -317,22 +367,27 @@ CN_TEST(u_fmt_packed_corrupt)
     }
     uint32_t len = round_trip();
     CN_CHECK(len != 0);
-    for (uint32_t cut = 0; cut < len; cut++) CN_CHECK(decode_bytes(encoded, cut, 40, 2, true) == CN_ERR_CORRUPT_PAGE);
+    for (uint32_t cut = 0; cut < len; cut++) CN_CHECK(decode_in(FMT_KS_NPROP, encoded, cut, 40) == CN_ERR_CORRUPT_PAGE);
     CN_CHECK(back.n_rows == 0);
     // The directory gives the block's length; a byte after its last part is refused, with or without values.
     encoded[len] = 0;
-    CN_CHECK(decode_bytes(encoded, len + 1, 40, 2, true) == CN_ERR_CORRUPT_PAGE);
+    CN_CHECK(decode_in(FMT_KS_NPROP, encoded, len + 1, 40) == CN_ERR_CORRUPT_PAGE);
     CN_CHECK(strcmp(err.message, "packed: bytes after the block's last part") == 0);
-    CN_CHECK(decode_bytes(encoded, len, 40, 2, true) == CN_OK);
+    CN_CHECK(decode_in(FMT_KS_NPROP, encoded, len, 40) == CN_OK);
     static const uint8_t trailing[] = {5, FMT_ENC_FOR, 6, 2, 0x0C, 0};
     CN_CHECK(decode_bytes(trailing, sizeof trailing, 3, 1, false) == CN_ERR_CORRUPT_PAGE);
     CN_CHECK(decode_bytes(trailing, sizeof trailing - 1, 3, 1, false) == CN_OK);
-    CN_CHECK(decode_bytes(encoded, len, 0, 2, true) == CN_ERR_CORRUPT_PAGE);
-    CN_CHECK(decode_bytes(encoded, len, FMT_BLOCK_ROWS_MAX + 1, 2, true) == CN_ERR_CORRUPT_PAGE);
-    CN_CHECK(decode_bytes(encoded, len, 40, FMT_ARITY_MAX + 1, true) == CN_ERR_CORRUPT_PAGE);
-    base_cursor whole = {encoded, encoded + len};
-    CN_CHECK(fmt_packed_block_decode(whole, FMT_KS_NPROP, 40, 2, 3, true, &back, &err) == CN_ERR_CORRUPT_PAGE);
-    CN_CHECK(strcmp(err.message, "packed: n_rows, arity or key_cols out of range") == 0);
+    CN_CHECK(decode_in(FMT_KS_NPROP, encoded, len, 0) == CN_ERR_CORRUPT_PAGE);
+    CN_CHECK(strcmp(err.message, "packed: n_rows out of range") == 0);
+    CN_CHECK(decode_in(FMT_KS_NPROP, encoded, len, FMT_BLOCK_ROWS_MAX + 1) == CN_ERR_CORRUPT_PAGE);
+    // arity and key_cols are the keyspace's: KS_NPROP has 2 columns, both key columns.
+    static const uint8_t shapes[][2] = {{2, 1}, {3, 2}, {1, 1}, {FMT_ARITY_MAX + 1, 2}, {2, 3}};
+    for (uint32_t i = 0; i < sizeof shapes / sizeof shapes[0]; i++) {
+        base_cursor whole = {encoded, encoded + len};
+        CN_CHECK(fmt_packed_block_decode(whole, FMT_KS_NPROP, 40, shapes[i][0], shapes[i][1], true, &back, &err) ==
+                 CN_ERR_CORRUPT_PAGE);
+        CN_CHECK(strcmp(err.message, "packed: arity or key_cols not the keyspace's") == 0);
+    }
 
     // Hand-made one-column blocks of 3 rows: first value 5, then a column body. Each case breaks one rule alone: the
     // width-65 body holds all 17 bytes its width implies, so only the width rule refuses it.
@@ -397,17 +452,22 @@ CN_TEST(u_fmt_packed_corrupt)
     static const uint8_t one_true[] = {1, 0, FMT_VENC_BOOL_BITS, 0x01};
     CN_CHECK(decode_bytes(one_true, sizeof one_true, 1, 1, true) == CN_OK && back.values[0].tag == FMT_TAG_TRUE);
 
-    // Encoding refuses unsorted keys, a bad shape and a short buffer.
-    block_shape(2, 1, 1, false);
+    // Encoding refuses unsorted keys, a shape other than the keyspace's and a short buffer. The KS_IN block of rows
+    // (2, 0, 0, 0) and (3, 0, 0, 0) is the first tuple, a 3-byte DFOR body and three CONST bodies: 10 bytes.
+    block_shape(2, FMT_KS_IN);
     block.columns[0][0] = 2;
     block.columns[0][1] = 1;
     CN_CHECK(fmt_packed_block_encode(&block, encoded, BLOCK_BYTES, &len) == CN_ERR_INTERNAL && len == 0);
     block.columns[0][1] = 3;
-    block.key_cols = 0;
-    CN_CHECK(fmt_packed_block_encode(&block, encoded, BLOCK_BYTES, &len) == CN_ERR_INTERNAL);
-    block.key_cols = 1;
-    CN_CHECK(fmt_packed_block_encode(&block, encoded, BLOCK_BYTES, &len) == CN_OK && len == 4);
-    for (uint32_t cap = 0; cap < 4; cap++)
+    static const uint8_t bad_shapes[][2] = {{4, 0}, {4, 3}, {5, 4}, {3, 3}};
+    for (uint32_t i = 0; i < sizeof bad_shapes / sizeof bad_shapes[0]; i++) {
+        block.arity = bad_shapes[i][0];
+        block.key_cols = bad_shapes[i][1];
+        CN_CHECK(fmt_packed_block_encode(&block, encoded, BLOCK_BYTES, &len) == CN_ERR_INTERNAL && len == 0);
+    }
+    use_keyspace(FMT_KS_IN);
+    CN_CHECK(fmt_packed_block_encode(&block, encoded, BLOCK_BYTES, &len) == CN_OK && len == 10);
+    for (uint32_t cap = 0; cap < 10; cap++)
         CN_CHECK(fmt_packed_block_encode(&block, encoded, cap, &len) == CN_ERR_INTERNAL);
 }
 
@@ -537,19 +597,19 @@ CN_TEST(u_fmt_packed_canonical)
     CN_CHECK(decode_bytes(first_use, sizeof first_use, 4, 1, true) == CN_OK && back.values[3].body.ptr[3] == 'd');
 }
 
-/* Value vector encoding of block with values; the columns are those of block without them. */
+/* Value vector encoding of block in keyspace, in the keyspace's shape. */
 static uint8_t keyspace_venc(uint16_t keyspace)
 {
-    block.keyspace = keyspace;
+    use_keyspace(keyspace);
     uint32_t len = round_trip();
     return len == 0 ? 0 : chosen_venc(len);
 }
 
-/* Encoding block in keyspace is refused. */
+/* Encoding block in keyspace's shape is refused. */
 static bool refused(uint16_t keyspace)
 {
     uint32_t len = 1;
-    block.keyspace = keyspace;
+    use_keyspace(keyspace);
     return fmt_packed_block_encode(&block, encoded, BLOCK_BYTES, &len) == CN_ERR_INTERNAL && len == 0;
 }
 
@@ -557,12 +617,9 @@ static bool refused(uint16_t keyspace)
 static const char *decoded_as(uint16_t from, uint16_t keyspace)
 {
     uint32_t len = 0;
-    block.keyspace = from;
+    use_keyspace(from);
     if (fmt_packed_block_encode(&block, encoded, BLOCK_BYTES, &len) != CN_OK) return "not encoded";
-    base_cursor input = {encoded, encoded + len};
-    cn_status status = fmt_packed_block_decode(input, keyspace, block.n_rows, block.arity, block.key_cols,
-                                               block.has_value, &back, &err);
-    return status == CN_OK ? "" : err.message;
+    return decode_in(keyspace, encoded, len, block.n_rows) == CN_OK ? "" : err.message;
 }
 
 static bool rule_is(const char *message, const char *rule)
@@ -594,25 +651,25 @@ CN_TEST(u_fmt_packed_payload_forms)
     // Ten equal MERGE_SUM pairs: DICT would be smaller, but KS_STATDELTA and KS_FT_STAT keep FIXED. A pair belongs only
     // in those SUM base trees.
     static uint8_t pair[16] = {1, 2, 3};
-    block_shape(10, 1, 1, true);
+    block_shape(10, FMT_KS_NPROP);
     for (uint32_t i = 0; i < 10; i++) {
         block.columns[0][i] = i;
         block.values[i] = (struct fmt_value_ref){{pair, 16}, 0, FMT_TAG_MERGE_SUM};
     }
     CN_CHECK(keyspace_venc(FMT_KS_STATDELTA) == FMT_VENC_FIXED && keyspace_venc(FMT_KS_FT_STAT) == FMT_VENC_FIXED);
     CN_CHECK(refused(FMT_KS_NPROP) && refused(FMT_KS_EPROP) && refused(FMT_KS_ID2TERM));
-    CN_CHECK(rule_is(decoded_as(FMT_KS_STATDELTA, FMT_KS_NPROP), tag_rule));
-    // Equal dates are DICT in KS_NPROP, an encoding KS_STATDELTA refuses; distinct dates are FIXED, a tag it refuses.
+    CN_CHECK(rule_is(decoded_as(FMT_KS_FT_STAT, FMT_KS_NPROP), tag_rule));
+    // Equal dates are DICT in KS_NPROP, an encoding KS_FT_STAT refuses; distinct dates are FIXED, a tag it refuses.
     static uint8_t dates[10][8];
     for (uint32_t i = 0; i < 10; i++) block.values[i] = (struct fmt_value_ref){{dates[0], 8}, 0, FMT_TAG_DATE};
     CN_CHECK(keyspace_venc(FMT_KS_NPROP) == FMT_VENC_DICT);
-    CN_CHECK(rule_is(decoded_as(FMT_KS_NPROP, FMT_KS_STATDELTA), venc_rule));
+    CN_CHECK(rule_is(decoded_as(FMT_KS_NPROP, FMT_KS_FT_STAT), venc_rule));
     for (uint32_t i = 0; i < 10; i++) {
         dates[i][0] = (uint8_t)i;
         block.values[i] = (struct fmt_value_ref){{dates[i], 8}, 0, FMT_TAG_DATE};
     }
     CN_CHECK(keyspace_venc(FMT_KS_NPROP) == FMT_VENC_FIXED);
-    CN_CHECK(rule_is(decoded_as(FMT_KS_NPROP, FMT_KS_STATDELTA), tag_rule) && refused(FMT_KS_STATDELTA));
+    CN_CHECK(rule_is(decoded_as(FMT_KS_NPROP, FMT_KS_FT_STAT), tag_rule) && refused(FMT_KS_STATDELTA));
 
     // Equal bytes values: KS_FT_POST and KS_FT_DOC keep VAR.
     static const uint8_t posting[4] = {3, 1, 1, 0};
@@ -621,42 +678,46 @@ CN_TEST(u_fmt_packed_payload_forms)
     CN_CHECK(keyspace_venc(FMT_KS_FT_POST) == FMT_VENC_VAR && keyspace_venc(FMT_KS_FT_DOC) == FMT_VENC_VAR);
     CN_CHECK(rule_is(decoded_as(FMT_KS_NPROP, FMT_KS_FT_POST), venc_rule));
 
-    // One row, where VAR is smallest everywhere: a string is not a posting nor a term; an integer term is refused.
+    // One row, where VAR is smallest everywhere: a string is not a posting, a posting is not a term, and neither is an
+    // integer (a one-column INT_FOR block).
     bodies_used = 0;
-    block_shape(1, 1, 1, true);
+    block_shape(1, FMT_KS_NPROP);
     block.values[0] = (struct fmt_value_ref){string_body("abc", 0), 0, FMT_TAG_STRING};
     CN_CHECK(refused(FMT_KS_FT_POST) && refused(FMT_KS_FT_DOC) && refused(FMT_KS_ID2TERM));
     CN_CHECK(rule_is(decoded_as(FMT_KS_NPROP, FMT_KS_FT_POST), tag_rule));
-    CN_CHECK(rule_is(decoded_as(FMT_KS_NPROP, FMT_KS_ID2TERM), tag_rule));
+    block.values[0] = (struct fmt_value_ref){{posting, 4}, 0, FMT_TAG_BYTES};
+    CN_CHECK(refused(FMT_KS_ID2TERM) && rule_is(decoded_as(FMT_KS_FT_DOC, FMT_KS_ID2TERM), tag_rule));
     block.values[0] = (struct fmt_value_ref){{nullptr, 0}, 5, FMT_TAG_INTEGER};
-    CN_CHECK(refused(FMT_KS_ID2TERM) && rule_is(decoded_as(FMT_KS_NPROP, FMT_KS_ID2TERM), venc_rule));
+    CN_CHECK(refused(FMT_KS_ID2TERM));
+    static const uint8_t int_term[] = {1, FMT_ENC_CONST, FMT_VENC_INT_FOR, 5, 0, 0, 0, 0, 0, 0, 0, 0};
+    CN_CHECK(decode_in(FMT_KS_ID2TERM, int_term, sizeof int_term, 1) == CN_ERR_CORRUPT_PAGE);
+    CN_CHECK(rule_is(err.message, venc_rule));
     block.values[0] = (struct fmt_value_ref){string_body("http://x/", 0), 0, FMT_TAG_IRI};
     CN_CHECK(keyspace_venc(FMT_KS_ID2TERM) == FMT_VENC_VAR);
 
     // A posting or a term above 1,000 bytes is a large-value reference whose content has the row's tag.
     block.values[0] = lob_value(0, 9, 5000, FMT_TAG_BYTES);
     CN_CHECK(keyspace_venc(FMT_KS_FT_POST) == FMT_VENC_VAR && keyspace_venc(FMT_KS_FT_DOC) == FMT_VENC_VAR);
-    CN_CHECK(refused(FMT_KS_ID2TERM) && rule_is(decoded_as(FMT_KS_NPROP, FMT_KS_ID2TERM), tag_rule));
+    CN_CHECK(refused(FMT_KS_ID2TERM) && rule_is(decoded_as(FMT_KS_FT_DOC, FMT_KS_ID2TERM), tag_rule));
     block.values[0] = lob_value(0, 9, 5000, FMT_TAG_RDF_LITERAL);
     CN_CHECK(keyspace_venc(FMT_KS_ID2TERM) == FMT_VENC_VAR);
-    CN_CHECK(refused(FMT_KS_FT_POST) && rule_is(decoded_as(FMT_KS_ID2TERM, FMT_KS_FT_POST), tag_rule));
+    CN_CHECK(refused(FMT_KS_FT_DOC) && rule_is(decoded_as(FMT_KS_ID2TERM, FMT_KS_FT_DOC), tag_rule));
 
     // A large-value reference entry follows the fmt_lob rules (depth 1 here, not 0) and holds a value that does not
     // fit inline: len at least 1,000, the bytes after the tag.
     block.values[0] = lob_value(0, 9, 5000, FMT_TAG_STRING);
-    block.keyspace = FMT_KS_NPROP;
+    use_keyspace(FMT_KS_NPROP);
     uint32_t len = round_trip();
     CN_CHECK(len != 0);
     encoded[len - 32 + 24] = 0;
-    CN_CHECK(decode_bytes(encoded, len, 1, 1, true) == CN_ERR_CORRUPT_PAGE && rule_is(err.message, entry_rule));
+    CN_CHECK(decode_in(FMT_KS_NPROP, encoded, len, 1) == CN_ERR_CORRUPT_PAGE && rule_is(err.message, entry_rule));
     lob_slots[0][24] = 0;
     CN_CHECK(refused(FMT_KS_NPROP));
     block.values[0] = lob_value(0, 9, FMT_INLINE_VALUE_MAX, FMT_TAG_STRING);
-    block.keyspace = FMT_KS_NPROP;
     len = round_trip();
     CN_CHECK(len != 0);
     encoded[len - 32 + 16] = (uint8_t)((FMT_INLINE_VALUE_MAX - 1) & 0xFF);
-    CN_CHECK(decode_bytes(encoded, len, 1, 1, true) == CN_ERR_CORRUPT_PAGE && rule_is(err.message, entry_rule));
+    CN_CHECK(decode_in(FMT_KS_NPROP, encoded, len, 1) == CN_ERR_CORRUPT_PAGE && rule_is(err.message, entry_rule));
     block.values[0] = lob_value(0, 9, FMT_INLINE_VALUE_MAX - 1, FMT_TAG_STRING);
     CN_CHECK(refused(FMT_KS_NPROP));
     // Its 32 bytes end the entry: one more is refused.
@@ -669,7 +730,7 @@ CN_TEST(u_fmt_packed_payload_forms)
     CN_CHECK(decode_bytes(lob_entry, sizeof lob_entry - 1, 1, 1, true) == CN_OK);
 
     // A large value belongs to one entry: two rows of a block never name the same root page, in any encoding.
-    block_shape(2, 1, 1, true);
+    block_shape(2, FMT_KS_NPROP);
     block.columns[0][1] = 1;
     block.values[0] = lob_value(0, 9, 5000, FMT_TAG_STRING);
     block.values[1] = lob_value(1, 10, 5000, FMT_TAG_STRING);
@@ -683,27 +744,61 @@ CN_TEST(u_fmt_packed_payload_forms)
     CN_CHECK(decode_bytes(shared, sizeof shared, 2, 1, true) == CN_ERR_CORRUPT_PAGE);
     CN_CHECK(rule_is(err.message, "packed: large value in two rows"));
 
-    // The value vector is there exactly when the keyspace's row has one; a keyspace without a row has no packed leaf.
+    // The value vector is there exactly when the keyspace's row has one; a keyspace without a row has no packed leaf;
+    // arity and key_cols are the row's. One KS_NODE row: 3 first values and 3 CONST bodies; one KS_NPROP row: 2 and 2,
+    // then a true value.
     static const char presence_rule[] = "packed: value vector presence not the keyspace's";
-    static const uint8_t one_key[] = {1, 0};
-    static const uint8_t one_true[] = {1, 0, FMT_VENC_BOOL_BITS, 1};
-    CN_CHECK(decode_in(FMT_KS_NODE, one_key, sizeof one_key, 1, 1, false) == CN_OK);
-    CN_CHECK(decode_in(FMT_KS_NPROP, one_key, sizeof one_key, 1, 1, false) == CN_ERR_CORRUPT_PAGE);
-    CN_CHECK(rule_is(err.message, presence_rule));
-    CN_CHECK(decode_in(FMT_KS_NPROP, one_true, sizeof one_true, 1, 1, true) == CN_OK);
-    CN_CHECK(decode_in(FMT_KS_NODE, one_true, sizeof one_true, 1, 1, true) == CN_ERR_CORRUPT_PAGE);
-    CN_CHECK(rule_is(err.message, presence_rule));
-    CN_CHECK(decode_in(FMT_KS_KEY, one_key, sizeof one_key, 1, 1, false) == CN_ERR_CORRUPT_PAGE);
-    CN_CHECK(rule_is(err.message, "packed: keyspace without packed leaves"));
-    block_shape(1, 1, 1, true);
+    static const char shape_rule[] = "packed: arity or key_cols not the keyspace's";
+    static const uint8_t node_row[] = {1, 0, 0, 0, 0, 0};
+    static const uint8_t nprop_row[] = {0, 1, 0, 0, FMT_VENC_BOOL_BITS, 1};
+    struct {
+        const uint8_t *bytes;
+        const char *rule;
+        uint16_t keyspace;
+        uint8_t len;
+        uint8_t arity;
+        uint8_t key_cols;
+        bool has_value;
+    } const rows[] = {
+        {node_row, "", FMT_KS_NODE, sizeof node_row, 3, 1, false},
+        {node_row, presence_rule, FMT_KS_NPROP, sizeof node_row, 3, 1, false},
+        {node_row, "packed: keyspace without packed leaves", FMT_KS_KEY, sizeof node_row, 3, 1, false},
+        {node_row, shape_rule, FMT_KS_NODE, sizeof node_row, 3, 3, false},
+        {node_row, shape_rule, FMT_KS_IN, sizeof node_row, 3, 3, false},
+        {nprop_row, "", FMT_KS_NPROP, sizeof nprop_row, 2, 2, true},
+        {nprop_row, presence_rule, FMT_KS_NODE, sizeof nprop_row, 2, 2, true},
+        {nprop_row, shape_rule, FMT_KS_ID2TERM, sizeof nprop_row, 2, 2, true},
+        {nprop_row, shape_rule, FMT_KS_NPROP, sizeof nprop_row, 2, 1, true},
+    };
+    for (uint32_t i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+        base_cursor input = {rows[i].bytes, rows[i].bytes + rows[i].len};
+        cn_status status = fmt_packed_block_decode(input, rows[i].keyspace, 1, rows[i].arity, rows[i].key_cols,
+                                                   rows[i].has_value, &back, &err);
+        CN_CHECK(rule_is(status == CN_OK ? "" : err.message, rows[i].rule));
+    }
+    block_shape(1, FMT_KS_NPROP);
     block.values[0] = (struct fmt_value_ref){{nullptr, 0}, 0, FMT_TAG_TRUE};
-    CN_CHECK(refused(FMT_KS_NODE) && refused(FMT_KS_KEY));
+    CN_CHECK(round_trip() != 0);
+    block.keyspace = FMT_KS_NODE;
+    uint32_t written = 1;
+    CN_CHECK(fmt_packed_block_encode(&block, encoded, BLOCK_BYTES, &written) == CN_ERR_INTERNAL && written == 0);
+    block.keyspace = FMT_KS_KEY;
+    CN_CHECK(fmt_packed_block_encode(&block, encoded, BLOCK_BYTES, &written) == CN_ERR_INTERNAL);
+    block.keyspace = FMT_KS_FT_STAT;
+    CN_CHECK(fmt_packed_block_encode(&block, encoded, BLOCK_BYTES, &written) == CN_ERR_INTERNAL);
+    block.keyspace = FMT_KS_ID2TERM;
+    CN_CHECK(fmt_packed_block_encode(&block, encoded, BLOCK_BYTES, &written) == CN_ERR_INTERNAL);
+    block.keyspace = FMT_KS_NPROP;
     block.has_value = false;
-    CN_CHECK(refused(FMT_KS_NPROP) && refused(FMT_KS_KEY));
+    CN_CHECK(fmt_packed_block_encode(&block, encoded, BLOCK_BYTES, &written) == CN_ERR_INTERNAL);
+    block.keyspace = FMT_KS_KEY;
+    block.arity = 0;
+    block.key_cols = 0;
+    CN_CHECK(fmt_packed_block_encode(&block, encoded, BLOCK_BYTES, &written) == CN_ERR_INTERNAL);
 
     // A property's owner is a node or a relationship value, then key and ordinal.
     static uint8_t property[1 + 16 + 16] = {FMT_TAG_NODE};
-    block_shape(1, 1, 1, true);
+    block_shape(1, FMT_KS_NPROP);
     block.values[0] = (struct fmt_value_ref){{property, sizeof property}, 0, FMT_TAG_PROPERTY};
     CN_CHECK(round_trip() != 0);
     property[0] = FMT_TAG_UUID;

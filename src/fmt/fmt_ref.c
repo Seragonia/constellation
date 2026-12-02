@@ -21,34 +21,53 @@ enum : uint64_t {
     LOB_FANOUT = (FMT_PAGE_SIZE - FMT_PAGE_HDR_BYTES) / (2 * sizeof(uint64_t)),
 };
 
-/* A large value has content and a root page; page 0 is a root slot. depth is the one the writer reaches for len bytes:
- * 0 while one data page holds them, one more per index level. The content is a value whose encoding can pass 1,000
- * bytes: one with a count, or a vector. */
-static bool lob_valid(const struct fmt_lob *lob)
+/* The depth the writer reaches for len bytes: 0 while one data page holds them, one more per index level. */
+static uint32_t lob_depth(uint64_t len)
 {
     uint64_t reach = LOB_PAGE_BYTES;
     uint32_t depth = 0;
-    for (; lob->len > reach; depth++)
+    for (; len > reach; depth++)
         if (ckd_mul(&reach, reach, (uint64_t)LOB_FANOUT)) reach = UINT64_MAX;
-    return lob->len != 0 && lob->root.page_id != 0 && lob->depth == depth &&
+    return depth;
+}
+
+/* A large value has content and a root page; page 0 is a root slot. Its depth is the one its length needs, or for a
+ * freed one any depth from that up to the largest length's: release shortens it from its end and keeps its index
+ * pages (05-tree.md rule 4). The content is a value whose encoding can pass 1,000 bytes: one with a count, or a
+ * vector. */
+static bool lob_valid(const struct fmt_lob *lob, bool freed)
+{
+    uint32_t depth = lob_depth(lob->len);
+    return lob->len != 0 && lob->root.page_id != 0 &&
+           (freed ? lob->depth >= depth && lob->depth <= lob_depth(UINT64_MAX) : lob->depth == depth) &&
            ((fmt_value_head_layout(lob->inner_tag) & FMT_HEAD_COUNT) || lob->inner_tag == FMT_TAG_VECTOR);
 }
 
-bool fmt_lob_encode(const struct fmt_lob *lob, base_wcursor *out)
+bool fmt_lob_write(const struct fmt_lob *lob, bool freed, base_wcursor *out)
 {
     base_wcursor cur = *out;
-    bool ok = lob_valid(lob) && fmt_pref_encode(&lob->root, &cur) && base_wr_u64le(&cur, lob->len) &&
+    bool ok = lob_valid(lob, freed) && fmt_pref_encode(&lob->root, &cur) && base_wr_u64le(&cur, lob->len) &&
               base_wr_u8(&cur, lob->depth) && base_wr_u8(&cur, lob->inner_tag) && fmt_wr_zeros(&cur, sizeof lob->pad);
     return fmt_wr_commit(out, cur, ok);
 }
 
-bool fmt_lob_decode(base_cursor *input, struct fmt_lob *out)
+bool fmt_lob_read(base_cursor *input, bool freed, struct fmt_lob *out)
 {
     *out = (struct fmt_lob){0};
     base_cursor cur = *input;
     bool ok = fmt_pref_decode(&cur, &out->root) && base_rd_u64le(&cur, &out->len) && base_rd_u8(&cur, &out->depth) &&
-              base_rd_u8(&cur, &out->inner_tag) && fmt_rd_zeros(&cur, sizeof out->pad) && lob_valid(out);
+              base_rd_u8(&cur, &out->inner_tag) && fmt_rd_zeros(&cur, sizeof out->pad) && lob_valid(out, freed);
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);
+}
+
+bool fmt_lob_encode(const struct fmt_lob *lob, base_wcursor *out)
+{
+    return fmt_lob_write(lob, false, out);
+}
+
+bool fmt_lob_decode(base_cursor *input, struct fmt_lob *out)
+{
+    return fmt_lob_read(input, false, out);
 }
 
 static bool tree_ref_valid(const struct fmt_tree_ref *ref)
@@ -72,7 +91,7 @@ bool fmt_tree_ref_decode(base_cursor *input, struct fmt_tree_ref *out)
     base_cursor cur = *input;
     bool ok = fmt_pref_decode(&cur, &out->root) && base_rd_u8(&cur, &out->height) &&
               base_rd_u8(&cur, &out->leaf_kind) && base_rd_u8(&cur, &out->arity) && base_rd_u8(&cur, &out->flags) &&
-              base_rd_u8(&cur, &out->key_cols) && fmt_rd_skip(&cur, sizeof out->pad) &&
+              base_rd_u8(&cur, &out->key_cols) && fmt_rd_zeros(&cur, sizeof out->pad) &&
               base_rd_u64le(&cur, &out->n_pages) && base_rd_u64le(&cur, &out->n_entries) && tree_ref_valid(out);
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);
 }

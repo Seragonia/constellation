@@ -7,8 +7,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 // NOLINTNEXTLINE(readability-identifier-naming)
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
-    // Keyspaces whose payload rows differ: no values, property values, terms, bytes in VAR, MERGE_SUM pairs in FIXED.
-    static const uint16_t keyspaces[] = {FMT_KS_NODE, FMT_KS_NPROP, FMT_KS_ID2TERM, FMT_KS_FT_POST, FMT_KS_STATDELTA};
+    // Keyspaces whose payload rows differ: no values, property values, terms, bytes in VAR, MERGE_SUM pairs in FIXED,
+    // and the other column shapes.
+    static const uint16_t keyspaces[] = {FMT_KS_NODE,      FMT_KS_NPROP, FMT_KS_ID2TERM, FMT_KS_FT_POST,
+                                         FMT_KS_STATDELTA, FMT_KS_OUT,   FMT_KS_IN};
     static struct fmt_block block;
     static uint8_t encoded[1 << 17];
     if (size < 3) return 0;

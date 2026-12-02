@@ -29,7 +29,7 @@ static inline bool fmt_wr_commit(base_wcursor *out, base_wcursor cur, bool ok)
     return true;
 }
 
-/* Padding: written as zero, ignored on read. */
+/* Bytes the caller does not keep, such as an RDF literal's lexical form while it is checked. */
 [[nodiscard]] static inline bool fmt_rd_skip(base_cursor *cur, size_t n)
 {
     const uint8_t *skipped = nullptr;
@@ -79,5 +79,9 @@ static inline uint32_t fmt_block_crc(const uint8_t *block, uint32_t size, uint32
 {
     return base_crc32c(seed, block + sizeof(uint32_t), size - sizeof(uint32_t));
 }
+
+/* fmt_lob codecs; freed rows take any depth from the one their length needs up to the largest length's. */
+[[nodiscard]] bool fmt_lob_write(const struct fmt_lob *lob, bool freed, base_wcursor *out);
+[[nodiscard]] bool fmt_lob_read(base_cursor *input, bool freed, struct fmt_lob *out);
 
 #endif

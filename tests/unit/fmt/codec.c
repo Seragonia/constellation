@@ -357,6 +357,35 @@ CN_TEST(u_fmt_field_rules)
     CN_CHECK(fmt_lob_decode(&padded_in, &padded_lob));
     padded[31] = 1;
     CN_CHECK(decode_fails(lob_decode, padded, sizeof padded));
+    // A freed large value shrinks from its end and keeps its index pages (05-tree.md rule 4): a KS_FREED row takes any
+    // depth from the one its length needs up to 7, the depth of the largest length.
+    static const struct {
+        uint64_t len;
+        uint8_t depth;
+        bool valid;
+    } freed_lobs[] = {{3000, 1, true}, {3000, 7, true}, {UINT64_MAX, 7, true}, {3000, 8, false}, {5000, 0, false}};
+    for (uint32_t i = 0; i < sizeof freed_lobs / sizeof freed_lobs[0]; i++) {
+        struct fmt_freed_row row = {.lob = {{1, 0}, freed_lobs[i].len, freed_lobs[i].depth, FMT_TAG_BYTES, {0}},
+                                    .kind = FMT_FREED_LOB};
+        uint8_t written[FMT_FREED_LOB_ROW_BYTES];
+        base_wcursor out = {written, written + sizeof written};
+        uint8_t raw[FMT_FREED_LOB_ROW_BYTES] = {FMT_FREED_LOB};
+        base_wcursor fields = {raw + 1, raw + sizeof raw};
+        CN_CHECK(base_wr_u64le(&fields, 1) && base_wr_u64le(&fields, 0) && base_wr_u64le(&fields, freed_lobs[i].len) &&
+                 base_wr_u8(&fields, freed_lobs[i].depth) && base_wr_u8(&fields, FMT_TAG_BYTES));
+        CN_CHECK(fmt_freed_row_encode(&row, &out) == freed_lobs[i].valid);
+        CN_CHECK(decode_fails(freed_row_decode, raw, sizeof raw) != freed_lobs[i].valid);
+    }
+    // Every other large value keeps the exact depth.
+    CN_CHECK(lob_refused(&(struct fmt_lob){{1, 0}, 3000, 1, FMT_TAG_BYTES, {0}}));
+    // Tree reference pad bytes are 0.
+    uint8_t tree_bytes[40];
+    base_wcursor tree_out = {tree_bytes, tree_bytes + sizeof tree_bytes};
+    CN_CHECK(
+        fmt_tree_ref_encode(&(struct fmt_tree_ref){{3, 4}, 2, FMT_PAGE_LEAF_PACKED, 3, 0, 1, {0}, 5, 6}, &tree_out));
+    CN_CHECK(!decode_fails(tree_ref_decode, tree_bytes, sizeof tree_bytes));
+    tree_bytes[23] = 1;
+    CN_CHECK(decode_fails(tree_ref_decode, tree_bytes, sizeof tree_bytes));
 
     // A large-value cell holds 32 bytes, 33 with the delta flag byte.
     uint8_t lob_cell[40] = {0, 0, 31, 0x80};

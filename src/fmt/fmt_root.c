@@ -56,11 +56,11 @@ static bool root_body_decode(base_cursor *body, struct fmt_root *root)
               base_rd_u64le(body, &root->log_start_page) && base_rd_u32le(body, &root->log_blocks) &&
               base_rd_u32le(body, &root->flags) && fmt_tree_ref_decode(body, &root->meta) &&
               fmt_tree_ref_decode(body, &root->delta) && fmt_pref_decode(body, &root->sm_root) &&
-              base_rd_u8(body, &root->sm_height) && fmt_rd_skip(body, sizeof root->sm_height_pad) &&
+              base_rd_u8(body, &root->sm_height) && fmt_rd_zeros(body, sizeof root->sm_height_pad) &&
               base_rd_u64le(body, &root->sm_free_pages) && fmt_rd_zeros(body, sizeof root->reserved_240) &&
               base_rd_u64le(body, &root->freed_runs) && base_rd_u64le(body, &root->txn_id_bound) &&
               base_rd_u64le(body, &root->outcome_floor_txn) && fmt_rd_zeros(body, sizeof root->reserved_296) &&
-              base_rd_u16le(body, &root->n_pins) && fmt_rd_skip(body, sizeof root->n_pins_pad) &&
+              base_rd_u16le(body, &root->n_pins) && fmt_rd_zeros(body, sizeof root->n_pins_pad) &&
               fmt_rd_zeros(body, sizeof root->reserved_304) && base_rd_u64le(body, &root->maint_reserve_pages) &&
               base_rd_u64le(body, &root->created_wall_ns) && base_rd_u64le(body, &root->written_wall_ns) &&
               fmt_rd_copy(body, root->writer_version, sizeof root->writer_version) &&

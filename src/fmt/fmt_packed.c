@@ -339,10 +339,13 @@ static bool value_scalar(const struct fmt_value_ref *value, uint8_t tag, uint64_
     return true;
 }
 
-/* A keyspace's row of the packed payload table: whether its leaves are packed, whether its blocks carry a value
- * vector, the encodings that vector may take and the tags its values may have, as bit sets. */
+/* A keyspace's row of the packed payload table: whether its leaves are packed, its column count and key columns,
+ * whether its blocks carry a value vector, the encodings that vector may take and the tags its values may have, as bit
+ * sets. */
 struct payload_form {
     bool packed;
+    uint8_t arity;
+    uint8_t key_cols;
     bool has_value;
     uint32_t vencs;
     uint32_t tags;
@@ -358,21 +361,22 @@ static struct payload_form payload_form(uint16_t keyspace)
         TERM_TAGS = (1u << FMT_TAG_IRI) | (1u << FMT_TAG_BLANK_NODE) | (1u << FMT_TAG_RDF_LITERAL),
     };
     switch (keyspace) {
-    case FMT_KS_NODE:
-    case FMT_KS_OUT:
+    case FMT_KS_NODE: return (struct payload_form){true, 3, 1, false, 0, 0};
+    case FMT_KS_OUT: return (struct payload_form){true, 5, 4, false, 0, 0};
     case FMT_KS_IN:
     case FMT_KS_SPOG:
     case FMT_KS_POSG:
     case FMT_KS_OSPG:
-    case FMT_KS_GSPO: return (struct payload_form){true, false, 0, 0};
-    case FMT_KS_NPROP:
-    case FMT_KS_EPROP: return (struct payload_form){true, true, ALL_VENCS, PROPERTY_TAGS};
+    case FMT_KS_GSPO: return (struct payload_form){true, 4, 4, false, 0, 0};
+    case FMT_KS_NPROP: return (struct payload_form){true, 2, 2, true, ALL_VENCS, PROPERTY_TAGS};
+    case FMT_KS_EPROP: return (struct payload_form){true, 5, 5, true, ALL_VENCS, PROPERTY_TAGS};
     case FMT_KS_ID2TERM:
-        return (struct payload_form){true, true, (1u << FMT_VENC_VAR) | (1u << FMT_VENC_DICT), TERM_TAGS};
-    case FMT_KS_FT_POST:
-    case FMT_KS_FT_DOC: return (struct payload_form){true, true, 1u << FMT_VENC_VAR, 1u << FMT_TAG_BYTES};
+        return (struct payload_form){true, 1, 1, true, (1u << FMT_VENC_VAR) | (1u << FMT_VENC_DICT), TERM_TAGS};
+    case FMT_KS_FT_POST: return (struct payload_form){true, 2, 2, true, 1u << FMT_VENC_VAR, 1u << FMT_TAG_BYTES};
+    case FMT_KS_FT_DOC: return (struct payload_form){true, 1, 1, true, 1u << FMT_VENC_VAR, 1u << FMT_TAG_BYTES};
     case FMT_KS_STATDELTA:
-    case FMT_KS_FT_STAT: return (struct payload_form){true, true, 1u << FMT_VENC_FIXED, 1u << FMT_TAG_MERGE_SUM};
+        return (struct payload_form){true, 4, 4, true, 1u << FMT_VENC_FIXED, 1u << FMT_TAG_MERGE_SUM};
+    case FMT_KS_FT_STAT: return (struct payload_form){true, 2, 2, true, 1u << FMT_VENC_FIXED, 1u << FMT_TAG_MERGE_SUM};
     default: return (struct payload_form){0};
     }
 }
@@ -543,10 +547,9 @@ static bool vector_canonical(const struct vector_view *view, const struct fmt_va
     return same;
 }
 
-static bool shape_valid(uint32_t n_rows, uint8_t arity, uint8_t key_cols)
+static bool rows_valid(uint32_t n_rows)
 {
-    return n_rows >= 1 && n_rows <= ROWS_MAX && arity >= 1 && arity <= FMT_ARITY_MAX && key_cols >= 1 &&
-           key_cols <= arity;
+    return n_rows >= 1 && n_rows <= ROWS_MAX;
 }
 
 static bool keys_increasing(const struct fmt_block *block, uint32_t n_rows, uint8_t key_cols)
@@ -566,7 +569,8 @@ static const char *block_read(base_cursor *input, uint16_t keyspace, uint32_t n_
     struct payload_form form = payload_form(keyspace);
     if (!form.packed) return "packed: keyspace without packed leaves";
     if (has_value != form.has_value) return "packed: value vector presence not the keyspace's";
-    if (!shape_valid(n_rows, arity, key_cols)) return "packed: n_rows, arity or key_cols out of range";
+    if (arity != form.arity || key_cols != form.key_cols) return "packed: arity or key_cols not the keyspace's";
+    if (!rows_valid(n_rows)) return "packed: n_rows out of range";
     for (uint32_t col = 0; col < arity; col++)
         if (!base_rd_leb128(input, &out->columns[col][0])) return "packed: first tuple";
     for (uint32_t col = 0; col < arity; col++) {
@@ -616,8 +620,8 @@ cn_status fmt_packed_block_encode(const struct fmt_block *block, uint8_t *dst, u
     *len = 0;
     uint32_t n_rows = block->n_rows;
     struct payload_form form = payload_form(block->keyspace);
-    if (!form.packed || block->has_value != form.has_value || !shape_valid(n_rows, block->arity, block->key_cols) ||
-        !keys_increasing(block, n_rows, block->key_cols))
+    if (!form.packed || block->has_value != form.has_value || block->arity != form.arity ||
+        block->key_cols != form.key_cols || !rows_valid(n_rows) || !keys_increasing(block, n_rows, block->key_cols))
         return CN_ERR_INTERNAL;
     base_wcursor cur = {dst, dst + cap};
     bool ok = true;
