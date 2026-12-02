@@ -164,6 +164,29 @@ CN_TEST(u_os_thread_count)
     CN_CHECK(os_thread_count() > 0);
 }
 
+struct stack_seen {
+    void *base;  /* the reservation */
+    void *limit; /* the TEB stack limit */
+};
+
+static void record_stack_limit(void *arg)
+{
+    struct stack_seen *seen = arg;
+    MEMORY_BASIC_INFORMATION stack = {0};
+    CN_ASSERT(VirtualQuery(&stack, &stack, sizeof(stack)) != 0);
+    seen->base = stack.AllocationBase;
+    seen->limit = ((NT_TIB *)NtCurrentTeb())->StackLimit;
+}
+
+CN_TEST(u_os_thread_stack_limit)
+{
+    // The whole committed stack counts as the thread's own, so an exception raised deep in it is dispatched normally.
+    struct stack_seen seen = {0};
+    CN_CHECK(os_thread_start(THREAD_INDEX, record_stack_limit, &seen, STACK) == CN_OK);
+    os_thread_join(THREAD_INDEX);
+    CN_CHECK(seen.base != nullptr && seen.limit == (uint8_t *)seen.base + 4096);
+}
+
 static void record_slot(void *arg)
 {
     _Atomic uint32_t *slot = arg;

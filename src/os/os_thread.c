@@ -29,6 +29,9 @@ static DWORD WINAPI os_thread_main(void *param)
         const uint8_t *frame_page = (uint8_t *)&stack - (uintptr_t)&stack % OS_PAGE;
         uint8_t *bottom = (uint8_t *)stack.AllocationBase + OS_PAGE;
         committed = os_mem_commit(bottom, (uint64_t)(frame_page - bottom));
+        // The commit also clears the guard page, whose faults are what move the TEB stack limit down; left at the first
+        // pages, the limit makes an exception raised deeper in the stack, such as an ASan shadow fault, corrupt it.
+        if (committed == CN_OK) ((NT_TIB *)NtCurrentTeb())->StackLimit = bottom;
     }
     if (committed != CN_OK) {
         atomic_store_explicit(&slot->start_state, OS_THREAD_FAILED, memory_order_release);
