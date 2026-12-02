@@ -12,6 +12,8 @@ enum : uint32_t {
     LOG_PAYLOAD_BYTES = FMT_PAGE_SIZE - FMT_LOG_HDR_BYTES,
     /* A record head crossing a block is reassembled: type, two LEB128 lengths of at most 10 bytes and the key. */
     LOG_HEAD_MAX = 1 + 10 + FMT_KEY_MAX + 10,
+    /* Blocks in one slab: a group buffer, and the scan's read window. */
+    LOG_SLAB_BLOCKS = MEM_SLAB_BYTES / FMT_PAGE_SIZE,
 };
 
 /* Plain data owned by the engine; fields are the log's, read by the caller only where stated. */
@@ -58,6 +60,7 @@ struct log_txn_view {
 struct log_scan {
     struct sch *sch;
     os_file *file;
+    uint8_t *window;
     uint8_t *block;
     struct base_error *err;
     uint64_t epoch;
@@ -70,7 +73,9 @@ struct log_scan {
     cn_status failed;
     uint32_t seed;
     uint32_t log_blocks;
-    uint32_t loaded;
+    uint32_t window_first;
+    uint32_t window_blocks;
+    uint32_t matched;
     uint32_t batches;
     uint32_t batch;
     uint32_t batch_first;
@@ -90,10 +95,11 @@ void log_open(struct log *log, struct sch *sch, os_file *file, const struct fmt_
 /* Any thread. Gives back blocks no batch will use; nothing if the run restarted since they were reserved. */
 void log_unreserve(struct log *log, uint32_t blocks, uint32_t epoch_tag);
 /* Worker. bytes is the sum of the batch's txn_log_bytes and reserved the blocks its entries reserved in this epoch;
- * what the batch does not use goes back to the run. CN_ERR_IO_HALTED after any failed batch. */
+ * what the batch does not use goes back to the run, and the caller must not unreserve any of reserved afterwards.
+ * CN_ERR_IO_HALTED after any failed batch. */
 [[nodiscard]] cn_status log_batch_begin(struct log *log, struct log_batch *batch, uint64_t bytes, uint32_t reserved);
-/* Worker, holding no latch: the next bytes of the record stream; a record may span calls. A write error, returned
- * with nothing in flight, ends the batch. */
+/* Worker, holding no latch: the next bytes of the record stream; a record may span calls. After a failure the caller
+ * ends the batch with log_batch_abort. */
 [[nodiscard]] cn_status log_batch_append(struct log_batch *batch, cn_slice piece);
 /* Worker: after exactly bytes were appended, adds the end record, writes, waits and syncs once. Any error ends the
  * batch and halts the log. */
@@ -103,7 +109,7 @@ void log_batch_abort(struct log_batch *batch);
 /* Checkpoint holding the queue, after both roots name new_epoch, the next epoch. */
 void log_restart(struct log *log, uint64_t new_epoch);
 
-/* Worker: checks the whole run against root (block_buf: one page, page-aligned, borrowed by the scan) and counts its
+/* Worker: checks the whole run against root (block_buf: one slab, page-aligned, borrowed by the scan) and counts its
  * complete batches. CN_ERR_CORRUPT_LOG when a synced batch is damaged, with the block in err (may be nullptr). */
 [[nodiscard]] cn_status log_scan_begin(struct log_scan *scan, struct sch *sch, os_file *file,
                                        const struct fmt_root *root, uint8_t *block_buf, struct base_error *err);

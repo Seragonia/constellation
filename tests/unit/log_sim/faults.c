@@ -69,12 +69,20 @@ static void torn_tail_body(void *arg, uint32_t, int *failed)
     CN_CHECK(write_batches(&run->test, MULTI_BUFFER_TXN, 1) == CN_ERR_IO);
 }
 
+// Torn tails that left a sector unreadable: such an open fails with the read error instead of guessing.
+static uint32_t unreadable_tails;
+
 static void scan_five_body(void *arg, uint32_t, int *failed)
 {
     struct fault_run *run = arg;
     struct base_error err;
     cn_status status;
-    CN_CHECK(scan_holds(&run->test, MULTI_BUFFER_TXN, &err, &status));
+    bool holds = scan_holds(&run->test, MULTI_BUFFER_TXN, &err, &status);
+    if (!holds && status == CN_ERR_IO && (run->policy & OS_SIM_CRASH_UNREADABLE) != 0) {
+        unreadable_tails++;
+        return;
+    }
+    CN_CHECK(holds);
 }
 
 /* Writes three batches, damages one block of batch damaged (1-based), and scans. */
@@ -139,6 +147,7 @@ CN_TEST(f_log_torn_vs_corrupt)
             fault_stop(&run);
         }
     }
+    CN_CHECK(unreadable_tails > 0);
     for (uint64_t damaged = 1; damaged <= 3; damaged++) {
         fault_case(&run, 0, damaged, 0);
         CN_CHECK(fault_start(&run, damaged, "damaged", log_test_root(7, LOG_TEST_BLOCKS, 20)));
@@ -281,8 +290,8 @@ static void abort_body(void *arg, uint32_t, int *failed)
     CN_CHECK(scan_holds(&run->test, 1, &err, &status));
 }
 
-/* A read that fails or comes back short once is tried again; a block that stays unreadable inside a synced batch
- * followed by another is refused, never taken for the tail. */
+/* A read that fails or comes back short once is tried again; a read that fails twice ends the scan with its error,
+ * wherever the block lies, and leaves the run as it was for the next try. */
 static void read_fail_body(void *arg, uint32_t, int *failed)
 {
     struct fault_run *run = arg;
@@ -297,10 +306,16 @@ static void read_fail_body(void *arg, uint32_t, int *failed)
             CN_CHECK(scan_holds(test, 3, &err, &status));
         }
     }
-    uint64_t next = os_sim_calls(OS_SIM_CALL_READ) + 1;
-    os_sim_fail_nth(OS_SIM_CALL_READ, next, OS_SIM_FAIL, CN_ERR_IO, false);
-    os_sim_fail_nth(OS_SIM_CALL_READ, next + 1, OS_SIM_FAIL, CN_ERR_IO, false);
-    CN_CHECK(!scan_holds(test, 3, &err, &status) && status == CN_ERR_CORRUPT_LOG);
+    // The first block of the run, then the last block of the last batch: the scan reads windows of a slab in order.
+    for (uint32_t i = 0; i < 2; i++) {
+        uint32_t block = i == 0 ? 0 : test->log.next_block - 1;
+        uint64_t next = os_sim_calls(OS_SIM_CALL_READ) + block / LOG_SLAB_BLOCKS + 1;
+        os_sim_fail_nth(OS_SIM_CALL_READ, next, OS_SIM_FAIL, CN_ERR_IO, false);
+        os_sim_fail_nth(OS_SIM_CALL_READ, next + 1, OS_SIM_FAIL, CN_ERR_IO, false);
+        uint64_t writes = os_sim_calls(OS_SIM_CALL_WRITE);
+        CN_CHECK(!scan_holds(test, 3, &err, &status) && status == CN_ERR_IO);
+        CN_CHECK(os_sim_calls(OS_SIM_CALL_WRITE) == writes && scan_holds(test, 3, &err, &status));
+    }
     // A port that refuses the read is not a bad block: its error ends the scan.
     os_sim_fail_nth(OS_SIM_CALL_PORT, os_sim_calls(OS_SIM_CALL_PORT) + 1, OS_SIM_FAIL, CN_ERR_IO, false);
     CN_CHECK(!scan_holds(test, 3, &err, &status) && status == CN_ERR_IO);

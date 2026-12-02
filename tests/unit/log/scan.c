@@ -5,7 +5,7 @@
 
 /* A record stream built in memory. */
 struct stream {
-    uint8_t bytes[16384];
+    uint8_t bytes[98304];
     uint32_t len;
     uint32_t txn_start;
 };
@@ -83,7 +83,7 @@ static cn_status write_raw_block(struct log_test *test, uint64_t epoch, struct f
 enum change { CHANGE_CHAIN, CHANGE_PLACE, CHANGE_BATCH, CHANGE_LENGTH, CHANGE_VALUE_LEN };
 
 /* Rewrites block number block of epoch with one field changed, sealed again so its checksum passes. CHANGE_VALUE_LEN
- * expects the block to start with a TXN_BEGIN and a PUT of test_key, and makes the value 9000 bytes long. */
+ * expects the block to start with a TXN_BEGIN and a PUT of test_key, and makes the value 200,000 bytes long. */
 static cn_status change_block(struct log_test *test, uint64_t epoch, uint32_t block, enum change change)
 {
     uint8_t *bytes = test->scratch + (size_t)4 * FMT_PAGE_SIZE;
@@ -96,7 +96,7 @@ static cn_status change_block(struct log_test *test, uint64_t epoch, uint32_t bl
     if (change == CHANGE_BATCH) hdr.batch_seq += 7;
     if (change == CHANGE_LENGTH) hdr.blocks_in_batch += 7;
     if (change == CHANGE_VALUE_LEN) {
-        const struct fmt_log_record put = {.type = FMT_REC_PUT, .key = {test_key, 4}, .value_len = 9000};
+        const struct fmt_log_record put = {.type = FMT_REC_PUT, .key = {test_key, 4}, .value_len = 200000};
         uint8_t *put_at = bytes + FMT_LOG_HDR_BYTES + 17;
         base_wcursor record = {put_at, put_at + 16};
         bool encoded = fmt_log_record_encode(&put, &record);
@@ -255,6 +255,40 @@ static void refuse_body(void *arg, uint32_t, int *failed)
     CN_CHECK(scan.batches == 1 && log_scan_next_txn(&scan, &view) == CN_ERR_CORRUPT_LOG);
     CN_CHECK(strcmp(err.message, "log: block not full before the last of its batch") == 0 && err.position == 0);
 
+    // A batch whose last commit ends the stream, with no end record after it.
+    test->root.log_epoch = 39;
+    stream.len = 0;
+    add_txn(&stream, 1, 1);
+    hdr = (struct fmt_log_hdr){.batch_seq = 1, .blocks_in_batch = 1, .payload_len = (uint16_t)stream.len};
+    CN_CHECK(write_raw_block(test, 39, hdr, stream.bytes, &crc) == CN_OK);
+    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, &err) == CN_OK);
+    CN_CHECK(scan.batches == 1 && log_scan_next_txn(&scan, &view) == CN_ERR_CORRUPT_LOG);
+    CN_CHECK(strcmp(err.message, "log: batch without its end record") == 0 && err.position == 0);
+
+    // A short block inside a batch, read only while a value crosses it.
+    static const uint8_t zeros[(size_t)2 * LOG_PAYLOAD_BYTES];
+    test->root.log_epoch = 38;
+    stream.len = 0;
+    add_record(&stream, (struct fmt_log_record){.type = FMT_REC_TXN_BEGIN, .txn_id = 1});
+    add_record(&stream, (struct fmt_log_record){.type = FMT_REC_PUT, .key = {test_key, 4}, .value_len = sizeof(zeros)});
+    add_bytes(&stream, zeros, sizeof(zeros));
+    add_commit(&stream, 1, 1, 1, 0);
+    add_bytes(&stream, &end, 1);
+    crc = 0;
+    for (uint32_t block = 0; block < 3; block++) {
+        uint32_t len = block == 2 ? stream.len - 2 * LOG_PAYLOAD_BYTES : block == 1 ? 100 : LOG_PAYLOAD_BYTES;
+        hdr = (struct fmt_log_hdr){.batch_seq = 1,
+                                   .block_seq = block,
+                                   .block_in_batch = (uint16_t)block,
+                                   .blocks_in_batch = 3,
+                                   .payload_len = (uint16_t)len,
+                                   .prev_crc = crc};
+        CN_CHECK(write_raw_block(test, 38, hdr, stream.bytes + (size_t)block * LOG_PAYLOAD_BYTES, &crc) == CN_OK);
+    }
+    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, &err) == CN_OK);
+    CN_CHECK(scan.batches == 1 && log_scan_next_txn(&scan, &view) == CN_ERR_CORRUPT_LOG);
+    CN_CHECK(strcmp(err.message, "log: block not full before the last of its batch") == 0 && err.position == 1);
+
     test->root.log_epoch = 41;
     test->root.log_blocks = 64;
     crc = 0;
@@ -302,7 +336,8 @@ static void refuse_body(void *arg, uint32_t, int *failed)
     CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, &err) == CN_OK);
     CN_CHECK(scan.batches == 0 && !log_scan_seen(&scan) && log_scan_next_txn(&scan, &view) == CN_EOF);
 
-    // Blocks changed on disk after the run check are still refused: a batch length, then a record.
+    // Blocks changed on disk after the run check are still refused: a batch length, then a record read again once its
+    // transaction outgrew the read window.
     test->root.log_epoch = 62;
     log_open(&test->log, test->sch, test->file, &test->root, test->buffers);
     for (uint64_t csn = 1; csn <= 2; csn++) {
@@ -311,12 +346,12 @@ static void refuse_body(void *arg, uint32_t, int *failed)
         CN_CHECK(write_stream(&test->log, &stream) == CN_OK);
     }
     CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, &err) == CN_OK);
-    CN_CHECK(log_scan_next_txn(&scan, &view) == CN_OK);
     CN_CHECK(change_block(test, 62, 1, CHANGE_LENGTH) == CN_OK);
+    CN_CHECK(log_scan_next_txn(&scan, &view) == CN_OK);
     CN_CHECK(log_scan_next_txn(&scan, &view) == CN_ERR_CORRUPT_LOG);
     CN_CHECK(strcmp(err.message, "log: block changed since the run was checked") == 0 && err.position == 1);
 
-    static const uint8_t value[5000];
+    static const uint8_t value[(size_t)20 * LOG_PAYLOAD_BYTES];
     test->root.log_epoch = 61;
     log_open(&test->log, test->sch, test->file, &test->root, test->buffers);
     stream.len = 0;

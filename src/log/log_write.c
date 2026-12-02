@@ -1,8 +1,6 @@
 /* The log run's reservations and the batch writer: blocks sealed in order, two group buffers, one sync per batch. */
 #include "log_internal.h"
 
-enum : uint32_t { LOG_BUFFER_BLOCKS = MEM_SLAB_BYTES / FMT_PAGE_SIZE };
-
 static uint64_t log_claim_word(uint64_t epoch, uint32_t claimed)
 {
     return (uint64_t)(uint32_t)epoch << 32 | claimed;
@@ -148,7 +146,7 @@ static cn_status log_block_done(struct log_batch *batch)
     log_seal(batch);
     batch->block++;
     batch->fill = 0;
-    if (batch->block - batch->buffer_base < LOG_BUFFER_BLOCKS && batch->block < batch->blocks) return CN_OK;
+    if (batch->block - batch->buffer_base < LOG_SLAB_BLOCKS && batch->block < batch->blocks) return CN_OK;
     log_submit(batch);
     if (batch->block == batch->blocks) return CN_OK;
     batch->current ^= 1;

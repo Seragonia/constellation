@@ -8,9 +8,14 @@ enum : uint32_t { WORKLOAD_BATCHES = sizeof(workload_counts) / sizeof(workload_c
 
 struct crash_run {
     struct log_test test;
+    uint32_t policy;
     uint32_t acked;
     uint32_t found;
+    bool unreadable;
 };
+
+// Scans that met a sector the crash left unreadable: the open fails with the read error and loses nothing.
+static uint32_t unreadable_scans;
 
 /* Writes the workload until a batch fails; acked counts the batches whose sync returned. */
 static void workload_body(void *arg, uint32_t, int *)
@@ -31,7 +36,13 @@ static void scan_body(void *arg, uint32_t, int *failed)
     struct crash_run *run = arg;
     struct log_test *test = &run->test;
     struct log_scan scan;
-    CN_CHECK(log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, nullptr) == CN_OK);
+    cn_status status = log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, nullptr);
+    if (status == CN_ERR_IO && (run->policy & OS_SIM_CRASH_UNREADABLE) != 0) {
+        unreadable_scans++;
+        run->unreadable = true;
+        return;
+    }
+    CN_CHECK(status == CN_OK);
     run->found = scan.batches;
     uint64_t txn_number = 0;
     for (uint32_t i = 0; i < scan.batches && i < WORKLOAD_BATCHES; i++)
@@ -46,6 +57,7 @@ static bool crash_once(struct crash_run *run, uint32_t call_class, uint64_t nth,
 {
     os_sim_reset(nth * 131 + choice * 7 + policy);
     memset(run, 0, sizeof(*run));
+    run->policy = policy;
     struct log_test *test = &run->test;
     bool ok = log_test_start(test, 1) == CN_OK &&
               log_test_create(test, "crash", log_test_root(3, LOG_TEST_BLOCKS, CRASH_CSN)) == CN_OK;
@@ -54,7 +66,7 @@ static bool crash_once(struct crash_run *run, uint32_t call_class, uint64_t nth,
     if (ok && nth > 0) os_sim_crash_at(call_class, os_sim_calls(call_class) + nth, policy, choice);
     ok = ok && log_test_run(test, 1, workload_body, run) && log_test_reopen(test) == CN_OK &&
          log_test_run(test, 1, scan_body, run);
-    bool expected = run->found == run->acked || run->found == run->acked + 1;
+    bool expected = run->unreadable || run->found == run->acked || run->found == run->acked + 1;
     if (!ok || !expected)
         printf("  crash at call %llu of class %u, policy %u, choice %llu: acked %u, found %u\n",
                (unsigned long long)nth, call_class, policy, (unsigned long long)choice, run->acked, run->found);
@@ -90,4 +102,5 @@ CN_TEST(f_log_scan_crash)
                 for (uint64_t choice = 0; choice < (policy_index < 2 ? 1u : 3u); choice++)
                     CN_CHECK(crash_once(&run, classes[class_index], nth, policies[policy_index], choice));
     }
+    CN_CHECK(unreadable_scans > 0);
 }
