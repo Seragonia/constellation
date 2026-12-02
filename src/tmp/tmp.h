@@ -10,6 +10,7 @@ enum : uint32_t {
     TMP_EXTENT_BYTES = 65536,
     TMP_EXTENT_PAGES = TMP_EXTENT_BYTES / FMT_PAGE_SIZE,
     TMP_ROOT_ENTRIES = 8,
+    TMP_SAVED_BYTES = 104,
 };
 
 enum tmp_mode : uint8_t { TMP_REWINDABLE, TMP_FORWARD };
@@ -88,6 +89,13 @@ void tmp_stream_release_below(struct tmp_stream *stream, uint64_t offset);
 [[nodiscard]] cn_status tmp_stream_rewind(struct tmp_reader *reader);
 /* Frees every extent it still owns and its slabs, once its readers are closed; safe on a zeroed stream. */
 void tmp_stream_drop(struct tmp_stream *stream);
+/* A sealed stream with no error and no reader open, kept as bytes: gives back its slabs and zeroes the stream, so
+ * only the bytes own its extents. */
+void tmp_stream_save(struct tmp_stream *stream, uint8_t out[TMP_SAVED_BYTES]);
+/* The saved stream again, in the same space, for reads from retained and a drop. CN_ERR_CORRUPT_TEMP for bytes
+ * tmp_stream_save would not write. */
+[[nodiscard]] cn_status tmp_stream_load(struct run_ctx *ctx, const uint8_t saved[TMP_SAVED_BYTES],
+                                        struct tmp_stream *stream);
 
 /* Takes and frees a whole extent of TMP_EXTENT_PAGES pages; n, 1 to TMP_EXTENT_PAGES, is the pages the caller will use
  * from first, for buf_new at tmp_space_slot. tmp_pages_free takes back the same first and n, with none of them fixed

@@ -289,3 +289,129 @@ CN_TEST(u_tmp_stream_edges)
     CN_CHECK(buf_test_run(&test.base, 1, edges_body, &test));
     tmp_test_stop(&test);
 }
+
+enum {
+    SAVED_ID = 0,
+    SAVED_LENGTH = 8,
+    SAVED_RELEASED = 16,
+    SAVED_COMPLETED = 24,
+    SAVED_ROOT = 32,
+    SAVED_HEIGHT = 96,
+    SAVED_MODE = 97,
+    SAVED_SEALED = 98,
+    SAVED_PAD = 103
+};
+
+static void saved_put(uint8_t *saved, uint32_t offset, uint64_t value)
+{
+    base_wcursor cur = {saved + offset, saved + TMP_SAVED_BYTES};
+    bool written = base_wr_u64le(&cur, value);
+    CN_ASSERT(written);
+}
+
+/* A copy of good with one u64 (or, for bytes, one byte) changed is refused with message, the stream left zeroed. */
+static bool saved_refused(struct tmp_test *test, const uint8_t *good, uint32_t offset, uint64_t value, bool byte,
+                          const char *message)
+{
+    uint8_t saved[TMP_SAVED_BYTES];
+    memcpy(saved, good, TMP_SAVED_BYTES);
+    if (byte)
+        saved[offset] = (uint8_t)value;
+    else
+        saved_put(saved, offset, value);
+    struct tmp_stream stream;
+    return tmp_stream_load(&test->ctx, saved, &stream) == CN_ERR_CORRUPT_TEMP && stream.id == 0 &&
+           stream.ctx.temp == nullptr && strcmp(test->error.message, message) == 0;
+}
+
+static void save_body(void *arg, uint32_t, int *failed)
+{
+    struct tmp_test *test = arg;
+    static uint8_t bytes[TMP_EXTENT_BYTES];
+    uint8_t rewindable[TMP_SAVED_BYTES], forward[TMP_SAVED_BYTES], empty[TMP_SAVED_BYTES];
+    struct tmp_stream stream;
+    struct tmp_reader reader;
+    uint32_t n = 0;
+    if (strcmp(buf_test_mode(), "save_unsealed") == 0) {
+        CN_CHECK(tmp_stream_create(&test->ctx, TMP_REWINDABLE, &stream) == CN_OK);
+        tmp_stream_save(&stream, rewindable);
+        tmp_test_no_trap();
+    }
+    // A rewindable stream with an index page: saved, the stream owns nothing; loaded, it reads and drops whole.
+    CN_CHECK(tmp_stream_create(&test->ctx, TMP_REWINDABLE, &stream) == CN_OK);
+    CN_CHECK(tmp_test_append(&stream, 1, 9ull * TMP_PAYLOAD_BYTES + 1, TMP_PAYLOAD_BYTES, bytes) == CN_OK);
+    CN_CHECK(tmp_stream_seal(&stream) == CN_OK && stream.height == 1);
+    CN_CHECK(tmp_stream_read_at(&stream, 0, bytes, 1, &n) == CN_OK && tmp_test_slabs(test) == 2);
+    tmp_stream_save(&stream, rewindable);
+    CN_CHECK(stream.id == 0 && stream.ctx.temp == nullptr && tmp_test_slabs(test) == 1);
+    CN_CHECK(tmp_test_balanced(test, 11));
+    CN_CHECK(tmp_stream_load(&test->ctx, rewindable, &stream) == CN_OK && stream.sealed);
+    CN_CHECK(tmp_test_read_all(&stream, 1, 7000, bytes) && tmp_test_read_all(&stream, 1, TMP_PAYLOAD_BYTES, bytes));
+    tmp_stream_drop(&stream);
+    CN_CHECK(tmp_test_balanced(test, 0));
+    // A forward stream read past its first index page's 508 extents goes on from retained.
+    CN_CHECK(tmp_stream_create(&test->ctx, TMP_FORWARD, &stream) == CN_OK);
+    CN_CHECK(tmp_test_append(&stream, 2, 600ull * TMP_PAYLOAD_BYTES + 5, TMP_PAYLOAD_BYTES, bytes) == CN_OK);
+    CN_CHECK(tmp_stream_seal(&stream) == CN_OK && tmp_reader_open(&stream, &reader) == CN_OK);
+    while (reader.pos <= 509ull * TMP_PAYLOAD_BYTES)
+        CN_CHECK(tmp_stream_read(&reader, bytes, TMP_PAYLOAD_BYTES, &n) == CN_OK);
+    tmp_reader_close(&reader);
+    CN_CHECK(stream.released == 509 && stream.root[0] == 0);
+    tmp_stream_save(&stream, forward);
+    CN_CHECK(tmp_stream_load(&test->ctx, forward, &stream) == CN_OK && stream.released == 509);
+    CN_CHECK(tmp_reader_open(&stream, &reader) == CN_OK && reader.pos == 509ull * TMP_PAYLOAD_BYTES);
+    tmp_reader_close(&reader);
+    tmp_stream_save(&stream, forward);
+    CN_CHECK(tmp_stream_load(&test->ctx, forward, &stream) == CN_OK && tmp_test_read_all(&stream, 2, 9000, bytes));
+    CN_CHECK(stream.released == stream.completed);
+    tmp_stream_drop(&stream);
+    CN_CHECK(tmp_test_balanced(test, 0));
+    // An empty stream.
+    CN_CHECK(tmp_stream_create(&test->ctx, TMP_FORWARD, &stream) == CN_OK && tmp_stream_seal(&stream) == CN_OK);
+    tmp_stream_save(&stream, empty);
+    CN_CHECK(tmp_stream_load(&test->ctx, empty, &stream) == CN_OK && tmp_test_read_all(&stream, 3, 10, bytes));
+    tmp_stream_drop(&stream);
+    // Every field the saver would not write is refused alone.
+    uint8_t live[TMP_SAVED_BYTES];
+    CN_CHECK(tmp_stream_create(&test->ctx, TMP_REWINDABLE, &stream) == CN_OK);
+    CN_CHECK(tmp_test_append(&stream, 1, 9ull * TMP_PAYLOAD_BYTES + 1, TMP_PAYLOAD_BYTES, bytes) == CN_OK);
+    CN_CHECK(tmp_stream_seal(&stream) == CN_OK);
+    uint64_t id = stream.id, page = stream.root[0];
+    tmp_stream_save(&stream, live);
+    CN_CHECK(saved_refused(test, live, SAVED_SEALED, 0, true, "saved temp stream not sealed"));
+    CN_CHECK(saved_refused(test, live, SAVED_PAD, 1, true, "saved temp stream with a nonzero pad"));
+    CN_CHECK(saved_refused(test, live, SAVED_ID, 0, false, "saved temp stream of an unknown id"));
+    uint64_t next = tmp_space_new_id(test->space) + 1;
+    CN_CHECK(saved_refused(test, live, SAVED_ID, next, false, "saved temp stream of an unknown id"));
+    CN_CHECK(saved_refused(test, live, SAVED_MODE, 2, true, "saved temp stream with a bad mode"));
+    CN_CHECK(saved_refused(test, live, SAVED_COMPLETED, 9, false,
+                           "saved temp stream whose extents disagree with its length"));
+    CN_CHECK(saved_refused(test, live, SAVED_LENGTH, 9ull * TMP_PAYLOAD_BYTES, false,
+                           "saved temp stream whose extents disagree with its length"));
+    CN_CHECK(
+        saved_refused(test, live, SAVED_RELEASED, 1, false, "saved temp stream released past what its mode allows"));
+    CN_CHECK(saved_refused(test, live, SAVED_HEIGHT, 0, true, "saved temp stream with a bad height"));
+    CN_CHECK(saved_refused(test, live, SAVED_HEIGHT, 2, true, "saved temp stream with a bad height"));
+    CN_CHECK(saved_refused(test, live, SAVED_HEIGHT, 4, true, "saved temp stream with a bad height"));
+    CN_CHECK(saved_refused(test, live, SAVED_HEIGHT, 255, true, "saved temp stream with a bad height"));
+    CN_CHECK(saved_refused(test, live, SAVED_ROOT, 0, false, "saved temp stream with a bad root entry"));
+    CN_CHECK(saved_refused(test, live, SAVED_ROOT, tmp_test_stats(test).file_extents + 1, false,
+                           "saved temp stream with a bad root entry"));
+    CN_CHECK(saved_refused(test, live, SAVED_ROOT + 8, page, false, "saved temp stream with a bad root entry"));
+    // A forward stream that still names a subtree it released, or is released past its extents.
+    CN_CHECK(saved_refused(test, forward, SAVED_ROOT, 5, false, "saved temp stream with a bad root entry"));
+    CN_CHECK(saved_refused(test, forward, SAVED_RELEASED, 602, false,
+                           "saved temp stream released past what its mode allows"));
+    CN_CHECK(tmp_stream_load(&test->ctx, live, &stream) == CN_OK && stream.id == id);
+    tmp_stream_drop(&stream);
+    CN_CHECK(tmp_test_balanced(test, 0));
+}
+
+CN_TEST(u_tmp_stream_save)
+{
+    static struct tmp_test test;
+    if (strcmp(buf_test_mode(), "") == 0) CN_CHECK(buf_test_child("u_tmp_stream_save", "save_unsealed") != 0);
+    CN_CHECK(tmp_test_start(&test, 1, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base, 1, save_body, &test));
+    tmp_test_stop(&test);
+}

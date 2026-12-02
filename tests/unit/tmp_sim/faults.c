@@ -511,6 +511,10 @@ static void sweep_body(void *, uint32_t, int *failed)
     CN_CHECK(sweep_append(test, &stream, 12ull * TMP_PAYLOAD_BYTES));
     cn_status sealed = tmp_stream_seal(&stream);
     CN_CHECK(sealed == CN_OK || (sealed == CN_ERR_IO && tmp_stream_seal(&stream) == CN_OK));
+    // The rest goes through a saved and loaded copy.
+    uint8_t saved[TMP_SAVED_BYTES];
+    tmp_stream_save(&stream, saved);
+    CN_CHECK(tmp_stream_load(&test->ctx, saved, &stream) == CN_OK);
     struct tmp_reader reader;
     uint32_t n = 0;
     CN_CHECK(tmp_reader_open(&stream, &reader) == CN_OK);

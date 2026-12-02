@@ -250,3 +250,56 @@ void tmp_stream_drop(struct tmp_stream *stream)
     tmp_slab_put(stream, &stream->cache.slab);
     *stream = (struct tmp_stream){0};
 }
+
+void tmp_stream_save(struct tmp_stream *stream, uint8_t out[TMP_SAVED_BYTES])
+{
+    CN_ASSERT(stream->sealed && stream->status == CN_OK);
+    base_wcursor cur = {out, out + TMP_SAVED_BYTES};
+    bool written = base_wr_u64le(&cur, stream->id) && base_wr_u64le(&cur, stream->length) &&
+                   base_wr_u64le(&cur, stream->released) && base_wr_u64le(&cur, stream->completed);
+    for (uint32_t i = 0; i < TMP_ROOT_ENTRIES; i++) written = written && base_wr_u64le(&cur, stream->root[i]);
+    written = written && base_wr_u8(&cur, stream->height) && base_wr_u8(&cur, stream->mode) && base_wr_u8(&cur, 1);
+    while (written && base_wcursor_remaining(&cur) > 0) written = base_wr_u8(&cur, 0);
+    CN_ASSERT(written);
+    tmp_slab_put(stream, &stream->cache.slab);
+    *stream = (struct tmp_stream){0};
+}
+
+/* Why a loaded stream is not what tmp_stream_save writes, or nullptr. */
+static const char *tmp_saved_refusal(const struct tmp_stream *stream, uint8_t sealed, bool padded)
+{
+    uint64_t extents = stream->length / TMP_PAYLOAD_BYTES + (stream->length % TMP_PAYLOAD_BYTES != 0);
+    if (sealed != 1) return "saved temp stream not sealed";
+    if (!padded) return "saved temp stream with a nonzero pad";
+    if (stream->id == 0 || stream->id >= atomic_load_explicit(&stream->ctx.temp->next_stream, memory_order_relaxed))
+        return "saved temp stream of an unknown id";
+    if (stream->mode > TMP_FORWARD) return "saved temp stream with a bad mode";
+    if (stream->completed != extents) return "saved temp stream whose extents disagree with its length";
+    if (stream->released > stream->completed || (stream->mode == TMP_REWINDABLE && stream->released != 0))
+        return "saved temp stream released past what its mode allows";
+    struct tmp_stats stats;
+    tmp_space_stats(stream->ctx.temp, &stats);
+    return tmp_index_refusal(stream, stats.file_extents);
+}
+
+cn_status tmp_stream_load(struct run_ctx *ctx, const uint8_t saved[TMP_SAVED_BYTES], struct tmp_stream *stream)
+{
+    CN_ASSERT(ctx->temp != nullptr);
+    *stream = (struct tmp_stream){.ctx = *ctx, .cache = {.ordinal = TMP_NONE}, .tail_extent = TMP_NONE, .sealed = true};
+    base_cursor cur = {saved, saved + TMP_SAVED_BYTES};
+    uint8_t sealed = 0, pad = 0;
+    bool read = base_rd_u64le(&cur, &stream->id) && base_rd_u64le(&cur, &stream->length) &&
+                base_rd_u64le(&cur, &stream->released) && base_rd_u64le(&cur, &stream->completed);
+    for (uint32_t i = 0; i < TMP_ROOT_ENTRIES; i++) read = read && base_rd_u64le(&cur, &stream->root[i]);
+    read = read && base_rd_u8(&cur, &stream->height) && base_rd_u8(&cur, &stream->mode) && base_rd_u8(&cur, &sealed);
+    bool padded = true;
+    while (read && base_cursor_remaining(&cur) > 0) {
+        read = base_rd_u8(&cur, &pad);
+        padded = padded && pad == 0;
+    }
+    CN_ASSERT(read);
+    const char *refused = tmp_saved_refusal(stream, sealed, padded);
+    if (refused == nullptr) return CN_OK;
+    *stream = (struct tmp_stream){0};
+    return base_error_set(ctx->error, CN_ERR_CORRUPT_TEMP, 0, refused);
+}

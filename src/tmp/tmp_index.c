@@ -261,3 +261,21 @@ void tmp_index_free(struct tmp_stream *stream)
     }
     stream->height = 0;
 }
+
+/* The least height that holds the extents, and a root naming, inside the file, exactly the subtrees that still hold
+ * unreleased extents. */
+const char *tmp_index_refusal(const struct tmp_stream *stream, uint64_t file_extents)
+{
+    uint64_t last = stream->completed == 0 ? 0 : stream->completed - 1;
+    if (stream->height > TMP_HEIGHT_MAX || last / tmp_span(stream->height) >= TMP_ROOT_ENTRIES ||
+        (stream->height > 0 && last / tmp_span(stream->height - 1) < TMP_ROOT_ENTRIES))
+        return "saved temp stream with a bad height";
+    uint64_t span = tmp_span(stream->height);
+    for (uint32_t i = 0; i < TMP_ROOT_ENTRIES; i++) {
+        uint64_t first = i * span, value = stream->root[i];
+        bool live = first < stream->completed && first + span > stream->released;
+        // An empty entry wraps past the file.
+        if (live ? value - 1 >= file_extents : value != 0) return "saved temp stream with a bad root entry";
+    }
+    return nullptr;
+}

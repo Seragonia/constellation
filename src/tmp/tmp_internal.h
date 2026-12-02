@@ -70,5 +70,7 @@ void tmp_page_extent_free(struct tmp_space *space, uint64_t extent);
 [[nodiscard]] cn_status tmp_index_release(struct tmp_stream *stream, uint64_t ordinal, uint64_t *extent);
 /* Frees every extent the index names from released on, and its pages. */
 void tmp_index_free(struct tmp_stream *stream);
+/* Of a loaded stream: nullptr, or why its height or root entries are not what the saver writes. */
+const char *tmp_index_refusal(const struct tmp_stream *stream, uint64_t file_extents);
 
 #endif
