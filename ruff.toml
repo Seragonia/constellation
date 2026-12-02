@@ -1,5 +1,6 @@
 line-length = 120
 target-version = "py312"
+extend-exclude = ["refs", "downloads", "out", "tools/llvm", "tools/cmake", "tools/cppcheck", "research"]
 
 [lint]
 select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF", "PL", "N", "S", "PTH", "C4", "RET", "ARG"]

@@ -74,9 +74,11 @@ static int search_run(const model_state *init, uint32_t *explored)
                 printf("FAIL %s: state table full at %u states\n", MODEL_NAME, tail);
                 return 2;
             }
+            /* cppcheck-suppress knownConditionTrueFalse ; constant only in a model whose model_apply never fails */
             if (!msg && !search_add(&next, tail)) continue;
             search_parent[tail] = head;
             search_via[tail] = acts[i];
+            /* cppcheck-suppress knownConditionTrueFalse ; constant only in a model whose model_apply never fails */
             if (msg) return search_fail(tail, msg); /* the failing state is shown by its trace only */
             tail++;
         }
