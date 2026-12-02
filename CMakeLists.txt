@@ -13,10 +13,12 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 include(build/flags.cmake)
 enable_testing()
 
-# The sanitizer runtime DLLs live with the compiler; tests get them on PATH so Windows never shows a missing-DLL dialog.
+# Tests get the sanitizer DLL directory on PATH, so Windows never shows a missing-DLL dialog.
 file(GLOB CN_SANITIZER_DLL_DIR ${CMAKE_SOURCE_DIR}/tools/llvm/lib/clang/*/lib/windows)
 function(cn_add_test name)
   add_test(NAME ${name} COMMAND ${name})
+  # A hang fails in minutes, not after ctest's 25-minute default.
+  set_tests_properties(${name} PROPERTIES TIMEOUT 300)
   if(CN_SANITIZER_DLL_DIR)
     set_tests_properties(${name} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${CN_SANITIZER_DLL_DIR}")
   endif()
