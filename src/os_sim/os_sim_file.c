@@ -5,10 +5,6 @@
 
 enum { OS_SIM_SYNC_IO_MAX = 65536, OS_SIM_ALIGN_MIN = 4096 };
 
-enum : uint64_t {
-    OS_SIM_FILE_MAX = ((uint64_t)1 << 44) - 65536
-}; /* the largest NTFS file, measured on 4 KiB clusters */
-
 cn_status os_sim_file_place(struct os_sim_found *found, uint32_t flags, bool create)
 {
     if (!create) {
@@ -290,12 +286,11 @@ cn_status os_file_read_at(os_file *file, uint64_t offset, void *buf, uint32_t le
     *done = 0;
     os_sim_step(OS_SIM_KIND_READ, offset, true);
     CN_ASSERT(!file->overlapped && len <= OS_SIM_SYNC_IO_MAX);
-    if (file->dead || !file->readable) return CN_ERR_IO;
+    // The real layer refuses a range past the largest file before any call reaches Windows.
+    if (file->dead || !file->readable || !os_sim_in_range(offset, len)) return CN_ERR_IO;
     const struct os_sim_fault_slot *fault = os_sim_fault_take(OS_SIM_CALL_READ);
     if (file->dead) return CN_ERR_IO;
     CN_TRY(os_sim_fault_status(fault));
-    uint64_t end = 0;
-    if (ckd_add(&end, offset, len) || end > INT64_MAX) return CN_ERR_IO;
     uint64_t size = os_sim.nodes[file->node].size;
     uint32_t want = os_sim_moved(fault, len);
     uint32_t got = offset >= size ? 0 : (size - offset < want ? (uint32_t)(size - offset) : want);
@@ -310,7 +305,7 @@ cn_status os_file_write_at(os_file *file, uint64_t offset, const void *buf, uint
 {
     os_sim_step(OS_SIM_KIND_WRITE, offset, true);
     CN_ASSERT(!file->overlapped && len <= OS_SIM_SYNC_IO_MAX);
-    if (file->dead || !file->writable) return CN_ERR_IO;
+    if (file->dead || !file->writable || !os_sim_in_range(offset, len)) return CN_ERR_IO;
     const struct os_sim_fault_slot *fault = os_sim_fault_take(OS_SIM_CALL_WRITE);
     if (file->dead) return CN_ERR_IO;
     CN_TRY(os_sim_fault_status(fault));

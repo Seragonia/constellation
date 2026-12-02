@@ -11,6 +11,8 @@ static bool os_case_simulated(void)
 static void os_case_parent(uint32_t row, char parent[OS_CASE_PATH])
 {
     os_sim_reset(row + 1);
+    // A disk far smaller than the largest file, like the real test machine's.
+    os_sim_disk_limit((uint64_t)1 << 40);
     snprintf(parent, OS_CASE_PATH, "C:\\");
 }
 

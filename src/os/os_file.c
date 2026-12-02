@@ -202,6 +202,7 @@ cn_status os_file_read_at(os_file *file, uint64_t offset, void *buf, uint32_t le
 {
     *done = 0;
     CN_ASSERT(!file->overlapped && len <= OS_SYNC_IO_MAX);
+    if (!os_io_in_range(offset, len)) return CN_ERR_IO;
     OVERLAPPED position = {.Offset = (DWORD)offset, .OffsetHigh = (DWORD)(offset >> 32)};
     DWORD got = 0;
     os_count(OS_CALL_READ);
@@ -216,6 +217,7 @@ cn_status os_file_read_at(os_file *file, uint64_t offset, void *buf, uint32_t le
 cn_status os_file_write_at(os_file *file, uint64_t offset, const void *buf, uint32_t len)
 {
     CN_ASSERT(!file->overlapped && len <= OS_SYNC_IO_MAX);
+    if (!os_io_in_range(offset, len)) return CN_ERR_IO;
     OVERLAPPED position = {.Offset = (DWORD)offset, .OffsetHigh = (DWORD)(offset >> 32)};
     DWORD put = 0;
     os_count(OS_CALL_WRITE);

@@ -233,6 +233,14 @@ cn_status os_sim_canonical(uint32_t node, char *out, uint32_t cap);
 void os_sim_crash_names(uint32_t policy, uint64_t choice);
 
 /* Files. */
+enum : uint64_t {
+    OS_SIM_FILE_MAX = ((uint64_t)1 << 44) - 65536
+}; /* the largest NTFS file, measured on 4 KiB clusters */
+/* Whether a transfer of len bytes at offset stays inside the largest file; the real layer refuses one that does not. */
+static inline bool os_sim_in_range(uint64_t offset, uint32_t len)
+{
+    return offset <= OS_SIM_FILE_MAX && len <= OS_SIM_FILE_MAX - offset;
+}
 /* Creates (create) or checks the file that found names, as an os_file_open or directory-relative open asks. */
 cn_status os_sim_file_place(struct os_sim_found *found, uint32_t flags, bool create);
 cn_status os_sim_file_adopt(uint32_t node, uint32_t flags, bool renamable, os_file **out);

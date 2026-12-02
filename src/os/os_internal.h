@@ -24,6 +24,16 @@ enum {
     OS_COLLECTORS = 8, /* threads that can wait in os_io_collect and still be alerted */
 };
 
+/* The largest NTFS file, measured on 4 KiB clusters. */
+enum : uint64_t { OS_FILE_MAX = ((uint64_t)1 << 44) - 65536 };
+
+/* Whether a transfer of len bytes at offset stays inside the largest file. Windows reads offsets such as
+ * 0xFFFFFFFFFFFFFFFE as "the file pointer", so nothing past it may reach ReadFile or WriteFile. */
+static inline bool os_io_in_range(uint64_t offset, uint32_t len)
+{
+    return offset <= OS_FILE_MAX && len <= OS_FILE_MAX - offset;
+}
+
 /* Failures the real OS cannot be made to produce on demand, armed by the os tests; each armed bit fails the next
  * call at its site once. Nothing outside the tests arms them. */
 enum os_fault : uint32_t {

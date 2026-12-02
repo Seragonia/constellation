@@ -122,9 +122,11 @@ cn_status os_io_submit(os_io **reqs, uint32_t n)
         atomic_store_explicit(&req->done, 0, memory_order_relaxed);
         bool read = req->op == OS_IO_READ;
         os_count(read ? OS_CALL_READ : OS_CALL_WRITE);
-        BOOL started = read ? ReadFile(file->handle, req->buf, req->len, nullptr, overlapped)
-                            : WriteFile(file->handle, req->buf, req->len, nullptr, overlapped);
-        DWORD err = started ? ERROR_SUCCESS : GetLastError();
+        // A request past the largest file is refused before Windows could take its offset as the file pointer.
+        bool in_range = os_io_in_range(req->offset, req->len);
+        BOOL started = in_range && (read ? ReadFile(file->handle, req->buf, req->len, nullptr, overlapped)
+                                         : WriteFile(file->handle, req->buf, req->len, nullptr, overlapped));
+        DWORD err = !in_range ? ERROR_INVALID_PARAMETER : started ? ERROR_SUCCESS : GetLastError();
         if (started || err == ERROR_IO_PENDING) continue;
         // A request refused at once still goes to the collector, through the port or, when the port cannot take the
         // packet, through the refused list, so the submitter never sees a request finish.

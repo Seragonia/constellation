@@ -351,6 +351,21 @@ static cn_status os_case_handle_call(const struct os_case *row, struct os_case_c
     }
 }
 
+/* One byte read ('r') or written ('w') at the offset after arg's first letter, through a temp file's port. */
+static cn_status os_case_async(const struct os_case *row, struct os_case_ctx *ctx)
+{
+    if (os_file_open(os_case_at(ctx, "t.tmp"), OS_READ | OS_WRITE | OS_TEMP, &ctx->file, nullptr) != CN_OK)
+        return CN_ERR_INTERNAL;
+    static uint8_t one[1] = {0x5A};
+    uint8_t kind = row->arg[0] == 'r' ? OS_IO_READ : OS_IO_WRITE;
+    os_io req = {.file = ctx->file, .offset = strtoull(row->arg + 1, nullptr, 10), .buf = one, .len = 1, .op = kind};
+    os_io *batch = &req, *done = nullptr;
+    if (os_io_submit(&batch, 1) != CN_OK) return CN_ERR_INTERNAL;
+    uint32_t got = 0;
+    for (uint32_t tries = 0; got == 0 && tries < 100; tries++) got = os_io_collect(&done, 1, 100);
+    return got == 1 ? req.status : CN_ERR_INTERNAL;
+}
+
 static cn_status os_case_remove_held(const struct os_case *row, struct os_case_ctx *ctx)
 {
     if (row->flags == 0) {
@@ -530,10 +545,35 @@ static const struct os_case os_cases[] = {
      CN_ERR_IO, nullptr},
     {"resize past the largest offset", OS_CASE_BOTH, os_case_handle_call, "r9223372036854775808", OS_READ | OS_WRITE,
      CN_ERR_ARGUMENT, nullptr},
+    {"read far past the end", OS_CASE_BOTH, os_case_handle_call, "x8796093022208", OS_READ, CN_OK, nullptr},
+    // Offsets past the largest file are refused before Windows sees them, which takes -2 as the file pointer. A byte
+    // ending at the largest file needs that much space, which the test disk does not have.
+    {"read ending at the largest file", OS_CASE_BOTH, os_case_handle_call, "x17592185978879", OS_READ, CN_OK, nullptr},
+    {"read past the largest file", OS_CASE_BOTH, os_case_handle_call, "x17592185978880", OS_READ, CN_ERR_IO, nullptr},
+    {"read past the largest offset", OS_CASE_BOTH, os_case_handle_call, "x9223372036854775807", OS_READ, CN_ERR_IO,
+     nullptr},
+    {"read at 2^63", OS_CASE_BOTH, os_case_handle_call, "x9223372036854775808", OS_READ, CN_ERR_IO, nullptr},
+    {"read at the file pointer offset", OS_CASE_BOTH, os_case_handle_call, "x18446744073709551614", OS_READ, CN_ERR_IO,
+     nullptr},
+    {"write ending at the largest file", OS_CASE_BOTH, os_case_handle_call, "w17592185978879", OS_READ | OS_WRITE,
+     CN_ERR_DISK_FULL, nullptr},
     {"write past the largest file", OS_CASE_BOTH, os_case_handle_call, "w17592185978880", OS_READ | OS_WRITE, CN_ERR_IO,
      nullptr},
-    {"read far past the end", OS_CASE_BOTH, os_case_handle_call, "x1125899906842624", OS_READ, CN_OK, nullptr},
-    {"read past the largest offset", OS_CASE_BOTH, os_case_handle_call, "x9223372036854775807", OS_READ, CN_ERR_IO,
+    {"write at 2^63", OS_CASE_BOTH, os_case_handle_call, "w9223372036854775808", OS_READ | OS_WRITE, CN_ERR_IO,
+     nullptr},
+    {"write at the file pointer offset", OS_CASE_BOTH, os_case_handle_call, "w18446744073709551614", OS_READ | OS_WRITE,
+     CN_ERR_IO, nullptr},
+    {"async read ending at the largest file", OS_CASE_BOTH, os_case_async, "r17592185978879", 0,
+     CN_ERR_CORRUPT_TRUNCATED, nullptr},
+    {"async read past the largest file", OS_CASE_BOTH, os_case_async, "r17592185978880", 0, CN_ERR_IO, nullptr},
+    {"async read at 2^63", OS_CASE_BOTH, os_case_async, "r9223372036854775808", 0, CN_ERR_IO, nullptr},
+    {"async read at the file pointer offset", OS_CASE_BOTH, os_case_async, "r18446744073709551614", 0, CN_ERR_IO,
+     nullptr},
+    {"async write ending at the largest file", OS_CASE_BOTH, os_case_async, "w17592185978879", 0, CN_ERR_DISK_FULL,
+     nullptr},
+    {"async write past the largest file", OS_CASE_BOTH, os_case_async, "w17592185978880", 0, CN_ERR_IO, nullptr},
+    {"async write at 2^63", OS_CASE_BOTH, os_case_async, "w9223372036854775808", 0, CN_ERR_IO, nullptr},
+    {"async write at the file pointer offset", OS_CASE_BOTH, os_case_async, "w18446744073709551614", 0, CN_ERR_IO,
      nullptr},
 };
 

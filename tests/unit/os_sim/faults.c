@@ -140,6 +140,15 @@ CN_TEST(f_os_sim_disk_full)
     CN_CHECK(sim_test_io(file, OS_IO_WRITE, largest - 4096, slab, 4096, nullptr) == CN_OK);
     CN_CHECK(sim_test_io(file, OS_IO_WRITE, largest, slab, 4096, nullptr) == CN_ERR_IO);
     CN_CHECK(os_file_resize(file, largest + 1) == CN_ERR_IO);
+    // A transfer past it is refused before it counts as a call, so no fault armed for that call applies.
+    os_file *sync = nullptr;
+    uint32_t got = 0;
+    uint64_t reads = os_sim_calls(OS_SIM_CALL_READ), writes = os_sim_calls(OS_SIM_CALL_WRITE);
+    CN_CHECK(os_file_open("C:\\full.db", OS_READ | OS_WRITE, &sync, nullptr) == CN_OK);
+    CN_CHECK(os_file_write_at(sync, largest, slab, 1) == CN_ERR_IO &&
+             os_file_read_at(sync, largest, slab, 1, &got) == CN_ERR_IO);
+    CN_CHECK(os_sim_calls(OS_SIM_CALL_READ) == reads && os_sim_calls(OS_SIM_CALL_WRITE) == writes);
+    os_file_close(sync);
     CN_CHECK(os_file_resize(file, (uint64_t)INT64_MAX + 1) == CN_ERR_ARGUMENT);
     os_file_close(cow);
     os_file_close(file);
