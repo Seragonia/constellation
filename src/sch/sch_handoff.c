@@ -40,6 +40,7 @@ cn_status sch_handoff(struct sch_handoff *slot, uint8_t direction, struct sch_wa
         os_unpark_all(slot->host_word);
     }
     sch_wait_arm(wait, &slot->word, SCH_SLAB_WITH_HOST);
+    wait->ignores_cancel = true;
     return CN_WAIT;
 }
 
@@ -65,10 +66,15 @@ cn_status sch_handoff_host(struct sch *sch, struct sch_handoff *slot, sch_handof
     }
     if (slot->direction == SCH_HANDOFF_FROM_HOST) slot->len = 0;
     cn_status status = provider(ctx, slot->slab.ptr, &slot->len);
-    // The slab goes back to the task even on failure, so it never stays parked; the caller cancels the statement.
-    if (slot->len > MEM_SLAB_BYTES) {
+    if (status == CN_OK && slot->len > MEM_SLAB_BYTES) status = CN_ERR_ARGUMENT;
+    // The slab goes back even on failure, so the task never stays parked; it wakes seeing the cancel and no bytes, so a
+    // failed stream never looks like a short one.
+    if (status != CN_OK) {
         slot->len = 0;
-        if (status == CN_OK) status = CN_ERR_ARGUMENT;
+        if (slot->cancel != nullptr) {
+            atomic_store_explicit(slot->cancel, 1, memory_order_release);
+            sch_wake(sch, slot->cancel);
+        }
     }
     if (sch_handoff_return(slot)) sch_wake(sch, &slot->word);
     return status;
@@ -81,13 +87,9 @@ bool sch_handoff_pending(const struct sch_handoff *slot)
 
 void sch_handoff_close(struct sch_handoff *slot)
 {
-    uint32_t state = SCH_SLAB_WITH_WORKER;
-    if (atomic_compare_exchange_strong_explicit(&slot->word, &state, SCH_SLOT_CLOSED, memory_order_acq_rel,
-                                                memory_order_relaxed))
-        os_unpark_all(&slot->word);
-}
-
-void sch_handoff_reclaim(struct sch_handoff *slot)
-{
-    (void)sch_handoff_return(slot);
+    if (atomic_load_explicit(&slot->word, memory_order_acquire) == SCH_SLOT_DROPPED)
+        sch_handoff_put(slot);
+    else
+        atomic_store_explicit(&slot->word, SCH_SLOT_CLOSED, memory_order_release);
+    os_unpark_all(&slot->word);
 }

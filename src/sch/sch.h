@@ -33,11 +33,12 @@ enum sch_handoff_direction : uint8_t { SCH_HANDOFF_FROM_HOST, SCH_HANDOFF_TO_HOS
 enum sch_turn_result : uint8_t { SCH_AGAIN, SCH_WAIT, SCH_DONE };
 
 /* One per task; the code that returns CN_WAIT arms it. A polled wait is for a word whose writer never calls
- * sch_wake. */
+ * sch_wake; a cancel does not end a handoff's wait, the slab's return does. */
 struct sch_wait_desc {
     _Atomic uint32_t *word;
     uint32_t value;
     bool polled;
+    bool ignores_cancel;
 };
 
 /* One bounded turn, about 1 ms; returns holding no latch, pin, mutex or open edit. */
@@ -51,12 +52,13 @@ struct sch_gate {
 };
 
 /* One per statement that reads or writes a host stream; the slab is charged to the statement's account. The slot
- * outlives the sch_request_run that serves it. */
+ * outlives the sch_request_run that serves it, which sets host_word and cancel meanwhile. */
 struct sch_handoff {
     mem_runtime *runtime;
     mem_slab slab;
     _Atomic uint32_t word;
     _Atomic uint32_t *host_word;
+    _Atomic uint32_t *cancel;
     uint32_t len;
     mem_account account;
     uint8_t direction;
@@ -108,8 +110,8 @@ bool sch_cancelled(const struct sch_owner *owner);
                                        void *state, struct sch_task **out);
 /* From the task's next time it becomes runnable, it runs ahead of every owner, like the commit leader. */
 void sch_task_set_urgent(struct sch *sch, struct sch_task *task, bool urgent);
-/* Any thread: makes runnable every task parked on word. On an owner's cancel word it also wakes each task of that
- * owner, once in the task's life; a task that then waits again stays parked. */
+/* Any thread: makes runnable every task parked on word whose value changed. On an owner's cancel word it also wakes
+ * each task of that owner, once in the task's life; a task that then waits again stays parked. */
 void sch_wake(struct sch *sch, _Atomic uint32_t *word);
 void sch_wait_arm(struct sch_wait_desc *wait, _Atomic uint32_t *word, uint32_t value);
 /* For a word that changes without sch_wake (memory admission): rechecked about once per millisecond. */
@@ -128,12 +130,13 @@ void sch_handoff_deinit(struct sch_handoff *slot);
 /* Worker: hands slot->len bytes over and returns CN_WAIT with wait armed until the host gives the slab back. */
 [[nodiscard]] cn_status sch_handoff(struct sch_handoff *slot, uint8_t direction, struct sch_wait_desc *wait);
 /* Host thread: waits for the worker's handover, runs provider and wakes the task; CN_ERR_CANCELLED once the request's
- * task has ended. */
+ * task has ended. A provider error empties the slab and sets the cancel flag before the task wakes. */
 [[nodiscard]] cn_status sch_handoff_host(struct sch *sch, struct sch_handoff *slot, sch_handoff_fn *provider,
                                          void *ctx);
 /* Host thread: queues the request and parks until its task is done, serving its handoffs. Every interrupt_ms (0: never)
- * it calls poll, and a nonzero answer sets the owner's cancel flag, as does a provider error. Returns the first
- * provider error, else the task's status; CN_ERR_BUSY when the task table is full. */
+ * it calls poll, and a nonzero answer sets the owner's cancel flag, as does a provider error, after which the provider
+ * is not called again. Returns the first provider error, else the task's status; CN_ERR_BUSY when the task table is
+ * full. */
 [[nodiscard]] cn_status sch_request_run(struct sch *sch, struct sch_request *request, uint32_t interrupt_ms,
                                         sch_poll_fn *poll, void *poll_ctx);
 
