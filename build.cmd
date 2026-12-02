@@ -1,0 +1,9 @@
+@echo off
+rem Usage: build.cmd <preset> [test]   Sets up the MSVC headers and libraries for Clang, then configures, builds and optionally tests.
+setlocal
+cd /d "%~dp0"
+call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1 || exit /b 1
+set "PATH=%~dp0tools\cmake\cmake-4.5.1-windows-x86_64\bin;%~dp0tools\ninja;%PATH%"
+cmake --preset %1 >nul || exit /b 1
+cmake --build "out/%1" || exit /b 1
+if "%2"=="test" ctest --test-dir "%~dp0out\%1" --output-on-failure || exit /b 1

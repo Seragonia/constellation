@@ -1,0 +1,49 @@
+# The only file that sets compiler and linker flags (conventions.md "Build flags").
+# CMake's own per-configuration defaults are cleared so this file is the only source of flags.
+foreach(c DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+  set(CMAKE_C_FLAGS_${c} "" CACHE STRING "" FORCE)
+endforeach()
+set(CN_WARN -std=c23 -Wall -Wextra -Wpedantic -Werror -Wconversion -Wsign-conversion -Wshadow
+    -Wstrict-prototypes -Wmissing-prototypes -Wvla -Wframe-larger-than=4096
+    -fno-strict-aliasing -fno-common -fvisibility=hidden -fstack-usage)
+set(CN_TRAP_UBSAN -fsanitize=signed-integer-overflow,bounds,shift,pointer-overflow -fsanitize-trap)
+
+if(WIN32)
+  # Clang targets the MSVC runtime; the C runtime warnings are about MSVC's own "secure" variants.
+  list(APPEND CN_WARN -D_CRT_SECURE_NO_WARNINGS)
+  set(CN_LINK -fuse-ld=lld)
+else()
+  set(CN_LINK "")
+endif()
+
+if(CN_SANITIZE STREQUAL "asan")
+  set(CN_MODE_C -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all)
+  set(CN_MODE_L -fsanitize=address,undefined)
+elseif(CMAKE_BUILD_TYPE STREQUAL "Release")
+  set(CN_MODE_C -O2 -fstack-protector-strong -ftrivial-auto-var-init=zero)
+  if(WIN32)
+    list(APPEND CN_MODE_C -Xclang -cfguard)
+    set(CN_MODE_L -Wl,/guard:cf)
+  else()
+    list(APPEND CN_MODE_C -fPIC -D_FORTIFY_SOURCE=2)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+      list(APPEND CN_MODE_C -fcf-protection=full)
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+      list(APPEND CN_MODE_C -mbranch-protection=standard)
+    endif()
+    set(CN_MODE_L -Wl,-z,relro,-z,now,-z,noexecstack)
+  endif()
+else()
+  set(CN_MODE_C -O0 -g)
+  set(CN_MODE_L "")
+endif()
+
+add_compile_options(${CN_WARN} ${CN_MODE_C})
+add_link_options(${CN_LINK} ${CN_MODE_L})
+
+# Trap-mode UBSan stays on in these modules in every build (conventions.md).
+function(cn_trap_ubsan target)
+  if(NOT CN_SANITIZE STREQUAL "asan")
+    target_compile_options(${target} PRIVATE ${CN_TRAP_UBSAN})
+  endif()
+endfunction()

@@ -1,0 +1,36 @@
+cmake_minimum_required(VERSION 3.28)
+project(constellation C)
+set(CN_SANITIZE "" CACHE STRING "Sanitizer build: empty or asan")
+include(build/flags.cmake)
+enable_testing()
+
+# One library per module directory under src/, added once the module exists.
+set(CN_MODULES base os os_sim mem sch buf fmt sm bt tmp sort pc val lob log txn ckpt store exec plan opt lang alg fts vec ld io api cli)
+foreach(m IN LISTS CN_MODULES)
+  if(EXISTS ${CMAKE_SOURCE_DIR}/src/${m}/CMakeLists.txt)
+    add_subdirectory(src/${m})
+  endif()
+endforeach()
+
+# Unit tests: tests/unit/<module>/*.c build one executable per module, linked to the module.
+function(cn_unit_tests module)
+  file(GLOB srcs CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/unit/${module}/*.c)
+  if(srcs)
+    add_executable(unit_${module} ${srcs})
+    target_link_libraries(unit_${module} PRIVATE ${module} ${ARGN})
+    add_test(NAME unit_${module} COMMAND unit_${module})
+  endif()
+endfunction()
+
+# Models: tests/models/mN.c, self-contained; mN_broken.c (if present) must fail.
+file(GLOB CN_MODEL_SRCS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/models/m[1-8].c)
+foreach(src IN LISTS CN_MODEL_SRCS)
+  get_filename_component(name ${src} NAME_WE)
+  add_executable(model_${name} ${src})
+  target_compile_definitions(model_${name} PRIVATE CN_MODEL_BROKEN=0)
+  add_test(NAME model_${name} COMMAND model_${name})
+  add_executable(model_${name}_broken ${src})
+  target_compile_definitions(model_${name}_broken PRIVATE CN_MODEL_BROKEN=1)
+  add_test(NAME model_${name}_broken COMMAND model_${name}_broken)
+  set_tests_properties(model_${name}_broken PROPERTIES WILL_FAIL TRUE)
+endforeach()
