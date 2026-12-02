@@ -138,3 +138,41 @@ cn_status os_term_raw(bool enabled)
     if (!SetConsoleMode(os_std_handle(0), input) || !SetConsoleMode(os_std_handle(1), output)) return CN_ERR_IO;
     return CN_OK;
 }
+
+static _Atomic uint32_t *os_cli_interrupts;
+
+static BOOL WINAPI os_cli_ctrl(DWORD event)
+{
+    if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) return FALSE;
+    atomic_fetch_add_explicit(os_cli_interrupts, 1, memory_order_release);
+    return TRUE;
+}
+
+cn_status os_cli_init(_Atomic uint32_t *interrupts)
+{
+    os_cli_interrupts = interrupts;
+    os_count(OS_CALL_OTHER);
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    os_count(OS_CALL_OTHER);
+    return SetConsoleCtrlHandler(os_cli_ctrl, TRUE) ? CN_OK : CN_ERR_IO;
+}
+
+cn_status os_state_dir(char *out, uint32_t cap)
+{
+    if (cap == 0) return CN_ERR_ARGUMENT;
+    out[0] = 0;
+    static const wchar_t leaf[] = L"\\constellation";
+    wchar_t path[MAX_PATH];
+    os_count(OS_CALL_OTHER);
+    DWORD chars = GetEnvironmentVariableW(L"LOCALAPPDATA", path, MAX_PATH);
+    if (chars == 0 || chars + sizeof(leaf) / sizeof(leaf[0]) > MAX_PATH) return CN_ERR_NOT_FOUND;
+    wmemcpy(path + chars, leaf, sizeof(leaf) / sizeof(leaf[0]));
+    os_count(OS_CALL_OTHER);
+    if (!CreateDirectoryW(path, nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return CN_ERR_IO;
+    int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, out,
+                                    (int)(cap < INT32_MAX ? cap : INT32_MAX), nullptr, nullptr);
+    if (bytes > 0) return CN_OK;
+    out[0] = 0;
+    return CN_ERR_ARGUMENT;
+}

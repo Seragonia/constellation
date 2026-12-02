@@ -172,10 +172,9 @@ static cn_status api_options_resolve(const cn_open_options *input, bool in_memor
     return CN_OK;
 }
 
-/* mem decides statements_max after this sizing, so both tables take the largest it can choose. */
-static uint64_t api_fixed_bytes(uint32_t arena_slabs, uint32_t n_workers, void *)
+static uint64_t api_fixed_bytes(uint32_t arena_slabs, uint32_t n_workers, uint32_t statements_max, void *)
 {
-    return api_table_bytes(arena_slabs) + sch_fixed_bytes(n_workers, arena_slabs / MEM_STATEMENT_MIN_SLABS);
+    return api_table_bytes(arena_slabs, statements_max) + sch_fixed_bytes(n_workers, statements_max);
 }
 
 static cn_status api_runtime_start(const cn_open_options *options, struct base_error *error)

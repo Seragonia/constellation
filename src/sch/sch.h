@@ -73,7 +73,7 @@ struct sch_owner;
 struct sch_task;
 
 /* The host's interrupt poll: nonzero cancels the running request. */
-typedef int sch_poll_fn(void *ctx);
+typedef uint32_t sch_poll_fn(void *ctx);
 
 /* Filled by the host thread; sch_request_run runs turn as a statement task of owner and returns its status. handoff,
  * when set, is the statement's slot, served with provider on the host thread. */
@@ -92,6 +92,9 @@ enum : uint32_t { SCH_SCRATCH_EXPRESSION, SCH_SCRATCH_DECODE };
 
 /* Host thread; starts exactly n_workers threads with tables charged to MEM_ACC_FIXED. */
 [[nodiscard]] cn_status sch_runtime_start(mem_runtime *runtime, uint32_t n_workers, struct sch **out);
+/* The bytes sch_runtime_start takes from MEM_ACC_FIXED for its tables at this statements_max, which is
+ * mem_statements_max; the 2 scratch slabs per worker are not counted, since mem's floor holds them. */
+uint64_t sch_fixed_bytes(uint32_t n_workers, uint32_t statements_max);
 /* Host thread; stops and joins every worker. */
 void sch_runtime_stop(struct sch *sch);
 /* Worker only: one of the calling worker's two scratch slabs, valid within a turn. */
@@ -106,7 +109,10 @@ uint32_t sch_turn_overruns(struct sch *sch, uint8_t task_class);
  * its last turn. */
 void sch_owner_close(struct sch *sch, struct sch_owner *owner);
 void sch_owner_set_tickets(struct sch_owner *owner, uint32_t tickets);
+/* Bit 0 of the cancel word; the bits above it are the API's call sequence, which a cancel keeps. */
 bool sch_cancelled(const struct sch_owner *owner);
+/* Whether the calling thread is one of the runtime's workers. */
+bool sch_on_worker(void);
 
 /* state and *out stay valid until the task returns SCH_DONE; CN_ERR_BUSY when the task table is full. */
 [[nodiscard]] cn_status sch_task_spawn(struct sch *sch, struct sch_owner *owner, uint8_t task_class, sch_turn_fn *turn,

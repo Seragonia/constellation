@@ -8,16 +8,16 @@
 static const struct {
     uint32_t n_workers, library_slabs, cli_slabs;
     uint64_t cli_limit;
-} mem_test_minimums[] = {{1, 64, 68, 9961472}, {8, 84, 88, 13107200}, {64, 242, 246, 38141952}};
+} mem_test_minimums[] = {{1, 67, 71, 10158080}, {8, 87, 91, 13303808}, {64, 245, 249, 38338560}};
 
 /* Fixed tables that grow with the arena, like the caches. */
-static uint64_t mem_test_growing_bytes(uint32_t arena_slabs, uint32_t n_workers, void *ctx)
+static uint64_t mem_test_growing_bytes(uint32_t arena_slabs, uint32_t n_workers, uint32_t, void *ctx)
 {
     (void)ctx;
     return 100000 + 896ull * n_workers + 2048ull * arena_slabs;
 }
 
-static uint64_t mem_test_unbounded_bytes(uint32_t arena_slabs, uint32_t n_workers, void *ctx)
+static uint64_t mem_test_unbounded_bytes(uint32_t arena_slabs, uint32_t n_workers, uint32_t, void *ctx)
 {
     (void)n_workers;
     (void)ctx;
@@ -28,9 +28,10 @@ static uint64_t mem_test_unbounded_bytes(uint32_t arena_slabs, uint32_t n_worker
  * 16 frames of 72 bytes plus 7 bytes of slab tables per slab; the account table holds 64 + 4 x 4 entries. */
 static uint32_t mem_test_min_slabs(const struct mem_terms *terms, uint32_t n_workers)
 {
-    uint64_t floors = 8 + (96 + 12ull * n_workers + 15) / 16 + 2ull * n_workers + 33 + 3 + terms->cli_slabs;
+    uint64_t floors =
+        8 + (96 + 12ull * n_workers + 15) / 16 + 2ull * n_workers + 16 + 4ull * 3 + 8 + 3 + terms->cli_slabs;
     for (uint32_t slabs = 1; slabs < 100000; slabs++) {
-        uint64_t tables = terms->fixed_bytes(slabs, n_workers, terms->ctx) + 80ull * 32;
+        uint64_t tables = terms->fixed_bytes(slabs, n_workers, 4, terms->ctx) + 80ull * 32;
         uint64_t needed = (tables + 65535) / 65536 + ((uint64_t)slabs * 1159 + 65535) / 65536 + floors;
         if (needed <= slabs) return slabs;
     }
@@ -126,6 +127,26 @@ static uint32_t mem_test_bad_put(const char *mode)
         mem_slab_put(runtime, second, slab);
     }
     return 0;
+}
+
+/* Records the statements_max of the last sizing. */
+static uint64_t mem_test_counting_bytes(uint32_t arena_slabs, uint32_t n_workers, uint32_t statements_max, void *ctx)
+{
+    uint32_t *seen = ctx;
+    *seen = statements_max;
+    return mem_test_fixed_bytes(arena_slabs, n_workers, statements_max, nullptr);
+}
+
+CN_TEST(u_mem_terms_statements)
+{
+    // The tables are sized at the statements_max the open fixes, so a module's pools match what it later takes.
+    uint32_t seen = 0;
+    const struct mem_terms terms = {.fixed_bytes = mem_test_counting_bytes, .ctx = &seen};
+    mem_runtime *runtime = nullptr;
+    struct base_error err;
+    CN_CHECK(mem_runtime_init(256ull << 20, 2, MEM_SCOPE_ENGINE, &terms, &runtime, &err) == CN_OK);
+    CN_CHECK(mem_statements_max(runtime) > 4 && seen == mem_statements_max(runtime));
+    mem_runtime_deinit(runtime);
 }
 
 CN_TEST(u_mem_slab)

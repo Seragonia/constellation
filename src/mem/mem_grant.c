@@ -83,6 +83,7 @@ static void mem_entry_reset(struct mem_account_entry *entry, uint32_t floor, uin
     atomic_store_explicit(&entry->shrink_wanted, 0, memory_order_relaxed);
     entry->floor = floor;
     entry->state = state;
+    entry->retired = false;
 }
 
 /* Bumps the park word when someone waits; the caller unparks after unlocking. */
@@ -163,10 +164,11 @@ void mem_reserve_db_remove(mem_runtime *runtime)
     mem_unlock_and_wake(runtime, shrunk && mem_queue_bump(runtime));
 }
 
-void mem_account_close(mem_runtime *runtime, mem_account account)
+static uint32_t mem_reclaim_locked(mem_runtime *runtime, struct mem_account_entry *entry);
+
+/* Caller holds the budget lock. */
+static void mem_account_close_locked(mem_runtime *runtime, mem_account account)
 {
-    CN_ASSERT(account >= MEM_ACC_FIRST_DYNAMIC);
-    os_mutex_lock(&runtime->budget_lock);
     struct mem_account_entry *entry = mem_account_entry(runtime, account);
     uint64_t word = atomic_load_explicit(&entry->grant_used, memory_order_relaxed);
     CN_ASSERT(mem_word_used(word) == 0);
@@ -175,6 +177,32 @@ void mem_account_close(mem_runtime *runtime, mem_account account)
     mem_entry_reset(entry, 0, MEM_ACCOUNT_CLOSED);
     entry->next_closed = runtime->closed_head;
     runtime->closed_head = account;
+}
+
+void mem_account_close(mem_runtime *runtime, mem_account account)
+{
+    CN_ASSERT(account >= MEM_ACC_FIRST_DYNAMIC);
+    os_mutex_lock(&runtime->budget_lock);
+    mem_account_close_locked(runtime, account);
+    mem_unlock_and_wake(runtime, mem_queue_bump(runtime));
+}
+
+void mem_account_retire(mem_runtime *runtime, mem_account account)
+{
+    CN_ASSERT(account >= MEM_ACC_FIRST_DYNAMIC);
+    os_mutex_lock(&runtime->budget_lock);
+    struct mem_account_entry *entry = mem_account_entry(runtime, account);
+    CN_ASSERT(entry->state != MEM_ACCOUNT_TXN && !entry->retired);
+    // A shrink request for the whole grant: the unused part comes back now, and each put returns its slab's share.
+    entry->retired = true;
+    entry->floor = 0;
+    uint32_t granted = mem_word_granted(atomic_load_explicit(&entry->grant_used, memory_order_relaxed));
+    uint32_t wanted = atomic_load_explicit(&entry->shrink_wanted, memory_order_relaxed);
+    runtime->shrink_outstanding += granted - wanted;
+    atomic_store_explicit(&entry->shrink_wanted, granted, memory_order_seq_cst);
+    mem_reclaim_locked(runtime, entry);
+    if (mem_word_used(atomic_load_explicit(&entry->grant_used, memory_order_seq_cst)) == 0)
+        mem_account_close_locked(runtime, account);
     mem_unlock_and_wake(runtime, mem_queue_bump(runtime));
 }
 
@@ -191,6 +219,24 @@ bool mem_grant_grow(mem_runtime *runtime, mem_account account, uint32_t extra_sl
     if (grown) mem_grant_change(runtime, entry, extra_slabs, 0);
     os_mutex_unlock(&runtime->budget_lock);
     return grown;
+}
+
+uint32_t mem_grant_shrink(mem_runtime *runtime, mem_account account, uint32_t slabs)
+{
+    os_mutex_lock(&runtime->budget_lock);
+    struct mem_account_entry *entry = mem_account_entry(runtime, account);
+    CN_ASSERT(entry->state != MEM_ACCOUNT_FIXED && entry->state != MEM_ACCOUNT_TXN);
+    uint64_t word = atomic_load_explicit(&entry->grant_used, memory_order_seq_cst);
+    uint32_t taken = 0;
+    do {
+        uint32_t used = mem_word_used(word);
+        taken = mem_min(mem_saturating_sub(mem_word_granted(word), used > entry->floor ? used : entry->floor), slabs);
+    } while (taken != 0 &&
+             !atomic_compare_exchange_weak_explicit(&entry->grant_used, &word, word - ((uint64_t)taken << 32),
+                                                    memory_order_seq_cst, memory_order_seq_cst));
+    mem_grant_count(runtime, entry, 0, taken);
+    mem_unlock_and_wake(runtime, taken != 0 && mem_queue_bump(runtime));
+    return taken;
 }
 
 uint32_t mem_grant_shrink_request(mem_runtime *runtime, mem_account account)
@@ -221,8 +267,20 @@ static uint32_t mem_reclaim_locked(mem_runtime *runtime, struct mem_account_entr
 void mem_grant_reclaim(mem_runtime *runtime, mem_account account)
 {
     os_mutex_lock(&runtime->budget_lock);
-    uint32_t freed = mem_reclaim_locked(runtime, mem_account_entry(runtime, account));
+    // A concurrent put's reclaim may have closed a retired account since this put's slab went back.
+    struct mem_account_entry *entry = &runtime->accounts[account];
+    uint32_t freed = entry->state == MEM_ACCOUNT_CLOSED ? 0 : mem_reclaim_locked(runtime, entry);
+    if (entry->state != MEM_ACCOUNT_CLOSED && entry->retired &&
+        mem_word_used(atomic_load_explicit(&entry->grant_used, memory_order_seq_cst)) == 0) {
+        mem_account_close_locked(runtime, account);
+        freed = 1;
+    }
     mem_unlock_and_wake(runtime, freed != 0 && mem_queue_bump(runtime));
+}
+
+_Atomic uint32_t *mem_shrink_word(mem_runtime *runtime)
+{
+    return &runtime->shrink_word;
 }
 
 /* Asks one holder for up to *deficit more slabs, lowers *deficit by what it asked, and takes what the holder has
@@ -235,6 +293,7 @@ static uint32_t mem_ask(mem_runtime *runtime, struct mem_account_entry *entry, u
     if (asked == 0) return 0;
     atomic_store_explicit(&entry->shrink_wanted, wanted + asked, memory_order_seq_cst);
     runtime->shrink_outstanding += asked;
+    atomic_fetch_add_explicit(&runtime->shrink_word, 1, memory_order_release);
     *deficit -= asked;
     return mem_reclaim_locked(runtime, entry);
 }

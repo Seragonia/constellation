@@ -48,7 +48,7 @@ cn_status sch_handoff_host(struct sch *sch, struct sch_handoff *slot, sch_handof
     // failed stream never looks like a short one.
     if (status != CN_OK) {
         slot->len = 0;
-        atomic_store_explicit(slot->cancel, 1, memory_order_release);
+        atomic_fetch_or_explicit(slot->cancel, 1, memory_order_release);
         sch_wake(sch, slot->cancel);
     }
     atomic_store_explicit(&slot->word, SCH_SLAB_WITH_WORKER, memory_order_release);

@@ -213,8 +213,16 @@ CN_TEST(f_os_sim_resource_faults)
     uint64_t other_seed_bytes = start_bytes;
     os_sim_reset(12);
     CN_CHECK(os_process_memory(&start_bytes, &peak) == CN_OK && start_bytes != other_seed_bytes); // seeded extra
+    uint64_t cap = 1;
+    CN_CHECK(os_process_cap_get(&cap) == CN_ERR_NOT_FOUND && cap == 0);
     CN_CHECK(os_process_cap_set(start_bytes + 131072) == CN_OK && os_mem_reserve(1 << 20, &base) == CN_OK);
     CN_CHECK(os_process_cap_set(1 << 30) == CN_ERR_ARGUMENT); // set once, like the real job object
+    CN_CHECK(os_process_cap_get(&cap) == CN_OK && cap == start_bytes + 131072);
+    uint32_t cores = 1;
+    os_sim_fail_nth(OS_SIM_CALL_INFO, next_call(OS_SIM_CALL_INFO), OS_SIM_FAIL, CN_ERR_IO, false);
+    CN_CHECK(os_machine(&private_bytes, &cores) == CN_ERR_IO && private_bytes == 0 && cores == 0);
+    CN_CHECK(os_machine(&private_bytes, &cores) == CN_OK);
+    CN_CHECK(private_bytes == OS_SIM_MACHINE_BYTES && cores == OS_SIM_MACHINE_CORES);
     CN_CHECK(os_mem_commit(base, 65536) == CN_OK && os_mem_commit((uint8_t *)base + 65536, 131072) == CN_ERR_OS_COMMIT);
     // Committing pages again costs nothing more.
     CN_CHECK(os_mem_commit(base, 65536) == CN_OK && os_mem_commit((uint8_t *)base + 4096, 100) == CN_OK);
@@ -227,6 +235,20 @@ CN_TEST(f_os_sim_resource_faults)
     uint8_t entropy[16];
     CN_CHECK(os_random(entropy, sizeof(entropy)) == CN_ERR_NO_ENTROPY);
     CN_CHECK(os_random(entropy, sizeof(entropy)) == CN_OK);
+    // This copy claims the runtime mark and may claim it again; another copy's mark refuses it.
+    CN_CHECK(os_runtime_claim() == CN_OK && os_runtime_claim() == CN_OK);
+    os_sim_reset(13);
+    os_sim_runtime_claimed_elsewhere();
+    CN_CHECK(os_runtime_claim() == CN_ERR_RUNTIME_MISMATCH);
+    // The CLI's set-up counts console interrupts, and its state directory is made once.
+    static _Atomic uint32_t interrupts;
+    char state[32];
+    CN_CHECK(os_cli_init(&interrupts) == CN_OK);
+    os_sim_interrupt();
+    os_sim_interrupt();
+    CN_CHECK(interrupts == 2);
+    CN_CHECK(os_state_dir(state, sizeof(state)) == CN_OK && strcmp(state, "C:\\constellation") == 0);
+    CN_CHECK(os_state_dir(state, sizeof(state)) == CN_OK && os_state_dir(state, 4) == CN_ERR_ARGUMENT);
 }
 
 CN_TEST(f_os_sim_fault_slots)

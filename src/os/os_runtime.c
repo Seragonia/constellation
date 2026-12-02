@@ -10,6 +10,7 @@ struct os_state os_state = {
 thread_local struct os_thread_local os_tls;
 
 static_assert(OS_PATH_SLOTS == 2, "initialise every path slot lock");
+static_assert(sizeof(((struct os_counters *)nullptr)->lock_waits) == OS_RANKS * sizeof(uint64_t));
 
 // An engine thread is the only writer of its block, so a plain load and store suffice; host threads share one.
 static void os_counter_add(_Atomic uint64_t *own, _Atomic uint64_t *shared, uint64_t value)

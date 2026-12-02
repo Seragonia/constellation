@@ -302,10 +302,15 @@ cn_status os_path_open(const char *utf8_path, const struct os_open_request *req,
     cn_status status = CN_ERR_ARGUMENT;
     int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8_path, -1, slot->path[0], OS_PATH_CHARS);
     // UNC (\\server\share) and device (\\?\, \\.\) paths are refused before anything is opened.
-    if (chars > 1 && !(os_is_sep(slot->path[0][0]) && os_is_sep(slot->path[0][1])))
+    if (chars > 1 && !(os_is_sep(slot->path[0][0]) && os_is_sep(slot->path[0][1]))) {
+        // A drive with no medium would otherwise raise the "No disk" box inside the host; the mode is per thread.
+        DWORD old_mode = 0;
+        bool set = SetThreadErrorMode(SEM_FAILCRITICALERRORS, &old_mode);
         status = os_walk(slot, req, out, os_err);
-    else if (chars > 1)
+        if (set) SetThreadErrorMode(old_mode, nullptr);
+    } else if (chars > 1) {
         status = CN_ERR_NOT_LOCAL;
+    }
     os_path_slot_give(slot);
     return status;
 }
@@ -358,6 +363,31 @@ cn_status os_handle_canonical(HANDLE handle, char *out, uint32_t cap)
                                         (int)(cap < INT32_MAX ? cap : INT32_MAX), nullptr, nullptr);
         status = bytes > 0 ? CN_OK : CN_ERR_ARGUMENT;
         if (bytes == 0) out[0] = 0;
+    }
+    os_path_slot_give(slot);
+    return status;
+}
+
+cn_status os_handle_under(HANDLE handle, const char *dir, uint32_t len, bool *under)
+{
+    *under = false;
+    if (len == 0 || len >= OS_PATH_CHARS) return CN_ERR_ARGUMENT;
+    struct os_path_slot *slot = os_path_slot_take();
+    wchar_t *path = slot->path[0], *prefix = slot->path[1];
+    cn_status status = CN_OK;
+    int prefix_chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dir, (int)len, prefix, OS_PATH_CHARS);
+    os_count(OS_CALL_OTHER);
+    DWORD chars = GetFinalPathNameByHandleW(handle, path, OS_PATH_CHARS, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (prefix_chars <= 0)
+        status = CN_ERR_ARGUMENT;
+    else if (chars == 0 || chars >= OS_PATH_CHARS)
+        status = CN_ERR_IO;
+    if (status == CN_OK) {
+        // The final path drops the "\\\\?\\" prefix as os_handle_canonical does, then compares whole components.
+        size_t skip = chars > 6 && wcsncmp(path, L"\\\\?\\", 4) == 0 && path[5] == L':' ? 4 : 0;
+        size_t rest = chars - skip, n = (size_t)prefix_chars;
+        *under =
+            rest > n && wmemcmp(path + skip, prefix, n) == 0 && (prefix[n - 1] == L'\\' || path[skip + n] == L'\\');
     }
     os_path_slot_give(slot);
     return status;

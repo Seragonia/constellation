@@ -258,6 +258,42 @@ cn_status os_process_cap_set(uint64_t bytes)
     return CN_OK;
 }
 
+cn_status os_runtime_claim(void)
+{
+    os_sim_step(OS_SIM_KIND_OTHER, 0, true);
+    if (os_sim.claimed) return CN_OK;
+    CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_INFO)));
+    if (os_sim.claimed_elsewhere) return CN_ERR_RUNTIME_MISMATCH;
+    os_sim.claimed = true;
+    return CN_OK;
+}
+
+void os_sim_runtime_claimed_elsewhere(void)
+{
+    os_sim.claimed_elsewhere = true;
+}
+
+cn_status os_process_cap_get(uint64_t *bytes)
+{
+    *bytes = 0;
+    os_sim_step(OS_SIM_KIND_OTHER, 0, true);
+    CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_INFO)));
+    if (!os_sim.cap_taken) return CN_ERR_NOT_FOUND;
+    *bytes = os_sim.cap;
+    return CN_OK;
+}
+
+cn_status os_machine(uint64_t *physical_bytes, uint32_t *physical_cores)
+{
+    *physical_bytes = 0;
+    *physical_cores = 0;
+    os_sim_step(OS_SIM_KIND_OTHER, 0, true);
+    CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_INFO)));
+    *physical_bytes = OS_SIM_MACHINE_BYTES;
+    *physical_cores = OS_SIM_MACHINE_CORES;
+    return CN_OK;
+}
+
 cn_status os_std_write(uint8_t stream, const void *buf, uint32_t len)
 {
     os_sim_step(OS_SIM_KIND_WRITE, len, true);
@@ -310,4 +346,33 @@ uint32_t os_sim_std_output(uint8_t stream, const uint8_t **bytes)
     CN_ASSERT(stream == 1 || stream == 2);
     *bytes = os_sim.std_out[stream - 1];
     return os_sim.std_used[stream - 1];
+}
+
+cn_status os_cli_init(_Atomic uint32_t *interrupts)
+{
+    os_sim_step(OS_SIM_KIND_OTHER, 0, true);
+    CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_INFO)));
+    os_sim.interrupts = interrupts;
+    return CN_OK;
+}
+
+void os_sim_interrupt(void)
+{
+    CN_ASSERT(os_sim.interrupts != nullptr);
+    atomic_fetch_add_explicit(os_sim.interrupts, 1, memory_order_release);
+}
+
+cn_status os_state_dir(char *out, uint32_t cap)
+{
+    static const char path[] = "C:\\constellation";
+    if (cap < sizeof(path)) return CN_ERR_ARGUMENT;
+    out[0] = 0;
+    os_dir *root = nullptr, *made = nullptr;
+    CN_TRY(os_dir_open("C:\\", &root, nullptr));
+    cn_status status = os_dir_create_dir(root, "constellation", &made, nullptr);
+    os_dir_close(root);
+    if (status == CN_OK) os_dir_close(made);
+    if (status != CN_OK && status != CN_ERR_FILE_EXISTS) return status;
+    memcpy(out, path, sizeof(path));
+    return CN_OK;
 }

@@ -29,6 +29,15 @@ CN_TEST(u_os_sim_files)
     char canonical[64];
     CN_CHECK(os_file_canonical(file, canonical, sizeof(canonical)) == CN_OK && strcmp(canonical, "C:\\db\\x.db") == 0);
     CN_CHECK(os_file_canonical(file, canonical, 5) == CN_ERR_ARGUMENT);
+    // Below a directory means below it component by component: "C:\\d" is no prefix of "C:\\db".
+    bool under = false;
+    CN_CHECK(os_file_under(file, "C:\\db", 5, &under) == CN_OK && under);
+    CN_CHECK(os_file_under(file, "C:\\db\\", 6, &under) == CN_OK && under);
+    CN_CHECK(os_file_under(file, "C:\\", 3, &under) == CN_OK && under);
+    CN_CHECK(os_file_under(file, "C:\\d", 4, &under) == CN_OK && !under);
+    CN_CHECK(os_file_under(file, "C:\\db\\x.db", 10, &under) == CN_OK && !under);
+    CN_CHECK(os_file_under(file, "C:\\db\\x.dbextra", 5, &under) == CN_OK && under);
+    CN_CHECK(os_file_under(file, "C:\\\xff", 4, &under) == CN_ERR_ARGUMENT && !under);
     os_file_close(file);
 
     // Shared opens admit each other and refuse a writer.

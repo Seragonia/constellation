@@ -44,7 +44,10 @@ CN_TEST(u_os_process_cap)
         void *base = nullptr;
         if (os_process_memory(&private_bytes, &peak) != CN_OK) ExitProcess(10);
         if (os_mem_reserve(512 * MIB, &base) != CN_OK) ExitProcess(11);
+        uint64_t cap = 0;
+        if (os_process_cap_get(&cap) != CN_ERR_NOT_FOUND || cap != 0) ExitProcess(18);
         if (os_process_cap_set(private_bytes + 64 * MIB) != CN_OK) ExitProcess(12);
+        if (os_process_cap_get(&cap) != CN_OK || cap != private_bytes + 64 * MIB) ExitProcess(19);
         // A second cap could only lower the first, so it is refused.
         if (os_process_cap_set(private_bytes + 512 * MIB) != CN_ERR_ARGUMENT) ExitProcess(17);
         if (os_mem_commit(base, 256 * MIB) != CN_ERR_OS_COMMIT) ExitProcess(13);
@@ -56,6 +59,17 @@ CN_TEST(u_os_process_cap)
         ExitProcess(0);
     }
     CN_CHECK(os_test_child("u_os_process_cap", "cap", "") == 0);
+}
+
+CN_TEST(u_os_machine)
+{
+    // Physical cores are at least one and at most the logical processors; memory is the installed RAM.
+    uint64_t bytes = 0;
+    uint32_t cores = 0;
+    CN_CHECK(os_machine(&bytes, &cores) == CN_OK);
+    MEMORYSTATUSEX status = {.dwLength = sizeof(status)};
+    CN_CHECK(GlobalMemoryStatusEx(&status) && bytes == status.ullTotalPhys && bytes >= 1ull << 30);
+    CN_CHECK(cores >= 1 && cores <= GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
 }
 
 CN_TEST(u_os_clock_entropy)
@@ -74,4 +88,45 @@ CN_TEST(u_os_clock_entropy)
     CN_CHECK(memcmp(first, zero, sizeof(zero)) != 0 && memcmp(first, second, sizeof(first)) != 0);
     CN_CHECK(os_random(first, 0) == CN_OK);
     CN_CHECK(os_process_id() == GetCurrentProcessId());
+}
+
+CN_TEST(u_os_runtime_claim)
+{
+    if (strcmp(os_test_mode(), "claimed") == 0) {
+        // In a child where another copy of the engine already holds the mark.
+        wchar_t name[64];
+        swprintf(name, 64, L"Local\\constellation-runtime-%lu", GetCurrentProcessId());
+        HANDLE other = CreateMutexW(nullptr, false, name);
+        if (other == nullptr) ExitProcess(10);
+        if (os_runtime_claim() != CN_ERR_RUNTIME_MISMATCH) ExitProcess(11);
+        if (os_runtime_claim() != CN_ERR_RUNTIME_MISMATCH) ExitProcess(12);
+        ExitProcess(0);
+    }
+    // This copy claims the mark and may claim it again.
+    CN_CHECK(os_runtime_claim() == CN_OK && os_runtime_claim() == CN_OK);
+    CN_CHECK(os_test_child("u_os_runtime_claim", "claimed", "") == 0);
+}
+
+CN_TEST(u_os_cli_init)
+{
+    if (strcmp(os_test_mode(), "cli") == 0) {
+        // In a child: the boxes are off, and the state directory is made under LOCALAPPDATA, here a test directory.
+        static _Atomic uint32_t interrupts;
+        if (os_cli_init(&interrupts) != CN_OK) ExitProcess(10);
+        UINT wanted = SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX;
+        if ((GetErrorMode() & wanted) != wanted) ExitProcess(11);
+        if (!SetEnvironmentVariableA("LOCALAPPDATA", os_test_arg())) ExitProcess(12);
+        char state[OS_TEST_PATH], expected[OS_TEST_PATH];
+        os_test_join(expected, os_test_arg(), "constellation");
+        if (os_state_dir(state, sizeof(state)) != CN_OK || strcmp(state, expected) != 0) ExitProcess(13);
+        if (GetFileAttributesA(state) == INVALID_FILE_ATTRIBUTES) ExitProcess(14);
+        if (os_state_dir(state, sizeof(state)) != CN_OK || os_state_dir(state, 4) != CN_ERR_ARGUMENT) ExitProcess(15);
+        ExitProcess(0);
+    }
+    char dir[OS_TEST_PATH], state[OS_TEST_PATH];
+    os_test_dir("cli_init", dir);
+    CN_CHECK(os_test_child("u_os_cli_init", "cli", dir) == 0);
+    os_test_join(state, dir, "constellation");
+    RemoveDirectoryA(state);
+    os_test_remove(dir);
 }

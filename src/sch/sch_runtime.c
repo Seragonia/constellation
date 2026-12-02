@@ -386,6 +386,18 @@ static void sch_worker_main(void *arg)
     os_mutex_unlock(&sch->run_lock);
 }
 
+static uint32_t sch_task_count(uint32_t n_workers, uint32_t statements_max)
+{
+    return 4 * statements_max + 4 * n_workers + 32;
+}
+
+uint64_t sch_fixed_bytes(uint32_t n_workers, uint32_t statements_max)
+{
+    uint64_t slabs = 1ull + mem_pool_slabs(sizeof(struct sch_task), sch_task_count(n_workers, statements_max)) +
+                     mem_pool_slabs(sizeof(struct sch_owner), statements_max + SCH_OWNERS_EXTRA);
+    return slabs * MEM_SLAB_BYTES;
+}
+
 cn_status sch_runtime_start(mem_runtime *runtime, uint32_t n_workers, struct sch **out)
 {
     *out = nullptr;
@@ -402,7 +414,7 @@ cn_status sch_runtime_start(mem_runtime *runtime, uint32_t n_workers, struct sch
     sch->virtual_time = SCH_PASS_START;
     os_mutex_init(&sch->run_lock, OS_RANK_RUN_QUEUE);
     cn_status status = mem_pool_init(runtime, MEM_ACC_FIXED, sizeof(struct sch_task),
-                                     4 * statements_max + 4 * n_workers + 32, &sch->task_pool);
+                                     sch_task_count(n_workers, statements_max), &sch->task_pool);
     if (status == CN_OK)
         status = mem_pool_init(runtime, MEM_ACC_FIXED, sizeof(struct sch_owner), statements_max + SCH_OWNERS_EXTRA,
                                &sch->owner_pool);
@@ -487,7 +499,12 @@ void sch_owner_set_tickets(struct sch_owner *owner, uint32_t tickets)
 
 bool sch_cancelled(const struct sch_owner *owner)
 {
-    return owner->cancel != nullptr && atomic_load_explicit(owner->cancel, memory_order_acquire) != 0;
+    return owner->cancel != nullptr && (atomic_load_explicit(owner->cancel, memory_order_acquire) & 1) != 0;
+}
+
+bool sch_on_worker(void)
+{
+    return os_thread_slot() != OS_THREAD_HOST;
 }
 
 static struct sch_task *sch_task_add(struct sch *sch, struct sch_owner *owner, uint8_t task_class, sch_turn_fn *turn,
@@ -522,7 +539,7 @@ void sch_task_set_urgent(struct sch *sch, struct sch_task *task, bool urgent)
 
 static void sch_cancel(struct sch *sch, _Atomic uint32_t *cancel)
 {
-    atomic_store_explicit(cancel, 1, memory_order_release);
+    atomic_fetch_or_explicit(cancel, 1, memory_order_release);
     sch_wake(sch, cancel);
 }
 

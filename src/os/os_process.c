@@ -47,6 +47,48 @@ cn_status os_process_cap_set(uint64_t bytes)
     return ok ? CN_OK : CN_ERR_UNSUPPORTED;
 }
 
+cn_status os_process_cap_get(uint64_t *bytes)
+{
+    *bytes = 0;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit = {0};
+    os_count(OS_CALL_OTHER);
+    // A null handle names the job the process is in; outside any job the query fails.
+    if (!QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation, &limit, sizeof(limit), nullptr))
+        return CN_ERR_NOT_FOUND;
+    uint64_t cap = UINT64_MAX;
+    DWORD flags = limit.BasicLimitInformation.LimitFlags;
+    if ((flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY) != 0) cap = limit.ProcessMemoryLimit;
+    if ((flags & JOB_OBJECT_LIMIT_JOB_MEMORY) != 0 && limit.JobMemoryLimit < cap) cap = limit.JobMemoryLimit;
+    if (cap == UINT64_MAX) return CN_ERR_NOT_FOUND;
+    *bytes = cap;
+    return CN_OK;
+}
+
+cn_status os_runtime_claim(void)
+{
+    if (atomic_load_explicit(&os_state.claimed, memory_order_acquire)) return CN_OK;
+    static const wchar_t prefix[] = L"Local\\constellation-runtime-";
+    wchar_t name[sizeof(prefix) / sizeof(prefix[0]) + 10];
+    uint32_t len = sizeof(prefix) / sizeof(prefix[0]) - 1;
+    wmemcpy(name, prefix, len);
+    wchar_t digits[10];
+    uint32_t count = 0;
+    for (DWORD pid = GetCurrentProcessId(); count == 0 || pid != 0; pid /= 10)
+        digits[count++] = (wchar_t)(L'0' + pid % 10);
+    while (count > 0) name[len++] = digits[--count];
+    name[len] = 0;
+    os_count(OS_CALL_OTHER);
+    HANDLE mark = CreateMutexW(nullptr, false, name);
+    if (mark == nullptr) return CN_ERR_IO;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(mark);
+        return CN_ERR_RUNTIME_MISMATCH;
+    }
+    // The handle stays open until the process ends, which removes the mark.
+    atomic_store_explicit(&os_state.claimed, true, memory_order_release);
+    return CN_OK;
+}
+
 uint32_t os_thread_count(void)
 {
     os_count(OS_CALL_OTHER);

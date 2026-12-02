@@ -110,6 +110,7 @@ struct os_state {
     SRWLOCK refused_lock;
     os_io *refused;         /* requests the port could not take, for the next os_io_collect; under refused_lock */
     _Atomic bool cap_taken; /* os_process_cap_set ran or runs */
+    _Atomic bool claimed;   /* os_runtime_claim holds the process's mark */
     _Atomic DWORD collectors[OS_COLLECTORS]; /* ids of threads waiting in os_io_collect, 0 when free */
     _Atomic bool wake_pending;               /* a wake token the port could not take */
     _Atomic uint32_t faults;                 /* armed os_fault bits */
@@ -175,6 +176,7 @@ cn_status os_name_convert(const char *name, bool listed, wchar_t *wide, size_t *
 
 /* Writes the final path of handle as UTF-8 into out[cap], NUL-terminated; CN_ERR_ARGUMENT when it does not fit. */
 cn_status os_handle_canonical(HANDLE handle, char *out, uint32_t cap);
+cn_status os_handle_under(HANDLE handle, const char *dir, uint32_t len, bool *under);
 cn_status os_handle_identity(HANDLE handle, os_file_id *out);
 
 /* Removes the name handle was opened by; the handle needs DELETE access. */

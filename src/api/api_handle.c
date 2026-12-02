@@ -21,7 +21,6 @@ uint32_t api_connections_max(uint32_t arena_slabs)
     return mib < 4 ? 4 : mib > 1024 ? 1024 : mib;
 }
 
-/* A statement needs at least MEM_STATEMENT_MIN_SLABS, so the arena bounds statements_max from above. */
 static uint32_t api_slots_for(uint32_t arena_slabs, uint32_t statements_max)
 {
     uint64_t slots = api_connections_max(arena_slabs) + (uint64_t)statements_max * (3 + 3 * CN_CREDIT_BATCHES_MAX) + 64;
@@ -36,9 +35,9 @@ static uint64_t api_pool_bytes(uint32_t count)
     return (uint64_t)((count + per_slab - 1) / per_slab) * MEM_SLAB_BYTES;
 }
 
-uint64_t api_table_bytes(uint32_t arena_slabs)
+uint64_t api_table_bytes(uint32_t arena_slabs, uint32_t statements_max)
 {
-    uint32_t slots = api_slots_for(arena_slabs, arena_slabs / MEM_STATEMENT_MIN_SLABS);
+    uint32_t slots = api_slots_for(arena_slabs, statements_max);
     uint64_t pages = (slots + API_SLOTS_PER_PAGE - 1) / API_SLOTS_PER_PAGE;
     return pages * MEM_SLAB_BYTES + api_pool_bytes(API_DBS_MAX) + api_pool_bytes(api_connections_max(arena_slabs));
 }

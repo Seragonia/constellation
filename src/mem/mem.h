@@ -8,7 +8,7 @@ enum : uint32_t {
     MEM_SLAB_BYTES = 65536,
     MEM_CHUNK_ALLOC_MAX = 65472,
     MEM_STACK_BYTES = 262144,
-    MEM_STATEMENT_MIN_SLABS = 13,
+    MEM_STATEMENT_MIN_SLABS = 16,
     MEM_BACKGROUND_MIN_SLABS = 8,
     MEM_TXN_SLABS = 3, /* X: one read-write transaction's account at its serializable size */
 };
@@ -67,9 +67,10 @@ struct mem_admission {
 };
 
 /* What the caller sizes for the minimum limit: fixed_bytes returns the bytes of every fixed table but mem's own at an
- * arena of arena_slabs, never less for a larger arena; cli_slabs is the CLI's account, 0 for a library. */
+ * arena of arena_slabs with statements_max open statements, never less for a larger arena or count; cli_slabs is the
+ * CLI's account, 0 for a library. */
 struct mem_terms {
-    uint64_t (*fixed_bytes)(uint32_t arena_slabs, uint32_t n_workers, void *ctx);
+    uint64_t (*fixed_bytes)(uint32_t arena_slabs, uint32_t n_workers, uint32_t statements_max, void *ctx);
     void *ctx;
     uint32_t cli_slabs;
 };
@@ -110,6 +111,10 @@ void mem_reserve_db_remove(mem_runtime *runtime);
                                          mem_account *out);
 /* Returns every slab; traps if any is still in use. */
 void mem_account_close(mem_runtime *runtime, mem_account account);
+/* For a holder that leaves while its slabs are still out, such as a closed statement's exported result batches: the
+ * unused grant comes back at once, the account never grows again, each put returns its slab's grant, and the last put
+ * closes the account. The holder only puts its remaining slabs to it afterwards. Not for transaction accounts. */
+void mem_account_retire(mem_runtime *runtime, mem_account account);
 
 /* CN_ERR_NO_GRANT when the account is at its grant, CN_ERR_OS_COMMIT when the OS refuses to commit a new slab. A put
  * traps unless the slab is held by that account. */
@@ -117,8 +122,14 @@ void mem_account_close(mem_runtime *runtime, mem_account account);
 void mem_slab_put(mem_runtime *runtime, mem_account account, mem_slab slab);
 /* Never waits; false means spill. */
 bool mem_grant_grow(mem_runtime *runtime, mem_account account, uint32_t extra_slabs);
+/* The account's holder gives back up to slabs of its unused grant, never below its min, and wakes the admission queue;
+ * returns the slabs given back. Not for fixed or transaction accounts. */
+uint32_t mem_grant_shrink(mem_runtime *runtime, mem_account account, uint32_t slabs);
 /* Slabs the scheduler asks the account to give back at its next morsel boundary. */
 uint32_t mem_grant_shrink_request(mem_runtime *runtime, mem_account account);
+/* A word bumped by every new shrink request, for a housekeeping task that parks polled on it to find idle holders
+ * whose mem_grant_shrink_request is non-zero. */
+_Atomic uint32_t *mem_shrink_word(mem_runtime *runtime);
 
 /* Chunk and pool calls that take a slab fail as mem_slab_get does. */
 [[nodiscard]] cn_status mem_chunk_init(mem_runtime *runtime, mem_account account, mem_chunk *chunk);
@@ -136,6 +147,8 @@ void mem_chunk_deinit(mem_chunk *chunk);
 void *mem_pool_get(mem_pool *pool);
 void mem_pool_put(mem_pool *pool, void *object);
 void mem_pool_deinit(mem_pool *pool);
+/* The slabs mem_pool_init takes for count objects of object_size; 0 when object_size is out of range. */
+uint32_t mem_pool_slabs(uint32_t object_size, uint32_t count);
 
 /* zlib-style hooks on a mem_chunk of the calling statement: nullptr above MEM_CHUNK_ALLOC_MAX or over grant. */
 void *mem_tp_alloc(void *opaque_chunk, uint32_t items, uint32_t size);

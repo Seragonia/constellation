@@ -194,3 +194,27 @@ CN_TEST(u_os_file_pool)
     CN_CHECK(os_path_identity(path, &id) == CN_OK);
     os_test_remove(dir);
 }
+
+CN_TEST(u_os_file_under)
+{
+    char dir[OS_TEST_PATH], path[OS_TEST_PATH], canonical[OS_TEST_PATH];
+    os_test_dir("under", dir);
+    os_test_join(path, dir, "x.db");
+    os_file *file = nullptr;
+    os_dir *opened = nullptr;
+    CN_CHECK(os_file_open(path, OS_READ | OS_WRITE | OS_CREATE_NEW, &file, nullptr) == CN_OK);
+    CN_CHECK(os_dir_open(dir, &opened, nullptr) == CN_OK);
+    CN_CHECK(os_dir_canonical(opened, canonical, sizeof(canonical)) == CN_OK);
+    uint32_t len = (uint32_t)strlen(canonical);
+    bool under = false;
+    CN_CHECK(os_file_under(file, canonical, len, &under) == CN_OK && under);
+    // The directory's own name cut short is no ancestor, nor is the file itself; the drive's root is.
+    CN_CHECK(os_file_under(file, canonical, len - 1, &under) == CN_OK && !under);
+    CN_CHECK(os_file_canonical(file, path, sizeof(path)) == CN_OK);
+    CN_CHECK(os_file_under(file, path, (uint32_t)strlen(path), &under) == CN_OK && !under);
+    CN_CHECK(os_file_under(file, canonical, 3, &under) == CN_OK && under && canonical[2] == '\\');
+    CN_CHECK(os_file_under(file, "\xff", 1, &under) == CN_ERR_ARGUMENT);
+    os_dir_close(opened);
+    os_file_close(file);
+    os_test_remove(dir);
+}

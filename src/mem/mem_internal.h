@@ -49,6 +49,7 @@ struct mem_account_entry {
     uint32_t floor;                 /* the grant never shrinks below it */
     mem_account next_closed;
     uint8_t state;
+    bool retired; /* mem_account_retire: closes itself at its last put */
 };
 static_assert(sizeof(struct mem_account_entry) == 32);
 
@@ -81,6 +82,7 @@ struct mem_runtime {
     uint32_t statements_max;
     _Atomic uint32_t fresh_slabs; /* committed high-water mark; grows under the budget lock */
     _Atomic uint32_t admission_word;
+    _Atomic uint32_t shrink_word; /* bumped by every new shrink request */
     /* Under the budget lock. */
     uint32_t granted_total;
     uint32_t admitted_total;
@@ -137,7 +139,8 @@ bool mem_min_arena_slabs(const struct mem_terms *terms, uint32_t n_workers, uint
 [[nodiscard]] cn_status mem_slab_take(mem_runtime *runtime, mem_account account, uint8_t state, mem_slab *out);
 void mem_slab_give(mem_runtime *runtime, mem_account account, void *ptr, uint8_t state);
 
-/* Shrinks the account's unused grant toward its shrink request and wakes the admission queue. */
+/* Shrinks the account's unused grant toward its shrink request, closes a retired account at its last slab, and wakes
+ * the admission queue. Tolerates an account a concurrent put has closed. */
 void mem_grant_reclaim(mem_runtime *runtime, mem_account account);
 
 #endif

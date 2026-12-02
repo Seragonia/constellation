@@ -123,10 +123,10 @@ static cn_status cancel_provider(void *ctx, uint8_t *, uint32_t *len)
 }
 
 // cppcheck-suppress constParameterCallback ; sch_poll_fn fixes the signature
-static int cancel_at_third_poll(void *ctx)
+static uint32_t cancel_at_third_poll(void *ctx)
 {
     struct handoff_run *run = ctx;
-    return ++run->polls >= 3;
+    return ++run->polls >= 3 ? 1 : 0;
 }
 
 static cn_status handoff_case(struct sch_test *test, mem_account account, enum handoff_mode mode,
@@ -170,7 +170,7 @@ static enum sch_turn_result teardown_turn(void *state, struct sch_wait_desc *wai
 /* The host's poll lets the task start and stays blocked until it has handed over, then tears the request down; in
  * drop mode it drops the slot itself instead, which traps. */
 // cppcheck-suppress constParameterCallback ; sch_poll_fn fixes the signature
-static int teardown_poll(void *ctx)
+static uint32_t teardown_poll(void *ctx)
 {
     struct handoff_run *run = ctx;
     sch_test_open(run->sch, &run->go);
@@ -359,10 +359,10 @@ static cn_status host_provider(void *ctx, uint8_t *slab, uint32_t *len)
 }
 
 // cppcheck-suppress constParameterCallback ; sch_poll_fn fixes the signature
-static int host_poll(void *ctx)
+static uint32_t host_poll(void *ctx)
 {
     struct host_conn *conn = ctx;
-    return ++conn->polls == conn->poll_cancel_at;
+    return ++conn->polls == conn->poll_cancel_at ? 1 : 0;
 }
 
 static void host_request(struct host_conn *conn)

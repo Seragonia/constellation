@@ -135,11 +135,23 @@ static void mem_pool_push(mem_pool *pool, void *object)
     mem_poison(object, pool->stride);
 }
 
+static uint32_t mem_pool_stride(uint32_t object_size)
+{
+    return (object_size + MEM_POOL_ALIGN - 1) & ~(MEM_POOL_ALIGN - 1);
+}
+
+uint32_t mem_pool_slabs(uint32_t object_size, uint32_t count)
+{
+    if (object_size == 0 || object_size > MEM_SLAB_BYTES - MEM_POOL_HEADER_BYTES) return 0;
+    uint32_t per_slab = (MEM_SLAB_BYTES - MEM_POOL_HEADER_BYTES) / mem_pool_stride(object_size);
+    return count / per_slab + (count % per_slab != 0);
+}
+
 cn_status mem_pool_init(mem_runtime *runtime, mem_account account, uint32_t object_size, uint32_t count, mem_pool *pool)
 {
     *pool = (mem_pool){.runtime = runtime, .count = count, .account = account};
     if (object_size == 0 || object_size > MEM_SLAB_BYTES - MEM_POOL_HEADER_BYTES) return CN_ERR_ARGUMENT;
-    uint32_t stride = (object_size + MEM_POOL_ALIGN - 1) & ~(MEM_POOL_ALIGN - 1);
+    uint32_t stride = mem_pool_stride(object_size);
     uint32_t per_slab = (MEM_SLAB_BYTES - MEM_POOL_HEADER_BYTES) / stride;
     pool->object_size = object_size;
     pool->stride = stride;

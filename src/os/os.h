@@ -19,6 +19,9 @@ enum os_open_flags : uint32_t {
     OS_LOCK_SHARED = 32,
     OS_LOCK_EXCLUSIVE = 64,
     OS_NO_FOLLOW = 128,
+    /* With OS_READ alone: a file a statement names. Anything but a regular file on disk is refused with
+     * CN_ERR_FILE_ACCESS_DENIED before a byte is read, and no error message holds the path. */
+    OS_REGULAR = 256,
 };
 
 /* Every call that takes a path resolves it by the local walk: CN_ERR_NOT_LOCAL before any remote object is touched. */
@@ -28,6 +31,9 @@ cn_status os_file_open(const char *utf8_path, uint32_t flags, os_file **out, str
 void os_file_close(os_file *file); /* releases the lock last */
 cn_status os_file_identity(os_file *file, os_file_id *out);
 cn_status os_file_canonical(os_file *file, char *out, uint32_t cap); /* final path of the opened object */
+/* Whether the opened object lies below the directory whose canonical path is the len bytes of dir_canonical, compared
+ * component by component; CN_ERR_ARGUMENT when those bytes are not UTF-8. */
+cn_status os_file_under(os_file *file, const char *dir_canonical, uint32_t len, bool *under);
 cn_status os_file_size(os_file *file, uint64_t *out);
 cn_status os_file_resize(os_file *file, uint64_t new_size);
 cn_status os_file_sync(os_file *file); /* documented durable call; blocks the caller */
@@ -123,9 +129,10 @@ enum os_lock_rank : uint8_t {
     OS_RANK_SM_STATE = 7,
     OS_RANK_COMMIT_QUEUE = 8,
     OS_RANK_TXN_TABLES = 9,
-    OS_RANK_MEMORY_BUDGET = 10,
-    OS_RANK_RUN_QUEUE = 11,
-    OS_RANK_IO_POOL = 12,
+    OS_RANK_CKPT_SEQ = 10,
+    OS_RANK_MEMORY_BUDGET = 11,
+    OS_RANK_RUN_QUEUE = 12,
+    OS_RANK_IO_POOL = 13,
 };
 
 typedef struct os_mutex {
@@ -146,9 +153,9 @@ uint32_t os_rank_held(void);
 /* Counters: one block per thread, written without a lock, summed on read. */
 struct os_counters {
     uint64_t calls[8];
-    uint64_t lock_waits[12];
-    uint64_t lock_wait_ns[12];
-}; /* 256 bytes */
+    uint64_t lock_waits[13];
+    uint64_t lock_wait_ns[13];
+}; /* 272 bytes */
 void os_counter_lock_wait(enum os_lock_rank rank, uint64_t nanoseconds); /* called by the latches and gates of sch */
 void os_counters_read(struct os_counters *sum);
 
@@ -163,12 +170,25 @@ uint32_t os_process_id(void);
 cn_status os_process_memory(uint64_t *private_bytes, uint64_t *peak_bytes);
 /* Set once: CN_ERR_ARGUMENT after a cap is in place; CN_ERR_UNSUPPORTED where no enforceable cap exists. */
 cn_status os_process_cap_set(uint64_t bytes);
+/* The smallest memory cap a job object puts on the process, ours or one it was started in; CN_ERR_NOT_FOUND when none.
+ */
+cn_status os_process_cap_get(uint64_t *bytes);
+/* The machine's installed memory and physical cores, for the defaults of memory_limit and threads. */
+cn_status os_machine(uint64_t *physical_bytes, uint32_t *physical_cores);
 uint32_t os_thread_count(void); /* threads of this process; 0 when the OS cannot list them */
+/* Marks the process as running this copy of the engine, held until the process ends; CN_ERR_RUNTIME_MISMATCH when
+ * another copy holds the mark. This copy may claim again. */
+cn_status os_runtime_claim(void);
 
 /* Standard streams and the terminal: used by the CLI only. */
 cn_status os_std_write(uint8_t stream /* 1 out, 2 err */, const void *buf, uint32_t len);
 cn_status os_std_read(void *buf, uint32_t cap, uint32_t *n); /* 0 bytes at end of input */
 bool os_std_is_terminal(uint8_t stream);
 cn_status os_term_raw(bool enabled); /* line editing; restored at exit and on signals */
+/* The CLI's process set-up, first thing in main: no error, fault, open-file or abort boxes, and each console
+ * interrupt (Ctrl+C, Ctrl+Break) adds 1 to *interrupts instead of ending the process; SIGPIPE ignored on POSIX. */
+cn_status os_cli_init(_Atomic uint32_t *interrupts);
+/* The directory of the CLI's own state, such as its history, created if missing: %LOCALAPPDATA%\constellation. */
+cn_status os_state_dir(char *out, uint32_t cap);
 
 #endif

@@ -12,7 +12,7 @@ static inline uint64_t mem_test_clamp(uint64_t value, uint64_t low, uint64_t hig
 
 /* The tables of T at this arena, as 01-memory.md lists them, with statements_max at its floor of 4 and one open
  * database; mem adds its own account table. */
-static inline uint64_t mem_test_fixed_bytes(uint32_t arena_slabs, uint32_t n_workers, void *ctx)
+static inline uint64_t mem_test_fixed_bytes(uint32_t arena_slabs, uint32_t n_workers, uint32_t, void *ctx)
 {
     (void)ctx;
     uint64_t arena = (uint64_t)arena_slabs * MEM_SLAB_BYTES, statements = 4;

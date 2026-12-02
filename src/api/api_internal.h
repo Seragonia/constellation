@@ -100,8 +100,9 @@ struct api_slot *api_slot_at(struct api_runtime *runtime, uint32_t slot);
 
 cn_status api_table_init(struct api_runtime *runtime, uint64_t gen_floor);
 void api_table_deinit(struct api_runtime *runtime);
-/* Bytes of the table and the object pools at an arena of arena_slabs, for mem's fixed tables. */
-uint64_t api_table_bytes(uint32_t arena_slabs);
+/* Bytes of the table and the object pools at an arena of arena_slabs with statements_max statements, for mem's fixed
+ * tables. */
+uint64_t api_table_bytes(uint32_t arena_slabs, uint32_t statements_max);
 uint32_t api_connections_max(uint32_t arena_slabs);
 
 /* Per-kind destruction, run by the thread that drops the last reference. */

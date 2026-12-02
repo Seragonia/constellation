@@ -287,3 +287,45 @@ CN_TEST(u_os_path_link_race)
     CN_CHECK(identity_is(alias, &id) && os_test_fault_used(OS_FAULT_LINK_SWAP));
     os_test_remove(dir);
 }
+
+CN_TEST(u_os_walk_error_mode)
+{
+    // The walk sets the thread's error mode for itself and gives the caller's mode back, on success and on failure.
+    char dir[OS_TEST_PATH], missing[OS_TEST_PATH];
+    os_test_dir("error_mode", dir);
+    os_test_join(missing, dir, "missing.db");
+    os_file_id id;
+    DWORD before = 0;
+    CN_CHECK(SetThreadErrorMode(SEM_NOGPFAULTERRORBOX, &before));
+    CN_CHECK(os_path_identity(dir, &id) == CN_OK && GetThreadErrorMode() == SEM_NOGPFAULTERRORBOX);
+    CN_CHECK(os_path_identity(missing, &id) == CN_ERR_NOT_FOUND && GetThreadErrorMode() == SEM_NOGPFAULTERRORBOX);
+    CN_CHECK(SetThreadErrorMode(before, nullptr));
+    os_test_remove(dir);
+}
+
+CN_TEST(u_os_open_regular)
+{
+    char dir[OS_TEST_PATH], path[OS_TEST_PATH], missing[OS_TEST_PATH], link[OS_TEST_PATH];
+    os_test_dir("regular", dir);
+    os_test_join(path, dir, "data.csv");
+    os_test_join(missing, dir, "secret_name.csv");
+    os_test_join(link, dir, "data_link.csv");
+    os_file *file = nullptr;
+    CN_CHECK(os_file_open(path, OS_READ | OS_WRITE | OS_CREATE_NEW, &file, nullptr) == CN_OK);
+    os_file_close(file);
+    // A regular file opens read-only, also through a link; the mode takes no write or create.
+    CN_CHECK(os_file_open(path, OS_READ | OS_REGULAR, &file, nullptr) == CN_OK);
+    os_file_close(file);
+    if (symlink_to(link, path, false)) {
+        CN_CHECK(os_file_open(link, OS_READ | OS_REGULAR, &file, nullptr) == CN_OK);
+        os_file_close(file);
+    }
+    struct base_error error;
+    CN_CHECK(os_file_open(path, OS_READ | OS_WRITE | OS_REGULAR, &file, &error) == CN_ERR_ARGUMENT && file == nullptr);
+    // A refusal names no path: the statement's text may hold a path its user should not learn about.
+    CN_CHECK(os_file_open(missing, OS_READ | OS_REGULAR, &file, &error) == CN_ERR_NOT_FOUND);
+    CN_CHECK(strstr(error.message, "secret_name") == nullptr);
+    CN_CHECK(os_file_open(missing, OS_READ, &file, &error) == CN_ERR_NOT_FOUND);
+    CN_CHECK(strstr(error.message, "secret_name") != nullptr);
+    os_test_remove(dir);
+}

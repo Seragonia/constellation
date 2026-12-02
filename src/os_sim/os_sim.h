@@ -66,6 +66,12 @@ struct os_sim_volume {
  * becomes the host thread; every thread from os_thread_start must have been joined. The process starts with 1.2 MiB
  * plus a seeded 0 to 1 MiB of private bytes, the runtime and image a real one holds, which count against its cap. */
 void os_sim_reset(uint64_t seed);
+/* What os_machine reports. */
+enum : uint64_t { OS_SIM_MACHINE_BYTES = 16ull << 30, OS_SIM_MACHINE_CORES = 8 };
+/* Another copy of the engine holds the process's runtime mark, so os_runtime_claim refuses. */
+void os_sim_runtime_claimed_elsewhere(void);
+/* A console interrupt, as Ctrl+C: adds 1 to the word os_cli_init took. */
+void os_sim_interrupt(void);
 
 /* Arms fault for call number nth of call_class, and for every later one when and_later. At most 16 armed; a fault
  * without and_later frees its slot when it fires. */

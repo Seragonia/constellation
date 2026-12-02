@@ -48,6 +48,26 @@ CN_TEST(u_sch_n_threads)
     }
 }
 
+CN_TEST(u_sch_fixed_bytes)
+{
+    // The tables sch takes from the fixed account are what sch_fixed_bytes reports, plus the workers' scratch.
+    for (uint32_t n_workers = 1; n_workers <= 8; n_workers += 7) {
+        struct sch_test test = {0};
+        struct base_error error;
+        const struct mem_terms terms = {.fixed_bytes = sch_test_fixed_bytes};
+        CN_CHECK(mem_runtime_init(64ull << 20, n_workers, MEM_SCOPE_ENGINE, &terms, &test.runtime, &error) == CN_OK);
+        struct mem_stats before, after;
+        mem_stats_read(test.runtime, &before);
+        CN_CHECK(sch_runtime_start(test.runtime, n_workers, &test.sch) == CN_OK);
+        mem_stats_read(test.runtime, &after);
+        uint64_t bytes = sch_fixed_bytes(n_workers, mem_statements_max(test.runtime));
+        CN_CHECK(bytes % MEM_SLAB_BYTES == 0 && bytes >= 3ull * MEM_SLAB_BYTES);
+        CN_CHECK(after.used_slabs[MEM_ACC_FIXED] - before.used_slabs[MEM_ACC_FIXED] ==
+                 bytes / MEM_SLAB_BYTES + 2ull * n_workers);
+        sch_test_stop(&test);
+    }
+}
+
 /* The task reports its end inside its last turn and keeps running 30 ms; closing its owner waits for that turn. */
 struct late_end {
     _Atomic uint32_t reported;
@@ -574,11 +594,13 @@ struct cancel_run {
     struct sch_owner *owner;
     _Atomic uint32_t never;
     _Atomic uint32_t cancelled;
+    _Atomic bool on_worker;
 };
 
 static enum sch_turn_result cancellable_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
 {
     struct cancel_run *run = state;
+    atomic_store_explicit(&run->on_worker, sch_on_worker(), memory_order_relaxed);
     if (!sch_cancelled(run->owner)) {
         sch_wait_arm(wait, &run->never, 0);
         return SCH_WAIT;
@@ -698,10 +720,10 @@ static enum sch_turn_result three_turns(void *state, struct sch_wait_desc *, cn_
 }
 
 // cppcheck-suppress constParameterCallback ; sch_poll_fn fixes the signature
-static int cancel_at_third_poll(void *ctx)
+static uint32_t cancel_at_third_poll(void *ctx)
 {
     uint32_t *polls = ctx;
-    return ++*polls == 3;
+    return ++*polls == 3 ? 1 : 0;
 }
 
 CN_TEST(u_sch_request_run)
@@ -717,17 +739,19 @@ CN_TEST(u_sch_request_run)
     CN_CHECK(run.turns == 3);
     sch_owner_close(test.sch, request.owner);
 
-    // The host polls every 5 ms; the third answer cancels the waiting task, which then ends.
+    // The host polls every 5 ms; the third answer cancels the waiting task, which then ends. The word's call sequence
+    // above bit 0 is no cancel, and the cancel keeps it.
     static _Atomic uint32_t cancel;
     static struct cancel_run waiting;
-    cancel = 0;
+    cancel = 7u << 1;
     waiting = (struct cancel_run){0};
     uint32_t polls = 0;
     struct sch_request cancelled = {.turn = cancellable_turn, .state = &waiting};
     CN_CHECK(sch_owner_open(test.sch, SCH_TICKETS_DEFAULT, &cancel, &cancelled.owner) == CN_OK);
     waiting.owner = cancelled.owner;
     CN_CHECK(sch_request_run(test.sch, &cancelled, 5, cancel_at_third_poll, &polls) == CN_ERR_CANCELLED);
-    CN_CHECK(polls >= 3 && waiting.cancelled == 1);
+    CN_CHECK(polls >= 3 && waiting.cancelled == 1 && cancel == ((7u << 1) | 1));
+    CN_CHECK(waiting.on_worker && !sch_on_worker());
     sch_owner_close(test.sch, cancelled.owner);
     sch_test_stop(&test);
 }

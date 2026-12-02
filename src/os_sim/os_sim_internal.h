@@ -149,6 +149,8 @@ struct os_sim_state {
     uint64_t committed, peak, cap;
     uint64_t wall_offset; /* added to the wall clock, wrapping: the sum of its seeded jumps */
     bool cap_taken;
+    bool claimed, claimed_elsewhere; /* os_runtime_claim's mark, held by this copy or by another */
+    _Atomic uint32_t *interrupts;    /* os_cli_init's word */
     uint64_t calls[OS_SIM_CALLS];
     struct os_sim_fault_slot faults[OS_SIM_FAULTS];
     struct os_counters counters;

@@ -26,7 +26,7 @@ static uint64_t mem_slabs_for(uint64_t bytes)
 static uint64_t mem_table_slabs(const struct mem_terms *terms, uint32_t n_workers, uint32_t slab_count,
                                 uint32_t statements_max)
 {
-    uint64_t bytes = terms->fixed_bytes(slab_count, n_workers, terms->ctx);
+    uint64_t bytes = terms->fixed_bytes(slab_count, n_workers, statements_max, terms->ctx);
     uint64_t accounts = (MEM_ACCOUNTS_BASE + 4ull * statements_max) * sizeof(struct mem_account_entry);
     return ckd_add(&bytes, bytes, accounts) ? UINT64_MAX / MEM_SLAB_BYTES : mem_slabs_for(bytes);
 }

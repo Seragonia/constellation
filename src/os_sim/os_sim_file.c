@@ -94,6 +94,10 @@ cn_status os_file_open(const char *utf8_path, uint32_t flags, os_file **out, str
 {
     *out = nullptr;
     os_sim_step(OS_SIM_KIND_OTHER, flags, true);
+    // A statement's file: read-only, never shown in an error; os_sim holds no file that is not regular.
+    bool regular = (flags & OS_REGULAR) != 0;
+    if (regular && (flags & ~(OS_READ | OS_REGULAR | OS_NO_FOLLOW)) != 0)
+        return os_sim_error(error, CN_ERR_ARGUMENT, nullptr);
     struct os_sim_found found = {0};
     const struct os_sim_fault_slot *fault = os_sim_fault_take(OS_SIM_CALL_OPEN);
     cn_status status = os_sim_fault_status(fault);
@@ -114,7 +118,7 @@ cn_status os_file_open(const char *utf8_path, uint32_t flags, os_file **out, str
             *out = nullptr;
         }
     }
-    if (status != CN_OK) return os_sim_error(error, status, utf8_path);
+    if (status != CN_OK) return os_sim_error(error, status, regular ? nullptr : utf8_path);
     return CN_OK;
 }
 
@@ -148,6 +152,20 @@ cn_status os_file_canonical(os_file *file, char *out, uint32_t cap)
     os_sim_step(OS_SIM_KIND_OTHER, file->node, true);
     CN_TRY(os_sim_query(file, OS_SIM_CALL_INFO));
     return os_sim_canonical(file->node, out, cap);
+}
+
+cn_status os_file_under(os_file *file, const char *dir_canonical, uint32_t len, bool *under)
+{
+    *under = false;
+    os_sim_step(OS_SIM_KIND_OTHER, file->node, true);
+    CN_TRY(os_sim_query(file, OS_SIM_CALL_INFO));
+    if (len == 0 || base_utf8_check((const uint8_t *)dir_canonical, len) != len) return CN_ERR_ARGUMENT;
+    char *path = os_sim.scratch[0];
+    CN_TRY(os_sim_canonical(file->node, path, OS_SIM_PATH));
+    size_t chars = strlen(path);
+    *under =
+        chars > len && memcmp(path, dir_canonical, len) == 0 && (dir_canonical[len - 1] == '\\' || path[len] == '\\');
+    return CN_OK;
 }
 
 cn_status os_file_size(os_file *file, uint64_t *out)

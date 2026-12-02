@@ -79,12 +79,27 @@ static void os_file_unlink_created(const char *utf8_path, HANDLE handle)
     CloseHandle(again);
 }
 
+/* A regular file on disk: no device, pipe or console, no reparse point, no directory. */
+static bool os_handle_regular(HANDLE handle)
+{
+    FILE_ATTRIBUTE_TAG_INFO tag = {0};
+    os_count(OS_CALL_OTHER);
+    if (GetFileType(handle) != FILE_TYPE_DISK) return false;
+    os_count(OS_CALL_OTHER);
+    if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tag, sizeof(tag))) return false;
+    return tag.ReparseTag == 0 && (tag.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
+}
+
 cn_status os_file_open(const char *utf8_path, uint32_t flags, os_file **out, struct base_error *error)
 {
     *out = nullptr;
+    bool regular = (flags & OS_REGULAR) != 0;
+    if (regular && (flags & ~(OS_READ | OS_REGULAR | OS_NO_FOLLOW)) != 0)
+        return os_error_set(error, CN_ERR_ARGUMENT, 0, nullptr);
+    // A statement's file never shows its path in an error.
+    const char *shown = regular ? nullptr : utf8_path;
     uint32_t index = 0;
-    if (!os_pool_take(&os_state.files_used, OS_FILES_MAX, &index))
-        return os_error_set(error, CN_ERR_BUSY, 0, utf8_path);
+    if (!os_pool_take(&os_state.files_used, OS_FILES_MAX, &index)) return os_error_set(error, CN_ERR_BUSY, 0, shown);
     struct os_open_request req = os_file_request(flags);
     HANDLE handle = nullptr;
     DWORD os_err = 0;
@@ -96,9 +111,13 @@ cn_status os_file_open(const char *utf8_path, uint32_t flags, os_file **out, str
         direct = false;
         status = os_path_open(utf8_path, &req, &handle, &os_err);
     }
+    if (status == CN_OK && regular && !os_handle_regular(handle)) {
+        CloseHandle(handle);
+        status = CN_ERR_FILE_ACCESS_DENIED;
+    }
     if (status != CN_OK) {
         os_pool_give(&os_state.files_used, index);
-        return os_error_set(error, status, os_err, utf8_path);
+        return os_error_set(error, status, os_err, shown);
     }
     status = os_file_adopt(index, handle, flags, direct, out);
     if (status == CN_OK) return CN_OK;
@@ -106,7 +125,7 @@ cn_status os_file_open(const char *utf8_path, uint32_t flags, os_file **out, str
         os_file_unlink_created(utf8_path, handle);
     else
         CloseHandle(handle);
-    return os_error_set(error, status, 0, utf8_path);
+    return os_error_set(error, status, 0, shown);
 }
 
 void os_file_close(os_file *file)
@@ -126,6 +145,11 @@ cn_status os_file_identity(os_file *file, os_file_id *out)
 cn_status os_file_canonical(os_file *file, char *out, uint32_t cap)
 {
     return os_handle_canonical(file->handle, out, cap);
+}
+
+cn_status os_file_under(os_file *file, const char *dir_canonical, uint32_t len, bool *under)
+{
+    return os_handle_under(file->handle, dir_canonical, len, under);
 }
 
 cn_status os_file_size(os_file *file, uint64_t *out)

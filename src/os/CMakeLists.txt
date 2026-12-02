@@ -1,4 +1,4 @@
-add_library(os STATIC os_clock.c os_dir.c os_entropy.c os_file.c os_io.c os_mem.c os_path.c os_process.c os_runtime.c
+add_library(os STATIC os_clock.c os_dir.c os_entropy.c os_file.c os_io.c os_machine.c os_mem.c os_path.c os_process.c os_runtime.c
             os_std.c os_thread.c)
 target_include_directories(os PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(os PUBLIC base PRIVATE ntdll bcrypt synchronization)

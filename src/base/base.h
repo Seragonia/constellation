@@ -16,6 +16,9 @@ typedef uint32_t cn_status;
 #define CN_EOF     1u
 #define CN_PENDING 2u
 #define CN_WAIT    3u
+#define CN_MISS    4u
+/* exec-private: an operator asked for one of its sub-plans; never leaves exec. */
+#define CN_CALL 5u
 
 #define CN_ERR_LOCKED             101u
 #define CN_ERR_ALREADY_OPEN       102u
@@ -73,6 +76,7 @@ typedef uint32_t cn_status;
 #define CN_ERR_BUSY_CONNECTION      504u
 #define CN_ERR_ARROW_SCHEMA         505u
 #define CN_ERR_TYPE_UNREPRESENTABLE 506u
+#define CN_ERR_NOT_ALLOWED          507u
 
 #define CN_ERR_IMPORT_CORRUPT    601u
 #define CN_ERR_IMPORT_LIMIT      602u
@@ -86,11 +90,21 @@ typedef uint32_t cn_status;
 #define CN_ERR_NOT_FOUND 804u
 
 #define CN_ERR_INTERNAL 901u
+/* 990 is reserved for LANG_YIELD, lang-private: defined in lang.h, it never leaves lang_compile_step. */
 
 #define CN_PHASE_COMPILE 1u
 #define CN_PHASE_RUNTIME 2u
 #define CN_PHASE_COMMIT  3u
 #define CN_PHASE_OPEN    4u
+
+/* What a refused statement's diagnostics name, cn_error_kind. */
+#define CN_DIAG_SYNTAX       1u
+#define CN_DIAG_UNKNOWN_NAME 2u
+#define CN_DIAG_TYPE         3u
+#define CN_DIAG_ARGUMENTS    4u
+#define CN_DIAG_UNSUPPORTED  5u
+#define CN_DIAG_NOT_ALLOWED  6u
+#define CN_DIAG_OTHER        7u
 
 #define CN_TRY(expr)                                                                                                   \
     do {                                                                                                               \
@@ -103,9 +117,14 @@ typedef uint32_t cn_status;
         if (!(cond)) __builtin_trap();                                                                                 \
     } while (0)
 
-enum { BASE_ERROR_MESSAGE_BYTES = 403 };
+typedef struct cn_slice {
+    const uint8_t *ptr;
+    uint64_t len;
+} cn_slice;
 
-/* The layout behind the public cn_error, which the api casts to this. */
+enum { BASE_ERROR_MESSAGE_BYTES = 403, BASE_DIAG_NAME_BYTES = 64, BASE_DIAG_SUGGESTIONS = 3 };
+
+/* Kept in the connection or statement; the api copies it into the caller's cn_error with memcpy, never a cast. */
 struct base_error {
     uint64_t position;
     int64_t os_error;
@@ -116,17 +135,27 @@ struct base_error {
     uint8_t token[32];
     char language_code[48];
     char message[BASE_ERROR_MESSAGE_BYTES];
+    /* Diagnostics: names[0] is the offending name, names[1..] the suggestions, closest first. */
+    uint8_t diag_kind;
+    uint8_t name_len;
+    uint8_t suggestion_count;
+    uint8_t suggestion_len[BASE_DIAG_SUGGESTIONS];
+    uint8_t pad[2];
+    uint8_t names[1 + BASE_DIAG_SUGGESTIONS][BASE_DIAG_NAME_BYTES];
 };
-static_assert(sizeof(struct base_error) == 512 && alignof(struct base_error) <= 8);
+static_assert(sizeof(struct base_error) == 776 && alignof(struct base_error) <= 8);
 
 /* Returns code. Clears err (may be nullptr) and sets code, detail and message (borrowed NUL-terminated UTF-8, may be
  * nullptr), cut to 402 bytes on a character boundary; position becomes UINT64_MAX. Never allocates. Any thread. */
 cn_status base_error_set(struct base_error *err, cn_status code, uint32_t detail, const char *message);
 
-typedef struct cn_slice {
-    const uint8_t *ptr;
-    uint64_t len;
-} cn_slice;
+/* Sets the diagnostics kind (CN_DIAG_*) and the offending name, and drops the suggestions. A name, here and in
+ * base_error_suggest, is kept as its longest prefix of at most 64 bytes that ends on a UTF-8 character boundary; only
+ * its first 65 bytes are read, so name may be a prefix of a longer name with len the whole length. err may be
+ * nullptr. Any thread. */
+void base_error_set_diag(struct base_error *err, uint8_t kind, cn_slice name);
+/* Appends a suggestion; ignored after the third. */
+void base_error_suggest(struct base_error *err, cn_slice name);
 
 /* read_at gets its own source, so a source copied by value stays whole: it never points at itself or at a caller's
  * descriptor. */
@@ -145,6 +174,36 @@ struct base_src base_src_slice(const cn_slice *bytes);
 struct mem_runtime;
 struct tmp_space;
 struct buf_pool;
+/* An observation event, the layout of the public cn_event, which the api copies with memcpy. */
+struct base_event {
+    uint8_t version, kind;
+    uint16_t outcome;
+    uint32_t source;
+    uint64_t exec_id, time_ns, counters[5];
+};
+
+enum { BASE_EVENT_SLOTS = 910 };
+
+struct base_event_slot {
+    _Atomic uint64_t seq; /* 2h + 1 while event h is written, 2h + 2 once it is whole */
+    _Atomic uint64_t words[8];
+};
+
+/* One database's ring, one slab. */
+struct base_events {
+    _Atomic uint64_t head;   /* events taken by emitters */
+    _Atomic uint64_t cursor; /* the next event a reader returns */
+    struct base_event_slot slots[BASE_EVENT_SLOTS];
+};
+
+void base_events_init(struct base_events *events);
+/* Any thread, after leaving its critical section; never waits, allocates or fails. A full or contended slot drops the
+ * event, which the next read counts in lost. events may be nullptr: nothing is emitted. */
+void base_event_emit(struct base_events *events, const struct base_event *event);
+/* Any thread; never blocks. Copies up to cap whole events, each to one reader only, and counts in *lost the events
+ * dropped or overwritten since the previous read. */
+void base_events_read(struct base_events *events, struct base_event *out, uint32_t cap, uint32_t *n, uint64_t *lost);
+
 struct run_ctx {
     struct mem_runtime *runtime;
     uint16_t account;
@@ -152,6 +211,7 @@ struct run_ctx {
     struct buf_pool *pool;
     const _Atomic(uint32_t) *cancel;
     struct base_error *error;
+    struct base_events *events; /* the database's ring; nullptr: no emission */
 };
 
 typedef struct base_cursor {
@@ -367,6 +427,17 @@ uint32_t base_crc32c(uint32_t crc, const uint8_t *bytes, size_t n);
 /* Offset of the first byte of the first ill-formed UTF-8 sequence in bytes[0, n) (overlong, surrogate, above
  * U+10FFFF, bad or missing continuation), or n when all is well-formed. bytes is borrowed. Any thread. */
 size_t base_utf8_check(const uint8_t *bytes, size_t n);
+
+/* Decodes the well-formed UTF-8 sequence at bytes[0, n) into *code_point and returns its length, 1 to 4; returns 0
+ * with *code_point 0 when the sequence is ill-formed or cut by n (n 0 included). Any thread. */
+size_t base_utf8_next(const uint8_t *bytes, size_t n, uint32_t *code_point);
+
+/* Unicode 17.0.0 classes of a code point (tables generated by tools/ucd_gen.py); false above U+10FFFF. Any thread. */
+bool base_ucd_is_xid_start(uint32_t code_point);
+bool base_ucd_is_xid_continue(uint32_t code_point);
+bool base_ucd_is_space(uint32_t code_point);
+/* The simple case folding (statuses C and S); a code point without one folds to itself. Any thread. */
+uint32_t base_ucd_fold(uint32_t code_point);
 
 typedef struct base_siphash {
     uint64_t v0, v1, v2, v3;

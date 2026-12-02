@@ -492,6 +492,145 @@ CN_TEST(u_mem_grant_shrink)
     mem_runtime_deinit(runtime);
 }
 
+/* A holder gives back unused growth, never a used slab nor below its min, and the admission queue wakes. */
+CN_TEST(u_mem_grant_give_back)
+{
+    mem_runtime *runtime = mem_test_runtime(80);
+    CN_CHECK(runtime != nullptr);
+    mem_account scratch = 0;
+    mem_slab held[128];
+    uint32_t count = 0;
+    CN_CHECK(mem_account_open(runtime, 2, 2, &scratch) == CN_OK && mem_grant_grow(runtime, scratch, 3));
+    while (count < 3 && mem_slab_get(runtime, scratch, &held[count]) == CN_OK) count++;
+    CN_CHECK(count == 3 && mem_grant_shrink(runtime, scratch, 10) == 2 && mem_test_granted(runtime, scratch) == 3);
+    mem_slab_put(runtime, scratch, held[--count]);
+    CN_CHECK(mem_grant_shrink(runtime, scratch, 10) == 1 && mem_test_granted(runtime, scratch) == 2);
+    mem_test_put_all(runtime, scratch, held, &count);
+    CN_CHECK(mem_grant_shrink(runtime, scratch, 10) == 0 && mem_test_granted(runtime, scratch) == 2);
+    mem_account_close(runtime, scratch);
+
+    // Growth given back while an admission waits serves it.
+    CN_CHECK(mem_account_open(runtime, 0, 0, &scratch) == CN_OK && mem_grant_grow(runtime, scratch, 3));
+    uint32_t available = mem_admit_preview(runtime, 1, UINT32_MAX);
+    mem_account filler = mem_test_admit_now(runtime, 1, available, 0);
+    CN_CHECK(filler != 0 && available <= 128);
+    while (count < available && mem_slab_get(runtime, filler, &held[count]) == CN_OK) count++;
+    CN_CHECK(count == available);
+    struct mem_admission queue = {0};
+    mem_account account = 0;
+    CN_CHECK(mem_admit(runtime, 3, 3, 0, &queue, &account) == CN_WAIT);
+    uint32_t word = atomic_load(&runtime->admission_word);
+    CN_CHECK(mem_grant_shrink(runtime, scratch, 3) == 3 && atomic_load(&runtime->admission_word) != word);
+    CN_CHECK(mem_admit(runtime, 3, 3, 0, &queue, &account) == CN_OK);
+    mem_account_close(runtime, scratch);
+    mem_test_put_all(runtime, filler, held, &count);
+    mem_account_close(runtime, account);
+    mem_account_close(runtime, filler);
+    CN_CHECK(mem_test_invariants(runtime));
+    mem_runtime_deinit(runtime);
+}
+
+struct mem_test_put_one {
+    mem_runtime *runtime;
+    mem_account account;
+    mem_slab slab;
+};
+
+// cppcheck-suppress constParameterCallback
+static void mem_test_put_thread(void *arg)
+{
+    const struct mem_test_put_one *put = arg;
+    mem_slab_put(put->runtime, put->account, put->slab);
+}
+
+CN_TEST(u_mem_account_retire)
+{
+    mem_runtime *runtime = mem_test_runtime(80);
+    CN_CHECK(runtime != nullptr);
+    uint32_t free_at_start = mem_test_free(runtime);
+    mem_account result = 0;
+    mem_slab held[128];
+    uint32_t count = 0;
+    // The unused grant comes back at once, each put returns its share, and the last put closes the account.
+    CN_CHECK(mem_account_open(runtime, 2, 2, &result) == CN_OK && mem_grant_grow(runtime, result, 3));
+    while (count < 3 && mem_slab_get(runtime, result, &held[count]) == CN_OK) count++;
+    CN_CHECK(count == 3);
+    mem_account_retire(runtime, result);
+    CN_CHECK(mem_test_granted(runtime, result) == 3 && mem_test_free(runtime) == free_at_start - 3);
+    CN_CHECK(!mem_grant_grow(runtime, result, 1) && mem_test_invariants(runtime));
+    mem_slab_put(runtime, result, held[--count]);
+    CN_CHECK(mem_test_granted(runtime, result) == 2 && runtime->accounts[result].state != MEM_ACCOUNT_CLOSED);
+    mem_test_put_all(runtime, result, held, &count);
+    CN_CHECK(runtime->accounts[result].state == MEM_ACCOUNT_CLOSED && mem_test_free(runtime) == free_at_start);
+    // The reclaim of a put that lost the race to the closing one finds the account closed and does nothing.
+    mem_grant_reclaim(runtime, result);
+    CN_CHECK(runtime->accounts[result].state == MEM_ACCOUNT_CLOSED && mem_test_invariants(runtime));
+
+    // An account retired with nothing out closes at once.
+    CN_CHECK(mem_account_open(runtime, 2, 2, &result) == CN_OK);
+    mem_account_retire(runtime, result);
+    CN_CHECK(runtime->accounts[result].state == MEM_ACCOUNT_CLOSED && mem_test_free(runtime) == free_at_start);
+
+    // The last two slabs put from two threads at once close the account exactly once.
+    for (uint32_t round = 0; round < 200; round++) {
+        CN_CHECK(mem_account_open(runtime, 2, 2, &result) == CN_OK);
+        struct mem_test_put_one puts[2] = {{runtime, result, {0}}, {runtime, result, {0}}};
+        CN_CHECK(mem_slab_get(runtime, result, &puts[0].slab) == CN_OK);
+        CN_CHECK(mem_slab_get(runtime, result, &puts[1].slab) == CN_OK);
+        mem_account_retire(runtime, result);
+        CN_CHECK(os_thread_start(1, mem_test_put_thread, &puts[0], MEM_STACK_BYTES) == CN_OK);
+        CN_CHECK(os_thread_start(2, mem_test_put_thread, &puts[1], MEM_STACK_BYTES) == CN_OK);
+        os_thread_join(1);
+        os_thread_join(2);
+        CN_CHECK(runtime->accounts[result].state == MEM_ACCOUNT_CLOSED && mem_test_free(runtime) == free_at_start);
+        CN_CHECK(mem_test_invariants(runtime));
+    }
+
+    // A retired account's last put serves a waiting admission.
+    uint32_t available = mem_admit_preview(runtime, 1, UINT32_MAX);
+    mem_account holder = mem_test_admit_now(runtime, 1, available, 0);
+    CN_CHECK(holder != 0 && available <= 128);
+    while (count < available && mem_slab_get(runtime, holder, &held[count]) == CN_OK) count++;
+    CN_CHECK(count == available);
+    struct mem_admission queue = {0};
+    mem_account account = 0;
+    CN_CHECK(mem_admit(runtime, 3, 3, 0, &queue, &account) == CN_WAIT);
+    mem_account_retire(runtime, holder);
+    uint32_t word = atomic_load(&runtime->admission_word);
+    mem_test_put_all(runtime, holder, held, &count);
+    CN_CHECK(atomic_load(&runtime->admission_word) != word);
+    CN_CHECK(mem_admit(runtime, 3, 3, 0, &queue, &account) == CN_OK);
+    mem_account_close(runtime, account);
+    CN_CHECK(runtime->accounts[holder].state == MEM_ACCOUNT_CLOSED && mem_test_invariants(runtime));
+    mem_runtime_deinit(runtime);
+}
+
+CN_TEST(u_mem_shrink_word)
+{
+    // An admission that asks a holder to shrink bumps the word a housekeeping task parks on.
+    mem_runtime *runtime = mem_test_runtime(16);
+    CN_CHECK(runtime != nullptr);
+    uint32_t available = mem_admit_preview(runtime, 1, UINT32_MAX);
+    mem_account holder = mem_test_admit_now(runtime, 1, available, 0);
+    CN_CHECK(holder != 0 && available <= 64);
+    mem_slab held[64];
+    uint32_t count = 0;
+    CN_CHECK(mem_slab_get(runtime, holder, &held[count++]) == CN_OK);
+    struct mem_admission queue = {0};
+    mem_account account = 0;
+    uint32_t word = atomic_load(mem_shrink_word(runtime));
+    CN_CHECK(mem_grant_shrink_request(runtime, holder) == 0);
+    while (count < available && mem_slab_get(runtime, holder, &held[count]) == CN_OK) count++;
+    CN_CHECK(mem_admit(runtime, 1, 1, 0, &queue, &account) == CN_WAIT);
+    CN_CHECK(atomic_load(mem_shrink_word(runtime)) != word && mem_grant_shrink_request(runtime, holder) != 0);
+    mem_test_put_all(runtime, holder, held, &count);
+    CN_CHECK(mem_admit(runtime, 1, 1, 0, &queue, &account) == CN_OK);
+    mem_account_close(runtime, account);
+    mem_account_close(runtime, holder);
+    CN_CHECK(mem_test_invariants(runtime));
+    mem_runtime_deinit(runtime);
+}
+
 /* Each open database holds its share of the commit and checkpoint reserves: the first in the floors, each later one
  * taken all or nothing and given back at its close. */
 CN_TEST(u_mem_reserve_db)
