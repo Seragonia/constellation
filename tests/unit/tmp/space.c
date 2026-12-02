@@ -32,7 +32,7 @@ static void free_list_body(void *arg, uint32_t, int *failed)
     for (uint32_t i = 0; i < SPACE_EXTENTS; i++) extents[i] = i;
     for (uint32_t i = 0; i <= TMP_RAM_IDS; i++) tmp_extent_give(space, extents[i]);
     CN_CHECK(space->disk_head == TMP_RAM_IDS && space->ram_count == 1);
-    CN_CHECK(tmp_extent_io(space, OS_IO_READ, TMP_RAM_IDS, image) == CN_OK);
+    CN_CHECK(tmp_extent_io(space, nullptr, OS_IO_READ, TMP_RAM_IDS, image) == CN_OK);
     static uint64_t again[TMP_RAM_IDS + 1];
     CN_CHECK(space_take_all(test, again, TMP_RAM_IDS + 1));
     // The same extent becomes a trunk again over a different set, 421 to 509 still in use.
@@ -41,7 +41,7 @@ static void free_list_body(void *arg, uint32_t, int *failed)
     tmp_extent_give(space, TMP_RAM_IDS);
     CN_CHECK(space->disk_head == TMP_RAM_IDS && space->disk_free == TMP_RAM_IDS);
     // The older trunk put back in its place is refused: its extents are lost, none handed out twice.
-    CN_CHECK(tmp_extent_io(space, OS_IO_WRITE, TMP_RAM_IDS, image) == CN_OK);
+    CN_CHECK(tmp_extent_io(space, nullptr, OS_IO_WRITE, TMP_RAM_IDS, image) == CN_OK);
     uint64_t used = tmp_test_stats(test).extents_used;
     uint64_t taken = 0;
     CN_CHECK(tmp_extent_take(space, &test->error, &taken) == CN_OK && taken == TMP_RAM_IDS + 1);

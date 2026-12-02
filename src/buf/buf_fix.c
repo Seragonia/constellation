@@ -92,7 +92,7 @@ cn_status buf_fix(buf_pool *pool, uint8_t file, fmt_pref expect, uint8_t expect_
     for (;;) {
         os_mutex_lock(stripe);
         frame = buf_lookup(pool, bucket, file, expect.page_id);
-        cn_status lost = buf_lost_status(slot);
+        cn_status lost = buf_miss_status(slot);
         if (frame != nullptr) {
             uint32_t state = atomic_load_explicit(&frame->state, memory_order_acquire);
             if ((state & BUF_LOST) != 0 || (buf_residency(state) == BUF_DOOMED && lost != CN_OK)) {
@@ -186,6 +186,25 @@ bool buf_try_fix_resident(buf_pool *pool, uint8_t file, fmt_pref expect, enum bu
     atomic_fetch_or_explicit(&frame->state, BUF_REF, memory_order_relaxed);
     buf_pins_add(worker, 1);
     buf_latch_take(frame, mode);
+    *out = frame;
+    return true;
+}
+
+bool buf_fix_lost(buf_pool *pool, uint8_t file, uint64_t page_id, buf_frame **out)
+{
+    *out = nullptr;
+    (void)buf_slot_of(pool, file);
+    struct buf_worker *worker = buf_worker(pool);
+    buf_pin_room(worker);
+    uint32_t bucket = buf_bucket(pool, file, page_id);
+    os_mutex *stripe = buf_stripe(pool, bucket);
+    os_mutex_lock(stripe);
+    buf_frame *frame = buf_lookup(pool, bucket, file, page_id);
+    bool lost = frame != nullptr && (atomic_load_explicit(&frame->state, memory_order_acquire) & BUF_LOST) != 0;
+    if (lost) atomic_fetch_add_explicit(&frame->pins, 1, memory_order_acq_rel);
+    os_mutex_unlock(stripe);
+    if (!lost) return false;
+    buf_pins_add(worker, 1);
     *out = frame;
     return true;
 }
@@ -390,7 +409,7 @@ static struct buf_request *buf_request_claim(buf_pool *pool)
 void buf_prefetch(buf_pool *pool, uint8_t file, const fmt_pref *prefs, uint32_t n)
 {
     CN_ASSERT(n <= BUF_PREFETCH_MAX);
-    if (buf_lost_status(buf_slot_of(pool, file)) != CN_OK) return;
+    if (buf_miss_status(buf_slot_of(pool, file)) != CN_OK) return;
     struct buf_request *batch[BUF_PREFETCH_MAX];
     uint32_t count = 0;
     uint64_t room = buf_read_ahead_room(pool);

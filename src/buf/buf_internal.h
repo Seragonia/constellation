@@ -79,6 +79,7 @@ struct buf_slot {
     _Atomic uint32_t halted;     /* the status write paths return once a write of the file failed */
     _Atomic uint32_t lost;       /* temp pages lost to a failed write and not yet dropped by their owner */
     _Atomic cn_status lost_with; /* the last such write's status */
+    _Atomic uint32_t lost_gone;  /* 1 once a lost page was evicted, until the file is discarded */
     uint32_t seed;
 };
 
@@ -144,11 +145,19 @@ static inline uint32_t buf_residency(uint32_t state)
     return state & BUF_RESIDENCY;
 }
 
-/* While a temp file has lost pages, its misses and new pages get the write's status: an evicted lost page must not be
- * read back from the stale bytes on disk. */
+/* While a temp file has lost pages, its new pages get the write's status, so a spill on a full disk stops. */
 static inline cn_status buf_lost_status(const struct buf_slot *slot)
 {
     return atomic_load_explicit(&slot->lost, memory_order_acquire) == 0
+               ? CN_OK
+               : atomic_load_explicit(&slot->lost_with, memory_order_relaxed);
+}
+
+/* Once a lost page was evicted, the temp file's misses get the write's status too: that page must not be read back
+ * from the stale bytes on disk. A lost page still linked answers its own fixes. */
+static inline cn_status buf_miss_status(const struct buf_slot *slot)
+{
+    return atomic_load_explicit(&slot->lost_gone, memory_order_acquire) == 0
                ? CN_OK
                : atomic_load_explicit(&slot->lost_with, memory_order_relaxed);
 }
@@ -182,7 +191,7 @@ void buf_frame_free(buf_pool *pool, buf_frame *frame);
  * CN_ERR_NO_FRAME, or CN_ERR_IO_HALTED when only unwritable dirty frames block. */
 [[nodiscard]] cn_status buf_frame_take(buf_pool *pool, bool may_clean, uint32_t reserve, buf_frame **out);
 /* Last resort after buf_frame_take failed: a frame evicted from a lost temp page, which keeps its file's count of lost
- * pages up until buf_discard_file; or nullptr. */
+ * pages up and fails its misses until buf_discard_file; or nullptr. */
 buf_frame *buf_frame_take_lost(buf_pool *pool);
 /* Replaces the residency bits, keeping the flags; release. */
 void buf_settle(buf_frame *frame, uint32_t residency);

@@ -361,6 +361,29 @@ bool buf_pages_detach(buf_pool *pool, uint8_t file, uint64_t first_page, uint64_
     return buf_detach_pass(pool, file, first_page, end, false) && buf_detach_pass(pool, file, first_page, end, true);
 }
 
+void buf_pages_detach_wait(buf_pool *pool, uint8_t file, uint64_t first_page, uint64_t n)
+{
+    CN_ASSERT(os_rank_held() == 0);
+    uint64_t end = 0;
+    bool in_range = !ckd_add(&end, first_page, n);
+    CN_ASSERT(in_range);
+    while (!buf_pages_detach(pool, file, first_page, n)) {
+        // Waits out the run's reads and writes; a pin alone is a scanner's, held for a moment.
+        uint32_t used = atomic_load_explicit(&pool->frames_used, memory_order_acquire);
+        for (uint32_t i = 0; i < used; i++) {
+            buf_frame *frame = buf_frame_at(pool, i);
+            uint32_t bucket = 0;
+            if (buf_residency(atomic_load_explicit(&frame->state, memory_order_relaxed)) == BUF_FREE ||
+                !buf_in_run(frame, file, first_page, end) || !buf_grab(pool, frame, &bucket))
+                continue;
+            os_mutex_unlock(buf_stripe(pool, bucket));
+            sch_wait_frame(pool->sch, &frame->state, BUF_RESIDENCY, BUF_READING);
+            sch_wait_frame(pool->sch, &frame->state, BUF_IO, BUF_IO);
+            buf_unpin(frame);
+        }
+    }
+}
+
 void buf_discard_file(buf_pool *pool, uint8_t file)
 {
     CN_ASSERT(os_rank_held() == 0);

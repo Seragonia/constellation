@@ -46,11 +46,14 @@ void buf_pool_deinit(buf_pool *pool);
 
 /* Pin and latch; a miss waits serving I/O, so the caller holds no latch. Errors: CN_ERR_IO and the other read
  * errors of os_io, CN_ERR_CORRUPT_PAGE, CN_ERR_NO_FRAME, CN_ERR_IO_HALTED, and on a temp file the status of a failed
- * write for the page it lost, or for any miss while the file has lost pages. */
+ * write for the page it lost, or for any miss once one of its lost pages was evicted. */
 [[nodiscard]] cn_status buf_fix(buf_pool *pool, uint8_t file, fmt_pref expect, uint8_t expect_type,
                                 uint32_t expect_tree, enum buf_mode mode, buf_frame **out);
 /* Never waits: false when the page is missing, still being read, or read ahead and not yet checked by a buf_fix. */
 bool buf_try_fix_resident(buf_pool *pool, uint8_t file, fmt_pref expect, enum buf_mode mode, buf_frame **out);
+/* Pins the frame of a temp page that a failed write lost, so its owner reads the bytes before it drops the page; false
+ * when the page has no such frame. Unfix with BUF_PIN. */
+bool buf_fix_lost(buf_pool *pool, uint8_t file, uint64_t page_id, buf_frame **out);
 /* mode is what the caller holds now: the mode it fixed with, or the one buf_latch added. */
 void buf_unfix(buf_pool *pool, buf_frame *frame, enum buf_mode mode);
 /* Latches a frame fixed with BUF_PIN, ranked like any latch. */
@@ -90,6 +93,8 @@ void buf_epoch_advance(buf_pool *pool, uint8_t file);
 /* False if a frame of the run is pinned, being read or written; else unlinks every frame of it. A frame that a
  * cleaner pins while the call runs may leave the run partly unlinked, and false. */
 bool buf_pages_detach(buf_pool *pool, uint8_t file, uint64_t first_page, uint64_t n);
+/* Holding no latch: buf_pages_detach that waits for the reads, writes and pins holding the run. */
+void buf_pages_detach_wait(buf_pool *pool, uint8_t file, uint64_t first_page, uint64_t n);
 /* Before the slot's os_file_close, with no frame of it fixed: waits for its I/O, drops its frames, frees the slot. */
 void buf_discard_file(buf_pool *pool, uint8_t file);
 void buf_stats_read(buf_pool *pool, struct buf_stats *out);

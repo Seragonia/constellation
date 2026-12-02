@@ -44,6 +44,7 @@ static void extent_write_body(void *, uint32_t, int *failed)
         CN_CHECK(tmp_test_append(&stream, 1, TMP_PAYLOAD_BYTES, TMP_PAYLOAD_BYTES, fault_bytes) == CN_OK);
         fault_next(cases[i].call_class, cases[i].fault);
         CN_CHECK(tmp_test_append(&stream, 1, 1, 1, fault_bytes) == CN_ERR_IO);
+        CN_CHECK(strcmp(test->error.message, "temp write failed") == 0);
         CN_CHECK(tmp_test_append(&stream, 1, 1, 1, fault_bytes) == CN_ERR_IO);
         CN_CHECK(tmp_stream_seal(&stream) == CN_ERR_IO);
         CN_CHECK(tmp_reader_open(&stream, &reader) == CN_OK);
@@ -83,7 +84,8 @@ static void extent_write_body(void *, uint32_t, int *failed)
     CN_CHECK(tmp_stream_create(&test->ctx, TMP_FORWARD, &stream) == CN_OK);
     CN_CHECK(tmp_test_append(&stream, 1, 2ull * TMP_PAYLOAD_BYTES + 1, TMP_PAYLOAD_BYTES, fault_bytes) == CN_OK);
     CN_CHECK(tmp_reader_open(&stream, &reader) == CN_OK);
-    CN_CHECK(tmp_stream_read(&reader, fault_bytes, TMP_PAYLOAD_BYTES, &n) == CN_OK && stream.released == 1);
+    CN_CHECK(tmp_stream_read(&reader, fault_bytes, TMP_PAYLOAD_BYTES, &n) == CN_OK);
+    CN_CHECK(tmp_stream_read(&reader, fault_bytes, 1, &n) == CN_OK && stream.released == 1);
     tmp_reader_close(&reader);
     CN_CHECK(tmp_test_append(&stream, 1, TMP_PAYLOAD_BYTES, TMP_PAYLOAD_BYTES, fault_bytes) == CN_OK);
     fault_next(OS_SIM_CALL_WRITE, OS_SIM_LOST);
@@ -121,6 +123,7 @@ static void extent_read_body(void *, uint32_t, int *failed)
         CN_CHECK(fault_read_at(&stream, TMP_PAYLOAD_BYTES) == CN_OK);
         fault_next(cases[i].call_class, cases[i].fault);
         CN_CHECK(fault_read_at(&stream, 0) == cases[i].status);
+        CN_CHECK(cases[i].status != CN_ERR_IO || strcmp(faults.error.message, "temp read failed") == 0);
         CN_CHECK(fault_read_at(&stream, 0) == CN_OK);
     }
     tmp_stream_drop(&stream);
@@ -175,13 +178,45 @@ static void trunk_body(void *, uint32_t, int *failed)
     CN_CHECK(test->space->disk_head == TMP_RAM_IDS && tmp_test_balanced(test, 600 - TMP_RAM_IDS - 1));
     CN_CHECK(tmp_extent_take(test->space, &test->error, &extent) == CN_OK && extent == 0);
     if (cases[round].call_class != OS_SIM_CALL_WRITE) fault_next(cases[round].call_class, cases[round].fault);
-    // A trunk that does not load abandons the list on disk: its extents stay counted as used, none is handed out.
+    if (cases[round].fault == OS_SIM_FAIL) {
+        // A failed read fails that take alone; the next take reads the trunk.
+        CN_CHECK(tmp_extent_take(test->space, &test->error, &extent) == CN_ERR_IO && extent == TMP_NONE);
+        CN_CHECK(strcmp(test->error.message, "temp read failed") == 0 && test->space->disk_head == TMP_RAM_IDS);
+        CN_CHECK(tmp_extent_take(test->space, &test->error, &extent) == CN_OK && extent == TMP_RAM_IDS);
+        CN_CHECK(test->space->disk_head == TMP_NONE && tmp_test_balanced(test, 600 - TMP_RAM_IDS + 1));
+        return;
+    }
+    // A trunk with bad bytes abandons the list on disk: its extents stay counted as used, none is handed out.
     CN_CHECK(tmp_extent_take(test->space, &test->error, &extent) == CN_OK && extent == 600);
     CN_CHECK(test->space->disk_head == TMP_NONE && tmp_test_balanced(test, 601));
 }
 
+/* An append that completed an extent before a take failed to read the trunk: that error stays. */
+static void append_take_body(void *, uint32_t, int *failed)
+{
+    struct tmp_test *test = &faults;
+    struct tmp_stream stream;
+    CN_CHECK(tmp_stream_create(&test->ctx, TMP_REWINDABLE, &stream) == CN_OK);
+    CN_CHECK(tmp_test_append(&stream, 1, TMP_PAYLOAD_BYTES, TMP_PAYLOAD_BYTES, fault_bytes) == CN_OK);
+    // Ram keeps one extent, and a trunk on disk the rest.
+    uint64_t extent = 0;
+    for (uint64_t i = 0; i < TMP_RAM_IDS + 1; i++)
+        CN_CHECK(tmp_extent_take(test->space, &test->error, &extent) == CN_OK);
+    for (uint64_t i = 1; i <= TMP_RAM_IDS + 1; i++) tmp_extent_give(test->space, i);
+    CN_CHECK(test->space->ram_count == 1 && test->space->disk_head != TMP_NONE);
+    fault_next(OS_SIM_CALL_READ, OS_SIM_FAIL);
+    CN_CHECK(tmp_test_append(&stream, 1, TMP_PAYLOAD_BYTES + 1, TMP_PAYLOAD_BYTES + 1, fault_bytes) == CN_ERR_IO);
+    CN_CHECK(stream.completed == 1 && stream.status == CN_ERR_IO);
+    CN_CHECK(tmp_stream_seal(&stream) == CN_ERR_IO);
+    tmp_stream_drop(&stream);
+    CN_CHECK(tmp_test_balanced(test, 0));
+}
+
 CN_TEST(f_tmp_trunk_faults)
 {
+    CN_CHECK(fault_start(0));
+    CN_CHECK(buf_test_run(&faults.base, 1, append_take_body, nullptr));
+    tmp_test_stop(&faults);
     for (uint8_t round = 0; round < 7; round++) {
         CN_CHECK(fault_start(0));
         faults.base.scratch[0] = round;
@@ -205,7 +240,7 @@ static bool page_stream(struct tmp_test *test, struct tmp_stream *stream, enum t
 }
 
 /* A new stream's index page takes extent page, freed last; the page's write is lost and its frame dropped, so the read
- * finds what the disk held there and refuses it. What the page names stays counted as used. */
+ * finds what the disk held there and refuses it. The drop gives the page back; what it names stays counted as used. */
 static bool index_stale(struct tmp_test *test, uint64_t page)
 {
     struct tmp_stream other;
@@ -225,7 +260,7 @@ static bool index_stale(struct tmp_test *test, uint64_t page)
          fault_read_at(&other, 0) == CN_ERR_CORRUPT_TEMP &&
          strcmp(test->error.message, "temp index page of another stream") == 0;
     tmp_stream_drop(&other);
-    return ok && tmp_test_balanced(test, used - 1);
+    return ok && tmp_test_balanced(test, used - 2);
 }
 
 static void index_read_body(void *, uint32_t, int *failed)
@@ -269,7 +304,7 @@ static void index_read_body(void *, uint32_t, int *failed)
     CN_CHECK(page_stream(test, &stream, TMP_FORWARD));
     page_clean(test);
     CN_CHECK(tmp_reader_open(&stream, &reader) == CN_OK);
-    while (reader.pos < 5ull * TMP_PAYLOAD_BYTES)
+    while (reader.pos <= 5ull * TMP_PAYLOAD_BYTES)
         CN_CHECK(tmp_stream_read(&reader, fault_bytes, TMP_PAYLOAD_BYTES, &n) == CN_OK);
     tmp_reader_close(&reader);
     CN_CHECK(stream.released == 5);
@@ -289,11 +324,67 @@ static void index_read_body(void *, uint32_t, int *failed)
     CN_CHECK(fault_read_at(&stream, 9ull * TMP_PAYLOAD_BYTES) == CN_ERR_CORRUPT_TEMP);
     CN_CHECK(strcmp(test->error.message, "temp index entry missing") == 0);
     tmp_stream_release_below(&stream, 10ull * TMP_PAYLOAD_BYTES);
-    CN_CHECK(stream.released == 9 && stream.status == CN_ERR_CORRUPT_TEMP);
+    CN_CHECK(stream.released == 9 && stream.status == CN_OK);
     CN_CHECK(strcmp(test->error.message, "temp index entry missing") == 0);
     used = tmp_test_stats(test).extents_used;
     tmp_stream_drop(&stream);
     CN_CHECK(tmp_test_balanced(test, used - 2));
+    // A forward read whose release fails to read the index page fails alone: it returns nothing, and the next read
+    // gets the same bytes and frees the extents.
+    used = tmp_test_stats(test).extents_used;
+    CN_CHECK(page_stream(test, &stream, TMP_FORWARD));
+    CN_CHECK(tmp_stream_seal(&stream) == CN_OK);
+    page_clean(test);
+    CN_CHECK(tmp_reader_open(&stream, &reader) == CN_OK);
+    CN_CHECK(tmp_stream_read(&reader, fault_bytes, TMP_PAYLOAD_BYTES, &n) == CN_OK);
+    CN_CHECK(buf_pages_detach(pool, test->space->slot, (stream.root[0] - 1) * TMP_EXTENT_PAGES, 1));
+    fault_next(OS_SIM_CALL_READ, OS_SIM_FAIL);
+    CN_CHECK(tmp_stream_read(&reader, fault_bytes, TMP_PAYLOAD_BYTES, &n) == CN_ERR_IO && n == 0);
+    CN_CHECK(reader.pos == TMP_PAYLOAD_BYTES && stream.status == CN_OK);
+    CN_CHECK(tmp_stream_read(&reader, fault_bytes, TMP_PAYLOAD_BYTES, &n) == CN_OK && n == TMP_PAYLOAD_BYTES);
+    CN_CHECK(tmp_test_holds(fault_bytes, 1, TMP_PAYLOAD_BYTES, n) && stream.released == 1);
+    tmp_reader_close(&reader);
+    tmp_stream_drop(&stream);
+    CN_CHECK(tmp_test_balanced(test, used));
+    // Height 2: the same at the release that empties a level-1 page, whose level-2 page fails to read. That release
+    // then frees the page with its last entry.
+    CN_CHECK(tmp_stream_create(&test->ctx, TMP_FORWARD, &stream) == CN_OK);
+    CN_CHECK(tmp_test_append(&stream, 1, (8ull * TMP_FANOUT + 1) * TMP_PAYLOAD_BYTES, TMP_PAYLOAD_BYTES, fault_bytes) ==
+             CN_OK);
+    CN_CHECK(tmp_stream_seal(&stream) == CN_OK && stream.height == 2);
+    CN_CHECK(tmp_reader_open(&stream, &reader) == CN_OK);
+    while (reader.pos < (uint64_t)TMP_FANOUT * TMP_PAYLOAD_BYTES)
+        CN_CHECK(tmp_stream_read(&reader, fault_bytes, TMP_PAYLOAD_BYTES, &n) == CN_OK);
+    page_clean(test);
+    CN_CHECK(buf_pages_detach(pool, test->space->slot, (stream.root[0] - 1) * TMP_EXTENT_PAGES, 1));
+    uint64_t held = tmp_test_stats(test).extents_used;
+    fault_next(OS_SIM_CALL_READ, OS_SIM_FAIL);
+    CN_CHECK(tmp_stream_read(&reader, fault_bytes, TMP_PAYLOAD_BYTES, &n) == CN_ERR_IO && n == 0);
+    CN_CHECK(stream.released == TMP_FANOUT - 1 && tmp_test_balanced(test, held));
+    CN_CHECK(tmp_stream_read(&reader, fault_bytes, TMP_PAYLOAD_BYTES, &n) == CN_OK && n == TMP_PAYLOAD_BYTES);
+    CN_CHECK(stream.released == TMP_FANOUT && tmp_test_balanced(test, held - 2));
+    tmp_reader_close(&reader);
+    tmp_stream_drop(&stream);
+    CN_CHECK(tmp_test_balanced(test, used));
+    // An append whose index add fails to read the index page fails alone and leaves the stream as it was, also the
+    // byte it had copied into the tail.
+    CN_CHECK(tmp_stream_create(&test->ctx, TMP_REWINDABLE, &stream) == CN_OK);
+    CN_CHECK(tmp_test_append(&stream, 1, 10ull * TMP_PAYLOAD_BYTES - 1, TMP_PAYLOAD_BYTES, fault_bytes) == CN_OK);
+    page_clean(test);
+    CN_CHECK(buf_pages_detach(pool, test->space->slot, (stream.root[0] - 1) * TMP_EXTENT_PAGES, 1));
+    fault_next(OS_SIM_CALL_READ, OS_SIM_FAIL);
+    CN_CHECK(tmp_test_append(&stream, 1, 2, 2, fault_bytes) == CN_ERR_IO);
+    CN_CHECK(stream.length == 10ull * TMP_PAYLOAD_BYTES - 1 && stream.status == CN_OK);
+    CN_CHECK(strcmp(test->error.message, "temp read failed") == 0);
+    CN_CHECK(tmp_test_append(&stream, 1, 2, 2, fault_bytes) == CN_OK && fault_read_at(&stream, 0) == CN_OK);
+    // A drop after the statement failed keeps its error. An index page it cannot read twice goes back alone.
+    page_clean(test);
+    CN_CHECK(buf_pages_detach(pool, test->space->slot, (stream.root[0] - 1) * TMP_EXTENT_PAGES, 1));
+    os_sim_fail_nth(OS_SIM_CALL_READ, os_sim_calls(OS_SIM_CALL_READ) + 1, OS_SIM_FAIL, CN_ERR_IO, false);
+    os_sim_fail_nth(OS_SIM_CALL_READ, os_sim_calls(OS_SIM_CALL_READ) + 2, OS_SIM_FAIL, CN_ERR_IO, false);
+    (void)base_error_set(&test->error, CN_ERR_IO, 0, "the statement's error");
+    tmp_stream_drop(&stream);
+    CN_CHECK(strcmp(test->error.message, "the statement's error") == 0 && tmp_test_balanced(test, used + 10));
 }
 
 static void page_write_body(void *, uint32_t, int *failed)
@@ -301,17 +392,18 @@ static void page_write_body(void *, uint32_t, int *failed)
     struct tmp_test *test = &faults;
     struct tmp_stream stream, other;
     CN_CHECK(page_stream(test, &stream, TMP_FORWARD));
-    // The index page's write fails: the stream's reads through it fail, and its drop gives the pool the page back.
+    // The index page's write fails: the stream's reads through it fail, and its drop reads the page from its frame,
+    // frees every extent and gives the pool the page back.
     fault_next(OS_SIM_CALL_WRITE, OS_SIM_FAIL);
     page_clean(test);
     CN_CHECK(fault_read_at(&stream, 0) == CN_ERR_IO);
     tmp_stream_drop(&stream);
-    CN_CHECK(tmp_test_balanced(test, 9));
+    CN_CHECK(tmp_test_balanced(test, 0));
     // The slot stays usable: a new stream makes and reads its own index page, and temp pages work.
     CN_CHECK(page_stream(test, &other, TMP_FORWARD));
     CN_CHECK(tmp_stream_seal(&other) == CN_OK && tmp_test_read_all(&other, 1, TMP_EXTENT_BYTES, fault_bytes));
     tmp_stream_drop(&other);
-    CN_CHECK(tmp_test_balanced(test, 9));
+    CN_CHECK(tmp_test_balanced(test, 0));
     // A temp page whose write failed: freeing its pages drops it, and the next pages are made again.
     uint64_t first = 0;
     buf_frame *frame = nullptr;
@@ -328,7 +420,137 @@ static void page_write_body(void *, uint32_t, int *failed)
     CN_CHECK(buf_new(test->base.pool, slot, first + 1, FMT_PAGE_TEMP_DATA, 0, &frame) == CN_OK);
     buf_unfix(test->base.pool, frame, BUF_EXCLUSIVE);
     tmp_pages_free(&test->ctx, first, 2);
-    CN_CHECK(tmp_test_balanced(test, 9));
+    CN_CHECK(tmp_test_balanced(test, 0));
+}
+
+/* Drops beside lost pages and failed reads give back every extent their stream owns. */
+static void drop_body(void *, uint32_t, int *failed)
+{
+    struct tmp_test *test = &faults;
+    buf_pool *pool = test->base.pool;
+    uint8_t slot = tmp_space_slot(test->space);
+    struct tmp_stream stream, other;
+    // Another stream's lost index page: this stream's evicted index page is still read from disk.
+    CN_CHECK(page_stream(test, &stream, TMP_REWINDABLE));
+    page_clean(test);
+    CN_CHECK(buf_pages_detach(pool, slot, (stream.root[0] - 1) * TMP_EXTENT_PAGES, 1));
+    CN_CHECK(page_stream(test, &other, TMP_FORWARD));
+    fault_next(OS_SIM_CALL_WRITE, OS_SIM_FAIL);
+    page_clean(test);
+    tmp_stream_drop(&stream);
+    CN_CHECK(tmp_test_balanced(test, 11));
+    tmp_stream_drop(&other);
+    CN_CHECK(tmp_test_balanced(test, 0));
+    // A failed read of an index page is tried again.
+    CN_CHECK(page_stream(test, &stream, TMP_REWINDABLE));
+    page_clean(test);
+    CN_CHECK(buf_pages_detach(pool, slot, (stream.root[0] - 1) * TMP_EXTENT_PAGES, 1));
+    fault_next(OS_SIM_CALL_READ, OS_SIM_FAIL);
+    tmp_stream_drop(&stream);
+    CN_CHECK(tmp_test_balanced(test, 0));
+    // Height 2: the level-1 page the next extent goes in loses its write under an evicted level-2 page. The drop reads
+    // it from its frame, and the file then makes and reads pages again.
+    CN_CHECK(tmp_stream_create(&test->ctx, TMP_REWINDABLE, &stream) == CN_OK);
+    CN_CHECK(tmp_test_append(&stream, 1, (8ull * TMP_FANOUT + 2) * TMP_PAYLOAD_BYTES, TMP_PAYLOAD_BYTES, fault_bytes) ==
+             CN_OK);
+    CN_CHECK(stream.height == 2);
+    page_clean(test);
+    CN_CHECK(tmp_test_append(&stream, 1, TMP_PAYLOAD_BYTES, TMP_PAYLOAD_BYTES, fault_bytes) == CN_OK);
+    fault_next(OS_SIM_CALL_WRITE, OS_SIM_FAIL);
+    page_clean(test);
+    CN_CHECK(buf_pages_detach(pool, slot, (stream.root[0] - 1) * TMP_EXTENT_PAGES, 1));
+    tmp_stream_drop(&stream);
+    CN_CHECK(tmp_test_balanced(test, 0));
+    CN_CHECK(page_stream(test, &other, TMP_REWINDABLE));
+    CN_CHECK(tmp_stream_seal(&other) == CN_OK && tmp_test_read_all(&other, 1, TMP_EXTENT_BYTES, fault_bytes));
+    tmp_stream_drop(&other);
+    uint64_t first = 0;
+    buf_frame *frame = nullptr;
+    CN_CHECK(tmp_pages_alloc(&test->ctx, 1, &first) == CN_OK);
+    CN_CHECK(buf_new(pool, slot, first, FMT_PAGE_TEMP_DATA, 0, &frame) == CN_OK);
+    if (frame != nullptr) buf_unfix(pool, frame, BUF_EXCLUSIVE);
+    tmp_pages_free(&test->ctx, first, 1);
+    CN_CHECK(tmp_test_balanced(test, 0));
+}
+
+static uint64_t sweep_k;
+static bool sweep_fired;
+
+/* Appends length bytes in extents, a failed call taken again once; each fails alone and changes nothing. */
+static bool sweep_append(struct tmp_test *test, struct tmp_stream *stream, uint64_t length)
+{
+    uint8_t slot = tmp_space_slot(test->space);
+    for (uint64_t end = stream->length + length; stream->length < end;) {
+        if (stream->height > 0) {
+            page_clean(test);
+            if (!buf_pages_detach(test->base.pool, slot, (stream->root[0] - 1) * TMP_EXTENT_PAGES, 1)) return false;
+        }
+        uint64_t before = stream->length;
+        uint32_t piece = (uint32_t)(end - before < TMP_PAYLOAD_BYTES ? end - before : TMP_PAYLOAD_BYTES);
+        cn_status status = tmp_test_append(stream, 1, piece, piece, fault_bytes);
+        if (status != CN_OK && (status != CN_ERR_IO || stream->length != before || stream->status != CN_OK))
+            return false;
+    }
+    return true;
+}
+
+/* The read numbered sweep_k from the start fails once, past a free list with a trunk on disk. Takes, appends,
+ * seals, forward reads with their releases, and drops each fail alone or not at all; every extent comes back. */
+static void sweep_body(void *, uint32_t, int *failed)
+{
+    struct tmp_test *test = &faults;
+    uint8_t slot = tmp_space_slot(test->space);
+    uint64_t extent = 0;
+    for (uint64_t i = 0; i < TMP_RAM_IDS + 10; i++)
+        CN_CHECK(tmp_extent_take(test->space, &test->error, &extent) == CN_OK);
+    for (uint64_t i = 0; i < TMP_RAM_IDS + 10; i++) tmp_extent_give(test->space, i);
+    uint64_t armed = os_sim_calls(OS_SIM_CALL_READ) + sweep_k;
+    os_sim_fail_nth(OS_SIM_CALL_READ, armed, OS_SIM_FAIL, CN_ERR_IO, false);
+    struct tmp_stream stream, other;
+    CN_CHECK(tmp_stream_create(&test->ctx, TMP_FORWARD, &stream) == CN_OK);
+    CN_CHECK(sweep_append(test, &stream, 12ull * TMP_PAYLOAD_BYTES));
+    cn_status sealed = tmp_stream_seal(&stream);
+    CN_CHECK(sealed == CN_OK || (sealed == CN_ERR_IO && tmp_stream_seal(&stream) == CN_OK));
+    struct tmp_reader reader;
+    uint32_t n = 0;
+    CN_CHECK(tmp_reader_open(&stream, &reader) == CN_OK);
+    for (cn_status status = CN_OK; status != CN_EOF;) {
+        page_clean(test);
+        CN_CHECK(buf_pages_detach(test->base.pool, slot, (stream.root[0] - 1) * TMP_EXTENT_PAGES, 1));
+        uint64_t pos = reader.pos;
+        status = tmp_stream_read(&reader, fault_bytes, TMP_PAYLOAD_BYTES, &n);
+        CN_CHECK(status == CN_OK || status == CN_EOF || (status == CN_ERR_IO && n == 0 && reader.pos == pos));
+        CN_CHECK(status != CN_OK || tmp_test_holds(fault_bytes, 1, pos, n));
+    }
+    tmp_reader_close(&reader);
+    CN_CHECK(stream.released == stream.completed && stream.status == CN_OK);
+    tmp_stream_drop(&stream);
+    CN_CHECK(tmp_stream_create(&test->ctx, TMP_REWINDABLE, &other) == CN_OK);
+    CN_CHECK(sweep_append(test, &other, 9ull * TMP_PAYLOAD_BYTES + 1));
+    page_clean(test);
+    CN_CHECK(buf_pages_detach(test->base.pool, slot, (other.root[0] - 1) * TMP_EXTENT_PAGES, 1));
+    tmp_stream_drop(&other);
+    CN_CHECK(tmp_test_balanced(test, 0));
+    sweep_fired = os_sim_calls(OS_SIM_CALL_READ) >= armed;
+}
+
+CN_TEST(f_tmp_error_sweep)
+{
+    sweep_fired = true;
+    for (sweep_k = 1; sweep_fired; sweep_k++) {
+        sweep_fired = false;
+        CN_CHECK(fault_start(0));
+        CN_CHECK(buf_test_run(&faults.base, 1, sweep_body, nullptr));
+        tmp_test_stop(&faults);
+    }
+    CN_CHECK(sweep_k > 20);
+}
+
+CN_TEST(f_tmp_drop_errors)
+{
+    CN_CHECK(fault_start(0));
+    CN_CHECK(buf_test_run(&faults.base, 1, drop_body, nullptr));
+    tmp_test_stop(&faults);
 }
 
 CN_TEST(f_tmp_index_faults)

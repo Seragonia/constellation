@@ -202,11 +202,17 @@ static void detach_body(void *arg, uint32_t, int *failed)
     buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
     stats = buf_test_stats(test);
     CN_CHECK(stats.frames_resident == 1 && stats.frames_dirty == 1);
-    // A run with a write in flight is refused too.
+    // A run with a write or a read in flight is refused too; the waiting detach waits for it and unlinks the run.
     CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK);
     CN_CHECK(!buf_pages_detach(test->pool, run->db.slot, 21, 1));
-    CN_CHECK(buf_clean_step(test->pool, 0) == CN_OK);
-    CN_CHECK(buf_pages_detach(test->pool, run->db.slot, 21, 1));
+    buf_pages_detach_wait(test->pool, run->db.slot, 21, 1);
+    stats = buf_test_stats(test);
+    CN_CHECK(stats.frames_resident == 0 && stats.pages_written == 1);
+    buf_prefetch(test->pool, run->db.slot, &(fmt_pref){21, 0}, 1);
+    CN_CHECK(buf_test_stats(test).frames_resident == 1 && !buf_pages_detach(test->pool, run->db.slot, 0, 64));
+    buf_pages_detach_wait(test->pool, run->db.slot, 0, 64);
+    stats = buf_test_stats(test);
+    CN_CHECK(stats.frames_resident == 0 && stats.pages_read == 1);
     buf_discard_file(test->pool, run->db.slot);
 }
 

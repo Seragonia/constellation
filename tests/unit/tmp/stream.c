@@ -84,6 +84,13 @@ static void forward_body(void *arg, uint32_t, int *failed)
     static uint8_t bytes[TMP_EXTENT_BYTES];
     struct tmp_stream forward, other;
     CN_CHECK(tmp_stream_create(&test->ctx, TMP_FORWARD, &forward) == CN_OK);
+    if (strcmp(buf_test_mode(), "close_after_drop") == 0) {
+        struct tmp_reader late;
+        CN_CHECK(tmp_reader_open(&forward, &late) == CN_OK);
+        tmp_stream_drop(&forward);
+        tmp_reader_close(&late);
+        tmp_test_no_trap();
+    }
     CN_CHECK(tmp_test_append(&forward, 1, 4ull * TMP_PAYLOAD_BYTES + 100, TMP_PAYLOAD_BYTES, bytes) == CN_OK);
     uint64_t freed[3];
     for (uint32_t i = 0; i < 3; i++) freed[i] = stream_extent(&forward, i);
@@ -95,7 +102,10 @@ static void forward_body(void *arg, uint32_t, int *failed)
         CN_CHECK(tmp_stream_read(&reader, bytes, cap, &got) == CN_OK);
         CN_CHECK(got > 0 && tmp_test_holds(bytes, 1, reader.pos - got, got));
     }
-    // Each passed extent left the index before it went back to the free list.
+    // A read frees the extents the reads before it passed; each left the index before it went back to the free list.
+    CN_CHECK(forward.released == 2);
+    uint32_t got = 0;
+    CN_CHECK(tmp_stream_read(&reader, bytes, 1, &got) == CN_OK && got == 1);
     CN_CHECK(forward.released == 3 && tmp_test_balanced(test, 2));
     for (uint32_t i = 0; i < 3; i++) CN_CHECK(stream_extent(&forward, i) == TMP_NONE);
     uint32_t n = 0;
@@ -140,7 +150,7 @@ static void forward_body(void *arg, uint32_t, int *failed)
     CN_CHECK(tmp_test_append(&forward, 1, 600ull * TMP_PAYLOAD_BYTES, TMP_PAYLOAD_BYTES, bytes) == CN_OK);
     CN_CHECK(forward.height == 1 && tmp_test_balanced(test, 602));
     CN_CHECK(tmp_reader_open(&forward, &reader) == CN_OK);
-    while (reader.pos < 509ull * TMP_PAYLOAD_BYTES)
+    while (reader.pos <= 509ull * TMP_PAYLOAD_BYTES)
         CN_CHECK(tmp_stream_read(&reader, bytes, TMP_PAYLOAD_BYTES, &n) == CN_OK && n == TMP_PAYLOAD_BYTES);
     CN_CHECK(forward.released == 509 && tmp_test_balanced(test, 600 - 509 + 1));
     tmp_reader_close(&reader);
@@ -178,6 +188,7 @@ CN_TEST(u_tmp_stream_modes)
     if (strcmp(buf_test_mode(), "") == 0) {
         CN_CHECK(buf_test_child("u_tmp_stream_modes", "read_at") != 0);
         CN_CHECK(buf_test_child("u_tmp_stream_modes", "rewind") != 0);
+        CN_CHECK(buf_test_child("u_tmp_stream_modes", "close_after_drop") != 0);
     }
     CN_CHECK(tmp_test_start(&test, 1, 0) == CN_OK);
     CN_CHECK(buf_test_run(&test.base, 1, forward_body, &test));
@@ -202,6 +213,11 @@ static void edges_body(void *arg, uint32_t, int *failed)
     struct tmp_reader reader;
     uint32_t n = 1;
     tmp_stream_drop(&zeroed);
+    // Temp page ids and stream ids come from one counter.
+    uint64_t id = tmp_space_new_id(test->space);
+    CN_CHECK(tmp_stream_create(&test->ctx, TMP_REWINDABLE, &stream) == CN_OK && stream.id == id + 1);
+    CN_CHECK(tmp_space_new_id(test->space) == id + 2);
+    tmp_stream_drop(&stream);
     // Empty: nothing to read before the seal, the end after it, and no tail slab or extent either way.
     CN_CHECK(tmp_stream_create(&test->ctx, TMP_FORWARD, &stream) == CN_OK);
     CN_CHECK(tmp_stream_append(&stream, (cn_slice){bytes, 0}) == CN_OK);
@@ -260,7 +276,8 @@ static void edges_body(void *arg, uint32_t, int *failed)
     CN_CHECK(tmp_test_append(&stream, 7, 100, 100, bytes) == CN_OK && tmp_stream_seal(&stream) == CN_OK);
     CN_CHECK(tmp_index_get(&stream, 0, &extent) == CN_OK && extent != TMP_NONE);
     uint8_t *disk = test->base.scratch;
-    CN_CHECK(tmp_extent_io(test->space, OS_IO_READ, extent, disk) == CN_OK && tmp_test_holds(disk + 16, 7, 0, 100));
+    CN_CHECK(tmp_extent_io(test->space, nullptr, OS_IO_READ, extent, disk) == CN_OK &&
+             tmp_test_holds(disk + 16, 7, 0, 100));
     for (uint32_t i = 16 + 100; i < TMP_EXTENT_BYTES; i++) CN_CHECK(disk[i] == 0);
     tmp_stream_drop(&stream);
 }

@@ -29,6 +29,12 @@ static cn_status tmp_fail(struct tmp_stream *stream, cn_status status)
     return status;
 }
 
+/* Of the errors that leave the stream as it was, only a full temp space stays. */
+static cn_status tmp_keep(struct tmp_stream *stream, cn_status status)
+{
+    return status == CN_ERR_TEMP_FULL ? tmp_fail(stream, status) : status;
+}
+
 static cn_status tmp_slab_take(struct tmp_stream *stream, mem_slab *slab)
 {
     if (slab->ptr != nullptr) return CN_OK;
@@ -46,7 +52,7 @@ cn_status tmp_stream_create(struct run_ctx *ctx, enum tmp_mode mode, struct tmp_
     CN_ASSERT(ctx->temp != nullptr && mode <= TMP_FORWARD);
     *stream = (struct tmp_stream){.ctx = *ctx,
                                   .cache = {.ordinal = TMP_NONE},
-                                  .id = atomic_fetch_add_explicit(&ctx->temp->next_stream, 1, memory_order_relaxed),
+                                  .id = tmp_space_new_id(ctx->temp),
                                   .tail_extent = TMP_NONE,
                                   .mode = mode};
     return CN_OK;
@@ -60,8 +66,9 @@ static cn_status tmp_tail_write(struct tmp_stream *stream, uint64_t next)
     cur = (base_wcursor){bytes, bytes + 4};
     written = written && base_wr_u32le(&cur, tmp_extent_crc(bytes, stream->id, stream->completed));
     CN_ASSERT(written);
-    CN_TRY(tmp_extent_io(stream->ctx.temp, OS_IO_WRITE, stream->tail_extent, bytes));
-    return tmp_index_add(stream, stream->completed, stream->tail_extent);
+    CN_TRY(
+        tmp_fail(stream, tmp_extent_io(stream->ctx.temp, stream->ctx.error, OS_IO_WRITE, stream->tail_extent, bytes)));
+    return tmp_keep(stream, tmp_index_add(stream, stream->completed, stream->tail_extent));
 }
 
 /* The tail extent is complete: written and indexed, and a new extent becomes the tail unless last. */
@@ -69,11 +76,11 @@ static cn_status tmp_tail_flush(struct tmp_stream *stream, bool last)
 {
     struct tmp_space *space = stream->ctx.temp;
     uint64_t next = TMP_NONE;
-    if (!last) CN_TRY(tmp_fail(stream, tmp_extent_take(space, stream->ctx.error, &next)));
+    if (!last) CN_TRY(tmp_keep(stream, tmp_extent_take(space, stream->ctx.error, &next)));
     cn_status status = tmp_tail_write(stream, next);
     if (status != CN_OK) {
         if (next != TMP_NONE) tmp_extent_give(space, next);
-        return tmp_fail(stream, status);
+        return status;
     }
     stream->completed++;
     stream->tail_extent = next;
@@ -84,14 +91,23 @@ cn_status tmp_stream_append(struct tmp_stream *stream, cn_slice bytes)
 {
     CN_ASSERT(!stream->sealed);
     CN_TRY(stream->status);
+    uint64_t length = stream->length, completed = stream->completed;
     for (uint64_t done = 0; done < bytes.len;) {
         uint64_t in_tail = stream->length - stream->completed * TMP_PAYLOAD_BYTES;
+        cn_status status = CN_OK;
         if (stream->tail_extent == TMP_NONE) {
             CN_TRY(tmp_slab_take(stream, &stream->tail));
-            CN_TRY(tmp_fail(stream, tmp_extent_take(stream->ctx.temp, stream->ctx.error, &stream->tail_extent)));
+            status = tmp_keep(stream, tmp_extent_take(stream->ctx.temp, stream->ctx.error, &stream->tail_extent));
         } else if (in_tail == TMP_PAYLOAD_BYTES) {
-            CN_TRY(tmp_tail_flush(stream, false));
+            status = tmp_tail_flush(stream, false);
             in_tail = 0;
+        }
+        if (status != CN_OK) {
+            // The bytes of this call are taken back while none of their extents is complete; after that, the error
+            // stays.
+            if (stream->completed != completed) return tmp_fail(stream, status);
+            stream->length = length;
+            return status;
         }
         uint64_t chunk = tmp_min(bytes.len - done, TMP_PAYLOAD_BYTES - in_tail);
         memcpy((uint8_t *)stream->tail.ptr + TMP_HEADER_BYTES + in_tail, bytes.ptr + done, chunk);
@@ -124,7 +140,7 @@ static cn_status tmp_window_load(struct tmp_stream *stream, struct tmp_window *w
     if (extent == TMP_NONE)
         return base_error_set(stream->ctx.error, CN_ERR_CORRUPT_TEMP, 0, "temp index entry missing");
     uint8_t *bytes = window->slab.ptr;
-    CN_TRY(tmp_extent_io(stream->ctx.temp, OS_IO_READ, extent, bytes));
+    CN_TRY(tmp_extent_io(stream->ctx.temp, stream->ctx.error, OS_IO_READ, extent, bytes));
     base_cursor cur = {bytes, bytes + TMP_HEADER_BYTES};
     uint32_t crc = 0, zero = 0;
     uint64_t next = 0;
@@ -156,12 +172,13 @@ static cn_status tmp_copy(struct tmp_stream *stream, struct tmp_window *window, 
     return CN_OK;
 }
 
-/* Frees the written extents below ordinal target in order: entry first, then retained, then the extent. */
+/* Frees the written extents below ordinal target in order: entry first, then retained, then the extent. A failure
+ * changes nothing, so a later call tries again. */
 static cn_status tmp_release_to(struct tmp_stream *stream, uint64_t target)
 {
     while (stream->released < tmp_min(target, stream->completed)) {
         uint64_t extent = 0;
-        CN_TRY(tmp_fail(stream, tmp_index_release(stream, stream->released, &extent)));
+        CN_TRY(tmp_index_release(stream, stream->released, &extent));
         stream->released++;
         tmp_extent_give(stream->ctx.temp, extent);
     }
@@ -176,6 +193,8 @@ cn_status tmp_reader_open(struct tmp_stream *stream, struct tmp_reader *reader)
 
 void tmp_reader_close(struct tmp_reader *reader)
 {
+    // A dropped stream is zeroed: its account is gone, so the window slab could not go back.
+    CN_ASSERT(reader->stream == nullptr || reader->stream->ctx.temp != nullptr);
     if (reader->stream != nullptr) tmp_slab_put(reader->stream, &reader->window.slab);
     *reader = (struct tmp_reader){0};
 }
@@ -186,13 +205,14 @@ cn_status tmp_stream_read(struct tmp_reader *reader, uint8_t *dst, uint32_t cap,
     struct tmp_stream *stream = reader->stream;
     CN_ASSERT(reader->pos >= tmp_retained(stream));
     CN_TRY(stream->status);
+    bool ended = stream->sealed && reader->pos == stream->length;
+    // Frees what the earlier reads finished first, so a failure leaves this read undone.
+    if (stream->mode == TMP_FORWARD)
+        CN_TRY(tmp_release_to(stream, ended ? stream->completed : reader->pos / TMP_PAYLOAD_BYTES));
     uint32_t want = (uint32_t)tmp_min(cap, stream->length - reader->pos);
     CN_TRY(tmp_copy(stream, &reader->window, reader->pos, dst, want));
     reader->pos += want;
     *n = want;
-    bool ended = stream->sealed && reader->pos == stream->length;
-    if (stream->mode == TMP_FORWARD)
-        CN_TRY(tmp_release_to(stream, ended ? stream->completed : reader->pos / TMP_PAYLOAD_BYTES));
     return want == 0 && ended ? CN_EOF : CN_OK;
 }
 

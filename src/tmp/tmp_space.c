@@ -39,10 +39,16 @@ cn_status tmp_space_open(mem_runtime *runtime, mem_account account, struct sch *
 void tmp_space_close(struct tmp_space *space)
 {
     if (space == nullptr) return;
-    CN_ASSERT(atomic_load_explicit(&space->trunk_state, memory_order_acquire) == TMP_TRUNK_IDLE);
+    // The completion marks the transfer done before the collector lets go of the request.
+    if (space->trunk_io.owner != nullptr) sch_wait_io(space->sch, &space->trunk_io);
     buf_discard_file(space->pool, space->slot);
     os_mutex_deinit(&space->lock);
     mem_slab_put(space->runtime, space->account, (mem_slab){space});
+}
+
+uint64_t tmp_space_new_id(struct tmp_space *space)
+{
+    return atomic_fetch_add_explicit(&space->next_stream, 1, memory_order_relaxed);
 }
 
 uint8_t tmp_space_slot(const struct tmp_space *space)
@@ -60,7 +66,8 @@ void tmp_space_stats(struct tmp_space *space, struct tmp_stats *out)
     os_mutex_unlock(&space->lock);
 }
 
-cn_status tmp_extent_io(struct tmp_space *space, uint8_t direction, uint64_t extent, uint8_t *bytes)
+cn_status tmp_extent_io(struct tmp_space *space, struct base_error *error, uint8_t direction, uint64_t extent,
+                        uint8_t *bytes)
 {
     os_io req = {.file = space->file,
                  .offset = extent * TMP_EXTENT_BYTES,
@@ -68,9 +75,13 @@ cn_status tmp_extent_io(struct tmp_space *space, uint8_t direction, uint64_t ext
                  .len = TMP_EXTENT_BYTES,
                  .op = direction};
     os_io *batch = &req;
-    CN_TRY(os_io_submit(&batch, 1));
-    sch_wait_io(space->sch, &req);
-    return req.status == CN_ERR_CORRUPT_TRUNCATED ? CN_ERR_CORRUPT_TEMP : req.status;
+    cn_status status = os_io_submit(&batch, 1);
+    if (status == CN_OK) {
+        sch_wait_io(space->sch, &req);
+        status = req.status == CN_ERR_CORRUPT_TRUNCATED ? CN_ERR_CORRUPT_TEMP : req.status;
+    }
+    if (status == CN_OK) return CN_OK;
+    return base_error_set(error, status, 0, direction == OS_IO_READ ? "temp read failed" : "temp write failed");
 }
 
 /* Seeded with the trunk's sequence, unique per spill, so whatever else its place holds fails. */
@@ -113,8 +124,9 @@ static void tmp_trunk_start(struct tmp_space *space, uint8_t direction, uint64_t
     cn_status status = os_io_submit(&batch, 1);
     if (status != CN_OK) {
         space->trunk_io.status = status;
-        tmp_trunk_complete(&space->trunk_io);
         atomic_store_explicit(&space->trunk_io.done, 1, memory_order_release);
+        // The state comes last: a thread that sees it may apply the transfer and start the next one.
+        tmp_trunk_complete(&space->trunk_io);
         // A collector blocked for this transfer would wait for nothing.
         os_io_wake(0);
     }
@@ -148,26 +160,31 @@ static bool tmp_trunk_load(struct tmp_space *space)
     return true;
 }
 
-/* Holding the lock after a trunk transfer completed: applies it. A spill that did not land and a load that does not
- * decode lose their extents until the space closes, which keeps every other extent's owner exact. */
-static void tmp_trunk_finish(struct tmp_space *space)
+/* Holding the lock after a trunk transfer completed: applies it, and returns the error of a load that failed. A spill
+ * that did not land and a trunk with bad bytes lose their extents until the space closes, which keeps every other
+ * extent's owner exact. A failed read keeps the list for the next take. */
+static cn_status tmp_trunk_finish(struct tmp_space *space)
 {
     const os_io *req = &space->trunk_io;
-    bool moved = req->status == CN_OK;
+    cn_status status = req->status;
+    atomic_store_explicit(&space->trunk_state, TMP_TRUNK_IDLE, memory_order_relaxed);
     if (req->op == OS_IO_WRITE) {
-        if (!moved) {
+        if (status != CN_OK) {
             space->disk_head = space->spill_prev_head;
             space->disk_seq = space->spill_prev_seq;
             space->disk_free -= TMP_RAM_IDS;
             tmp_space_count(space, TMP_RAM_IDS);
         }
-    } else if (space->ram_count == 0 && (!moved || !tmp_trunk_load(space))) {
-        // Frees that refilled ram meanwhile leave the trunk on disk for later.
+        return CN_OK;
+    }
+    // Frees that refilled ram meanwhile leave the trunk on disk for later.
+    if (space->ram_count > 0 || (status != CN_OK && status != CN_ERR_CORRUPT_TRUNCATED)) return status;
+    if (status != CN_OK || !tmp_trunk_load(space)) {
         tmp_space_count(space, space->disk_free);
         space->disk_free = 0;
         space->disk_head = TMP_NONE;
     }
-    atomic_store_explicit(&space->trunk_state, TMP_TRUNK_IDLE, memory_order_relaxed);
+    return CN_OK;
 }
 
 cn_status tmp_extent_take(struct tmp_space *space, struct base_error *error, uint64_t *out)
@@ -176,10 +193,12 @@ cn_status tmp_extent_take(struct tmp_space *space, struct base_error *error, uin
     os_mutex_lock(&space->lock);
     for (;;) {
         uint32_t state = atomic_load_explicit(&space->trunk_state, memory_order_acquire);
-        if (state == TMP_TRUNK_DONE) {
-            tmp_trunk_finish(space);
-            continue;
+        cn_status loaded = state == TMP_TRUNK_DONE ? tmp_trunk_finish(space) : CN_OK;
+        if (loaded != CN_OK && space->ram_count == 0) {
+            os_mutex_unlock(&space->lock);
+            return base_error_set(error, loaded, 0, "temp read failed");
         }
+        if (state == TMP_TRUNK_DONE) continue;
         if (space->used >= space->limit) {
             os_mutex_unlock(&space->lock);
             return base_error_set(error, CN_ERR_TEMP_FULL, 0, "temp space limit reached");
@@ -230,7 +249,7 @@ void tmp_extent_give(struct tmp_space *space, uint64_t extent)
     for (;;) {
         uint32_t state = atomic_load_explicit(&space->trunk_state, memory_order_acquire);
         if (state == TMP_TRUNK_DONE) {
-            tmp_trunk_finish(space);
+            (void)tmp_trunk_finish(space);
             continue;
         }
         if (space->ram_count < TMP_RAM_IDS) {
@@ -242,7 +261,8 @@ void tmp_extent_give(struct tmp_space *space, uint64_t extent)
             continue;
         }
         tmp_trunk_spill(space, extent);
-        if (atomic_load_explicit(&space->trunk_state, memory_order_acquire) == TMP_TRUNK_DONE) tmp_trunk_finish(space);
+        if (atomic_load_explicit(&space->trunk_state, memory_order_acquire) == TMP_TRUNK_DONE)
+            (void)tmp_trunk_finish(space);
         break;
     }
     os_mutex_unlock(&space->lock);
@@ -250,16 +270,8 @@ void tmp_extent_give(struct tmp_space *space, uint64_t extent)
 
 void tmp_page_extent_free(struct tmp_space *space, uint64_t extent)
 {
-    uint64_t first = extent * TMP_EXTENT_PAGES;
-    while (!buf_pages_detach(space->pool, space->slot, first, TMP_EXTENT_PAGES)) {
-        // A cleaner holds or writes one of the pages; buf_new waits for it and replaces the frame, which is then
-        // dropped. A stale write landing later would damage whatever reuses the extent.
-        for (uint32_t i = 0; i < TMP_EXTENT_PAGES; i++) {
-            buf_frame *frame = nullptr;
-            if (buf_new(space->pool, space->slot, first + i, FMT_PAGE_TEMP_DATA, 0, &frame) != CN_OK) return;
-            buf_unfix(space->pool, frame, BUF_EXCLUSIVE);
-        }
-    }
+    // A write still in flight would land on whatever reuses the extent.
+    buf_pages_detach_wait(space->pool, space->slot, extent * TMP_EXTENT_PAGES, TMP_EXTENT_PAGES);
     tmp_extent_give(space, extent);
 }
 

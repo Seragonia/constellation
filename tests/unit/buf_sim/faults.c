@@ -104,8 +104,8 @@ static void write_fail_body(void *arg, uint32_t, int *failed)
     CN_CHECK(buf_data(frame)[BUF_TEST_FILL_AT] == 5);
     buf_unfix(test->pool, frame, BUF_SHARED);
 
-    // A temp file's failed write loses that page: its fixes, the file's misses and its new pages get the write's
-    // status until the statement drops the page; then the file writes and reads again.
+    // A temp file's failed write loses that page: its fixes and the file's new pages get the write's status until the
+    // statement drops the page; then the file writes again. The file's other pages are still read.
     CN_CHECK(buf_test_new(test, &run->temp, 4, 4, &frame) == CN_OK);
     buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
     CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK && buf_clean_step(test->pool, 0) == CN_OK);
@@ -117,11 +117,21 @@ static void write_fail_body(void *arg, uint32_t, int *failed)
     CN_CHECK(buf_test_fix(test, &run->temp, 1, 0, BUF_SHARED, &frame) == CN_ERR_DISK_FULL && frame == nullptr);
     CN_CHECK(!buf_test_evicts(test->pool, run->temp.slot, 1));
     CN_CHECK(buf_test_new(test, &run->temp, 2, 2, &frame) == CN_ERR_DISK_FULL);
+    uint64_t reads = os_sim_calls(OS_SIM_CALL_READ);
     buf_prefetch(test->pool, run->temp.slot, &(fmt_pref){4, 0}, 1);
-    CN_CHECK(buf_test_fix(test, &run->temp, 4, 0, BUF_SHARED, &frame) == CN_ERR_DISK_FULL);
-    CN_CHECK(buf_pages_detach(test->pool, run->temp.slot, 1, 1));
+    CN_CHECK(os_sim_calls(OS_SIM_CALL_READ) == reads + 1);
     CN_CHECK(buf_test_fix(test, &run->temp, 4, 0, BUF_SHARED, &frame) == CN_OK);
-    buf_unfix(test->pool, frame, BUF_SHARED);
+    if (frame != nullptr) buf_unfix(test->pool, frame, BUF_SHARED);
+    CN_CHECK(buf_test_stats(test).pages_read == 1);
+    CN_CHECK(buf_pages_detach(test->pool, run->temp.slot, 4, 1));
+    CN_CHECK(buf_test_fix(test, &run->temp, 4, 0, BUF_SHARED, &frame) == CN_OK);
+    if (frame != nullptr) buf_unfix(test->pool, frame, BUF_SHARED);
+    // The owner reads the lost page from its frame before it drops it.
+    CN_CHECK(!buf_fix_lost(test->pool, run->temp.slot, 4, &frame) && frame == nullptr);
+    CN_CHECK(buf_fix_lost(test->pool, run->temp.slot, 1, &frame) && buf_data(frame)[BUF_TEST_FILL_AT] == 1);
+    CN_CHECK(!buf_pages_detach(test->pool, run->temp.slot, 1, 1));
+    if (frame != nullptr) buf_unfix(test->pool, frame, BUF_PIN);
+    CN_CHECK(buf_pages_detach(test->pool, run->temp.slot, 1, 1));
     CN_CHECK(buf_test_new(test, &run->temp, 2, 2, &frame) == CN_OK);
     buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
     CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK && buf_clean_step(test->pool, 0) == CN_OK);
@@ -200,7 +210,8 @@ static void disk_full_body(void *arg, uint32_t, int *failed)
     atomic_fetch_sub_explicit(&frame->pins, 1, memory_order_relaxed);
     os_sim_disk_limit(UINT64_MAX);
     CN_CHECK(buf_clean_step(pool, 0) == CN_OK && buf_pages_detach(pool, run->temp.slot, 1, id));
-    // A lost page evicted for the database keeps the file failing until the statement discards it.
+    // A lost page evicted for the database keeps the file's misses and new pages failing until it is discarded.
+    CN_CHECK(buf_test_fix(test, &run->temp, 1, 0, BUF_SHARED, &frame) == CN_ERR_DISK_FULL);
     CN_CHECK(buf_test_new(test, &run->temp, 1, 1, &frame) == CN_ERR_DISK_FULL);
     buf_discard_file(pool, run->temp.slot);
 }
@@ -214,6 +225,10 @@ static void disk_full_again_body(void *arg, uint32_t, int *failed)
     buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
     CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK && buf_clean_step(test->pool, 0) == CN_OK);
     CN_CHECK(buf_test_disk_fill(test, &run->temp, 1) == 1);
+    // The slot of the discarded file reads its new file's pages.
+    CN_CHECK(buf_pages_detach(test->pool, run->temp.slot, 1, 1));
+    CN_CHECK(buf_test_fix(test, &run->temp, 1, 0, BUF_SHARED, &frame) == CN_OK);
+    if (frame != nullptr) buf_unfix(test->pool, frame, BUF_SHARED);
     buf_discard_file(test->pool, run->temp.slot);
     buf_discard_file(test->pool, run->db.slot);
 }

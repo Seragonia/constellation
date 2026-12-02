@@ -175,6 +175,7 @@ cn_status buf_file_attach(buf_pool *pool, os_file *file, bool temp, uint32_t db_
         atomic_store_explicit(&slot->epoch, 0, memory_order_relaxed);
         atomic_store_explicit(&slot->halted, CN_OK, memory_order_relaxed);
         atomic_store_explicit(&slot->lost, 0, memory_order_relaxed);
+        atomic_store_explicit(&slot->lost_gone, 0, memory_order_relaxed);
         atomic_store_explicit(&slot->kind, temp ? BUF_FILE_TEMP : BUF_FILE_DB, memory_order_release);
         *out = i;
         status = CN_OK;
@@ -364,7 +365,12 @@ static bool buf_evictable(const buf_frame *frame, uint32_t state, uint32_t keep)
 static bool buf_evict_held(buf_pool *pool, uint32_t bucket, buf_frame *frame, bool take_lost)
 {
     uint32_t keep = BUF_DIRTY | BUF_IO | (take_lost ? 0 : BUF_LOST);
-    bool evicted = buf_evictable(frame, atomic_load_explicit(&frame->state, memory_order_acquire), keep);
+    uint32_t state = atomic_load_explicit(&frame->state, memory_order_acquire);
+    bool evicted = buf_evictable(frame, state, keep);
+    // Set before the unlink, under the same stripe, so no miss of the page finds it gone and reads the disk.
+    if (evicted && (state & BUF_LOST) != 0)
+        atomic_store_explicit(&pool->slots[atomic_load_explicit(&frame->file, memory_order_relaxed)].lost_gone, 1,
+                              memory_order_release);
     if (evicted) buf_unlink(pool, bucket, frame);
     os_mutex_unlock(buf_stripe(pool, bucket));
     if (!evicted) {

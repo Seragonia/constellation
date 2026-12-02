@@ -60,19 +60,24 @@ struct tmp_reader {
 void tmp_space_close(struct tmp_space *space);
 /* The pool slot of the temp file, where temp pages are fixed. */
 uint8_t tmp_space_slot(const struct tmp_space *space);
+/* A fresh id from the counter of stream ids, for the tree id of temp pages. */
+uint64_t tmp_space_new_id(struct tmp_space *space);
 void tmp_space_stats(struct tmp_space *space, struct tmp_stats *out);
 
 /* Errors of every stream call: CN_ERR_TEMP_FULL, CN_ERR_CORRUPT_TEMP, the I/O errors, CN_ERR_NO_FRAME, and slab errors
- * of mem_slab_get. Once a write failed, every later call returns that error. Release with tmp_stream_drop. */
+ * of mem_slab_get; ctx->error holds the message. Once an extent write failed or the space was full, every later call
+ * returns that error. Any other failed append or seal leaves the stream as it was, unless the append completed an
+ * extent first; a failed read moves nothing. Release with tmp_stream_drop, which never writes ctx->error. */
 [[nodiscard]] cn_status tmp_stream_create(struct run_ctx *ctx, enum tmp_mode mode, struct tmp_stream *stream);
 /* Buffered in one slab of the stream's account from the first byte to the seal. */
 [[nodiscard]] cn_status tmp_stream_append(struct tmp_stream *stream, cn_slice bytes);
 [[nodiscard]] cn_status tmp_stream_seal(struct tmp_stream *stream);
 /* The reader starts at the oldest readable byte and holds one slab until tmp_reader_close. */
 [[nodiscard]] cn_status tmp_reader_open(struct tmp_stream *stream, struct tmp_reader *reader);
+/* Before the stream's drop: closing a reader of a dropped stream traps. */
 void tmp_reader_close(struct tmp_reader *reader);
-/* Reads min(cap, bytes left); CN_EOF with *n 0 only at the end of a sealed stream. In TMP_FORWARD mode it frees each
- * extent it has passed. */
+/* Reads min(cap, bytes left); CN_EOF with *n 0 only at the end of a sealed stream. In TMP_FORWARD mode it first frees
+ * the extents the reads before it passed, and at the end all. */
 [[nodiscard]] cn_status tmp_stream_read(struct tmp_reader *reader, uint8_t *dst, uint32_t cap, uint32_t *n);
 /* Reads min(cap, length - offset) for an offset in [retained, length]; the first call that reaches the disk takes one
  * slab, held until the drop. */
@@ -84,8 +89,9 @@ void tmp_stream_release_below(struct tmp_stream *stream, uint64_t offset);
 /* Frees every extent it still owns and its slabs, once its readers are closed; safe on a zeroed stream. */
 void tmp_stream_drop(struct tmp_stream *stream);
 
-/* n is 1 to TMP_EXTENT_PAGES: pages [first, first + n) of one extent of the temp file, for buf_new at
- * tmp_space_slot. tmp_pages_free takes back the same first and n, with none of them fixed. */
+/* Takes and frees a whole extent of TMP_EXTENT_PAGES pages; n, 1 to TMP_EXTENT_PAGES, is the pages the caller will use
+ * from first, for buf_new at tmp_space_slot. tmp_pages_free takes back the same first and n, with none of them fixed
+ * and holding no latch. */
 [[nodiscard]] cn_status tmp_pages_alloc(struct run_ctx *ctx, uint32_t n, uint64_t *first);
 void tmp_pages_free(struct run_ctx *ctx, uint64_t first, uint32_t n);
 

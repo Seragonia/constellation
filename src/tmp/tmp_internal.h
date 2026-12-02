@@ -58,7 +58,8 @@ void tmp_extent_give(struct tmp_space *space, uint64_t extent);
 /* Drops the pool's frames of the extent's pages, then frees it. */
 void tmp_page_extent_free(struct tmp_space *space, uint64_t extent);
 /* One whole extent between bytes, a slab, and the file; a read past the end is CN_ERR_CORRUPT_TEMP. */
-[[nodiscard]] cn_status tmp_extent_io(struct tmp_space *space, uint8_t direction, uint64_t extent, uint8_t *bytes);
+[[nodiscard]] cn_status tmp_extent_io(struct tmp_space *space, struct base_error *error, uint8_t direction,
+                                      uint64_t extent, uint8_t *bytes);
 
 /* The extent the index holds for a stream's ordinal, TMP_NONE when it holds none. */
 [[nodiscard]] cn_status tmp_index_get(struct tmp_stream *stream, uint64_t ordinal, uint64_t *extent);
