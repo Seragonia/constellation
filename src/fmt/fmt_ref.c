@@ -16,10 +16,27 @@ bool fmt_pref_decode(base_cursor *input, fmt_pref *out)
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);
 }
 
+enum : uint64_t {
+    LOB_PAGE_BYTES = FMT_PAGE_SIZE - FMT_PAGE_HDR_BYTES,
+    LOB_FANOUT = (FMT_PAGE_SIZE - FMT_PAGE_HDR_BYTES) / (2 * sizeof(uint64_t)),
+};
+
+/* depth is the one the writer reaches for len bytes: 0 while one data page holds them, one more per index level. The
+ * content is a value of a known tag, never a large-value reference itself. */
+static bool lob_valid(const struct fmt_lob *lob)
+{
+    uint64_t reach = LOB_PAGE_BYTES;
+    uint32_t depth = 0;
+    for (; lob->len > reach; depth++)
+        if (ckd_mul(&reach, reach, (uint64_t)LOB_FANOUT)) reach = UINT64_MAX;
+    return lob->depth == depth && (fmt_value_head_layout(lob->inner_tag) & FMT_HEAD_KNOWN) &&
+           lob->inner_tag != FMT_TAG_LOB_REF;
+}
+
 bool fmt_lob_encode(const struct fmt_lob *lob, base_wcursor *out)
 {
     base_wcursor cur = *out;
-    bool ok = lob->depth <= FMT_LOB_DEPTH_MAX && fmt_pref_encode(&lob->root, &cur) && base_wr_u64le(&cur, lob->len) &&
+    bool ok = lob_valid(lob) && fmt_pref_encode(&lob->root, &cur) && base_wr_u64le(&cur, lob->len) &&
               base_wr_u8(&cur, lob->depth) && base_wr_u8(&cur, lob->inner_tag) && fmt_wr_zeros(&cur, sizeof lob->pad);
     return fmt_wr_commit(out, cur, ok);
 }
@@ -29,8 +46,7 @@ bool fmt_lob_decode(base_cursor *input, struct fmt_lob *out)
     *out = (struct fmt_lob){0};
     base_cursor cur = *input;
     bool ok = fmt_pref_decode(&cur, &out->root) && base_rd_u64le(&cur, &out->len) && base_rd_u8(&cur, &out->depth) &&
-              base_rd_u8(&cur, &out->inner_tag) && fmt_rd_skip(&cur, sizeof out->pad) &&
-              out->depth <= FMT_LOB_DEPTH_MAX;
+              base_rd_u8(&cur, &out->inner_tag) && fmt_rd_skip(&cur, sizeof out->pad) && lob_valid(out);
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);
 }
 

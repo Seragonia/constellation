@@ -133,6 +133,18 @@ static void break_pin(struct fmt_root *root)
 {
     root->pins[0].delta.root.page_id = FILE_PAGES;
 }
+static void break_meta_in_slots(struct fmt_root *root)
+{
+    root->meta.root.page_id = 5;
+}
+static void break_sm_root_in_log(struct fmt_root *root)
+{
+    root->sm_root.page_id = LOG_START;
+}
+static void break_pin_in_log(struct fmt_root *root)
+{
+    root->pins[0].meta.root.page_id = LOG_START + LOG_BLOCKS - 1;
+}
 static void break_major(struct fmt_root *root)
 {
     root->prologue.format_major = 1;
@@ -155,13 +167,23 @@ CN_TEST(u_fmt_root_rules)
     static const struct {
         void (*apply)(struct fmt_root *root);
         cn_status code;
-    } cases[] = {{break_flags, CN_ERR_CORRUPT_ROOT},      {break_log_start, CN_ERR_CORRUPT_ROOT},
-                 {break_log_small, CN_ERR_CORRUPT_ROOT},  {break_log_large, CN_ERR_CORRUPT_ROOT},
-                 {break_log_run, CN_ERR_CORRUPT_ROOT},    {break_sm_low, CN_ERR_CORRUPT_ROOT},
-                 {break_sm_high, CN_ERR_CORRUPT_ROOT},    {break_pins, CN_ERR_CORRUPT_ROOT},
-                 {break_meta, CN_ERR_CORRUPT_ROOT},       {break_sm_root, CN_ERR_CORRUPT_ROOT},
-                 {break_pin, CN_ERR_CORRUPT_ROOT},        {break_major, CN_ERR_FORMAT_VERSION},
-                 {break_incompat, CN_ERR_FORMAT_VERSION}, {break_page_size, CN_ERR_FORMAT_FEATURE},
+    } cases[] = {{break_flags, CN_ERR_CORRUPT_ROOT},
+                 {break_log_start, CN_ERR_CORRUPT_ROOT},
+                 {break_log_small, CN_ERR_CORRUPT_ROOT},
+                 {break_log_large, CN_ERR_CORRUPT_ROOT},
+                 {break_log_run, CN_ERR_CORRUPT_ROOT},
+                 {break_sm_low, CN_ERR_CORRUPT_ROOT},
+                 {break_sm_high, CN_ERR_CORRUPT_ROOT},
+                 {break_pins, CN_ERR_CORRUPT_ROOT},
+                 {break_meta, CN_ERR_CORRUPT_ROOT},
+                 {break_sm_root, CN_ERR_CORRUPT_ROOT},
+                 {break_pin, CN_ERR_CORRUPT_ROOT},
+                 {break_meta_in_slots, CN_ERR_CORRUPT_ROOT},
+                 {break_sm_root_in_log, CN_ERR_CORRUPT_ROOT},
+                 {break_pin_in_log, CN_ERR_CORRUPT_ROOT},
+                 {break_major, CN_ERR_FORMAT_VERSION},
+                 {break_incompat, CN_ERR_FORMAT_VERSION},
+                 {break_page_size, CN_ERR_FORMAT_FEATURE},
                  {break_magic, CN_ERR_CORRUPT_ROOT}};
     static struct fmt_root root;
     static struct fmt_root back;
@@ -228,6 +250,23 @@ CN_TEST(u_fmt_root_bootstrap)
         CN_CHECK(slot_b.generation == 4);
     }
 
+    // Two valid slots of one file agree on db_id; a slot of another database beside them is refused.
+    root_sample(&root);
+    fmt_root_encode(&root, file_head + FMT_SLOT_A_OFFSET);
+    root.prologue.db_id[0] ^= 1;
+    fmt_root_encode(&root, file_head + FMT_SLOT_B_OFFSET);
+    CN_CHECK(decode(file_head + FMT_SLOT_A_OFFSET, FMT_ROOT_BYTES, &slot_a, &err) == CN_OK);
+    CN_CHECK(decode(file_head + FMT_SLOT_B_OFFSET, FMT_ROOT_BYTES, &slot_b, &err) == CN_OK);
+    CN_CHECK(fmt_prologues_agree(&slot_a.prologue, &slot_a.prologue));
+    CN_CHECK(!fmt_prologues_agree(&slot_a.prologue, &slot_b.prologue));
+    // page_size and format_major too: this build reads one of each, so such a pair is compared as decoded structs.
+    struct fmt_prologue other = slot_a.prologue;
+    other.page_size = 16384;
+    CN_CHECK(!fmt_prologues_agree(&slot_a.prologue, &other));
+    other = slot_a.prologue;
+    other.format_major = 1;
+    CN_CHECK(!fmt_prologues_agree(&other, &slot_a.prologue));
+
     // A prologue with another page size is refused on its own.
     root_sample(&root);
     root.prologue.page_size = 16384;
@@ -245,14 +284,24 @@ CN_TEST(u_fmt_version_refuse)
     memset(file_head, 0, sizeof file_head);
     root_sample(&root);
     fmt_root_encode(&root, file_head + FMT_SLOT_B_OFFSET);
-    root.prologue.format_major += 1;
-    root.generation += 1;
-    fmt_root_encode(&root, file_head + FMT_SLOT_A_OFFSET);
-    uint32_t image_crc = base_crc32c(0, file_head, sizeof file_head);
-    CN_CHECK(decode(file_head + FMT_SLOT_A_OFFSET, FMT_ROOT_BYTES, &back, &err) == CN_ERR_FORMAT_VERSION);
-    struct fmt_prologue prologue;
-    CN_CHECK(fmt_prologue_check((base_cursor){file_head, file_head + FMT_ROOT_BYTES}, &prologue) ==
-             CN_ERR_FORMAT_VERSION);
-    CN_CHECK(decode(file_head + FMT_SLOT_B_OFFSET, FMT_ROOT_BYTES, &back, &err) == CN_OK);
-    CN_CHECK(base_crc32c(0, file_head, sizeof file_head) == image_crc);
+    // A newer format may lay out its body differently: its prologue alone refuses it, before any body rule.
+    static const struct {
+        uint32_t major_step;
+        uint32_t incompat;
+    } newer[] = {{1, 0}, {0, 1u << 31}};
+    for (uint32_t i = 0; i < sizeof newer / sizeof newer[0]; i++) {
+        root_sample(&root);
+        root.prologue.format_major += newer[i].major_step;
+        root.prologue.feature_incompat = newer[i].incompat;
+        root.generation += 1;
+        fmt_root_encode(&root, file_head + FMT_SLOT_A_OFFSET);
+        memset(file_head + FMT_SLOT_A_OFFSET + FMT_PROLOGUE_BYTES, 0xEE, FMT_ROOT_BYTES - FMT_PROLOGUE_BYTES);
+        CN_CHECK(decode(file_head + FMT_SLOT_A_OFFSET, FMT_ROOT_BYTES, &back, &err) == CN_ERR_FORMAT_VERSION);
+        CN_CHECK(err.code == CN_ERR_FORMAT_VERSION && strstr(err.message, "format_major") != nullptr);
+        CN_CHECK(back.generation == 0 && back.prologue.magic == 0);
+        struct fmt_prologue prologue;
+        CN_CHECK(fmt_prologue_check((base_cursor){file_head, file_head + FMT_PROLOGUE_BYTES}, &prologue) ==
+                 CN_ERR_FORMAT_VERSION);
+    }
+    CN_CHECK(decode(file_head + FMT_SLOT_B_OFFSET, FMT_ROOT_BYTES, &back, &err) == CN_OK && back.generation == 5);
 }

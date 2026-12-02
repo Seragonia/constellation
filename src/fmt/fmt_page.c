@@ -27,7 +27,8 @@ bool fmt_page_hdr_encode(const struct fmt_page_hdr *hdr, base_wcursor *out)
     return fmt_wr_commit(out, cur, ok);
 }
 
-cn_status fmt_page_check(const uint8_t *page, uint32_t page_size, uint32_t db_seed, struct fmt_page_hdr *out)
+cn_status fmt_page_check(const uint8_t *page, uint32_t page_size, uint32_t db_seed, struct fmt_page_hdr *out,
+                         struct base_error *err)
 {
     *out = (struct fmt_page_hdr){0};
     CN_ASSERT(page_size > FMT_PAGE_HDR_BYTES);
@@ -38,9 +39,12 @@ cn_status fmt_page_check(const uint8_t *page, uint32_t page_size, uint32_t db_se
               base_rd_u64le(&cur, &hdr.write_gen) && base_rd_u32le(&cur, &hdr.tree_id) &&
               base_rd_u16le(&cur, &hdr.n_entries) && base_rd_u16le(&cur, &hdr.free_off);
     CN_ASSERT(ok);
-    if (hdr.crc != fmt_block_crc(page, page_size, db_seed) || !page_type_known(hdr.page_type) ||
-        hdr.free_off > page_size)
-        return CN_ERR_CORRUPT_PAGE;
+    if (hdr.crc != fmt_block_crc(page, page_size, db_seed))
+        return base_error_set(err, CN_ERR_CORRUPT_PAGE, 0, "page: checksum");
+    if (!page_type_known(hdr.page_type)) return base_error_set(err, CN_ERR_CORRUPT_PAGE, 0, "page: reserved page_type");
+    // free_off is the offset of the unused gap, so it lies between the header end and the page end.
+    if (hdr.free_off < FMT_PAGE_HDR_BYTES || hdr.free_off > page_size)
+        return base_error_set(err, CN_ERR_CORRUPT_PAGE, 0, "page: free_off outside the page body");
     *out = hdr;
     return CN_OK;
 }

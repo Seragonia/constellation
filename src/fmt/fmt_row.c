@@ -16,11 +16,20 @@ bool fmt_node_row_decode(base_cursor *input, struct fmt_node_row *out)
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);
 }
 
+enum : uint8_t {
+    GRAPHS_FLAGS_KNOWN = FMT_GRAPHS_EXPLICIT | FMT_GRAPHS_DROPPED,
+    STATUS_FLAGS_KNOWN = FMT_STATUS_OUTCOME_ONLY,
+};
+
+/* Pages one SM_LEAF bitmap covers; leaf m covers pages m x SM_LEAF_PAGES onward. */
+enum : uint64_t { SM_LEAF_PAGES = (uint64_t)(FMT_PAGE_SIZE - FMT_SM_LEAF_BITMAP_OFFSET) * 8 };
+
 /* Registry order: flags before generation. */
 bool fmt_graphs_row_encode(const struct fmt_graphs_row *row, base_wcursor *out)
 {
     base_wcursor cur = *out;
-    bool ok = base_wr_u8(&cur, row->flags) && base_wr_u64le(&cur, row->generation);
+    bool ok =
+        (row->flags & ~GRAPHS_FLAGS_KNOWN) == 0 && base_wr_u8(&cur, row->flags) && base_wr_u64le(&cur, row->generation);
     return fmt_wr_commit(out, cur, ok);
 }
 
@@ -28,14 +37,16 @@ bool fmt_graphs_row_decode(base_cursor *input, struct fmt_graphs_row *out)
 {
     *out = (struct fmt_graphs_row){0};
     base_cursor cur = *input;
-    bool ok = base_rd_u8(&cur, &out->flags) && base_rd_u64le(&cur, &out->generation);
+    bool ok = base_rd_u8(&cur, &out->flags) && (out->flags & ~GRAPHS_FLAGS_KNOWN) == 0 &&
+              base_rd_u64le(&cur, &out->generation);
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);
 }
 
 bool fmt_status_row_encode(const struct fmt_status_row *row, base_wcursor *out)
 {
     base_wcursor cur = *out;
-    bool ok = base_wr_u64le(&cur, row->csn) && base_wr_u64le(&cur, row->nonce) && base_wr_u8(&cur, row->flags);
+    bool ok = (row->flags & ~STATUS_FLAGS_KNOWN) == 0 && base_wr_u64le(&cur, row->csn) &&
+              base_wr_u64le(&cur, row->nonce) && base_wr_u8(&cur, row->flags);
     return fmt_wr_commit(out, cur, ok);
 }
 
@@ -43,8 +54,15 @@ bool fmt_status_row_decode(base_cursor *input, struct fmt_status_row *out)
 {
     *out = (struct fmt_status_row){0};
     base_cursor cur = *input;
-    bool ok = base_rd_u64le(&cur, &out->csn) && base_rd_u64le(&cur, &out->nonce) && base_rd_u8(&cur, &out->flags);
+    bool ok = base_rd_u64le(&cur, &out->csn) && base_rd_u64le(&cur, &out->nonce) && base_rd_u8(&cur, &out->flags) &&
+              (out->flags & ~STATUS_FLAGS_KNOWN) == 0;
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);
+}
+
+/* A freed run holds at least one page and lies inside one SM_LEAF. */
+static bool run_valid(uint64_t start_page, uint64_t n_pages)
+{
+    return n_pages >= 1 && n_pages <= SM_LEAF_PAGES - start_page % SM_LEAF_PAGES;
 }
 
 bool fmt_freed_row_encode(const struct fmt_freed_row *row, base_wcursor *out)
@@ -52,7 +70,8 @@ bool fmt_freed_row_encode(const struct fmt_freed_row *row, base_wcursor *out)
     base_wcursor cur = *out;
     bool ok = base_wr_u8(&cur, row->kind);
     if (row->kind == FMT_FREED_RUN)
-        ok = ok && base_wr_u64le(&cur, row->start_page) && base_wr_u64le(&cur, row->n_pages);
+        ok = ok && run_valid(row->start_page, row->n_pages) && base_wr_u64le(&cur, row->start_page) &&
+             base_wr_u64le(&cur, row->n_pages);
     else
         ok = ok && row->kind == FMT_FREED_LOB && fmt_lob_encode(&row->lob, &cur);
     return fmt_wr_commit(out, cur, ok);
@@ -64,7 +83,8 @@ bool fmt_freed_row_decode(base_cursor *input, struct fmt_freed_row *out)
     base_cursor cur = *input;
     bool ok = base_rd_u8(&cur, &out->kind);
     if (out->kind == FMT_FREED_RUN)
-        ok = ok && base_rd_u64le(&cur, &out->start_page) && base_rd_u64le(&cur, &out->n_pages);
+        ok = ok && base_rd_u64le(&cur, &out->start_page) && base_rd_u64le(&cur, &out->n_pages) &&
+             run_valid(out->start_page, out->n_pages);
     else
         ok = ok && out->kind == FMT_FREED_LOB && fmt_lob_decode(&cur, &out->lob);
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);

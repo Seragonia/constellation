@@ -32,6 +32,7 @@ enum : uint32_t {
     FMT_KEY_DISAMB_BYTES = 4,
     FMT_VERSION_SUFFIX_BYTES = 12,
     FMT_INNER_KEY_MAX = 524,
+    FMT_LEAF_KEY_MAX = 524,
     FMT_INNER_SUMMARY_MAX = 40,
     FMT_INNER_CELL_MAX = 592,
     FMT_INLINE_VALUE_MAX = 1000,
@@ -46,6 +47,7 @@ enum : uint32_t {
     FMT_TXN_BEGIN_BYTES = 17,
     FMT_SEQ_RECORD_BYTES = 19,
     FMT_TXN_COMMIT_BYTES = 29,
+    FMT_BATCH_PAYLOAD_MAX = 1038320,
     FMT_SM_LEAF_HDR_BYTES = 32,
     FMT_SUMMARY_NONE_BYTES = 1,
     FMT_SUMMARY_INT_BYTES = 19,
@@ -502,26 +504,31 @@ struct fmt_hash_state {
 
 /* Pure functions. Any thread. Every pointer is borrowed for the call. */
 [[nodiscard]] cn_status fmt_prologue_check(base_cursor input, struct fmt_prologue *out);
+/* Two valid prologues of one file must agree on db_id, page_size and format_major. */
+bool fmt_prologues_agree(const struct fmt_prologue *slot_a, const struct fmt_prologue *slot_b);
 /* input holds one slot; checks both CRCs, version, features and that references lie inside file_size. */
 [[nodiscard]] cn_status fmt_root_decode(base_cursor input, uint64_t file_size, struct fmt_root *out,
                                         struct base_error *err);
 void fmt_root_encode(const struct fmt_root *root, uint8_t rec[FMT_ROOT_BYTES]);
+/* Decode errors name the failed rule in err (may be nullptr); the caller sets its position to the page id or block. */
 [[nodiscard]] cn_status fmt_page_check(const uint8_t *page, uint32_t page_size, uint32_t db_seed,
-                                       struct fmt_page_hdr *out);
+                                       struct fmt_page_hdr *out, struct base_error *err);
 /* Writes the crc last. */
 void fmt_page_seal(uint8_t *page, uint32_t page_size, uint32_t db_seed);
 [[nodiscard]] cn_status fmt_log_block_check(const uint8_t *block, uint32_t page_size, uint32_t seed,
-                                            struct fmt_log_hdr *out);
+                                            struct fmt_log_hdr *out, struct base_error *err);
 void fmt_log_block_seal(uint8_t *block, uint32_t page_size, uint32_t seed);
-/* Traps on overflow. */
+/* 0 for a record no batch can hold: an unknown type, a key outside 2 to 512 bytes or a value above
+ * FMT_BATCH_PAYLOAD_MAX. */
 uint64_t fmt_log_record_size(uint8_t type, uint64_t key_len, uint64_t val_len);
 uint32_t fmt_batch_blocks_max(uint32_t log_blocks);
 uint64_t fmt_batch_payload_max(uint32_t page_size, uint32_t log_blocks);
 /* n_rows is the block's n from the page directory. out borrows value bytes from the page under input; only its first
- * n_rows rows are set. CN_ERR_CORRUPT_PAGE on any broken rule. */
+ * n_rows rows are set. CN_ERR_CORRUPT_PAGE on any broken rule, including bytes the encoder would not write. */
 [[nodiscard]] cn_status fmt_packed_block_decode(base_cursor input, uint32_t n_rows, uint8_t arity, uint8_t key_cols,
-                                                bool has_value, struct fmt_block *out);
-/* Picks the smallest encoding that decodes back bit for bit. CN_ERR_INTERNAL on an invalid block or a short dst. */
+                                                bool has_value, struct fmt_block *out, struct base_error *err);
+/* Writes each column and the value vector in its smallest encoding, the lower number on a tie. CN_ERR_INTERNAL on an
+ * invalid block or value, a value no encoding holds, or a short dst. */
 [[nodiscard]] cn_status fmt_packed_block_encode(const struct fmt_block *block, uint8_t *dst, uint32_t cap,
                                                 uint32_t *len);
 /* Writes the class byte, then for NEGATIVE and POSITIVE the base-100 exponent; the other classes take no digits. */

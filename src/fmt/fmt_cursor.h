@@ -71,6 +71,8 @@ enum : uint16_t {
     FMT_HEAD_BYTE_LEN = 0x400
 };
 uint16_t fmt_value_head_layout(uint8_t tag);
+/* body is a whole value encoding after its tag: a valid head, then exactly the bytes it implies where fmt can tell. */
+bool fmt_value_body_valid(uint8_t tag, cn_slice body);
 
 /* Pages and log blocks share one checksum: CRC32C of every byte after the stored crc. */
 static inline uint32_t fmt_block_crc(const uint8_t *block, uint32_t size, uint32_t seed)

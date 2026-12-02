@@ -24,6 +24,12 @@ cn_status fmt_prologue_check(base_cursor input, struct fmt_prologue *out)
     return CN_OK;
 }
 
+bool fmt_prologues_agree(const struct fmt_prologue *slot_a, const struct fmt_prologue *slot_b)
+{
+    return memcmp(slot_a->db_id, slot_b->db_id, sizeof slot_a->db_id) == 0 && slot_a->page_size == slot_b->page_size &&
+           slot_a->format_major == slot_b->format_major;
+}
+
 static cn_status root_refuse(struct fmt_root *out, struct base_error *err, cn_status code, const char *rule)
 {
     *out = (struct fmt_root){0};
@@ -64,13 +70,19 @@ static bool root_body_decode(base_cursor *body, struct fmt_root *root)
            fmt_rd_zeros(body, FMT_ROOT_BODY_CRC_OFFSET - sizeof(struct fmt_root));
 }
 
-/* Page id 0 means none, so it is always inside. */
+/* Pages handed out by the space map lie after the log run and inside file_pages; page id 0 means none. */
+static bool page_handed_out(const struct fmt_root *root, uint64_t page_id)
+{
+    return page_id == 0 || (page_id >= root->log_start_page + root->log_blocks && page_id < root->file_pages);
+}
+
 static bool references_inside(const struct fmt_root *root)
 {
-    uint64_t pages = root->file_pages;
-    bool inside = root->meta.root.page_id < pages && root->delta.root.page_id < pages && root->sm_root.page_id < pages;
+    bool inside = page_handed_out(root, root->meta.root.page_id) && page_handed_out(root, root->delta.root.page_id) &&
+                  page_handed_out(root, root->sm_root.page_id);
     for (uint32_t i = 0; i < root->n_pins; i++)
-        inside = inside && root->pins[i].meta.root.page_id < pages && root->pins[i].delta.root.page_id < pages;
+        inside = inside && page_handed_out(root, root->pins[i].meta.root.page_id) &&
+                 page_handed_out(root, root->pins[i].delta.root.page_id);
     return inside;
 }
 
@@ -112,7 +124,8 @@ cn_status fmt_root_decode(base_cursor input, uint64_t file_size, struct fmt_root
         return root_refuse(out, err, CN_ERR_CORRUPT_ROOT, "root: sm_height");
     if (out->n_pins > FMT_DURABLE_PINS) return root_refuse(out, err, CN_ERR_CORRUPT_ROOT, "root: n_pins");
     if (!references_inside(out))
-        return root_refuse(out, err, CN_ERR_CORRUPT_ROOT, "root: page reference beyond file_pages");
+        return root_refuse(out, err, CN_ERR_CORRUPT_ROOT,
+                           "root: page reference in the slot or log area or beyond file_pages");
     return CN_OK;
 }
 

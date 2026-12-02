@@ -1,8 +1,14 @@
 /* Inner and slotted-leaf cells, and the zone-map summary of an inner cell. */
 #include "fmt_cursor.h"
 
-/* A delta value carries its flag byte in front of the largest inline value. */
-enum : uint32_t { LEAF_VALUE_MAX = FMT_INLINE_VALUE_MAX + 1 };
+/* Cell value bytes: an inline value of up to 1,000 bytes, or a 32-byte fmt_lob, each with a delta flag byte in front
+ * in the delta tree. */
+enum : uint32_t { INLINE_CELL_VALUE_MAX = FMT_INLINE_VALUE_MAX + 1, LOB_CELL_VALUE = 32 };
+
+static bool leaf_value_len_valid(uint64_t len, bool is_lob)
+{
+    return is_lob ? len == LOB_CELL_VALUE || len == LOB_CELL_VALUE + 1 : len <= INLINE_CELL_VALUE_MAX;
+}
 
 bool fmt_inner_cell_encode(const struct fmt_inner_cell *cell, base_wcursor *out)
 {
@@ -32,7 +38,7 @@ bool fmt_leaf_cell_encode(const struct fmt_leaf_cell *cell, base_wcursor *out)
 {
     base_wcursor cur = *out;
     uint16_t val_word = (uint16_t)(cell->value.len | (cell->value_is_lob ? FMT_CELL_LOB_FLAG : 0));
-    bool ok = cell->key.len <= FMT_INNER_KEY_MAX && cell->value.len <= LEAF_VALUE_MAX &&
+    bool ok = cell->key.len <= FMT_LEAF_KEY_MAX && leaf_value_len_valid(cell->value.len, cell->value_is_lob) &&
               base_wr_u16le(&cur, (uint16_t)cell->key.len) && base_wr_u16le(&cur, val_word) &&
               base_wr_bytes(&cur, cell->key.ptr, cell->key.len) &&
               base_wr_bytes(&cur, cell->value.ptr, cell->value.len);
@@ -48,8 +54,8 @@ bool fmt_leaf_cell_decode(base_cursor *input, struct fmt_leaf_cell *out)
     bool ok = base_rd_u16le(&cur, &key_len) && base_rd_u16le(&cur, &val_word);
     uint16_t value_len = val_word & (uint16_t)~FMT_CELL_LOB_FLAG;
     out->value_is_lob = (val_word & FMT_CELL_LOB_FLAG) != 0;
-    ok = ok && key_len <= FMT_INNER_KEY_MAX && value_len <= LEAF_VALUE_MAX && fmt_rd_slice(&cur, key_len, &out->key) &&
-         fmt_rd_slice(&cur, value_len, &out->value);
+    ok = ok && key_len <= FMT_LEAF_KEY_MAX && leaf_value_len_valid(value_len, out->value_is_lob) &&
+         fmt_rd_slice(&cur, key_len, &out->key) && fmt_rd_slice(&cur, value_len, &out->value);
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);
 }
 

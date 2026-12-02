@@ -43,7 +43,8 @@ static uint32_t round_trip(void)
     uint32_t len_again = 0;
     if (fmt_packed_block_encode(&block, encoded, BLOCK_BYTES, &len) != CN_OK) return 0;
     base_cursor input = {encoded, encoded + len};
-    if (fmt_packed_block_decode(input, block.n_rows, block.arity, block.key_cols, block.has_value, &back) != CN_OK)
+    if (fmt_packed_block_decode(input, block.n_rows, block.arity, block.key_cols, block.has_value, &back, nullptr) !=
+        CN_OK)
         return 0;
     bool same = back.n_rows == block.n_rows && back.arity == block.arity;
     for (uint32_t col = 0; col < block.arity; col++)
@@ -259,18 +260,24 @@ CN_TEST(u_fmt_bit_exact_choice)
     CN_CHECK(len != 0 && chosen_venc(len) == FMT_VENC_INT_FOR);
     CN_CHECK(back.values[0].scalar == (uint64_t)INT64_MIN && back.values[1].scalar == (uint64_t)INT64_MAX);
     // Mixed tags fall back to VAR; a value of 1,000 encoded bytes still fits, one more is refused.
-    static uint8_t long_body[FMT_INLINE_VALUE_MAX];
+    static uint8_t long_body[FMT_INLINE_VALUE_MAX] = {0xE5, 0x07};
     block.values[1] = (struct fmt_value_ref){{long_body, FMT_INLINE_VALUE_MAX - 1}, 0, FMT_TAG_BYTES};
     len = round_trip();
     CN_CHECK(len != 0 && chosen_venc(len) == FMT_VENC_VAR);
+    long_body[0] = 0xE6;
     block.values[1].body.len = FMT_INLINE_VALUE_MAX;
     CN_CHECK(fmt_packed_block_encode(&block, encoded, BLOCK_BYTES, &len) == CN_ERR_INTERNAL && len == 0);
+    // A value that is not a valid value encoding is refused: an integer body of 7 bytes.
+    block.values[1] = (struct fmt_value_ref){{long_body, 7}, 0, FMT_TAG_INTEGER};
+    CN_CHECK(fmt_packed_block_encode(&block, encoded, BLOCK_BYTES, &len) == CN_ERR_INTERNAL);
 }
+
+static struct base_error err;
 
 static cn_status decode_bytes(const uint8_t *bytes, size_t len, uint32_t n_rows, uint8_t arity, bool has_value)
 {
     base_cursor input = {bytes, bytes + len};
-    return fmt_packed_block_decode(input, n_rows, arity, 1, has_value, &back);
+    return fmt_packed_block_decode(input, n_rows, arity, 1, has_value, &back, &err);
 }
 
 CN_TEST(u_fmt_packed_corrupt)
@@ -290,7 +297,8 @@ CN_TEST(u_fmt_packed_corrupt)
     CN_CHECK(decode_bytes(encoded, len, FMT_BLOCK_ROWS_MAX + 1, 2, true) == CN_ERR_CORRUPT_PAGE);
     CN_CHECK(decode_bytes(encoded, len, 40, FMT_ARITY_MAX + 1, true) == CN_ERR_CORRUPT_PAGE);
     base_cursor whole = {encoded, encoded + len};
-    CN_CHECK(fmt_packed_block_decode(whole, 40, 2, 3, true, &back) == CN_ERR_CORRUPT_PAGE);
+    CN_CHECK(fmt_packed_block_decode(whole, 40, 2, 3, true, &back, &err) == CN_ERR_CORRUPT_PAGE);
+    CN_CHECK(strcmp(err.message, "packed: n_rows, arity or key_cols out of range") == 0);
 
     // Hand-made one-column blocks of 3 rows: first value 5, then a column body.
     static const struct {
@@ -311,7 +319,8 @@ CN_TEST(u_fmt_packed_corrupt)
         if (decode_bytes(broken[i].bytes, broken[i].len, 3, 1, false) != CN_ERR_CORRUPT_PAGE) printf("  case %u\n", i);
         CN_CHECK(decode_bytes(broken[i].bytes, broken[i].len, 3, 1, false) == CN_ERR_CORRUPT_PAGE);
     }
-    static const uint8_t valid[] = {5, FMT_ENC_RLE, 6, 1, 9, 1};
+    // 5, 6, 9: FOR from 6 at width 2 (0 then 3) is the smallest body.
+    static const uint8_t valid[] = {5, FMT_ENC_FOR, 6, 2, 0x0C};
     CN_CHECK(decode_bytes(valid, sizeof valid, 3, 1, false) == CN_OK && back.columns[0][2] == 9);
 
     // Value vectors behind a one-row block: first value 1, CONST, then the vector.
@@ -335,8 +344,8 @@ CN_TEST(u_fmt_packed_corrupt)
             printf("  vector %u\n", i);
         CN_CHECK(decode_bytes(vectors[i].bytes, vectors[i].len, 1, 1, true) == CN_ERR_CORRUPT_PAGE);
     }
-    static const uint8_t dict[] = {1, 0, FMT_VENC_DICT, 1, 0, 0, 0, 1, 0, FMT_TAG_TRUE, 0};
-    CN_CHECK(decode_bytes(dict, sizeof dict, 1, 1, true) == CN_OK && back.values[0].tag == FMT_TAG_TRUE);
+    static const uint8_t one_true[] = {1, 0, FMT_VENC_BOOL_BITS, 0x01};
+    CN_CHECK(decode_bytes(one_true, sizeof one_true, 1, 1, true) == CN_OK && back.values[0].tag == FMT_TAG_TRUE);
 
     // Encoding refuses unsorted keys, a bad shape and a short buffer.
     block_shape(2, 1, 1, false);
@@ -350,4 +359,108 @@ CN_TEST(u_fmt_packed_corrupt)
     CN_CHECK(fmt_packed_block_encode(&block, encoded, BLOCK_BYTES, &len) == CN_OK && len == 4);
     for (uint32_t cap = 0; cap < 4; cap++)
         CN_CHECK(fmt_packed_block_encode(&block, encoded, cap, &len) == CN_ERR_INTERNAL);
+}
+
+/* Bytes that decode to valid rows but that the writer would not produce, and value entries that are not values. */
+static const struct {
+    uint8_t bytes[40];
+    uint8_t len;
+    uint8_t n_rows;
+    uint8_t arity;
+    bool has_value;
+} non_canonical[] = {
+    // Key column 0, 1, 2 (DFOR); payload 7, 7, 7 in FOR and RLE where CONST applies.
+    {{0, 7, FMT_ENC_DFOR, 1, 0, FMT_ENC_FOR, 7, 1, 0}, 9, 3, 2, false},
+    {{0, 7, FMT_ENC_DFOR, 1, 0, FMT_ENC_RLE, 7, 2}, 8, 3, 2, false},
+    // Payload 7, 9, 8: FOR from 8 at width 2 instead of 1, then from 7 instead of the minimum 8.
+    {{0, 7, FMT_ENC_DFOR, 1, 0, FMT_ENC_FOR, 8, 2, 0x01}, 9, 3, 2, false},
+    {{0, 7, FMT_ENC_DFOR, 1, 0, FMT_ENC_FOR, 7, 2, 0x06}, 9, 3, 2, false},
+    // Payload 7, 2^50, 2^50: one RLE run split in two.
+    {{0,    7, FMT_ENC_DFOR, 1,    0,    FMT_ENC_RLE, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      0x02, 1, 0x80,         0x80, 0x80, 0x80,        0x80, 0x80, 0x80, 0x02, 1},
+     24,
+     3,
+     2,
+     false},
+    // One row TRUE as VAR where BOOL_BITS applies; integer 5 as INT_FOR from 4 at width 1, and from 5 at width 1.
+    {{1, 0, FMT_VENC_VAR, 0, 0, 1, 0, FMT_TAG_TRUE}, 8, 1, 1, true},
+    {{1, 0, FMT_VENC_INT_FOR, 4, 0, 0, 0, 0, 0, 0, 0, 1, 0x01}, 13, 1, 1, true},
+    {{1, 0, FMT_VENC_INT_FOR, 5, 0, 0, 0, 0, 0, 0, 0, 1, 0x00}, 13, 1, 1, true},
+    // Rows 1, 2 with "abc" twice: a duplicate DICT entry, then an unused one.
+    {{1, FMT_ENC_DFOR, 1,   0,   FMT_VENC_DICT,  2, 0,   0,   0,   5, 0,   10, 0, FMT_TAG_STRING,
+      3, 'a',          'b', 'c', FMT_TAG_STRING, 3, 'a', 'b', 'c', 1, 0x02},
+     25,
+     2,
+     1,
+     true},
+    {{1, FMT_ENC_DFOR, 1,   0,   FMT_VENC_DICT,  2, 0,   0,   0,   5, 0,   10, 0, FMT_TAG_STRING,
+      3, 'a',          'b', 'c', FMT_TAG_STRING, 3, 'a', 'b', 'd', 1, 0x00},
+     25,
+     2,
+     1,
+     true},
+    // Rows 1 to 4 with "abc", "abd", "abc", "abd": codes not in first-use order, then a code width of 2.
+    {{1, FMT_ENC_DFOR, 1,   0,   FMT_VENC_DICT,  2, 0,   0,   0,   5, 0,   10, 0, FMT_TAG_STRING,
+      3, 'a',          'b', 'd', FMT_TAG_STRING, 3, 'a', 'b', 'c', 1, 0x05},
+     25,
+     4,
+     1,
+     true},
+    {{1, FMT_ENC_DFOR, 1,   0,   FMT_VENC_DICT,  2, 0,   0,   0,   5, 0,   10, 0, FMT_TAG_STRING,
+      3, 'a',          'b', 'c', FMT_TAG_STRING, 3, 'a', 'b', 'd', 2, 0x44},
+     25,
+     4,
+     1,
+     true},
+};
+
+static const struct {
+    uint8_t bytes[16];
+    uint8_t len;
+} not_values[] = {
+    {{1, 0, FMT_VENC_VAR, 0, 0, 8, 0, FMT_TAG_INTEGER, 1, 2, 3, 4, 5, 6, 7}, 15}, // integer body of 7 bytes
+    {{1, 0, FMT_VENC_VAR, 0, 0, 1, 0, FMT_TAG_RDF_TRIPLE}, 8},                    // RDF triple term
+    {{1, 0, FMT_VENC_VAR, 0, 0, 1, 0, FMT_TAG_MERGE_SUM + 1}, 8},                 // unknown tag
+    {{1, 0, FMT_VENC_VAR, 0, 0, 3, 0, FMT_TAG_STRING, 5, 'a'}, 10},               // length 5 with 1 byte
+    {{1, 0, FMT_VENC_VAR, 0, 0, 2, 0, FMT_TAG_TRUE, 0}, 9},                       // a byte after true
+};
+
+CN_TEST(u_fmt_packed_canonical)
+{
+    for (uint32_t i = 0; i < sizeof non_canonical / sizeof non_canonical[0]; i++) {
+        cn_status status = decode_bytes(non_canonical[i].bytes, non_canonical[i].len, non_canonical[i].n_rows,
+                                        non_canonical[i].arity, non_canonical[i].has_value);
+        if (status != CN_ERR_CORRUPT_PAGE || strstr(err.message, "the writer picks") == nullptr)
+            printf("  case %u: %s\n", i, err.message);
+        CN_CHECK(status == CN_ERR_CORRUPT_PAGE && strstr(err.message, "the writer picks") != nullptr);
+    }
+    for (uint32_t i = 0; i < sizeof not_values / sizeof not_values[0]; i++) {
+        CN_CHECK(decode_bytes(not_values[i].bytes, not_values[i].len, 1, 1, true) == CN_ERR_CORRUPT_PAGE);
+        CN_CHECK(strcmp(err.message, "packed: value entry not a valid value encoding") == 0);
+    }
+
+    // The writer's own forms of the same rows decode.
+    static const struct {
+        uint8_t bytes[24];
+        uint8_t len;
+        uint8_t n_rows;
+        uint8_t arity;
+        bool has_value;
+    } canonical[] = {
+        {{0, 7, FMT_ENC_DFOR, 1, 0, FMT_ENC_CONST}, 6, 3, 2, false},
+        {{0, 7, FMT_ENC_DFOR, 1, 0, FMT_ENC_FOR, 8, 1, 0x01}, 9, 3, 2, false},
+        {{0, 7, FMT_ENC_DFOR, 1, 0, FMT_ENC_RLE, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02, 2}, 15, 3, 2, false},
+        {{1, 0, FMT_VENC_INT_FOR, 5, 0, 0, 0, 0, 0, 0, 0, 0}, 12, 1, 1, true},
+        {{1, FMT_ENC_DFOR, 1, 0, FMT_VENC_DICT, 1, 0, 0, 0, 5, 0, FMT_TAG_STRING, 3, 'a', 'b', 'c', 0}, 17, 2, 1, true},
+    };
+    for (uint32_t i = 0; i < sizeof canonical / sizeof canonical[0]; i++) {
+        cn_status status = decode_bytes(canonical[i].bytes, canonical[i].len, canonical[i].n_rows, canonical[i].arity,
+                                        canonical[i].has_value);
+        if (status != CN_OK) printf("  canonical %u: %s\n", i, err.message);
+        CN_CHECK(status == CN_OK);
+    }
+    static const uint8_t first_use[] = {
+        1, FMT_ENC_DFOR, 1,   0,   FMT_VENC_DICT,  2, 0,   0,   0,   5, 0,   10, 0, FMT_TAG_STRING,
+        3, 'a',          'b', 'c', FMT_TAG_STRING, 3, 'a', 'b', 'd', 1, 0x0A};
+    CN_CHECK(decode_bytes(first_use, sizeof first_use, 4, 1, true) == CN_OK && back.values[3].body.ptr[3] == 'd');
 }

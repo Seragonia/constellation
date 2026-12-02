@@ -39,6 +39,13 @@ CN_TEST(u_fmt_key_hash)
     CN_CHECK(base_rd_u64le(&read, &read_low) && base_rd_u64le(&read, &read_high) && read_low == low &&
              read_high == high);
 
+    // One state hashes component after component: the last piece of one leaves the state ready for the next.
+    struct fmt_hash_state reused = {0};
+    uint8_t second[FMT_KEY_HASH_BYTES];
+    fmt_key_hash(db_key, &reused, (cn_slice){component, 10}, true, second);
+    fmt_key_hash(db_key, &reused, (cn_slice){component, sizeof component}, true, second);
+    CN_CHECK(memcmp(whole, second, sizeof whole) == 0);
+
     uint8_t other[FMT_KEY_HASH_BYTES];
     component[2999] ^= 1;
     hash_whole((cn_slice){component, sizeof component}, other);

@@ -75,6 +75,7 @@ static void key_hash_siphash(const uint8_t key16[16], struct fmt_hash_state *sta
     }
     base_siphash_update(&state->sip, bytes.ptr, bytes.len);
     if (!last) return;
+    state->started = false;
     uint64_t high = 0;
     uint64_t low = base_siphash_final(&state->sip, &high);
     base_wcursor cur = {out, out + FMT_KEY_HASH_BYTES};

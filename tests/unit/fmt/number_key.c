@@ -1,8 +1,11 @@
-/* Number keys: byte order against a reference comparator, identities, huge exponents and misuse. */
+/* Number keys: byte order against Python's decimal ranking, real float and decimal identities, huge exponents, misuse.
+ */
+#include <stdlib.h>
+
 #include "cn_test.h"
 #include "fmt.h"
 
-enum { DIGITS_MAX = 24, KEY_BYTES = 64 };
+enum { DIGITS_MAX = 512, KEY_BYTES = DIGITS_MAX + 16, TEXT_DIGITS = 2 * DIGITS_MAX };
 
 /* A number as 0.d1..dn x 100^exp with d1 and dn non-zero, or a class without digits. */
 struct number {
@@ -53,116 +56,191 @@ static int compare_keys(const uint8_t *left, uint32_t left_len, const uint8_t *r
     return order != 0 ? sign_of(order) : sign_of((int)left_len - (int)right_len);
 }
 
-/* Reference order: class first, then signed exponent, then digits with a prefix first; negatives reversed. */
-static int compare_numbers(const struct number *left, const struct number *right)
+/* 0.D x 10^exp10 for the ASCII decimal digits D, as base-100 digits: what val hands fmt for a decimal or a double. */
+static void number_from_digits(bool negative, const char *digits, uint32_t count, int64_t exp10, struct number *number)
 {
-    if (left->number_class != right->number_class) return left->number_class < right->number_class ? -1 : 1;
-    if (left->number_class != FMT_NUM_NEGATIVE && left->number_class != FMT_NUM_POSITIVE) return 0;
-    int magnitude = 0;
-    int64_t left_exp = left->exp_negative ? -(int64_t)left->exp_abs : (int64_t)left->exp_abs;
-    int64_t right_exp = right->exp_negative ? -(int64_t)right->exp_abs : (int64_t)right->exp_abs;
-    if (left_exp != right_exp) {
-        magnitude = left_exp < right_exp ? -1 : 1;
-    } else {
-        uint32_t i = 0;
-        while (i < left->n && i < right->n && left->digits[i] == right->digits[i]) i++;
-        if (i < left->n && i < right->n)
-            magnitude = left->digits[i] < right->digits[i] ? -1 : 1;
-        else
-            magnitude = sign_of((int)left->n - (int)right->n);
+    for (; count > 0 && digits[0] == '0'; count--, exp10--) digits++;
+    while (count > 0 && digits[count - 1] == '0') count--;
+    *number = (struct number){.number_class = FMT_NUM_ZERO};
+    if (count == 0) return;
+    CN_ASSERT(count < TEXT_DIGITS);
+    number->number_class = negative ? FMT_NUM_NEGATIVE : FMT_NUM_POSITIVE;
+    // With an odd exponent, a leading 0 digit makes it even, so pairs of decimal digits are the base-100 digits.
+    uint32_t shift = exp10 % 2 != 0 ? 1 : 0;
+    int64_t exp100 = (exp10 + shift) / 2;
+    for (uint32_t i = 0; i < count + shift; i += 2) {
+        uint32_t high = i < shift ? 0 : (uint32_t)(digits[i - shift] - '0');
+        uint32_t low = i + 1 - shift < count ? (uint32_t)(digits[i + 1 - shift] - '0') : 0;
+        number->digits[number->n++] = (uint8_t)(high * 10 + low);
     }
-    return left->number_class == FMT_NUM_NEGATIVE ? -magnitude : magnitude;
+    number->exp_negative = exp100 < 0;
+    number->exp_abs = exp100 < 0 ? 0 - (uint64_t)exp100 : (uint64_t)exp100;
 }
 
-static void random_number(uint64_t *rng, struct number *number)
+/* "inf", "-inf", "nan" or [sign]digits[.digits][E[sign]exp], as Python's decimal writes them. */
+static void parse_number(const char *text, struct number *number)
 {
-    uint64_t pick = rng_next(rng);
-    *number = (struct number){.number_class = (uint8_t)(FMT_NUM_NEG_INFINITY + pick % 6)};
-    if (pick % 6 == 1 || pick % 6 == 3 || pick % 8 == 0) {
-        number->number_class = pick & 64 ? FMT_NUM_NEGATIVE : FMT_NUM_POSITIVE;
-        uint64_t exp_pick = rng_next(rng);
-        static const uint64_t exp_ranges[] = {3, 300, 70000, UINT64_MAX};
-        number->exp_abs = exp_pick % 4 == 3 ? exp_pick >> 2 : (exp_pick >> 2) % exp_ranges[exp_pick % 4];
-        number->exp_negative = (exp_pick >> 1) & 1;
-        number->n = 1 + (uint32_t)(rng_next(rng) % (DIGITS_MAX / 4));
-        for (uint32_t i = 0; i < number->n; i++) number->digits[i] = (uint8_t)(rng_next(rng) % 100);
-        number->digits[0] |= 1;
-        number->digits[number->n - 1] |= 1;
-        if (number->exp_abs == 0) number->exp_negative = false;
+    static char digits[TEXT_DIGITS];
+    *number = (struct number){0};
+    if (strcmp(text, "nan") == 0 || strcmp(text, "inf") == 0 || strcmp(text, "-inf") == 0) {
+        number->number_class = text[0] == 'n'   ? FMT_NUM_NAN
+                               : text[0] == 'i' ? FMT_NUM_POS_INFINITY
+                                                : FMT_NUM_NEG_INFINITY;
+        return;
+    }
+    bool negative = text[0] == '-';
+    if (text[0] == '-' || text[0] == '+') text++;
+    uint32_t count = 0;
+    int64_t whole_digits = 0;
+    bool fraction = false;
+    for (; count < TEXT_DIGITS && ((*text >= '0' && *text <= '9') || *text == '.'); text++) {
+        fraction = fraction || *text == '.';
+        if (*text == '.') continue;
+        digits[count++] = *text;
+        whole_digits += fraction ? 0 : 1;
+    }
+    CN_ASSERT(*text < '0' || *text > '9');
+    int64_t exp10 = *text == 'E' ? strtoll(text + 1, nullptr, 10) : 0;
+    number_from_digits(negative, digits, count, exp10 + whole_digits, number);
+}
+
+/* digits holds count decimal digits, least significant first. */
+static void multiply_small(uint8_t *digits, uint32_t *count, uint32_t factor)
+{
+    uint32_t carry = 0;
+    for (uint32_t i = 0; i < *count; i++) {
+        uint32_t product = digits[i] * factor + carry;
+        digits[i] = (uint8_t)(product % 10);
+        carry = product / 10;
+    }
+    for (; carry != 0; carry /= 10) {
+        CN_ASSERT(*count < TEXT_DIGITS);
+        digits[(*count)++] = (uint8_t)(carry % 10);
     }
 }
 
-/* A close neighbour: same exponent with one digit changed, a digit appended or removed, or the exponent moved. */
-static void near_number(uint64_t *rng, const struct number *base, struct number *number)
+/* A finite double's exact value: mantissa x 2^e is mantissa x 5^-e x 10^e when e < 0. */
+static void double_number(double value, struct number *number)
 {
-    *number = *base;
-    if (base->n == 0) return;
-    uint64_t pick = rng_next(rng);
-    uint32_t position = (uint32_t)(pick >> 8) % base->n;
-    if (pick % 4 == 0) {
-        number->digits[position] = (uint8_t)(1 + (pick >> 16) % 99);
-    } else if (pick % 4 == 1 && base->n < DIGITS_MAX) {
-        number->digits[number->n++] = (uint8_t)(1 + (pick >> 16) % 99);
-    } else if (pick % 4 == 2 && base->n > 1) {
-        number->n--;
-        number->digits[number->n - 1] |= 1;
-    } else if (number->exp_abs < UINT64_MAX && !number->exp_negative) {
-        number->exp_abs++;
-    }
+    static uint8_t reversed[TEXT_DIGITS];
+    static char digits[TEXT_DIGITS];
+    uint64_t bits = 0;
+    memcpy(&bits, &value, sizeof bits);
+    int32_t exp2 = (int32_t)((bits >> 52) & 0x7FF);
+    uint64_t mantissa = bits & (((uint64_t)1 << 52) - 1);
+    CN_ASSERT(exp2 != 0x7FF);
+    mantissa |= exp2 == 0 ? 0 : (uint64_t)1 << 52;
+    exp2 = (exp2 == 0 ? 1 : exp2) - 1075;
+    uint32_t count = 0;
+    for (; mantissa != 0; mantissa /= 10) reversed[count++] = (uint8_t)(mantissa % 10);
+    int64_t exp10 = 0;
+    for (; exp2 > 0; exp2--) multiply_small(reversed, &count, 2);
+    for (; exp2 < 0; exp2++, exp10--) multiply_small(reversed, &count, 5);
+    for (uint32_t i = 0; i < count; i++) digits[i] = (char)('0' + reversed[count - 1 - i]);
+    number_from_digits(bits >> 63, digits, count, exp10 + count, number);
 }
 
+static const char *const oracle[] = {
+#include "number_keys.inc"
+};
+
+enum { ORACLE_COUNT = sizeof oracle / sizeof oracle[0], POOL_BYTES = 1 << 20 };
+
+static uint8_t key_pool[POOL_BYTES];
+static uint32_t key_start[ORACLE_COUNT + 1];
+static uint32_t ranks[ORACLE_COUNT];
+
+static int compare_oracle_keys(uint32_t left, uint32_t right)
+{
+    return compare_keys(key_pool + key_start[left], key_start[left + 1] - key_start[left], key_pool + key_start[right],
+                        key_start[right + 1] - key_start[right]);
+}
+
+/* number_keys.inc ranks each number with Python's decimal module; fmt owns the number mode of the key encoding. */
 CN_TEST(u_fmt_key_order)
 {
-    uint64_t rng = 20261202;
-    uint8_t left_key[KEY_BYTES];
-    uint8_t right_key[KEY_BYTES];
-    for (uint32_t i = 0; i < 1000000; i++) {
-        struct number left;
-        struct number right;
-        random_number(&rng, &left);
-        if (i % 2 == 0)
-            random_number(&rng, &right);
-        else
-            near_number(&rng, &left, &right);
-        uint32_t piece = 1 + i % 5;
-        uint32_t left_len = encode_number(&left, piece, left_key, KEY_BYTES);
-        uint32_t right_len = encode_number(&right, piece + 1, right_key, KEY_BYTES);
-        CN_CHECK(compare_keys(left_key, left_len, right_key, right_len) == compare_numbers(&left, &right));
+    static struct number number;
+    uint32_t used = 0;
+    for (uint32_t i = 0; i < ORACLE_COUNT; i++) {
+        char *text = nullptr;
+        ranks[i] = (uint32_t)strtoul(oracle[i], &text, 10);
+        parse_number(text + 1, &number);
+        key_start[i] = used;
+        used += encode_number(&number, 1 + i % 7, key_pool + used, POOL_BYTES - used);
     }
+    key_start[ORACLE_COUNT] = used;
+    uint64_t rng = 20261202;
+    uint32_t mismatches = 0;
+    // Every neighbour in oracle order, then a million random pairs.
+    for (uint32_t pair = 0; pair < 1000000 + ORACLE_COUNT - 1; pair++) {
+        bool neighbour = pair < ORACLE_COUNT - 1;
+        uint32_t left = neighbour ? pair : (uint32_t)(rng_next(&rng) % ORACLE_COUNT);
+        uint32_t right = neighbour ? pair + 1 : (uint32_t)(rng_next(&rng) % ORACLE_COUNT);
+        int want = (ranks[left] > ranks[right]) - (ranks[left] < ranks[right]);
+        mismatches += compare_oracle_keys(left, right) != want;
+    }
+    CN_CHECK(mismatches == 0 && ranks[ORACLE_COUNT - 1] > 1000);
 }
 
-/* Integer x as base-100 digits: 0.d1..dn x 100^e. */
-static struct number integer_number(int64_t value)
+static uint32_t encode_text(const char *text, uint8_t *dst)
 {
-    struct number number = {.number_class = value < 0 ? FMT_NUM_NEGATIVE : value > 0 ? FMT_NUM_POSITIVE : FMT_NUM_ZERO};
-    uint64_t magnitude = value < 0 ? 0 - (uint64_t)value : (uint64_t)value;
-    uint8_t reversed[DIGITS_MAX];
-    uint32_t count = 0;
-    for (; magnitude != 0; magnitude /= 100) reversed[count++] = (uint8_t)(magnitude % 100);
-    number.exp_abs = count;
-    uint32_t trailing = 0;
-    while (trailing < count && reversed[trailing] == 0) trailing++;
-    for (uint32_t i = count; i > trailing; i--) number.digits[number.n++] = reversed[i - 1];
-    return number;
+    static struct number number;
+    parse_number(text, &number);
+    return encode_number(&number, 3, dst, KEY_BYTES);
 }
 
-static uint32_t encode_integer(int64_t value, uint8_t *dst)
+static uint32_t encode_double(double value, uint8_t *dst)
 {
-    struct number number = integer_number(value);
-    return encode_number(&number, DIGITS_MAX, dst, KEY_BYTES);
+    static struct number number;
+    double_number(value, &number);
+    return encode_number(&number, 2, dst, KEY_BYTES);
+}
+
+static bool same_key(const uint8_t *left, uint32_t left_len, const uint8_t *right, uint32_t right_len)
+{
+    return left_len == right_len && memcmp(left, right, left_len) == 0;
 }
 
 CN_TEST(u_fmt_key_numeric_identity)
 {
-    uint8_t key[KEY_BYTES];
-    uint8_t other[KEY_BYTES];
-    // 1 is 0.01 x 100^1, and 1.0 and decimal 1.00 normalise to the same digits.
+    static uint8_t key[KEY_BYTES];
+    static uint8_t other[KEY_BYTES];
+    // Integer 1, double 1.0, decimal 1.0 and 1.00 are 0.01 x 100^1; -1 is the same bytes complemented.
     static const uint8_t one[] = {FMT_NUM_POSITIVE, 0x81, 0x01, 0x02};
     static const uint8_t minus_one[] = {FMT_NUM_NEGATIVE, 0x7E, 0xFE, 0xFD};
-    CN_CHECK(encode_integer(1, key) == sizeof one && memcmp(key, one, sizeof one) == 0);
-    CN_CHECK(encode_integer(-1, key) == sizeof minus_one && memcmp(key, minus_one, sizeof minus_one) == 0);
+    static const char *const ones[] = {"1", "1.0", "1.00", "100E-2", "0.001E+3"};
+    for (uint32_t i = 0; i < sizeof ones / sizeof ones[0]; i++)
+        CN_CHECK(same_key(key, encode_text(ones[i], key), one, sizeof one));
+    CN_CHECK(same_key(key, encode_double(1.0, key), one, sizeof one));
+    CN_CHECK(same_key(key, encode_double(-1.0, key), minus_one, sizeof minus_one));
+    CN_CHECK(same_key(key, encode_text("-1.000", key), minus_one, sizeof minus_one));
+
+    // 0.0, -0.0 and decimal -0.00 are the zero class alone.
+    static const uint8_t zero[] = {FMT_NUM_ZERO};
+    CN_CHECK(same_key(key, encode_double(0.0, key), zero, 1) && same_key(key, encode_double(-0.0, key), zero, 1));
+    CN_CHECK(same_key(key, encode_text("-0.00", key), zero, 1));
+
+    // Around 2^53: each double equals the integer of its value; 2^53 + 1 lies strictly between two doubles.
+    double two_53 = 9007199254740992.0;
+    uint32_t len = encode_double(two_53, key);
+    CN_CHECK(same_key(key, len, other, encode_text("9007199254740992", other)));
+    CN_CHECK(same_key(key, encode_double(two_53 - 1, key), other, encode_text("9007199254740991", other)));
+    len = encode_text("9007199254740993", key);
+    CN_CHECK(compare_keys(other, encode_double(two_53, other), key, len) < 0);
+    CN_CHECK(compare_keys(key, len, other, encode_double(two_53 + 2, other)) < 0);
+    CN_CHECK(same_key(other, encode_double(two_53 + 2, other), key, encode_text("9007199254740994", key)));
+    // The int64 ends: -2^63 is a double; 2^63 - 1 is not and sorts below the double 2^63.
+    CN_CHECK(
+        same_key(key, encode_double(-9223372036854775808.0, key), other, encode_text("-9223372036854775808", other)));
+    len = encode_text("9223372036854775807", key);
+    CN_CHECK(compare_keys(key, len, other, encode_double(9223372036854775808.0, other)) < 0);
+    // The double 0.1 is a little above the decimal 0.1.
+    len = encode_text("0.1", key);
+    CN_CHECK(compare_keys(key, len, other, encode_double(0.1, other)) < 0);
+    CN_CHECK(compare_keys(other, encode_double(0.1, other), key, encode_text("0.10000000000000001", key)) < 0);
+
+    // fmt refuses a zero first or last digit, so only normalised digits reach a key.
     struct fmt_numkey state;
-    uint32_t len = 0;
     static const uint8_t trailing_zero[] = {1, 0};
     CN_CHECK(fmt_key_number_begin(&state, FMT_NUM_POSITIVE, false, 1, key, KEY_BYTES, &len) == CN_OK);
     CN_CHECK(fmt_key_number_digits(&state, trailing_zero, 2, true, key + len, KEY_BYTES - len, &len) ==
@@ -174,41 +252,13 @@ CN_TEST(u_fmt_key_numeric_identity)
     CN_CHECK(fmt_key_number_digits(&state, leading_zero, 2, true, key, KEY_BYTES, &len) == CN_ERR_INTERNAL);
     CN_CHECK(fmt_key_number_digits(&state, trailing_zero, 1, false, key, KEY_BYTES, &len) == CN_OK);
     CN_CHECK(fmt_key_number_digits(&state, leading_zero, 2, true, key, KEY_BYTES, &len) == CN_OK && len == 2);
-
-    // 0.0 and -0.0 are the zero class alone; an exponent of minus zero is the exponent zero.
+    // An exponent of minus zero is the exponent zero.
     CN_CHECK(fmt_key_number_begin(&state, FMT_NUM_ZERO, true, 5, key, KEY_BYTES, &len) == CN_OK && len == 1);
-    CN_CHECK(key[0] == FMT_NUM_ZERO && state.finished && encode_integer(0, other) == 1 && other[0] == FMT_NUM_ZERO);
     struct number half = {FMT_NUM_POSITIVE, true, 0, 1, {50}};
     struct number half_plus = {FMT_NUM_POSITIVE, false, 0, 1, {50}};
     uint32_t half_len = encode_number(&half, 1, key, KEY_BYTES);
-    CN_CHECK(half_len == encode_number(&half_plus, 1, other, KEY_BYTES) && memcmp(key, other, half_len) == 0);
-
-    // Integers around 2^53 and the ends of the int64 range, between the infinities and below NaN.
-    static const int64_t ordered[] = {INT64_MIN,
-                                      INT64_MIN + 1,
-                                      -((int64_t)1 << 53) - 1,
-                                      -((int64_t)1 << 53),
-                                      -1,
-                                      0,
-                                      1,
-                                      ((int64_t)1 << 53) - 1,
-                                      (int64_t)1 << 53,
-                                      ((int64_t)1 << 53) + 1,
-                                      ((int64_t)1 << 53) + 2,
-                                      INT64_MAX - 1,
-                                      INT64_MAX};
-    uint8_t previous[KEY_BYTES];
-    CN_CHECK(fmt_key_number_begin(&state, FMT_NUM_NEG_INFINITY, false, 0, previous, KEY_BYTES, &len) == CN_OK);
-    uint32_t previous_len = len;
-    for (uint32_t i = 0; i < sizeof ordered / sizeof ordered[0]; i++) {
-        len = encode_integer(ordered[i], key);
-        CN_CHECK(compare_keys(previous, previous_len, key, len) < 0);
-        memcpy(previous, key, len);
-        previous_len = len;
-    }
-    CN_CHECK(fmt_key_number_begin(&state, FMT_NUM_POS_INFINITY, false, 0, key, KEY_BYTES, &len) == CN_OK);
-    CN_CHECK(compare_keys(previous, previous_len, key, len) < 0 && key[0] < FMT_NUM_NAN);
-    CN_CHECK(fmt_key_number_begin(&state, FMT_NUM_NAN, true, 3, key, KEY_BYTES, &len) == CN_OK && len == 1);
+    CN_CHECK(same_key(key, half_len, other, encode_number(&half_plus, 1, other, KEY_BYTES)));
+    CN_CHECK(same_key(key, half_len, other, encode_text("0.5", other)));
 }
 
 enum { BIG_DIGITS = 100000, BIG_KEY_BYTES = BIG_DIGITS + 16 };

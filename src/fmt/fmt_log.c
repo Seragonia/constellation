@@ -1,6 +1,8 @@
 /* Log block header and checksum, log records and the batch size formulas. */
 #include "fmt_cursor.h"
 
+static_assert(FMT_BATCH_PAYLOAD_MAX == 256 * (FMT_PAGE_SIZE - FMT_LOG_HDR_BYTES) - 16);
+
 bool fmt_log_hdr_encode(const struct fmt_log_hdr *hdr, base_wcursor *out)
 {
     base_wcursor cur = *out;
@@ -12,7 +14,8 @@ bool fmt_log_hdr_encode(const struct fmt_log_hdr *hdr, base_wcursor *out)
     return fmt_wr_commit(out, cur, ok);
 }
 
-cn_status fmt_log_block_check(const uint8_t *block, uint32_t page_size, uint32_t seed, struct fmt_log_hdr *out)
+cn_status fmt_log_block_check(const uint8_t *block, uint32_t page_size, uint32_t seed, struct fmt_log_hdr *out,
+                              struct base_error *err)
 {
     *out = (struct fmt_log_hdr){0};
     CN_ASSERT(page_size > FMT_LOG_HDR_BYTES);
@@ -24,13 +27,19 @@ cn_status fmt_log_block_check(const uint8_t *block, uint32_t page_size, uint32_t
               base_rd_u16le(&cur, &hdr.flags) && base_rd_u16le(&cur, &hdr.payload_len) &&
               base_rd_u32le(&cur, &hdr.prev_crc) && base_rd_u32le(&cur, &hdr.reserved);
     CN_ASSERT(ok);
-    if (hdr.crc != fmt_block_crc(block, page_size, seed) || hdr.magic != FMT_LOG_MAGIC || hdr.flags != 0 ||
-        hdr.reserved != 0 || hdr.payload_len > page_size - FMT_LOG_HDR_BYTES || hdr.batch_seq == 0 ||
-        hdr.block_in_batch >= hdr.blocks_in_batch)
-        return CN_ERR_CORRUPT_LOG;
+    const char *broken = nullptr;
+    if (hdr.crc != fmt_block_crc(block, page_size, seed))
+        broken = "log block: checksum";
+    else if (hdr.magic != FMT_LOG_MAGIC || hdr.flags != 0 || hdr.reserved != 0)
+        broken = "log block: magic, flags or reserved field";
+    else if (hdr.payload_len > page_size - FMT_LOG_HDR_BYTES)
+        broken = "log block: payload_len beyond the block";
+    else if (hdr.batch_seq == 0 || hdr.block_in_batch >= hdr.blocks_in_batch)
+        broken = "log block: batch_seq or block position in its batch";
     uint8_t tail = 0;
-    for (uint32_t i = FMT_LOG_HDR_BYTES + hdr.payload_len; i < page_size; i++) tail |= block[i];
-    if (tail != 0) return CN_ERR_CORRUPT_LOG;
+    for (uint32_t i = FMT_LOG_HDR_BYTES + hdr.payload_len; broken == nullptr && i < page_size; i++) tail |= block[i];
+    if (tail != 0) broken = "log block: byte after the payload not zero";
+    if (broken != nullptr) return base_error_set(err, CN_ERR_CORRUPT_LOG, 0, broken);
     *out = hdr;
     return CN_OK;
 }
@@ -40,6 +49,14 @@ void fmt_log_block_seal(uint8_t *block, uint32_t page_size, uint32_t seed)
     fmt_page_seal(block, page_size, seed);
 }
 
+/* Every key starts with its keyspace tag. */
+enum : uint32_t { KEY_MIN = 2 };
+
+static bool key_len_valid(uint64_t key_len)
+{
+    return key_len >= KEY_MIN && key_len <= FMT_KEY_MAX;
+}
+
 uint64_t fmt_log_record_size(uint8_t type, uint64_t key_len, uint64_t val_len)
 {
     switch (type) {
@@ -47,17 +64,15 @@ uint64_t fmt_log_record_size(uint8_t type, uint64_t key_len, uint64_t val_len)
     case FMT_REC_TXN_BEGIN: return FMT_TXN_BEGIN_BYTES;
     case FMT_REC_SEQ: return FMT_SEQ_RECORD_BYTES;
     case FMT_REC_TXN_COMMIT: return FMT_TXN_COMMIT_BYTES;
-    default: break;
+    case FMT_REC_PUT:
+    case FMT_REC_DEL:
+    case FMT_REC_ADD: break;
+    default: return 0;
     }
-    uint64_t size = 1 + base_leb128_size(key_len);
-    bool overflow = ckd_add(&size, size, key_len);
-    if (type == FMT_REC_PUT)
-        overflow = overflow || ckd_add(&size, size, base_leb128_size(val_len)) || ckd_add(&size, size, val_len);
-    else if (type == FMT_REC_ADD)
-        overflow = overflow || ckd_add(&size, size, sizeof(int64_t));
-    else
-        CN_ASSERT(type == FMT_REC_DEL);
-    CN_ASSERT(!overflow);
+    if (!key_len_valid(key_len) || val_len > FMT_BATCH_PAYLOAD_MAX) return 0;
+    uint64_t size = 1 + base_leb128_size(key_len) + key_len;
+    if (type == FMT_REC_PUT) size += base_leb128_size(val_len) + val_len;
+    if (type == FMT_REC_ADD) size += sizeof(int64_t);
     return size;
 }
 
@@ -72,19 +87,24 @@ uint64_t fmt_batch_payload_max(uint32_t page_size, uint32_t log_blocks)
     enum : uint32_t { BATCH_TAIL_BYTES = 16 };
     CN_ASSERT(page_size > FMT_LOG_HDR_BYTES);
     uint64_t payload = (uint64_t)fmt_batch_blocks_max(log_blocks) * (page_size - FMT_LOG_HDR_BYTES);
-    CN_ASSERT(payload > BATCH_TAIL_BYTES);
+    CN_ASSERT(payload > BATCH_TAIL_BYTES && payload - BATCH_TAIL_BYTES <= FMT_BATCH_PAYLOAD_MAX);
     return payload - BATCH_TAIL_BYTES;
 }
 
 static bool key_encode(cn_slice key, base_wcursor *cur)
 {
-    return key.len <= FMT_KEY_MAX && base_wr_leb128(cur, key.len) && base_wr_bytes(cur, key.ptr, key.len);
+    return key_len_valid(key.len) && base_wr_leb128(cur, key.len) && base_wr_bytes(cur, key.ptr, key.len);
 }
 
 static bool key_decode(base_cursor *cur, cn_slice *key)
 {
     uint64_t key_len = 0;
-    return base_rd_leb128(cur, &key_len) && key_len <= FMT_KEY_MAX && fmt_rd_slice(cur, key_len, key);
+    return base_rd_leb128(cur, &key_len) && key_len_valid(key_len) && fmt_rd_slice(cur, key_len, key);
+}
+
+static bool seq_valid(uint16_t seq)
+{
+    return seq >= FMT_SEQ_TXN && seq <= FMT_SEQ_STAGING_OWNER;
 }
 
 bool fmt_log_record_encode(const struct fmt_log_record *record, base_wcursor *out)
@@ -94,10 +114,13 @@ bool fmt_log_record_encode(const struct fmt_log_record *record, base_wcursor *ou
     switch (record->type) {
     case FMT_REC_END: break;
     case FMT_REC_TXN_BEGIN: ok = ok && base_wr_u64le(&cur, record->txn_id) && base_wr_u64le(&cur, record->nonce); break;
-    case FMT_REC_PUT: ok = ok && key_encode(record->key, &cur) && base_wr_leb128(&cur, record->value_len); break;
+    case FMT_REC_PUT:
+        ok = ok && record->value_len <= FMT_BATCH_PAYLOAD_MAX && key_encode(record->key, &cur) &&
+             base_wr_leb128(&cur, record->value_len);
+        break;
     case FMT_REC_DEL: ok = ok && key_encode(record->key, &cur); break;
     case FMT_REC_SEQ:
-        ok = ok && base_wr_u16le(&cur, record->seq) && base_wr_u64le(&cur, record->graph) &&
+        ok = ok && seq_valid(record->seq) && base_wr_u16le(&cur, record->seq) && base_wr_u64le(&cur, record->graph) &&
              base_wr_u64le(&cur, record->next);
         break;
     case FMT_REC_TXN_COMMIT:
@@ -119,11 +142,14 @@ bool fmt_log_record_decode(base_cursor *input, struct fmt_log_record *out)
     switch (out->type) {
     case FMT_REC_END: break;
     case FMT_REC_TXN_BEGIN: ok = ok && base_rd_u64le(&cur, &out->txn_id) && base_rd_u64le(&cur, &out->nonce); break;
-    case FMT_REC_PUT: ok = ok && key_decode(&cur, &out->key) && base_rd_leb128(&cur, &out->value_len); break;
+    case FMT_REC_PUT:
+        ok = ok && key_decode(&cur, &out->key) && base_rd_leb128(&cur, &out->value_len) &&
+             out->value_len <= FMT_BATCH_PAYLOAD_MAX;
+        break;
     case FMT_REC_DEL: ok = ok && key_decode(&cur, &out->key); break;
     case FMT_REC_SEQ:
-        ok =
-            ok && base_rd_u16le(&cur, &out->seq) && base_rd_u64le(&cur, &out->graph) && base_rd_u64le(&cur, &out->next);
+        ok = ok && base_rd_u16le(&cur, &out->seq) && seq_valid(out->seq) && base_rd_u64le(&cur, &out->graph) &&
+             base_rd_u64le(&cur, &out->next);
         break;
     case FMT_REC_TXN_COMMIT:
         ok = ok && base_rd_u64le(&cur, &out->txn_id) && base_rd_u64le(&cur, &out->csn) &&
