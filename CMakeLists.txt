@@ -15,8 +15,13 @@ enable_testing()
 
 # Tests get the sanitizer DLL directory on PATH, so Windows never shows a missing-DLL dialog.
 file(GLOB CN_SANITIZER_DLL_DIR ${CMAKE_SOURCE_DIR}/tools/llvm/lib/clang/*/lib/windows)
+# cn_add_test(name [COMMAND ... other add_test arguments]): every test goes through here, for the PATH and timeout.
 function(cn_add_test name)
-  add_test(NAME ${name} COMMAND ${name})
+  if(ARGN)
+    add_test(NAME ${name} ${ARGN})
+  else()
+    add_test(NAME ${name} COMMAND ${name})
+  endif()
   # A hang fails in minutes, not after ctest's 25-minute default.
   set_tests_properties(${name} PROPERTIES TIMEOUT 300)
   if(CN_SANITIZER_DLL_DIR)

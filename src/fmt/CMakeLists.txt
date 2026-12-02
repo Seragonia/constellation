@@ -27,7 +27,7 @@ if(CN_FUZZ)
     if(NOT IS_DIRECTORY ${seeds})
       set(seeds "")
     endif()
-    add_test(NAME ${name}
+    cn_add_test(${name}
              COMMAND ${CMAKE_COMMAND} -DFUZZER=$<TARGET_FILE:${name}> -DSEEDS=${seeds}
                      -DWORK=${CMAKE_CURRENT_BINARY_DIR}/corpus_${corpus} -P ${CMAKE_SOURCE_DIR}/tests/unit/fmt/fuzz/run_fuzz.cmake
              WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
