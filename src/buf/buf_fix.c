@@ -27,6 +27,13 @@ static void buf_pin_room(struct buf_worker *worker)
     CN_ASSERT(atomic_load_explicit(&worker->pins, memory_order_relaxed) < BUF_PIN_MAX);
 }
 
+/* The worker's reserve list when it was set for this file, else the cache's. */
+static uint32_t buf_reserve_for(const struct buf_worker *worker, uint8_t file)
+{
+    uint32_t list = atomic_load_explicit(&worker->reserve, memory_order_relaxed);
+    return list != BUF_LIST_CACHE && (list - 1) / 2 == file ? list : BUF_LIST_CACHE;
+}
+
 static void buf_latch_take(buf_frame *frame, enum buf_mode mode)
 {
     if (mode == BUF_SHARED)
@@ -74,12 +81,16 @@ static bool buf_matches(buf_pool *pool, const buf_frame *frame, uint64_t write_g
            frame->tree == tree;
 }
 
-cn_status buf_fix(buf_pool *pool, uint8_t file, fmt_pref expect, uint8_t expect_type, uint32_t expect_tree,
-                  enum buf_mode mode, buf_frame **out)
+/* buf_fix, and with leased the binding's lease, checked under the stripe that pins or links the frame: a discard
+ * advances it, then passes every stripe before it scans, so it either sees that frame or the fix sees the new lease. */
+static cn_status buf_fix_at(buf_pool *pool, uint8_t file, bool leased, uint32_t lease, fmt_pref expect,
+                            uint8_t expect_type, uint32_t expect_tree, enum buf_mode mode, buf_frame **out)
 {
     *out = nullptr;
     CN_ASSERT(mode <= BUF_EXCLUSIVE);
-    const struct buf_slot *slot = buf_slot_of(pool, file);
+    CN_ASSERT(file < BUF_FILES);
+    // A leased fix may name a slot discarded meanwhile, so it reads the slot without asserting it is bound.
+    const struct buf_slot *slot = leased ? &pool->slots[file] : buf_slot_of(pool, file);
     struct buf_worker *worker = buf_worker(pool);
     buf_pin_room(worker);
     uint64_t offset = 0;
@@ -91,6 +102,11 @@ cn_status buf_fix(buf_pool *pool, uint8_t file, fmt_pref expect, uint8_t expect_
     cn_status status = CN_OK;
     for (;;) {
         os_mutex_lock(stripe);
+        if (leased && atomic_load_explicit(&slot->lease, memory_order_relaxed) != lease) {
+            status = CN_ERR_HANDLE_CLOSED;
+            frame = nullptr;
+            break;
+        }
         frame = buf_lookup(pool, bucket, file, expect.page_id);
         cn_status lost = buf_miss_status(slot);
         if (frame != nullptr) {
@@ -119,8 +135,7 @@ cn_status buf_fix(buf_pool *pool, uint8_t file, fmt_pref expect, uint8_t expect_
             break;
         }
         os_mutex_unlock(stripe);
-        cn_status taken =
-            buf_frame_take(pool, true, atomic_load_explicit(&worker->reserve, memory_order_relaxed), &spare);
+        cn_status taken = buf_frame_take(pool, true, buf_reserve_for(worker, file), &spare);
         if (taken != CN_OK) spare = buf_frame_take_lost(pool);
         if (spare == nullptr) return taken;
     }
@@ -158,6 +173,23 @@ cn_status buf_fix(buf_pool *pool, uint8_t file, fmt_pref expect, uint8_t expect_
     buf_latch_take(frame, mode);
     *out = frame;
     return CN_OK;
+}
+
+cn_status buf_fix(buf_pool *pool, uint8_t file, fmt_pref expect, uint8_t expect_type, uint32_t expect_tree,
+                  enum buf_mode mode, buf_frame **out)
+{
+    return buf_fix_at(pool, file, false, 0, expect, expect_type, expect_tree, mode, out);
+}
+
+cn_status buf_fix_leased(buf_pool *pool, uint8_t file, uint32_t lease, fmt_pref expect, uint8_t expect_type,
+                         uint32_t expect_tree, enum buf_mode mode, buf_frame **out)
+{
+    return buf_fix_at(pool, file, true, lease, expect, expect_type, expect_tree, mode, out);
+}
+
+uint32_t buf_file_lease(buf_pool *pool, uint8_t file)
+{
+    return atomic_load_explicit(&buf_slot_of(pool, file)->lease, memory_order_relaxed);
 }
 
 bool buf_try_fix_resident(buf_pool *pool, uint8_t file, fmt_pref expect, enum buf_mode mode, buf_frame **out)
@@ -265,8 +297,7 @@ static cn_status buf_create(buf_pool *pool, uint8_t file, uint64_t page_id, uint
         if (stale == nullptr && frame != nullptr) break;
         if (stale == nullptr) {
             os_mutex_unlock(stripe);
-            cn_status taken =
-                buf_frame_take(pool, may_wait, atomic_load_explicit(&worker->reserve, memory_order_relaxed), &frame);
+            cn_status taken = buf_frame_take(pool, may_wait, buf_reserve_for(worker, file), &frame);
             // Cleaning for this frame may have lost a page of the file, which then takes no frame from another.
             cn_status failed = buf_write_status(slot);
             if (failed != CN_OK && frame != nullptr) buf_frame_free(pool, frame);
@@ -349,14 +380,14 @@ cn_status buf_cow(buf_pool *pool, buf_frame *old, uint64_t new_page_id, buf_fram
     return CN_OK;
 }
 
-cn_status buf_with_reserve(buf_pool *pool, mem_account account, cn_status (*body)(void *arg), void *arg)
+cn_status buf_with_reserve(buf_pool *pool, uint8_t file, mem_account account, cn_status (*body)(void *arg), void *arg)
 {
     CN_ASSERT(account == MEM_ACC_RES_COMMIT || account == MEM_ACC_RES_CKPT);
+    CN_ASSERT(atomic_load_explicit(&buf_slot_of(pool, file)->kind, memory_order_relaxed) == BUF_FILE_DB);
     // body runs inside this call, so the reserve can neither outlive it nor follow the task to another worker.
     struct buf_worker *worker = buf_worker(pool);
     uint32_t outer = atomic_load_explicit(&worker->reserve, memory_order_relaxed);
-    atomic_store_explicit(&worker->reserve, account == MEM_ACC_RES_COMMIT ? BUF_LIST_COMMIT : BUF_LIST_CKPT,
-                          memory_order_relaxed);
+    atomic_store_explicit(&worker->reserve, buf_reserve_list(file, account == MEM_ACC_RES_CKPT), memory_order_relaxed);
     cn_status status = body(arg);
     atomic_store_explicit(&worker->reserve, outer, memory_order_relaxed);
     return status;
@@ -387,7 +418,8 @@ static uint64_t buf_read_ahead_room(const buf_pool *pool)
         busy += atomic_load_explicit(&pool->workers[i].pins, memory_order_relaxed);
     uint64_t resident = atomic_load_explicit(&pool->frames_resident, memory_order_relaxed);
     // Resident reserve frames and lost temp pages never come back to the cache.
-    busy += BUF_RESERVE_COMMIT + BUF_RESERVE_CKPT - atomic_load_explicit(&pool->reserve_listed, memory_order_relaxed);
+    busy += atomic_load_explicit(&pool->reserve_frames, memory_order_relaxed) -
+            atomic_load_explicit(&pool->reserve_listed, memory_order_relaxed);
     for (uint32_t file = 0; file < BUF_FILES; file++)
         busy += atomic_load_explicit(&pool->slots[file].lost, memory_order_relaxed);
     uint64_t spare =

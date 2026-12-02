@@ -32,23 +32,35 @@ struct buf_stats {
     uint64_t frames_dirty;
 };
 
-/* Host thread. Tables come from MEM_ACC_FIXED, frames from MEM_ACC_CACHE, stable copies from MEM_ACC_RES_CLEAN, and
- * the frames set aside for commit and checkpoint from one slab of MEM_ACC_RES_COMMIT and two of MEM_ACC_RES_CKPT.
+/* Host thread. Tables come from MEM_ACC_FIXED, frames from MEM_ACC_CACHE and stable copies from MEM_ACC_RES_CLEAN.
  * CN_ERR_ARGUMENT for a page size other than FMT_PAGE_SIZE or a worker count outside 1 to 256. */
 [[nodiscard]] cn_status buf_pool_init(mem_runtime *runtime, const struct buf_config *config, buf_pool **out);
-/* Host thread, after every file was discarded. */
+/* Host thread, after every file was discarded; waits for the completions still running for the pool's own requests. */
 void buf_pool_deinit(buf_pool *pool);
 
 /* `file` everywhere is the slot (0-63) this call binds an open database or temp file to, until buf_discard_file.
- * db_seed is the low 32 bits of the database's db_id; temp pages check only their checksum and page id. CN_ERR_BUSY
- * when every slot is bound. */
+ * db_seed is the low 32 bits of the database's db_id; temp pages check only their checksum and page id. A database
+ * takes its share of the reserves (mem_reserve_db_add) and sets aside its frames for commit and checkpoint, from one
+ * slab of MEM_ACC_RES_COMMIT and two of MEM_ACC_RES_CKPT. CN_ERR_BUSY when every slot is bound; for a database, the
+ * errors of mem_reserve_db_add and mem_slab_get, and CN_ERR_LIMIT_TOO_SMALL when the frame table is full. */
 [[nodiscard]] cn_status buf_file_attach(buf_pool *pool, os_file *file, bool temp, uint32_t db_seed, uint8_t *out);
+/* The binding's lease, which a reference to a page of it keeps; a discard advances it. */
+uint32_t buf_file_lease(buf_pool *pool, uint8_t file);
+/* Stops the file's writes with status, which its new pages, cleaning and buf_flush_gen return from then on, until
+ * buf_discard_file. The first halt wins; a later one changes nothing. */
+void buf_file_halt(buf_pool *pool, uint8_t file, cn_status status);
 
 /* Pin and latch; a miss waits serving I/O, so the caller holds no latch. Errors: CN_ERR_IO and the other read
  * errors of os_io, CN_ERR_CORRUPT_PAGE, CN_ERR_NO_FRAME, CN_ERR_IO_HALTED, and on a temp file the status of a failed
- * write for the page it lost, or for any miss once one of its lost pages was evicted. */
+ * write for the page it lost, or for any miss once one of its lost pages was evicted. buf only returns
+ * CN_ERR_CORRUPT_PAGE: a stale reference gets it on a healthy database, so the caller judges whether it is corruption.
+ */
 [[nodiscard]] cn_status buf_fix(buf_pool *pool, uint8_t file, fmt_pref expect, uint8_t expect_type,
                                 uint32_t expect_tree, enum buf_mode mode, buf_frame **out);
+/* buf_fix through a reference that may outlive its file's binding: CN_ERR_HANDLE_CLOSED once the slot's lease is no
+ * longer lease, also when the slot was discarded or bound again. */
+[[nodiscard]] cn_status buf_fix_leased(buf_pool *pool, uint8_t file, uint32_t lease, fmt_pref expect,
+                                       uint8_t expect_type, uint32_t expect_tree, enum buf_mode mode, buf_frame **out);
 /* Never waits: false when the page is missing, still being read, or read ahead and not yet checked by a buf_fix. */
 bool buf_try_fix_resident(buf_pool *pool, uint8_t file, fmt_pref expect, enum buf_mode mode, buf_frame **out);
 /* Pins the frame of a temp page that a failed write lost, so its owner reads the bytes before it drops the page; false
@@ -68,9 +80,11 @@ uint8_t *buf_data(buf_frame *frame);
                                 buf_frame **out);
 /* Copy of old under new_page_id, exclusive, dirty; old stays fixed and unchanged, the caller frees its id in sm. */
 [[nodiscard]] cn_status buf_cow(buf_pool *pool, buf_frame *old, uint64_t new_page_id, buf_frame **out);
-/* Runs body(arg) in the calling turn, whose buf_fix, buf_new and buf_cow inside it take one of the 8 frames set aside
- * for MEM_ACC_RES_COMMIT or the 24 for MEM_ACC_RES_CKPT when the cache has none. Returns body's status. */
-[[nodiscard]] cn_status buf_with_reserve(buf_pool *pool, mem_account account, cn_status (*body)(void *arg), void *arg);
+/* Runs body(arg) in the calling turn, whose buf_fix, buf_new and buf_cow of the database file inside it take one of
+ * its 8 frames set aside for MEM_ACC_RES_COMMIT or its 24 for MEM_ACC_RES_CKPT when the cache has none. Returns
+ * body's status. */
+[[nodiscard]] cn_status buf_with_reserve(buf_pool *pool, uint8_t file, mem_account account,
+                                         cn_status (*body)(void *arg), void *arg);
 /* write_gen is below the epoch of the frame's file slot. */
 bool buf_needs_cow(buf_pool *pool, buf_frame *frame);
 /* Caller holds the exclusive latch; traps when the frame needs a copy. */
@@ -85,7 +99,7 @@ void buf_epoch_set(buf_pool *pool, uint8_t file, uint64_t epoch);
 /* Caller holds that database's freeze gate exclusively. */
 void buf_epoch_advance(buf_pool *pool, uint8_t file);
 /* Database files, max_gen below the epoch. Returns when every frame of the file with write_gen <= max_gen is clean;
- * CN_ERR_IO_HALTED once a write of the file failed. */
+ * the halt's status once the file halted, CN_ERR_IO_HALTED when a write of it failed. */
 [[nodiscard]] cn_status buf_flush_gen(buf_pool *pool, uint8_t file, uint64_t max_gen);
 /* One bounded cleaning batch, after the previous batch completed; holding no latch. Also gives back the cache slabs
  * mem asked for. */
@@ -95,7 +109,8 @@ void buf_epoch_advance(buf_pool *pool, uint8_t file);
 bool buf_pages_detach(buf_pool *pool, uint8_t file, uint64_t first_page, uint64_t n);
 /* Holding no latch: buf_pages_detach that waits for the reads, writes and pins holding the run. */
 void buf_pages_detach_wait(buf_pool *pool, uint8_t file, uint64_t first_page, uint64_t n);
-/* Before the slot's os_file_close, with no frame of it fixed: waits for its I/O, drops its frames, frees the slot. */
+/* Before the slot's os_file_close, with no frame of it fixed: advances its lease, waits for its I/O, drops its frames,
+ * gives back a database's reserves and frees the slot. */
 void buf_discard_file(buf_pool *pool, uint8_t file);
 void buf_stats_read(buf_pool *pool, struct buf_stats *out);
 

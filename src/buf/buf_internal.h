@@ -34,15 +34,20 @@ enum : uint32_t {
 
 enum : uint32_t { BUF_FILE_NONE, BUF_FILE_DB, BUF_FILE_TEMP };
 
-/* Free lists: the cache's, then the frames set aside for commit and checkpoint (01-memory.md). */
+/* Free lists: the cache's, then per database slot the frames set aside for its commit and checkpoint (01-memory.md),
+ * from one slab of MEM_ACC_RES_COMMIT and two of MEM_ACC_RES_CKPT. */
 enum : uint32_t {
     BUF_LIST_CACHE,
-    BUF_LIST_COMMIT,
-    BUF_LIST_CKPT,
-    BUF_LISTS,
+    BUF_LISTS = 1 + 2 * BUF_FILES,
     BUF_RESERVE_COMMIT = 8,
-    BUF_RESERVE_CKPT = 24
+    BUF_RESERVE_CKPT = 24,
+    BUF_RESERVE_GROUPS = 3
 };
+
+static inline uint32_t buf_reserve_list(uint32_t file, bool ckpt)
+{
+    return 1 + 2 * file + (ckpt ? 1 : 0);
+}
 
 /* Links between frames hold index + 1, so 0 ends a chain. Key fields are atomic because scanners read them before
  * they know the frame is linked; they change only while the frame is linked nowhere. data, type, tree and error are
@@ -80,7 +85,9 @@ struct buf_slot {
     _Atomic uint32_t lost;       /* temp pages lost to a failed write and not yet dropped by their owner */
     _Atomic cn_status lost_with; /* the last such write's status */
     _Atomic uint32_t lost_gone;  /* 1 once a lost page was evicted, until the file is discarded */
+    _Atomic uint32_t lease;      /* advanced when a discard starts, so a reference to an earlier binding fails */
     uint32_t seed;
+    uint32_t reserve_groups[BUF_RESERVE_GROUPS]; /* first frames of a database's reserve slabs, under the clock lock */
 };
 
 /* Written only by its own worker. */
@@ -88,7 +95,7 @@ struct buf_worker {
     alignas(64) _Atomic uint64_t hits;
     _Atomic uint64_t misses;
     _Atomic uint32_t pins;
-    _Atomic uint32_t reserve; /* the free list this worker's task may fall back to */
+    _Atomic uint32_t reserve; /* the reserve list this worker's task may fall back to, for its database alone */
 };
 
 struct buf_pool {
@@ -115,6 +122,7 @@ struct buf_pool {
     _Atomic uint32_t frames_attached; /* frames of the groups attached now */
     _Atomic uint32_t free_count;      /* on the cache's free list */
     _Atomic uint32_t reserve_listed;  /* on the reserve lists */
+    _Atomic uint32_t reserve_frames;  /* the reserve lists hold when full */
     _Atomic uint32_t frames_writing;
     _Atomic uint64_t pages_read;
     _Atomic uint64_t pages_written;

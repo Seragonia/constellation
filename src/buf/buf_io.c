@@ -38,6 +38,19 @@ void buf_read_done(os_io *req)
     buf_settle(frame, status == CN_OK ? BUF_VALID : BUF_DOOMED);
 }
 
+/* The first status wins; later halts keep it. */
+static void buf_slot_halt(struct buf_slot *slot, cn_status status)
+{
+    cn_status none = CN_OK;
+    atomic_compare_exchange_strong_explicit(&slot->halted, &none, status, memory_order_release, memory_order_relaxed);
+}
+
+void buf_file_halt(buf_pool *pool, uint8_t file, cn_status status)
+{
+    CN_ASSERT(status != CN_OK);
+    buf_slot_halt(buf_slot_of(pool, file), status);
+}
+
 /* A failed database write leaves the page dirty for as long as the process lives and stops the file's writes. A failed
  * temp write loses the page unless it changed since the copy; the file counts it before the frame shows it, so no
  * eviction comes before the count. IO is cleared last: after it the frame may be evicted. */
@@ -66,9 +79,7 @@ static void buf_write_done(os_io *req)
     } else {
         uint32_t before = atomic_fetch_or_explicit(&frame->state, BUF_DIRTY, memory_order_relaxed);
         if ((before & BUF_DIRTY) == 0) atomic_fetch_add_explicit(&pool->frames_dirty, 1, memory_order_relaxed);
-        cn_status none = CN_OK;
-        atomic_compare_exchange_strong_explicit(&slot->halted, &none, CN_ERR_IO_HALTED, memory_order_release,
-                                                memory_order_relaxed);
+        buf_slot_halt(slot, CN_ERR_IO_HALTED);
     }
     atomic_fetch_sub_explicit(&pool->frames_writing, 1, memory_order_relaxed);
     atomic_fetch_and_explicit(&frame->state, ~BUF_IO, memory_order_release);
@@ -256,6 +267,8 @@ static void buf_flush_batch(buf_pool *pool, const struct buf_slot *slot, struct 
         reqs[i].io.status = CN_ERR_IO_HALTED;
         reqs[i].io.complete(&reqs[i].io);
     }
+    // A collector blocked while waiting for one of these frames would wait for a completion that never comes.
+    if (n != 0) os_io_wake(0);
 }
 
 cn_status buf_flush_gen(buf_pool *pool, uint8_t file, uint64_t max_gen)
@@ -387,7 +400,14 @@ void buf_pages_detach_wait(buf_pool *pool, uint8_t file, uint64_t first_page, ui
 void buf_discard_file(buf_pool *pool, uint8_t file)
 {
     CN_ASSERT(os_rank_held() == 0);
-    (void)buf_slot_of(pool, file);
+    struct buf_slot *slot = buf_slot_of(pool, file);
+    // A leased fix checks the lease under the stripe it links under; once every stripe was passed, the scans below see
+    // each frame such a fix linked with the old lease.
+    atomic_fetch_add_explicit(&slot->lease, 1, memory_order_relaxed);
+    for (uint32_t i = 0; i < BUF_STRIPES; i++) {
+        os_mutex_lock(&pool->stripes[i]);
+        os_mutex_unlock(&pool->stripes[i]);
+    }
     for (bool again = true; again;) {
         again = false;
         uint32_t used = atomic_load_explicit(&pool->frames_used, memory_order_acquire);

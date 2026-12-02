@@ -26,7 +26,7 @@ static void buf_slab_give(buf_pool *pool, mem_account account, void *ptr)
 
 static mem_account buf_list_account(uint32_t list)
 {
-    return list == BUF_LIST_COMMIT ? MEM_ACC_RES_COMMIT : list == BUF_LIST_CKPT ? MEM_ACC_RES_CKPT : MEM_ACC_CACHE;
+    return list == BUF_LIST_CACHE ? MEM_ACC_CACHE : list % 2 == 1 ? MEM_ACC_RES_COMMIT : MEM_ACC_RES_CKPT;
 }
 
 /* Free-list calls; the caller holds the clock lock. */
@@ -56,23 +56,90 @@ static void buf_free_take(buf_pool *pool, buf_frame *frame)
     atomic_fetch_add_explicit(&frame->pins, 1, memory_order_acq_rel);
 }
 
-/* Lists count frames of a reserve account's slabs on their own free list, past the frames in use so far. */
-static cn_status buf_reserve_attach(buf_pool *pool, uint32_t list, uint32_t count)
+/* The first frame of a group for a new slab: a detached group's, else the next unused one; UINT32_MAX when the table
+ * is full. Caller holds the clock lock. */
+static uint32_t buf_group_claim(buf_pool *pool)
 {
-    for (uint32_t listed = 0; listed < count; listed += BUF_GROUP_FRAMES) {
-        uint32_t first = atomic_load_explicit(&pool->frames_used, memory_order_relaxed);
-        if (first + BUF_GROUP_FRAMES > pool->frames_max) return CN_ERR_LIMIT_TOO_SMALL;
+    if (pool->group_free_head != 0) {
+        uint32_t first = pool->group_free_head - 1;
+        pool->group_free_head = buf_frame_at(pool, first)->hash_next;
+        return first;
+    }
+    uint32_t used = atomic_load_explicit(&pool->frames_used, memory_order_relaxed);
+    if (used == pool->frames_max) return UINT32_MAX;
+    atomic_store_explicit(&pool->frames_used, used + BUF_GROUP_FRAMES, memory_order_release);
+    return used;
+}
+
+/* Hands a group back to the table, for buf_grow or the next database. Caller holds the clock lock. */
+static void buf_group_unclaim(buf_pool *pool, uint32_t first)
+{
+    for (uint32_t i = 0; i < BUF_GROUP_FRAMES; i++) {
+        buf_frame *frame = buf_frame_at(pool, first + i);
+        frame->data = nullptr;
+        frame->list = BUF_LIST_CACHE;
+    }
+    buf_frame_at(pool, first)->hash_next = pool->group_free_head;
+    pool->group_free_head = first + 1;
+}
+
+/* Gives back a database's first n reserve groups, with their slabs and its share of the reserves; every frame of them
+ * is back on its list. Caller holds the clock lock. */
+static void buf_reserve_detach(buf_pool *pool, uint8_t file, uint32_t n)
+{
+    struct buf_slot *slot = &pool->slots[file];
+    for (uint32_t group = 0; group < n; group++) {
+        uint32_t first = slot->reserve_groups[group];
+        uint32_t list = buf_frame_at(pool, first)->list;
+        for (uint32_t i = 0; i < BUF_GROUP_FRAMES; i++) {
+            buf_frame *frame = buf_frame_at(pool, first + i);
+            CN_ASSERT(atomic_load_explicit(&frame->pins, memory_order_relaxed) == 0);
+            if (frame->listed) {
+                buf_free_take(pool, frame);
+                buf_unpin(frame);
+            }
+        }
+        buf_slab_give(pool, buf_list_account(list), buf_frame_at(pool, first)->data);
+        buf_group_unclaim(pool, first);
+    }
+    CN_ASSERT(pool->free_heads[buf_reserve_list(file, false)] == 0 &&
+              pool->free_heads[buf_reserve_list(file, true)] == 0);
+    atomic_fetch_sub_explicit(&pool->reserve_frames, BUF_RESERVE_COMMIT + BUF_RESERVE_CKPT, memory_order_relaxed);
+    mem_reserve_db_remove(pool->runtime);
+}
+
+/* A database's share of the reserves, all or nothing: its commit frames on one list, its checkpoint frames on another.
+ * Caller holds the clock lock. */
+static cn_status buf_reserve_attach(buf_pool *pool, uint8_t file)
+{
+    CN_TRY(mem_reserve_db_add(pool->runtime));
+    // Counted first, so read-ahead never sees more listed than set aside.
+    atomic_fetch_add_explicit(&pool->reserve_frames, BUF_RESERVE_COMMIT + BUF_RESERVE_CKPT, memory_order_relaxed);
+    struct buf_slot *slot = &pool->slots[file];
+    cn_status status = CN_OK;
+    uint32_t group = 0;
+    for (; group < BUF_RESERVE_GROUPS && status == CN_OK; group++) {
+        bool ckpt = group != 0;
+        uint32_t list = buf_reserve_list(file, ckpt);
+        uint32_t count = ckpt ? BUF_RESERVE_CKPT - (group - 1) * BUF_GROUP_FRAMES : BUF_RESERVE_COMMIT;
         void *slab = nullptr;
-        CN_TRY(buf_slab_take(pool, buf_list_account(list), &slab));
+        status = buf_slab_take(pool, buf_list_account(list), &slab);
+        uint32_t first = status == CN_OK ? buf_group_claim(pool) : UINT32_MAX;
+        if (status == CN_OK && first == UINT32_MAX) {
+            buf_slab_give(pool, buf_list_account(list), slab);
+            status = CN_ERR_LIMIT_TOO_SMALL;
+        }
+        if (status != CN_OK) break;
+        slot->reserve_groups[group] = first;
         for (uint32_t i = 0; i < BUF_GROUP_FRAMES; i++) {
             buf_frame *frame = buf_frame_at(pool, first + i);
             frame->data = (uint8_t *)slab + (size_t)i * FMT_PAGE_SIZE;
             frame->list = (uint8_t)list;
-            if (listed + i < count) buf_free_push(pool, frame);
+            if (i < count) buf_free_push(pool, frame);
         }
-        atomic_store_explicit(&pool->frames_used, first + BUF_GROUP_FRAMES, memory_order_relaxed);
     }
-    return CN_OK;
+    if (status != CN_OK) buf_reserve_detach(pool, file, group);
+    return status;
 }
 
 /* The frame table and the page table, slab by slab, sized by the arena alone. */
@@ -101,8 +168,7 @@ static cn_status buf_tables_init(buf_pool *pool, uint64_t arena_bytes)
     void *copies = nullptr;
     CN_TRY(buf_slab_take(pool, MEM_ACC_RES_CLEAN, &copies));
     pool->copies = copies;
-    CN_TRY(buf_reserve_attach(pool, BUF_LIST_COMMIT, BUF_RESERVE_COMMIT));
-    return buf_reserve_attach(pool, BUF_LIST_CKPT, BUF_RESERVE_CKPT);
+    return CN_OK;
 }
 
 cn_status buf_pool_init(mem_runtime *runtime, const struct buf_config *config, buf_pool **out)
@@ -140,11 +206,21 @@ cn_status buf_pool_init(mem_runtime *runtime, const struct buf_config *config, b
     return CN_OK;
 }
 
+/* Waits until the request's done word has bit 0 set: a collector may still be between the handler and that store. */
+static void buf_request_settled(struct buf_request *req)
+{
+    for (uint32_t done = 0; ((done = atomic_load_explicit(&req->io.done, memory_order_acquire)) & 1) == 0;)
+        os_park(&req->io.done, done, UINT32_MAX);
+}
+
 void buf_pool_deinit(buf_pool *pool)
 {
     if (pool == nullptr) return;
     for (uint32_t i = 0; i < BUF_FILES; i++)
         CN_ASSERT(atomic_load_explicit(&pool->slots[i].kind, memory_order_relaxed) == BUF_FILE_NONE);
+    // The pool holds these requests; the frames they served settled before the files were discarded.
+    for (uint32_t i = 0; i < BUF_BATCH; i++) buf_request_settled(&pool->clean_reqs[i]);
+    for (uint32_t i = 0; i < BUF_PREFETCH_MAX; i++) buf_request_settled(&pool->prefetch_reqs[i]);
     uint32_t used = atomic_load_explicit(&pool->frames_used, memory_order_relaxed);
     for (uint32_t i = 0; i < used; i++) {
         const buf_frame *frame = buf_frame_at(pool, i);
@@ -170,6 +246,8 @@ cn_status buf_file_attach(buf_pool *pool, os_file *file, bool temp, uint32_t db_
     for (uint8_t i = 0; i < BUF_FILES; i++) {
         struct buf_slot *slot = &pool->slots[i];
         if (atomic_load_explicit(&slot->kind, memory_order_relaxed) != BUF_FILE_NONE) continue;
+        status = temp ? CN_OK : buf_reserve_attach(pool, i);
+        if (status != CN_OK) break;
         slot->file = file;
         slot->seed = db_seed;
         atomic_store_explicit(&slot->epoch, 0, memory_order_relaxed);
@@ -189,6 +267,8 @@ void buf_slot_free(buf_pool *pool, uint8_t file)
 {
     struct buf_slot *slot = buf_slot_of(pool, file);
     os_mutex_lock(&pool->clock_lock);
+    if (atomic_load_explicit(&slot->kind, memory_order_relaxed) == BUF_FILE_DB)
+        buf_reserve_detach(pool, file, BUF_RESERVE_GROUPS);
     slot->file = nullptr;
     atomic_store_explicit(&slot->kind, BUF_FILE_NONE, memory_order_release);
     os_mutex_unlock(&pool->clock_lock);
@@ -336,13 +416,7 @@ static buf_frame *buf_grow(buf_pool *pool)
         !(mem_grant_grow(pool->runtime, MEM_ACC_CACHE, 1) &&
           mem_slab_get(pool->runtime, MEM_ACC_CACHE, &slab) == CN_OK))
         return nullptr;
-    uint32_t first = used;
-    if (pool->group_free_head != 0) {
-        first = pool->group_free_head - 1;
-        pool->group_free_head = buf_frame_at(pool, first)->hash_next;
-    } else {
-        atomic_store_explicit(&pool->frames_used, used + BUF_GROUP_FRAMES, memory_order_release);
-    }
+    uint32_t first = buf_group_claim(pool);
     for (uint32_t i = 0; i < BUF_GROUP_FRAMES; i++) {
         buf_frame *frame = buf_frame_at(pool, first + i);
         frame->data = (uint8_t *)slab.ptr + (size_t)i * FMT_PAGE_SIZE;
