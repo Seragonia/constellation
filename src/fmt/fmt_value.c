@@ -40,15 +40,21 @@ uint16_t fmt_value_head_layout(uint8_t tag)
 }
 
 /* A vector's raw values follow its head, so the element type must be one whose size is known. A decimal's sign is 0 or
- * 1 and its scale is never INT64_MIN, so the scale can be negated. */
+ * 1 and its scale is never INT64_MIN, so the scale can be negated. A large value holds what does not fit inline: len
+ * counts the bytes after the tag, and 1,000 encoded bytes or fewer are stored inline. */
 static bool fixed_valid(uint8_t tag, cn_slice fixed)
 {
-    if (tag != FMT_TAG_VECTOR && tag != FMT_TAG_DECIMAL) return true;
     base_cursor cur = {fixed.ptr, fixed.ptr + fixed.len};
     uint8_t first = 0;
     uint64_t scale = 0;
-    if (tag == FMT_TAG_VECTOR) return base_rd_u8(&cur, &first) && first >= FMT_VEC_F16 && first <= FMT_VEC_I8;
-    return base_rd_u8(&cur, &first) && first <= 1 && base_rd_u64le(&cur, &scale) && scale != (uint64_t)INT64_MIN;
+    struct fmt_lob lob;
+    switch (tag) {
+    case FMT_TAG_VECTOR: return base_rd_u8(&cur, &first) && first >= FMT_VEC_F16 && first <= FMT_VEC_I8;
+    case FMT_TAG_DECIMAL:
+        return base_rd_u8(&cur, &first) && first <= 1 && base_rd_u64le(&cur, &scale) && scale != (uint64_t)INT64_MIN;
+    case FMT_TAG_LOB_REF: return fmt_lob_decode(&cur, &lob) && lob.len >= FMT_INLINE_VALUE_MAX;
+    default: return true;
+    }
 }
 
 /* Everything after the tag up to the variable body. */
@@ -93,14 +99,23 @@ static bool decimal_limbs_valid(const struct fmt_value_head *head, base_cursor *
     return limb != 0;
 }
 
-/* After the lexical form: the datatype term id, the language tag as a string body, the direction byte. */
+/* n bytes of well-formed UTF-8. */
+static bool utf8_read(base_cursor *cur, uint64_t n)
+{
+    const uint8_t *text = nullptr;
+    return base_rd_bytes(cur, n, &text) && base_utf8_check(text, n) == n;
+}
+
+/* After the lexical form: the datatype term id, the language tag as a string body, the direction byte. Only a literal
+ * with a language tag has a direction. */
 static bool rdf_literal_valid(const struct fmt_value_head *head, base_cursor *cur)
 {
     uint64_t datatype = 0;
     uint64_t lang_len = 0;
     uint8_t direction = 0;
-    return fmt_rd_skip(cur, head->count) && base_rd_u64le(cur, &datatype) && base_rd_leb128(cur, &lang_len) &&
-           fmt_rd_skip(cur, lang_len) && base_rd_u8(cur, &direction) && base_cursor_remaining(cur) == 0;
+    return utf8_read(cur, head->count) && base_rd_u64le(cur, &datatype) && base_rd_leb128(cur, &lang_len) &&
+           utf8_read(cur, lang_len) && base_rd_u8(cur, &direction) && direction <= FMT_DIR_RTL &&
+           (direction == FMT_DIR_NONE || lang_len != 0) && base_cursor_remaining(cur) == 0;
 }
 
 /* The owner is a node or a relationship value, then key u64 and ordinal u64. */
@@ -119,13 +134,12 @@ bool fmt_value_body_valid(uint8_t tag, cn_slice body)
     const uint8_t *start = body.len == 0 ? none : body.ptr;
     base_cursor cur = {start, start + body.len};
     struct fmt_value_head head = {.tag = tag};
-    struct fmt_lob lob;
     if (!head_rest_read(&cur, &head)) return false;
     uint64_t rest = base_cursor_remaining(&cur);
     switch (tag) {
     case FMT_TAG_STRING:
-    case FMT_TAG_BYTES:
-    case FMT_TAG_IRI: return rest == head.count;
+    case FMT_TAG_IRI: return rest == head.count && utf8_read(&cur, rest);
+    case FMT_TAG_BYTES: return rest == head.count;
     // Each item takes at least one byte, and no items take none.
     case FMT_TAG_LIST:
     case FMT_TAG_MAP:
@@ -136,11 +150,6 @@ bool fmt_value_body_valid(uint8_t tag, cn_slice body)
         base_cursor dim_bytes = {head.fixed.ptr + 1, head.fixed.ptr + head.fixed.len};
         uint32_t dim = 0;
         return base_rd_u32le(&dim_bytes, &dim) && rest == (uint64_t)dim * elem_bytes[head.fixed.ptr[0]];
-    }
-    // A value of 1,000 encoded bytes or fewer is stored inline; len counts the bytes after the tag.
-    case FMT_TAG_LOB_REF: {
-        base_cursor lob_bytes = {head.fixed.ptr, head.fixed.ptr + head.fixed.len};
-        return rest == 0 && fmt_lob_decode(&lob_bytes, &lob) && lob.len >= FMT_INLINE_VALUE_MAX;
     }
     case FMT_TAG_RDF_LITERAL: return rdf_literal_valid(&head, &cur);
     case FMT_TAG_PROPERTY: return property_valid(&cur);

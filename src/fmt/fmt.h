@@ -43,6 +43,7 @@ enum : uint32_t {
     FMT_LOB_DEPTH_MAX = 8,
     FMT_SM_LEAF_BITMAP_OFFSET = 64,
     FMT_SM_HEIGHT_MAX = 4,
+    FMT_TREE_HEIGHT_MAX = 35,
     FMT_HIST_BUCKETS_MAX = 1024,
     FMT_TXN_BEGIN_BYTES = 17,
     FMT_SEQ_RECORD_BYTES = 19,
@@ -168,6 +169,7 @@ enum : uint8_t {
     FMT_GRAPHS_EXPLICIT = 1u << 0,
     FMT_GRAPHS_DROPPED = 1u << 1,
     FMT_STATUS_OUTCOME_ONLY = 1u << 0,
+    FMT_VEC_CENT_NO_SPLIT = 1u << 0,
     FMT_OWNER_PUBLISHED = 1,
 };
 
@@ -248,6 +250,9 @@ enum fmt_value_tag : uint8_t {
 };
 
 enum fmt_vector_elem : uint8_t { FMT_VEC_F16 = 1, FMT_VEC_F32 = 2, FMT_VEC_F64 = 3, FMT_VEC_I8 = 4 };
+
+/* Base direction of an RDF literal. */
+enum fmt_rdf_direction : uint8_t { FMT_DIR_NONE = 0, FMT_DIR_LTR = 1, FMT_DIR_RTL = 2 };
 
 /* First byte of a delta entry's value. */
 enum fmt_delta_flag : uint8_t { FMT_DELTA_VALUE = 0x00, FMT_DELTA_TOMBSTONE = 0x01, FMT_DELTA_INCREMENT = 0x02 };
@@ -510,7 +515,8 @@ bool fmt_prologues_agree(const struct fmt_prologue *slot_a, const struct fmt_pro
 /* input holds one slot; checks both CRCs, version, features and that references lie inside file_size. */
 [[nodiscard]] cn_status fmt_root_decode(base_cursor input, uint64_t file_size, struct fmt_root *out,
                                         struct base_error *err);
-void fmt_root_encode(const struct fmt_root *root, uint8_t rec[FMT_ROOT_BYTES]);
+/* false, rec then undefined, for a root its decoder would refuse whatever the file size. */
+[[nodiscard]] bool fmt_root_encode(const struct fmt_root *root, uint8_t rec[FMT_ROOT_BYTES]);
 /* Decode errors name the failed rule in err (may be nullptr); the caller sets its position to the page id or block. */
 [[nodiscard]] cn_status fmt_page_check(const uint8_t *page, uint32_t page_size, uint32_t db_seed,
                                        struct fmt_page_hdr *out, struct base_error *err);

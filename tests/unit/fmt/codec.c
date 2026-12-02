@@ -37,14 +37,20 @@ static bool all_zero(const void *object, size_t size)
 static constexpr uint64_t big = (uint64_t)1 << 40;
 /* Sign 0 and the largest scale, INT64_MAX. */
 static const uint8_t zero_sign[9] = {0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F};
-/* A run that fills SM_LEAF 40,000,000, past page 2^40. */
 static constexpr uint64_t leaf_pages = (uint64_t)(FMT_PAGE_SIZE - FMT_SM_LEAF_BITMAP_OFFSET) * 8;
+/* A large value of 5,000 bytes: root page 1, depth 1, string content. */
+static const uint8_t lob_5000[32] = {1, 0, 0, 0,    0,    0, 0, 0, 0, 0, 0, 0, 0,
+                                     0, 0, 0, 0x88, 0x13, 0, 0, 0, 0, 0, 0, 1, FMT_TAG_STRING};
+/* The summary of a slotted tree's child, and one of an unknown kind as long as a summary may be. */
+static const uint8_t no_summary[1] = {FMT_SUMMARY_NONE};
+static const uint8_t wide_summary[FMT_INNER_SUMMARY_MAX] = {FMT_SUMMARY_SIGNATURE + 1};
 
 CODEC_CASE(pref, fmt_pref, {0, 0}, {1, UINT64_MAX}, {big + 5, (uint64_t)1 << 62})
 CODEC_CASE(lob, struct fmt_lob, {{1, 0}, 1, 0, FMT_TAG_PATH, {0}}, {{7, 9}, 4064, 0, FMT_TAG_BYTES, {0}},
            {{7, 9}, 4065, 1, FMT_TAG_LIST, {0}}, {{7, 9}, UINT64_MAX, 7, FMT_TAG_STRING, {0}})
 CODEC_CASE(tree_ref, struct fmt_tree_ref, {.arity = 0},
-           {{3, 4}, 2, FMT_PAGE_LEAF_PACKED, FMT_ARITY_MAX, 1, 4, {0}, big, UINT64_MAX})
+           {{3, 4}, 2, FMT_PAGE_LEAF_PACKED, FMT_ARITY_MAX, 0, 4, {0}, big, UINT64_MAX},
+           {{big, 1}, FMT_TREE_HEIGHT_MAX, FMT_PAGE_LEAF_SLOTTED, 0, 0, 0, {0}, 1, 0})
 CODEC_CASE(log_record, struct fmt_log_record, {.type = FMT_REC_END},
            {.type = FMT_REC_TXN_BEGIN, .txn_id = big, .nonce = UINT64_MAX},
            {.type = FMT_REC_PUT, .key = {pattern, 2}, .value_len = 1},
@@ -66,10 +72,10 @@ CODEC_CASE(value_head, struct fmt_value_head, {.tag = FMT_TAG_NULL}, {.tag = FMT
            {{zero_sign, 9}, .count = 1, .tag = FMT_TAG_DECIMAL}, {.count = 5, .tag = FMT_TAG_IRI},
            {{pattern, 8}, .tag = FMT_TAG_BLANK_NODE}, {.count = 64, .tag = FMT_TAG_RDF_LITERAL},
            {{pattern, 16}, .tag = FMT_TAG_UUID}, {{pattern, 5}, .tag = FMT_TAG_VECTOR},
-           {.count = 2, .byte_len = big, .tag = FMT_TAG_SET}, {{pattern, 32}, .tag = FMT_TAG_LOB_REF},
+           {.count = 2, .byte_len = big, .tag = FMT_TAG_SET}, {{lob_5000, 32}, .tag = FMT_TAG_LOB_REF},
            {.tag = FMT_TAG_PROPERTY}, {.tag = FMT_TAG_UNBOUND}, {{pattern, 16}, .tag = FMT_TAG_MERGE_SUM})
-CODEC_CASE(inner_cell, struct fmt_inner_cell, {.key = {pattern, 0}, .summary = {pattern, 0}},
-           {{big, UINT64_MAX}, UINT64_MAX, {pattern, FMT_INNER_KEY_MAX}, {pattern, FMT_INNER_SUMMARY_MAX}})
+CODEC_CASE(inner_cell, struct fmt_inner_cell, {.key = {pattern, 0}, .summary = {no_summary, 1}},
+           {{big, UINT64_MAX}, UINT64_MAX, {pattern, FMT_INNER_KEY_MAX}, {wide_summary, FMT_INNER_SUMMARY_MAX}})
 CODEC_CASE(leaf_cell, struct fmt_leaf_cell, {{pattern, 0}, {pattern, 0}, false}, {{pattern, 3}, {pattern, 32}, true},
            {{pattern, 3}, {pattern, 33}, true},
            {{pattern, FMT_LEAF_KEY_MAX}, {pattern, FMT_INLINE_VALUE_MAX + 1}, false})
@@ -83,14 +89,14 @@ CODEC_CASE(node_row, struct fmt_node_row, {0, 0}, {big, UINT64_MAX})
 CODEC_CASE(graphs_row, struct fmt_graphs_row, {0, 0}, {big, FMT_GRAPHS_EXPLICIT | FMT_GRAPHS_DROPPED})
 CODEC_CASE(status_row, struct fmt_status_row, {big, 7, 0}, {UINT64_MAX, UINT64_MAX, FMT_STATUS_OUTCOME_ONLY})
 CODEC_CASE(freed_row, struct fmt_freed_row,
-           {.start_page = leaf_pages * 40000000, .n_pages = leaf_pages, .kind = FMT_FREED_RUN},
+           {.start_page = FMT_SM_PAGES_MAX - leaf_pages, .n_pages = leaf_pages, .kind = FMT_FREED_RUN},
            {.start_page = 2 * leaf_pages - 1, .n_pages = 1, .kind = FMT_FREED_RUN},
            {.lob = {{big, 3}, big * 4096, 6, FMT_TAG_BYTES, {0}}, .kind = FMT_FREED_LOB})
-CODEC_CASE(drain_row, struct fmt_drain_row, {{pattern, 0}, 0}, {{pattern, 30}, UINT64_MAX})
+CODEC_CASE(drain_row, struct fmt_drain_row, {{pattern, 0}, 0}, {{pattern, FMT_LEAF_KEY_MAX}, UINT64_MAX})
 CODEC_CASE(vec_owner_row, struct fmt_vec_owner_row, {0, 1}, {big, UINT64_MAX})
 CODEC_CASE(posting_head, struct fmt_posting_head, {0, 0}, {1, 127}, {UINT64_MAX, big})
 CODEC_CASE(ft_doc_tail, struct fmt_ft_doc_tail, {0, 0}, {big, UINT64_MAX})
-CODEC_CASE(vec_cent_tail, struct fmt_vec_cent_tail, {0, 0}, {big, 0xFF})
+CODEC_CASE(vec_cent_tail, struct fmt_vec_cent_tail, {0, 0}, {big, FMT_VEC_CENT_NO_SPLIT})
 
 static const struct {
     const char *name;
@@ -167,7 +173,7 @@ CN_TEST(u_fmt_ids_past_2_32)
     struct fmt_freed_row run = {.start_page = past, .n_pages = 1, .kind = FMT_FREED_RUN};
     struct fmt_log_record put = {.type = FMT_REC_PUT, .key = {pattern, 12}, .value_len = FMT_BATCH_PAYLOAD_MAX - 17};
     struct fmt_value_head decimal = {{pattern, 9}, .count = past, .tag = FMT_TAG_DECIMAL};
-    struct fmt_inner_cell cell = {{past, past}, past, {pattern, 1}, {pattern, 0}};
+    struct fmt_inner_cell cell = {{past, past}, past, {pattern, 1}, {no_summary, 1}};
     struct fmt_posting_head posting = {past, past + 1};
     bool ok = fmt_tree_ref_encode(&ref, &out) && fmt_freed_row_encode(&run, &out) &&
               fmt_log_record_encode(&put, &out) && fmt_value_head_encode(&decimal, &out) &&
@@ -301,6 +307,32 @@ static bool status_row_decode(base_cursor *input, void *out)
     return fmt_status_row_decode(input, out);
 }
 
+static bool drain_row_decode(base_cursor *input, void *out)
+{
+    return fmt_drain_row_decode(input, out);
+}
+
+static bool vec_cent_tail_decode(base_cursor *input, void *out)
+{
+    return fmt_vec_cent_tail_decode(input, out);
+}
+
+/* Each case breaks one rule, so both its encoding and its bytes, written field by field, are refused. */
+static bool tree_ref_refused(const struct fmt_tree_ref *ref)
+{
+    uint8_t bytes[40] = {0};
+    base_wcursor fields = {bytes, bytes + sizeof bytes};
+    bool ok = base_wr_u64le(&fields, ref->root.page_id) && base_wr_u64le(&fields, ref->root.write_gen) &&
+              base_wr_u8(&fields, ref->height) && base_wr_u8(&fields, ref->leaf_kind) &&
+              base_wr_u8(&fields, ref->arity) && base_wr_u8(&fields, ref->flags) &&
+              base_wr_u8(&fields, ref->key_cols) && base_wr_u8(&fields, 0) && base_wr_u16le(&fields, 0) &&
+              base_wr_u64le(&fields, ref->n_pages) && base_wr_u64le(&fields, ref->n_entries);
+    uint8_t written[40];
+    base_wcursor out = {written, written + sizeof written};
+    return ok && !fmt_tree_ref_encode(ref, &out) && out.p == written &&
+           decode_fails(tree_ref_decode, bytes, sizeof bytes);
+}
+
 /* Each case breaks one rule, so both its encoding and its bytes are refused. */
 static bool lob_refused(const struct fmt_lob *lob)
 {
@@ -357,7 +389,7 @@ CN_TEST(u_fmt_field_rules)
     CN_CHECK(fmt_lob_decode(&padded_in, &padded_lob));
     padded[31] = 1;
     CN_CHECK(decode_fails(lob_decode, padded, sizeof padded));
-    // A freed large value shrinks from its end and keeps its index pages (05-tree.md rule 4): a KS_FREED row takes any
+    // A freed large value shrinks from its end and keeps its index pages: a KS_FREED row takes any
     // depth from the one its length needs up to 7, the depth of the largest length.
     static const struct {
         uint64_t len;
@@ -386,6 +418,29 @@ CN_TEST(u_fmt_field_rules)
     CN_CHECK(!decode_fails(tree_ref_decode, tree_bytes, sizeof tree_bytes));
     tree_bytes[23] = 1;
     CN_CHECK(decode_fails(tree_ref_decode, tree_bytes, sizeof tree_bytes));
+    // A tree reference names no tree and is all zero, or a slotted or packed tree of height 1 to 35 with no flag set;
+    // a slotted tree has no columns, a packed one 1 <= key_cols <= arity.
+    static const struct fmt_tree_ref bad_refs[] = {
+        {{3, 4}, 2, FMT_PAGE_INNER, 0, 0, 0, {0}, 5, 6},
+        {{3, 4}, 2, FMT_PAGE_INNER, 2, 0, 1, {0}, 5, 6},
+        {{3, 4}, 2, FMT_PAGE_LEAF_SLOTTED, 0, 1, 0, {0}, 5, 6},
+        {{3, 4}, 0, FMT_PAGE_LEAF_SLOTTED, 0, 0, 0, {0}, 5, 6},
+        {{3, 4}, FMT_TREE_HEIGHT_MAX + 1, FMT_PAGE_LEAF_SLOTTED, 0, 0, 0, {0}, 5, 6},
+        {{3, 4}, 2, FMT_PAGE_LEAF_SLOTTED, 1, 0, 1, {0}, 5, 6},
+        {{3, 4}, 2, FMT_PAGE_LEAF_SLOTTED, 0, 0, 1, {0}, 5, 6},
+        {{3, 4}, 2, FMT_PAGE_LEAF_PACKED, 3, 0, 0, {0}, 5, 6},
+        {{0, 4}, 0, 0, 0, 0, 0, {0}, 0, 0},
+        {{0, 0}, 0, 0, 0, 0, 0, {0}, 0, 1},
+        {{0, 0}, 1, FMT_PAGE_LEAF_SLOTTED, 0, 0, 0, {0}, 0, 0},
+    };
+    for (uint32_t i = 0; i < sizeof bad_refs / sizeof bad_refs[0]; i++) {
+        if (!tree_ref_refused(&bad_refs[i])) printf("  tree reference %u\n", i);
+        CN_CHECK(tree_ref_refused(&bad_refs[i]));
+    }
+    CN_CHECK(!tree_ref_refused(&(struct fmt_tree_ref){
+        {3, 4}, FMT_TREE_HEIGHT_MAX, FMT_PAGE_LEAF_PACKED, FMT_ARITY_MAX, 0, FMT_ARITY_MAX, {0}, 5, 6}));
+    CN_CHECK(!tree_ref_refused(&(struct fmt_tree_ref){{3, 4}, 1, FMT_PAGE_LEAF_SLOTTED, 0, 0, 0, {0}, 0, 0}));
+    CN_CHECK(!tree_ref_refused(&(struct fmt_tree_ref){0}));
 
     // A large-value cell holds 32 bytes, 33 with the delta flag byte.
     uint8_t lob_cell[40] = {0, 0, 31, 0x80};
@@ -453,9 +508,74 @@ CN_TEST(u_fmt_field_rules)
         CN_CHECK(!fmt_summary_encode(&wide, &out) && out.p == written);
     }
 
-    // A freed run holds at least one page and lies inside one SM_LEAF.
-    CN_CHECK(freed_run_refused(5, 0) && freed_run_refused(leaf_pages - 1, 2) && freed_run_refused(0, leaf_pages + 1));
+    // A freed run holds at least one page and lies inside one SM_LEAF, after the root area and below the largest file.
+    const uint64_t first_page = FMT_LOG_RUN_OFFSET / FMT_PAGE_SIZE;
+    CN_CHECK(freed_run_refused(leaf_pages, 0) && freed_run_refused(leaf_pages - 1, 2) &&
+             freed_run_refused(leaf_pages, leaf_pages + 1));
     CN_CHECK(!freed_run_refused(leaf_pages - 1, 1) && !freed_run_refused(leaf_pages, leaf_pages));
+    CN_CHECK(freed_run_refused(0, 1) && freed_run_refused(first_page - 1, 1) && !freed_run_refused(first_page, 1));
+    CN_CHECK(freed_run_refused(FMT_SM_PAGES_MAX, 1) && freed_run_refused(UINT64_MAX - 15, 16) &&
+             !freed_run_refused(FMT_SM_PAGES_MAX - 1, 1));
+
+    // A KS_DRAIN range end is a key of at most 524 bytes, before the 8-byte horizon.
+    static uint8_t drain[FMT_LEAF_KEY_MAX + 1 + sizeof(uint64_t)];
+    struct fmt_drain_row drain_row = {{pattern, FMT_LEAF_KEY_MAX}, 7};
+    base_wcursor drain_out = {drain, drain + sizeof drain};
+    CN_CHECK(fmt_drain_row_encode(&drain_row, &drain_out));
+    CN_CHECK(!decode_fails(drain_row_decode, drain, sizeof drain - 1) && decode_fails(drain_row_decode, drain, 7));
+    CN_CHECK(decode_fails(drain_row_decode, drain, sizeof drain));
+    drain_row.range_end.len = FMT_LEAF_KEY_MAX + 1;
+    drain_out = (base_wcursor){drain, drain + sizeof drain};
+    CN_CHECK(!fmt_drain_row_encode(&drain_row, &drain_out) && drain_out.p == drain);
+
+    // A KS_VEC_CENT flags byte names NO_SPLIT only.
+    uint8_t cent[FMT_VEC_CENT_TAIL_BYTES] = {0};
+    cent[8] = FMT_VEC_CENT_NO_SPLIT;
+    CN_CHECK(!decode_fails(vec_cent_tail_decode, cent, sizeof cent));
+    cent[8] = 2;
+    CN_CHECK(decode_fails(vec_cent_tail_decode, cent, sizeof cent));
+    out = (base_wcursor){written, written + sizeof written};
+    CN_CHECK(!fmt_vec_cent_tail_encode(&(struct fmt_vec_cent_tail){1, 2}, &out) && out.p == written);
+
+    // A large-value reference head holds a valid fmt_lob of at least 1,000 bytes.
+    uint8_t lob_head[33] = {FMT_TAG_LOB_REF};
+    memcpy(lob_head + 1, lob_5000, 32);
+    CN_CHECK(!decode_fails(value_head_decode, lob_head, sizeof lob_head));
+    lob_head[25] = 0;
+    CN_CHECK(decode_fails(value_head_decode, lob_head, sizeof lob_head));
+    out = (base_wcursor){written, written + sizeof written};
+    CN_CHECK(!fmt_value_head_encode(&(struct fmt_value_head){{lob_head + 1, 32}, .tag = FMT_TAG_LOB_REF}, &out) &&
+             out.p == written);
+    lob_head[17] = 0xE7;
+    lob_head[18] = 0x03;
+    CN_CHECK(decode_fails(value_head_decode, lob_head, sizeof lob_head));
+    lob_head[17] = 0xE8;
+    CN_CHECK(!decode_fails(value_head_decode, lob_head, sizeof lob_head));
+
+    // An inner cell's summary is exactly one summary: kind 0 alone for none, never 0 bytes, nothing after a known kind.
+    static const struct {
+        uint8_t summary[24];
+        uint8_t len;
+        bool valid;
+    } summaries[] = {
+        {{0}, 0, false},
+        {{FMT_SUMMARY_NONE}, 1, true},
+        {{FMT_SUMMARY_NONE}, 2, false},
+        {{FMT_SUMMARY_INT, FMT_CLASS_INTEGER}, FMT_SUMMARY_INT_BYTES, true},
+        {{FMT_SUMMARY_INT, FMT_CLASS_INTEGER}, FMT_SUMMARY_INT_BYTES + 1, false},
+        {{FMT_SUMMARY_INT, 0x00, 0x10}, FMT_SUMMARY_INT_BYTES, false},
+        {{FMT_SUMMARY_SIGNATURE + 1, 1, 2}, 5, true},
+    };
+    for (uint32_t i = 0; i < sizeof summaries / sizeof summaries[0]; i++) {
+        uint8_t cell[4 + 16 + 8 + 24] = {0, 0, summaries[i].len};
+        memcpy(cell + 28, summaries[i].summary, summaries[i].len);
+        if (decode_fails(inner_cell_decode, cell, 28u + summaries[i].len) == summaries[i].valid)
+            printf("  summary %u\n", i);
+        CN_CHECK(decode_fails(inner_cell_decode, cell, 28u + summaries[i].len) != summaries[i].valid);
+        struct fmt_inner_cell inner = {.key = {pattern, 0}, .summary = {summaries[i].summary, summaries[i].len}};
+        out = (base_wcursor){written, written + sizeof written};
+        CN_CHECK(fmt_inner_cell_encode(&inner, &out) == summaries[i].valid);
+    }
 }
 
 CN_TEST(u_fmt_codec_rules)
@@ -470,20 +590,38 @@ CN_TEST(u_fmt_codec_rules)
     struct fmt_lob deep = {.depth = FMT_LOB_DEPTH_MAX + 1};
     CN_CHECK(!fmt_lob_encode(&deep, &out) && out.p == bytes);
 
-    uint8_t ref[40] = {0};
+    // A packed tree of 7 columns, then one with more key columns than columns.
+    uint8_t ref[40] = {1, [16] = 2, FMT_PAGE_LEAF_PACKED, FMT_ARITY_MAX, 0, 1};
+    CN_CHECK(!decode_fails(tree_ref_decode, ref, sizeof ref));
     ref[18] = FMT_ARITY_MAX + 1;
     CN_CHECK(decode_fails(tree_ref_decode, ref, sizeof ref));
     ref[18] = 2;
     ref[20] = 3;
     CN_CHECK(decode_fails(tree_ref_decode, ref, sizeof ref));
 
-    // Inner cell key_len 525, then summary length 41.
-    uint8_t inner[32] = {0x0D, 0x02};
+    // Inner cell key_len 525 with a kind-0 summary, then a 41-byte summary of an unknown kind, every byte present.
+    static uint8_t inner[4 + 16 + 8 + FMT_INNER_KEY_MAX + 1 + 1] = {0x0D, 0x02, 1};
     CN_CHECK(decode_fails(inner_cell_decode, inner, sizeof inner));
-    uint8_t inner_summary[32] = {0, 0, 41, 0};
+    inner[0] = 0x0C;
+    CN_CHECK(!decode_fails(inner_cell_decode, inner, sizeof inner - 1));
+    static uint8_t inner_summary[4 + 16 + 8 + FMT_INNER_SUMMARY_MAX + 1] = {0, 0, 41, 0,
+                                                                            [28] = FMT_SUMMARY_SIGNATURE + 1};
     CN_CHECK(decode_fails(inner_cell_decode, inner_summary, sizeof inner_summary));
-    struct fmt_inner_cell long_key = {.key = {pattern, FMT_INNER_KEY_MAX + 1}};
+    inner_summary[2] = 40;
+    CN_CHECK(!decode_fails(inner_cell_decode, inner_summary, sizeof inner_summary - 1));
+    struct fmt_inner_cell long_key = {.key = {pattern, FMT_INNER_KEY_MAX + 1}, .summary = {no_summary, 1}};
     CN_CHECK(!fmt_inner_cell_encode(&long_key, &out) && out.p == bytes);
+    static const uint8_t long_summary[FMT_INNER_SUMMARY_MAX + 1] = {FMT_SUMMARY_SIGNATURE + 1};
+    struct fmt_inner_cell wide = {.key = {pattern, 0}, .summary = {long_summary, sizeof long_summary}};
+    CN_CHECK(!fmt_inner_cell_encode(&wide, &out) && out.p == bytes);
+
+    // Leaf cell key_len 525 with every byte present, both ways.
+    static uint8_t leaf_key[4 + FMT_LEAF_KEY_MAX + 1] = {0x0D, 0x02};
+    CN_CHECK(decode_fails(leaf_cell_decode, leaf_key, sizeof leaf_key));
+    leaf_key[0] = 0x0C;
+    CN_CHECK(!decode_fails(leaf_cell_decode, leaf_key, sizeof leaf_key - 1));
+    struct fmt_leaf_cell long_leaf_key = {.key = {pattern, FMT_LEAF_KEY_MAX + 1}, .value = {pattern, 0}};
+    CN_CHECK(!fmt_leaf_cell_encode(&long_leaf_key, &out) && out.p == bytes);
 
     // Leaf value of 1,002 bytes, with and without the large-value flag.
     static uint8_t leaf[1100] = {0, 0, 0xEA, 0x03};

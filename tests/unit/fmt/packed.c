@@ -415,6 +415,15 @@ CN_TEST(u_fmt_packed_corrupt)
             printf("  case %u: %s\n", i, err.message);
         CN_CHECK(status == CN_ERR_CORRUPT_PAGE && strcmp(err.message, broken[i].rule) == 0);
     }
+    // The encoder refuses equal and falling keys: rows (5, 0, 0, 0) twice, then (5, 0, 0, 1) and (4, 0, 0, 0).
+    block_shape(2, FMT_KS_IN);
+    block.columns[0][0] = 5;
+    block.columns[0][1] = 5;
+    CN_CHECK(fmt_packed_block_encode(&block, encoded, BLOCK_BYTES, &len) == CN_ERR_INTERNAL);
+    block.columns[3][1] = 1;
+    CN_CHECK(round_trip() != 0);
+    block.columns[0][1] = 4;
+    CN_CHECK(fmt_packed_block_encode(&block, encoded, BLOCK_BYTES, &len) == CN_ERR_INTERNAL);
     // 5, 6, 9: FOR from 6 at width 2 (0 then 3) is the smallest body.
     static const uint8_t valid[] = {5, FMT_ENC_FOR, 6, 2, 0x0C};
     CN_CHECK(decode_bytes(valid, sizeof valid, 3, 1, false) == CN_OK && back.columns[0][2] == 9);
@@ -553,6 +562,14 @@ static const struct {
     {{1, 0, FMT_VENC_VAR, 0, 0, 8, 0, FMT_TAG_VECTOR, FMT_VEC_I8, 1, 0, 0, 0, 7, 0}, 15},
     {{1, 0, FMT_VENC_VAR, 0, 0, 14, 0, FMT_TAG_RDF_LITERAL, 1, 'a', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 21},
     {{1, 0, FMT_VENC_VAR, 0, 0, 35, 0, FMT_TAG_PROPERTY, FMT_TAG_NODE}, 42},
+    // Strings are UTF-8: an overlong string, an IRI byte FF, an RDF literal's lexical form and language tag.
+    {{1, 0, FMT_VENC_VAR, 0, 0, 4, 0, FMT_TAG_STRING, 2, 0xC0, 0x80}, 11},
+    {{1, 0, FMT_VENC_VAR, 0, 0, 3, 0, FMT_TAG_IRI, 1, 0xFF}, 10},
+    {{1, 0, FMT_VENC_VAR, 0, 0, 13, 0, FMT_TAG_RDF_LITERAL, 1, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 20},
+    {{1, 0, FMT_VENC_VAR, 0, 0, 14, 0, FMT_TAG_RDF_LITERAL, 1, 'a', 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xFF, 0}, 21},
+    // An RDF literal's direction is none, ltr or rtl, and only a literal with a language tag has one.
+    {{1, 0, FMT_VENC_VAR, 0, 0, 15, 0, FMT_TAG_RDF_LITERAL, 1, 'a', 0, 0, 0, 0, 0, 0, 0, 0, 2, 'e', 'n', 3}, 22},
+    {{1, 0, FMT_VENC_VAR, 0, 0, 13, 0, FMT_TAG_RDF_LITERAL, 1, 'a', 0, 0, 0, 0, 0, 0, 0, 0, 0, FMT_DIR_LTR}, 20},
 };
 
 CN_TEST(u_fmt_packed_canonical)
@@ -584,6 +601,13 @@ CN_TEST(u_fmt_packed_canonical)
         {{1, FMT_ENC_DFOR, 1, 0, FMT_VENC_DICT, 1, 0, 0, 0, 5, 0, FMT_TAG_STRING, 3, 'a', 'b', 'c', 0}, 17, 2, 1, true},
         {{1, FMT_ENC_DFOR, 1, 0, FMT_VENC_INT_FOR, 5, 0, 0, 0, 0, 0, 0, 0, 2, 0x08}, 15, 2, 1, true},
         {{1, 0, FMT_VENC_VAR, 0, 0, 15, 0, FMT_TAG_DECIMAL, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0}, 22, 1, 1, true},
+        {{1, 0, FMT_VENC_VAR, 0, 0, 4, 0, FMT_TAG_STRING, 2, 0xC3, 0xA9}, 11, 1, 1, true},
+        {{1, 0, FMT_VENC_VAR, 0,   0,          15, 0, FMT_TAG_RDF_LITERAL, 1, 'a', 0, 0, 0, 0, 0, 0, 0,
+          0, 2, 'e',          'n', FMT_DIR_RTL},
+         22,
+         1,
+         1,
+         true},
     };
     for (uint32_t i = 0; i < sizeof canonical / sizeof canonical[0]; i++) {
         cn_status status = decode_bytes(canonical[i].bytes, canonical[i].len, canonical[i].n_rows, canonical[i].arity,

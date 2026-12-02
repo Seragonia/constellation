@@ -4,6 +4,14 @@
 /* The format this build reads and writes, and the feature_incompat bits it knows: none yet. */
 enum : uint32_t { ROOT_FORMAT_MAJOR = 0, ROOT_INCOMPAT_KNOWN = 0, PROLOGUE_CRC_OFFSET = 60 };
 
+/* The version and feature rules of a prologue whose magic and checksum passed. */
+static cn_status prologue_status(const struct fmt_prologue *prologue)
+{
+    if (prologue->format_major != ROOT_FORMAT_MAJOR || (prologue->feature_incompat & ~ROOT_INCOMPAT_KNOWN) != 0)
+        return CN_ERR_FORMAT_VERSION;
+    return prologue->page_size == FMT_PAGE_SIZE ? CN_OK : CN_ERR_FORMAT_FEATURE;
+}
+
 cn_status fmt_prologue_check(base_cursor input, struct fmt_prologue *out)
 {
     *out = (struct fmt_prologue){0};
@@ -17,11 +25,9 @@ cn_status fmt_prologue_check(base_cursor input, struct fmt_prologue *out)
               fmt_rd_zeros(&input, sizeof prologue.reserved_48) && base_rd_u32le(&input, &prologue.prologue_crc);
     if (!ok || prologue.magic != FMT_ROOT_MAGIC || prologue.prologue_crc != base_crc32c(0, start, PROLOGUE_CRC_OFFSET))
         return CN_ERR_CORRUPT_ROOT;
-    if (prologue.format_major != ROOT_FORMAT_MAJOR || (prologue.feature_incompat & ~ROOT_INCOMPAT_KNOWN) != 0)
-        return CN_ERR_FORMAT_VERSION;
-    if (prologue.page_size != FMT_PAGE_SIZE) return CN_ERR_FORMAT_FEATURE;
-    *out = prologue;
-    return CN_OK;
+    cn_status status = prologue_status(&prologue);
+    if (status == CN_OK) *out = prologue;
+    return status;
 }
 
 bool fmt_prologues_agree(const struct fmt_prologue *slot_a, const struct fmt_prologue *slot_b)
@@ -70,6 +76,8 @@ static bool root_body_decode(base_cursor *body, struct fmt_root *root)
            fmt_rd_zeros(body, FMT_ROOT_BODY_CRC_OFFSET - sizeof(struct fmt_root));
 }
 
+static const char root_reserved[] = "root: reserved byte not zero or tree reference invalid";
+
 /* Pages handed out by the space map lie after the log run and inside file_pages; page id 0 means none. */
 static bool page_handed_out(const struct fmt_root *root, uint64_t page_id)
 {
@@ -84,6 +92,35 @@ static bool references_inside(const struct fmt_root *root)
         inside = inside && page_handed_out(root, root->pins[i].meta.root.page_id) &&
                  page_handed_out(root, root->pins[i].delta.root.page_id);
     return inside;
+}
+
+/* Text, then zeros, so the field has one byte form. */
+static bool writer_version_valid(const char version[static 32])
+{
+    uint32_t i = 0;
+    while (i < 32 && (unsigned char)version[i] >= 0x20 && (unsigned char)version[i] <= 0x7E) i++;
+    while (i < 32 && version[i] == 0) i++;
+    return i == 32;
+}
+
+/* The body rules that do not need the file size, shared by the decoder and the encoder; the broken one, or nullptr.
+ * Each bound keeps the later sums and products below 2^64. */
+static const char *root_rule(const struct fmt_root *root)
+{
+    static const struct fmt_durable_pin no_pin;
+    if (root->flags != 0) return root_reserved;
+    if (root->file_pages > FMT_SM_PAGES_MAX) return "root: file_pages beyond the largest file";
+    if (root->log_start_page != FMT_LOG_RUN_OFFSET / FMT_PAGE_SIZE) return "root: log_start_page";
+    if (root->log_blocks < FMT_LOG_BYTES_MIN / FMT_PAGE_SIZE || root->log_blocks > FMT_LOG_BYTES_MAX / FMT_PAGE_SIZE)
+        return "root: log_blocks outside the log size limits";
+    if (root->log_start_page + root->log_blocks > root->file_pages) return "root: log run beyond file_pages";
+    if (root->sm_height == 0 || root->sm_height > FMT_SM_HEIGHT_MAX) return "root: sm_height";
+    if (root->n_pins > FMT_DURABLE_PINS) return "root: n_pins";
+    if (!references_inside(root)) return "root: page reference in the slot or log area or beyond file_pages";
+    for (uint32_t i = root->n_pins; i < FMT_DURABLE_PINS; i++)
+        if (memcmp(&root->pins[i], &no_pin, sizeof no_pin) != 0) return "root: pin past n_pins not zero";
+    if (!writer_version_valid(root->writer_version)) return "root: writer_version not printable ASCII then zero padded";
+    return nullptr;
 }
 
 cn_status fmt_root_decode(base_cursor input, uint64_t file_size, struct fmt_root *out, struct base_error *err)
@@ -106,32 +143,22 @@ cn_status fmt_root_decode(base_cursor input, uint64_t file_size, struct fmt_root
     if (body_crc != base_crc32c(out->prologue.prologue_crc, rec + FMT_PROLOGUE_BYTES, body_bytes))
         return root_refuse(out, err, CN_ERR_CORRUPT_ROOT, "root: body checksum");
     base_cursor body = {rec + FMT_PROLOGUE_BYTES, rec + FMT_ROOT_BODY_CRC_OFFSET};
-    if (!root_body_decode(&body, out) || out->flags != 0)
-        return root_refuse(out, err, CN_ERR_CORRUPT_ROOT, "root: reserved byte not zero or tree reference invalid");
-
-    uint64_t page_size = out->prologue.page_size;
-    uint64_t file_bytes = 0;
-    uint64_t log_offset = 0;
-    if (ckd_mul(&file_bytes, out->file_pages, page_size) || file_bytes > file_size)
+    if (!root_body_decode(&body, out)) return root_refuse(out, err, CN_ERR_CORRUPT_ROOT, root_reserved);
+    base_cursor slot_tail = {rec + FMT_ROOT_BYTES, input.end};
+    if (!fmt_rd_zeros(&slot_tail, base_cursor_remaining(&slot_tail)))
+        return root_refuse(out, err, CN_ERR_CORRUPT_ROOT, "root: slot byte after the root record not zero");
+    const char *rule = root_rule(out);
+    if (rule != nullptr) return root_refuse(out, err, CN_ERR_CORRUPT_ROOT, rule);
+    if (out->file_pages * FMT_PAGE_SIZE > file_size)
         return root_refuse(out, err, CN_ERR_CORRUPT_ROOT, "root: file_pages beyond the file size");
-    if (ckd_mul(&log_offset, out->log_start_page, page_size) || log_offset != FMT_LOG_RUN_OFFSET)
-        return root_refuse(out, err, CN_ERR_CORRUPT_ROOT, "root: log_start_page");
-    if (out->log_blocks < FMT_LOG_BYTES_MIN / page_size || out->log_blocks > FMT_LOG_BYTES_MAX / page_size)
-        return root_refuse(out, err, CN_ERR_CORRUPT_ROOT, "root: log_blocks outside the log size limits");
-    if (out->log_start_page + out->log_blocks > out->file_pages)
-        return root_refuse(out, err, CN_ERR_CORRUPT_ROOT, "root: log run beyond file_pages");
-    if (out->sm_height == 0 || out->sm_height > FMT_SM_HEIGHT_MAX)
-        return root_refuse(out, err, CN_ERR_CORRUPT_ROOT, "root: sm_height");
-    if (out->n_pins > FMT_DURABLE_PINS) return root_refuse(out, err, CN_ERR_CORRUPT_ROOT, "root: n_pins");
-    if (!references_inside(out))
-        return root_refuse(out, err, CN_ERR_CORRUPT_ROOT,
-                           "root: page reference in the slot or log area or beyond file_pages");
     return CN_OK;
 }
 
-void fmt_root_encode(const struct fmt_root *root, uint8_t rec[FMT_ROOT_BYTES])
+bool fmt_root_encode(const struct fmt_root *root, uint8_t rec[FMT_ROOT_BYTES])
 {
     const struct fmt_prologue *prologue = &root->prologue;
+    if (prologue->magic != FMT_ROOT_MAGIC || prologue_status(prologue) != CN_OK || root_rule(root) != nullptr)
+        return false;
     base_wcursor cur = {rec, rec + FMT_ROOT_BYTES};
     bool ok = base_wr_u64le(&cur, prologue->magic) && base_wr_u32le(&cur, prologue->format_major) &&
               base_wr_u32le(&cur, prologue->format_minor) &&
@@ -162,5 +189,6 @@ void fmt_root_encode(const struct fmt_root *root, uint8_t rec[FMT_ROOT_BYTES])
          fmt_wr_zeros(&cur, FMT_ROOT_BODY_CRC_OFFSET - sizeof(struct fmt_root)) &&
          base_wr_u32le(
              &cur, base_crc32c(prologue_crc, rec + FMT_PROLOGUE_BYTES, FMT_ROOT_BODY_CRC_OFFSET - FMT_PROLOGUE_BYTES));
-    CN_ASSERT(ok && cur.p == cur.end);
+    CN_ASSERT(!ok || cur.p == cur.end);
+    return ok;
 }

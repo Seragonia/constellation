@@ -29,13 +29,6 @@ static inline bool fmt_wr_commit(base_wcursor *out, base_wcursor cur, bool ok)
     return true;
 }
 
-/* Bytes the caller does not keep, such as an RDF literal's lexical form while it is checked. */
-[[nodiscard]] static inline bool fmt_rd_skip(base_cursor *cur, size_t n)
-{
-    const uint8_t *skipped = nullptr;
-    return base_rd_bytes(cur, n, &skipped);
-}
-
 /* Reserved bytes that must be 0. */
 [[nodiscard]] static inline bool fmt_rd_zeros(base_cursor *cur, size_t n)
 {

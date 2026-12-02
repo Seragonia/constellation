@@ -25,8 +25,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     struct fmt_prologue prologue;
     (void)fmt_prologue_check((base_cursor){rec, rec + size % (FMT_PROLOGUE_BYTES + 1)}, &prologue);
     if (fmt_root_decode((base_cursor){rec, rec + sizeof rec}, file_size, &root, nullptr) != CN_OK) return 0;
-    // What decodes re-encodes to a record that decodes to the same fields.
-    fmt_root_encode(&root, again);
+    // What decodes re-encodes to its own bytes, which decode to the same fields.
+    CN_ASSERT(fmt_root_encode(&root, again) && memcmp(again, rec, sizeof rec) == 0);
     CN_ASSERT(fmt_root_decode((base_cursor){again, again + sizeof again}, file_size, &back, nullptr) == CN_OK);
     CN_ASSERT(memcmp(&root, &back, sizeof root) == 0 && fmt_prologues_agree(&root.prologue, &back.prologue));
     return 0;

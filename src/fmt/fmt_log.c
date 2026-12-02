@@ -3,10 +3,22 @@
 
 static_assert(FMT_BATCH_PAYLOAD_MAX == 256 * (FMT_PAGE_SIZE - FMT_LOG_HDR_BYTES) - 16);
 
+/* The broken header rule, or nullptr; the checksum and the bytes after the payload are the block's. */
+static const char *log_hdr_rule(const struct fmt_log_hdr *hdr, uint32_t page_size)
+{
+    if (hdr->magic != FMT_LOG_MAGIC || hdr->flags != 0 || hdr->reserved != 0)
+        return "log block: magic, flags or reserved field";
+    if (hdr->payload_len > page_size - FMT_LOG_HDR_BYTES) return "log block: payload_len beyond the block";
+    if (hdr->batch_seq == 0 || hdr->block_in_batch >= hdr->blocks_in_batch)
+        return "log block: batch_seq or block position in its batch";
+    return nullptr;
+}
+
 bool fmt_log_hdr_encode(const struct fmt_log_hdr *hdr, base_wcursor *out)
 {
     base_wcursor cur = *out;
-    bool ok = base_wr_u32le(&cur, hdr->crc) && base_wr_u32le(&cur, hdr->magic) && base_wr_u64le(&cur, hdr->epoch) &&
+    bool ok = log_hdr_rule(hdr, FMT_PAGE_SIZE) == nullptr && base_wr_u32le(&cur, hdr->crc) &&
+              base_wr_u32le(&cur, hdr->magic) && base_wr_u64le(&cur, hdr->epoch) &&
               base_wr_u32le(&cur, hdr->block_seq) && base_wr_u32le(&cur, hdr->batch_seq) &&
               base_wr_u16le(&cur, hdr->block_in_batch) && base_wr_u16le(&cur, hdr->blocks_in_batch) &&
               base_wr_u16le(&cur, hdr->flags) && base_wr_u16le(&cur, hdr->payload_len) &&
@@ -27,15 +39,8 @@ cn_status fmt_log_block_check(const uint8_t *block, uint32_t page_size, uint32_t
               base_rd_u16le(&cur, &hdr.flags) && base_rd_u16le(&cur, &hdr.payload_len) &&
               base_rd_u32le(&cur, &hdr.prev_crc) && base_rd_u32le(&cur, &hdr.reserved);
     CN_ASSERT(ok);
-    const char *broken = nullptr;
-    if (hdr.crc != fmt_block_crc(block, page_size, seed))
-        broken = "log block: checksum";
-    else if (hdr.magic != FMT_LOG_MAGIC || hdr.flags != 0 || hdr.reserved != 0)
-        broken = "log block: magic, flags or reserved field";
-    else if (hdr.payload_len > page_size - FMT_LOG_HDR_BYTES)
-        broken = "log block: payload_len beyond the block";
-    else if (hdr.batch_seq == 0 || hdr.block_in_batch >= hdr.blocks_in_batch)
-        broken = "log block: batch_seq or block position in its batch";
+    const char *broken =
+        hdr.crc != fmt_block_crc(block, page_size, seed) ? "log block: checksum" : log_hdr_rule(&hdr, page_size);
     uint8_t tail = 0;
     for (uint32_t i = FMT_LOG_HDR_BYTES + hdr.payload_len; broken == nullptr && i < page_size; i++) tail |= block[i];
     if (tail != 0) broken = "log block: byte after the payload not zero";

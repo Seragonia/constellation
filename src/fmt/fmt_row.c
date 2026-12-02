@@ -19,10 +19,15 @@ bool fmt_node_row_decode(base_cursor *input, struct fmt_node_row *out)
 enum : uint8_t {
     GRAPHS_FLAGS_KNOWN = FMT_GRAPHS_EXPLICIT | FMT_GRAPHS_DROPPED,
     STATUS_FLAGS_KNOWN = FMT_STATUS_OUTCOME_ONLY,
+    VEC_CENT_FLAGS_KNOWN = FMT_VEC_CENT_NO_SPLIT,
 };
 
-/* Pages one SM_LEAF bitmap covers; leaf m covers pages m x SM_LEAF_PAGES onward. */
-enum : uint64_t { SM_LEAF_PAGES = (uint64_t)(FMT_PAGE_SIZE - FMT_SM_LEAF_BITMAP_OFFSET) * 8 };
+/* Pages one SM_LEAF bitmap covers; leaf m covers pages m x SM_LEAF_PAGES onward. Pages before the log run hold the
+ * root slots and are never allocated. */
+enum : uint64_t {
+    SM_LEAF_PAGES = (uint64_t)(FMT_PAGE_SIZE - FMT_SM_LEAF_BITMAP_OFFSET) * 8,
+    FIRST_ALLOCATABLE_PAGE = FMT_LOG_RUN_OFFSET / FMT_PAGE_SIZE,
+};
 
 /* Registry order: flags before generation. */
 bool fmt_graphs_row_encode(const struct fmt_graphs_row *row, base_wcursor *out)
@@ -59,10 +64,14 @@ bool fmt_status_row_decode(base_cursor *input, struct fmt_status_row *out)
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);
 }
 
-/* A freed run holds at least one page and lies inside one SM_LEAF. */
+static_assert(FMT_SM_PAGES_MAX % SM_LEAF_PAGES == 0);
+
+/* A freed run holds at least one page, lies inside one SM_LEAF, and starts after the root area and in a leaf of the
+ * largest file, so it also ends inside that file. Whether it misses the log run depends on the root: sm checks that. */
 static bool run_valid(uint64_t start_page, uint64_t n_pages)
 {
-    return n_pages >= 1 && n_pages <= SM_LEAF_PAGES - start_page % SM_LEAF_PAGES;
+    return n_pages >= 1 && n_pages <= SM_LEAF_PAGES - start_page % SM_LEAF_PAGES &&
+           start_page >= FIRST_ALLOCATABLE_PAGE && start_page < FMT_SM_PAGES_MAX;
 }
 
 bool fmt_freed_row_encode(const struct fmt_freed_row *row, base_wcursor *out)
@@ -90,18 +99,21 @@ bool fmt_freed_row_decode(base_cursor *input, struct fmt_freed_row *out)
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);
 }
 
+/* The range end is a delta key, at most a logical key and its version suffix. */
 bool fmt_drain_row_encode(const struct fmt_drain_row *row, base_wcursor *out)
 {
     base_wcursor cur = *out;
-    bool ok = base_wr_bytes(&cur, row->range_end.ptr, row->range_end.len) && base_wr_u64le(&cur, row->horizon);
+    bool ok = row->range_end.len <= FMT_LEAF_KEY_MAX && base_wr_bytes(&cur, row->range_end.ptr, row->range_end.len) &&
+              base_wr_u64le(&cur, row->horizon);
     return fmt_wr_commit(out, cur, ok);
 }
 
 bool fmt_drain_row_decode(base_cursor *input, struct fmt_drain_row *out)
 {
     *out = (struct fmt_drain_row){0};
-    if (base_cursor_remaining(input) < sizeof(uint64_t)) return false;
-    size_t range_len = base_cursor_remaining(input) - sizeof(uint64_t);
+    size_t remaining = base_cursor_remaining(input);
+    if (remaining < sizeof(uint64_t) || remaining - sizeof(uint64_t) > FMT_LEAF_KEY_MAX) return false;
+    size_t range_len = remaining - sizeof(uint64_t);
     base_cursor cur = *input;
     bool ok = fmt_rd_slice(&cur, range_len, &out->range_end) && base_rd_u64le(&cur, &out->horizon);
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);
@@ -155,7 +167,8 @@ bool fmt_ft_doc_tail_decode(base_cursor *input, struct fmt_ft_doc_tail *out)
 bool fmt_vec_cent_tail_encode(const struct fmt_vec_cent_tail *tail, base_wcursor *out)
 {
     base_wcursor cur = *out;
-    bool ok = base_wr_u64le(&cur, tail->member_count) && base_wr_u8(&cur, tail->flags);
+    bool ok = (tail->flags & ~VEC_CENT_FLAGS_KNOWN) == 0 && base_wr_u64le(&cur, tail->member_count) &&
+              base_wr_u8(&cur, tail->flags);
     return fmt_wr_commit(out, cur, ok);
 }
 
@@ -163,6 +176,7 @@ bool fmt_vec_cent_tail_decode(base_cursor *input, struct fmt_vec_cent_tail *out)
 {
     *out = (struct fmt_vec_cent_tail){0};
     base_cursor cur = *input;
-    bool ok = base_rd_u64le(&cur, &out->member_count) && base_rd_u8(&cur, &out->flags);
+    bool ok = base_rd_u64le(&cur, &out->member_count) && base_rd_u8(&cur, &out->flags) &&
+              (out->flags & ~VEC_CENT_FLAGS_KNOWN) == 0;
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);
 }

@@ -260,8 +260,8 @@ static bool vector_read(base_cursor *cur, uint32_t n_rows, struct vector_view *v
         break;
     case FMT_VENC_VAR: ok = ok && entries_read(cur, n_rows, view); break;
     case FMT_VENC_DICT:
-        ok = ok && base_rd_u16le(cur, &n_dict) && n_dict >= 1 && n_dict <= n_rows && entries_read(cur, n_dict, view) &&
-             base_rd_u8(cur, &width) && packed_read(cur, n_rows, width, &view->packed);
+        ok = ok && base_rd_u16le(cur, &n_dict) && entries_read(cur, n_dict, view) && base_rd_u8(cur, &width) &&
+             packed_read(cur, n_rows, width, &view->packed);
         for (uint32_t i = 0; ok && i < n_rows; i++) ok = bits_get(view->packed, i, width) < n_dict;
         break;
     default: ok = false;

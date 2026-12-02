@@ -17,13 +17,26 @@ static bool page_type_known(uint8_t page_type)
     }
 }
 
+/* The broken rule, or nullptr. No page flag is defined; only inner pages have a level, the height above the leaves. */
+static const char *page_hdr_rule(const struct fmt_page_hdr *hdr, uint32_t page_size)
+{
+    if (!page_type_known(hdr->page_type)) return "page: reserved page_type";
+    if (hdr->flags != 0) return "page: flags not zero";
+    if (hdr->page_type == FMT_PAGE_INNER ? hdr->level == 0 || hdr->level >= FMT_TREE_HEIGHT_MAX : hdr->level != 0)
+        return "page: level not the page type's";
+    // free_off is the offset of the unused gap, so it lies between the header end and the page end.
+    if (hdr->free_off < FMT_PAGE_HDR_BYTES || hdr->free_off > page_size) return "page: free_off outside the page body";
+    return nullptr;
+}
+
 bool fmt_page_hdr_encode(const struct fmt_page_hdr *hdr, base_wcursor *out)
 {
     base_wcursor cur = *out;
-    bool ok = base_wr_u32le(&cur, hdr->crc) && base_wr_u8(&cur, hdr->page_type) && base_wr_u8(&cur, hdr->flags) &&
-              base_wr_u16le(&cur, hdr->level) && base_wr_u64le(&cur, hdr->page_id) &&
-              base_wr_u64le(&cur, hdr->write_gen) && base_wr_u32le(&cur, hdr->tree_id) &&
-              base_wr_u16le(&cur, hdr->n_entries) && base_wr_u16le(&cur, hdr->free_off);
+    bool ok = page_hdr_rule(hdr, FMT_PAGE_SIZE) == nullptr && base_wr_u32le(&cur, hdr->crc) &&
+              base_wr_u8(&cur, hdr->page_type) && base_wr_u8(&cur, hdr->flags) && base_wr_u16le(&cur, hdr->level) &&
+              base_wr_u64le(&cur, hdr->page_id) && base_wr_u64le(&cur, hdr->write_gen) &&
+              base_wr_u32le(&cur, hdr->tree_id) && base_wr_u16le(&cur, hdr->n_entries) &&
+              base_wr_u16le(&cur, hdr->free_off);
     return fmt_wr_commit(out, cur, ok);
 }
 
@@ -39,12 +52,9 @@ cn_status fmt_page_check(const uint8_t *page, uint32_t page_size, uint32_t db_se
               base_rd_u64le(&cur, &hdr.write_gen) && base_rd_u32le(&cur, &hdr.tree_id) &&
               base_rd_u16le(&cur, &hdr.n_entries) && base_rd_u16le(&cur, &hdr.free_off);
     CN_ASSERT(ok);
-    if (hdr.crc != fmt_block_crc(page, page_size, db_seed))
-        return base_error_set(err, CN_ERR_CORRUPT_PAGE, 0, "page: checksum");
-    if (!page_type_known(hdr.page_type)) return base_error_set(err, CN_ERR_CORRUPT_PAGE, 0, "page: reserved page_type");
-    // free_off is the offset of the unused gap, so it lies between the header end and the page end.
-    if (hdr.free_off < FMT_PAGE_HDR_BYTES || hdr.free_off > page_size)
-        return base_error_set(err, CN_ERR_CORRUPT_PAGE, 0, "page: free_off outside the page body");
+    const char *broken =
+        hdr.crc != fmt_block_crc(page, page_size, db_seed) ? "page: checksum" : page_hdr_rule(&hdr, page_size);
+    if (broken != nullptr) return base_error_set(err, CN_ERR_CORRUPT_PAGE, 0, broken);
     *out = hdr;
     return CN_OK;
 }

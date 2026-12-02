@@ -10,13 +10,23 @@ static bool leaf_value_len_valid(uint64_t len, bool is_lob)
     return is_lob ? len == LOB_CELL_VALUE || len == LOB_CELL_VALUE + 1 : len <= INLINE_CELL_VALUE_MAX;
 }
 
+/* The summary bytes are exactly one summary, so a child without one has the kind-0 byte; an unknown kind may carry
+ * bytes this build does not read. */
+static bool summary_exact(cn_slice summary)
+{
+    if (summary.len == 0) return false;
+    base_cursor cur = {summary.ptr, summary.ptr + summary.len};
+    struct fmt_summary decoded;
+    return fmt_summary_decode(&cur, &decoded) && (decoded.kind > FMT_SUMMARY_SIGNATURE || cur.p == cur.end);
+}
+
 bool fmt_inner_cell_encode(const struct fmt_inner_cell *cell, base_wcursor *out)
 {
     base_wcursor cur = *out;
     bool ok = cell->key.len <= FMT_INNER_KEY_MAX && cell->summary.len <= FMT_INNER_SUMMARY_MAX &&
-              base_wr_u16le(&cur, (uint16_t)cell->key.len) && base_wr_u16le(&cur, (uint16_t)cell->summary.len) &&
-              fmt_pref_encode(&cell->child, &cur) && base_wr_u64le(&cur, cell->rows) &&
-              base_wr_bytes(&cur, cell->key.ptr, cell->key.len) &&
+              summary_exact(cell->summary) && base_wr_u16le(&cur, (uint16_t)cell->key.len) &&
+              base_wr_u16le(&cur, (uint16_t)cell->summary.len) && fmt_pref_encode(&cell->child, &cur) &&
+              base_wr_u64le(&cur, cell->rows) && base_wr_bytes(&cur, cell->key.ptr, cell->key.len) &&
               base_wr_bytes(&cur, cell->summary.ptr, cell->summary.len);
     return fmt_wr_commit(out, cur, ok);
 }
@@ -30,7 +40,7 @@ bool fmt_inner_cell_decode(base_cursor *input, struct fmt_inner_cell *out)
     bool ok = base_rd_u16le(&cur, &key_len) && base_rd_u16le(&cur, &sum_len) && key_len <= FMT_INNER_KEY_MAX &&
               sum_len <= FMT_INNER_SUMMARY_MAX && fmt_pref_decode(&cur, &out->child) &&
               base_rd_u64le(&cur, &out->rows) && fmt_rd_slice(&cur, key_len, &out->key) &&
-              fmt_rd_slice(&cur, sum_len, &out->summary);
+              fmt_rd_slice(&cur, sum_len, &out->summary) && summary_exact(out->summary);
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);
 }
 

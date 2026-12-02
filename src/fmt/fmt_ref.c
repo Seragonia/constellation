@@ -33,8 +33,7 @@ static uint32_t lob_depth(uint64_t len)
 
 /* A large value has content and a root page; page 0 is a root slot. Its depth is the one its length needs, or for a
  * freed one any depth from that up to the largest length's: release shortens it from its end and keeps its index
- * pages (05-tree.md rule 4). The content is a value whose encoding can pass 1,000 bytes: one with a count, or a
- * vector. */
+ * pages. The content is a value whose encoding can pass 1,000 bytes: one with a count, or a vector. */
 static bool lob_valid(const struct fmt_lob *lob, bool freed)
 {
     uint32_t depth = lob_depth(lob->len);
@@ -70,9 +69,18 @@ bool fmt_lob_decode(base_cursor *input, struct fmt_lob *out)
     return fmt_lob_read(input, false, out);
 }
 
+/* No tree is the all-zero reference. A tree has slotted or packed leaves, 1 to 35 levels and no flag; a slotted tree
+ * has no columns, a packed one 1 <= key_cols <= arity <= 6. */
 static bool tree_ref_valid(const struct fmt_tree_ref *ref)
 {
-    return ref->arity <= FMT_ARITY_MAX && ref->key_cols <= ref->arity;
+    if (ref->root.page_id == 0)
+        return ref->root.write_gen == 0 && ref->height == 0 && ref->leaf_kind == 0 && ref->arity == 0 &&
+               ref->flags == 0 && ref->key_cols == 0 && ref->n_pages == 0 && ref->n_entries == 0;
+    bool columns_valid = ref->leaf_kind == FMT_PAGE_LEAF_SLOTTED
+                             ? ref->arity == 0 && ref->key_cols == 0
+                             : ref->leaf_kind == FMT_PAGE_LEAF_PACKED && ref->arity <= FMT_ARITY_MAX &&
+                                   ref->key_cols >= 1 && ref->key_cols <= ref->arity;
+    return columns_valid && ref->height >= 1 && ref->height <= FMT_TREE_HEIGHT_MAX && ref->flags == 0;
 }
 
 bool fmt_tree_ref_encode(const struct fmt_tree_ref *ref, base_wcursor *out)
