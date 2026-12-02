@@ -41,7 +41,7 @@ function(cn_unit_tests module)
 endfunction()
 
 # One library per module directory under src/, added once the module exists.
-set(CN_MODULES base os os_sim mem sch buf fmt sm bt tmp sort pc val lob log txn ckpt store exec plan opt lang alg fts vec ld io api cli)
+set(CN_MODULES third_party base os os_sim mem sch buf fmt sm bt tmp sort pc val lob log txn ckpt store exec plan opt lang alg fts vec ld io api cli)
 foreach(m IN LISTS CN_MODULES)
   if(EXISTS ${CMAKE_SOURCE_DIR}/src/${m}/CMakeLists.txt)
     add_subdirectory(src/${m})
@@ -61,8 +61,20 @@ foreach(src IN LISTS CN_MODEL_SRCS)
   cn_add_test(model_${name}_broken)
   set_tests_properties(model_${name}_broken PROPERTIES WILL_FAIL TRUE)
 endforeach()
+# checkpoint_recovery also breaks each rule of its unreadable-sector and halt cases alone; each twin must fail.
+foreach(rule RANGE 2 8)
+  add_executable(model_checkpoint_recovery_broken${rule} ${CMAKE_SOURCE_DIR}/tests/models/checkpoint_recovery.c)
+  target_compile_definitions(model_checkpoint_recovery_broken${rule} PRIVATE CN_MODEL_BROKEN=${rule})
+  cn_add_test(model_checkpoint_recovery_broken${rule})
+  set_tests_properties(model_checkpoint_recovery_broken${rule} PROPERTIES WILL_FAIL TRUE)
+endforeach()
 
 # Test data generator, used by unit tests and the harness.
 if(EXISTS ${CMAKE_SOURCE_DIR}/tests/harness/gen/CMakeLists.txt)
   add_subdirectory(tests/harness/gen)
+endif()
+
+# Conformance adapters (TCK and others); per-feature TCK tests only with -DCN_TCK=ON.
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/harness/adapters/CMakeLists.txt)
+  add_subdirectory(tests/harness/adapters)
 endif()
