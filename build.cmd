@@ -6,6 +6,9 @@ call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build
 rem The sanitizer runtime DLLs live with the compiler.
 for /d %%d in ("tools\llvm\lib\clang\*") do set "PATH=%CD%\%%d\lib\windows;%PATH%"
 set "PATH=%~dp0tools\cmake\cmake-4.5.1-windows-x86_64\bin;%~dp0tools\ninja;%PATH%"
-cmake --preset %1 >nul || exit /b 1
-cmake --build "out/%1" || exit /b 1
-if "%2"=="test" ctest --test-dir "%~dp0out\%1" --output-on-failure || exit /b 1
+rem CN_AGENT gives each parallel writer its own build directory.
+set "OUT=out\%1"
+if defined CN_AGENT set "OUT=out\%CN_AGENT%\%1"
+cmake --preset %1 -B "%OUT%" >nul || exit /b 1
+cmake --build "%OUT%" || exit /b 1
+if "%2"=="test" ctest --test-dir "%OUT%" --output-on-failure || exit /b 1
