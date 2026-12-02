@@ -75,6 +75,24 @@ bool fmt_sm_leaf_hdr_encode(const struct fmt_sm_leaf_hdr *hdr, base_wcursor *out
     return fmt_wr_commit(out, cur, ok);
 }
 
+/* A hint above a leaf's page count would let a pass expect pages no leaf has. */
+bool fmt_sm_index_entry_encode(const struct fmt_sm_index_entry *entry, base_wcursor *out)
+{
+    base_wcursor cur = *out;
+    bool ok = entry->free_hint <= FMT_SM_LEAF_PAGES && fmt_pref_encode(&entry->child, &cur) &&
+              base_wr_u16le(&cur, entry->free_hint);
+    return fmt_wr_commit(out, cur, ok);
+}
+
+bool fmt_sm_index_entry_decode(base_cursor *input, struct fmt_sm_index_entry *out)
+{
+    *out = (struct fmt_sm_index_entry){0};
+    base_cursor cur = *input;
+    bool ok = fmt_pref_decode(&cur, &out->child) && base_rd_u16le(&cur, &out->free_hint) &&
+              out->free_hint <= FMT_SM_LEAF_PAGES;
+    return fmt_rd_commit(input, cur, ok, out, sizeof *out);
+}
+
 bool fmt_sm_leaf_hdr_decode(base_cursor *input, struct fmt_sm_leaf_hdr *out)
 {
     *out = (struct fmt_sm_leaf_hdr){0};

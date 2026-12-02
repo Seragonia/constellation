@@ -13,10 +13,11 @@ static const struct {
     bool has_value;
 } keyspaces[] = {
     {FMT_KS_NODE, 3, 1, false},     {FMT_KS_NPROP, 2, 2, true},   {FMT_KS_OUT, 5, 4, false},
-    {FMT_KS_IN, 4, 4, false},       {FMT_KS_EPROP, 5, 5, true},   {FMT_KS_SPOG, 4, 4, false},
+    {FMT_KS_IN, 4, 4, false},       {FMT_KS_EPROP, 2, 2, true},   {FMT_KS_SPOG, 4, 4, false},
     {FMT_KS_POSG, 4, 4, false},     {FMT_KS_OSPG, 4, 4, false},   {FMT_KS_GSPO, 4, 4, false},
     {FMT_KS_ID2TERM, 1, 1, true},   {FMT_KS_FT_POST, 2, 2, true}, {FMT_KS_FT_DOC, 1, 1, true},
-    {FMT_KS_STATDELTA, 4, 4, true}, {FMT_KS_FT_STAT, 2, 2, true},
+    {FMT_KS_STATDELTA, 4, 4, true}, {FMT_KS_FT_STAT, 2, 2, true}, {FMT_KS_LABEL, 2, 2, false},
+    {FMT_KS_RTYPE, 3, 3, false},
 };
 
 /* Input: n_rows - 1, the keyspace index, then the block. */

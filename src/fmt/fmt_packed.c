@@ -367,13 +367,15 @@ static struct payload_form payload_form(uint16_t keyspace)
     switch (keyspace) {
     case FMT_KS_NODE: return (struct payload_form){true, 3, 1, false, 0, 0};
     case FMT_KS_OUT: return (struct payload_form){true, 5, 4, false, 0, 0};
+    case FMT_KS_LABEL: return (struct payload_form){true, 2, 2, false, 0, 0};
+    case FMT_KS_RTYPE: return (struct payload_form){true, 3, 3, false, 0, 0};
     case FMT_KS_IN:
     case FMT_KS_SPOG:
     case FMT_KS_POSG:
     case FMT_KS_OSPG:
     case FMT_KS_GSPO: return (struct payload_form){true, 4, 4, false, 0, 0};
-    case FMT_KS_NPROP: return (struct payload_form){true, 2, 2, true, ALL_VENCS, PROPERTY_TAGS};
-    case FMT_KS_EPROP: return (struct payload_form){true, 5, 5, true, ALL_VENCS, PROPERTY_TAGS};
+    case FMT_KS_NPROP:
+    case FMT_KS_EPROP: return (struct payload_form){true, 2, 2, true, ALL_VENCS, PROPERTY_TAGS};
     case FMT_KS_ID2TERM:
         return (struct payload_form){true, 1, 1, true, (1u << FMT_VENC_VAR) | (1u << FMT_VENC_DICT), TERM_TAGS};
     case FMT_KS_FT_POST: return (struct payload_form){true, 2, 2, true, 1u << FMT_VENC_VAR, 1u << FMT_TAG_BYTES};

@@ -22,12 +22,9 @@ enum : uint8_t {
     VEC_CENT_FLAGS_KNOWN = FMT_VEC_CENT_NO_SPLIT,
 };
 
-/* Pages one SM_LEAF bitmap covers; leaf m covers pages m x SM_LEAF_PAGES onward. Pages before the log run hold the
- * root slots and are never allocated. */
-enum : uint64_t {
-    SM_LEAF_PAGES = (uint64_t)(FMT_PAGE_SIZE - FMT_SM_LEAF_BITMAP_OFFSET) * 8,
-    FIRST_ALLOCATABLE_PAGE = FMT_LOG_RUN_OFFSET / FMT_PAGE_SIZE,
-};
+/* Leaf m covers pages m x FMT_SM_LEAF_PAGES onward. Pages before the log run hold the root slots and are never
+ * allocated. */
+enum : uint64_t { FIRST_ALLOCATABLE_PAGE = FMT_LOG_RUN_OFFSET / FMT_PAGE_SIZE };
 
 /* Registry order: flags before generation. */
 bool fmt_graphs_row_encode(const struct fmt_graphs_row *row, base_wcursor *out)
@@ -64,20 +61,20 @@ bool fmt_status_row_decode(base_cursor *input, struct fmt_status_row *out)
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);
 }
 
-static_assert(FMT_SM_PAGES_MAX % SM_LEAF_PAGES == 0);
+static_assert(FMT_SM_PAGES_MAX % FMT_SM_LEAF_PAGES == 0);
 
 /* A freed run holds at least one page, lies inside one SM_LEAF, and starts after the root area and in a leaf of the
  * largest file, so it also ends inside that file. Whether it misses the log run depends on the root: sm checks that. */
 static bool run_valid(uint64_t start_page, uint64_t n_pages)
 {
-    return n_pages >= 1 && n_pages <= SM_LEAF_PAGES - start_page % SM_LEAF_PAGES &&
+    return n_pages >= 1 && n_pages <= FMT_SM_LEAF_PAGES - start_page % FMT_SM_LEAF_PAGES &&
            start_page >= FIRST_ALLOCATABLE_PAGE && start_page < FMT_SM_PAGES_MAX;
 }
 
 bool fmt_freed_row_encode(const struct fmt_freed_row *row, base_wcursor *out)
 {
     base_wcursor cur = *out;
-    bool ok = base_wr_u8(&cur, row->kind);
+    bool ok = base_wr_u8(&cur, row->kind) && base_wr_u64le(&cur, row->write_gen);
     if (row->kind == FMT_FREED_RUN)
         ok = ok && run_valid(row->start_page, row->n_pages) && base_wr_u64le(&cur, row->start_page) &&
              base_wr_u64le(&cur, row->n_pages);
@@ -90,7 +87,7 @@ bool fmt_freed_row_decode(base_cursor *input, struct fmt_freed_row *out)
 {
     *out = (struct fmt_freed_row){0};
     base_cursor cur = *input;
-    bool ok = base_rd_u8(&cur, &out->kind);
+    bool ok = base_rd_u8(&cur, &out->kind) && base_rd_u64le(&cur, &out->write_gen);
     if (out->kind == FMT_FREED_RUN)
         ok = ok && base_rd_u64le(&cur, &out->start_page) && base_rd_u64le(&cur, &out->n_pages) &&
              run_valid(out->start_page, out->n_pages);

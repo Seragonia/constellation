@@ -32,7 +32,7 @@ static_assert(offsetof(struct fmt_prologue, feature_compat) == 44);
 static_assert(offsetof(struct fmt_prologue, reserved_48) == 48);
 static_assert(offsetof(struct fmt_prologue, prologue_crc) == 60);
 
-static_assert(sizeof(struct fmt_root) == 1048);
+static_assert(sizeof(struct fmt_root) == 1056);
 static_assert(offsetof(struct fmt_root, generation) == 64);
 static_assert(offsetof(struct fmt_root, epoch) == 72);
 static_assert(offsetof(struct fmt_root, ckpt_csn) == 80);
@@ -59,6 +59,7 @@ static_assert(offsetof(struct fmt_root, writer_version) == 336);
 static_assert(offsetof(struct fmt_root, reserved_368) == 368);
 static_assert(offsetof(struct fmt_root, pins) == 624);
 static_assert(offsetof(struct fmt_root, floor_hold_csn) == 1040);
+static_assert(offsetof(struct fmt_root, corruption_page) == 1048);
 
 static_assert(sizeof(struct fmt_page_hdr) == FMT_PAGE_HDR_BYTES);
 static_assert(offsetof(struct fmt_page_hdr, page_type) == 4);
@@ -96,7 +97,11 @@ static_assert(FMT_SUMMARY_FLOAT_BYTES <= FMT_INNER_SUMMARY_MAX);
 static_assert(FMT_NODE_ROW_BYTES == 2 * 8 && FMT_VEC_OWNER_ROW_BYTES == 2 * 8);
 static_assert(FMT_GRAPHS_ROW_BYTES == 1 + 8 && FMT_VEC_CENT_TAIL_BYTES == 8 + 1);
 static_assert(FMT_STATUS_ROW_BYTES == 8 + 8 + 1 && 2 + 8 + FMT_STATUS_ROW_BYTES == 27);
-static_assert(FMT_FREED_RUN_ROW_BYTES == 1 + 8 + 8 && FMT_FREED_LOB_ROW_BYTES == 1 + sizeof(struct fmt_lob));
+static_assert(FMT_FREED_RUN_ROW_BYTES == 1 + 8 + 8 + 8 && FMT_FREED_LOB_ROW_BYTES == 1 + 8 + sizeof(struct fmt_lob));
+static_assert(FMT_SM_INDEX_ENTRY_BYTES == sizeof(fmt_pref) + 2 &&
+              FMT_SM_INDEX_ENTRIES == (FMT_PAGE_SIZE - FMT_PAGE_HDR_BYTES) / FMT_SM_INDEX_ENTRY_BYTES);
+static_assert(FMT_SM_PAGES_MAX ==
+              (uint64_t)FMT_SM_INDEX_ENTRIES * FMT_SM_INDEX_ENTRIES * FMT_SM_INDEX_ENTRIES * FMT_SM_LEAF_PAGES);
 
 CN_TEST(u_fmt_header)
 {

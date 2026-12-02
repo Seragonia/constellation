@@ -35,6 +35,7 @@ static void root_sample(struct fmt_root *root)
         .written_wall_ns = UINT64_MAX,
         .writer_version = "constellation 0.1",
         .floor_hold_csn = ((uint64_t)1 << 33) + ((uint64_t)1 << 20),
+        .corruption_page = UINT64_MAX - 1,
     };
     root->pins[0] = (struct fmt_durable_pin){
         4, 8, 15, {{2500, 7}, 1, FMT_PAGE_LEAF_PACKED, 4, 0, 4, {0}, 1, 2}, {{0, 0}, 0, 0, 0, 0, 0, {0}, 0, 0}};
@@ -293,7 +294,7 @@ CN_TEST(u_fmt_root_rules)
     // Pads too: sm_height's (225, 231), n_pins' (300, 303), and those of the meta, delta and last pin's tree
     // references.
     static const uint32_t reserved_offsets[] = {48,  59,  124, 225, 231, 240, 271, 296,  300,
-                                                303, 304, 368, 623, 149, 191, 983, 1048, 4091};
+                                                303, 304, 368, 623, 149, 191, 983, 1056, 4091};
     for (uint32_t i = 0; i < sizeof reserved_offsets / sizeof reserved_offsets[0]; i++) {
         sample_with(rec, reserved_offsets[i], 1, 1);
         cn_status status = decode(rec, sizeof rec, &back, &err);

@@ -34,6 +34,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     ROUND_TRIP(ft_doc_tail, struct fmt_ft_doc_tail);
     ROUND_TRIP(vec_cent_tail, struct fmt_vec_cent_tail);
     ROUND_TRIP(sm_leaf_hdr, struct fmt_sm_leaf_hdr);
+    ROUND_TRIP(sm_index_entry, struct fmt_sm_index_entry);
     ROUND_TRIP(inner_cell, struct fmt_inner_cell);
     ROUND_TRIP(leaf_cell, struct fmt_leaf_cell);
     return 0;

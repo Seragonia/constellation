@@ -37,7 +37,7 @@ static bool all_zero(const void *object, size_t size)
 static constexpr uint64_t big = (uint64_t)1 << 40;
 /* Sign 0 and the largest scale, INT64_MAX. */
 static const uint8_t zero_sign[9] = {0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F};
-static constexpr uint64_t leaf_pages = (uint64_t)(FMT_PAGE_SIZE - FMT_SM_LEAF_BITMAP_OFFSET) * 8;
+static constexpr uint64_t leaf_pages = FMT_SM_LEAF_PAGES;
 /* A large value of 5,000 bytes: root page 1, depth 1, string content. */
 static const uint8_t lob_5000[32] = {1, 0, 0, 0,    0,    0, 0, 0, 0, 0, 0, 0, 0,
                                      0, 0, 0, 0x88, 0x13, 0, 0, 0, 0, 0, 0, 1, FMT_TAG_STRING};
@@ -80,6 +80,7 @@ CODEC_CASE(leaf_cell, struct fmt_leaf_cell, {{pattern, 0}, {pattern, 0}, false},
            {{pattern, 3}, {pattern, 33}, true},
            {{pattern, FMT_LEAF_KEY_MAX}, {pattern, FMT_INLINE_VALUE_MAX + 1}, false})
 CODEC_CASE(sm_leaf_hdr, struct fmt_sm_leaf_hdr, {0, 0}, {UINT32_MAX, 32255})
+CODEC_CASE(sm_index_entry, struct fmt_sm_index_entry, {{0, 0}, 0}, {{big, UINT64_MAX}, FMT_SM_LEAF_PAGES})
 CODEC_CASE(summary, struct fmt_summary, {.kind = FMT_SUMMARY_NONE},
            {.min = (uint64_t)INT64_MIN, .max = INT64_MAX, .type_mask = FMT_CLASS_INTEGER, .kind = FMT_SUMMARY_INT},
            {.min = 1, .max = UINT64_MAX, .type_mask = FMT_CLASS_FLOAT, .kind = FMT_SUMMARY_FLOAT, .has_nan = true},
@@ -90,8 +91,8 @@ CODEC_CASE(graphs_row, struct fmt_graphs_row, {0, 0}, {big, FMT_GRAPHS_EXPLICIT 
 CODEC_CASE(status_row, struct fmt_status_row, {big, 7, 0}, {UINT64_MAX, UINT64_MAX, FMT_STATUS_OUTCOME_ONLY})
 CODEC_CASE(freed_row, struct fmt_freed_row,
            {.start_page = FMT_SM_PAGES_MAX - leaf_pages, .n_pages = leaf_pages, .kind = FMT_FREED_RUN},
-           {.start_page = 2 * leaf_pages - 1, .n_pages = 1, .kind = FMT_FREED_RUN},
-           {.lob = {{big, 3}, big * 4096, 6, FMT_TAG_BYTES, {0}}, .kind = FMT_FREED_LOB})
+           {.write_gen = UINT64_MAX, .start_page = 2 * leaf_pages - 1, .n_pages = 1, .kind = FMT_FREED_RUN},
+           {.lob = {{big, 3}, big * 4096, 6, FMT_TAG_BYTES, {0}}, .write_gen = 3, .kind = FMT_FREED_LOB})
 CODEC_CASE(drain_row, struct fmt_drain_row, {{pattern, 0}, 0}, {{pattern, FMT_LEAF_KEY_MAX}, UINT64_MAX})
 CODEC_CASE(vec_owner_row, struct fmt_vec_owner_row, {0, 1}, {big, UINT64_MAX})
 CODEC_CASE(posting_head, struct fmt_posting_head, {0, 0}, {1, 127}, {UINT64_MAX, big})
@@ -105,12 +106,13 @@ static const struct {
     uint32_t n_samples;
     bool whole_value;
 } codecs[] = {
-    CODEC_ENTRY(pref, false),         CODEC_ENTRY(lob, false),         CODEC_ENTRY(tree_ref, false),
-    CODEC_ENTRY(log_record, false),   CODEC_ENTRY(value_head, false),  CODEC_ENTRY(inner_cell, false),
-    CODEC_ENTRY(leaf_cell, false),    CODEC_ENTRY(sm_leaf_hdr, false), CODEC_ENTRY(summary, false),
-    CODEC_ENTRY(node_row, false),     CODEC_ENTRY(graphs_row, false),  CODEC_ENTRY(status_row, false),
-    CODEC_ENTRY(freed_row, false),    CODEC_ENTRY(drain_row, true),    CODEC_ENTRY(vec_owner_row, false),
-    CODEC_ENTRY(posting_head, false), CODEC_ENTRY(ft_doc_tail, false), CODEC_ENTRY(vec_cent_tail, false),
+    CODEC_ENTRY(pref, false),          CODEC_ENTRY(lob, false),          CODEC_ENTRY(tree_ref, false),
+    CODEC_ENTRY(log_record, false),    CODEC_ENTRY(value_head, false),   CODEC_ENTRY(inner_cell, false),
+    CODEC_ENTRY(leaf_cell, false),     CODEC_ENTRY(sm_leaf_hdr, false),  CODEC_ENTRY(sm_index_entry, false),
+    CODEC_ENTRY(summary, false),       CODEC_ENTRY(node_row, false),     CODEC_ENTRY(graphs_row, false),
+    CODEC_ENTRY(status_row, false),    CODEC_ENTRY(freed_row, false),    CODEC_ENTRY(drain_row, true),
+    CODEC_ENTRY(vec_owner_row, false), CODEC_ENTRY(posting_head, false), CODEC_ENTRY(ft_doc_tail, false),
+    CODEC_ENTRY(vec_cent_tail, false),
 };
 
 enum { CODEC_COUNT = sizeof codecs / sizeof codecs[0], BUFFER_BYTES = 1600 };
@@ -170,7 +172,7 @@ CN_TEST(u_fmt_ids_past_2_32)
     const uint64_t past = ((uint64_t)1 << 32) + 3;
     base_wcursor out = {bytes, bytes + BUFFER_BYTES};
     struct fmt_tree_ref ref = {{past, past + 1}, 4, FMT_PAGE_LEAF_PACKED, 4, 0, 4, {0}, past + 2, past + 3};
-    struct fmt_freed_row run = {.start_page = past, .n_pages = 1, .kind = FMT_FREED_RUN};
+    struct fmt_freed_row run = {.write_gen = past + 4, .start_page = past, .n_pages = 1, .kind = FMT_FREED_RUN};
     struct fmt_log_record put = {.type = FMT_REC_PUT, .key = {pattern, 12}, .value_len = FMT_BATCH_PAYLOAD_MAX - 17};
     struct fmt_value_head decimal = {{pattern, 9}, .count = past, .tag = FMT_TAG_DECIMAL};
     struct fmt_inner_cell cell = {{past, past}, past, {pattern, 1}, {no_summary, 1}};
@@ -187,7 +189,8 @@ CN_TEST(u_fmt_ids_past_2_32)
     struct fmt_posting_head posting_back;
     CN_CHECK(fmt_tree_ref_decode(&input, &ref_back) && ref_back.root.page_id == past &&
              ref_back.root.write_gen == past + 1 && ref_back.n_pages == past + 2 && ref_back.n_entries == past + 3);
-    CN_CHECK(fmt_freed_row_decode(&input, &run_back) && run_back.start_page == past && run_back.n_pages == 1);
+    CN_CHECK(fmt_freed_row_decode(&input, &run_back) && run_back.start_page == past && run_back.n_pages == 1 &&
+             run_back.write_gen == past + 4);
     CN_CHECK(fmt_log_record_decode(&input, &put_back) && put_back.value_len == FMT_BATCH_PAYLOAD_MAX - 17 &&
              put_back.key.len == 12);
     CN_CHECK(fmt_value_head_decode(&input, &decimal_back) && decimal_back.count == past);
@@ -230,6 +233,10 @@ CN_TEST(u_fmt_codec_layout)
     struct fmt_vec_cent_tail tail = {3, 1};
     out = (base_wcursor){bytes, bytes + sizeof bytes};
     CN_CHECK(fmt_freed_row_encode(&lob_row, &out) && out.p == bytes + FMT_FREED_LOB_ROW_BYTES);
+    struct fmt_sm_index_entry entry = {{5, 6}, 300};
+    out = (base_wcursor){bytes, bytes + sizeof bytes};
+    CN_CHECK(fmt_sm_index_entry_encode(&entry, &out) && out.p == bytes + FMT_SM_INDEX_ENTRY_BYTES && bytes[0] == 5 &&
+             bytes[8] == 6 && bytes[16] == 0x2C && bytes[17] == 1);
     out = (base_wcursor){bytes, bytes + sizeof bytes};
     CN_CHECK(fmt_status_row_encode(&status, &out) && out.p == bytes + FMT_STATUS_ROW_BYTES);
     CN_CHECK(bytes[16] == FMT_STATUS_OUTCOME_ONLY);
@@ -297,6 +304,11 @@ static bool sm_leaf_hdr_decode(base_cursor *input, void *out)
     return fmt_sm_leaf_hdr_decode(input, out);
 }
 
+static bool sm_index_entry_decode(base_cursor *input, void *out)
+{
+    return fmt_sm_index_entry_decode(input, out);
+}
+
 static bool graphs_row_decode(base_cursor *input, void *out)
 {
     return fmt_graphs_row_decode(input, out);
@@ -355,7 +367,7 @@ static bool record_refused(const struct fmt_log_record *record, const uint8_t *b
 static bool freed_run_refused(uint64_t start_page, uint64_t n_pages)
 {
     uint8_t bytes[FMT_FREED_RUN_ROW_BYTES] = {FMT_FREED_RUN};
-    base_wcursor fields = {bytes + 1, bytes + sizeof bytes};
+    base_wcursor fields = {bytes + 9, bytes + sizeof bytes};
     bool ok = base_wr_u64le(&fields, start_page) && base_wr_u64le(&fields, n_pages);
     struct fmt_freed_row row = {.start_page = start_page, .n_pages = n_pages, .kind = FMT_FREED_RUN};
     uint8_t written[FMT_FREED_RUN_ROW_BYTES];
@@ -406,7 +418,7 @@ CN_TEST(u_fmt_field_rules)
         uint8_t written[FMT_FREED_LOB_ROW_BYTES];
         base_wcursor out = {written, written + sizeof written};
         uint8_t raw[FMT_FREED_LOB_ROW_BYTES] = {FMT_FREED_LOB};
-        base_wcursor fields = {raw + 1, raw + sizeof raw};
+        base_wcursor fields = {raw + 9, raw + sizeof raw};
         CN_CHECK(base_wr_u64le(&fields, 1) && base_wr_u64le(&fields, 0) && base_wr_u64le(&fields, freed_lobs[i].len) &&
                  base_wr_u8(&fields, freed_lobs[i].depth) && base_wr_u8(&fields, FMT_TAG_BYTES));
         CN_CHECK(fmt_freed_row_encode(&row, &out) == freed_lobs[i].valid);
@@ -679,4 +691,12 @@ CN_TEST(u_fmt_codec_rules)
     sm_leaf[31] = 1;
     CN_CHECK(decode_fails(sm_leaf_hdr_decode, sm_leaf, sizeof sm_leaf));
     CN_CHECK(!decode_fails(sm_leaf_hdr_decode, zero, FMT_SM_LEAF_HDR_BYTES));
+
+    // A free hint above a leaf's page count.
+    uint8_t index_entry[FMT_SM_INDEX_ENTRY_BYTES] = {0};
+    index_entry[16] = (FMT_SM_LEAF_PAGES + 1) & 0xFF;
+    index_entry[17] = (FMT_SM_LEAF_PAGES + 1) >> 8;
+    CN_CHECK(decode_fails(sm_index_entry_decode, index_entry, sizeof index_entry));
+    struct fmt_sm_index_entry over = {.free_hint = FMT_SM_LEAF_PAGES + 1};
+    CN_CHECK(!fmt_sm_index_entry_encode(&over, &out) && out.p == bytes);
 }

@@ -42,9 +42,11 @@ static struct shape shape_of(uint16_t keyspace)
     case FMT_KS_IN:
     case FMT_KS_SPOG: return (struct shape){4, 4, false};
     case FMT_KS_NPROP:
+    case FMT_KS_EPROP:
     case FMT_KS_FT_POST:
     case FMT_KS_FT_STAT: return (struct shape){2, 2, true};
-    case FMT_KS_EPROP: return (struct shape){5, 5, true};
+    case FMT_KS_LABEL: return (struct shape){2, 2, false};
+    case FMT_KS_RTYPE: return (struct shape){3, 3, false};
     case FMT_KS_ID2TERM:
     case FMT_KS_FT_DOC: return (struct shape){1, 1, true};
     case FMT_KS_STATDELTA: return (struct shape){4, 4, true};
@@ -139,7 +141,7 @@ CN_TEST(u_fmt_roundtrip_packed)
         block.columns[2][i] = (uint64_t)(i * 37 % 11);
     }
     CN_CHECK(round_trip() != 0);
-    // KS_OUT: src, type, dst, rank; prop_set. KS_IN and the quad orders: four key columns.
+    // KS_OUT: src, type, dst, rel_id; prop_set. KS_IN and the quad orders: four key columns.
     block_shape(100, FMT_KS_OUT);
     for (uint32_t i = 0; i < 100; i++) {
         block.columns[0][i] = 42;
@@ -152,7 +154,7 @@ CN_TEST(u_fmt_roundtrip_packed)
     use_keyspace(FMT_KS_IN);
     CN_CHECK(round_trip() != 0);
 
-    // KS_NPROP and KS_EPROP: prop, node; each value vector form.
+    // KS_NPROP: prop, node; each value vector form.
     block_shape(64, FMT_KS_NPROP);
     for (uint32_t i = 0; i < 64; i++) {
         block.columns[0][i] = 5;
@@ -226,13 +228,30 @@ CN_TEST(u_fmt_roundtrip_packed)
     len = round_trip();
     CN_CHECK(len != 0 && chosen_venc(len) == FMT_VENC_FIXED);
 
-    // One-row blocks of the widest rows, 5 columns: KS_OUT, and KS_EPROP with its value.
+    // A one-row block of the widest row, KS_OUT's 5 columns; KS_EPROP is prop, rel_id and its value.
     block_shape(1, FMT_KS_OUT);
     for (uint32_t col = 0; col < 5; col++) block.columns[col][0] = UINT64_MAX - col;
     CN_CHECK(round_trip() == 10 * 5 + 5);
-    use_keyspace(FMT_KS_EPROP);
+    block_shape(1, FMT_KS_EPROP);
+    block.columns[0][0] = UINT64_MAX;
+    block.columns[1][0] = UINT64_MAX;
     block.values[0] = (struct fmt_value_ref){{nullptr, 0}, 0, FMT_TAG_TRUE};
-    CN_CHECK(round_trip() == 10 * 5 + 5 + 2);
+    CN_CHECK(round_trip() == 10 * 2 + 2 + 2);
+
+    // KS_LABEL (label, node) and KS_RTYPE (type, src, rel_id) have no value; their bytes are the fuzz seeds'.
+    static const uint8_t label_bytes[] = {5, 10, FMT_ENC_CONST, FMT_ENC_DFOR, 1, 0};
+    block_shape(3, FMT_KS_LABEL);
+    for (uint32_t i = 0; i < 3; i++) {
+        block.columns[0][i] = 5;
+        block.columns[1][i] = 10 + i;
+    }
+    CN_CHECK(round_trip() == sizeof label_bytes && memcmp(encoded, label_bytes, sizeof label_bytes) == 0);
+    static const uint8_t rtype_bytes[] = {3, 7, 20, FMT_ENC_CONST, FMT_ENC_FOR, 7, 2, 0x08, FMT_ENC_DFOR, 1, 0};
+    static const uint64_t rtype_rows[3][3] = {{3, 7, 20}, {3, 7, 21}, {3, 9, 22}};
+    block_shape(3, FMT_KS_RTYPE);
+    for (uint32_t i = 0; i < 3; i++)
+        for (uint32_t col = 0; col < 3; col++) block.columns[col][i] = rtype_rows[i][col];
+    CN_CHECK(round_trip() == sizeof rtype_bytes && memcmp(encoded, rtype_bytes, sizeof rtype_bytes) == 0);
 }
 
 /* Encoding byte of block's first column body, after the first tuple. */

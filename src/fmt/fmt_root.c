@@ -72,7 +72,7 @@ static bool root_body_decode(base_cursor *body, struct fmt_root *root)
               fmt_rd_copy(body, root->writer_version, sizeof root->writer_version) &&
               fmt_rd_zeros(body, sizeof root->reserved_368);
     for (uint32_t i = 0; i < FMT_DURABLE_PINS; i++) ok = ok && pin_decode(body, &root->pins[i]);
-    return ok && base_rd_u64le(body, &root->floor_hold_csn) &&
+    return ok && base_rd_u64le(body, &root->floor_hold_csn) && base_rd_u64le(body, &root->corruption_page) &&
            fmt_rd_zeros(body, FMT_ROOT_BODY_CRC_OFFSET - sizeof(struct fmt_root));
 }
 
@@ -185,7 +185,7 @@ bool fmt_root_encode(const struct fmt_root *root, uint8_t rec[FMT_ROOT_BYTES])
          base_wr_bytes(&cur, (const uint8_t *)root->writer_version, sizeof root->writer_version) &&
          fmt_wr_zeros(&cur, sizeof root->reserved_368);
     for (uint32_t i = 0; i < FMT_DURABLE_PINS; i++) ok = ok && pin_encode(&root->pins[i], &cur);
-    ok = ok && base_wr_u64le(&cur, root->floor_hold_csn) &&
+    ok = ok && base_wr_u64le(&cur, root->floor_hold_csn) && base_wr_u64le(&cur, root->corruption_page) &&
          fmt_wr_zeros(&cur, FMT_ROOT_BODY_CRC_OFFSET - sizeof(struct fmt_root)) &&
          base_wr_u32le(
              &cur, base_crc32c(prologue_crc, rec + FMT_PROLOGUE_BYTES, FMT_ROOT_BODY_CRC_OFFSET - FMT_PROLOGUE_BYTES));

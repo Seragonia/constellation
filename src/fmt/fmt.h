@@ -12,7 +12,7 @@ enum : uint64_t {
     FMT_LOG_BYTES_DEFAULT = 8388608,
     FMT_LOG_BYTES_MIN = 262144,
     FMT_LOG_BYTES_MAX = 1073741824,
-    FMT_SM_PAGES_MAX = 528581136384,
+    FMT_SM_PAGES_MAX = 367416000000,
     FMT_ROOT_MAGIC = 0x0042444C54534E43, /* "CNSTLDB" and a zero byte, read little-endian */
 };
 
@@ -42,6 +42,9 @@ enum : uint32_t {
     FMT_ARITY_MAX = 6,
     FMT_LOB_DEPTH_MAX = 8,
     FMT_SM_LEAF_BITMAP_OFFSET = 64,
+    FMT_SM_LEAF_PAGES = (FMT_PAGE_SIZE - FMT_SM_LEAF_BITMAP_OFFSET) * 8,
+    FMT_SM_INDEX_ENTRY_BYTES = 18,
+    FMT_SM_INDEX_ENTRIES = 225,
     FMT_SM_HEIGHT_MAX = 4,
     FMT_TREE_HEIGHT_MAX = 35,
     FMT_HIST_BUCKETS_MAX = 1024,
@@ -58,8 +61,8 @@ enum : uint32_t {
     FMT_NODE_ROW_BYTES = 16,
     FMT_GRAPHS_ROW_BYTES = 9,
     FMT_STATUS_ROW_BYTES = 17,
-    FMT_FREED_RUN_ROW_BYTES = 17,
-    FMT_FREED_LOB_ROW_BYTES = 33,
+    FMT_FREED_RUN_ROW_BYTES = 25,
+    FMT_FREED_LOB_ROW_BYTES = 41,
     FMT_VEC_OWNER_ROW_BYTES = 16,
     FMT_VEC_CENT_TAIL_BYTES = 9,
 };
@@ -133,6 +136,8 @@ enum fmt_keyspace : uint16_t {
     FMT_KS_PMETA = 0x0107,
     FMT_KS_USERID = 0x0108,
     FMT_KS_FKEY = 0x0109,
+    FMT_KS_LABEL = 0x010A,
+    FMT_KS_RTYPE = 0x010B,
     FMT_KS_SPOG = 0x0201,
     FMT_KS_POSG = 0x0202,
     FMT_KS_OSPG = 0x0203,
@@ -177,7 +182,7 @@ enum fmt_sequence : uint16_t {
     FMT_SEQ_TXN = 1,
     FMT_SEQ_CATALOG = 2,
     FMT_SEQ_NODE = 3,
-    FMT_SEQ_RANK = 4,
+    FMT_SEQ_REL_ID = 4,
     FMT_SEQ_TERM = 5,
     FMT_SEQ_DOCUMENT = 6,
     FMT_SEQ_VECTOR = 7,
@@ -305,7 +310,7 @@ struct fmt_prologue {
     uint32_t prologue_crc;
 };
 
-/* Root record bytes 0-1,047 decoded; the rest up to body_crc is reserved zero. */
+/* Root record bytes 0-1,055 decoded; the rest up to body_crc is reserved zero. */
 struct fmt_root {
     struct fmt_prologue prologue;
     uint64_t generation;
@@ -338,6 +343,7 @@ struct fmt_root {
     uint8_t reserved_368[256];
     struct fmt_durable_pin pins[FMT_DURABLE_PINS];
     uint64_t floor_hold_csn;
+    uint64_t corruption_page;
 };
 
 struct fmt_page_hdr {
@@ -391,6 +397,12 @@ struct fmt_sm_leaf_hdr {
     uint32_t first_free;
 };
 
+/* One SM_INDEX entry: the child page and the free hint, never below the free pages of any leaf under it. */
+struct fmt_sm_index_entry {
+    fmt_pref child;
+    uint16_t free_hint;
+};
+
 /* min and max: kind 1 the i64, kind 2 the f64 bits, kind 3 the 8 key bytes read BE; sig only for kind 4. */
 struct fmt_summary {
     uint64_t min;
@@ -418,9 +430,10 @@ struct fmt_status_row {
     uint8_t flags;
 };
 
-/* kind FMT_FREED_RUN uses start_page and n_pages, FMT_FREED_LOB uses lob. */
+/* kind FMT_FREED_RUN uses start_page and n_pages, FMT_FREED_LOB uses lob; write_gen is the oldest page's. */
 struct fmt_freed_row {
     struct fmt_lob lob;
+    uint64_t write_gen;
     uint64_t start_page;
     uint64_t n_pages;
     uint8_t kind;
@@ -574,6 +587,8 @@ uint64_t fmt_batch_payload_max(uint32_t page_size, uint32_t log_blocks);
 [[nodiscard]] bool fmt_leaf_cell_decode(base_cursor *input, struct fmt_leaf_cell *out);
 [[nodiscard]] bool fmt_sm_leaf_hdr_encode(const struct fmt_sm_leaf_hdr *hdr, base_wcursor *out);
 [[nodiscard]] bool fmt_sm_leaf_hdr_decode(base_cursor *input, struct fmt_sm_leaf_hdr *out);
+[[nodiscard]] bool fmt_sm_index_entry_encode(const struct fmt_sm_index_entry *entry, base_wcursor *out);
+[[nodiscard]] bool fmt_sm_index_entry_decode(base_cursor *input, struct fmt_sm_index_entry *out);
 [[nodiscard]] bool fmt_summary_encode(const struct fmt_summary *summary, base_wcursor *out);
 [[nodiscard]] bool fmt_summary_decode(base_cursor *input, struct fmt_summary *out);
 [[nodiscard]] bool fmt_node_row_encode(const struct fmt_node_row *row, base_wcursor *out);
