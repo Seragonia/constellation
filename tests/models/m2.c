@@ -1,7 +1,4 @@
-/* Model M2 (24-testing.md): commit queue, batches, serializable validation, publication and
- * checkpoint commits. Sizes: 3 transactions, 4 keys, batches of at most 2 log blocks, each
- * transaction logs 1 or 2 blocks. Four configurations; each is searched to exhaustion. */
-
+/* Commit queue, batches, serializable validation, publication and checkpoint commits. */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -161,7 +158,7 @@ static int valid(const Cfg *c, const State *s, int t) {
             continue;
         }
         /* Broken rule: P3 validates against published commits only, so an entry does not
-         * see the earlier entries of its own batch (07-mvcc.md, Serializable transactions). */
+         * see the earlier entries of its own batch. */
 #if CN_MODEL_BROKEN
         int in_scope = s->ph[u] == PH_COMMITTED;
 #else

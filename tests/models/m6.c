@@ -1,9 +1,4 @@
-/* M6 resources (24-testing.md). One worker (N = 1) runs every turn. A task waits for a
-   resource by not being enabled, and for an event outside the engine (host credit, I/O
-   completion, system-transaction ack) by its own sub-step. Sizes are scaled down: a pool of
-   3 dynamic slabs instead of the arena, grants of 2 slabs (and one of 4 that cannot fit)
-   instead of G_MIN = 13. The rank order of the resource waits is the one of 09-scheduler.md. */
-
+/* Resource waits on one worker: a waiting task parks instead of blocking the worker. */
 #ifndef CN_MODEL_BROKEN
 #define CN_MODEL_BROKEN 0
 #endif
@@ -92,7 +87,7 @@ static int held_rank(const struct state *s, int t)
 static bool worker_free(const struct state *s)
 {
 #if CN_MODEL_BROKEN
-    /* Broken rule: a statement blocks the one worker until its system transaction is acknowledged, instead of parking (09-scheduler.md turn-boundary waits). */
+    /* Broken rule: a statement blocks the one worker until its system transaction is acknowledged, instead of parking. */
     return !(s->sys_req && !s->sys_done);
 #else
     (void)s;

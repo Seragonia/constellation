@@ -1,4 +1,4 @@
-# The only file that sets compiler and linker flags (conventions.md "Build flags").
+# The only file that sets compiler and linker flags.
 # CMake's own per-configuration defaults are cleared so this file is the only source of flags.
 foreach(c DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
   set(CMAKE_C_FLAGS_${c} "" CACHE STRING "" FORCE)
@@ -41,7 +41,7 @@ endif()
 add_compile_options(${CN_WARN} ${CN_MODE_C})
 add_link_options(${CN_LINK} ${CN_MODE_L})
 
-# Trap-mode UBSan stays on in these modules in every build (conventions.md).
+# Trap-mode UBSan stays on in these modules in every build.
 function(cn_trap_ubsan target)
   if(NOT CN_SANITIZE STREQUAL "asan")
     target_compile_options(${target} PRIVATE ${CN_TRAP_UBSAN})

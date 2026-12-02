@@ -1,9 +1,4 @@
-/* M4 graph conflicts: the conflict table of 07-mvcc.md, dictionary interning and invariant 5.
-   Three transactions. T0 and T1 each run one of eleven operations and may roll back; T2 writes
-   one private key and must commit. Not modelled: index build gates, fast-path load, CREATE and
-   CLEAR GRAPH, checkpoint and drain between steps, trim, the endpoint-guard trim case.
-   Each install and each check is one atomic step; key guards are implicit in that. */
-
+/* Write-then-check conflicts between graph operations, and dictionary interning. */
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -51,7 +46,7 @@ static const uint8_t prog[OP_COUNT][5] = {
     [OP_X] = {ST_WX, ST_END},
 };
 
-/* Pairs whose operations conflict in the table of 07-mvcc.md, or share a key. Both orders apply. */
+/* Pairs whose operations conflict in the conflict table, or share a key. Both orders apply. */
 static const uint8_t conflict_pairs[][2] = {
     {OP_EDGE, OP_N1DEL},   {OP_EDGE, OP_N2DEL},   {OP_EDGE, OP_LBLRM},
     {OP_N1DEL, OP_N1DEL},  {OP_N1DEL, OP_SETP},   {OP_N1DEL, OP_LBLRM},   {OP_SETP, OP_SETP},

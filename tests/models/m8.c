@@ -1,10 +1,4 @@
-/* M8 jobs (24-testing.md, 17-algorithms.md "Jobs, snapshots and resume", 08-log-recovery.md C1-C8 and R1-R11).
-   A resumable job is submitted by a checkpoint commit that writes its pin into the first root record,
-   then the second root record. Its output is STREAM rows at dense positions, each acknowledged before the
-   next. Graph commits are one step each (synced in the log; the log's own crash cases are M1 and M2); the
-   freeze, the sync of the pinned view, both root writes, drains and crashes between any two steps are modelled.
-   Sizes: graph versions 0 to 2, two drains, two crashes, three output rows. The submitter's snapshot is not
-   state: a commit before the freeze is an interleaving, and the job must read the version at the freeze. */
+/* Resumable algorithm jobs: pinned views, durable acks and crashes. */
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>

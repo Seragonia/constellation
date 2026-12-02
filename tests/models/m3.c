@@ -1,9 +1,4 @@
-/* M3 status and statements (07-mvcc.md, 08-log-recovery.md, 24-testing.md). Two transactions,
-   each with at most two statements of at most two writes. K0 is a PUT key taking 1 or 2; K1 is a
-   MERGE_SUM key taking +1 per write. The durable image holds committed values only: uncommitted
-   versions are invisible after recovery (07-mvcc.md, visibility rule 2), so a checkpoint does not
-   store them. Replayed transactions get fresh ids (08-log-recovery.md R9); their values go into the
-   image, so only the original ids are tracked here. */
+/* Statement failure, abort-only transactions, status and recovery. */
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
