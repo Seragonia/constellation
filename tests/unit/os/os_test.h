@@ -99,4 +99,16 @@ static inline uint64_t os_test_calls(uint32_t kind)
     return sum.calls[kind];
 }
 
+/* Makes the next OS call that fault guards fail once, for failures the real OS gives no way to cause. */
+static inline void os_test_fault(enum os_fault fault)
+{
+    atomic_fetch_or(&os_state.faults, (uint32_t)fault);
+}
+
+/* True when the armed fault was used, and disarms it. */
+static inline bool os_test_fault_used(enum os_fault fault)
+{
+    return (atomic_fetch_and(&os_state.faults, ~(uint32_t)fault) & fault) == 0;
+}
+
 #endif

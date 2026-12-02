@@ -14,6 +14,7 @@ enum {
     OS_FILE_DIRECTORY_INFORMATION = 1,
     OS_FILE_RENAME_INFORMATION = 10,
     OS_DIRECTORY_NAME_OFFSET = 64, /* FILE_DIRECTORY_INFORMATION: attributes at 56, name length at 60, name */
+    OS_CLEAR_DEPTH = 32,           /* subdirectory levels os_dir_clear empties */
 };
 
 // Self-relative "D:P(A;OICI;FA;;;OW)": only the owner, inherited by everything created inside, nothing from above.
@@ -108,11 +109,14 @@ static cn_status os_dir_file_open(const os_dir *dir, const char *name, uint32_t 
     HANDLE handle = nullptr;
     DWORD os_err = 0;
     cn_status status = os_dir_entry_open(dir, name, &req, &handle, &os_err);
-    if (status == CN_OK)
-        status = os_file_adopt(index, handle, flags, false, out);
-    else
+    if (status != CN_OK) {
         os_pool_give(&os_state.files_used, index);
-    return status == CN_OK ? CN_OK : os_error_set(error, status, os_err, name);
+        return os_error_set(error, status, os_err, name);
+    }
+    // Synchronous files never take the port, so adopting cannot fail here.
+    status = os_file_adopt(index, handle, flags, false, out);
+    CN_ASSERT(status == CN_OK);
+    return CN_OK;
 }
 
 cn_status os_dir_create_file(const os_dir *dir, const char *name, uint32_t flags, os_file **out,
@@ -158,14 +162,15 @@ static cn_status os_dir_flush(const os_dir *dir)
     DWORD os_err = 0;
     if (!NT_SUCCESS(opened)) return os_nt_status(opened, &os_err);
     os_count(OS_CALL_SYNC);
-    bool flushed = FlushFileBuffers(again);
+    bool flushed = !os_fault(OS_FAULT_DIR_FLUSH) && FlushFileBuffers(again);
     cn_status status = flushed ? CN_OK : os_io_status(GetLastError());
     CloseHandle(again);
     return status;
 }
 
-cn_status os_dir_publish(const os_dir *dir, os_file *staged, const char *final_name)
+cn_status os_dir_publish(const os_dir *dir, os_file *staged, const char *final_name, bool *published)
 {
+    *published = false;
     alignas(FILE_RENAME_INFO) uint8_t buffer[sizeof(FILE_RENAME_INFO) + OS_NAME_CHARS * sizeof(wchar_t)] = {0};
     FILE_RENAME_INFO *rename = (FILE_RENAME_INFO *)buffer;
     size_t chars = 0;
@@ -179,6 +184,7 @@ cn_status os_dir_publish(const os_dir *dir, os_file *staged, const char *final_n
         NtSetInformationFile(staged->handle, &io_status, buffer, sizeof(buffer), OS_FILE_RENAME_INFORMATION);
     DWORD os_err = 0;
     if (!NT_SUCCESS(status)) return os_nt_status(status, &os_err);
+    *published = true;
     return os_dir_flush(dir);
 }
 
@@ -198,40 +204,105 @@ cn_status os_dir_open_dir(const os_dir *parent, const char *name, os_dir **out)
     return os_dir_slot_open(parent, name, &os_dir_request, out, &os_err);
 }
 
+/* One directory entry as NtQueryDirectoryFile returns it; the name is not NUL-terminated. */
+struct os_dir_entry {
+    alignas(8) uint8_t bytes[OS_DIRECTORY_NAME_OFFSET + OS_NAME_CHARS * sizeof(wchar_t)];
+    const wchar_t *name;
+    int chars;
+    uint32_t attributes;
+};
+
+/* Reads the next entry of handle other than "." and ".."; CN_EOF after the last. */
+static cn_status os_dir_scan(HANDLE handle, bool restart, struct os_dir_entry *entry)
+{
+    for (;;) {
+        IO_STATUS_BLOCK io_status;
+        os_count(OS_CALL_OTHER);
+        NTSTATUS status =
+            NtQueryDirectoryFile(handle, nullptr, nullptr, nullptr, &io_status, entry->bytes, sizeof(entry->bytes),
+                                 OS_FILE_DIRECTORY_INFORMATION, TRUE, nullptr, restart);
+        restart = false;
+        if (status == (NTSTATUS)0x80000006L || status == (NTSTATUS)0xC000000FL) return CN_EOF; // no more, no such
+        DWORD os_err = 0;
+        if (!NT_SUCCESS(status)) return os_nt_status(status, &os_err);
+        base_cursor reader = {entry->bytes + 56, entry->bytes + sizeof(entry->bytes)};
+        uint32_t name_bytes = 0;
+        if (!base_rd_u32le(&reader, &entry->attributes) || !base_rd_u32le(&reader, &name_bytes) ||
+            name_bytes > OS_NAME_CHARS * sizeof(wchar_t))
+            return CN_ERR_IO;
+        entry->name = (const wchar_t *)(entry->bytes + OS_DIRECTORY_NAME_OFFSET);
+        entry->chars = (int)(name_bytes / sizeof(wchar_t));
+        const wchar_t *wide = entry->name;
+        bool dots = (entry->chars == 1 && wide[0] == L'.') || (entry->chars == 2 && wide[0] == L'.' && wide[1] == L'.');
+        if (!dots) return CN_OK;
+    }
+}
+
 cn_status os_dir_next(const os_dir *dir, bool restart, char *name, uint32_t cap, bool *is_dir)
 {
     *is_dir = false;
     if (cap < OS_DIR_NAME_BYTES) return CN_ERR_ARGUMENT;
     name[0] = 0;
-    alignas(8) uint8_t entry[OS_DIRECTORY_NAME_OFFSET + OS_NAME_CHARS * sizeof(wchar_t)];
+    struct os_dir_entry entry;
     for (;;) {
-        IO_STATUS_BLOCK io_status;
-        os_count(OS_CALL_OTHER);
-        NTSTATUS status = NtQueryDirectoryFile(dir->handle, nullptr, nullptr, nullptr, &io_status, entry, sizeof(entry),
-                                               OS_FILE_DIRECTORY_INFORMATION, TRUE, nullptr, restart);
+        CN_TRY(os_dir_scan(dir->handle, restart, &entry));
         restart = false;
-        if (status == (NTSTATUS)0x80000006L || status == (NTSTATUS)0xC000000FL) return CN_EOF; // no more, no such
-        DWORD os_err = 0;
-        if (!NT_SUCCESS(status)) return os_nt_status(status, &os_err);
-        base_cursor reader = {entry + 56, entry + sizeof(entry)};
-        uint32_t attributes = 0, name_bytes = 0;
-        if (!base_rd_u32le(&reader, &attributes) || !base_rd_u32le(&reader, &name_bytes) ||
-            name_bytes > OS_NAME_CHARS * sizeof(wchar_t))
-            return CN_ERR_IO;
-        const wchar_t *wide = (const wchar_t *)(entry + OS_DIRECTORY_NAME_OFFSET);
-        int chars = (int)(name_bytes / sizeof(wchar_t));
-        bool dots = (chars == 1 && wide[0] == L'.') || (chars == 2 && wide[0] == L'.' && wide[1] == L'.');
-        if (dots) continue;
-        int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, chars, name, (int)OS_DIR_NAME_BYTES - 1,
-                                        nullptr, nullptr);
+        int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, entry.name, entry.chars, name,
+                                        (int)OS_DIR_NAME_BYTES - 1, nullptr, nullptr);
         if (bytes == 0) { // not valid UTF-16: no UTF-8 name reaches it, so it is skipped
             name[0] = 0;
             continue;
         }
         name[bytes] = 0;
-        *is_dir = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        *is_dir = (entry.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         return CN_OK;
     }
+}
+
+cn_status os_dir_clear(const os_dir *dir)
+{
+    // A stack of open subdirectories: the deepest is emptied, then removed, and its parent scanned again.
+    HANDLE open[OS_CLEAR_DEPTH + 1] = {dir->handle};
+    uint32_t depth = 0;
+    struct os_dir_entry entry;
+    cn_status status = CN_OK;
+    while (status == CN_OK) {
+        status = os_dir_scan(open[depth], true, &entry);
+        if (status == CN_EOF && depth == 0) return CN_OK;
+        if (status == CN_EOF) {
+            status = os_handle_dispose(open[depth]);
+            CloseHandle(open[depth--]);
+            continue;
+        }
+        if (status != CN_OK) break;
+        bool descend = (entry.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                       (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+        if (descend && depth == OS_CLEAR_DEPTH) {
+            status = CN_ERR_ARGUMENT;
+            break;
+        }
+        const struct os_open_request req = {
+            .access = DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE | (descend ? FILE_LIST_DIRECTORY : 0),
+            .share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            .disposition = FILE_OPEN,
+            .options = FILE_SYNCHRONOUS_IO_NONALERT,
+        };
+        HANDLE child = nullptr;
+        NTSTATUS opened = os_nt_open(open[depth], entry.name, (size_t)entry.chars, &req, &child);
+        DWORD os_err = 0;
+        if (!NT_SUCCESS(opened)) {
+            status = os_nt_status(opened, &os_err);
+            break;
+        }
+        if (descend) {
+            open[++depth] = child;
+            continue;
+        }
+        status = os_handle_dispose(child);
+        CloseHandle(child);
+    }
+    while (depth > 0) CloseHandle(open[depth--]);
+    return status;
 }
 
 cn_status os_dir_remove(const os_dir *dir, const char *name)
@@ -245,6 +316,13 @@ cn_status os_dir_remove(const os_dir *dir, const char *name)
     HANDLE handle = nullptr;
     DWORD os_err = 0;
     CN_TRY(os_dir_name_open(dir, name, &req, &handle, &os_err));
+    cn_status status = os_handle_dispose(handle);
+    CloseHandle(handle);
+    return status;
+}
+
+cn_status os_handle_dispose(HANDLE handle)
+{
     // POSIX semantics take the name away now, not when the last other handle closes.
     FILE_DISPOSITION_INFO_EX posix = {.Flags = FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS |
                                                FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE};
@@ -258,7 +336,6 @@ cn_status os_dir_remove(const os_dir *dir, const char *name)
         removed = SetFileInformationByHandle(handle, FileDispositionInfo, &classic, sizeof(classic));
         err = removed ? ERROR_SUCCESS : GetLastError();
     }
-    CloseHandle(handle);
     return removed ? CN_OK : os_open_status(err);
 }
 

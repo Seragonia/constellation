@@ -44,8 +44,7 @@ cn_status os_file_adopt(uint32_t index, HANDLE handle, uint32_t flags, bool dire
         os_count(OS_CALL_OTHER);
         bool ok = port != nullptr && GetFileInformationByHandleEx(handle, FileStorageInfo, &storage, sizeof(storage));
         os_count(OS_CALL_OTHER);
-        if (!ok || CreateIoCompletionPort(handle, port, OS_KEY_FILE, 0) == nullptr) {
-            CloseHandle(handle);
+        if (!ok || os_fault(OS_FAULT_PORT_ADD) || CreateIoCompletionPort(handle, port, OS_KEY_FILE, 0) == nullptr) {
             os_pool_give(&os_state.files_used, index);
             return CN_ERR_IO;
         }
@@ -56,6 +55,28 @@ cn_status os_file_adopt(uint32_t index, HANDLE handle, uint32_t flags, bool dire
         (struct os_file){.handle = handle, .align = align, .direct = direct, .overlapped = overlapped};
     *out = &os_state.files[index];
     return CN_OK;
+}
+
+/* Closes handle and removes the file it created. The handle has no delete access, since that would refuse every
+ * later opener without FILE_SHARE_DELETE, so the path is reopened and must still name the same file. */
+static void os_file_unlink_created(const char *utf8_path, HANDLE handle)
+{
+    os_file_id created = {0}, named = {0};
+    bool known = os_handle_identity(handle, &created) == CN_OK;
+    CloseHandle(handle);
+    if (!known) return;
+    const struct os_open_request req = {
+        .access = DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        .share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        .disposition = FILE_OPEN,
+        .options = FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+    };
+    HANDLE again = nullptr;
+    DWORD os_err = 0;
+    if (os_path_open(utf8_path, &req, &again, &os_err) != CN_OK) return;
+    if (os_handle_identity(again, &named) == CN_OK && memcmp(&named, &created, sizeof(named)) == 0)
+        (void)os_handle_dispose(again);
+    CloseHandle(again);
 }
 
 cn_status os_file_open(const char *utf8_path, uint32_t flags, os_file **out, struct base_error *error)
@@ -75,12 +96,17 @@ cn_status os_file_open(const char *utf8_path, uint32_t flags, os_file **out, str
         direct = false;
         status = os_path_open(utf8_path, &req, &handle, &os_err);
     }
-    if (status == CN_OK)
-        status = os_file_adopt(index, handle, flags, direct, out);
-    else
+    if (status != CN_OK) {
         os_pool_give(&os_state.files_used, index);
-    if (status != CN_OK) return os_error_set(error, status, os_err, utf8_path);
-    return CN_OK;
+        return os_error_set(error, status, os_err, utf8_path);
+    }
+    status = os_file_adopt(index, handle, flags, direct, out);
+    if (status == CN_OK) return CN_OK;
+    if (req.disposition == FILE_CREATE && (flags & OS_TEMP) == 0)
+        os_file_unlink_created(utf8_path, handle);
+    else
+        CloseHandle(handle);
+    return os_error_set(error, status, 0, utf8_path);
 }
 
 void os_file_close(os_file *file)

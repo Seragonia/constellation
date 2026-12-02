@@ -10,14 +10,15 @@ enum os_sim_call : uint32_t {
     OS_SIM_CALL_PROBE, /* os_path_identity, os_dir_entry_identity */
     OS_SIM_CALL_READ,  /* os_file_read_at and each submitted read */
     OS_SIM_CALL_WRITE, /* os_file_write_at and each submitted write */
-    OS_SIM_CALL_SYNC,  /* os_file_sync, os_file_create_durable */
+    OS_SIM_CALL_SYNC,  /* os_file_sync, os_file_create_durable, the directory flush of os_dir_publish */
     OS_SIM_CALL_RESIZE,
-    OS_SIM_CALL_NAME, /* os_dir_publish, os_dir_remove */
+    OS_SIM_CALL_NAME, /* the rename of os_dir_publish, os_dir_remove, each removal of os_dir_clear */
     OS_SIM_CALL_INFO, /* size, identity, canonical path, geometry, overwrite check, listing, memory, streams */
     OS_SIM_CALL_RESERVE,
     OS_SIM_CALL_COMMIT,
     OS_SIM_CALL_RANDOM,
     OS_SIM_CALL_THREAD,
+    OS_SIM_CALL_PORT, /* os_io_submit: a failure is the completion port that cannot be created */
     OS_SIM_CALLS,
 };
 
@@ -29,7 +30,7 @@ enum os_sim_fault : uint8_t {
     OS_SIM_LOST,         /* a write reports success and changes nothing */
     OS_SIM_MISDIRECT,    /* a write lands one length past its offset */
     OS_SIM_SYNC_PARTIAL, /* a sync makes some unsynced sectors durable, then returns the status */
-    OS_SIM_SYNC_DROP,    /* a sync discards the file's unsynced writes, then returns the status */
+    OS_SIM_SYNC_DROP,    /* a sync returns the status; reads still see the unsynced writes, no sync saves them */
     OS_SIM_SYNC_LIE,     /* a sync returns CN_OK and makes nothing durable */
     OS_SIM_REPLACE,      /* after a probe, a new empty file takes the probed name */
 };
@@ -42,13 +43,20 @@ enum os_sim_crash_policy : uint32_t {
     OS_SIM_CRASH_RANDOM, /* a subset chosen by choice per write and atomic sector, so writes tear */
 };
 
-/* Zero fields give a local volume with 512-byte logical and 4,096-byte physical sectors. */
+/* Or-ed into a policy: sectors that writes in flight were writing may read back as CN_ERR_IO, a seed coin each. */
+enum : uint32_t { OS_SIM_CRASH_UNREADABLE = 1u << 8 };
+
+/* Zero fields give a local volume with 512-byte logical and physical sectors. */
 struct os_sim_volume {
     uint32_t logical_sector;
-    uint32_t physical_sector; /* also the unit a crash never tears */
-    bool remote;              /* a walk onto it gives CN_ERR_NOT_LOCAL */
-    bool direct_refused;      /* OS_DIRECT opens fall back to buffered I/O */
-    bool overwrite_unsafe;    /* os_file_overwrite_ok is false and a full disk refuses writes in place too */
+    /* Also the unit a crash never tears. */
+    uint32_t physical_sector;
+    /* A walk onto it gives CN_ERR_NOT_LOCAL. */
+    bool remote;
+    /* OS_DIRECT opens fall back to buffered I/O. */
+    bool direct_refused;
+    /* os_file_overwrite_ok is false and a full disk refuses writes in place too. */
+    bool overwrite_unsafe;
 };
 
 /* Starts a run: only volume C:, no faults, clock, trace and files empty, entropy and schedule from seed. The caller
@@ -67,26 +75,31 @@ void os_sim_crash_at(uint32_t call_class, uint64_t nth, uint32_t policy, uint64_
 
 /* Decisions for the next n points where another thread could run (copied, n at most 4,096): 0 runs on, k switches
  * to the k-th other runnable thread. Afterwards a thread runs until it blocks. Without a schedule the seed decides. */
-/* A run traps after steps os calls, and when the running thread makes no os call for stall_ms of real time while
- * another simulated thread waits: a loop without an os call never lets the others run. Defaults 2^32 and 10,000. */
-void os_sim_budget(uint64_t steps, uint32_t stall_ms);
-
 void os_sim_schedule(const uint8_t *switch_points, uint32_t n);
+
+/* A run traps after steps os calls (default 2^32), the deterministic limit. As a guard against hangs only, and not
+ * decided by the seed, it also traps when the running thread makes no os call for stall_ms of real time while
+ * another simulated thread waits (default 600,000; 0 turns the guard off). */
+void os_sim_budget(uint64_t steps, uint32_t stall_ms);
 
 uint64_t os_sim_trace_hash(void);
 uint64_t os_sim_calls(uint32_t call_class);
 
 /* CN_ERR_FILE_EXISTS if the letter has a volume, CN_ERR_ARGUMENT for a bad letter or sector size. */
 cn_status os_sim_volume_add(char letter, const struct os_sim_volume *config);
-uint64_t os_sim_volume_walks(char letter); /* path walks that entered the volume */
+/* Path walks that entered the volume. */
+uint64_t os_sim_volume_walks(char letter);
 
-/* A link at utf8_path to target (absolute, or relative to the link's directory), durable at once. */
+/* A link at utf8_path to target (absolute, rooted at the link's volume, or relative to the link's directory), durable
+ * at once. */
 cn_status os_sim_link(const char *utf8_path, const char *target);
 
-/* Growth past this total file size fails with CN_ERR_DISK_FULL. */
+/* Growth past this total file size fails with CN_ERR_DISK_FULL, and so do creates and renames once it is reached. */
 void os_sim_disk_limit(uint64_t bytes);
 
-void os_sim_std_input(const uint8_t *bytes, uint32_t len);         /* borrowed until read */
-uint32_t os_sim_std_output(uint8_t stream, const uint8_t **bytes); /* the first 65,536 bytes written */
+/* Borrowed until read. */
+void os_sim_std_input(const uint8_t *bytes, uint32_t len);
+/* The first 65,536 bytes written. */
+uint32_t os_sim_std_output(uint8_t stream, const uint8_t **bytes);
 
 #endif

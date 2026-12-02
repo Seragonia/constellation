@@ -17,7 +17,9 @@ struct os_sim_block {
     uint32_t node_prev, node_next;
     uint32_t pend_prev, pend_next; /* the node's unsynced versions in write order */
     bool pending;
-    bool hidden; /* a durable version past an unsynced shrink: reads as zeros */
+    bool hidden;     /* a durable version past an unsynced shrink: reads as zeros */
+    bool dropped;    /* an unsynced version a failed sync discarded: still read, never written back */
+    bool unreadable; /* a sector a power cut left half written */
 };
 
 static struct {
@@ -118,12 +120,20 @@ static void os_sim_block_free(uint32_t block)
     store.free_head = block;
 }
 
+/* The node's first unsynced version from block on that the OS may still write back. */
+static uint32_t os_sim_first_live(uint32_t block)
+{
+    while (block != OS_SIM_NONE && store.blocks[block].dropped) block = store.blocks[block].pend_next;
+    return block;
+}
+
 /* The OS may write back on its own: the oldest unsynced version becomes durable, freeing the one below it. */
 static bool os_sim_writeback_oldest(void)
 {
     uint32_t oldest = OS_SIM_NONE;
     for (uint32_t i = 0; i < OS_SIM_NODES; i++) {
-        uint32_t head = os_sim.nodes[i].kind == OS_SIM_FILE ? os_sim.nodes[i].pending_head : OS_SIM_NONE;
+        uint32_t head =
+            os_sim.nodes[i].kind == OS_SIM_FILE ? os_sim_first_live(os_sim.nodes[i].pending_head) : OS_SIM_NONE;
         if (head != OS_SIM_NONE &&
             (oldest == OS_SIM_NONE || store.blocks[head].write_seq < store.blocks[oldest].write_seq))
             oldest = head;
@@ -204,7 +214,7 @@ cn_status os_sim_store_write(uint32_t node, uint64_t offset, const uint8_t *src,
     return CN_OK;
 }
 
-void os_sim_store_read(uint32_t node, uint64_t offset, uint8_t *dst, uint32_t len)
+bool os_sim_store_read(uint32_t node, uint64_t offset, uint8_t *dst, uint32_t len)
 {
     while (len > 0) {
         uint32_t within = (uint32_t)(offset % OS_SIM_SECTOR);
@@ -212,11 +222,22 @@ void os_sim_store_read(uint32_t node, uint64_t offset, uint8_t *dst, uint32_t le
         uint32_t block = os_sim_newest(node, offset / OS_SIM_SECTOR);
         if (block == OS_SIM_NONE || store.blocks[block].hidden)
             memset(dst, 0, piece);
+        else if (store.blocks[block].unreadable)
+            return false;
         else
             memcpy(dst, store.data + (uint64_t)block * OS_SIM_SECTOR + within, piece);
         offset += piece;
         dst += piece;
         len -= piece;
+    }
+    return true;
+}
+
+void os_sim_store_spoil(uint32_t node, uint64_t offset, uint32_t len)
+{
+    for (uint64_t sector = offset / OS_SIM_SECTOR; sector * OS_SIM_SECTOR < offset + len; sector++) {
+        uint32_t block = os_sim_newest(node, sector);
+        if (block != OS_SIM_NONE && (os_sim_random() & 1) != 0) store.blocks[block].unreadable = true;
     }
 }
 
@@ -257,12 +278,11 @@ void os_sim_store_sync(uint32_t node, uint8_t settle)
     for (uint32_t block = os_sim.nodes[node].pending_head; block != OS_SIM_NONE;) {
         // Resolving frees only this sector's versions, which are this block or older ones already passed.
         uint32_t next = store.blocks[block].pend_next;
-        if (os_sim_newest(node, store.blocks[block].sector) == block) {
-            if (settle == OS_SIM_SETTLE_ALL || (settle == OS_SIM_SETTLE_SOME && (os_sim_random() & 1) != 0))
-                os_sim_chain_resolve(block, block);
-            else if (settle == OS_SIM_SETTLE_DROP)
-                os_sim_chain_resolve(block, os_sim_durable_base(block));
-        }
+        // A failed sync leaves the pages in the cache marked clean: reads still see them, no later sync writes them.
+        if (settle == OS_SIM_SETTLE_DROP) store.blocks[block].dropped = true;
+        bool newest = os_sim_newest(node, store.blocks[block].sector) == block && !store.blocks[block].dropped;
+        if (newest && (settle == OS_SIM_SETTLE_ALL || (settle == OS_SIM_SETTLE_SOME && (os_sim_random() & 1) != 0)))
+            os_sim_chain_resolve(block, block);
         block = next;
     }
     if (settle != OS_SIM_SETTLE_ALL) return;
@@ -340,12 +360,32 @@ void os_sim_store_settle(uint32_t node, uint64_t size, bool shrinks_kept)
     os_sim_store_truncate(node, size);
 }
 
-static bool os_sim_kept(const struct os_sim_block *version, uint32_t policy, uint64_t choice, uint64_t first_seq)
+/* The write_seq of the first unsynced write past the first count of them in write order, UINT64_MAX if there are no
+ * more: a merge of the nodes' pending lists, which are each in write order. */
+static uint64_t os_sim_prefix_end(uint64_t count)
+{
+    static uint32_t cursor[OS_SIM_NODES];
+    for (uint32_t i = 0; i < OS_SIM_NODES; i++)
+        cursor[i] = os_sim.nodes[i].kind == OS_SIM_FILE ? os_sim_first_live(os_sim.nodes[i].pending_head) : OS_SIM_NONE;
+    for (uint64_t counted = 0;; counted++) {
+        uint64_t lowest = UINT64_MAX;
+        for (uint32_t i = 0; i < OS_SIM_NODES; i++)
+            if (cursor[i] != OS_SIM_NONE && store.blocks[cursor[i]].write_seq < lowest)
+                lowest = store.blocks[cursor[i]].write_seq;
+        if (lowest == UINT64_MAX || counted == count) return lowest;
+        for (uint32_t i = 0; i < OS_SIM_NODES; i++)
+            while (cursor[i] != OS_SIM_NONE && store.blocks[cursor[i]].write_seq == lowest)
+                cursor[i] = os_sim_first_live(store.blocks[cursor[i]].pend_next);
+    }
+}
+
+static bool os_sim_kept(const struct os_sim_block *version, uint32_t policy, uint64_t choice, uint64_t prefix_end)
 {
     uint32_t atom = os_sim.volumes[os_sim.nodes[version->node].volume].config.physical_sector / OS_SIM_SECTOR;
+    if (version->dropped) return false;
     switch (policy) {
     case OS_SIM_CRASH_KEEP: return true;
-    case OS_SIM_CRASH_PREFIX: return version->write_seq - first_seq < choice;
+    case OS_SIM_CRASH_PREFIX: return version->write_seq < prefix_end;
     case OS_SIM_CRASH_RANDOM:
         return (os_sim_mix(choice ^ os_sim_mix(version->write_seq ^ os_sim_mix(version->sector / atom))) & 1) != 0;
     default: return false;
@@ -354,11 +394,7 @@ static bool os_sim_kept(const struct os_sim_block *version, uint32_t policy, uin
 
 void os_sim_store_crash(uint32_t policy, uint64_t choice)
 {
-    uint64_t first_seq = UINT64_MAX;
-    for (uint32_t i = 0; i < OS_SIM_NODES; i++) {
-        uint32_t head = os_sim.nodes[i].kind == OS_SIM_FILE ? os_sim.nodes[i].pending_head : OS_SIM_NONE;
-        if (head != OS_SIM_NONE && store.blocks[head].write_seq < first_seq) first_seq = store.blocks[head].write_seq;
-    }
+    uint64_t prefix_end = policy == OS_SIM_CRASH_PREFIX ? os_sim_prefix_end(choice) : 0;
     for (uint32_t i = 0; i < OS_SIM_NODES; i++) {
         struct os_sim_node *file = &os_sim.nodes[i];
         if (file->kind != OS_SIM_FILE) continue;
@@ -368,7 +404,7 @@ void os_sim_store_crash(uint32_t policy, uint64_t choice)
             if (os_sim_newest(i, sector) == block) {
                 uint32_t survivor = block;
                 while (survivor != OS_SIM_NONE && store.blocks[survivor].pending &&
-                       !os_sim_kept(&store.blocks[survivor], policy, choice, first_seq))
+                       !os_sim_kept(&store.blocks[survivor], policy, choice, prefix_end))
                     survivor = store.blocks[survivor].older;
                 if (survivor != OS_SIM_NONE && store.blocks[survivor].pending &&
                     file->crash_end < (sector + 1) * OS_SIM_SECTOR)

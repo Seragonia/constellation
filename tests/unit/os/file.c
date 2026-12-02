@@ -183,5 +183,14 @@ CN_TEST(u_os_file_pool)
     for (uint32_t i = 0; i < opened; i++) os_file_close(files[i]);
     os_dir_close(held);
     CN_CHECK(created == CN_ERR_BUSY && left == CN_ERR_NOT_FOUND);
+    // A created file the completion port then refuses is removed again; an opened one stays.
+    os_test_join(path, dir, "made.db");
+    os_test_fault(OS_FAULT_PORT_ADD);
+    CN_CHECK(os_file_open(path, OS_READ | OS_WRITE | OS_CREATE_NEW | OS_DIRECT, &files[0], nullptr) == CN_ERR_IO);
+    CN_CHECK(files[0] == nullptr && os_path_identity(path, &id) == CN_ERR_NOT_FOUND);
+    os_test_join(path, dir, "pooled.db");
+    os_test_fault(OS_FAULT_PORT_ADD);
+    CN_CHECK(os_file_open(path, OS_READ | OS_DIRECT, &files[0], nullptr) == CN_ERR_IO);
+    CN_CHECK(os_path_identity(path, &id) == CN_OK);
     os_test_remove(dir);
 }

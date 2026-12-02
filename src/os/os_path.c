@@ -54,6 +54,7 @@ static bool os_local_volume(HANDLE root)
     os_count(OS_CALL_OTHER);
     NTSTATUS queried =
         NtQueryVolumeInformationFile(root, &io_status, &device, sizeof(device), OS_FS_DEVICE_INFORMATION);
+    if (os_fault(OS_FAULT_REMOTE)) device.characteristics |= OS_REMOTE_DEVICE;
     if (!NT_SUCCESS(queried) || (device.characteristics & OS_REMOTE_DEVICE) != 0 ||
         device.device_type == OS_DEVICE_NETWORK_FILE_SYSTEM)
         return false;
@@ -115,6 +116,12 @@ static cn_status os_read_link(HANDLE handle, struct os_path_slot *slot, size_t *
     if (tag != IO_REPARSE_TAG_SYMLINK && tag != IO_REPARSE_TAG_MOUNT_POINT) return CN_ERR_NOT_LOCAL;
     const uint8_t *name = nullptr;
     base_cursor names = {reader.p, reader.end};
+    if (os_fault(OS_FAULT_ODD_LINK) && got < OS_REPARSE_BYTES) {
+        // Shifts the names by one byte, as reparse data whose offsets nobody aligned may place them.
+        memmove(slot->reparse + (names.p - slot->reparse) + 1, names.p, (size_t)(names.end - names.p));
+        names = (base_cursor){names.p, names.end + 1};
+        name_offset++;
+    }
     if (name_len % 2 != 0 || !base_rd_bytes(&names, name_offset, &name) || !base_rd_bytes(&names, name_len, &name))
         return CN_ERR_NOT_LOCAL;
     // The offsets come from the file system unchecked, so the name may sit at an odd address.
@@ -168,6 +175,48 @@ static const struct os_open_request os_traverse = {
     .options = FILE_SYNCHRONOUS_IO_NONALERT,
 };
 
+/* The last component is first probed without access or sharing demands, so a link's own attributes, ACL and holders
+ * never decide an open that goes through it. */
+static const struct os_open_request os_probe = {
+    .access = FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+    .share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    .disposition = FILE_OPEN,
+    .options = FILE_SYNCHRONOUS_IO_NONALERT,
+};
+
+enum : NTSTATUS { OS_STATUS_NAME_NOT_FOUND = (NTSTATUS)0xC0000034L };
+
+static cn_status os_is_link(HANDLE handle, bool *link, DWORD *os_err)
+{
+    FILE_ATTRIBUTE_TAG_INFO tag;
+    os_count(OS_CALL_OTHER);
+    if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tag, sizeof(tag))) {
+        *os_err = GetLastError();
+        return os_open_status(*os_err);
+    }
+    *link = (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    return CN_OK;
+}
+
+/* Opens the last component with the caller's request once the probe found no link there. A link found now replaced
+ * the name between the probe and the open: CN_ERR_BUSY, which the caller may retry. */
+static cn_status os_open_last(HANDLE parent, const wchar_t *name, size_t chars, const struct os_open_request *req,
+                              HANDLE *out, DWORD *os_err)
+{
+    NTSTATUS status = os_nt_open(parent, name, chars, req, out);
+    if (!NT_SUCCESS(status)) {
+        *out = nullptr;
+        return os_nt_status(status, os_err);
+    }
+    if (req->disposition == FILE_CREATE) return CN_OK;
+    bool link = false;
+    cn_status tagged = os_is_link(*out, &link, os_err);
+    if (tagged == CN_OK && !link) return CN_OK;
+    CloseHandle(*out);
+    *out = nullptr;
+    return tagged != CN_OK ? tagged : CN_ERR_BUSY;
+}
+
 static cn_status os_walk(struct os_path_slot *slot, const struct os_open_request *req, HANDLE *out, DWORD *os_err)
 {
     uint32_t current = 0;
@@ -190,33 +239,47 @@ static cn_status os_walk(struct os_path_slot *slot, const struct os_open_request
             size_t end = start;
             while (full[end] != 0 && !os_is_sep(full[end])) end++;
             bool last = full[end] == 0 || full[end + 1] == 0;
+            const wchar_t *name = full + start;
             HANDLE opened = nullptr;
-            NTSTATUS status = os_nt_open(parent, full + start, end - start, last ? req : &os_traverse, &opened);
-            CloseHandle(parent);
-            if (!NT_SUCCESS(status)) return os_nt_status(status, os_err);
-            FILE_ATTRIBUTE_TAG_INFO tag;
-            os_count(OS_CALL_OTHER);
-            if (!GetFileInformationByHandleEx(opened, FileAttributeTagInfo, &tag, sizeof(tag))) {
-                *os_err = GetLastError();
+            NTSTATUS status = os_nt_open(parent, name, end - start, last ? &os_probe : &os_traverse, &opened);
+            bool create = last && req->disposition == FILE_CREATE;
+            if (create && status == OS_STATUS_NAME_NOT_FOUND) {
+                cn_status created = os_open_last(parent, name, end - start, req, out, os_err);
+                CloseHandle(parent);
+                return created;
+            }
+            if (!NT_SUCCESS(status)) {
+                CloseHandle(parent);
+                return os_nt_status(status, os_err);
+            }
+            bool link = false;
+            cn_status tagged = os_is_link(opened, &link, os_err);
+            if (tagged != CN_OK || create || (last && !link)) {
+                // An existing name is never created over, a link included.
                 CloseHandle(opened);
-                return os_open_status(*os_err);
+                if (tagged == CN_OK && create) *os_err = ERROR_FILE_EXISTS;
+                cn_status final = tagged != CN_OK ? tagged
+                                  : create        ? CN_ERR_FILE_EXISTS
+                                                  : os_open_last(parent, name, end - start, req, out, os_err);
+                CloseHandle(parent);
+                return final;
             }
-            bool link = (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-            if (!link && last) {
-                *out = opened;
-                return CN_OK;
-            }
+            CloseHandle(parent);
             if (!link) {
                 parent = opened;
                 start = end + 1;
                 continue;
+            }
+            // OS_NO_FOLLOW refuses any reparse point here, also one of a tag the walk would refuse to follow.
+            if (last && !req->follow_last) {
+                CloseHandle(opened);
+                return CN_ERR_FILE_ACCESS_DENIED;
             }
             size_t chars = 0;
             bool relative = false;
             cn_status read = os_read_link(opened, slot, &chars, &relative);
             CloseHandle(opened);
             CN_TRY(read);
-            if (last && !req->follow_last) return CN_ERR_FILE_ACCESS_DENIED;
             CN_TRY(os_substitute(full, anchor, start, end, slot->link, chars, relative, slot->path[current ^ 1u],
                                  &volume));
             current ^= 1u;
@@ -281,6 +344,7 @@ cn_status os_handle_canonical(HANDLE handle, char *out, uint32_t cap)
     cn_status status = CN_ERR_IO;
     os_count(OS_CALL_OTHER);
     DWORD chars = GetFinalPathNameByHandleW(handle, wide, OS_PATH_CHARS, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (os_fault(OS_FAULT_LONG_NAME)) chars = OS_PATH_CHARS;
     if (chars >= OS_PATH_CHARS) status = CN_ERR_ARGUMENT; // the required size: longer than any path the engine takes
     if (chars > 0 && chars < OS_PATH_CHARS) {
         // "\\?\C:\x" is shown as "C:\x"; a path without a drive letter keeps its prefix.
@@ -300,7 +364,8 @@ cn_status os_name_convert(const char *name, wchar_t *wide, size_t *chars)
     int got = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, wide, OS_NAME_CHARS + 1);
     if (got <= 1) return CN_ERR_ARGUMENT;
     size_t length = (size_t)got - 1;
-    if (wcspbrk(wide, L"\\/:") != nullptr || wcscmp(wide, L".") == 0 || wcscmp(wide, L"..") == 0)
+    // A name ending in a dot or a space ("x.", "...") is one no Win32 path can reach, since path parsing strips them.
+    if (wcspbrk(wide, L"\\/:") != nullptr || wide[length - 1] == L'.' || wide[length - 1] == L' ')
         return CN_ERR_ARGUMENT;
     *chars = length;
     return CN_OK;

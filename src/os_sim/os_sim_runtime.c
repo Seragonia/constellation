@@ -12,7 +12,7 @@ enum : uint64_t {
     OS_SIM_STEP_BUDGET = (uint64_t)1 << 32,
 };
 
-enum : uint32_t { OS_SIM_STALL_MS = 10000 };
+enum : uint32_t { OS_SIM_STALL_MS = 600000 };
 
 uint64_t os_sim_mix(uint64_t value)
 {
@@ -121,6 +121,11 @@ cn_status os_sim_fault_status(const struct os_sim_fault_slot *fault)
     return fault->fault == OS_SIM_FAIL ? fault->status : CN_OK;
 }
 
+uint8_t os_sim_fault_kind(const struct os_sim_fault_slot *fault)
+{
+    return fault == nullptr || fault->crash ? OS_SIM_NO_FAULT : fault->fault;
+}
+
 cn_status os_sim_error(struct base_error *error, cn_status code, const char *utf8_path)
 {
     base_error_set(error, code, 0, utf8_path);
@@ -190,7 +195,8 @@ void os_counters_read(struct os_counters *sum)
 
 uint64_t os_now_monotonic_ns(void)
 {
-    os_sim_step(OS_SIM_KIND_UNCOUNTED, 0, false);
+    // A switch point: code that times a latch or a spin then races with the others.
+    os_sim_step(OS_SIM_KIND_UNCOUNTED, 0, true);
     return os_sim.clock_ns;
 }
 
@@ -233,6 +239,8 @@ cn_status os_process_memory(uint64_t *private_bytes, uint64_t *peak_bytes)
 cn_status os_process_cap_set(uint64_t bytes)
 {
     os_sim_step(OS_SIM_KIND_OTHER, bytes, true);
+    if (os_sim.cap_taken) return CN_ERR_ARGUMENT; // the real job object can only be set once
+    os_sim.cap_taken = true;
     os_sim.cap = bytes;
     return CN_OK;
 }

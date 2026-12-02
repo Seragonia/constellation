@@ -51,8 +51,9 @@ cn_status os_dir_open_file(const os_dir *dir, const char *name, uint32_t flags, 
                            struct base_error *error);
 cn_status os_dir_entry_identity(const os_dir *dir, const char *name, os_file_id *out); /* CN_ERR_NOT_FOUND if absent */
 /* Publishes a staged file from os_dir_create_file, still open, under final_name, and flushes the directory so the
- * new name is durable on return. Never replaces anything: an existing name fails with CN_ERR_FILE_EXISTS. */
-cn_status os_dir_publish(const os_dir *dir, os_file *staged, const char *final_name);
+ * new name is durable on return. Never replaces anything: an existing name fails with CN_ERR_FILE_EXISTS. *published
+ * is true once the rename is done, also when the flush then fails: the new name exists but is not yet durable. */
+cn_status os_dir_publish(const os_dir *dir, os_file *staged, const char *final_name, bool *published);
 /* Creates a directory only its owner can open, pinned like os_dir_open; CN_ERR_FILE_EXISTS if the name exists. */
 cn_status os_dir_create_dir(const os_dir *parent, const char *name, os_dir **out, struct base_error *error);
 cn_status os_dir_open_dir(const os_dir *parent, const char *name, os_dir **out);
@@ -64,6 +65,9 @@ cn_status os_dir_next(const os_dir *dir, bool restart, char *name, uint32_t cap,
 /* Removes a file (also a read-only one), a link (never its target) or an empty directory that nobody holds open. The
  * name is gone on return, also while another handle that shares deletion keeps the file open. */
 cn_status os_dir_remove(const os_dir *dir, const char *name);
+/* Removes every entry inside dir, subdirectories emptied first, also names that os_dir_next skips; links are removed,
+ * never followed. Stops at the first entry it cannot remove. */
+cn_status os_dir_clear(const os_dir *dir);
 void os_dir_close(os_dir *dir);
 
 /* Asynchronous positioned I/O. The submitter owns each request object (01-memory.md charges one per worker to
@@ -85,10 +89,11 @@ typedef struct os_io {
 /* Hands every request to the OS and returns CN_OK; each comes back through os_io_collect, also one the OS refused at
  * once. CN_ERR_IO, with no request handed over, when the completion port cannot be created. */
 cn_status os_io_submit(os_io **reqs, uint32_t n);
-/* Finishes up to cap completions into done; a wake token ends the wait. A finished request that has a waiter may be
- * reused at once, so only a request's single owner reads it through done. */
+/* Finishes up to cap completions into done; a wake token ends the wait, and so does a request the OS refused while
+ * the collector was blocked. A finished request that has a waiter may be reused at once, so only a request's single
+ * owner reads it through done. */
 uint32_t os_io_collect(os_io **done, uint32_t cap, uint32_t timeout_ms); /* 0 when cap is 0 */
-void os_io_wake(uint32_t worker);
+void os_io_wake(uint32_t worker); /* ends one blocked os_io_collect, also when the OS refuses the wake token */
 uint32_t os_io_queue_depth(void); /* requests the backend can have in flight: QD_MAX, or N when synchronous */
 
 /* Threads and waits. */
@@ -155,7 +160,7 @@ uint32_t os_process_id(void);
 cn_status os_process_memory(uint64_t *private_bytes, uint64_t *peak_bytes);
 /* Set once: CN_ERR_ARGUMENT after a cap is in place; CN_ERR_UNSUPPORTED where no enforceable cap exists. */
 cn_status os_process_cap_set(uint64_t bytes);
-uint32_t os_thread_count(void);
+uint32_t os_thread_count(void); /* threads of this process; 0 when the OS cannot list them */
 
 /* Standard streams and the terminal: used by the CLI only. */
 cn_status os_std_write(uint8_t stream /* 1 out, 2 err */, const void *buf, uint32_t len);

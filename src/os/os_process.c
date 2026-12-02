@@ -50,8 +50,9 @@ cn_status os_process_cap_set(uint64_t bytes)
 uint32_t os_thread_count(void)
 {
     os_count(OS_CALL_OTHER);
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    CN_ASSERT(snapshot != INVALID_HANDLE_VALUE);
+    HANDLE snapshot =
+        os_fault(OS_FAULT_SNAPSHOT) ? INVALID_HANDLE_VALUE : CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return 0; // the calling thread always counts, so 0 says "could not list"
     DWORD self = GetCurrentProcessId();
     uint32_t n = 0;
     THREADENTRY32 entry = {.dwSize = sizeof(entry)};

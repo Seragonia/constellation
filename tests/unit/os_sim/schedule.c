@@ -70,13 +70,19 @@ CN_TEST(u_os_sim_threads)
     CN_CHECK(run_writers(always, sizeof(always), again) && memcmp(busy, again, 6) == 0);
     CN_CHECK(os_thread_slot() == OS_THREAD_HOST);
 
-    // A timed park alone moves the simulated clock by its timeout.
+    // A timed park alone moves the simulated clock by its timeout, unless it wakes for no reason, as a real one may.
     os_sim_reset(13);
     static struct shared state;
     state = (struct shared){0};
-    uint64_t start = os_now_monotonic_ns();
-    os_park(&state.word, 0, 50);
-    CN_CHECK(os_now_monotonic_ns() - start >= 50000000);
+    uint32_t timed_out = 0, spurious = 0;
+    for (uint32_t i = 0; i < 64; i++) {
+        uint64_t start = os_now_monotonic_ns();
+        os_park(&state.word, 0, 50);
+        uint64_t waited = os_now_monotonic_ns() - start;
+        timed_out += waited >= 50000000;
+        spurious += waited < 50000000;
+    }
+    CN_CHECK(timed_out > 0 && spurious > 0);
     CN_CHECK(os_thread_start(5, park_until_set, &state, 262144) == CN_OK);
     os_park(&state.word, 0, 10); // lets the thread run and park
     atomic_store_explicit(&state.word, 1, memory_order_release);
@@ -92,6 +98,19 @@ CN_TEST(u_os_sim_threads)
     os_thread_join(6);
     CN_CHECK(state.used == 100);
     CN_CHECK(os_io_queue_depth() == 32);
+
+    // Taking a latch is a switch point, so another thread can run between a latch word and the code it guards.
+    os_sim_reset(15);
+    uint8_t switch_now[1] = {1};
+    state = (struct shared){0};
+    os_mutex_init(&state.mutex, OS_RANK_RUN_QUEUE);
+    CN_CHECK(os_thread_start(0, writer_a, &state, 262144) == CN_OK);
+    os_sim_schedule(switch_now, 1);
+    os_rank_enter(OS_RANK_TREE_LATCH, true);
+    CN_CHECK(state.used > 0);
+    os_rank_leave(OS_RANK_TREE_LATCH);
+    os_thread_join(0);
+    os_mutex_deinit(&state.mutex);
 
     // Latches nest within a rank and show in the held set.
     os_rank_enter(OS_RANK_TREE_LATCH, true);
@@ -163,8 +182,10 @@ static uint64_t replay(uint64_t seed, uint64_t *content)
     *content = 0;
     uint8_t *slab = sim_test_slab();
     os_file *file = sim_test_open("C:\\replay.db", true);
-    // The synced name survives the crash; the unsynced writes are what the crash picks from.
-    if (slab == nullptr || file == nullptr || os_file_sync(file) != CN_OK) return 0;
+    // The durable name survives the crash; the unsynced writes are what the crash picks from.
+    bool verified = false;
+    if (slab == nullptr || file == nullptr || os_file_create_durable(file, "C:\\replay.db", &verified) != CN_OK)
+        return 0;
     struct workload first = {file, slab}, second = {file, slab + 32768};
     if (os_thread_start(0, io_worker, &first, 262144) != CN_OK) return 0;
     if (os_thread_start(1, io_worker, &second, 262144) != CN_OK) return 0;

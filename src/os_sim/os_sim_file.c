@@ -19,11 +19,18 @@ cn_status os_sim_file_place(struct os_sim_found *found, uint32_t flags, bool cre
     return CN_OK;
 }
 
-/* Frees a file nobody holds that was removed, or is a temp file. */
-static void os_sim_file_release(uint32_t node)
+/* When nobody holds node any more: a temp file is removed, and a file that lost its name is freed. */
+void os_sim_file_release(uint32_t node)
 {
-    const struct os_sim_node *entry = &os_sim.nodes[node];
-    if (entry->handles == 0 && (entry->temp || entry->parent == OS_SIM_NONE)) os_sim_node_free(node);
+    struct os_sim_node *entry = &os_sim.nodes[node];
+    if (entry->handles != 0) return;
+    if (entry->temp) {
+        // Delete on close is a removal like any other: until the directory is flushed a crash may bring it back.
+        entry->temp = false;
+        os_sim_node_remove(node);
+    } else if (entry->parent == OS_SIM_NONE && !entry->removed) {
+        os_sim_node_free(node);
+    }
 }
 
 cn_status os_sim_file_adopt(uint32_t node, uint32_t flags, bool renamable, os_file **out)
@@ -33,16 +40,13 @@ cn_status os_sim_file_adopt(uint32_t node, uint32_t flags, bool renamable, os_fi
     bool readable = (flags & OS_READ) != 0, writable = (flags & OS_WRITE) != 0;
     bool share_read = (flags & (OS_TEMP | OS_LOCK_EXCLUSIVE)) == 0;
     bool share_write = share_read && (flags & OS_LOCK_SHARED) == 0;
-    // Windows share modes: the new handle must allow every open access, and every open handle must allow it.
+    // Windows share modes: the new handle must allow every open access, and every open handle must allow it. No
+    // open shares deletion, so a handle with delete access excludes all others.
     if ((readable && entry->deny_read != 0) || (writable && entry->deny_write != 0) ||
-        (!share_read && entry->readers != 0) || (!share_write && entry->writers != 0)) {
-        os_sim_file_release(node);
+        (!share_read && entry->readers != 0) || (!share_write && entry->writers != 0) || entry->deleters != 0 ||
+        (renamable && entry->handles != 0))
         return CN_ERR_LOCKED;
-    }
-    if (os_sim.files_used == UINT64_MAX) {
-        os_sim_file_release(node);
-        return CN_ERR_BUSY;
-    }
+    CN_ASSERT(os_sim.files_used != UINT64_MAX); // the caller checked for a slot before creating anything
     uint32_t index = (uint32_t)__builtin_ctzll(~os_sim.files_used);
     os_sim.files_used |= 1ull << index;
     const struct os_sim_volume *volume = &os_sim.volumes[entry->volume].config;
@@ -62,6 +66,7 @@ cn_status os_sim_file_adopt(uint32_t node, uint32_t flags, bool renamable, os_fi
     entry->handles++;
     entry->readers += readable;
     entry->writers += writable;
+    entry->deleters += renamable;
     entry->deny_read += !share_read;
     entry->deny_write += !share_write;
     *out = &os_sim.files[index];
@@ -74,9 +79,10 @@ cn_status os_file_open(const char *utf8_path, uint32_t flags, os_file **out, str
     os_sim_step(OS_SIM_KIND_OTHER, flags, true);
     struct os_sim_found found = {0};
     cn_status status = os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_OPEN));
+    if (status == CN_OK && os_sim.files_used == UINT64_MAX) status = CN_ERR_BUSY;
     if (status == CN_OK) status = os_sim_walk(utf8_path, (flags & OS_NO_FOLLOW) == 0, &found);
     if (status == CN_OK) status = os_sim_file_place(&found, flags, (flags & (OS_CREATE_NEW | OS_TEMP)) != 0);
-    if (status == CN_OK) status = os_sim_file_adopt(found.node, flags, false, out);
+    if (status == CN_OK) status = os_sim_file_adopt(found.node, flags, (flags & OS_TEMP) != 0, out);
     if (status != CN_OK) return os_sim_error(error, status, utf8_path);
     return CN_OK;
 }
@@ -90,6 +96,7 @@ void os_file_close(os_file *file)
         entry->handles--;
         entry->readers -= file->readable;
         entry->writers -= file->writable;
+        entry->deleters -= file->renamable;
         entry->deny_read -= file->deny_read;
         entry->deny_write -= file->deny_write;
         os_sim_file_release(file->node);
@@ -183,9 +190,9 @@ cn_status os_file_sync(os_file *file)
     os_sim_step(OS_SIM_KIND_SYNC, file->node, true);
     if (file->dead) return CN_ERR_IO;
     const struct os_sim_fault_slot *fault = os_sim_fault_take(OS_SIM_CALL_SYNC);
-    if (file->dead) return CN_ERR_IO;
+    if (file->dead || !file->writable) return CN_ERR_IO; // a flush needs write access
     CN_TRY(os_sim_fault_status(fault));
-    uint8_t fault_kind = fault == nullptr ? OS_SIM_FAIL : fault->fault;
+    uint8_t fault_kind = os_sim_fault_kind(fault);
     if (fault_kind == OS_SIM_SYNC_LIE) return CN_OK;
     if (fault_kind == OS_SIM_SYNC_PARTIAL || fault_kind == OS_SIM_SYNC_DROP) {
         os_sim_store_sync(file->node, fault_kind == OS_SIM_SYNC_DROP ? OS_SIM_SETTLE_DROP : OS_SIM_SETTLE_SOME);
@@ -194,8 +201,6 @@ cn_status os_file_sync(os_file *file)
     struct os_sim_node *entry = &os_sim.nodes[file->node];
     os_sim_store_sync(file->node, OS_SIM_SETTLE_ALL);
     entry->durable_size = entry->size;
-    // Like a flush on NTFS, the sync also makes the file's current name durable.
-    os_sim_make_durable(file->node);
     return CN_OK;
 }
 
@@ -229,18 +234,17 @@ cn_status os_file_create_durable(os_file *file, const char *utf8_path, bool *ver
     os_sim_step(OS_SIM_KIND_OTHER, file->node, false);
     CN_TRY(os_sim_walk(utf8_path, true, &found));
     if (found.node != file->node) return CN_ERR_ARGUMENT;
-    // As on Windows, the file's own sync makes its name durable.
     CN_TRY(os_file_sync(file));
-    *verified = true; // the simulated file system keeps every synced name across a crash
-    return CN_OK;
+    os_sim_make_durable(file->node);
+    return CN_OK; // verified stays false, as the real layer verifies no file system yet
 }
 
 /* Bytes a faulted transfer of len moves. */
 static uint32_t os_sim_moved(const struct os_sim_fault_slot *fault, uint32_t len)
 {
-    if (fault == nullptr || fault->crash) return len;
-    if (fault->fault == OS_SIM_ZERO) return 0;
-    if (fault->fault == OS_SIM_SHORT) return len / 2 / OS_SIM_SECTOR * OS_SIM_SECTOR;
+    uint8_t kind = os_sim_fault_kind(fault);
+    if (kind == OS_SIM_ZERO) return 0;
+    if (kind == OS_SIM_SHORT) return len / 2 / OS_SIM_SECTOR * OS_SIM_SECTOR;
     return len;
 }
 
@@ -256,8 +260,8 @@ cn_status os_file_read_at(os_file *file, uint64_t offset, void *buf, uint32_t le
     uint64_t size = os_sim.nodes[file->node].size;
     uint32_t want = os_sim_moved(fault, len);
     uint32_t got = offset >= size ? 0 : (size - offset < want ? (uint32_t)(size - offset) : want);
-    os_sim_store_read(file->node, offset, buf, got);
-    if (fault != nullptr && fault->fault == OS_SIM_FLIP && got != 0)
+    if (!os_sim_store_read(file->node, offset, buf, got)) return CN_ERR_IO;
+    if (os_sim_fault_kind(fault) == OS_SIM_FLIP && got != 0)
         ((uint8_t *)buf)[os_sim_random() % got] ^= (uint8_t)(1u << (os_sim_random() % 8));
     *done = got;
     return CN_OK;
@@ -271,7 +275,7 @@ cn_status os_file_write_at(os_file *file, uint64_t offset, const void *buf, uint
     const struct os_sim_fault_slot *fault = os_sim_fault_take(OS_SIM_CALL_WRITE);
     if (file->dead) return CN_ERR_IO;
     CN_TRY(os_sim_fault_status(fault));
-    uint8_t fault_kind = fault == nullptr ? OS_SIM_FAIL : fault->fault;
+    uint8_t fault_kind = os_sim_fault_kind(fault);
     if (fault_kind == OS_SIM_LOST) return CN_OK;
     uint64_t target = fault_kind == OS_SIM_MISDIRECT ? offset + len : offset;
     uint32_t put = os_sim_moved(fault, len);

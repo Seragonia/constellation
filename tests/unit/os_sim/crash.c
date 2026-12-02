@@ -1,7 +1,8 @@
 /* Crashes: which unsynced writes and names survive under each policy, torn writes, and handles after a crash. */
 #include "sim_test.h"
 
-/* Writes 4,096 bytes of value at offset of path, creating the file when create; syncs when sync. */
+/* Writes 4,096 bytes of value at offset of path, creating the file when create; syncs when sync, and a created file's
+ * name is then made durable too. */
 static bool put(const char *path, bool create, uint64_t offset, uint8_t value, bool sync)
 {
     uint8_t *slab = sim_test_slab();
@@ -12,6 +13,8 @@ static bool put(const char *path, bool create, uint64_t offset, uint8_t value, b
         ok = sim_test_io(file, OS_IO_WRITE, offset, slab, 4096, nullptr) == CN_OK;
     }
     if (ok && sync) ok = os_file_sync(file) == CN_OK;
+    bool verified = true;
+    if (ok && sync && create) ok = os_file_create_durable(file, path, &verified) == CN_OK && !verified;
     os_file_close(file);
     os_mem_release(slab, SIM_TEST_SLAB);
     return ok;
@@ -34,6 +37,21 @@ static uint32_t sectors_equal(const char *path, uint8_t value, uint64_t *size)
     return count;
 }
 
+/* Submits one write of value over [offset, offset + 4,096) of file and leaves it in flight. */
+static bool submit_write(os_io *req, os_file *file, uint8_t *slab, uint64_t offset, uint8_t value)
+{
+    memset(slab, value, 4096);
+    *req = (os_io){.file = file, .offset = offset, .buf = slab, .len = 4096, .op = OS_IO_WRITE};
+    os_io *batch = req;
+    return os_io_submit(&batch, 1) == CN_OK;
+}
+
+static bool collect_one(void)
+{
+    os_io *collected = nullptr;
+    return os_io_collect(&collected, 1, 0) == 1;
+}
+
 CN_TEST(f_os_sim_crash_data)
 {
     os_sim_reset(6);
@@ -50,23 +68,25 @@ CN_TEST(f_os_sim_crash_data)
     os_sim_crash(OS_SIM_CRASH_KEEP, 0);
     CN_CHECK(sectors_equal("C:\\c.db", 0xBB, &size) == 8 && size == 8192);
 
-    // A prefix keeps the earlier of two unsynced writes only.
-    CN_CHECK(put("C:\\c.db", false, 0, 0x01, false) && put("C:\\c.db", false, 0, 0x02, false));
-    os_sim_crash(OS_SIM_CRASH_PREFIX, 1);
-    CN_CHECK(sectors_equal("C:\\c.db", 0x01, &size) == 8);
+    // A prefix keeps the earlier of two unsynced writes only, and counts no synced write in between.
+    CN_CHECK(put("C:\\d.db", true, 0, 0, true));
+    CN_CHECK(put("C:\\c.db", false, 0, 0x01, false) && put("C:\\d.db", false, 0, 0x07, true));
+    CN_CHECK(put("C:\\c.db", false, 4096, 0x01, false) && put("C:\\c.db", false, 0, 0x02, false));
+    os_sim_crash(OS_SIM_CRASH_PREFIX, 2);
+    CN_CHECK(sectors_equal("C:\\c.db", 0x01, &size) == 16);
 
-    // A write tears at the volume's atomic sector: 512 bytes on T:, never inside 4,096 bytes on C:.
-    CN_CHECK(os_sim_volume_add('T', &(struct os_sim_volume){.physical_sector = 512}) == CN_OK);
-    CN_CHECK(put("T:\\t.db", true, 0, 0, true) && put("C:\\u.db", true, 0, 0, true));
+    // A write tears at the volume's atomic sector: 512 bytes on C:, never inside 4,096 bytes on F:.
+    CN_CHECK(os_sim_volume_add('F', &(struct os_sim_volume){.physical_sector = 4096}) == CN_OK);
+    CN_CHECK(put("C:\\t.db", true, 0, 0, true) && put("F:\\u.db", true, 0, 0, true));
     bool torn = false;
     for (uint64_t choice = 0; choice < 16; choice++) {
-        CN_CHECK(put("T:\\t.db", false, 0, 0xEE, false) && put("C:\\u.db", false, 0, 0xEE, false));
+        CN_CHECK(put("C:\\t.db", false, 0, 0xEE, false) && put("F:\\u.db", false, 0, 0xEE, false));
         os_sim_crash(OS_SIM_CRASH_RANDOM, choice);
-        uint32_t kept = sectors_equal("T:\\t.db", 0xEE, &size);
+        uint32_t kept = sectors_equal("C:\\t.db", 0xEE, &size);
         torn = torn || (kept > 0 && kept < 8);
-        kept = sectors_equal("C:\\u.db", 0xEE, &size);
+        kept = sectors_equal("F:\\u.db", 0xEE, &size);
         CN_CHECK(kept == 0 || kept == 8);
-        CN_CHECK(put("T:\\t.db", false, 0, 0, true) && put("C:\\u.db", false, 0, 0, true));
+        CN_CHECK(put("C:\\t.db", false, 0, 0, true) && put("F:\\u.db", false, 0, 0, true));
     }
     CN_CHECK(torn);
 
@@ -95,46 +115,87 @@ CN_TEST(f_os_sim_crash_names)
 {
     os_sim_reset(7);
     uint64_t size = 0;
-    os_file_id id;
-    CN_CHECK(put("C:\\never.db", true, 0, 1, false) && put("C:\\synced.db", true, 0, 2, true));
+    os_file_id id, original;
+    CN_CHECK(put("C:\\synced.db", true, 0, 2, true));
     os_dir *root = nullptr;
     os_file *staged = nullptr;
+    bool published = false;
     CN_CHECK(os_dir_open("C:\\", &root, nullptr) == CN_OK);
     CN_CHECK(os_dir_create_file(root, "stage", OS_WRITE, &staged, nullptr) == CN_OK && os_file_sync(staged) == CN_OK);
-    CN_CHECK(os_dir_publish(root, staged, "final") == CN_OK);
+    CN_CHECK(os_dir_publish(root, staged, "final", &published) == CN_OK);
+    // A sync writes a file's data, never its name.
+    CN_CHECK(put("C:\\never.db", true, 0, 1, false));
+    os_file *unnamed = sim_test_open("C:\\data-only.db", true);
+    CN_CHECK(unnamed != nullptr && os_file_sync(unnamed) == CN_OK);
     os_sim_crash(OS_SIM_CRASH_LOSE, 0);
+    os_file_close(unnamed);
     os_file_close(staged);
     CN_CHECK(os_dir_entry_identity(root, "stage", &id) == CN_ERR_IO);
     os_dir_close(root);
     CN_CHECK(os_path_identity("C:\\never.db", &id) == CN_ERR_NOT_FOUND);
+    CN_CHECK(os_path_identity("C:\\data-only.db", &id) == CN_ERR_NOT_FOUND);
     CN_CHECK(sectors_equal("C:\\synced.db", 2, &size) == 8);
     CN_CHECK(os_path_identity("C:\\final", &id) == CN_OK && os_path_identity("C:\\stage", &id) == CN_ERR_NOT_FOUND);
 
-    // A removal is durable only once its directory is flushed, here by a sync of another file in it.
-    CN_CHECK(put("C:\\gone.db", true, 0, 5, true));
-    CN_CHECK(os_dir_open("C:\\", &root, nullptr) == CN_OK && os_dir_remove(root, "gone.db") == CN_OK);
-    CN_CHECK(os_path_identity("C:\\gone.db", &id) == CN_ERR_NOT_FOUND);
-    os_sim_crash(OS_SIM_CRASH_LOSE, 0);
+    // The directory flush of a publish is a sync call of its own: when it fails, or a crash cuts it, the rename may
+    // go back.
+    CN_CHECK(os_dir_open("C:\\", &root, nullptr) == CN_OK);
+    CN_CHECK(os_dir_create_file(root, "stage2", OS_WRITE, &staged, nullptr) == CN_OK);
+    os_sim_fail_nth(OS_SIM_CALL_SYNC, os_sim_calls(OS_SIM_CALL_SYNC) + 1, OS_SIM_FAIL, CN_ERR_IO, false);
+    CN_CHECK(os_dir_publish(root, staged, "final2", &published) == CN_ERR_IO && published);
+    CN_CHECK(os_dir_entry_identity(root, "final2", &id) == CN_OK);
+    CN_CHECK(os_dir_publish(root, staged, "final3", &published) == CN_OK);
+    os_file_close(staged);
+    CN_CHECK(os_dir_create_file(root, "stage4", OS_WRITE, &staged, nullptr) == CN_OK);
+    CN_CHECK(os_dir_publish(root, staged, "final4", &published) == CN_OK);
+    os_sim_crash_at(OS_SIM_CALL_SYNC, os_sim_calls(OS_SIM_CALL_SYNC) + 1, OS_SIM_CRASH_LOSE, 0);
+    CN_CHECK(os_dir_publish(root, staged, "final5", &published) == CN_ERR_IO);
+    os_file_close(staged);
     os_dir_close(root);
-    CN_CHECK(sectors_equal("C:\\gone.db", 5, &size) == 8);
-    CN_CHECK(os_dir_open("C:\\", &root, nullptr) == CN_OK && os_dir_remove(root, "gone.db") == CN_OK);
-    CN_CHECK(put("C:\\synced.db", false, 0, 2, true));
-    os_sim_crash(OS_SIM_CRASH_LOSE, 0);
-    os_dir_close(root);
-    CN_CHECK(os_path_identity("C:\\gone.db", &id) == CN_ERR_NOT_FOUND);
+    CN_CHECK(os_path_identity("C:\\final3", &id) == CN_OK && os_path_identity("C:\\final4", &id) == CN_OK);
+    CN_CHECK(os_path_identity("C:\\final5", &id) == CN_ERR_NOT_FOUND);
 
     // A write still in flight at a crash fails, and under KEEP it reached the disk.
     uint8_t *slab = sim_test_slab();
     os_file *file = sim_test_open("C:\\synced.db", false);
     CN_CHECK(slab != nullptr && file != nullptr);
-    memset(slab, 3, 4096);
-    os_io req = {.file = file, .offset = 4096, .buf = slab, .len = 4096, .op = OS_IO_WRITE};
-    os_io *batch = &req, *collected = nullptr;
-    CN_CHECK(os_io_submit(&batch, 1) == CN_OK);
+    os_io req;
+    CN_CHECK(submit_write(&req, file, slab, 4096, 3));
     os_sim_crash(OS_SIM_CRASH_KEEP, 0);
+    os_io *collected = nullptr;
     CN_CHECK(os_io_collect(&collected, 1, 0) == 1 && collected == &req && req.status == CN_ERR_IO);
     os_file_close(file);
     CN_CHECK(sectors_equal("C:\\synced.db", 3, &size) == 8 && size == 8192);
+
+    // Unless its handle could not write, or a fault had lost it.
+    CN_CHECK(os_file_open("C:\\synced.db", OS_READ | OS_DIRECT, &file, nullptr) == CN_OK);
+    CN_CHECK(submit_write(&req, file, slab, 8192, 4));
+    os_sim_crash(OS_SIM_CRASH_KEEP, 0);
+    CN_CHECK(collect_one());
+    os_file_close(file);
+    file = sim_test_open("C:\\synced.db", false);
+    os_sim_fail_nth(OS_SIM_CALL_WRITE, os_sim_calls(OS_SIM_CALL_WRITE) + 1, OS_SIM_LOST, CN_OK, false);
+    CN_CHECK(file != nullptr && submit_write(&req, file, slab, 8192, 4));
+    os_sim_crash(OS_SIM_CRASH_KEEP, 0);
+    CN_CHECK(collect_one());
+    os_file_close(file);
+    CN_CHECK(sectors_equal("C:\\synced.db", 3, &size) == 8 && size == 8192);
+
+    // A power cut may leave a sector being written unreadable, until it is written again.
+    bool spoiled = false;
+    for (uint64_t round = 0; round < 8 && !spoiled; round++) {
+        file = sim_test_open("C:\\synced.db", false);
+        CN_CHECK(file != nullptr && submit_write(&req, file, slab, 0, 5));
+        os_sim_crash(OS_SIM_CRASH_KEEP | OS_SIM_CRASH_UNREADABLE, round);
+        CN_CHECK(collect_one());
+        os_file_close(file);
+        file = sim_test_open("C:\\synced.db", false);
+        CN_CHECK(file != nullptr);
+        spoiled = sim_test_io(file, OS_IO_READ, 0, slab, 4096, nullptr) == CN_ERR_IO;
+        os_file_close(file);
+    }
+    CN_CHECK(spoiled);
+    CN_CHECK(put("C:\\synced.db", false, 0, 6, true) && sectors_equal("C:\\synced.db", 6, &size) == 8);
 
     // A crash armed on a sync: the sync fails and its data is gone.
     file = sim_test_open("C:\\synced.db", false);
@@ -144,6 +205,33 @@ CN_TEST(f_os_sim_crash_names)
     os_sim_crash_at(OS_SIM_CALL_SYNC, os_sim_calls(OS_SIM_CALL_SYNC) + 1, OS_SIM_CRASH_LOSE, 0);
     CN_CHECK(os_file_sync(file) == CN_ERR_IO);
     os_file_close(file);
-    CN_CHECK(sectors_equal("C:\\synced.db", 2, &size) == 8);
+    CN_CHECK(sectors_equal("C:\\synced.db", 6, &size) == 8);
     os_mem_release(slab, SIM_TEST_SLAB);
+
+    // A removal is durable only once its directory is flushed, here by a create made durable beside it; until then a
+    // crash brings the old file back, also when a new file took its name meanwhile.
+    CN_CHECK(put("C:\\gone.db", true, 0, 5, true));
+    CN_CHECK(os_path_identity("C:\\gone.db", &original) == CN_OK);
+    CN_CHECK(os_dir_open("C:\\", &root, nullptr) == CN_OK && os_dir_remove(root, "gone.db") == CN_OK);
+    CN_CHECK(os_path_identity("C:\\gone.db", &id) == CN_ERR_NOT_FOUND);
+    CN_CHECK(os_dir_create_file(root, "gone.db", OS_WRITE, &staged, nullptr) == CN_OK);
+    os_file_close(staged);
+    os_sim_crash(OS_SIM_CRASH_LOSE, 0);
+    os_dir_close(root);
+    CN_CHECK(sectors_equal("C:\\gone.db", 5, &size) == 8);
+    CN_CHECK(os_path_identity("C:\\gone.db", &id) == CN_OK && memcmp(id.bytes, original.bytes, sizeof(id.bytes)) == 0);
+    CN_CHECK(os_dir_open("C:\\", &root, nullptr) == CN_OK && os_dir_remove(root, "gone.db") == CN_OK);
+    CN_CHECK(put("C:\\flush.db", true, 0, 2, true));
+    os_sim_crash(OS_SIM_CRASH_LOSE, 0);
+    os_dir_close(root);
+    CN_CHECK(os_path_identity("C:\\gone.db", &id) == CN_ERR_NOT_FOUND);
+
+    // So is the delete on close of a temp file whose name a flush wrote.
+    os_file *temp = nullptr;
+    CN_CHECK(os_file_open("C:\\t.tmp", OS_READ | OS_WRITE | OS_TEMP, &temp, nullptr) == CN_OK);
+    CN_CHECK(put("C:\\flush2.db", true, 0, 2, true));
+    os_file_close(temp);
+    CN_CHECK(os_path_identity("C:\\t.tmp", &id) == CN_ERR_NOT_FOUND);
+    os_sim_crash(OS_SIM_CRASH_LOSE, 0);
+    CN_CHECK(os_path_identity("C:\\t.tmp", &id) == CN_OK);
 }

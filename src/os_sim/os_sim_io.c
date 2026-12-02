@@ -3,12 +3,16 @@
 
 enum { OS_SIM_QD_MAX = 32 };
 
-/* What os_sim keeps in a request's os_private while it is in flight. */
+/* What os_sim keeps in a request's os_private while it is in flight. The request is bound to the file itself, not
+ * the handle, which its submitter may close and reuse before the request completes. */
 struct os_sim_request {
     os_io *next_refused;
+    uint32_t node;
     cn_status fault_status;
     uint8_t fault;
-    bool dead; /* in flight at a crash */
+    bool writable;
+    bool dead;   /* in flight at a crash */
+    bool landed; /* a write that reached the disk at a crash */
 };
 static_assert(sizeof(struct os_sim_request) <= sizeof(((os_io *)nullptr)->os_private));
 static_assert(sizeof(os_io) == 128);
@@ -32,6 +36,7 @@ cn_status os_io_submit(os_io **reqs, uint32_t n)
 {
     os_sim_step(OS_SIM_KIND_SUBMIT, n, true);
     os_sim_no_latch();
+    CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_PORT)));
     for (uint32_t i = 0; i < n; i++) {
         os_io *req = reqs[i];
         const os_file *file = req->file;
@@ -41,10 +46,11 @@ cn_status os_io_submit(os_io **reqs, uint32_t n)
                       (uintptr_t)req->buf % file->align == 0);
         req->done_len = 0;
         atomic_store_explicit(&req->done, 0, memory_order_relaxed);
+        struct os_sim_request *sim = os_sim_request_of(req);
         if (os_sim.inflight_count == OS_SIM_INFLIGHT) {
             // A request the simulated port cannot take comes back failed, as when the real port refuses a post.
             req->status = CN_ERR_IO;
-            os_sim_request_of(req)->next_refused = os_sim.refused;
+            sim->next_refused = os_sim.refused;
             os_sim.refused = req;
             continue;
         }
@@ -52,12 +58,15 @@ cn_status os_io_submit(os_io **reqs, uint32_t n)
         os_sim.counters.calls[read ? OS_SIM_KIND_READ : OS_SIM_KIND_WRITE]++;
         req->status = CN_PENDING;
         const struct os_sim_fault_slot *fault = os_sim_fault_take(read ? OS_SIM_CALL_READ : OS_SIM_CALL_WRITE);
-        *os_sim_request_of(req) = (struct os_sim_request){
+        *sim = (struct os_sim_request){
+            .node = file->node,
             .fault_status = os_sim_fault_status(fault),
-            .fault = fault == nullptr || fault->crash ? OS_SIM_FAIL : fault->fault,
+            .fault = os_sim_fault_kind(fault),
+            .writable = file->writable,
             .dead = file->dead,
-            .next_refused = nullptr,
         };
+        // Like an open handle, a request keeps its file alive until it completes.
+        if (!sim->dead) os_sim.nodes[sim->node].handles++;
         os_sim.inflight[os_sim.inflight_count++] = req;
     }
     (void)os_sim_wake(OS_SIM_WAIT_COLLECT, nullptr, true);
@@ -66,9 +75,13 @@ cn_status os_io_submit(os_io **reqs, uint32_t n)
 
 static void os_sim_complete_read(os_io *req, const struct os_sim_request *sim, uint32_t want)
 {
-    uint64_t size = os_sim.nodes[req->file->node].size;
+    uint64_t size = os_sim.nodes[sim->node].size;
+    bool past_end = req->offset >= size || req->len > size - req->offset;
     uint32_t got = req->offset >= size ? 0 : (size - req->offset < want ? (uint32_t)(size - req->offset) : want);
-    os_sim_store_read(req->file->node, req->offset, req->buf, got);
+    if (!os_sim_store_read(sim->node, req->offset, req->buf, got)) {
+        req->status = CN_ERR_IO;
+        return;
+    }
     if (sim->fault == OS_SIM_FLIP && got != 0)
         ((uint8_t *)req->buf)[os_sim_random() % got] ^= (uint8_t)(1u << (os_sim_random() % 8));
     req->done_len = got;
@@ -76,7 +89,7 @@ static void os_sim_complete_read(os_io *req, const struct os_sim_request *sim, u
     if (got == req->len)
         req->status = CN_OK;
     else
-        req->status = req->offset + req->len > size ? CN_ERR_CORRUPT_TRUNCATED : CN_ERR_IO;
+        req->status = past_end ? CN_ERR_CORRUPT_TRUNCATED : CN_ERR_IO;
 }
 
 static void os_sim_complete_write(os_io *req, const struct os_sim_request *sim, uint32_t want)
@@ -86,23 +99,23 @@ static void os_sim_complete_write(os_io *req, const struct os_sim_request *sim, 
         req->status = CN_OK;
         return;
     }
-    if (!req->file->writable) {
+    if (!sim->writable) {
         req->status = CN_ERR_IO;
         return;
     }
     uint64_t target = sim->fault == OS_SIM_MISDIRECT ? req->offset + req->len : req->offset;
-    req->status = os_sim_file_write(req->file->node, target, req->buf, want);
+    req->status = os_sim_file_write(sim->node, target, req->buf, want);
     if (req->status != CN_OK) return;
     req->done_len = want;
     if (want != req->len) req->status = CN_ERR_IO;
 }
 
-/* Completes one request: the transfer happens now, so a request stays in flight until a collector takes it. */
+/* Does one request's transfer, as its fault and its handle's access allow. */
 static void os_sim_complete(os_io *req)
 {
     const struct os_sim_request *sim = os_sim_request_of(req);
     req->done_len = 0;
-    if (sim->dead || req->file->dead) {
+    if (sim->dead) {
         req->status = CN_ERR_IO;
         return;
     }
@@ -140,7 +153,12 @@ uint32_t os_io_collect(os_io **done, uint32_t cap, uint32_t timeout_ms)
                 uint32_t pick = (uint32_t)(os_sim_random() % os_sim.inflight_count);
                 os_io *req = os_sim.inflight[pick];
                 os_sim.inflight[pick] = os_sim.inflight[--os_sim.inflight_count];
+                const struct os_sim_request *sim = os_sim_request_of(req);
                 os_sim_complete(req);
+                if (!sim->dead) {
+                    os_sim.nodes[sim->node].handles--;
+                    os_sim_file_release(sim->node);
+                }
                 os_sim_finish(req);
                 done[i] = req;
             }
@@ -174,23 +192,26 @@ uint32_t os_io_queue_depth(void)
 void os_sim_crash(uint32_t policy, uint64_t choice)
 {
     os_sim_enter();
-    CN_ASSERT(policy <= OS_SIM_CRASH_RANDOM);
-    // A write still in flight may have reached the disk; it lands now and the crash policy decides its fate.
+    uint32_t kept_policy = policy & ~OS_SIM_CRASH_UNREADABLE;
+    CN_ASSERT(kept_policy <= OS_SIM_CRASH_RANDOM);
+    // A write still in flight may have reached the disk; it lands now, as its fault and access allow, and the crash
+    // policy decides its fate.
     for (uint32_t i = 0; i < os_sim.inflight_count; i++) {
         os_io *req = os_sim.inflight[i];
         struct os_sim_request *sim = os_sim_request_of(req);
-        bool lands = req->op == OS_IO_WRITE && !sim->dead && !req->file->dead && sim->fault_status == CN_OK;
+        if (req->op == OS_IO_WRITE && !sim->dead) {
+            os_sim_complete(req);
+            sim->landed = req->status == CN_OK && sim->fault != OS_SIM_LOST;
+        }
         sim->dead = true;
-        if (lands && os_sim_file_write(req->file->node, req->offset, req->buf, req->len) != CN_OK)
-            continue; // a write the full disk refused never landed
     }
     for (uint32_t i = 0; i < OS_SIM_NODES; i++) os_sim.nodes[i].crash_end = 0;
-    os_sim_store_crash(policy, choice);
+    os_sim_store_crash(kept_policy, choice);
     for (uint32_t i = 0; i < OS_SIM_NODES; i++) {
         struct os_sim_node *file = &os_sim.nodes[i];
         if (file->kind != OS_SIM_FILE) continue;
-        bool whole = policy == OS_SIM_CRASH_KEEP ||
-                     (policy == OS_SIM_CRASH_RANDOM && (os_sim_mix(choice ^ file->ident) & 1) != 0);
+        bool whole = kept_policy == OS_SIM_CRASH_KEEP ||
+                     (kept_policy == OS_SIM_CRASH_RANDOM && (os_sim_mix(choice ^ file->ident) & 1) != 0);
         uint64_t kept = file->crash_end < file->size ? file->crash_end : file->size;
         uint64_t size = whole ? file->size : (kept > file->durable_size ? kept : file->durable_size);
         os_sim_store_settle(i, size, whole);
@@ -198,5 +219,12 @@ void os_sim_crash(uint32_t policy, uint64_t choice)
         file->size = size;
         file->durable_size = size;
     }
-    os_sim_crash_names(policy, choice);
+    os_sim_crash_names(kept_policy, choice);
+    if ((policy & OS_SIM_CRASH_UNREADABLE) == 0) return;
+    for (uint32_t i = 0; i < os_sim.inflight_count; i++) {
+        os_io *req = os_sim.inflight[i];
+        const struct os_sim_request *sim = os_sim_request_of(req);
+        uint64_t target = sim->fault == OS_SIM_MISDIRECT ? req->offset + req->len : req->offset;
+        if (sim->landed && os_sim.nodes[sim->node].kind == OS_SIM_FILE) os_sim_store_spoil(sim->node, target, req->len);
+    }
 }

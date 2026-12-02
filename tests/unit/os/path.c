@@ -58,6 +58,37 @@ static bool mount_point(const char *dir, const wchar_t *target)
     return set;
 }
 
+/* Sets or clears the read-only attribute of the link object itself. */
+static bool link_readonly(const char *link, bool readonly)
+{
+    HANDLE handle = CreateFileA(link, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    FILE_BASIC_INFO basic;
+    bool set = GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic));
+    basic.FileAttributes = readonly ? basic.FileAttributes | FILE_ATTRIBUTE_READONLY
+                                    : basic.FileAttributes & ~(DWORD)FILE_ATTRIBUTE_READONLY;
+    set = set && SetFileInformationByHandle(handle, FileBasicInfo, &basic, sizeof(basic));
+    CloseHandle(handle);
+    return set;
+}
+
+/* Makes a new file a reparse point of the app execution alias tag, which no walk follows. */
+static bool app_link(const char *path)
+{
+    HANDLE handle = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    alignas(8) uint8_t buffer[16] = {0};
+    uint32_t tag = IO_REPARSE_TAG_APPEXECLINK;
+    uint16_t data_len = 8;
+    memcpy(buffer, &tag, sizeof(tag));
+    memcpy(buffer + 4, &data_len, sizeof(data_len));
+    DWORD got = 0;
+    bool set = DeviceIoControl(handle, FSCTL_SET_REPARSE_POINT, buffer, sizeof(buffer), nullptr, 0, &got, nullptr);
+    CloseHandle(handle);
+    return set;
+}
+
 CN_TEST(u_os_identity_alias)
 {
     char dir[OS_TEST_PATH], path[OS_TEST_PATH], alias[OS_TEST_PATH], text[OS_TEST_PATH];
@@ -104,10 +135,29 @@ CN_TEST(u_os_identity_alias)
     CN_CHECK(os_file_open(alias, OS_READ, &linked, nullptr) == CN_OK);
     CN_CHECK(os_file_canonical(linked, text, OS_TEST_PATH) == CN_OK && _stricmp(text, path) == 0);
     os_file_close(linked);
-    // OS_NO_FOLLOW refuses a link in the last component.
+    // The link object's own attributes and holders never decide an open through it.
+    CN_CHECK(link_readonly(alias, true));
+    CN_CHECK(os_file_open(alias, OS_READ | OS_WRITE, &linked, nullptr) == CN_OK);
+    os_file_close(linked);
+    CN_CHECK(link_readonly(alias, false));
+    HANDLE holder = CreateFileA(alias, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    CN_CHECK(holder != INVALID_HANDLE_VALUE);
+    CN_CHECK(os_file_open(alias, OS_READ | OS_WRITE | OS_LOCK_EXCLUSIVE, &linked, nullptr) == CN_OK);
+    os_file_close(linked);
+    CloseHandle(holder);
+    // OS_NO_FOLLOW refuses a link in the last component, and any other reparse point there.
     CN_CHECK(os_file_open(alias, OS_READ | OS_NO_FOLLOW, &linked, nullptr) == CN_ERR_FILE_ACCESS_DENIED);
     CN_CHECK(os_file_open(path, OS_READ | OS_NO_FOLLOW, &linked, nullptr) == CN_OK);
     os_file_close(linked);
+    os_test_join(alias, dir, "app.exe");
+    CN_CHECK(app_link(alias));
+    CN_CHECK(os_file_open(alias, OS_READ | OS_NO_FOLLOW, &linked, nullptr) == CN_ERR_FILE_ACCESS_DENIED);
+    CN_CHECK(os_file_open(alias, OS_READ, &linked, nullptr) == CN_ERR_NOT_LOCAL);
+    // The walk reads a link name that sits at an odd offset.
+    os_test_join(alias, dir, "soft.db");
+    os_test_fault(OS_FAULT_ODD_LINK);
+    CN_CHECK(identity_is(alias, &id) && os_test_fault_used(OS_FAULT_ODD_LINK));
 
     os_test_join(alias, dir, "other.db");
     CN_CHECK(os_file_open(alias, OS_WRITE | OS_CREATE_NEW, &file, nullptr) == CN_OK);
@@ -164,14 +214,22 @@ CN_TEST(u_os_not_local)
     os_test_join(link, dir, "remote");
     CN_CHECK(symlink_to(link, "\\\\192.0.2.1\\share", true));
     os_test_join(path, link, "x.db");
-    // A local directory as deep as the link costs the same walk plus one identity query, where the refused walk
-    // reads the link instead.
+    // OS_NO_FOLLOW stops at the same link without reading it, so the refused walk costs exactly one call more.
     uint64_t before = os_test_calls(OS_CALL_OTHER);
-    CN_CHECK(os_path_identity(inner, &id) == CN_OK);
-    uint64_t local = os_test_calls(OS_CALL_OTHER) - before;
+    CN_CHECK(os_file_open(link, OS_READ | OS_NO_FOLLOW, &file, nullptr) == CN_ERR_FILE_ACCESS_DENIED);
+    uint64_t stopped = os_test_calls(OS_CALL_OTHER) - before;
     before = os_test_calls(OS_CALL_OTHER);
     CN_CHECK(os_path_identity(path, &id) == CN_ERR_NOT_LOCAL);
-    CN_CHECK(os_test_calls(OS_CALL_OTHER) - before == local);
+    CN_CHECK(os_test_calls(OS_CALL_OTHER) - before == stopped + 1);
+    // A volume that says it is remote is refused, and so is a canonical name longer than any path.
+    os_test_fault(OS_FAULT_REMOTE);
+    CN_CHECK(os_path_identity(inner, &id) == CN_ERR_NOT_LOCAL && os_test_fault_used(OS_FAULT_REMOTE));
+    CN_CHECK(os_dir_open(inner, &dir_handle, nullptr) == CN_OK);
+    char text[OS_TEST_PATH];
+    os_test_fault(OS_FAULT_LONG_NAME);
+    CN_CHECK(os_dir_canonical(dir_handle, text, OS_TEST_PATH) == CN_ERR_ARGUMENT);
+    CN_CHECK(os_test_fault_used(OS_FAULT_LONG_NAME));
+    os_dir_close(dir_handle);
 
     // Mount points to a drive root and to a volume name, also as the last component, reach that root.
     char root[4] = {dir[0], ':', '\\', 0};
@@ -184,7 +242,6 @@ CN_TEST(u_os_not_local)
     os_test_join(link, dir, "drive_root");
     CN_CHECK(mount_point(link, nt_name) && identity_is(link, &root_id));
     CN_CHECK(os_dir_open(link, &dir_handle, nullptr) == CN_OK);
-    char text[OS_TEST_PATH];
     CN_CHECK(os_dir_canonical(dir_handle, text, OS_TEST_PATH) == CN_OK && _stricmp(text, root) == 0);
     os_dir_close(dir_handle);
     wchar_t wide_root[4] = {(wchar_t)dir[0], L':', L'\\', 0};

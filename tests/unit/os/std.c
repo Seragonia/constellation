@@ -65,4 +65,17 @@ CN_TEST(u_os_std)
     CN_CHECK(read_first == CN_OK && first == sizeof(text) - 1 && memcmp(got, text, first) == 0);
     CN_CHECK(read_second == CN_OK && second == 0);
     CN_CHECK(raw == CN_ERR_UNSUPPORTED);
+
+    // A non-blocking pipe that is full takes nothing and reports success: an I/O error, never an endless loop.
+    CN_CHECK(CreatePipe(&read_end, &write_end, nullptr, 4096));
+    DWORD mode = PIPE_NOWAIT;
+    CN_CHECK(SetNamedPipeHandleState(write_end, &mode, nullptr, nullptr));
+    static char flood[1 << 18];
+    memset(flood, 'x', sizeof(flood));
+    SetStdHandle(STD_OUTPUT_HANDLE, write_end);
+    written = os_std_write(1, flood, sizeof(flood));
+    SetStdHandle(STD_OUTPUT_HANDLE, saved_out);
+    CloseHandle(write_end);
+    CloseHandle(read_end);
+    CN_CHECK(written == CN_ERR_IO);
 }

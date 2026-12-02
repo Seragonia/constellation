@@ -39,7 +39,8 @@ CN_TEST(u_os_dir_ops)
     CN_CHECK(os_file_identity(staged, &staged_id) == CN_OK);
     // The publish flushes the directory, so the new name is durable on return.
     uint64_t syncs = os_test_calls(OS_CALL_SYNC);
-    CN_CHECK(os_dir_publish(held, staged, "out.csv") == CN_OK);
+    bool published = false;
+    CN_CHECK(os_dir_publish(held, staged, "out.csv", &published) == CN_OK && published);
     CN_CHECK(os_test_calls(OS_CALL_SYNC) == syncs + 1);
     CN_CHECK(os_dir_entry_identity(held, "out.csv", &entry_id) == CN_OK);
     CN_CHECK(memcmp(&staged_id, &entry_id, sizeof(entry_id)) == 0);
@@ -49,17 +50,22 @@ CN_TEST(u_os_dir_ops)
     // A final name that appeared meanwhile is never replaced: the publish fails and both files stay.
     CN_CHECK(os_dir_create_file(held, "late.tmp", OS_READ | OS_WRITE, &second, nullptr) == CN_OK);
     CN_CHECK(write_text(second, "second"));
-    CN_CHECK(os_dir_publish(held, second, "out.csv") == CN_ERR_FILE_EXISTS);
+    CN_CHECK(os_dir_publish(held, second, "out.csv", &published) == CN_ERR_FILE_EXISTS && !published);
+    // A flush that fails after the rename still says the name moved.
+    os_test_fault(OS_FAULT_DIR_FLUSH);
+    CN_CHECK(os_dir_publish(held, second, "late.csv", &published) == CN_ERR_IO && published);
+    CN_CHECK(os_test_fault_used(OS_FAULT_DIR_FLUSH));
+    CN_CHECK(os_dir_entry_identity(held, "late.csv", &entry_id) == CN_OK);
     os_file_close(second);
     CN_CHECK(os_dir_entry_identity(held, "out.csv", &entry_id) == CN_OK);
     CN_CHECK(memcmp(&staged_id, &entry_id, sizeof(entry_id)) == 0);
-    CN_CHECK(os_dir_entry_identity(held, "late.tmp", &entry_id) == CN_OK);
+    CN_CHECK(os_dir_entry_identity(held, "late.tmp", &entry_id) == CN_ERR_NOT_FOUND);
     // Also when the final name is a database another connection holds exclusively.
     os_file *database = nullptr;
     os_test_join(path, dir, "held.db");
     CN_CHECK(os_file_open(path, OS_READ | OS_WRITE | OS_CREATE_NEW | OS_LOCK_EXCLUSIVE, &database, nullptr) == CN_OK);
     CN_CHECK(os_dir_create_file(held, "late2.tmp", OS_READ | OS_WRITE, &second, nullptr) == CN_OK);
-    CN_CHECK(os_dir_publish(held, second, "held.db") == CN_ERR_FILE_EXISTS);
+    CN_CHECK(os_dir_publish(held, second, "held.db", &published) == CN_ERR_FILE_EXISTS && !published);
     os_file_close(second);
     os_file_id held_id;
     CN_CHECK(os_file_identity(database, &held_id) == CN_OK);
@@ -73,7 +79,8 @@ CN_TEST(u_os_dir_ops)
     CN_CHECK(os_dir_create_file(held, "link.csv", OS_WRITE, &second, nullptr) == CN_ERR_FILE_EXISTS);
     os_test_join(path, dir, "elsewhere.csv");
     CN_CHECK(GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES);
-    const char *bad[] = {"", ".", "..", "a\\b", "a/b", "c:x", "x.csv:stream"};
+    // Win32 paths drop trailing dots and spaces, so names ending in one are refused too.
+    const char *bad[] = {"", ".", "..", "...", "x.", "x ", "a\\b", "a/b", "c:x", "x.csv:stream"};
     for (uint32_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         CN_CHECK(os_dir_create_file(held, bad[i], OS_WRITE, &second, nullptr) == CN_ERR_ARGUMENT);
         CN_CHECK(os_dir_entry_identity(held, bad[i], &entry_id) == CN_ERR_ARGUMENT);
@@ -213,7 +220,6 @@ CN_TEST(u_os_temp_dirs)
     CN_CHECK(os_dir_next(fresh, true, small, sizeof(small), &is_dir) == CN_ERR_ARGUMENT && small[0] == 'x');
     CN_CHECK(list(fresh, long_name, &is_dir) == MANY + 1);
     os_dir_close(fresh);
-    CN_CHECK(DeleteFileW(wide));
     os_test_join(path, root, "crowd\\f0");
     CN_CHECK(SetFileAttributesA(path, FILE_ATTRIBUTE_READONLY));
     CN_CHECK(os_dir_remove(crowd, "f0") == CN_OK);
@@ -225,11 +231,20 @@ CN_TEST(u_os_temp_dirs)
     os_file_id gone;
     CN_CHECK(os_dir_remove(crowd, "f1") == CN_OK && os_dir_entry_identity(crowd, "f1", &gone) == CN_ERR_NOT_FOUND);
     CloseHandle(keeper);
-    for (uint32_t i = 2; i < MANY; i++) {
-        snprintf(name, sizeof(name), "f%u", i);
-        CN_CHECK(os_dir_remove(crowd, name) == CN_OK);
-    }
     CN_CHECK(os_dir_remove(crowd, long_name) == CN_OK);
+    // Clearing removes what listing skips, here a directory with a lone-surrogate name holding a file, and a link
+    // without following it.
+    MultiByteToWideChar(CP_UTF8, 0, root, -1, wide, OS_TEST_PATH);
+    wcscat(wide, L"\\crowd\\sub\xDC00");
+    CN_CHECK(CreateDirectoryW(wide, nullptr));
+    wcscat(wide, L"\\inner");
+    bad = CreateFileW(wide, GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+    CN_CHECK(bad != INVALID_HANDLE_VALUE);
+    CloseHandle(bad);
+    os_test_join(path, root, "crowd\\link");
+    CN_CHECK(CreateSymbolicLinkA(path, "..\\cn-00ff-1",
+                                 SYMBOLIC_LINK_FLAG_DIRECTORY | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE));
+    CN_CHECK(os_dir_clear(crowd) == CN_OK);
     os_dir_close(crowd);
     CN_CHECK(os_dir_remove(temp, "crowd") == CN_OK);
 

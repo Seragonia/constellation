@@ -111,6 +111,77 @@ CN_TEST(u_os_io_wake)
     CN_CHECK(os_io_collect(done, 2, 0) == 0);
     // No room for a completion takes none and returns at once.
     CN_CHECK(os_io_collect(done, 0, 5000) == 0);
+    // A wake the port refuses still ends the next wait.
+    os_test_fault(OS_FAULT_PORT_POST);
+    os_io_wake(0);
+    CN_CHECK(os_test_fault_used(OS_FAULT_PORT_POST));
+    start = os_now_monotonic_ns();
+    CN_CHECK(os_io_collect(done, 2, 5000) == 0 && os_now_monotonic_ns() - start < 2000000000ull);
+}
+
+/* A collector blocked for up to 10 s on another thread. */
+struct blocked {
+    HANDLE thread;
+    os_io *done[2];
+    uint32_t got;
+};
+
+static DWORD WINAPI blocked_collect(void *arg)
+{
+    struct blocked *run = arg;
+    run->got = os_io_collect(run->done, 2, 10000);
+    return 0;
+}
+
+/* Starts the collector and returns once it is registered, so it is blocked or about to block. */
+static bool blocked_start(struct blocked *run)
+{
+    DWORD id = 0;
+    run->thread = CreateThread(nullptr, 0, blocked_collect, run, 0, &id);
+    for (uint32_t tries = 0; run->thread != nullptr && tries < 5000; tries++) {
+        for (uint32_t i = 0; i < OS_COLLECTORS; i++)
+            if (atomic_load(&os_state.collectors[i]) == id) return true;
+        Sleep(1);
+    }
+    return false;
+}
+
+/* True when the collector returned within 2 s, far below its own timeout. */
+static bool blocked_ended(struct blocked *run)
+{
+    bool ended = WaitForSingleObject(run->thread, 2000) == WAIT_OBJECT_0;
+    if (!ended) WaitForSingleObject(run->thread, INFINITE);
+    CloseHandle(run->thread);
+    return ended;
+}
+
+CN_TEST(u_os_io_refused)
+{
+    char dir[OS_TEST_PATH], path[OS_TEST_PATH];
+    os_test_dir("io_refused", dir);
+    os_test_join(path, dir, "spill.tmp");
+    os_file *file = nullptr;
+    CN_CHECK(os_file_open(path, OS_WRITE | OS_TEMP, &file, nullptr) == CN_OK);
+    // A read the OS refuses at once, on a port that refuses the packet, still reaches a collector already blocked.
+    uint8_t buf[16];
+    os_io req = request(file, OS_IO_READ, 0, buf, sizeof(buf));
+    os_io *batch = &req;
+    struct blocked run = {0};
+    CN_CHECK(blocked_start(&run));
+    Sleep(50);
+    os_test_fault(OS_FAULT_PORT_POST);
+    CN_CHECK(os_io_submit(&batch, 1) == CN_OK && os_test_fault_used(OS_FAULT_PORT_POST));
+    CN_CHECK(blocked_ended(&run) && run.got == 1 && run.done[0] == &req);
+    CN_CHECK(req.status != CN_OK && atomic_load(&req.done) == 1);
+    // So does a wake the port refuses.
+    run = (struct blocked){0};
+    CN_CHECK(blocked_start(&run));
+    Sleep(50);
+    os_test_fault(OS_FAULT_PORT_POST);
+    os_io_wake(0);
+    CN_CHECK(blocked_ended(&run) && run.got == 0);
+    os_file_close(file);
+    os_test_remove(dir);
 }
 
 static void count_completion(os_io *req)

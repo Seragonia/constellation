@@ -21,6 +21,12 @@ static void os_counter_add(_Atomic uint64_t *own, _Atomic uint64_t *shared, uint
     atomic_store_explicit(own, atomic_load_explicit(own, memory_order_relaxed) + value, memory_order_relaxed);
 }
 
+bool os_fault(enum os_fault fault)
+{
+    if ((atomic_load_explicit(&os_state.faults, memory_order_relaxed) & fault) == 0) return false;
+    return (atomic_fetch_and_explicit(&os_state.faults, ~(uint32_t)fault, memory_order_relaxed) & fault) != 0;
+}
+
 void os_count(enum os_call_kind kind)
 {
     struct os_counter_block *own = os_tls.counters;

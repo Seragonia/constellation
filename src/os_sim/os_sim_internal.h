@@ -24,8 +24,11 @@ enum : uint32_t {
     OS_SIM_RESERVATIONS = 256,
     OS_SIM_STD_BYTES = 65536,
     OS_SIM_RANKS = 12,
+    OS_SIM_CLEAR_DEPTH = 32, /* subdirectory levels os_dir_clear empties, as the real layer */
     OS_SIM_NONE = UINT32_MAX,
 };
+
+enum : uint8_t { OS_SIM_NO_FAULT = UINT8_MAX }; /* the fault kind of a call no fault targets */
 
 /* The counter slots of struct os_counters; UNCOUNTED calls only move the clock and the trace. */
 enum os_sim_kind : uint8_t {
@@ -47,11 +50,12 @@ struct os_sim_node {
     uint64_t size;
     uint64_t durable_size;
     uint64_t crash_end; /* end of the last unsynced sector a crash kept */
-    uint32_t parent;    /* OS_SIM_NONE for a volume root or a removed file still open */
+    uint32_t parent;    /* OS_SIM_NONE for a volume root, a removed entry, or a never-durable file removed while open */
     uint32_t durable_parent;
     uint32_t blocks; /* every stored version of the file's sectors */
     uint32_t pending_head, pending_tail;
-    uint32_t handles, readers, writers, deny_read, deny_write;
+    uint32_t handles; /* open handles and requests in flight, which keep the file alive after a close */
+    uint32_t readers, writers, deleters, deny_read, deny_write;
     uint8_t kind;
     uint8_t volume;
     bool temp;
@@ -67,8 +71,9 @@ struct os_file {
     uint32_t node;
     uint32_t align; /* transfer alignment of an asynchronous file */
     bool readable, writable, deny_read, deny_write;
-    bool direct, overlapped, renamable;
-    bool dead; /* opened before a crash */
+    bool direct, overlapped;
+    bool renamable; /* opened with delete access: created by os_dir_create_file, or a temp file */
+    bool dead;      /* opened before a crash */
 };
 
 struct os_dir {
@@ -137,6 +142,7 @@ struct os_sim_state {
     uint64_t next_ident;
     uint64_t disk_limit, disk_used;
     uint64_t committed, peak, cap;
+    bool cap_taken;
     uint64_t calls[OS_SIM_CALLS];
     struct os_sim_fault_slot faults[OS_SIM_FAULTS];
     struct os_counters counters;
@@ -176,6 +182,8 @@ uint64_t os_sim_deadline(uint32_t timeout_ms);
 const struct os_sim_fault_slot *os_sim_fault_take(uint32_t call_class);
 /* The status a fault makes the call return: CN_OK for none and for faults the caller applies itself. */
 cn_status os_sim_fault_status(const struct os_sim_fault_slot *fault);
+/* The kind of fault the caller applies itself, OS_SIM_NO_FAULT for none and for a crash. */
+uint8_t os_sim_fault_kind(const struct os_sim_fault_slot *fault);
 cn_status os_sim_error(struct base_error *error, cn_status code, const char *utf8_path);
 /* Writes message to standard error and traps. */
 [[noreturn]] void os_sim_trap(const char *message);
@@ -201,8 +209,12 @@ uint32_t os_sim_child(uint32_t dir, const char *name, size_t len);
 cn_status os_sim_node_create(uint8_t kind, uint32_t parent, uint32_t volume, const char *name, uint32_t *out);
 void os_sim_node_free(uint32_t node);
 bool os_sim_is_root(uint32_t node);
-/* Makes node's name and its ancestors' names durable, with the removals in each directory flushed on the way. */
+/* Writes dir's entries to disk: the names in it and the removals from it become durable. */
+void os_sim_dir_flush(uint32_t dir);
+/* Flushes every directory from node's up to its volume root. */
 void os_sim_make_durable(uint32_t node);
+/* Takes node out of its directory; a durable name stays on disk until the directory is flushed. */
+void os_sim_node_remove(uint32_t node);
 void os_sim_identity(uint32_t node, os_file_id *out);
 cn_status os_sim_canonical(uint32_t node, char *out, uint32_t cap);
 /* The namespace half of a crash: names not made durable survive as policy says, and every handle dies. */
@@ -214,13 +226,18 @@ cn_status os_sim_file_place(struct os_sim_found *found, uint32_t flags, bool cre
 cn_status os_sim_file_adopt(uint32_t node, uint32_t flags, bool renamable, os_file **out);
 [[nodiscard]] cn_status os_sim_file_write(uint32_t node, uint64_t offset, const void *src, uint32_t len);
 [[nodiscard]] cn_status os_sim_file_resized(uint32_t node, uint64_t new_size);
+/* Called when the last handle or request on node goes. */
+void os_sim_file_release(uint32_t node);
 
 /* Sector store: every version of every written 512-byte sector, durable or not. */
 enum os_sim_settle : uint8_t { OS_SIM_SETTLE_ALL, OS_SIM_SETTLE_SOME, OS_SIM_SETTLE_DROP };
 void os_sim_store_reset(void);
 [[nodiscard]] cn_status os_sim_store_write(uint32_t node, uint64_t offset, const uint8_t *src, uint32_t len,
                                            uint64_t write_seq);
-void os_sim_store_read(uint32_t node, uint64_t offset, uint8_t *dst, uint32_t len);
+/* False when a sector in the range became unreadable at a crash. */
+[[nodiscard]] bool os_sim_store_read(uint32_t node, uint64_t offset, uint8_t *dst, uint32_t len);
+/* Marks each sector of the range unreadable with a seed coin, as a power cut can leave a sector being written. */
+void os_sim_store_spoil(uint32_t node, uint64_t offset, uint32_t len);
 void os_sim_store_sync(uint32_t node, uint8_t settle);
 void os_sim_store_truncate(uint32_t node, uint64_t size);
 /* An unsynced shrink: sectors past size read as zeros, while their durable versions stay for a crash to bring back. */

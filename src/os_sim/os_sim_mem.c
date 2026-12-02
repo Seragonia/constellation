@@ -29,16 +29,36 @@ cn_status os_mem_reserve(uint64_t bytes, void **base)
     return CN_OK;
 }
 
+/* Bytes of the pages of [addr, addr + bytes) not committed yet: a commit again of a committed page costs nothing. */
+static uint64_t os_sim_uncommitted(const void *addr, uint64_t bytes)
+{
+    const uint8_t *first = (const uint8_t *)addr - (uintptr_t)addr % 4096;
+    const uint8_t *page = first;
+    const uint8_t *end = first + ((uintptr_t)addr % 4096 + bytes + 4095) / 4096 * 4096;
+    uint64_t fresh = 0;
+    while (page < end) {
+        MEMORY_BASIC_INFORMATION info;
+        SIZE_T queried = VirtualQuery(page, &info, sizeof(info));
+        CN_ASSERT(queried != 0);
+        const uint8_t *region_end = (const uint8_t *)info.BaseAddress + info.RegionSize;
+        const uint8_t *stop = region_end < end ? region_end : end;
+        if (info.State != MEM_COMMIT) fresh += (uint64_t)(stop - page);
+        page = stop;
+    }
+    return fresh;
+}
+
 cn_status os_mem_commit(void *addr, uint64_t bytes)
 {
     os_sim_step(OS_SIM_KIND_OTHER, bytes, true);
     CN_TRY(os_sim_fault_status(os_sim_fault_take(OS_SIM_CALL_COMMIT)));
     struct os_sim_reservation *entry = os_sim_reservation_of(addr);
     CN_ASSERT(entry != nullptr);
-    if (os_sim.cap != 0 && os_sim.committed + bytes > os_sim.cap) return CN_ERR_OS_COMMIT;
+    uint64_t fresh = os_sim_uncommitted(addr, bytes);
+    if (os_sim.cap != 0 && os_sim.committed + fresh > os_sim.cap) return CN_ERR_OS_COMMIT;
     if (VirtualAlloc(addr, bytes, MEM_COMMIT, PAGE_READWRITE) == nullptr) return CN_ERR_OS_COMMIT;
-    entry->committed += bytes;
-    os_sim.committed += bytes;
+    entry->committed += fresh;
+    os_sim.committed += fresh;
     if (os_sim.committed > os_sim.peak) os_sim.peak = os_sim.committed;
     return CN_OK;
 }

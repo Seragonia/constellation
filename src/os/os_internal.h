@@ -21,6 +21,19 @@ enum {
     OS_PATH_CHARS = 32768,
     OS_REPARSE_BYTES = 16384,
     OS_NAME_CHARS = 255,
+    OS_COLLECTORS = 8, /* threads that can wait in os_io_collect and still be alerted */
+};
+
+/* Failures the real OS cannot be made to produce on demand, armed by the os tests; each armed bit fails the next
+ * call at its site once. Nothing outside the tests arms them. */
+enum os_fault : uint32_t {
+    OS_FAULT_PORT_POST = 1,  /* PostQueuedCompletionStatus */
+    OS_FAULT_PORT_ADD = 2,   /* CreateIoCompletionPort for a file */
+    OS_FAULT_DIR_FLUSH = 4,  /* the directory flush of os_dir_publish */
+    OS_FAULT_SNAPSHOT = 8,   /* the thread snapshot of os_thread_count */
+    OS_FAULT_LONG_NAME = 16, /* a final path longer than OS_PATH_CHARS */
+    OS_FAULT_REMOTE = 32,    /* a volume that reports a remote device */
+    OS_FAULT_ODD_LINK = 64,  /* a link target at an odd offset in the reparse data */
 };
 
 enum os_call_kind : uint8_t {
@@ -86,6 +99,9 @@ struct os_state {
     SRWLOCK refused_lock;
     os_io *refused;         /* requests the port could not take, for the next os_io_collect; under refused_lock */
     _Atomic bool cap_taken; /* os_process_cap_set ran or runs */
+    _Atomic DWORD collectors[OS_COLLECTORS]; /* ids of threads waiting in os_io_collect, 0 when free */
+    _Atomic bool wake_pending;               /* a wake token the port could not take */
+    _Atomic uint32_t faults;                 /* armed os_fault bits */
 };
 
 struct os_thread_local {
@@ -98,6 +114,9 @@ struct os_thread_local {
 
 extern struct os_state os_state;
 extern thread_local struct os_thread_local os_tls;
+
+/* True once for an armed fault, which it disarms. Any thread. */
+bool os_fault(enum os_fault fault);
 
 /* Counts one OS call of kind on the calling thread's block. Any thread. */
 void os_count(enum os_call_kind kind);
@@ -147,11 +166,14 @@ cn_status os_name_convert(const char *name, wchar_t *wide, size_t *chars);
 cn_status os_handle_canonical(HANDLE handle, char *out, uint32_t cap);
 cn_status os_handle_identity(HANDLE handle, os_file_id *out);
 
+/* Removes the name handle was opened by; the handle needs DELETE access. */
+cn_status os_handle_dispose(HANDLE handle);
+
 /* The NtCreateFile request for os_file_open flags. */
 struct os_open_request os_file_request(uint32_t flags);
 
 /* Puts an opened handle into pool slot index, taken before the open so a full pool creates nothing, and onto the
- * completion port when overlapped. On failure closes the handle and gives the slot back. */
+ * completion port when overlapped. On failure gives the slot back; the caller still owns the handle. */
 cn_status os_file_adopt(uint32_t index, HANDLE handle, uint32_t flags, bool direct, os_file **out);
 
 #endif

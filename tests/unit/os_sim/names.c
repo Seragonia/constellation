@@ -39,16 +39,26 @@ CN_TEST(u_os_sim_files)
     os_file_close(other);
     os_file_close(file);
 
-    // A staged file is published without replacing anything, then listed and removed.
+    // A staged file is published without replacing anything, then listed and removed. Its handle has delete access,
+    // which no other open shares, and only such a handle can publish.
     os_file *staged = nullptr;
+    bool published = false;
     CN_CHECK(os_dir_create_file(db_dir, "stage", OS_WRITE, &staged, nullptr) == CN_OK);
-    CN_CHECK(os_dir_publish(db_dir, staged, "x.db") == CN_ERR_FILE_EXISTS);
-    CN_CHECK(os_dir_publish(db_dir, staged, "y.db") == CN_OK);
+    CN_CHECK(os_dir_open_file(db_dir, "stage", OS_READ, &other, nullptr) == CN_ERR_LOCKED);
+    CN_CHECK(os_dir_create_file(db_dir, "plain", OS_WRITE, &file, nullptr) == CN_OK);
+    os_file_close(file);
+    CN_CHECK(os_dir_open_file(db_dir, "plain", OS_WRITE, &file, nullptr) == CN_OK);
+    CN_CHECK(os_dir_publish(db_dir, file, "plain2", &published) == CN_ERR_FILE_ACCESS_DENIED);
+    os_file_close(file);
+    CN_CHECK(os_dir_remove(db_dir, "plain") == CN_OK);
+    CN_CHECK(os_dir_publish(db_dir, staged, "x.db", &published) == CN_ERR_FILE_EXISTS);
+    CN_CHECK(os_dir_publish(db_dir, staged, "y.db", &published) == CN_OK);
     CN_CHECK(os_dir_entry_identity(db_dir, "stage", &by_path) == CN_ERR_NOT_FOUND);
     CN_CHECK(os_dir_entry_identity(db_dir, "y.db", &by_path) == CN_OK);
     CN_CHECK(os_file_identity(staged, &by_handle) == CN_OK && same_identity(&by_path, &by_handle));
-    char name[16];
+    char name[OS_DIR_NAME_BYTES];
     bool is_dir = true;
+    CN_CHECK(os_dir_next(db_dir, true, name, 16, &is_dir) == CN_ERR_ARGUMENT);
     uint32_t listed = 0;
     for (cn_status status = os_dir_next(db_dir, true, name, sizeof(name), &is_dir); status == CN_OK;
          status = os_dir_next(db_dir, false, name, sizeof(name), &is_dir))
@@ -69,6 +79,18 @@ CN_TEST(u_os_sim_files)
     CN_CHECK(os_dir_entry_identity(db_dir, "t.tmp", &by_path) == CN_ERR_NOT_FOUND);
     os_dir_close(db_dir);
     CN_CHECK(os_dir_remove(root, "db") == CN_ERR_BUSY);
+
+    // NtCreateFile refuses wildcards, quotes, redirection characters and controls in a name; NTFS folds case over
+    // Unicode, so "é" and "É" are one name.
+    const char *refused[] = {"a?b", "a*b", "a\"b", "a<b", "a>b", "a|b", "a\tb"};
+    for (uint32_t i = 0; i < 7; i++) {
+        CN_CHECK(os_dir_create_file(root, refused[i], OS_WRITE, &file, nullptr) == CN_ERR_ARGUMENT);
+        CN_CHECK(os_path_identity(refused[i], &by_path) == CN_ERR_ARGUMENT);
+    }
+    CN_CHECK(os_dir_create_file(root, "caf\xC3\xA9", OS_WRITE, &file, nullptr) == CN_OK);
+    os_file_close(file);
+    CN_CHECK(os_dir_create_file(root, "CAF\xC3\x89", OS_WRITE, &file, nullptr) == CN_ERR_FILE_EXISTS);
+    CN_CHECK(os_path_identity("C:\\CAF\xC3\x89", &by_path) == CN_OK);
     os_dir_close(root);
 }
 
@@ -79,12 +101,18 @@ CN_TEST(u_os_sim_pools)
     CN_CHECK(os_file_open("C:\\pool", OS_READ | OS_CREATE_NEW, &files[0], nullptr) == CN_OK);
     for (uint32_t i = 1; i < 64; i++) CN_CHECK(os_file_open("C:\\pool", OS_READ, &files[i], nullptr) == CN_OK);
     CN_CHECK(os_file_open("C:\\pool", OS_READ, &files[64], nullptr) == CN_ERR_BUSY);
+    // A full pool refuses before anything is created.
+    os_file_id id;
+    CN_CHECK(os_file_open("C:\\new", OS_READ | OS_CREATE_NEW, &files[64], nullptr) == CN_ERR_BUSY);
+    CN_CHECK(os_path_identity("C:\\new", &id) == CN_ERR_NOT_FOUND);
     os_file_close(files[7]);
     CN_CHECK(os_file_open("C:\\pool", OS_READ, &files[7], nullptr) == CN_OK);
     for (uint32_t i = 0; i < 64; i++) os_file_close(files[i]);
     os_dir *dirs[9];
     for (uint32_t i = 0; i < 8; i++) CN_CHECK(os_dir_open("C:\\", &dirs[i], nullptr) == CN_OK);
     CN_CHECK(os_dir_open("C:\\", &dirs[8], nullptr) == CN_ERR_BUSY);
+    CN_CHECK(os_dir_create_dir(dirs[0], "made", &dirs[8], nullptr) == CN_ERR_BUSY);
+    CN_CHECK(os_path_identity("C:\\made", &id) == CN_ERR_NOT_FOUND);
     os_dir_close(dirs[3]);
     CN_CHECK(os_dir_open("C:\\", &dirs[3], nullptr) == CN_OK);
     for (uint32_t i = 0; i < 8; i++) os_dir_close(dirs[i]);
@@ -130,8 +158,29 @@ CN_TEST(u_os_path_local_walk)
     CN_CHECK(os_dir_open_dir(data, "local", &root) == CN_ERR_FILE_ACCESS_DENIED);
     CN_CHECK(os_sim_link("C:\\data\\loop", "C:\\data\\loop") == CN_OK);
     CN_CHECK(os_path_identity("C:\\data\\loop", &linked_id) == CN_ERR_ARGUMENT);
+    // ".." is resolved in the text before any link, as Windows does, and a target rooted at a separator stays on the
+    // link's own volume.
+    os_file_id here_id;
+    CN_CHECK(os_dir_create_file(data, "here", OS_WRITE, &file, nullptr) == CN_OK);
+    os_file_close(file);
+    CN_CHECK(os_path_identity("C:\\data\\here", &here_id) == CN_OK);
+    CN_CHECK(os_path_identity("C:\\data\\local\\..\\here", &linked_id) == CN_OK && same_identity(&here_id, &linked_id));
+    CN_CHECK(os_sim_link("D:\\rooted", "\\target\\db") == CN_OK);
+    CN_CHECK(os_path_identity("D:\\rooted", &linked_id) == CN_OK && same_identity(&direct_id, &linked_id));
     // Removing a link leaves its target.
     CN_CHECK(os_dir_remove(data, "local") == CN_OK && os_path_identity("D:\\target\\db", &linked_id) == CN_OK);
+    // Clearing a directory removes its links, never what they lead to, and empties subdirectories first; a held file
+    // stops it.
+    os_dir *inner = nullptr;
+    CN_CHECK(os_dir_create_dir(data, "inner", &inner, nullptr) == CN_OK);
+    CN_CHECK(os_dir_create_file(inner, "f", OS_WRITE, &file, nullptr) == CN_OK);
+    os_dir_close(inner);
+    CN_CHECK(os_dir_clear(data) == CN_ERR_LOCKED);
+    os_file_close(file);
+    CN_CHECK(os_dir_clear(data) == CN_OK && os_path_identity("D:\\target\\db", &linked_id) == CN_OK);
+    char name[OS_DIR_NAME_BYTES];
+    bool is_dir = false;
+    CN_CHECK(os_dir_next(data, true, name, sizeof(name), &is_dir) == CN_EOF);
     os_dir_close(target);
     os_dir_close(data);
 }

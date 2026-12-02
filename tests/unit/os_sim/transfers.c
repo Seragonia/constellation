@@ -18,6 +18,7 @@ CN_TEST(u_os_sim_short_io)
     CN_CHECK(sim_test_io(file, OS_IO_READ, 4096, slab, 4096, &done) == CN_ERR_IO && done == 0);
     CN_CHECK(sim_test_io(file, OS_IO_READ, 4096, slab, 8192, &done) == CN_ERR_CORRUPT_TRUNCATED && done == 4096);
     CN_CHECK(sim_test_io(file, OS_IO_READ, 8192, slab, 4096, &done) == CN_ERR_CORRUPT_TRUNCATED && done == 0);
+    CN_CHECK(sim_test_io(file, OS_IO_READ, UINT64_MAX - 4095, slab, 4096, &done) == CN_ERR_CORRUPT_TRUNCATED);
     // A zero-byte or short write is an I/O error, and the zero-byte one changes nothing.
     memset(slab, 0x11, 4096);
     os_sim_fail_nth(OS_SIM_CALL_WRITE, os_sim_calls(OS_SIM_CALL_WRITE) + 1, OS_SIM_ZERO, CN_OK, false);
@@ -68,7 +69,7 @@ CN_TEST(u_os_sim_buffered_fallback)
     file = sim_test_open("C:\\direct.db", true);
     CN_CHECK(file != nullptr);
     CN_CHECK(os_file_io_geometry(file, &logical, &physical, &direct) == CN_OK);
-    CN_CHECK(logical == 512 && physical == 4096 && direct);
+    CN_CHECK(logical == 512 && physical == 512 && direct);
     CN_CHECK(os_file_overwrite_ok(file, &safe) == CN_OK && safe);
     os_file_close(file);
     os_mem_release(slab, SIM_TEST_SLAB);

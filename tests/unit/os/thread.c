@@ -158,6 +158,10 @@ CN_TEST(u_os_thread_count)
     CN_CHECK(exact);
     // The stack is committed when the thread starts.
     CN_CHECK(private_after >= private_before + STACK * 3 / 4);
+    // A snapshot the OS refuses gives 0, which no live process has.
+    os_test_fault(OS_FAULT_SNAPSHOT);
+    CN_CHECK(os_thread_count() == 0 && os_test_fault_used(OS_FAULT_SNAPSHOT));
+    CN_CHECK(os_thread_count() > 0);
 }
 
 static void record_slot(void *arg)

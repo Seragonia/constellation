@@ -1,7 +1,7 @@
 /* Asynchronous positioned I/O on one completion port. */
 #include "os_internal.h"
 
-enum { OS_COLLECT_BATCH = 64 };
+enum { OS_COLLECT_BATCH = 64, OS_COLLECT_SLICE_MS = 50 };
 
 static_assert(offsetof(os_io, os_private) % alignof(OVERLAPPED) == 0 && sizeof(OVERLAPPED) <= 64);
 static_assert(sizeof(os_io) == 128);
@@ -40,6 +40,51 @@ static void os_io_refuse(os_io *req)
     ReleaseSRWLockExclusive(&os_state.refused_lock);
 }
 
+static bool os_io_post(HANDLE port, ULONG_PTR key, OVERLAPPED *overlapped)
+{
+    if (os_fault(OS_FAULT_PORT_POST)) return false;
+    return PostQueuedCompletionStatus(port, 0, key, overlapped) != 0;
+}
+
+static void CALLBACK os_io_alerted(ULONG_PTR param)
+{
+    (void)param; // the APC only ends the alertable wait
+}
+
+/* Ends the wait of every collector blocked on the port, for a refused request or a wake the port could not take: an
+ * APC ends their alertable wait. The caller published the reason first. */
+static void os_io_alert(void)
+{
+    atomic_thread_fence(memory_order_seq_cst);
+    for (uint32_t i = 0; i < OS_COLLECTORS; i++) {
+        DWORD id = atomic_load_explicit(&os_state.collectors[i], memory_order_seq_cst);
+        if (id == 0) continue;
+        os_count(OS_CALL_WAKE);
+        HANDLE thread = OpenThread(THREAD_SET_CONTEXT, FALSE, id);
+        if (thread == nullptr) continue; // the thread has ended
+        QueueUserAPC(os_io_alerted, thread, 0);
+        CloseHandle(thread);
+    }
+}
+
+/* Registers the calling thread as a collector that os_io_alert reaches; OS_COLLECTORS when every slot is taken. */
+static uint32_t os_collector_enter(void)
+{
+    DWORD self = GetCurrentThreadId();
+    for (uint32_t i = 0; i < OS_COLLECTORS; i++) {
+        DWORD free_slot = 0;
+        if (atomic_compare_exchange_strong_explicit(&os_state.collectors[i], &free_slot, self, memory_order_seq_cst,
+                                                    memory_order_relaxed))
+            return i;
+    }
+    return OS_COLLECTORS;
+}
+
+static void os_collector_leave(uint32_t slot)
+{
+    if (slot < OS_COLLECTORS) atomic_store_explicit(&os_state.collectors[slot], 0, memory_order_release);
+}
+
 /* Finishes up to cap refused requests into done. */
 static uint32_t os_io_take_refused(os_io **done, uint32_t cap)
 {
@@ -61,6 +106,7 @@ cn_status os_io_submit(os_io **reqs, uint32_t n)
     HANDLE port = os_port();
     if (port == nullptr) return CN_ERR_IO;
     os_count(OS_CALL_SUBMIT);
+    bool refused = false;
     for (uint32_t i = 0; i < n; i++) {
         os_io *req = reqs[i];
         const os_file *file = req->file;
@@ -83,8 +129,12 @@ cn_status os_io_submit(os_io **reqs, uint32_t n)
         // packet, through the refused list, so the submitter never sees a request finish.
         req->status = read && err == ERROR_HANDLE_EOF ? CN_ERR_CORRUPT_TRUNCATED : os_io_status(err);
         os_count(OS_CALL_OTHER);
-        if (!PostQueuedCompletionStatus(port, 0, OS_KEY_FAILED, overlapped)) os_io_refuse(req);
+        if (!os_io_post(port, OS_KEY_FAILED, overlapped)) {
+            os_io_refuse(req);
+            refused = true;
+        }
     }
+    if (refused) os_io_alert();
     return CN_OK;
 }
 
@@ -115,16 +165,27 @@ uint32_t os_io_collect(os_io **done, uint32_t cap, uint32_t timeout_ms)
     if (cap == 0) return 0;
     HANDLE port = os_port();
     CN_ASSERT(port != nullptr);
+    // Registered before the checks below: a refusal or failed wake published after them alerts this thread.
+    uint32_t slot = os_collector_enter();
+    atomic_thread_fence(memory_order_seq_cst);
     uint32_t refused = os_io_take_refused(done, cap);
-    if (refused > 0) return refused;
+    if (refused > 0 || atomic_exchange_explicit(&os_state.wake_pending, false, memory_order_acq_rel)) {
+        os_collector_leave(slot);
+        return refused;
+    }
+    // A thread past the slots cannot be alerted, so it waits in short slices.
+    DWORD wait = slot < OS_COLLECTORS || timeout_ms < OS_COLLECT_SLICE_MS ? timeout_ms : OS_COLLECT_SLICE_MS;
     OVERLAPPED_ENTRY entries[OS_COLLECT_BATCH];
     ULONG removed = 0;
     os_count(OS_CALL_COLLECT);
-    if (!GetQueuedCompletionStatusEx(port, entries, cap < OS_COLLECT_BATCH ? cap : OS_COLLECT_BATCH, &removed,
-                                     timeout_ms, FALSE)) {
-        DWORD err = GetLastError();
-        CN_ASSERT(err == WAIT_TIMEOUT);
-        return 0;
+    BOOL got = GetQueuedCompletionStatusEx(port, entries, cap < OS_COLLECT_BATCH ? cap : OS_COLLECT_BATCH, &removed,
+                                           wait, TRUE);
+    DWORD err = got ? ERROR_SUCCESS : GetLastError();
+    os_collector_leave(slot);
+    if (!got) {
+        CN_ASSERT(err == WAIT_TIMEOUT || err == WAIT_IO_COMPLETION);
+        atomic_store_explicit(&os_state.wake_pending, false, memory_order_relaxed);
+        return os_io_take_refused(done, cap);
     }
     uint32_t n = 0;
     for (ULONG i = 0; i < removed; i++) {
@@ -144,10 +205,11 @@ void os_io_wake(uint32_t worker)
 {
     (void)worker; // one port: any waiting worker takes the token
     HANDLE port = os_port();
-    CN_ASSERT(port != nullptr);
     os_count(OS_CALL_WAKE);
-    BOOL posted = PostQueuedCompletionStatus(port, 0, OS_KEY_WAKE, nullptr);
-    CN_ASSERT(posted);
+    if (port != nullptr && os_io_post(port, OS_KEY_WAKE, nullptr)) return;
+    // Like a refused request: the next collect returns at once, and a blocked one is alerted.
+    atomic_store_explicit(&os_state.wake_pending, true, memory_order_seq_cst);
+    os_io_alert();
 }
 
 uint32_t os_io_queue_depth(void)

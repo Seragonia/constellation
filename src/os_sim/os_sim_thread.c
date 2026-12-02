@@ -25,13 +25,14 @@ static void os_sim_await(uint32_t slot)
 {
     AcquireSRWLockExclusive(&os_sim.baton_lock);
     uint64_t seen = atomic_load_explicit(&os_sim.heartbeat, memory_order_relaxed);
+    DWORD stall_ms = os_sim.stall_ms == 0 ? INFINITE : os_sim.stall_ms;
     while (os_sim.running != slot) {
-        if (SleepConditionVariableSRW(&os_sim.baton_turn, &os_sim.baton_lock, os_sim.stall_ms, 0)) continue;
+        if (SleepConditionVariableSRW(&os_sim.baton_turn, &os_sim.baton_lock, stall_ms, 0)) continue;
         CN_ASSERT(GetLastError() == ERROR_TIMEOUT);
         uint64_t now = atomic_load_explicit(&os_sim.heartbeat, memory_order_relaxed);
         if (now == seen)
-            os_sim_trap("the running simulated thread made no os call within the stall limit; a loop "
-                        "that never calls the os keeps every other simulated thread waiting");
+            os_sim_trap("hang guard, timed in real time and not decided by the seed: the running simulated thread "
+                        "made no os call within the stall limit, so every other simulated thread waits");
         seen = now;
     }
     ReleaseSRWLockExclusive(&os_sim.baton_lock);
@@ -210,6 +211,8 @@ static void os_sim_park(_Atomic uint32_t *addr, uint32_t expected, uint32_t time
     os_sim_step(OS_SIM_KIND_PARK, timeout_ms, true);
     // Only the baton holder runs, so the check and the wait are one atomic step.
     if (atomic_load_explicit(addr, memory_order_acquire) != expected || timeout_ms == 0) return;
+    // A park may return without a wake, as the real one may; callers recheck their word.
+    if (os_sim_random() % 16 == 0) return;
     (void)os_sim_block(OS_SIM_WAIT_PARK, (const void *)addr, os_sim_deadline(timeout_ms));
 }
 
@@ -281,7 +284,8 @@ void os_mutex_deinit(os_mutex *mutex)
 
 void os_rank_enter(enum os_lock_rank rank, bool blocking)
 {
-    os_sim_enter();
+    // Switch points around latches let another thread run between a latch word and the code it guards.
+    os_sim_step(OS_SIM_KIND_UNCOUNTED, rank, true);
     struct os_sim_thread *self = os_sim_current();
     CN_ASSERT(rank >= OS_RANK_KEY_GUARD && rank <= OS_RANK_SPACE_MAP_LATCH);
     // Several tree latches (parent and child) or key guards are held at once, so only a higher latch is wrong.
@@ -293,7 +297,7 @@ void os_rank_enter(enum os_lock_rank rank, bool blocking)
 
 void os_rank_leave(enum os_lock_rank rank)
 {
-    os_sim_enter();
+    os_sim_step(OS_SIM_KIND_UNCOUNTED, rank, true);
     struct os_sim_thread *self = os_sim_current();
     CN_ASSERT(rank >= OS_RANK_KEY_GUARD && rank <= OS_RANK_SPACE_MAP_LATCH && self->latch_count[rank] > 0);
     if (--self->latch_count[rank] == 0) self->held_latches &= ~(1u << rank);
