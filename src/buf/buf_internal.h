@@ -4,7 +4,8 @@
 
 #include "buf.h"
 
-/* Frame state word: residency in bits 0-1, then the DIRTY and IO flags and the CLOCK hint. */
+/* Frame state word: residency in bits 0-1, then the DIRTY and IO flags, the CLOCK hint, CHECKED once a fix compared the
+ * page's type and tree, and LOST on a temp page whose write failed: its bytes are gone until the page is dropped. */
 enum : uint32_t {
     BUF_FREE = 0,
     BUF_READING = 1,
@@ -14,6 +15,8 @@ enum : uint32_t {
     BUF_DIRTY = 1u << 2,
     BUF_IO = 1u << 3,
     BUF_REF = 1u << 4,
+    BUF_CHECKED = 1u << 5,
+    BUF_LOST = 1u << 6,
 };
 
 enum : uint32_t {
@@ -31,6 +34,16 @@ enum : uint32_t {
 
 enum : uint32_t { BUF_FILE_NONE, BUF_FILE_DB, BUF_FILE_TEMP };
 
+/* Free lists: the cache's, then the frames set aside for commit and checkpoint (01-memory.md). */
+enum : uint32_t {
+    BUF_LIST_CACHE,
+    BUF_LIST_COMMIT,
+    BUF_LIST_CKPT,
+    BUF_LISTS,
+    BUF_RESERVE_COMMIT = 8,
+    BUF_RESERVE_CKPT = 24
+};
+
 /* Links between frames hold index + 1, so 0 ends a chain. Key fields are atomic because scanners read them before
  * they know the frame is linked; they change only while the frame is linked nowhere. data, type, tree and error are
  * read only by holders of a pin taken on a linked frame. */
@@ -46,9 +59,10 @@ struct buf_frame {
     uint32_t hash_next; /* under the stripe lock while linked; the free list's next under the clock lock while free */
     uint32_t free_prev; /* under the clock lock */
     uint32_t tree;
-    cn_status error; /* why the read failed, set before the frame turns DOOMED */
-    uint8_t type;    /* 0 while a prefetch does not know it yet */
-    bool listed;     /* on the free list; under the clock lock */
+    _Atomic cn_status error; /* why the read or temp write failed, set before the frame turns DOOMED */
+    uint8_t type;            /* 0 while a prefetch does not know it yet */
+    bool listed;             /* on a free list; under the clock lock */
+    uint8_t list;            /* the free list it returns to, fixed at init */
 };
 static_assert(sizeof(struct buf_frame) == 64);
 
@@ -71,6 +85,7 @@ struct buf_worker {
     alignas(64) _Atomic uint64_t hits;
     _Atomic uint64_t misses;
     _Atomic uint32_t pins;
+    _Atomic uint32_t reserve; /* the free list this worker's task may fall back to */
 };
 
 struct buf_pool {
@@ -89,13 +104,14 @@ struct buf_pool {
     os_mutex clock_lock; /* hand, free list, groups and the slot table's binding */
     os_mutex clean_lock; /* the cleaning batch, its copies and clean_hand */
     uint32_t hand;
-    uint32_t free_head;
+    uint32_t free_heads[BUF_LISTS];
     uint32_t group_free_head; /* index + 1 of a detached group's first frame, linked through hash_next */
     uint32_t clean_hand;
     _Atomic uint32_t shrink_hand;
     _Atomic uint32_t frames_used;     /* groups ever attached, in frames; scanners stop here */
     _Atomic uint32_t frames_attached; /* frames of the groups attached now */
-    _Atomic uint32_t free_count;
+    _Atomic uint32_t free_count;      /* on the cache's free list */
+    _Atomic uint32_t frames_writing;
     _Atomic uint64_t pages_read;
     _Atomic uint64_t pages_written;
     _Atomic uint64_t evictions;
@@ -149,9 +165,10 @@ void buf_drop(buf_pool *pool, uint32_t bucket, buf_frame *frame);
 bool buf_evict_grabbed(buf_pool *pool, uint32_t bucket, buf_frame *frame);
 /* Returns a frame linked nowhere, pinned once by the caller, to the free list. */
 void buf_frame_free(buf_pool *pool, buf_frame *frame);
-/* A frame linked nowhere and pinned once by the caller: from the free list, a new cache slab or eviction; with
- * may_clean, after a cleaning batch. CN_ERR_NO_FRAME, or CN_ERR_IO_HALTED when only unwritable dirty frames block. */
-[[nodiscard]] cn_status buf_frame_take(buf_pool *pool, bool may_clean, buf_frame **out);
+/* A frame linked nowhere and pinned once by the caller: from the free list, a new cache slab, eviction or the reserve
+ * list (BUF_LIST_CACHE for none); with may_clean, after cleaning batches until the hand passed every frame. Else
+ * CN_ERR_NO_FRAME, or CN_ERR_IO_HALTED when only unwritable dirty frames block. */
+[[nodiscard]] cn_status buf_frame_take(buf_pool *pool, bool may_clean, uint32_t reserve, buf_frame **out);
 /* Replaces the residency bits, keeping the flags; release. */
 void buf_settle(buf_frame *frame, uint32_t residency);
 
@@ -164,7 +181,8 @@ void buf_slot_free(buf_pool *pool, uint8_t file);
 void buf_read_done(os_io *req);
 /* Submits n requests; a refused batch runs each completion with the error, as a failed transfer would. */
 void buf_submit(struct buf_request **reqs, uint32_t n);
-/* Holding no latch: one cleaning batch, then a wait until no cleaning write is in flight. */
-void buf_clean_and_wait(buf_pool *pool);
+/* Holding no latch: one cleaning batch, then a wait until no cleaning write is in flight. Returns the frames the batch
+ * examined, all of them when none is dirty. */
+uint32_t buf_clean_and_wait(buf_pool *pool);
 
 #endif

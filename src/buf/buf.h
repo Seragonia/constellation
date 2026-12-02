@@ -32,7 +32,8 @@ struct buf_stats {
     uint64_t frames_dirty;
 };
 
-/* Host thread. Tables come from MEM_ACC_FIXED, frames from MEM_ACC_CACHE, stable copies from MEM_ACC_RES_CLEAN.
+/* Host thread. Tables come from MEM_ACC_FIXED, frames from MEM_ACC_CACHE, stable copies from MEM_ACC_RES_CLEAN, and
+ * the frames set aside for commit and checkpoint from one slab of MEM_ACC_RES_COMMIT and two of MEM_ACC_RES_CKPT.
  * CN_ERR_ARGUMENT for a page size other than FMT_PAGE_SIZE or a worker count outside 1 to 256. */
 [[nodiscard]] cn_status buf_pool_init(mem_runtime *runtime, const struct buf_config *config, buf_pool **out);
 /* Host thread, after every file was discarded. */
@@ -47,7 +48,7 @@ void buf_pool_deinit(buf_pool *pool);
  * errors of os_io, CN_ERR_CORRUPT_PAGE, CN_ERR_NO_FRAME, CN_ERR_IO_HALTED. */
 [[nodiscard]] cn_status buf_fix(buf_pool *pool, uint8_t file, fmt_pref expect, uint8_t expect_type,
                                 uint32_t expect_tree, enum buf_mode mode, buf_frame **out);
-/* Never waits: false when the page is missing or still being read. */
+/* Never waits: false when the page is missing, still being read, or read ahead and not yet checked by a buf_fix. */
 bool buf_try_fix_resident(buf_pool *pool, uint8_t file, fmt_pref expect, enum buf_mode mode, buf_frame **out);
 /* mode is what the caller holds now: the mode it fixed with, or the one buf_latch added. */
 void buf_unfix(buf_pool *pool, buf_frame *frame, enum buf_mode mode);
@@ -57,12 +58,14 @@ void buf_latch(buf_pool *pool, buf_frame *frame, enum buf_mode mode);
 uint8_t *buf_data(buf_frame *frame);
 
 /* Zeroed frame in the file's epoch, exclusive, dirty, header prefilled. The caller may hold latches: then a frame
- * that cleaning or a read in flight would free gives CN_ERR_NO_FRAME. Errors as buf_fix, or the write error that
- * halted the file. */
+ * that cleaning or a read in flight would free gives CN_ERR_NO_FRAME. Errors as buf_fix. */
 [[nodiscard]] cn_status buf_new(buf_pool *pool, uint8_t file, uint64_t page_id, uint8_t type, uint32_t tree,
                                 buf_frame **out);
 /* Copy of old under new_page_id, exclusive, dirty; old stays fixed and unchanged, the caller frees its id in sm. */
 [[nodiscard]] cn_status buf_cow(buf_pool *pool, buf_frame *old, uint64_t new_page_id, buf_frame **out);
+/* Until the calling task passes MEM_ACC_CACHE, before its turn ends: its buf_fix, buf_new and buf_cow take one of the
+ * 8 frames set aside for MEM_ACC_RES_COMMIT or the 24 for MEM_ACC_RES_CKPT when the cache has none. */
+void buf_reserve_use(buf_pool *pool, mem_account account);
 /* write_gen is below the epoch of the frame's file slot. */
 bool buf_needs_cow(buf_pool *pool, buf_frame *frame);
 /* Caller holds the exclusive latch; traps when the frame needs a copy. */

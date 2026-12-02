@@ -49,7 +49,6 @@ static void buf_expect(buf_frame *frame, uint8_t file, uint64_t page_id, fmt_pre
     atomic_store_explicit(&frame->write_gen, expect.write_gen, memory_order_relaxed);
     frame->type = type;
     frame->tree = tree;
-    frame->error = CN_OK;
     buf_settle(frame, BUF_READING);
 }
 
@@ -95,11 +94,11 @@ cn_status buf_fix(buf_pool *pool, uint8_t file, fmt_pref expect, uint8_t expect_
         frame = buf_lookup(pool, bucket, file, expect.page_id);
         if (frame != nullptr) {
             uint32_t state = atomic_load_explicit(&frame->state, memory_order_acquire);
-            if (buf_residency(state) == BUF_DOOMED && atomic_load_explicit(&frame->pins, memory_order_relaxed) != 0) {
-                // Callers of a read that just failed still hold it; a newcomer gets the same answer.
-                status = frame->error;
+            if ((state & BUF_LOST) != 0) {
+                status = atomic_load_explicit(&frame->error, memory_order_relaxed);
                 frame = nullptr;
             } else {
+                // A failed read is tried again; whoever still waits on it then waits for this read.
                 atomic_fetch_add_explicit(&frame->pins, 1, memory_order_acq_rel);
                 must_read = buf_residency(state) == BUF_DOOMED;
                 if (must_read) buf_expect(frame, file, expect.page_id, expect, expect_type, expect_tree);
@@ -115,7 +114,7 @@ cn_status buf_fix(buf_pool *pool, uint8_t file, fmt_pref expect, uint8_t expect_
             break;
         }
         os_mutex_unlock(stripe);
-        CN_TRY(buf_frame_take(pool, true, &spare));
+        CN_TRY(buf_frame_take(pool, true, atomic_load_explicit(&worker->reserve, memory_order_relaxed), &spare));
     }
     os_mutex_unlock(stripe);
     if (spare != nullptr) buf_frame_free(pool, spare);
@@ -127,17 +126,20 @@ cn_status buf_fix(buf_pool *pool, uint8_t file, fmt_pref expect, uint8_t expect_
         buf_read_prepare(pool, &req, frame);
         buf_submit(&batch, 1);
         sch_wait_io(pool->sch, &req.io);
-    } else if (buf_residency(atomic_load_explicit(&frame->state, memory_order_acquire)) == BUF_READING) {
-        sch_wait_frame(pool->sch, &frame->state, BUF_RESIDENCY, BUF_READING);
     }
-    uint32_t state = atomic_load_explicit(&frame->state, memory_order_acquire);
-    status = buf_residency(state) == BUF_DOOMED ? frame->error : CN_OK;
+    uint32_t state = 0;
+    do {
+        sch_wait_frame(pool->sch, &frame->state, BUF_RESIDENCY, BUF_READING);
+        state = atomic_load_explicit(&frame->state, memory_order_acquire);
+    } while (buf_residency(state) == BUF_READING);
+    status = buf_residency(state) == BUF_DOOMED ? atomic_load_explicit(&frame->error, memory_order_relaxed) : CN_OK;
     if (status == CN_OK && !buf_matches(pool, frame, expect.write_gen, expect_type, expect_tree))
         status = CN_ERR_CORRUPT_PAGE;
     if (status != CN_OK) {
         buf_unpin(frame);
         return status;
     }
+    if ((state & BUF_CHECKED) == 0) atomic_fetch_or_explicit(&frame->state, BUF_CHECKED, memory_order_relaxed);
     if (must_read) {
         buf_count(&worker->misses);
     } else {
@@ -161,8 +163,9 @@ bool buf_try_fix_resident(buf_pool *pool, uint8_t file, fmt_pref expect, enum bu
     os_mutex *stripe = buf_stripe(pool, bucket);
     os_mutex_lock(stripe);
     buf_frame *frame = buf_lookup(pool, bucket, file, expect.page_id);
-    bool valid =
-        frame != nullptr && buf_residency(atomic_load_explicit(&frame->state, memory_order_acquire)) == BUF_VALID;
+    uint32_t state = frame != nullptr ? atomic_load_explicit(&frame->state, memory_order_acquire) : 0;
+    // A read-ahead page is handed out only once a fix compared its type and tree.
+    bool valid = buf_residency(state) == BUF_VALID && (state & BUF_CHECKED) != 0;
     if (valid) atomic_fetch_add_explicit(&frame->pins, 1, memory_order_acq_rel);
     os_mutex_unlock(stripe);
     if (!valid) return false;
@@ -229,7 +232,8 @@ static cn_status buf_create(buf_pool *pool, uint8_t file, uint64_t page_id, uint
         if (stale == nullptr && frame != nullptr) break;
         if (stale == nullptr) {
             os_mutex_unlock(stripe);
-            CN_TRY(buf_frame_take(pool, may_wait, &frame));
+            CN_TRY(
+                buf_frame_take(pool, may_wait, atomic_load_explicit(&worker->reserve, memory_order_relaxed), &frame));
             continue;
         }
         atomic_fetch_add_explicit(&stale->pins, 1, memory_order_acq_rel);
@@ -256,8 +260,7 @@ static cn_status buf_create(buf_pool *pool, uint8_t file, uint64_t page_id, uint
                           memory_order_relaxed);
     frame->type = type;
     frame->tree = tree;
-    frame->error = CN_OK;
-    atomic_store_explicit(&frame->state, BUF_VALID | BUF_DIRTY, memory_order_relaxed);
+    atomic_store_explicit(&frame->state, BUF_VALID | BUF_DIRTY | BUF_CHECKED, memory_order_relaxed);
     // Nobody latches a frame linked nowhere, so the latch is free even with the stripe held.
     bool latched = sch_latch_try_excl(&frame->latch, buf_rank(frame));
     CN_ASSERT(latched);
@@ -305,6 +308,15 @@ cn_status buf_cow(buf_pool *pool, buf_frame *old, uint64_t new_page_id, buf_fram
     return CN_OK;
 }
 
+void buf_reserve_use(buf_pool *pool, mem_account account)
+{
+    CN_ASSERT(account == MEM_ACC_CACHE || account == MEM_ACC_RES_COMMIT || account == MEM_ACC_RES_CKPT);
+    uint32_t list = account == MEM_ACC_RES_COMMIT ? BUF_LIST_COMMIT
+                    : account == MEM_ACC_RES_CKPT ? BUF_LIST_CKPT
+                                                  : BUF_LIST_CACHE;
+    atomic_store_explicit(&buf_worker(pool)->reserve, list, memory_order_relaxed);
+}
+
 bool buf_needs_cow(buf_pool *pool, buf_frame *frame)
 {
     uint8_t file = (uint8_t)atomic_load_explicit(&frame->file, memory_order_relaxed);
@@ -319,14 +331,19 @@ void buf_mark_dirty(buf_pool *pool, buf_frame *frame)
     if ((before & BUF_DIRTY) == 0) atomic_fetch_add_explicit(&pool->frames_dirty, 1, memory_order_relaxed);
 }
 
-/* Read-ahead stops once free and clean frames fall below the floor of the cache it has filled. */
-static bool buf_read_ahead_paused(const buf_pool *pool)
+/* Reads read-ahead may start before free and clean unreferenced frames fall below the floor of the cache it has
+ * filled. A frame both pinned and dirty counts twice, so the estimate errs toward pausing. */
+static uint64_t buf_read_ahead_room(const buf_pool *pool)
 {
+    if (atomic_load_explicit(&pool->frames_attached, memory_order_relaxed) < pool->floor_frames) return UINT64_MAX;
+    uint64_t busy = atomic_load_explicit(&pool->frames_dirty, memory_order_relaxed) +
+                    atomic_load_explicit(&pool->frames_writing, memory_order_relaxed);
+    for (uint32_t i = 0; i < pool->n_workers; i++)
+        busy += atomic_load_explicit(&pool->workers[i].pins, memory_order_relaxed);
     uint64_t resident = atomic_load_explicit(&pool->frames_resident, memory_order_relaxed);
-    uint64_t dirty = atomic_load_explicit(&pool->frames_dirty, memory_order_relaxed);
-    uint64_t clean = resident > dirty ? resident - dirty : 0;
-    return atomic_load_explicit(&pool->frames_attached, memory_order_relaxed) >= pool->floor_frames &&
-           atomic_load_explicit(&pool->free_count, memory_order_relaxed) + clean < pool->floor_frames;
+    uint64_t spare =
+        atomic_load_explicit(&pool->free_count, memory_order_relaxed) + (resident > busy ? resident - busy : 0);
+    return spare > pool->floor_frames ? spare - pool->floor_frames : 0;
 }
 
 static struct buf_request *buf_request_claim(buf_pool *pool)
@@ -346,7 +363,8 @@ void buf_prefetch(buf_pool *pool, uint8_t file, const fmt_pref *prefs, uint32_t 
     (void)buf_slot_of(pool, file);
     struct buf_request *batch[BUF_PREFETCH_MAX];
     uint32_t count = 0;
-    for (uint32_t i = 0; i < n && !buf_read_ahead_paused(pool); i++) {
+    uint64_t room = buf_read_ahead_room(pool);
+    for (uint32_t i = 0; i < n && count < room; i++) {
         uint64_t offset = 0;
         if (!buf_offset(prefs[i].page_id, &offset)) continue;
         uint32_t bucket = buf_bucket(pool, file, prefs[i].page_id);
@@ -357,7 +375,7 @@ void buf_prefetch(buf_pool *pool, uint8_t file, const fmt_pref *prefs, uint32_t 
         if (resident) continue;
         struct buf_request *req = buf_request_claim(pool);
         buf_frame *frame = nullptr;
-        if (req == nullptr || buf_frame_take(pool, false, &frame) != CN_OK) {
+        if (req == nullptr || buf_frame_take(pool, false, BUF_LIST_CACHE, &frame) != CN_OK) {
             if (req != nullptr) atomic_store_explicit(&req->io.done, 1, memory_order_release);
             break;
         }

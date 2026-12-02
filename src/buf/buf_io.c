@@ -31,29 +31,39 @@ void buf_read_done(os_io *req)
     buf_frame *frame = buf_request_of(req)->frame;
     buf_pool *pool = req->owner;
     cn_status status = req->status == CN_OK ? buf_verify(pool, frame) : req->status;
-    if (status == CN_OK) atomic_fetch_add_explicit(&pool->pages_read, 1, memory_order_relaxed);
-    frame->error = status;
+    if (status == CN_OK)
+        atomic_fetch_add_explicit(&pool->pages_read, 1, memory_order_relaxed);
+    else
+        atomic_store_explicit(&frame->error, status, memory_order_relaxed);
     buf_settle(frame, status == CN_OK ? BUF_VALID : BUF_DOOMED);
 }
 
-/* A failed write leaves the page dirty for as long as the process lives and stops the file's writes. IO is cleared
- * last: after it the frame may be evicted. */
+/* A failed database write leaves the page dirty for as long as the process lives and stops the file's writes. A failed
+ * temp write loses the page unless it changed since the copy: its next fix gets the error, and the file goes on. IO is
+ * cleared last: after it the frame may be evicted. */
 static void buf_write_done(os_io *req)
 {
     buf_frame *frame = buf_request_of(req)->frame;
     buf_pool *pool = req->owner;
     cn_status status = req->status;
+    struct buf_slot *slot = &pool->slots[atomic_load_explicit(&frame->file, memory_order_relaxed)];
     if (status == CN_OK) {
         atomic_fetch_add_explicit(&pool->pages_written, 1, memory_order_relaxed);
+    } else if (atomic_load_explicit(&slot->kind, memory_order_relaxed) == BUF_FILE_TEMP) {
+        atomic_store_explicit(&frame->error, status, memory_order_relaxed);
+        uint32_t state = atomic_load_explicit(&frame->state, memory_order_relaxed);
+        while ((state & BUF_DIRTY) == 0 && !atomic_compare_exchange_weak_explicit(
+                                               &frame->state, &state, (state & ~BUF_RESIDENCY) | BUF_DOOMED | BUF_LOST,
+                                               memory_order_release, memory_order_relaxed)) {
+        }
     } else {
-        atomic_fetch_or_explicit(&frame->state, BUF_DIRTY, memory_order_relaxed);
-        atomic_fetch_add_explicit(&pool->frames_dirty, 1, memory_order_relaxed);
-        struct buf_slot *slot = &pool->slots[atomic_load_explicit(&frame->file, memory_order_relaxed)];
-        bool temp = atomic_load_explicit(&slot->kind, memory_order_relaxed) == BUF_FILE_TEMP;
+        uint32_t before = atomic_fetch_or_explicit(&frame->state, BUF_DIRTY, memory_order_relaxed);
+        if ((before & BUF_DIRTY) == 0) atomic_fetch_add_explicit(&pool->frames_dirty, 1, memory_order_relaxed);
         cn_status none = CN_OK;
-        atomic_compare_exchange_strong_explicit(&slot->halted, &none, temp ? status : CN_ERR_IO_HALTED,
-                                                memory_order_release, memory_order_relaxed);
+        atomic_compare_exchange_strong_explicit(&slot->halted, &none, CN_ERR_IO_HALTED, memory_order_release,
+                                                memory_order_relaxed);
     }
+    atomic_fetch_sub_explicit(&pool->frames_writing, 1, memory_order_relaxed);
     atomic_fetch_and_explicit(&frame->state, ~BUF_IO, memory_order_release);
 }
 
@@ -96,6 +106,7 @@ static bool buf_claim(buf_pool *pool, buf_frame *frame)
     } while (!atomic_compare_exchange_weak_explicit(&frame->state, &state, (state & ~BUF_DIRTY) | BUF_IO,
                                                     memory_order_acq_rel, memory_order_relaxed));
     atomic_fetch_sub_explicit(&pool->frames_dirty, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&pool->frames_writing, 1, memory_order_relaxed);
     return true;
 }
 
@@ -121,33 +132,52 @@ static bool buf_page_before(const buf_frame *left, const buf_frame *right)
                                          atomic_load_explicit(&right->page_id, memory_order_relaxed);
 }
 
-/* Up to limit dirty frames from the cleaning hand on, pinned and in page order. Caller holds the clean lock. */
-static uint32_t buf_clean_pick(buf_pool *pool, buf_frame **picked, uint32_t limit)
+/* Copies the page into request slot `slot` under a shared latch tried, never waited for, stamps the copy's checksum and
+ * claims the frame; false, changing nothing, when the latch is busy or the frame is no longer dirty. */
+static bool buf_clean_copy(buf_pool *pool, buf_frame *frame, uint32_t slot)
+{
+    enum os_lock_rank rank = buf_rank(frame);
+    if (!sch_latch_try_shared(&frame->latch, rank)) return false;
+    uint8_t *copy = pool->copies + (size_t)slot * FMT_PAGE_SIZE;
+    memcpy(copy, frame->data, FMT_PAGE_SIZE);
+    fmt_page_seal(copy, FMT_PAGE_SIZE, pool->slots[atomic_load_explicit(&frame->file, memory_order_relaxed)].seed);
+    bool claimed = buf_claim(pool, frame);
+    sch_latch_release_shared(&frame->latch, rank);
+    if (claimed) buf_write_prepare(pool, &pool->clean_reqs[slot], frame, copy);
+    return claimed;
+}
+
+/* Claims up to limit dirty frames from the cleaning hand on; a frame it cannot claim does not count. Returns the
+ * frames examined, all of them when none is dirty. Caller holds the clean lock. */
+static uint32_t buf_clean_pick(buf_pool *pool, struct buf_request **batch, uint32_t limit, uint32_t *count)
 {
     uint32_t used = atomic_load_explicit(&pool->frames_used, memory_order_acquire);
-    if (limit == 0 || used == 0 || atomic_load_explicit(&pool->frames_dirty, memory_order_relaxed) == 0) return 0;
-    uint32_t start = pool->clean_hand % used, visited = 0, n = 0;
-    for (; visited < used && n < limit; visited++) {
+    *count = 0;
+    if (limit == 0 || used == 0 || atomic_load_explicit(&pool->frames_dirty, memory_order_relaxed) == 0) return used;
+    uint32_t start = pool->clean_hand % used, visited = 0;
+    for (; visited < used && *count < limit; visited++) {
         buf_frame *frame = buf_frame_at(pool, (start + visited) % used);
         uint32_t state = atomic_load_explicit(&frame->state, memory_order_acquire);
         uint32_t file = atomic_load_explicit(&frame->file, memory_order_relaxed);
-        if (buf_residency(state) != BUF_VALID || (state & (BUF_DIRTY | BUF_IO)) != BUF_DIRTY ||
-            atomic_load_explicit(&pool->slots[file].halted, memory_order_relaxed) != CN_OK)
-            continue;
         uint32_t bucket = 0;
-        if (!buf_grab(pool, frame, &bucket)) continue;
+        if (buf_residency(state) != BUF_VALID || (state & (BUF_DIRTY | BUF_IO)) != BUF_DIRTY ||
+            atomic_load_explicit(&pool->slots[file].halted, memory_order_relaxed) != CN_OK ||
+            !buf_grab(pool, frame, &bucket))
+            continue;
         os_mutex_unlock(buf_stripe(pool, bucket));
-        uint32_t slot = n++;
-        for (; slot > 0 && buf_page_before(frame, picked[slot - 1]); slot--) picked[slot] = picked[slot - 1];
-        picked[slot] = frame;
+        if (buf_clean_copy(pool, frame, *count)) {
+            batch[*count] = &pool->clean_reqs[*count];
+            (*count)++;
+        }
+        buf_unpin(frame);
     }
     pool->clean_hand = (start + visited) % used;
-    return n;
+    return visited;
 }
 
-/* Copies each picked page under a shared latch tried, never waited for, stamps the copy's checksum, claims the frame
- * and submits the writes from the copies. No pin or latch outlives the call. */
-static void buf_clean_batch(buf_pool *pool, uint32_t max_pages)
+/* One batch, submitted in page order from the copies. No pin or latch outlives the call. Returns what the pick
+ * examined. */
+static uint32_t buf_clean_batch(buf_pool *pool, uint32_t max_pages)
 {
     CN_ASSERT(os_rank_held() == 0);
     // The copies are reused only once the previous batch's writes are done.
@@ -157,43 +187,32 @@ static void buf_clean_batch(buf_pool *pool, uint32_t max_pages)
         if (buf_requests_idle(pool->clean_reqs, BUF_BATCH)) break;
         os_mutex_unlock(&pool->clean_lock);
     }
-    buf_frame *picked[BUF_BATCH];
-    uint32_t n = buf_clean_pick(pool, picked, max_pages < BUF_BATCH ? max_pages : BUF_BATCH);
     struct buf_request *batch[BUF_BATCH];
     uint32_t count = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        buf_frame *frame = picked[i];
-        enum os_lock_rank rank = buf_rank(frame);
-        if (sch_latch_try_shared(&frame->latch, rank)) {
-            uint8_t *copy = pool->copies + (size_t)count * FMT_PAGE_SIZE;
-            memcpy(copy, frame->data, FMT_PAGE_SIZE);
-            fmt_page_seal(copy, FMT_PAGE_SIZE,
-                          pool->slots[atomic_load_explicit(&frame->file, memory_order_relaxed)].seed);
-            bool claimed = buf_claim(pool, frame);
-            sch_latch_release_shared(&frame->latch, rank);
-            if (claimed) {
-                buf_write_prepare(pool, &pool->clean_reqs[count], frame, copy);
-                batch[count] = &pool->clean_reqs[count];
-                count++;
-            }
-        }
-        buf_unpin(frame);
+    uint32_t examined = buf_clean_pick(pool, batch, max_pages < BUF_BATCH ? max_pages : BUF_BATCH, &count);
+    for (uint32_t i = 1; i < count; i++) {
+        struct buf_request *req = batch[i];
+        uint32_t slot = i;
+        for (; slot > 0 && buf_page_before(req->frame, batch[slot - 1]->frame); slot--) batch[slot] = batch[slot - 1];
+        batch[slot] = req;
     }
     buf_submit(batch, count);
     os_mutex_unlock(&pool->clean_lock);
+    return examined;
 }
 
 cn_status buf_clean_step(buf_pool *pool, uint32_t max_pages)
 {
-    buf_clean_batch(pool, max_pages);
+    (void)buf_clean_batch(pool, max_pages);
     buf_shrink(pool);
     return CN_OK;
 }
 
-void buf_clean_and_wait(buf_pool *pool)
+uint32_t buf_clean_and_wait(buf_pool *pool)
 {
-    buf_clean_batch(pool, BUF_BATCH);
+    uint32_t examined = buf_clean_batch(pool, BUF_BATCH);
     buf_requests_wait(pool, pool->clean_reqs, BUF_BATCH);
+    return examined;
 }
 
 static bool buf_flush_wants(const buf_frame *frame, uint8_t file, uint64_t max_gen)
@@ -216,12 +235,20 @@ static bool buf_flush_claim(buf_pool *pool, const struct buf_slot *slot, buf_fra
     return claimed;
 }
 
-static void buf_flush_batch(buf_pool *pool, struct buf_request *reqs, uint32_t n)
+/* A batch claimed before the file halted fails as its writes would have, without reaching the file. */
+static void buf_flush_batch(buf_pool *pool, const struct buf_slot *slot, struct buf_request *reqs, uint32_t n)
 {
     struct buf_request *batch[BUF_BATCH];
     for (uint32_t i = 0; i < n; i++) batch[i] = &reqs[i];
-    buf_submit(batch, n);
-    buf_requests_wait(pool, reqs, n);
+    if (atomic_load_explicit(&slot->halted, memory_order_acquire) == CN_OK) {
+        buf_submit(batch, n);
+        buf_requests_wait(pool, reqs, n);
+        return;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        reqs[i].io.status = CN_ERR_IO_HALTED;
+        reqs[i].io.complete(&reqs[i].io);
+    }
 }
 
 cn_status buf_flush_gen(buf_pool *pool, uint8_t file, uint64_t max_gen)
@@ -250,11 +277,11 @@ cn_status buf_flush_gen(buf_pool *pool, uint8_t file, uint64_t max_gen)
             }
             buf_unpin(frame);
             if (count == BUF_BATCH) {
-                buf_flush_batch(pool, reqs, count);
+                buf_flush_batch(pool, slot, reqs, count);
                 count = 0;
             }
         }
-        buf_flush_batch(pool, reqs, count);
+        buf_flush_batch(pool, slot, reqs, count);
     }
     return atomic_load_explicit(&slot->halted, memory_order_acquire);
 }

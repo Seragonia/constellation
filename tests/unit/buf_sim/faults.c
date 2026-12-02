@@ -1,4 +1,5 @@
-/* Failed transfers on os_sim: reads that fail or come back damaged, and writes that fail and halt the file. */
+/* Failed transfers on os_sim: reads that fail or come back damaged, database writes that fail and halt the file, and
+ * temp writes that fail one page. */
 #include "buf_test.h"
 #include "os_sim.h"
 
@@ -46,6 +47,17 @@ static void read_fail_body(void *arg, uint32_t, int *failed)
     CN_CHECK(buf_test_fix(test, &run->db, 2, 0, BUF_SHARED, &frame) == CN_ERR_IO);
     CN_CHECK(buf_test_fix(test, &run->db, 2, 0, BUF_SHARED, &frame) == CN_OK);
     buf_unfix(test->pool, frame, BUF_SHARED);
+    // A scanner's pin on the failed frame does not keep its error: the next fix reads again.
+    CN_CHECK(buf_pages_detach(test->pool, run->db.slot, 1, 1));
+    fault_next(OS_SIM_CALL_READ, OS_SIM_FAIL);
+    CN_CHECK(buf_test_fix(test, &run->db, 1, 0, BUF_SHARED, &frame) == CN_ERR_IO);
+    buf_frame *doomed = buf_test_lookup(test->pool, run->db.slot, 1);
+    CN_CHECK(doomed != nullptr);
+    atomic_fetch_add_explicit(&doomed->pins, 1, memory_order_relaxed);
+    cn_status again = buf_test_fix(test, &run->db, 1, 0, BUF_SHARED, &frame);
+    atomic_fetch_sub_explicit(&doomed->pins, 1, memory_order_relaxed);
+    CN_CHECK(again == CN_OK && frame == doomed);
+    if (again == CN_OK) buf_unfix(test->pool, frame, BUF_SHARED);
     // A refused submission fails the read the same way.
     fault_next(OS_SIM_CALL_PORT, OS_SIM_FAIL);
     CN_CHECK(buf_test_fix(test, &run->db, 3, 0, BUF_SHARED, &frame) == CN_ERR_IO);
@@ -73,6 +85,10 @@ static void write_fail_body(void *arg, uint32_t, int *failed)
     buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
     fault_next(OS_SIM_CALL_WRITE, OS_SIM_FAIL);
     CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK);
+    // The page changes again while its failing write is in flight: it counts as one dirty page.
+    CN_CHECK(buf_test_fix(test, &run->db, 5, 1, BUF_EXCLUSIVE, &frame) == CN_OK);
+    buf_mark_dirty(test->pool, frame);
+    buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
     CN_CHECK(buf_clean_step(test->pool, 0) == CN_OK);
     // The page stays dirty and resident for as long as the pool lives; the file takes no new write.
     struct buf_stats stats = buf_test_stats(test);
@@ -88,18 +104,34 @@ static void write_fail_body(void *arg, uint32_t, int *failed)
     CN_CHECK(buf_data(frame)[BUF_TEST_FILL_AT] == 5);
     buf_unfix(test->pool, frame, BUF_SHARED);
 
-    // A temp file's failed write gives its own status to the file's later writes; other files go on.
+    // A temp file's failed write loses that page to its next fix; the file keeps taking and writing pages, and the
+    // statement that discards the page can use its id again.
     CN_CHECK(buf_test_new(test, &run->temp, 1, 1, &frame) == CN_OK);
     buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
     os_sim_fail_nth(OS_SIM_CALL_WRITE, os_sim_calls(OS_SIM_CALL_WRITE) + 1, OS_SIM_FAIL, CN_ERR_DISK_FULL, false);
     CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK && buf_clean_step(test->pool, 0) == CN_OK);
-    CN_CHECK(buf_test_new(test, &run->temp, 2, 2, &frame) == CN_ERR_DISK_FULL);
+    CN_CHECK(buf_test_fix(test, &run->temp, 1, 0, BUF_SHARED, &frame) == CN_ERR_DISK_FULL && frame == nullptr);
+    CN_CHECK(!buf_test_evicts(test->pool, run->temp.slot, 1));
+    CN_CHECK(buf_test_new(test, &run->temp, 2, 2, &frame) == CN_OK);
+    buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
+    CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK && buf_clean_step(test->pool, 0) == CN_OK);
+    CN_CHECK(buf_test_disk_fill(test, &run->temp, 2) == 2);
+    CN_CHECK(buf_pages_detach(test->pool, run->temp.slot, 1, 1));
+    CN_CHECK(buf_test_new(test, &run->temp, 1, 3, &frame) == CN_OK);
+    buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
+    CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK && buf_clean_step(test->pool, 0) == CN_OK);
+    CN_CHECK(buf_test_disk_fill(test, &run->temp, 1) == 3);
 
-    // A short write is a failed one.
+    // A short write is a failed one; when it fails while buf_flush_gen waits for it, the flush writes nothing more.
+    buf_epoch_set(test->pool, run->other.slot, 1);
     CN_CHECK(buf_test_new(test, &run->other, 1, 1, &frame) == CN_OK);
     buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
     fault_next(OS_SIM_CALL_WRITE, OS_SIM_SHORT);
-    CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK && buf_clean_step(test->pool, 0) == CN_OK);
+    CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK);
+    buf_epoch_advance(test->pool, run->other.slot);
+    writes = os_sim_calls(OS_SIM_CALL_WRITE);
+    CN_CHECK(buf_flush_gen(test->pool, run->other.slot, 1) == CN_ERR_IO_HALTED);
+    CN_CHECK(os_sim_calls(OS_SIM_CALL_WRITE) == writes && buf_test_stats(test).frames_dirty == 2);
     CN_CHECK(buf_test_new(test, &run->other, 2, 2, &frame) == CN_ERR_IO_HALTED);
     buf_discard_file(test->pool, run->other.slot);
     buf_discard_file(test->pool, run->temp.slot);

@@ -179,13 +179,21 @@ static inline cn_status buf_test_new(struct buf_test *test, const struct buf_tes
     return CN_OK;
 }
 
-/* Whether eviction takes the page's frame now; an evicted frame goes back to the free list. */
-static inline bool buf_test_evicts(buf_pool *pool, uint8_t file, uint64_t page_id)
+/* The page's frame, or nullptr; the caller knows nothing else changes it meanwhile. */
+static inline buf_frame *buf_test_lookup(buf_pool *pool, uint8_t file, uint64_t page_id)
 {
     uint32_t bucket = buf_bucket(pool, file, page_id);
     os_mutex_lock(buf_stripe(pool, bucket));
     buf_frame *frame = buf_lookup(pool, bucket, file, page_id);
     os_mutex_unlock(buf_stripe(pool, bucket));
+    return frame;
+}
+
+/* Whether eviction takes the page's frame now; an evicted frame goes back to the free list. */
+static inline bool buf_test_evicts(buf_pool *pool, uint8_t file, uint64_t page_id)
+{
+    buf_frame *frame = buf_test_lookup(pool, file, page_id);
+    uint32_t bucket = 0;
     if (frame == nullptr || !buf_grab(pool, frame, &bucket) || !buf_evict_grabbed(pool, bucket, frame)) return false;
     buf_frame_free(pool, frame);
     return true;

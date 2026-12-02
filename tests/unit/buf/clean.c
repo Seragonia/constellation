@@ -153,24 +153,25 @@ CN_TEST(u_buf_claim_once)
     clean_close(&run);
 }
 
-/* Every frame in use is linked under its own key, and attached frames are either listed free or linked. */
+/* Every frame in use is linked under its own key, and attached cache frames are either listed free or linked. */
 static bool shrink_consistent(buf_pool *pool)
 {
-    uint32_t used = atomic_load_explicit(&pool->frames_used, memory_order_relaxed), linked = 0, listed = 0;
+    uint32_t used = atomic_load_explicit(&pool->frames_used, memory_order_relaxed), linked = 0, listed = 0, cache = 0;
     for (uint32_t i = 0; i < used; i++) {
         buf_frame *frame = buf_frame_at(pool, i);
         uint32_t state = atomic_load_explicit(&frame->state, memory_order_relaxed);
         if (frame->data == nullptr && (state != BUF_FREE || frame->listed)) return false;
-        listed += frame->listed;
+        if (frame->list == BUF_LIST_CACHE) listed += frame->listed;
         if (buf_residency(state) == BUF_FREE) continue;
         uint32_t file = atomic_load_explicit(&frame->file, memory_order_relaxed);
         uint64_t page_id = atomic_load_explicit(&frame->page_id, memory_order_relaxed);
         if (buf_lookup(pool, buf_bucket(pool, file, page_id), file, page_id) != frame) return false;
         linked++;
+        cache += frame->list == BUF_LIST_CACHE;
     }
     return listed == atomic_load_explicit(&pool->free_count, memory_order_relaxed) &&
            linked == atomic_load_explicit(&pool->frames_resident, memory_order_relaxed) &&
-           listed + linked == atomic_load_explicit(&pool->frames_attached, memory_order_relaxed);
+           listed + cache == atomic_load_explicit(&pool->frames_attached, memory_order_relaxed);
 }
 
 /* Fills the cache with clean pages until it stops growing. */
@@ -201,9 +202,11 @@ static void shrink_grow_body(void *arg, uint32_t, int *failed)
     struct mem_admission queue = {0};
     mem_account account = 0;
     const uint32_t wanted = 100;
-    // A pinned frame keeps the first group the release tries: the frames it took from that group go back.
+    // A pinned frame keeps the first cache group the release tries: the frames it took from that group go back.
     buf_frame *held = nullptr;
-    buf_frame *middle = buf_frame_at(pool, BUF_GROUP_FRAMES / 2);
+    uint32_t first = 0;
+    while (buf_frame_at(pool, first)->list != BUF_LIST_CACHE) first += BUF_GROUP_FRAMES;
+    buf_frame *middle = buf_frame_at(pool, first + BUF_GROUP_FRAMES / 2);
     CN_CHECK(buf_test_fix(test, &run->db, atomic_load_explicit(&middle->page_id, memory_order_relaxed), 0, BUF_PIN,
                           &held) == CN_OK);
     CN_CHECK(mem_admit(test->runtime, wanted, wanted, 0, &queue, &account) == CN_WAIT);

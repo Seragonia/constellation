@@ -1,5 +1,6 @@
-/* One worker on os_sim: metadata that depends on the arena alone, tasks sharing a page whose read pauses, read-ahead
- * the worker collects itself, and every order of a cleaner, its completion and a writer. */
+/* os_sim schedules: metadata that depends on the arena alone, tasks sharing a page whose read pauses, read-ahead the
+ * worker collects itself, frames for a task below its pin limit and from the reserves, and cleaners racing writers
+ * and each other. */
 #include "buf_test.h"
 #include "os_sim.h"
 
@@ -132,10 +133,26 @@ static void prefetch_n1_body(void *arg, uint32_t, int *failed)
     CN_CHECK(buf_test_fix(test, &run->db, 1, 1, BUF_SHARED, &frame) == CN_OK);
     CN_CHECK(buf_data(frame)[BUF_TEST_FILL_AT] == 1);
     buf_unfix(pool, frame, BUF_SHARED);
+    // A read-ahead page is handed out without a wait only once a fix compared its type and tree.
+    buf_frame *ahead = buf_test_lookup(pool, run->db.slot, 2);
+    CN_CHECK(ahead != nullptr);
+    sch_wait_frame(test->sch, &ahead->state, BUF_RESIDENCY, BUF_READING);
+    CN_CHECK(!buf_try_fix_resident(pool, run->db.slot, (fmt_pref){2, 1}, BUF_SHARED, &frame));
     CN_CHECK(buf_test_fix(test, &run->db, 2, 1, BUF_SHARED, &frame) == CN_OK);
+    buf_unfix(pool, frame, BUF_SHARED);
+    CN_CHECK(buf_try_fix_resident(pool, run->db.slot, (fmt_pref){2, 1}, BUF_SHARED, &frame));
     buf_unfix(pool, frame, BUF_SHARED);
     struct buf_stats stats = buf_test_stats(test);
     CN_CHECK(stats.pages_read == 2 && stats.misses == 0);
+    buf_test_page(test->scratch, 5, 1, FMT_PAGE_LOB_DATA, 99, 5, BUF_TEST_SEED);
+    CN_CHECK(buf_test_io(test, run->db.file, OS_IO_WRITE, 5, test->scratch) == CN_OK);
+    buf_prefetch(pool, run->db.slot, &(fmt_pref){5, 1}, 1);
+    ahead = buf_test_lookup(pool, run->db.slot, 5);
+    CN_CHECK(ahead != nullptr);
+    sch_wait_frame(test->sch, &ahead->state, BUF_RESIDENCY, BUF_READING);
+    CN_CHECK(!buf_try_fix_resident(pool, run->db.slot, (fmt_pref){5, 1}, BUF_SHARED, &frame));
+    CN_CHECK(buf_test_fix(test, &run->db, 5, 1, BUF_SHARED, &frame) == CN_ERR_CORRUPT_PAGE);
+    CN_CHECK(buf_pages_detach(pool, run->db.slot, 5, 1));
 
     // A cleaning write of page 1 is in flight when the turn fixes it to write: the change survives the completion.
     CN_CHECK(buf_test_fix(test, &run->db, 1, 1, BUF_EXCLUSIVE, &frame) == CN_OK);
@@ -160,9 +177,10 @@ static void prefetch_n1_body(void *arg, uint32_t, int *failed)
     CN_CHECK(buf_clean_step(pool, 0) == CN_OK);
     CN_CHECK(buf_test_disk_fill(test, &run->db, 200) == 200 && buf_test_disk_fill(test, &run->db, 201) == 201);
 
-    // Read-ahead pauses while free and clean frames are below the floor of 12 x N + 24, and resumes once cleaned.
+    // Read-ahead pauses while free and clean unpinned frames are below the floor of 12 x N + 24, and resumes once
+    // cleaned.
     uint32_t pages = 0;
-    for (uint64_t id = 100; atomic_load_explicit(&pool->free_count, memory_order_relaxed) != 0 || pages < 36; id++) {
+    for (uint64_t id = 100; atomic_load_explicit(&pool->free_count, memory_order_relaxed) != 0 || pages < 64; id++) {
         CN_CHECK(buf_test_new(test, &run->db, id, 1, &frame) == CN_OK);
         buf_unfix(pool, frame, BUF_EXCLUSIVE);
         pages++;
@@ -171,8 +189,37 @@ static void prefetch_n1_body(void *arg, uint32_t, int *failed)
     buf_prefetch(pool, run->db.slot, (const fmt_pref[]){{3, 1}}, 1);
     CN_CHECK(buf_test_stats(test).pages_read == read &&
              atomic_load_explicit(&pool->frames_resident, memory_order_relaxed) == pages + 4);
+    // Dropping dirty pages leaves free and clean frames 12 above the floor; 12 pinned pages take that margin.
+    for (uint64_t id = 300; id <= 312; id++) CN_CHECK(buf_test_put(test, &run->db, id, 1, (uint8_t)id) == CN_OK);
+    struct buf_stats now = buf_test_stats(test);
+    uint64_t spare =
+        atomic_load_explicit(&pool->free_count, memory_order_relaxed) + now.frames_resident - now.frames_dirty;
+    uint64_t drop = pool->floor_frames + BUF_PIN_MAX - spare;
+    CN_CHECK(spare < pool->floor_frames && drop <= pages && buf_pages_detach(pool, run->db.slot, 100, drop));
+    buf_frame *pinned[BUF_PIN_MAX];
+    for (uint32_t i = 0; i < BUF_PIN_MAX; i++)
+        CN_CHECK(buf_test_fix(test, &run->db, 300 + i, 1, BUF_PIN, &pinned[i]) == CN_OK);
+    uint64_t resident = atomic_load_explicit(&pool->frames_resident, memory_order_relaxed);
+    buf_prefetch(pool, run->db.slot, (const fmt_pref[]){{312, 1}}, 1);
+    CN_CHECK(atomic_load_explicit(&pool->frames_resident, memory_order_relaxed) == resident);
+    for (uint32_t i = 0; i < BUF_PIN_MAX; i++) buf_unfix(pool, pinned[i], BUF_PIN);
+    // A cleaning batch in flight takes 16 more: of 20 pages asked for, read-ahead starts the 12 the margin holds.
+    fmt_pref asked[20];
+    for (uint32_t i = 0; i < 20; i++) {
+        asked[i] = (fmt_pref){320 + i, 1};
+        CN_CHECK(buf_test_put(test, &run->db, 320 + i, 1, (uint8_t)i) == CN_OK);
+    }
+    CN_CHECK(buf_clean_step(pool, BUF_BATCH) == CN_OK);
+    resident = atomic_load_explicit(&pool->frames_resident, memory_order_relaxed);
+    buf_prefetch(pool, run->db.slot, asked, 20);
+    CN_CHECK(atomic_load_explicit(&pool->frames_resident, memory_order_relaxed) == resident + BUF_PIN_MAX);
+    for (uint64_t id = 320; id < 320 + BUF_PIN_MAX; id++) {
+        ahead = buf_test_lookup(pool, run->db.slot, id);
+        if (ahead != nullptr) sch_wait_frame(test->sch, &ahead->state, BUF_RESIDENCY, BUF_READING);
+    }
     while (buf_test_stats(test).frames_dirty != 0) CN_CHECK(buf_clean_step(pool, BUF_BATCH) == CN_OK);
     CN_CHECK(buf_clean_step(pool, 0) == CN_OK);
+    read = buf_test_stats(test).pages_read;
     buf_prefetch(pool, run->db.slot, (const fmt_pref[]){{3, 1}}, 1);
     CN_CHECK(buf_test_fix(test, &run->db, 3, 1, BUF_SHARED, &frame) == CN_OK);
     buf_unfix(pool, frame, BUF_SHARED);
@@ -184,6 +231,136 @@ CN_TEST(s_buf_prefetch_n1)
     static struct sched_run run;
     CN_CHECK(sched_open(&run, 5, 1, "prefetch") == CN_OK);
     CN_CHECK(buf_test_run(&run.test, 1, prefetch_n1_body, &run));
+    sched_close(&run);
+}
+
+/* Fills the cache with new pages until it evicts, all clean but the last; *next is the next free page id. */
+static void sched_fill(struct sched_run *run, uint64_t *next, int *failed)
+{
+    struct buf_test *test = &run->test;
+    buf_epoch_set(test->pool, run->db.slot, 1);
+    for (*next = 1; buf_test_stats(test).evictions == 0; (*next)++) {
+        buf_frame *frame = nullptr;
+        CN_CHECK(buf_test_new(test, &run->db, *next, (uint8_t)*next, &frame) == CN_OK);
+        buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
+    }
+}
+
+/* Adds delta to the pins of every resident cache frame, as other tasks holding them would; returns how many. */
+static uint32_t sched_pin_all(buf_pool *pool, int32_t delta)
+{
+    uint32_t used = atomic_load_explicit(&pool->frames_used, memory_order_relaxed), pinned = 0;
+    for (uint32_t i = 0; i < used; i++) {
+        buf_frame *frame = buf_frame_at(pool, i);
+        if (frame->list != BUF_LIST_CACHE ||
+            buf_residency(atomic_load_explicit(&frame->state, memory_order_relaxed)) != BUF_VALID)
+            continue;
+        atomic_fetch_add_explicit(&frame->pins, (uint32_t)delta, memory_order_relaxed);
+        pinned++;
+    }
+    return pinned;
+}
+
+/* Every resident page is dirty. With the 16 at the cleaning hand pinned by others, a task holding no pin still gets a
+ * frame, from a later batch; and frames other tasks hold latched do not shrink a batch. */
+static void below_limit_body(void *arg, uint32_t, int *failed)
+{
+    struct sched_run *run = arg;
+    struct buf_test *test = &run->test;
+    buf_pool *pool = test->pool;
+    uint64_t id = 0;
+    sched_fill(run, &id, failed);
+    // Only hits, which take no frame: the pages resident now all turn dirty.
+    uint32_t used = atomic_load_explicit(&pool->frames_used, memory_order_relaxed), n = 0;
+    for (uint32_t i = 0; i < used; i++) {
+        const buf_frame *resident = buf_frame_at(pool, i);
+        if (buf_residency(atomic_load_explicit(&resident->state, memory_order_relaxed)) != BUF_VALID) continue;
+        buf_frame *frame = nullptr;
+        CN_CHECK(buf_test_fix(test, &run->db, atomic_load_explicit(&resident->page_id, memory_order_relaxed), 1,
+                              BUF_EXCLUSIVE, &frame) == CN_OK);
+        buf_mark_dirty(pool, frame);
+        buf_unfix(pool, frame, BUF_EXCLUSIVE);
+    }
+    struct buf_stats stats = buf_test_stats(test);
+    CN_CHECK(atomic_load_explicit(&pool->free_count, memory_order_relaxed) == 0 &&
+             stats.frames_dirty == stats.frames_resident);
+    buf_frame *held[BUF_BATCH];
+    pool->clean_hand = 0;
+    for (uint32_t i = 0; i < used && n < BUF_BATCH; i++) {
+        buf_frame *frame = buf_frame_at(pool, i);
+        if ((atomic_load_explicit(&frame->state, memory_order_relaxed) & BUF_DIRTY) == 0) continue;
+        atomic_fetch_add_explicit(&frame->pins, 1, memory_order_relaxed);
+        held[n++] = frame;
+    }
+    buf_frame *frame = nullptr;
+    CN_CHECK(n == BUF_BATCH && buf_test_new(test, &run->db, id, 1, &frame) == CN_OK);
+    if (frame != nullptr) buf_unfix(pool, frame, BUF_EXCLUSIVE);
+    for (uint32_t i = 0; i < n; i++) buf_unpin(held[i]);
+    // Other tasks hold 12 of the dirty frames at the hand exclusive.
+    n = 0;
+    for (uint32_t i = 0; i < used && n < BUF_PIN_MAX; i++) {
+        buf_frame *dirty = buf_frame_at(pool, i);
+        if ((atomic_load_explicit(&dirty->state, memory_order_relaxed) & BUF_DIRTY) == 0) continue;
+        atomic_fetch_or_explicit(&dirty->latch, SCH_LATCH_EXCLUSIVE, memory_order_relaxed);
+        held[n++] = dirty;
+    }
+    pool->clean_hand = 0;
+    uint64_t written = buf_test_stats(test).pages_written;
+    CN_CHECK(buf_clean_step(pool, BUF_BATCH) == CN_OK && buf_clean_step(pool, 0) == CN_OK);
+    CN_CHECK(buf_test_stats(test).pages_written == written + BUF_BATCH);
+    for (uint32_t i = 0; i < n; i++)
+        atomic_fetch_and_explicit(&held[i]->latch, ~SCH_LATCH_EXCLUSIVE, memory_order_relaxed);
+}
+
+CN_TEST(s_buf_frame_below_pin_limit)
+{
+    static struct sched_run run;
+    os_sim_reset(6);
+    run = (struct sched_run){0};
+    CN_CHECK(buf_test_start(&run.test, 1, 16ull << 20) == CN_OK);
+    CN_CHECK(buf_test_file_open(&run.test, &run.db, "below_limit", false, BUF_TEST_SEED));
+    CN_CHECK(buf_test_run(&run.test, 1, below_limit_body, &run));
+    sched_close(&run);
+}
+
+/* With every cache frame pinned by others, commit takes its 8 frames and checkpoint its 24, which come back to their
+ * reserve once written and evicted and never serve the cache. */
+static void reserve_body(void *arg, uint32_t, int *failed)
+{
+    struct sched_run *run = arg;
+    struct buf_test *test = &run->test;
+    buf_pool *pool = test->pool;
+    uint64_t id = 0;
+    sched_fill(run, &id, failed);
+    CN_CHECK(buf_clean_step(pool, BUF_BATCH) == CN_OK && buf_clean_step(pool, 0) == CN_OK);
+    uint32_t pinned = sched_pin_all(pool, 1);
+    buf_frame *frame = nullptr;
+    CN_CHECK(atomic_load_explicit(&pool->free_count, memory_order_relaxed) == 0);
+    CN_CHECK(buf_test_new(test, &run->db, id++, 1, &frame) == CN_ERR_NO_FRAME);
+    buf_frame *taken[BUF_PIN_MAX];
+    buf_reserve_use(pool, MEM_ACC_RES_COMMIT);
+    for (uint32_t round = 0; round < 2; round++) {
+        for (uint32_t i = 0; i < BUF_RESERVE_COMMIT; i++)
+            CN_CHECK(buf_test_new(test, &run->db, id++, 1, &taken[i]) == CN_OK);
+        CN_CHECK(buf_test_new(test, &run->db, id++, 1, &frame) == CN_ERR_NO_FRAME);
+        for (uint32_t i = 0; i < BUF_RESERVE_COMMIT; i++) buf_unfix(pool, taken[i], BUF_EXCLUSIVE);
+    }
+    buf_reserve_use(pool, MEM_ACC_RES_CKPT);
+    for (uint32_t i = 0; i < BUF_PIN_MAX; i++) CN_CHECK(buf_test_new(test, &run->db, id++, 1, &taken[i]) == CN_OK);
+    for (uint32_t i = 0; i < BUF_PIN_MAX; i++) buf_unfix(pool, taken[i], BUF_EXCLUSIVE);
+    buf_reserve_use(pool, MEM_ACC_CACHE);
+    CN_CHECK(buf_test_new(test, &run->db, id++, 1, &frame) == CN_ERR_NO_FRAME);
+    CN_CHECK(sched_pin_all(pool, -1) == pinned);
+}
+
+CN_TEST(u_buf_reserve_frames)
+{
+    static struct sched_run run;
+    os_sim_reset(7);
+    run = (struct sched_run){0};
+    CN_CHECK(buf_test_start(&run.test, 1, 16ull << 20) == CN_OK);
+    CN_CHECK(buf_test_file_open(&run.test, &run.db, "reserve", false, BUF_TEST_SEED));
+    CN_CHECK(buf_test_run(&run.test, 1, reserve_body, &run));
     sched_close(&run);
 }
 
@@ -242,6 +419,45 @@ CN_TEST(u_buf_clean_redirty_race)
         CN_CHECK(buf_test_run(&run.test, 1, redirty_setup_body, &run));
         CN_CHECK(buf_test_run(&run.test, 2, redirty_race_body, &run));
         CN_CHECK(buf_test_run(&run.test, 1, redirty_check_body, &run));
+        sched_close(&run);
+    }
+}
+
+enum : uint32_t { TWO_PAGES = 64 };
+
+static void two_setup_body(void *arg, uint32_t, int *failed)
+{
+    struct sched_run *run = arg;
+    buf_epoch_set(run->test.pool, run->db.slot, 1);
+    for (uint64_t id = 1; id <= TWO_PAGES; id++) {
+        buf_frame *frame = nullptr;
+        CN_CHECK(buf_test_new(&run->test, &run->db, id, (uint8_t)id, &frame) == CN_OK);
+        buf_unfix(run->test.pool, frame, BUF_EXCLUSIVE);
+    }
+}
+
+static void two_clean_body(void *arg, uint32_t, int *failed)
+{
+    struct sched_run *run = arg;
+    while (buf_test_stats(&run->test).frames_dirty != 0) CN_CHECK(buf_clean_step(run->test.pool, BUF_BATCH) == CN_OK);
+    CN_CHECK(buf_clean_step(run->test.pool, 0) == CN_OK);
+}
+
+static void two_check_body(void *arg, uint32_t, int *failed)
+{
+    struct sched_run *run = arg;
+    for (uint64_t id = 1; id <= TWO_PAGES; id++) CN_CHECK(buf_test_disk_fill(&run->test, &run->db, id) == (int)id);
+}
+
+/* Two tasks clean the same pages at once: no batch reuses a copy that a write in flight still reads. */
+CN_TEST(s_buf_two_cleaners)
+{
+    static struct sched_run run;
+    for (uint64_t seed = 1; seed <= 100; seed++) {
+        CN_CHECK(sched_open(&run, seed, 2, "two_cleaners") == CN_OK);
+        CN_CHECK(buf_test_run(&run.test, 1, two_setup_body, &run));
+        CN_CHECK(buf_test_run(&run.test, 2, two_clean_body, &run));
+        CN_CHECK(buf_test_run(&run.test, 1, two_check_body, &run));
         sched_close(&run);
     }
 }
