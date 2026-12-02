@@ -1,0 +1,4 @@
+[suites.opencypher_tck]
+root = "refs/openCypher/tck/features"
+pattern = "**/*.feature"
+files = 220
