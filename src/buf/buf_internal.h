@@ -5,7 +5,7 @@
 #include "buf.h"
 
 /* Frame state word: residency in bits 0-1, then the DIRTY and IO flags, the CLOCK hint, CHECKED once a fix compared the
- * page's type and tree, and LOST on a temp page whose write failed: its bytes are gone until the page is dropped. */
+ * page's type and tree, and LOST on a temp page whose write failed: its fixes get the write's status. */
 enum : uint32_t {
     BUF_FREE = 0,
     BUF_READING = 1,
@@ -76,7 +76,9 @@ struct buf_slot {
     _Atomic uint64_t epoch;
     os_file *file;
     _Atomic uint32_t kind;
-    _Atomic uint32_t halted; /* the status write paths return once a write of the file failed */
+    _Atomic uint32_t halted;     /* the status write paths return once a write of the file failed */
+    _Atomic uint32_t lost;       /* temp pages lost to a failed write and not yet dropped by their owner */
+    _Atomic cn_status lost_with; /* the last such write's status */
     uint32_t seed;
 };
 
@@ -111,6 +113,7 @@ struct buf_pool {
     _Atomic uint32_t frames_used;     /* groups ever attached, in frames; scanners stop here */
     _Atomic uint32_t frames_attached; /* frames of the groups attached now */
     _Atomic uint32_t free_count;      /* on the cache's free list */
+    _Atomic uint32_t reserve_listed;  /* on the reserve lists */
     _Atomic uint32_t frames_writing;
     _Atomic uint64_t pages_read;
     _Atomic uint64_t pages_written;
@@ -141,6 +144,15 @@ static inline uint32_t buf_residency(uint32_t state)
     return state & BUF_RESIDENCY;
 }
 
+/* While a temp file has lost pages, its misses and new pages get the write's status: an evicted lost page must not be
+ * read back from the stale bytes on disk. */
+static inline cn_status buf_lost_status(const struct buf_slot *slot)
+{
+    return atomic_load_explicit(&slot->lost, memory_order_acquire) == 0
+               ? CN_OK
+               : atomic_load_explicit(&slot->lost_with, memory_order_relaxed);
+}
+
 /* Space-map pages rank above tree pages; the caller holds a pin on a linked, settled frame, whose type is stable. */
 static inline enum os_lock_rank buf_rank(const buf_frame *frame)
 {
@@ -169,6 +181,9 @@ void buf_frame_free(buf_pool *pool, buf_frame *frame);
  * list (BUF_LIST_CACHE for none); with may_clean, after cleaning batches until the hand passed every frame. Else
  * CN_ERR_NO_FRAME, or CN_ERR_IO_HALTED when only unwritable dirty frames block. */
 [[nodiscard]] cn_status buf_frame_take(buf_pool *pool, bool may_clean, uint32_t reserve, buf_frame **out);
+/* Last resort after buf_frame_take failed: a frame evicted from a lost temp page, which keeps its file's count of lost
+ * pages up until buf_discard_file; or nullptr. */
+buf_frame *buf_frame_take_lost(buf_pool *pool);
 /* Replaces the residency bits, keeping the flags; release. */
 void buf_settle(buf_frame *frame, uint32_t residency);
 

@@ -104,19 +104,28 @@ static void write_fail_body(void *arg, uint32_t, int *failed)
     CN_CHECK(buf_data(frame)[BUF_TEST_FILL_AT] == 5);
     buf_unfix(test->pool, frame, BUF_SHARED);
 
-    // A temp file's failed write loses that page to its next fix; the file keeps taking and writing pages, and the
-    // statement that discards the page can use its id again.
+    // A temp file's failed write loses that page: its fixes, the file's misses and its new pages get the write's
+    // status until the statement drops the page; then the file writes and reads again.
+    CN_CHECK(buf_test_new(test, &run->temp, 4, 4, &frame) == CN_OK);
+    buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
+    CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK && buf_clean_step(test->pool, 0) == CN_OK);
+    CN_CHECK(buf_test_evicts(test->pool, run->temp.slot, 4));
     CN_CHECK(buf_test_new(test, &run->temp, 1, 1, &frame) == CN_OK);
     buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
     os_sim_fail_nth(OS_SIM_CALL_WRITE, os_sim_calls(OS_SIM_CALL_WRITE) + 1, OS_SIM_FAIL, CN_ERR_DISK_FULL, false);
     CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK && buf_clean_step(test->pool, 0) == CN_OK);
     CN_CHECK(buf_test_fix(test, &run->temp, 1, 0, BUF_SHARED, &frame) == CN_ERR_DISK_FULL && frame == nullptr);
     CN_CHECK(!buf_test_evicts(test->pool, run->temp.slot, 1));
+    CN_CHECK(buf_test_new(test, &run->temp, 2, 2, &frame) == CN_ERR_DISK_FULL);
+    buf_prefetch(test->pool, run->temp.slot, &(fmt_pref){4, 0}, 1);
+    CN_CHECK(buf_test_fix(test, &run->temp, 4, 0, BUF_SHARED, &frame) == CN_ERR_DISK_FULL);
+    CN_CHECK(buf_pages_detach(test->pool, run->temp.slot, 1, 1));
+    CN_CHECK(buf_test_fix(test, &run->temp, 4, 0, BUF_SHARED, &frame) == CN_OK);
+    buf_unfix(test->pool, frame, BUF_SHARED);
     CN_CHECK(buf_test_new(test, &run->temp, 2, 2, &frame) == CN_OK);
     buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
     CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK && buf_clean_step(test->pool, 0) == CN_OK);
     CN_CHECK(buf_test_disk_fill(test, &run->temp, 2) == 2);
-    CN_CHECK(buf_pages_detach(test->pool, run->temp.slot, 1, 1));
     CN_CHECK(buf_test_new(test, &run->temp, 1, 3, &frame) == CN_OK);
     buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
     CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK && buf_clean_step(test->pool, 0) == CN_OK);
@@ -161,5 +170,66 @@ CN_TEST(f_buf_write_fail_halts)
     buf_test_file_close(&run.db);
     buf_test_file_close(&run.temp);
     buf_test_file_close(&run.other);
+    buf_test_stop(&run.test);
+}
+
+/* A full temp volume ends a spill with its status; database callers still get frames, from the lost pages. */
+static void disk_full_body(void *arg, uint32_t, int *failed)
+{
+    struct fault_run *run = arg;
+    struct buf_test *test = &run->test;
+    buf_pool *pool = test->pool;
+    CN_CHECK(buf_test_put(test, &run->db, 1, 0, 7) == CN_OK);
+    os_sim_disk_limit(2ull * FMT_PAGE_SIZE);
+    buf_frame *frame = nullptr;
+    cn_status status = CN_OK;
+    uint64_t id = 1;
+    for (; id < 100000 && status == CN_OK; id++) {
+        status = buf_test_new(test, &run->temp, id, 1, &frame);
+        if (status == CN_OK) buf_unfix(pool, frame, BUF_EXCLUSIVE);
+    }
+    CN_CHECK(status == CN_ERR_DISK_FULL && buf_test_stats(test).frames_dirty == 0);
+    CN_CHECK(buf_test_fix(test, &run->db, 1, 0, BUF_SHARED, &frame) == CN_OK);
+    if (frame == nullptr) return;
+    // A scanner's pin keeps page 1, so the new page needs a second lost frame.
+    buf_unfix(pool, frame, BUF_SHARED);
+    atomic_fetch_add_explicit(&frame->pins, 1, memory_order_relaxed);
+    buf_frame *created = nullptr;
+    CN_CHECK(buf_test_new(test, &run->db, 2, 1, &created) == CN_OK);
+    if (created != nullptr) buf_unfix(pool, created, BUF_EXCLUSIVE);
+    atomic_fetch_sub_explicit(&frame->pins, 1, memory_order_relaxed);
+    os_sim_disk_limit(UINT64_MAX);
+    CN_CHECK(buf_clean_step(pool, 0) == CN_OK && buf_pages_detach(pool, run->temp.slot, 1, id));
+    // A lost page evicted for the database keeps the file failing until the statement discards it.
+    CN_CHECK(buf_test_new(test, &run->temp, 1, 1, &frame) == CN_ERR_DISK_FULL);
+    buf_discard_file(pool, run->temp.slot);
+}
+
+static void disk_full_again_body(void *arg, uint32_t, int *failed)
+{
+    struct fault_run *run = arg;
+    struct buf_test *test = &run->test;
+    buf_frame *frame = nullptr;
+    CN_CHECK(buf_test_new(test, &run->temp, 1, 1, &frame) == CN_OK);
+    buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
+    CN_CHECK(buf_clean_step(test->pool, BUF_BATCH) == CN_OK && buf_clean_step(test->pool, 0) == CN_OK);
+    CN_CHECK(buf_test_disk_fill(test, &run->temp, 1) == 1);
+    buf_discard_file(test->pool, run->temp.slot);
+    buf_discard_file(test->pool, run->db.slot);
+}
+
+CN_TEST(f_buf_temp_disk_full)
+{
+    static struct fault_run run;
+    os_sim_reset(11);
+    CN_CHECK(buf_test_start(&run.test, 1, 16ull << 20) == CN_OK);
+    CN_CHECK(buf_test_file_open(&run.test, &run.db, "full_db", false, BUF_TEST_SEED));
+    CN_CHECK(buf_test_file_open(&run.test, &run.temp, "full_temp", true, BUF_TEST_SEED));
+    CN_CHECK(buf_test_run(&run.test, 1, disk_full_body, &run));
+    buf_test_file_close(&run.temp);
+    CN_CHECK(buf_test_file_open(&run.test, &run.temp, "full_temp_next", true, BUF_TEST_SEED));
+    CN_CHECK(buf_test_run(&run.test, 1, disk_full_again_body, &run));
+    buf_test_file_close(&run.temp);
+    buf_test_file_close(&run.db);
     buf_test_stop(&run.test);
 }

@@ -323,8 +323,40 @@ CN_TEST(s_buf_frame_below_pin_limit)
     sched_close(&run);
 }
 
+/* A reserved stretch of a turn: takes n new pages, checks whether one more fails, gives them back. */
+struct reserve_take {
+    struct sched_run *run;
+    uint64_t *id;
+    uint32_t n;
+    bool full;
+    cn_status leave; /* what the stretch returns, as one that stops early */
+    struct reserve_take *inner;
+    mem_account inner_account;
+};
+
+static cn_status reserve_take_body(void *arg)
+{
+    struct reserve_take *take = arg;
+    struct buf_test *test = &take->run->test;
+    if (take->inner != nullptr)
+        CN_TRY(buf_with_reserve(test->pool, take->inner_account, reserve_take_body, take->inner));
+    buf_frame *taken[BUF_PIN_MAX], *extra = nullptr;
+    uint32_t got = 0;
+    cn_status status = CN_OK;
+    while (got < take->n && status == CN_OK) {
+        status = buf_test_new(test, &take->run->db, (*take->id)++, 1, &taken[got]);
+        got += status == CN_OK;
+    }
+    if (status == CN_OK && take->full &&
+        buf_test_new(test, &take->run->db, (*take->id)++, 1, &extra) != CN_ERR_NO_FRAME)
+        status = CN_ERR_INTERNAL;
+    for (uint32_t i = 0; i < got; i++) buf_unfix(test->pool, taken[i], BUF_EXCLUSIVE);
+    return status != CN_OK ? status : take->leave;
+}
+
 /* With every cache frame pinned by others, commit takes its 8 frames and checkpoint its 24, which come back to their
- * reserve once written and evicted and never serve the cache. */
+ * reserve once written and evicted and never serve the cache. The reserve ends with the call that asked for it, even
+ * when the stretch stops early, and a nested call gives the outer one back. */
 static void reserve_body(void *arg, uint32_t, int *failed)
 {
     struct sched_run *run = arg;
@@ -337,18 +369,21 @@ static void reserve_body(void *arg, uint32_t, int *failed)
     buf_frame *frame = nullptr;
     CN_CHECK(atomic_load_explicit(&pool->free_count, memory_order_relaxed) == 0);
     CN_CHECK(buf_test_new(test, &run->db, id++, 1, &frame) == CN_ERR_NO_FRAME);
-    buf_frame *taken[BUF_PIN_MAX];
-    buf_reserve_use(pool, MEM_ACC_RES_COMMIT);
-    for (uint32_t round = 0; round < 2; round++) {
-        for (uint32_t i = 0; i < BUF_RESERVE_COMMIT; i++)
-            CN_CHECK(buf_test_new(test, &run->db, id++, 1, &taken[i]) == CN_OK);
-        CN_CHECK(buf_test_new(test, &run->db, id++, 1, &frame) == CN_ERR_NO_FRAME);
-        for (uint32_t i = 0; i < BUF_RESERVE_COMMIT; i++) buf_unfix(pool, taken[i], BUF_EXCLUSIVE);
-    }
-    buf_reserve_use(pool, MEM_ACC_RES_CKPT);
-    for (uint32_t i = 0; i < BUF_PIN_MAX; i++) CN_CHECK(buf_test_new(test, &run->db, id++, 1, &taken[i]) == CN_OK);
-    for (uint32_t i = 0; i < BUF_PIN_MAX; i++) buf_unfix(pool, taken[i], BUF_EXCLUSIVE);
-    buf_reserve_use(pool, MEM_ACC_CACHE);
+    struct reserve_take commit = {.run = run, .id = &id, .n = BUF_RESERVE_COMMIT, .full = true};
+    for (uint32_t round = 0; round < 2; round++)
+        CN_CHECK(buf_with_reserve(pool, MEM_ACC_RES_COMMIT, reserve_take_body, &commit) == CN_OK);
+    struct reserve_take ckpt = {.run = run, .id = &id, .n = BUF_PIN_MAX};
+    CN_CHECK(buf_with_reserve(pool, MEM_ACC_RES_CKPT, reserve_take_body, &ckpt) == CN_OK);
+    struct reserve_take early = {.run = run, .id = &id, .n = 1, .leave = CN_ERR_IO};
+    CN_CHECK(buf_with_reserve(pool, MEM_ACC_RES_COMMIT, reserve_take_body, &early) == CN_ERR_IO);
+    CN_CHECK(buf_test_new(test, &run->db, id++, 1, &frame) == CN_ERR_NO_FRAME);
+    struct reserve_take outer = {.run = run,
+                                 .id = &id,
+                                 .n = BUF_RESERVE_COMMIT,
+                                 .full = true,
+                                 .inner = &ckpt,
+                                 .inner_account = MEM_ACC_RES_CKPT};
+    CN_CHECK(buf_with_reserve(pool, MEM_ACC_RES_COMMIT, reserve_take_body, &outer) == CN_OK);
     CN_CHECK(buf_test_new(test, &run->db, id++, 1, &frame) == CN_ERR_NO_FRAME);
     CN_CHECK(sched_pin_all(pool, -1) == pinned);
 }

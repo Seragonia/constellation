@@ -39,8 +39,8 @@ void buf_read_done(os_io *req)
 }
 
 /* A failed database write leaves the page dirty for as long as the process lives and stops the file's writes. A failed
- * temp write loses the page unless it changed since the copy: its next fix gets the error, and the file goes on. IO is
- * cleared last: after it the frame may be evicted. */
+ * temp write loses the page unless it changed since the copy; the file counts it before the frame shows it, so no
+ * eviction comes before the count. IO is cleared last: after it the frame may be evicted. */
 static void buf_write_done(os_io *req)
 {
     buf_frame *frame = buf_request_of(req)->frame;
@@ -51,10 +51,17 @@ static void buf_write_done(os_io *req)
         atomic_fetch_add_explicit(&pool->pages_written, 1, memory_order_relaxed);
     } else if (atomic_load_explicit(&slot->kind, memory_order_relaxed) == BUF_FILE_TEMP) {
         atomic_store_explicit(&frame->error, status, memory_order_relaxed);
-        uint32_t state = atomic_load_explicit(&frame->state, memory_order_relaxed);
-        while ((state & BUF_DIRTY) == 0 && !atomic_compare_exchange_weak_explicit(
-                                               &frame->state, &state, (state & ~BUF_RESIDENCY) | BUF_DOOMED | BUF_LOST,
-                                               memory_order_release, memory_order_relaxed)) {
+        atomic_store_explicit(&slot->lost_with, status, memory_order_relaxed);
+        atomic_fetch_add_explicit(&slot->lost, 1, memory_order_relaxed);
+        for (uint32_t state = atomic_load_explicit(&frame->state, memory_order_relaxed);;) {
+            if ((state & BUF_DIRTY) != 0) {
+                atomic_fetch_sub_explicit(&slot->lost, 1, memory_order_relaxed);
+                break;
+            }
+            if (atomic_compare_exchange_weak_explicit(&frame->state, &state,
+                                                      (state & ~BUF_RESIDENCY) | BUF_DOOMED | BUF_LOST,
+                                                      memory_order_release, memory_order_relaxed))
+                break;
         }
     } else {
         uint32_t before = atomic_fetch_or_explicit(&frame->state, BUF_DIRTY, memory_order_relaxed);

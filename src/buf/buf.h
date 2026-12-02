@@ -45,7 +45,8 @@ void buf_pool_deinit(buf_pool *pool);
 [[nodiscard]] cn_status buf_file_attach(buf_pool *pool, os_file *file, bool temp, uint32_t db_seed, uint8_t *out);
 
 /* Pin and latch; a miss waits serving I/O, so the caller holds no latch. Errors: CN_ERR_IO and the other read
- * errors of os_io, CN_ERR_CORRUPT_PAGE, CN_ERR_NO_FRAME, CN_ERR_IO_HALTED. */
+ * errors of os_io, CN_ERR_CORRUPT_PAGE, CN_ERR_NO_FRAME, CN_ERR_IO_HALTED, and on a temp file the status of a failed
+ * write for the page it lost, or for any miss while the file has lost pages. */
 [[nodiscard]] cn_status buf_fix(buf_pool *pool, uint8_t file, fmt_pref expect, uint8_t expect_type,
                                 uint32_t expect_tree, enum buf_mode mode, buf_frame **out);
 /* Never waits: false when the page is missing, still being read, or read ahead and not yet checked by a buf_fix. */
@@ -58,14 +59,15 @@ void buf_latch(buf_pool *pool, buf_frame *frame, enum buf_mode mode);
 uint8_t *buf_data(buf_frame *frame);
 
 /* Zeroed frame in the file's epoch, exclusive, dirty, header prefilled. The caller may hold latches: then a frame
- * that cleaning or a read in flight would free gives CN_ERR_NO_FRAME. Errors as buf_fix. */
+ * that cleaning or a read in flight would free gives CN_ERR_NO_FRAME. Errors as buf_fix, or for a temp file whose
+ * pages a failed write lost, that write's status until the file's owner dropped them. */
 [[nodiscard]] cn_status buf_new(buf_pool *pool, uint8_t file, uint64_t page_id, uint8_t type, uint32_t tree,
                                 buf_frame **out);
 /* Copy of old under new_page_id, exclusive, dirty; old stays fixed and unchanged, the caller frees its id in sm. */
 [[nodiscard]] cn_status buf_cow(buf_pool *pool, buf_frame *old, uint64_t new_page_id, buf_frame **out);
-/* Until the calling task passes MEM_ACC_CACHE, before its turn ends: its buf_fix, buf_new and buf_cow take one of the
- * 8 frames set aside for MEM_ACC_RES_COMMIT or the 24 for MEM_ACC_RES_CKPT when the cache has none. */
-void buf_reserve_use(buf_pool *pool, mem_account account);
+/* Runs body(arg) in the calling turn, whose buf_fix, buf_new and buf_cow inside it take one of the 8 frames set aside
+ * for MEM_ACC_RES_COMMIT or the 24 for MEM_ACC_RES_CKPT when the cache has none. Returns body's status. */
+[[nodiscard]] cn_status buf_with_reserve(buf_pool *pool, mem_account account, cn_status (*body)(void *arg), void *arg);
 /* write_gen is below the epoch of the frame's file slot. */
 bool buf_needs_cow(buf_pool *pool, buf_frame *frame);
 /* Caller holds the exclusive latch; traps when the frame needs a copy. */

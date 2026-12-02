@@ -1,11 +1,13 @@
 /* The pool: its tables, file slots, epochs, page table, free list, cache groups and CLOCK eviction. */
 #include "buf_internal.h"
 
-/* What a CLOCK sweep met besides victims: frames that may free up, and dirty frames no write can clean. */
+/* What a CLOCK sweep met besides victims: frames that may free up and dirty frames no write can clean. Lost temp pages
+ * it takes only when told to. */
 struct buf_sweep {
     uint32_t budget;
     bool busy;
     bool stuck;
+    bool take_lost;
 };
 
 static cn_status buf_slab_take(buf_pool *pool, mem_account account, void **out)
@@ -36,7 +38,8 @@ static void buf_free_push(buf_pool *pool, buf_frame *frame)
     frame->hash_next = *head;
     if (*head != 0) buf_frame_at(pool, *head - 1)->free_prev = frame->index + 1;
     *head = frame->index + 1;
-    if (frame->list == BUF_LIST_CACHE) atomic_fetch_add_explicit(&pool->free_count, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(frame->list == BUF_LIST_CACHE ? &pool->free_count : &pool->reserve_listed, 1,
+                              memory_order_relaxed);
 }
 
 /* Takes a listed frame off its list, pinned once by the caller. */
@@ -48,7 +51,8 @@ static void buf_free_take(buf_pool *pool, buf_frame *frame)
         pool->free_heads[frame->list] = frame->hash_next;
     if (frame->hash_next != 0) buf_frame_at(pool, frame->hash_next - 1)->free_prev = frame->free_prev;
     frame->listed = false;
-    if (frame->list == BUF_LIST_CACHE) atomic_fetch_sub_explicit(&pool->free_count, 1, memory_order_relaxed);
+    atomic_fetch_sub_explicit(frame->list == BUF_LIST_CACHE ? &pool->free_count : &pool->reserve_listed, 1,
+                              memory_order_relaxed);
     atomic_fetch_add_explicit(&frame->pins, 1, memory_order_acq_rel);
 }
 
@@ -170,6 +174,7 @@ cn_status buf_file_attach(buf_pool *pool, os_file *file, bool temp, uint32_t db_
         slot->seed = db_seed;
         atomic_store_explicit(&slot->epoch, 0, memory_order_relaxed);
         atomic_store_explicit(&slot->halted, CN_OK, memory_order_relaxed);
+        atomic_store_explicit(&slot->lost, 0, memory_order_relaxed);
         atomic_store_explicit(&slot->kind, temp ? BUF_FILE_TEMP : BUF_FILE_DB, memory_order_release);
         *out = i;
         status = CN_OK;
@@ -310,8 +315,12 @@ void buf_drop(buf_pool *pool, uint32_t bucket, buf_frame *frame)
 {
     buf_unlink(pool, bucket, frame);
     os_mutex_unlock(buf_stripe(pool, bucket));
-    if ((atomic_load_explicit(&frame->state, memory_order_relaxed) & BUF_DIRTY) != 0)
-        atomic_fetch_sub_explicit(&pool->frames_dirty, 1, memory_order_relaxed);
+    uint32_t state = atomic_load_explicit(&frame->state, memory_order_relaxed);
+    if ((state & BUF_DIRTY) != 0) atomic_fetch_sub_explicit(&pool->frames_dirty, 1, memory_order_relaxed);
+    // The owner dropped a lost page; one evicted instead keeps the file's count up until the file is discarded.
+    if ((state & BUF_LOST) != 0)
+        atomic_fetch_sub_explicit(&pool->slots[atomic_load_explicit(&frame->file, memory_order_relaxed)].lost, 1,
+                                  memory_order_release);
     buf_frame_free(pool, frame);
 }
 
@@ -344,16 +353,18 @@ static buf_frame *buf_grow(buf_pool *pool)
     return kept;
 }
 
-static bool buf_evictable(const buf_frame *frame, uint32_t state)
+static bool buf_evictable(const buf_frame *frame, uint32_t state, uint32_t keep)
 {
     uint32_t residency = buf_residency(state);
-    return (residency == BUF_VALID || residency == BUF_DOOMED) && (state & (BUF_DIRTY | BUF_IO | BUF_LOST)) == 0 &&
+    return (residency == BUF_VALID || residency == BUF_DOOMED) && (state & keep) == 0 &&
            atomic_load_explicit(&frame->pins, memory_order_acquire) == 1;
 }
 
-bool buf_evict_grabbed(buf_pool *pool, uint32_t bucket, buf_frame *frame)
+/* buf_evict_grabbed, also taking a lost temp page when take_lost. */
+static bool buf_evict_held(buf_pool *pool, uint32_t bucket, buf_frame *frame, bool take_lost)
 {
-    bool evicted = buf_evictable(frame, atomic_load_explicit(&frame->state, memory_order_acquire));
+    uint32_t keep = BUF_DIRTY | BUF_IO | (take_lost ? 0 : BUF_LOST);
+    bool evicted = buf_evictable(frame, atomic_load_explicit(&frame->state, memory_order_acquire), keep);
     if (evicted) buf_unlink(pool, bucket, frame);
     os_mutex_unlock(buf_stripe(pool, bucket));
     if (!evicted) {
@@ -363,6 +374,11 @@ bool buf_evict_grabbed(buf_pool *pool, uint32_t bucket, buf_frame *frame)
     atomic_store_explicit(&frame->state, BUF_FREE, memory_order_relaxed);
     atomic_fetch_add_explicit(&pool->evictions, 1, memory_order_relaxed);
     return true;
+}
+
+bool buf_evict_grabbed(buf_pool *pool, uint32_t bucket, buf_frame *frame)
+{
+    return buf_evict_held(pool, bucket, frame, false);
 }
 
 /* The next frame CLOCK would evict, or nullptr when the sweep's budget runs out. Referenced frames get a second pass;
@@ -378,7 +394,8 @@ static buf_frame *buf_clock_pick(buf_pool *pool, struct buf_sweep *sweep)
         pool->hand = pool->hand + 1 < used ? pool->hand + 1 : 0;
         uint32_t state = atomic_load_explicit(&frame->state, memory_order_acquire);
         uint32_t residency = buf_residency(state);
-        if (residency == BUF_FREE || (state & BUF_LOST) != 0) continue;
+        if (residency == BUF_FREE) continue;
+        if ((state & BUF_LOST) != 0 && !sweep->take_lost) continue;
         if (residency == BUF_READING || (state & BUF_IO) != 0 ||
             atomic_load_explicit(&frame->pins, memory_order_relaxed) != 0) {
             sweep->busy = true;
@@ -402,7 +419,7 @@ static buf_frame *buf_evict(buf_pool *pool, struct buf_sweep *sweep)
 {
     for (buf_frame *frame = nullptr; (frame = buf_clock_pick(pool, sweep)) != nullptr;) {
         uint32_t bucket = 0;
-        if (!buf_grab(pool, frame, &bucket) || !buf_evict_grabbed(pool, bucket, frame))
+        if (!buf_grab(pool, frame, &bucket) || !buf_evict_held(pool, bucket, frame, sweep->take_lost))
             sweep->busy = true;
         else if (frame->list != BUF_LIST_CACHE)
             buf_frame_free(pool, frame); // back to its reserve, never handed to the cache
@@ -444,6 +461,13 @@ cn_status buf_frame_take(buf_pool *pool, bool may_clean, uint32_t reserve, buf_f
         if (!may_clean || examined >= used) return !sweep.busy && sweep.stuck ? CN_ERR_IO_HALTED : CN_ERR_NO_FRAME;
         examined += buf_clean_and_wait(pool);
     }
+}
+
+buf_frame *buf_frame_take_lost(buf_pool *pool)
+{
+    struct buf_sweep sweep = {.budget = 2 * atomic_load_explicit(&pool->frames_used, memory_order_relaxed),
+                              .take_lost = true};
+    return buf_evict(pool, &sweep);
 }
 
 /* Takes one frame of a group out of use, off the free list or evicted; false when it is in use. */
