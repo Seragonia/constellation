@@ -1,0 +1,511 @@
+/* The array (paged radix tree and in-grant slabs), its park, the bitmap over it, and the stack and queue on it. */
+#include "pc_internal.h"
+
+#include <string.h>
+
+static uint32_t pc_tree(const struct pc_arr *arr)
+{
+    return (uint32_t)arr->id;
+}
+
+uint64_t pc_per_leaf(uint32_t elem)
+{
+    return PC_DATA_BYTES / elem;
+}
+
+uint64_t pc_capacity(uint8_t height, uint32_t elem)
+{
+    uint64_t cap = pc_per_leaf(elem);
+    for (uint32_t i = 0; i < height; i++) cap = cap > UINT64_MAX / PC_FANOUT ? UINT64_MAX : cap * PC_FANOUT;
+    return cap;
+}
+
+/* The fanout of level lvl's digit for a leaf number. */
+static uint64_t pc_digit(uint64_t leaf_no, uint32_t lvl)
+{
+    for (uint32_t i = 0; i < lvl; i++) leaf_no /= PC_FANOUT;
+    return leaf_no % PC_FANOUT;
+}
+
+static uint64_t pc_u64(const uint8_t *pos)
+{
+    uint64_t val = 0;
+    for (uint32_t i = 0; i < 8; i++) val |= (uint64_t)pos[i] << (8 * i);
+    return val;
+}
+
+static void pc_put_u64(uint8_t *pos, uint64_t val)
+{
+    for (uint32_t i = 0; i < 8; i++) pos[i] = (uint8_t)(val >> (8 * i));
+}
+
+cn_status pc_fix(struct pc_arr *arr, uint64_t page, uint8_t type, enum buf_mode mode, buf_frame **out)
+{
+    *out = nullptr;
+    cn_status status =
+        buf_fix(arr->ctx->pool, tmp_space_slot(arr->ctx->temp), (fmt_pref){page, 0}, type, pc_tree(arr), mode, out);
+    if (status == CN_ERR_CORRUPT_PAGE || status == CN_ERR_CORRUPT_TRUNCATED) status = CN_ERR_CORRUPT_TEMP;
+    if (status != CN_OK) return base_error_set(arr->ctx->error, status, 0, "temp read failed");
+    /* buf checks only the CRC and page id of temp pages: the type, the tree id, and an inner page's trailing id are
+     * checked here, as on every fix. */
+    const uint8_t *data = buf_data(*out);
+    bool ok = data[4] == type && pc_u64(data + FMT_PAGE_SIZE - 8) == arr->id;
+    uint32_t tree = (uint32_t)data[24] | (uint32_t)data[25] << 8 | (uint32_t)data[26] << 16 | (uint32_t)data[27] << 24;
+    ok = ok && tree == pc_tree(arr);
+    if (!ok) {
+        buf_unfix(arr->ctx->pool, *out, mode);
+        *out = nullptr;
+        return base_error_set(arr->ctx->error, CN_ERR_CORRUPT_TEMP, 0, "temp page of another container");
+    }
+    return CN_OK;
+}
+
+/* A new extent: its header links the extent before it. A failed header frees the extent again. */
+static cn_status pc_extent_new(struct pc_arr *arr)
+{
+    uint64_t first = 0;
+    CN_TRY(tmp_pages_alloc(arr->ctx, PC_EXTENT_PAGES, &first));
+    buf_frame *frame = nullptr;
+    cn_status status =
+        buf_new(arr->ctx->pool, tmp_space_slot(arr->ctx->temp), first, FMT_PAGE_TEMP_DATA, pc_tree(arr), &frame);
+    if (status != CN_OK) {
+        tmp_pages_free(arr->ctx, first, PC_EXTENT_PAGES);
+        return base_error_set(arr->ctx->error, status, 0, "temp write failed");
+    }
+    pc_put_u64(buf_data(frame) + FMT_PAGE_HDR_BYTES, arr->last_plus1);
+    pc_put_u64(buf_data(frame) + FMT_PAGE_SIZE - 8, arr->id);
+    buf_unfix(arr->ctx->pool, frame, BUF_EXCLUSIVE);
+    arr->last_plus1 = first + 1;
+    arr->cur_used = 1;
+    return CN_OK;
+}
+
+cn_status pc_page_new(struct pc_arr *arr, uint8_t type, uint64_t *page)
+{
+    if (arr->last_plus1 == 0 || arr->cur_used == PC_EXTENT_PAGES) CN_TRY(pc_extent_new(arr));
+    *page = arr->last_plus1 - 1 + arr->cur_used;
+    arr->cur_used++;
+    buf_frame *frame = nullptr;
+    cn_status status = buf_new(arr->ctx->pool, tmp_space_slot(arr->ctx->temp), *page, type, pc_tree(arr), &frame);
+    if (status != CN_OK) return base_error_set(arr->ctx->error, status, 0, "temp write failed");
+    pc_put_u64(buf_data(frame) + FMT_PAGE_SIZE - 8, arr->id);
+    buf_unfix(arr->ctx->pool, frame, BUF_EXCLUSIVE);
+    return CN_OK;
+}
+
+cn_status pc_entry_read(struct pc_arr *arr, uint64_t node, uint32_t slot, uint64_t *value)
+{
+    buf_frame *frame = nullptr;
+    CN_TRY(pc_fix(arr, node, FMT_PAGE_TEMP_INDEX, BUF_SHARED, &frame));
+    *value = pc_u64(buf_data(frame) + FMT_PAGE_HDR_BYTES + 8 * (size_t)slot);
+    buf_unfix(arr->ctx->pool, frame, BUF_SHARED);
+    return CN_OK;
+}
+
+cn_status pc_entry_write(struct pc_arr *arr, uint64_t node, uint32_t slot, uint64_t value)
+{
+    buf_frame *frame = nullptr;
+    CN_TRY(pc_fix(arr, node, FMT_PAGE_TEMP_INDEX, BUF_EXCLUSIVE, &frame));
+    pc_put_u64(buf_data(frame) + FMT_PAGE_HDR_BYTES + 8 * (size_t)slot, value);
+    buf_mark_dirty(arr->ctx->pool, frame);
+    buf_unfix(arr->ctx->pool, frame, BUF_EXCLUSIVE);
+    return CN_OK;
+}
+
+/* Walks the chain of extents from the newest and frees each. Errors are not written to the caller's error object. */
+void pc_free_extents(struct pc_arr *arr)
+{
+    struct run_ctx *saved = arr->ctx;
+    struct run_ctx quiet = *saved;
+    quiet.error = nullptr;
+    arr->ctx = &quiet;
+    uint64_t last = arr->last_plus1;
+    while (last != 0) {
+        uint64_t first = last - 1;
+        buf_frame *frame = nullptr;
+        uint64_t prev = 0;
+        bool read = pc_fix(arr, first, FMT_PAGE_TEMP_DATA, BUF_SHARED, &frame) == CN_OK;
+        if (read) {
+            prev = pc_u64(buf_data(frame) + FMT_PAGE_HDR_BYTES);
+            buf_unfix(arr->ctx->pool, frame, BUF_SHARED);
+        }
+        tmp_pages_free(arr->ctx, first, PC_EXTENT_PAGES);
+        last = read ? prev : 0;
+    }
+    arr->last_plus1 = 0;
+    arr->cur_used = 0;
+    arr->ctx = saved;
+}
+
+cn_status pc_paged_get(struct pc_arr *arr, uint64_t index, void *dst)
+{
+    memset(dst, 0, arr->elem);
+    if (arr->root == 0 || index >= pc_capacity(arr->height, arr->elem)) return CN_OK;
+    uint64_t per = pc_per_leaf(arr->elem);
+    uint64_t node = arr->root;
+    for (uint32_t lvl = arr->height; lvl > 0; lvl--) {
+        uint64_t value = 0;
+        CN_TRY(pc_entry_read(arr, node, (uint32_t)pc_digit(index / per, lvl - 1), &value));
+        if (value == 0) return CN_OK;
+        node = value - 1;
+    }
+    buf_frame *frame = nullptr;
+    CN_TRY(pc_fix(arr, node, FMT_PAGE_TEMP_DATA, BUF_SHARED, &frame));
+    memcpy(dst, buf_data(frame) + FMT_PAGE_HDR_BYTES + (index % per) * arr->elem, arr->elem);
+    buf_unfix(arr->ctx->pool, frame, BUF_SHARED);
+    return CN_OK;
+}
+
+/* Grows the tree until it holds index, then descends, making each missing page before its parent is written. The root
+ * and the height change last, so a failed call leaves the reachable contents as they were. */
+cn_status pc_paged_set(struct pc_arr *arr, uint64_t index, const void *src)
+{
+    uint64_t per = pc_per_leaf(arr->elem);
+    uint64_t root = arr->root;
+    uint8_t height = arr->height;
+    while (index >= pc_capacity(height, arr->elem)) {
+        CN_ASSERT(height < PC_HEIGHT_MAX);
+        uint64_t top = 0;
+        CN_TRY(pc_page_new(arr, FMT_PAGE_TEMP_INDEX, &top));
+        if (root != 0) CN_TRY(pc_entry_write(arr, top, 0, root + 1));
+        root = top;
+        height++;
+    }
+    if (root == 0) CN_TRY(pc_page_new(arr, height == 0 ? FMT_PAGE_TEMP_DATA : FMT_PAGE_TEMP_INDEX, &root));
+    uint64_t node = root;
+    for (uint32_t lvl = height; lvl > 0; lvl--) {
+        uint32_t digit = (uint32_t)pc_digit(index / per, lvl - 1);
+        uint64_t value = 0;
+        CN_TRY(pc_entry_read(arr, node, digit, &value));
+        if (value == 0) {
+            uint64_t child = 0;
+            CN_TRY(pc_page_new(arr, lvl == 1 ? FMT_PAGE_TEMP_DATA : FMT_PAGE_TEMP_INDEX, &child));
+            CN_TRY(pc_entry_write(arr, node, digit, child + 1));
+            value = child + 1;
+        }
+        node = value - 1;
+    }
+    buf_frame *frame = nullptr;
+    CN_TRY(pc_fix(arr, node, FMT_PAGE_TEMP_DATA, BUF_EXCLUSIVE, &frame));
+    memcpy(buf_data(frame) + FMT_PAGE_HDR_BYTES + (index % per) * arr->elem, src, arr->elem);
+    buf_mark_dirty(arr->ctx->pool, frame);
+    buf_unfix(arr->ctx->pool, frame, BUF_EXCLUSIVE);
+    arr->root = root;
+    arr->height = height;
+    if (index >= arr->size) arr->size = index + 1;
+    return CN_OK;
+}
+
+static mem_slab *pc_dir(struct pc_arr *arr)
+{
+    return (mem_slab *)arr->dir.ptr;
+}
+
+static uint8_t *pc_in_grant_elem(struct pc_arr *arr, uint64_t index)
+{
+    mem_slab slab = pc_dir(arr)[index / arr->per_slab];
+    return (uint8_t *)slab.ptr + (index % arr->per_slab) * arr->elem;
+}
+
+static bool pc_fits_in_grant(const struct pc_arr *arr, uint64_t index)
+{
+    return arr->in_grant && index / arr->per_slab < arr->n_slabs;
+}
+
+/* One slab of the account: from its unused grant first; when the grant is spent, the shortfall is granted, once, for
+ * the slabs still wanted (still counts this one). */
+static bool pc_slab_take(struct pc_arr *arr, mem_slab *out, uint32_t still)
+{
+    struct run_ctx *ctx = arr->ctx;
+    cn_status status = mem_slab_get(ctx->runtime, ctx->account, out);
+    if (status == CN_ERR_NO_GRANT) {
+        if (!mem_grant_grow(ctx->runtime, ctx->account, still)) return false;
+        status = mem_slab_get(ctx->runtime, ctx->account, out);
+    }
+    return status == CN_OK;
+}
+
+/* Takes the directory and n data slabs, zeroed. False, with nothing held, when they cannot be had. */
+static bool pc_take_slabs(struct pc_arr *arr, uint32_t n)
+{
+    if (n > PC_SLAB_ELEMS_MAX || !pc_slab_take(arr, &arr->dir, n + 1)) return false;
+    memset(arr->dir.ptr, 0, MEM_SLAB_BYTES);
+    for (uint32_t i = 0; i < n; i++) {
+        mem_slab slab = {nullptr};
+        if (!pc_slab_take(arr, &slab, n - i)) {
+            for (uint32_t j = 0; j < i; j++) mem_slab_put(arr->ctx->runtime, arr->ctx->account, pc_dir(arr)[j]);
+            mem_slab_put(arr->ctx->runtime, arr->ctx->account, arr->dir);
+            arr->dir = (mem_slab){nullptr};
+            return false;
+        }
+        memset(slab.ptr, 0, MEM_SLAB_BYTES);
+        pc_dir(arr)[i] = slab;
+    }
+    arr->n_slabs = n;
+    arr->in_grant = 1;
+    return true;
+}
+
+void pc_array_release_slabs(struct pc_arr *arr)
+{
+    if (arr->dir.ptr == nullptr) return;
+    for (uint32_t i = 0; i < arr->n_slabs; i++) mem_slab_put(arr->ctx->runtime, arr->ctx->account, pc_dir(arr)[i]);
+    mem_slab_put(arr->ctx->runtime, arr->ctx->account, arr->dir);
+    arr->dir = (mem_slab){nullptr};
+    arr->n_slabs = 0;
+    arr->in_grant = 0;
+}
+
+/* Copies the in-grant contents into pages and gives the slabs back. Nonzero elements only: holes read as zero. */
+cn_status pc_array_move_to_pages(struct pc_arr *arr)
+{
+    if (!arr->in_grant) return CN_OK;
+    for (uint64_t i = 0; i < arr->size; i++) {
+        const uint8_t *elem = pc_in_grant_elem(arr, i);
+        bool zero = true;
+        for (uint32_t bit = 0; bit < arr->elem && zero; bit++) zero = elem[bit] == 0;
+        if (!zero) CN_TRY(pc_paged_set(arr, i, elem));
+    }
+    pc_array_release_slabs(arr);
+    return CN_OK;
+}
+
+cn_status pc_array_open_state(struct pc_arr *arr, struct run_ctx *ctx, uint32_t elem, uint64_t size_hint)
+{
+    arr->ctx = ctx;
+    arr->elem = elem;
+    arr->id = tmp_space_new_id(ctx->temp);
+    arr->per_slab = MEM_SLAB_BYTES / elem;
+    if (size_hint > 0) {
+        uint64_t need = (size_hint + arr->per_slab - 1) / arr->per_slab;
+        if (need <= PC_SLAB_ELEMS_MAX) pc_take_slabs(arr, (uint32_t)need);
+    }
+    return CN_OK;
+}
+
+static void pc_array_close_state(struct pc_arr *arr)
+{
+    if (arr->ctx == nullptr) return;
+    if (arr->in_grant) pc_array_release_slabs(arr);
+    pc_free_extents(arr);
+    arr->root = 0;
+    arr->height = 0;
+    arr->size = 0;
+}
+
+cn_status pc_array_open(struct pc_array *arr, struct run_ctx *ctx, uint32_t elem_size, uint64_t size_hint)
+{
+    CN_ASSERT(elem_size >= 1 && elem_size <= PC_ELEM_MAX && ctx->temp != nullptr);
+    static_assert(sizeof(struct pc_arr) <= PC_HANDLE_BYTES);
+    struct pc_arr *state = (struct pc_arr *)arr->state;
+    memset(state, 0, sizeof(*state));
+    return pc_array_open_state(state, ctx, elem_size, size_hint);
+}
+
+cn_status pc_array_get(struct pc_array *arr, uint64_t index, void *dst)
+{
+    struct pc_arr *state = (struct pc_arr *)arr->state;
+    if (!state->in_grant) return pc_paged_get(state, index, dst);
+    if (!pc_fits_in_grant(state, index)) {
+        memset(dst, 0, state->elem);
+        return CN_OK;
+    }
+    memcpy(dst, pc_in_grant_elem(state, index), state->elem);
+    return CN_OK;
+}
+
+cn_status pc_array_set(struct pc_array *arr, uint64_t index, const void *src)
+{
+    struct pc_arr *state = (struct pc_arr *)arr->state;
+    if (state->in_grant && !pc_fits_in_grant(state, index)) CN_TRY(pc_array_move_to_pages(state));
+    if (state->in_grant) {
+        memcpy(pc_in_grant_elem(state, index), src, state->elem);
+        if (index >= state->size) state->size = index + 1;
+        return CN_OK;
+    }
+    return pc_paged_set(state, index, src);
+}
+
+cn_status pc_array_park(struct pc_array *arr)
+{
+    return pc_array_move_to_pages((struct pc_arr *)arr->state);
+}
+
+/* Back into slabs when the contents fit in slabs slabs and the grant takes them; else the array stays paged. */
+cn_status pc_array_unpark(struct pc_array *arr, uint32_t slabs)
+{
+    struct pc_arr *state = (struct pc_arr *)arr->state;
+    if (state->in_grant || state->size == 0) return CN_OK;
+    uint64_t need = (state->size + state->per_slab - 1) / state->per_slab;
+    if (need + 1 > slabs || need > PC_SLAB_ELEMS_MAX) return CN_OK;
+    if (!pc_take_slabs(state, (uint32_t)need)) return CN_OK;
+    for (uint64_t i = 0; i < state->size; i++) {
+        uint8_t elem[PC_ELEM_MAX];
+        CN_TRY(pc_paged_get(state, i, elem));
+        memcpy(pc_in_grant_elem(state, i), elem, state->elem);
+    }
+    pc_free_extents(state);
+    state->root = 0;
+    state->height = 0;
+    return CN_OK;
+}
+
+void pc_array_close(struct pc_array *arr)
+{
+    struct pc_arr *state = (struct pc_arr *)arr->state;
+    pc_array_close_state(state);
+    memset(state, 0, sizeof(*state));
+}
+
+/* The bitmap: bit b is bit b % 64 of element b / 64. */
+cn_status pc_bitmap_test(struct pc_array *arr, uint64_t bit, bool *out)
+{
+    uint64_t word = 0;
+    CN_TRY(pc_array_get(arr, bit / 64, &word));
+    *out = ((word >> (bit % 64)) & 1) != 0;
+    return CN_OK;
+}
+
+static cn_status pc_bitmap_write(struct pc_array *arr, uint64_t bit, bool value)
+{
+    uint64_t word = 0;
+    CN_TRY(pc_array_get(arr, bit / 64, &word));
+    word = value ? word | (1ull << (bit % 64)) : word & ~(1ull << (bit % 64));
+    return pc_array_set(arr, bit / 64, &word);
+}
+
+cn_status pc_bitmap_set(struct pc_array *arr, uint64_t bit)
+{
+    return pc_bitmap_write(arr, bit, true);
+}
+
+cn_status pc_bitmap_clear(struct pc_array *arr, uint64_t bit)
+{
+    return pc_bitmap_write(arr, bit, false);
+}
+
+/* The first element index at or after index whose page path could exist: index itself when its leaf or an inner page on
+ * its path is present, else the start of the next range that a missing page covers. UINT64_MAX past the capacity. */
+static uint64_t pc_skip_absent(struct pc_arr *arr, uint64_t index)
+{
+    if (arr->root == 0) return UINT64_MAX;
+    if (index >= pc_capacity(arr->height, arr->elem)) return UINT64_MAX;
+    uint64_t node = arr->root;
+    for (uint32_t lvl = arr->height; lvl > 0; lvl--) {
+        uint64_t child_cap = pc_capacity((uint8_t)(lvl - 1), arr->elem);
+        uint64_t value = 0;
+        if (pc_entry_read(arr, node, (uint32_t)((index / child_cap) % PC_FANOUT), &value) != CN_OK) return index;
+        if (value == 0) {
+            uint64_t next = index / child_cap + 1;
+            return next > UINT64_MAX / child_cap ? UINT64_MAX : next * child_cap;
+        }
+        node = value - 1;
+    }
+    return index;
+}
+
+cn_status pc_bitmap_next_set(struct pc_array *arr, uint64_t from, uint64_t *bit)
+{
+    struct pc_arr *state = (struct pc_arr *)arr->state;
+    uint64_t word_no = from / 64;
+    uint64_t shift = from % 64;
+    for (;;) {
+        if (word_no >= state->size) return CN_EOF;
+        if (!state->in_grant) {
+            uint64_t skip = pc_skip_absent(state, word_no);
+            if (skip != word_no) {
+                word_no = skip;
+                shift = 0;
+                continue;
+            }
+        }
+        uint64_t word = 0;
+        CN_TRY(pc_array_get(arr, word_no, &word));
+        uint64_t masked = word & (~0ull << shift);
+        if (masked != 0) {
+            *bit = word_no * 64 + (uint64_t)__builtin_ctzll(masked);
+            return CN_OK;
+        }
+        word_no++;
+        shift = 0;
+    }
+}
+
+/* A stack is an array and a count: push writes the next element, pop reads the last. */
+struct pc_stack_state {
+    struct pc_arr arr;
+    uint64_t count;
+};
+
+cn_status pc_stack_open(struct pc_stack *stk, struct run_ctx *ctx, uint32_t elem_size)
+{
+    CN_ASSERT(elem_size >= 1 && elem_size <= PC_ELEM_MAX && ctx->temp != nullptr);
+    static_assert(sizeof(struct pc_stack_state) <= PC_HANDLE_BYTES);
+    struct pc_stack_state *state = (struct pc_stack_state *)stk->state;
+    memset(state, 0, sizeof(*state));
+    return pc_array_open_state(&state->arr, ctx, elem_size, 0);
+}
+
+cn_status pc_stack_push(struct pc_stack *stk, const void *elem)
+{
+    struct pc_stack_state *state = (struct pc_stack_state *)stk->state;
+    CN_TRY(pc_paged_set(&state->arr, state->count, elem));
+    state->count++;
+    return CN_OK;
+}
+
+cn_status pc_stack_pop(struct pc_stack *stk, void *elem)
+{
+    struct pc_stack_state *state = (struct pc_stack_state *)stk->state;
+    if (state->count == 0) return CN_EOF;
+    CN_TRY(pc_paged_get(&state->arr, state->count - 1, elem));
+    state->count--;
+    return CN_OK;
+}
+
+void pc_stack_close(struct pc_stack *stk)
+{
+    struct pc_stack_state *state = (struct pc_stack_state *)stk->state;
+    pc_array_close_state(&state->arr);
+    memset(state, 0, sizeof(*state));
+}
+
+/* A queue is an array with a head and a tail: push writes at the tail, pop reads at the head. */
+struct pc_queue_state {
+    struct pc_arr arr;
+    uint64_t head;
+    uint64_t tail;
+};
+
+cn_status pc_queue_open(struct pc_queue *que, struct run_ctx *ctx, uint32_t elem_size)
+{
+    CN_ASSERT(elem_size >= 1 && elem_size <= PC_ELEM_MAX && ctx->temp != nullptr);
+    static_assert(sizeof(struct pc_queue_state) <= PC_HANDLE_BYTES);
+    struct pc_queue_state *state = (struct pc_queue_state *)que->state;
+    memset(state, 0, sizeof(*state));
+    return pc_array_open_state(&state->arr, ctx, elem_size, 0);
+}
+
+cn_status pc_queue_push(struct pc_queue *que, const void *elem)
+{
+    struct pc_queue_state *state = (struct pc_queue_state *)que->state;
+    CN_TRY(pc_paged_set(&state->arr, state->tail, elem));
+    state->tail++;
+    return CN_OK;
+}
+
+cn_status pc_queue_pop(struct pc_queue *que, void *elem)
+{
+    struct pc_queue_state *state = (struct pc_queue_state *)que->state;
+    if (state->head == state->tail) return CN_EOF;
+    CN_TRY(pc_paged_get(&state->arr, state->head, elem));
+    state->head++;
+    return CN_OK;
+}
+
+void pc_queue_close(struct pc_queue *que)
+{
+    struct pc_queue_state *state = (struct pc_queue_state *)que->state;
+    pc_array_close_state(&state->arr);
+    memset(state, 0, sizeof(*state));
+}
