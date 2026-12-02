@@ -36,6 +36,7 @@ static DWORD WINAPI os_thread_main(void *param)
         return 0;
     }
     os_tls.counters = &slot->counters;
+    os_tls.slot = (uint32_t)(slot - os_state.threads);
     atomic_store_explicit(&slot->start_state, OS_THREAD_READY, memory_order_release);
     os_unpark_all(&slot->start_state);
     slot->entry(slot->arg);
@@ -82,13 +83,29 @@ void os_thread_join(uint32_t index)
 
 // WaitOnAddress compares the word after registering the waiter, so a wake between the caller's check and the
 // wait is never lost.
-void os_park(_Atomic uint32_t *addr, uint32_t expected, uint32_t timeout_ms)
+uint32_t os_thread_slot(void)
+{
+    return os_tls.counters == nullptr ? OS_THREAD_HOST : os_tls.slot;
+}
+
+static void os_park_any(_Atomic uint32_t *addr, uint32_t expected, uint32_t timeout_ms)
 {
     os_count(OS_CALL_PARK);
     if (!WaitOnAddress((volatile void *)addr, &expected, sizeof(expected), timeout_ms)) {
         DWORD err = GetLastError();
         CN_ASSERT(err == ERROR_TIMEOUT);
     }
+}
+
+void os_park(_Atomic uint32_t *addr, uint32_t expected, uint32_t timeout_ms)
+{
+    CN_ASSERT(os_tls.held_latches == 0);
+    os_park_any(addr, expected, timeout_ms);
+}
+
+void os_park_latch(_Atomic uint32_t *addr, uint32_t expected)
+{
+    os_park_any(addr, expected, INFINITE);
 }
 
 void os_unpark_one(_Atomic uint32_t *addr)
@@ -117,7 +134,7 @@ void os_mutex_lock(os_mutex *mutex)
     struct os_mutex_state *state = os_mutex_state(mutex);
     CN_ASSERT(state->rank >= 1);
     // Ranks only increase: holding this rank or a higher one is a wrong order or a recursive acquire.
-    CN_ASSERT((os_tls.held_ranks >> state->rank) == 0);
+    CN_ASSERT(((os_tls.held_ranks | os_tls.held_latches) >> state->rank) == 0);
     if (!TryAcquireSRWLockExclusive(&state->lock)) {
         uint64_t start = os_now_monotonic_ns();
         AcquireSRWLockExclusive(&state->lock);
@@ -136,4 +153,25 @@ void os_mutex_unlock(os_mutex *mutex)
 void os_mutex_deinit(os_mutex *mutex)
 {
     *mutex = (os_mutex){0};
+}
+
+void os_rank_enter(enum os_lock_rank rank, bool blocking)
+{
+    CN_ASSERT(rank >= OS_RANK_KEY_GUARD && rank <= OS_RANK_SPACE_MAP_LATCH);
+    // Several tree latches (parent and child) or key guards are held at once, so only a higher latch is wrong.
+    if (blocking) CN_ASSERT(((os_tls.held_ranks >> rank) | (os_tls.held_latches >> (rank + 1))) == 0);
+    CN_ASSERT(os_tls.latch_count[rank] < UINT8_MAX);
+    os_tls.latch_count[rank]++;
+    os_tls.held_latches |= 1u << rank;
+}
+
+void os_rank_leave(enum os_lock_rank rank)
+{
+    CN_ASSERT(rank >= OS_RANK_KEY_GUARD && rank <= OS_RANK_SPACE_MAP_LATCH && os_tls.latch_count[rank] > 0);
+    if (--os_tls.latch_count[rank] == 0) os_tls.held_latches &= ~(1u << rank);
+}
+
+uint32_t os_rank_held(void)
+{
+    return os_tls.held_ranks | os_tls.held_latches;
 }

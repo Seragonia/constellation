@@ -64,12 +64,26 @@ typedef cn_status sch_handoff_fn(void *ctx, uint8_t *slab, uint32_t *len);
 struct sch;
 struct sch_owner;
 struct sch_task;
-struct sch_request;
+
+/* Filled by the host thread; sch_request_run runs turn as a statement task of owner and returns its status. */
+struct sch_request {
+    sch_turn_fn *turn;
+    void *state;
+    struct sch_owner *owner;
+    cn_status status;
+    _Atomic uint32_t done;
+};
+
+enum : uint32_t { SCH_SCRATCH_EXPRESSION, SCH_SCRATCH_DECODE };
 
 /* Host thread; starts exactly n_workers threads with tables charged to MEM_ACC_FIXED. */
 [[nodiscard]] cn_status sch_runtime_start(mem_runtime *runtime, uint32_t n_workers, struct sch **out);
 /* Host thread; stops and joins every worker. */
 void sch_runtime_stop(struct sch *sch);
+/* Worker only: one of the calling worker's two scratch slabs, valid within a turn. */
+mem_slab sch_worker_scratch(struct sch *sch, uint32_t which);
+/* Turns of task_class that ran longer than 50 ms since start. */
+uint32_t sch_turn_overruns(struct sch *sch, uint8_t task_class);
 
 /* cancel is the connection's flag, borrowed for the owner's life; CN_ERR_BUSY when the owner table is full. */
 [[nodiscard]] cn_status sch_owner_open(struct sch *sch, uint32_t tickets, const _Atomic uint32_t *cancel,
@@ -100,16 +114,16 @@ void sch_handoff_deinit(struct sch_handoff *slot);
 /* Host thread blocked in the statement's call: waits for the worker's handover, runs provider, wakes the task. */
 [[nodiscard]] cn_status sch_handoff_host(struct sch *sch, struct sch_handoff *slot, sch_handoff_fn *provider,
                                          void *ctx);
-/* Host thread: parks until the request completes. */
+/* Host thread: queues the request and parks until its task is done; CN_ERR_BUSY when the task table is full. */
 [[nodiscard]] cn_status sch_request_run(struct sch *sch, struct sch_request *request);
 
 /* Blocking acquires are allowed only toward a higher rank than every latch held. */
-void sch_latch_shared(_Atomic uint32_t *latch_word, uint8_t rank);
-bool sch_latch_try_shared(_Atomic uint32_t *latch_word, uint8_t rank);
-void sch_latch_excl(_Atomic uint32_t *latch_word, uint8_t rank);
-bool sch_latch_try_excl(_Atomic uint32_t *latch_word, uint8_t rank);
-void sch_latch_release_shared(_Atomic uint32_t *latch_word);
-void sch_latch_release_excl(_Atomic uint32_t *latch_word);
+void sch_latch_shared(_Atomic uint32_t *latch_word, enum os_lock_rank rank);
+bool sch_latch_try_shared(_Atomic uint32_t *latch_word, enum os_lock_rank rank);
+void sch_latch_excl(_Atomic uint32_t *latch_word, enum os_lock_rank rank);
+bool sch_latch_try_excl(_Atomic uint32_t *latch_word, enum os_lock_rank rank);
+void sch_latch_release_shared(_Atomic uint32_t *latch_word, enum os_lock_rank rank);
+void sch_latch_release_excl(_Atomic uint32_t *latch_word, enum os_lock_rank rank);
 
 /* Never held across a turn boundary or an I/O wait. */
 void sch_gate_shared(struct sch_gate *gate);

@@ -69,22 +69,32 @@ typedef struct os_io {
     uint64_t offset;
     void *buf;
     uint32_t len;
-    uint8_t op; /* OS_IO_READ / OS_IO_WRITE */
-    cn_status status;
+    uint8_t op;       /* OS_IO_READ / OS_IO_WRITE */
+    cn_status status; /* status and done_len are set at completion */
     uint32_t done_len;
-    void *owner; /* status and done_len are set at completion */
+    _Atomic uint32_t done;               /* 0 from submit; 1 (release) once complete has run, then unparked */
+    void (*complete)(struct os_io *req); /* optional; the collector runs it before done is set; takes no latch */
+    void *owner;                         /* the submitter's context for complete */
     uint8_t os_private[64];
-} os_io;
+} os_io; /* 128 bytes */
 cn_status os_io_submit(os_io **reqs, uint32_t n);
-uint32_t os_io_collect(os_io **done, uint32_t cap, uint32_t timeout_ms); /* a wake token ends the wait */
+/* Finishes up to cap completions into done; a wake token ends the wait. A finished request that has a waiter may be
+ * reused at once, so only a request's single owner reads it through done. */
+uint32_t os_io_collect(os_io **done, uint32_t cap, uint32_t timeout_ms);
 void os_io_wake(uint32_t worker);
 uint32_t os_io_queue_depth(void); /* requests the backend can have in flight: QD_MAX, or N when synchronous */
 
 /* Threads and waits. */
+enum : uint32_t { OS_THREAD_HOST = UINT32_MAX };
 cn_status os_thread_start(uint32_t index, void (*entry)(void *), void *arg, uint32_t stack_bytes);
 void os_thread_join(uint32_t index);
-/* Returns at once if *addr != expected, checked atomically with the wait. */
+/* The index the calling engine thread was started with, or OS_THREAD_HOST. */
+uint32_t os_thread_slot(void);
+/* Returns at once if *addr != expected, checked atomically with the wait. Traps while a latch is held, as do
+ * os_io_submit and os_io_collect. */
 void os_park(_Atomic uint32_t *addr, uint32_t expected, uint32_t timeout_ms);
+/* os_park inside a blocking latch acquire, which os_rank_enter already checked: the latches held stay held. */
+void os_park_latch(_Atomic uint32_t *addr, uint32_t expected);
 void os_unpark_one(_Atomic uint32_t *addr);
 void os_unpark_all(_Atomic uint32_t *addr);
 /* Locks are taken only in increasing rank; os mutexes, sch latches and gates take these. */
@@ -110,6 +120,13 @@ void os_mutex_init(os_mutex *mutex, enum os_lock_rank rank);
 void os_mutex_lock(os_mutex *mutex);
 void os_mutex_unlock(os_mutex *mutex);
 void os_mutex_deinit(os_mutex *mutex);
+/* Latches of rank OS_RANK_KEY_GUARD to OS_RANK_SPACE_MAP_LATCH held by the calling thread, several per rank. A
+ * blocking acquire traps when a mutex of its rank or above, or a latch above its rank, is held; a try acquire adds
+ * no wait edge and only records. */
+void os_rank_enter(enum os_lock_rank rank, bool blocking);
+void os_rank_leave(enum os_lock_rank rank);
+/* Bit r set while the calling thread holds a mutex or latch of rank r. */
+uint32_t os_rank_held(void);
 
 /* Counters: one block per thread, written without a lock, summed on read. */
 struct os_counters {

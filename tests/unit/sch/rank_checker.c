@@ -1,0 +1,126 @@
+/* The rank checker over latches, gates and turns: wrong orders and latches held across waits trap. */
+#include "os/os_test.h"
+#include "sch_test.h"
+
+static enum sch_turn_result latched_turn(void *state, struct sch_wait_desc *, cn_status *status)
+{
+    sch_latch_shared(state, OS_RANK_TREE_LATCH);
+    *status = CN_OK;
+    return SCH_DONE; // traps: the turn ends holding a latch
+}
+
+static void rank_checker_child(const char *mode)
+{
+    _Atomic uint32_t path = 0, leaf = 0;
+    struct sch_wait_desc wait = {0};
+    struct sch_gate gate = {0};
+    if (strcmp(mode, "leaf_first") == 0) {
+        sch_latch_excl(&leaf, OS_RANK_SPACE_MAP_LATCH);
+        sch_latch_excl(&path, OS_RANK_TREE_LATCH); // traps
+    } else if (strcmp(mode, "edit_latched") == 0) {
+        sch_latch_shared(&path, OS_RANK_TREE_LATCH);
+        (void)sch_edit_begin(&gate, &wait); // traps
+    } else if (strcmp(mode, "park_latched") == 0) {
+        sch_latch_shared(&path, OS_RANK_TREE_LATCH);
+        (void)sch_handoff_host(nullptr, &(struct sch_handoff){0}, nullptr, nullptr); // traps in its park
+    } else if (strcmp(mode, "turn_latched") == 0) {
+        struct sch_test test;
+        struct sch_owner *owner = nullptr;
+        struct sch_task *task = nullptr;
+        if (sch_test_start(&test, 1) == CN_OK &&
+            sch_owner_open(test.sch, SCH_TICKETS_DEFAULT, nullptr, &owner) == CN_OK &&
+            sch_task_spawn(test.sch, owner, SCH_CLASS_STATEMENT, latched_turn, &path, &task) == CN_OK) {
+            _Atomic uint32_t never = 0;
+            os_park(&never, 0, 10000);
+        }
+    }
+    ExitProcess(0);
+}
+
+struct page_read {
+    struct sch *sch;
+    struct sch_gate gate;
+    os_io req;
+    uint32_t handled;
+    cn_status status;
+    _Atomic uint32_t done;
+};
+
+// cppcheck-suppress constParameterCallback ; os_io.complete fixes the signature
+static void page_read_complete(os_io *req)
+{
+    struct page_read *read = req->owner;
+    read->handled++;
+}
+
+static enum sch_turn_result page_read_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
+{
+    struct page_read *read = state;
+    *status = sch_edit_begin(&read->gate, wait);
+    if (*status == CN_WAIT) return SCH_WAIT;
+    os_io *batch = &read->req;
+    read->status = os_io_submit(&batch, 1);
+    if (read->status == CN_OK) {
+        sch_wait_io(read->sch, &read->req);
+        read->status = read->req.status;
+    }
+    sch_edit_end(&read->gate);
+    atomic_store_explicit(&read->done, 1, memory_order_release);
+    return SCH_DONE;
+}
+
+CN_TEST(u_sch_rank_checker)
+{
+    const char *mode = os_test_mode();
+    if (mode[0] != 0) rank_checker_child(mode);
+    CN_CHECK(os_test_child("u_sch_rank_checker", "leaf_first", "") != 0);
+    CN_CHECK(os_test_child("u_sch_rank_checker", "edit_latched", "") != 0);
+    CN_CHECK(os_test_child("u_sch_rank_checker", "park_latched", "") != 0);
+    CN_CHECK(os_test_child("u_sch_rank_checker", "turn_latched", "") != 0);
+    CN_CHECK(os_test_child("u_sch_rank_checker", "none", "") == 0);
+
+    // The staged-run hold: the path (parent, then child), then the space-map leaf; a try toward a lower rank.
+    _Atomic uint32_t parent = 0, child = 0, leaf = 0, clock_frame = 0;
+    sch_latch_shared(&parent, OS_RANK_TREE_LATCH);
+    sch_latch_excl(&child, OS_RANK_TREE_LATCH);
+    sch_latch_excl(&leaf, OS_RANK_SPACE_MAP_LATCH);
+    os_mutex clock_lock;
+    os_mutex_init(&clock_lock, OS_RANK_CLOCK);
+    os_mutex_lock(&clock_lock);
+    CN_CHECK(sch_latch_try_shared(&clock_frame, OS_RANK_TREE_LATCH));
+    sch_latch_release_shared(&clock_frame, OS_RANK_TREE_LATCH);
+    os_mutex_unlock(&clock_lock);
+    os_mutex_deinit(&clock_lock);
+    sch_latch_release_excl(&leaf, OS_RANK_SPACE_MAP_LATCH);
+    sch_latch_release_excl(&child, OS_RANK_TREE_LATCH);
+    sch_latch_release_shared(&parent, OS_RANK_TREE_LATCH);
+    CN_CHECK(os_rank_held() == 0);
+
+    // An edit that waits for a page read with no latch held passes, and the collector ran the read's handler once.
+    char dir[OS_TEST_PATH], path[OS_TEST_PATH];
+    os_test_dir("sch_rank", dir);
+    os_test_join(path, dir, "page.db");
+    void *page = nullptr;
+    os_file *file = nullptr;
+    CN_CHECK(os_mem_reserve(MEM_SLAB_BYTES, &page) == CN_OK && os_mem_commit(page, MEM_SLAB_BYTES) == CN_OK);
+    CN_CHECK(os_file_open(path, OS_READ | OS_WRITE | OS_CREATE_NEW | OS_DIRECT, &file, nullptr) == CN_OK);
+    CN_CHECK(os_file_resize(file, 4096) == CN_OK);
+    static struct page_read read;
+    read = (struct page_read){
+        .req = {
+            .file = file, .buf = page, .len = 4096, .op = OS_IO_READ, .complete = page_read_complete, .owner = &read}};
+    struct sch_test test;
+    struct sch_owner *owner = nullptr;
+    struct sch_task *task = nullptr;
+    CN_CHECK(sch_test_start(&test, 1) == CN_OK);
+    read.sch = test.sch;
+    CN_CHECK(sch_owner_open(test.sch, SCH_TICKETS_DEFAULT, nullptr, &owner) == CN_OK);
+    CN_CHECK(sch_task_spawn(test.sch, owner, SCH_CLASS_STATEMENT, page_read_turn, &read, &task) == CN_OK);
+    CN_CHECK(sch_test_wait_count(&read.done, 1));
+    CN_CHECK(read.status == CN_OK && read.handled == 1);
+    sch_owner_close(test.sch, owner);
+    sch_test_stop(&test);
+    os_file_close(file);
+    os_mem_release(page, MEM_SLAB_BYTES);
+    os_test_remove(dir);
+}

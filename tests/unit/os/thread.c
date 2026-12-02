@@ -134,3 +134,54 @@ CN_TEST(u_os_thread_count)
     // The stack is committed when the thread starts.
     CN_CHECK(private_after >= private_before + STACK * 3 / 4);
 }
+
+static void record_slot(void *arg)
+{
+    _Atomic uint32_t *slot = arg;
+    atomic_store_explicit(slot, os_thread_slot(), memory_order_release);
+}
+
+CN_TEST(u_os_thread_slot)
+{
+    _Atomic uint32_t slot = 0;
+    CN_CHECK(os_thread_slot() == OS_THREAD_HOST);
+    CN_CHECK(os_thread_start(THREAD_INDEX, record_slot, &slot, STACK) == CN_OK);
+    os_thread_join(THREAD_INDEX);
+    CN_CHECK(slot == THREAD_INDEX);
+}
+
+CN_TEST(u_os_rank)
+{
+    const char *mode = os_test_mode();
+    if (mode[0] != 0 && strncmp(mode, "rank_", 5) == 0) {
+        _Atomic uint32_t word = 0;
+        os_mutex stripe;
+        os_mutex_init(&stripe, OS_RANK_PAGE_TABLE_STRIPE);
+        os_rank_enter(OS_RANK_SPACE_MAP_LATCH, true);
+        if (strcmp(mode, "rank_lower_latch") == 0) os_rank_enter(OS_RANK_TREE_LATCH, true); // traps
+        if (strcmp(mode, "rank_park") == 0) os_park(&word, 1, 0);                           // traps
+        if (strcmp(mode, "rank_submit") == 0) (void)os_io_submit(nullptr, 0);               // traps
+        os_rank_leave(OS_RANK_SPACE_MAP_LATCH);
+        os_mutex_lock(&stripe);
+        if (strcmp(mode, "rank_latch_under_mutex") == 0) os_rank_enter(OS_RANK_TREE_LATCH, true); // traps
+        ExitProcess(0);
+    }
+    CN_CHECK(os_test_child("u_os_rank", "rank_lower_latch", "") != 0);
+    CN_CHECK(os_test_child("u_os_rank", "rank_park", "") != 0);
+    CN_CHECK(os_test_child("u_os_rank", "rank_submit", "") != 0);
+    CN_CHECK(os_test_child("u_os_rank", "rank_latch_under_mutex", "") != 0);
+    CN_CHECK(os_test_child("u_os_rank", "rank_none", "") == 0);
+
+    // Parent and child latches of one rank, a higher one after them, a try acquire toward a lower rank.
+    os_rank_enter(OS_RANK_TREE_LATCH, true);
+    os_rank_enter(OS_RANK_TREE_LATCH, true);
+    os_rank_enter(OS_RANK_SPACE_MAP_LATCH, true);
+    os_rank_enter(OS_RANK_KEY_GUARD, false);
+    CN_CHECK(os_rank_held() == (1u << OS_RANK_KEY_GUARD | 1u << OS_RANK_TREE_LATCH | 1u << OS_RANK_SPACE_MAP_LATCH));
+    os_rank_leave(OS_RANK_KEY_GUARD);
+    os_rank_leave(OS_RANK_SPACE_MAP_LATCH);
+    os_rank_leave(OS_RANK_TREE_LATCH);
+    CN_CHECK(os_rank_held() == 1u << OS_RANK_TREE_LATCH);
+    os_rank_leave(OS_RANK_TREE_LATCH);
+    CN_CHECK(os_rank_held() == 0);
+}

@@ -110,3 +110,33 @@ CN_TEST(u_os_io_wake)
     CN_CHECK(os_now_monotonic_ns() - start < 2000000000ull);
     CN_CHECK(os_io_collect(done, 2, 0) == 0);
 }
+
+static void count_completion(os_io *req)
+{
+    uint32_t *calls = req->owner;
+    // The handler runs before the done word is published, and sees the final status.
+    if (atomic_load_explicit(&req->done, memory_order_relaxed) == 0 && req->status == CN_OK) (*calls)++;
+}
+
+CN_TEST(u_os_io_complete)
+{
+    char dir[OS_TEST_PATH], path[OS_TEST_PATH];
+    os_test_dir("io_complete", dir);
+    os_test_join(path, dir, "done.db");
+    void *slab = nullptr;
+    CN_CHECK(os_mem_reserve(SLAB, &slab) == CN_OK && os_mem_commit(slab, SLAB) == CN_OK);
+    os_file *file = nullptr;
+    CN_CHECK(os_file_open(path, OS_READ | OS_WRITE | OS_CREATE_NEW | OS_DIRECT, &file, nullptr) == CN_OK);
+    uint32_t calls = 0;
+    os_io req = request(file, OS_IO_WRITE, 0, slab, file_align(file));
+    req.complete = count_completion;
+    req.owner = &calls;
+    req.done = 1;
+    os_io *batch = &req, *done = nullptr;
+    CN_CHECK(os_io_submit(&batch, 1) == CN_OK && atomic_load_explicit(&req.done, memory_order_acquire) == 0);
+    CN_CHECK(os_test_collect(&done, 1) && done == &req);
+    CN_CHECK(atomic_load_explicit(&req.done, memory_order_acquire) == 1 && calls == 1);
+    os_file_close(file);
+    os_mem_release(slab, SLAB);
+    os_test_remove(dir);
+}

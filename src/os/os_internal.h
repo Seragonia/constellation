@@ -87,6 +87,9 @@ struct os_state {
 struct os_thread_local {
     struct os_counter_block *counters; /* the engine thread's block; nullptr on host threads */
     uint32_t held_ranks;               /* bit r set while a mutex of rank r is held */
+    uint32_t held_latches;             /* bit r set while a latch of rank r is held */
+    uint8_t latch_count[OS_RANK_SPACE_MAP_LATCH + 1];
+    uint32_t slot; /* the engine thread's index */
 };
 
 extern struct os_state os_state;

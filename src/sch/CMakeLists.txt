@@ -1,4 +1,5 @@
-add_library(sch INTERFACE)
-target_include_directories(sch INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(sch INTERFACE base os fmt mem)
+add_library(sch STATIC sch_handoff.c sch_latch.c sch_runtime.c)
+target_include_directories(sch PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(sch PUBLIC mem os base)
+cn_trap_ubsan(sch)
 cn_unit_tests(sch)

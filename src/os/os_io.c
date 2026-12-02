@@ -4,6 +4,15 @@
 enum { OS_COLLECT_BATCH = 64 };
 
 static_assert(offsetof(os_io, os_private) % alignof(OVERLAPPED) == 0 && sizeof(OVERLAPPED) <= 64);
+static_assert(sizeof(os_io) == 128);
+
+// The handler sees the final status; the release store publishes status, done_len and the handler's work.
+static void os_io_finish(os_io *req)
+{
+    if (req->complete != nullptr) req->complete(req);
+    atomic_store_explicit(&req->done, 1, memory_order_release);
+    os_unpark_all(&req->done);
+}
 
 static OVERLAPPED *os_io_overlapped(os_io *req)
 {
@@ -17,6 +26,7 @@ static os_io *os_io_from(OVERLAPPED *overlapped)
 
 cn_status os_io_submit(os_io **reqs, uint32_t n)
 {
+    CN_ASSERT(os_tls.held_latches == 0);
     HANDLE port = os_port();
     if (port == nullptr) return CN_ERR_IO;
     os_count(OS_CALL_SUBMIT);
@@ -31,6 +41,7 @@ cn_status os_io_submit(os_io **reqs, uint32_t n)
         *overlapped = (OVERLAPPED){.Offset = (DWORD)req->offset, .OffsetHigh = (DWORD)(req->offset >> 32)};
         req->status = CN_PENDING;
         req->done_len = 0;
+        atomic_store_explicit(&req->done, 0, memory_order_relaxed);
         bool read = req->op == OS_IO_READ;
         os_count(read ? OS_CALL_READ : OS_CALL_WRITE);
         BOOL started = read ? ReadFile(file->handle, req->buf, req->len, nullptr, overlapped)
@@ -41,7 +52,11 @@ cn_status os_io_submit(os_io **reqs, uint32_t n)
         req->status = read && err == ERROR_HANDLE_EOF ? CN_ERR_CORRUPT_TRUNCATED : os_io_status(err);
         os_count(OS_CALL_OTHER);
         if (!PostQueuedCompletionStatus(port, 0, OS_KEY_FAILED, overlapped)) {
-            for (uint32_t j = i; j < n; j++) reqs[j]->status = CN_ERR_IO;
+            // These never reach the port, so they finish here.
+            for (uint32_t j = i; j < n; j++) {
+                reqs[j]->status = CN_ERR_IO;
+                os_io_finish(reqs[j]);
+            }
             return CN_ERR_IO;
         }
     }
@@ -70,6 +85,7 @@ static cn_status os_io_completion_status(const os_io *req, const OVERLAPPED_ENTR
 
 uint32_t os_io_collect(os_io **done, uint32_t cap, uint32_t timeout_ms)
 {
+    CN_ASSERT(os_tls.held_latches == 0);
     HANDLE port = os_port();
     CN_ASSERT(port != nullptr);
     OVERLAPPED_ENTRY entries[OS_COLLECT_BATCH];
@@ -90,6 +106,7 @@ uint32_t os_io_collect(os_io **done, uint32_t cap, uint32_t timeout_ms)
             req->status = os_io_completion_status(req, &entries[i]);
         }
         done[n++] = req;
+        os_io_finish(req);
     }
     return n;
 }
