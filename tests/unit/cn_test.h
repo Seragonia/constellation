@@ -9,7 +9,10 @@ void cn_test_register(const char *id, cn_test_fn *fn);
 
 #define CN_TEST(id)                                                                                                    \
     static void id(int *failed);                                                                                       \
-    [[gnu::constructor]] static void id##_register(void) { cn_test_register(#id, id); }                                \
+    [[gnu::constructor]] static void id##_register(void)                                                               \
+    {                                                                                                                  \
+        cn_test_register(#id, id);                                                                                     \
+    }                                                                                                                  \
     static void id(int *failed)
 
 #define CN_CHECK(cond)                                                                                                 \

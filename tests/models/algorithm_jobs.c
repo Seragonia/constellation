@@ -24,23 +24,23 @@ static const char *const action_name[A_COUNT] = {
 };
 
 typedef struct {
-    uint8_t g;
-    uint8_t dirty;
-    uint8_t rdirty;
-    uint8_t drains;
-    uint8_t sub_tried;
+    uint8_t graph_version;
+    uint8_t view_dirty;
+    uint8_t frozen_unsynced;
+    uint8_t drain_count;
+    uint8_t submit_tried;
     uint8_t phase;
-    uint8_t ref_g;
-    uint8_t pin_g;
-    uint8_t slot_g[2];
-    uint8_t slot_dur[2];
-    uint8_t slot_pin[2];
-    uint8_t last;
-    uint8_t crashes;
-    uint8_t inflight;
-    uint8_t pos;
-    uint8_t mismatch;
-    uint8_t rows[NROWS];
+    uint8_t submit_version;
+    uint8_t pinned_version;
+    uint8_t root_version[2];
+    uint8_t root_durable[2];
+    uint8_t root_has_pin[2];
+    uint8_t last_slot;
+    uint8_t crash_count;
+    uint8_t row_inflight;
+    uint8_t acked_position;
+    uint8_t row_mismatch;
+    uint8_t output_rows[NROWS];
 } model_state;
 
 #define MODEL_NAME       "algorithm_jobs"
@@ -48,139 +48,142 @@ typedef struct {
 #define MODEL_MAX_STATES (1u << 20)
 #include "state_search.h"
 
-static uint8_t row_of(uint8_t snap, uint8_t p)
+static uint8_t row_of(uint8_t version, uint8_t position)
 {
-    return (uint8_t)((snap + 1) * 10 + p);
+    return (uint8_t)((version + 1) * 10 + position);
 }
 
-static bool enabled(const model_state *s, int a)
+static bool action_enabled(const model_state *state, int action)
 {
-    switch (a) {
-    case A_COMMIT: return (s->phase == PH_IDLE || s->phase == PH_RUNNING) && s->g < GMAX;
-    case A_DRAIN: return s->drains < DRAINS_MAX;
-    case A_HOLD: return s->phase == PH_IDLE && !s->sub_tried;
-    case A_SYNC: return s->phase == PH_FROZEN;
+    switch (action) {
+    case A_COMMIT: return (state->phase == PH_IDLE || state->phase == PH_RUNNING) && state->graph_version < GMAX;
+    case A_DRAIN: return state->drain_count < DRAINS_MAX;
+    case A_HOLD: return state->phase == PH_IDLE && !state->submit_tried;
+    case A_SYNC: return state->phase == PH_FROZEN;
     case A_ROOT_A:
 #if CN_MODEL_BROKEN
         /* Broken rule: the first root with the pin is written before the frozen view is synced. */
-        return s->phase == PH_FROZEN || (s->phase == PH_SYNCED && s->rdirty == 0);
+        return state->phase == PH_FROZEN || (state->phase == PH_SYNCED && state->frozen_unsynced == 0);
 #else
-        return s->phase == PH_SYNCED && s->rdirty == 0;
+        return state->phase == PH_SYNCED && state->frozen_unsynced == 0;
 #endif
-    case A_ROOT_B: return s->phase == PH_ROOT_A;
-    case A_DELIVER: return s->phase == PH_RUNNING && !s->inflight && s->pos < NROWS;
-    case A_ACK: return s->phase == PH_RUNNING && s->inflight;
-    case A_CRASH: return s->crashes < CRASHES_MAX;
+    case A_ROOT_B: return state->phase == PH_ROOT_A;
+    case A_DELIVER: return state->phase == PH_RUNNING && !state->row_inflight && state->acked_position < NROWS;
+    case A_ACK: return state->phase == PH_RUNNING && state->row_inflight;
+    case A_CRASH: return state->crash_count < CRASHES_MAX;
     default: return false;
     }
 }
 
-static int model_acts(const model_state *s, uint32_t *acts)
+static int model_acts(const model_state *state, uint32_t *acts)
 {
     int n = 0;
-    for (int a = 0; a < A_COUNT; a++)
-        if (enabled(s, a)) acts[n++] = (uint32_t)a;
+    for (int action = 0; action < A_COUNT; action++)
+        if (action_enabled(state, action)) acts[n++] = (uint32_t)action;
     return n;
 }
 
-static const char *model_apply(const model_state *s, uint32_t act, model_state *out)
+static const char *model_apply(const model_state *state, uint32_t action, model_state *out)
 {
-    model_state n = *s;
-    uint8_t other = (uint8_t)(1 - s->last);
-    switch (act) {
+    model_state next = *state;
+    uint8_t other_slot = (uint8_t)(1 - state->last_slot);
+    switch (action) {
     case A_COMMIT:
-        n.g = (uint8_t)(n.g + 1);
-        n.dirty = 1;
+        next.graph_version = (uint8_t)(next.graph_version + 1);
+        next.view_dirty = 1;
         break;
     case A_DRAIN:
-        n.drains = (uint8_t)(n.drains + 1);
-        n.dirty = 1;
+        next.drain_count = (uint8_t)(next.drain_count + 1);
+        next.view_dirty = 1;
         break;
     case A_HOLD:
-        n.sub_tried = 1;
-        n.phase = PH_FROZEN;
-        n.ref_g = s->g;
-        n.rdirty = s->dirty;
-        n.dirty = 0;
+        next.submit_tried = 1;
+        next.phase = PH_FROZEN;
+        next.submit_version = state->graph_version;
+        next.frozen_unsynced = state->view_dirty;
+        next.view_dirty = 0;
         break;
     case A_SYNC:
-        n.rdirty = 0;
-        n.phase = PH_SYNCED;
+        next.frozen_unsynced = 0;
+        next.phase = PH_SYNCED;
         break;
     case A_ROOT_A:
-        n.slot_g[other] = s->ref_g;
-        n.slot_dur[other] = (uint8_t)(s->rdirty == 0);
-        n.slot_pin[other] = 1;
-        n.last = other;
-        n.phase = PH_ROOT_A;
+        next.root_version[other_slot] = state->submit_version;
+        next.root_durable[other_slot] = (uint8_t)(state->frozen_unsynced == 0);
+        next.root_has_pin[other_slot] = 1;
+        next.last_slot = other_slot;
+        next.phase = PH_ROOT_A;
         break;
     case A_ROOT_B:
-        n.slot_g[other] = s->slot_g[s->last];
-        n.slot_dur[other] = s->slot_dur[s->last];
-        n.slot_pin[other] = s->slot_pin[s->last];
-        n.phase = PH_RUNNING;
-        n.pin_g = s->ref_g;
+        next.root_version[other_slot] = state->root_version[state->last_slot];
+        next.root_durable[other_slot] = state->root_durable[state->last_slot];
+        next.root_has_pin[other_slot] = state->root_has_pin[state->last_slot];
+        next.phase = PH_RUNNING;
+        next.pinned_version = state->submit_version;
         break;
-    case A_DELIVER:
-        if (s->pos >= NROWS) return "a row was delivered past the last position";
-        if (n.rows[s->pos] == 0) {
-            n.rows[s->pos] = row_of(s->pin_g, s->pos);
-        } else if (n.rows[s->pos] != row_of(s->pin_g, s->pos)) {
-            n.mismatch = 1;
+    case A_DELIVER: {
+        if (state->acked_position >= NROWS) return "a row was delivered past the last position";
+        uint8_t position = state->acked_position;
+        uint8_t row = row_of(state->pinned_version, position);
+        if (state->output_rows[position] == 0) {
+            next.output_rows[position] = row;
+        } else if (state->output_rows[position] != row) {
+            next.row_mismatch = 1;
         }
-        n.inflight = 1;
+        next.row_inflight = 1;
         break;
+    }
     case A_ACK:
-        n.inflight = 0;
-        n.pos = (uint8_t)(s->pos + 1);
+        next.row_inflight = 0;
+        next.acked_position = (uint8_t)(state->acked_position + 1);
         break;
     case A_CRASH:
-        n.crashes = (uint8_t)(s->crashes + 1);
-        n.inflight = 0;
-        n.dirty = 0;
-        n.rdirty = 0;
-        n.phase = s->slot_pin[s->last] ? PH_RUNNING : PH_IDLE;
-        n.pin_g = s->slot_pin[s->last] ? s->slot_g[s->last] : 0;
+        next.crash_count = (uint8_t)(state->crash_count + 1);
+        next.row_inflight = 0;
+        next.view_dirty = 0;
+        next.frozen_unsynced = 0;
+        next.phase = state->root_has_pin[state->last_slot] ? PH_RUNNING : PH_IDLE;
+        next.pinned_version = state->root_has_pin[state->last_slot] ? state->root_version[state->last_slot] : 0;
         break;
     default: break;
     }
-    *out = n;
+    *out = next;
     return NULL;
 }
 
-static const char *model_check(const model_state *s, const uint32_t *, int)
+static const char *model_check(const model_state *state, const uint32_t *, int)
 {
-    for (uint8_t t = 0; t < 2; t++) {
-        if (s->slot_pin[t] && !s->slot_dur[t]) {
+    for (uint8_t slot = 0; slot < 2; slot++) {
+        if (state->root_has_pin[slot] && !state->root_durable[slot]) {
             return "a root record pins an image that is not durable";
         }
-        if (!s->slot_dur[t]) {
+        if (!state->root_durable[slot]) {
             return "a root record names an image that is not durable";
         }
     }
-    if (s->mismatch) {
+    if (state->row_mismatch) {
         return "a position was delivered again with another row";
     }
-    if (s->phase == PH_RUNNING && s->pin_g != s->ref_g) {
+    if (state->phase == PH_RUNNING && state->pinned_version != state->submit_version) {
         return "the job reads a version other than the one at its submission";
     }
-    for (uint8_t p = 0; p < NROWS; p++) {
-        if (s->rows[p] == 0) {
+    for (uint8_t position = 0; position < NROWS; position++) {
+        if (state->output_rows[position] == 0) {
             continue;
         }
-        if (p > s->pos) {
+        if (position > state->acked_position) {
             return "a position is delivered beyond the acknowledged one";
         }
-        if (p > 0 && s->rows[p - 1] == 0) {
+        if (position > 0 && state->output_rows[position - 1] == 0) {
             return "output positions have a gap";
         }
-        if (s->phase == PH_RUNNING && s->rows[p] != row_of(s->pin_g, p)) {
+        if (state->phase == PH_RUNNING && state->output_rows[position] != row_of(state->pinned_version, position)) {
             return "a delivered row is not the row of the pinned version";
         }
     }
-    if (s->pos == NROWS) {
-        for (uint8_t p = 0; p < NROWS; p++) {
-            if (s->rows[p] != row_of(s->ref_g, p)) {
+    if (state->acked_position == NROWS) {
+        for (uint8_t position = 0; position < NROWS; position++) {
+            if (state->output_rows[position] != row_of(state->submit_version, position)) {
                 return "the finished job's rows differ from the rows at its submission";
             }
         }
@@ -188,16 +191,16 @@ static const char *model_check(const model_state *s, const uint32_t *, int)
     return NULL;
 }
 
-static void model_print(const model_state *, uint32_t act)
+static void model_print(const model_state *, uint32_t action)
 {
-    printf("%s", action_name[act]);
+    printf("%s", action_name[action]);
 }
 
 int main(void)
 {
-    model_state init = {.slot_dur = {1, 1}};
-    uint32_t n = 0;
-    int r = search_run(&init, &n);
-    if (r == 0) printf("algorithm_jobs: %u states explored, no violation\n", n);
-    return r;
+    model_state initial = {.root_durable = {1, 1}};
+    uint32_t state_count = 0;
+    int status = search_run(&initial, &state_count);
+    if (status == 0) printf("algorithm_jobs: %u states explored, no violation\n", state_count);
+    return status;
 }
