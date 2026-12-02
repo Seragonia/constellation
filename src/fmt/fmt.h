@@ -451,6 +451,7 @@ struct fmt_vec_cent_tail {
 struct fmt_numkey {
     uint8_t complement_mask;
     bool finished;
+    bool has_digits;
 };
 
 /* Fields a record type does not carry stay zero. key is borrowed; a PUT's value_len value bytes follow the head. */
@@ -516,10 +517,11 @@ void fmt_log_block_seal(uint8_t *block, uint32_t page_size, uint32_t seed);
 uint64_t fmt_log_record_size(uint8_t type, uint64_t key_len, uint64_t val_len);
 uint32_t fmt_batch_blocks_max(uint32_t log_blocks);
 uint64_t fmt_batch_payload_max(uint32_t page_size, uint32_t log_blocks);
-/* out borrows value bytes from the page under input. */
-[[nodiscard]] cn_status fmt_packed_block_decode(base_cursor input, uint8_t arity, uint8_t key_cols, bool has_value,
-                                                struct fmt_block *out);
-/* Picks the smallest encoding that decodes back bit for bit. */
+/* n_rows is the block's n from the page directory. out borrows value bytes from the page under input; only its first
+ * n_rows rows are set. CN_ERR_CORRUPT_PAGE on any broken rule. */
+[[nodiscard]] cn_status fmt_packed_block_decode(base_cursor input, uint32_t n_rows, uint8_t arity, uint8_t key_cols,
+                                                bool has_value, struct fmt_block *out);
+/* Picks the smallest encoding that decodes back bit for bit. CN_ERR_INTERNAL on an invalid block or a short dst. */
 [[nodiscard]] cn_status fmt_packed_block_encode(const struct fmt_block *block, uint8_t *dst, uint32_t cap,
                                                 uint32_t *len);
 /* Writes the class byte, then for NEGATIVE and POSITIVE the base-100 exponent; the other classes take no digits. */

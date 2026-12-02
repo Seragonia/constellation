@@ -1,0 +1,523 @@
+/* Packed leaf blocks: column bodies and value vectors, each written in its smallest exact encoding. */
+#include "fmt_cursor.h"
+
+enum : uint32_t { ROWS_MAX = FMT_BLOCK_ROWS_MAX, WIDTH_MAX = 64 };
+
+static uint32_t bit_width(uint64_t value)
+{
+    return value == 0 ? 0 : 64 - (uint32_t)__builtin_clzll(value);
+}
+
+static uint64_t packed_bytes(uint32_t count, uint32_t width)
+{
+    return ((uint64_t)count * width + 7) / 8;
+}
+
+static uint64_t load_u64le(const uint8_t *bytes)
+{
+    uint64_t value = 0;
+    for (uint32_t i = 0; i < 8; i++) value |= (uint64_t)bytes[i] << (8 * i);
+    return value;
+}
+
+static uint16_t load_u16le(const uint8_t *bytes, uint32_t index)
+{
+    return (uint16_t)(bytes[2 * (size_t)index] | bytes[2 * (size_t)index + 1] << 8);
+}
+
+/* Packed arrays hold width-bit values, low bits first, in the fewest bytes. */
+static uint64_t bits_get(const uint8_t *packed, uint32_t index, uint32_t width)
+{
+    uint64_t bit = (uint64_t)index * width;
+    const uint8_t *bytes = packed + bit / 8;
+    uint32_t shift = (uint32_t)(bit % 8);
+    uint32_t needed = (shift + width + 7) / 8;
+    uint64_t value = needed == 0 ? 0 : (uint64_t)bytes[0] >> shift;
+    for (uint32_t i = 1; i < needed; i++) value |= (uint64_t)bytes[i] << (8 * i - shift);
+    return width == WIDTH_MAX ? value : value & (((uint64_t)1 << width) - 1);
+}
+
+static void bits_put(uint8_t *packed, uint32_t index, uint32_t width, uint64_t value)
+{
+    uint64_t bit = (uint64_t)index * width;
+    for (uint32_t done = 0; done < width;) {
+        uint32_t shift = (uint32_t)(bit % 8);
+        uint32_t take = 8 - shift < width - done ? 8 - shift : width - done;
+        packed[bit / 8] |= (uint8_t)(((value >> done) & ((1u << take) - 1)) << shift);
+        bit += take;
+        done += take;
+    }
+}
+
+/* The unused bits of the last byte must be zero, so every packed array has one encoding. */
+static bool packed_read(base_cursor *cur, uint32_t count, uint32_t width, const uint8_t **packed)
+{
+    uint64_t size = packed_bytes(count, width);
+    if (width > WIDTH_MAX || !base_rd_bytes(cur, size, packed)) return false;
+    uint32_t used = (uint32_t)((uint64_t)count * width % 8);
+    return used == 0 || ((*packed)[size - 1] >> used) == 0;
+}
+
+/* Writes the width byte, then zeroes the packed area that bits_put fills. */
+static bool packed_reserve(base_wcursor *cur, uint32_t count, uint32_t width, uint8_t **packed)
+{
+    if (!base_wr_u8(cur, (uint8_t)width)) return false;
+    *packed = cur->p;
+    return fmt_wr_zeros(cur, packed_bytes(count, width));
+}
+
+/* Index of the smallest size, or count when none applies (UINT64_MAX). */
+static uint32_t smallest(const uint64_t *sizes, uint32_t count)
+{
+    uint32_t best = count;
+    for (uint32_t i = 0; i < count; i++)
+        if (sizes[i] != UINT64_MAX && (best == count || sizes[i] < sizes[best])) best = i;
+    return best;
+}
+
+/* Fills column[1, n_rows) from one column body; column[0] holds the first tuple's value. */
+static bool column_read(base_cursor *cur, uint64_t *column, uint32_t n_rows)
+{
+    uint8_t enc = 0;
+    uint8_t width = 0;
+    uint64_t base = 0;
+    const uint8_t *packed = nullptr;
+    uint32_t rest = n_rows - 1;
+    if (!base_rd_u8(cur, &enc)) return false;
+    switch (enc) {
+    case FMT_ENC_CONST:
+        for (uint32_t i = 1; i < n_rows; i++) column[i] = column[0];
+        return true;
+    case FMT_ENC_FOR:
+    case FMT_ENC_DFOR:
+        if (!base_rd_leb128(cur, &base) || !base_rd_u8(cur, &width) || (enc == FMT_ENC_FOR && width == 0) ||
+            !packed_read(cur, rest, width, &packed))
+            return false;
+        for (uint32_t i = 1; i < n_rows; i++) {
+            uint64_t start = enc == FMT_ENC_FOR ? base : column[i - 1];
+            uint64_t step = enc == FMT_ENC_FOR ? 0 : base;
+            if (ckd_add(&column[i], start, step) || ckd_add(&column[i], column[i], bits_get(packed, i - 1, width)))
+                return false;
+        }
+        return true;
+    case FMT_ENC_RLE:
+        for (uint32_t row = 1; row < n_rows;) {
+            uint64_t value = 0;
+            uint64_t run = 0;
+            if (!base_rd_leb128(cur, &value) || !base_rd_leb128(cur, &run) || run == 0 || run > n_rows - row)
+                return false;
+            for (uint64_t i = 0; i < run; i++) column[row++] = value;
+        }
+        return true;
+    default: return false;
+    }
+}
+
+struct column_plan {
+    uint64_t sizes[FMT_ENC_RLE + 1];
+    uint64_t min;
+    uint64_t max;
+    uint64_t min_delta;
+    uint64_t max_delta;
+};
+
+static void column_plan_make(const uint64_t *column, uint32_t n_rows, struct column_plan *plan)
+{
+    *plan = (struct column_plan){.min = UINT64_MAX, .min_delta = UINT64_MAX};
+    bool all_first = true;
+    bool rising = true;
+    uint64_t rle_bytes = 0;
+    for (uint32_t i = 1, run_end = 1; i < n_rows; i = run_end) {
+        while (run_end < n_rows && column[run_end] == column[i]) run_end++;
+        rle_bytes += base_leb128_size(column[i]) + base_leb128_size(run_end - i);
+    }
+    for (uint32_t i = 1; i < n_rows; i++) {
+        uint64_t value = column[i];
+        all_first = all_first && value == column[0];
+        plan->min = value < plan->min ? value : plan->min;
+        plan->max = value > plan->max ? value : plan->max;
+        rising = rising && value >= column[i - 1];
+        uint64_t delta = value - column[i - 1];
+        plan->min_delta = rising && delta < plan->min_delta ? delta : plan->min_delta;
+        plan->max_delta = rising && delta > plan->max_delta ? delta : plan->max_delta;
+    }
+    uint32_t rest = n_rows - 1;
+    uint32_t for_width = bit_width(plan->max - plan->min);
+    for (uint32_t enc = 0; enc <= FMT_ENC_RLE; enc++) plan->sizes[enc] = UINT64_MAX;
+    if (all_first) plan->sizes[FMT_ENC_CONST] = 1;
+    if (rest == 0) return;
+    plan->sizes[FMT_ENC_FOR] = 2 + base_leb128_size(plan->min) + packed_bytes(rest, for_width ? for_width : 1);
+    if (rising)
+        plan->sizes[FMT_ENC_DFOR] =
+            2 + base_leb128_size(plan->min_delta) + packed_bytes(rest, bit_width(plan->max_delta - plan->min_delta));
+    plan->sizes[FMT_ENC_RLE] = 1 + rle_bytes;
+}
+
+static bool column_write(base_wcursor *cur, uint8_t enc, const uint64_t *column, uint32_t n_rows,
+                         const struct column_plan *plan)
+{
+    uint8_t *packed = nullptr;
+    uint32_t width = 0;
+    bool ok = base_wr_u8(cur, enc);
+    switch (enc) {
+    case FMT_ENC_FOR:
+        width = bit_width(plan->max - plan->min) ? bit_width(plan->max - plan->min) : 1;
+        ok = ok && base_wr_leb128(cur, plan->min) && packed_reserve(cur, n_rows - 1, width, &packed);
+        for (uint32_t i = 1; ok && i < n_rows; i++) bits_put(packed, i - 1, width, column[i] - plan->min);
+        return ok;
+    case FMT_ENC_DFOR:
+        width = bit_width(plan->max_delta - plan->min_delta);
+        ok = ok && base_wr_leb128(cur, plan->min_delta) && packed_reserve(cur, n_rows - 1, width, &packed);
+        for (uint32_t i = 1; ok && i < n_rows; i++)
+            bits_put(packed, i - 1, width, column[i] - column[i - 1] - plan->min_delta);
+        return ok;
+    case FMT_ENC_RLE:
+        for (uint32_t i = 1, run_end = 1; ok && i < n_rows; i = run_end) {
+            while (run_end < n_rows && column[run_end] == column[i]) run_end++;
+            ok = base_wr_leb128(cur, column[i]) && base_wr_leb128(cur, run_end - i);
+        }
+        return ok;
+    default: return ok;
+    }
+}
+
+/* Writes the smallest column body whose decoding gives the column back. */
+static bool column_encode(base_wcursor *cur, const uint64_t *column, uint32_t n_rows)
+{
+    struct column_plan plan;
+    uint64_t check[ROWS_MAX];
+    column_plan_make(column, n_rows, &plan);
+    for (uint32_t enc = smallest(plan.sizes, FMT_ENC_RLE + 1); enc <= FMT_ENC_RLE;
+         enc = smallest(plan.sizes, FMT_ENC_RLE + 1)) {
+        base_wcursor attempt = *cur;
+        check[0] = column[0];
+        if (column_write(&attempt, (uint8_t)enc, column, n_rows, &plan)) {
+            base_cursor written = {cur->p, attempt.p};
+            if (column_read(&written, check, n_rows) && written.p == written.end &&
+                memcmp(check, column, n_rows * sizeof check[0]) == 0) {
+                *cur = attempt;
+                return true;
+            }
+        }
+        plan.sizes[enc] = UINT64_MAX;
+    }
+    return false;
+}
+
+static bool fixed_vector_tag(uint8_t tag)
+{
+    switch (tag) {
+    case FMT_TAG_DATE:
+    case FMT_TAG_LOCAL_TIME:
+    case FMT_TAG_TIME:
+    case FMT_TAG_LOCAL_DATETIME:
+    case FMT_TAG_DATETIME:
+    case FMT_TAG_DURATION:
+    case FMT_TAG_UUID:
+    case FMT_TAG_MERGE_SUM: return true;
+    default: return false;
+    }
+}
+
+/* Where a parsed value vector's parts lie in the page. */
+struct vector_view {
+    const uint8_t *offsets;
+    const uint8_t *data;
+    const uint8_t *packed;
+    uint64_t min;
+    uint32_t width;
+    uint8_t venc;
+    uint8_t tag;
+};
+
+/* Offsets from 0, each entry one value encoding of 1 to 1,000 bytes, then the entries. */
+static bool entries_read(base_cursor *cur, uint32_t n_entries, struct vector_view *view)
+{
+    if (!base_rd_bytes(cur, 2 * ((uint64_t)n_entries + 1), &view->offsets) || load_u16le(view->offsets, 0) != 0)
+        return false;
+    for (uint32_t i = 0; i < n_entries; i++) {
+        uint16_t start = load_u16le(view->offsets, i);
+        uint16_t end = load_u16le(view->offsets, i + 1);
+        if (end <= start || (uint32_t)(end - start) > FMT_INLINE_VALUE_MAX) return false;
+    }
+    return base_rd_bytes(cur, load_u16le(view->offsets, n_entries), &view->data);
+}
+
+static bool vector_read(base_cursor *cur, uint32_t n_rows, struct vector_view *view)
+{
+    *view = (struct vector_view){0};
+    uint8_t width = 0;
+    uint16_t n_dict = 0;
+    bool ok = base_rd_u8(cur, &view->venc);
+    switch (view->venc) {
+    case FMT_VENC_INT_FOR:
+        ok = ok && base_rd_u64le(cur, &view->min) && base_rd_u8(cur, &width) &&
+             packed_read(cur, n_rows, width, &view->packed);
+        for (uint32_t i = 0; ok && i < n_rows; i++)
+            ok = bits_get(view->packed, i, width) <= (uint64_t)INT64_MAX - view->min;
+        break;
+    case FMT_VENC_F64_RAW: ok = ok && base_rd_bytes(cur, (uint64_t)n_rows * 8, &view->data); break;
+    case FMT_VENC_BOOL_BITS: ok = ok && packed_read(cur, n_rows, 1, &view->packed); break;
+    case FMT_VENC_FIXED:
+        ok = ok && base_rd_u8(cur, &view->tag) && base_rd_u8(cur, &width) && fixed_vector_tag(view->tag) &&
+             width == (fmt_value_head_layout(view->tag) & FMT_HEAD_FIXED_MASK) &&
+             base_rd_bytes(cur, (uint64_t)n_rows * width, &view->data);
+        break;
+    case FMT_VENC_VAR: ok = ok && entries_read(cur, n_rows, view); break;
+    case FMT_VENC_DICT:
+        ok = ok && base_rd_u16le(cur, &n_dict) && n_dict >= 1 && n_dict <= n_rows && entries_read(cur, n_dict, view) &&
+             base_rd_u8(cur, &width) && packed_read(cur, n_rows, width, &view->packed);
+        for (uint32_t i = 0; ok && i < n_rows; i++) ok = bits_get(view->packed, i, width) < n_dict;
+        break;
+    default: ok = false;
+    }
+    view->width = width;
+    return ok;
+}
+
+static struct fmt_value_ref entry_at(const struct vector_view *view, uint32_t index)
+{
+    uint16_t start = load_u16le(view->offsets, index);
+    uint16_t end = load_u16le(view->offsets, index + 1);
+    return (struct fmt_value_ref){{view->data + start + 1, (uint64_t)end - start - 1}, 0, view->data[start]};
+}
+
+static struct fmt_value_ref vector_get(const struct vector_view *view, uint32_t row)
+{
+    switch (view->venc) {
+    case FMT_VENC_INT_FOR:
+        return (struct fmt_value_ref){
+            {nullptr, 0}, view->min + bits_get(view->packed, row, view->width), FMT_TAG_INTEGER};
+    case FMT_VENC_F64_RAW:
+        return (struct fmt_value_ref){{nullptr, 0}, load_u64le(view->data + 8 * (size_t)row), FMT_TAG_FLOAT};
+    case FMT_VENC_BOOL_BITS:
+        return (struct fmt_value_ref){{nullptr, 0}, 0, bits_get(view->packed, row, 1) ? FMT_TAG_TRUE : FMT_TAG_FALSE};
+    case FMT_VENC_FIXED:
+        return (struct fmt_value_ref){{view->data + (uint64_t)row * view->width, view->width}, 0, view->tag};
+    case FMT_VENC_VAR: return entry_at(view, row);
+    default: return entry_at(view, (uint32_t)bits_get(view->packed, row, view->width));
+    }
+}
+
+/* A value's encoding body: the borrowed body, or the 8 scalar bytes of an integer or a float. */
+static cn_slice value_body(const struct fmt_value_ref *value, uint8_t scalar[8])
+{
+    if (value->body.len != 0 || (value->tag != FMT_TAG_INTEGER && value->tag != FMT_TAG_FLOAT)) return value->body;
+    for (uint32_t i = 0; i < 8; i++) scalar[i] = (uint8_t)(value->scalar >> (8 * i));
+    return (cn_slice){scalar, 8};
+}
+
+static bool value_same(const struct fmt_value_ref *left, const struct fmt_value_ref *right)
+{
+    uint8_t left_scalar[8];
+    uint8_t right_scalar[8];
+    cn_slice left_body = value_body(left, left_scalar);
+    cn_slice right_body = value_body(right, right_scalar);
+    return left->tag == right->tag && left_body.len == right_body.len &&
+           (left_body.len == 0 || memcmp(left_body.ptr, right_body.ptr, left_body.len) == 0);
+}
+
+static bool value_scalar(const struct fmt_value_ref *value, uint8_t tag, uint64_t *scalar)
+{
+    uint8_t bytes[8];
+    cn_slice body = value_body(value, bytes);
+    if (value->tag != tag || body.len != 8) return false;
+    *scalar = load_u64le(body.ptr);
+    return true;
+}
+
+struct vector_plan {
+    uint64_t sizes[FMT_VENC_DICT + 1];
+    int64_t min;
+    int64_t max;
+    uint32_t n_dict;
+    uint8_t dict_rows[ROWS_MAX];
+    uint8_t codes[ROWS_MAX];
+};
+
+static void vector_plan_make(const struct fmt_value_ref *values, uint32_t n_rows, struct vector_plan *plan)
+{
+    *plan = (struct vector_plan){.min = INT64_MAX, .max = INT64_MIN};
+    uint8_t fixed_width = (uint8_t)(fmt_value_head_layout(values[0].tag) & FMT_HEAD_FIXED_MASK);
+    bool all_int = true;
+    bool all_float = true;
+    bool all_bool = true;
+    bool all_fixed = fixed_vector_tag(values[0].tag);
+    bool fits = true;
+    uint64_t var_bytes = 0;
+    uint64_t dict_bytes = 0;
+    for (uint32_t i = 0; i < n_rows; i++) {
+        const struct fmt_value_ref *value = &values[i];
+        uint64_t scalar = 0;
+        uint8_t bytes[8];
+        if (value_scalar(value, FMT_TAG_INTEGER, &scalar)) {
+            plan->min = (int64_t)scalar < plan->min ? (int64_t)scalar : plan->min;
+            plan->max = (int64_t)scalar > plan->max ? (int64_t)scalar : plan->max;
+        } else {
+            all_int = false;
+        }
+        all_float = all_float && value_scalar(value, FMT_TAG_FLOAT, &scalar);
+        all_bool = all_bool && (value->tag == FMT_TAG_FALSE || value->tag == FMT_TAG_TRUE) && value->body.len == 0;
+        all_fixed = all_fixed && value->tag == values[0].tag && value->body.len == fixed_width;
+        uint64_t body_len = value_body(value, bytes).len;
+        fits = fits && body_len < FMT_INLINE_VALUE_MAX;
+        uint64_t entry = fits ? 1 + body_len : 0;
+        var_bytes += entry;
+        uint32_t code = 0;
+        while (code < plan->n_dict && !value_same(&values[plan->dict_rows[code]], value)) code++;
+        if (code == plan->n_dict) {
+            plan->dict_rows[plan->n_dict++] = (uint8_t)i;
+            dict_bytes += entry;
+        }
+        plan->codes[i] = (uint8_t)code;
+    }
+    for (uint32_t venc = 0; venc <= FMT_VENC_DICT; venc++) plan->sizes[venc] = UINT64_MAX;
+    if (all_int)
+        plan->sizes[FMT_VENC_INT_FOR] = 10 + packed_bytes(n_rows, bit_width((uint64_t)plan->max - (uint64_t)plan->min));
+    if (all_float) plan->sizes[FMT_VENC_F64_RAW] = 1 + (uint64_t)n_rows * 8;
+    if (all_bool) plan->sizes[FMT_VENC_BOOL_BITS] = 1 + packed_bytes(n_rows, 1);
+    if (all_fixed) plan->sizes[FMT_VENC_FIXED] = 3 + (uint64_t)n_rows * fixed_width;
+    if (fits && var_bytes <= UINT16_MAX) plan->sizes[FMT_VENC_VAR] = 1 + 2 * ((uint64_t)n_rows + 1) + var_bytes;
+    if (fits && dict_bytes <= UINT16_MAX)
+        plan->sizes[FMT_VENC_DICT] =
+            4 + 2 * ((uint64_t)plan->n_dict + 1) + dict_bytes + packed_bytes(n_rows, bit_width(plan->n_dict - 1));
+}
+
+/* Offsets then value encodings of values[rows[i]], or of values[i] when rows is nullptr. */
+static bool entries_write(base_wcursor *cur, const struct fmt_value_ref *values, const uint8_t *rows, uint32_t count)
+{
+    uint8_t bytes[8];
+    uint16_t offset = 0;
+    bool ok = base_wr_u16le(cur, 0);
+    for (uint32_t i = 0; ok && i < count; i++) {
+        offset = (uint16_t)(offset + 1 + value_body(&values[rows ? rows[i] : i], bytes).len);
+        ok = base_wr_u16le(cur, offset);
+    }
+    for (uint32_t i = 0; ok && i < count; i++) {
+        const struct fmt_value_ref *value = &values[rows ? rows[i] : i];
+        cn_slice body = value_body(value, bytes);
+        ok = base_wr_u8(cur, value->tag) && base_wr_bytes(cur, body.ptr, body.len);
+    }
+    return ok;
+}
+
+static bool vector_write(base_wcursor *cur, uint8_t venc, const struct fmt_value_ref *values, uint32_t n_rows,
+                         const struct vector_plan *plan)
+{
+    uint8_t *packed = nullptr;
+    uint32_t width = 0;
+    uint64_t scalar = 0;
+    bool ok = base_wr_u8(cur, venc);
+    switch (venc) {
+    case FMT_VENC_INT_FOR:
+        width = bit_width((uint64_t)plan->max - (uint64_t)plan->min);
+        ok = ok && base_wr_u64le(cur, (uint64_t)plan->min) && packed_reserve(cur, n_rows, width, &packed);
+        for (uint32_t i = 0; ok && i < n_rows; i++) {
+            ok = value_scalar(&values[i], FMT_TAG_INTEGER, &scalar);
+            bits_put(packed, i, width, scalar - (uint64_t)plan->min);
+        }
+        return ok;
+    case FMT_VENC_F64_RAW:
+        for (uint32_t i = 0; ok && i < n_rows; i++)
+            ok = value_scalar(&values[i], FMT_TAG_FLOAT, &scalar) && base_wr_u64le(cur, scalar);
+        return ok;
+    case FMT_VENC_BOOL_BITS:
+        packed = cur->p;
+        ok = ok && fmt_wr_zeros(cur, packed_bytes(n_rows, 1));
+        for (uint32_t i = 0; ok && i < n_rows; i++) bits_put(packed, i, 1, values[i].tag == FMT_TAG_TRUE);
+        return ok;
+    case FMT_VENC_FIXED:
+        width = (uint32_t)(fmt_value_head_layout(values[0].tag) & FMT_HEAD_FIXED_MASK);
+        ok = ok && base_wr_u8(cur, values[0].tag) && base_wr_u8(cur, (uint8_t)width);
+        for (uint32_t i = 0; ok && i < n_rows; i++) ok = base_wr_bytes(cur, values[i].body.ptr, width);
+        return ok;
+    case FMT_VENC_VAR: return ok && entries_write(cur, values, nullptr, n_rows);
+    default:
+        width = bit_width(plan->n_dict - 1);
+        ok = ok && base_wr_u16le(cur, (uint16_t)plan->n_dict) &&
+             entries_write(cur, values, plan->dict_rows, plan->n_dict) && packed_reserve(cur, n_rows, width, &packed);
+        for (uint32_t i = 0; ok && i < n_rows; i++) bits_put(packed, i, width, plan->codes[i]);
+        return ok;
+    }
+}
+
+/* Writes the smallest value vector whose decoding gives every value back bit for bit. */
+static bool vector_encode(base_wcursor *cur, const struct fmt_value_ref *values, uint32_t n_rows)
+{
+    struct vector_plan plan;
+    vector_plan_make(values, n_rows, &plan);
+    for (uint32_t venc = smallest(plan.sizes, FMT_VENC_DICT + 1); venc <= FMT_VENC_DICT;
+         venc = smallest(plan.sizes, FMT_VENC_DICT + 1)) {
+        base_wcursor attempt = *cur;
+        struct vector_view view;
+        bool same = vector_write(&attempt, (uint8_t)venc, values, n_rows, &plan);
+        base_cursor written = {cur->p, attempt.p};
+        same = same && vector_read(&written, n_rows, &view) && written.p == written.end;
+        for (uint32_t i = 0; same && i < n_rows; i++) {
+            struct fmt_value_ref back = vector_get(&view, i);
+            same = value_same(&back, &values[i]);
+        }
+        if (same) {
+            *cur = attempt;
+            return true;
+        }
+        plan.sizes[venc] = UINT64_MAX;
+    }
+    return false;
+}
+
+static bool shape_valid(uint32_t n_rows, uint8_t arity, uint8_t key_cols)
+{
+    return n_rows >= 1 && n_rows <= ROWS_MAX && arity >= 1 && arity <= FMT_ARITY_MAX && key_cols >= 1 &&
+           key_cols <= arity;
+}
+
+static bool keys_increasing(const struct fmt_block *block, uint32_t n_rows, uint8_t key_cols)
+{
+    for (uint32_t i = 1; i < n_rows; i++) {
+        uint32_t col = 0;
+        while (col < key_cols && block->columns[col][i] == block->columns[col][i - 1]) col++;
+        if (col == key_cols || block->columns[col][i] < block->columns[col][i - 1]) return false;
+    }
+    return true;
+}
+
+cn_status fmt_packed_block_decode(base_cursor input, uint32_t n_rows, uint8_t arity, uint8_t key_cols, bool has_value,
+                                  struct fmt_block *out)
+{
+    out->n_rows = 0;
+    out->arity = 0;
+    out->key_cols = 0;
+    out->has_value = false;
+    if (!shape_valid(n_rows, arity, key_cols)) return CN_ERR_CORRUPT_PAGE;
+    bool ok = true;
+    for (uint32_t col = 0; ok && col < arity; col++) ok = base_rd_leb128(&input, &out->columns[col][0]);
+    for (uint32_t col = 0; ok && col < arity; col++) ok = column_read(&input, out->columns[col], n_rows);
+    struct vector_view view;
+    if (ok && has_value && vector_read(&input, n_rows, &view)) {
+        for (uint32_t i = 0; i < n_rows; i++) out->values[i] = vector_get(&view, i);
+    } else {
+        ok = ok && !has_value;
+    }
+    if (!ok || !keys_increasing(out, n_rows, key_cols)) return CN_ERR_CORRUPT_PAGE;
+    out->n_rows = n_rows;
+    out->arity = arity;
+    out->key_cols = key_cols;
+    out->has_value = has_value;
+    return CN_OK;
+}
+
+cn_status fmt_packed_block_encode(const struct fmt_block *block, uint8_t *dst, uint32_t cap, uint32_t *len)
+{
+    *len = 0;
+    uint32_t n_rows = block->n_rows;
+    if (!shape_valid(n_rows, block->arity, block->key_cols) || !keys_increasing(block, n_rows, block->key_cols))
+        return CN_ERR_INTERNAL;
+    base_wcursor cur = {dst, dst + cap};
+    bool ok = true;
+    for (uint32_t col = 0; ok && col < block->arity; col++) ok = base_wr_leb128(&cur, block->columns[col][0]);
+    for (uint32_t col = 0; ok && col < block->arity; col++) ok = column_encode(&cur, block->columns[col], n_rows);
+    if (!ok || (block->has_value && !vector_encode(&cur, block->values, n_rows))) return CN_ERR_INTERNAL;
+    *len = (uint32_t)(cur.p - dst);
+    return CN_OK;
+}

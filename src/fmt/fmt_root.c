@@ -1,0 +1,153 @@
+/* Root record: prologue check, decode under every slot rule, encode with both checksums. */
+#include "fmt_cursor.h"
+
+/* The format this build reads and writes, and the feature_incompat bits it knows: none yet. */
+enum : uint32_t { ROOT_FORMAT_MAJOR = 0, ROOT_INCOMPAT_KNOWN = 0, PROLOGUE_CRC_OFFSET = 60 };
+
+cn_status fmt_prologue_check(base_cursor input, struct fmt_prologue *out)
+{
+    *out = (struct fmt_prologue){0};
+    struct fmt_prologue prologue = {0};
+    const uint8_t *start = input.p;
+    bool ok = base_rd_u64le(&input, &prologue.magic) && base_rd_u32le(&input, &prologue.format_major) &&
+              base_rd_u32le(&input, &prologue.format_minor) &&
+              fmt_rd_copy(&input, prologue.db_id, sizeof prologue.db_id) &&
+              base_rd_u32le(&input, &prologue.page_size) && base_rd_u32le(&input, &prologue.feature_incompat) &&
+              base_rd_u32le(&input, &prologue.feature_ro_compat) && base_rd_u32le(&input, &prologue.feature_compat) &&
+              fmt_rd_zeros(&input, sizeof prologue.reserved_48) && base_rd_u32le(&input, &prologue.prologue_crc);
+    if (!ok || prologue.magic != FMT_ROOT_MAGIC || prologue.prologue_crc != base_crc32c(0, start, PROLOGUE_CRC_OFFSET))
+        return CN_ERR_CORRUPT_ROOT;
+    if (prologue.format_major != ROOT_FORMAT_MAJOR || (prologue.feature_incompat & ~ROOT_INCOMPAT_KNOWN) != 0)
+        return CN_ERR_FORMAT_VERSION;
+    if (prologue.page_size != FMT_PAGE_SIZE) return CN_ERR_FORMAT_FEATURE;
+    *out = prologue;
+    return CN_OK;
+}
+
+static cn_status root_refuse(struct fmt_root *out, struct base_error *err, cn_status code, const char *rule)
+{
+    *out = (struct fmt_root){0};
+    return base_error_set(err, code, 0, rule);
+}
+
+static bool pin_decode(base_cursor *cur, struct fmt_durable_pin *pin)
+{
+    return base_rd_u64le(cur, &pin->job) && base_rd_u64le(cur, &pin->epoch) && base_rd_u64le(cur, &pin->csn) &&
+           fmt_tree_ref_decode(cur, &pin->meta) && fmt_tree_ref_decode(cur, &pin->delta);
+}
+
+static bool pin_encode(const struct fmt_durable_pin *pin, base_wcursor *cur)
+{
+    return base_wr_u64le(cur, pin->job) && base_wr_u64le(cur, pin->epoch) && base_wr_u64le(cur, pin->csn) &&
+           fmt_tree_ref_encode(&pin->meta, cur) && fmt_tree_ref_encode(&pin->delta, cur);
+}
+
+static bool root_body_decode(base_cursor *body, struct fmt_root *root)
+{
+    bool ok = base_rd_u64le(body, &root->generation) && base_rd_u64le(body, &root->epoch) &&
+              base_rd_u64le(body, &root->ckpt_csn) && base_rd_u64le(body, &root->file_pages) &&
+              base_rd_u64le(body, &root->catalog_version) && base_rd_u64le(body, &root->log_epoch) &&
+              base_rd_u64le(body, &root->log_start_page) && base_rd_u32le(body, &root->log_blocks) &&
+              base_rd_u32le(body, &root->flags) && fmt_tree_ref_decode(body, &root->meta) &&
+              fmt_tree_ref_decode(body, &root->delta) && fmt_pref_decode(body, &root->sm_root) &&
+              base_rd_u8(body, &root->sm_height) && fmt_rd_skip(body, sizeof root->sm_height_pad) &&
+              base_rd_u64le(body, &root->sm_free_pages) && fmt_rd_zeros(body, sizeof root->reserved_240) &&
+              base_rd_u64le(body, &root->freed_runs) && base_rd_u64le(body, &root->txn_id_bound) &&
+              base_rd_u64le(body, &root->outcome_floor_txn) && fmt_rd_zeros(body, sizeof root->reserved_296) &&
+              base_rd_u16le(body, &root->n_pins) && fmt_rd_skip(body, sizeof root->n_pins_pad) &&
+              fmt_rd_zeros(body, sizeof root->reserved_304) && base_rd_u64le(body, &root->maint_reserve_pages) &&
+              base_rd_u64le(body, &root->created_wall_ns) && base_rd_u64le(body, &root->written_wall_ns) &&
+              fmt_rd_copy(body, root->writer_version, sizeof root->writer_version) &&
+              fmt_rd_zeros(body, sizeof root->reserved_368);
+    for (uint32_t i = 0; i < FMT_DURABLE_PINS; i++) ok = ok && pin_decode(body, &root->pins[i]);
+    return ok && base_rd_u64le(body, &root->floor_hold_csn) &&
+           fmt_rd_zeros(body, FMT_ROOT_BODY_CRC_OFFSET - sizeof(struct fmt_root));
+}
+
+/* Page id 0 means none, so it is always inside. */
+static bool references_inside(const struct fmt_root *root)
+{
+    uint64_t pages = root->file_pages;
+    bool inside = root->meta.root.page_id < pages && root->delta.root.page_id < pages && root->sm_root.page_id < pages;
+    for (uint32_t i = 0; i < root->n_pins; i++)
+        inside = inside && root->pins[i].meta.root.page_id < pages && root->pins[i].delta.root.page_id < pages;
+    return inside;
+}
+
+cn_status fmt_root_decode(base_cursor input, uint64_t file_size, struct fmt_root *out, struct base_error *err)
+{
+    *out = (struct fmt_root){0};
+    cn_status status = fmt_prologue_check(input, &out->prologue);
+    if (status == CN_ERR_FORMAT_VERSION)
+        return root_refuse(out, err, status, "root: unknown format_major or feature_incompat bit");
+    if (status == CN_ERR_FORMAT_FEATURE) return root_refuse(out, err, status, "root: unsupported page_size");
+    if (status != CN_OK) return root_refuse(out, err, status, "root: prologue magic, checksum or reserved bytes");
+    if (base_cursor_remaining(&input) < FMT_ROOT_BYTES)
+        return root_refuse(out, err, CN_ERR_CORRUPT_ROOT, "root: slot shorter than the root record");
+
+    const uint8_t *rec = input.p;
+    base_cursor crc_field = {rec + FMT_ROOT_BODY_CRC_OFFSET, rec + FMT_ROOT_BYTES};
+    uint32_t body_crc = 0;
+    bool ok = base_rd_u32le(&crc_field, &body_crc);
+    CN_ASSERT(ok);
+    uint32_t body_bytes = FMT_ROOT_BODY_CRC_OFFSET - FMT_PROLOGUE_BYTES;
+    if (body_crc != base_crc32c(out->prologue.prologue_crc, rec + FMT_PROLOGUE_BYTES, body_bytes))
+        return root_refuse(out, err, CN_ERR_CORRUPT_ROOT, "root: body checksum");
+    base_cursor body = {rec + FMT_PROLOGUE_BYTES, rec + FMT_ROOT_BODY_CRC_OFFSET};
+    if (!root_body_decode(&body, out) || out->flags != 0)
+        return root_refuse(out, err, CN_ERR_CORRUPT_ROOT, "root: reserved byte not zero or tree reference invalid");
+
+    uint64_t page_size = out->prologue.page_size;
+    uint64_t file_bytes = 0;
+    uint64_t log_offset = 0;
+    if (ckd_mul(&file_bytes, out->file_pages, page_size) || file_bytes > file_size)
+        return root_refuse(out, err, CN_ERR_CORRUPT_ROOT, "root: file_pages beyond the file size");
+    if (ckd_mul(&log_offset, out->log_start_page, page_size) || log_offset != FMT_LOG_RUN_OFFSET)
+        return root_refuse(out, err, CN_ERR_CORRUPT_ROOT, "root: log_start_page");
+    if (out->log_blocks < FMT_LOG_BYTES_MIN / page_size || out->log_blocks > FMT_LOG_BYTES_MAX / page_size)
+        return root_refuse(out, err, CN_ERR_CORRUPT_ROOT, "root: log_blocks outside the log size limits");
+    if (out->log_start_page + out->log_blocks > out->file_pages)
+        return root_refuse(out, err, CN_ERR_CORRUPT_ROOT, "root: log run beyond file_pages");
+    if (out->sm_height == 0 || out->sm_height > FMT_SM_HEIGHT_MAX)
+        return root_refuse(out, err, CN_ERR_CORRUPT_ROOT, "root: sm_height");
+    if (out->n_pins > FMT_DURABLE_PINS) return root_refuse(out, err, CN_ERR_CORRUPT_ROOT, "root: n_pins");
+    if (!references_inside(out))
+        return root_refuse(out, err, CN_ERR_CORRUPT_ROOT, "root: page reference beyond file_pages");
+    return CN_OK;
+}
+
+void fmt_root_encode(const struct fmt_root *root, uint8_t rec[FMT_ROOT_BYTES])
+{
+    const struct fmt_prologue *prologue = &root->prologue;
+    base_wcursor cur = {rec, rec + FMT_ROOT_BYTES};
+    bool ok = base_wr_u64le(&cur, prologue->magic) && base_wr_u32le(&cur, prologue->format_major) &&
+              base_wr_u32le(&cur, prologue->format_minor) &&
+              base_wr_bytes(&cur, prologue->db_id, sizeof prologue->db_id) &&
+              base_wr_u32le(&cur, prologue->page_size) && base_wr_u32le(&cur, prologue->feature_incompat) &&
+              base_wr_u32le(&cur, prologue->feature_ro_compat) && base_wr_u32le(&cur, prologue->feature_compat) &&
+              fmt_wr_zeros(&cur, sizeof prologue->reserved_48);
+    CN_ASSERT(ok);
+    uint32_t prologue_crc = base_crc32c(0, rec, PROLOGUE_CRC_OFFSET);
+    ok = base_wr_u32le(&cur, prologue_crc) && base_wr_u64le(&cur, root->generation) &&
+         base_wr_u64le(&cur, root->epoch) && base_wr_u64le(&cur, root->ckpt_csn) &&
+         base_wr_u64le(&cur, root->file_pages) && base_wr_u64le(&cur, root->catalog_version) &&
+         base_wr_u64le(&cur, root->log_epoch) && base_wr_u64le(&cur, root->log_start_page) &&
+         base_wr_u32le(&cur, root->log_blocks) && base_wr_u32le(&cur, root->flags) &&
+         fmt_tree_ref_encode(&root->meta, &cur) && fmt_tree_ref_encode(&root->delta, &cur) &&
+         fmt_pref_encode(&root->sm_root, &cur) && base_wr_u8(&cur, root->sm_height) &&
+         fmt_wr_zeros(&cur, sizeof root->sm_height_pad) && base_wr_u64le(&cur, root->sm_free_pages) &&
+         fmt_wr_zeros(&cur, sizeof root->reserved_240) && base_wr_u64le(&cur, root->freed_runs) &&
+         base_wr_u64le(&cur, root->txn_id_bound) && base_wr_u64le(&cur, root->outcome_floor_txn) &&
+         fmt_wr_zeros(&cur, sizeof root->reserved_296) && base_wr_u16le(&cur, root->n_pins) &&
+         fmt_wr_zeros(&cur, sizeof root->n_pins_pad + sizeof root->reserved_304) &&
+         base_wr_u64le(&cur, root->maint_reserve_pages) && base_wr_u64le(&cur, root->created_wall_ns) &&
+         base_wr_u64le(&cur, root->written_wall_ns) &&
+         base_wr_bytes(&cur, (const uint8_t *)root->writer_version, sizeof root->writer_version) &&
+         fmt_wr_zeros(&cur, sizeof root->reserved_368);
+    for (uint32_t i = 0; i < FMT_DURABLE_PINS; i++) ok = ok && pin_encode(&root->pins[i], &cur);
+    ok = ok && base_wr_u64le(&cur, root->floor_hold_csn) &&
+         fmt_wr_zeros(&cur, FMT_ROOT_BODY_CRC_OFFSET - sizeof(struct fmt_root)) &&
+         base_wr_u32le(
+             &cur, base_crc32c(prologue_crc, rec + FMT_PROLOGUE_BYTES, FMT_ROOT_BODY_CRC_OFFSET - FMT_PROLOGUE_BYTES));
+    CN_ASSERT(ok && cur.p == cur.end);
+}

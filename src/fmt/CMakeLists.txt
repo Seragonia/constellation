@@ -1,4 +1,5 @@
-add_library(fmt INTERFACE)
-target_include_directories(fmt INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(fmt INTERFACE base)
+add_library(fmt STATIC fmt_cell.c fmt_key.c fmt_log.c fmt_packed.c fmt_page.c fmt_ref.c fmt_root.c fmt_row.c fmt_value.c)
+target_include_directories(fmt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(fmt PUBLIC base)
+cn_trap_ubsan(fmt)
 cn_unit_tests(fmt)

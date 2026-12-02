@@ -1,0 +1,101 @@
+/* Inner and slotted-leaf cells, and the zone-map summary of an inner cell. */
+#include "fmt_cursor.h"
+
+/* A delta value carries its flag byte in front of the largest inline value. */
+enum : uint32_t { LEAF_VALUE_MAX = FMT_INLINE_VALUE_MAX + 1 };
+
+bool fmt_inner_cell_encode(const struct fmt_inner_cell *cell, base_wcursor *out)
+{
+    base_wcursor cur = *out;
+    bool ok = cell->key.len <= FMT_INNER_KEY_MAX && cell->summary.len <= FMT_INNER_SUMMARY_MAX &&
+              base_wr_u16le(&cur, (uint16_t)cell->key.len) && base_wr_u16le(&cur, (uint16_t)cell->summary.len) &&
+              fmt_pref_encode(&cell->child, &cur) && base_wr_u64le(&cur, cell->rows) &&
+              base_wr_bytes(&cur, cell->key.ptr, cell->key.len) &&
+              base_wr_bytes(&cur, cell->summary.ptr, cell->summary.len);
+    return fmt_wr_commit(out, cur, ok);
+}
+
+bool fmt_inner_cell_decode(base_cursor *input, struct fmt_inner_cell *out)
+{
+    *out = (struct fmt_inner_cell){0};
+    base_cursor cur = *input;
+    uint16_t key_len = 0;
+    uint16_t sum_len = 0;
+    bool ok = base_rd_u16le(&cur, &key_len) && base_rd_u16le(&cur, &sum_len) && key_len <= FMT_INNER_KEY_MAX &&
+              sum_len <= FMT_INNER_SUMMARY_MAX && fmt_pref_decode(&cur, &out->child) &&
+              base_rd_u64le(&cur, &out->rows) && fmt_rd_slice(&cur, key_len, &out->key) &&
+              fmt_rd_slice(&cur, sum_len, &out->summary);
+    return fmt_rd_commit(input, cur, ok, out, sizeof *out);
+}
+
+bool fmt_leaf_cell_encode(const struct fmt_leaf_cell *cell, base_wcursor *out)
+{
+    base_wcursor cur = *out;
+    uint16_t val_word = (uint16_t)(cell->value.len | (cell->value_is_lob ? FMT_CELL_LOB_FLAG : 0));
+    bool ok = cell->key.len <= FMT_INNER_KEY_MAX && cell->value.len <= LEAF_VALUE_MAX &&
+              base_wr_u16le(&cur, (uint16_t)cell->key.len) && base_wr_u16le(&cur, val_word) &&
+              base_wr_bytes(&cur, cell->key.ptr, cell->key.len) &&
+              base_wr_bytes(&cur, cell->value.ptr, cell->value.len);
+    return fmt_wr_commit(out, cur, ok);
+}
+
+bool fmt_leaf_cell_decode(base_cursor *input, struct fmt_leaf_cell *out)
+{
+    *out = (struct fmt_leaf_cell){0};
+    base_cursor cur = *input;
+    uint16_t key_len = 0;
+    uint16_t val_word = 0;
+    bool ok = base_rd_u16le(&cur, &key_len) && base_rd_u16le(&cur, &val_word);
+    uint16_t value_len = val_word & (uint16_t)~FMT_CELL_LOB_FLAG;
+    out->value_is_lob = (val_word & FMT_CELL_LOB_FLAG) != 0;
+    ok = ok && key_len <= FMT_INNER_KEY_MAX && value_len <= LEAF_VALUE_MAX && fmt_rd_slice(&cur, key_len, &out->key) &&
+         fmt_rd_slice(&cur, value_len, &out->value);
+    return fmt_rd_commit(input, cur, ok, out, sizeof *out);
+}
+
+bool fmt_summary_encode(const struct fmt_summary *summary, base_wcursor *out)
+{
+    base_wcursor cur = *out;
+    bool ok = base_wr_u8(&cur, summary->kind);
+    switch (summary->kind) {
+    case FMT_SUMMARY_NONE: break;
+    case FMT_SUMMARY_INT:
+    case FMT_SUMMARY_FLOAT:
+        ok = ok && base_wr_u16le(&cur, summary->type_mask) && base_wr_u64le(&cur, summary->min) &&
+             base_wr_u64le(&cur, summary->max) &&
+             (summary->kind == FMT_SUMMARY_INT || base_wr_u8(&cur, summary->has_nan));
+        break;
+    case FMT_SUMMARY_PREFIX:
+        ok = ok && base_wr_u16le(&cur, summary->type_mask) && base_wr_u64be(&cur, summary->min) &&
+             base_wr_u64be(&cur, summary->max);
+        break;
+    case FMT_SUMMARY_SIGNATURE: ok = ok && base_wr_u64le(&cur, summary->sig); break;
+    default: ok = false;
+    }
+    return fmt_wr_commit(out, cur, ok);
+}
+
+/* An unknown kind decodes as the kind alone: it never lets a reader skip a child, so it is not corruption. */
+bool fmt_summary_decode(base_cursor *input, struct fmt_summary *out)
+{
+    *out = (struct fmt_summary){0};
+    base_cursor cur = *input;
+    uint8_t has_nan = 0;
+    bool ok = base_rd_u8(&cur, &out->kind);
+    switch (out->kind) {
+    case FMT_SUMMARY_INT:
+    case FMT_SUMMARY_FLOAT:
+        ok = ok && base_rd_u16le(&cur, &out->type_mask) && base_rd_u64le(&cur, &out->min) &&
+             base_rd_u64le(&cur, &out->max) &&
+             (out->kind == FMT_SUMMARY_INT || (base_rd_u8(&cur, &has_nan) && has_nan <= 1));
+        out->has_nan = has_nan == 1;
+        break;
+    case FMT_SUMMARY_PREFIX:
+        ok = ok && base_rd_u16le(&cur, &out->type_mask) && base_rd_u64be(&cur, &out->min) &&
+             base_rd_u64be(&cur, &out->max);
+        break;
+    case FMT_SUMMARY_SIGNATURE: ok = ok && base_rd_u64le(&cur, &out->sig); break;
+    default: break;
+    }
+    return fmt_rd_commit(input, cur, ok, out, sizeof *out);
+}

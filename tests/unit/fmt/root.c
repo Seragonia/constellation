@@ -1,0 +1,258 @@
+/* Root record: encode and decode, every slot rule, both slots, version refusal. */
+#include "cn_test.h"
+#include "fmt.h"
+
+enum : uint32_t { LOG_BLOCKS = 2048, LOG_START = FMT_LOG_RUN_OFFSET / FMT_PAGE_SIZE, FILE_PAGES = 4096 };
+
+static void root_sample(struct fmt_root *root)
+{
+    *root = (struct fmt_root){
+        .prologue = {.magic = FMT_ROOT_MAGIC,
+                     .format_minor = 7,
+                     .db_id = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+                     .page_size = FMT_PAGE_SIZE,
+                     .feature_ro_compat = 0x10,
+                     .feature_compat = 0x20},
+        .generation = 5,
+        .epoch = 9,
+        .ckpt_csn = (uint64_t)1 << 33,
+        .file_pages = FILE_PAGES,
+        .catalog_version = 3,
+        .log_epoch = 10,
+        .log_start_page = LOG_START,
+        .log_blocks = LOG_BLOCKS,
+        .meta = {{FILE_PAGES - 1, 9}, 2, FMT_PAGE_LEAF_SLOTTED, 0, 0, 0, {0}, 12, 400},
+        .delta = {{0, 0}, 0, 0, 0, 0, 0, {0}, 0, 0},
+        .sm_root = {LOG_START + LOG_BLOCKS, 8},
+        .sm_height = 1,
+        .sm_free_pages = 1700,
+        .freed_runs = 2,
+        .txn_id_bound = (uint64_t)1 << 40,
+        .outcome_floor_txn = 77,
+        .n_pins = 1,
+        .maint_reserve_pages = 64,
+        .created_wall_ns = 1,
+        .written_wall_ns = UINT64_MAX,
+        .writer_version = "constellation 0.1",
+        .floor_hold_csn = ((uint64_t)1 << 33) + ((uint64_t)1 << 20),
+    };
+    root->pins[0] = (struct fmt_durable_pin){
+        4, 8, 15, {{2500, 7}, 1, FMT_PAGE_LEAF_PACKED, 4, 0, 4, {0}, 1, 2}, {{0, 0}, 0, 0, 0, 0, 0, {0}, 0, 0}};
+}
+
+/* Recomputes both checksums after bytes were changed in place. */
+static void reseal(uint8_t *rec)
+{
+    uint32_t prologue_crc = base_crc32c(0, rec, 60);
+    base_wcursor cur = {rec + 60, rec + 64};
+    CN_ASSERT(base_wr_u32le(&cur, prologue_crc));
+    cur = (base_wcursor){rec + FMT_ROOT_BODY_CRC_OFFSET, rec + FMT_ROOT_BYTES};
+    uint32_t body_crc =
+        base_crc32c(prologue_crc, rec + FMT_PROLOGUE_BYTES, FMT_ROOT_BODY_CRC_OFFSET - FMT_PROLOGUE_BYTES);
+    CN_ASSERT(base_wr_u32le(&cur, body_crc));
+}
+
+static cn_status decode(const uint8_t *rec, size_t len, struct fmt_root *out, struct base_error *err)
+{
+    base_cursor input = {rec, rec + len};
+    return fmt_root_decode(input, (uint64_t)FILE_PAGES * FMT_PAGE_SIZE, out, err);
+}
+
+CN_TEST(u_fmt_root_decode)
+{
+    static struct fmt_root root;
+    static struct fmt_root back;
+    static uint8_t rec[FMT_ROOT_BYTES];
+    static uint8_t again[FMT_ROOT_BYTES];
+    struct base_error err;
+    root_sample(&root);
+    fmt_root_encode(&root, rec);
+    CN_CHECK(decode(rec, sizeof rec, &back, &err) == CN_OK);
+    fmt_root_encode(&back, again);
+    CN_CHECK(memcmp(rec, again, FMT_ROOT_BYTES) == 0);
+    CN_CHECK(back.generation == 5 && back.ckpt_csn == root.ckpt_csn && back.written_wall_ns == UINT64_MAX);
+    CN_CHECK(back.pins[0].meta.root.page_id == 2500 && back.n_pins == 1 && back.meta.n_entries == 400);
+    CN_CHECK(strcmp(back.writer_version, "constellation 0.1") == 0 && back.prologue.db_id[15] == 16);
+    CN_CHECK(back.prologue.feature_ro_compat == 0x10 && back.prologue.format_minor == 7);
+
+    struct fmt_prologue prologue;
+    CN_CHECK(fmt_prologue_check((base_cursor){rec, rec + FMT_PROLOGUE_BYTES}, &prologue) == CN_OK);
+    CN_CHECK(prologue.page_size == FMT_PAGE_SIZE && prologue.magic == FMT_ROOT_MAGIC);
+    CN_CHECK(fmt_prologue_check((base_cursor){rec, rec + FMT_PROLOGUE_BYTES - 1}, &prologue) == CN_ERR_CORRUPT_ROOT);
+    CN_CHECK(decode(rec, FMT_ROOT_BYTES - 1, &back, &err) == CN_ERR_CORRUPT_ROOT && back.generation == 0);
+    CN_CHECK(decode(rec, sizeof rec, &back, nullptr) == CN_OK);
+    CN_CHECK(fmt_root_decode((base_cursor){rec, rec + sizeof rec}, (uint64_t)FILE_PAGES * FMT_PAGE_SIZE - 1, &back,
+                             &err) == CN_ERR_CORRUPT_ROOT);
+}
+
+/* One broken rule per case, applied to the struct before encoding. */
+static void break_flags(struct fmt_root *root)
+{
+    root->flags = 1;
+}
+static void break_log_start(struct fmt_root *root)
+{
+    root->log_start_page = LOG_START + 1;
+}
+static void break_log_small(struct fmt_root *root)
+{
+    root->log_blocks = FMT_LOG_BYTES_MIN / FMT_PAGE_SIZE - 1;
+}
+static void break_log_large(struct fmt_root *root)
+{
+    root->log_blocks = FMT_LOG_BYTES_MAX / FMT_PAGE_SIZE + 1;
+}
+static void break_log_run(struct fmt_root *root)
+{
+    root->file_pages = LOG_START + LOG_BLOCKS - 1;
+    root->meta.root.page_id = 0;
+    root->sm_root.page_id = 0;
+    root->pins[0].meta.root.page_id = 0;
+}
+static void break_sm_low(struct fmt_root *root)
+{
+    root->sm_height = 0;
+}
+static void break_sm_high(struct fmt_root *root)
+{
+    root->sm_height = FMT_SM_HEIGHT_MAX + 1;
+}
+static void break_pins(struct fmt_root *root)
+{
+    root->n_pins = FMT_DURABLE_PINS + 1;
+}
+static void break_meta(struct fmt_root *root)
+{
+    root->meta.root.page_id = FILE_PAGES;
+}
+static void break_sm_root(struct fmt_root *root)
+{
+    root->sm_root.page_id = FILE_PAGES;
+}
+static void break_pin(struct fmt_root *root)
+{
+    root->pins[0].delta.root.page_id = FILE_PAGES;
+}
+static void break_major(struct fmt_root *root)
+{
+    root->prologue.format_major = 1;
+}
+static void break_incompat(struct fmt_root *root)
+{
+    root->prologue.feature_incompat = 1u << 31;
+}
+static void break_page_size(struct fmt_root *root)
+{
+    root->prologue.page_size = 2 * FMT_PAGE_SIZE;
+}
+static void break_magic(struct fmt_root *root)
+{
+    root->prologue.magic ^= 1;
+}
+
+CN_TEST(u_fmt_root_rules)
+{
+    static const struct {
+        void (*apply)(struct fmt_root *root);
+        cn_status code;
+    } cases[] = {{break_flags, CN_ERR_CORRUPT_ROOT},      {break_log_start, CN_ERR_CORRUPT_ROOT},
+                 {break_log_small, CN_ERR_CORRUPT_ROOT},  {break_log_large, CN_ERR_CORRUPT_ROOT},
+                 {break_log_run, CN_ERR_CORRUPT_ROOT},    {break_sm_low, CN_ERR_CORRUPT_ROOT},
+                 {break_sm_high, CN_ERR_CORRUPT_ROOT},    {break_pins, CN_ERR_CORRUPT_ROOT},
+                 {break_meta, CN_ERR_CORRUPT_ROOT},       {break_sm_root, CN_ERR_CORRUPT_ROOT},
+                 {break_pin, CN_ERR_CORRUPT_ROOT},        {break_major, CN_ERR_FORMAT_VERSION},
+                 {break_incompat, CN_ERR_FORMAT_VERSION}, {break_page_size, CN_ERR_FORMAT_FEATURE},
+                 {break_magic, CN_ERR_CORRUPT_ROOT}};
+    static struct fmt_root root;
+    static struct fmt_root back;
+    static uint8_t rec[FMT_ROOT_BYTES];
+    struct base_error err;
+    for (uint32_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        root_sample(&root);
+        cases[i].apply(&root);
+        fmt_root_encode(&root, rec);
+        if (decode(rec, sizeof rec, &back, &err) != cases[i].code) printf("  case %u\n", i);
+        CN_CHECK(err.code == cases[i].code && err.message[0] != 0 && back.generation == 0);
+    }
+
+    // A pin past n_pins is not checked.
+    root_sample(&root);
+    root.pins[1].meta.root.page_id = FILE_PAGES;
+    fmt_root_encode(&root, rec);
+    CN_CHECK(decode(rec, sizeof rec, &back, &err) == CN_OK);
+
+    // Reserved bytes, an invalid tree reference and torn bytes, with checksums recomputed or not.
+    static const uint32_t reserved_offsets[] = {48, 59, 124, 240, 271, 296, 304, 368, 623, 1048, 4091};
+    for (uint32_t i = 0; i < sizeof reserved_offsets / sizeof reserved_offsets[0]; i++) {
+        root_sample(&root);
+        fmt_root_encode(&root, rec);
+        rec[reserved_offsets[i]] = 1;
+        reseal(rec);
+        if (decode(rec, sizeof rec, &back, &err) != CN_ERR_CORRUPT_ROOT) printf("  offset %u\n", reserved_offsets[i]);
+        CN_CHECK(err.code == CN_ERR_CORRUPT_ROOT);
+    }
+    root_sample(&root);
+    fmt_root_encode(&root, rec);
+    rec[128 + 18] = FMT_ARITY_MAX + 1;
+    reseal(rec);
+    CN_CHECK(decode(rec, sizeof rec, &back, &err) == CN_ERR_CORRUPT_ROOT);
+    fmt_root_encode(&root, rec);
+    rec[2000] ^= 0x40;
+    CN_CHECK(decode(rec, sizeof rec, &back, &err) == CN_ERR_CORRUPT_ROOT);
+    fmt_root_encode(&root, rec);
+    rec[30] ^= 0x40;
+    CN_CHECK(decode(rec, sizeof rec, &back, &err) == CN_ERR_CORRUPT_ROOT);
+}
+
+/* Both slots of a file head, as read with one transfer of the sector size. */
+static uint8_t file_head[FMT_SLOT_B_OFFSET + FMT_SLOT_SPAN];
+
+CN_TEST(u_fmt_root_bootstrap)
+{
+    static struct fmt_root root;
+    static struct fmt_root slot_a;
+    static struct fmt_root slot_b;
+    struct base_error err;
+    static const uint32_t sectors[] = {4096, 16384};
+    for (uint32_t i = 0; i < sizeof sectors / sizeof sectors[0]; i++) {
+        memset(file_head, 0, sizeof file_head);
+        root_sample(&root);
+        root.generation = 4;
+        fmt_root_encode(&root, file_head + FMT_SLOT_B_OFFSET);
+        root.generation = 5;
+        fmt_root_encode(&root, file_head + FMT_SLOT_A_OFFSET);
+        // Slot A torn: its second half never reached the disk.
+        memset(file_head + FMT_ROOT_BYTES / 2, 0, FMT_ROOT_BYTES / 2);
+        CN_CHECK(decode(file_head + FMT_SLOT_A_OFFSET, sectors[i], &slot_a, &err) == CN_ERR_CORRUPT_ROOT);
+        CN_CHECK(decode(file_head + FMT_SLOT_B_OFFSET, sectors[i], &slot_b, &err) == CN_OK);
+        CN_CHECK(slot_b.generation == 4);
+    }
+
+    // A prologue with another page size is refused on its own.
+    root_sample(&root);
+    root.prologue.page_size = 16384;
+    fmt_root_encode(&root, file_head);
+    struct fmt_prologue prologue;
+    CN_CHECK(fmt_prologue_check((base_cursor){file_head, file_head + FMT_ROOT_BYTES}, &prologue) ==
+             CN_ERR_FORMAT_FEATURE);
+}
+
+CN_TEST(u_fmt_version_refuse)
+{
+    static struct fmt_root root;
+    static struct fmt_root back;
+    struct base_error err;
+    memset(file_head, 0, sizeof file_head);
+    root_sample(&root);
+    fmt_root_encode(&root, file_head + FMT_SLOT_B_OFFSET);
+    root.prologue.format_major += 1;
+    root.generation += 1;
+    fmt_root_encode(&root, file_head + FMT_SLOT_A_OFFSET);
+    uint32_t image_crc = base_crc32c(0, file_head, sizeof file_head);
+    CN_CHECK(decode(file_head + FMT_SLOT_A_OFFSET, FMT_ROOT_BYTES, &back, &err) == CN_ERR_FORMAT_VERSION);
+    struct fmt_prologue prologue;
+    CN_CHECK(fmt_prologue_check((base_cursor){file_head, file_head + FMT_ROOT_BYTES}, &prologue) ==
+             CN_ERR_FORMAT_VERSION);
+    CN_CHECK(decode(file_head + FMT_SLOT_B_OFFSET, FMT_ROOT_BYTES, &back, &err) == CN_OK);
+    CN_CHECK(base_crc32c(0, file_head, sizeof file_head) == image_crc);
+}
