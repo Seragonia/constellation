@@ -1,0 +1,87 @@
+package io.constellation;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.lang.ref.Reference;
+import java.util.Collection;
+import java.util.Map;
+
+/** Writes one parameter value of any size and depth (cn_value_writer); the final end() binds it. */
+public final class ValueWriter extends Handle {
+    ValueWriter(long handle, Statement statement) { super(9, handle, statement); }
+
+    /** A scalar; a string or bytes scalar can continue with bytes(). */
+    public ValueWriter scalar(Object v) {
+        byte[] record = Values.encode(v);
+        if (record == null) throw new IllegalArgumentException("not a scalar: " + v.getClass().getName());
+        try {
+            Native.writerScalar(handle, record);
+            return this;
+        } finally {
+            Reference.reachabilityFence(this);
+        }
+    }
+
+    public ValueWriter bytes(byte[] b, int off, int len) {
+        try {
+            Native.writerBytes(handle, b, off, len);
+            return this;
+        } finally {
+            Reference.reachabilityFence(this);
+        }
+    }
+
+    ValueWriter copy(InputStream in) throws IOException {
+        byte[] buf = new byte[1 << 16];
+        for (int n = in.read(buf); n >= 0; n = in.read(buf)) bytes(buf, 0, n);
+        return this;
+    }
+
+    private ValueWriter begin(int event) {
+        try {
+            Native.writerBegin(handle, event);
+            return this;
+        } finally {
+            Reference.reachabilityFence(this);
+        }
+    }
+
+    public ValueWriter beginList() { return begin(ValueReader.LIST_BEGIN); }
+    public ValueWriter beginMap() { return begin(ValueReader.MAP_BEGIN); }
+
+    public ValueWriter key(String key) {
+        byte[] k = Values.utf8(key);
+        return begin(ValueReader.MAP_KEY).bytes(k, 0, k.length).end();
+    }
+
+    /** A map key of any length, from a stream of UTF-8 bytes. */
+    public ValueWriter keyStream(InputStream in) throws IOException { return begin(ValueReader.MAP_KEY).copy(in).end(); }
+
+    /** Ends the open key or container; with none open, binds the value and closes the writer. */
+    public ValueWriter end() {
+        try {
+            Native.writerEnd(handle);
+            return this;
+        } finally {
+            Reference.reachabilityFence(this);
+        }
+    }
+
+    /** Writes a scalar, a Collection as a list or a Map with string keys. */
+    public ValueWriter value(Object v) {
+        if (v instanceof Map) {
+            beginMap();
+            for (Map.Entry<?, ?> e : ((Map<?, ?>) v).entrySet()) {
+                if (!(e.getKey() instanceof String)) throw new IllegalArgumentException("map keys must be strings");
+                key((String) e.getKey()).value(e.getValue());
+            }
+            return end();
+        }
+        if (v instanceof Collection) {
+            beginList();
+            for (Object item : (Collection<?>) v) value(item);
+            return end();
+        }
+        return scalar(v);
+    }
+}

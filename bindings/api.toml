@@ -1,0 +1,59 @@
+# The public surface of the Java and Python bindings. check_api.py fails when either binding drifts from this file,
+# when their error codes drift from constellation.h, or when a blocking call keeps the GIL.
+
+[[class]]
+name = "Database"
+java = ["open", "version", "connect", "addTemplate", "grant", "revokeAll", "commitOutcome", "readEvents",
+    "memoryStats", "health", "recoveryInfo", "openHandles"]
+python = ["close", "connect", "add_template", "grant", "revoke_all", "commit_outcome", "read_events", "memory_stats",
+    "health", "recovery_info", "open_handles"]
+
+[[class]]
+name = "Connection"
+java = ["prepare", "template", "execute", "begin", "commit", "rollback", "transactionToken", "cancel", "restrict",
+    "progress", "check", "grammar", "templates"]
+python = ["close", "prepare", "template", "execute", "begin", "commit", "rollback", "txn_token", "cancel", "restrict",
+    "progress", "check", "grammar", "templates"]
+
+[[class]]
+name = "Statement"
+java = ["parameterNames", "setOption", "bind", "bindText", "bindStream", "bindWriter", "bindSource", "bindSink",
+    "execute", "cancel", "close"]
+python = ["close", "param_names", "set_option", "bind", "bind_text", "bind_stream", "bind_writer", "bind_source",
+    "bind_sink", "execute"]
+
+[[class]]
+name = "Result"
+java = ["columnNames", "columnTypes", "next", "summary", "exportArrowStream", "close"]
+python = ["close", "columns", "column_types", "next_batch", "fetchmany", "fetchall", "summary"]
+
+[[class]]
+name = "Batch"
+java = ["rows", "getObject", "isNull", "getLong", "getDouble", "getBoolean", "getString", "getBytes", "getLongs",
+    "getDoubles", "getBooleans", "openChannel", "openStream", "openReader", "openElement", "labels", "properties",
+    "property"]
+python = ["close", "release", "rows", "value", "fetch", "column", "open", "reader", "labels", "properties", "property"]
+
+[[class]]
+name = "ValueReader"
+java = ["next", "value", "isLarge", "skip", "openChannel", "openStream"]
+python = ["close", "skip", "build"]
+
+[[class]]
+name = "ValueWriter"
+java = ["scalar", "bytes", "beginList", "beginMap", "key", "keyStream", "end", "value"]
+python = ["close", "scalar", "write", "begin_list", "begin_map", "key", "key_stream", "end", "value"]
+
+[[class]]
+name = "Lob"
+java = ["read", "write", "position", "size", "truncate", "isOpen"]
+python = ["close", "size", "read_at"]
+
+# Engine calls that can block, do I/O or run long: the Python extension makes them only inside UNLOCKED.
+[blocking]
+calls = ["cn_open", "cn_connect", "cn_disconnect", "cn_template_add", "cn_fs_grant", "cn_commit_outcome",
+    "cn_prepare", "cn_template_prepare", "cn_check", "cn_grammar_export", "cn_template_list", "cn_begin", "cn_commit",
+    "cn_rollback", "cn_bind_value", "cn_bind_text", "cn_bind_value_begin", "cn_execute", "cn_result_next",
+    "cn_result_arrow_stream", "cn_lob_open", "cn_lob_read", "cn_value_reader_open", "cn_value_reader_next",
+    "cn_value_reader_skip", "cn_value_reader_lob", "cn_element_open", "cn_value_writer_scalar",
+    "cn_value_writer_bytes", "cn_value_writer_begin", "cn_value_writer_end", "cn_handle_close"]

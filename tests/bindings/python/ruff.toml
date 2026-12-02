@@ -1,0 +1,6 @@
+extend = "../../../ruff.toml"
+cache-dir = "../../../.ruff_cache"
+
+[lint.per-file-ignores]
+# pytest checks with assert and compares with literal expected values.
+"test_*.py" = ["S101", "PLR2004"]

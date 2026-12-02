@@ -1,0 +1,88 @@
+"""Blocking calls release the GIL; Ctrl+C and cancel() stop them; an interrupt never loses a queued commit."""
+
+import _thread
+import threading
+import time
+
+import constellation as cn
+import pytest
+
+LONG = "UNWIND range(1, 1000000000) AS i RETURN i"
+
+
+@pytest.fixture
+def conn():
+    with cn.open() as db, db.connect() as c:
+        yield c
+
+
+def later(seconds, action):
+    timer = threading.Timer(seconds, action)
+    timer.start()
+    return timer
+
+
+def test_other_threads_run_during_a_query(conn):
+    # CN_TEST(u_py_gil)
+    ticks = []
+    stop = threading.Event()
+
+    def count():
+        while not stop.is_set():
+            ticks.append(1)
+            time.sleep(0.001)
+
+    counter = threading.Thread(target=count)
+    counter.start()
+    later(0.5, conn.cancel)
+    before = len(ticks)
+    try:
+        with pytest.raises(cn.Error) as raised:
+            conn.execute(LONG)
+        during = len(ticks) - before
+    finally:
+        stop.set()
+        counter.join()
+    assert raised.value.code == cn.ERR_CANCELLED
+    assert during > 50
+
+
+def test_ctrl_c_stops_a_query(conn):
+    # CN_TEST(u_py_signals)
+    later(0.3, _thread.interrupt_main)
+    start = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        conn.execute(LONG)
+    assert time.monotonic() - start < 5
+    with conn.execute("RETURN $a", {"a": 1}) as result:
+        assert result.fetchall() == [(1,)]
+
+
+def test_ctrl_c_during_a_queued_commit(conn):
+    conn.begin()
+    conn.prepare("RETURN $a /* stub:slow_commit */").close()
+    later(0.1, _thread.interrupt_main)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        conn.commit()
+    assert raised.value.commit_csn > 0
+
+
+def test_ctrl_c_during_a_commit_with_unknown_outcome(conn):
+    conn.begin()
+    conn.prepare("RETURN $a /* stub:slow_commit stub:commit_unknown */").close()
+    later(0.1, _thread.interrupt_main)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        conn.commit()
+    error = raised.value.commit_error
+    assert error.code == cn.COMMIT_UNKNOWN
+    assert conn.parent.commit_outcome(error.token)[0] == 1
+
+
+def test_close_from_another_thread_during_a_query(conn):
+    later(0.3, conn.cancel)
+    with pytest.raises(cn.Error):
+        conn.execute(LONG)
+    closer = threading.Thread(target=conn.parent.close)
+    closer.start()
+    closer.join()
+    conn.close()
