@@ -93,7 +93,7 @@ enum : uint32_t { SCH_SCRATCH_EXPRESSION, SCH_SCRATCH_DECODE };
 /* Host thread; starts exactly n_workers threads with tables charged to MEM_ACC_FIXED. */
 [[nodiscard]] cn_status sch_runtime_start(mem_runtime *runtime, uint32_t n_workers, struct sch **out);
 /* The bytes sch_runtime_start takes from MEM_ACC_FIXED for its tables at this statements_max, which is
- * mem_statements_max; the 2 scratch slabs per worker are not counted, since mem's floor holds them. */
+ * mem_statements_max; the 2 scratch slabs per worker come from an account of their own, opened on mem's floor. */
 uint64_t sch_fixed_bytes(uint32_t n_workers, uint32_t statements_max);
 /* Host thread; stops and joins every worker. */
 void sch_runtime_stop(struct sch *sch);

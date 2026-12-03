@@ -5,7 +5,7 @@
 #include "store_internal.h"
 
 enum : uint8_t { TASK_IDLE, TASK_WRITE, TASK_COMMIT };
-enum : uint32_t { RECORD_HEAD = 16, TASK_ENTRIES_PER_TURN = 32, TASK_SLABS = 3 };
+enum : uint32_t { RECORD_HEAD = 16, TASK_ENTRIES_PER_TURN = 32, TASK_SLABS = STORE_INTERN_SLABS };
 static_assert(sizeof(struct store_intern) <= MEM_CHUNK_ALLOC_MAX);
 
 static void ticket_free_locked(struct store_intern *srv, struct store_ticket *ticket)
@@ -308,7 +308,7 @@ cn_status store_intern_open(struct store *store)
     memset(srv, 0, sizeof *srv);
     const struct txn_env *env = txn_mgr_env(store->mgr);
     srv->sch = env->sch;
-    CN_TRY(mem_account_open(store->runtime, TASK_SLABS, TASK_SLABS, &srv->account));
+    CN_TRY(buf_account_open(env->pool, TASK_SLABS, TASK_SLABS, &srv->account));
     srv->ctx =
         (struct run_ctx){.runtime = store->runtime, .account = srv->account, .pool = env->pool, .error = &srv->error};
     os_mutex_init(&srv->lock, OS_RANK_TXN_TABLES);

@@ -68,11 +68,15 @@ struct mem_admission {
 
 /* What the caller sizes for the minimum limit: fixed_bytes returns the bytes of every fixed table but mem's own at an
  * arena of arena_slabs with statements_max open statements, never less for a larger arena or count; cli_slabs is the
- * CLI's account, 0 for a library. */
+ * CLI's account, 0 for a library; db_slabs are the accounts that one database's open and its first prepared
+ * statement open, 0 below the api. commit_all commits the whole arena at init, so no later slab get can fail on its
+ * commit; without it only the arena's address range is reserved and each slab is committed when first taken. */
 struct mem_terms {
     uint64_t (*fixed_bytes)(uint32_t arena_slabs, uint32_t n_workers, uint32_t statements_max, void *ctx);
     void *ctx;
     uint32_t cli_slabs;
+    uint32_t db_slabs;
+    bool commit_all;
 };
 
 /* used_slabs and peak_slabs are per fixed account; the last entry sums every dynamic account. os_cap_hits stays 0
@@ -116,7 +120,8 @@ void mem_account_close(mem_runtime *runtime, mem_account account);
  * closes the account. The holder only puts its remaining slabs to it afterwards. Not for transaction accounts. */
 void mem_account_retire(mem_runtime *runtime, mem_account account);
 
-/* CN_ERR_NO_GRANT when the account is at its grant, CN_ERR_OS_COMMIT when the OS refuses to commit a new slab. A put
+/* CN_ERR_NO_GRANT when the account is at its grant; when the OS refuses to commit a new slab, CN_ERR_OS_COMMIT, or
+ * under the process scope CN_ERR_MEMORY_LIMIT, since there the refusal is the cap set at the limit. A put
  * traps unless the slab is held by that account. */
 [[nodiscard]] cn_status mem_slab_get(mem_runtime *runtime, mem_account account, mem_slab *out);
 void mem_slab_put(mem_runtime *runtime, mem_account account, mem_slab slab);

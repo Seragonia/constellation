@@ -56,6 +56,7 @@ static void buf_expect(buf_frame *frame, uint8_t file, uint64_t page_id, fmt_pre
     atomic_store_explicit(&frame->write_gen, expect.write_gen, memory_order_relaxed);
     frame->type = type;
     frame->tree = tree;
+    atomic_fetch_and_explicit(&frame->state, ~BUF_OWNER_MARKS, memory_order_relaxed);
     buf_settle(frame, BUF_READING);
 }
 
@@ -150,11 +151,12 @@ static cn_status buf_fix_at(buf_pool *pool, uint8_t file, bool leased, uint32_t 
         buf_submit(&batch, 1);
         sch_wait_io(pool->sch, &req.io);
     }
-    uint32_t state = 0;
-    do {
+    // A resident page has no read to wait for, and the wait reads the clock twice to time itself.
+    uint32_t state = atomic_load_explicit(&frame->state, memory_order_acquire);
+    while (buf_residency(state) == BUF_READING) {
         sch_wait_frame(pool->sch, &frame->state, BUF_RESIDENCY, BUF_READING);
         state = atomic_load_explicit(&frame->state, memory_order_acquire);
-    } while (buf_residency(state) == BUF_READING);
+    }
     status = buf_residency(state) == BUF_DOOMED ? atomic_load_explicit(&frame->error, memory_order_relaxed) : CN_OK;
     if (status == CN_OK && !buf_matches(pool, frame, expect.write_gen, expect_type, expect_tree))
         status = CN_ERR_CORRUPT_PAGE;
@@ -264,6 +266,30 @@ void buf_latch(buf_pool *pool, buf_frame *frame, enum buf_mode mode)
 uint8_t *buf_data(buf_frame *frame)
 {
     return frame->data;
+}
+
+// cppcheck-suppress constParameterPointer ; the state word is atomic
+bool buf_shape_checked(buf_frame *frame)
+{
+    return (atomic_load_explicit(&frame->state, memory_order_relaxed) & BUF_SHAPED) != 0;
+}
+
+void buf_shape_set(buf_frame *frame)
+{
+    atomic_fetch_or_explicit(&frame->state, BUF_SHAPED, memory_order_relaxed);
+}
+
+// cppcheck-suppress constParameterPointer ; the state word is atomic
+bool buf_part_checked(buf_frame *frame, uint32_t part)
+{
+    return part < BUF_BLOCK_MARKS &&
+           (atomic_load_explicit(&frame->state, memory_order_relaxed) >> (BUF_BLOCK_SHIFT + part) & 1) != 0;
+}
+
+void buf_part_set(buf_frame *frame, uint32_t part)
+{
+    if (part < BUF_BLOCK_MARKS)
+        atomic_fetch_or_explicit(&frame->state, 1u << (BUF_BLOCK_SHIFT + part), memory_order_relaxed);
 }
 
 /* What a new page of the file gets: the halt of a database file, or a temp file's lost pages. */

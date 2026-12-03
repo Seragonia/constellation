@@ -2,6 +2,7 @@
 #include "sm.h"
 
 #include <stdio.h>
+#include <string.h>
 
 enum : uint32_t {
     LEAF_PAGES = FMT_SM_LEAF_PAGES,
@@ -165,23 +166,37 @@ static bool index_valid(const uint8_t *index)
     return true;
 }
 
+/* Set bits in [from, to), 64 at a time: every fix of a leaf checks it, so a bit loop would cost tens of microseconds. */
+static uint32_t bits_set(const uint8_t *leaf, uint32_t from, uint32_t to)
+{
+    uint32_t set = 0;
+    for (; from < to && from % 64 != 0; from++) set += bit_get(leaf, from);
+    for (; to - from >= 64; from += 64) {
+        uint64_t word;
+        memcpy(&word, leaf + BITMAP_AT + from / 8, sizeof word);
+        set += (uint32_t)__builtin_popcountll(word);
+    }
+    for (; from < to; from++) set += bit_get(leaf, from);
+    return set;
+}
+
 static bool leaf_valid(const uint8_t *leaf, uint64_t leaf_index, uint64_t first_page, uint64_t file_pages)
 {
     struct fmt_sm_leaf_hdr hdr;
     base_cursor cur = {leaf + LEAF_COUNT_AT, leaf + BITMAP_AT};
     if (rd_u16(leaf + HDR_N_ENTRIES_AT) != 0 || rd_u16(leaf + HDR_FREE_OFF_AT) != FMT_PAGE_SIZE ||
-        !fmt_sm_leaf_hdr_decode(&cur, &hdr))
+        !fmt_sm_leaf_hdr_decode(&cur, &hdr) || hdr.first_free > LEAF_PAGES)
         return false;
-    uint32_t set = 0;
-    for (uint32_t i = 0; i < LEAF_PAGES / 8; i++) set += (uint32_t)__builtin_popcount(leaf[BITMAP_AT + i]);
-    if (hdr.free_count != LEAF_PAGES - set || hdr.first_free != leaf_next_clear(leaf, 0)) return false;
-    uint64_t start = leaf_index * LEAF_PAGES;
+    // first_free is the first clear bit: every bit below it is set and it is clear.
+    if (hdr.free_count != LEAF_PAGES - bits_set(leaf, 0, LEAF_PAGES) ||
+        bits_set(leaf, 0, hdr.first_free) != hdr.first_free ||
+        (hdr.first_free < LEAF_PAGES && bit_get(leaf, hdr.first_free)))
+        return false;
     // The slot and log area is always taken, and no page past the file is.
-    for (uint64_t page = start; page < first_page && page < start + LEAF_PAGES; page++)
-        if (!bit_get(leaf, (uint32_t)(page - start))) return false;
-    for (uint64_t page = file_pages > start ? file_pages : start; page < start + LEAF_PAGES; page++)
-        if (bit_get(leaf, (uint32_t)(page - start))) return false;
-    return true;
+    const uint64_t start = leaf_index * LEAF_PAGES, end = start + LEAF_PAGES;
+    const uint32_t taken = first_page <= start ? 0 : first_page >= end ? LEAF_PAGES : (uint32_t)(first_page - start);
+    const uint32_t past = file_pages <= start ? 0 : file_pages >= end ? LEAF_PAGES : (uint32_t)(file_pages - start);
+    return bits_set(leaf, 0, taken) == taken && bits_set(leaf, past, LEAF_PAGES) == 0;
 }
 
 static uint64_t span_of(uint32_t height, uint32_t depth)

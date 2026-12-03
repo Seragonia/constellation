@@ -137,6 +137,7 @@ struct os_sim_state {
     uint32_t pid;
     uint64_t rng;
     uint64_t clock_ns;
+    uint64_t clock_reads;
     uint64_t trace_hash;
     uint64_t trace_count;
     uint64_t step_budget;

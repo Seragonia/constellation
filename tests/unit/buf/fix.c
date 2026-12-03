@@ -229,3 +229,40 @@ CN_TEST(u_buf_pages_detach)
     buf_test_file_close(&run.db);
     buf_test_stop(&run.test);
 }
+
+/* The owner's layout mark lasts over unfix and fix of the resident frame and is gone once the frame holds bytes read
+ * again from disk or a page made new. */
+static void shape_mark_body(void *arg, uint32_t, int *failed)
+{
+    struct fix_run *run = arg;
+    struct buf_test *test = &run->test;
+    buf_epoch_set(test->pool, run->db.slot, 5);
+    CN_CHECK(buf_test_put(test, &run->db, 1, 3, 1) == CN_OK);
+    buf_frame *frame = nullptr;
+    CN_CHECK(buf_test_fix(test, &run->db, 1, 3, BUF_SHARED, &frame) == CN_OK && !buf_shape_checked(frame));
+    buf_shape_set(frame);
+    buf_unfix(test->pool, frame, BUF_SHARED);
+    CN_CHECK(buf_test_fix(test, &run->db, 1, 3, BUF_SHARED, &frame) == CN_OK && buf_shape_checked(frame));
+    buf_unfix(test->pool, frame, BUF_SHARED);
+    CN_CHECK(buf_try_fix_resident(test->pool, run->db.slot, (fmt_pref){1, 3}, BUF_SHARED, &frame) &&
+             buf_shape_checked(frame));
+    buf_unfix(test->pool, frame, BUF_SHARED);
+    CN_CHECK(buf_test_evicts(test->pool, run->db.slot, 1));
+    CN_CHECK(buf_test_fix(test, &run->db, 1, 3, BUF_SHARED, &frame) == CN_OK && !buf_shape_checked(frame));
+    buf_shape_set(frame);
+    buf_unfix(test->pool, frame, BUF_SHARED);
+    CN_CHECK(buf_test_evicts(test->pool, run->db.slot, 1));
+    CN_CHECK(buf_test_new(test, &run->db, 2, 7, &frame) == CN_OK && !buf_shape_checked(frame));
+    buf_unfix(test->pool, frame, BUF_EXCLUSIVE);
+    buf_discard_file(test->pool, run->db.slot);
+}
+
+CN_TEST(u_buf_shape_mark)
+{
+    static struct fix_run run;
+    CN_CHECK(buf_test_start(&run.test, 1, 64ull << 20) == CN_OK);
+    CN_CHECK(buf_test_file_open(&run.test, &run.db, "shape_mark", false, BUF_TEST_SEED));
+    CN_CHECK(buf_test_run(&run.test, 1, shape_mark_body, &run));
+    buf_test_file_close(&run.db);
+    buf_test_stop(&run.test);
+}

@@ -31,6 +31,55 @@ CN_TEST(u_base_ucd_tables)
     CN_CHECK(base_ucd_fold(0) == 0 && base_ucd_fold(0x10FFFF) == 0x10FFFF);
 }
 
+CN_TEST(u_base_ucd_case)
+{
+    uint32_t out[3] = {0, 0, 0};
+    CN_CHECK(base_ucd_upper('a', out) == 1 && out[0] == 'A' && base_ucd_lower('A', out) == 1 && out[0] == 'a');
+    CN_CHECK(base_ucd_upper('[', out) == 1 && out[0] == '[' && base_ucd_lower('1', out) == 1 && out[0] == '1');
+    CN_CHECK(base_ucd_upper(0xDF, out) == 2 && out[0] == 'S' && out[1] == 'S');
+    CN_CHECK(base_ucd_lower(0x130, out) == 2 && out[0] == 'i' && out[1] == 0x307);
+    CN_CHECK(base_ucd_upper(0x1C6, out) == 1 && out[0] == 0x1C4 && base_ucd_lower(0x1C4, out) == 1 && out[0] == 0x1C6);
+    CN_CHECK(base_ucd_upper(0x391, out) == 1 && out[0] == 0x391 && base_ucd_lower(0x391, out) == 1 && out[0] == 0x3B1);
+    CN_CHECK(base_ucd_upper(0x3C2, out) == 1 && out[0] == 0x3A3 && base_ucd_upper(0x390, out) == 3);
+    CN_CHECK(out[0] == 0x399 && out[1] == 0x308 && out[2] == 0x301);
+    CN_CHECK(base_ucd_upper(0x4E00, out) == 1 && out[0] == 0x4E00 && base_ucd_lower(0x10FFFF, out) == 1);
+    CN_CHECK(out[0] == 0x10FFFF && base_ucd_upper(0, out) == 1 && out[0] == 0);
+    CN_CHECK(base_ucd_upper(0x1E943, out) == 1 && out[0] == 0x1E921 && base_ucd_lower(0x1E921, out) == 1);
+    CN_CHECK(out[0] == 0x1E943);
+    uint8_t bytes[4];
+    uint32_t code_point = 0;
+    CN_CHECK(base_utf8_put(0x7F, bytes) == 1 && base_utf8_put(0xE9, bytes) == 2);
+    CN_CHECK(base_utf8_put(0x20AC, bytes) == 3 && base_utf8_next(bytes, 3, &code_point) == 3 && code_point == 0x20AC);
+    CN_CHECK(base_utf8_put(0x1E943, bytes) == 4 && base_utf8_next(bytes, 4, &code_point) == 4 && code_point == 0x1E943);
+}
+
+#define UCD_NAME(s) (const uint8_t *)(s), sizeof(s) - 1
+
+CN_TEST(u_base_ucd_props)
+{
+    CN_CHECK(base_ucd_category('A') == base_ucd_category_find(UCD_NAME("Lu")));
+    CN_CHECK(base_ucd_category('a') == base_ucd_category_find(UCD_NAME("Ll")));
+    CN_CHECK(base_ucd_category('0') == base_ucd_category_find(UCD_NAME("Nd")));
+    CN_CHECK(base_ucd_category(' ') == base_ucd_category_find(UCD_NAME("Zs")));
+    CN_CHECK(base_ucd_category(0x0378) == base_ucd_category_find(UCD_NAME("Cn")));
+    CN_CHECK(base_ucd_category(0x4E00) == base_ucd_category_find(UCD_NAME("Lo")));
+    CN_CHECK(base_ucd_category(0x10FFFF) == base_ucd_category_find(UCD_NAME("Cn")));
+    CN_CHECK(base_ucd_category_find(UCD_NAME("lu")) == -1 && base_ucd_category_find(UCD_NAME("Letter")) == -1);
+
+    CN_CHECK(base_ucd_script('A') == base_ucd_script_find(UCD_NAME("Latin")));
+    CN_CHECK(base_ucd_script(0x03B1) == base_ucd_script_find(UCD_NAME("Greek")));
+    CN_CHECK(base_ucd_script(0x4E00) == base_ucd_script_find(UCD_NAME("Han")));
+    CN_CHECK(base_ucd_script(0x0378) == base_ucd_script_find(UCD_NAME("Unknown")));
+    CN_CHECK(base_ucd_script_find(UCD_NAME("Grek")) == base_ucd_script(0x03B1));
+    CN_CHECK(base_ucd_script_find(UCD_NAME("greek")) == base_ucd_script(0x03B1));
+
+    CN_CHECK(base_ucd_block('A') == base_ucd_block_find(UCD_NAME("Basic Latin")));
+    CN_CHECK(base_ucd_block(0x03B1) == base_ucd_block_find(UCD_NAME("Greek and Coptic")));
+    CN_CHECK(base_ucd_block_find(UCD_NAME("BasicLatin")) == base_ucd_block('A'));
+    CN_CHECK(base_ucd_block_find(UCD_NAME("basic-latin")) == base_ucd_block('A'));
+    CN_CHECK(base_ucd_script_find(UCD_NAME("Nonexistent")) == -1 && base_ucd_block_find(UCD_NAME("Nonexistent")) == -1);
+}
+
 CN_TEST(u_base_error_diag)
 {
     struct base_error err;

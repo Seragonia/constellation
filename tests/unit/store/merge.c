@@ -163,7 +163,7 @@ static bool round_ok(struct bt_test *test, const bt_tree *delta, const bt_tree *
     cn_slice hi_slice = high >= KEYS ? (cn_slice){nullptr, 0} : store_key_slice(&khi);
     const _Atomic uint64_t *gen = rdr->bump_every != 0 ? &rdr->gen : nullptr;
     cn_status status = store_merge_open(&merge, bt_test_pool(test), test->s.sm, delta, base, nullptr,
-                                        store_key_slice(&klo), hi_slice, sum, nullptr, vis, rdr, gen);
+                                        store_key_slice(&klo), hi_slice, sum, nullptr, vis, rdr, gen, nullptr, nullptr);
     bool ok = status == CN_OK;
     uint32_t id = low;
     while (ok) {

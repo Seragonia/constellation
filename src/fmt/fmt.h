@@ -13,6 +13,8 @@ enum : uint64_t {
     FMT_LOG_BYTES_MIN = 262144,
     FMT_LOG_BYTES_MAX = 1073741824,
     FMT_SM_PAGES_MAX = 367416000000,
+    FMT_ID_SPACE_MAX = 1ull << 63,
+    FMT_EPOCH_MAX = UINT64_MAX - 2,
     FMT_ROOT_MAGIC = 0x0042444C54534E43, /* "CNSTLDB" and a zero byte, read little-endian */
 };
 
@@ -599,6 +601,11 @@ uint64_t fmt_batch_payload_max(uint32_t page_size, uint32_t log_blocks);
 [[nodiscard]] cn_status fmt_packed_block_decode(base_cursor input, uint16_t keyspace, uint32_t n_rows, uint8_t arity,
                                                 uint8_t key_cols, bool has_value, struct fmt_block *out,
                                                 struct base_error *err);
+/* The same for the very bytes a fmt_packed_block_decode already accepted, unchanged since: it reads them without the
+ * checks that re-encode (canonical columns and vector, key order, value forms), which those bytes passed. */
+[[nodiscard]] cn_status fmt_packed_block_decode_again(base_cursor input, uint16_t keyspace, uint32_t n_rows,
+                                                      uint8_t arity, uint8_t key_cols, bool has_value,
+                                                      struct fmt_block *out);
 /* Writes each column and the value vector in its smallest encoding, the lower number on a tie; the vector only in the
  * encodings and with the tags that the keyspace's payload row names, a large-value reference by its content's tag.
  * CN_ERR_INTERNAL on an invalid block or value, a keyspace, arity, key_cols or has_value its row does not allow, a

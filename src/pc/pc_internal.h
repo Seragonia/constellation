@@ -28,6 +28,7 @@ struct pc_arr {
     uint32_t n_slabs;
     uint8_t height;
     uint8_t in_grant;
+    uint8_t grows; /* PC_HINT_GROW: in the grant while the grant grows */
 };
 
 /* Elements per leaf page and per slab, and the capacity of a tree of the height. */

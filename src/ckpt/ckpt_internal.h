@@ -65,8 +65,10 @@ struct ckpt {
     uint8_t *buffers[2];
     /* The newest durable root and what each slot holds: its epoch, 0 for a damaged slot. */
     struct fmt_root root;
-    struct fmt_root slot_root[2]; /* decoded by R3 */
-    uint64_t slot_epoch[2];
+    struct fmt_root slot_root[2];    /* decoded by R3 */
+    uint64_t slot_epoch[2];          /* under queue_mutex once the tasks run */
+    _Atomic uint64_t released_epoch; /* the durable epoch the last release pass served */
+    _Atomic uint64_t space_mark;     /* bt_meta_freed_pages at the last CKPT_REASON_SPACE request */
     uint64_t batch_payload_max;
     /* The sequence table, under seq_mutex for inserts; takes are one atomic add. */
     os_mutex seq_mutex;
@@ -166,6 +168,9 @@ void ckpt_seq_key(uint8_t out[12], uint16_t seq, uint64_t graph);
 /* The install of a large value's entry, publishing its staging owner in the same edit (05-tree.md rule 10). */
 [[nodiscard]] cn_status ckpt_edit_put_lob(struct ckpt *ckp, struct sm_edit *edit, mem_account account, bt_tree *tree,
                                           cn_slice key, cn_slice val, uint64_t owner);
+/* An upsert that publishes owner in the same edit: the last KS_TREEDIR row of a commit's built trees. */
+[[nodiscard]] cn_status ckpt_edit_put_owned(struct ckpt *ckp, struct sm_edit *edit, mem_account account, bt_tree *tree,
+                                            cn_slice key, cn_slice val, uint64_t owner);
 /* The KS_STATUS row of txn with csn, in an edit of its own. */
 [[nodiscard]] cn_status ckpt_status_put(struct ckpt *ckp, struct sm_edit *edit, mem_account account, uint64_t txn_id,
                                         const struct fmt_status_row *row);

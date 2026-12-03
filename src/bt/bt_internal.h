@@ -90,6 +90,7 @@ static inline uint32_t slots_at(bool inner)
 
 /* bt_page.c: untrusted page bytes. A page that passes page_valid and whose cells decode cannot make bt trap. */
 bool page_valid(const uint8_t *page, uint8_t type, uint32_t tree_id, uint32_t level);
+bool frame_valid(buf_frame *frame, uint8_t type, uint32_t tree_id, uint32_t level);
 bool leaf_cell(const uint8_t *page, uint32_t idx, struct fmt_leaf_cell *out);
 bool inner_cell(const uint8_t *page, uint32_t idx, struct fmt_inner_cell *out);
 uint32_t cell_size(const uint8_t *page, uint32_t idx, bool inner);

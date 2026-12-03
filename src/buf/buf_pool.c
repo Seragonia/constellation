@@ -643,3 +643,24 @@ void buf_shrink(buf_pool *pool)
         if (buf_group_release(pool, group * BUF_GROUP_FRAMES)) wanted--;
     }
 }
+
+/* Gives up to slabs cache slabs back to mem, never below the cache's floor; returns those given. */
+static uint32_t buf_give_back(buf_pool *pool, uint32_t slabs)
+{
+    uint32_t groups = atomic_load_explicit(&pool->frames_used, memory_order_relaxed) / BUF_GROUP_FRAMES, given = 0;
+    for (uint32_t tried = 0; given < slabs && tried < groups; tried++) {
+        uint32_t group = atomic_fetch_add_explicit(&pool->shrink_hand, 1, memory_order_relaxed) % groups;
+        if (!buf_group_release(pool, group * BUF_GROUP_FRAMES)) continue;
+        if (mem_grant_shrink(pool->runtime, MEM_ACC_CACHE, 1) == 0) break;
+        given++;
+    }
+    return given;
+}
+
+cn_status buf_account_open(buf_pool *pool, uint32_t min_slabs, uint32_t want_slabs, mem_account *out)
+{
+    cn_status status = mem_account_open(pool->runtime, min_slabs, want_slabs, out);
+    while (status == CN_ERR_MEMORY_LIMIT && buf_give_back(pool, min_slabs) != 0)
+        status = mem_account_open(pool->runtime, min_slabs, want_slabs, out);
+    return status;
+}

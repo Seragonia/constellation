@@ -46,3 +46,41 @@ void base_error_suggest(struct base_error *err, cn_slice name)
     uint8_t i = err->suggestion_count++;
     err->suggestion_len[i] = diag_cut(name, err->names[1 + i]);
 }
+
+#ifndef NDEBUG
+#ifdef _WIN32
+__declspec(dllimport) void *__stdcall GetStdHandle(unsigned long handle);
+__declspec(dllimport) int __stdcall WriteFile(void *file, const void *bytes, unsigned long len, unsigned long *written,
+                                              void *overlapped);
+static void assert_write(const char *bytes, size_t len)
+{
+    unsigned long written = 0;
+    (void)WriteFile(GetStdHandle((unsigned long)-12), bytes, (unsigned long)len, &written, nullptr);
+}
+#else
+#include <unistd.h>
+static void assert_write(const char *bytes, size_t len)
+{
+    (void)!write(2, bytes, len);
+}
+#endif
+
+/* No CRT stream: the fuzz targets link base with the static CRT. */
+void base_assert_fail(const char *file, int line)
+{
+    char text[24];
+    size_t at = sizeof text;
+    text[--at] = 10;
+    for (unsigned rest = (unsigned)line; at > 1; rest /= 10) {
+        text[--at] = (char)('0' + rest % 10);
+        if (rest < 10) break;
+    }
+    text[--at] = ':';
+    size_t len = 0;
+    while (file[len] != 0) len++;
+    assert_write("ASSERT ", 7);
+    assert_write(file, len);
+    assert_write(text + at, sizeof text - at);
+    __builtin_trap();
+}
+#endif

@@ -26,7 +26,11 @@ struct pc_pq {
     alignas(8) uint8_t state[PC_HANDLE_BYTES];
 };
 
-/* size_hint is the expected element count: at most 8,192 data slabs of the array's own grant are taken when it fits. */
+/* size_hint is the expected element count: at most 8,192 data slabs of the array's own grant are taken when it fits.
+ * With PC_HINT_GROW the array takes no slab at open and stays in memory while the account's grant grows by each slab
+ * it needs, so it uses no slab another holder of the grant counts on; at the first slab the grant cannot grow by,
+ * or past 8,192 slabs, it moves to pages for good. */
+enum : uint64_t { PC_HINT_GROW = UINT64_MAX };
 cn_status pc_array_open(struct pc_array *arr, struct run_ctx *ctx, uint32_t elem_size, uint64_t size_hint);
 cn_status pc_array_get(struct pc_array *arr, uint64_t index, void *dst); /* never allocates; holes read as zero */
 cn_status pc_array_set(struct pc_array *arr, uint64_t index, const void *src);

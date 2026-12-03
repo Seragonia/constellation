@@ -173,6 +173,86 @@ CN_TEST(u_sm_release_window)
     bt_test_stop(test);
 }
 
+enum : uint32_t { HELD = 70, FREE = 10, PASS_STEPS_MAX = 100 };
+
+/* One pass as the maintenance task runs it, step after step from where the last stopped; false past the bound. */
+static bool release_pass(struct bt_test *test, const uint64_t *views, uint32_t n_views, uint32_t *steps)
+{
+    uint64_t epoch = buf_epoch(bt_test_pool(test), test->s.file.slot);
+    struct bt_release_pos at = {0};
+    for (*steps = 1; *steps <= PASS_STEPS_MAX; (*steps)++) {
+        const cn_status status = bt_meta_release_from(&test->meta, test->s.sm, &test->s.edit, epoch - 2, views, n_views,
+                                                      64, &at, &test->wait);
+        if (status != CN_OK) {
+            printf("  step %u: status %u\n", *steps, status);
+            return false;
+        }
+        if (!at.set) return true;
+    }
+    return false;
+}
+
+static void held_front_body(void *arg, uint32_t, int *failed)
+{
+    struct bt_test *test = arg;
+    static fmt_pref held[HELD], loose[FREE];
+    for (uint32_t i = 0; i < HELD; i++) CN_CHECK(alloc_page(test, &held[i]) == CN_OK);
+    bt_test_publish(test);
+    const uint64_t view = buf_epoch(bt_test_pool(test), test->s.file.slot);
+    bt_test_publish(test);
+    for (uint32_t i = 0; i < FREE; i++) CN_CHECK(alloc_page(test, &loose[i]) == CN_OK);
+    bt_test_publish(test);
+    for (uint32_t i = 0; i < HELD; i++) CN_CHECK(free_page(test, held[i]) == CN_OK);
+    bt_test_publish(test);
+    for (uint32_t i = 0; i < FREE; i++) CN_CHECK(free_page(test, loose[i]) == CN_OK);
+    publish_n(test, 3);
+    uint32_t steps = 0;
+    CN_CHECK(release_pass(test, &view, 1, &steps) && steps >= 2);
+    for (uint32_t i = 0; i < HELD; i++) CN_CHECK(freed_has(test, held[i].page_id));
+    for (uint32_t i = 0; i < FREE; i++) CN_CHECK(!freed_has(test, loose[i].page_id));
+    CN_CHECK(release_pass(test, nullptr, 0, &steps));
+    for (uint32_t i = 0; i < HELD; i++) CN_CHECK(!freed_has(test, held[i].page_id));
+}
+
+/* 70 freed runs that a view still reads, in front of 10 that no view reads: a pass of 64-row steps goes on past the
+ * held rows and releases the 10; once the view is gone the next pass releases the 70. */
+CN_TEST(u_sm_release_held_front)
+{
+    struct bt_test *test = &meta_test;
+    CN_CHECK(bt_test_start(test, 1, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test->s.base, 1, held_front_body, test));
+    bt_test_stop(test);
+}
+
+enum : uint32_t { SPREAD = 1500 };
+
+static void merges_body(void *arg, uint32_t, int *failed)
+{
+    struct bt_test *test = arg;
+    static fmt_pref pages[SPREAD];
+    for (uint32_t i = 0; i < SPREAD; i++) CN_CHECK(alloc_page(test, &pages[i]) == CN_OK);
+    bt_test_publish(test);
+    for (uint32_t i = 0; i < SPREAD; i++) CN_CHECK(free_page(test, pages[i]) == CN_OK);
+    const uint64_t full = atomic_load_explicit(&test->meta.tree.n_pages, memory_order_relaxed);
+    publish_n(test, 3);
+    CN_CHECK(release_all(test, nullptr, 0) == CN_OK);
+    CN_CHECK(!freed_has(test, pages[0].page_id) && !freed_has(test, pages[SPREAD - 1].page_id));
+    const uint64_t left = atomic_load_explicit(&test->meta.tree.n_pages, memory_order_relaxed);
+    if (left * 4 > full) printf("  %llu meta pages after the release, %llu before\n", (unsigned long long)left,
+                                (unsigned long long)full);
+    CN_CHECK(left * 4 <= full);
+}
+
+/* 1,500 freed runs, each its own row, released: the leaves their rows emptied merge as the rows go, so the meta tree
+ * shrinks back and no seek across the released keys walks empty leaves. */
+CN_TEST(u_sm_release_merges)
+{
+    struct bt_test *test = &meta_test;
+    CN_CHECK(bt_test_start(test, 1, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test->s.base, 1, merges_body, test));
+    bt_test_stop(test);
+}
+
 /* A tree of small large values freed whole in one step: the pending buffer flushes as it goes, and every value gets
  * one KS_FREED row. */
 static void pending_body(void *arg, uint32_t, int *failed)

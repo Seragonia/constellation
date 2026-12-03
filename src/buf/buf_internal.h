@@ -5,7 +5,8 @@
 #include "buf.h"
 
 /* Frame state word: residency in bits 0-1, then the DIRTY and IO flags, the CLOCK hint, CHECKED once a fix compared the
- * page's type and tree, and LOST on a temp page whose write failed: its fixes get the write's status. */
+ * page's type and tree, LOST on a temp page whose write failed: its fixes get the write's status, SHAPED once the
+ * page's owner checked the layout of the bytes the frame holds, and one mark per part it checked in full. */
 enum : uint32_t {
     BUF_FREE = 0,
     BUF_READING = 1,
@@ -17,6 +18,9 @@ enum : uint32_t {
     BUF_REF = 1u << 4,
     BUF_CHECKED = 1u << 5,
     BUF_LOST = 1u << 6,
+    BUF_SHAPED = 1u << 7,
+    BUF_BLOCK_SHIFT = 8, /* bits 8-31: the owner's marks of the page's first BUF_BLOCK_MARKS parts */
+    BUF_OWNER_MARKS = BUF_SHAPED | ~0u << BUF_BLOCK_SHIFT,
 };
 
 enum : uint32_t {

@@ -63,6 +63,7 @@ struct sch {
     mem_slab slab;
     uint32_t n_workers;
     uint32_t started_workers;
+    mem_account scratch_account;   /* the workers' scratch: the 2 x N slabs of mem's floor, which no fixed table owns */
     _Atomic uint32_t collector;    /* 1 while one thread is inside os_io_collect */
     _Atomic uint32_t io_event;     /* bumped each time the collector returns or gives up its role */
     _Atomic uint64_t idle_workers; /* changed under run_lock, read by an idle worker that collects */
@@ -418,11 +419,12 @@ cn_status sch_runtime_start(mem_runtime *runtime, uint32_t n_workers, struct sch
     if (status == CN_OK)
         status = mem_pool_init(runtime, MEM_ACC_FIXED, sizeof(struct sch_owner), statements_max + SCH_OWNERS_EXTRA,
                                &sch->owner_pool);
+    if (status == CN_OK) status = mem_account_open(runtime, 2 * n_workers, 2 * n_workers, &sch->scratch_account);
     for (uint32_t i = 0; status == CN_OK && i < n_workers; i++) {
         struct sch_worker *worker = &sch->workers[i];
         *worker = (struct sch_worker){.sch = sch, .index = i};
         for (uint32_t j = 0; status == CN_OK && j < 2; j++)
-            status = mem_slab_get(runtime, MEM_ACC_FIXED, &worker->scratch[j]);
+            status = mem_slab_get(runtime, sch->scratch_account, &worker->scratch[j]);
     }
     // The worker index is the os thread slot, which the waits and sch_worker_scratch read back.
     for (uint32_t i = 0; status == CN_OK && i < n_workers; i++) {
@@ -452,7 +454,8 @@ void sch_runtime_stop(struct sch *sch)
     for (uint32_t i = 0; i < sch->n_workers; i++)
         for (uint32_t j = 0; j < 2; j++)
             if (sch->workers[i].scratch[j].ptr != nullptr)
-                mem_slab_put(sch->runtime, MEM_ACC_FIXED, sch->workers[i].scratch[j]);
+                mem_slab_put(sch->runtime, sch->scratch_account, sch->workers[i].scratch[j]);
+    if (sch->scratch_account != 0) mem_account_close(sch->runtime, sch->scratch_account);
     mem_pool_deinit(&sch->owner_pool);
     mem_pool_deinit(&sch->task_pool);
     os_mutex_deinit(&sch->run_lock);

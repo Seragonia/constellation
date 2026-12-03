@@ -1364,6 +1364,16 @@ static void write_body(void *arg, uint32_t, int *failed)
     CN_CHECK(prop_set(txn, &wst, &owner_a, pname, &ann) == CN_OK);
     struct props_seen seen = {0};
     CN_CHECK(store_element_props(txn, &owner_a, see_prop, &seen) == CN_OK && seen.n == 1 && seen.prop == pname);
+    // One property read at its own key: the value, and for a key the node lacks no value and no error.
+    static uint8_t single[FMT_INLINE_VALUE_MAX + 1];
+    uint32_t single_len = 0;
+    bool single_lob = false, single_found = false;
+    val_ref single_value;
+    CN_CHECK(store_element_prop(txn, &owner_a, pname, single, &single_len, &single_lob, &single_found) == CN_OK && single_found);
+    base_cursor single_cur = {single, single + single_len};
+    CN_CHECK(!single_lob && val_decode(&single_cur, &single_value) && single_value.tag == FMT_TAG_STRING &&
+             single_value.u.s.len == 3 && memcmp(single_value.u.s.ptr, "Ann", 3) == 0);
+    CN_CHECK(store_element_prop(txn, &owner_a, person, single, &single_len, &single_lob, &single_found) == CN_OK && !single_found);
     // A key below the set's first one goes in front, and the set stays sorted.
     memset(&wst, 0, sizeof wst);
     CN_CHECK(person < pname && prop_set(txn, &wst, &owner_a, person, &ann) == CN_OK);
@@ -1394,6 +1404,9 @@ static void write_body(void *arg, uint32_t, int *failed)
     CN_CHECK(stat(txn, STAT_RELS, knows, 0) == 0 && stat(txn, STAT_RELS, 0, 0) == 0);
     const struct store_owner owner_b = {.kind = FMT_TAG_NODE, .graph = G, .node = node_b};
     CN_CHECK(store_element_props(txn, &owner_b, see_prop, &seen) == CN_ERR_ENTITY_NOT_FOUND);
+    CN_CHECK(store_element_prop(txn, &owner_b, pname, single, &single_len, &single_lob, &single_found) ==
+             CN_ERR_ENTITY_NOT_FOUND);
+    CN_CHECK(store_element_prop(txn, &owner_a, pname, single, &single_len, &single_lob, &single_found) == CN_OK && !single_found);
     // A row with no declared constraint passes.
     uint8_t image[8] = {0};
     for (uint32_t i = 0; i < 8; i++) image[i] = (uint8_t)(set1 >> (8 * i));

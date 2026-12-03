@@ -410,6 +410,11 @@ uint64_t txn_id(const struct txn *txn)
     return txn->rw != nullptr ? txn->rw->id : 0;
 }
 
+bool txn_can_write(const struct txn *txn)
+{
+    return txn->rw != nullptr;
+}
+
 uint32_t txn_stmt(const struct txn *txn)
 {
     return txn->stmt;
@@ -423,6 +428,11 @@ uint64_t txn_snapshot(const struct txn *txn)
 uint64_t txn_catalog_version(const struct txn *txn)
 {
     return txn->catalog_version;
+}
+
+bool txn_catalog_changed(const struct txn *txn)
+{
+    return txn->rw != nullptr && txn->rw->catalog_changed;
 }
 
 uint64_t txn_nonce(const struct txn *txn)
@@ -491,8 +501,9 @@ void txn_view_publish(struct txn_mgr *mgr, uint64_t epoch)
         uint32_t next = mgr->free_view - 1;
         struct view *fresh = view_at(mgr, next);
         mgr->free_view = fresh->refs;
-        bt_tree_init(&cur->meta_copy, &cur->meta->ref, cur->meta->tree_id, cur->meta->keyspace);
-        bt_tree_init(&cur->delta_copy, &cur->delta->ref, cur->delta->tree_id, cur->delta->keyspace);
+        const struct fmt_tree_ref meta = bt_tree_ref(cur->meta), delta = bt_tree_ref(cur->delta);
+        bt_tree_init(&cur->meta_copy, &meta, cur->meta->tree_id, cur->meta->keyspace);
+        bt_tree_init(&cur->delta_copy, &delta, cur->delta->tree_id, cur->delta->keyspace);
         cur->meta = &cur->meta_copy;
         cur->delta = &cur->delta_copy;
         cur->frozen = true;
@@ -583,7 +594,12 @@ void txn_ckpt_capture(struct txn_mgr *mgr, uint64_t *txn_id_bound, uint64_t *old
 
 struct fmt_tree_ref txn_delta_ref(struct txn_mgr *mgr)
 {
-    return mgr->delta.ref;
+    return bt_tree_ref(&mgr->delta);
+}
+
+uint64_t txn_delta_pages(struct txn_mgr *mgr)
+{
+    return atomic_load_explicit(&mgr->delta.n_pages, memory_order_relaxed);
 }
 
 bool txn_id_live(struct txn_mgr *mgr, uint64_t id, uint64_t nonce)
@@ -737,6 +753,29 @@ cn_status txn_index_gate_check(struct txn *txn, uint64_t index_id, struct sch_wa
     return status;
 }
 
+cn_status txn_build_settle(struct txn *txn, uint64_t *mark, struct sch_wait_desc *wait)
+{
+    struct txn_mgr *mgr = txn->mgr;
+    if (txn->rw == nullptr) return CN_ERR_MISUSE;
+    uint32_t seen = atomic_load_explicit(&mgr->wake_word, memory_order_seq_cst);
+    bool older = false;
+    os_mutex_lock(&mgr->mutex);
+    if (*mark == 0) *mark = ++mgr->reg_counter;
+    for (uint32_t i = 0; i < mgr->n_heads && !older; i++) {
+        const struct txn *other = *heads_slot(mgr, i);
+        older = other != txn && other->rw->reg < *mark;
+    }
+    // Every write the build must see is published now, and later writers of the graph conflict on its entry.
+    if (!older) {
+        txn->snapshot = atomic_load_explicit(&mgr->published_csn, memory_order_relaxed);
+        txn->catalog_version = atomic_load_explicit(&mgr->catalog_version, memory_order_acquire);
+    }
+    os_mutex_unlock(&mgr->mutex);
+    if (!older) return CN_OK;
+    sch_wait_arm(wait, &mgr->wake_word, seen);
+    return CN_WAIT;
+}
+
 cn_status txn_system_begin(struct txn_mgr *mgr, struct txn **out)
 {
     *out = nullptr;
@@ -784,21 +823,79 @@ cn_status txn_begin_load(struct txn_mgr *mgr, uint64_t graph, mem_account accoun
     return status;
 }
 
+void txn_publish_drop(struct txn_rw *part)
+{
+    struct tmp_stream stream;
+    // A load refuses only bytes tmp_stream_save does not write.
+    if (part->publish_spilled && tmp_stream_load(&part->ctx, part->publish_saved, &stream) == CN_OK)
+        tmp_stream_drop(&stream);
+    part->publish_spilled = false;
+    part->publish_trees = 0;
+}
+
 cn_status txn_publish_set(struct txn *txn, uint64_t owner, uint64_t n_trees, txn_tree_fn *tree, void *ctx)
 {
-    if (txn->rw == nullptr || (n_trees != 0 && tree == nullptr)) return CN_ERR_ARGUMENT;
-    txn->rw->publish_owner = owner;
-    txn->rw->publish_trees = n_trees;
-    txn->rw->publish_fn = tree;
-    txn->rw->publish_ctx = ctx;
+    struct txn_rw *part = txn->rw;
+    if (part == nullptr || (n_trees != 0 && tree == nullptr)) return CN_ERR_ARGUMENT;
+    txn_publish_drop(part);
+    // Copied now: the commit runs after the statement that built the trees has freed its memory.
+    struct tmp_stream stream = {0};
+    cn_status status = CN_OK;
+    for (uint64_t nth = 0; nth < n_trees && status == CN_OK; nth++) {
+        struct txn_tree_row row = {0};
+        status = tree(ctx, nth, &row.tag, &row.graph, &row.index, &row.ref);
+        if (status != CN_OK) break;
+        if (nth < TXN_PUBLISH_INLINE) {
+            part->publish_rows[nth] = row;
+            continue;
+        }
+        if (nth == TXN_PUBLISH_INLINE) status = tmp_stream_create(&part->ctx, TMP_REWINDABLE, &stream);
+        if (status == CN_OK) status = tmp_stream_append(&stream, (cn_slice){(const uint8_t *)&row, sizeof row});
+    }
+    if (status == CN_OK && n_trees > TXN_PUBLISH_INLINE) status = tmp_stream_seal(&stream);
+    if (status != CN_OK) {
+        tmp_stream_drop(&stream);
+        return status;
+    }
+    if (n_trees > TXN_PUBLISH_INLINE) {
+        tmp_stream_save(&stream, part->publish_saved);
+        part->publish_spilled = true;
+    }
+    part->publish_owner = owner;
+    part->publish_trees = n_trees;
+    return CN_OK;
+}
+
+static cn_status publish_row(void *ctx, uint64_t nth, uint16_t *tag, uint64_t *graph, uint64_t *index,
+                             struct fmt_tree_ref *ref)
+{
+    struct txn_rw *part = ctx;
+    struct txn_tree_row spilled;
+    const struct txn_tree_row *row = &spilled;
+    if (nth < TXN_PUBLISH_INLINE) {
+        row = &part->publish_rows[nth];
+    } else {
+        struct tmp_stream stream;
+        uint32_t n = 0;
+        CN_TRY(tmp_stream_load(&part->ctx, part->publish_saved, &stream));
+        cn_status status = tmp_stream_read_at(&stream, (nth - TXN_PUBLISH_INLINE) * sizeof spilled, (uint8_t *)&spilled,
+                                              sizeof spilled, &n);
+        tmp_stream_save(&stream, part->publish_saved);
+        CN_TRY(status);
+        if (n != sizeof spilled) return CN_ERR_CORRUPT_TEMP;
+    }
+    *tag = row->tag;
+    *graph = row->graph;
+    *index = row->index;
+    *ref = row->ref;
     return CN_OK;
 }
 
 void txn_publish_get(const struct txn *txn, uint64_t *owner, uint64_t *n_trees, txn_tree_fn **tree, void **ctx)
 {
-    const struct txn_rw *part = txn->rw;
+    struct txn_rw *part = txn->rw;
     *owner = part != nullptr ? part->publish_owner : 0;
     *n_trees = part != nullptr ? part->publish_trees : 0;
-    *tree = part != nullptr ? part->publish_fn : nullptr;
-    *ctx = part != nullptr ? part->publish_ctx : nullptr;
+    *tree = part != nullptr ? publish_row : nullptr;
+    *ctx = part;
 }

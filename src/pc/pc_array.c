@@ -306,6 +306,8 @@ void pc_array_release_slabs(struct pc_arr *arr)
     if (arr->dir.ptr == nullptr) return;
     for (uint32_t i = 0; i < arr->n_slabs; i++) mem_slab_put(arr->ctx->runtime, arr->ctx->account, pc_dir(arr)[i]);
     mem_slab_put(arr->ctx->runtime, arr->ctx->account, arr->dir);
+    // A growing array's slabs each came with a slab of grant, which goes back with them.
+    if (arr->grows) (void)mem_grant_shrink(arr->ctx->runtime, arr->ctx->account, arr->n_slabs + 1);
     arr->dir = (mem_slab){nullptr};
     arr->n_slabs = 0;
     arr->in_grant = 0;
@@ -331,7 +333,8 @@ cn_status pc_array_open_state(struct pc_arr *arr, struct run_ctx *ctx, uint32_t 
     arr->elem = elem;
     arr->id = tmp_space_new_id(ctx->temp);
     arr->per_slab = MEM_SLAB_BYTES / elem;
-    if (size_hint > 0) {
+    arr->grows = size_hint == PC_HINT_GROW;
+    if (size_hint > 0 && !arr->grows) {
         uint64_t need = (size_hint + arr->per_slab - 1) / arr->per_slab;
         if (need <= PC_SLAB_ELEMS_MAX) pc_take_slabs(arr, (uint32_t)need);
     }
@@ -369,9 +372,42 @@ cn_status pc_array_get(struct pc_array *arr, uint64_t index, void *dst)
     return CN_OK;
 }
 
+/* One more slab, zeroed, that the grant grew by. */
+static bool pc_slab_grown(struct pc_arr *arr, mem_slab *out)
+{
+    struct run_ctx *ctx = arr->ctx;
+    if (!mem_grant_grow(ctx->runtime, ctx->account, 1)) return false;
+    if (mem_slab_get(ctx->runtime, ctx->account, out) != CN_OK) {
+        (void)mem_grant_shrink(ctx->runtime, ctx->account, 1);
+        return false;
+    }
+    memset(out->ptr, 0, MEM_SLAB_BYTES);
+    return true;
+}
+
+/* A growing array's slabs up to index's: an empty array starts in the grant, one in the grant gets the slabs it
+ * lacks. False when the grant does not grow; the slabs taken so far stay, and the caller moves the array to pages. */
+static bool pc_grow_to(struct pc_arr *arr, uint64_t index)
+{
+    uint64_t need = index / arr->per_slab + 1;
+    if (need > PC_SLAB_ELEMS_MAX) return false;
+    if (!arr->in_grant) {
+        if (arr->size != 0 || arr->root != 0 || !pc_slab_grown(arr, &arr->dir)) return false;
+        arr->n_slabs = 0;
+        arr->in_grant = 1;
+    }
+    while (arr->n_slabs < need) {
+        mem_slab slab = {nullptr};
+        if (!pc_slab_grown(arr, &slab)) return false;
+        pc_dir(arr)[arr->n_slabs++] = slab;
+    }
+    return true;
+}
+
 cn_status pc_array_set(struct pc_array *arr, uint64_t index, const void *src)
 {
     struct pc_arr *state = (struct pc_arr *)arr->state;
+    if (state->grows && !pc_fits_in_grant(state, index)) (void)pc_grow_to(state, index);
     if (state->in_grant && !pc_fits_in_grant(state, index)) CN_TRY(pc_array_move_to_pages(state));
     if (state->in_grant) {
         memcpy(pc_in_grant_elem(state, index), src, state->elem);

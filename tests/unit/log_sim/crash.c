@@ -35,7 +35,7 @@ static void scan_body(void *arg, uint32_t, int *failed)
 {
     struct crash_run *run = arg;
     struct log_test *test = &run->test;
-    struct log_scan scan;
+    static struct log_scan scan;
     cn_status status = log_scan_begin(&scan, test->sch, test->file, &test->root, test->scan_block, LOG_SCAN_ACCEPT_NONE, nullptr);
     if (status == CN_ERR_IO && (run->policy & OS_SIM_CRASH_UNREADABLE) != 0) {
         unreadable_scans++;

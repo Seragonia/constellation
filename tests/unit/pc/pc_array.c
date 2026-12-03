@@ -434,3 +434,37 @@ CN_TEST(u_pc_grant_cycles)
     CN_CHECK(buf_test_run(&test.base.base, 1, pc_grant_body, &test));
     pc_test_stop(&test);
 }
+
+/* A growing array: in memory on the slabs the grant grew by, with no temp page, and the grant as before once closed. */
+static void pc_grows_body(void *arg, uint32_t, int *failed)
+{
+    struct pc_test *test = arg;
+    enum : uint64_t { N = 200000 };
+    uint32_t grant = pc_grant_probe(test);
+    for (uint32_t cycle = 0; cycle < 3; cycle++) {
+        struct pc_array arr = {0};
+        uint64_t val = 0;
+        CN_CHECK(pc_array_open(&arr, &test->base.ctx, 8, PC_HINT_GROW) == CN_OK);
+        CN_CHECK(pc_grant_probe(test) == grant);
+        for (uint64_t i = 0; i < N; i += 2) {
+            val = i * 7 + 1;
+            CN_CHECK(pc_array_set(&arr, i, &val) == CN_OK);
+        }
+        CN_CHECK(pc_array_size(&arr) == N - 1 && tmp_test_balanced(&test->base, 0));
+        for (uint64_t i = 0; i < N + 10; i++) {
+            CN_CHECK(pc_array_get(&arr, i, &val) == CN_OK);
+            CN_CHECK(val == (i < N && i % 2 == 0 ? i * 7 + 1 : 0));
+        }
+        pc_array_close(&arr);
+        CN_CHECK(pc_grant_probe(test) == grant);
+    }
+    CN_CHECK(tmp_test_balanced(&test->base, 0));
+}
+
+CN_TEST(u_pc_array_grows)
+{
+    static struct pc_test test;
+    CN_CHECK(pc_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, pc_grows_body, &test));
+    pc_test_stop(&test);
+}

@@ -205,8 +205,8 @@ static cn_status repair(struct recovery *rcv)
     if (!rcv->seen && rcv->slots.same && rcv->scan.unreadable_blocks == 0) return CN_OK;
     if (rcv->seen) {
         sm_capture(ckp->sm, next);
-        next->meta = ckp->meta.tree.ref;
-        next->delta = ckp->delta.ref;
+        next->meta = bt_tree_ref(&ckp->meta.tree);
+        next->delta = bt_tree_ref(&ckp->delta);
         next->freed_runs = bt_meta_freed_rows(&ckp->meta);
         next->generation = prev_root->generation + 1;
         next->epoch = prev_root->epoch + 1;
@@ -331,7 +331,7 @@ static cn_status recover_open(struct recovery *rcv, uint32_t flags, bool fresh, 
     const struct txn_config config = {.env = &ckp->env,
                                       .runtime = ckp->deps.mem,
                                       .temp = ckp->deps.temp,
-                                      .delta = ckp->delta.ref,
+                                      .delta = bt_tree_ref(&ckp->delta),
                                       .published_csn = published,
                                       .next_txn_id = rcv->bound + rcv->n,
                                       .next_staging_owner = rcv->owner_next,

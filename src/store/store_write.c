@@ -1048,6 +1048,23 @@ static cn_status entry_key(struct txn *txn, const struct key_def *def, const str
     return CN_OK;
 }
 
+cn_status store_key_entry(struct txn *txn, uint64_t key_index, const uint64_t *props, uint32_t n_props,
+                          const struct store_owner *owner, uint8_t *key, uint32_t *len, bool *present, bool *cut)
+{
+    struct key_def def = {.index = key_index, .tag = FMT_KS_KEY, .n_props = (uint8_t)n_props};
+    *len = 0;
+    if (n_props == 0 || n_props > CAT_PROPS_MAX) return CN_ERR_ARGUMENT;
+    memcpy(def.props, props, n_props * sizeof *props);
+    const struct key_change chg = {.owner = owner};
+    struct store_key entry;
+    uint16_t prefix = 0;
+    CN_TRY(entry_key(txn, &def, &chg, true, &entry, present, cut, &prefix));
+    if (!*present) return CN_OK;
+    memcpy(key, entry.b, entry.len);
+    *len = entry.len;
+    return CN_OK;
+}
+
 /* index's prefix of the value component key carries: tag, graph and index, then the component. */
 static void component_key(struct store_key *out, uint16_t tag, uint64_t graph, uint64_t index,
                           const struct store_key *key, uint16_t prefix)
@@ -1165,6 +1182,16 @@ static cn_status tuple_same(struct txn *txn, const struct tuple_src *first, cons
     }
     mem_slab_put(stmt->runtime, stmt->account, slab);
     return status;
+}
+
+cn_status store_key_same(struct txn *txn, const uint64_t *props, uint32_t n_props, const struct store_owner *first,
+                         const struct store_owner *second, bool *same)
+{
+    struct key_def def = {.tag = FMT_KS_KEY, .n_props = (uint8_t)n_props};
+    if (n_props == 0 || n_props > CAT_PROPS_MAX) return CN_ERR_ARGUMENT;
+    memcpy(def.props, props, n_props * sizeof *props);
+    const struct tuple_src a = {.def = &def, .owner = first}, b = {.def = &def, .owner = second};
+    return tuple_same(txn, &a, &b, same);
 }
 
 /* Each visible entry of the component in prefix, other than skip's owner bytes (none when skip.ptr is null): visit

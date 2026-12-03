@@ -1000,3 +1000,225 @@ CN_TEST(u_tree_ids_past_2_32)
     CN_CHECK(buf_test_run(&test->s.base, 1, ids_body, test));
     bt_test_stop(test);
 }
+
+static uint64_t pool_hits(struct bt_test *test)
+{
+    struct buf_stats stats;
+    buf_stats_read(bt_test_pool(test), &stats);
+    return stats.hits;
+}
+
+/* Forward seeks from the cursor's place against seeks from the root: the same entry or end every time, across leaves,
+ * with entries put and deleted in place around the cursor, and with fewer page fixes. */
+static void seek_from_body(void *arg, uint32_t, int *failed)
+{
+    struct bt_test *test = arg;
+    enum : uint64_t { IDS = 60000 };
+    static uint8_t kbuf[KEY_BYTES], vbuf[128];
+    static bt_cursor finger, fresh;
+    bt_tree tree;
+    const struct fmt_tree_ref empty = {.leaf_kind = FMT_PAGE_LEAF_SLOTTED};
+    bt_tree_init(&tree, &empty, TREE_ID, 0);
+    for (uint64_t id = 0; id < IDS; id += 3)
+        CN_CHECK(bt_test_put(test, &tree, bt_test_key(kbuf, id, 0, 0), bt_test_val(vbuf, id, 1, 100), BT_PUT_UPSERT) ==
+                 CN_OK);
+    CN_CHECK(tree.ref.height >= 3);
+    bool same = true;
+    CN_CHECK(bt_seek_from(&finger, bt_test_key(kbuf, 0, 0, 0), BT_GE, &same) == CN_ERR_ARGUMENT);
+    CN_CHECK(bt_seek(&finger, bt_test_pool(test), test->s.sm, &tree, bt_test_key(kbuf, 0, 0, 0), BT_GE) == CN_OK);
+    CN_CHECK(bt_seek_from(&finger, bt_test_key(kbuf, 0, 0, 0), BT_LE, &same) == CN_ERR_ARGUMENT);
+    uint64_t rng = 0x5eedf00d, finger_hits = 0, fresh_hits = 0, id = 0;
+    for (uint32_t step = 0; id < IDS + 50; step++) {
+        uint64_t row = bt_test_rand(&rng);
+        id += row % 197 == 0 ? 2000 : row % 8;
+        uint8_t mode = row / 128 % 2 == 0 ? BT_GE : BT_GT;
+        if (step % 16 == 5 && id + 1 < IDS)
+            CN_CHECK(bt_test_put(test, &tree, bt_test_key(kbuf, id + 1, 0, 0), bt_test_val(vbuf, id + 1, 1, 100),
+                                 BT_PUT_UPSERT) == CN_OK);
+        if (step % 16 == 11 && id < IDS) {
+            cn_status gone = bt_test_del(test, &tree, bt_test_key(kbuf, id / 3 * 3, 0, 0));
+            CN_CHECK(gone == CN_OK || gone == CN_ERR_NOT_FOUND);
+        }
+        cn_slice key = bt_test_key(kbuf, id, 0, 0);
+        uint64_t before = pool_hits(test);
+        cn_status got = bt_seek_from(&finger, key, mode, &same);
+        finger_hits += pool_hits(test) - before;
+        before = pool_hits(test);
+        cn_status want = bt_seek(&fresh, bt_test_pool(test), test->s.sm, &tree, key, mode);
+        fresh_hits += pool_hits(test) - before;
+        CN_CHECK(got == want && (want == CN_OK || want == CN_EOF) && !same);
+        if (want != CN_OK) break;
+        cn_slice finger_key, fresh_key, finger_val, fresh_val;
+        bool lob = false;
+        CN_CHECK(bt_entry(&finger, &finger_key, &finger_val, &lob) == CN_OK);
+        CN_CHECK(bt_entry(&fresh, &fresh_key, &fresh_val, &lob) == CN_OK);
+        CN_CHECK(finger_key.len == fresh_key.len && memcmp(finger_key.ptr, fresh_key.ptr, fresh_key.len) == 0);
+        CN_CHECK(finger_val.len == fresh_val.len && memcmp(finger_val.ptr, fresh_val.ptr, fresh_val.len) == 0);
+        CN_CHECK(bt_cursor_leaf(&finger) == bt_cursor_leaf(&fresh));
+    }
+    CN_CHECK(id + 100 >= IDS && finger_hits * 3 < fresh_hits * 2);
+    bt_cursor_close(&finger);
+    bt_cursor_close(&fresh);
+}
+
+/* The same over packed leaves: a seek inside the block bt_block decoded last keeps that block. */
+static void seek_from_packed_body(void *arg, uint32_t, int *failed)
+{
+    struct bt_test *test = arg;
+    enum : uint32_t { BLOCKS = 600, ROWS = 100 };
+    static struct bt_builder bld;
+    static struct fmt_block block, got;
+    static bt_cursor finger, fresh;
+    uint64_t owner = bt_test_owner(test);
+    CN_CHECK(bt_build_begin(&bld, &test->ctx, &test->meta, test->s.sm, owner, FMT_KS_LABEL, FMT_PAGE_LEAF_PACKED, 2, 2,
+                            TREE_ID + 5, false) == CN_OK);
+    for (uint32_t blk = 0; blk < BLOCKS; blk++) {
+        memset(&block, 0, sizeof block);
+        block.n_rows = ROWS;
+        block.keyspace = FMT_KS_LABEL;
+        block.arity = 2;
+        block.key_cols = 2;
+        for (uint32_t row = 0; row < ROWS; row++) block.columns[1][row] = (uint64_t)blk * ROWS + row;
+        CN_CHECK(bt_build_add_block(&bld, &block, nullptr) == CN_OK);
+    }
+    bt_tree tree;
+    CN_CHECK(bt_build_end(&bld, &tree) == CN_OK && tree.ref.height >= 2);
+    CN_CHECK(bt_test_publish_owner(test, owner) == CN_OK);
+    uint8_t key[16] = {0};
+    bool same = true;
+    CN_CHECK(bt_seek(&finger, bt_test_pool(test), test->s.sm, &tree, (cn_slice){key, 16}, BT_GE) == CN_OK);
+    CN_CHECK(bt_seek_from(&finger, (cn_slice){key, 16}, BT_GE, &same) == CN_OK && !same);
+    CN_CHECK(bt_block(&finger, &got) == CN_OK && got.n_rows == ROWS && got.columns[1][0] == 0);
+    uint64_t finger_hits = 0, fresh_hits = 0, kept = 0, held_block = 0;
+    for (uint64_t at = 7, step = 1; at < (uint64_t)BLOCKS * ROWS; at += step++ % 41 == 0 ? 2311 : 37) {
+        for (uint32_t i = 0; i < 8; i++) key[8 + i] = (uint8_t)(at >> (56 - 8 * i));
+        uint64_t before = pool_hits(test);
+        CN_CHECK(bt_seek_from(&finger, (cn_slice){key, 16}, BT_GE, &same) == CN_OK);
+        finger_hits += pool_hits(test) - before;
+        CN_CHECK(same == (at / ROWS == held_block));
+        kept += same;
+        if (!same) CN_CHECK(bt_block(&finger, &got) == CN_OK);
+        held_block = at / ROWS;
+        CN_CHECK(got.n_rows == ROWS && got.columns[1][at % ROWS] == at);
+        before = pool_hits(test);
+        CN_CHECK(bt_seek(&fresh, bt_test_pool(test), test->s.sm, &tree, (cn_slice){key, 16}, BT_GE) == CN_OK);
+        fresh_hits += pool_hits(test) - before;
+        CN_CHECK(bt_cursor_leaf(&finger) == bt_cursor_leaf(&fresh));
+        bt_cursor_close(&fresh);
+    }
+    CN_CHECK(kept > 100 && finger_hits * 3 < fresh_hits * 2);
+    memset(key + 8, 0xff, 8);
+    CN_CHECK(bt_seek_from(&finger, (cn_slice){key, 16}, BT_GE, &same) == CN_OK);
+    if (!same) CN_CHECK(bt_block(&finger, &got) == CN_OK);
+    CN_CHECK(got.columns[1][0] == (uint64_t)(BLOCKS - 1) * ROWS);
+    CN_CHECK(bt_seek_from(&finger, (cn_slice){key, 16}, BT_GT, &same) == CN_EOF && !same);
+    CN_CHECK(bt_seek(&fresh, bt_test_pool(test), test->s.sm, &tree, (cn_slice){key, 16}, BT_GT) == CN_EOF);
+    bt_cursor_close(&finger);
+}
+
+CN_TEST(u_bt_seek_from)
+{
+    struct bt_test *test = &ops_test;
+    CN_CHECK(bt_test_start(test, 1, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test->s.base, 1, seek_from_body, test));
+    CN_CHECK(buf_test_run(&test->s.base, 1, seek_from_packed_body, test));
+    bt_test_stop(test);
+}
+
+/* A one-bit change of the leaf's first block that a first decode refuses and a decode of checked bytes does not see. */
+static bool spoil_find(const uint8_t *page, uint32_t *at, uint8_t *mask)
+{
+    static struct fmt_block probe;
+    static uint8_t copy[FMT_PAGE_SIZE];
+    const uint32_t off = rd16(page + 34), rows = rd16(page + 36), end = rd16(page + 38);
+    for (uint32_t i = off; i < end; i++) {
+        for (uint32_t bit = 0; bit < 8; bit++) {
+            memcpy(copy, page, FMT_PAGE_SIZE);
+            copy[i] ^= (uint8_t)(1u << bit);
+            const base_cursor bytes = {copy + off, copy + end};
+            if (fmt_packed_block_decode(bytes, FMT_KS_LABEL, rows, 2, 2, false, &probe, nullptr) ==
+                    CN_ERR_CORRUPT_PAGE &&
+                fmt_packed_block_decode_again(bytes, FMT_KS_LABEL, rows, 2, 2, false, &probe) == CN_OK) {
+                *at = i;
+                *mask = (uint8_t)(1u << bit);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static cn_status block_at(struct bt_test *test, const bt_tree *tree, uint64_t second, struct fmt_block *out)
+{
+    static bt_cursor cur;
+    uint8_t key[16] = {0};
+    for (uint32_t i = 0; i < 8; i++) key[8 + i] = (uint8_t)(second >> (56 - 8 * i));
+    CN_TRY(bt_seek(&cur, bt_test_pool(test), test->s.sm, tree, (cn_slice){key, 16}, BT_GE));
+    cn_status status = bt_block(&cur, out);
+    bt_cursor_close(&cur);
+    return status;
+}
+
+static void block_once_body(void *arg, uint32_t, int *failed)
+{
+    struct bt_test *test = arg;
+    static struct bt_builder bld;
+    static struct fmt_block block;
+    buf_pool *pool = bt_test_pool(test);
+    uint64_t owner = bt_test_owner(test);
+    CN_CHECK(bt_build_begin(&bld, &test->ctx, &test->meta, test->s.sm, owner, FMT_KS_LABEL, FMT_PAGE_LEAF_PACKED, 2, 2,
+                            TREE_ID + 6, false) == CN_OK);
+    for (uint32_t blk = 0; blk < 30; blk++) {
+        memset(&block, 0, sizeof block);
+        block.n_rows = 100;
+        block.keyspace = FMT_KS_LABEL;
+        block.arity = 2;
+        block.key_cols = 2;
+        for (uint32_t row = 0; row < 100; row++) block.columns[1][row] = (uint64_t)blk * 1000 + row * 3 + (row & 1);
+        CN_CHECK(bt_build_add_block(&bld, &block, nullptr) == CN_OK);
+    }
+    bt_tree tree;
+    CN_CHECK(bt_build_end(&bld, &tree) == CN_OK && tree.ref.height == 1);
+    CN_CHECK(bt_test_publish_owner(test, owner) == CN_OK);
+    const fmt_pref leaf = tree.ref.root;
+    // Read from disk: no block is marked until its first decode, which marks that block alone.
+    CN_CHECK(evict(test, leaf));
+    buf_frame *frame = nullptr;
+    CN_CHECK(buf_fix(pool, test->s.file.slot, leaf, FMT_PAGE_LEAF_PACKED, tree.tree_id, BUF_SHARED, &frame) == CN_OK);
+    CN_CHECK(!buf_part_checked(frame, 0));
+    uint32_t at = 0;
+    uint8_t mask = 0;
+    CN_CHECK(spoil_find(buf_data(frame), &at, &mask));
+    buf_unfix(pool, frame, BUF_SHARED);
+    CN_CHECK(block_at(test, &tree, 0, &block) == CN_OK && block.n_rows == 100);
+    CN_CHECK(buf_try_fix_resident(pool, test->s.file.slot, leaf, BUF_SHARED, &frame));
+    CN_CHECK(buf_part_checked(frame, 0) && !buf_part_checked(frame, 1) && !buf_part_checked(frame, BUF_BLOCK_MARKS));
+    CN_CHECK(!buf_part_checked(frame, BUF_BLOCK_MARKS - 1));
+    // The marked block is read again without the checks: a change only they would refuse goes unseen.
+    buf_data(frame)[at] ^= mask;
+    buf_unfix(pool, frame, BUF_SHARED);
+    CN_CHECK(block_at(test, &tree, 0, &block) == CN_OK);
+    // Loaded again, the frame has no mark, and the same change is refused on the first decode.
+    CN_CHECK(evict(test, leaf));
+    CN_CHECK(buf_fix(pool, test->s.file.slot, leaf, FMT_PAGE_LEAF_PACKED, tree.tree_id, BUF_SHARED, &frame) == CN_OK);
+    CN_CHECK(!buf_part_checked(frame, 0));
+    buf_data(frame)[at] ^= mask;
+    buf_unfix(pool, frame, BUF_SHARED);
+    uint64_t records = sm_corruption_mark(test->s.sm);
+    CN_CHECK(block_at(test, &tree, 0, &block) == CN_ERR_CORRUPT_PAGE && sm_corruption_mark(test->s.sm) > records);
+    CN_CHECK(evict(test, leaf) && block_at(test, &tree, 0, &block) == CN_OK && block.columns[1][99] == 298);
+    // A block past the marked ones is checked with all its like, under the last mark.
+    CN_CHECK(block_at(test, &tree, 29000, &block) == CN_OK && block.columns[1][0] == 29000);
+    CN_CHECK(buf_try_fix_resident(pool, test->s.file.slot, leaf, BUF_SHARED, &frame));
+    CN_CHECK(buf_part_checked(frame, BUF_BLOCK_MARKS - 1) && !buf_part_checked(frame, 1));
+    buf_unfix(pool, frame, BUF_SHARED);
+    CN_CHECK(block_at(test, &tree, 25000, &block) == CN_OK && block.columns[1][99] == 25298);
+}
+
+CN_TEST(u_bt_block_checked_once)
+{
+    struct bt_test *test = &ops_test;
+    CN_CHECK(bt_test_start(test, 1, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test->s.base, 1, block_once_body, test));
+    bt_test_stop(test);
+}

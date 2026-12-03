@@ -8,6 +8,7 @@
 struct iter {
     struct store_merge m;
     bt_tree base;
+    const bt_tree *meta; /* the view's meta at open: the live tree while it was current */
     struct txn *txn;
     mem_runtime *runtime;
     mem_slab slab;
@@ -21,6 +22,7 @@ struct iter {
     bool open, packed, dict, eof, pending, pending_lob;
     cn_slice pending_key, pending_value;
     uint64_t pending_leaf;
+    uint64_t block_rows; /* rows next_block took whole from base blocks */
 };
 static_assert(sizeof(struct iter) <= STORE_ITER_BYTES);
 static_assert(sizeof(struct fmt_block) + sizeof(struct store_rows) + FMT_KEY_MAX + STORE_DVAL_MAX <= MEM_SLAB_BYTES);
@@ -92,15 +94,15 @@ static void key_prefix(struct store_key *key, uint16_t tag, uint64_t graph, uint
     if (prefix == 18) store_key_u64(key, index);
 }
 
-/* The base tree of (tag, graph, index) from KS_TREEDIR in the view's meta; *found false when it has none. */
-static cn_status base_lookup(struct txn *txn, bt_cursor *cur, uint16_t tag, uint64_t graph, uint64_t index,
-                             bt_tree *out, bool *found)
+/* The base tree of (tag, graph, index) from KS_TREEDIR in meta; *found false when it has none. */
+static cn_status base_lookup(struct txn *txn, const bt_tree *meta, bt_cursor *cur, uint16_t tag, uint64_t graph,
+                             uint64_t index, bt_tree *out, bool *found)
 {
     const struct txn_env *env = txn_env(txn);
     struct store_key kbuf;
     store_key_treedir(&kbuf, tag, graph, index);
     *found = false;
-    cn_status status = bt_seek(cur, env->pool, env->sm, txn_view(txn)->meta, store_key_slice(&kbuf), BT_GE);
+    cn_status status = bt_seek(cur, env->pool, env->sm, meta, store_key_slice(&kbuf), BT_GE);
     if (status == CN_OK) {
         cn_slice key, val;
         bool lob = false;
@@ -142,7 +144,7 @@ static cn_status iter_rebase(void *ctx, const bt_tree **base)
 {
     struct iter *iter = ctx;
     bool found = false;
-    CN_TRY(base_lookup(iter->txn, &iter->m.base, iter->tag, iter->graph, iter->index, &iter->base, &found));
+    CN_TRY(base_lookup(iter->txn, iter->meta, &iter->m.base, iter->tag, iter->graph, iter->index, &iter->base, &found));
     *base = found ? &iter->base : nullptr;
     return CN_OK;
 }
@@ -163,12 +165,21 @@ static cn_status iter_start(struct iter *iter, struct txn *txn, uint16_t tag, ui
     iter->dict = info->ks_class == FMT_KS_CLASS_DICT;
     iter->packed = info->leaf_kind == FMT_PAGE_LEAF_PACKED;
     bool found = false;
-    CN_TRY(base_lookup(txn, &iter->m.base, tag, graph, index, &iter->base, &found));
     const struct txn_env *env = txn_env(txn);
+    // Under the gate no freeze runs: a transaction without a view of its own gets the current one, live trees and all,
+    // never a frozen slot it holds no reference to.
+    sch_gate_shared(env->gate);
     const struct view *view = txn_view(txn);
-    CN_TRY(store_merge_open(&iter->m, env->pool, env->sm, view->delta, found ? &iter->base : nullptr, block, low, high,
-                            info->merge_sum, pred, vis_d, iter, view->frozen ? nullptr : env->fold_gen));
-    if (!view->frozen) iter->m.rebase = iter_rebase, iter->m.rebase_ctx = iter;
+    const bool frozen = view->frozen;
+    const bt_tree *delta = view->delta;
+    iter->meta = view->meta;
+    sch_gate_release(env->gate);
+    // On the current view a base read before fold_gen could be one a drain has since replaced and trimmed. The delta
+    // kept stays the live tree after a freeze, so its base comes from the live meta too, not the view's frozen copy.
+    if (frozen) CN_TRY(base_lookup(txn, iter->meta, &iter->m.base, tag, graph, index, &iter->base, &found));
+    CN_TRY(store_merge_open(&iter->m, env->pool, env->sm, delta, found ? &iter->base : nullptr, block, low, high,
+                            info->merge_sum, pred, vis_d, iter, frozen ? nullptr : env->fold_gen,
+                            frozen ? nullptr : iter_rebase, iter));
     iter->open = true;
     return CN_OK;
 }
@@ -194,6 +205,14 @@ cn_status store_iter_open(struct store_iter *iter, struct txn *txn, const struct
     cn_status status = iter_start(state, txn, keyspace, graph, index, low, high, state->block, pred);
     if (status != CN_OK) store_iter_close(iter);
     return status;
+}
+
+cn_status store_iter_range(struct store_iter *iter, cn_slice low, cn_slice high)
+{
+    struct iter *state = (struct iter *)iter->opaque;
+    if (!state->open) return CN_ERR_ARGUMENT;
+    state->eof = state->pending = false;
+    return store_merge_range(&state->m, low, high);
 }
 
 /* The next visible row, kept by a caller that could not take it until the following call. */
@@ -262,6 +281,41 @@ static uint64_t rd_le(const uint8_t *ptr)
     return val;
 }
 
+/* A run of base rows that no delta row interrupts goes to out column by column, without the per-row merge. */
+static cn_status block_take(struct iter *state, struct fmt_block *out, uint32_t first, uint32_t n)
+{
+    const struct fmt_block *blk = state->m.block;
+    uint32_t take = 0, used = 0;
+    for (; take < n && out->has_value; take++) {
+        const struct fmt_value_ref *val = &blk->values[first + take];
+        const bool scalar = val->body.len == 0 && (val->tag == FMT_TAG_INTEGER || val->tag == FMT_TAG_FLOAT);
+        const uint32_t len = scalar ? 8 : (uint32_t)val->body.len;
+        if (1 + len > state->cap - used) break;
+        uint8_t *bytes = state->bytes + used;
+        // The same bytes the row-at-a-time path gives: the tag, then the body, a scalar as its 8 LE bytes.
+        if (val->tag == FMT_TAG_LOB_REF) {
+            memcpy(bytes, val->body.ptr, len);
+            out->values[take] = (struct fmt_value_ref){.body = {bytes, len}, .tag = FMT_TAG_LOB_REF};
+            used += len;
+            continue;
+        }
+        bytes[0] = val->tag;
+        if (scalar)
+            for (uint32_t i = 0; i < 8; i++) bytes[1 + i] = (uint8_t)(val->scalar >> (8 * i));
+        else if (len != 0)
+            memcpy(bytes + 1, val->body.ptr, len);
+        out->values[take] = (struct fmt_value_ref){.body = {bytes + 1, len}, .tag = val->tag};
+        used += 1 + len;
+    }
+    if (!out->has_value) take = n;
+    if (take == 0) return CN_OK;
+    for (uint32_t col = 0; col < out->arity; col++)
+        memcpy(out->columns[col], &blk->columns[col][first], (size_t)take * sizeof blk->columns[col][0]);
+    out->n_rows = take;
+    state->block_rows += take;
+    return store_merge_block_skip(&state->m, first + take - 1);
+}
+
 cn_status store_iter_next_block(struct store_iter *iter, struct fmt_block *out)
 {
     struct iter *state = (struct iter *)iter->opaque;
@@ -273,6 +327,14 @@ cn_status store_iter_next_block(struct store_iter *iter, struct fmt_block *out)
     out->arity = info->arity;
     out->key_cols = info->key_cols;
     out->has_value = info->has_value;
+    if (!state->pending && !state->eof) {
+        uint32_t first = 0, n = 0;
+        CN_TRY(store_merge_block_rest(&state->m, &first, &n));
+        if (n != 0) {
+            CN_TRY(block_take(state, out, first, n));
+            if (out->n_rows != 0) return CN_OK;
+        }
+    }
     uint32_t used = 0;
     cn_status status = CN_OK;
     while (out->n_rows < FMT_BLOCK_ROWS_MAX) {
@@ -315,6 +377,11 @@ cn_status store_iter_next_block(struct store_iter *iter, struct fmt_block *out)
     }
     if (status != CN_OK && status != CN_EOF) return status;
     return out->n_rows == 0 ? CN_EOF : CN_OK;
+}
+
+uint64_t store_iter_block_rows(const struct store_iter *iter)
+{
+    return ((const struct iter *)iter->opaque)->block_rows;
 }
 
 void store_iter_close(struct store_iter *iter)
@@ -490,7 +557,7 @@ cn_status store_tree_shape(struct txn *txn, uint16_t keyspace, uint64_t graph, u
     CN_ASSERT(sch_on_worker());
     struct point *point = sch_worker_scratch(txn_env(txn)->sch, 1).ptr;
     bool found = false;
-    CN_TRY(base_lookup(txn, &point->it.m.base, keyspace, graph, index, &point->it.base, &found));
+    CN_TRY(base_lookup(txn, txn_view(txn)->meta, &point->it.m.base, keyspace, graph, index, &point->it.base, &found));
     *out = (struct store_shape){0};
     if (found)
         *out = (struct store_shape){.pages = point->it.base.ref.n_pages,

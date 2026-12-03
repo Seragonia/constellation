@@ -563,7 +563,7 @@ static bool keys_increasing(const struct fmt_block *block, uint32_t n_rows, uint
 
 /* Reads a block into out; returns the broken rule, or nullptr. */
 static const char *block_read(base_cursor *input, uint16_t keyspace, uint32_t n_rows, uint8_t arity, uint8_t key_cols,
-                              bool has_value, struct fmt_block *out)
+                              bool has_value, bool checked, struct fmt_block *out)
 {
     struct payload_form form = payload_form(keyspace);
     if (!form.packed) return "packed: keyspace without packed leaves";
@@ -575,10 +575,10 @@ static const char *block_read(base_cursor *input, uint16_t keyspace, uint32_t n_
     for (uint32_t col = 0; col < arity; col++) {
         const uint8_t *body = input->p;
         if (!column_read(input, out->columns[col], n_rows)) return "packed: column body";
-        if (!column_canonical(body, (size_t)(input->p - body), out->columns[col], n_rows))
+        if (!checked && !column_canonical(body, (size_t)(input->p - body), out->columns[col], n_rows))
             return "packed: column body not in the encoding the writer picks";
     }
-    if (!keys_increasing(out, n_rows, key_cols)) return "packed: key columns not strictly increasing";
+    if (!checked && !keys_increasing(out, n_rows, key_cols)) return "packed: key columns not strictly increasing";
     if (has_value) {
         struct vector_view view;
         const uint8_t *vector = input->p;
@@ -586,25 +586,26 @@ static const char *block_read(base_cursor *input, uint16_t keyspace, uint32_t n_
         if ((form.vencs >> view.venc & 1) == 0) return "packed: value vector encoding not the keyspace's";
         for (uint32_t i = 0; i < n_rows; i++) {
             out->values[i] = vector_get(&view, i);
+            if (checked) continue;
             if (!value_valid(&out->values[i])) return "packed: value entry not a valid value encoding";
             if (!form_holds(form, &out->values[i])) return "packed: value tag not the keyspace's";
         }
-        if (lob_shared(out->values, n_rows)) return "packed: large value in two rows";
-        if (!vector_canonical(&view, out->values, n_rows, keyspace, (uint64_t)(input->p - vector)))
+        if (!checked && lob_shared(out->values, n_rows)) return "packed: large value in two rows";
+        if (!checked && !vector_canonical(&view, out->values, n_rows, keyspace, (uint64_t)(input->p - vector)))
             return "packed: value vector not in the encoding the writer picks";
     }
     return input->p == input->end ? nullptr : "packed: bytes after the block's last part";
 }
 
-cn_status fmt_packed_block_decode(base_cursor input, uint16_t keyspace, uint32_t n_rows, uint8_t arity,
-                                  uint8_t key_cols, bool has_value, struct fmt_block *out, struct base_error *err)
+static cn_status block_decode(base_cursor input, uint16_t keyspace, uint32_t n_rows, uint8_t arity, uint8_t key_cols,
+                              bool has_value, bool checked, struct fmt_block *out, struct base_error *err)
 {
     out->n_rows = 0;
     out->keyspace = 0;
     out->arity = 0;
     out->key_cols = 0;
     out->has_value = false;
-    const char *broken = block_read(&input, keyspace, n_rows, arity, key_cols, has_value, out);
+    const char *broken = block_read(&input, keyspace, n_rows, arity, key_cols, has_value, checked, out);
     if (broken != nullptr) return base_error_set(err, CN_ERR_CORRUPT_PAGE, 0, broken);
     out->n_rows = n_rows;
     out->keyspace = keyspace;
@@ -612,6 +613,18 @@ cn_status fmt_packed_block_decode(base_cursor input, uint16_t keyspace, uint32_t
     out->key_cols = key_cols;
     out->has_value = has_value;
     return CN_OK;
+}
+
+cn_status fmt_packed_block_decode(base_cursor input, uint16_t keyspace, uint32_t n_rows, uint8_t arity,
+                                  uint8_t key_cols, bool has_value, struct fmt_block *out, struct base_error *err)
+{
+    return block_decode(input, keyspace, n_rows, arity, key_cols, has_value, false, out, err);
+}
+
+cn_status fmt_packed_block_decode_again(base_cursor input, uint16_t keyspace, uint32_t n_rows, uint8_t arity,
+                                        uint8_t key_cols, bool has_value, struct fmt_block *out)
+{
+    return block_decode(input, keyspace, n_rows, arity, key_cols, has_value, true, out, nullptr);
 }
 
 cn_status fmt_packed_block_encode(const struct fmt_block *block, uint8_t *dst, uint32_t cap, uint32_t *len)

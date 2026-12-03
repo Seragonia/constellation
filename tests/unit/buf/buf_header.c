@@ -5,5 +5,5 @@
 CN_TEST(u_buf_header)
 {
     CN_CHECK(BUF_PIN < BUF_SHARED && BUF_SHARED < BUF_EXCLUSIVE);
-    CN_CHECK(BUF_PIN_MAX == 12);
+    CN_CHECK(BUF_PIN_MAX == 16);
 }

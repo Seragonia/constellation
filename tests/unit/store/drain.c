@@ -67,7 +67,21 @@ static bool end_commit(struct txn_test *test, struct txn *txn)
 {
     if (txn_stmt_end(txn, CN_OK) != CN_OK) return false;
     lock_commits();
-    cn_status status = txn_test_commit(test, txn);
+    const uint64_t csn = test->next_csn + 1;
+    cn_status status = txn_commit_prepare(txn);
+    if (status == CN_OK) status = txn_validate_final(txn, csn);
+    // The status row's edit is turned away while a drain's freeze is pending.
+    while (status == CN_OK && txn_id(txn) != 0 &&
+           (status = txn_test_status_row(test, txn_id(txn), csn, txn_nonce(txn), 0)) == CN_WAIT) {
+        spin(&test->b.wait);
+        status = CN_OK;
+    }
+    if (status == CN_OK) {
+        test->next_csn = csn;
+        txn_committing(txn, csn);
+        txn_publish(test->mgr, &txn, 1);
+        txn_end(txn);
+    }
     unlock_commits();
     return status == CN_OK;
 }
@@ -712,6 +726,16 @@ static void no_double_body(void *arg, uint32_t, int *failed)
     struct txn_test *test = arg;
     CN_CHECK(make_graph(test, G, "g") && add_commit(test, 5, 10) && drain_all() == CN_EOF);
     CN_CHECK(delta_rows(test, FMT_KS_STATDELTA, G) == 0 && sum_now(test, 5) == 10);
+    // The delta's size follows its pages: it grows with 2,000 committed keys and shrinks once they are drained and
+    // trimmed; a small file's cap is 4 MiB.
+    uint64_t before = 0, grown = 0, drained = 0, cap = 0;
+    store_delta_size(drain_store, &before, &cap);
+    for (uint64_t subject = 1000; subject < 3000; subject++) CN_CHECK(add_commit(test, subject, 1));
+    store_delta_size(drain_store, &grown, &cap);
+    CN_CHECK(grown > before && grown % FMT_PAGE_SIZE == 0 && cap == 4u << 20);
+    CN_CHECK(drain_all() == CN_EOF && run_out(store_trim_step, 0) == CN_EOF);
+    store_delta_size(drain_store, &drained, &cap);
+    CN_CHECK(drained < grown);
     CN_CHECK(add_commit(test, 5, 1) && sum_now(test, 5) == 11);
     // Between the splice and the trim the increment is in the base, folded at its commit, and still in the delta.
     CN_CHECK(step(store_drain_step, 0) == CN_OK && meta_rows(test, FMT_KS_DRAIN, FMT_KS_STATDELTA, G) == 1);
@@ -838,6 +862,241 @@ CN_TEST(u_store_iter_fold_resume_drain)
     struct txn_test *test = &drain_test;
     CN_CHECK(start(test, 2));
     CN_CHECK(buf_test_run(&test->b.s.base, 1, scan_body, test));
+    stop(test);
+}
+
+/* ---- reads of the current view at every drain step ---- */
+
+enum : uint64_t { DURING_N = 600 };
+
+/* The scan's next batch: ids in order from *next, each id * 10 + version. */
+static bool batch_is(struct store_iter *iter, uint64_t *next, int64_t version, cn_status *status)
+{
+    const struct store_rows *rows = nullptr;
+    *status = store_iter_next_rows(iter, &rows);
+    if (*status != CN_OK) return *status == CN_EOF;
+    for (uint32_t i = 0; i < rows->n; i++, (*next)++) {
+        const struct store_key want = row_key(G, *next, 0);
+        val_ref got;
+        base_cursor cur = {rows->row[i].value.ptr, rows->row[i].value.ptr + rows->row[i].value.len};
+        if (store_key_cmp(rows->row[i].key, store_key_slice(&want)) != 0 || rows->row[i].value_is_lob ||
+            !val_decode(&cur, &got) || got.tag != FMT_TAG_INTEGER || got.u.i != (int64_t)*next * 10 + version) {
+            printf("  row %llu of version %lld\n", (unsigned long long)*next, (long long)version);
+            return false;
+        }
+    }
+    return true;
+}
+
+/* One drain or trim step, then a point read in a new transaction; *end once the drain has nothing left. */
+static bool step_read(struct txn_test *test, int64_t version, bool *end)
+{
+    const cn_status status = step(store_drain_step, 0);
+    *end = status == CN_EOF;
+    return (status == CN_OK || *end) && reads(test, G, DURING_N / 2, DURING_N / 2 + 1, 0, version, 0, 0);
+}
+
+/* Round at: an update of every row, a scan opened on the current view, at steps after its first batch, then one step
+ * per batch, a point read after each step. The rounds end once at passes the drain's last step. */
+static void during_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    static struct store_iter iter;
+    const struct store_key low = row_key(G, 0, 0);
+    const uint8_t none = 0;
+    CN_CHECK(make_graph(test, G, "g") && write_ids(test, G, 0, DURING_N, 1, 0, 0) && drain_all() == CN_EOF);
+    bool covered = false;
+    for (int64_t at = 0; !covered; at++) {
+        const int64_t version = at + 1;
+        CN_CHECK(write_ids(test, G, 0, DURING_N, 1, 0, version));
+        struct txn *txn = begin_ro(test);
+        CN_CHECK(txn != nullptr && store_iter_open(&iter, txn, &test->b.ctx, FMT_KS_HIST, G, 0, store_key_slice(&low),
+                                                   (cn_slice){&none, 0}, nullptr) == CN_OK);
+        uint64_t next = 0;
+        cn_status status = CN_OK;
+        bool end = false;
+        CN_CHECK(batch_is(&iter, &next, version, &status));
+        for (int64_t i = 0; i < at && !end; i++) CN_CHECK(step_read(test, version, &end));
+        covered = end;
+        while (status == CN_OK) {
+            if (!end) CN_CHECK(step_read(test, version, &end));
+            CN_CHECK(batch_is(&iter, &next, version, &status));
+        }
+        store_iter_close(&iter);
+        txn_rollback(txn);
+        CN_CHECK(next == DURING_N);
+        while (!end) CN_CHECK(step_read(test, version, &end));
+    }
+}
+
+/* A scan opened on the current view before a drain, which freezes that view under it, folds the rows, splices the
+ * base and trims the delta: with any number of steps between its first two batches, it reads every row's last update,
+ * and so does a point read in a new transaction after each step. */
+CN_TEST(u_store_read_during_drain)
+{
+    struct txn_test *test = &drain_test;
+    CN_CHECK(start(test, 2));
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, during_body, test));
+    stop(test);
+}
+
+/* Every row of a KS_NPROP scan through store_iter_next_block, checked against values, and the rows it took whole. */
+static bool block_scan(struct txn_test *test, uint64_t moved, uint64_t added, uint64_t *whole)
+{
+    static struct store_iter iter;
+    static struct fmt_block block;
+    struct txn *txn = begin_ro(test);
+    const struct store_key low = prop_key(0);
+    const uint8_t none = 0;
+    if (txn == nullptr || store_iter_open(&iter, txn, &test->b.ctx, FMT_KS_NPROP, G, 0, store_key_slice(&low),
+                                          (cn_slice){&none, 0}, nullptr) != CN_OK)
+        return false;
+    uint64_t next = 1, seen = 0;
+    bool ok = true, extra = false;
+    cn_status status = CN_OK;
+    while (ok && (status = store_iter_next_block(&iter, &block)) == CN_OK) {
+        for (uint32_t i = 0; ok && i < block.n_rows; i++, seen++) {
+            const bool is_added = !extra && next == added + 1 && block.columns[1][i] == 6;
+            const int64_t want = is_added ? 9 : block.columns[0][i] == moved ? 7 : 0;
+            int64_t got = 0;
+            for (uint32_t b = 0; b < 8 && block.values[i].body.len == 8; b++)
+                got |= (int64_t)((uint64_t)block.values[i].body.ptr[b] << (8 * b));
+            ok = block.values[i].tag == FMT_TAG_INTEGER && block.values[i].body.len == 8 && got == want &&
+                 block.columns[0][i] == (is_added ? added : next) && block.columns[1][i] == (is_added ? 6u : 5u);
+            if (is_added)
+                extra = true;
+            else
+                next++;
+        }
+    }
+    *whole = store_iter_block_rows(&iter);
+    store_iter_close(&iter);
+    txn_rollback(txn);
+    return ok && status == CN_EOF && next == SCAN_N + 1 && seen == SCAN_N + (added != 0);
+}
+
+static void block_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    CN_CHECK(make_graph(test, G, "g") && props_commit(test, 0) && drain_all() == CN_EOF);
+    uint64_t whole = 0;
+    CN_CHECK(block_scan(test, 0, 0, &whole) && whole == SCAN_N);
+    // One row changed and one added in the delta: only the rows of their blocks from them on go row by row.
+    struct txn *txn = begin_stmt(test);
+    const struct store_key moved = prop_key(300);
+    struct store_key extra;
+    store_key_ids(&extra, FMT_KS_NPROP, (const uint64_t[]){G, 700, 6}, 3);
+    CN_CHECK(txn != nullptr &&
+             put_at(txn, store_key_slice(&moved), &(val_ref){.tag = FMT_TAG_INTEGER, .u.i = 7}) == CN_OK);
+    CN_CHECK(put_at(txn, store_key_slice(&extra), &(val_ref){.tag = FMT_TAG_INTEGER, .u.i = 9}) == CN_OK &&
+             end_commit(test, txn));
+    CN_CHECK(block_scan(test, 300, 700, &whole) && whole < SCAN_N && whole + 2 * FMT_BLOCK_ROWS_MAX >= SCAN_N);
+}
+
+/* A KS_NPROP scan of 1,000 drained rows through store_iter_next_block takes every row a block at a time; with one row
+ * changed and one added in the delta, it gives every row and the two delta rows, and only the rows of their blocks
+ * from them on go through the per-row merge. */
+CN_TEST(u_store_block_rest)
+{
+    struct txn_test *test = &drain_test;
+    CN_CHECK(start(test, 2));
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, block_body, test));
+    stop(test);
+}
+
+static uint64_t range_hits[2];
+
+static uint64_t pool_hits(struct txn_test *test)
+{
+    struct buf_stats stats;
+    buf_stats_read(bt_test_pool(&test->b), &stats);
+    return stats.hits;
+}
+
+/* The rows of nodes [node, node + width) through a range of the open iterator and through a fresh one. */
+static bool range_same(struct txn_test *test, struct txn *txn, struct store_iter *kept, uint64_t node, uint64_t width,
+                       uint64_t *n_rows)
+{
+    static struct store_iter fresh;
+    const struct store_key low = prop_key(node), high = prop_key(node + width);
+    uint64_t before = pool_hits(test);
+    if (store_iter_range(kept, store_key_slice(&low), store_key_slice(&high)) != CN_OK) return false;
+    range_hits[0] += pool_hits(test) - before;
+    before = pool_hits(test);
+    if (store_iter_open(&fresh, txn, &test->b.ctx, FMT_KS_NPROP, G, 0, store_key_slice(&low), store_key_slice(&high),
+                        nullptr) != CN_OK)
+        return false;
+    range_hits[1] += pool_hits(test) - before;
+    bool ok = true;
+    for (;;) {
+        const struct store_rows *lhs = nullptr, *rhs = nullptr;
+        const cn_status got = store_iter_next_rows(kept, &lhs), want = store_iter_next_rows(&fresh, &rhs);
+        ok = got == want && (want == CN_OK || want == CN_EOF);
+        if (!ok || want == CN_EOF) break;
+        ok = lhs->n == rhs->n;
+        for (uint32_t i = 0; ok && i < rhs->n; i++) {
+            const struct store_row *left = &lhs->row[i], *right = &rhs->row[i];
+            ok = left->key.len == right->key.len && memcmp(left->key.ptr, right->key.ptr, right->key.len) == 0 &&
+                 left->value.len == right->value.len &&
+                 memcmp(left->value.ptr, right->value.ptr, right->value.len) == 0 &&
+                 left->value_is_lob == right->value_is_lob;
+        }
+        if (!ok) break;
+        *n_rows += rhs->n;
+    }
+    store_iter_close(&fresh);
+    return ok;
+}
+
+static void range_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    static struct store_iter kept;
+    CN_CHECK(make_graph(test, G, "g") && props_commit(test, 0) && drain_all() == CN_EOF);
+    struct txn *txn = begin_stmt(test);
+    const struct store_key moved = prop_key(300);
+    struct store_key extra;
+    store_key_ids(&extra, FMT_KS_NPROP, (const uint64_t[]){G, 700, 6}, 3);
+    CN_CHECK(txn != nullptr &&
+             put_at(txn, store_key_slice(&moved), &(val_ref){.tag = FMT_TAG_INTEGER, .u.i = 7}) == CN_OK);
+    CN_CHECK(put_at(txn, store_key_slice(&extra), &(val_ref){.tag = FMT_TAG_INTEGER, .u.i = 9}) == CN_OK &&
+             end_commit(test, txn));
+    // A frozen view: ascending ranges, then ranges behind the iterator's place and past the end.
+    txn = begin_ro(test);
+    const struct store_key first = prop_key(1), second = prop_key(2);
+    CN_CHECK(txn != nullptr &&
+             store_iter_range(&kept, store_key_slice(&first), store_key_slice(&second)) == CN_ERR_ARGUMENT);
+    CN_CHECK(store_iter_open(&kept, txn, &test->b.ctx, FMT_KS_NPROP, G, 0, store_key_slice(&first),
+                             store_key_slice(&second), nullptr) == CN_OK);
+    uint64_t rows = 0;
+    range_hits[0] = range_hits[1] = 0;
+    for (uint64_t node = 1; node < SCAN_N + 20; node += 7) CN_CHECK(range_same(test, txn, &kept, node, 3, &rows));
+    CN_CHECK(rows == 3 * 143 && range_hits[0] * 2 < range_hits[1]);
+    CN_CHECK(range_same(test, txn, &kept, 500, 250, &rows) && range_same(test, txn, &kept, 10, 1, &rows));
+    CN_CHECK(range_same(test, txn, &kept, 299, 2, &rows) && range_same(test, txn, &kept, 2 * SCAN_N, 5, &rows));
+    store_iter_close(&kept);
+    txn_rollback(txn);
+    // The current view across a fold: the iterator finds the new base, and its snapshot's rows.
+    txn = begin_stmt(test);
+    CN_CHECK(txn != nullptr && store_iter_open(&kept, txn, &test->b.ctx, FMT_KS_NPROP, G, 0, store_key_slice(&first),
+                                               store_key_slice(&second), nullptr) == CN_OK);
+    rows = 0;
+    CN_CHECK(range_same(test, txn, &kept, 100, 3, &rows) && range_same(test, txn, &kept, 2 * SCAN_N, 5, &rows));
+    CN_CHECK(rows == 3 && props_commit(test, 3) && drain_all() == CN_EOF);
+    for (uint64_t node = 90; node < SCAN_N; node += 97) CN_CHECK(range_same(test, txn, &kept, node, 4, &rows));
+    CN_CHECK(rows == 3 + 4 * 10);
+    store_iter_close(&kept);
+    txn_rollback(txn);
+}
+
+/* store_iter_range against a fresh iterator on every range: drained rows with one changed and one added in the delta,
+ * ascending ranges with fewer than half the page fixes, ranges behind the iterator and past the end, and on the
+ * current view across a drain; a closed iterator is CN_ERR_ARGUMENT. */
+CN_TEST(u_store_iter_range)
+{
+    struct txn_test *test = &drain_test;
+    CN_CHECK(start(test, 2));
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, range_body, test));
     stop(test);
 }
 
@@ -1263,5 +1522,53 @@ CN_TEST(u_store_datatype_survives_purge)
     struct txn_test *test = &drain_test;
     CN_CHECK(start(test, 2));
     CN_CHECK(buf_test_run(&test->b.s.base, 1, datatype_body, test));
+    stop(test);
+}
+
+/* ---- statistic reads inside a long transaction ---- */
+
+enum : uint32_t { STAT_STMTS = 10000 };
+
+/* Pages a statistic read fixes, and its value. */
+static uint64_t stat_fixes(struct txn_test *test, struct txn *txn, uint64_t subject, int64_t *sum)
+{
+    struct buf_stats before, after;
+    buf_stats_read(bt_test_pool(&test->b), &before);
+    *sum = sum_of(txn, subject);
+    buf_stats_read(bt_test_pool(&test->b), &after);
+    return after.hits + after.misses - before.hits - before.misses;
+}
+
+static void stat_stmts_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    int64_t sum = 0;
+    uint32_t stmt_no = 0;
+    CN_CHECK(make_graph(test, G, "g") && add_commit(test, 6, 1));
+    struct txn *txn = begin_stmt(test);
+    CN_CHECK(txn != nullptr && add(txn, 6, 1) == CN_OK);
+    const uint64_t first = stat_fixes(test, txn, 6, &sum);
+    CN_CHECK(sum == 2);
+    for (uint32_t stmt = 1; stmt < STAT_STMTS && *failed == 0; stmt++) {
+        CN_CHECK(txn_stmt_end(txn, CN_OK) == CN_OK && txn_stmt_begin(txn, true, &stmt_no) == CN_OK);
+        CN_CHECK(store_stmt_open(txn, &test->b.ctx) == CN_OK && add(txn, 6, 1) == CN_OK);
+    }
+    const uint64_t last = stat_fixes(test, txn, 6, &sum);
+    CN_CHECK(sum == STAT_STMTS + 1);
+    if (last != first)
+        printf("  a statistic read fixed %llu pages after one statement, %llu after %u\n", (unsigned long long)first,
+               (unsigned long long)last, STAT_STMTS);
+    CN_CHECK(last == first);
+    txn_rollback(txn);
+    CN_CHECK(sum_now(test, 6) == 1);
+}
+
+/* One transaction adds 1 to a counter in each of 10,000 statements: a statistic read fixes as many pages after the
+ * last statement as after the first and reads the exact sum; after the rollback only the committed increment counts. */
+CN_TEST(u_store_stat_read_long_txn)
+{
+    struct txn_test *test = &drain_test;
+    CN_CHECK(start(test, 2));
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, stat_stmts_body, test));
     stop(test);
 }

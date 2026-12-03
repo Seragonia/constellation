@@ -113,6 +113,8 @@ CN_TEST(u_fmt_root_decode)
 
 /* Byte offsets of the fields the cases break; pins start at 624 and take 104 bytes each. */
 enum : uint32_t {
+    AT_EPOCH = 72,
+    AT_CKPT_CSN = 80,
     AT_FILE_PAGES = 88,
     AT_LOG_START = 112,
     AT_LOG_BLOCKS = 120,
@@ -120,6 +122,7 @@ enum : uint32_t {
     AT_META_PAGE = 128,
     AT_SM_ROOT_PAGE = 208,
     AT_SM_HEIGHT = 224,
+    AT_TXN_BOUND = 280,
     AT_N_PINS = 298,
     AT_WRITER = 336,
     AT_PIN0 = 624,
@@ -323,6 +326,34 @@ CN_TEST(u_fmt_root_rules)
     slot[sizeof slot - 1] = 0;
     slot[FMT_ROOT_BYTES] = 1;
     CN_CHECK(decode(slot, sizeof slot, &back, &err) == CN_ERR_CORRUPT_ROOT);
+}
+
+CN_TEST(u_fmt_root_bounds)
+{
+    static const struct {
+        uint32_t offset;
+        uint64_t largest;
+        const char *message;
+    } fields[] = {
+        {64, FMT_EPOCH_MAX, "root: generation beyond the largest generation"},
+        {AT_EPOCH, FMT_EPOCH_MAX, "root: epoch beyond the largest epoch"},
+        {96, FMT_EPOCH_MAX, "root: catalog_version beyond the largest version"},
+        {104, FMT_EPOCH_MAX, "root: log_epoch beyond the largest epoch"},
+        {AT_CKPT_CSN, FMT_ID_SPACE_MAX, "root: ckpt_csn beyond the id space"},
+        {AT_TXN_BOUND, FMT_ID_SPACE_MAX, "root: txn_id_bound beyond the id space"},
+    };
+    static struct fmt_root back;
+    static uint8_t rec[FMT_ROOT_BYTES];
+    struct base_error err;
+    for (uint32_t i = 0; i < sizeof fields / sizeof fields[0]; i++) {
+        sample_with(rec, fields[i].offset, 8, fields[i].largest);
+        CN_CHECK(decode(rec, sizeof rec, &back, &err) == CN_OK);
+        sample_with(rec, fields[i].offset, 8, fields[i].largest + 1);
+        CN_CHECK(decode(rec, sizeof rec, &back, &err) == CN_ERR_CORRUPT_ROOT && back.generation == 0 &&
+                 strcmp(err.message, fields[i].message) == 0);
+    }
+    sample_with(rec, AT_TXN_BOUND, 8, UINT64_MAX);
+    CN_CHECK(decode(rec, sizeof rec, &back, &err) == CN_ERR_CORRUPT_ROOT);
 }
 
 /* Both slots of a file head, as read with one transfer of the sector size. */

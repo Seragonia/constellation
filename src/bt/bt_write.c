@@ -40,6 +40,14 @@ void bt_tree_init(bt_tree *tree, const struct fmt_tree_ref *ref, uint32_t tree_i
     atomic_store_explicit(&tree->n_entries, ref->n_entries, memory_order_relaxed);
 }
 
+struct fmt_tree_ref bt_tree_ref(const bt_tree *tree)
+{
+    struct fmt_tree_ref ref = tree->ref;
+    ref.n_pages = atomic_load_explicit(&tree->n_pages, memory_order_relaxed);
+    ref.n_entries = atomic_load_explicit(&tree->n_entries, memory_order_relaxed);
+    return ref;
+}
+
 /* After the first change of an edit a failure halts writes, so no checkpoint captures the half-done edit. */
 static cn_status fail_after(struct bt_fix *fix, cn_status status)
 {
@@ -61,7 +69,7 @@ cn_status fix_resident(struct bt_fix *fix, fmt_pref pref, uint32_t level, enum b
     *out = nullptr;
     *resident = buf_try_fix_resident(fix->pool, fix->sm->slot, pref, mode, out);
     if (!*resident) return CN_OK;
-    if (page_valid(buf_data(*out), page_type_at(fix->tree, level), fix->tree->tree_id, level)) return CN_OK;
+    if (frame_valid(*out, page_type_at(fix->tree, level), fix->tree->tree_id, level)) return CN_OK;
     buf_unfix(fix->pool, *out, mode);
     *out = nullptr;
     return corrupt(fix, pref);

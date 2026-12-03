@@ -21,7 +21,8 @@ static void fault_case(struct fault_run *run, uint32_t policy, uint64_t choice, 
     run->sector = sector;
 }
 
-static bool fault_start(struct fault_run *run, uint64_t seed, const char *name, struct fmt_root root)
+static bool fault_start(struct fault_run *run, uint64_t seed, const char *name, uint64_t log_epoch, uint32_t log_blocks,
+                        uint64_t ckpt_csn)
 {
     os_sim_reset(seed);
     if (run->sector != 0) {
@@ -29,7 +30,8 @@ static bool fault_start(struct fault_run *run, uint64_t seed, const char *name, 
         if (os_sim_volume_add('D', &volume) != CN_OK) return false;
     }
     bool verified = false;
-    return log_test_start(&run->test, 1) == CN_OK && log_test_create(&run->test, name, root) == CN_OK &&
+    return log_test_start(&run->test, 1) == CN_OK &&
+           log_test_create(&run->test, name, log_test_root(log_epoch, log_blocks, ckpt_csn)) == CN_OK &&
            os_file_create_durable(run->test.file, run->test.path, &verified) == CN_OK;
 }
 
@@ -142,7 +144,7 @@ CN_TEST(f_log_torn_vs_corrupt)
     for (uint32_t policy_index = 0; policy_index < 4; policy_index++) {
         for (uint64_t choice = 0; choice < 6; choice++) {
             fault_case(&run, policies[policy_index], choice, 0);
-            CN_CHECK(fault_start(&run, policy_index * 16ull + choice, "torn", log_test_root(7, LOG_TEST_BLOCKS, 20)));
+            CN_CHECK(fault_start(&run, policy_index * 16ull + choice, "torn", 7, LOG_TEST_BLOCKS, 20));
             CN_CHECK(log_test_run(&run.test, 1, torn_tail_body, &run));
             CN_CHECK(log_test_reopen(&run.test) == CN_OK);
             CN_CHECK(log_test_run(&run.test, 1, scan_five_body, &run));
@@ -152,12 +154,12 @@ CN_TEST(f_log_torn_vs_corrupt)
     CN_CHECK(unreadable_tails > 0);
     for (uint64_t damaged = 1; damaged <= 3; damaged++) {
         fault_case(&run, 0, damaged, 0);
-        CN_CHECK(fault_start(&run, damaged, "damaged", log_test_root(7, LOG_TEST_BLOCKS, 20)));
+        CN_CHECK(fault_start(&run, damaged, "damaged", 7, LOG_TEST_BLOCKS, 20));
         CN_CHECK(log_test_run(&run.test, 1, damage_body, &run));
         fault_stop(&run);
     }
     fault_case(&run, 0, 0, 0);
-    CN_CHECK(fault_start(&run, 9, "older", log_test_root(3, 2048, 60)));
+    CN_CHECK(fault_start(&run, 9, "older", 3, 2048, 60));
     CN_CHECK(log_test_run(&run.test, 1, older_tail_body, &run));
     run.test.root.log_epoch = 4;
     CN_CHECK(log_test_reopen(&run.test) == CN_OK);
@@ -194,8 +196,7 @@ CN_TEST(f_log_reuse_sector)
     for (uint32_t sector_index = 0; sector_index < 2; sector_index++) {
         for (uint64_t choice = 0; choice < 12; choice++) {
             fault_case(&run, choice < 4 ? OS_SIM_CRASH_KEEP : OS_SIM_CRASH_RANDOM, choice, sectors[sector_index]);
-            CN_CHECK(
-                fault_start(&run, choice, sector_index ? "D:\\reuse" : "reuse", log_test_root(2, LOG_TEST_BLOCKS, 0)));
+            CN_CHECK(fault_start(&run, choice, sector_index ? "D:\\reuse" : "reuse", 2, LOG_TEST_BLOCKS, 0));
             CN_CHECK(log_test_run(&run.test, 1, reuse_body, &run));
             CN_CHECK(log_test_reopen(&run.test) == CN_OK);
             CN_CHECK(log_test_run(&run.test, 1, reuse_scan_body, &run));
@@ -240,7 +241,7 @@ CN_TEST(f_log_sync_fail_once)
     for (uint32_t fault_index = 0; fault_index < 3; fault_index++) {
         for (uint64_t seed = 0; seed < 3; seed++) {
             fault_case(&run, faults[fault_index], 0, 0);
-            CN_CHECK(fault_start(&run, fault_index * 8ull + seed, "sync_fail", log_test_root(2, LOG_TEST_BLOCKS, 5)));
+            CN_CHECK(fault_start(&run, fault_index * 8ull + seed, "sync_fail", 2, LOG_TEST_BLOCKS, 5));
             CN_CHECK(log_test_run(&run.test, 1, sync_fail_body, &run));
             CN_CHECK(log_test_reopen(&run.test) == CN_OK);
             CN_CHECK(log_test_run(&run.test, 1, sync_scan_body, &run));
@@ -374,16 +375,16 @@ CN_TEST(f_log_write_fail)
     static struct fault_run run;
     for (uint64_t which = 0; which < 4; which++) {
         fault_case(&run, 0, which, 0);
-        CN_CHECK(fault_start(&run, which, "write_fail", log_test_root(2, LOG_TEST_BLOCKS, 0)));
+        CN_CHECK(fault_start(&run, which, "write_fail", 2, LOG_TEST_BLOCKS, 0));
         CN_CHECK(log_test_run(&run.test, 1, write_fail_body, &run));
         fault_stop(&run);
     }
     fault_case(&run, 0, 0, 0);
-    CN_CHECK(fault_start(&run, 5, "abort", log_test_root(2, LOG_TEST_BLOCKS, 0)));
+    CN_CHECK(fault_start(&run, 5, "abort", 2, LOG_TEST_BLOCKS, 0));
     CN_CHECK(log_test_run(&run.test, 1, abort_body, &run));
     fault_stop(&run);
     fault_case(&run, 0, 0, 0);
-    CN_CHECK(fault_start(&run, 6, "read_fail", log_test_root(2, LOG_TEST_BLOCKS, 0)));
+    CN_CHECK(fault_start(&run, 6, "read_fail", 2, LOG_TEST_BLOCKS, 0));
     CN_CHECK(log_test_run(&run.test, 1, read_fail_body, &run));
     fault_stop(&run);
 }
@@ -461,7 +462,7 @@ CN_TEST(f_log_scan_unreadable)
         uint32_t found = 0;
         for (uint64_t seed = 0; seed < 8; seed++) {
             fault_case(&run, 0, which, 0);
-            CN_CHECK(fault_start(&run, 100 + which * 8 + seed, "unreadable", log_test_root(2, LOG_TEST_BLOCKS, 0)));
+            CN_CHECK(fault_start(&run, 100 + which * 8 + seed, "unreadable", 2, LOG_TEST_BLOCKS, 0));
             CN_CHECK(log_test_run(&run.test, 1, spoil_body, &run));
             CN_CHECK(log_test_reopen(&run.test) == CN_OK);
             CN_CHECK(log_test_run(&run.test, 1, unreadable_scan_body, &run));

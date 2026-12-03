@@ -110,6 +110,12 @@ static const char *root_rule(const struct fmt_root *root)
     static const struct fmt_durable_pin no_pin;
     if (root->flags != 0) return root_reserved;
     if (root->file_pages > FMT_SM_PAGES_MAX) return "root: file_pages beyond the largest file";
+    if (root->generation > FMT_EPOCH_MAX) return "root: generation beyond the largest generation";
+    if (root->epoch > FMT_EPOCH_MAX) return "root: epoch beyond the largest epoch";
+    if (root->catalog_version > FMT_EPOCH_MAX) return "root: catalog_version beyond the largest version";
+    if (root->log_epoch > FMT_EPOCH_MAX) return "root: log_epoch beyond the largest epoch";
+    if (root->ckpt_csn > FMT_ID_SPACE_MAX) return "root: ckpt_csn beyond the id space";
+    if (root->txn_id_bound > FMT_ID_SPACE_MAX) return "root: txn_id_bound beyond the id space";
     if (root->log_start_page != FMT_LOG_RUN_OFFSET / FMT_PAGE_SIZE) return "root: log_start_page";
     if (root->log_blocks < FMT_LOG_BYTES_MIN / FMT_PAGE_SIZE || root->log_blocks > FMT_LOG_BYTES_MAX / FMT_PAGE_SIZE)
         return "root: log_blocks outside the log size limits";

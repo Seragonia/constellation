@@ -408,6 +408,10 @@ static void past_body(void *arg, uint32_t, int *failed)
     CN_CHECK(store_set_at(txn, &set, 0, &id) == CN_OK && id == pname);
     struct seen seen = {0};
     CN_CHECK(store_element_labels(txn, &owner_a, see_label, &seen) == CN_OK && seen.n == 1 && seen.id == person);
+    bool has = false;
+    CN_CHECK(store_node_has_label(txn, BIG_G, node_a, person, &has) == CN_OK && has);
+    CN_CHECK(store_node_has_label(txn, BIG_G, node_a, person + 1, &has) == CN_OK && !has);
+    CN_CHECK(store_node_has_label(txn, BIG_G, node_b + 1000, person, &has) == CN_ERR_ENTITY_NOT_FOUND);
     seen = (struct seen){0};
     CN_CHECK(store_element_props(txn, &owner_a, see_prop, &seen) == CN_OK && seen.n == 1 && seen.id == pname);
     CN_CHECK(seen.len == 5 && seen.value[0] == FMT_TAG_STRING && memcmp(seen.value + 2, "Ann", 3) == 0);
@@ -630,6 +634,7 @@ static struct store_merge fold_merge;
 struct fold_run {
     struct bt_test *test;
     bt_tree *delta, *base;
+    const bt_tree *current, *folded; /* with a lookup: the base the tree directory names, and the splice's */
     _Atomic uint64_t gen;
     uint32_t tick, splice_at, trim_at;
     cn_status edit;
@@ -653,13 +658,18 @@ static cn_slice fold_value(uint8_t *buf, int64_t value, bool flagged)
     return (cn_slice){buf, len};
 }
 
-static cn_status base_put(struct fold_run *run, uint64_t id, int64_t value)
+static cn_status tree_put(struct fold_run *run, bt_tree *tree, uint64_t id, int64_t value)
 {
     const struct store_key key = fold_key(id);
     const uint32_t prefix = store_base_prefix(FMT_KS_NPROP);
     uint8_t buf[16];
-    return bt_test_put(run->test, run->base, (cn_slice){key.b + prefix, key.len - prefix},
-                       fold_value(buf, value, false), BT_PUT_UPSERT);
+    return bt_test_put(run->test, tree, (cn_slice){key.b + prefix, key.len - prefix}, fold_value(buf, value, false),
+                       BT_PUT_UPSERT);
+}
+
+static cn_status base_put(struct fold_run *run, uint64_t id, int64_t value)
+{
+    return tree_put(run, run->base, id, value);
 }
 
 static struct store_key fold_dkey(uint64_t id, uint64_t writer)
@@ -669,15 +679,18 @@ static struct store_key fold_dkey(uint64_t id, uint64_t writer)
     return key;
 }
 
-/* One point of the script: the drain's splice (fold_gen first, then the base gets k = 1 in a new epoch) and the trim
- * (fold_gen first, then the delta entry goes), each at its own point. */
+/* One point of the script: the drain's splice (fold_gen first, then the base gets k = 1 in a new epoch, or the tree
+ * directory names the folded base) and the trim (fold_gen first, then the delta entry goes), each at its own point. */
 static void fold_tick(struct fold_run *run)
 {
     const uint32_t tick = run->tick++;
     if (tick == run->splice_at) {
         bt_test_publish(run->test);
         atomic_fetch_add_explicit(&run->gen, 1, memory_order_release);
-        if (run->edit == CN_OK) run->edit = base_put(run, KEY_K, 1);
+        if (run->folded != nullptr)
+            run->current = run->folded;
+        else if (run->edit == CN_OK)
+            run->edit = base_put(run, KEY_K, 1);
         run->spliced = true;
     }
     if (tick == run->trim_at) {
@@ -703,17 +716,35 @@ static cn_status fold_vis(void *ctx, uint64_t writer, uint32_t, bool *visible, u
     return CN_OK;
 }
 
+/* The tree directory's lookup: the base it names when read, then a point of the script. */
+static cn_status fold_rebase(void *ctx, const bt_tree **base)
+{
+    struct fold_run *run = ctx;
+    *base = run->current;
+    fold_tick(run);
+    return CN_OK;
+}
+
 static struct fold_run script;
 
-/* One scripted run over fresh trees; false when the rows differ from a, j, k = 1, z or an edit failed. */
-static bool fold_once(struct bt_test *test, uint32_t splice_at, uint32_t trim_at)
+/* One scripted run over fresh trees; false when the rows differ from a, j, k = 1, z or an edit failed. With lookup the
+ * merge finds its base through the tree directory, and the splice names a new base there. */
+static bool fold_once(struct bt_test *test, uint32_t splice_at, uint32_t trim_at, bool lookup)
 {
     static const struct fmt_tree_ref empty = {.leaf_kind = FMT_PAGE_LEAF_SLOTTED};
-    static bt_tree delta, base;
+    static bt_tree delta, base, folded;
     bt_tree_init(&delta, &empty, BT_TREE_ID_DELTA, 0);
     bt_tree_init(&base, &empty, 60, FMT_KS_NPROP);
+    bt_tree_init(&folded, &empty, 61, FMT_KS_NPROP);
     script =
         (struct fold_run){.test = test, .delta = &delta, .base = &base, .splice_at = splice_at, .trim_at = trim_at};
+    if (lookup) {
+        script.current = &base;
+        script.folded = &folded;
+        if (tree_put(&script, &folded, KEY_A, 0) != CN_OK || tree_put(&script, &folded, KEY_K, 1) != CN_OK ||
+            tree_put(&script, &folded, KEY_Z, 0) != CN_OK)
+            return false;
+    }
     uint8_t buf[16];
     const struct store_key delta_k = fold_dkey(KEY_K, W_K), delta_j = fold_dkey(KEY_J, W_J),
                            delta_i = fold_dkey(KEY_I, W_I);
@@ -725,9 +756,9 @@ static bool fold_once(struct bt_test *test, uint32_t splice_at, uint32_t trim_at
         return false;
     const struct store_key low = fold_key(0);
     fold_tick(&script);
-    cn_status status =
-        store_merge_open(&fold_merge, bt_test_pool(test), test->s.sm, &delta, &base, nullptr, store_key_slice(&low),
-                         (cn_slice){nullptr, 0}, false, nullptr, fold_vis, &script, &script.gen);
+    cn_status status = store_merge_open(&fold_merge, bt_test_pool(test), test->s.sm, &delta, lookup ? nullptr : &base,
+                                        nullptr, store_key_slice(&low), (cn_slice){nullptr, 0}, false, nullptr,
+                                        fold_vis, &script, &script.gen, lookup ? fold_rebase : nullptr, &script);
     const uint64_t want[4][2] = {{KEY_A, 0}, {KEY_J, 9}, {KEY_K, 1}, {KEY_Z, 0}};
     uint32_t n = 0;
     bool ok = status == CN_OK;
@@ -746,17 +777,21 @@ static bool fold_once(struct bt_test *test, uint32_t splice_at, uint32_t trim_at
     return ok && status == CN_EOF && n == 4 && script.edit == CN_OK;
 }
 
+static bool fold_lookup;
+
 static void fold_body(void *arg, uint32_t, int *failed)
 {
     struct bt_test *test = arg;
-    CN_CHECK(fold_once(test, UINT32_MAX, UINT32_MAX));
+    CN_CHECK(fold_once(test, UINT32_MAX, UINT32_MAX, fold_lookup));
     const uint32_t ticks = script.tick;
     uint32_t in_read = 0;
     // The splice and the trim at every pair of points, the trim never before the splice; past the last point an edit
     // does not happen, which leaves the state between the two, or before both.
     for (uint32_t splice_at = 0; splice_at <= ticks; splice_at++)
         for (uint32_t trim_at = splice_at; trim_at <= ticks; trim_at++) {
-            CN_CHECK(fold_once(test, splice_at, trim_at));
+            const bool same = fold_once(test, splice_at, trim_at, fold_lookup);
+            if (!same) printf("  splice at %u, trim at %u of %u\n", splice_at, trim_at, ticks);
+            CN_CHECK(same);
             CN_CHECK(script.spliced == (splice_at < ticks));
             in_read += script.trimmed_in_read;
         }
@@ -769,6 +804,19 @@ static void fold_body(void *arg, uint32_t, int *failed)
 CN_TEST(u_store_iter_fold_resume)
 {
     struct bt_test *test = &fold_test;
+    fold_lookup = false;
+    CN_CHECK(bt_test_start(test, 1, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test->s.base, 1, fold_body, test));
+    bt_test_stop(test);
+}
+
+/* The same with the base found through the tree directory, as on the current view, the splice naming a new base:
+ * the splice and the trim also fall between that lookup and the open's first read of fold_gen, and the scan still
+ * returns k = 1 exactly once. */
+CN_TEST(u_store_iter_open_fold)
+{
+    struct bt_test *test = &fold_test;
+    fold_lookup = true;
     CN_CHECK(bt_test_start(test, 1, 0) == CN_OK);
     CN_CHECK(buf_test_run(&test->s.base, 1, fold_body, test));
     bt_test_stop(test);

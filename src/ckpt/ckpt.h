@@ -15,6 +15,7 @@ enum : uint32_t {
     CKPT_SEQ_TABLE_MIN = 64,
     CKPT_SEQ_TABLE_MAX = 4096,
     CKPT_PINS_MAX = FMT_DURABLE_PINS,
+    CKPT_SPACE_PAGES = 2048,
     /* open flags, the values of cn_open_options.flags */
     CKPT_OPEN_READ_ONLY = 0x01u,
     CKPT_OPEN_ACCEPT_LOG_LOSS = 0x20u,
@@ -26,6 +27,7 @@ enum : uint32_t {
     CKPT_REASON_TIMER = 1u << 3,
     CKPT_REASON_SEQ = 1u << 4,
     CKPT_REASON_REPAIR = 1u << 5,
+    CKPT_REASON_SPACE = 1u << 6,
 };
 
 enum : uint64_t { CKPT_FLOOR_HOLD = 1ull << 20, CKPT_ID_SPACE = 1ull << 63 };
@@ -108,6 +110,24 @@ void ckpt_halt(struct ckpt *ckp, cn_status status);
 cn_status ckpt_halted(const struct ckpt *ckp);
 /* The first page a verification judged corrupt, 0 for none: the root's record and those seen since. */
 uint64_t ckpt_corruption_page(const struct ckpt *ckp);
+/* A release pass of freed runs (05-tree.md rule 4) in a background task's state, zeroed before its first step. */
+struct ckpt_release {
+    struct sm_edit edit;
+    uint64_t epoch; /* the durable epoch the pass releases up to */
+    struct bt_release_pos at;
+    bool open;
+};
+/* Any thread: whether a checkpoint ended since the last pass, so more freed runs may be releasable. */
+bool ckpt_release_due(struct ckpt *ckp);
+/* Any thread, after steps that free pages: asks for a checkpoint once the pages freed since the last such request
+ * outnumber half the free pages, or half CKPT_SPACE_PAGES when fewer are free (with any, once there is one), and then
+ * sets *ticket to it. */
+void ckpt_space_check(struct ckpt *ckp, bool any, uint32_t *ticket);
+/* Worker, holding nothing: one step of the pass, a slab of ctx's account for the view epochs. CN_OK while the pass
+ * goes on, CN_EOF at its end, CN_WAIT with wait armed; another status ends the pass, and the next checkpoint starts
+ * another. */
+[[nodiscard]] cn_status ckpt_release_step(struct ckpt *ckp, const struct run_ctx *ctx, struct ckpt_release *pass,
+                                          struct sch_wait_desc *wait);
 /* Host thread: the final checkpoint, the halt's status or the checkpoint's; then the commit and checkpoint tasks end.
  * ckpt_close follows whatever it returns. */
 [[nodiscard]] cn_status ckpt_close_clean(struct ckpt *ckp);

@@ -52,6 +52,8 @@ struct txn_seq_recent {
     uint16_t seq;
 };
 
+enum { TXN_PUBLISH_INLINE = 4 }; /* an index build publishes one or two trees; a bulk load many */
+
 /* The read-write part: an entry of the transaction table. */
 struct txn_rw {
     uint64_t id;
@@ -63,8 +65,6 @@ struct txn_rw {
     uint64_t conflict_txn;
     uint64_t publish_owner;
     uint64_t publish_trees;
-    txn_tree_fn *publish_fn;
-    void *publish_ctx;
     uint16_t conflict_keyspace;
     uint8_t n_recent;
     uint8_t recent_next;
@@ -82,8 +82,17 @@ struct txn_rw {
     struct tmp_stream redo;
     struct tmp_stream ranges;
     struct txn_seq_recent recent[TXN_SEQ_RECENT];
+    struct txn_tree_row {
+        uint16_t tag;
+        uint8_t pad[6];
+        uint64_t graph, index;
+        struct fmt_tree_ref ref;
+    } publish_rows[TXN_PUBLISH_INLINE];
+    /* Rows past the inline ones: a sealed temp stream, kept saved so it holds no slab of the fixed-size account. */
+    uint8_t publish_saved[TMP_SAVED_BYTES];
+    bool publish_spilled;
 };
-static_assert(sizeof(struct txn_rw) <= 1024);
+static_assert(sizeof(struct txn_rw) <= 1152);
 
 /* Every transaction: a snapshot-table entry. */
 struct txn {
@@ -147,6 +156,8 @@ struct txn *txn_index_find(struct txn_mgr *mgr, uint64_t id);
 void txn_cache_put(struct txn_mgr *mgr, uint64_t id, uint64_t csn, uint64_t nonce, uint8_t flags);
 /* Drops the streams; the account closes once both are gone. */
 void txn_rw_release(struct txn_mgr *mgr, struct txn_rw *part);
+/* Forgets the rows txn_publish_set recorded and frees their temp extents. */
+void txn_publish_drop(struct txn_rw *part);
 /* Ranges in (low, high]: a version another transaction committed there, or COMMITTING below high. */
 cn_status txn_ranges_scan(struct txn *txn, uint64_t low, uint64_t high);
 

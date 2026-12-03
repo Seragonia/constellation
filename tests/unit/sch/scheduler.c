@@ -50,7 +50,7 @@ CN_TEST(u_sch_n_threads)
 
 CN_TEST(u_sch_fixed_bytes)
 {
-    // The tables sch takes from the fixed account are what sch_fixed_bytes reports, plus the workers' scratch.
+    // The tables sch takes from the fixed account are what sch_fixed_bytes reports; the scratch has its own account.
     for (uint32_t n_workers = 1; n_workers <= 8; n_workers += 7) {
         struct sch_test test = {0};
         struct base_error error;
@@ -62,8 +62,8 @@ CN_TEST(u_sch_fixed_bytes)
         mem_stats_read(test.runtime, &after);
         uint64_t bytes = sch_fixed_bytes(n_workers, mem_statements_max(test.runtime));
         CN_CHECK(bytes % MEM_SLAB_BYTES == 0 && bytes >= 3ull * MEM_SLAB_BYTES);
-        CN_CHECK(after.used_slabs[MEM_ACC_FIXED] - before.used_slabs[MEM_ACC_FIXED] ==
-                 bytes / MEM_SLAB_BYTES + 2ull * n_workers);
+        CN_CHECK(after.used_slabs[MEM_ACC_FIXED] - before.used_slabs[MEM_ACC_FIXED] == bytes / MEM_SLAB_BYTES);
+        CN_CHECK(after.used_slabs[MEM_ACC_FIRST_DYNAMIC] - before.used_slabs[MEM_ACC_FIRST_DYNAMIC] == 2 * n_workers);
         sch_test_stop(&test);
     }
 }

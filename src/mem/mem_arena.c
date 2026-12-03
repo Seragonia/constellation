@@ -4,12 +4,21 @@
 enum : uint32_t {
     MEM_PAGE_BYTES = 4096,
     MEM_OS_SLACK = 262144,
+    /* What the OS keeps for a thread beside its stack (thread block, thread-local storage, C runtime data): 19 KiB a
+     * worker observed on Windows 11, doubled and rounded up to 64 KiB as OS_SLACK is. */
+    MEM_OS_THREAD_BYTES = 65536,
     MEM_FRAME_TABLE_BYTES = 72, /* frame header and page-table entry per frame */
     MEM_SLAB_TABLE_BYTES = 7,   /* state byte, owning account and free-stack link per slab */
     MEM_ACCOUNTS_BASE = 64,
     MEM_STATEMENTS_FLOOR = 4,
     MEM_STATEMENTS_CAP = 4096,
     MEM_SIZING_ROUNDS = 256,
+    /* What the OS charges the process for mapping a committed range, beside the range itself: 8 bytes per page in a
+     * page table, 8 bytes per page table in a directory, and a partial page at each of the four levels. Windows
+     * counts it under the job cap; a cap that does not is only stricter for it. */
+    MEM_MAP_RANGE = 512 * 512,
+    MEM_MAP_COST = 512 + 1,
+    MEM_MAP_PARTIAL_BYTES = 4 * MEM_PAGE_BYTES,
 };
 
 static const uint32_t mem_reserve_grants[MEM_ACC_PLANCACHE] = {
@@ -39,14 +48,15 @@ static uint64_t mem_overhead_slabs(uint64_t slab_count)
 
 static uint32_t mem_cache_floor(uint32_t n_workers)
 {
-    return (uint32_t)mem_slabs_for((96ull + 12ull * n_workers) * MEM_PAGE_BYTES);
+    return (uint32_t)mem_slabs_for((96ull + 16ull * n_workers) * MEM_PAGE_BYTES);
 }
 
-/* Slabs held besides T and O: reserves, cache floor, worker scratch, the admission and transaction floors, the CLI. */
+/* Slabs held besides T and O: reserves, cache floor, worker scratch, the admission and transaction floors, the CLI and
+ * the accounts of one open database. */
 static uint64_t mem_floor_slabs(const struct mem_terms *terms, uint32_t n_workers)
 {
     return (uint64_t)MEM_RESERVE_SLABS + mem_cache_floor(n_workers) + 2ull * n_workers + MEM_ADMISSION_FLOOR_SLABS +
-           MEM_TXN_SLABS + terms->cli_slabs;
+           MEM_TXN_SLABS + terms->cli_slabs + terms->db_slabs;
 }
 
 bool mem_min_arena_slabs(const struct mem_terms *terms, uint32_t n_workers, uint32_t *out)
@@ -136,7 +146,7 @@ static cn_status mem_commit_next(mem_runtime *runtime, uint32_t *index)
             atomic_store_explicit(&runtime->fresh_slabs, fresh + 1, memory_order_relaxed);
         } else {
             atomic_fetch_add_explicit(&runtime->commit_failures, 1, memory_order_relaxed);
-            status = CN_ERR_OS_COMMIT;
+            status = runtime->scope == MEM_SCOPE_PROCESS ? CN_ERR_MEMORY_LIMIT : CN_ERR_OS_COMMIT;
         }
     }
     os_mutex_unlock(&runtime->budget_lock);
@@ -261,17 +271,27 @@ cn_status mem_runtime_init(uint64_t limit, uint32_t n_workers, uint32_t scope, c
         uint64_t private_bytes = 0, peak_bytes = 0;
         cn_status status = os_process_memory(&private_bytes, &peak_bytes);
         if (status != CN_OK) return base_error_set(err, status, 0, "cannot read the process's private memory");
-        if (ckd_add(&fixed_part, private_bytes, (uint64_t)MEM_OS_SLACK))
+        // The workers start after the arena exists, so their stacks are not in the reading yet.
+        if (ckd_add(&fixed_part, private_bytes,
+                    MEM_OS_SLACK + MEM_MAP_PARTIAL_BYTES +
+                        (uint64_t)n_workers * (MEM_STACK_BYTES + MEM_OS_THREAD_BYTES)))
             return base_error_set(err, CN_ERR_INTERNAL, 0, "process memory out of range");
     }
     uint32_t min_slabs = 0;
     uint64_t minimum = 0;
-    if (!mem_min_arena_slabs(terms, n_workers, &min_slabs) ||
-        ckd_add(&minimum, fixed_part, (uint64_t)min_slabs * MEM_SLAB_BYTES))
+    bool sized = mem_min_arena_slabs(terms, n_workers, &min_slabs);
+    uint64_t min_bytes = (uint64_t)min_slabs * MEM_SLAB_BYTES;
+    if (scope == MEM_SCOPE_PROCESS) min_bytes += (min_bytes * MEM_MAP_COST + MEM_MAP_RANGE - 1) / MEM_MAP_RANGE;
+    if (!sized || ckd_add(&minimum, fixed_part, min_bytes))
         return base_error_set(err, CN_ERR_ARGUMENT, 0, "the fixed tables fit no arena");
     if (limit < minimum) return mem_limit_error(err, minimum);
+    uint64_t usable = limit - fixed_part;
+    // Under the cap the arena and its mapping together fill what is left.
+    if (scope == MEM_SCOPE_PROCESS && ckd_mul(&usable, usable, (uint64_t)MEM_MAP_RANGE))
+        return base_error_set(err, CN_ERR_ARGUMENT, 0, "memory limit above the largest arena");
+    if (scope == MEM_SCOPE_PROCESS) usable /= MEM_MAP_RANGE + MEM_MAP_COST;
     uint32_t slab_count = 0;
-    if (!base_narrow_u32((limit - fixed_part) / MEM_SLAB_BYTES, &slab_count) || slab_count == UINT32_MAX)
+    if (!base_narrow_u32(usable / MEM_SLAB_BYTES, &slab_count) || slab_count == UINT32_MAX)
         return base_error_set(err, CN_ERR_ARGUMENT, 0, "memory limit above the largest arena");
     uint64_t arena_bytes = (uint64_t)slab_count * MEM_SLAB_BYTES;
 
@@ -291,7 +311,7 @@ cn_status mem_runtime_init(uint64_t limit, uint32_t n_workers, uint32_t scope, c
     void *reserved = nullptr;
     if (os_mem_reserve(arena_bytes, &reserved) != CN_OK)
         return base_error_set(err, CN_ERR_OS_COMMIT, 0, "the OS refused to reserve the memory arena");
-    uint32_t committed_slabs = scope == MEM_SCOPE_PROCESS ? slab_count : header_slabs;
+    uint32_t committed_slabs = terms->commit_all ? slab_count : header_slabs;
     if (os_mem_commit(reserved, (uint64_t)committed_slabs * MEM_SLAB_BYTES) != CN_OK) {
         os_mem_release(reserved, arena_bytes);
         return base_error_set(err, CN_ERR_OS_COMMIT, 0, "the OS refused to commit the memory arena");

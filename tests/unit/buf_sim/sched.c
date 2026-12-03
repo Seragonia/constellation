@@ -178,7 +178,7 @@ static void prefetch_n1_body(void *arg, uint32_t, int *failed)
     CN_CHECK(buf_clean_step(pool, 0) == CN_OK);
     CN_CHECK(buf_test_disk_fill(test, &run->db, 200) == 200 && buf_test_disk_fill(test, &run->db, 201) == 201);
 
-    // Read-ahead pauses while free and clean unpinned frames are below the floor of 12 x N + 24, and resumes once
+    // Read-ahead pauses while free and clean unpinned frames are below the floor of 16 x N + 24, and resumes once
     // cleaned.
     uint32_t pages = 0;
     for (uint64_t id = 100; atomic_load_explicit(&pool->free_count, memory_order_relaxed) != 0 || pages < 64; id++) {
@@ -190,8 +190,10 @@ static void prefetch_n1_body(void *arg, uint32_t, int *failed)
     buf_prefetch(pool, run->db.slot, (const fmt_pref[]){{3, 1}}, 1);
     CN_CHECK(buf_test_stats(test).pages_read == read &&
              atomic_load_explicit(&pool->frames_resident, memory_order_relaxed) == pages + 4);
-    // Dropping dirty pages leaves free and clean frames 12 above the floor; 12 pinned pages take that margin.
-    for (uint64_t id = 300; id <= 312; id++) CN_CHECK(buf_test_put(test, &run->db, id, 1, (uint8_t)id) == CN_OK);
+    // Dropping dirty pages leaves free and clean frames a pin limit above the floor; that many pinned pages take the
+    // margin.
+    for (uint64_t id = 300; id <= 300 + BUF_PIN_MAX; id++)
+        CN_CHECK(buf_test_put(test, &run->db, id, 1, (uint8_t)id) == CN_OK);
     struct buf_stats now = buf_test_stats(test);
     uint64_t spare =
         atomic_load_explicit(&pool->free_count, memory_order_relaxed) + now.frames_resident - now.frames_dirty;
@@ -201,10 +203,10 @@ static void prefetch_n1_body(void *arg, uint32_t, int *failed)
     for (uint32_t i = 0; i < BUF_PIN_MAX; i++)
         CN_CHECK(buf_test_fix(test, &run->db, 300 + i, 1, BUF_PIN, &pinned[i]) == CN_OK);
     uint64_t resident = atomic_load_explicit(&pool->frames_resident, memory_order_relaxed);
-    buf_prefetch(pool, run->db.slot, (const fmt_pref[]){{312, 1}}, 1);
+    buf_prefetch(pool, run->db.slot, (const fmt_pref[]){{300 + BUF_PIN_MAX, 1}}, 1);
     CN_CHECK(atomic_load_explicit(&pool->frames_resident, memory_order_relaxed) == resident);
     for (uint32_t i = 0; i < BUF_PIN_MAX; i++) buf_unfix(pool, pinned[i], BUF_PIN);
-    // A cleaning batch in flight takes 16 more: of 20 pages asked for, read-ahead starts the 12 the margin holds.
+    // A cleaning batch in flight takes 16 more: of 20 pages asked for, read-ahead starts the 16 the margin holds.
     fmt_pref asked[20];
     for (uint32_t i = 0; i < 20; i++) {
         asked[i] = (fmt_pref){320 + i, 1};
@@ -577,4 +579,32 @@ CN_TEST(s_buf_prefetch_lost_race)
         sched_close(&run);
     }
     CN_CHECK(broken == 0 && stale == 0);
+}
+
+/* A page made and unfixed is resident: fixing it again in each mode is a hit and reads the clock not once. */
+static void hit_clock_body(void *arg, uint32_t, int *failed)
+{
+    struct sched_run *run = arg;
+    buf_pool *pool = run->test.pool;
+    buf_frame *frame = nullptr;
+    buf_epoch_set(pool, run->db.slot, 1);
+    CN_CHECK(buf_test_new(&run->test, &run->db, 1, 0, &frame) == CN_OK);
+    buf_unfix(pool, frame, BUF_EXCLUSIVE);
+    for (enum buf_mode mode = BUF_PIN; mode <= BUF_EXCLUSIVE; mode++) {
+        uint64_t reads = os_sim_clock_reads();
+        CN_CHECK(buf_test_fix(&run->test, &run->db, 1, 1, mode, &frame) == CN_OK);
+        CN_CHECK(os_sim_clock_reads() == reads);
+        buf_unfix(pool, frame, mode);
+    }
+}
+
+CN_TEST(u_buf_hit_no_clock)
+{
+    static struct sched_run run;
+    os_sim_reset(11);
+    run = (struct sched_run){0};
+    CN_CHECK(buf_test_start(&run.test, 1, 16ull << 20) == CN_OK);
+    CN_CHECK(buf_test_file_open(&run.test, &run.db, "hit_clock", false, BUF_TEST_SEED));
+    CN_CHECK(buf_test_run(&run.test, 1, hit_clock_body, &run));
+    sched_close(&run);
 }

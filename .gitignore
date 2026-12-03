@@ -6,3 +6,4 @@
 /tools/cppcheck/
 /tmp/
 out/
+__pycache__/

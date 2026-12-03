@@ -47,7 +47,7 @@ static void c3_capture(struct ckpt *ckp, struct fmt_root *next, const struct txn
     const struct fmt_root *prev = &ckp->root;
     *next = *prev;
     next->generation = prev->generation + 1;
-    next->meta = ckp->meta.tree.ref;
+    next->meta = bt_tree_ref(&ckp->meta.tree);
     next->delta = txn_delta_ref(ckp->txn);
     next->ckpt_csn = ckp->next_csn;
     next->catalog_version = txn_catalog_current(ckp->txn);
@@ -143,8 +143,8 @@ cn_status ckpt_cycle(struct ckpt *ckp, struct ckpt_commit *rec)
     // C8.
     os_mutex_lock(&ckp->queue_mutex);
     ckp->root = *next;
-    os_mutex_unlock(&ckp->queue_mutex);
     ckp->slot_epoch[0] = ckp->slot_epoch[1] = next->epoch;
+    os_mutex_unlock(&ckp->queue_mutex);
     ckpt_pin_views(ckp);
     log_restart(&ckp->log, next->log_epoch);
     ckp->last_ckpt_ns = os_now_monotonic_ns();
@@ -276,4 +276,64 @@ enum sch_turn_result ckpt_task_turn(void *state, struct sch_wait_desc *wait, cn_
         // Still the leader: the commits that waited from C2 to C8 go now.
         ckpt_lead(ckp);
     }
+}
+
+enum : uint32_t { RELEASE_RUNS = 64, RELEASE_VIEWS = MEM_SLAB_BYTES / sizeof(uint64_t) };
+
+/* The older epoch of the two root slots: no durable root reaches a run freed at or before it. */
+static uint64_t durable_epoch(struct ckpt *ckp)
+{
+    os_mutex_lock(&ckp->queue_mutex);
+    uint64_t epoch = ckp->slot_epoch[0] < ckp->slot_epoch[1] ? ckp->slot_epoch[0] : ckp->slot_epoch[1];
+    os_mutex_unlock(&ckp->queue_mutex);
+    return epoch;
+}
+
+bool ckpt_release_due(struct ckpt *ckp)
+{
+    return durable_epoch(ckp) > atomic_load_explicit(&ckp->released_epoch, memory_order_acquire);
+}
+
+void ckpt_space_check(struct ckpt *ckp, bool any, uint32_t *ticket)
+{
+    // Freed pages come back only after checkpoints: waiting for the timer would grow the file by all of them. Half the
+    // free pages leaves the writes room while the checkpoint runs.
+    const uint64_t freed = bt_meta_freed_pages(&ckp->meta);
+    uint64_t mark = atomic_load_explicit(&ckp->space_mark, memory_order_relaxed);
+    uint64_t room = sm_free_pages(ckp->sm);
+    if (room < CKPT_SPACE_PAGES) room = CKPT_SPACE_PAGES;
+    if (any) room = 0;
+    uint32_t asked = 0;
+    if (2 * (freed - mark) > room &&
+        atomic_compare_exchange_strong_explicit(&ckp->space_mark, &mark, freed, memory_order_relaxed,
+                                                memory_order_relaxed) &&
+        ckpt_request(ckp, CKPT_REASON_SPACE, &asked) == CN_OK)
+        *ticket = asked;
+}
+
+cn_status ckpt_release_step(struct ckpt *ckp, const struct run_ctx *ctx, struct ckpt_release *pass,
+                            struct sch_wait_desc *wait)
+{
+    if (!pass->open) {
+        pass->epoch = durable_epoch(ckp);
+        pass->at = (struct bt_release_pos){0};
+        pass->open = true;
+    }
+    mem_slab views = {0};
+    cn_status status = mem_slab_get(ctx->runtime, ctx->account, &views);
+    if (status == CN_OK) {
+        uint32_t n = txn_view_epochs(ckp->txn, views.ptr, RELEASE_VIEWS);
+        // A full slab may have left out a view that still reads a freed run: the pass ends releasing nothing more.
+        if (n < RELEASE_VIEWS)
+            status = bt_meta_release_from(&ckp->meta, ckp->sm, &pass->edit, pass->epoch, views.ptr, n, RELEASE_RUNS,
+                                          &pass->at, wait);
+        else
+            pass->at.set = false;
+        mem_slab_put(ctx->runtime, ctx->account, views);
+    }
+    if (status == CN_WAIT) return status;
+    if (status == CN_OK && pass->at.set) return CN_OK;
+    pass->open = false;
+    atomic_store_explicit(&ckp->released_epoch, pass->epoch, memory_order_release);
+    return status == CN_OK ? CN_EOF : status;
 }

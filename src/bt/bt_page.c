@@ -33,6 +33,20 @@ bool page_valid(const uint8_t *page, uint8_t type, uint32_t tree_id, uint32_t le
     return !inner || n > 0;
 }
 
+/* page_valid for a fixed frame: the walk over the slots runs once per load of the frame, the header on every fix. */
+bool frame_valid(buf_frame *frame, uint8_t type, uint32_t tree_id, uint32_t level)
+{
+    const uint8_t *page = buf_data(frame);
+    if (buf_shape_checked(frame)) {
+        uint32_t tree = (uint32_t)page[HDR_TREE_AT] | (uint32_t)page[HDR_TREE_AT + 1] << 8 |
+                        (uint32_t)page[HDR_TREE_AT + 2] << 16 | (uint32_t)page[HDR_TREE_AT + 3] << 24;
+        return page[HDR_TYPE_AT] == type && tree == tree_id && pg_level(page) == level;
+    }
+    if (!page_valid(page, type, tree_id, level)) return false;
+    buf_shape_set(frame);
+    return true;
+}
+
 bool leaf_cell(const uint8_t *page, uint32_t idx, struct fmt_leaf_cell *out)
 {
     base_cursor cur = {page + pg_u16(page + LEAF_SLOTS_AT + (size_t)2 * idx), page + PS};

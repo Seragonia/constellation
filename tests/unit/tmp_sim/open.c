@@ -50,6 +50,7 @@ CN_TEST(u_tmp_space_open)
     CN_CHECK(os_sim_volume_add('D', &(struct os_sim_volume){.logical_sector = 512, .physical_sector = 8192}) == CN_OK);
     CN_CHECK(os_sim_volume_add('E', &(struct os_sim_volume){.logical_sector = 4096, .physical_sector = 4096}) == CN_OK);
     CN_CHECK(buf_test_start(&run.test.base, 1, 64ull << 20) == CN_OK);
+    run.test.scratch_slabs = 2; // one worker's
     CN_CHECK(mem_account_open(run.test.base.runtime, TMP_TEST_SLABS, TMP_TEST_SLABS, &run.test.account) == CN_OK);
     run.test.ctx = (struct run_ctx){.account = run.test.account, .pool = run.test.base.pool, .error = &run.test.error};
     for (uint32_t i = 0; i < 3; i++)

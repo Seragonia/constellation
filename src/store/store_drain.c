@@ -1031,8 +1031,11 @@ static cn_status block_row(struct work *work, const struct row *row)
         block->columns[col][idx] = val;
         pos += width;
     }
-    if (pos != row->key_len || row->val_len < extra ||
-        (work->info->has_value ? row->val_len == extra : row->val_len != extra))
+    // A keyspace without a value holds a null in the delta, since a log PUT carries at least one byte: the base
+    // row has none.
+    const bool null_only = !work->info->has_value && row->val_len == extra + 1 && row->val[extra] == FMT_TAG_NULL;
+    const uint32_t val_len = null_only ? extra : row->val_len;
+    if (pos != row->key_len || val_len < extra || (work->info->has_value ? val_len == extra : val_len != extra))
         return CN_ERR_CORRUPT_PAGE;
     for (uint32_t col = work->info->key_cols; col < work->info->arity; col++) {
         uint64_t val = 0;
@@ -1563,13 +1566,20 @@ static cn_status drain_run(struct task *task, struct sch_wait_desc *wait)
     }
 }
 
+void store_delta_size(struct store *store, uint64_t *bytes, uint64_t *cap)
+{
+    const uint64_t onep = sm_file_pages(txn_mgr_env(store->mgr)->sm) * FMT_PAGE_SIZE / 100;
+    *bytes = txn_delta_pages(store->mgr) * FMT_PAGE_SIZE;
+    *cap = onep > MIB4 ? onep : MIB4;
+}
+
 /* Above twice the cap, new writers wait for drain, or fail while the last step found the disk full; the gate opens
  * again below the cap, or once nothing can fold. */
 static void gate_update(struct work *work, cn_status status)
 {
     if (work->live == nullptr) return;
-    const uint64_t bytes = atomic_load_explicit(&work->live->n_pages, memory_order_relaxed) * FMT_PAGE_SIZE,
-                   onep = sm_file_pages(work->env->sm) * FMT_PAGE_SIZE / 100, cap = onep > MIB4 ? onep : MIB4;
+    uint64_t bytes = 0, cap = 0;
+    store_delta_size(work->store, &bytes, &cap);
     uint8_t want = atomic_load_explicit(&work->store->delta_gate, memory_order_relaxed);
     if (status == CN_ERR_DISK_FULL && bytes > 2 * cap)
         want = GATE_FULL;
@@ -1637,7 +1647,8 @@ static cn_status instance_dropped(struct work *work, uint64_t inst, bool *droppe
     store_key_ids(&low, FMT_KS_GRAPHS, (const uint64_t[]){inst, 0}, 2);
     store_key_ids(&high, FMT_KS_GRAPHS, (const uint64_t[]){inst, 1}, 2);
     CN_TRY(store_merge_open(&work->merge, work->env->pool, work->env->sm, work->view->delta, &work->base, nullptr,
-                            store_key_slice(&low), store_key_slice(&high), false, nullptr, vis_before, work, nullptr));
+                            store_key_slice(&low), store_key_slice(&high), false, nullptr, vis_before, work, nullptr,
+                            nullptr, nullptr));
     cn_slice key, value;
     bool lob = false;
     cn_status status = store_merge_next(&work->merge, &key, &value, &lob);

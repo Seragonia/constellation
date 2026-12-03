@@ -8,7 +8,7 @@
 #include "os.h"
 #include "sch.h"
 
-enum : uint32_t { BUF_PIN_MAX = 12, BUF_PREFETCH_MAX = 64 };
+enum : uint32_t { BUF_PIN_MAX = 16, BUF_PREFETCH_MAX = 64, BUF_BLOCK_MARKS = 24 };
 
 /* BUF_PIN is a residency pin with no latch. */
 enum buf_mode : uint8_t { BUF_PIN = 0, BUF_SHARED = 1, BUF_EXCLUSIVE = 2 };
@@ -79,6 +79,14 @@ void buf_unfix(buf_pool *pool, buf_frame *frame, enum buf_mode mode);
 void buf_latch(buf_pool *pool, buf_frame *frame, enum buf_mode mode);
 /* Page size bytes, valid while fixed. */
 uint8_t *buf_data(buf_frame *frame);
+/* A mark the page's owner sets once it has checked the layout of the fixed frame's bytes; it lasts until the frame
+ * takes other bytes from disk or another page, so the owner checks once per load instead of once per fix. */
+bool buf_shape_checked(buf_frame *frame);
+void buf_shape_set(buf_frame *frame);
+/* The same per part of the page (a packed leaf's block), for its first BUF_BLOCK_MARKS parts; a later part is never
+ * marked, so its owner checks it every time. */
+bool buf_part_checked(buf_frame *frame, uint32_t part);
+void buf_part_set(buf_frame *frame, uint32_t part);
 
 /* Zeroed frame in the file's epoch, exclusive, dirty, header prefilled. The caller may hold latches: then a frame
  * that cleaning or a read in flight would free gives CN_ERR_NO_FRAME. Errors as buf_fix, or for a temp file whose
@@ -112,6 +120,9 @@ void buf_epoch_advance(buf_pool *pool, uint8_t file);
 /* One bounded cleaning batch, after the previous batch completed; holding no latch. Also gives back the cache slabs
  * mem asked for. */
 [[nodiscard]] cn_status buf_clean_step(buf_pool *pool, uint32_t max_pages);
+/* mem_account_open for a holder that never waits; holding no latch or pin. When too few slabs are free, the cache
+ * first gives back unpinned clean frames above its floor, so the slabs it grew into never refuse the account. */
+[[nodiscard]] cn_status buf_account_open(buf_pool *pool, uint32_t min_slabs, uint32_t want_slabs, mem_account *out);
 /* False if a frame of the run is pinned, being read or written; else unlinks every frame of it. A frame that a
  * cleaner pins while the call runs may leave the run partly unlinked, and false. */
 bool buf_pages_detach(buf_pool *pool, uint8_t file, uint64_t first_page, uint64_t n);

@@ -11,7 +11,7 @@ struct sch_test {
     struct sch *sch;
 };
 
-/* Room for the scheduler's tables and worker scratch, the only fixed tables in these tests. */
+/* Room for the scheduler's tables, the only fixed tables in these tests. */
 static inline uint64_t sch_test_fixed_bytes(uint32_t, uint32_t, uint32_t, void *)
 {
     return 2ull << 20;

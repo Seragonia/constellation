@@ -357,6 +357,7 @@ void txn_rw_release(struct txn_mgr *mgr, struct txn_rw *part)
     if (part->redo_open) tmp_stream_drop(&part->redo);
     if (part->ranges_open) tmp_stream_drop(&part->ranges);
     part->redo_open = part->ranges_open = false;
+    txn_publish_drop(part);
     if (part->own_account) mem_account_close(mgr->runtime, part->account);
     part->own_account = false;
 }

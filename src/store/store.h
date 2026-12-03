@@ -17,6 +17,8 @@ enum : uint8_t { STAT_NODES = 1, STAT_RELS, STAT_QUADS, STAT_PROP_VALUES, STAT_I
 enum : uint8_t { STORE_GRAPH_CREATE = 1, STORE_GRAPH_CLEAR, STORE_GRAPH_DROP };
 /* A graph descriptor's body length, and its options bits. */
 enum : uint32_t { STORE_GRAPH_DESC_BYTES = 25 };
+/* The account name interning opens at store_open, part of the minimum limit. */
+enum : uint32_t { STORE_INTERN_SLABS = 3 };
 /* The descriptor's model byte. A name created by store_graph_create or store_graph_replace is LPG. */
 enum : uint8_t { STORE_MODEL_LPG = 1, STORE_MODEL_RDF = 2 };
 enum : uint64_t { STORE_GRAPH_INDEX = 1u << 0 };
@@ -222,6 +224,16 @@ uint64_t store_fixed_bytes(uint32_t claim_slots, uint32_t cat_entries);
 [[nodiscard]] cn_status store_index_range(const struct txn *txn, uint64_t graph, uint64_t index, const val_ref *values,
                                           uint32_t n, uint8_t *low, uint32_t *low_len, uint8_t *high,
                                           uint32_t *high_len);
+/* owner's KS_KEY entry in key_index for props[0..n_props): the logical key as store writes it, at most FMT_KEY_MAX
+ * bytes into key, from the owner's values at the transaction's view; present false when it lacks one of them, cut when
+ * the value component is cut. CN_ERR_ARGUMENT for n_props of 0 or past CAT_PROPS_MAX. */
+[[nodiscard]] cn_status store_key_entry(struct txn *txn, uint64_t key_index, const uint64_t *props, uint32_t n_props,
+                                        const struct store_owner *owner, uint8_t *key, uint32_t *len, bool *present,
+                                        bool *cut);
+/* Whether two owners hold equal tuples of props[0..n_props) at the transaction's view, as a uniqueness check compares
+ * them under a cut key; needs the statement state. */
+[[nodiscard]] cn_status store_key_same(struct txn *txn, const uint64_t *props, uint32_t n_props,
+                                       const struct store_owner *first, const struct store_owner *second, bool *same);
 /* A term's id in graph's KS_TERM2ID at the latest committed state, or its inline id; no interning. */
 [[nodiscard]] cn_status store_term_find(struct txn *txn, uint64_t graph, const val_ref *term, bool *found,
                                         uint64_t *id);
@@ -281,12 +293,18 @@ void store_constraints_open(struct txn *txn, uint64_t graph, struct store_cat_cu
 [[nodiscard]] cn_status store_iter_open(struct store_iter *iter, struct txn *txn, const struct run_ctx *ctx,
                                         uint16_t keyspace, uint64_t graph, uint64_t index, cn_slice low, cn_slice high,
                                         const struct bt_pred *pred);
+/* Another range [low, high) of the open iterator's keyspace, graph and index, within the turn that opened it: the rows
+ * a close and store_iter_open would give, read from the iterator's place when the range lies in the base leaf it is on.
+ */
+[[nodiscard]] cn_status store_iter_range(struct store_iter *iter, cn_slice low, cn_slice high);
 /* Packed keyspaces; CN_EOF after the last row. */
 [[nodiscard]] cn_status store_iter_next_block(struct store_iter *iter, struct fmt_block *out);
 /* Every keyspace; a packed row's value is its other columns (u64 LE) then its value. CN_EOF after the last row. */
 [[nodiscard]] cn_status store_iter_next_rows(struct store_iter *iter, const struct store_rows **out);
 /* Releases pins and the slab; safe on a zeroed iterator. */
 void store_iter_close(struct store_iter *iter);
+/* The rows store_iter_next_block copied from base blocks a column at a time, past the per-row merge; for tests. */
+uint64_t store_iter_block_rows(const struct store_iter *iter);
 /* A base tree of one keyspace built from sorted rows, pages written once under the transaction's staging owner. */
 struct store_tree_build {
     alignas(8) uint8_t opaque[STORE_BUILD_BYTES];
@@ -314,7 +332,7 @@ struct store_tree_ref {
  * transaction's other trees stay. CN_WAIT while a freeze is pending: wait on wait and call again. */
 [[nodiscard]] cn_status store_tree_build_abort(struct store_tree_build *builder, struct sch_wait_desc *wait);
 /* Records refs[0..n) for the caller's commit through txn_publish_set, so the commit takes the checkpoint path and
- * installs them with the owner's publication; refs is borrowed until the commit returns. */
+ * installs them with the owner's publication; refs is copied. */
 [[nodiscard]] cn_status store_tree_publish(struct txn *txn, const struct store_tree_ref *refs, uint64_t n);
 /* A large row's value (value_is_lob) is its fmt_lob; this binds it to the database file for lob_read, valid while the
  * transaction's view is. CN_ERR_CORRUPT_PAGE when value is no fmt_lob. */
@@ -338,9 +356,17 @@ struct store_tree_ref {
  * a callback error stops the walk and is returned. CN_ERR_ENTITY_NOT_FOUND when the element is not visible. */
 [[nodiscard]] cn_status store_element_labels(struct txn *txn, const struct store_owner *owner,
                                              cn_status (*label)(void *ctx, uint64_t label), void *ctx);
+/* Whether the node has the label at the transaction's view: one read of KS_LABEL when it has, and the node's record
+ * when it has not, which tells a node without the label from CN_ERR_ENTITY_NOT_FOUND. */
+[[nodiscard]] cn_status store_node_has_label(struct txn *txn, uint64_t graph, uint64_t node, uint64_t label, bool *has);
 [[nodiscard]] cn_status
 store_element_props(struct txn *txn, const struct store_owner *owner,
                     cn_status (*prop)(void *ctx, uint64_t prop, cn_slice value_enc, bool is_lob), void *ctx);
+/* One property of an element, read at its own key: val takes at most FMT_INLINE_VALUE_MAX + 1 bytes, and found is
+ * false when the element has no such property. An absent property costs a second read, of the element, which gives
+ * CN_ERR_ENTITY_NOT_FOUND when it is not visible. */
+[[nodiscard]] cn_status store_element_prop(struct txn *txn, const struct store_owner *owner, uint64_t prop,
+                                           uint8_t *val, uint32_t *len, bool *is_lob, bool *found);
 /* Point read (engine worker; uses its decode scratch slab within the call). The base tree's; zero when it has none. */
 [[nodiscard]] cn_status store_tree_shape(struct txn *txn, uint16_t keyspace, uint64_t graph, uint64_t index,
                                          struct store_shape *out);
@@ -365,6 +391,9 @@ struct store_maint {
  * delta leaves or frees 64 pages of the one being purged. CN_EOF when no such instance is left. */
 [[nodiscard]] cn_status store_purge_step(struct store *store, const struct run_ctx *ctx, struct store_maint *maint,
                                          struct sch_wait_desc *wait);
+/* The live delta's bytes and its cap, max(4 MiB, 1% of the file) (05-tree.md): above the cap the engine keeps a drain
+ * task ready. Any thread. */
+void store_delta_size(struct store *store, uint64_t *bytes, uint64_t *cap);
 /* Ends a task that a step left in CN_WAIT: its slabs, transaction and claim go back, and its staged pages stay with
  * their unpublished owner for the next open's reclaim. Safe on any task. */
 void store_maint_drop(struct store_maint *maint);

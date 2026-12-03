@@ -997,6 +997,21 @@ static void long_items_body(void *arg, uint32_t, int *failed)
     }
     CN_CHECK(val_items_next(&items, &key, &item) == CN_EOF);
     large_drop(test, &map);
+    // 300 short keys, one append each: a map that is large only by its number of entries.
+    struct val_builder many;
+    CN_CHECK(val_builder_init(&many, &test->ctx, FMT_TAG_MAP) == CN_OK);
+    for (uint32_t i = 0; i < 300; i++) {
+        const uint8_t entry[6] = {3, (uint8_t)('0' + i / 100), (uint8_t)('0' + i / 10 % 10), (uint8_t)('0' + i % 10),
+                                  FMT_TAG_STRING, 0};
+        CN_CHECK(val_builder_append(&many, (cn_slice){entry, sizeof entry}) == CN_OK);
+    }
+    CN_CHECK(val_builder_finish(&many, &map) == CN_OK && map.tag == FMT_TAG_LOB_REF);
+    val_builder_close(&many);
+    CN_CHECK(val_items_open(&items, &map, test->ctx.pool) == CN_OK);
+    for (uint32_t i = 0; i < 300; i++)
+        CN_CHECK(val_items_next(&items, &key, &item) == CN_OK && key.u.s.len == 3 && item.tag == FMT_TAG_STRING);
+    CN_CHECK(val_items_next(&items, &key, &item) == CN_EOF);
+    large_drop(test, &map);
     // At 04's threshold: 999 encoded bytes after the tag stay inline, 1,000 and 3,010 are large, each the encoding
     // after its tag, and a large string written so reads back.
     static const uint64_t sizes[] = {997, 998, 3008};

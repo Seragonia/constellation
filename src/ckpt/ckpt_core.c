@@ -50,6 +50,13 @@ cn_status ckpt_edit_put_lob(struct ckpt *ckp, struct sm_edit *edit, mem_account 
     return edit_run(ckp, edit, SM_RELEASE, account, &job);
 }
 
+cn_status ckpt_edit_put_owned(struct ckpt *ckp, struct sm_edit *edit, mem_account account, bt_tree *tree,
+                              cn_slice key, cn_slice val, uint64_t owner)
+{
+    struct put_job job = {ckp, edit, tree, key, val, BT_PUT_UPSERT, owner};
+    return edit_run(ckp, edit, SM_MAINTENANCE, account, &job);
+}
+
 cn_status ckpt_status_put(struct ckpt *ckp, struct sm_edit *edit, mem_account account, uint64_t txn_id,
                           const struct fmt_status_row *row)
 {

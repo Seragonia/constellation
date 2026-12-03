@@ -97,6 +97,7 @@ void os_sim_budget(uint64_t steps, uint32_t stall_ms);
 
 uint64_t os_sim_trace_hash(void);
 uint64_t os_sim_calls(uint32_t call_class);
+uint64_t os_sim_clock_reads(void); /* os_now_monotonic_ns calls since the reset */
 
 /* CN_ERR_FILE_EXISTS if the letter has a volume, CN_ERR_ARGUMENT for a bad letter or sector size. */
 cn_status os_sim_volume_add(char letter, const struct os_sim_volume *config);

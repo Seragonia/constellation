@@ -62,10 +62,38 @@ static cn_status halt_check(struct ckpt *ckp)
     return ckpt_halted(ckp);
 }
 
+/* The KS_TREEDIR rows of the trees txn built, the last one publishing their staging owner (07-mvcc.md, "Index and
+ * constraint builds"). */
+static cn_status trees_install(struct ckpt *ckp, struct txn *txn, mem_account account)
+{
+    uint64_t owner = 0, n_trees = 0;
+    txn_tree_fn *tree = nullptr;
+    void *ctx = nullptr;
+    txn_publish_get(txn, &owner, &n_trees, &tree, &ctx);
+    for (uint64_t nth = 0; nth < n_trees; nth++) {
+        uint16_t tag = 0;
+        uint64_t graph = 0, index = 0;
+        struct fmt_tree_ref ref;
+        CN_TRY(tree(ctx, nth, &tag, &graph, &index, &ref));
+        uint8_t key[2 + 2 + 8 + 8] = {FMT_KS_TREEDIR >> 8, FMT_KS_TREEDIR & 0xFF, (uint8_t)(tag >> 8), (uint8_t)tag};
+        uint8_t val[64];
+        base_wcursor kout = {key + 4, key + sizeof key}, vout = {val, val + sizeof val};
+        if (!base_wr_u64be(&kout, graph) || !base_wr_u64be(&kout, index) || !fmt_tree_ref_encode(&ref, &vout))
+            return CN_ERR_INTERNAL;
+        const cn_slice k = {key, sizeof key}, v = {val, (size_t)(vout.p - val)};
+        if (nth + 1 < n_trees)
+            CN_TRY(ckpt_edit_put(ckp, &ckp->lead_edit, SM_MAINTENANCE, account, &ckp->meta.tree, k, v, BT_PUT_UPSERT));
+        else
+            CN_TRY(ckpt_edit_put_owned(ckp, &ckp->lead_edit, account, &ckp->meta.tree, k, v, owner));
+    }
+    return CN_OK;
+}
+
 cn_status ckpt_entry_prepare(struct ckpt *ckp, struct txn *txn, mem_account account)
 {
     uint64_t csn = ckp->next_csn + 1;
     CN_TRY(txn_validate_final(txn, csn));
+    CN_TRY(trees_install(ckp, txn, account));
     const struct fmt_status_row row = {.csn = csn, .nonce = txn_nonce(txn)};
     CN_TRY(ckpt_status_put(ckp, &ckp->lead_edit, account, txn_id(txn), &row));
     ckp->next_csn = csn;

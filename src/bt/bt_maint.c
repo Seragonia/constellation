@@ -22,7 +22,7 @@ static cn_status plan_fix(struct sm *map, const bt_tree *tree, fmt_pref pref, ui
 {
     uint8_t type = page_type_at(tree, level);
     cn_status status = buf_fix(map->pool, map->slot, pref, type, tree->tree_id, BUF_SHARED, out);
-    if (status == CN_OK && !page_valid(buf_data(*out), type, tree->tree_id, level)) {
+    if (status == CN_OK && !frame_valid(*out, type, tree->tree_id, level)) {
         buf_unfix(map->pool, *out, BUF_SHARED);
         *out = nullptr;
         status = CN_ERR_CORRUPT_PAGE;

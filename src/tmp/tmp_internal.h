@@ -14,6 +14,7 @@ enum : uint32_t {
     TMP_HEADER_BYTES = 16,
     TMP_PAYLOAD_BYTES = TMP_EXTENT_BYTES - TMP_HEADER_BYTES,
     TMP_TRUNK_BYTES = FMT_PAGE_SIZE,
+    TMP_GROW_EXTENTS = 64, /* the step the temp file grows by: 4 MiB */
     TMP_TRUNK_IDS = (TMP_TRUNK_BYTES - 24) / 8,
     TMP_RAM_IDS = TMP_TRUNK_IDS + 1,
     TMP_FANOUT = (FMT_PAGE_SIZE - FMT_PAGE_HDR_BYTES) / 8 - 1, /* the last u64 is the stream's id */
@@ -38,6 +39,7 @@ struct tmp_space {
     uint64_t used;
     uint64_t peak;
     uint64_t high_water;
+    uint64_t sized; /* extents the file was grown to ahead of high_water */
     uint64_t disk_head;
     uint64_t disk_seq;
     uint64_t disk_free;

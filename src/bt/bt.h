@@ -58,14 +58,21 @@ struct bt_meta {
     bt_tree tree;
     _Atomic uint64_t seq;
     _Atomic uint64_t freed_rows;
+    _Atomic uint64_t freed_pages; /* pages of the runs freed since open, never lowered */
 };
 
 void bt_tree_init(bt_tree *tree, const struct fmt_tree_ref *ref, uint32_t tree_id, uint16_t keyspace);
+/* ref with the two statistics copied in; under the exclusive freeze gate, or with no writer of the tree. */
+struct fmt_tree_ref bt_tree_ref(const bt_tree *tree);
 /* Host or worker; the meta tree's reference and the root's freed_runs. */
 void bt_meta_init(struct bt_meta *meta, struct sm *map, const struct fmt_tree_ref *ref, uint64_t freed_runs);
 
 /* Starts the cursor afresh, whatever it held: close one that bt_block left holding a leaf first. */
 cn_status bt_seek(bt_cursor *cur, buf_pool *pool, struct sm *map, const bt_tree *tree, cn_slice key, uint8_t mode);
+/* BT_GE or BT_GT on a cursor bt_seek started, to the same result as a bt_seek: when key lies in the leaf the cursor is
+ * on, the root is not visited. same_block: the cursor stayed on the packed block bt_block decoded last, which is still
+ * held and valid. */
+cn_status bt_seek_from(bt_cursor *cur, cn_slice key, uint8_t mode, bool *same_block);
 /* CN_EOF at the end. */
 cn_status bt_next(bt_cursor *cur);
 cn_status bt_prev(bt_cursor *cur);
@@ -126,6 +133,17 @@ cn_status bt_meta_retire_step(struct bt_meta *meta, struct sm *map, struct sm_ed
 cn_status bt_meta_release_step(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t durable_epoch,
                                const uint64_t *view_epochs, uint32_t n_views, uint32_t max_runs,
                                struct sch_wait_desc *wait);
+/* Where a release pass stands between its steps; zeroed before the first. */
+enum : uint32_t { BT_RELEASE_KEY = 18 };
+struct bt_release_pos {
+    uint8_t key[BT_RELEASE_KEY];
+    bool set;   /* the pass goes on at key; unset once a step has looked at the last row the pass may release */
+    bool again; /* at key itself: a large value still being shortened */
+};
+/* bt_meta_release_step from where the pass's last step stopped. */
+cn_status bt_meta_release_from(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t durable_epoch,
+                               const uint64_t *view_epochs, uint32_t n_views, uint32_t max_runs,
+                               struct bt_release_pos *at, struct sch_wait_desc *wait);
 /* An unpublished owner. */
 cn_status bt_meta_reclaim_step(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t owner,
                                uint32_t max_runs, struct sch_wait_desc *wait, bool *done);
@@ -134,6 +152,8 @@ cn_status bt_meta_reclaim_build_step(struct bt_meta *meta, struct sm *map, struc
                                      uint64_t build, uint32_t max_runs, struct sch_wait_desc *wait, bool *done);
 /* The root's freed_runs, read under the exclusive freeze gate. */
 uint64_t bt_meta_freed_rows(const struct bt_meta *meta);
+/* Any thread: the pages of the runs freed since open. */
+uint64_t bt_meta_freed_pages(const struct bt_meta *meta);
 
 /* Bulk build from sorted input into staged runs of owner: pages written once, full, bottom-up. In two slabs of ctx's
  * account; holds at most one pin. */

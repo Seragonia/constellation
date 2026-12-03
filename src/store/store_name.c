@@ -483,6 +483,20 @@ cn_status store_element_labels(struct txn *txn, const struct store_owner *owner,
     return CN_OK;
 }
 
+cn_status store_node_has_label(struct txn *txn, uint64_t graph, uint64_t node, uint64_t label, bool *has)
+{
+    struct store_key key;
+    store_key_ids(&key, FMT_KS_LABEL, (const uint64_t[]){graph, label, node}, 3);
+    uint8_t val[STORE_DVAL_MAX];
+    uint32_t len = 0;
+    bool lob = false, found = false;
+    CN_TRY(store_point_read(txn, FMT_KS_LABEL, graph, 0, store_key_slice(&key), val, &len, &lob, has));
+    if (*has) return CN_OK;
+    struct fmt_node_row row;
+    CN_TRY(store_node_row(txn, graph, node, &found, &row));
+    return found ? CN_OK : CN_ERR_ENTITY_NOT_FOUND;
+}
+
 cn_status store_element_props(struct txn *txn, const struct store_owner *owner,
                               cn_status (*prop)(void *ctx, uint64_t prop, cn_slice value_enc, bool is_lob), void *ctx)
 {
@@ -514,6 +528,27 @@ cn_status store_element_props(struct txn *txn, const struct store_owner *owner,
         CN_TRY(prop(ctx, id, (cn_slice){val, len}, lob));
     }
     return CN_OK;
+}
+
+cn_status store_element_prop(struct txn *txn, const struct store_owner *owner, uint64_t prop, uint8_t *val,
+                             uint32_t *len, bool *is_lob, bool *found)
+{
+    const bool rel = owner->kind == FMT_TAG_RELATIONSHIP;
+    const uint16_t tag = rel ? FMT_KS_EPROP : FMT_KS_NPROP;
+    struct store_key key;
+    store_key_ids(&key, tag, (const uint64_t[]){owner->graph, prop, rel ? owner->rel_id : owner->node}, 3);
+    CN_TRY(store_point_read(txn, tag, owner->graph, 0, store_key_slice(&key), val, len, is_lob, found));
+    if (*found) return CN_OK;
+    // Invariant 2 gives a visible element every value of its set, so a value read proves the element; none does not.
+    bool exists = false;
+    if (rel) {
+        uint64_t set = 0;
+        CN_TRY(store_rel_props(txn, owner, &exists, &set));
+    } else {
+        struct fmt_node_row row = {0};
+        CN_TRY(store_node_row(txn, owner->graph, owner->node, &exists, &row));
+    }
+    return exists ? CN_OK : CN_ERR_ENTITY_NOT_FOUND;
 }
 
 /* graph u64, label u64, key_index u64, kind u8, element u8, flags u8, n_props u8, props u64 x n, spec_len u16, spec. */

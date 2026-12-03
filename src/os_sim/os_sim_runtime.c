@@ -173,6 +173,12 @@ uint64_t os_sim_trace_hash(void)
     return os_sim.trace_hash;
 }
 
+uint64_t os_sim_clock_reads(void)
+{
+    os_sim_enter();
+    return os_sim.clock_reads;
+}
+
 uint64_t os_sim_calls(uint32_t call_class)
 {
     os_sim_enter();
@@ -204,6 +210,7 @@ uint64_t os_now_monotonic_ns(void)
 {
     // A switch point: code that times a latch or a spin then races with the others.
     os_sim_step(OS_SIM_KIND_UNCOUNTED, 0, true);
+    os_sim.clock_reads++;
     return os_sim.clock_ns;
 }
 

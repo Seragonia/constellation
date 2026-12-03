@@ -69,7 +69,7 @@ struct store_merge {
     const bt_tree *base_tree;    /* null or rootless: no base */
     struct fmt_block *block;     /* packed base: the block being read, caller memory */
     struct fmt_block *block_mem; /* the caller's block, for a base that appears after a drain */
-    store_rebase_fn *rebase;     /* set after open on the current view: called when fold_gen moved */
+    store_rebase_fn *rebase;     /* on the current view: finds the base after each read of fold_gen */
     void *rebase_ctx;
     const struct bt_pred *pred;
     store_vis_fn *vis;
@@ -81,6 +81,7 @@ struct store_merge {
     uint16_t tag;
     bool sum;
     bool d_has, d_eof, b_has, b_eof, b_block;
+    bool b_started; /* the base cursor was started on base_tree since the last read of fold_gen */
     bool emitted; /* last holds the last key emitted; else the range start */
     bool out_lob;
     bool b_lob;
@@ -95,14 +96,23 @@ struct store_merge {
 };
 
 /* low must start with the base prefix (tag, graph, index); high empty means the end of that prefix. block is needed for
- * a packed base. */
+ * a packed base. With rebase set, base is ignored: rebase finds it after each read of fold_gen. */
 [[nodiscard]] cn_status store_merge_open(struct store_merge *merge, buf_pool *pool, struct sm *space,
                                          const bt_tree *delta, const bt_tree *base, struct fmt_block *block,
                                          cn_slice low, cn_slice high, bool sum, const struct bt_pred *pred,
-                                         store_vis_fn *vis, void *vis_ctx, const _Atomic uint64_t *fold_gen);
+                                         store_vis_fn *vis, void *vis_ctx, const _Atomic uint64_t *fold_gen,
+                                         store_rebase_fn *rebase, void *rebase_ctx);
+/* Starts again on [low, high) of the same base prefix, to what a close and store_merge_open would give; the base cursor
+ * moves from its place (bt_seek_from) while no fold happened. */
+[[nodiscard]] cn_status store_merge_range(struct store_merge *merge, cn_slice low, cn_slice high);
 /* The next visible key, its value without the delta flag; borrowed until the next call. CN_EOF at the end. */
 [[nodiscard]] cn_status store_merge_next(struct store_merge *merge, cn_slice *key, cn_slice *value, bool *is_lob);
 void store_merge_close(struct store_merge *merge);
+/* The rows from the base row under the cursor to its block's end, when they are the next rows as they stand: in range,
+ * no delta key at or before the last of them, no fold since the last read. n is 0 otherwise. */
+[[nodiscard]] cn_status store_merge_block_rest(struct store_merge *merge, uint32_t *first, uint32_t *n);
+/* Moves past the block's rows up to row, as if store_merge_next had returned each. */
+[[nodiscard]] cn_status store_merge_block_skip(struct store_merge *merge, uint32_t row);
 
 /* Maintenance claims: at most one drain, trim or purge step per base tree at once, in a fixed table. */
 struct store_claim {

@@ -185,6 +185,52 @@ CN_TEST(u_txn_cleanup_owns_installs)
     txn_test_stop(test);
 }
 
+static cn_status many_row(void *, uint64_t nth, uint16_t *tag, uint64_t *graph, uint64_t *index,
+                          struct fmt_tree_ref *ref)
+{
+    *tag = (uint16_t)nth;
+    *graph = nth * 3;
+    *index = nth + 7;
+    *ref = (struct fmt_tree_ref){.n_pages = nth};
+    return CN_OK;
+}
+
+static void publish_many_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    // Past the inline rows and past one slab of them; a second call reuses the slabs; rollback returns them.
+    const uint64_t counts[3] = {3000, 2, 3000};
+    uint64_t start = extents_used(test);
+    struct txn *txn = begin(test, 0);
+    CN_CHECK(txn != nullptr);
+    for (uint32_t round = 0; round < 3; round++) {
+        CN_CHECK(txn_publish_set(txn, 9, counts[round], many_row, nullptr) == CN_OK);
+        uint64_t owner = 0, n_trees = 0;
+        txn_tree_fn *tree = nullptr;
+        void *ctx = nullptr;
+        txn_publish_get(txn, &owner, &n_trees, &tree, &ctx);
+        CN_CHECK(owner == 9 && n_trees == counts[round]);
+        for (uint64_t nth = 0; nth < n_trees; nth++) {
+            uint16_t tag = 0;
+            uint64_t graph = 0, index = 0;
+            struct fmt_tree_ref ref;
+            CN_CHECK(tree(ctx, nth, &tag, &graph, &index, &ref) == CN_OK);
+            CN_CHECK(tag == (uint16_t)nth && graph == nth * 3 && index == nth + 7 && ref.n_pages == nth);
+        }
+        CN_CHECK((extents_used(test) > start) == (counts[round] > TXN_PUBLISH_INLINE));
+    }
+    txn_rollback(txn);
+    CN_CHECK(extents_used(test) == start);
+}
+
+CN_TEST(u_txn_publish_many)
+{
+    struct txn_test *test = &redo_test;
+    CN_CHECK(txn_test_start(test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, publish_many_body, test));
+    txn_test_stop(test);
+}
+
 /* A serializable reader of nodes 1 to 5 against a writer of node 3, before its prepare and between prepare and its
  * csn; a write outside the range and a snapshot reader pass. */
 static void serializable_body(void *arg, uint32_t, int *failed)
@@ -311,7 +357,8 @@ static void gates_body(void *arg, uint32_t, int *failed)
     struct txn *after_cat = begin(test, TXN_READ_ONLY);
     CN_CHECK(after_cat != nullptr && txn_catalog_version(after_cat) == sys->rw->csn);
     txn_rollback(after_cat);
-    CN_CHECK(memcmp(&delta, &mgr->delta.ref, sizeof delta) == 0);
+    const struct fmt_tree_ref later = txn_delta_ref(mgr);
+    CN_CHECK(memcmp(&delta, &later, sizeof delta) == 0);
     txn_system_end(sys);
     CN_CHECK(txn_system_begin(mgr, &sys) == CN_OK);
     txn_system_end(sys);

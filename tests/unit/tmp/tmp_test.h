@@ -14,6 +14,7 @@ struct tmp_test {
     os_file *file;
     struct tmp_space *space;
     mem_account account;
+    uint32_t scratch_slabs; /* the workers' scratch, in the scheduler's own account */
     struct base_error error;
     struct run_ctx ctx;
 };
@@ -24,6 +25,9 @@ static inline cn_status tmp_test_start(struct tmp_test *test, uint32_t n_workers
     *test = (struct tmp_test){0};
     setvbuf(stdout, nullptr, _IONBF, 0); // a failed check's line survives the trap of a slab it left held
     CN_TRY(buf_test_start(&test->base, n_workers, 64ull << 20));
+    struct mem_stats started;
+    mem_stats_read(test->base.runtime, &started);
+    test->scratch_slabs = started.used_slabs[MEM_ACC_FIRST_DYNAMIC];
     CN_TRY(mem_account_open(test->base.runtime, TMP_TEST_SLABS, TMP_TEST_SLABS, &test->account));
 #ifdef BUF_TEST_SIM
     snprintf(test->path, MAX_PATH, "C:\\tmp.tmp");
@@ -82,7 +86,7 @@ static inline uint32_t tmp_test_slabs(const struct tmp_test *test)
 {
     struct mem_stats stats;
     mem_stats_read(test->base.runtime, &stats);
-    return stats.used_slabs[MEM_ACC_FIRST_DYNAMIC];
+    return stats.used_slabs[MEM_ACC_FIRST_DYNAMIC] - test->scratch_slabs;
 }
 
 /* splitmix64 */

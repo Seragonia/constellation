@@ -231,10 +231,12 @@ cn_status txn_install(struct txn *txn, struct sm_edit *edit, bt_cursor *miss, cn
     bt_tree *delta = &txn->mgr->delta;
     uint8_t full[FMT_KEY_MAX + FMT_VERSION_SUFFIX_BYTES];
     memcpy(full, key.ptr, key.len);
-    txn_suffix(full + key.len, part->id, txn->stmt);
+    // A sum keeps one running entry per transaction, under statement 0 as replay writes it, so a read of the counter
+    // walks one entry per transaction, not one per statement.
+    const bool sum = (bt_flags & BT_PUT_ADD) != 0;
+    txn_suffix(full + key.len, part->id, sum ? 0 : txn->stmt);
     cn_slice versioned = {full, key.len + FMT_VERSION_SUFFIX_BYTES};
-    if ((bt_flags & BT_PUT_ADD) != 0)
-        return bt_put(env->pool, env->sm, edit, delta, versioned, value, bt_flags, nullptr);
+    if (sum) return bt_put(env->pool, env->sm, edit, delta, versioned, value, bt_flags, nullptr);
     cn_status status = bt_group_first(miss, env->pool, env->sm, delta, key);
     for (; status == CN_OK; status = bt_group_next(miss, key)) {
         cn_slice entry_key, entry_val;

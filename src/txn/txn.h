@@ -163,8 +163,10 @@ void txn_committing(struct txn *txn, uint64_t csn);
  * COMMITTING transaction without publishing it. Its KS_STATUS row stays, so a reader in this open may still see it
  * committed; recovery decides the outcome from the log. */
 void txn_abandon(struct txn *txn);
-/* What a checkpoint commit installs besides the versions: n_trees KS_TREEDIR rows, read through tree, and the staging
- * owner it publishes in the catalog install's edit. ctx is borrowed until the commit returns. */
+/* What a checkpoint commit installs besides the versions: n_trees KS_TREEDIR rows, read through tree within the call
+ * and kept by the transaction, and the staging owner it publishes in the catalog install's edit. Any number of
+ * rows: past a few they go to a temp stream, whose errors are returned as a callback error is; a failed call leaves
+ * no row. */
 typedef cn_status txn_tree_fn(void *ctx, uint64_t nth, uint16_t *tag, uint64_t *graph, uint64_t *index,
                               struct fmt_tree_ref *ref);
 [[nodiscard]] cn_status txn_publish_set(struct txn *txn, uint64_t owner, uint64_t n_trees, txn_tree_fn *tree,
@@ -181,9 +183,11 @@ void txn_end(struct txn *txn);
 
 const struct txn_env *txn_env(const struct txn *txn);
 uint64_t txn_id(const struct txn *txn);       /* T_R; 0 before the first writing statement */
+bool txn_can_write(const struct txn *txn);    /* a read-write transaction, which has its write part */
 uint32_t txn_stmt(const struct txn *txn);     /* q_R */
 uint64_t txn_snapshot(const struct txn *txn); /* S */
 uint64_t txn_catalog_version(const struct txn *txn);
+bool txn_catalog_changed(const struct txn *txn); /* it wrote KS_CATALOG: its own catalog is no published version */
 uint64_t txn_nonce(const struct txn *txn);
 /* 04-format.md's txn_log_bytes: TXN_BEGIN and TXN_COMMIT included; 0 for read-only. */
 uint64_t txn_log_bytes(const struct txn *txn);
@@ -269,6 +273,8 @@ uint32_t txn_view_epochs(struct txn_mgr *mgr, uint64_t *out, uint32_t max);
 /* C3, under the exclusive freeze gate. */
 void txn_ckpt_capture(struct txn_mgr *mgr, uint64_t *txn_id_bound, uint64_t *oldest_active_txn);
 struct fmt_tree_ref txn_delta_ref(struct txn_mgr *mgr);
+/* The live delta's pages now; any thread. */
+uint64_t txn_delta_pages(struct txn_mgr *mgr);
 /* Active or committing in this open: the outcome of a transaction no reader can see yet. */
 bool txn_id_live(struct txn_mgr *mgr, uint64_t id, uint64_t nonce);
 
@@ -281,6 +287,10 @@ void txn_index_gate_remove(struct txn_mgr *mgr, uint64_t index_id);
 [[nodiscard]] cn_status txn_index_gate_drained(struct txn_mgr *mgr, uint64_t gate_reg, struct sch_wait_desc *wait);
 /* CN_OK, or CN_WAIT with w armed while the gate stands. */
 [[nodiscard]] cn_status txn_index_gate_check(struct txn *txn, uint64_t index_id, struct sch_wait_desc *wait);
+/* A schema build's autocommit transaction, after it wrote its graph's catalog entry and before it reads: CN_OK once
+ * every other read-write transaction registered before *mark (0: take the next registration value) has ended, with
+ * the snapshot and catalog version moved to the latest publication; CN_WAIT with wait armed while one is active. */
+[[nodiscard]] cn_status txn_build_settle(struct txn *txn, uint64_t *mark, struct sch_wait_desc *wait);
 
 /* The system transaction (interning): the reserved table entry and the MEM_ACC_RES_SYSTXN account; one at a time,
  * never waits. CN_ERR_BUSY while one is open. store commits it through env->commit, then calls txn_system_end. */

@@ -212,6 +212,13 @@ cn_status tmp_extent_take(struct tmp_space *space, struct base_error *error, uin
         // With no free extent, used equals high_water, so the file stays within the limit.
         if (space->disk_head == TMP_NONE) {
             *out = space->high_water++;
+            // A write past the end of the file makes the OS grow it within that write, which waits for the file
+            // system's own log: the file grows ahead in steps instead. A failed step leaves the write to grow it.
+            if (*out >= space->sized) {
+                const uint64_t room = space->limit - *out;
+                const uint64_t sized = *out + (room < TMP_GROW_EXTENTS ? room : TMP_GROW_EXTENTS);
+                if (os_file_resize(space->file, sized * TMP_EXTENT_BYTES) == CN_OK) space->sized = sized;
+            }
             break;
         }
         if (state == TMP_TRUNK_BUSY)

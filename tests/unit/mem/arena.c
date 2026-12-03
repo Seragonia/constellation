@@ -8,7 +8,7 @@
 static const struct {
     uint32_t n_workers, library_slabs, cli_slabs;
     uint64_t cli_limit;
-} mem_test_minimums[] = {{1, 74, 78, 10616832}, {8, 93, 97, 13697024}, {64, 251, 255, 38731776}};
+} mem_test_minimums[] = {{1, 74, 78, 10616832}, {8, 95, 99, 13828096}, {64, 267, 271, 39780352}};
 
 /* Fixed tables that grow with the arena, like the caches. */
 static uint64_t mem_test_growing_bytes(uint32_t arena_slabs, uint32_t n_workers, uint32_t, void *ctx)
@@ -29,7 +29,7 @@ static uint64_t mem_test_unbounded_bytes(uint32_t arena_slabs, uint32_t n_worker
 static uint32_t mem_test_min_slabs(const struct mem_terms *terms, uint32_t n_workers)
 {
     uint64_t floors =
-        8 + (96 + 12ull * n_workers + 15) / 16 + 2ull * n_workers + 19 + 4ull * 3 + 8 + 3 + terms->cli_slabs;
+        8 + (96 + 16ull * n_workers + 15) / 16 + 2ull * n_workers + 19 + 4ull * 3 + 8 + 3 + terms->cli_slabs;
     for (uint32_t slabs = 1; slabs < 100000; slabs++) {
         uint64_t tables = terms->fixed_bytes(slabs, n_workers, 4, terms->ctx) + 80ull * 32;
         uint64_t needed = (tables + 65535) / 65536 + ((uint64_t)slabs * 1159 + 65535) / 65536 + floors;
@@ -204,6 +204,11 @@ CN_TEST(u_mem_slab)
     mem_runtime_deinit(runtime);
 }
 
+static cn_status mem_test_commit_refused(void *, uint64_t)
+{
+    return CN_ERR_OS_COMMIT;
+}
+
 CN_TEST(u_mem_process_scope)
 {
     uint64_t private_bytes = 0, peak_bytes = 0;
@@ -212,8 +217,21 @@ CN_TEST(u_mem_process_scope)
     uint64_t limit = private_bytes + 262144 + 128ull * MEM_SLAB_BYTES;
     mem_runtime *runtime = nullptr;
     struct base_error err;
+    // By default only the header is committed, and a slab the cap refuses is the memory limit.
     CN_CHECK(mem_runtime_init(limit, 1, MEM_SCOPE_PROCESS, &mem_test_terms, &runtime, &err) == CN_OK);
     struct mem_stats stats;
+    mem_slab refused;
+    mem_stats_read(runtime, &stats);
+    CN_CHECK(stats.scope == MEM_SCOPE_PROCESS &&
+             stats.arena_committed == (uint64_t)runtime->header_slabs * MEM_SLAB_BYTES);
+    runtime->commit = mem_test_commit_refused;
+    CN_CHECK(mem_slab_get(runtime, MEM_ACC_CACHE, &refused) == CN_ERR_MEMORY_LIMIT);
+    mem_stats_read(runtime, &stats);
+    CN_CHECK(stats.commit_failures == 1 && mem_test_invariants(runtime));
+    mem_runtime_deinit(runtime);
+    struct mem_terms committed = mem_test_terms;
+    committed.commit_all = true;
+    CN_CHECK(mem_runtime_init(limit, 1, MEM_SCOPE_PROCESS, &committed, &runtime, &err) == CN_OK);
     mem_stats_read(runtime, &stats);
     CN_CHECK(stats.scope == MEM_SCOPE_PROCESS && stats.arena_committed == stats.arena_bytes);
     CN_CHECK(stats.arena_bytes <= limit - private_bytes - 262144);
