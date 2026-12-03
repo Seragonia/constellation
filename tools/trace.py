@@ -154,6 +154,7 @@ MODULE_OF = {m: m for m in MODULES.split()} | {
     "recovery": "ckpt",
     "model": "store",
     "op": "exec",
+    "fn": "exec",
     "path": "exec",
     "job": "alg",
     "sparql": "lang",
