@@ -104,7 +104,8 @@ static cn_status pages_ensure(struct bt_builder *bld, uint32_t need)
     }
     uint64_t first = 0;
     memset(edit, 0, sizeof *edit);
-    CN_TRY(bt_meta_stage_run(bld->meta, bld->sm, edit, bld->owner, bld->build, RUN_PAGES, &bld->wait, &first));
+    CN_TRY(bt_meta_stage_run(bld->meta, bld->sm, edit, bld->owner, bld->build, RUN_PAGES, (enum sm_class)bld->cls,
+                             &bld->wait, &first));
     bld->run_first = first;
     bld->run_pages = RUN_PAGES;
     bld->run_used = 0;

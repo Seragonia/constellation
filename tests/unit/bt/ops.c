@@ -817,6 +817,72 @@ CN_TEST(u_bt_cursor_release_reuse)
     bt_test_stop(test);
 }
 
+/* A forward walk: each leaf's reference, the separator that starts the next leaf, and whether the next leaf has
+ * another level-1 parent. */
+static void span_body(void *arg, uint32_t, int *failed)
+{
+    struct bt_test *test = arg;
+    static bt_cursor cur;
+    static uint8_t kbuf[KEY_BYTES], vbuf[16], upper_copy[KEY_BYTES];
+    bt_tree tree;
+    const struct fmt_tree_ref empty = {.leaf_kind = FMT_PAGE_LEAF_SLOTTED};
+    bt_tree_init(&tree, &empty, TREE_ID + 7, 0);
+    const uint64_t n = 3000;
+    for (uint64_t id = 0; id < n; id++)
+        CN_CHECK(bt_test_put(test, &tree, bt_test_key(kbuf, id, 300, 0), bt_test_val(vbuf, id, 0, 16), BT_PUT_UPSERT) ==
+                 CN_OK);
+    CN_CHECK(tree.ref.height >= 3);
+    fmt_pref leaf = {0}, path[FMT_TREE_HEIGHT_MAX], parent = {0};
+    cn_slice upper = {0};
+    bool last = false, have = false;
+    uint64_t leaves = 0, lasts = 0;
+    CN_CHECK(bt_seek(&cur, bt_test_pool(test), test->s.sm, &tree, (cn_slice){kbuf, 0}, BT_GE) == CN_OK);
+    for (uint64_t id = 0; id < n; id++) {
+        cn_slice key = bt_test_key(kbuf, id, 300, 0);
+        uint32_t depth = path_of(test, &tree, key, path);
+        CN_CHECK(depth == tree.ref.height);
+        if (!have || !bt_test_pref_eq(path[depth - 1], leaf)) {
+            // A new leaf: the previous one's upper bound is at or below its first key, and its parent changed if it was
+            // the last child.
+            CN_CHECK(!have || (upper.len > 0 && memcmp(upper_copy, key.ptr, upper.len) <= 0));
+            CN_CHECK(!have || last == !bt_test_pref_eq(path[depth - 2], parent));
+            CN_CHECK(bt_cursor_leaf_span(&cur, &leaf, &upper, &last) == CN_OK);
+            CN_CHECK(bt_test_pref_eq(leaf, path[depth - 1]) && leaf.page_id == bt_cursor_leaf(&cur));
+            memcpy(upper_copy, upper.ptr, upper.len);
+            parent = path[depth - 2];
+            have = true;
+            leaves++;
+            lasts += last;
+        }
+        // Every key of the leaf lies below its upper bound.
+        CN_CHECK(upper.len == 0 || memcmp(key.ptr, upper_copy, upper.len < key.len ? upper.len : key.len) < 0 ||
+                 (memcmp(key.ptr, upper_copy, upper.len < key.len ? upper.len : key.len) == 0 && key.len < upper.len));
+        CN_CHECK(bt_next(&cur) == (id + 1 < n ? CN_OK : CN_EOF));
+    }
+    CN_CHECK(upper.len == 0 && last && leaves > 10 && lasts > 2 && lasts < leaves);
+    CN_CHECK(bt_cursor_leaf_span(&cur, &leaf, &upper, &last) == CN_ERR_ARGUMENT);
+    CN_CHECK(bt_seek(&cur, bt_test_pool(test), test->s.sm, &tree, bt_test_key(kbuf, 5, 300, 0), BT_LT) == CN_OK);
+    CN_CHECK(bt_cursor_leaf_span(&cur, &leaf, &upper, &last) == CN_ERR_ARGUMENT);
+    // A root leaf has no parent: it counts as the last child, with no bound.
+    bt_tree_init(&tree, &empty, TREE_ID + 8, 0);
+    for (uint64_t id = 0; id < 3; id++)
+        CN_CHECK(bt_test_put(test, &tree, bt_test_key(kbuf, id, 300, 0), bt_test_val(vbuf, id, 0, 16), BT_PUT_UPSERT) ==
+                 CN_OK);
+    CN_CHECK(tree.ref.height == 1);
+    CN_CHECK(bt_seek(&cur, bt_test_pool(test), test->s.sm, &tree, (cn_slice){kbuf, 0}, BT_GE) == CN_OK);
+    CN_CHECK(bt_cursor_leaf_span(&cur, &leaf, &upper, &last) == CN_OK && last && upper.len == 0 &&
+             bt_test_pref_eq(leaf, tree.ref.root));
+    bt_cursor_close(&cur);
+}
+
+CN_TEST(u_bt_cursor_leaf_span)
+{
+    struct bt_test *test = &ops_test;
+    CN_CHECK(bt_test_start(test, 1, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test->s.base, 1, span_body, test));
+    bt_test_stop(test);
+}
+
 /* Ids, generations and row counts past 2^32; page ids past 2^32 need a sparse file (the sim tests). */
 static void ids_body(void *arg, uint32_t, int *failed)
 {

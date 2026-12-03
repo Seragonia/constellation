@@ -52,8 +52,8 @@ static cn_status page_take(struct lob_writer *writer, bool index, uint64_t *page
         uint64_t first = 0;
         if (writer->target.meta != nullptr) {
             memset(slab_edit(writer), 0, sizeof(struct sm_edit));
-            CN_TRY(bt_meta_stage_run(writer->target.meta, writer->target.sm, slab_edit(writer), writer->target.owner, 0,
-                                     RUN_PAGES, &writer->wait, &first));
+            CN_TRY(bt_meta_stage_run(writer->target.meta, writer->target.sm, slab_edit(writer), writer->target.owner,
+                                     writer->build, RUN_PAGES, (enum sm_class)writer->cls, &writer->wait, &first));
             writer->run_pages[row] = RUN_PAGES;
         } else {
             CN_TRY(tmp_pages_alloc((struct run_ctx *)writer->target.ctx, TMP_EXTENT_PAGES, &first));
@@ -168,8 +168,8 @@ cn_status lob_write_end(struct lob_writer *writer, lob_loc *out)
     }
     if (writer->target.meta != nullptr && writer->run_used[0] < writer->run_pages[0]) {
         memset(slab_edit(writer), 0, sizeof(struct sm_edit));
-        CN_TRY(bt_meta_stage_trim(writer->target.meta, writer->target.sm, slab_edit(writer), writer->target.owner, 0,
-                                  writer->run_first[0], writer->run_used[0], &writer->wait));
+        CN_TRY(bt_meta_stage_trim(writer->target.meta, writer->target.sm, slab_edit(writer), writer->target.owner,
+                                  writer->build, writer->run_first[0], writer->run_used[0], &writer->wait));
         writer->run_pages[0] = writer->run_used[0];
     }
     const uint8_t *top = slab_index(writer, level);

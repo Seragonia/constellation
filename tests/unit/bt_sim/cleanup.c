@@ -3,7 +3,16 @@
 #include "bt_test.h"
 #include "os_sim.h"
 
-enum : uint32_t { SWEEP_TREE = 96, SWEEP_KEYS = 60, SWEEP_LOB = 300000, SWEEP_SLABS_MAX = 64 };
+enum : uint32_t {
+    SWEEP_TREE = 96,
+    SWEEP_KEYS = 60,
+    SWEEP_LOB = 300000,
+    SWEEP_SLABS_MAX = 64,
+    SWEEP_FRAMES_MAX = 1024,
+    SWEEP_LEFT_MAX = 64,
+    SWEEP_WAIT = 1u << 22,
+    SWEEP_HOLD = 4096
+};
 
 enum sweep_case : uint8_t {
     CASE_UNRESERVE,
@@ -19,7 +28,10 @@ enum sweep_case : uint8_t {
     CASES,
 };
 
-enum sweep_fault : uint8_t { FAULT_NONE, FAULT_READ, FAULT_WRITE, FAULT_SLAB };
+enum sweep_fault : uint8_t { FAULT_NONE, FAULT_READ, FAULT_WRITE, FAULT_SLAB, FAULT_FRAME };
+
+/* A frame run's two tasks: the runner asks for the fill, operates, then waits for the frames to come back. */
+enum sweep_phase : uint32_t { PHASE_FILL = 1, PHASE_RUN, PHASE_DONE, PHASE_FREE };
 
 struct sweep_counts {
     uint64_t held; /* allocated pages less those of KS_FREED rows and of the trees */
@@ -35,11 +47,13 @@ struct sweep {
     uint64_t owner;
     enum sweep_case kind;
     enum sweep_fault fault;
-    uint64_t nth;      /* the faulted call of its class, or for slabs one more than the free slabs left */
+    uint64_t nth;      /* the faulted call of its class, or for slabs and frames one more than the free ones left */
     uint64_t calls[2]; /* reads and writes from the window's start to the cleanup */
     struct sweep_counts end;
     cn_status status;
+    _Atomic uint32_t phase;
     bool refused, halted, open;
+    bool stalled; /* the holder gave its frames back before the operation ended */
 };
 
 static struct sweep sweep;
@@ -119,7 +133,8 @@ static cn_status stage_runs(struct sweep *run, uint32_t n)
     for (uint32_t i = 0; i < n; i++) {
         uint64_t first = 0;
         memset(&test->s.edit, 0, sizeof test->s.edit);
-        CN_TRY(bt_meta_stage_run(&test->meta, test->s.sm, &test->s.edit, run->owner, 0, 16, &test->wait, &first));
+        CN_TRY(bt_meta_stage_run(&test->meta, test->s.sm, &test->s.edit, run->owner, 0, 16, SM_ORDINARY, &test->wait,
+                                 &first));
     }
     return CN_OK;
 }
@@ -303,9 +318,46 @@ static bool completed(const struct sweep *run)
     return run->kind >= CASE_RELEASE || (run->kind == CASE_UNRESERVE && run->status == CN_OK);
 }
 
-static void sweep_body(void *arg, uint32_t, int *failed)
+static bool phase_wait(struct sweep *run, enum sweep_phase phase, uint32_t spins)
+{
+    for (uint32_t i = 0; i < spins; i++) {
+        if (atomic_load_explicit(&run->phase, memory_order_acquire) >= phase) return true;
+        (void)os_now_monotonic_ns(); // a switch point, so that the other task runs
+    }
+    return false;
+}
+
+/* The second task of a frame run: every frame the cache can have, but nth - 1, taken out of use while the runner
+ * operates. A refusal under latches makes bt and sm clean and restart until a frame comes, so after SWEEP_HOLD
+ * switch points the frames come back anyway. */
+static void frames_hold(struct sweep *run, int *failed)
+{
+    static buf_frame *frames[SWEEP_FRAMES_MAX];
+    buf_pool *pool = bt_test_pool(&run->test);
+    mem_runtime *runtime = run->test.s.base.runtime;
+    CN_CHECK(phase_wait(run, PHASE_FILL, SWEEP_WAIT));
+    // A grant of every free slab keeps the cache from growing past what it holds.
+    mem_account ballast = 0;
+    if (mem_account_open(runtime, 1, UINT32_MAX, &ballast) != CN_OK) ballast = 0;
+    uint32_t n = 0;
+    while (n < SWEEP_FRAMES_MAX && buf_frame_take(pool, false, BUF_LIST_CACHE, &frames[n]) == CN_OK) n++;
+    bool full = n < SWEEP_FRAMES_MAX;
+    for (uint64_t i = 1; i < run->nth && n > 0; i++) buf_frame_free(pool, frames[--n]);
+    atomic_store_explicit(&run->phase, PHASE_RUN, memory_order_release);
+    run->stalled = !phase_wait(run, PHASE_DONE, SWEEP_HOLD);
+    while (n > 0) buf_frame_free(pool, frames[--n]);
+    if (ballast != 0) mem_account_close(runtime, ballast);
+    atomic_store_explicit(&run->phase, PHASE_FREE, memory_order_release);
+    CN_CHECK(full);
+}
+
+static void sweep_body(void *arg, uint32_t index, int *failed)
 {
     struct sweep *run = arg;
+    if (index == 1) {
+        frames_hold(run, failed);
+        return;
+    }
     struct bt_test *test = &run->test;
     static mem_slab held[SWEEP_SLABS_MAX];
     const struct fmt_tree_ref empty = {.leaf_kind = FMT_PAGE_LEAF_SLOTTED};
@@ -325,10 +377,21 @@ static void sweep_body(void *arg, uint32_t, int *failed)
     for (uint64_t i = 1; i < run->nth && n_held > 0; i++)
         mem_slab_put(test->s.base.runtime, test->account, held[--n_held]);
     settle(test);
+    if (run->fault == FAULT_FRAME) {
+        atomic_store_explicit(&run->phase, PHASE_FILL, memory_order_release);
+        CN_CHECK(phase_wait(run, PHASE_RUN, SWEEP_WAIT));
+    }
     run->status = op(run);
+    if (run->fault == FAULT_FRAME) {
+        // The holder may have given the frames back already and moved on to PHASE_FREE.
+        uint32_t running = PHASE_RUN;
+        (void)atomic_compare_exchange_strong(&run->phase, &running, PHASE_DONE);
+        CN_CHECK(phase_wait(run, PHASE_FREE, SWEEP_WAIT));
+    }
     run->calls[0] = os_sim_calls(OS_SIM_CALL_READ) - reads;
     run->calls[1] = os_sim_calls(OS_SIM_CALL_WRITE) - writes;
-    run->refused = run->status == CN_ERR_NO_GRANT;
+    run->refused =
+        run->fault == FAULT_FRAME ? run->status == CN_ERR_NO_FRAME || run->stalled : run->status == CN_ERR_NO_GRANT;
     while (n_held > 0) mem_slab_put(test->s.base.runtime, test->account, held[--n_held]);
     cleanup(run, run->status);
     run->end = counts(run);
@@ -352,14 +415,18 @@ static bool sweep_run(enum sweep_case kind, enum sweep_fault fault, uint64_t nth
     sweep.kind = kind;
     sweep.fault = fault;
     sweep.nth = nth;
+    sweep.stalled = false;
+    atomic_store(&sweep.phase, 0);
+    uint32_t tasks = fault == FAULT_FRAME ? 2 : 1;
     os_sim_reset(1);
-    bool ok = bt_test_start(test, 1, 0) == CN_OK && buf_test_run(&test->s.base, 1, sweep_body, &sweep);
+    bool ok = bt_test_start(test, tasks, 0) == CN_OK && buf_test_run(&test->s.base, tasks, sweep_body, &sweep);
     bt_test_stop(test);
     if (!ok) printf("  case %d fault %d call %llu: %d\n", kind, fault, (unsigned long long)nth, sweep.status);
     return ok;
 }
 
-/* Each fallible call of the window in turn, then fewer and fewer free slabs until the operation takes all it needs. */
+/* Each fallible call of the window in turn, then fewer and fewer free slabs, then frames, until the operation takes
+ * all it needs. */
 // cppcheck-suppress constParameterPointer ; CN_CHECK writes it
 static void sweep_calls(enum sweep_case kind, int *failed)
 {
@@ -370,12 +437,15 @@ static void sweep_calls(enum sweep_case kind, int *failed)
             CN_CHECK(sweep_run(kind, cls == 0 ? FAULT_READ : FAULT_WRITE, nth));
             if (completed(&sweep) && kind != CASE_CLOSE && !sweep.halted) CN_CHECK(sweep.end.held == held);
         }
-    bool refused = true;
-    for (uint64_t nth = 1; refused && nth <= 8; nth++) {
-        CN_CHECK(sweep_run(kind, FAULT_SLAB, nth));
-        refused = sweep.refused;
+    for (enum sweep_fault fault = FAULT_SLAB; fault <= FAULT_FRAME; fault++) {
+        bool refused = true;
+        for (uint64_t nth = 1; refused && nth <= SWEEP_LEFT_MAX; nth++) {
+            CN_CHECK(sweep_run(kind, fault, nth));
+            CN_CHECK(nth > 1 || fault == FAULT_SLAB || sweep.refused);
+            refused = sweep.refused;
+        }
+        CN_CHECK(!refused);
     }
-    CN_CHECK(!refused);
 }
 
 CN_TEST(f_tree_cleanup_sweep)

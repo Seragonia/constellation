@@ -106,10 +106,10 @@ static cn_status edit_close(struct bt_meta *meta, struct sm *map, struct sm_edit
 }
 
 cn_status bt_meta_stage_run(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t owner, uint64_t build,
-                            uint32_t n_pages, struct sch_wait_desc *wait, uint64_t *first_page)
+                            uint32_t n_pages, enum sm_class cls, struct sch_wait_desc *wait, uint64_t *first_page)
 {
     *first_page = 0;
-    CN_TRY(edit_open(map, edit, step_pages(meta, map, 1), SM_ORDINARY, wait));
+    CN_TRY(edit_open(map, edit, step_pages(meta, map, 1), cls, wait));
     uint64_t first = 0;
     cn_status status = sm_claim_run(map, edit, n_pages, &first);
     if (status == CN_OK) {

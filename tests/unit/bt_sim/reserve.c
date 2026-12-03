@@ -23,6 +23,7 @@ enum : uint32_t {
     ROUNDS_MAX = 200,
     QUIET = 3,
     OWNERS_MAX = 64,
+    STAGE_PAGES = 4096,
 };
 
 enum kind : uint32_t { K_INSERT, K_DELETE, K_TRIM, K_LOB, K_SPLICE, KINDS };
@@ -249,12 +250,14 @@ static cn_status op_trim(void)
     return status;
 }
 
-static cn_status lob_stage(uint64_t owner, uint64_t seed, uint32_t len, uint8_t *val, uint32_t *val_len)
+static cn_status lob_stage(uint64_t owner, uint64_t seed, uint32_t len, enum sm_class cls, uint8_t *val,
+                           uint32_t *val_len)
 {
     static struct lob_writer writer;
     static uint8_t chunk[20000];
     const struct lob_target target = {&state.t.ctx, &state.t.meta, state.t.s.sm, owner, state.t.s.file.slot};
     cn_status status = lob_write_begin(&writer, &target, FMT_TAG_STRING);
+    writer.cls = cls;
     for (uint32_t off = 0; status == CN_OK && off < len;) {
         uint32_t n = len - off < sizeof chunk ? len - off : (uint32_t)sizeof chunk;
         memset(chunk, (int)(seed + off), n);
@@ -276,7 +279,7 @@ static cn_status lob_stage(uint64_t owner, uint64_t seed, uint32_t len, uint8_t 
 static cn_status lob_next(void)
 {
     uint64_t owner = bt_test_owner(&state.t);
-    cn_status status = lob_stage(owner, owner, LOB_BYTES, state.lob_val, &state.lob_len);
+    cn_status status = lob_stage(owner, owner, LOB_BYTES, SM_ORDINARY, state.lob_val, &state.lob_len);
     if (status == CN_OK) state.lob_owner = owner;
     if (status != CN_OK) owner_settle(owner, false);
     return status;
@@ -411,13 +414,13 @@ static void setup_body(void *, uint32_t, int *failed)
     uint8_t val[32];
     uint32_t val_len = 0;
     uint64_t owner = bt_test_owner(test);
-    CN_CHECK(lob_stage(owner, 0, LOB_BYTES, val, &val_len) == CN_OK);
+    CN_CHECK(lob_stage(owner, 0, LOB_BYTES, SM_ORDINARY, val, &val_len) == CN_OK);
     CN_CHECK(bt_test_put(test, &state.main, bt_test_key(kbuf, 1, 0, 0), (cn_slice){val, val_len}, BT_PUT_LOB) == CN_OK);
     CN_CHECK(bt_test_publish_owner(test, owner) == CN_OK);
     bt_tree_init(&state.trim, &empty, TRIM_ID, 0);
     owner = bt_test_owner(test);
     for (uint64_t id = 0; id < TRIM_LOBS; id++) {
-        CN_CHECK(lob_stage(owner, id, FMT_INLINE_VALUE_MAX, val, &val_len) == CN_OK);
+        CN_CHECK(lob_stage(owner, id, FMT_INLINE_VALUE_MAX, SM_ORDINARY, val, &val_len) == CN_OK);
         CN_CHECK(bt_test_put(test, &state.trim, bt_test_key(kbuf, id, 200, 0), (cn_slice){val, val_len}, BT_PUT_LOB) ==
                  CN_OK);
     }
@@ -535,4 +538,52 @@ CN_TEST(f_sm_edit_reserve_whole)
     if (*failed) return;
     // The same setup, which os_sim repeats page for page, then a file limit ROOM pages above it.
     reserve_run((state.setup_pages + ROOM) * FMT_PAGE_SIZE, failed);
+}
+
+/* Drain, trim and purge stage as maintenance: once ordinary writes have every page above the maintenance reserve,
+ * an ordinary run is refused while a maintenance run, a build and a large value still stage. */
+static void stage_body(void *, uint32_t, int *failed)
+{
+    struct bt_test *test = &state.t;
+    struct sm *map = test->s.sm;
+    static struct bt_builder bld;
+    static uint8_t kbuf[KEY_BYTES], vbuf[200];
+    CN_CHECK(junk_fill(JUNK_MAX) == CN_ERR_DISK_FULL);
+    while (junk_fill(1) == CN_OK) {
+    }
+    CN_CHECK(state.n_junk < JUNK_MAX && sm_file_pages(map) <= STAGE_PAGES);
+    uint64_t owner = bt_test_owner(test), first = 0;
+    struct sm_edit *edit = &test->s.edit;
+    CN_CHECK(bt_meta_stage_run(&test->meta, map, edit, owner, 0, 64, SM_ORDINARY, &test->wait, &first) ==
+             CN_ERR_DISK_FULL);
+    CN_CHECK(bt_meta_stage_run(&test->meta, map, edit, owner, 0, 64, SM_MAINTENANCE, &test->wait, &first) == CN_OK &&
+             first != 0);
+    CN_CHECK(bt_build_begin(&bld, &test->ctx, &test->meta, map, owner, 0, FMT_PAGE_LEAF_SLOTTED, 0, 0, BASE_ID,
+                            false) == CN_OK);
+    bld.cls = SM_MAINTENANCE;
+    for (uint64_t id = 0; id < 200; id++)
+        CN_CHECK(bt_build_add(&bld, bt_test_key(kbuf, id, 0, 0), bt_test_val(vbuf, id, 0, sizeof vbuf), false) ==
+                 CN_OK);
+    CN_CHECK(bt_build_end(&bld, &state.base) == CN_OK && state.base.ref.n_entries == 200);
+    uint8_t val[32];
+    uint32_t val_len = 0;
+    CN_CHECK(lob_stage(owner, 0, LOB_BYTES, SM_MAINTENANCE, val, &val_len) == CN_OK);
+    // The drain publishes in a maintenance edit of its own.
+    memset(edit, 0, sizeof *edit);
+    CN_CHECK(sch_edit_begin(test->s.base.sch, &test->s.gate, &test->wait) == CN_OK);
+    CN_CHECK(sm_reserve_pages(map, edit, 2 * bt_op_pages(&test->meta.tree, map), SM_MAINTENANCE) == CN_OK);
+    CN_CHECK(bt_test_end(test, edit, bt_meta_publish(&test->meta, map, edit, owner)) == CN_OK);
+    for (bool done = false; !done;)
+        CN_CHECK(bt_meta_retire_step(&test->meta, map, edit, owner, 16, &test->wait, &done) == CN_OK);
+    CN_CHECK(not_halted());
+}
+
+CN_TEST(u_bt_stage_maintenance)
+{
+    struct bt_test *test = &state.t;
+    memset(&state, 0, sizeof state);
+    CN_CHECK(reserve_start((uint64_t)STAGE_PAGES * FMT_PAGE_SIZE));
+    bool ok = buf_test_run(&test->s.base, 1, stage_body, nullptr);
+    bt_test_stop(test);
+    CN_CHECK(ok);
 }

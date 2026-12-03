@@ -735,6 +735,55 @@ CN_TEST(u_lob_random_access)
     bt_test_stop(test);
 }
 
+/* Large values written for two builds of one owner stage under their build: reclaiming the aborted build frees its
+ * value's runs, and the other value still reads back. */
+static void lob_reclaim_body(void *arg, uint32_t, int *failed)
+{
+    struct bt_test *test = arg;
+    static struct lob_writer writer;
+    const uint64_t len = 600000;
+    uint64_t owner = bt_test_owner(test);
+    lob_loc locs[3];
+    for (uint64_t build = 1; build <= 2; build++) {
+        const struct lob_target target = {&test->ctx, &test->meta, test->s.sm, owner, test->s.file.slot};
+        CN_CHECK(lob_write_begin(&writer, &target, FMT_TAG_STRING) == CN_OK);
+        writer.build = build;
+        uint64_t rng = build;
+        CN_CHECK(lob_fill(&writer, len, &rng) == CN_OK);
+        cn_status status;
+        while ((status = lob_write_end(&writer, &locs[build])) == CN_WAIT) {
+        }
+        CN_CHECK(status == CN_OK);
+    }
+    uint64_t runs[3] = {0};
+    uint64_t pages[3];
+    for (uint64_t build = 0; build <= 2; build++) pages[build] = staged_pages(test, owner, build, &runs[build]);
+    CN_CHECK(runs[0] == 0 && pages[1] * FMT_PAGE_SIZE >= len && pages[2] * FMT_PAGE_SIZE >= len);
+    // Each value's last runs were trimmed under its build: the rows count only pages written.
+    CN_CHECK(pages[1] < runs[1] * 64 && pages[2] < runs[2] * 64);
+    bt_test_publish(test);
+    uint64_t free_before = test->s.sm->free_pages;
+    struct sch_wait_desc wait = {0};
+    for (bool done = false; !done;)
+        CN_CHECK(bt_meta_reclaim_build_step(&test->meta, test->s.sm, &test->s.edit, owner, 2, 4, &wait, &done) ==
+                 CN_OK);
+    uint64_t left = 0;
+    CN_CHECK(staged_pages(test, owner, 2, &left) == 0 && left == 0);
+    CN_CHECK(test->s.sm->free_pages - free_before + runs[2] * (test->meta.tree.ref.height + 2) >= pages[2]);
+    CN_CHECK(staged_pages(test, owner, 1, &left) == pages[1] && left == runs[1]);
+    uint64_t rng = 1;
+    CN_CHECK(lob_check(test, &locs[1], &rng, written_byte));
+    CN_CHECK(bt_test_publish_owner(test, owner) == CN_OK);
+}
+
+CN_TEST(u_lob_build_reclaim)
+{
+    struct bt_test *test = &build_test;
+    CN_CHECK(bt_test_start(test, 1, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test->s.base, 1, lob_reclaim_body, test));
+    bt_test_stop(test);
+}
+
 static void temp_body(void *arg, uint32_t, int *failed)
 {
     struct bt_test *test = arg;

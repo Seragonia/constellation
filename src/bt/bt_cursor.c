@@ -23,6 +23,7 @@ struct bt_cur {
     bool val_lob;
     bool guard;
     bool resume_bound; /* bt_skip_child left the leaf: the next step starts at the bound */
+    bool last_child;   /* the leaf is its level-1 parent's last child, or the root */
     uint8_t sum_len;
     uint8_t summary[FMT_INNER_SUMMARY_MAX];
     uint8_t key[KEY_BUF];
@@ -139,6 +140,7 @@ static cn_status cur_seek(struct bt_cur *cur, cn_slice key, uint8_t mode)
         cur->release_gen = fix.release_gen;
         cur->forward = forward;
         cur->has_bound = false;
+        cur->last_child = true;
         cur->sum_len = 0;
         fmt_pref pref;
         uint32_t height = 0;
@@ -172,6 +174,7 @@ static cn_status cur_seek(struct bt_cur *cur, cn_slice key, uint8_t mode)
                 cur->has_bound = true;
             }
             if (level == 1) {
+                cur->last_child = entry + 1 == pg_n(page);
                 memcpy(cur->summary, cell.summary.ptr, cell.summary.len);
                 cur->sum_len = (uint8_t)cell.summary.len;
             }
@@ -370,6 +373,16 @@ uint64_t bt_cursor_leaf(const bt_cursor *cursor)
 {
     const struct bt_cur *cur = (const struct bt_cur *)cursor->opaque;
     return cur->state == CUR_ON ? cur->leaf.page_id : 0;
+}
+
+cn_status bt_cursor_leaf_span(const bt_cursor *cursor, fmt_pref *leaf, cn_slice *upper, bool *last_in_parent)
+{
+    const struct bt_cur *cur = (const struct bt_cur *)cursor->opaque;
+    if (cur->state != CUR_ON || !cur->forward) return CN_ERR_ARGUMENT;
+    *leaf = cur->leaf;
+    *upper = cur->has_bound ? (cn_slice){cur->bound, cur->bound_len} : (cn_slice){0};
+    *last_in_parent = cur->last_child;
+    return CN_OK;
 }
 
 static cn_status group_check(struct bt_cur *cur, cn_status status, cn_slice prefix)

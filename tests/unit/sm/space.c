@@ -182,10 +182,11 @@ static void no_shrink_body(void *arg, uint32_t, int *failed)
     CN_CHECK(os_file_resize(test->file.file, big) == CN_OK);
     CN_CHECK(sm_open(test->base.runtime, test->base.pool, test->base.sch, &test->gate, test->file.slot, test->file.file,
                      &test->root, 0, &test->sm) == CN_OK);
-    CN_CHECK(test->sm->file_pages == test->root.file_pages && sm_test_check(test));
-    while (test->sm->file_pages == test->root.file_pages)
+    CN_CHECK(sm_file_pages(test->sm) == test->root.file_pages && sm_test_check(test));
+    CN_CHECK(sm_slot(test->sm) == test->file.slot);
+    while (sm_file_pages(test->sm) == test->root.file_pages)
         CN_CHECK(sm_test_alloc(test, 500, SM_ORDINARY, 0, nullptr) == CN_OK);
-    CN_CHECK(test->sm->file_pages * FMT_PAGE_SIZE >= big);
+    CN_CHECK(sm_file_pages(test->sm) == test->sm->file_pages && test->sm->file_pages * FMT_PAGE_SIZE >= big);
     CN_CHECK(os_file_size(test->file.file, &size) == CN_OK && size == test->sm->file_pages * FMT_PAGE_SIZE);
     CN_CHECK(sm_test_check(test));
 }

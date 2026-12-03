@@ -74,6 +74,10 @@ bool bt_skip_child(bt_cursor *cur, const struct bt_pred *pred);
 void bt_cursor_close(bt_cursor *cur);
 /* The page id of the leaf the cursor stands on, 0 when it stands on none. */
 uint64_t bt_cursor_leaf(const bt_cursor *cur);
+/* A cursor moving forward and standing on a leaf: the leaf's reference, the separator that starts the next leaf (empty
+ * at the tree's end; borrowed until the next bt_ call) and whether the leaf is its level-1 parent's last child (true
+ * for a root leaf). CN_ERR_ARGUMENT otherwise. */
+cn_status bt_cursor_leaf_span(const bt_cursor *cur, fmt_pref *leaf, cn_slice *upper, bool *last_in_parent);
 /* Under the prefix's key guard: the group's entries in order. A page that is not resident is not read: no I/O starts,
  * nothing changes, and CN_MISS returns holding no pin; the caller releases its guards, calls bt_miss_wait holding
  * nothing, retakes them in order and calls again. */
@@ -103,7 +107,7 @@ cn_status bt_meta_flush_frees(struct bt_meta *meta, struct sm *map, struct sm_ed
 /* The steps below open and end their own edit in edit, the caller's zeroed task state, and return CN_WAIT while a
  * freeze is pending. n_pages at most 64; the row and the bits in one edit (rule 10). */
 cn_status bt_meta_stage_run(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t owner, uint64_t build,
-                            uint32_t n_pages, struct sch_wait_desc *wait, uint64_t *first_page);
+                            uint32_t n_pages, enum sm_class cls, struct sch_wait_desc *wait, uint64_t *first_page);
 /* Gives back the unused tail of a run, which has no frame. */
 cn_status bt_meta_stage_trim(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t owner, uint64_t build,
                              uint64_t first_page, uint32_t used, struct sch_wait_desc *wait);
@@ -135,6 +139,7 @@ struct bt_builder {
     mem_slab slabs[2];
     uint64_t owner;
     uint64_t build; /* the KS_STAGED build its runs go under: 0 unless set after bt_build_begin */
+    uint8_t cls;    /* the sm_class its runs reserve as: SM_ORDINARY unless set after bt_build_begin */
     uint64_t run_first;
     uint32_t run_pages;
     uint32_t run_used;
@@ -229,8 +234,10 @@ struct lob_writer {
     uint32_t run_used[2];
     uint32_t data_used; /* bytes in the open data page */
     uint32_t n_index[FMT_LOB_DEPTH_MAX];
+    uint64_t build; /* the build its runs stage under, as bt_builder.build: 0 unless set after lob_write_begin */
     uint8_t file;
     uint8_t inner_tag;
+    uint8_t cls; /* the sm_class of a database value's runs: SM_ORDINARY unless set after lob_write_begin */
     bool started;
     struct sch_wait_desc wait;
 };

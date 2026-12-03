@@ -133,5 +133,9 @@ void sm_claim_drop(struct sm *map, struct sm_edit *edit);
 void sm_clear_run(struct sm *map, struct sm_edit *edit, uint64_t first_page, uint64_t n_pages);
 /* Allocatable now by ordinary writes: free pages less the reservations and the maintenance reserve. */
 uint64_t sm_free_pages(struct sm *map);
+/* The file's size in pages, growths included. */
+uint64_t sm_file_pages(struct sm *map);
+/* The pool slot of the database file, fixed at open. */
+uint8_t sm_slot(const struct sm *map);
 
 #endif

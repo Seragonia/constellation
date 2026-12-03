@@ -365,6 +365,19 @@ void sm_release_gen_advance(struct sm *map)
     atomic_fetch_add_explicit(&map->release_gen, 1, memory_order_acq_rel);
 }
 
+uint64_t sm_file_pages(struct sm *map)
+{
+    os_mutex_lock(&map->mutex);
+    uint64_t pages = map->file_pages;
+    os_mutex_unlock(&map->mutex);
+    return pages;
+}
+
+uint8_t sm_slot(const struct sm *map)
+{
+    return map->slot;
+}
+
 uint64_t sm_free_pages(struct sm *map)
 {
     os_mutex_lock(&map->mutex);
