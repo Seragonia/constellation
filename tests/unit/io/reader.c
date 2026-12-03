@@ -1,0 +1,751 @@
+/* The CSV reader: header, sampled types, quotes, nulls and a BOM, plain, through gzip and zstd and in split ranges;
+ * declared types over a stream; row errors, rejects and limits; the slab peak of each zstd phase. */
+#include "io_read.h"
+#include "io_test.h"
+#include "wide_check.h"
+
+enum : uint32_t { FILE_MAX = 1u << 20, SOURCE_ORDINAL = 3, TEXT_MAX = 4096 };
+static uint8_t g_file[FILE_MAX];
+static char g_text[TEXT_MAX];
+
+struct memory_source {
+    const uint8_t *bytes;
+    uint64_t len;
+    uint64_t pos;
+    const struct io_test *test;
+    uint32_t base;
+    uint32_t peak; /* slabs above base at any read */
+};
+
+static cn_status memory_read_at(void *ctx, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    struct memory_source *src = ctx;
+    uint32_t slabs = tmp_test_slabs(&src->test->base) - src->base;
+    if (slabs > src->peak) src->peak = slabs;
+    *n = 0;
+    if (off >= src->len) return CN_EOF;
+    // Short reads, so every refill loop runs.
+    uint32_t give = cap < 3000 ? cap : 3000;
+    *n = src->len - off < give ? (uint32_t)(src->len - off) : give;
+    memcpy(dst, src->bytes + off, *n);
+    return CN_OK;
+}
+
+static cn_status memory_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    struct memory_source *src = ctx;
+    cn_status status = memory_read_at(ctx, src->pos, dst, cap, n);
+    src->pos += *n;
+    return status;
+}
+
+// cppcheck-suppress constParameterCallback ; io_source fixes the signature
+static cn_status memory_size(void *ctx, uint64_t *bytes)
+{
+    *bytes = ((const struct memory_source *)ctx)->len;
+    return CN_OK;
+}
+
+static struct io_source source_of(struct memory_source *memory, bool seekable)
+{
+    return (struct io_source){.read = memory_read,
+                              .read_at = seekable ? memory_read_at : nullptr,
+                              .size = seekable ? memory_size : nullptr,
+                              .ctx = memory,
+                              .ordinal = SOURCE_ORDINAL};
+}
+
+struct fixture {
+    struct io_test *test;
+    struct exec_ctx ctx;
+    mem_slab batch;
+};
+
+static void fixture_open(struct fixture *fix, struct io_test *test)
+{
+    *fix = (struct fixture){.test = test, .ctx = {.run = test->base.ctx}};
+    CN_ASSERT(exec_lobs_open(&fix->ctx.lobs, &fix->ctx.run) == CN_OK);
+    CN_ASSERT(mem_slab_get(test->base.ctx.runtime, test->base.ctx.account, &fix->batch) == CN_OK);
+}
+
+static void fixture_close(struct fixture *fix)
+{
+    mem_slab_put(fix->test->base.ctx.runtime, fix->test->base.ctx.account, fix->batch);
+    exec_lobs_close(fix->ctx.lobs);
+}
+
+struct totals {
+    uint64_t rows;
+    uint64_t id_sum;
+    uint64_t name_bytes;
+    uint64_t nulls;
+    uint64_t last_seq;
+    bool ordered; /* input sequences rise, each one the row's record */
+    bool typed;   /* id integer, score float, ok boolean */
+};
+
+static void add_totals(struct exec_batch *batch, struct totals *totals)
+{
+    for (uint32_t row = 0; row < batch->rows; row++) {
+        val_ref seq, id, name, score, ok;
+        exec_cell_get(batch, 0, row, &seq);
+        exec_cell_get(batch, 1, row, &id);
+        exec_cell_get(batch, 2, row, &name);
+        exec_cell_get(batch, 3, row, &score);
+        exec_cell_get(batch, 4, row, &ok);
+        uint64_t want_seq = (uint64_t)(id.u.i + 1);
+        totals->ordered = totals->ordered && (uint64_t)seq.u.i == want_seq && want_seq > totals->last_seq;
+        totals->last_seq = want_seq;
+        totals->typed = totals->typed && id.tag == FMT_TAG_INTEGER &&
+                        (score.tag == FMT_TAG_FLOAT ? score.u.f == (double)id.u.i + 0.5 : id.u.i % 17 == 0) &&
+                        ok.tag == (id.u.i % 2 != 0 ? FMT_TAG_TRUE : FMT_TAG_FALSE);
+        totals->rows++;
+        totals->id_sum += (uint64_t)id.u.i;
+        if (name.tag == FMT_TAG_STRING)
+            totals->name_bytes += name.u.s.len;
+        else
+            totals->nulls++;
+    }
+}
+
+/* Every batch of a reader over src; the status that ended it. */
+/* Every batch of a reader over src, parked and unparked after the open and after each batch; the status that ended
+ * it, CN_ERR_INTERNAL when a parked reader held a slab. */
+static cn_status read_rows(struct fixture *fix, const struct io_options *options, struct io_source *src,
+                           const struct io_range *range, struct totals *totals)
+{
+    struct io_reader reader;
+    uint32_t base = tmp_test_slabs(&fix->test->base);
+    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_CSV, options, src, range);
+    while (status == CN_OK) {
+        status = io_reader_park(&reader);
+        if (status == CN_OK && tmp_test_slabs(&fix->test->base) != base) status = CN_ERR_INTERNAL;
+        if (status == CN_OK) status = io_reader_unpark(&reader);
+        if (status == CN_OK) status = io_reader_next(&reader, fix->batch.ptr);
+        if (status == CN_OK) add_totals(fix->batch.ptr, totals);
+    }
+    io_reader_close(&reader);
+    return status == CN_EOF ? CN_OK : status;
+}
+
+static bool totals_match(const struct totals *totals)
+{
+    char want[64];
+    uint32_t len = io_test_file("rows.expect", (uint8_t *)want, sizeof(want) - 1);
+    if (len == UINT32_MAX) return false;
+    want[len] = '\0';
+    char got[64];
+    snprintf(got, sizeof(got), "%llu %llu %llu %llu\n", (unsigned long long)totals->rows,
+             (unsigned long long)totals->id_sum, (unsigned long long)totals->name_bytes,
+             (unsigned long long)totals->nulls);
+    bool ok = strcmp(got, want) == 0 && totals->ordered && totals->typed;
+    if (!ok) printf("  rows: got %s want %s ordered %d typed %d\n", got, want, totals->ordered, totals->typed);
+    return ok;
+}
+
+static bool schema_is(struct io_reader *reader)
+{
+    static const char *const names[] = {"id", "name", "score", "ok"};
+    static const uint8_t tags[] = {FMT_TAG_INTEGER, FMT_TAG_STRING, FMT_TAG_FLOAT, FMT_TAG_TRUE};
+    struct io_schema schema;
+    if (io_reader_schema(reader, &schema) != CN_OK || schema.n_columns != 4) return false;
+    for (uint32_t i = 0; i < 4; i++) {
+        struct io_column column;
+        if (schema.column(schema.ctx, i, &column) != CN_OK || column.tag != tags[i] ||
+            column.name.len != strlen(names[i]) || memcmp(column.name.ptr, names[i], column.name.len) != 0)
+            return false;
+    }
+    return true;
+}
+
+static void rows_body(void *arg, uint32_t, int *failed)
+{
+    struct io_test *test = arg;
+    struct fixture fix;
+    fixture_open(&fix, test);
+    struct io_options options = {.header = true};
+    // Plain, and the schema after the first batch.
+    uint32_t len = io_test_file("rows.csv", g_file, FILE_MAX);
+    CN_CHECK(len != UINT32_MAX);
+    struct memory_source memory = {.bytes = g_file, .len = len, .test = test};
+    struct io_source src = source_of(&memory, true);
+    struct io_reader reader;
+    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_CSV, &options, &src, nullptr) == CN_OK);
+    struct io_schema schema;
+    CN_CHECK(io_reader_schema(&reader, &schema) == CN_ERR_ARGUMENT);
+    CN_CHECK(io_reader_next(&reader, fix.batch.ptr) == CN_OK && schema_is(&reader));
+    io_reader_close(&reader);
+    struct totals totals = {.ordered = true, .typed = true};
+    CN_CHECK(read_rows(&fix, &options, &src, nullptr, &totals) == CN_OK && totals_match(&totals));
+    // gzip streams: the window and inflate.
+    len = io_test_file("rows.csv.gz", g_file, FILE_MAX);
+    memory = (struct memory_source){.bytes = g_file, .len = len, .test = test, .base = tmp_test_slabs(&test->base)};
+    options.outer_codec = IO_CODEC_GZIP;
+    totals = (struct totals){.ordered = true, .typed = true};
+    CN_CHECK(read_rows(&fix, &options, &src, nullptr, &totals) == CN_OK && totals_match(&totals));
+    CN_CHECK(memory.peak <= 2);
+    // Split ranges, each sampling from the start, give the same rows in order.
+    len = io_test_file("rows.csv", g_file, FILE_MAX);
+    memory = (struct memory_source){.bytes = g_file, .len = len, .test = test};
+    options.outer_codec = IO_CODEC_NONE;
+    totals = (struct totals){.ordered = true, .typed = true};
+    struct io_splitter splitter;
+    struct io_range range;
+    uint32_t ranges = 0;
+    CN_CHECK(io_split_open(&splitter, &test->base.ctx, &options, &src, 50000) == CN_OK);
+    while (io_split_next(&splitter, &range) == CN_OK) {
+        CN_CHECK(read_rows(&fix, &options, &src, &range, &totals) == CN_OK);
+        ranges++;
+    }
+    io_split_close(&splitter);
+    CN_CHECK(ranges > 4 && totals_match(&totals));
+    // A range before the float still reads its integer as a float: every range samples the same rows.
+    static const uint8_t floats[] = {'1', '\n', '2', '\n', '3', '.', '5', '\n'};
+    // cppcheck-suppress redundantAssignment ; src reads memory through its pointer
+    memory = (struct memory_source){.bytes = floats, .len = sizeof(floats), .test = test};
+    options.header = false;
+    CN_CHECK(io_split_open(&splitter, &test->base.ctx, &options, &src, 1) == CN_OK);
+    CN_CHECK(io_split_next(&splitter, &range) == CN_OK && range.end == 2);
+    io_split_close(&splitter);
+    struct io_reader first;
+    CN_CHECK(io_reader_open(&first, &fix.ctx, IO_FMT_CSV, &options, &src, &range) == CN_OK);
+    val_ref value = {0};
+    CN_CHECK(io_reader_next(&first, fix.batch.ptr) == CN_OK);
+    exec_cell_get(fix.batch.ptr, 1, 0, &value);
+    CN_CHECK(value.tag == FMT_TAG_FLOAT && value.u.f == 1.0 && io_reader_next(&first, fix.batch.ptr) == CN_EOF);
+    io_reader_close(&first);
+    fixture_close(&fix);
+    CN_CHECK(tmp_test_balanced(&test->base, 0));
+}
+
+CN_TEST(u_io_csv_reader)
+{
+    static struct io_test test;
+    CN_CHECK(io_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, rows_body, &test));
+    io_test_stop(&test);
+}
+
+/* zstd: the whole file staged into temp through the kept history, then read again from there. */
+static void zstd_body(void *arg, uint32_t, int *failed)
+{
+    struct io_test *test = arg;
+    struct fixture fix;
+    fixture_open(&fix, test);
+    // The batch counts; the statement's large-value table does not.
+    uint32_t start = tmp_test_slabs(&test->base) - 1;
+    uint32_t len = io_test_file("rows.csv.zst", g_file, FILE_MAX);
+    CN_CHECK(len != UINT32_MAX);
+    struct memory_source memory = {.bytes = g_file, .len = len, .test = test, .base = start};
+    struct io_source src = source_of(&memory, false);
+    struct io_options options = {.header = true, .outer_codec = IO_CODEC_ZSTD};
+    struct totals totals = {.ordered = true, .typed = true};
+    struct io_reader reader;
+    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_CSV, &options, &src, nullptr) == CN_OK);
+    uint32_t rows_peak = 0;
+    cn_status status = CN_OK;
+    while ((status = io_reader_next(&reader, fix.batch.ptr)) == CN_OK) {
+        add_totals(fix.batch.ptr, &totals);
+        uint32_t slabs = tmp_test_slabs(&test->base) - start;
+        if (slabs > rows_peak) rows_peak = slabs;
+        // Parked, it holds nothing; the staged file waits in temp.
+        CN_CHECK(io_reader_park(&reader) == CN_OK && tmp_test_slabs(&test->base) - start == 1);
+        CN_CHECK(io_reader_unpark(&reader) == CN_OK);
+    }
+    CN_CHECK(status == CN_EOF && totals_match(&totals));
+    io_reader_close(&reader);
+    struct mem_stats stats;
+    mem_stats_read(test->base.base.runtime, &stats);
+    // The batch and the window in both; the decoder's 4 while staging; the staged file's read slab after.
+    CN_CHECK(memory.peak <= 6 && stats.peak_slabs[MEM_ACC_FIRST_DYNAMIC] - start <= 6 && rows_peak <= 3);
+    // A Parquet file with zstd pages: the row group's pages decompressed into temp, then decoded column by column.
+    len = io_test_file("pq_zstd.parquet", g_file, FILE_MAX);
+    CN_CHECK(len != UINT32_MAX);
+    memory = (struct memory_source){.bytes = g_file, .len = len, .test = test, .base = start};
+    src = source_of(&memory, true);
+    options = (struct io_options){0};
+    uint64_t rows = 0;
+    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_PARQUET, &options, &src, nullptr) == CN_OK);
+    while ((status = io_reader_next(&reader, fix.batch.ptr)) == CN_OK) {
+        rows += ((const struct exec_batch *)fix.batch.ptr)->rows;
+        exec_batch_unref(fix.ctx.lobs, fix.batch.ptr);
+    }
+    io_reader_close(&reader);
+    mem_stats_read(test->base.base.runtime, &stats);
+    CN_CHECK(status == CN_EOF && rows == 2500);
+    CN_CHECK(memory.peak <= 6 && stats.peak_slabs[MEM_ACC_FIRST_DYNAMIC] - start <= 6);
+    fixture_close(&fix);
+    CN_CHECK(tmp_test_balanced(&test->base, 0));
+}
+
+CN_TEST(u_io_zstd_phases)
+{
+    static struct io_test test;
+    CN_CHECK(io_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, zstd_body, &test));
+    io_test_stop(&test);
+}
+
+/* Rows of text as "cell,cell;": integers, floats, strings, t and f, - for null. */
+static void row_text(struct exec_batch *batch, char *out, size_t cap, size_t *len)
+{
+    for (uint32_t row = 0; row < batch->rows; row++)
+        for (uint32_t col = 1; col < batch->n_cols; col++) {
+            val_ref value;
+            exec_cell_get(batch, col, row, &value);
+            const char *sep = col + 1 == batch->n_cols ? ";" : ",";
+            int n = value.tag == FMT_TAG_INTEGER ? snprintf(out + *len, cap - *len, "%lld%s", (long long)value.u.i, sep)
+                    : value.tag == FMT_TAG_FLOAT ? snprintf(out + *len, cap - *len, "%g%s", value.u.f, sep)
+                    : value.tag == FMT_TAG_STRING ? snprintf(out + *len, cap - *len, "%.*s%s", (int)value.u.s.len,
+                                                             (const char *)value.u.s.ptr, sep)
+                    : value.tag == FMT_TAG_TRUE   ? snprintf(out + *len, cap - *len, "t%s", sep)
+                    : value.tag == FMT_TAG_FALSE  ? snprintf(out + *len, cap - *len, "f%s", sep)
+                                                  : snprintf(out + *len, cap - *len, "-%s", sep);
+            if (n > 0 && (size_t)n < cap - *len) *len += (size_t)n;
+        }
+}
+
+/* text through a reader into g_text; the status that ended it. */
+static cn_status read_bytes(struct fixture *fix, uint8_t format, const struct io_options *options, const uint8_t *bytes,
+                            uint64_t bytes_len, bool seekable)
+{
+    struct memory_source memory = {.bytes = bytes, .len = bytes_len, .test = fix->test};
+    struct io_source src = source_of(&memory, seekable);
+    struct io_reader reader;
+    size_t len = 0;
+    g_text[0] = '\0';
+    cn_status status = io_reader_open(&reader, &fix->ctx, format, options, &src, nullptr);
+    while (status == CN_OK) {
+        status = io_reader_next(&reader, fix->batch.ptr);
+        if (status == CN_OK) row_text(fix->batch.ptr, g_text, TEXT_MAX, &len);
+        if (status == CN_OK) exec_batch_unref(fix->ctx.lobs, fix->batch.ptr);
+    }
+    io_reader_close(&reader);
+    return status == CN_EOF ? CN_OK : status;
+}
+
+static cn_status read_text(struct fixture *fix, uint8_t format, const struct io_options *options, const char *text,
+                           bool seekable)
+{
+    return read_bytes(fix, format, options, (const uint8_t *)text, strlen(text), seekable);
+}
+
+/* text as UTF-16, each byte a code unit; '~' is the BOM and '@' the surrogate pair of U+1F600. */
+static uint32_t utf16_of(const char *text, bool little, uint8_t *out)
+{
+    uint32_t len = 0;
+    for (const char *at = text; *at != '\0'; at++) {
+        uint16_t units[2] = {(uint16_t)(uint8_t)*at, 0};
+        uint32_t count = 1;
+        if (*at == '~') units[0] = 0xFEFF;
+        if (*at == '@') {
+            units[0] = 0xD83D;
+            units[1] = 0xDE00;
+            count = 2;
+        }
+        for (uint32_t i = 0; i < count; i++) {
+            out[len++] = (uint8_t)(little ? units[i] : units[i] >> 8);
+            out[len++] = (uint8_t)(little ? units[i] >> 8 : units[i]);
+        }
+    }
+    return len;
+}
+
+static bool text_is(const char *want)
+{
+    if (strcmp(g_text, want) == 0) return true;
+    printf("  rows: got \"%s\" want \"%s\"\n", g_text, want);
+    return false;
+}
+
+/* The one value of a one-field CSV as a large value: its length once its bytes are checked, 0 on any failure. */
+static uint64_t read_long(struct fixture *fix, const char *text)
+{
+    static uint8_t value[65536];
+    struct io_options options = {0};
+    struct memory_source memory = {.bytes = (const uint8_t *)text, .len = strlen(text), .test = fix->test};
+    struct io_source src = source_of(&memory, true);
+    struct io_reader reader;
+    uint64_t len = 0;
+    if (io_reader_open(&reader, &fix->ctx, IO_FMT_CSV, &options, &src, nullptr) == CN_OK &&
+        io_reader_next(&reader, fix->batch.ptr) == CN_OK) {
+        val_ref cell;
+        exec_cell_get(fix->batch.ptr, 1, 0, &cell);
+        lob_loc loc;
+        memcpy(&loc, cell.u.raw, sizeof(loc));
+        uint32_t got = 0;
+        uint32_t piece = 0;
+        struct val_reader content;
+        bool read = cell.tag == FMT_TAG_LOB_REF && loc.lob.inner_tag == FMT_TAG_STRING &&
+                    val_reader_open(&content, &cell, &fix->ctx.run) == CN_OK;
+        cn_status status = CN_OK;
+        while (read && (status = val_reader_read(&content, value + got, sizeof(value) - got, &piece)) == CN_OK &&
+               piece > 0)
+            got += piece;
+        // Each doubled quote is one quote.
+        bool same = read && status == CN_EOF;
+        for (uint32_t i = 0, raw = 1; same && i < got; i++, raw++) {
+            same = value[i] == (uint8_t)text[raw];
+            if (text[raw] == '"') raw++;
+        }
+        len = same ? got : 0;
+        exec_batch_unref(fix->ctx.lobs, fix->batch.ptr);
+    }
+    io_reader_close(&reader);
+    return len;
+}
+
+static bool message_is(const struct io_test *test, const char *want, uint64_t position)
+{
+    if (strcmp(test->base.error.message, want) == 0 && test->base.error.position == position) return true;
+    printf("  error: got \"%s\" at %llu\n", test->base.error.message, (unsigned long long)test->base.error.position);
+    return false;
+}
+
+struct memory_sink {
+    char text[65536];
+    uint32_t len;
+};
+
+static cn_status memory_write(void *ctx, const uint8_t *src, uint32_t n)
+{
+    struct memory_sink *sink = ctx;
+    if (n >= sizeof(sink->text) - sink->len) return CN_ERR_ARGUMENT;
+    memcpy(sink->text + sink->len, src, n);
+    sink->len += n;
+    sink->text[sink->len] = '\0';
+    return CN_OK;
+}
+
+struct declared {
+    uint8_t tags[2];
+};
+
+static cn_status declared_column(void *ctx, uint64_t index, struct io_column *out)
+{
+    static const char *const names[] = {"k", "v"};
+    *out = (struct io_column){.name = {(const uint8_t *)names[index], 1}, .tag = ((struct declared *)ctx)->tags[index]};
+    return CN_OK;
+}
+
+static void errors_body(void *arg, uint32_t, int *failed)
+{
+    struct io_test *test = arg;
+    struct fixture fix;
+    fixture_open(&fix, test);
+    static char big[60000];
+    struct io_options options = {.header = true};
+    // Quoted empty against null, null_text, booleans in any case, edge lists with comments.
+    options.null_text = (cn_slice){(const uint8_t *)"NA", 2};
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "a,b,c\n\"\",NA,TRUE\n,\"NA\",false\n", true) == CN_OK);
+    CN_CHECK(text_is(",-,t;-,NA,f;"));
+    options = (struct io_options){0};
+    CN_CHECK(read_text(&fix, IO_FMT_EDGES, &options, "# graph\n1\t2\n2\t3\n", true) == CN_OK && text_is("1,2;2,3;"));
+    // Integers and floats sampled together are floats; all_text keeps the text.
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "1,x\n2.5,y\n", true) == CN_OK && text_is("1,x;2.5,y;"));
+    options.all_text = true;
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "1\n2.5\n", true) == CN_OK && text_is("1;2.5;"));
+    // The int64 ends are integers; one past them is a float.
+    options.all_text = false;
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "9223372036854775807,-9223372036854775808\n", true) == CN_OK &&
+             text_is("9223372036854775807,-9223372036854775808;"));
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "-9223372036854775809\n", true) == CN_OK &&
+             text_is("-9.22337e+18;"));
+    // A short row stops the read, naming its row and column.
+    options = (struct io_options){.header = true};
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "a,b\n1,2\n3\n", true) == CN_ERR_IMPORT_CORRUPT);
+    CN_CHECK(message_is(test, "source #3:3:2: fewer fields than columns at byte 8: \"3\\x0A\"", 8));
+    // A value after the sample that does not fit its sampled type.
+    uint32_t pos = (uint32_t)snprintf(big, sizeof(big), "v\n");
+    for (uint32_t i = 0; i < 1100; i++) pos += (uint32_t)snprintf(big + pos, sizeof(big) - pos, "%u\n", i);
+    snprintf(big + pos, sizeof(big) - pos, "x\n");
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, big, true) == CN_ERR_IMPORT_CORRUPT);
+    CN_CHECK(message_is(test, "source #3:1102:1: not an integer at byte 4392: \"x\\x0A\"", 4392));
+    // Skipped rows go to the reject sink, up to the limit.
+    static struct memory_sink rejects;
+    struct io_sink sink = {.write = memory_write, .ctx = &rejects};
+    options = (struct io_options){.header = true, .on_error = IO_ON_ERROR_SKIP, .reject = &sink, .reject_limit = 1};
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "a,b\n1,2\n3\n4,5\n", true) == CN_OK && text_is("1,2;4,5;"));
+    CN_CHECK(strcmp(rejects.text, "3,3,8,\"fewer fields than columns\",\"3\n\"\n") == 0);
+    options.reject_limit = 0;
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "a,b\n1,2\n3\n4,5\n", true) == CN_ERR_IMPORT_LIMIT);
+    // A quote left open.
+    options = (struct io_options){0};
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "a\n\"x\n", true) == CN_ERR_IMPORT_CORRUPT);
+    CN_CHECK(test->base.error.position == 5);
+    // A value above 1,000 bytes, with doubled quotes, becomes a temp large value; one with bad UTF-8 fails.
+    big[0] = '"';
+    for (uint32_t i = 1; i < 5000; i++) big[i] = i % 100 == 0 || (i % 100 == 1 && i > 1) ? '"' : (char)('a' + i % 26);
+    memcpy(big + 5000, "\"\n", 3);
+    CN_CHECK(read_long(&fix, big) == 4950);
+    big[3005] = (char)0xC3;
+    CN_CHECK(read_long(&fix, big) == 0 && test->base.error.code == CN_ERR_IMPORT_CORRUPT);
+    // A record longer than the window goes through temp, in the sample and in the rows, after the rows before it.
+    for (uint32_t i = 1; i < 59000; i++) big[i] = i % 100 == 0 || (i % 100 == 1 && i > 1) ? '"' : (char)('a' + i % 26);
+    memcpy(big + 59000, "\"\n", 3);
+    CN_CHECK(read_long(&fix, big) == 58410);
+    big[0] = 'x';
+    memcpy(big + 59000, "\"\n", 3);
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, big, true) == CN_ERR_IMPORT_CORRUPT);
+    memcpy(big, "k,v\n1,a\n2,", 10);
+    memset(big + 10, 'y', 59000);
+    memcpy(big + 59010, "\n3,b\n", 6);
+    options = (struct io_options){.header = true};
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, big, true) == CN_OK && text_is("1,a;2,-;3,b;"));
+    // A long value where the column holds integers.
+    struct declared numbers = {{FMT_TAG_INTEGER, FMT_TAG_INTEGER}};
+    struct io_schema typed = {.n_columns = 2, .column = declared_column, .ctx = &numbers};
+    options = (struct io_options){.schema = &typed};
+    memset(big + 2, '7', 59000);
+    memcpy(big, "1,", 2);
+    memcpy(big + 59002, "\n", 2);
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, big, true) == CN_ERR_IMPORT_CORRUPT);
+    CN_CHECK(strstr(test->base.error.message, "not an integer") != nullptr);
+    // A long record rejected reaches the sink whole.
+    memcpy(big, "k,v\n1,a\n2,", 10);
+    memset(big + 10, 'y', 59000);
+    memcpy(big + 59010, ",z\n3,b\n", 8);
+    memset(&rejects, 0, sizeof(rejects));
+    options = (struct io_options){.header = true, .on_error = IO_ON_ERROR_SKIP, .reject = &sink, .reject_limit = 1};
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, big, true) == CN_OK && text_is("1,a;3,b;"));
+    static const char head[] = "3,3,8,\"more fields than columns\",\"";
+    CN_CHECK(rejects.len == sizeof(head) - 1 + 59005 + 2 && memcmp(rejects.text, head, sizeof(head) - 1) == 0 &&
+             memcmp(rejects.text + sizeof(head) - 1, big + 8, 59005) == 0 &&
+             memcmp(rejects.text + rejects.len - 2, "\"\n", 2) == 0);
+    // Declared types over a stream; a stream without them cannot be sampled.
+    struct declared declared = {{FMT_TAG_INTEGER, FMT_TAG_NULL}};
+    struct io_schema schema = {.n_columns = 2, .column = declared_column, .ctx = &declared};
+    options = (struct io_options){.schema = &schema, .all_text = true};
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "1,x\n2,\n", false) == CN_OK && text_is("1,x;2,-;"));
+    options = (struct io_options){0};
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "1,x\n", false) == CN_ERR_ARGUMENT);
+    // A stream cannot go back to where a parked reader stopped; any source ordinal reads.
+    static const char rows[] = "1,x\n2,\n";
+    struct memory_source memory = {.bytes = (const uint8_t *)rows, .len = sizeof(rows) - 1, .test = test};
+    struct io_source stream = source_of(&memory, false);
+    struct io_reader reader;
+    options = (struct io_options){.schema = &schema, .all_text = true};
+    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_CSV, &options, &stream, nullptr) == CN_OK);
+    CN_CHECK(io_reader_park(&reader) == CN_ERR_ARGUMENT);
+    io_reader_close(&reader);
+    memory = (struct memory_source){.bytes = (const uint8_t *)rows, .len = sizeof(rows) - 1, .test = test};
+    stream.ordinal = UINT32_MAX;
+    val_ref second = {0};
+    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_CSV, &options, &stream, nullptr) == CN_OK &&
+             io_reader_next(&reader, fix.batch.ptr) == CN_OK);
+    exec_cell_get(fix.batch.ptr, 0, 1, &second);
+    CN_CHECK(second.u.i == 1);
+    exec_batch_unref(fix.ctx.lobs, fix.batch.ptr);
+    io_reader_close(&reader);
+    // UTF-16 both ways with a BOM and a surrogate pair, ISO-8859-1; an unpaired surrogate and a cut unit fail.
+    static uint8_t encoded[256];
+    for (uint8_t encoding = IO_ENC_UTF16LE; encoding <= IO_ENC_UTF16BE; encoding++) {
+        options = (struct io_options){.encoding = encoding};
+        uint32_t len = utf16_of("~1,\xE9@\n", encoding == IO_ENC_UTF16LE, encoded);
+        CN_CHECK(read_bytes(&fix, IO_FMT_CSV, &options, encoded, len, true) == CN_OK &&
+                 text_is("1,\xC3\xA9\xF0\x9F\x98\x80;"));
+        CN_CHECK(read_bytes(&fix, IO_FMT_CSV, &options, encoded, len - 1, true) == CN_ERR_IMPORT_CORRUPT);
+    }
+    options = (struct io_options){.encoding = IO_ENC_UTF16LE};
+    static const uint8_t lone[] = {'1', 0, 0x00, 0xDC, '\n', 0};
+    CN_CHECK(read_bytes(&fix, IO_FMT_CSV, &options, lone, sizeof(lone), true) == CN_ERR_IMPORT_CORRUPT);
+    options = (struct io_options){.encoding = IO_ENC_LATIN1};
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "1,caf\xE9\n", true) == CN_OK && text_is("1,caf\xC3\xA9;"));
+    // Refused by name: a format this build does not read.
+    options = (struct io_options){0};
+    CN_CHECK(read_text(&fix, IO_FMT_JSONL, &options, "{}\n", true) == CN_ERR_UNSUPPORTED);
+    fixture_close(&fix);
+    CN_CHECK(tmp_test_balanced(&test->base, 0));
+}
+
+CN_TEST(u_io_csv_reader_errors)
+{
+    static struct io_test test;
+    CN_CHECK(io_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, errors_body, &test));
+    io_test_stop(&test);
+}
+
+static const char *const temporal_names[] = {"id", "born", "at", "span"};
+static const uint8_t temporal_tags[] = {FMT_TAG_INTEGER, FMT_TAG_DATE, FMT_TAG_LOCAL_DATETIME, FMT_TAG_DURATION};
+
+static cn_status temporal_column(void *, uint64_t index, struct io_column *out)
+{
+    const char *name = temporal_names[index];
+    *out = (struct io_column){.name = {(const uint8_t *)name, strlen(name)}, .tag = temporal_tags[index]};
+    return CN_OK;
+}
+
+struct cell_sink {
+    struct val_sink base;
+    char text[64];
+    uint32_t len;
+};
+
+static cn_status cell_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
+{
+    struct cell_sink *cell = (struct cell_sink *)sink;
+    if (n >= sizeof(cell->text) - cell->len) return CN_ERR_ARGUMENT;
+    memcpy(cell->text + cell->len, bytes, n);
+    cell->len += n;
+    cell->text[cell->len] = '\0';
+    return CN_OK;
+}
+
+/* A cell read back: its declared tag and its text as val_text prints it, "-" for null. */
+static bool temporal_cell_is(struct exec_batch *batch, uint32_t col, uint32_t row, const char *want)
+{
+    val_ref value;
+    exec_cell_get(batch, col, row, &value);
+    if (strcmp(want, "-") == 0) return value.tag == FMT_TAG_NULL;
+    struct cell_sink cell = {.base = {cell_write}};
+    bool same = value.tag == temporal_tags[col - 1] && val_text(&value, VAL_TEXT_PLAIN, &cell.base) == CN_OK;
+    return same && strcmp(cell.text, want) == 0;
+}
+
+static void temporal_body(void *arg, uint32_t, int *failed)
+{
+    struct io_test *test = arg;
+    struct fixture fix;
+    fixture_open(&fix, test);
+    static const char rows[] = "id,born,at,span\n1,1990-05-17,2020-01-02T03:04:05,P1DT2H\n"
+                               "2,,2021-06-07T08:09:10.5,PT0S\n3,2000-02-29,,P1M\n";
+    static const char *const want[3][4] = {{"1", "1990-05-17", "2020-01-02T03:04:05", "P1DT2H"},
+                                           {"2", "-", "2021-06-07T08:09:10.5", "PT0S"},
+                                           {"3", "2000-02-29", "-", "P1M"}};
+    struct io_schema schema = {.n_columns = 4, .column = temporal_column};
+    struct io_options options = {.header = true, .schema = &schema};
+    struct memory_source memory = {.bytes = (const uint8_t *)rows, .len = sizeof(rows) - 1, .test = test};
+    struct io_source src = source_of(&memory, true);
+    struct io_reader reader;
+    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_CSV, &options, &src, nullptr) == CN_OK);
+    uint32_t count = 0;
+    bool same = true;
+    cn_status status = CN_OK;
+    while (same && (status = io_reader_next(&reader, fix.batch.ptr)) == CN_OK) {
+        struct exec_batch *batch = fix.batch.ptr;
+        for (uint32_t row = 0; row < batch->rows; row++, count++)
+            for (uint32_t col = 1; col < batch->n_cols; col++)
+                same = same && count < 3 && temporal_cell_is(batch, col, row, want[count][col - 1]);
+        exec_batch_unref(fix.ctx.lobs, fix.batch.ptr);
+    }
+    io_reader_close(&reader);
+    CN_CHECK(status == CN_EOF && same && count == 3);
+    // 2020-13-40 is no date: the read stops there with the reason.
+    static const char bad[] =
+        "id,born,at,span\n1,1990-05-17,2020-01-02T03:04:05,P1D\n2,2020-13-40,2021-06-07T08:09:10,PT0S\n";
+    options = (struct io_options){.header = true, .schema = &schema};
+    CN_CHECK(read_bytes(&fix, IO_FMT_CSV, &options, (const uint8_t *)bad, sizeof(bad) - 1, true) ==
+             CN_ERR_IMPORT_CORRUPT);
+    CN_CHECK(strstr(test->base.error.message, "not a date") != nullptr);
+    fixture_close(&fix);
+    CN_CHECK(tmp_test_balanced(&test->base, 0));
+}
+
+CN_TEST(u_io_csv_declared_temporal)
+{
+    static struct io_test test;
+    CN_CHECK(io_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, temporal_body, &test));
+    io_test_stop(&test);
+}
+
+enum : uint32_t { WIDE_TEXT_MAX = 1u << 20, WIDE_SLABS = 6 };
+static char g_wide[WIDE_TEXT_MAX];
+
+struct wide_case {
+    struct wide_shape shape;
+    uint32_t rows;
+    uint32_t pad;
+    uint32_t name_width;
+    uint32_t slabs;
+};
+
+static const struct wide_case wide_cases[] = {
+    {{2000, false}, 50, 0, 0, WIDE_SLABS},
+    {{2000, false}, 10, 24, 0, 7},
+    {{2000, false}, 10, 0, 99, 6},
+    {{10000, true}, 10, 0, 0, 6},
+};
+
+static size_t wide_text(struct wide_case wide)
+{
+    size_t n = 0;
+    for (uint32_t f = 0; f < wide.shape.cols; f++)
+        n += (size_t)snprintf(g_wide + n, sizeof(g_wide) - n, "%sc%0*u", f > 0 ? "," : "", (int)wide.name_width, f + 1);
+    n += (size_t)snprintf(g_wide + n, sizeof(g_wide) - n, "\n");
+    for (uint32_t r = 0; r < wide.rows; r++) {
+        for (uint32_t f = 0; f < wide.shape.cols; f++) {
+            const char *sep = f > 0 ? "," : "";
+            if (r == WIDE_NULL_ROW && f == WIDE_NULL_COL)
+                n += (size_t)snprintf(g_wide + n, sizeof(g_wide) - n, "%s", sep);
+            else if (f == WIDE_TEXT_COL)
+                n += (size_t)snprintf(g_wide + n, sizeof(g_wide) - n, "%s\"q,%u\"", sep, r);
+            else if (wide.shape.flags)
+                n += (size_t)snprintf(g_wide + n, sizeof(g_wide) - n, "%s%s", sep, (r + f) % 3 == 0 ? "true" : "false");
+            else
+                n += (size_t)snprintf(g_wide + n, sizeof(g_wide) - n, "%s%0*u", sep, (int)wide.pad, r * 10000 + f);
+        }
+        n += (size_t)snprintf(g_wide + n, sizeof(g_wide) - n, "\n");
+    }
+    return n;
+}
+
+/* The file read park and unpark before every batch, under a grant of the case's slabs: the window and the per-column
+ * tables are all the reader holds, as for a narrow file. */
+static bool wide_read(struct fixture *fix, struct wide_case wide)
+{
+    size_t len = wide_text(wide);
+    struct memory_source memory = {.bytes = (const uint8_t *)g_wide, .len = len, .test = fix->test};
+    struct io_source src = source_of(&memory, true);
+    struct io_options options = {.header = true};
+    mem_account small = 0;
+    if (mem_account_open(fix->test->base.ctx.runtime, wide.slabs, wide.slabs, &small) != CN_OK) return false;
+    fix->ctx.run.account = small;
+    struct io_reader reader;
+    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_CSV, &options, &src, nullptr);
+    uint64_t seen = 0;
+    bool same = true;
+    while (same && status == CN_OK) {
+        status = io_reader_park(&reader);
+        if (status == CN_OK) status = io_reader_unpark(&reader);
+        if (status == CN_OK) status = io_reader_next(&reader, fix->batch.ptr);
+        if (status != CN_OK) break;
+        same = wide_batch_is(&fix->ctx, fix->batch.ptr, &seen, 1, wide.shape);
+        exec_batch_unref(fix->ctx.lobs, fix->batch.ptr);
+    }
+    struct io_schema schema;
+    struct io_column last;
+    char want[128];
+    int n = snprintf(want, sizeof(want), "c%0*u", (int)wide.name_width, wide.shape.cols);
+    bool named = status == CN_OK || status == CN_EOF;
+    named = named && io_reader_schema(&reader, &schema) == CN_OK && schema.n_columns == wide.shape.cols;
+    named = named && schema.column(schema.ctx, wide.shape.cols - 1, &last) == CN_OK && last.name.len == (uint64_t)n &&
+            memcmp(last.name.ptr, want, (size_t)n) == 0;
+    io_reader_close(&reader);
+    fix->ctx.run.account = fix->test->base.ctx.account;
+    mem_account_close(fix->test->base.ctx.runtime, small);
+    bool ok = status == CN_EOF && same && named && seen == wide.rows;
+    if (!ok)
+        printf("  wide %u columns, %u rows: status %d (%s) seen %llu same %d named %d\n", wide.shape.cols, wide.rows,
+               status, fix->test->base.error.message, (unsigned long long)seen, same, named);
+    return ok;
+}
+
+static void wide_body(void *arg, uint32_t, int *failed)
+{
+    struct io_test *test = arg;
+    static struct fixture fix;
+    fixture_open(&fix, test);
+    for (uint32_t i = 0; i < sizeof(wide_cases) / sizeof(wide_cases[0]); i++) CN_CHECK(wide_read(&fix, wide_cases[i]));
+    fixture_close(&fix);
+    CN_CHECK(tmp_test_balanced(&test->base, 0));
+}
+
+CN_TEST(u_io_csv_wide)
+{
+    static struct io_test test;
+    CN_CHECK(io_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, wide_body, &test));
+    io_test_stop(&test);
+}

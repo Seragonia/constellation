@@ -1,0 +1,1220 @@
+/* The COPY ... FROM operator (PLAN_OP_COPY_FROM). Its items and OPTIONS become one ld_spec. A file's column names come
+ * from its header, through a pre-pass of its reader, or from the columns key, and they give each column its role. The
+ * bulk loader then runs the job turn by turn, and its one result row goes out. Everything the job reads stays in the
+ * state until the operator closes. */
+#include <stdio.h>
+#include <string.h>
+
+#include "exec_internal.h"
+#include "io.h"
+#include "ld_internal.h"
+
+enum : uint32_t {
+    COPY_NAME_SHOWN = 64,
+    COPY_MESSAGE_MAX = 160,
+    COPY_CHUNK_HEAD = 16,
+    COPY_CHUNK_DATA = MEM_SLAB_BYTES - COPY_CHUNK_HEAD,
+};
+
+#define COPY_COUNT(table) (sizeof(table) / sizeof((table)[0]))
+
+enum copy_stage : uint8_t { CS_EVAL, CS_NAMES, CS_JOB, CS_EMIT, CS_DONE };
+
+enum copy_key : uint8_t {
+    CK_UNKNOWN,
+    CK_GRAPH,
+    CK_BULK,
+    CK_DUPLICATES,
+    CK_MISSING,
+    CK_ON_ERROR,
+    CK_REJECT,
+    CK_REJECT_LIMIT,
+    CK_BATCH_ROWS,
+    CK_FORMAT,
+    CK_HEADER,
+    CK_NULL_TEXT,
+    CK_DELIMITER,
+    CK_QUOTE,
+    CK_ESCAPE,
+    CK_COMMENT,
+    CK_ENCODING,
+    CK_OUTER_CODEC,
+    CK_ALL_TEXT,
+    CK_BASE_IRI,
+    CK_COLUMNS,
+    CK_TYPES,
+    CK_PROPERTIES,
+    CK_SKIP,
+    CK_KEY,
+    CK_KEY_LABEL,
+    CK_LABEL_COLUMN,
+    CK_FROM,
+    CK_TO,
+    CK_FROM_LABEL,
+    CK_TO_LABEL,
+    CK_TYPE_COLUMN,
+};
+
+struct copy_key_name {
+    const char *name;
+    uint8_t id;
+};
+
+static const struct copy_key_name copy_key_names[] = {
+    {"graph", CK_GRAPH},           {"bulk", CK_BULK},
+    {"duplicates", CK_DUPLICATES}, {"missing", CK_MISSING},
+    {"on_error", CK_ON_ERROR},     {"reject", CK_REJECT},
+    {"reject_limit", CK_REJECT_LIMIT}, {"batch_rows", CK_BATCH_ROWS},
+    {"format", CK_FORMAT},         {"header", CK_HEADER},
+    {"null_text", CK_NULL_TEXT},   {"delimiter", CK_DELIMITER},
+    {"quote", CK_QUOTE},           {"escape", CK_ESCAPE},
+    {"comment", CK_COMMENT},       {"encoding", CK_ENCODING},
+    {"outer_codec", CK_OUTER_CODEC}, {"all_text", CK_ALL_TEXT},
+    {"base_iri", CK_BASE_IRI},     {"columns", CK_COLUMNS},
+    {"types", CK_TYPES},           {"properties", CK_PROPERTIES},
+    {"skip", CK_SKIP},             {"key", CK_KEY},
+    {"key_label", CK_KEY_LABEL},   {"label_column", CK_LABEL_COLUMN},
+    {"from", CK_FROM},             {"to", CK_TO},
+    {"from_label", CK_FROM_LABEL}, {"to_label", CK_TO_LABEL},
+    {"type_column", CK_TYPE_COLUMN},
+};
+
+struct copy_word {
+    const char *word;
+    uint8_t value;
+};
+
+static const struct copy_word copy_formats[] = {
+    {"csv", IO_FMT_CSV}, {"tsv", IO_FMT_TSV}, {"edges", IO_FMT_EDGES}, {"parquet", IO_FMT_PARQUET}};
+static const char *const copy_formats_unread[] = {"jsonl",     "json",       "ntriples",   "nquads",
+                                                  "turtle",    "trig",       "arrow_c",    "arrow_stream",
+                                                  "arrow_file", "graphml",   "rdfxml",     "jsonld"};
+static const struct copy_word copy_encodings[] = {
+    {"utf8", IO_ENC_UTF8},       {"utf-8", IO_ENC_UTF8},       {"utf16le", IO_ENC_UTF16LE},
+    {"utf-16le", IO_ENC_UTF16LE}, {"utf16be", IO_ENC_UTF16BE}, {"utf-16be", IO_ENC_UTF16BE},
+    {"latin1", IO_ENC_LATIN1}};
+static const struct copy_word copy_codecs[] = {{"none", IO_CODEC_NONE}, {"gzip", IO_CODEC_GZIP}, {"zstd", IO_CODEC_ZSTD}};
+
+struct copy_type {
+    const char *name;
+    uint8_t tag;
+};
+
+static const struct copy_type copy_types[] = {
+    {"BOOLEAN", FMT_TAG_TRUE},            {"INTEGER", FMT_TAG_INTEGER},         {"FLOAT", FMT_TAG_FLOAT},
+    {"STRING", FMT_TAG_STRING},           {"DATE", FMT_TAG_DATE},               {"LOCAL TIME", FMT_TAG_LOCAL_TIME},
+    {"ZONED TIME", FMT_TAG_TIME},         {"LOCAL DATETIME", FMT_TAG_LOCAL_DATETIME},
+    {"ZONED DATETIME", FMT_TAG_DATETIME}, {"DURATION", FMT_TAG_DURATION}};
+
+static const char copy_default_graph[] = "default";
+
+struct copy_chunk {
+    struct copy_chunk *next;
+    uint64_t used;
+};
+static_assert(sizeof(struct copy_chunk) <= COPY_CHUNK_HEAD);
+
+/* One item: its reader options, its kind and key labels, and the ranges of its name lists in the lists array. */
+struct copy_item {
+    struct io_options options;
+    cn_slice key_label, type, src_label, dst_label;
+    uint64_t labels_at, labels_n, key_at, key_n, from_at, from_n, to_at, to_n;
+    uint64_t skip_at, skip_n, props_at, props_n, columns_at, columns_n, types_at, types_n;
+    uint64_t labcol_at, labcol_n, typecol_at, typecol_n;
+    uint8_t kind, format;
+    bool has_key, has_key_label, has_from, has_to, has_src, has_dst, has_columns, has_types;
+};
+
+/* One source: a path of an item. Its columns start at cols_at in the names and cols arrays. With types, options is the
+ * item's with schema set to the declared columns of this source. */
+struct copy_source {
+    struct copy_state *st;
+    struct copy_item *item;
+    cn_slice path;
+    uint64_t cols_at, n_cols;
+    struct io_options options;
+    struct io_schema schema;
+};
+
+struct copy_state {
+    struct exec_ctx *ctx;
+    struct ld_job job;
+    struct io_file file;
+    struct io_source source;
+    struct io_reader reader;
+    struct val_items maps[3]; /* 0: the map being read, 1: a value inside it, 2: a list of paths */
+    struct pc_array sources, lists, names, cols;
+    struct ld_spec spec;
+    struct ld_env env;
+    struct ld_result result;
+    struct copy_chunk *chunks;
+    mem_slab batch;
+    struct sch_wait_desc *stmt_wait;
+    cn_slice graph;
+    uint64_t n_lists, n_cols;
+    uint32_t n_sources, pre;
+    uint8_t stage;
+    bool pcs_open, batch_held, file_open, reader_open, read_done, job_open;
+};
+static_assert(sizeof(struct copy_state) <= MEM_SLAB_BYTES);
+
+struct copy_priv {
+    mem_slab state;
+};
+static_assert(sizeof(struct copy_priv) <= sizeof(((exec_op *)nullptr)->priv));
+
+static struct copy_state *state_of(exec_op *oper)
+{
+    return ((struct copy_priv *)(void *)oper->priv)->state.ptr;
+}
+
+static cn_status copy_fail(struct copy_state *st, cn_status code, const char *message)
+{
+    return base_error_set(st->ctx->run.error, code, 0, message);
+}
+
+/* CN_ERR_UNSUPPORTED naming a key, or a value of one, that the loader does not take yet. */
+static cn_status copy_unsupported(struct copy_state *st, cn_slice name, const char *what)
+{
+    char message[COPY_MESSAGE_MAX];
+    const uint64_t shown = name.len < COPY_NAME_SHOWN ? name.len : COPY_NAME_SHOWN;
+    (void)snprintf(message, sizeof message, "COPY %s '%.*s' is not available yet", what, (int)shown,
+                   (const char *)name.ptr);
+    return base_error_set(st->ctx->run.error, CN_ERR_UNSUPPORTED, 0, message);
+}
+
+/* CN_ERR_SEMANTIC naming the column of a types entry and its type text, each cut as copy_unsupported cuts its name. */
+static cn_status type_error(struct copy_state *st, cn_slice column, cn_slice type)
+{
+    char message[COPY_MESSAGE_MAX];
+    const uint64_t column_shown = column.len < COPY_NAME_SHOWN ? column.len : COPY_NAME_SHOWN;
+    const uint64_t type_shown = type.len < COPY_NAME_SHOWN ? type.len : COPY_NAME_SHOWN;
+    (void)snprintf(message, sizeof message, "COPY types of '%.*s': '%.*s' is not a type", (int)column_shown,
+                   (const char *)column.ptr, (int)type_shown, (const char *)type.ptr);
+    return base_error_set(st->ctx->run.error, CN_ERR_SEMANTIC, 0, message);
+}
+
+/* CN_ERR_SEMANTIC with the name in the message, cut as copy_unsupported cuts it. */
+static cn_status named_error(struct copy_state *st, const char *format, cn_slice name)
+{
+    char message[COPY_MESSAGE_MAX];
+    const uint64_t shown = name.len < COPY_NAME_SHOWN ? name.len : COPY_NAME_SHOWN;
+    (void)snprintf(message, sizeof message, format, (int)shown, (const char *)name.ptr);
+    return base_error_set(st->ctx->run.error, CN_ERR_SEMANTIC, 0, message);
+}
+
+static cn_status key_error(struct copy_state *st, cn_slice key)
+{
+    return named_error(st, "COPY key '%.*s' is missing or has a value it does not take", key);
+}
+
+static cn_status key_missing(struct copy_state *st, const char *name)
+{
+    const cn_slice key = {(const uint8_t *)name, strlen(name)};
+    return key_error(st, key);
+}
+
+static bool slice_eq(cn_slice a, cn_slice b)
+{
+    return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, (size_t)a.len) == 0);
+}
+
+static bool slice_is(cn_slice s, const char *word)
+{
+    const size_t n = strlen(word);
+    return s.len == n && memcmp(s.ptr, word, n) == 0;
+}
+
+static const struct copy_word *word_find(const struct copy_word *table, size_t n, cn_slice text)
+{
+    for (size_t i = 0; i < n; i++)
+        if (slice_is(text, table[i].word))
+            return &table[i];
+    return nullptr;
+}
+
+static bool word_listed(const char *const *words, size_t n, cn_slice text)
+{
+    for (size_t i = 0; i < n; i++)
+        if (slice_is(text, words[i]))
+            return true;
+    return false;
+}
+
+/* A type name as an ASCII upper-case word equals name. */
+static bool type_name_is(cn_slice text, const char *name)
+{
+    const size_t n = strlen(name);
+    if (text.len != n) return false;
+    for (size_t i = 0; i < n; i++) {
+        uint8_t byte = text.ptr[i];
+        if (byte >= 'a' && byte <= 'z') byte = (uint8_t)(byte - ('a' - 'A'));
+        if (byte != (uint8_t)name[i]) return false;
+    }
+    return true;
+}
+
+static bool copy_type_tag(cn_slice text, uint8_t *tag)
+{
+    for (size_t i = 0; i < COPY_COUNT(copy_types); i++)
+        if (type_name_is(text, copy_types[i].name)) {
+            *tag = copy_types[i].tag;
+            return true;
+        }
+    return false;
+}
+
+/* Bytes that stay put until the operator closes: a chunk of the account's slabs, bump allocated. */
+static cn_status store_alloc(struct copy_state *st, uint64_t n, uint8_t **out)
+{
+    const uint64_t need = (n + 7) & ~(uint64_t)7;
+    if (need > COPY_CHUNK_DATA)
+        return copy_fail(st, CN_ERR_UNSUPPORTED, "a COPY value longer than 64 KB is not available yet");
+    if (st->chunks == nullptr || st->chunks->used + need > COPY_CHUNK_DATA) {
+        mem_slab slab;
+        CN_TRY(mem_slab_get(st->ctx->run.runtime, st->ctx->run.account, &slab));
+        struct copy_chunk *chunk = slab.ptr;
+        chunk->next = st->chunks;
+        chunk->used = 0;
+        st->chunks = chunk;
+    }
+    *out = (uint8_t *)st->chunks + COPY_CHUNK_HEAD + st->chunks->used;
+    st->chunks->used += need;
+    return CN_OK;
+}
+
+static cn_status text_copy(struct copy_state *st, const uint8_t *src, uint64_t len, cn_slice *out)
+{
+    if (len == 0) {
+        *out = (cn_slice){nullptr, 0};
+        return CN_OK;
+    }
+    uint8_t *dst = nullptr;
+    CN_TRY(store_alloc(st, len, &dst));
+    memcpy(dst, src, (size_t)len);
+    *out = (cn_slice){dst, len};
+    return CN_OK;
+}
+
+/* A string value as bytes that stay put. A value above an inline one comes with no pointer: it is read through items,
+ * the map or list that holds it (nullptr for a root value, which the statement cannot read). */
+static cn_status value_text(struct copy_state *st, struct val_items *items, bool key, const val_ref *v, cn_slice *out)
+{
+    const uint64_t len = v->u.s.len;
+    if (v->u.s.ptr != nullptr || len == 0)
+        return text_copy(st, v->u.s.ptr, len, out);
+    if (items == nullptr)
+        return copy_fail(st, CN_ERR_UNSUPPORTED, "a COPY path longer than 1,000 bytes is not available yet");
+    uint8_t *dst = nullptr;
+    CN_TRY(store_alloc(st, len, &dst));
+    for (uint64_t off = 0; off < len;) {
+        uint32_t n = 0;
+        CN_TRY(val_items_read(items, key, off, dst + off, (uint32_t)(len - off), &n));
+        if (n == 0)
+            return CN_ERR_INTERNAL;
+        off += n;
+    }
+    *out = (cn_slice){dst, len};
+    return CN_OK;
+}
+
+static cn_status list_push(struct copy_state *st, cn_slice value)
+{
+    return pc_array_set(&st->lists, st->n_lists++, &value);
+}
+
+static cn_status value_string(struct copy_state *st, cn_slice key, struct val_items *parent, const val_ref *v,
+                              cn_slice *out)
+{
+    if (v->tag != FMT_TAG_STRING)
+        return key_error(st, key);
+    return value_text(st, parent, false, v, out);
+}
+
+static cn_status value_bool(struct copy_state *st, cn_slice key, const val_ref *v, bool *out)
+{
+    if (v->tag == FMT_TAG_TRUE)
+        *out = true;
+    else if (v->tag == FMT_TAG_FALSE)
+        *out = false;
+    else
+        return key_error(st, key);
+    return CN_OK;
+}
+
+static cn_status value_char(struct copy_state *st, cn_slice key, struct val_items *parent, const val_ref *v,
+                            uint32_t *out)
+{
+    cn_slice text = {nullptr, 0};
+    CN_TRY(value_string(st, key, parent, v, &text));
+    if (text.len != 1 || text.ptr[0] >= 0x80)
+        return key_error(st, key);
+    *out = text.ptr[0];
+    return CN_OK;
+}
+
+static uint8_t copy_key_of(cn_slice key)
+{
+    for (size_t i = 0; i < COPY_COUNT(copy_key_names); i++)
+        if (slice_is(key, copy_key_names[i].name))
+            return copy_key_names[i].id;
+    return CK_UNKNOWN;
+}
+
+/* Keys whose value is refused whatever it is. */
+static bool copy_refused(uint8_t id)
+{
+    switch (id) {
+    case CK_REJECT:
+    case CK_REJECT_LIMIT:
+    case CK_BATCH_ROWS: return true;
+    default: return false;
+    }
+}
+
+/* A null value takes the key's default, except for a key that is refused or unknown. */
+static bool copy_nullable(uint8_t id)
+{
+    return id != CK_UNKNOWN && !copy_refused(id);
+}
+
+/* Names of a key: a string, or a list of strings, into the lists array at at. parent is the map that holds v, nullptr
+ * for a root value. */
+static cn_status names_copy(struct copy_state *st, cn_slice key, struct val_items *parent, const val_ref *v,
+                            uint64_t *at, uint64_t *n)
+{
+    *at = st->n_lists;
+    *n = 0;
+    if (v->tag == FMT_TAG_STRING) {
+        cn_slice name = {nullptr, 0};
+        CN_TRY(value_text(st, parent, false, v, &name));
+        CN_TRY(list_push(st, name));
+        *n = 1;
+        return CN_OK;
+    }
+    if (v->tag != FMT_TAG_LIST)
+        return key_error(st, key);
+    struct val_items *child = &st->maps[1];
+    if (parent != nullptr)
+        CN_TRY(val_items_open_item(child, parent));
+    else
+        CN_TRY(val_items_open(child, v, st->ctx->run.pool));
+    for (;;) {
+        val_ref unused_key, element;
+        cn_status status = val_items_next(child, &unused_key, &element);
+        if (status == CN_EOF)
+            return CN_OK;
+        CN_TRY(status);
+        if (element.tag != FMT_TAG_STRING)
+            return key_error(st, key);
+        cn_slice name = {nullptr, 0};
+        CN_TRY(value_text(st, child, false, &element, &name));
+        CN_TRY(list_push(st, name));
+        (*n)++;
+    }
+}
+
+static cn_status item_key(struct copy_state *st, struct copy_item *it, cn_slice key, uint8_t id, const val_ref *v)
+{
+    struct val_items *parent = &st->maps[0];
+    cn_slice text = {nullptr, 0};
+    switch (id) {
+    case CK_FORMAT:
+        CN_TRY(value_string(st, key, parent, v, &text));
+        {
+            const struct copy_word *word = word_find(copy_formats, COPY_COUNT(copy_formats), text);
+            if (word != nullptr) {
+                it->format = word->value;
+                return CN_OK;
+            }
+            if (word_listed(copy_formats_unread, COPY_COUNT(copy_formats_unread), text))
+                return copy_unsupported(st, text, "format");
+            return key_error(st, key);
+        }
+    case CK_HEADER: return value_bool(st, key, v, &it->options.header);
+    case CK_ALL_TEXT: return value_bool(st, key, v, &it->options.all_text);
+    case CK_NULL_TEXT:
+        CN_TRY(value_string(st, key, parent, v, &it->options.null_text));
+        return CN_OK;
+    case CK_BASE_IRI:
+        CN_TRY(value_string(st, key, parent, v, &it->options.base_iri));
+        return CN_OK;
+    case CK_DELIMITER: return value_char(st, key, parent, v, &it->options.delimiter);
+    case CK_QUOTE: return value_char(st, key, parent, v, &it->options.quote);
+    case CK_ESCAPE: return value_char(st, key, parent, v, &it->options.escape);
+    case CK_COMMENT: return value_char(st, key, parent, v, &it->options.comment);
+    case CK_ENCODING: {
+        CN_TRY(value_string(st, key, parent, v, &text));
+        const struct copy_word *word = word_find(copy_encodings, COPY_COUNT(copy_encodings), text);
+        if (word == nullptr)
+            return copy_unsupported(st, text, "encoding");
+        it->options.encoding = word->value;
+        return CN_OK;
+    }
+    case CK_OUTER_CODEC: {
+        CN_TRY(value_string(st, key, parent, v, &text));
+        const struct copy_word *word = word_find(copy_codecs, COPY_COUNT(copy_codecs), text);
+        if (word == nullptr)
+            return key_error(st, key);
+        it->options.outer_codec = word->value;
+        return CN_OK;
+    }
+    case CK_ON_ERROR:
+        CN_TRY(value_string(st, key, parent, v, &text));
+        if (slice_is(text, "stop"))
+            return CN_OK;
+        if (slice_is(text, "skip"))
+            return copy_unsupported(st, key, "key");
+        return key_error(st, key);
+    case CK_COLUMNS:
+        CN_TRY(names_copy(st, key, parent, v, &it->columns_at, &it->columns_n));
+        it->has_columns = true;
+        return CN_OK;
+    case CK_LABEL_COLUMN:
+        it->labcol_at = st->n_lists;
+        CN_TRY(value_string(st, key, parent, v, &text));
+        CN_TRY(list_push(st, text));
+        it->labcol_n = 1;
+        return CN_OK;
+    case CK_TYPE_COLUMN:
+        it->typecol_at = st->n_lists;
+        CN_TRY(value_string(st, key, parent, v, &text));
+        CN_TRY(list_push(st, text));
+        it->typecol_n = 1;
+        return CN_OK;
+    case CK_TYPES: {
+        if (v->tag != FMT_TAG_MAP)
+            return key_error(st, key);
+        struct val_items *pairs = &st->maps[1];
+        CN_TRY(val_items_open_item(pairs, parent));
+        it->types_at = st->n_lists;
+        it->has_types = true;
+        for (;;) {
+            val_ref column_key, type_value;
+            cn_status status = val_items_next(pairs, &column_key, &type_value);
+            if (status == CN_EOF)
+                return CN_OK;
+            CN_TRY(status);
+            if (column_key.tag != FMT_TAG_STRING)
+                return key_error(st, key);
+            cn_slice column = {nullptr, 0}, type = {nullptr, 0};
+            CN_TRY(value_text(st, pairs, true, &column_key, &column));
+            CN_TRY(value_string(st, key, pairs, &type_value, &type));
+            uint8_t tag = 0;
+            if (!copy_type_tag(type, &tag))
+                return type_error(st, column, type);
+            CN_TRY(list_push(st, column));
+            CN_TRY(list_push(st, type));
+            it->types_n++;
+        }
+    }
+    case CK_PROPERTIES: {
+        if (v->tag != FMT_TAG_MAP)
+            return key_error(st, key);
+        struct val_items *pairs = &st->maps[1];
+        CN_TRY(val_items_open_item(pairs, parent));
+        it->props_at = st->n_lists;
+        for (;;) {
+            val_ref from_key, to_value;
+            cn_status status = val_items_next(pairs, &from_key, &to_value);
+            if (status == CN_EOF)
+                return CN_OK;
+            CN_TRY(status);
+            if (from_key.tag != FMT_TAG_STRING)
+                return key_error(st, key);
+            cn_slice from = {nullptr, 0}, stored = {nullptr, 0};
+            CN_TRY(value_text(st, pairs, true, &from_key, &from));
+            CN_TRY(value_string(st, key, pairs, &to_value, &stored));
+            CN_TRY(list_push(st, from));
+            CN_TRY(list_push(st, stored));
+            it->props_n++;
+        }
+    }
+    case CK_SKIP: return names_copy(st, key, parent, v, &it->skip_at, &it->skip_n);
+    case CK_KEY:
+        it->has_key = true;
+        return names_copy(st, key, parent, v, &it->key_at, &it->key_n);
+    case CK_KEY_LABEL:
+        it->has_key_label = true;
+        return value_string(st, key, parent, v, &it->key_label);
+    case CK_FROM:
+        it->has_from = true;
+        return names_copy(st, key, parent, v, &it->from_at, &it->from_n);
+    case CK_TO:
+        it->has_to = true;
+        return names_copy(st, key, parent, v, &it->to_at, &it->to_n);
+    case CK_FROM_LABEL:
+        it->has_src = true;
+        return value_string(st, key, parent, v, &it->src_label);
+    case CK_TO_LABEL:
+        it->has_dst = true;
+        return value_string(st, key, parent, v, &it->dst_label);
+    default: return key_error(st, key);
+    }
+}
+
+static cn_status option_key(struct copy_state *st, cn_slice key, uint8_t id, const val_ref *v)
+{
+    struct val_items *parent = &st->maps[0];
+    cn_slice text = {nullptr, 0};
+    switch (id) {
+    case CK_GRAPH: return value_string(st, key, parent, v, &st->graph);
+    case CK_BULK: {
+        bool bulk = false;
+        CN_TRY(value_bool(st, key, v, &bulk));
+        if (!bulk)
+            return copy_fail(st, CN_ERR_UNSUPPORTED, "row-wise COPY is not available yet");
+        return CN_OK;
+    }
+    case CK_DUPLICATES:
+        CN_TRY(value_string(st, key, parent, v, &text));
+        if (slice_is(text, "error"))
+            return CN_OK;
+        if (slice_is(text, "first") || slice_is(text, "last"))
+            return copy_unsupported(st, key, "key");
+        return key_error(st, key);
+    case CK_MISSING:
+        CN_TRY(value_string(st, key, parent, v, &text));
+        if (slice_is(text, "error"))
+            return CN_OK;
+        if (slice_is(text, "reject") || slice_is(text, "create"))
+            return copy_unsupported(st, key, "key");
+        return key_error(st, key);
+    case CK_ON_ERROR:
+        CN_TRY(value_string(st, key, parent, v, &text));
+        if (slice_is(text, "stop"))
+            return CN_OK;
+        if (slice_is(text, "skip"))
+            return copy_unsupported(st, key, "key");
+        return key_error(st, key);
+    case CK_REJECT:
+    case CK_REJECT_LIMIT:
+    case CK_BATCH_ROWS: return copy_unsupported(st, key, "key");
+    default: return key_error(st, key);
+    }
+}
+
+/* Each pair of a map the statement built: a key, then its value. it is the item being read, nullptr for OPTIONS. */
+static cn_status copy_map_loop(struct copy_state *st, const val_ref *map, struct copy_item *it)
+{
+    if (map->tag != FMT_TAG_MAP)
+        return copy_fail(st, CN_ERR_ARGUMENT, "COPY takes a map literal of options");
+    CN_TRY(val_items_open(&st->maps[0], map, st->ctx->run.pool));
+    for (;;) {
+        val_ref key_value, value;
+        cn_status status = val_items_next(&st->maps[0], &key_value, &value);
+        if (status == CN_EOF)
+            return CN_OK;
+        CN_TRY(status);
+        if (key_value.tag != FMT_TAG_STRING)
+            return copy_fail(st, CN_ERR_ARGUMENT, "COPY keys are names");
+        cn_slice key = {nullptr, 0};
+        CN_TRY(value_text(st, &st->maps[0], true, &key_value, &key));
+        const uint8_t id = copy_key_of(key);
+        if (value.tag == FMT_TAG_NULL && copy_nullable(id))
+            continue;
+        if (it != nullptr)
+            CN_TRY(item_key(st, it, key, id, &value));
+        else
+            CN_TRY(option_key(st, key, id, &value));
+    }
+}
+
+static cn_status expr_eval(struct copy_state *st, plan_ref expr, struct exec_expr *program, val_ref *out)
+{
+    CN_TRY(exec_expr_open(program, st->ctx, expr));
+    cn_status status = exec_expr_eval(program, nullptr, 0, out);
+    if (status != CN_OK)
+        exec_expr_close(program);
+    return status;
+}
+
+static cn_status copy_options(struct copy_state *st, plan_ref expr)
+{
+    struct exec_expr program;
+    val_ref map = {.tag = FMT_TAG_NULL};
+    CN_TRY(expr_eval(st, expr, &program, &map));
+    cn_status status = copy_map_loop(st, &map, nullptr);
+    exec_expr_close(&program);
+    return status;
+}
+
+static cn_status item_map(struct copy_state *st, struct copy_item *it, plan_ref expr)
+{
+    struct exec_expr program;
+    val_ref map = {.tag = FMT_TAG_NULL};
+    CN_TRY(expr_eval(st, expr, &program, &map));
+    cn_status status = copy_map_loop(st, &map, it);
+    exec_expr_close(&program);
+    return status;
+}
+
+static cn_status source_new(struct copy_state *st, struct copy_item *it, cn_slice path)
+{
+    uint8_t *raw = nullptr;
+    CN_TRY(store_alloc(st, sizeof(struct copy_source), &raw));
+    struct copy_source *src = (struct copy_source *)(void *)raw;
+    *src = (struct copy_source){.st = st, .item = it, .path = path};
+    struct copy_source *slot = src;
+    CN_TRY(pc_array_set(&st->sources, st->n_sources, &slot));
+    st->n_sources++;
+    return CN_OK;
+}
+
+/* The paths of an item's source: a string, or a list of strings. */
+static cn_status source_paths(struct copy_state *st, struct copy_item *it, const val_ref *value)
+{
+    cn_slice path = {nullptr, 0};
+    if (value->tag == FMT_TAG_STRING) {
+        CN_TRY(value_text(st, nullptr, false, value, &path));
+        return source_new(st, it, path);
+    }
+    if (value->tag != FMT_TAG_LIST)
+        return copy_fail(st, CN_ERR_UNSUPPORTED, "host sources in COPY are not available yet");
+    CN_TRY(val_items_open(&st->maps[2], value, st->ctx->run.pool));
+    for (;;) {
+        val_ref unused_key, element;
+        cn_status status = val_items_next(&st->maps[2], &unused_key, &element);
+        if (status == CN_EOF)
+            return CN_OK;
+        CN_TRY(status);
+        if (element.tag != FMT_TAG_STRING)
+            return copy_fail(st, CN_ERR_UNSUPPORTED, "host sources in COPY are not available yet");
+        CN_TRY(value_text(st, &st->maps[2], false, &element, &path));
+        CN_TRY(source_new(st, it, path));
+    }
+}
+
+static cn_status name_error(struct copy_state *st, cn_slice name)
+{
+    return named_error(st, "COPY names '%.*s', which is not a column of its source", name);
+}
+
+static bool prepass_needed(const struct copy_item *it)
+{
+    return it->format == IO_FMT_PARQUET || it->options.header;
+}
+
+/* One item: its maps, its names (labels, or the type), its key or ends, and its sources. */
+static cn_status item_build(struct copy_state *st, plan_ref ref)
+{
+    struct plan_copy_item rec;
+    CN_TRY(exec_object_get(st->ctx, ref, &rec, sizeof rec));
+    if (rec.source == 0)
+        return copy_fail(st, CN_ERR_ARGUMENT, "a COPY item names no source");
+    uint8_t *raw = nullptr;
+    CN_TRY(store_alloc(st, sizeof(struct copy_item), &raw));
+    struct copy_item *it = (struct copy_item *)(void *)raw;
+    memset(it, 0, sizeof *it);
+    it->format = IO_FMT_CSV;
+    it->kind = LD_NODES;
+    if (rec.options != 0)
+        CN_TRY(item_map(st, it, rec.options));
+    if (it->has_types && it->format == IO_FMT_PARQUET)
+        return copy_fail(st, CN_ERR_SEMANTIC, "types applies to text formats");
+    if (it->has_from != it->has_to)
+        return key_missing(st, it->has_from ? "to" : "from");
+    const bool rel = it->has_from;
+    if (!rel && (it->has_src || it->has_dst))
+        return key_missing(st, "from");
+    if (!rel && it->typecol_n != 0)
+        return key_missing(st, "type_column");
+    if (rel && it->labcol_n != 0)
+        return key_missing(st, "label_column");
+
+    uint64_t n_names = 0;
+    CN_TRY(plan_list_count(st->ctx->arena, rec.names, &n_names));
+    it->labels_at = st->n_lists;
+    cn_slice first = {nullptr, 0};
+    for (uint64_t i = 0; i < n_names; i++) {
+        plan_ref name_ref = 0;
+        struct plan_name pn;
+        CN_TRY(plan_list_get(st->ctx->arena, rec.names, i, &name_ref));
+        CN_TRY(exec_object_get(st->ctx, name_ref, &pn, sizeof pn));
+        if (pn.is_lob != 0)
+            return copy_fail(st, CN_ERR_UNSUPPORTED, "a COPY name longer than 1,000 bytes is not available yet");
+        cn_slice name = {nullptr, 0};
+        if (pn.len != 0) {
+            uint8_t *bytes = nullptr;
+            CN_TRY(store_alloc(st, pn.len, &bytes));
+            CN_TRY(exec_object_get(st->ctx, pn.bytes, bytes, (uint32_t)pn.len));
+            name = (cn_slice){bytes, pn.len};
+        }
+        if (i == 0)
+            first = name;
+        if (!rel)
+            CN_TRY(list_push(st, name));
+        else if (n_names == 1)
+            it->type = name;
+    }
+    if (rel) {
+        if (n_names != 1)
+            return copy_fail(st, CN_ERR_ARGUMENT, "a relationship COPY item takes one name, its type");
+        if (!it->has_src)
+            return key_missing(st, "from_label");
+        if (!it->has_dst)
+            return key_missing(st, "to_label");
+        if (it->typecol_n != 0) {
+            if (!slice_is(it->type, "_"))
+                return named_error(st, "COPY type_column takes the item name _, not '%.*s'", it->type);
+            it->type = (cn_slice){nullptr, 0};
+        } else if (slice_is(it->type, "_")) {
+            return copy_fail(st, CN_ERR_SEMANTIC, "COPY item name _ needs the type_column key");
+        }
+        it->kind = LD_RELS;
+    } else {
+        it->labels_n = n_names;
+        if (it->has_key && !it->has_key_label) {
+            if (n_names == 0)
+                return key_missing(st, "key_label");
+            it->key_label = first;
+        }
+        if (!it->has_key && it->has_key_label)
+            return key_missing(st, "key");
+    }
+    if (prepass_needed(it)) {
+        if (it->has_columns)
+            return key_error(st, (cn_slice){(const uint8_t *)"columns", 7});
+    } else if (!it->has_columns) {
+        return key_missing(st, "columns");
+    }
+
+    struct exec_expr program;
+    val_ref source = {.tag = FMT_TAG_NULL};
+    CN_TRY(expr_eval(st, rec.source, &program, &source));
+    cn_status status = source_paths(st, it, &source);
+    exec_expr_close(&program);
+    return status;
+}
+
+static cn_status copy_pcs_open(struct copy_state *st)
+{
+    struct pc_array *arrays[4] = {&st->sources, &st->lists, &st->names, &st->cols};
+    const uint32_t elems[4] = {(uint32_t)sizeof(struct copy_source *), (uint32_t)sizeof(cn_slice),
+                               (uint32_t)sizeof(cn_slice), (uint32_t)sizeof(struct ld_column)};
+    for (uint32_t i = 0; i < 4; i++) {
+        cn_status status = pc_array_open(arrays[i], &st->ctx->run, elems[i], 0);
+        if (status != CN_OK) {
+            for (uint32_t j = 0; j < i; j++)
+                pc_array_close(arrays[j]);
+            return status;
+        }
+    }
+    st->pcs_open = true;
+    return CN_OK;
+}
+
+static cn_status copy_eval(exec_op *oper, struct copy_state *st)
+{
+    struct plan_node node;
+    CN_TRY(exec_node_get(st->ctx, oper->node, &node));
+    struct plan_copy_from rec;
+    CN_TRY(exec_object_get(st->ctx, node.params, &rec, sizeof rec));
+    st->graph = (cn_slice){(const uint8_t *)copy_default_graph, sizeof copy_default_graph - 1};
+    if (rec.options != 0)
+        CN_TRY(copy_options(st, rec.options));
+    uint64_t n_items = 0;
+    CN_TRY(plan_list_count(st->ctx->arena, rec.items, &n_items));
+    for (uint64_t i = 0; i < n_items; i++) {
+        plan_ref ref = 0;
+        CN_TRY(plan_list_get(st->ctx->arena, rec.items, i, &ref));
+        CN_TRY(item_build(st, ref));
+    }
+    return CN_OK;
+}
+
+static cn_status list_has(struct copy_state *st, uint64_t at, uint64_t n, cn_slice name, bool *found)
+{
+    *found = false;
+    for (uint64_t i = 0; i < n && !*found; i++) {
+        cn_slice entry = {nullptr, 0};
+        CN_TRY(pc_array_get(&st->lists, at + i, &entry));
+        *found = slice_eq(entry, name);
+    }
+    return CN_OK;
+}
+
+static cn_status name_listed(struct copy_state *st, const struct copy_source *src, cn_slice name, bool *found)
+{
+    *found = false;
+    for (uint64_t i = 0; i < src->n_cols && !*found; i++) {
+        cn_slice column = {nullptr, 0};
+        CN_TRY(pc_array_get(&st->names, src->cols_at + i, &column));
+        *found = slice_eq(column, name);
+    }
+    return CN_OK;
+}
+
+/* Every name of a list (at, n) must be a column of the source: a name that is not one is an error. */
+static cn_status check_listed(struct copy_state *st, const struct copy_source *src, uint64_t at, uint64_t n,
+                              uint64_t stride)
+{
+    for (uint64_t j = 0; j < n; j++) {
+        cn_slice entry = {nullptr, 0};
+        bool found = false;
+        CN_TRY(pc_array_get(&st->lists, at + j * stride, &entry));
+        CN_TRY(name_listed(st, src, entry, &found));
+        if (!found)
+            return name_error(st, entry);
+    }
+    return CN_OK;
+}
+
+static cn_status rename_of(struct copy_state *st, const struct copy_item *it, cn_slice name, cn_slice *out)
+{
+    *out = name;
+    for (uint64_t k = 0; k < it->props_n; k++) {
+        cn_slice from = {nullptr, 0};
+        CN_TRY(pc_array_get(&st->lists, it->props_at + 2 * k, &from));
+        if (!slice_eq(from, name))
+            continue;
+        return pc_array_get(&st->lists, it->props_at + 2 * k + 1, out);
+    }
+    return CN_OK;
+}
+
+/* Whether the item's properties map lists name as a column it renames. */
+static cn_status renamed_has(struct copy_state *st, const struct copy_item *it, cn_slice name, bool *found)
+{
+    *found = false;
+    for (uint64_t k = 0; k < it->props_n && !*found; k++) {
+        cn_slice from = {nullptr, 0};
+        CN_TRY(pc_array_get(&st->lists, it->props_at + 2 * k, &from));
+        *found = slice_eq(from, name);
+    }
+    return CN_OK;
+}
+
+/* The role of each column of a source, from the names of its item's keys, ends, skip, renames, label and type column. */
+static cn_status copy_roles(struct copy_state *st, const struct copy_source *src)
+{
+    const struct copy_item *it = src->item;
+    for (uint64_t i = 0; i < src->n_cols; i++) {
+        cn_slice name = {nullptr, 0};
+        CN_TRY(pc_array_get(&st->names, src->cols_at + i, &name));
+        bool key = false, from = false, to = false, skip = false, label = false, type = false;
+        CN_TRY(list_has(st, it->key_at, it->key_n, name, &key));
+        CN_TRY(list_has(st, it->from_at, it->from_n, name, &from));
+        CN_TRY(list_has(st, it->to_at, it->to_n, name, &to));
+        CN_TRY(list_has(st, it->skip_at, it->skip_n, name, &skip));
+        CN_TRY(list_has(st, it->labcol_at, it->labcol_n, name, &label));
+        CN_TRY(list_has(st, it->typecol_at, it->typecol_n, name, &type));
+        if (skip && (key || from || to))
+            return name_error(st, name);
+        if (label || type) {
+            bool renamed = false;
+            CN_TRY(renamed_has(st, it, name, &renamed));
+            if (skip || key || from || to || renamed)
+                return named_error(st, "COPY column '%.*s' is a label or type column and takes no other role", name);
+        }
+        struct ld_column column = {.role = LD_COL_PROPERTY};
+        if (skip)
+            column.role = LD_COL_SKIP;
+        else if (key)
+            column.role = LD_COL_KEY;
+        else if (from)
+            column.role = LD_COL_SRC_KEY;
+        else if (to)
+            column.role = LD_COL_DST_KEY;
+        else if (label)
+            column.role = LD_COL_LABEL;
+        else if (type)
+            column.role = LD_COL_TYPE;
+        if (column.role == LD_COL_PROPERTY || column.role == LD_COL_KEY)
+            CN_TRY(rename_of(st, it, name, &column.property));
+        CN_TRY(pc_array_set(&st->cols, src->cols_at + i, &column));
+    }
+    CN_TRY(check_listed(st, src, it->key_at, it->key_n, 1));
+    CN_TRY(check_listed(st, src, it->from_at, it->from_n, 1));
+    CN_TRY(check_listed(st, src, it->to_at, it->to_n, 1));
+    CN_TRY(check_listed(st, src, it->skip_at, it->skip_n, 1));
+    CN_TRY(check_listed(st, src, it->props_at, it->props_n, 2));
+    CN_TRY(check_listed(st, src, it->labcol_at, it->labcol_n, 1));
+    CN_TRY(check_listed(st, src, it->typecol_at, it->typecol_n, 1));
+    return check_listed(st, src, it->types_at, it->types_n, 2);
+}
+
+/* The names of a file without a header: the columns key, in order. */
+static cn_status copy_list_names(struct copy_state *st, struct copy_source *src)
+{
+    const struct copy_item *it = src->item;
+    src->cols_at = st->n_cols;
+    src->n_cols = it->columns_n;
+    for (uint64_t i = 0; i < it->columns_n; i++) {
+        cn_slice name = {nullptr, 0};
+        CN_TRY(pc_array_get(&st->lists, it->columns_at + i, &name));
+        CN_TRY(pc_array_set(&st->names, st->n_cols + i, &name));
+    }
+    st->n_cols += it->columns_n;
+    return CN_OK;
+}
+
+static void copy_pre_close(struct copy_state *st)
+{
+    if (st->reader_open) {
+        io_reader_close(&st->reader);
+        st->reader_open = false;
+    }
+    if (st->file_open) {
+        st->source.close(st->source.ctx);
+        st->file_open = false;
+    }
+    st->read_done = false;
+}
+
+/* The header of a file: its reader reads the first batch, which knows the names, and the names are kept. Waits pass up
+ * and the same reader goes on. */
+static cn_status copy_prepass(struct copy_state *st, struct copy_source *src)
+{
+    if (!st->batch_held) {
+        CN_TRY(mem_slab_get(st->ctx->run.runtime, st->ctx->run.account, &st->batch));
+        st->batch_held = true;
+    }
+    if (!st->reader_open) {
+        CN_TRY(io_source_open_path(st->ctx, src->path, &st->file, &st->source));
+        st->file_open = true;
+        CN_TRY(io_reader_open(&st->reader, st->ctx, src->item->format, &src->item->options, &st->source, nullptr));
+        st->reader_open = true;
+    }
+    if (!st->read_done) {
+        const cn_status status = io_reader_next(&st->reader, (struct exec_batch *)st->batch.ptr);
+        if (status == CN_WAIT)
+            return CN_WAIT;
+        if (status != CN_EOF)
+            CN_TRY(status);
+        st->read_done = true;
+    }
+    struct io_schema schema = {0};
+    CN_TRY(io_reader_schema(&st->reader, &schema));
+    src->cols_at = st->n_cols;
+    src->n_cols = schema.n_columns;
+    for (uint64_t i = 0; i < schema.n_columns; i++) {
+        struct io_column column = {0};
+        CN_TRY(schema.column(schema.ctx, i, &column));
+        cn_slice name = {nullptr, 0};
+        CN_TRY(text_copy(st, column.name.ptr, column.name.len, &name));
+        CN_TRY(pc_array_set(&st->names, st->n_cols + i, &name));
+    }
+    st->n_cols += schema.n_columns;
+    copy_pre_close(st);
+    return CN_OK;
+}
+
+static cn_status copy_names(struct copy_state *st)
+{
+    for (; st->pre < st->n_sources; st->pre++) {
+        struct copy_source *src = nullptr;
+        CN_TRY(pc_array_get(&st->sources, st->pre, &src));
+        if (prepass_needed(src->item))
+            CN_TRY(copy_prepass(st, src));
+        else
+            CN_TRY(copy_list_names(st, src));
+        CN_TRY(copy_roles(st, src));
+    }
+    return CN_OK;
+}
+
+static cn_status copy_label(void *ctx, uint64_t index, cn_slice *out)
+{
+    const struct copy_source *src = ctx;
+    return pc_array_get(&src->st->lists, src->item->labels_at + index, out);
+}
+
+static cn_status copy_column(void *ctx, uint64_t index, struct ld_column *out)
+{
+    const struct copy_source *src = ctx;
+    return pc_array_get(&src->st->cols, src->cols_at + index, out);
+}
+
+/* The declared tag of column index of a source: its types entry's type, or sampled when it has none. */
+static cn_status copy_schema_column(void *ctx, uint64_t index, struct io_column *out)
+{
+    const struct copy_source *src = ctx;
+    const struct copy_item *it = src->item;
+    *out = (struct io_column){0};
+    CN_TRY(pc_array_get(&src->st->names, src->cols_at + index, &out->name));
+    for (uint64_t k = 0; k < it->types_n; k++) {
+        cn_slice column = {nullptr, 0}, type = {nullptr, 0};
+        CN_TRY(pc_array_get(&src->st->lists, it->types_at + 2 * k, &column));
+        if (!slice_eq(column, out->name))
+            continue;
+        CN_TRY(pc_array_get(&src->st->lists, it->types_at + 2 * k + 1, &type));
+        return copy_type_tag(type, &out->tag) ? CN_OK : CN_ERR_INTERNAL;
+    }
+    return CN_OK;
+}
+
+static cn_status copy_source_at(void *ctx, uint32_t index, struct ld_source *out)
+{
+    struct copy_state *st = ctx;
+    struct copy_source *src = nullptr;
+    CN_TRY(pc_array_get(&st->sources, index, &src));
+    const struct copy_item *it = src->item;
+    *out = (struct ld_source){0};
+    out->kind = it->kind;
+    out->format = it->format;
+    out->path = src->path;
+    out->options = &it->options;
+    if (it->has_types) {
+        src->options = it->options;
+        src->schema = (struct io_schema){.n_columns = src->n_cols, .column = copy_schema_column, .ctx = src};
+        src->options.schema = &src->schema;
+        out->options = &src->options;
+    }
+    out->labels = (struct ld_names){.n = it->labels_n, .get = copy_label, .ctx = src};
+    out->key_label = it->key_label;
+    out->type = it->type;
+    out->src_label = it->src_label;
+    out->dst_label = it->dst_label;
+    out->n_columns = src->n_cols;
+    out->column = copy_column;
+    out->column_ctx = src;
+    return CN_OK;
+}
+
+static cn_status copy_job(struct copy_state *st)
+{
+    // Entered again after each wait: the job opens once.
+    if (!st->job_open) {
+        st->spec = (struct ld_spec){.graph = st->graph,
+                                    .n_sources = st->n_sources,
+                                    .source = copy_source_at,
+                                    .ctx = st,
+                                    .duplicates = LD_DUP_ERROR,
+                                    .missing = LD_MISSING_ERROR,
+                                    .on_error = IO_ON_ERROR_STOP};
+        st->env = (struct ld_env){.exec = st->ctx};
+        st->job_open = true;
+        CN_TRY(ld_job_open(&st->job, &st->env, &st->spec, st->ctx->run.cancel, st->ctx->run.error));
+    }
+    for (;;) {
+        bool done = false;
+        const cn_status status = ld_bulk_step(&st->job, &done);
+        if (status == CN_WAIT) {
+            *st->stmt_wait = *ld_job_wait(&st->job);
+            return CN_WAIT;
+        }
+        CN_TRY(status);
+        if (done)
+            break;
+    }
+    ld_job_result(&st->job, &st->result);
+    ld_job_close(&st->job);
+    st->job_open = false;
+    return CN_OK;
+}
+
+static cn_status copy_emit(exec_op *oper, struct copy_state *st)
+{
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    struct exec_batch *out = exec_out(oper);
+    const uint64_t cells[7] = {st->result.rows_read,       st->result.nodes_loaded,   st->result.rels_loaded,
+                               st->result.quads_loaded,    st->result.rows_rejected,  st->result.duplicates_dropped,
+                               st->result.nodes_created};
+    CN_TRY(exec_row_begin_or_emit(oper, out));
+    for (uint32_t i = 0; i < 7; i++) {
+        const val_ref value = {.tag = FMT_TAG_INTEGER, .u.i = (int64_t)cells[i]};
+        const cn_status status = exec_batch_cell_set(ctx, out, i, &value);
+        if (status != CN_OK)
+            return exec_row_fail(oper, out, status);
+    }
+    CN_TRY(exec_row_end_or_emit(oper, out));
+    st->stage = CS_DONE;
+    return CN_OK;
+}
+
+static cn_status copy_run(exec_op *oper, struct copy_state *st)
+{
+    for (;;) {
+        switch (st->stage) {
+        case CS_EVAL:
+            CN_TRY(copy_pcs_open(st));
+            CN_TRY(copy_eval(oper, st));
+            st->stage = CS_NAMES;
+            break;
+        case CS_NAMES:
+            CN_TRY(copy_names(st));
+            st->stage = CS_JOB;
+            break;
+        case CS_JOB:
+            CN_TRY(copy_job(st));
+            st->stage = CS_EMIT;
+            break;
+        case CS_EMIT: return copy_emit(oper, st);
+        default: return CN_EOF;
+        }
+    }
+}
+
+static void copy_abort(struct copy_state *st)
+{
+    if (st->job_open) {
+        ld_job_close(&st->job);
+        st->job_open = false;
+    }
+    copy_pre_close(st);
+}
+
+static cn_status copy_open(exec_op *oper, struct exec_ctx *ctx)
+{
+    struct copy_priv *priv = (struct copy_priv *)(void *)oper->priv;
+    if (ctx->txn == nullptr)
+        return CN_ERR_INTERNAL;
+    mem_slab slab;
+    CN_TRY(exec_op_slab(oper, &slab));
+    priv->state = slab;
+    memset(slab.ptr, 0, sizeof(struct copy_state));
+    struct copy_state *st = slab.ptr;
+    st->ctx = ctx;
+    return CN_OK;
+}
+
+static cn_status copy_finish(exec_op *oper)
+{
+    struct copy_state *st = state_of(oper);
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    st->stmt_wait = ctx->wait;
+    const cn_status status = copy_run(oper, st);
+    ctx->wait = st->stmt_wait;
+    if (status != CN_OK && status != CN_WAIT && status != CN_PENDING && status != CN_EOF)
+        copy_abort(st);
+    return status;
+}
+
+static cn_status copy_push(exec_op *, struct exec_batch *)
+{
+    return CN_ERR_INTERNAL;
+}
+
+static void copy_close(exec_op *oper)
+{
+    struct copy_priv *priv = (struct copy_priv *)(void *)oper->priv;
+    struct copy_state *st = priv->state.ptr;
+    if (st == nullptr)
+        return;
+    copy_abort(st);
+    struct run_ctx *run = &st->ctx->run;
+    if (st->batch_held)
+        mem_slab_put(run->runtime, run->account, st->batch);
+    for (struct copy_chunk *chunk = st->chunks; chunk != nullptr;) {
+        struct copy_chunk *next = chunk->next;
+        mem_slab_put(run->runtime, run->account, (mem_slab){.ptr = chunk});
+        chunk = next;
+    }
+    if (st->pcs_open) {
+        pc_array_close(&st->sources);
+        pc_array_close(&st->lists);
+        pc_array_close(&st->names);
+        pc_array_close(&st->cols);
+    }
+    exec_op_slab_put(oper, priv->state);
+    priv->state = (mem_slab){0};
+}
+
+cn_status ld_register(void)
+{
+    static const exec_vtab vtab = {copy_open, copy_push, copy_finish, exec_no_park, exec_no_park, exec_no_shrink,
+                                   copy_close};
+    const struct exec_op_decl decl = {.min_slabs = 1, .want_slabs = 1, .flags = EXEC_OP_WRITES};
+    return exec_op_register(PLAN_OP_COPY_FROM, &vtab, &decl);
+}
