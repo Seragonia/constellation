@@ -198,7 +198,15 @@ static int sort_entry_compare(struct sort_state *sst, uint32_t idx, uint32_t jdx
     if (idx == jdx) return 0;
     uint32_t off_i = 0, off_j = 0;
     const uint8_t *ent_i = sort_entry(sst, idx, &off_i), *ent_j = sort_entry(sst, jdx, &off_j);
-    int cmp = memcmp(ent_i, ent_j, SORT_ENTRY_PREFIX);
+    // The prefix as two big-endian words: one compare each, no call.
+    uint64_t wi[2], wj[2];
+    memcpy(wi, ent_i, 16);
+    memcpy(wj, ent_j, 16);
+    int cmp = 0;
+    if (wi[0] != wj[0])
+        cmp = __builtin_bswap64(wi[0]) < __builtin_bswap64(wj[0]) ? -1 : 1;
+    else if (wi[1] != wj[1])
+        cmp = __builtin_bswap64(wi[1]) < __builtin_bswap64(wj[1]) ? -1 : 1;
     if (cmp != 0) return cmp;
     uint32_t klen_i = 0, klen_j = 0, pay_i = 0, pay_j = 0;
     uint64_t seq_i = 0, seq_j = 0;
@@ -210,11 +218,11 @@ static int sort_entry_compare(struct sort_state *sst, uint32_t idx, uint32_t jdx
 
 static void sort_entry_swap(struct sort_state *sst, uint32_t idx, uint32_t jdx)
 {
-    uint8_t key_a[SORT_ENTRY_BYTES], key_b[SORT_ENTRY_BYTES];
-    memcpy(key_a, sort_entry(sst, idx, nullptr), SORT_ENTRY_BYTES);
-    memcpy(key_b, sort_entry(sst, jdx, nullptr), SORT_ENTRY_BYTES);
-    memcpy(sort_entry(sst, idx, nullptr), key_b, SORT_ENTRY_BYTES);
-    memcpy(sort_entry(sst, jdx, nullptr), key_a, SORT_ENTRY_BYTES);
+    uint8_t tmp[SORT_ENTRY_BYTES];
+    uint8_t *ent_a = sort_entry(sst, idx, nullptr), *ent_b = sort_entry(sst, jdx, nullptr);
+    memcpy(tmp, ent_a, SORT_ENTRY_BYTES);
+    memcpy(ent_a, ent_b, SORT_ENTRY_BYTES);
+    memcpy(ent_b, tmp, SORT_ENTRY_BYTES);
 }
 
 /* One heap sift-down inside [base, base + n). Each sift is at most log2(n) comparisons, a bounded step. */
