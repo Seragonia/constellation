@@ -1,0 +1,629 @@
+/* The compile task on hand-built logical plans: estimates, the rewrites, recorded counts, turns, faults and cancel. */
+#include "opt_test.h"
+
+static bool ops_are(const struct ot_rows *rows, uint32_t n, const uint16_t *ops)
+{
+    if (rows->n != n) return false;
+    for (uint32_t i = 0; i < n; i++)
+        if (rows->row[i].op != ops[i]) return false;
+    return true;
+}
+
+static bool compiled_ops(struct plan_test *test, plan_ref root, uint32_t flags, uint32_t n, const uint16_t *ops)
+{
+    plan_ref out = 0;
+    static struct ot_rows rows;
+    return ot_compile(test, root, flags, &out, nullptr) == CN_OK && ot_explain(test, out, &rows) &&
+           ops_are(&rows, n, ops);
+}
+
+static void base_counts(void)
+{
+    ot_count(STAT_NODES, 0, 0, 10000);
+    ot_count(STAT_NODES, 1, 0, 100);
+    ot_count(STAT_NODES, 2, 0, 10);
+    ot_count(STAT_RELS, 0, 0, 50000);
+    ot_count(STAT_RELS, 4, 0, 20000);
+    ot_count(STAT_PROP_VALUES, 9, PLAN_ELEMENT_NODE, 2500);
+}
+
+static void limit_ties_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    base_counts();
+    static const uint16_t top_k[] = {PLAN_OP_RESULT, PLAN_OP_TOP_K, PLAN_OP_SCAN};
+    static const uint16_t kept[] = {PLAN_OP_RESULT, PLAN_OP_LIMIT, PLAN_OP_SORT, PLAN_OP_SCAN};
+    plan_ref root =
+        plan_test_node(test, PLAN_OP_RESULT, 1, 0, ot_limit(test, ot_sort(test, ot_scan(test, 0, 0)), false, false));
+    CN_CHECK(compiled_ops(test, root, 0, 3, top_k));
+    // WITH TIES keeps every row tied with the last one: TopK has no such rule.
+    root = plan_test_node(test, PLAN_OP_RESULT, 1, 0, ot_limit(test, ot_sort(test, ot_scan(test, 0, 0)), true, false));
+    CN_CHECK(compiled_ops(test, root, 0, 4, kept));
+    root = plan_test_node(test, PLAN_OP_RESULT, 1, 0, ot_limit(test, ot_sort(test, ot_scan(test, 0, 0)), false, true));
+    CN_CHECK(compiled_ops(test, root, 0, 4, kept));
+    root = plan_test_node(test, PLAN_OP_RESULT, 1, 0, ot_limit(test, ot_sort(test, ot_scan(test, 0, 0)), false, false));
+    CN_CHECK(compiled_ops(test, root, OPT_REWRITES_OFF, 4, kept));
+    // The TopK carries the sort keys, the limit, and the reads of both operators it replaces.
+    plan_ref limit = ot_limit(test, ot_sort(test, ot_scan(test, 0, 0)), false, false);
+    CN_CHECK(plan_effect_add(&test->arena, limit, false, PLAN_EFFECT_PROP_KEY, 3) == CN_OK);
+    root = plan_test_node(test, PLAN_OP_RESULT, 1, 0, limit);
+    plan_ref out = 0, top = 0;
+    struct plan_node node;
+    struct plan_sort params;
+    CN_CHECK(ot_compile(test, root, 0, &out, nullptr) == CN_OK && opt_node_read(&test->arena, out, &node) == CN_OK);
+    CN_CHECK(plan_list_get(&test->arena, node.children, 0, &top) == CN_OK &&
+             opt_node_read(&test->arena, top, &node) == CN_OK);
+    CN_CHECK(opt_read(&test->arena, node.params, &params, sizeof params) == CN_OK);
+    CN_CHECK(params.keys != 0 && params.limit != 0 && (node.flags & PLAN_NODE_SORT_LIMIT));
+    CN_CHECK(node.reads.inline_entries[0].kind == PLAN_EFFECT_PROP_KEY && node.reads.inline_entries[0].id == 3);
+    plan_arena_unpin_all(&test->arena);
+}
+
+CN_TEST(u_opt_limit_ties)
+{
+    CN_CHECK(ot_run(limit_ties_body));
+}
+
+static bool apply_marked(struct plan_test *test, plan_ref inner)
+{
+    plan_ref apply = plan_test_node(test, PLAN_OP_APPLY, 2, 0, ot_scan(test, 0, 0), inner);
+    struct plan_apply params = {.mark_col = PLAN_COL_NONE};
+    if (plan_list_append(&test->arena, &params.arguments, 0) != CN_OK) return false;
+    apply = ot_set(test, apply, OT_PARAMS(test, params), PLAN_JOIN_INNER, 0);
+    plan_ref root = plan_test_node(test, PLAN_OP_RESULT, 1, 0, apply);
+    plan_ref out = 0, child = 0;
+    struct plan_node node;
+    if (ot_compile(test, root, 0, &out, nullptr) != CN_OK || opt_node_read(&test->arena, out, &node) != CN_OK)
+        return false;
+    if (plan_list_get(&test->arena, node.children, 0, &child) != CN_OK ||
+        opt_node_read(&test->arena, child, &node) != CN_OK)
+        return false;
+    return node.op == PLAN_OP_APPLY && (node.flags & PLAN_NODE_ONE_ROW_PER_CHUNK);
+}
+
+static void apply_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    base_counts();
+    // A TopK the optimizer made inside the inner side, and a Join: one outer row per chunk.
+    CN_CHECK(
+        apply_marked(test, ot_limit(test, ot_sort(test, plan_test_node(test, PLAN_OP_ARGUMENT, 0, 0)), false, false)));
+    plan_ref argument = plan_test_node(test, PLAN_OP_ARGUMENT, 0, 0);
+    CN_CHECK(apply_marked(test, ot_join(test, PLAN_JOIN_INNER, argument, ot_scan(test, 0, 0), false)));
+    // Projections and expansions keep the chunked mode.
+    CN_CHECK(
+        !apply_marked(test, plan_test_node(test, PLAN_OP_PROJECT, 1, 0, plan_test_node(test, PLAN_OP_ARGUMENT, 0, 0))));
+    CN_CHECK(!apply_marked(test, ot_expand(test, plan_test_node(test, PLAN_OP_ARGUMENT, 0, 0), 4, PLAN_DIR_OUT, 0)));
+    plan_arena_unpin_all(&test->arena);
+}
+
+CN_TEST(u_opt_apply_chunk_mark)
+{
+    CN_CHECK(ot_run(apply_body));
+}
+
+static struct plan_card join_card(struct plan_test *test, uint8_t kind, bool keyed)
+{
+    plan_ref join =
+        ot_join(test, kind, ot_scan(test, ot_label(test, 1), 0), ot_scan(test, ot_label(test, 2), 0), keyed);
+    plan_ref root = plan_test_node(test, PLAN_OP_RESULT, 1, 0, join);
+    plan_ref out = 0;
+    static struct ot_rows rows;
+    if (ot_compile(test, root, 0, &out, nullptr) != CN_OK || !ot_explain(test, out, &rows))
+        return (struct plan_card){-1, -1, -1};
+    return rows.row[1].card;
+}
+
+static bool card_is(struct plan_card item, double est, double lower, double upper)
+{
+    return ot_near(item.est, est) && ot_near(item.lower, lower) && ot_near(item.upper, upper);
+}
+
+static void join_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    base_counts();
+    // 100 rows on the left, 10 on the right.
+    CN_CHECK(card_is(join_card(test, PLAN_JOIN_INNER, true), 10, 0, 1000));
+    CN_CHECK(card_is(join_card(test, PLAN_JOIN_CROSS, false), 1000, 0, 1000));
+    CN_CHECK(card_is(join_card(test, PLAN_JOIN_LEFT, true), 100, 100, 1100));
+    CN_CHECK(card_is(join_card(test, PLAN_JOIN_MARK, true), 100, 100, 100));
+    CN_CHECK(card_is(join_card(test, PLAN_JOIN_COUNT, true), 100, 100, 100));
+    CN_CHECK(card_is(join_card(test, PLAN_JOIN_SEMI, true), 50, 0, 100));
+    CN_CHECK(card_is(join_card(test, PLAN_JOIN_ANTI, true), 50, 0, 100));
+    CN_CHECK(card_is(join_card(test, PLAN_JOIN_FULL, true), 120, 100, 1110));
+    plan_arena_unpin_all(&test->arena);
+}
+
+CN_TEST(u_opt_left_join_card)
+{
+    CN_CHECK(ot_run(join_body));
+}
+
+static struct plan_card root_card(struct plan_test *test, plan_ref top, uint8_t *stats)
+{
+    plan_ref root = plan_test_node(test, PLAN_OP_RESULT, 1, 0, top);
+    plan_ref out = 0;
+    static struct ot_rows rows;
+    if (ot_compile(test, root, 0, &out, nullptr) != CN_OK || !ot_explain(test, out, &rows))
+        return (struct plan_card){-1, -1, -1};
+    if (stats != nullptr) *stats = rows.row[1].stats;
+    return rows.row[1].card;
+}
+
+static void card_rules_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    base_counts();
+    uint8_t stats = 0;
+    // Label expressions: A, A|B, A&B, !A over 10,000 nodes, 100 of A and 10 of B.
+    CN_CHECK(card_is(root_card(test, ot_scan(test, ot_label(test, 1), 0), &stats), 100, 100, 100) &&
+             stats == PLAN_STATS_EXACT);
+    plan_ref or_ab = ot_expr(test, PLAN_EXPR_OR, 0, 0, 0, 2, ot_label(test, 1), ot_label(test, 2));
+    CN_CHECK(card_is(root_card(test, ot_scan(test, or_ab, 0), nullptr), 110, 100, 110));
+    plan_ref and_ab = ot_expr(test, PLAN_EXPR_AND, 0, 0, 0, 2, ot_label(test, 1), ot_label(test, 2));
+    CN_CHECK(card_is(root_card(test, ot_scan(test, and_ab, 0), nullptr), 0.1, 0, 10));
+    plan_ref not_a = ot_expr(test, PLAN_EXPR_NOT, 0, 0, 0, 1, ot_label(test, 1));
+    CN_CHECK(card_is(root_card(test, ot_scan(test, not_a, 0), nullptr), 9900, 9900, 9900));
+    // An unknown label counts nothing now.
+    plan_ref unknown = ot_expr(test, PLAN_EXPR_LABEL, 0, PLAN_ID_ANY, ot_name(test, 1, "Foo"), 0);
+    CN_CHECK(card_is(root_card(test, ot_scan(test, unknown, 0), nullptr), 0, 0, 0));
+    // Filters: equality 1/sqrt(rows), a range 1/3, IS NULL and IS NOT NULL from the property's value count. Each moves
+    // into the Scan, whose estimate then uses the exact count and the default.
+    plan_ref equal = ot_expr(test, PLAN_EXPR_COMPARE, PLAN_CMP_EQ, 0, 0, 0);
+    CN_CHECK(card_is(root_card(test, ot_filter(test, ot_scan(test, 0, 0), equal), &stats), 100, 0, 10000) &&
+             stats == (PLAN_STATS_EXACT | PLAN_STATS_DEFAULT));
+    plan_ref less = ot_expr(test, PLAN_EXPR_COMPARE, PLAN_CMP_LT, 0, 0, 0);
+    plan_ref both = ot_expr(test, PLAN_EXPR_AND, 0, 0, 0, 2, equal, less);
+    CN_CHECK(card_is(root_card(test, ot_filter(test, ot_scan(test, 0, 0), both), nullptr), 100.0 / 3, 0, 10000));
+    plan_ref prop = ot_expr(test, PLAN_EXPR_PROP, 0, 9, 0, 0);
+    plan_ref is_null = ot_expr(test, PLAN_EXPR_IS_NULL, 0, 0, 0, 1, prop);
+    CN_CHECK(card_is(root_card(test, ot_filter(test, ot_scan(test, 0, 0), is_null), &stats), 7500, 0, 10000) &&
+             stats == PLAN_STATS_EXACT);
+    plan_ref not_null = ot_expr(test, PLAN_EXPR_IS_NULL, 1, 0, 0, 1, prop);
+    CN_CHECK(card_is(root_card(test, ot_scan(test, 0, not_null), nullptr), 2500, 0, 10000));
+    // Expand: mean degree STAT_RELS(t) / STAT_NODES(0), max degree STAT_RELS(t); both directions twice that.
+    CN_CHECK(card_is(root_card(test, ot_expand(test, ot_scan(test, ot_label(test, 1), 0), 4, PLAN_DIR_OUT, 0), nullptr),
+                     200, 0, 2000000));
+    CN_CHECK(
+        card_is(root_card(test, ot_expand(test, ot_scan(test, ot_label(test, 1), 0), 4, PLAN_DIR_BOTH, 0), nullptr),
+                400, 0, 4000000));
+    CN_CHECK(card_is(root_card(test, ot_expand(test, ot_scan(test, ot_label(test, 1), 0), 0, PLAN_DIR_OUT, 0), nullptr),
+                     500, 0, 5000000));
+    // OPTIONAL keeps every input row; a bound target gives at most the input.
+    CN_CHECK(card_is(
+        root_card(test, ot_expand(test, ot_scan(test, ot_label(test, 2), 0), 4, PLAN_DIR_OUT, PLAN_PARAM_OPTIONAL),
+                  nullptr),
+        20, 10, 200000));
+    CN_CHECK(card_is(
+        root_card(test, ot_expand(test, ot_scan(test, ot_label(test, 1), 0), 4, PLAN_DIR_OUT, PLAN_PARAM_TO_BOUND),
+                  nullptr),
+        100, 0, 2000000));
+    // A scan's pages follow its rows over the tree's entries per page; a Sort that fits its slabs spills nothing.
+    plan_ref out = 0;
+    static struct ot_rows rows;
+    plan_ref root = plan_test_node(test, PLAN_OP_RESULT, 1, 0, ot_sort(test, ot_scan(test, ot_label(test, 1), 0)));
+    CN_CHECK(ot_compile(test, root, 0, &out, nullptr) == CN_OK && ot_explain(test, out, &rows));
+    CN_CHECK(ot_near(rows.row[2].pages, 1) && rows.row[1].temp_bytes == 0);
+    // 10,000 rows of 48 bytes are more than the Sort's slabs hold: all of them go to temp.
+    CN_CHECK(10000 * 48 > exec_op_decl_get(PLAN_OP_SORT)->want_slabs * MEM_SLAB_BYTES);
+    root = plan_test_node(test, PLAN_OP_RESULT, 1, 0, ot_sort(test, ot_scan(test, 0, 0)));
+    CN_CHECK(ot_compile(test, root, 0, &out, nullptr) == CN_OK && ot_explain(test, out, &rows));
+    CN_CHECK(ot_near(rows.row[1].temp_bytes, 10000 * 48));
+    plan_arena_unpin_all(&test->arena);
+}
+
+CN_TEST(u_opt_card_rules)
+{
+    CN_CHECK(ot_run(card_rules_body));
+}
+
+/* Reads every recorded count again until done; returns the status. */
+static cn_status fresh(struct plan_test *test, plan_ref plan, bool *stale)
+{
+    uint64_t pos = 0;
+    *stale = false;
+    cn_status status = CN_OK;
+    while (status == CN_OK && pos != UINT64_MAX)
+        status = opt_fresh_step(&test->arena, plan, (struct txn *)&ot_store, 7, &pos, stale);
+    return status;
+}
+
+static void fresh_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    base_counts();
+    ot_count(STAT_NODES, 3, 0, 0);
+    plan_ref out = 0;
+    bool stale = false;
+    // Compiled on an empty label: stale once it holds 1,000 nodes.
+    CN_CHECK(ot_compile(test, plan_test_node(test, PLAN_OP_RESULT, 1, 0, ot_scan(test, ot_label(test, 3), 0)), 0, &out,
+                        nullptr) == CN_OK);
+    CN_CHECK(fresh(test, out, &stale) == CN_OK && !stale);
+    ot_count(STAT_NODES, 3, 0, 1000);
+    CN_CHECK(fresh(test, out, &stale) == CN_OK && stale);
+    // Compiled at 1,000: fresh at 3,000, stale at 5,000.
+    CN_CHECK(ot_compile(test, plan_test_node(test, PLAN_OP_RESULT, 1, 0, ot_scan(test, ot_label(test, 3), 0)), 0, &out,
+                        nullptr) == CN_OK);
+    ot_count(STAT_NODES, 3, 0, 3000);
+    CN_CHECK(fresh(test, out, &stale) == CN_OK && !stale);
+    ot_count(STAT_NODES, 3, 0, 5000);
+    CN_CHECK(fresh(test, out, &stale) == CN_OK && stale);
+    // A read fault is neither fresh nor stale: the error, and the position where it stopped.
+    ot_count(STAT_NODES, 3, 0, 1000);
+    ot_store.fail_call = ot_store.calls + 2;
+    ot_store.fail_status = CN_ERR_IO;
+    uint64_t pos = 0;
+    stale = false;
+    CN_CHECK(opt_fresh_step(&test->arena, out, (struct txn *)&ot_store, 7, &pos, &stale) == CN_ERR_IO && !stale &&
+             pos == 1);
+    // A name unknown at compile time: fresh while it stays unknown, stale once it has an id.
+    plan_ref unknown = ot_expr(test, PLAN_EXPR_LABEL, 0, PLAN_ID_ANY, ot_name(test, 1, "Foo"), 0);
+    CN_CHECK(ot_compile(test, plan_test_node(test, PLAN_OP_RESULT, 1, 0, ot_scan(test, unknown, 0)), 0, &out,
+                        nullptr) == CN_OK);
+    CN_CHECK(fresh(test, out, &stale) == CN_OK && !stale);
+    ot_store.known_name = "Foo";
+    ot_store.known_kind = 2;
+    CN_CHECK(fresh(test, out, &stale) == CN_OK && !stale);
+    ot_store.known_kind = 1;
+    CN_CHECK(fresh(test, out, &stale) == CN_OK && stale);
+    // Its lookup failing is an error, never fresh.
+    ot_store.fail_call = ot_store.calls + 3;
+    ot_store.fail_status = CN_ERR_IO;
+    CN_CHECK(fresh(test, out, &stale) == CN_ERR_IO && !stale);
+    ot_store.fail_call = 0;
+    plan_arena_unpin_all(&test->arena);
+}
+
+CN_TEST(u_opt_fresh_counts)
+{
+    CN_CHECK(opt_count_moved(0, 3) == false && opt_count_moved(0, 4) == true);
+    CN_CHECK(opt_count_moved(1000, 3000) == false && opt_count_moved(5000, 1000) == true);
+    CN_CHECK(opt_count_moved(INT64_MAX, INT64_MAX) == false && opt_count_moved(-5, 3) == false);
+    CN_CHECK(opt_count_moved(0, INT64_MAX) == true);
+    CN_CHECK(ot_run(fresh_body));
+}
+
+/* A chain of n Filters over a scan. */
+static plan_ref filter_chain(struct plan_test *test, uint32_t n)
+{
+    plan_ref node = ot_scan(test, 0, 0);
+    for (uint32_t i = 0; i < n; i++) node = ot_filter(test, node, 0);
+    return plan_test_node(test, PLAN_OP_RESULT, 1, 0, node);
+}
+
+static void turn_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    base_counts();
+    // 602 nodes, each taken by four walks, the copy, three rules, the build and the Eager pass: about 8,400 items, so
+    // at least 33 turns of 256, and few more when every turn is full. No turn ends holding a pin.
+    plan_ref out = 0;
+    uint32_t turns = 0;
+    CN_CHECK(ot_compile(test, filter_chain(test, 600), 0, &out, &turns) == CN_OK && out != 0 && turns >= 33 &&
+             turns <= 40);
+    plan_arena_unpin_all(&test->arena);
+}
+
+CN_TEST(u_opt_turn_bound)
+{
+    CN_CHECK(ot_run(turn_body));
+}
+
+static void big_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    base_counts();
+    // A 27-hop path and a 60-relation star, planned in bounded turns with at most 8 pins at any time.
+    plan_ref node = ot_scan(test, ot_label(test, 1), 0);
+    for (uint32_t i = 0; i < 27; i++) node = ot_expand(test, node, 4, PLAN_DIR_OUT, 0);
+    plan_ref out = 0;
+    CN_CHECK(ot_compile(test, plan_test_node(test, PLAN_OP_RESULT, 1, 0, node), 0, &out, nullptr) == CN_OK && out != 0);
+    node = ot_scan(test, ot_label(test, 2), 0);
+    for (uint32_t i = 0; i < 60; i++) node = ot_expand(test, node, 4, PLAN_DIR_BOTH, 0);
+    CN_CHECK(ot_compile(test, plan_test_node(test, PLAN_OP_RESULT, 1, 0, node), 0, &out, nullptr) == CN_OK && out != 0);
+    plan_arena_unpin_all(&test->arena);
+}
+
+CN_TEST(u_opt_big_pattern)
+{
+    CN_CHECK(ot_run(big_body));
+}
+
+/* The sweep's plan: a 12-relation cycle from an indexed equality, a SET of the indexed key, then an optional
+ * expansion under Apply, sorted and limited. */
+static plan_ref sweep_plan(struct plan_test *test)
+{
+    plan_ref value = ot_expr(test, PLAN_EXPR_PARAM, 0, 0, 0, 0);
+    plan_ref prop = ot_expr(test, PLAN_EXPR_PROP, 0, 9, 0, 1, ot_expr(test, PLAN_EXPR_COLUMN, 0, 0, 0, 0));
+    plan_ref node = ot_filter(test, ot_scan(test, ot_label(test, 3), 0),
+                              ot_expr(test, PLAN_EXPR_COMPARE, PLAN_CMP_EQ, 0, 0, 2, prop, value));
+    for (uint32_t i = 0; i < 11; i++) node = ot_expand_at(test, node, 2 * i, 2 * i + 1, 2 * i + 2, 4, PLAN_DIR_OUT, 0);
+    node = ot_expand_at(test, node, 22, 23, 0, 4, PLAN_DIR_OUT, PLAN_PARAM_TO_BOUND);
+    node = plan_test_node(test, PLAN_OP_SET_PROPERTY, 1, 1, node, PT_WRITE(PROP_KEY, 9));
+    plan_ref inner = ot_expand(test, plan_test_node(test, PLAN_OP_ARGUMENT, 0, 0), 4, PLAN_DIR_IN, PLAN_PARAM_OPTIONAL);
+    struct plan_apply params = {.mark_col = PLAN_COL_NONE};
+    if (plan_list_append(&test->arena, &params.arguments, 0) != CN_OK) return 0;
+    plan_ref apply = plan_test_node(test, PLAN_OP_APPLY, 2, 0, node, inner);
+    apply = ot_set(test, apply, OT_PARAMS(test, params), PLAN_JOIN_LEFT, 0);
+    return plan_test_node(test, PLAN_OP_RESULT, 1, 0, ot_limit(test, ot_sort(test, apply), false, false));
+}
+
+/* Counts and the index on k9 of label 3 the sweep's Seek uses. */
+static void sweep_counts(void)
+{
+    base_counts();
+    ot_count(STAT_NODES, 0, 0, 2000000);
+    ot_count(STAT_NODES, 3, 0, 1000000);
+    ot_store.indexes[0] = (struct cat_index){.id = 77,
+                                             .graph = 7,
+                                             .label = 3,
+                                             .key_index = 3,
+                                             .props = {9},
+                                             .index_kind = CAT_INDEX_VALUE,
+                                             .element = CAT_ELEM_NODE,
+                                             .n_props = 1};
+    ot_store.n_indexes = 1;
+}
+
+static uint32_t count_rows_op(const struct ot_rows *rows, uint16_t kind)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < rows->n; i++) n += rows->row[i].op == kind;
+    return n;
+}
+
+static bool same_rows(const struct ot_rows *lhs, const struct ot_rows *rhs)
+{
+    if (lhs->n != rhs->n) return false;
+    for (uint32_t i = 0; i < lhs->n; i++)
+        if (lhs->row[i].op != rhs->row[i].op || lhs->row[i].depth != rhs->row[i].depth ||
+            lhs->row[i].card.est != rhs->row[i].card.est || lhs->row[i].card.lower != rhs->row[i].card.lower ||
+            lhs->row[i].card.upper != rhs->row[i].card.upper || lhs->row[i].pages != rhs->row[i].pages ||
+            lhs->row[i].temp_bytes != rhs->row[i].temp_bytes)
+            return false;
+    return true;
+}
+
+/* Compiles the sweep plan with call number k of the store failing with status; k = 0 runs clean. */
+static cn_status sweep_once(struct plan_test *test, uint64_t call, cn_status status, struct ot_rows *rows)
+{
+    plan_ref root = sweep_plan(test), out = 0;
+    ot_store.calls = 0;
+    ot_store.fail_call = call;
+    ot_store.fail_status = status;
+    cn_status result = ot_compile(test, root, 0, &out, nullptr);
+    ot_store.fail_call = 0;
+    if (result == CN_OK && !ot_explain(test, out, rows)) result = CN_ERR_INTERNAL;
+    return result;
+}
+
+static struct ot_rows sweep_clean;
+
+static void sweep_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    sweep_counts();
+    static struct ot_rows clean, rows;
+    CN_CHECK(sweep_once(test, 0, CN_OK, &clean) == CN_OK && count_rows_op(&clean, PLAN_OP_SEEK) == 1 &&
+             count_rows_op(&clean, PLAN_OP_MULTIWAY_EXPAND) > 0);
+    sweep_clean = clean;
+    uint64_t calls = ot_store.calls;
+    CN_CHECK(calls > 10);
+    for (uint64_t call = 1; call <= calls; call++) {
+        // The store's error comes out unchanged, and the next compile gives the clean plan.
+        CN_CHECK(sweep_once(test, call, CN_ERR_IO, &rows) == CN_ERR_IO);
+        CN_CHECK(sweep_once(test, 0, CN_OK, &rows) == CN_OK && same_rows(&rows, &clean));
+    }
+    plan_arena_unpin_all(&test->arena);
+}
+
+/* The compile under a temp limit: CN_ERR_TEMP_FULL wherever the arena meets it, or the clean plan. */
+static cn_status sweep_limited;
+
+static void limited_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    sweep_counts();
+    static struct ot_rows rows;
+    plan_ref root = sweep_plan(test), out = 0;
+    sweep_limited = root == 0 ? CN_ERR_TEMP_FULL : ot_compile(test, root, 0, &out, nullptr);
+    if (sweep_limited == CN_OK) CN_CHECK(ot_explain(test, out, &rows) && same_rows(&rows, &sweep_clean));
+    CN_CHECK(sweep_limited == CN_OK || sweep_limited == CN_ERR_TEMP_FULL);
+    plan_arena_unpin_all(&test->arena);
+}
+
+CN_TEST(f_opt_sweep)
+{
+    CN_CHECK(ot_run(sweep_body));
+    // Arena allocation faults: the limit grows one temp extent at a time until the compile fits; every run gives its
+    // extents back, which ot_run checks.
+    sweep_limited = CN_ERR_TEMP_FULL;
+    uint32_t extents = 1;
+    for (; sweep_limited != CN_OK && extents <= 256; extents++)
+        CN_CHECK(ot_run_temp(limited_body, (uint64_t)extents * TMP_EXTENT_BYTES));
+    CN_CHECK(sweep_limited == CN_OK && extents > 2);
+}
+
+static void no_frame_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    sweep_counts();
+    static struct ot_rows clean, rows;
+    CN_CHECK(sweep_once(test, 0, CN_OK, &clean) == CN_OK);
+    uint64_t calls = ot_store.calls;
+    // A step that runs out of frames gives back its pins and resumes from references: the same plan.
+    for (uint64_t call = 1; call <= calls; call++)
+        CN_CHECK(sweep_once(test, call, CN_ERR_NO_FRAME, &rows) == CN_OK && same_rows(&rows, &clean));
+    plan_arena_unpin_all(&test->arena);
+}
+
+CN_TEST(u_opt_no_frame_restart)
+{
+    CN_CHECK(ot_run(no_frame_body));
+}
+
+static void deterministic_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    sweep_counts();
+    static struct ot_rows first, again;
+    CN_CHECK(sweep_once(test, 0, CN_OK, &first) == CN_OK);
+    for (uint32_t i = 0; i < 100; i++)
+        CN_CHECK(sweep_once(test, 0, CN_OK, &again) == CN_OK && same_rows(&first, &again));
+    plan_arena_unpin_all(&test->arena);
+}
+
+CN_TEST(u_opt_plan_deterministic)
+{
+    CN_CHECK(ot_run(deterministic_body));
+}
+
+static _Atomic uint32_t cancel_flag;
+
+static void cancel_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    base_counts();
+    plan_ref node = ot_scan(test, ot_label(test, 1), 0);
+    for (uint32_t i = 0; i < 1000; i++) node = ot_expand(test, node, 4, PLAN_DIR_OUT, 0);
+    plan_ref root = plan_test_node(test, PLAN_OP_RESULT, 1, 0, node);
+    struct opt opt = {0};
+    struct opt_env env = {.txn = (struct txn *)&ot_store, .graph = 7, .costs = ot_costs()};
+    bool done = false;
+    CN_CHECK(opt_open(&opt, &test->arena, root, &env) == CN_OK && opt_step(&opt, &done) == CN_OK && !done);
+    test->base.ctx.cancel = &cancel_flag;
+    atomic_store(&cancel_flag, 1);
+    // Within one turn, never a plan.
+    cn_status status = opt_step(&opt, &done);
+    CN_CHECK(status == CN_ERR_CANCELLED && !done && opt_result(&opt) == 0);
+    opt_close(&opt);
+    test->base.ctx.cancel = nullptr;
+    atomic_store(&cancel_flag, 0);
+    plan_arena_unpin_all(&test->arena);
+}
+
+CN_TEST(u_opt_compile_cancel)
+{
+    CN_CHECK(ot_run(cancel_body));
+}
+
+static void kept_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    base_counts();
+    // ORDER BY n.x keeps its Sort: no order is taken from a property range, which omits nodes without x.
+    static const uint16_t sorted[] = {PLAN_OP_RESULT, PLAN_OP_SORT, PLAN_OP_SCAN};
+    plan_ref not_null = ot_expr(test, PLAN_EXPR_IS_NULL, 1, 0, 0, 1, ot_expr(test, PLAN_EXPR_PROP, 0, 9, 0, 0));
+    CN_CHECK(compiled_ops(test, plan_test_node(test, PLAN_OP_RESULT, 1, 0, ot_sort(test, ot_scan(test, 0, not_null))),
+                          0, 3, sorted));
+    plan_arena_unpin_all(&test->arena);
+}
+
+CN_TEST(u_opt_sort_elim_nulls)
+{
+    CN_CHECK(ot_run(kept_body));
+}
+
+static void unique_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    base_counts();
+    // DISTINCT n.id with no constraint, and with a uniqueness constraint a statement may still break: kept.
+    static const uint16_t distinct[] = {PLAN_OP_RESULT, PLAN_OP_DISTINCT, PLAN_OP_SCAN};
+    plan_ref keys = 0;
+    CN_CHECK(plan_list_append(&test->arena, &keys, ot_expr(test, PLAN_EXPR_PROP, 0, 9, 0, 0)) == CN_OK);
+    plan_ref node = plan_test_node(test, PLAN_OP_DISTINCT, 1, 0, ot_scan(test, ot_label(test, 1), 0));
+    node = ot_set(test, node, OT_PARAMS(test, (struct plan_distinct){.keys = keys}), 0, 0);
+    CN_CHECK(compiled_ops(test, plan_test_node(test, PLAN_OP_RESULT, 1, 0, node), 0, 3, distinct));
+    plan_arena_unpin_all(&test->arena);
+}
+
+CN_TEST(u_opt_no_assumed_unique)
+{
+    CN_CHECK(ot_run(unique_body));
+}
+
+static void limit_filter_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    base_counts();
+    // LIMIT 1 stays above the Filter, the Expand and the Unwind that remove or add rows. The Filter moves into the
+    // Scan's predicate, still below the Limit.
+    static const uint16_t filtered[] = {PLAN_OP_RESULT, PLAN_OP_LIMIT, PLAN_OP_SCAN};
+    plan_ref flag = ot_expr(test, PLAN_EXPR_PROP, 0, 9, 0, 0);
+    plan_ref root = plan_test_node(test, PLAN_OP_RESULT, 1, 0,
+                                   ot_limit(test, ot_filter(test, ot_scan(test, 0, 0), flag), false, false));
+    plan_ref out = 0;
+    static struct ot_rows rows;
+    struct plan_node node;
+    struct plan_scan scan;
+    CN_CHECK(ot_compile(test, root, 0, &out, nullptr) == CN_OK && ot_explain(test, out, &rows) &&
+             ops_are(&rows, 3, filtered));
+    for (uint32_t depth = 0; depth < 3; depth++) {
+        CN_CHECK(opt_node_read(&test->arena, out, &node) == CN_OK);
+        if (depth < 2) CN_CHECK(plan_list_get(&test->arena, node.children, 0, &out) == CN_OK);
+    }
+    CN_CHECK(opt_read(&test->arena, node.params, &scan, sizeof scan) == CN_OK && scan.predicate != 0);
+    static const uint16_t expanded[] = {PLAN_OP_RESULT, PLAN_OP_LIMIT, PLAN_OP_EXPAND, PLAN_OP_SCAN};
+    root = plan_test_node(test, PLAN_OP_RESULT, 1, 0,
+                          ot_limit(test, ot_expand(test, ot_scan(test, 0, 0), 4, PLAN_DIR_OUT, 0), false, false));
+    CN_CHECK(compiled_ops(test, root, 0, 4, expanded));
+    static const uint16_t unwound[] = {PLAN_OP_RESULT, PLAN_OP_LIMIT, PLAN_OP_UNWIND, PLAN_OP_ARGUMENT};
+    root = plan_test_node(
+        test, PLAN_OP_RESULT, 1, 0,
+        ot_limit(test, plan_test_node(test, PLAN_OP_UNWIND, 1, 0, plan_test_node(test, PLAN_OP_ARGUMENT, 0, 0)), false,
+                 false));
+    CN_CHECK(compiled_ops(test, root, 0, 4, unwound));
+    plan_arena_unpin_all(&test->arena);
+}
+
+CN_TEST(u_opt_limit_filter)
+{
+    CN_CHECK(ot_run(limit_filter_body));
+}
+
+/* One Seek on index 77 for the equality or IN in pred over a Scan of labels: the label and key may be held by name. */
+static bool seeks(struct plan_test *test, plan_ref labels, plan_ref pred)
+{
+    static struct ot_rows rows;
+    plan_ref out = 0, root = plan_test_node(test, PLAN_OP_RESULT, 1, 0, ot_filter(test, ot_scan(test, labels, 0), pred));
+    return ot_compile(test, root, 0, &out, nullptr) == CN_OK && ot_explain(test, out, &rows) &&
+           count_rows_op(&rows, PLAN_OP_SEEK) == 1;
+}
+
+static void seek_named_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    sweep_counts();
+    ot_count(STAT_NODES, 99, 0, 1000000);
+    plan_ref value = ot_expr(test, PLAN_EXPR_PARAM, 0, 0, 0, 0);
+    plan_ref column = ot_expr(test, PLAN_EXPR_COLUMN, 0, 0, 0, 0);
+    plan_ref prop = ot_expr(test, PLAN_EXPR_PROP, 0, 9, 0, 1, column);
+    // A label the plan holds by its name, which the dictionary knows (as id 99).
+    ot_store.indexes[0].label = 99;
+    ot_store.known_name = "Foo";
+    ot_store.known_kind = FMT_NAME_LABEL;
+    plan_ref named = ot_expr(test, PLAN_EXPR_LABEL, 0, PLAN_ID_ANY, ot_name(test, FMT_NAME_LABEL, "Foo"), 0);
+    CN_CHECK(seeks(test, named, ot_expr(test, PLAN_EXPR_COMPARE, PLAN_CMP_EQ, 0, 0, 2, prop, value)));
+    // A key held by its name.
+    ot_store.indexes[0].label = 3;
+    ot_store.indexes[0].props[0] = 99;
+    ot_store.known_kind = FMT_NAME_PROPERTY;
+    plan_ref by_name = ot_expr(test, PLAN_EXPR_PROP, 0, PLAN_ID_ANY, ot_name(test, FMT_NAME_PROPERTY, "Foo"), 1, column);
+    CN_CHECK(seeks(test, ot_label(test, 3), ot_expr(test, PLAN_EXPR_COMPARE, PLAN_CMP_EQ, 0, 0, 2, value, by_name)));
+    // IN a list of parameters, and IN a parameter.
+    ot_store.indexes[0].props[0] = 9;
+    plan_ref list = ot_expr(test, PLAN_EXPR_LIST, 0, 0, 0, 2, value, ot_expr(test, PLAN_EXPR_PARAM, 0, 1, 0, 0));
+    CN_CHECK(seeks(test, ot_label(test, 3), ot_expr(test, PLAN_EXPR_IN, 0, 0, 0, 2, prop, list)));
+    CN_CHECK(seeks(test, ot_label(test, 3), ot_expr(test, PLAN_EXPR_IN, 0, 0, 0, 2, prop, value)));
+    // A name the dictionary lacks keeps the Scan.
+    ot_store.known_name = "Bar";
+    CN_CHECK(!seeks(test, ot_label(test, 3), ot_expr(test, PLAN_EXPR_COMPARE, PLAN_CMP_EQ, 0, 0, 2, by_name, value)));
+    plan_arena_unpin_all(&test->arena);
+}
+
+CN_TEST(u_opt_seek_named_in)
+{
+    CN_CHECK(ot_run(seek_named_body));
+}

@@ -184,7 +184,7 @@ void plan_arena_unpin_all(struct plan_arena *arena)
 {
     struct plan_arena_state *state = plan_state(arena);
     for (uint32_t i = 0; i < PLAN_PIN_MAX; i++)
-        if (state->pin_count[i] != 0) plan_pin_release(state, i);
+        if (state->pins[i].frame != nullptr) plan_pin_release(state, i);
 }
 
 void plan_arena_close(struct plan_arena *arena)
@@ -195,14 +195,18 @@ void plan_arena_close(struct plan_arena *arena)
     struct run_ctx quiet = *state->ctx;
     quiet.error = nullptr;
     state->ctx = &quiet;
-    // Post-order walk: leaves free data extents, then each index page after its entries were read.
+    // Post-order walk: leaves free data extents, then each index page after its entries were read. A slot whose first
+    // ordinal is past the last extent handed out is empty, so each page is read only up to there.
     uint64_t node[PLAN_DIR_HEIGHT_MAX + 1] = {0};
     uint64_t slot[PLAN_DIR_HEIGHT_MAX + 1] = {0};
+    uint64_t first[PLAN_DIR_HEIGHT_MAX + 1] = {0};
     uint32_t height = state->dir_height;
     uint32_t level = height;
     if (state->dir_root != 0) node[level] = state->dir_root - 1;
     while (state->dir_root != 0 && level <= height) {
-        if (slot[level] == PLAN_DIR_FANOUT) {
+        const uint64_t span = level == 1 ? 1 : plan_dir_capacity((uint8_t)(level - 1));
+        const uint64_t left = state->extents - first[level], used = left / span + (left % span != 0);
+        if (slot[level] == PLAN_DIR_FANOUT || slot[level] >= used) {
             tmp_pages_free(&quiet, node[level], 1);
             level++;
             if (level <= height) slot[level]++;
@@ -219,6 +223,7 @@ void plan_arena_close(struct plan_arena *arena)
             slot[level]++;
             continue;
         }
+        first[level - 1] = first[level] + slot[level] * span;
         level--;
         node[level] = value - 1;
         slot[level] = 0;
@@ -275,17 +280,24 @@ cn_status plan_arena_pin(struct plan_arena *arena, plan_ref ref, void **out)
     bool known = ordinal < state->extents && (ordinal + 1 < state->extents || in_extent < state->extent_used);
     if (offset < FMT_PAGE_HDR_BYTES || offset >= PLAN_PAGE_END || !known)
         return base_error_set(state->ctx->error, CN_ERR_CORRUPT_TEMP, 0, "compile arena reference out of range");
-    uint32_t free_slot = PLAN_PIN_MAX;
+    // A page whose last pin went stays fixed until plan_arena_unpin_all or until its slot is needed: a statement
+    // reads the same few plan pages for every row, and each fix is a trip through the buffer pool.
+    uint32_t free_slot = PLAN_PIN_MAX, idle_slot = PLAN_PIN_MAX;
     for (uint32_t i = 0; i < PLAN_PIN_MAX; i++) {
-        if (state->pin_count[i] != 0 && state->pins[i].page_index == page_index) {
+        if (state->pins[i].frame != nullptr && state->pins[i].page_index == page_index) {
             CN_ASSERT(state->pin_count[i] < UINT8_MAX);
             state->pin_count[i]++;
             *out = buf_data(state->pins[i].frame) + offset;
             return CN_OK;
         }
-        if (state->pin_count[i] == 0 && free_slot == PLAN_PIN_MAX) free_slot = i;
+        if (state->pins[i].frame == nullptr && free_slot == PLAN_PIN_MAX) free_slot = i;
+        if (state->pins[i].frame != nullptr && state->pin_count[i] == 0) idle_slot = i;
     }
-    CN_ASSERT(free_slot < PLAN_PIN_MAX);
+    if (free_slot == PLAN_PIN_MAX) {
+        CN_ASSERT(idle_slot < PLAN_PIN_MAX);
+        plan_pin_release(state, idle_slot);
+        free_slot = idle_slot;
+    }
     uint64_t first = 0;
     CN_TRY(plan_dir_get(state, ordinal, &first));
     if (first == 0) return base_error_set(state->ctx->error, CN_ERR_CORRUPT_TEMP, 0, "compile arena extent missing");
@@ -303,11 +315,63 @@ void plan_arena_unpin(struct plan_arena *arena, plan_ref ref)
     uint64_t page_index = ref / FMT_PAGE_SIZE;
     for (uint32_t i = 0; i < PLAN_PIN_MAX; i++) {
         if (state->pin_count[i] != 0 && state->pins[i].page_index == page_index) {
-            if (--state->pin_count[i] == 0) plan_pin_release(state, i);
+            if (--state->pin_count[i] != 0) return;
+            // At most PLAN_IDLE_MAX pages stay fixed with no pin: a worker's fixes are counted (BUF_PIN_MAX).
+            uint32_t idle = 0, other = PLAN_PIN_MAX;
+            for (uint32_t j = 0; j < PLAN_PIN_MAX; j++) {
+                if (state->pins[j].frame == nullptr || state->pin_count[j] != 0) continue;
+                idle++;
+                if (j != i) other = j;
+            }
+            if (idle > PLAN_IDLE_MAX) plan_pin_release(state, other);
             return;
         }
     }
     CN_ASSERT(false);
+}
+
+static_assert(PLAN_IMAGE_PAGE == PLAN_PAGE_END - FMT_PAGE_HDR_BYTES);
+
+void plan_arena_image_get(const struct plan_arena *arena, struct plan_arena_image *out)
+{
+    const struct plan_arena_state *state = (const struct plan_arena_state *)arena->state;
+    *out = (struct plan_arena_image){
+        .pages = state->extents == 0 ? 0 : (state->extents - 1) * PLAN_EXTENT_PAGES + state->extent_used,
+        .readonly_root = state->readonly_root,
+        .sem = state->sem,
+        .offset = state->offset,
+        .readonly = state->readonly};
+}
+
+cn_status plan_arena_page_save(struct plan_arena *arena, uint64_t index, uint8_t *out)
+{
+    plan_ref ref = index * FMT_PAGE_SIZE + FMT_PAGE_HDR_BYTES;
+    void *bytes = nullptr;
+    CN_TRY(plan_arena_pin(arena, ref, &bytes));
+    memcpy(out, bytes, PLAN_IMAGE_PAGE);
+    plan_arena_unpin(arena, ref);
+    return CN_OK;
+}
+
+cn_status plan_arena_page_load(struct plan_arena *arena, const uint8_t *bytes)
+{
+    struct plan_arena_state *state = plan_state(arena);
+    void *page = nullptr;
+    CN_TRY(plan_data_page_new(state));
+    plan_ref ref = state->page_index * FMT_PAGE_SIZE + FMT_PAGE_HDR_BYTES;
+    CN_TRY(plan_arena_pin(arena, ref, &page));
+    memcpy(page, bytes, PLAN_IMAGE_PAGE);
+    plan_arena_unpin(arena, ref);
+    return CN_OK;
+}
+
+void plan_arena_image_set(struct plan_arena *arena, const struct plan_arena_image *image)
+{
+    struct plan_arena_state *state = plan_state(arena);
+    state->readonly_root = image->readonly_root;
+    state->sem = image->sem;
+    state->offset = image->offset;
+    state->readonly = image->readonly;
 }
 
 /* Lists: one page pinned at a time, so a caller may hold up to PLAN_PIN_MAX - 1 pins across a list call. */

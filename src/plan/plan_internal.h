@@ -6,6 +6,7 @@
 
 enum : uint32_t {
     PLAN_EXTENT_PAGES = TMP_EXTENT_PAGES,
+    PLAN_IDLE_MAX = 6, /* pages kept fixed after their last unpin */
     PLAN_PAGE_END = FMT_PAGE_SIZE - 8, /* the page's last 8 bytes hold the arena id */
     PLAN_DIR_FANOUT = (FMT_PAGE_SIZE - FMT_PAGE_HDR_BYTES - 8) / 8,
     PLAN_DIR_HEIGHT_MAX = 8,

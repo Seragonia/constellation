@@ -7,9 +7,6 @@
 #include "buf.h"
 #include "tmp.h"
 
-/* The public error object is base_error behind an opaque name; the api casts one to the other. */
-typedef struct base_error cn_error;
-
 typedef uint64_t plan_ref; /* arena page index × PS + offset in the page (at least FMT_PAGE_HDR_BYTES); 0 = none */
 enum : uint32_t { PLAN_PIN_MAX = 8, PLAN_OBJECT_MAX = 4056 };
 struct plan_arena {
@@ -31,7 +28,6 @@ enum plan_op : uint16_t {
     PLAN_OP_DISTINCT,
     PLAN_OP_SORT,
     PLAN_OP_TOP_K,
-    PLAN_OP_WINDOW,
     PLAN_OP_JOIN,
     PLAN_OP_APPLY,
     PLAN_OP_UNION,
@@ -53,6 +49,7 @@ enum plan_op : uint16_t {
     PLAN_OP_MERGE,
     PLAN_OP_UPDATE_QUADS,
     PLAN_OP_LOAD,
+    PLAN_OP_COPY_FROM,
     PLAN_OP_CATALOG,
     PLAN_OP_RESULT,
     PLAN_OP_CONSTRUCT_GRAPH,
@@ -65,7 +62,6 @@ enum plan_op : uint16_t {
     PLAN_OP_SPOOL,
     PLAN_OP_ANALYZE,
     PLAN_OP_ALGORITHM,
-    PLAN_OP_INDEX_SEARCH,
     PLAN_OP_AGG_FANOUT,
     /* Physical only, registered by io. */
     PLAN_OP_FILE_READ,
@@ -104,7 +100,8 @@ enum plan_eager_reason : uint8_t {
 };
 /* plan_node.flags. ONE_ROW_PER_CHUNK marks an Apply whose inner sub-plan runs once per outer row; SORT_* are the
  * Sort flags; DISTINCT makes a Union, Intersect or Except drop duplicates; EARLY_STOP marks a streaming operator below
- * a Limit with no Eager or write between them. */
+ * a Limit with no Eager or write between them; SEEK_EACH makes a Seek's one key a list, sought item by item, each
+ * distinct non-null item once. */
 enum : uint8_t {
     PLAN_NODE_ORDERED_BRANCHES = 1,
     PLAN_NODE_ONE_ROW_PER_CHUNK = 2,
@@ -112,7 +109,8 @@ enum : uint8_t {
     PLAN_NODE_SORT_COMBINE = 8,
     PLAN_NODE_SORT_LIMIT = 16,
     PLAN_NODE_DISTINCT = 32,
-    PLAN_NODE_EARLY_STOP = 64
+    PLAN_NODE_EARLY_STOP = 64,
+    PLAN_NODE_SEEK_EACH = 128
 };
 /* plan_node.join_kind of Join and Apply; 0 elsewhere. */
 enum plan_join_kind : uint8_t {
@@ -185,7 +183,8 @@ enum plan_bad_type : uint8_t {
 };
 enum plan_null_order : uint8_t { PLAN_NULLS_LARGEST = 1, PLAN_NULLS_LAST, PLAN_NULLS_BY_MODE };
 enum plan_int_overflow : uint8_t { PLAN_OVERFLOW_ERROR = 1, PLAN_OVERFLOW_PROMOTE };
-/* Integer division by zero, then float division by zero. */
+/* Integer division by zero, then float division by zero: an error and IEEE, an error and an error, or no value
+ * (unbound, SPARQL's expression error) and IEEE. */
 enum plan_div_zero : uint8_t { PLAN_DIV_ERROR_IEEE = 1, PLAN_DIV_ERROR, PLAN_DIV_ERROR_VALUE };
 enum plan_clock : uint8_t {
     PLAN_CLOCK_PER_FUNCTION = 1,
@@ -244,11 +243,13 @@ static_assert(sizeof(struct plan_column) == 32);
 /* Expression nodes, which exec compiles into a postfix program. arg and aux per kind: CONST the encoded value's
  * reference and length; PARAM the parameter's index; COLUMN the input column's index; LOCAL the depth of the
  * comprehension or quantifier that binds it; CALL the function registry id; PROP the key id, or PLAN_ID_ANY with aux
- * the key's name record when the key is unknown at compile time; SUBQUERY the sub-plan's child position; LABEL the
- * label or type id, or PLAN_ID_ANY with aux the name record. A label expression is a tree of LABEL, WILDCARD, AND, OR
- * and NOT; HAS_LABELS tests its first child against the label expression in its second. A MAP's children are PROP
- * expressions, each with the key id in arg and the value as its one child. op is the comparison, arithmetic or
- * quantifier of its kind. */
+ * the key's name record when the key is unknown at compile time; SUBQUERY the sub-plan's child position in the node
+ * that holds the expression, and aux the input columns its Argument receives, then one column per child, a value
+ * computed where the expression is evaluated (a comprehension's variable), the sub-plan running again at each
+ * evaluation; LABEL the label or type id, or PLAN_ID_ANY with aux the name record. A label expression is a tree of
+ * LABEL, WILDCARD, AND, OR and NOT; HAS_LABELS tests its first child against the label expression in its second. A
+ * MAP's children are PROP expressions, each with the key id in arg and the value as its one child. op is the
+ * comparison, arithmetic or quantifier of its kind. */
 enum plan_expr_kind : uint8_t {
     PLAN_EXPR_CONST = 1,
     PLAN_EXPR_PARAM,
@@ -344,7 +345,16 @@ struct plan_quad {
 };
 
 /* Scan: elements of one kind of graph, those matching labels (nodes: a label expression; relationships: a type
- * expression) or quad; the element goes to out_col. */
+ * expression) or quad; the element goes to out_col. props, set by opt on a node Scan without a child, lists at most
+ * EXEC_SCAN_PROPS_MAX property key ids (plain integers) whose values (null when absent) go to out_col + 1 + i.
+ * prop_bounds lists plan_scan_bound objects: a Filter right above keeps only rows whose property prop compares true
+ * with value, so its cursor may pass over base leaves whose zone maps prove that no value there does. */
+struct plan_scan_bound {
+    uint32_t prop; /* the index in props */
+    uint8_t op;    /* plan_cmp_op: the property on the left */
+    uint8_t pad[3];
+    plan_ref value; /* a CONST or PARAM expression */
+};
 struct plan_scan {
     uint8_t element;
     uint8_t pad[3];
@@ -354,6 +364,8 @@ struct plan_scan {
     plan_ref quad;    /* struct plan_quad for PLAN_ELEMENT_QUAD */
     plan_ref dataset; /* list of graph-name expressions, 0 for the default graph */
     plan_ref predicate;
+    plan_ref props;
+    plan_ref prop_bounds;
 };
 
 /* Seek: the rows of keyspace (or of index when not 0) whose key equals keys, a list of expressions, in graph (the
@@ -377,7 +389,7 @@ struct plan_values {
     plan_ref rows;
 };
 
-/* ProcedureCall, and the operator a procedure runs as (Analyze, Algorithm, IndexSearch): func is the registry id; args
+/* ProcedureCall, and the operator a procedure runs as (Analyze, Algorithm): func is the registry id; args
  * the argument expressions in signature order; yields a list of integers, the output column of each procedure output
  * or PLAN_COL_NONE. mode is the procedure's side effect (func_side_effect of exec.h); graph the statement's bound
  * graph, which an operator procedure runs on. */
@@ -412,19 +424,33 @@ struct plan_multiway_expand {
     plan_ref ranges;
 };
 
-/* One edge of a path automaton: from state to state over one relationship of types matching predicate. */
+/* One edge of a path automaton: from state to state over one relationship of types matching predicate, or, with
+ * direction 0, a move that takes no relationship. rel_binding is 1 + the index in bindings that takes the
+ * relationship (0: none); node_bindings a list of 1 + the indices that take the node after the move. row_predicate
+ * reads only the input row and this move's elements, which stand at PLAN_PATH_COL_REL, PLAN_PATH_COL_FROM and
+ * PLAN_PATH_COL_TO (a move without relationship has a null REL and FROM equal to TO), so a search over (node, state)
+ * pairs can test it; a test that reads across moves belongs to plan_path_search.predicate. */
+#define PLAN_PATH_COL_REL  (UINT32_MAX - 3)
+#define PLAN_PATH_COL_FROM (UINT32_MAX - 2)
+#define PLAN_PATH_COL_TO   (UINT32_MAX - 1)
 struct plan_path_transition {
     uint32_t from_state;
     uint32_t to_state;
     uint8_t direction;
-    uint8_t pad[7];
+    uint8_t pad[3];
+    uint32_t rel_binding;
     plan_ref types;
     plan_ref predicate; /* over the relationship and its target, as columns 0 and 1 */
+    plan_ref node_bindings;
+    plan_ref row_predicate;
 };
 
 /* PathSearch: mode is plan_path_mode, selector plan_path_selector with k for the counted ones; transitions a list of
- * plan_path_transition, accepting a list of integer states; bindings a list of integers, the group columns;
- * bound_rels a list of integer columns, the relationships of uniq_scope bound below. Over quads, as in Scan:
+ * plan_path_transition, accepting a list of integer states; bindings a list of integers, the output columns the
+ * transitions fill: each the list of the elements its transitions took, in path order, or with PLAN_PATH_BIND_ONE the
+ * last of them; predicate 0 or a test of each path reaching an accepting state, over the output row (input, to_col,
+ * path_col, bindings), so that only the paths it keeps count for the selector; bound_rels a list of integer columns,
+ * the relationships of uniq_scope bound below. Over quads, as in Scan:
  * graph_expr, an expression over the input row, keeps the walk to quads whose g equals it; when it is 0, dataset is a
  * list of graph-name expressions (FROM, FROM NAMED, USING), and both 0 is the default graph. The node reads (GRAPH, id)
  * of each graph it may walk, (GRAPH, ANY) when that set is not known at compile time. */
@@ -446,7 +472,9 @@ struct plan_path_search {
     plan_ref bound_rels;
     plan_ref graph_expr;
     plan_ref dataset;
+    plan_ref predicate;
 };
+#define PLAN_PATH_BIND_ONE (1ull << 32)
 
 /* Filter. */
 struct plan_filter {
@@ -575,8 +603,9 @@ struct plan_set_op {
 };
 
 /* Repeat: the body is child 1; until, emit and times are expressions; flags say whether until and emit test before the
- * body. */
-enum : uint8_t { PLAN_REPEAT_UNTIL_FIRST = 1, PLAN_REPEAT_EMIT_FIRST = 2 };
+ * body, and PLAN_REPEAT_TIMES_FIRST whether times tests before each pass, the first included (times(n) before repeat()
+ * runs no pass when n is 0; repeat().times(n) runs one pass then). */
+enum : uint8_t { PLAN_REPEAT_UNTIL_FIRST = 1, PLAN_REPEAT_EMIT_FIRST = 2, PLAN_REPEAT_TIMES_FIRST = 4 };
 struct plan_repeat {
     plan_ref until;
     plan_ref emit;
@@ -611,8 +640,9 @@ struct plan_create_item {
     plan_ref properties;
 };
 
-/* One SET or REMOVE item on the element in target_col: a property (key, or PLAN_ID_ANY with name the name record),
- * all properties (REPLACE or MERGE with a map), or a label. */
+/* One SET or REMOVE item on the element in target_col: a property (key, or PLAN_ID_ANY with name the name record, or
+ * PLAN_ID_ANY with key_expr the expression whose string value names it per row), all properties (REPLACE or MERGE with
+ * a map), or a label. */
 enum plan_write_op : uint8_t {
     PLAN_WRITE_PROPERTY = 1,
     PLAN_WRITE_PROPS_REPLACE,
@@ -626,6 +656,7 @@ struct plan_write_item {
     uint64_t key;
     plan_ref name;
     plan_ref value;
+    plan_ref key_expr;
 };
 
 /* graph in the write records is the statement's bound graph, where every created node and relationship goes.
@@ -646,18 +677,25 @@ struct plan_delete {
 
 /* Merge: pattern, a list of plan_create_item (a path merge creates several elements, a single-element merge is a
  * one-item list), matched by child 0 and created when no row matches; on_create and on_match lists of
- * plan_write_item. */
+ * plan_write_item. Under PLAN_MERGE_MARK, Merge also writes created_col: true on a row it created, false on a matched
+ * one. */
+enum : uint8_t { PLAN_MERGE_MARK = 1 };
 struct plan_merge {
     plan_ref pattern;
     plan_ref on_create;
     plan_ref on_match;
     uint64_t graph;
+    uint32_t created_col;
+    uint8_t flags;
+    uint8_t pad[3];
 };
 
-/* UpdateQuads: lists of plan_quad templates. ConstructGraph uses insert_template alone. */
+/* UpdateQuads: lists of plan_quad templates, written to graph, the statement's bound graph as in Scan. ConstructGraph
+ * uses insert_template alone. */
 struct plan_update_quads {
     plan_ref delete_template;
     plan_ref insert_template;
+    uint64_t graph;
 };
 
 /* Load: a document from source (an expression) in format, with options a MAP expression. */
@@ -667,6 +705,21 @@ struct plan_load {
     uint64_t graph;
     uint8_t format;
     uint8_t pad[7];
+};
+
+/* CopyFrom: a leaf that loads the items, a list of plan_copy_item, into graph; options a MAP expression or 0. */
+struct plan_copy_from {
+    plan_ref items;   /* list of plan_copy_item */
+    plan_ref options; /* MAP expression or 0 */
+    uint64_t graph;   /* as plan_load.graph */
+};
+
+/* One source of a CopyFrom: names, a list of name constants (labels, or the relationship type); source an expression;
+ * options a MAP expression or 0. */
+struct plan_copy_item {
+    plan_ref names;
+    plan_ref source;
+    plan_ref options;
 };
 
 /* Catalog: op and its argument expressions. CHECK_GRAPH takes [target, silent], writes nothing and fails as DROP_GRAPH
@@ -689,6 +742,12 @@ struct plan_catalog {
     uint16_t op;
     uint8_t pad[6];
 };
+/* CREATE_INDEX and CREATE_CONSTRAINT take [name, label or type, kind, element, if_not_exists, property...], names as
+ * strings; DROP_INDEX and DROP_CONSTRAINT take [name, if_exists]. kind and element are 06-model.md's descriptor codes.
+ */
+enum : uint8_t { PLAN_SCHEMA_VALUE = 1 };
+enum : uint8_t { PLAN_SCHEMA_UNIQUE = 1, PLAN_SCHEMA_NOT_NULL, PLAN_SCHEMA_KEY };
+enum : uint8_t { PLAN_SCHEMA_NODE = 1, PLAN_SCHEMA_REL };
 
 /* Result: the output columns (integers) and their names (name records). */
 struct plan_result {
@@ -697,7 +756,9 @@ struct plan_result {
 };
 
 /* ConstructTree: fields, a list of plan_tree_field; a field with children is an object or a list of objects. condition
- * is a plan_expr evaluated once when the operator opens (0 for none); the field is kept when it is true. */
+ * is a plan_expr (0 for none); the field is kept when it is true. item_key is a list of input column numbers, the
+ * identity of one item of an object or list field: consecutive rows whose item_key columns hold the same values are
+ * one item, and a row whose item_key columns are all null or unbound has none. 0 for a scalar field. */
 struct plan_tree_field {
     plan_ref name;
     plan_ref value;
@@ -705,13 +766,16 @@ struct plan_tree_field {
     uint32_t flags; /* plan_tree_field_flag */
     uint8_t pad[4];
     plan_ref condition;
+    plan_ref item_key;
 };
 /* PER_ROW: the key is left out of an object when its value is unbound in that row (a type-conditioned field of an
- * interface or union). NULL_ON_UNBOUND: a LIST field whose value is unbound in its parent's row is null, not []. */
+ * interface or union). NULL_ON_UNBOUND: a LIST field whose value is unbound in its parent's row is null, not []. ID: a
+ * scalar read as an ID, written as a JSON string. */
 enum plan_tree_field_flag : uint32_t {
     PLAN_TREE_FIELD_LIST = 1,
     PLAN_TREE_FIELD_NON_NULL = 2,
     PLAN_TREE_FIELD_NULL_ON_UNBOUND = 4,
+    PLAN_TREE_FIELD_ID = 8,
     PLAN_TREE_FIELD_PER_ROW = 16
 };
 struct plan_construct_tree {
@@ -817,6 +881,23 @@ cn_status plan_arena_pin(struct plan_arena *, plan_ref,
                          void **out); /* valid until unpinned; at most PLAN_PIN_MAX at once */
 void plan_arena_unpin(struct plan_arena *, plan_ref);
 void plan_arena_unpin_all(struct plan_arena *); /* at every turn end and after CN_ERR_NO_FRAME */
+
+/* An arena's content for a caller that keeps a plan: what the arena knows beside its data pages, and the pages'
+ * object bytes, PLAN_IMAGE_PAGE each. A new arena given the pages in order and then the image holds the same
+ * objects at the same references. */
+enum : uint32_t { PLAN_IMAGE_PAGE = 4096 - 32 - 8 };
+struct plan_arena_image {
+    uint64_t pages;
+    uint64_t readonly_root;
+    plan_ref sem;
+    uint32_t offset;
+    uint8_t readonly;
+    uint8_t pad[3];
+};
+void plan_arena_image_get(const struct plan_arena *, struct plan_arena_image *out);
+cn_status plan_arena_page_save(struct plan_arena *, uint64_t index, uint8_t *out);
+cn_status plan_arena_page_load(struct plan_arena *, const uint8_t *bytes); /* appends the arena's next page */
+void plan_arena_image_set(struct plan_arena *, const struct plan_arena_image *image);
 cn_status plan_list_append(struct plan_arena *, plan_ref *list,
                            plan_ref item); /* chained blocks of references, any length */
 cn_status plan_list_get(struct plan_arena *, plan_ref list, uint64_t index, plan_ref *out);
@@ -825,7 +906,7 @@ cn_status plan_node_child_add(struct plan_arena *, plan_ref parent, plan_ref chi
 cn_status plan_node_pin(struct plan_arena *, plan_ref, struct plan_node **out);
 void plan_node_unpin(struct plan_arena *, plan_ref);
 cn_status plan_place_eager(struct plan_arena *, plan_ref root);
-cn_status plan_validate(struct plan_arena *, plan_ref root, cn_error *err);
+cn_status plan_validate(struct plan_arena *, plan_ref root, struct base_error *err);
 bool plan_readonly(struct plan_arena *, plan_ref root); /* invariant 4; never fails: computed by plan_validate */
 cn_status plan_explain(struct plan_arena *, plan_ref root, plan_ref stage_list,
                        cn_status (*emit)(void *ctx, const struct plan_explain_row *), void *ctx);

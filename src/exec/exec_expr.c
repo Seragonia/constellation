@@ -1,0 +1,1020 @@
+#include "exec_internal.h"
+#include "pc.h"
+
+#include <math.h>
+
+/* One postfix step: a plan_expr's kind, op and argument, with its child count. extra: a jump target, SLICE's present
+ * bounds, or for a name looked up at run time the names_added + 1 of its last miss. */
+struct insn {
+    uint8_t kind;
+    uint8_t op;
+    uint16_t flags;
+    uint32_t argc;
+    uint64_t arg;
+    uint64_t aux;
+    uint64_t extra;
+};
+static_assert(sizeof(struct insn) == 32);
+
+/* Steps of the evaluator's own, past the plan's kinds. */
+enum : uint8_t {
+    X_MAP_KEY = 64, /* a MAP entry: leaves its key's name, then its value */
+    X_SUBJECT,      /* HAS_LABELS: the element its LABEL and WILDCARD steps test */
+    X_LOOP_OPEN,    /* pops a list and opens a loop at depth arg; null jumps to extra with null */
+    X_LOOP_NEXT,    /* the loop's next item, or a jump to extra once there is none */
+    X_LOOP_STEP,    /* pops the body's value: back to extra, or ahead to the end once decided */
+    X_LOOP_SKIP,    /* pops a comprehension's filter: back to extra unless true */
+    X_LOOP_ADD,     /* a comprehension's item, popped or the loop's own (argc 0): adds it, back to extra */
+    X_JUMP,         /* to extra */
+    X_JUMP_UNLESS,  /* pops a condition: to extra unless true */
+    X_CASE_TEST,    /* pops a when and compares it with the tested value under it: to extra unless equal */
+    X_SWAP_DROP,    /* drops the value under the top: a simple CASE's tested value */
+    X_CASE_MISS,    /* pops argc, pushes null or, under PLAN_CASE_UNBOUND_ON_MISS, unbound */
+};
+
+enum : uint32_t {
+    BLOCK_INSNS = PLAN_OBJECT_MAX / sizeof(struct insn),
+    BLOCK_BYTES = BLOCK_INSNS * sizeof(struct insn),
+    STACK_BYTES = MEM_SLAB_BYTES / 2, /* the value stack in the expression scratch slab */
+    STACK_VALUES = STACK_BYTES / sizeof(val_ref),
+    CANCEL_STEPS = 4096,
+};
+
+struct expr {
+    struct exec_ctx *ctx;
+    plan_ref blocks; /* arena list of instruction blocks */
+    plan_ref first;  /* blocks' first item: most programs fit it, and a row then walks no list */
+    uint32_t n_insn;
+    uint8_t mode;
+    uint8_t int_overflow;
+    uint8_t div_zero;
+    uint8_t open;
+};
+static_assert(sizeof(struct expr) <= sizeof(struct exec_expr));
+
+static struct expr *state(struct exec_expr *compiled)
+{
+    return (struct expr *)(void *)compiled->state;
+}
+
+static cn_status unsupported(struct exec_ctx *ctx, const char *what)
+{
+    return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0, what);
+}
+
+/* Children a kind takes, or UINT32_MAX for a kind this version does not evaluate. */
+static uint32_t arity(uint8_t kind, uint8_t oper, uint32_t child_count)
+{
+    switch (kind) {
+    case PLAN_EXPR_CONST:
+    case PLAN_EXPR_PARAM:
+    case PLAN_EXPR_COLUMN: return child_count == 0 ? 0 : UINT32_MAX;
+    case PLAN_EXPR_NOT:
+    case PLAN_EXPR_IS_NULL: return child_count == 1 ? 1 : UINT32_MAX;
+    case PLAN_EXPR_COMPARE: return child_count == 2 && oper >= PLAN_CMP_EQ && oper <= PLAN_CMP_GE ? 2 : UINT32_MAX;
+    case PLAN_EXPR_ARITH:
+        if (oper == PLAN_ARITH_NEG) return child_count == 1 ? 1 : UINT32_MAX;
+        return child_count == 2 && oper >= PLAN_ARITH_ADD && oper <= PLAN_ARITH_POW ? 2 : UINT32_MAX;
+    case PLAN_EXPR_AND:
+    case PLAN_EXPR_OR:
+    case PLAN_EXPR_XOR: return child_count >= 2 ? child_count : UINT32_MAX;
+    case PLAN_EXPR_CALL:
+    case PLAN_EXPR_LIST:
+    case PLAN_EXPR_MAP: return child_count;
+    case PLAN_EXPR_PROP: return child_count == 1 ? 1 : UINT32_MAX;
+    case PLAN_EXPR_IN:
+    case PLAN_EXPR_INDEX:
+    case PLAN_EXPR_HAS_LABELS: return child_count == 2 ? 2 : UINT32_MAX;
+    case PLAN_EXPR_SLICE: return child_count == 3 ? 3 : UINT32_MAX;
+    case PLAN_EXPR_QUANTIFIER:
+        return child_count == 2 && oper >= PLAN_QUANT_ALL && oper <= PLAN_QUANT_SINGLE ? 2 : UINT32_MAX;
+    case PLAN_EXPR_COMPREHENSION:
+        if (oper == PLAN_COMPREHEND_LIST) return child_count == 3 ? 3 : UINT32_MAX;
+        return oper == PLAN_COMPREHEND_REDUCE && child_count == 4 ? 4 : UINT32_MAX;
+    case PLAN_EXPR_CASE:
+        if (oper == PLAN_CASE_SEARCHED) return child_count >= 2 ? child_count : UINT32_MAX;
+        return oper == PLAN_CASE_SIMPLE && child_count >= 3 ? child_count : UINT32_MAX;
+    case PLAN_EXPR_SUBQUERY:
+        return oper >= PLAN_SUBQUERY_EXISTS && oper <= PLAN_SUBQUERY_VALUE ? child_count : UINT32_MAX;
+    case PLAN_EXPR_LOCAL:
+    case PLAN_EXPR_LABEL:
+    case PLAN_EXPR_WILDCARD: return child_count == 0 ? 0 : UINT32_MAX;
+    default: return UINT32_MAX;
+    }
+}
+
+/* Writes the full block of insns in the scratch to a new arena object. */
+static cn_status flush_block(struct expr *prog, const struct insn *insns, uint32_t n)
+{
+    struct plan_arena *arena = prog->ctx->arena;
+    plan_ref block = 0;
+    void *pinned = nullptr;
+    CN_TRY(plan_arena_alloc(arena, BLOCK_BYTES, &block));
+    CN_TRY(plan_arena_pin(arena, block, &pinned));
+    memcpy(pinned, insns, n * sizeof *insns);
+    plan_arena_unpin(arena, block);
+    return plan_list_append(arena, &prog->blocks, block);
+}
+
+/* Appends one step, writing the scratch block out when it fills. */
+static cn_status emit(struct expr *prog, struct insn *insns, const struct insn *insn)
+{
+    insns[prog->n_insn % BLOCK_INSNS] = *insn;
+    if (++prog->n_insn % BLOCK_INSNS != 0) return CN_OK;
+    return flush_block(prog, insns, BLOCK_INSNS);
+}
+
+/* Sets the jump target of the step at pos, in the scratch block or in one already written out; *old gets the one
+ * it held, which links a CASE's jumps to its end until the end is known. */
+static cn_status patch(struct expr *prog, struct insn *insns, uint32_t pos, uint64_t target, uint64_t *old)
+{
+    struct insn *slot = &insns[pos % BLOCK_INSNS];
+    plan_ref block = 0;
+    if (pos / BLOCK_INSNS != prog->n_insn / BLOCK_INSNS) {
+        struct insn *pinned = nullptr;
+        CN_TRY(plan_list_get(prog->ctx->arena, prog->blocks, pos / BLOCK_INSNS, &block));
+        CN_TRY(plan_arena_pin(prog->ctx->arena, block, (void **)&pinned));
+        slot = &pinned[pos % BLOCK_INSNS];
+    }
+    if (old != nullptr) *old = slot->extra;
+    slot->extra = target;
+    if (block != 0) plan_arena_unpin(prog->ctx->arena, block);
+    return CN_OK;
+}
+
+struct walk_frame {
+    plan_ref node;
+    uint32_t next_child;
+    uint32_t child_count; /* UINT32_MAX until the node is read */
+    uint32_t loop;        /* a loop's X_LOOP_OPEN, or a CASE's last test */
+    uint32_t chain;       /* a CASE's jumps to its end: the last one's position + 1, each linking the one before */
+    uint8_t parent_kind;
+    uint8_t present; /* SLICE: bit i for each child the plan gives; an absent bound is child 0 */
+};
+
+/* The child a loop opens before: its body for a quantifier, its filter for a comprehension; UINT32_MAX for no loop. */
+static uint32_t loop_child(const struct plan_expr *node)
+{
+    if (node->kind == PLAN_EXPR_QUANTIFIER) return 1;
+    if (node->kind != PLAN_EXPR_COMPREHENSION) return UINT32_MAX;
+    return node->op == PLAN_COMPREHEND_REDUCE ? 2 : 1;
+}
+
+/* Children of 0 the plan allows: SLICE's bounds, a comprehension's filter and a list comprehension's mapping. */
+static bool optional_child(const struct plan_expr *node, uint32_t idx)
+{
+    if (node->kind == PLAN_EXPR_SLICE) return idx > 0;
+    return node->kind == PLAN_EXPR_COMPREHENSION && idx >= loop_child(node) &&
+           (idx == loop_child(node) || node->op == PLAN_COMPREHEND_LIST);
+}
+
+/* A CASE branch's end: a simple CASE drops its tested value, then a jump to the end, and the last test misses to
+ * here. */
+static cn_status case_branch_end(struct expr *prog, struct insn *insns, struct walk_frame *frame, bool simple)
+{
+    if (simple) CN_TRY(emit(prog, insns, &(struct insn){.kind = X_SWAP_DROP, .argc = 2}));
+    CN_TRY(emit(prog, insns, &(struct insn){.kind = X_JUMP, .extra = frame->chain}));
+    frame->chain = prog->n_insn;
+    return patch(prog, insns, frame->loop, prog->n_insn, nullptr);
+}
+
+/* The steps a node takes before its child idx: a label test's subject, a loop's head before its filter or body, a
+ * comprehension's filter test, a CASE's tests and jumps. */
+static cn_status between(struct expr *prog, struct insn *insns, struct walk_frame *frame, const struct plan_expr *node,
+                         uint32_t idx, uint32_t *loops)
+{
+    if (idx == 1 && node->kind == PLAN_EXPR_HAS_LABELS) return emit(prog, insns, &(struct insn){.kind = X_SUBJECT});
+    if (node->kind == PLAN_EXPR_CASE) {
+        bool simple = node->op == PLAN_CASE_SIMPLE;
+        if (idx <= (uint32_t)simple) return CN_OK;
+        if ((idx - simple) % 2 == 0) return case_branch_end(prog, insns, frame, simple);
+        frame->loop = prog->n_insn;
+        return emit(prog, insns, &(struct insn){.kind = simple ? X_CASE_TEST : X_JUMP_UNLESS, .argc = 1});
+    }
+    uint32_t open = loop_child(node);
+    if (idx == open + 1 && node->kind == PLAN_EXPR_COMPREHENSION && (frame->present >> open & 1u))
+        return emit(prog, insns, &(struct insn){.kind = X_LOOP_SKIP, .argc = 1, .extra = frame->loop + 1});
+    if (idx != open) return CN_OK;
+    frame->loop = prog->n_insn;
+    CN_TRY(
+        emit(prog, insns,
+             &(struct insn){.kind = X_LOOP_OPEN, .op = node->op, .argc = open, .arg = (*loops)++, .aux = node->kind}));
+    return emit(prog, insns, &(struct insn){.kind = X_LOOP_NEXT});
+}
+
+/* A CASE's end: a miss or the last branch's end, then its jumps to the end patched; it has no step of its own. */
+static cn_status case_finish(struct expr *prog, struct insn *insns, struct walk_frame *frame,
+                             const struct plan_expr *node)
+{
+    bool simple = node->op == PLAN_CASE_SIMPLE;
+    if ((node->child_count - simple) % 2 == 0) {
+        CN_TRY(case_branch_end(prog, insns, frame, simple));
+        CN_TRY(emit(prog, insns, &(struct insn){.kind = X_CASE_MISS, .flags = node->flags, .argc = simple}));
+    } else if (simple) {
+        CN_TRY(emit(prog, insns, &(struct insn){.kind = X_SWAP_DROP, .argc = 2}));
+    }
+    for (uint64_t pos = frame->chain; pos != 0;) CN_TRY(patch(prog, insns, (uint32_t)pos - 1, prog->n_insn, &pos));
+    return CN_OK;
+}
+
+/* The node's own step once its children are in; a loop closes here, so its jumps are patched. */
+static cn_status finish(struct expr *prog, struct insn *insns, struct walk_frame *frame, const struct plan_expr *node,
+                        uint32_t *loops)
+{
+    struct insn insn = {node->kind, node->op, node->flags, node->child_count, node->arg, node->aux, 0};
+    switch (node->kind) {
+    case PLAN_EXPR_PROP:
+        if (frame->parent_kind == PLAN_EXPR_MAP) insn.kind = X_MAP_KEY;
+        break;
+    case PLAN_EXPR_MAP:
+        if (node->child_count > STACK_VALUES) return unsupported(prog->ctx, "expression needs a deeper value stack");
+        insn.argc = 2 * node->child_count;
+        break;
+    case PLAN_EXPR_SLICE:
+        insn.argc = 1u + (frame->present >> 1 & 1u) + (frame->present >> 2 & 1u);
+        insn.extra = frame->present;
+        break;
+    case PLAN_EXPR_CASE: return case_finish(prog, insns, frame, node);
+    case PLAN_EXPR_QUANTIFIER:
+    case PLAN_EXPR_COMPREHENSION: {
+        uint32_t body = node->child_count - 1;
+        bool quantifier = node->kind == PLAN_EXPR_QUANTIFIER;
+        CN_TRY(emit(prog, insns,
+                    &(struct insn){.kind = quantifier ? X_LOOP_STEP : X_LOOP_ADD,
+                                   .op = node->op,
+                                   .argc = frame->present >> body & 1u,
+                                   .extra = frame->loop + 1}));
+        CN_TRY(patch(prog, insns, frame->loop, prog->n_insn + 1, nullptr));
+        CN_TRY(patch(prog, insns, frame->loop + 1, prog->n_insn, nullptr));
+        insn.argc = 0;
+        --*loops;
+        break;
+    }
+    default: break;
+    }
+    return emit(prog, insns, &insn);
+}
+
+/* Arena objects are 8-aligned and at least 8 bytes, so ref / 8 names one object. */
+cn_status exec_compiled_get(struct exec_ctx *ctx, plan_ref ref, uint64_t out[2])
+{
+    out[0] = out[1] = 0;
+    return ctx->compiled != nullptr && ref != 0 ? pc_array_get(ctx->compiled, ref / 8, out) : CN_OK;
+}
+
+cn_status exec_compiled_put(struct exec_ctx *ctx, plan_ref ref, uint64_t first, uint64_t second)
+{
+    const uint64_t entry[2] = {first, second};
+    return ctx->compiled != nullptr && ref != 0 ? pc_array_set(ctx->compiled, ref / 8, entry) : CN_OK;
+}
+
+cn_status exec_compiled_save(struct exec_ctx *ctx, plan_ref ref, const void *bytes, uint32_t n)
+{
+    uint64_t cached[2];
+    void *pinned = nullptr;
+    if (ctx->compiled == nullptr) return CN_OK;
+    CN_TRY(exec_compiled_get(ctx, ref, cached));
+    plan_ref object = cached[0];
+    if (object == 0) CN_TRY(plan_arena_alloc(ctx->arena, n, &object));
+    CN_TRY(plan_arena_pin(ctx->arena, object, &pinned));
+    memcpy(pinned, bytes, n);
+    plan_arena_unpin(ctx->arena, object);
+    return cached[0] == 0 ? exec_compiled_put(ctx, ref, object, n) : CN_OK;
+}
+
+cn_status exec_compiled_load(struct exec_ctx *ctx, plan_ref ref, void *out, uint32_t n, bool *found)
+{
+    uint64_t cached[2];
+    CN_TRY(exec_compiled_get(ctx, ref, cached));
+    *found = cached[0] != 0;
+    if (!*found) return CN_OK;
+    if (cached[1] != n) return CN_ERR_INTERNAL;
+    return exec_object_get(ctx, cached[0], out, n);
+}
+
+/* Post-order over the plan_expr tree with an explicit stack, so depth costs no C stack. */
+cn_status exec_expr_open(struct exec_expr *compiled, struct exec_ctx *ctx, plan_ref expr)
+{
+    memset(compiled, 0, sizeof *compiled);
+    struct expr *prog = state(compiled);
+    struct plan_sem sem;
+    CN_TRY(plan_sem_get(ctx->arena, &sem));
+    *prog = (struct expr){.ctx = ctx,
+                          .mode = sem.cmp_mode != 0 ? sem.cmp_mode : VAL_CMP_CYPHER,
+                          .int_overflow = sem.int_overflow,
+                          .div_zero = sem.div_zero,
+                          .open = 1};
+    uint64_t cached[2];
+    CN_TRY(exec_compiled_get(ctx, expr, cached));
+    if (cached[0] != 0) {
+        prog->blocks = cached[0];
+        prog->n_insn = (uint32_t)cached[1];
+        return prog->n_insn == 0 ? CN_OK : plan_list_get(ctx->arena, prog->blocks, 0, &prog->first);
+    }
+    uint8_t *scratch = sch_worker_scratch(ctx->sch, SCH_SCRATCH_EXPRESSION).ptr;
+    struct insn *insns = (struct insn *)(void *)scratch;
+    struct walk_frame *stack = (struct walk_frame *)(void *)(scratch + BLOCK_BYTES);
+    uint32_t depth_max = (MEM_SLAB_BYTES - BLOCK_BYTES) / sizeof *stack;
+    uint32_t depth = 0;
+    uint32_t loops = 0;
+    stack[depth++] = (struct walk_frame){.node = expr, .child_count = UINT32_MAX};
+    while (depth > 0) {
+        struct walk_frame *top = &stack[depth - 1];
+        struct plan_expr node;
+        CN_TRY(exec_object_get(ctx, top->node, &node, sizeof node));
+        if (top->child_count == UINT32_MAX) {
+            if (arity(node.kind, node.op, node.child_count) == UINT32_MAX)
+                return unsupported(ctx, "expression not supported by the executor");
+            if (top->parent_kind == PLAN_EXPR_MAP && node.kind != PLAN_EXPR_PROP) return CN_ERR_INTERNAL;
+            top->child_count = node.child_count;
+        }
+        if (top->next_child < top->child_count) {
+            uint32_t idx = top->next_child++;
+            plan_ref child = 0;
+            CN_TRY(plan_list_get(ctx->arena, node.children, idx, &child));
+            if (child == 0 && !optional_child(&node, idx)) return CN_ERR_INTERNAL;
+            CN_TRY(between(prog, insns, top, &node, idx, &loops));
+            if (child == 0) continue;
+            top->present |= (uint8_t)(1u << (idx & 7));
+            if (depth == depth_max) return unsupported(ctx, "expression nested too deeply");
+            stack[depth++] = (struct walk_frame){.node = child, .child_count = UINT32_MAX, .parent_kind = node.kind};
+            continue;
+        }
+        CN_TRY(finish(prog, insns, top, &node, &loops));
+        depth--;
+    }
+    if (prog->n_insn % BLOCK_INSNS != 0) CN_TRY(flush_block(prog, insns, prog->n_insn % BLOCK_INSNS));
+    if (prog->n_insn != 0) CN_TRY(plan_list_get(ctx->arena, prog->blocks, 0, &prog->first));
+    return exec_compiled_put(ctx, expr, prog->blocks, prog->n_insn);
+}
+
+void exec_expr_close(struct exec_expr *expr)
+{
+    memset(expr, 0, sizeof *expr); /* the program's pages go with the arena */
+}
+
+/* A quantifier's or comprehension's walk over its list; it lives in the evaluation's bytes, which go back to base
+ * when it closes. A list comprehension's builder follows it. */
+struct loop {
+    struct loop *outer;
+    struct fn_iter iter;
+    val_ref item; /* the LOCAL of depth */
+    val_ref acc;  /* REDUCE's accumulator, the LOCAL of depth with aux 1; its bytes sit at mark */
+    struct fn_out *out;
+    uint64_t depth;
+    uint32_t base; /* bytes_used before the loop */
+    uint32_t mark; /* bytes_used after it and its builder */
+    uint32_t work; /* each item starts again here: mark, past the accumulator's bytes */
+    uint32_t trues, falses;
+    bool nulls;
+};
+
+/* The evaluation's scratch: the value stack, then a bump area for bytes the results borrow. A nested evaluation
+ * takes what its outer one leaves free of both. */
+struct eval {
+    struct expr *x;
+    struct eval *outer;
+    val_ref *stack;
+    uint32_t sp, stack_cap;
+    uint8_t *bytes;
+    uint32_t bytes_used, bytes_cap;
+    uint32_t next;   /* the step after this one */
+    val_ref subject; /* the element LABEL and WILDCARD test */
+    struct loop *loop;
+};
+
+cn_status exec_func_bytes(struct exec_ctx *ctx, uint32_t n, uint8_t **out)
+{
+    struct eval *evaluator = ctx->eval;
+    if (evaluator == nullptr) return base_error_set(ctx->run.error, CN_ERR_INTERNAL, 0, "no expression is running");
+    if (n > evaluator->bytes_cap - evaluator->bytes_used)
+        return unsupported(ctx, "values too large for one expression");
+    *out = evaluator->bytes + evaluator->bytes_used;
+    evaluator->bytes_used += n;
+    return CN_OK;
+}
+
+static bool is_null(const val_ref *src_value)
+{
+    return src_value->tag == FMT_TAG_NULL || src_value->tag == FMT_TAG_UNBOUND;
+}
+
+static cn_status operand_type(struct exec_ctx *ctx)
+{
+    return exec_error(ctx, CN_ERR_TYPE, EXEC_DETAIL_OPERAND_TYPE, nullptr, 0);
+}
+
+static cn_status do_const(struct eval *evaluator, const struct insn *insn, val_ref *out)
+{
+    struct exec_ctx *ctx = evaluator->x->ctx;
+    const uint8_t *pinned = nullptr;
+    CN_TRY(plan_arena_pin(ctx->arena, insn->arg, (void **)&pinned));
+    if (insn->flags & PLAN_EXPR_CONST_LOB) {
+        *out = (val_ref){.tag = FMT_TAG_LOB_REF};
+        memcpy(out->u.raw, pinned, sizeof(lob_loc));
+        plan_arena_unpin(ctx->arena, insn->arg);
+        return CN_OK;
+    }
+    base_cursor cur = {pinned, pinned + insn->aux};
+    bool ok = insn->aux <= PLAN_OBJECT_MAX && val_decode(&cur, out) && cur.p == cur.end;
+    cn_status status = ok ? CN_OK : base_error_set(ctx->run.error, CN_ERR_INTERNAL, 0, "constant not decodable");
+    if (ok && exec_tag_body(out->tag) == EXEC_BODY_BYTES) {
+        if (out->u.s.len > evaluator->bytes_cap - evaluator->bytes_used) {
+            status = unsupported(ctx, "constants too large for one expression");
+        } else {
+            memcpy(evaluator->bytes + evaluator->bytes_used, out->u.s.ptr, out->u.s.len);
+            out->u.s.ptr = evaluator->bytes + evaluator->bytes_used;
+            evaluator->bytes_used += (uint32_t)out->u.s.len;
+        }
+    }
+    plan_arena_unpin(ctx->arena, insn->arg);
+    return status;
+}
+
+static val_ref truth(int8_t tri)
+{
+    return (val_ref){.tag = tri < 0 ? FMT_TAG_NULL : tri ? FMT_TAG_TRUE : FMT_TAG_FALSE};
+}
+
+/* -1 null, 0 false, 1 true; CN_ERR_TYPE for a value that is not a boolean. */
+static cn_status as_tri(struct exec_ctx *ctx, const val_ref *src_value, int8_t *tri)
+{
+    if (is_null(src_value))
+        *tri = -1;
+    else if (src_value->tag == FMT_TAG_TRUE || src_value->tag == FMT_TAG_FALSE)
+        *tri = (int8_t)(src_value->tag == FMT_TAG_TRUE);
+    else
+        return operand_type(ctx);
+    return CN_OK;
+}
+
+/* Kleene AND, OR and XOR over argc operands. */
+static cn_status do_logic(struct exec_ctx *ctx, uint8_t kind, const val_ref *args, uint32_t argc, val_ref *out)
+{
+    int8_t acc = kind == PLAN_EXPR_AND ? 1 : 0;
+    for (uint32_t i = 0; i < argc; i++) {
+        int8_t tri_t = 0;
+        CN_TRY(as_tri(ctx, &args[i], &tri_t));
+        if (kind == PLAN_EXPR_AND)
+            acc = (int8_t)((acc == 0 || tri_t == 0) ? 0 : (acc < 0 || tri_t < 0) ? -1 : 1);
+        else if (kind == PLAN_EXPR_OR)
+            acc = (int8_t)((acc == 1 || tri_t == 1) ? 1 : (acc < 0 || tri_t < 0) ? -1 : 0);
+        else
+            acc = (acc < 0 || tri_t < 0) ? -1 : (int8_t)(acc ^ tri_t);
+    }
+    *out = truth(acc);
+    return CN_OK;
+}
+
+static cn_status do_compare(struct expr *prog, uint8_t oper, const val_ref *src_value, const val_ref *value,
+                            val_ref *out)
+{
+    struct exec_ctx *ctx = prog->ctx;
+    int8_t tri = -1;
+    // Two integers in Cypher's mode need no walk of the values: val_equal and val_compare give these answers.
+    if (prog->mode == VAL_CMP_CYPHER && src_value->tag == FMT_TAG_INTEGER && value->tag == FMT_TAG_INTEGER) {
+        const int64_t lhs = src_value->u.i, rhs = value->u.i;
+        *out = truth((int8_t)(oper == PLAN_CMP_EQ   ? lhs == rhs
+                              : oper == PLAN_CMP_NE ? lhs != rhs
+                              : oper == PLAN_CMP_LT ? lhs < rhs
+                              : oper == PLAN_CMP_LE ? lhs <= rhs
+                              : oper == PLAN_CMP_GT ? lhs > rhs
+                                                    : lhs >= rhs));
+        return CN_OK;
+    }
+    if (oper == PLAN_CMP_EQ || oper == PLAN_CMP_NE) {
+        CN_TRY(val_equal(src_value, value, prog->mode, ctx->vals, &tri));
+        if (oper == PLAN_CMP_NE && tri >= 0) tri = (int8_t)!tri;
+    } else {
+        int8_t ord = 0;
+        uint8_t rel = VAL_REL_NULL;
+        CN_TRY(val_compare(src_value, value, prog->mode, ctx->vals, &ord, &rel));
+        if (rel == VAL_REL_UNORDERED)
+            tri = 0;
+        else if (rel != VAL_REL_NULL)
+            tri = (int8_t)(oper == PLAN_CMP_LT   ? rel == VAL_REL_LT
+                           : oper == PLAN_CMP_LE ? rel != VAL_REL_GT
+                           : oper == PLAN_CMP_GT ? rel == VAL_REL_GT
+                                                 : rel != VAL_REL_LT);
+    }
+    *out = truth(tri);
+    return CN_OK;
+}
+
+static cn_status arith_error(struct exec_ctx *ctx, uint32_t detail)
+{
+    return exec_error(ctx, CN_ERR_ARGUMENT, detail, nullptr, 0);
+}
+
+static cn_status do_float(struct expr *prog, uint8_t oper, double lhs, double rhs, val_ref *out)
+{
+    double row = 0;
+    switch (oper) {
+    case PLAN_ARITH_ADD: row = lhs + rhs; break;
+    case PLAN_ARITH_SUB: row = lhs - rhs; break;
+    case PLAN_ARITH_MUL: row = lhs * rhs; break;
+    case PLAN_ARITH_DIV:
+        if (rhs == 0 && prog->div_zero == PLAN_DIV_ERROR) return arith_error(prog->ctx, EXEC_DETAIL_DIV_ZERO);
+        row = lhs / rhs;
+        break;
+    case PLAN_ARITH_MOD:
+        if (rhs == 0 && prog->div_zero == PLAN_DIV_ERROR) return arith_error(prog->ctx, EXEC_DETAIL_DIV_ZERO);
+        row = fmod(lhs, rhs);
+        break;
+    case PLAN_ARITH_POW: row = pow(lhs, rhs); break;
+    default: row = -lhs; break;
+    }
+    *out = (val_ref){.tag = FMT_TAG_FLOAT, .u.f = row};
+    return CN_OK;
+}
+
+static cn_status do_int(struct expr *prog, uint8_t oper, int64_t lhs, int64_t rhs, val_ref *out)
+{
+    int64_t row = 0;
+    bool overflow = false;
+    switch (oper) {
+    case PLAN_ARITH_ADD: overflow = ckd_add(&row, lhs, rhs); break;
+    case PLAN_ARITH_SUB: overflow = ckd_sub(&row, lhs, rhs); break;
+    case PLAN_ARITH_MUL: overflow = ckd_mul(&row, lhs, rhs); break;
+    case PLAN_ARITH_DIV:
+    case PLAN_ARITH_MOD:
+        if (rhs == 0 && prog->div_zero == PLAN_DIV_ERROR_VALUE) {
+            // SPARQL: the expression has no value, which leaves its variable unbound.
+            *out = (val_ref){.tag = FMT_TAG_UNBOUND};
+            return CN_OK;
+        }
+        if (rhs == 0) return arith_error(prog->ctx, EXEC_DETAIL_DIV_ZERO);
+        overflow = lhs == INT64_MIN && rhs == -1;
+        if (!overflow) row = oper == PLAN_ARITH_DIV ? lhs / rhs : lhs % rhs;
+        if (overflow && oper == PLAN_ARITH_MOD) overflow = false, row = 0;
+        break;
+    case PLAN_ARITH_POW: return do_float(prog, oper, (double)lhs, (double)rhs, out);
+    default: overflow = ckd_sub(&row, (int64_t)0, lhs); break;
+    }
+    if (overflow) {
+        if (prog->int_overflow == PLAN_OVERFLOW_PROMOTE) return do_float(prog, oper, (double)lhs, (double)rhs, out);
+        return arith_error(prog->ctx, EXEC_DETAIL_INT_OVERFLOW);
+    }
+    *out = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = row};
+    return CN_OK;
+}
+
+static bool numeric(const val_ref *value)
+{
+    return value->tag == FMT_TAG_INTEGER || value->tag == FMT_TAG_FLOAT;
+}
+
+static double as_double(const val_ref *value)
+{
+    return value->tag == FMT_TAG_FLOAT ? value->u.f : (double)value->u.i;
+}
+
+/* Arithmetic on two values that are not both numbers: Cypher's + joins strings and lists, and the temporal types have
+ * their own sums and products. SPARQL has none of these on its terms. */
+static cn_status do_typed(struct expr *prog, uint8_t oper, const val_ref *left, const val_ref *right, val_ref *out)
+{
+    struct exec_ctx *ctx = prog->ctx;
+    if (prog->mode == VAL_CMP_SPARQL_TERM || prog->mode == VAL_CMP_SPARQL_VALUE) return operand_type(ctx);
+    switch (oper) {
+    case PLAN_ARITH_ADD: return exec_value_add(ctx, left, right, out);
+    case PLAN_ARITH_SUB: return fn_temporal_sub(ctx, left, right, out);
+    case PLAN_ARITH_MUL: return fn_duration_mul(ctx, left, right, out);
+    case PLAN_ARITH_DIV: return fn_duration_div(ctx, left, right, out);
+    default: return operand_type(ctx);
+    }
+}
+
+static cn_status do_arith(struct expr *prog, uint8_t oper, const val_ref *args, uint32_t argc, val_ref *out)
+{
+    const val_ref *src_value = &args[0];
+    const val_ref *value = argc == 2 ? &args[1] : &args[0];
+    if (is_null(src_value) || is_null(value)) {
+        *out = (val_ref){.tag = FMT_TAG_NULL};
+        return CN_OK;
+    }
+    if (!numeric(src_value) || !numeric(value))
+        return argc == 2 ? do_typed(prog, oper, src_value, value, out) : operand_type(prog->ctx);
+    if (src_value->tag == FMT_TAG_INTEGER && value->tag == FMT_TAG_INTEGER)
+        return do_int(prog, oper, src_value->u.i, value->u.i, out);
+    return do_float(prog, oper, as_double(src_value), as_double(value), out);
+}
+
+static cn_status do_call(struct exec_ctx *ctx, uint64_t id, const val_ref *args, uint32_t argc, val_ref *out)
+{
+    const struct func_entry *entry = id <= UINT32_MAX ? exec_func_get(ctx->funcs, (uint32_t)id) : nullptr;
+    if (entry == nullptr || entry->kind != FUNC_SCALAR || entry->impl == nullptr)
+        return unsupported(ctx, "function not supported by the executor");
+    if (entry->flags & FUNC_NULL_IN_NULL_OUT)
+        for (uint32_t i = 0; i < argc; i++)
+            if (is_null(&args[i])) {
+                *out = (val_ref){.tag = FMT_TAG_NULL};
+                return CN_OK;
+            }
+    const cn_slice outer = ctx->func;
+    ctx->func = (cn_slice){(const uint8_t *)entry->name, entry->name_len};
+    // NOLINTNEXTLINE(performance-no-int-to-ptr): impl holds the function pointer, as func_entry states
+    cn_status status = ((exec_func_fn *)(uintptr_t)entry->impl)(ctx, args, argc, out);
+    ctx->func = outer;
+    return status;
+}
+
+/* The id of the name a PROP or LABEL step holds, looked up at run time when the plan has only its name: *found
+ * false while the database has none. A miss is not looked up again until the statement interns a name. */
+static cn_status name_id(struct eval *evaluator, struct insn *insn, uint8_t kind, bool *found)
+{
+    struct exec_ctx *ctx = evaluator->x->ctx;
+    *found = insn->arg != PLAN_ID_ANY;
+    if (*found || insn->aux == 0 || insn->extra == ctx->names_added + 1) return CN_OK;
+    uint64_t id = 0;
+    CN_TRY(exec_name_find(ctx, insn->aux, kind, found, &id));
+    if (*found)
+        insn->arg = id;
+    else
+        insn->extra = ctx->names_added + 1;
+    return CN_OK;
+}
+
+static cn_status do_prop(struct eval *evaluator, struct insn *insn, const val_ref *subject, val_ref *out)
+{
+    struct exec_ctx *ctx = evaluator->x->ctx;
+    uint8_t tag = fn_tag(subject);
+    bool found = false;
+    if (is_null(subject)) return CN_OK;
+    if (tag == FMT_TAG_MAP) {
+        val_ref key;
+        if (insn->aux == 0) return unsupported(ctx, "a map key known only by its id");
+        CN_TRY(exec_name_value(ctx, insn->aux, &key));
+        return exec_value_get(ctx, subject, &key, out);
+    }
+    if (tag != FMT_TAG_NODE && tag != FMT_TAG_RELATIONSHIP) return operand_type(ctx);
+    CN_TRY(name_id(evaluator, insn, FMT_NAME_PROPERTY, &found));
+    return found ? exec_value_prop(ctx, subject, insn->arg, out) : CN_OK;
+}
+
+struct label_find {
+    uint64_t want; /* PLAN_ID_ANY for any label */
+    bool hit;
+};
+
+static cn_status label_take(void *arg, uint64_t label)
+{
+    struct label_find *find = arg;
+    find->hit = find->hit || find->want == PLAN_ID_ANY || label == find->want;
+    return CN_OK;
+}
+
+/* LABEL or WILDCARD against the subject: a node's labels, a relationship's type. */
+static cn_status do_label(struct eval *evaluator, struct insn *insn, val_ref *out)
+{
+    struct exec_ctx *ctx = evaluator->x->ctx;
+    const val_ref *subject = &evaluator->subject;
+    bool node = subject->tag == FMT_TAG_NODE;
+    struct label_find find = {PLAN_ID_ANY, false};
+    *out = truth(0);
+    if (!node && subject->tag != FMT_TAG_RELATIONSHIP) return CN_OK;
+    if (insn->kind == PLAN_EXPR_LABEL) {
+        bool found = false;
+        CN_TRY(name_id(evaluator, insn, node ? FMT_NAME_LABEL : FMT_NAME_RTYPE, &found));
+        if (!found) return CN_OK;
+        find.want = insn->arg;
+    }
+    if (!node) {
+        *out = truth((int8_t)(find.want == PLAN_ID_ANY || exec_u64_at(subject->u.raw, 2) == find.want));
+        return CN_OK;
+    }
+    const struct store_owner owner = {
+        .kind = FMT_TAG_NODE, .graph = exec_u64_at(subject->u.raw, 0), .node = exec_u64_at(subject->u.raw, 1)};
+    cn_status status = find.want == PLAN_ID_ANY
+                           ? store_element_labels(ctx->txn, &owner, label_take, &find)
+                           : store_node_has_label(ctx->txn, owner.graph, owner.node, find.want, &find.hit);
+    if (status == CN_ERR_ENTITY_NOT_FOUND)
+        return exec_error(ctx, CN_ERR_ENTITY_NOT_FOUND, EXEC_DETAIL_DELETED_ENTITY, nullptr, 0);
+    CN_TRY(status);
+    *out = truth((int8_t)find.hit);
+    return CN_OK;
+}
+
+/* Loops */
+
+/* Copies value's bytes to bytes + dest, where they stay while the evaluation's bytes past them are reused. */
+static cn_status settle(struct eval *evaluator, uint32_t dest, val_ref *value)
+{
+    evaluator->bytes_used = dest;
+    if (exec_tag_body(value->tag) != EXEC_BODY_BYTES || value->u.s.len == 0) return CN_OK;
+    if (value->u.s.len > evaluator->bytes_cap - dest)
+        return unsupported(evaluator->x->ctx, "values too large for one expression");
+    memmove(evaluator->bytes + dest, value->u.s.ptr, value->u.s.len);
+    value->u.s.ptr = evaluator->bytes + dest;
+    evaluator->bytes_used = dest + (uint32_t)value->u.s.len;
+    return CN_OK;
+}
+
+/* Pops the list, and REDUCE's initial value under it; a null list gives null. */
+static cn_status loop_open(struct eval *evaluator, const struct insn *insn)
+{
+    struct exec_ctx *ctx = evaluator->x->ctx;
+    val_ref *list = &evaluator->stack[evaluator->sp - 1];
+    evaluator->sp -= insn->argc;
+    if (is_null(list)) {
+        evaluator->stack[evaluator->sp++] = (val_ref){.tag = FMT_TAG_NULL};
+        evaluator->next = (uint32_t)insn->extra;
+        return CN_OK;
+    }
+    if (fn_tag(list) != FMT_TAG_LIST) return operand_type(ctx);
+    bool builds = insn->aux == PLAN_EXPR_COMPREHENSION && insn->op == PLAN_COMPREHEND_LIST;
+    uint32_t base = evaluator->bytes_used;
+    uint32_t pad = (uint32_t)(-(uintptr_t)(evaluator->bytes + base) & (alignof(struct loop) - 1));
+    uint32_t frame = pad + (uint32_t)(sizeof(struct loop) + (builds ? sizeof(struct fn_out) : 0));
+    if (frame > evaluator->bytes_cap - base) return unsupported(ctx, "values too large for one expression");
+    struct loop *loop = (struct loop *)(void *)(evaluator->bytes + base + pad);
+    *loop = (struct loop){.outer = evaluator->loop, .depth = insn->arg, .base = base, .mark = base + frame};
+    CN_TRY(fn_iter_open(&loop->iter, ctx, list));
+    evaluator->loop = loop;
+    if (builds) {
+        loop->out = (struct fn_out *)(void *)(loop + 1);
+        fn_out_init(loop->out, ctx, FMT_TAG_LIST);
+    }
+    loop->acc = insn->argc == 2 ? list[-1] : (val_ref){.tag = FMT_TAG_NULL};
+    CN_TRY(settle(evaluator, loop->mark, &loop->acc));
+    loop->work = evaluator->bytes_used;
+    return CN_OK;
+}
+
+static void loop_close(struct eval *evaluator)
+{
+    struct loop *loop = evaluator->loop;
+    fn_iter_close(&loop->iter);
+    if (loop->out != nullptr) fn_out_close(loop->out);
+    evaluator->loop = loop->outer;
+    evaluator->bytes_used = loop->base;
+}
+
+/* A comprehension's result: the built list or the accumulator, moved to where the loop began. */
+static cn_status loop_result(struct eval *evaluator, val_ref *out)
+{
+    struct loop *loop = evaluator->loop;
+    uint32_t base = loop->base;
+    *out = loop->acc;
+    if (loop->out != nullptr) {
+        struct fn_out *built = loop->out;
+        loop->out = nullptr;
+        CN_TRY(fn_out_end(built, out));
+    }
+    loop_close(evaluator);
+    return settle(evaluator, base, out);
+}
+
+/* Adds an item to a list comprehension, or makes it REDUCE's accumulator. */
+static cn_status loop_add(struct eval *evaluator, const struct insn *insn)
+{
+    struct loop *loop = evaluator->loop;
+    val_ref item = insn->argc == 1 ? evaluator->stack[--evaluator->sp] : loop->item;
+    evaluator->next = (uint32_t)insn->extra;
+    if (loop->out != nullptr) return fn_out_item(loop->out, &item);
+    loop->acc = item;
+    CN_TRY(settle(evaluator, loop->mark, &loop->acc));
+    loop->work = evaluator->bytes_used;
+    return CN_OK;
+}
+
+static cn_status loop_next(struct eval *evaluator, const struct insn *insn)
+{
+    struct loop *loop = evaluator->loop;
+    val_ref key;
+    evaluator->bytes_used = loop->work;
+    cn_status status = fn_iter_next(&loop->iter, &key, &loop->item);
+    if (status != CN_EOF) return status;
+    evaluator->next = (uint32_t)insn->extra;
+    return CN_OK;
+}
+
+static cn_status loop_step(struct eval *evaluator, const struct insn *insn)
+{
+    struct loop *loop = evaluator->loop;
+    int8_t tri = 0;
+    CN_TRY(as_tri(evaluator->x->ctx, &evaluator->stack[--evaluator->sp], &tri));
+    loop->nulls = loop->nulls || tri < 0;
+    loop->trues += tri > 0;
+    loop->falses += tri == 0;
+    bool decided = insn->op == PLAN_QUANT_ALL      ? loop->falses > 0
+                   : insn->op == PLAN_QUANT_SINGLE ? loop->trues > 1
+                                                   : loop->trues > 0;
+    if (!decided) evaluator->next = (uint32_t)insn->extra;
+    return CN_OK;
+}
+
+static val_ref loop_end(struct eval *evaluator, uint8_t oper)
+{
+    const struct loop *loop = evaluator->loop;
+    int8_t tri = 0;
+    switch (oper) {
+    case PLAN_QUANT_ALL: tri = (int8_t)(loop->falses > 0 ? 0 : loop->nulls ? -1 : 1); break;
+    case PLAN_QUANT_ANY: tri = (int8_t)(loop->trues > 0 ? 1 : loop->nulls ? -1 : 0); break;
+    case PLAN_QUANT_NONE: tri = (int8_t)(loop->trues > 0 ? 0 : loop->nulls ? -1 : 1); break;
+    default: tri = (int8_t)(loop->trues > 1 ? 0 : loop->nulls ? -1 : loop->trues == 1); break;
+    }
+    loop_close(evaluator);
+    return truth(tri);
+}
+
+static cn_status do_local(const struct eval *evaluator, const struct insn *insn, val_ref *out)
+{
+    for (const struct loop *loop = evaluator->loop; loop != nullptr; loop = loop->outer)
+        if (loop->depth == insn->arg) {
+            *out = insn->aux == 0 ? loop->item : loop->acc;
+            return CN_OK;
+        }
+    return CN_ERR_INTERNAL;
+}
+
+/* Steps that move the stack their own way. */
+static cn_status control(struct eval *evaluator, struct insn *insn)
+{
+    struct exec_ctx *ctx = evaluator->x->ctx;
+    switch (insn->kind) {
+    case X_SUBJECT:
+        if (evaluator->sp == 0) return CN_ERR_INTERNAL;
+        evaluator->subject = evaluator->stack[evaluator->sp - 1];
+        return CN_OK;
+    case X_MAP_KEY: {
+        val_ref value = evaluator->stack[evaluator->sp - 1];
+        if (evaluator->sp == evaluator->stack_cap) return unsupported(ctx, "expression needs a deeper value stack");
+        if (insn->aux == 0) return unsupported(ctx, "a map key known only by its id");
+        CN_TRY(exec_name_value(ctx, insn->aux, &evaluator->stack[evaluator->sp - 1]));
+        evaluator->stack[evaluator->sp++] = value;
+        return CN_OK;
+    }
+    case X_LOOP_OPEN: return loop_open(evaluator, insn);
+    case X_LOOP_NEXT: return loop_next(evaluator, insn);
+    case X_LOOP_STEP: return loop_step(evaluator, insn);
+    case X_LOOP_ADD: return loop_add(evaluator, insn);
+    case X_JUMP: evaluator->next = (uint32_t)insn->extra; return CN_OK;
+    case X_SWAP_DROP:
+        evaluator->stack[evaluator->sp - 2] = evaluator->stack[evaluator->sp - 1];
+        evaluator->sp--;
+        return CN_OK;
+    case X_CASE_MISS:
+        evaluator->sp -= insn->argc;
+        if (evaluator->sp == evaluator->stack_cap) return unsupported(ctx, "expression needs a deeper value stack");
+        evaluator->stack[evaluator->sp++] =
+            (val_ref){.tag = (insn->flags & PLAN_CASE_UNBOUND_ON_MISS) ? FMT_TAG_UNBOUND : FMT_TAG_NULL};
+        return CN_OK;
+    default: break;
+    }
+    /* The tests: X_LOOP_SKIP, X_JUMP_UNLESS and X_CASE_TEST jump to extra unless their test holds. */
+    val_ref test = evaluator->stack[--evaluator->sp];
+    int8_t tri = 0;
+    if (insn->kind == X_CASE_TEST)
+        CN_TRY(val_equal(&evaluator->stack[evaluator->sp - 1], &test, evaluator->x->mode, ctx->vals, &tri));
+    else
+        CN_TRY(as_tri(ctx, &test, &tri));
+    if (tri != 1) evaluator->next = (uint32_t)insn->extra;
+    return CN_OK;
+}
+
+static cn_status step(struct eval *evaluator, struct insn *insn, const struct exec_batch *batch, uint32_t row)
+{
+    struct expr *prog = evaluator->x;
+    struct exec_ctx *ctx = prog->ctx;
+    uint32_t argc = insn->argc;
+    if (argc > evaluator->sp) return CN_ERR_INTERNAL;
+    if (insn->kind >= X_MAP_KEY) return control(evaluator, insn);
+    val_ref *args = &evaluator->stack[evaluator->sp - argc];
+    val_ref out = {.tag = FMT_TAG_NULL};
+    switch (insn->kind) {
+    case PLAN_EXPR_CONST: CN_TRY(do_const(evaluator, insn, &out)); break;
+    case PLAN_EXPR_PARAM:
+        if (ctx->param == nullptr || insn->arg > UINT32_MAX)
+            return exec_error(ctx, CN_ERR_ARGUMENT, EXEC_DETAIL_PARAMETER_MISSING, nullptr, 0);
+        CN_TRY(ctx->param(ctx->param_ctx, (uint32_t)insn->arg, &out));
+        break;
+    case PLAN_EXPR_COLUMN:
+        if (batch == nullptr || insn->arg >= batch->n_cols) return CN_ERR_INTERNAL;
+        if (insn->arg < exec_batch_direct(batch)) {
+            exec_cell_get(batch, (uint32_t)insn->arg, row, &out);
+            break;
+        }
+        if (evaluator->bytes_cap - evaluator->bytes_used < FMT_INLINE_VALUE_MAX)
+            return unsupported(ctx, "too many overflow columns read in one expression");
+        CN_TRY(exec_cell_read(ctx, batch, (uint32_t)insn->arg, row, evaluator->bytes + evaluator->bytes_used, &out));
+        if (exec_tag_body(out.tag) == EXEC_BODY_BYTES && out.u.s.ptr == evaluator->bytes + evaluator->bytes_used)
+            evaluator->bytes_used += (uint32_t)out.u.s.len;
+        break;
+    case PLAN_EXPR_LOCAL: CN_TRY(do_local(evaluator, insn, &out)); break;
+    case PLAN_EXPR_AND:
+    case PLAN_EXPR_OR:
+    case PLAN_EXPR_XOR: CN_TRY(do_logic(ctx, insn->kind, args, argc, &out)); break;
+    case PLAN_EXPR_NOT: {
+        int8_t tri = 0;
+        CN_TRY(as_tri(ctx, &args[0], &tri));
+        out = truth(tri < 0 ? -1 : (int8_t)!tri);
+        break;
+    }
+    case PLAN_EXPR_IS_NULL: out = truth((int8_t)(is_null(&args[0]) != (insn->op == 1))); break;
+    case PLAN_EXPR_COMPARE: CN_TRY(do_compare(prog, insn->op, &args[0], &args[1], &out)); break;
+    case PLAN_EXPR_ARITH: CN_TRY(do_arith(prog, insn->op, args, argc, &out)); break;
+    case PLAN_EXPR_CALL: CN_TRY(do_call(ctx, insn->arg, args, argc, &out)); break;
+    case PLAN_EXPR_PROP: CN_TRY(do_prop(evaluator, insn, &args[0], &out)); break;
+    case PLAN_EXPR_IN: CN_TRY(exec_value_in(ctx, prog->mode, &args[0], &args[1], &out)); break;
+    case PLAN_EXPR_LIST: CN_TRY(exec_value_list(ctx, args, argc, &out)); break;
+    case PLAN_EXPR_MAP: CN_TRY(exec_value_map(ctx, args, argc / 2, &out)); break;
+    case PLAN_EXPR_INDEX: CN_TRY(exec_value_index(ctx, &args[0], &args[1], &out)); break;
+    case PLAN_EXPR_SLICE:
+        CN_TRY(exec_value_slice(ctx, &args[0], (insn->extra & 2) ? &args[1] : nullptr,
+                                (insn->extra & 4) ? &args[argc - 1] : nullptr, &out));
+        break;
+    case PLAN_EXPR_LABEL:
+    case PLAN_EXPR_WILDCARD: CN_TRY(do_label(evaluator, insn, &out)); break;
+    case PLAN_EXPR_HAS_LABELS:
+        if (is_null(&args[0])) break;
+        if (args[0].tag != FMT_TAG_NODE && args[0].tag != FMT_TAG_RELATIONSHIP) return operand_type(ctx);
+        out = args[1];
+        break;
+    case PLAN_EXPR_QUANTIFIER: out = loop_end(evaluator, insn->op); break;
+    case PLAN_EXPR_COMPREHENSION: CN_TRY(loop_result(evaluator, &out)); break;
+    case PLAN_EXPR_SUBQUERY:
+        CN_TRY(exec_inline_value(ctx, insn->arg, insn->aux, insn->op, args, argc, batch, row, &out));
+        break;
+    default: return CN_ERR_INTERNAL;
+    }
+    evaluator->sp -= argc;
+    if (evaluator->sp == evaluator->stack_cap) return unsupported(ctx, "expression needs a deeper value stack");
+    evaluator->stack[evaluator->sp++] = out;
+    return CN_OK;
+}
+
+cn_status exec_expr_eval(struct exec_expr *expr, const struct exec_batch *input, uint32_t row, val_ref *out)
+{
+    struct expr *prog = state(expr);
+    CN_ASSERT(prog->open);
+    struct exec_ctx *ctx = prog->ctx;
+    struct eval *outer = ctx->eval;
+    struct eval evaluator = {.x = prog, .outer = outer, .subject = {.tag = FMT_TAG_NULL}};
+    if (outer == nullptr) {
+        uint8_t *scratch = sch_worker_scratch(ctx->sch, SCH_SCRATCH_EXPRESSION).ptr;
+        evaluator.stack = (val_ref *)(void *)scratch;
+        evaluator.stack_cap = STACK_VALUES;
+        evaluator.bytes = scratch + STACK_BYTES;
+        evaluator.bytes_cap = STACK_BYTES;
+    } else {
+        evaluator.stack = outer->stack + outer->sp;
+        evaluator.stack_cap = outer->stack_cap - outer->sp;
+        evaluator.bytes = outer->bytes + outer->bytes_used;
+        evaluator.bytes_cap = outer->bytes_cap - outer->bytes_used;
+    }
+    /* An evaluation cut by CN_WAIT or CN_CALL runs again: it must draw the same rand() values. */
+    const uint64_t rand_state = outer == nullptr ? fn_rand_save() : 0;
+    ctx->eval = &evaluator;
+    plan_ref pinned_ref = 0;
+    uint32_t pinned_idx = UINT32_MAX;
+    struct insn *block = nullptr;
+    cn_status status = CN_OK;
+    for (uint32_t pc = 0, steps = 0; pc < prog->n_insn && status == CN_OK; pc = evaluator.next) {
+        if (pc / BLOCK_INSNS != pinned_idx) {
+            if (pinned_ref != 0) plan_arena_unpin(ctx->arena, pinned_ref);
+            pinned_ref = 0;
+            pinned_idx = pc / BLOCK_INSNS;
+            pinned_ref = prog->first;
+            if (pinned_idx != 0) status = plan_list_get(ctx->arena, prog->blocks, pinned_idx, &pinned_ref);
+            if (status == CN_OK) status = plan_arena_pin(ctx->arena, pinned_ref, (void **)&block);
+            if (status != CN_OK) {
+                pinned_ref = 0;
+                break;
+            }
+        }
+        evaluator.next = pc + 1;
+        if (++steps % CANCEL_STEPS == 0 && ctx->run.cancel != nullptr && atomic_load(ctx->run.cancel) != 0)
+            status = CN_ERR_CANCELLED;
+        else
+            status = step(&evaluator, &block[pc % BLOCK_INSNS], input, row);
+    }
+    if (pinned_ref != 0) plan_arena_unpin(ctx->arena, pinned_ref);
+    while (evaluator.loop != nullptr) loop_close(&evaluator);
+    ctx->eval = outer;
+    if (outer == nullptr && (status == CN_WAIT || status == CN_CALL)) fn_rand_restore(rand_state);
+    CN_TRY(status);
+    if (evaluator.sp != 1) return CN_ERR_INTERNAL;
+    *out = evaluator.stack[0];
+    return CN_OK;
+}
+
+cn_status exec_expr_test(struct exec_expr *expr, const struct exec_batch *input, uint32_t row, int8_t *tri)
+{
+    val_ref value;
+    CN_TRY(exec_expr_eval(expr, input, row, &value));
+    return as_tri(state(expr)->ctx, &value, tri);
+}
+
+cn_status exec_expr_column(struct exec_expr *compiled, uint32_t *col)
+{
+    struct expr *prog = state(compiled);
+    CN_ASSERT(prog->open);
+    *col = UINT32_MAX;
+    if (prog->n_insn != 1) return CN_OK;
+    struct insn *block = nullptr;
+    CN_TRY(plan_arena_pin(prog->ctx->arena, prog->first, (void **)&block));
+    if (block[0].kind == PLAN_EXPR_COLUMN && block[0].argc == 0 && block[0].arg < UINT32_MAX)
+        *col = (uint32_t)block[0].arg;
+    plan_arena_unpin(prog->ctx->arena, prog->first);
+    return CN_OK;
+}

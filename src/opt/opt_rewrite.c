@@ -1,0 +1,707 @@
+/* The working copy of the logical plan and the logical-to-logical rewrites over it, in the table order of
+ * 14-optimizer.md, each over the whole plan per pass. A rewrite changes nodes in place: the parent's child list keeps
+ * naming the same node, and new parameter records replace shared ones. */
+#include "opt_internal.h"
+
+#include <math.h>
+#include <string.h>
+
+/* The catalog's value indexes of one property, read once per compile. A Seek names its index by catalog id, so a
+ * uniqueness constraint's own KS_KEY entries are not offered. Full-text and vector indexes are kept apart, one entry
+ * per property: the writes that change them name them for exec. */
+static cn_status opt_maintained_add(struct opt_state *state, const struct cat_index *decl)
+{
+    for (uint32_t slot = 0; slot < decl->n_props; slot++) {
+        struct opt_index index = {
+            .id = decl->id, .label = decl->label, .prop = decl->props[slot], .element = decl->element};
+        plan_ref ref = 0;
+        CN_TRY(opt_new(state->arena, &index, sizeof index, &ref));
+        CN_TRY(plan_list_append(state->arena, &state->maintained, ref));
+    }
+    return CN_OK;
+}
+
+cn_status opt_catalog_step(struct opt_state *state, uint32_t *budget, bool *done)
+{
+    *done = false;
+    while (*budget > 0) {
+        struct cat_entry entry;
+        cn_status status = store_constraints_next(state->txn, &state->cat, &entry);
+        if (status == CN_EOF) {
+            *done = true;
+            return CN_OK;
+        }
+        CN_TRY(status);
+        (*budget)--;
+        struct opt_index index;
+        if (entry.kind == CAT_INDEX || entry.kind == CAT_FT_INDEX || entry.kind == CAT_VEC_INDEX) {
+            struct cat_index decl;
+            CN_TRY(store_cat_index_decode(&entry, &decl));
+            if (decl.index_kind != CAT_INDEX_VALUE) {
+                CN_TRY(opt_maintained_add(state, &decl));
+                continue;
+            }
+            if (decl.n_props != 1 || decl.key_index == 0) continue;
+            index =
+                (struct opt_index){.id = decl.id, .label = decl.label, .prop = decl.props[0], .element = decl.element};
+        } else if (entry.kind == CAT_CONSTRAINT) {
+            // A uniqueness or key constraint keeps KS_KEY entries too; a Seek names the constraint's id.
+            struct cat_constraint decl;
+            CN_TRY(store_cat_constraint_decode(&entry, &decl));
+            bool keyed = decl.kind == CAT_CONSTRAINT_UNIQUE || decl.kind == CAT_CONSTRAINT_NODE_KEY;
+            if (!keyed || decl.n_props != 1 || decl.key_index == 0) continue;
+            index =
+                (struct opt_index){.id = decl.id, .label = decl.label, .prop = decl.props[0], .element = decl.element};
+        } else {
+            continue;
+        }
+        plan_ref ref = 0;
+        CN_TRY(opt_new(state->arena, &index, sizeof index, &ref));
+        CN_TRY(plan_list_append(state->arena, &state->indexes, ref));
+    }
+    return CN_OK;
+}
+
+/* A node with src's fields and both effect sets, no children and no physical record. */
+static cn_status opt_twin(struct opt_state *state, const struct plan_node *src, plan_ref *out)
+{
+    struct plan_node twin = *src;
+    twin.children = 0;
+    twin.child_count = 0;
+    twin.physical = 0;
+    twin.reads = (struct plan_effects){0};
+    twin.writes = (struct plan_effects){0};
+    CN_TRY(opt_new(state->arena, &twin, sizeof twin, out));
+    return opt_effects_copy(state->arena, src, *out);
+}
+
+/* Whether a write of written can change what a full-text or vector index holds for one of its properties. */
+static bool opt_maintains(const struct plan_effect *written, const struct opt_index *index)
+{
+    bool wild = written->id == PLAN_ID_ANY;
+    switch (written->kind) {
+    case PLAN_EFFECT_PROP_KEY: return wild || written->id == index->prop;
+    case PLAN_EFFECT_LABEL: return index->element == CAT_ELEM_NODE && (wild || written->id == index->label);
+    case PLAN_EFFECT_NODE_EXISTENCE: return index->element == CAT_ELEM_NODE;
+    case PLAN_EFFECT_REL_EXISTENCE: return index->element == CAT_ELEM_REL;
+    case PLAN_EFFECT_ANY: return true;
+    default: return false;
+    }
+}
+
+/* lang declares a property write as (PROP_KEY, k); a Seek reads (INDEX, id), so the write also names every index on k
+ * for the Eager pass to see the two meet. exec registers the full-text and vector indexes a write names, so each one
+ * the write can change is named by its id, once: (INDEX, ANY) names none to register. */
+static cn_status opt_index_writes(struct opt_state *state, const struct plan_node *node, plan_ref copy)
+{
+    uint64_t n = 0, n_indexes = 0, n_maintained = 0, named = PLAN_ID_ANY;
+    CN_TRY(plan_effect_count(state->arena, &node->writes, &n));
+    CN_TRY(plan_list_count(state->arena, state->indexes, &n_indexes));
+    CN_TRY(plan_list_count(state->arena, state->maintained, &n_maintained));
+    for (uint64_t at_write = 0; at_write < n; at_write++) {
+        struct plan_effect written;
+        CN_TRY(plan_effect_at(state->arena, &node->writes, at_write, &written));
+        if (written.kind != PLAN_EFFECT_PROP_KEY) continue;
+        if (written.id == PLAN_ID_ANY) {
+            CN_TRY(plan_effect_add(state->arena, copy, true, PLAN_EFFECT_INDEX, PLAN_ID_ANY));
+            continue;
+        }
+        for (uint64_t slot = 0; slot < n_indexes; slot++) {
+            plan_ref ref = 0;
+            struct opt_index covering;
+            CN_TRY(plan_list_get(state->arena, state->indexes, slot, &ref));
+            CN_TRY(opt_read(state->arena, ref, &covering, sizeof covering));
+            if (covering.prop == written.id)
+                CN_TRY(plan_effect_add(state->arena, copy, true, PLAN_EFFECT_INDEX, covering.id));
+        }
+    }
+    for (uint64_t slot = 0; slot < n_maintained; slot++) {
+        plan_ref ref = 0;
+        struct opt_index index;
+        bool changes = false;
+        CN_TRY(plan_list_get(state->arena, state->maintained, slot, &ref));
+        CN_TRY(opt_read(state->arena, ref, &index, sizeof index));
+        if (index.id == named) continue; /* an index's properties are listed together */
+        for (uint64_t at_write = 0; at_write < n && !changes; at_write++) {
+            struct plan_effect written;
+            CN_TRY(plan_effect_at(state->arena, &node->writes, at_write, &written));
+            changes = opt_maintains(&written, &index);
+        }
+        if (!changes) continue;
+        CN_TRY(plan_effect_add(state->arena, copy, true, PLAN_EFFECT_INDEX, index.id));
+        named = index.id;
+    }
+    return CN_OK;
+}
+
+/* The operator kind over child, with params and columns. */
+static cn_status opt_over(struct opt_state *state, uint16_t kind, uint8_t flags, plan_ref params, plan_ref columns,
+                          plan_ref *child)
+{
+    plan_ref made = 0;
+    struct plan_node *pinned = nullptr;
+    CN_TRY(plan_node_new(state->arena, kind, &made));
+    CN_TRY(plan_node_pin(state->arena, made, &pinned));
+    pinned->params = params;
+    pinned->columns = columns;
+    pinned->flags = flags;
+    plan_node_unpin(state->arena, made);
+    CN_TRY(plan_node_child_add(state->arena, made, *child));
+    *child = made;
+    return CN_OK;
+}
+
+/* An Aggregate reads each group's rows together, and the values of a DISTINCT or ordered item in order
+ * (10-operators.md): its input goes through an AggFanout and a combining Sort on every column before STATE. One with
+ * no key and no such item streams over any input. Input already in key order is not recognized yet. */
+static cn_status opt_agg_input(struct opt_state *state, const struct plan_node *agg, plan_ref *input)
+{
+    struct plan_aggregate params;
+    struct plan_sort sort = {.combine = agg->params};
+    uint64_t n_keys = 0, n_items = 0;
+    plan_ref columns = 0;
+    CN_TRY(opt_read(state->arena, agg->params, &params, sizeof params));
+    CN_TRY(plan_list_count(state->arena, params.keys, &n_keys));
+    CN_TRY(plan_list_count(state->arena, params.functions, &n_items));
+    bool ordered = false;
+    for (uint64_t at = 0; at < n_items; at++) {
+        plan_ref ref = 0;
+        struct plan_agg_item item;
+        CN_TRY(plan_list_get(state->arena, params.functions, at, &ref));
+        CN_TRY(opt_read(state->arena, ref, &item, sizeof item));
+        ordered = ordered || item.distinct != 0 || item.order_by != 0;
+    }
+    if (n_keys == 0 && !ordered) return CN_OK;
+    for (uint64_t col = 0; col < n_keys + PLAN_FANOUT_COLUMNS; col++) {
+        plan_ref ref = 0;
+        if (col < n_keys + PLAN_FANOUT_STATE) {
+            struct plan_sort_key key = {0};
+            /* VALUE is a list for several arguments, which a SPARQL sort key cannot hold. It orders rows only for a
+             * DISTINCT or ORDER BY item, so otherwise its key slot repeats ORDINAL, which is a key already. */
+            uint64_t key_col = col == n_keys + PLAN_FANOUT_VALUE && !ordered ? n_keys + PLAN_FANOUT_ORDINAL : col;
+            CN_TRY(opt_expr_make(state->arena, PLAN_EXPR_COLUMN, 0, key_col, nullptr, 0, &key.expr));
+            CN_TRY(opt_new(state->arena, &key, sizeof key, &ref));
+            CN_TRY(plan_list_append(state->arena, &sort.keys, ref));
+        }
+        if (agg->columns == 0) continue; /* a plan without columns keeps none */
+        if (col < n_keys) {
+            CN_TRY(plan_list_get(state->arena, agg->columns, col, &ref));
+        } else {
+            const struct plan_column value = {.type = {.tags = PLAN_TYPE_ANY_TAGS, .flags = PLAN_TYPE_NULLABLE},
+                                              .group = (uint32_t)n_keys,
+                                              .kind = PLAN_COL_VALUE};
+            CN_TRY(opt_new(state->arena, &value, sizeof value, &ref));
+        }
+        CN_TRY(plan_list_append(state->arena, &columns, ref));
+    }
+    plan_ref sort_ref = 0;
+    CN_TRY(opt_new(state->arena, &sort, sizeof sort, &sort_ref));
+    CN_TRY(opt_over(state, PLAN_OP_AGG_FANOUT, 0, agg->params, columns, input));
+    return opt_over(state, PLAN_OP_SORT, PLAN_NODE_SORT_COMBINE, sort_ref, columns, input);
+}
+
+cn_status opt_copy_one(struct opt_state *state, uint64_t index)
+{
+    plan_ref rec_ref = 0;
+    struct opt_rec rec;
+    struct plan_node node;
+    CN_TRY(opt_rec_get(state, index, &rec_ref, &rec));
+    CN_TRY(opt_node_read(state->arena, rec.node, &node));
+    CN_TRY(opt_twin(state, &node, &rec.copy));
+    CN_TRY(opt_index_writes(state, &node, rec.copy));
+    for (uint32_t slot = 0; slot < rec.child_count; slot++) {
+        plan_ref ref = 0;
+        struct opt_rec child;
+        CN_TRY(opt_rec_get(state, rec.first_child + slot, &ref, &child));
+        if (node.op == PLAN_OP_AGGREGATE) CN_TRY(opt_agg_input(state, &node, &child.copy));
+        CN_TRY(plan_node_child_add(state->arena, rec.copy, child.copy));
+    }
+    return opt_write(state->arena, rec_ref, &rec, sizeof rec);
+}
+
+static cn_status opt_child_node(struct opt_state *state, const struct plan_node *node, uint32_t slot, plan_ref *ref,
+                                struct plan_node *out)
+{
+    CN_TRY(plan_list_get(state->arena, node->children, slot, ref));
+    return opt_node_read(state->arena, *ref, out);
+}
+
+/* Replaces the node at ref by contents, with effects taken again from the listed sources. */
+static cn_status opt_replace(struct opt_state *state, plan_ref ref, struct plan_node contents,
+                             const struct plan_node *const *effects, uint32_t n_effects)
+{
+    contents.reads = (struct plan_effects){0};
+    contents.writes = (struct plan_effects){0};
+    contents.physical = 0;
+    CN_TRY(opt_write(state->arena, ref, &contents, sizeof contents));
+    for (uint32_t i = 0; i < n_effects; i++) CN_TRY(opt_effects_copy(state->arena, effects[i], ref));
+    state->changed = true;
+    return CN_OK;
+}
+
+static cn_status opt_and(struct opt_state *state, plan_ref lhs, plan_ref rhs, plan_ref *out)
+{
+    if (lhs == 0 || rhs == 0) {
+        *out = lhs != 0 ? lhs : rhs;
+        return CN_OK;
+    }
+    const plan_ref both[2] = {lhs, rhs};
+    return opt_expr_make(state->arena, PLAN_EXPR_AND, 0, 0, both, 2, out);
+}
+
+/* A Filter right above a node Scan moves into the Scan when it reads only the scanned element, cannot fail and is
+ * deterministic: the scan then evaluates it on exactly the rows the Filter saw. */
+static cn_status opt_pushdown(struct opt_state *state, plan_ref ref, const struct plan_node *node)
+{
+    if (node->op != PLAN_OP_FILTER || node->child_count != 1) return CN_OK;
+    plan_ref scan_ref = 0;
+    struct plan_node scan;
+    struct plan_scan params;
+    struct plan_filter filter;
+    CN_TRY(opt_child_node(state, node, 0, &scan_ref, &scan));
+    if (scan.op != PLAN_OP_SCAN || scan.child_count != 0 || opt_writes(&scan)) return CN_OK;
+    CN_TRY(opt_read(state->arena, scan.params, &params, sizeof params));
+    CN_TRY(opt_read(state->arena, node->params, &filter, sizeof filter));
+    if (params.element == PLAN_ELEMENT_QUAD || filter.predicate == 0) return CN_OK;
+    plan_ref cols = 0;
+    uint8_t flags = 0;
+    CN_TRY(opt_expr_scan(state->arena, filter.predicate, &cols, &flags));
+    uint64_t n = 0;
+    CN_TRY(plan_list_count(state->arena, cols, &n));
+    for (uint64_t index = 0; index < n; index++) {
+        plan_ref col = 0;
+        CN_TRY(plan_list_get(state->arena, cols, index, &col));
+        if (col != params.out_col) return CN_OK;
+    }
+    if (flags != 0) return CN_OK;
+    CN_TRY(opt_and(state, params.predicate, filter.predicate, &params.predicate));
+    struct plan_node merged = scan;
+    merged.columns = node->columns;
+    CN_TRY(opt_new(state->arena, &params, sizeof params, &merged.params));
+    const struct plan_node *sources[2] = {node, &scan};
+    return opt_replace(state, ref, merged, sources, 2);
+}
+
+/* Limit over Project: the Limit goes below when nothing under the Project writes. Limit over Sort without ties or
+ * skip: TopK. */
+static cn_status opt_limit(struct opt_state *state, plan_ref ref, const struct plan_node *node)
+{
+    if (node->op != PLAN_OP_LIMIT || node->child_count != 1) return CN_OK;
+    plan_ref child_ref = 0;
+    struct plan_node child;
+    struct plan_limit limit;
+    CN_TRY(opt_child_node(state, node, 0, &child_ref, &child));
+    CN_TRY(opt_read(state->arena, node->params, &limit, sizeof limit));
+    if (child.op == PLAN_OP_PROJECT && child.child_count == 1) {
+        plan_ref below_ref = 0;
+        struct plan_node below;
+        bool writes = false, allowed = false;
+        CN_TRY(opt_child_node(state, &child, 0, &below_ref, &below));
+        CN_TRY(opt_subtree_find(state->arena, below_ref, opt_writes, &writes));
+        CN_TRY(opt_limit_can_cross(state->arena, child_ref, writes, &allowed));
+        if (!allowed) return CN_OK;
+        struct plan_node top = child, under = *node;
+        top.children = node->children;
+        top.child_count = 1;
+        under.children = child.children;
+        under.columns = below.columns;
+        const struct plan_node *top_effects[1] = {&child}, *under_effects[1] = {node};
+        CN_TRY(opt_replace(state, ref, top, top_effects, 1));
+        return opt_replace(state, child_ref, under, under_effects, 1);
+    }
+    if (child.op != PLAN_OP_SORT || (child.flags & PLAN_NODE_SORT_LIMIT) || limit.ties || limit.skip != 0 ||
+        limit.limit == 0)
+        return CN_OK;
+    struct plan_sort sort;
+    CN_TRY(opt_read(state->arena, child.params, &sort, sizeof sort));
+    sort.limit = limit.limit;
+    struct plan_node top = child;
+    top.op = PLAN_OP_TOP_K;
+    top.flags = (uint8_t)(child.flags | PLAN_NODE_SORT_LIMIT);
+    top.columns = node->columns;
+    CN_TRY(opt_new(state->arena, &sort, sizeof sort, &top.params));
+    const struct plan_node *sources[2] = {&child, node};
+    return opt_replace(state, ref, top, sources, 2);
+}
+
+/* The value an equality or IN compares a property of the scanned element with: a constant or a parameter, or for IN
+ * also a list of them, sought item by item (each). */
+struct opt_eq {
+    plan_ref value;
+    uint64_t key;
+    bool each;
+};
+
+static bool opt_row_value(const struct plan_expr *expr)
+{
+    return expr->kind == PLAN_EXPR_CONST || expr->kind == PLAN_EXPR_PARAM;
+}
+
+/* Whether expr is a list a Seek computes once per row: a constant, a parameter, or a list of constants and
+ * parameters. */
+static cn_status opt_list_value(struct opt_state *state, const struct plan_expr *expr, bool *ok)
+{
+    *ok = opt_row_value(expr) || expr->kind == PLAN_EXPR_LIST;
+    for (uint32_t i = 0; *ok && expr->kind == PLAN_EXPR_LIST && i < expr->child_count; i++) {
+        plan_ref item = 0;
+        struct plan_expr child;
+        CN_TRY(plan_list_get(state->arena, expr->children, i, &item));
+        CN_TRY(opt_read(state->arena, item, &child, sizeof child));
+        *ok = opt_row_value(&child);
+    }
+    return CN_OK;
+}
+
+/* A label or key id; a plan that holds only the name finds it at the snapshot, as opt_count does, and PLAN_ID_ANY
+ * when the dictionary lacks it. */
+cn_status opt_id_of(struct opt_state *state, const struct plan_expr *expr, uint64_t *id)
+{
+    bool resolves = false;
+    *id = expr->arg;
+    if (expr->arg != PLAN_ID_ANY || expr->aux == 0) return CN_OK;
+    return opt_name_resolves(state->arena, state->txn, expr->aux, &resolves, id);
+}
+
+static cn_status opt_eq_match(struct opt_state *state, plan_ref ref, uint32_t out_col, struct opt_eq *equality,
+                              bool *match)
+{
+    struct plan_expr expr, lhs, rhs, element;
+    *match = false;
+    CN_TRY(opt_read(state->arena, ref, &expr, sizeof expr));
+    const bool each = expr.kind == PLAN_EXPR_IN;
+    if ((!each && (expr.kind != PLAN_EXPR_COMPARE || expr.op != PLAN_CMP_EQ)) || expr.child_count != 2) return CN_OK;
+    plan_ref lhs_ref = 0, rhs_ref = 0, element_ref = 0;
+    CN_TRY(plan_list_get(state->arena, expr.children, 0, &lhs_ref));
+    CN_TRY(plan_list_get(state->arena, expr.children, 1, &rhs_ref));
+    CN_TRY(opt_read(state->arena, lhs_ref, &lhs, sizeof lhs));
+    CN_TRY(opt_read(state->arena, rhs_ref, &rhs, sizeof rhs));
+    if (!each && rhs.kind == PLAN_EXPR_PROP) {
+        struct plan_expr swap = lhs;
+        lhs = rhs;
+        rhs = swap;
+        rhs_ref = lhs_ref;
+    }
+    bool usable = opt_row_value(&rhs);
+    if (each) CN_TRY(opt_list_value(state, &rhs, &usable));
+    if (lhs.kind != PLAN_EXPR_PROP || lhs.child_count != 1 || !usable) return CN_OK;
+    CN_TRY(plan_list_get(state->arena, lhs.children, 0, &element_ref));
+    CN_TRY(opt_read(state->arena, element_ref, &element, sizeof element));
+    if (element.kind != PLAN_EXPR_COLUMN || element.arg != out_col) return CN_OK;
+    CN_TRY(opt_id_of(state, &lhs, &equality->key));
+    equality->value = rhs_ref;
+    equality->each = each;
+    *match = equality->key != PLAN_ID_ANY;
+    return CN_OK;
+}
+
+static cn_status opt_index_find(struct opt_state *state, uint64_t label, uint64_t key, struct opt_index *out,
+                                bool *found)
+{
+    uint64_t n = 0;
+    *found = false;
+    CN_TRY(plan_list_count(state->arena, state->indexes, &n));
+    for (uint64_t index = 0; index < n && !*found; index++) {
+        plan_ref ref = 0;
+        CN_TRY(plan_list_get(state->arena, state->indexes, index, &ref));
+        CN_TRY(opt_read(state->arena, ref, out, sizeof *out));
+        *found = out->element == CAT_ELEM_NODE && out->label == label && out->prop == key;
+    }
+    return CN_OK;
+}
+
+/* Whether ref is id(column), the id function of any language, or elementId(column), over one column. */
+static cn_status opt_id_call(struct opt_state *state, plan_ref ref, uint64_t *col, bool *match)
+{
+    struct plan_expr call, arg;
+    plan_ref arg_ref = 0;
+    *match = false;
+    CN_TRY(opt_read(state->arena, ref, &call, sizeof call));
+    if (call.kind != PLAN_EXPR_CALL || call.child_count != 1 || call.arg > UINT32_MAX || state->funcs == nullptr)
+        return CN_OK;
+    const struct func_entry *entry = exec_func_get(state->funcs, (uint32_t)call.arg);
+    const bool id = entry != nullptr && entry->name_len == 2 && memcmp(entry->name, "id", 2) == 0;
+    const bool element_id = entry != nullptr && entry->name_len == 9 && memcmp(entry->name, "elementId", 9) == 0;
+    if ((!id && !element_id) || entry->kind != FUNC_SCALAR) return CN_OK;
+    CN_TRY(plan_list_get(state->arena, call.children, 0, &arg_ref));
+    CN_TRY(opt_read(state->arena, arg_ref, &arg, sizeof arg));
+    *match = arg.kind == PLAN_EXPR_COLUMN;
+    *col = arg.arg;
+    return CN_OK;
+}
+
+/* A conjunct id(column) = value, either way round, with a constant or a parameter: a Seek takes an integer or an
+ * integral float as the id, and the node part of an element id string; a decimal constant is left to the scan. With
+ * each set, id(column) IN list also matches, the list a constant, a parameter or a list of them, sought per item. */
+cn_status opt_id_eq(struct opt_state *state, plan_ref ref, uint64_t *col, plan_ref *value, bool *each, bool *match)
+{
+    struct plan_expr expr, side;
+    *match = false;
+    CN_TRY(opt_read(state->arena, ref, &expr, sizeof expr));
+    const bool in = expr.kind == PLAN_EXPR_IN && each != nullptr;
+    if ((!in && (expr.kind != PLAN_EXPR_COMPARE || expr.op != PLAN_CMP_EQ)) || expr.child_count != 2) return CN_OK;
+    if (each != nullptr) *each = in;
+    for (uint32_t slot = 0; slot < (in ? 1u : 2u) && !*match; slot++) {
+        plan_ref call = 0;
+        bool usable = false;
+        CN_TRY(plan_list_get(state->arena, expr.children, slot, &call));
+        CN_TRY(plan_list_get(state->arena, expr.children, 1 - slot, value));
+        CN_TRY(opt_read(state->arena, *value, &side, sizeof side));
+        if (in) CN_TRY(opt_list_value(state, &side, &usable));
+        if (!in && !opt_row_value(&side)) continue;
+        if (in && !usable) continue;
+        if (!in && side.kind == PLAN_EXPR_CONST) {
+            uint8_t tag = 0;
+            if (side.aux == 0) continue;
+            CN_TRY(opt_read(state->arena, side.arg, &tag, 1));
+            if (tag == FMT_TAG_DECIMAL) continue;
+        }
+        CN_TRY(opt_id_call(state, call, col, match));
+    }
+    return CN_OK;
+}
+
+/* The conjuncts of pred, through nested ANDs, as a list. */
+static cn_status opt_conjuncts(struct opt_state *state, plan_ref pred, plan_ref *out)
+{
+    plan_ref queue = 0;
+    uint64_t n = 1;
+    *out = 0;
+    CN_TRY(plan_list_append(state->arena, &queue, pred));
+    for (uint64_t at = 0; at < n; at++) {
+        plan_ref ref = 0;
+        struct plan_expr expr;
+        CN_TRY(plan_list_get(state->arena, queue, at, &ref));
+        CN_TRY(opt_read(state->arena, ref, &expr, sizeof expr));
+        if (expr.kind != PLAN_EXPR_AND) {
+            CN_TRY(plan_list_append(state->arena, out, ref));
+            continue;
+        }
+        for (uint32_t child = 0; child < expr.child_count; child++, n++) {
+            CN_TRY(plan_list_get(state->arena, expr.children, child, &ref));
+            CN_TRY(plan_list_append(state->arena, &queue, ref));
+        }
+    }
+    return CN_OK;
+}
+
+/* Whether a Filter's conjunct on an input column may run below child: a cross product or an expansion gives each
+ * input row's matches and raises no error of its own. */
+static cn_status opt_passes_below(struct opt_state *state, const struct plan_node *child, bool *passes)
+{
+    *passes = false;
+    if (child->child_count != 1 || opt_writes(child)) return CN_OK;
+    if (child->op == PLAN_OP_EXPAND || child->op == PLAN_OP_EXPAND_INTO) {
+        struct plan_expand params;
+        CN_TRY(opt_read(state->arena, child->params, &params, sizeof params));
+        *passes = !(params.flags & PLAN_PARAM_OPTIONAL);
+    } else if (child->op == PLAN_OP_SCAN) {
+        struct plan_scan params;
+        CN_TRY(opt_read(state->arena, child->params, &params, sizeof params));
+        *passes = params.element == PLAN_ELEMENT_NODE && params.dataset == 0;
+    }
+    return CN_OK;
+}
+
+/* A Filter's conjuncts id(n) = value: on the node of the Scan right below, the Scan becomes a Seek of that node in
+ * KS_NODE, once per input row when it has a child, and the Filter stays with the Scan's labels and predicate; on a
+ * node of the input of the Scan or expansion below, the conjunct goes to a Filter under it, where the next pass
+ * meets it. id() of a node cannot fail, so it may run on rows the operator above would have dropped. */
+static cn_status opt_seek_id(struct opt_state *state, plan_ref ref, const struct plan_node *node, bool *done)
+{
+    plan_ref child_ref = 0, input_ref = 0, items = 0, key = 0, kept = 0, below = 0;
+    struct plan_node child, input = {0};
+    struct plan_scan params = {.out_col = PLAN_COL_NONE};
+    struct plan_filter filter;
+    bool passes = false;
+    uint64_t n = 0, n_input = 0;
+    bool each = false;
+    *done = false;
+    if (node->op != PLAN_OP_FILTER || node->child_count != 1 || state->cmp_mode > VAL_CMP_GREMLIN) return CN_OK;
+    CN_TRY(opt_child_node(state, node, 0, &child_ref, &child));
+    CN_TRY(opt_read(state->arena, node->params, &filter, sizeof filter));
+    if (filter.predicate == 0 || opt_writes(&child)) return CN_OK;
+    CN_TRY(opt_passes_below(state, &child, &passes));
+    if (passes) {
+        CN_TRY(opt_child_node(state, &child, 0, &input_ref, &input));
+        CN_TRY(plan_list_count(state->arena, input.columns, &n_input));
+    }
+    if (child.op == PLAN_OP_SCAN) {
+        CN_TRY(opt_read(state->arena, child.params, &params, sizeof params));
+        if (params.element != PLAN_ELEMENT_NODE || params.dataset != 0 || child.child_count > 1)
+            params.out_col = PLAN_COL_NONE;
+    }
+    CN_TRY(opt_conjuncts(state, filter.predicate, &items));
+    CN_TRY(plan_list_count(state->arena, items, &n));
+    for (uint64_t at = 0; at < n; at++) {
+        plan_ref item = 0, value = 0;
+        uint64_t col = 0;
+        bool match = false, in = false;
+        CN_TRY(plan_list_get(state->arena, items, at, &item));
+        CN_TRY(opt_id_eq(state, item, &col, &value, &in, &match));
+        // An IN list is sought on the node's own Scan only, never pushed below.
+        if (match && in && col != params.out_col) match = false;
+        if (match && col < n_input) {
+            plan_ref column = 0;
+            struct plan_column bound;
+            CN_TRY(plan_list_get(state->arena, input.columns, col, &column));
+            CN_TRY(opt_read(state->arena, column, &bound, sizeof bound));
+            if (bound.type.tags == 1u << FMT_TAG_NODE) {
+                CN_TRY(opt_and(state, below, item, &below));
+                continue;
+            }
+        }
+        if (match && col == params.out_col && key == 0) {
+            key = value;
+            each = in;
+        }
+        CN_TRY(opt_and(state, kept, item, &kept));
+    }
+    if (key == 0 && below == 0) return CN_OK;
+    struct plan_node access = child;
+    const struct plan_node *sources[2] = {&child, node};
+    if (below != 0) {
+        plan_ref lower_ref = 0;
+        struct plan_node lower = {.op = PLAN_OP_FILTER, .columns = input.columns, .child_count = 1};
+        struct plan_filter pushed = {.predicate = below};
+        CN_TRY(opt_new(state->arena, &pushed, sizeof pushed, &lower.params));
+        CN_TRY(plan_list_append(state->arena, &lower.children, input_ref));
+        CN_TRY(plan_node_new(state->arena, PLAN_OP_FILTER, &lower_ref));
+        CN_TRY(opt_replace(state, lower_ref, lower, sources + 1, 1));
+        access.children = 0;
+        CN_TRY(plan_list_append(state->arena, &access.children, lower_ref));
+    }
+    if (key != 0) {
+        struct plan_seek seek = {.keyspace = FMT_KS_NODE, .out_col = params.out_col, .graph = params.graph};
+        CN_TRY(plan_list_append(state->arena, &seek.keys, key));
+        access.op = PLAN_OP_SEEK;
+        if (each) access.flags = (uint8_t)(access.flags | PLAN_NODE_SEEK_EACH);
+        CN_TRY(opt_new(state->arena, &seek, sizeof seek, &access.params));
+        CN_TRY(opt_and(state, kept, params.predicate, &kept));
+        if (params.labels != 0) {
+            plan_ref subject = 0, test = 0;
+            CN_TRY(opt_expr_make(state->arena, PLAN_EXPR_COLUMN, 0, params.out_col, nullptr, 0, &subject));
+            const plan_ref sides[2] = {subject, params.labels};
+            CN_TRY(opt_expr_make(state->arena, PLAN_EXPR_HAS_LABELS, 0, 0, sides, 2, &test));
+            CN_TRY(opt_and(state, kept, test, &kept));
+        }
+    }
+    *done = true;
+    if (kept == 0) { // every conjunct went below: the operator takes the Filter's place
+        access.columns = node->columns;
+        return opt_replace(state, ref, access, sources, 2);
+    }
+    CN_TRY(opt_replace(state, child_ref, access, sources, 1));
+    struct plan_node rest = *node;
+    struct plan_filter residual = {.predicate = kept};
+    CN_TRY(opt_new(state->arena, &residual, sizeof residual, &rest.params));
+    return opt_replace(state, ref, rest, sources + 1, 1);
+}
+
+/* Equality on an indexed property of a one-label node Scan becomes a Seek on the index's KS_KEY entries, chosen
+ * against the scan by cost. A key match only finds candidates (languages.md N1: the mode's equality may differ from
+ * key equality, and a key past 400 bytes is cut with a hash), so the original predicate stays above as a Filter. The
+ * equality is met in a Filter over the Scan or, after pushdown, in the Scan's own predicate. */
+static cn_status opt_seek(struct opt_state *state, plan_ref ref, const struct plan_node *node)
+{
+    plan_ref scan_ref = ref, pred = 0;
+    struct plan_node scan = *node;
+    struct plan_scan params;
+    struct plan_expr labels, top;
+    bool by_id = false;
+    CN_TRY(opt_seek_id(state, ref, node, &by_id));
+    if (by_id) return CN_OK;
+    if (node->op == PLAN_OP_FILTER && node->child_count == 1) {
+        struct plan_filter filter;
+        CN_TRY(opt_read(state->arena, node->params, &filter, sizeof filter));
+        pred = filter.predicate;
+        CN_TRY(opt_child_node(state, node, 0, &scan_ref, &scan));
+    }
+    if (scan.op != PLAN_OP_SCAN || scan.child_count != 0) return CN_OK;
+    CN_TRY(opt_read(state->arena, scan.params, &params, sizeof params));
+    if (scan_ref == ref) {
+        pred = params.predicate;
+        params.predicate = 0;
+    }
+    if (params.element != PLAN_ELEMENT_NODE || params.labels == 0 || pred == 0) return CN_OK;
+    CN_TRY(opt_read(state->arena, params.labels, &labels, sizeof labels));
+    uint64_t label = PLAN_ID_ANY;
+    if (labels.kind == PLAN_EXPR_LABEL) CN_TRY(opt_id_of(state, &labels, &label));
+    if (label == PLAN_ID_ANY) return CN_OK;
+    CN_TRY(opt_read(state->arena, pred, &top, sizeof top));
+    struct opt_eq equality = {0};
+    struct opt_index index;
+    bool match = false, found = false;
+    uint32_t n = top.kind == PLAN_EXPR_AND ? top.child_count : 1;
+    for (uint32_t conjunct = 0; conjunct < n && !found; conjunct++) {
+        plan_ref item = pred;
+        if (top.kind == PLAN_EXPR_AND) CN_TRY(plan_list_get(state->arena, top.children, conjunct, &item));
+        CN_TRY(opt_eq_match(state, item, params.out_col, &equality, &match));
+        if (match) CN_TRY(opt_index_find(state, label, equality.key, &index, &found));
+    }
+    if (!found) return CN_OK;
+    // Scan and filter against the index: every label element read in order, or one batched lookup per match.
+    struct opt_est scan_est;
+    CN_TRY(opt_scan_est(state, &params, &scan_est));
+    // shortcut: an IN list is costed as one equality.
+    double rows = scan_est.card.est, matches = opt_mul(rows, 1 / sqrt(opt_max(rows, 1)));
+    struct opt_work scan_work = {
+        .bytes_seq = opt_mul(scan_est.pages, FMT_PAGE_SIZE), .rows = rows, .t_row_us = state->costs->t_row_stream_us};
+    // Each match reads its property for the Filter: lookups into the key's KS_NPROP range, as clustered as ANALYZE saw.
+    int64_t values = 0;
+    const uint64_t subject[3] = {equality.key, PLAN_ELEMENT_NODE, 0};
+    CN_TRY(store_stat_read(state->txn, state->graph, STAT_PROP_VALUES, subject, &values));
+    struct store_shape shape = {0};
+    CN_TRY(store_tree_shape(state->txn, FMT_KS_NPROP, state->graph, 0, &shape));
+    double per_page = shape.entries > 0 ? (double)shape.pages / (double)shape.entries : 1;
+    double leaves = opt_mul(opt_max((double)values, 0), per_page), cluster = 1;
+    CN_TRY(opt_cluster(state, FMT_KS_NPROP, equality.key, &cluster));
+    struct opt_work seek_work = {.pages_random = opt_add(1, opt_lookup_pages(matches, leaves, cluster)),
+                                 .qd_eff = OPT_QD_BATCH,
+                                 .rows = matches,
+                                 .t_row_us = state->costs->t_row_stream_us};
+    struct opt_work seek_upper = seek_work;
+    seek_upper.pages_random = opt_add(1, opt_lookup_pages(scan_est.card.upper, leaves, cluster));
+    seek_upper.rows = scan_est.card.upper;
+    struct opt_work scan_upper = scan_work;
+    scan_upper.rows = scan_est.card.upper;
+    const struct opt_cand cands[2] = {
+        {opt_cost(state->costs, &scan_work), opt_cost(state->costs, &scan_upper), PLAN_OP_SCAN},
+        {opt_cost(state->costs, &seek_work), opt_cost(state->costs, &seek_upper), PLAN_OP_SEEK}};
+    if (opt_pick(cands, 2) != 1) return CN_OK;
+    struct plan_seek seek = {
+        .keyspace = FMT_KS_KEY, .out_col = params.out_col, .index = index.id, .graph = params.graph};
+    CN_TRY(plan_list_append(state->arena, &seek.keys, equality.value));
+    plan_ref residual = 0;
+    CN_TRY(opt_and(state, pred, params.predicate, &residual));
+    struct plan_node seek_node = scan;
+    seek_node.op = PLAN_OP_SEEK;
+    seek_node.columns = node->columns;
+    if (equality.each) seek_node.flags = (uint8_t)(seek_node.flags | PLAN_NODE_SEEK_EACH);
+    CN_TRY(opt_new(state->arena, &seek, sizeof seek, &seek_node.params));
+    const struct plan_node *sources[2] = {&scan, node};
+    // The whole predicate stays above the Seek: the key only finds candidates.
+    plan_ref seek_ref = scan_ref;
+    if (scan_ref == ref) CN_TRY(plan_node_new(state->arena, PLAN_OP_SEEK, &seek_ref));
+    struct plan_node kept = {.op = PLAN_OP_FILTER, .columns = node->columns, .child_count = 1};
+    struct plan_filter rest = {.predicate = residual};
+    CN_TRY(opt_new(state->arena, &rest, sizeof rest, &kept.params));
+    CN_TRY(plan_list_append(state->arena, &kept.children, seek_ref));
+    CN_TRY(opt_replace(state, ref, kept, sources, scan_ref == ref ? 1 : 2));
+    CN_TRY(opt_replace(state, seek_ref, seek_node, sources, 1));
+    return plan_effect_add(state->arena, seek_ref, false, PLAN_EFFECT_INDEX, index.id);
+}
+
+cn_status opt_rewrite_one(struct opt_state *state, uint8_t rule, uint64_t index)
+{
+    plan_ref rec_ref = 0;
+    struct opt_rec rec;
+    struct plan_node node;
+    CN_TRY(opt_rec_get(state, index, &rec_ref, &rec));
+    CN_TRY(opt_node_read(state->arena, rec.node, &node));
+    switch (rule) {
+    case OPT_RULE_PUSHDOWN: return opt_pushdown(state, rec.node, &node);
+    case OPT_RULE_LIMIT: return opt_limit(state, rec.node, &node);
+    case OPT_RULE_SEEK: return opt_seek(state, rec.node, &node);
+    default: return CN_OK;
+    }
+}

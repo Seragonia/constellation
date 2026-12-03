@@ -182,6 +182,27 @@ static void readonly_body(void *arg, uint32_t, int *failed)
     struct base_error error;
     CN_CHECK(plan_validate(&test->arena, lonely, &error) == CN_ERR_INTERNAL && error.detail == PLAN_OP_JOIN);
     CN_CHECK(!plan_readonly(&test->arena, lonely));
+    // Output columns are on every node or on none: a Create without them over a Scan that has one is refused. An
+    // operator that may add no column, and any operator over an empty row, need none. An Eager takes its input's.
+    plan_ref scan = plan_test_node(test, PLAN_OP_SCAN, 0, 1, PT_READ(NODE_EXISTENCE, PLAN_ID_ANY));
+    plan_ref create = plan_test_node(test, PLAN_OP_CREATE, 1, 1, scan, PT_WRITE(NODE_EXISTENCE, PLAN_ID_ANY));
+    plan_ref column = 0;
+    struct plan_node *pinned = nullptr;
+    CN_CHECK(plan_arena_alloc(&test->arena, sizeof(struct plan_column), &column) == CN_OK);
+    CN_CHECK(plan_node_pin(&test->arena, scan, &pinned) == CN_OK);
+    CN_CHECK(plan_list_append(&test->arena, &pinned->columns, column) == CN_OK);
+    plan_ref columns = pinned->columns;
+    plan_node_unpin(&test->arena, scan);
+    CN_CHECK(plan_validate(&test->arena, create, &error) == CN_ERR_INTERNAL && error.detail == PLAN_OP_CREATE);
+    CN_CHECK(plan_node_pin(&test->arena, create, &pinned) == CN_OK);
+    pinned->columns = columns;
+    plan_node_unpin(&test->arena, create);
+    plan_ref empty = plan_test_node(test, PLAN_OP_LIMIT, 1, 0, plan_test_node(test, PLAN_OP_ARGUMENT, 0, 0));
+    plan_ref apply = plan_test_node(test, PLAN_OP_APPLY, 2, 0, create, empty);
+    CN_CHECK(plan_node_pin(&test->arena, apply, &pinned) == CN_OK);
+    pinned->columns = columns;
+    plan_node_unpin(&test->arena, apply);
+    CN_CHECK(plan_test_shape_is(test, apply, "0Apply 1Create 2Eager3 3Scan 1Limit 2Argument"));
 }
 
 CN_TEST(u_plan_readonly_proof)

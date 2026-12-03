@@ -97,3 +97,32 @@ CN_TEST(u_plan_ref_past_4g)
     CN_CHECK(plan_test_close(&test));
     plan_test_stop(&test);
 }
+
+struct close_fixes {
+    struct plan_test *test;
+    uint64_t fixes;
+};
+
+static void close_fixes_body(void *arg, uint32_t, int *failed)
+{
+    struct close_fixes *run = arg;
+    plan_ref small = 0;
+    CN_CHECK(plan_arena_alloc(&run->test->arena, 1, &small) == CN_OK);
+    struct buf_stats before, after;
+    buf_stats_read(run->test->base.ctx.pool, &before);
+    plan_arena_close(&run->test->arena);
+    buf_stats_read(run->test->base.ctx.pool, &after);
+    run->fixes = after.hits + after.misses - before.hits - before.misses;
+}
+
+/* Closing an arena of one extent reads its one directory entry, not every slot of the directory page. */
+CN_TEST(u_plan_arena_close_reads)
+{
+    struct plan_test test;
+    struct close_fixes run = {.test = &test};
+    CN_CHECK(plan_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, close_fixes_body, &run));
+    if (run.fixes != 1) printf("  the close fixed %llu pages\n", (unsigned long long)run.fixes);
+    CN_CHECK(run.fixes == 1 && tmp_test_balanced(&test.base, 0));
+    plan_test_stop(&test);
+}

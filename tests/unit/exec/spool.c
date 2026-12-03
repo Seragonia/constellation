@@ -1,0 +1,194 @@
+#include "cn_test.h"
+#include "exec_test.h"
+
+static struct exec_test fixture;
+
+static const struct exec_col_def int_col = {EXEC_COL_FIXED8, FMT_TAG_INTEGER << EXEC_COL_TAG_SHIFT, 0};
+
+/* Batch k holds k * 100 + 0 .. k * 100 + k. */
+static cn_status fill(struct exec_batch *batch, uint32_t number)
+{
+    CN_TRY(exec_batch_init(batch, &int_col, 1, number, 0));
+    for (uint32_t i = 0; i <= number; i++) {
+        val_ref value = {.tag = FMT_TAG_INTEGER, .u.i = number * 100 + i};
+        CN_TRY(exec_row_append(&fixture.ctx, batch, &value, 1));
+    }
+    return CN_OK;
+}
+
+static bool holds(const struct exec_batch *batch, uint32_t number)
+{
+    if (batch->rows != number + 1 || batch->morsel != number) return false;
+    for (uint32_t i = 0; i <= number; i++) {
+        val_ref value;
+        exec_cell_get(batch, 0, i, &value);
+        if (value.tag != FMT_TAG_INTEGER || value.u.i != number * 100 + i) return false;
+    }
+    return true;
+}
+
+/* Batches first .. last - 1 into s, then a seal. */
+static cn_status segment(struct exec_spool *spool, struct exec_batch *batch, uint32_t first, uint32_t last)
+{
+    for (uint32_t k = first; k < last; k++) {
+        CN_TRY(fill(batch, k));
+        CN_TRY(exec_spool_write(spool, batch));
+    }
+    return exec_spool_seal(spool);
+}
+
+static void reads(struct exec_spool *spool, struct exec_batch *batch, uint32_t first, uint32_t last, int *failed)
+{
+    for (uint32_t k = first; k < last; k++) {
+        CN_CHECK(exec_spool_read(spool, batch) == CN_OK);
+        CN_CHECK(holds(batch, k));
+    }
+}
+
+static void spool_body(void *, uint32_t, int *failed)
+{
+    mem_slab slab = {0};
+    struct exec_spool spool;
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    CN_CHECK(mem_slab_get(fixture.ctx.run.runtime, fixture.ctx.run.account, &slab) == CN_OK);
+    struct exec_batch *batch = slab.ptr;
+
+    /* Rewindable: two segments, read whole, rewound, parked mid-segment and resumed. */
+    CN_CHECK(exec_spool_open(&spool, &fixture.ctx, TMP_REWINDABLE) == CN_OK);
+    CN_CHECK(segment(&spool, batch, 0, 3) == CN_OK && segment(&spool, batch, 3, 5) == CN_OK);
+    CN_CHECK(exec_spool_seal(&spool) == CN_OK); /* idempotent */
+    reads(&spool, batch, 0, 5, failed);
+    CN_CHECK(exec_spool_read(&spool, batch) == CN_EOF);
+    CN_CHECK(exec_spool_rewind(&spool) == CN_OK);
+    reads(&spool, batch, 0, 2, failed);
+    exec_spool_park(&spool);
+    reads(&spool, batch, 2, 5, failed);
+    CN_CHECK(exec_spool_read(&spool, batch) == CN_EOF);
+    exec_spool_park(&spool);
+    uint8_t head[4];
+    uint32_t n = 0;
+    CN_CHECK(fill(batch, 0) == CN_OK);
+    uint32_t first_len = exec_batch_bytes(batch);
+    CN_CHECK(exec_spool_read_at(&spool, 0, head, 4, &n) == CN_OK && n == 4);
+    CN_CHECK(((uint32_t)head[0] | (uint32_t)head[1] << 8 | (uint32_t)head[2] << 16 | (uint32_t)head[3] << 24) ==
+             first_len);
+    CN_CHECK(exec_spool_read_at(&spool, 4, (uint8_t *)batch + MEM_SLAB_BYTES / 2, 8, &n) == CN_OK && n == 8);
+    CN_CHECK(memcmp((uint8_t *)batch + MEM_SLAB_BYTES / 2, batch, 8) == 0);
+    exec_spool_close(&spool);
+    CN_CHECK(tmp_test_balanced(&fixture.base, 0));
+
+    /* Forward: closed after a partial read, and closed while still writing. */
+    CN_CHECK(exec_spool_open(&spool, &fixture.ctx, TMP_FORWARD) == CN_OK);
+    CN_CHECK(segment(&spool, batch, 0, 4) == CN_OK && segment(&spool, batch, 4, 6) == CN_OK);
+    reads(&spool, batch, 0, 3, failed);
+    exec_spool_close(&spool);
+    CN_CHECK(tmp_test_balanced(&fixture.base, 0));
+    CN_CHECK(exec_spool_open(&spool, &fixture.ctx, TMP_FORWARD) == CN_OK);
+    CN_CHECK(segment(&spool, batch, 0, 2) == CN_OK && fill(batch, 9) == CN_OK &&
+             exec_spool_write(&spool, batch) == CN_OK);
+    exec_spool_close(&spool);
+    exec_spool_close(&spool); /* safe zeroed */
+    CN_CHECK(tmp_test_balanced(&fixture.base, 0));
+
+    mem_slab_put(fixture.ctx.run.runtime, fixture.ctx.run.account, slab);
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_exec_spool_segments)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, spool_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
+/* Counts per first temp page: a value dropped when its last reference goes, and close dropping the rest. */
+static void lobs_body(void *, uint32_t, int *failed)
+{
+    static uint8_t text[FMT_INLINE_VALUE_MAX];
+    memset(text, 'q', sizeof text);
+    const val_ref big = {.tag = FMT_TAG_STRING, .u.s = {text, sizeof text}};
+    val_ref value_a;
+    val_ref input_value;
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    CN_CHECK(exec_lob_spill(&fixture.ctx, &big, &value_a) == CN_OK &&
+             exec_lob_spill(&fixture.ctx, &big, &input_value) == CN_OK);
+    CN_CHECK(value_a.tag == FMT_TAG_LOB_REF && exec_lob_is_temp(&fixture.ctx.run, &value_a) &&
+             exec_lob_is_temp(&fixture.ctx.run, &input_value));
+    CN_CHECK(memcmp(value_a.u.raw, input_value.u.raw, sizeof value_a.u.raw) != 0);
+    const lob_loc *loc_a = (const lob_loc *)(const void *)value_a.u.raw;
+    const lob_loc *loc_b = (const lob_loc *)(const void *)input_value.u.raw;
+    uint64_t both = tmp_test_stats(&fixture.base).extents_used;
+    CN_CHECK(exec_lob_ref(fixture.ctx.lobs, loc_a) == CN_OK && exec_lob_ref(fixture.ctx.lobs, loc_a) == CN_OK);
+    exec_lob_unref(fixture.ctx.lobs, loc_a);
+    exec_lob_unref(fixture.ctx.lobs, loc_a);
+    CN_CHECK(tmp_test_stats(&fixture.base).extents_used == both);
+    exec_lob_unref(fixture.ctx.lobs, loc_a);
+    uint64_t one = tmp_test_stats(&fixture.base).extents_used;
+    CN_CHECK(one < both && one > 0);
+    val_ref src_value = input_value;
+    ((lob_loc *)(void *)src_value.u.raw)->file = (uint8_t)(loc_b->file + 1); /* a database file's value */
+    CN_CHECK(!exec_lob_is_temp(&fixture.ctx.run, &src_value));
+    CN_CHECK(exec_test_close(&fixture)); /* b is still counted: close drops it */
+}
+
+CN_TEST(u_exec_lobs_table)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, lobs_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
+/* A rewindable spool keeps the references of its rows, read any number of times, and gives them back when it is
+ * closed: a statement that drops spool after spool holds no more large values than one spool's. */
+static void spool_lobs_body(void *, uint32_t, int *failed)
+{
+    static uint8_t text[2 * FMT_INLINE_VALUE_MAX];
+    memset(text, 'q', sizeof text);
+    const val_ref big = {.tag = FMT_TAG_STRING, .u.s = {text, sizeof text}};
+    const struct exec_col_def cell_col = {EXEC_COL_CELL, 0, 0};
+    mem_slab slab = {0};
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    CN_CHECK(mem_slab_get(fixture.ctx.run.runtime, fixture.ctx.run.account, &slab) == CN_OK);
+    struct exec_batch *batch = slab.ptr;
+    uint64_t base = tmp_test_stats(&fixture.base).extents_used;
+    uint64_t steady = 0;
+    for (uint32_t round = 0; round < 20; round++) {
+        struct exec_spool spool;
+        CN_CHECK(exec_spool_open(&spool, &fixture.ctx, TMP_REWINDABLE) == CN_OK);
+        CN_CHECK(exec_batch_init(batch, &cell_col, 1, 0, 0) == CN_OK);
+        for (uint32_t row = 0; row < 3; row++) {
+            val_ref spilled;
+            CN_CHECK(exec_lob_spill(&fixture.ctx, &big, &spilled) == CN_OK);
+            CN_CHECK(exec_row_append(&fixture.ctx, batch, &spilled, 1) == CN_OK);
+            exec_lob_unref(fixture.ctx.lobs, (const lob_loc *)(const void *)spilled.u.raw); /* the batch holds one */
+        }
+        val_ref cell;
+        exec_cell_get(batch, 0, 0, &cell);
+        CN_CHECK(cell.tag == FMT_TAG_LOB_REF);
+        CN_CHECK(exec_spool_write(&spool, batch) == CN_OK && exec_spool_seal(&spool) == CN_OK);
+        exec_batch_clear(batch); /* its references moved into the spool */
+        for (uint32_t pass = 0; pass < 2; pass++) {
+            CN_CHECK(exec_spool_rewind(&spool) == CN_OK);
+            CN_CHECK(exec_spool_read(&spool, batch) == CN_OK && batch->rows == 3);
+            CN_CHECK(exec_spool_read(&spool, batch) == CN_EOF);
+        }
+        CN_CHECK(tmp_test_stats(&fixture.base).extents_used > base);
+        uint64_t held = tmp_test_stats(&fixture.base).extents_used;
+        exec_spool_close(&spool);
+        uint64_t after = tmp_test_stats(&fixture.base).extents_used;
+        if (round == 0) steady = after; /* the lobs table's own pages stay */
+        CN_CHECK(after == steady && held >= after + 3);
+    }
+    mem_slab_put(fixture.ctx.run.runtime, fixture.ctx.run.account, slab);
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_exec_spool_lob_release)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, spool_lobs_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}

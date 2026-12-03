@@ -1,0 +1,449 @@
+/* Exec's private helpers shared by its files. */
+#ifndef CN_EXEC_INTERNAL_H
+#define CN_EXEC_INTERNAL_H
+
+#include "exec.h"
+
+/* Whether a value of tag keeps its body in u.s (bytes in the batch heap), in u.raw, or in neither. */
+enum exec_body : uint8_t { EXEC_BODY_NONE, EXEC_BODY_SCALAR, EXEC_BODY_RAW, EXEC_BODY_BYTES };
+enum exec_body exec_tag_body(uint8_t tag);
+bool exec_tag_known(uint8_t tag);
+
+/* The temp large value a LOB_REF value names; false for a database value. */
+bool exec_lob_is_temp(const struct run_ctx *run, const val_ref *src_value);
+/* The temp large values the statement still counts. */
+const struct run_ctx *exec_lobs_run(const struct exec_lobs *lobs);
+/* Marks a counted overflow body whose own references the table gives back when it drops the body. */
+cn_status exec_lob_mark_body(struct exec_lobs *lobs, const lob_loc *loc);
+void exec_ov_body_drop(struct exec_lobs *lobs, const struct run_ctx *run, const lob_loc *loc);
+
+/* One value as bytes: its tag, then 8 bytes of a scalar, the 40 raw bytes, or a u16 length and the content. Read
+ * borrows from cursor; false for a tag or length the writer never writes. */
+bool exec_value_write(base_wcursor *cursor, const val_ref *value);
+bool exec_value_read(base_cursor *cursor, val_ref *out);
+
+/* Wide batches: the logical columns held as physical ones; the rest live in the overflow column, the last physical
+ * one. Physical get and set see the overflow column as one cell (its body, inline or a temp large value), for code
+ * that moves whole rows; refs adds or gives back the references one physical cell holds. */
+uint32_t exec_batch_direct(const struct exec_batch *batch);
+/* In the open row, columns first to end that keep a bound bitmap read as unbound: the padded side of a LEFT row under
+ * PLAN_MISSING_UNBOUND. Overflow columns are left null. */
+void exec_batch_pad_unbound(struct exec_batch *batch, uint32_t first, uint32_t end);
+uint32_t exec_batch_phys(const struct exec_batch *batch);
+void exec_cell_phys_get(const struct exec_batch *batch, uint32_t col, uint32_t row, val_ref *out);
+cn_status exec_cell_phys_set(struct exec_ctx *ctx, struct exec_batch *batch, uint32_t col, const val_ref *value);
+cn_status exec_cell_refs(struct exec_ctx *ctx, const struct exec_batch *batch, uint32_t col, uint32_t row, bool add);
+/* The input column the program reads when it is exactly one column reference (*col), else UINT32_MAX. */
+cn_status exec_expr_column(struct exec_expr *compiled, uint32_t *col);
+/* A row's overflow columns in order, null ones left out; out borrows the batch or buf until the next call. */
+struct exec_ov_iter {
+    struct exec_ctx *ctx;
+    bool done;
+    alignas(16) uint8_t state[160];
+    uint8_t buf[FMT_INLINE_VALUE_MAX];
+};
+cn_status exec_ov_open(struct exec_ctx *ctx, const struct exec_batch *batch, uint32_t row, struct exec_ov_iter *iter);
+/* Delete: a batch of (graph, node) integers, nodes deleted without DETACH, appended to the statement's deleted-node
+ * list as one sealed segment. */
+cn_status exec_deleted_add(const exec_op *oper, const struct exec_batch *ids);
+/* The same over a body taken out of its batch, such as one a sorter kept. */
+cn_status exec_ov_open_body(struct exec_ctx *ctx, const val_ref *body, uint32_t n_cols, struct exec_ov_iter *iter);
+/* Adds or gives back the references a body holds on temp large values, as its row does. */
+cn_status exec_body_refs(struct exec_ctx *ctx, const val_ref *body, uint32_t n_cols, bool add);
+cn_status exec_ov_next(struct exec_ov_iter *iter, uint32_t *col, val_ref *out); /* CN_EOF after the last */
+
+/* Writes a value's bytes to a new temp large value and returns its LOB_REF, counted once in lobs. */
+cn_status exec_lob_spill(struct exec_ctx *ctx, const val_ref *src_value, val_ref *out);
+/* Bytes only exec reads back, through lob_read (overflow bodies): no length head. */
+cn_status exec_lob_spill_raw(struct exec_ctx *ctx, cn_slice bytes, val_ref *out);
+
+/* The fixed bytes one row takes in a batch of these columns: cells, selection entry and bitmap bits rounded up. */
+uint32_t exec_row_fixed_bytes(const struct exec_batch *batch);
+
+/* A row as bytes, for sorter payloads: per cell a tag then its body; LOB_REF cells keep their lob_loc. */
+enum : uint32_t { EXEC_ROW_ENC_MAX = EXEC_ROW_BYTES_MAX + 3 * EXEC_COLS_MAX };
+/* Physical cells: the overflow column of a wide batch travels as one cell. */
+cn_status exec_row_encode(const struct exec_batch *batch, uint32_t row, uint8_t *out, uint32_t cap, uint32_t *len);
+/* Appends the encoded row to b: CN_PENDING when it does not fit, CN_ERR_CORRUPT_TEMP for bytes encode never writes. */
+cn_status exec_row_decode_append(struct exec_ctx *ctx, struct exec_batch *batch, cn_slice row);
+
+/* Leaves the open row out, giving back what its cells took. */
+void exec_batch_row_abort(struct exec_ctx *ctx, struct exec_batch *batch);
+
+/* Whether the open row already failed to fit: row_end will return CN_PENDING, so its cells cannot be read. */
+bool exec_batch_row_overflow(struct exec_batch *batch);
+/* Whether a cell holds a large value; and one more reference on each temp large value, for rows read from a
+ * rewindable spool, which keeps its own until it is closed. */
+bool exec_batch_has_lobs(const struct exec_batch *batch);
+cn_status exec_batch_ref(struct exec_ctx *ctx, const struct exec_batch *batch);
+/* The Argument source of the operator's sub-plan frame, nullptr in the root frame. */
+struct exec_spool *exec_op_arg(const exec_op *oper);
+
+/* A row cursor over a rewindable spool, batch by batch, whose rows the spool keeps referenced. A stale cursor (its
+ * batch went with a park) reads its spool again up to ord. get: CN_EOF after the last row. */
+struct exec_cursor {
+    struct exec_spool *spool;
+    struct exec_batch *batch;
+    uint64_t ord; /* the current row's position in its spool */
+    uint32_t idx;
+    uint8_t loaded;
+    uint8_t stale;
+};
+cn_status exec_cursor_get(struct exec_cursor *cur, uint32_t *row);
+void exec_cursor_next(struct exec_cursor *cur);
+cn_status exec_cursor_rewind(struct exec_cursor *cur);
+
+/* Whether any row of at most EXEC_ROW_BYTES_MAX fits what is left of b. */
+bool exec_batch_room(const struct exec_batch *batch);
+
+/* Copies of arena objects, pinned only for the copy. */
+cn_status exec_node_get(struct exec_ctx *ctx, plan_ref node, struct plan_node *out);
+cn_status exec_object_get(struct exec_ctx *ctx, plan_ref ref, void *out, uint32_t bytes);
+/* The batch columns of a node's output columns: n is the column count; defs holds the physical ones (at most
+ * EXEC_COLS_MAX - 1 for a wide schema, whose overflow column exec_batch_init adds). */
+cn_status exec_out_defs(struct exec_ctx *ctx, plan_ref node, struct exec_col_def *defs, uint32_t *n);
+
+/* Expression lists: each expression compiled into its own arena object, evaluated by index. */
+cn_status exec_exprs_open(struct exec_ctx *ctx, plan_ref exprs, plan_ref *compiled, uint32_t *n);
+cn_status exec_exprs_eval(struct exec_ctx *ctx, plan_ref compiled, uint32_t idx, const struct exec_batch *dest,
+                          uint32_t row, val_ref *out);
+
+/* The statement's compile cache: what an operator compiled from the arena object at ref, so reopening a sub-plan per
+ * row compiles nothing again. get gives {0, 0} for a ref never put. */
+cn_status exec_compiled_get(struct exec_ctx *ctx, plan_ref ref, uint64_t out[2]);
+cn_status exec_compiled_put(struct exec_ctx *ctx, plan_ref ref, uint64_t first, uint64_t second);
+/* A record of n bytes (at most PLAN_OBJECT_MAX) kept for ref: save writes it, in place when one is kept; load gives
+ * found false when none is. */
+cn_status exec_compiled_save(struct exec_ctx *ctx, plan_ref ref, const void *bytes, uint32_t n);
+cn_status exec_compiled_load(struct exec_ctx *ctx, plan_ref ref, void *out, uint32_t n, bool *found);
+
+/* Operator helpers shared by exec_ops.c and exec_write.c. */
+uint32_t exec_live_count(const struct exec_batch *batch); /* the selection vector's rows when it has one */
+uint32_t exec_live_row(struct exec_batch *batch, uint32_t idx);
+/* Copies row of in to out's columns from first. */
+cn_status exec_copy_cells(struct exec_ctx *ctx, const struct exec_batch *batch, uint32_t row, struct exec_batch *out,
+                          uint32_t first);
+/* CN_OK, or out emitted and CN_PENDING so the caller makes the row again. */
+cn_status exec_row_begin_or_emit(exec_op *oper, struct exec_batch *out);
+cn_status exec_row_end_or_emit(exec_op *oper, struct exec_batch *out);
+cn_status exec_row_fail(exec_op *oper, struct exec_batch *out, cn_status status);
+cn_status exec_no_park(exec_op *oper);
+cn_status exec_no_shrink(exec_op *oper, uint32_t want_slabs, uint32_t *freed);
+void exec_no_close(exec_op *oper);
+
+/* Element values: a node's body is graph then id, a relationship's graph, src, type, dst, rel_id, each u64 LE. */
+static inline uint64_t exec_u64_at(const uint8_t *raw, uint32_t idx)
+{
+    uint64_t value = 0;
+    for (uint32_t byte = 0; byte < 8; byte++) value |= (uint64_t)raw[8 * idx + byte] << (8 * byte);
+    return value;
+}
+
+static inline val_ref exec_element(uint8_t tag, const uint64_t *ids, uint32_t n)
+{
+    val_ref value = {.tag = tag};
+    for (uint32_t i = 0; i < n; i++)
+        for (uint32_t byte = 0; byte < 8; byte++) value.u.raw[8 * i + byte] = (uint8_t)(ids[i] >> (8 * byte));
+    return value;
+}
+
+/* Logical store keys: the keyspace tag (u16 BE), the graph, then u64 BE columns. */
+enum : uint32_t { EXEC_KEY_HEAD = 10, EXEC_KEY_COLS_MAX = 5 };
+uint32_t exec_key_make(uint8_t *out, uint16_t tag, uint64_t graph, const uint64_t *cols, uint32_t n);
+/* The first key past every key that starts with prefix; length 0 (the end) when it is all ones from the graph on. */
+uint32_t exec_key_after_prefix(const uint8_t *prefix, uint32_t len, uint8_t *out);
+/* The mode that tells groups and distinct rows apart under a plan's comparison mode: SPARQL groups by term identity
+ * (06-model.md, CMP_SPARQL_TERM), every other language by its one mode. */
+static inline uint8_t exec_group_mode(uint8_t mode)
+{
+    return mode == VAL_CMP_SPARQL_VALUE ? VAL_CMP_SPARQL_TERM : mode;
+}
+/* Before a value is keyed or compared in mode: a null in a SPARQL row (an aggregate fanout's fixed row, an optional
+ * side without a match) is an unbound variable, which val's SPARQL modes order first; they refuse null. */
+static inline void exec_mode_value(uint8_t mode, val_ref *value)
+{
+    if (value->tag == FMT_TAG_NULL && (mode == VAL_CMP_SPARQL_TERM || mode == VAL_CMP_SPARQL_VALUE))
+        value->tag = FMT_TAG_UNBOUND;
+}
+uint64_t exec_key_col(const uint8_t *key, uint32_t col);
+
+/* A label expression (LABEL, WILDCARD, AND, OR, NOT) as a postfix program, tested against one element's labels or its
+ * one relationship type. */
+struct exec_label_insn {
+    uint64_t id; /* LABEL: the id, PLAN_ID_ANY for a name the database does not hold */
+    uint32_t n_children;
+    uint8_t kind;
+    uint8_t pad[3];
+};
+/* The id of a name record's name at the transaction's view; *found false while the database has none. kind stands in
+ * for a record without one. */
+cn_status exec_name_find(struct exec_ctx *ctx, plan_ref ref, uint8_t kind, bool *found, uint64_t *id);
+/* A name record's name as a string value: its bytes in the running evaluation's, or its large value. */
+cn_status exec_name_value(struct exec_ctx *ctx, plan_ref ref, val_ref *out);
+/* Cypher's + on two values that are not both numbers: lists, strings and temporal values. */
+cn_status exec_value_add(struct exec_ctx *ctx, const val_ref *left, const val_ref *right, val_ref *out);
+
+/* The evaluator's value steps (exec_value.c). Results borrow the running evaluation's bytes or are counted temp large
+ * values. prop: the element's property key, null when it has none; get: a map's value at a string key, null when
+ * absent; map: pairs holds n (key, value) pairs and is sorted in place, the last of equal keys wins. */
+cn_status exec_value_prop(struct exec_ctx *ctx, const val_ref *element, uint64_t key, val_ref *out);
+cn_status exec_value_get(struct exec_ctx *ctx, const val_ref *map, const val_ref *key, val_ref *out);
+cn_status exec_value_map(struct exec_ctx *ctx, val_ref *pairs, uint32_t n, val_ref *out);
+cn_status exec_value_list(struct exec_ctx *ctx, const val_ref *items, uint32_t n, val_ref *out);
+cn_status exec_value_in(struct exec_ctx *ctx, uint8_t mode, const val_ref *item, const val_ref *list, val_ref *out);
+cn_status exec_value_index(struct exec_ctx *ctx, const val_ref *subject, const val_ref *index, val_ref *out);
+/* from and upto are nullptr for a bound the slice leaves out. */
+cn_status exec_value_slice(struct exec_ctx *ctx, const val_ref *list, const val_ref *from, const val_ref *upto,
+                           val_ref *out);
+
+/* A term's id in graph's dictionary from inside an evaluation, interned when missing: store's statement state is opened
+ * at the first call, in a read-only statement too. CN_WAIT while the intern is acknowledged; the evaluation's replay
+ * makes the same call, which then gives the id. CN_ERR_INTERNAL outside a transaction. */
+cn_status exec_eval_term_id(struct exec_ctx *ctx, uint64_t graph, const val_ref *term, uint64_t *id);
+/* Ephemeral blank node ids start at 2^63 (CKPT_ID_SPACE in ckpt.h), above every durable sequence id. */
+enum : uint64_t { EXEC_EPHEMERAL_ID_BASE = 1ull << 63 };
+/* BNODE's id: graph 0's term sequence below 2^63 when the transaction can write, else an ephemeral id from 2^63 up. */
+cn_status exec_eval_blank_id(struct exec_ctx *ctx, uint64_t *id);
+
+/* Inline sub-plans, for an operator that holds a SUBQUERY run at each evaluation (a Project, a PathSearch): children
+ * 1 on are the sub-plans, and the holder takes EXEC_INLINE_SLABS more than its minimum. Before each evaluation of a
+ * row the holder calls exec_inline_begin, which sets ctx->subqueries, and clears it after. An evaluation that returns
+ * CN_CALL needs a sub-plan: the holder drops its half-built row and returns CN_CALL. Each call adds to the row's memo;
+ * the holder replays the row from its start until it ends, then calls exec_inline_row_done. */
+enum : uint32_t { EXEC_INLINE_SLABS = 3 };
+cn_status exec_inline_open(exec_op *oper, struct exec_inline **out);
+void exec_inline_close(struct exec_inline *inl); /* safe on nullptr */
+cn_status exec_inline_begin(struct exec_inline *inl);
+void exec_inline_row_done(struct exec_inline *inl);
+/* The SUBQUERY step: child the sub-plan's child position, n_input the holder's input columns its Argument gets before
+ * the arguments, oper its plan_subquery. */
+cn_status exec_inline_value(struct exec_ctx *ctx, uint64_t child, uint64_t n_input, uint8_t oper, const val_ref *args,
+                            uint32_t argc, const struct exec_batch *batch, uint32_t row, val_ref *out);
+
+cn_status exec_labels_compile(struct exec_ctx *ctx, plan_ref expr, struct exec_label_insn *prog, uint32_t cap,
+                              uint32_t *n);
+/* stack: n entries of scratch. */
+bool exec_labels_match(const struct exec_label_insn *prog, uint32_t n, const uint64_t *ids, uint32_t n_ids,
+                       bool *stack);
+
+/* Expand and ExpandInto, MultiwayExpand. */
+extern const exec_vtab exec_expand_vtab;
+extern const exec_vtab exec_multiway_vtab;
+
+/* Scan and Seek. */
+extern const exec_vtab exec_scan_vtab;
+extern const exec_vtab exec_seek_vtab;
+
+/* The write operators: Create, SetProperty, SetLabels, RemoveProperty, RemoveLabels, Delete, Merge. */
+extern const exec_vtab exec_write_vtab;
+extern const exec_vtab exec_join_vtab;
+extern const exec_vtab exec_apply_vtab;
+extern const exec_vtab exec_union_vtab;
+extern const exec_vtab exec_repeat_vtab;
+extern const exec_vtab exec_minus_vtab;
+extern const exec_vtab exec_construct_vtab;
+extern const exec_vtab exec_tree_vtab;
+extern const exec_vtab exec_path_vtab;
+/* Test hook, reassigned only by unit tests: ANDed into PathSearch's match hashes, so 0 makes every pair collide. */
+extern uint64_t exec_path_key_mask;
+extern const exec_vtab exec_proc_vtab;
+/* UpdateQuads (exec_quads.c), and its template quad over a row, which ConstructGraph shares: s, p, o and g in vals (g
+ * null when the quad names none), inline bytes copied to buf (4 x FMT_INLINE_VALUE_MAX); fits false, nothing held, for
+ * an unbound value or one its position cannot hold. release gives back the temp large values the evaluation counted. */
+extern const exec_vtab exec_quads_vtab;
+/* Catalog (exec_catalog.c): the data-definition statements of every language, one per input row. */
+extern const exec_vtab exec_catalog_vtab;
+/* The Catalog operator's index and constraint operations (exec_schema.c), state in a slab of exec_schema_bytes():
+ * one call per input row until it returns other than CN_WAIT, then exec_schema_reset. */
+struct exec_schema;
+size_t exec_schema_bytes(void);
+cn_status exec_schema_step(struct exec_ctx *ctx, struct exec_schema *st, uint16_t op, const val_ref *args,
+                           uint32_t n_args);
+void exec_schema_reset(struct exec_schema *st);
+cn_status exec_quad_eval(struct exec_ctx *ctx, plan_ref quad, const struct exec_batch *batch, uint32_t row,
+                         val_ref vals[4], uint8_t *buf, bool *fits);
+void exec_quad_release(struct exec_ctx *ctx, val_ref vals[4]);
+extern const exec_vtab exec_aggregate_vtab;
+/* An aggregate's value over no row: the plan's plan_empty_result, else the function's own empty value. */
+cn_status exec_agg_empty(uint8_t empty_result, const struct exec_agg_vtab *vtab, val_ref *out);
+/* The content of a string, bytes or list value, inline or large, into dst; CN_ERR_INTERNAL past cap. */
+/* The AggFanout STATE bound: a combining Sort's payload holds it with a 3-byte head and a 12-byte side reference. */
+enum : uint32_t { EXEC_FANOUT_STATE_MAX = 4080 };
+/* Sets a cell through a temp large value of ours when a bytes body passes the inline bound. */
+cn_status exec_cell_put(struct exec_ctx *ctx, struct exec_batch *out, uint32_t col, const val_ref *value);
+cn_status exec_value_bytes(struct exec_ctx *ctx, const val_ref *value, uint8_t *dst, uint32_t cap, uint32_t *len);
+/* AggFanout, and the merge of two fanout STATE values of the plan_aggregate agg (a Sort's combine). */
+extern const exec_vtab exec_fanout_vtab;
+cn_status exec_agg_layout(struct exec_ctx *ctx, plan_ref agg, plan_ref *items, uint32_t *n_items);
+cn_status exec_agg_merge(struct exec_ctx *ctx, plan_ref items, uint32_t n_items, uint8_t *acc, const uint8_t *next);
+
+/* The built-in operator kinds' vtables, nullptr for a kind this version does not run. */
+const exec_vtab *exec_op_vtab(uint16_t kind);
+
+/* Ops and stages of one statement; the stage plan is a chain of at most this many. */
+enum : uint32_t { EXEC_CHAIN_MAX = EXEC_STAGE_OPS_MAX, EXEC_STAGES_MAX = 32 };
+struct exec_chain {
+    plan_ref node[EXEC_CHAIN_MAX]; /* upstream first */
+    uint8_t stage[EXEC_CHAIN_MAX];
+    uint8_t whole[EXEC_STAGES_MAX]; /* the stage's input spool is complete before it starts */
+    uint8_t eager[EXEC_STAGES_MAX]; /* and an Eager cut it: index postings are flushed first */
+    uint32_t n_ops;
+    uint32_t n_stages;
+};
+cn_status exec_chain_plan(struct plan_arena *arena, plan_ref root, uint32_t grant_slabs, struct exec_chain *out);
+
+/* The builtin library (exec_fn_*.c, exec_agg_*.c): each file's registry rows, numbered after exec_func.c's own in
+ * this order. */
+const struct func_entry *exec_fn_core_rows(uint32_t *n);
+const struct func_entry *exec_fn_time_rows(uint32_t *n);
+const struct func_entry *exec_fn_graphql_rows(uint32_t *n);
+const struct func_entry *exec_fn_sparql_rows(uint32_t *n);
+const struct func_entry *exec_fn_gremlin_rows(uint32_t *n);
+const struct func_entry *exec_fn_element_rows(uint32_t *n);
+const struct func_entry *exec_agg_core_rows(uint32_t *n);
+
+/* Temporal and duration values for the evaluator: a property of one (CN_ERR_NOT_FOUND, no error set, for a name it
+ * lacks), temporal + duration in either order, temporal - duration, duration +- duration, duration * number in either
+ * order and duration / number. */
+cn_status fn_temporal_field(struct exec_ctx *ctx, const val_ref *value, cn_slice name, val_ref *out);
+cn_status fn_temporal_add(struct exec_ctx *ctx, const val_ref *left, const val_ref *right, val_ref *out);
+cn_status fn_temporal_sub(struct exec_ctx *ctx, const val_ref *left, const val_ref *right, val_ref *out);
+cn_status fn_duration_mul(struct exec_ctx *ctx, const val_ref *left, const val_ref *right, val_ref *out);
+cn_status fn_duration_div(struct exec_ctx *ctx, const val_ref *left, const val_ref *right, val_ref *out);
+
+/* The worker's rand() position, so a replayed evaluation draws the same values again. */
+uint64_t fn_rand_save(void);
+void fn_rand_restore(uint64_t state);
+uint64_t fn_rand_u64(const struct exec_ctx *ctx); /* the next draw of that sequence */
+cn_status fn_type_error(struct exec_ctx *ctx);    /* CN_ERR_TYPE, EXEC_DETAIL_ARG_TYPE */
+cn_status fn_value_error(struct exec_ctx *ctx);   /* CN_ERR_ARGUMENT, EXEC_DETAIL_ARG_VALUE */
+bool fn_is_null(const val_ref *value);            /* null or unbound */
+uint8_t fn_tag(const val_ref *value);             /* a large value's inner tag */
+bool fn_number(const val_ref *value, double *out);
+bool fn_number_of(const val_ref *value, double *out); /* a decimal through its text */
+
+/* The value encoding of a decimal or integer result, in a fixed buffer; fn_enc_write fails with CN_ERR_UNSUPPORTED past
+ * it, and fn_dec_status names that limit in the statement's error. */
+struct fn_enc_sink {
+    struct val_sink base;
+    uint32_t len;
+    uint8_t bytes[FMT_INLINE_VALUE_MAX + 16];
+};
+cn_status fn_enc_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n);
+cn_status fn_dec_status(struct exec_ctx *ctx, cn_status status);
+uint32_t fn_int128_text(uint64_t lo, int64_t hi, char *text); /* 41 bytes of text */
+/* An RDF literal of datatype type (an IRI value, interned in graph 0 when missing; CN_WAIT passes on), lang "" for
+ * none. */
+cn_status fn_literal_out(struct exec_ctx *ctx, const val_ref *type, const uint8_t *lex, uint64_t n, const uint8_t *lang,
+                         uint64_t lang_n, val_ref *out);
+cn_status fn_xsd_out(struct exec_ctx *ctx, const char *local, const uint8_t *lex, uint64_t n, val_ref *out);
+
+/* The element walks: name-sorted (name, key | value | property item) pairs, by mode. */
+enum fn_entry : uint8_t { FN_ENTRY_KEY, FN_ENTRY_VALUE, FN_ENTRY_ITEM };
+cn_status fn_element_name(struct exec_ctx *ctx, uint8_t kind, uint64_t id, val_ref *out);
+cn_status fn_element_labels(struct exec_ctx *ctx, const val_ref *element, cn_status (*label)(void *arg, uint64_t label),
+                            void *arg);
+cn_status fn_element_entries(struct exec_ctx *ctx, const val_ref *element, uint8_t mode, uint32_t *n, val_ref **pairs);
+cn_status fn_item_value(struct exec_ctx *ctx, const val_ref *item, val_ref *out);
+cn_status fn_element_props(struct exec_ctx *ctx, const val_ref *element, bool values, val_ref *out);
+bool fn_number_of(const val_ref *value, double *out); /* a decimal through its text */
+
+/* The value encoding of a decimal or integer result, in a fixed buffer; fn_enc_write fails with CN_ERR_UNSUPPORTED past
+ * it, and fn_dec_status names that limit in the statement's error. */
+struct fn_enc_sink {
+    struct val_sink base;
+    uint32_t len;
+    uint8_t bytes[FMT_INLINE_VALUE_MAX + 16];
+};
+cn_status fn_enc_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n);
+cn_status fn_dec_status(struct exec_ctx *ctx, cn_status status);
+
+/* A string, list, map or path result: content appended in order (list items, map keys then values, in key order; a
+ * path's step count, then its body), inline when it fits and otherwise a temp large value the statement counts once,
+ * which end hands to the caller. */
+struct fn_out {
+    struct exec_ctx *ctx;
+    uint64_t count;
+    uint32_t len;
+    uint8_t tag;
+    bool large;
+    uint8_t pad[2];
+    struct val_builder builder;
+    struct lob_writer lob; /* a large path */
+    uint8_t buf[FMT_INLINE_VALUE_MAX];
+};
+void fn_out_init(struct fn_out *out, struct exec_ctx *ctx, uint8_t tag);
+cn_status fn_out_add(struct fn_out *out, const uint8_t *bytes, uint64_t n);
+cn_status fn_out_item(struct fn_out *out, const val_ref *value);
+cn_status fn_out_key(struct fn_out *out, const uint8_t *key, uint64_t n);
+cn_status fn_out_end(struct fn_out *out, val_ref *result); /* closes out */
+/* fn_out_end for an out in an aggregate state: an inline result lives in out until it is used again. */
+cn_status fn_out_keep(struct fn_out *out, val_ref *result);
+void fn_out_close(struct fn_out *out);
+cn_status fn_string(struct exec_ctx *ctx, const uint8_t *bytes, uint64_t n, val_ref *out);
+
+/* The items of a list, set or map, inline or large; a map's key comes as a string. */
+struct fn_iter {
+    struct exec_ctx *ctx;
+    struct val_items *items; /* large values only, in slab */
+    mem_slab slab;
+    base_cursor cur;
+    uint64_t count;
+    uint8_t tag;
+};
+cn_status fn_iter_open(struct fn_iter *iter, struct exec_ctx *ctx, const val_ref *value); /* CN_ERR_TYPE */
+cn_status fn_iter_next(struct fn_iter *iter, val_ref *key, val_ref *value);               /* CN_EOF */
+void fn_iter_close(struct fn_iter *iter);
+
+/* A string, bytes or IRI value's content by byte offset, inline or large, and its code points in order. */
+struct fn_text {
+    struct exec_ctx *ctx;
+    const uint8_t *bytes;
+    uint64_t len;
+    lob_loc loc;
+    uint64_t head; /* a large value's offset of the first byte */
+    bool large;
+};
+cn_status fn_text_open(struct fn_text *text, struct exec_ctx *ctx, const val_ref *value); /* CN_ERR_TYPE */
+cn_status fn_text_at(const struct fn_text *text, uint64_t off, uint8_t *dst, uint32_t n);
+cn_status fn_text_copy(struct fn_out *out, const struct fn_text *text, uint64_t from, uint64_t upto);
+cn_status fn_text_piece(struct exec_ctx *ctx, const struct fn_text *text, uint64_t from, uint64_t upto, val_ref *out);
+bool fn_parse_integer(cn_slice text, int64_t *out);
+bool fn_parse_float(cn_slice text, double *out);
+/* Whether needle occurs in hay at off; the first offset at or after from where it occurs, or UINT64_MAX. */
+cn_status fn_text_equal_at(const struct fn_text *hay, uint64_t off, const struct fn_text *needle, bool *equal);
+cn_status fn_text_find(const struct fn_text *hay, const struct fn_text *needle, uint64_t from, uint64_t *pos);
+/* A text's code points; the byte offset of code point n, or the end. */
+cn_status fn_cp_count(const struct fn_text *text, uint64_t *count);
+cn_status fn_cp_offset(const struct fn_text *text, uint64_t n, uint64_t *off);
+struct fn_cps {
+    const struct fn_text *text;
+    uint64_t pos;
+    uint64_t win_at;
+    uint32_t win_len;
+    uint8_t window[256];
+};
+void fn_cps_open(struct fn_cps *cps, const struct fn_text *text, uint64_t pos);
+cn_status fn_cps_next(struct fn_cps *cps, uint32_t *code_point, uint32_t *len); /* CN_EOF */
+
+/* A string's text, or an RDF literal's lexical form. */
+cn_status fn_lexical_text(struct exec_ctx *ctx, const val_ref *value, struct fn_text *lex);
+/* text in upper or lower case into out, or only counted in bytes when out is null. */
+cn_status fn_case_copy(struct fn_out *out, const struct fn_text *text, bool upper, uint64_t *bytes);
+
+/* MD5, SHA-1, SHA-256, SHA-384 and SHA-512 over bytes fed in pieces; end writes the digest and returns its length. */
+enum : uint8_t { FN_MD5, FN_SHA1, FN_SHA256, FN_SHA384, FN_SHA512 };
+struct fn_hash {
+    uint64_t total;
+    uint32_t h32[8];
+    uint64_t h64[8];
+    uint8_t pending[128];
+    uint32_t used;
+    uint8_t kind;
+    uint8_t pad[3];
+};
+void fn_hash_init(struct fn_hash *hash, uint8_t kind);
+void fn_hash_add(struct fn_hash *hash, const uint8_t *bytes, uint64_t n);
+uint32_t fn_hash_end(struct fn_hash *hash, uint8_t *digest);
+
+#endif

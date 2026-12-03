@@ -1,0 +1,1151 @@
+#include "exec_internal.h"
+#include "pc.h"
+#include "sort.h"
+
+/* Aggregate over input ordered on the group key: one state per aggregate, emitted when the key changes and at the end.
+ * The previous row's key values and the arguments of DISTINCT aggregates sit in a one-row batch, so a group change
+ * and a repeated distinct argument are both a comparison with the row before. */
+
+enum : uint32_t { CHUNK = 512 };
+enum : uint8_t { AT_KEYS, AT_STEP, AT_REMEMBER };
+enum : uint8_t { FIN_LAST, FIN_DONE };
+
+/* One aggregate's run-time record, an arena object. */
+struct agg_item {
+    const struct exec_agg_vtab *vt;
+    plan_ref args; /* compiled argument expressions */
+    struct exec_expr filter;
+    uint32_t n_args;
+    uint32_t state_off; /* bytes into the state slab, or chunks into the paged states */
+    uint32_t prev_col;  /* the first column of its arguments in the previous row, for DISTINCT */
+    uint32_t fixed_off; /* bytes into a fanout row's STATE; UINT32_MAX for a collecting item */
+    uint32_t n_order;
+    plan_ref order; /* compiled order_by expressions */
+    plan_ref order_specs;
+    uint8_t distinct;
+    uint8_t has_filter;
+    uint8_t empty_result;
+};
+
+struct agg_priv {
+    mem_slab states;       /* the states, while they fit one slab */
+    mem_slab prev;         /* the previous row: key values, then distinct arguments */
+    mem_slab args;         /* argument values of aggregates of more than one argument */
+    struct pc_array paged; /* states past one slab, CHUNK bytes per element */
+    uint8_t image[TMP_SAVED_BYTES];
+    plan_ref keys;
+    plan_ref items;
+    uint64_t rows;
+    uint32_t n_keys, n_items, n_prev, states_bytes, pos, item;
+    uint32_t cache_off; /* the cache's offset in the states slab, when cached */
+    uint8_t mode, at, same, is_paged, paged_open, parked, has_image, args_slab, opened, live, fanout, cached;
+};
+static_assert(sizeof(struct agg_priv) <= sizeof(((exec_op *)nullptr)->priv));
+
+static struct agg_priv *priv_of(exec_op *oper)
+{
+    return (struct agg_priv *)(void *)oper->priv;
+}
+
+/* Each plan object a row reads, copied once into the states slab past the states: a row then pins no arena page. Items
+ * with more arguments than it holds read the rest from the arena. */
+enum : uint32_t { AGG_ARGS_CACHED = 2 };
+struct agg_cached {
+    struct agg_item item;
+    struct exec_expr arg[AGG_ARGS_CACHED];
+    uint32_t arg_col[AGG_ARGS_CACHED];
+};
+
+static const struct exec_expr *cached_keys(const struct agg_priv *agg)
+{
+    return (const struct exec_expr *)(const void *)((const uint8_t *)agg->states.ptr + agg->cache_off);
+}
+
+static const struct agg_cached *cached_item(const struct agg_priv *agg, uint32_t idx)
+{
+    return (const struct agg_cached *)(const void *)(cached_keys(agg) + agg->n_keys) + idx;
+}
+
+static cn_status item_get(struct exec_ctx *ctx, const struct agg_priv *agg, uint32_t idx, struct agg_item *out)
+{
+    if (agg->cached) {
+        *out = cached_item(agg, idx)->item;
+        return CN_OK;
+    }
+    plan_ref ref = 0;
+    CN_TRY(plan_list_get(ctx->arena, agg->items, idx, &ref));
+    return exec_object_get(ctx, ref, out, sizeof *out);
+}
+
+/* Key i of row, from its cached program when there is one. */
+static cn_status key_eval(struct exec_ctx *ctx, const struct agg_priv *agg, uint32_t i, const struct exec_batch *batch,
+                          uint32_t row, val_ref *out)
+{
+    if (!agg->cached) return exec_exprs_eval(ctx, agg->keys, i, batch, row, out);
+    struct exec_expr program = cached_keys(agg)[i];
+    return exec_expr_eval(&program, batch, row, out);
+}
+
+/* Fills the cache when the states leave room for it in their slab; the paged states keep the arena reads. */
+static cn_status cache_build(struct exec_ctx *ctx, struct agg_priv *agg)
+{
+    agg->cached = 0;
+    agg->cache_off = (agg->states_bytes + 7u) & ~7u;
+    const uint64_t need = agg->cache_off + (uint64_t)agg->n_keys * sizeof(struct exec_expr) +
+                          (uint64_t)agg->n_items * sizeof(struct agg_cached);
+    if (agg->is_paged || need > MEM_SLAB_BYTES) return CN_OK;
+    struct exec_expr *keys = (struct exec_expr *)(void *)((uint8_t *)agg->states.ptr + agg->cache_off);
+    for (uint32_t i = 0; i < agg->n_keys; i++) {
+        plan_ref ref = 0;
+        CN_TRY(plan_list_get(ctx->arena, agg->keys, i, &ref));
+        CN_TRY(exec_object_get(ctx, ref, &keys[i], sizeof keys[i]));
+    }
+    struct agg_cached *items = (struct agg_cached *)(void *)(keys + agg->n_keys);
+    for (uint32_t i = 0; i < agg->n_items; i++) {
+        CN_TRY(item_get(ctx, agg, i, &items[i].item));
+        for (uint32_t a = 0; a < items[i].item.n_args && a < AGG_ARGS_CACHED; a++) {
+            plan_ref ref = 0;
+            CN_TRY(plan_list_get(ctx->arena, items[i].item.args, a, &ref));
+            CN_TRY(exec_object_get(ctx, ref, &items[i].arg[a], sizeof items[i].arg[a]));
+            CN_TRY(exec_expr_column(&items[i].arg[a], &items[i].arg_col[a]));
+        }
+    }
+    agg->cached = 1;
+    return CN_OK;
+}
+
+static cn_status state_load(struct agg_priv *agg, const struct agg_item *item, uint8_t **state)
+{
+    if (!agg->is_paged) {
+        *state = (uint8_t *)agg->states.ptr + item->state_off;
+        return CN_OK;
+    }
+    uint8_t *buf = agg->states.ptr;
+    for (uint32_t i = 0; i * CHUNK < item->vt->state_bytes; i++)
+        CN_TRY(pc_array_get(&agg->paged, (uint64_t)item->state_off + i, buf + (size_t)i * CHUNK));
+    *state = buf;
+    return CN_OK;
+}
+
+static cn_status state_store(struct agg_priv *agg, const struct agg_item *item, const uint8_t *buf)
+{
+    if (!agg->is_paged) return CN_OK;
+    for (uint32_t i = 0; i * CHUNK < item->vt->state_bytes; i++)
+        CN_TRY(pc_array_set(&agg->paged, (uint64_t)item->state_off + i, buf + (size_t)i * CHUNK));
+    return CN_OK;
+}
+
+static cn_status states_init(exec_op *oper)
+{
+    struct agg_priv *agg = priv_of(oper);
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    for (uint32_t i = 0; i < agg->n_items; i++) {
+        struct agg_item item;
+        uint8_t *state = nullptr;
+        CN_TRY(item_get(ctx, agg, i, &item));
+        CN_TRY(state_load(agg, &item, &state));
+        item.vt->init(state);
+        CN_TRY(state_store(agg, &item, state));
+        agg->live = 1;
+    }
+    return CN_OK;
+}
+
+/* Releases what the states of items [from, end) own; a state that cannot be read keeps it until the statement ends. */
+static void states_close(exec_op *oper, uint32_t from, uint32_t end)
+{
+    struct agg_priv *agg = priv_of(oper);
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    for (uint32_t i = from; i < end; i++) {
+        struct agg_item item;
+        uint8_t *state = nullptr;
+        if (item_get(ctx, agg, i, &item) != CN_OK || item.vt->close == nullptr) continue;
+        if (state_load(agg, &item, &state) == CN_OK) item.vt->close(ctx, state);
+    }
+    if (from == 0) agg->live = 0;
+}
+
+cn_status exec_agg_empty(uint8_t empty_result, const struct exec_agg_vtab *vtab, val_ref *out)
+{
+    static const uint8_t tags[] = {[PLAN_EMPTY_NULL] = FMT_TAG_NULL,        [PLAN_EMPTY_INT_ZERO] = FMT_TAG_INTEGER,
+                                   [PLAN_EMPTY_FLOAT_ZERO] = FMT_TAG_FLOAT, [PLAN_EMPTY_STRING] = FMT_TAG_STRING,
+                                   [PLAN_EMPTY_LIST] = FMT_TAG_LIST,        [PLAN_EMPTY_UNBOUND] = FMT_TAG_UNBOUND};
+    *out = (val_ref){.tag = FMT_TAG_NULL};
+    if (empty_result == PLAN_EMPTY_FUNCTION) return vtab->empty != nullptr ? vtab->empty(out) : CN_OK;
+    if (empty_result >= sizeof tags) return CN_ERR_INTERNAL;
+    out->tag = tags[empty_result]; /* a zero body is 0, 0.0 and ""; a list's is its item count and byte length */
+    static const uint8_t no_items[2] = {0, 0};
+    if (empty_result == PLAN_EMPTY_LIST) out->u.s = (cn_slice){no_items, sizeof no_items};
+    return CN_OK;
+}
+
+/* One plan_agg_item compiled. A fixed item (no DISTINCT, no ORDER BY, a merge) keeps fixed_off for its slice of a
+ * fanout row's STATE, which *fixed_len grows by; every other item is collecting. */
+static cn_status item_compile(struct exec_ctx *ctx, plan_ref spec_ref, struct agg_item *item, uint32_t *fixed_len)
+{
+    struct plan_agg_item spec;
+    *item = (struct agg_item){0};
+    CN_TRY(exec_object_get(ctx, spec_ref, &spec, sizeof spec));
+    const struct func_entry *entry = exec_func_get(ctx->funcs, spec.func);
+    if (entry == nullptr || entry->impl == nullptr ||
+        (entry->kind != FUNC_AGGREGATE && entry->kind != FUNC_AGGREGATE_COLLECTING))
+        return base_error_set(ctx->run.error, CN_ERR_INTERNAL, 0, "aggregate is not a registered aggregate");
+    item->vt = entry->impl;
+    if (item->vt->state_bytes > SORT_COMBINE_MAX) return CN_ERR_INTERNAL;
+    CN_TRY(exec_exprs_open(ctx, spec.args, &item->args, &item->n_args));
+    if (spec.filter != 0) {
+        CN_TRY(exec_expr_open(&item->filter, ctx, spec.filter));
+        item->has_filter = 1;
+    }
+    plan_ref exprs = 0;
+    uint64_t n_order = 0;
+    CN_TRY(plan_list_count(ctx->arena, spec.order_by, &n_order));
+    for (uint64_t i = 0; i < n_order; i++) {
+        plan_ref ref = 0;
+        struct plan_sort_key key;
+        CN_TRY(plan_list_get(ctx->arena, spec.order_by, i, &ref));
+        CN_TRY(exec_object_get(ctx, ref, &key, sizeof key));
+        CN_TRY(plan_list_append(ctx->arena, &exprs, key.expr));
+    }
+    CN_TRY(exec_exprs_open(ctx, exprs, &item->order, &item->n_order));
+    item->order_specs = spec.order_by;
+    item->distinct = spec.distinct;
+    item->empty_result = spec.empty_result;
+    item->fixed_off = UINT32_MAX;
+    /* an item past the combining bound is collected instead, which needs no merge */
+    if (!spec.distinct && n_order == 0 && item->vt->merge != nullptr &&
+        item->vt->state_bytes <= EXEC_FANOUT_STATE_MAX - *fixed_len) {
+        item->fixed_off = *fixed_len;
+        *fixed_len += item->vt->state_bytes;
+    }
+    return CN_OK;
+}
+
+static cn_status object_new(struct exec_ctx *ctx, const void *bytes, uint32_t n, plan_ref *list)
+{
+    plan_ref object = 0;
+    void *pinned = nullptr;
+    CN_TRY(plan_arena_alloc(ctx->arena, n, &object));
+    CN_TRY(plan_arena_pin(ctx->arena, object, &pinned));
+    memcpy(pinned, bytes, n);
+    plan_arena_unpin(ctx->arena, object);
+    return plan_list_append(ctx->arena, list, object);
+}
+
+/* The group keys of a fanout row: its first k columns. */
+static cn_status column_keys(struct exec_ctx *ctx, plan_ref node, uint32_t n_keys, plan_ref *keys)
+{
+    plan_ref exprs = 0;
+    uint64_t cached[2];
+    /* the node's second 8-byte word names this list, its first the node's items */
+    CN_TRY(exec_compiled_get(ctx, node + 8, cached));
+    if (cached[0] != 0) {
+        *keys = cached[0];
+        return CN_OK;
+    }
+    for (uint32_t i = 0; i < n_keys; i++) {
+        struct plan_expr col = {.kind = PLAN_EXPR_COLUMN, .arg = i};
+        CN_TRY(object_new(ctx, &col, sizeof col, &exprs));
+    }
+    uint32_t n = 0;
+    CN_TRY(exec_exprs_open(ctx, exprs, keys, &n));
+    return exec_compiled_put(ctx, node + 8, *keys, n);
+}
+
+/* Whether node's child is a combining Sort, whose rows have the AggFanout layout. */
+static cn_status reads_fanout(struct exec_ctx *ctx, const struct plan_node *node, bool *fanout)
+{
+    plan_ref child = 0;
+    struct plan_node below;
+    *fanout = false;
+    if (node->child_count == 0) return CN_OK;
+    CN_TRY(plan_list_get(ctx->arena, node->children, 0, &child));
+    CN_TRY(exec_node_get(ctx, child, &below));
+    *fanout = (below.op == PLAN_OP_SORT || below.op == PLAN_OP_TOP_K) && (below.flags & PLAN_NODE_SORT_COMBINE) != 0;
+    return CN_OK;
+}
+
+static cn_status agg_open(exec_op *oper, struct exec_ctx *ctx)
+{
+    struct agg_priv *agg = priv_of(oper);
+    struct plan_node node;
+    struct plan_aggregate params;
+    struct plan_sem sem;
+    CN_TRY(exec_node_get(ctx, oper->node, &node));
+    CN_TRY(exec_object_get(ctx, node.params, &params, sizeof params));
+    CN_TRY(plan_sem_get(ctx->arena, &sem));
+    agg->mode = exec_group_mode(sem.cmp_mode != 0 ? sem.cmp_mode : VAL_CMP_CYPHER);
+    bool fanout = false;
+    CN_TRY(reads_fanout(ctx, &node, &fanout));
+    agg->fanout = fanout;
+    CN_TRY(exec_exprs_open(ctx, params.keys, &agg->keys, &agg->n_keys));
+    if (fanout) CN_TRY(column_keys(ctx, oper->node, agg->n_keys, &agg->keys));
+    uint64_t n_items = 0;
+    CN_TRY(plan_list_count(ctx->arena, params.functions, &n_items));
+    if (n_items > UINT32_MAX) return CN_ERR_INTERNAL;
+    agg->n_items = (uint32_t)n_items;
+    agg->n_prev = agg->n_keys + (fanout ? 2 : 0); /* fanout: then the row's ordinal and value */
+    uint32_t chunks = 0;
+    uint32_t fixed_len = 0;
+    bool any_args = fanout;
+    uint64_t cached[2];
+    CN_TRY(exec_compiled_get(ctx, oper->node, cached));
+    if (cached[0] != 0) agg->items = cached[0];
+    for (uint32_t i = 0; i < agg->n_items; i++) {
+        plan_ref ref = 0;
+        struct agg_item item;
+        if (cached[0] != 0) {
+            CN_TRY(plan_list_get(ctx->arena, agg->items, i, &ref));
+            CN_TRY(exec_object_get(ctx, ref, &item, sizeof item));
+        } else {
+            CN_TRY(plan_list_get(ctx->arena, params.functions, i, &ref));
+            CN_TRY(item_compile(ctx, ref, &item, &fixed_len));
+        }
+        if (item.distinct && !fanout) {
+            item.prev_col = agg->n_prev;
+            agg->n_prev += item.n_args;
+        }
+        any_args = any_args || item.n_args > 0;
+        item.state_off = agg->states_bytes;
+        agg->states_bytes += (item.vt->state_bytes + 7u) & ~7u;
+        chunks += (item.vt->state_bytes + CHUNK - 1) / CHUNK;
+        if (cached[0] == 0) CN_TRY(object_new(ctx, &item, sizeof item, &agg->items));
+    }
+    if (cached[0] == 0) CN_TRY(exec_compiled_put(ctx, oper->node, agg->items, agg->n_items));
+    if (agg->states_bytes > MEM_SLAB_BYTES) {
+        /* Too many states for one slab: each moves through a chunked paged array, one at a time. */
+        CN_TRY(pc_array_open(&agg->paged, &ctx->run, CHUNK, chunks));
+        agg->paged_open = 1;
+        agg->is_paged = 1;
+        uint32_t next = 0;
+        for (uint32_t i = 0; i < agg->n_items; i++) {
+            plan_ref ref = 0;
+            struct agg_item *pinned = nullptr;
+            CN_TRY(plan_list_get(ctx->arena, agg->items, i, &ref));
+            CN_TRY(plan_arena_pin(ctx->arena, ref, (void **)&pinned));
+            pinned->state_off = next;
+            next += (pinned->vt->state_bytes + CHUNK - 1) / CHUNK;
+            plan_arena_unpin(ctx->arena, ref);
+        }
+    }
+    CN_TRY(exec_op_slab(oper, &agg->states)); /* paged: the one state being worked on */
+    agg->opened = 1;
+    if (agg->n_prev > 0) {
+        CN_TRY(exec_op_slab(oper, &agg->prev));
+        struct exec_col_def defs[EXEC_COLS_MAX];
+        if (agg->n_prev > EXEC_SCHEMA_COLS_MAX)
+            return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0, "more than 65,535 columns in one row");
+        for (uint32_t i = 0; i < agg->n_prev && i < EXEC_COLS_MAX; i++)
+            defs[i] = (struct exec_col_def){EXEC_COL_CELL, 0, (uint16_t)i};
+        CN_TRY(exec_batch_init(agg->prev.ptr, defs, agg->n_prev, 0, 0));
+    }
+    if (any_args) {
+        CN_TRY(exec_op_slab(oper, &agg->args));
+        agg->args_slab = 1;
+    }
+    CN_TRY(cache_build(ctx, agg));
+    return states_init(oper);
+}
+
+/* Whether the row's key values equal the previous row's, in the key order of the plan's mode. */
+static cn_status same_group(exec_op *oper, const struct exec_batch *batch, uint32_t row, bool *same)
+{
+    struct agg_priv *agg = priv_of(oper);
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    *same = true;
+    for (uint32_t i = 0; i < agg->n_keys && *same; i++) {
+        val_ref cur;
+        val_ref old;
+        int8_t ord = 0;
+        uint8_t rel = 0;
+        uint8_t buf[FMT_INLINE_VALUE_MAX];
+        CN_TRY(key_eval(ctx, agg, i, batch, row, &cur));
+        CN_TRY(exec_cell_read(ctx, agg->prev.ptr, i, 0, buf, &old));
+        exec_mode_value(agg->mode, &cur);
+        exec_mode_value(agg->mode, &old);
+        CN_TRY(val_compare(&cur, &old, agg->mode, ctx->vals, &ord, &rel));
+        *same = ord == 0;
+    }
+    return CN_OK;
+}
+
+/* A counted temp large value a function handed over goes once its cell holds its own reference. */
+static void handed_drop(struct exec_ctx *ctx, const val_ref *value)
+{
+    if (value->tag == FMT_TAG_LOB_REF && exec_lob_is_temp(&ctx->run, value))
+        exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)value->u.raw);
+}
+
+/* The group's row: its key values from the previous row, then each aggregate's result, or its empty value. */
+static cn_status group_row(exec_op *oper, bool empty)
+{
+    struct agg_priv *agg = priv_of(oper);
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    struct exec_batch *out = exec_out(oper);
+    CN_TRY(exec_row_begin_or_emit(oper, out));
+    cn_status status = CN_OK;
+    for (uint32_t i = 0; i < agg->n_keys && status == CN_OK; i++) {
+        val_ref value;
+        uint8_t buf[FMT_INLINE_VALUE_MAX];
+        status = exec_cell_read(ctx, agg->prev.ptr, i, 0, buf, &value);
+        if (status == CN_OK) status = exec_batch_cell_set(ctx, out, i, &value);
+    }
+    for (uint32_t i = 0; i < agg->n_items && status == CN_OK; i++) {
+        struct agg_item item;
+        uint8_t *state = nullptr;
+        val_ref value = {.tag = FMT_TAG_NULL};
+        status = item_get(ctx, agg, i, &item);
+        if (status == CN_OK && empty) status = exec_agg_empty(item.empty_result, item.vt, &value);
+        if (status == CN_OK && !empty) status = state_load(agg, &item, &state);
+        if (status == CN_OK && !empty) status = item.vt->finalize(ctx, state, &value);
+        if (status != CN_OK) break;
+        status = exec_batch_cell_set(ctx, out, agg->n_keys + i, &value);
+        handed_drop(ctx, &value);
+    }
+    if (status != CN_OK) return exec_row_fail(oper, out, status);
+    return exec_row_end_or_emit(oper, out);
+}
+
+/* The arguments of an aggregate, copied out of the expression scratch into area (val_refs, then their bytes) so each
+ * outlives the next evaluation; one that does not fit goes to a temp large value of ours. */
+static cn_status args_copy(struct exec_ctx *ctx, const struct agg_item *item, const struct agg_cached *cached,
+                           const struct exec_batch *batch, uint32_t row, uint8_t *area, uint32_t area_bytes)
+{
+    if (item->n_args == 0) return CN_OK;
+    val_ref *values = (val_ref *)(void *)area;
+    if ((uint64_t)item->n_args * sizeof *values > area_bytes / 2)
+        return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0, "aggregate with too many arguments");
+    uint8_t *bytes = area + area_bytes / 2;
+    uint32_t room = area_bytes - area_bytes / 2;
+    uint32_t used = 0;
+    for (uint32_t i = 0; i < item->n_args; i++) {
+        if (cached != nullptr && i < AGG_ARGS_CACHED) {
+            const uint32_t col = cached->arg_col[i];
+            if (batch != nullptr && col < exec_batch_direct(batch) && room - used >= FMT_INLINE_VALUE_MAX) {
+                CN_TRY(exec_cell_read(ctx, batch, col, row, bytes + used, &values[i]));
+            } else {
+                struct exec_expr program = cached->arg[i];
+                CN_TRY(exec_expr_eval(&program, batch, row, &values[i]));
+            }
+        } else {
+            CN_TRY(exec_exprs_eval(ctx, item->args, i, batch, row, &values[i]));
+        }
+        values[i].pad[0] = 0;
+        if (exec_tag_body(values[i].tag) != EXEC_BODY_BYTES) continue;
+        if (values[i].u.s.len > room - used) {
+            CN_TRY(exec_lob_spill(ctx, &values[i], &values[i]));
+            values[i].pad[0] = 1; /* ours to drop after the step */
+            continue;
+        }
+        // A cell read straight from the batch may already lie here.
+        if (values[i].u.s.ptr != bytes + used) memmove(bytes + used, values[i].u.s.ptr, values[i].u.s.len);
+        values[i].u.s.ptr = bytes + used;
+        used += (uint32_t)values[i].u.s.len;
+    }
+    return CN_OK;
+}
+
+static void args_release(struct exec_ctx *ctx, const val_ref *values, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++)
+        if (values[i].pad[0] == 1) handed_drop(ctx, &values[i]);
+}
+
+/* A DISTINCT aggregate's arguments equal the previous row's: input is ordered on them inside the group. */
+static cn_status repeated(exec_op *oper, const struct agg_item *item, const val_ref *values, bool *same)
+{
+    struct agg_priv *agg = priv_of(oper);
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    *same = true;
+    for (uint32_t i = 0; i < item->n_args && *same; i++) {
+        val_ref old;
+        int8_t ord = 0;
+        uint8_t rel = 0;
+        uint8_t buf[FMT_INLINE_VALUE_MAX];
+        CN_TRY(exec_cell_read(ctx, agg->prev.ptr, item->prev_col + i, 0, buf, &old));
+        val_ref now = values[i];
+        exec_mode_value(agg->mode, &now);
+        exec_mode_value(agg->mode, &old);
+        CN_TRY(val_compare(&now, &old, agg->mode, ctx->vals, &ord, &rel));
+        *same = ord == 0;
+    }
+    return CN_OK;
+}
+
+static cn_status step_item(exec_op *oper, const struct exec_batch *batch, uint32_t row)
+{
+    struct agg_priv *agg = priv_of(oper);
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    struct agg_item item;
+    CN_TRY(item_get(ctx, agg, agg->item, &item));
+    if (item.has_filter) {
+        int8_t tri = 0;
+        CN_TRY(exec_expr_test(&item.filter, batch, row, &tri));
+        if (tri != 1) return CN_OK;
+    }
+    const struct agg_cached *cached = agg->cached ? cached_item(agg, agg->item) : nullptr;
+    CN_TRY(args_copy(ctx, &item, cached, batch, row, agg->args.ptr, MEM_SLAB_BYTES));
+    const val_ref *values = agg->args.ptr;
+    bool skip = false;
+    cn_status status = item.distinct && agg->same && agg->rows > 0 ? repeated(oper, &item, values, &skip) : CN_OK;
+    uint8_t *state = nullptr;
+    if (status == CN_OK && !skip) status = state_load(agg, &item, &state);
+    if (status == CN_OK && !skip) status = item.vt->step(ctx, state, values, item.n_args);
+    if (status == CN_OK && !skip) status = state_store(agg, &item, state);
+    args_release(ctx, values, item.n_args);
+    return status;
+}
+
+cn_status exec_value_bytes(struct exec_ctx *ctx, const val_ref *value, uint8_t *dst, uint32_t cap, uint32_t *len)
+{
+    *len = 0;
+    if (value->tag != FMT_TAG_LOB_REF) {
+        if (exec_tag_body(value->tag) != EXEC_BODY_BYTES || value->u.s.len > cap) return CN_ERR_INTERNAL;
+        memcpy(dst, value->u.s.ptr, value->u.s.len);
+        *len = (uint32_t)value->u.s.len;
+        return CN_OK;
+    }
+    struct val_reader reader;
+    CN_TRY(val_reader_open(&reader, value, &ctx->run));
+    for (;;) {
+        uint32_t got = 0;
+        if (*len == cap) {
+            uint8_t extra = 0;
+            cn_status status = val_reader_read(&reader, &extra, 1, &got);
+            return status == CN_EOF ? CN_OK : status == CN_OK ? CN_ERR_INTERNAL : status;
+        }
+        cn_status status = val_reader_read(&reader, dst + *len, cap - *len, &got);
+        if (status == CN_EOF) return CN_OK;
+        CN_TRY(status);
+        *len += got;
+    }
+}
+
+/* A fanout row's arguments: none, its value, or the items of its value's list. */
+static cn_status fanout_args(exec_op *oper, const struct agg_item *item, const val_ref *value)
+{
+    struct agg_priv *agg = priv_of(oper);
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    val_ref *values = agg->args.ptr;
+    if (item->n_args <= 1) {
+        values[0] = *value;
+        values[0].pad[0] = 0;
+        return CN_OK;
+    }
+    uint8_t *bytes = (uint8_t *)agg->args.ptr + MEM_SLAB_BYTES / 2;
+    uint32_t len = 0;
+    struct fmt_value_head head;
+    if (value->tag != FMT_TAG_LIST && value->tag != FMT_TAG_LOB_REF) return CN_ERR_INTERNAL;
+    bytes[0] = FMT_TAG_LIST;
+    CN_TRY(exec_value_bytes(ctx, value, bytes + 1, MEM_SLAB_BYTES / 2 - 1, &len));
+    base_cursor cur = {bytes, bytes + 1 + len};
+    if (!fmt_value_head_decode(&cur, &head) || head.tag != FMT_TAG_LIST || head.count != item->n_args ||
+        head.byte_len != (uint64_t)(cur.end - cur.p))
+        return base_error_set(ctx->run.error, CN_ERR_CORRUPT_TEMP, 0, "fanout value");
+    for (uint32_t i = 0; i < item->n_args; i++) {
+        if (!val_decode(&cur, &values[i]))
+            return base_error_set(ctx->run.error, CN_ERR_CORRUPT_TEMP, 0, "fanout value");
+        values[i].pad[0] = 0;
+    }
+    return cur.p == cur.end ? CN_OK : base_error_set(ctx->run.error, CN_ERR_CORRUPT_TEMP, 0, "fanout value");
+}
+
+/* One fanout row: the fixed items' partial states merged, or one collecting item stepped once. */
+static cn_status step_fanout(exec_op *oper, const struct exec_batch *batch, uint32_t row)
+{
+    struct agg_priv *agg = priv_of(oper);
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    val_ref ordinal;
+    val_ref value;
+    uint8_t buf[2][FMT_INLINE_VALUE_MAX];
+    CN_TRY(exec_cell_read(ctx, batch, agg->n_keys + PLAN_FANOUT_ORDINAL, row, buf[0], &ordinal));
+    CN_TRY(exec_cell_read(ctx, batch, agg->n_keys + PLAN_FANOUT_VALUE, row, buf[1], &value));
+    if (ordinal.tag != FMT_TAG_INTEGER || ordinal.u.i < 0 || (uint64_t)ordinal.u.i > agg->n_items)
+        return CN_ERR_INTERNAL;
+    if ((uint64_t)ordinal.u.i == agg->n_items) {
+        val_ref packed;
+        uint8_t *bytes = (uint8_t *)agg->args.ptr + MEM_SLAB_BYTES / 2;
+        uint32_t len = 0;
+        CN_TRY(exec_cell_read(ctx, batch, agg->n_keys + PLAN_FANOUT_STATE, row, buf[0], &packed));
+        CN_TRY(exec_value_bytes(ctx, &packed, bytes, SORT_COMBINE_MAX, &len));
+        for (uint32_t i = 0; i < agg->n_items; i++) {
+            struct agg_item item;
+            uint8_t *state = nullptr;
+            CN_TRY(item_get(ctx, agg, i, &item));
+            if (item.fixed_off == UINT32_MAX) continue;
+            if (item.fixed_off > len || item.vt->state_bytes > len - item.fixed_off) return CN_ERR_INTERNAL;
+            memcpy(agg->args.ptr, bytes + item.fixed_off, item.vt->state_bytes); /* aligned for merge */
+            CN_TRY(state_load(agg, &item, &state));
+            CN_TRY(item.vt->merge(state, agg->args.ptr));
+            CN_TRY(state_store(agg, &item, state));
+        }
+        return CN_OK;
+    }
+    struct agg_item item;
+    CN_TRY(item_get(ctx, agg, (uint32_t)ordinal.u.i, &item));
+    if (item.distinct && agg->same && agg->rows > 0) {
+        val_ref old_ordinal;
+        val_ref old_value;
+        int8_t ord = 0;
+        uint8_t rel = 0;
+        uint8_t old_buf[FMT_INLINE_VALUE_MAX];
+        CN_TRY(exec_cell_read(ctx, agg->prev.ptr, agg->n_keys, 0, old_buf, &old_ordinal));
+        CN_TRY(exec_cell_read(ctx, agg->prev.ptr, agg->n_keys + 1, 0, old_buf, &old_value));
+        if (old_ordinal.u.i == ordinal.u.i) {
+            val_ref now = value;
+            exec_mode_value(agg->mode, &now);
+            exec_mode_value(agg->mode, &old_value);
+            CN_TRY(val_compare(&now, &old_value, agg->mode, ctx->vals, &ord, &rel));
+            if (ord == 0) return CN_OK;
+        }
+    }
+    CN_TRY(fanout_args(oper, &item, &value));
+    uint8_t *state = nullptr;
+    CN_TRY(state_load(agg, &item, &state));
+    CN_TRY(item.vt->step(ctx, state, agg->args.ptr, item.n_args));
+    return state_store(agg, &item, state);
+}
+
+/* The previous row becomes this one: its key values and every distinct aggregate's arguments. */
+static cn_status remember(exec_op *oper, const struct exec_batch *batch, uint32_t row)
+{
+    struct agg_priv *agg = priv_of(oper);
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    if (agg->n_prev == 0) return CN_OK;
+    struct exec_batch *prev = agg->prev.ptr;
+    exec_batch_unref(ctx->lobs, prev);
+    exec_batch_clear(prev);
+    CN_TRY(exec_batch_row_begin(prev));
+    cn_status status = CN_OK;
+    for (uint32_t i = 0; i < agg->n_keys && status == CN_OK; i++) {
+        val_ref value;
+        status = key_eval(ctx, agg, i, batch, row, &value);
+        if (status == CN_OK) status = exec_batch_cell_set(ctx, prev, i, &value);
+    }
+    for (uint32_t i = 0; agg->fanout && i < 2 && status == CN_OK; i++) {
+        val_ref value;
+        uint8_t buf[FMT_INLINE_VALUE_MAX];
+        status = exec_cell_read(ctx, batch, agg->n_keys + (i == 0 ? PLAN_FANOUT_ORDINAL : PLAN_FANOUT_VALUE), row, buf,
+                                &value);
+        if (status == CN_OK) status = exec_batch_cell_set(ctx, prev, agg->n_keys + i, &value);
+    }
+    for (uint32_t i = 0; !agg->fanout && i < agg->n_items && status == CN_OK; i++) {
+        struct agg_item item;
+        status = item_get(ctx, agg, i, &item);
+        for (uint32_t arg = 0; status == CN_OK && item.distinct && arg < item.n_args; arg++) {
+            val_ref value;
+            status = exec_exprs_eval(ctx, item.args, arg, batch, row, &value);
+            if (status == CN_OK) status = exec_batch_cell_set(ctx, prev, item.prev_col + arg, &value);
+        }
+    }
+    if (status != CN_OK) {
+        exec_batch_row_abort(ctx, prev);
+        return status;
+    }
+    /* One row of at most EXEC_ROW_BYTES_MAX always fits an empty batch. */
+    return exec_batch_row_end(ctx, prev) == CN_OK ? CN_OK : CN_ERR_INTERNAL;
+}
+
+static cn_status agg_push(exec_op *oper, struct exec_batch *batch)
+{
+    struct agg_priv *agg = priv_of(oper);
+    for (; agg->pos < exec_live_count(batch); agg->pos++) {
+        uint32_t row = exec_live_row(batch, agg->pos);
+        if (agg->at == AT_KEYS) {
+            bool same = true;
+            if (agg->rows > 0) CN_TRY(same_group(oper, batch, row, &same));
+            if (!same) {
+                CN_TRY(group_row(oper, false));
+                states_close(oper, 0, agg->n_items);
+                CN_TRY(states_init(oper));
+            }
+            agg->same = same;
+            agg->at = AT_STEP;
+            agg->item = 0;
+        }
+        if (agg->fanout && agg->at == AT_STEP) CN_TRY(step_fanout(oper, batch, row));
+        for (; !agg->fanout && agg->at == AT_STEP && agg->item < agg->n_items; agg->item++)
+            CN_TRY(step_item(oper, batch, row));
+        agg->at = AT_REMEMBER;
+        CN_TRY(remember(oper, batch, row));
+        agg->rows++;
+        agg->at = AT_KEYS;
+    }
+    agg->pos = 0;
+    return CN_OK;
+}
+
+/* The last group's row; with no input row, the empty-aggregate row when there is no group key. */
+static cn_status agg_finish(exec_op *oper)
+{
+    const struct agg_priv *agg = priv_of(oper);
+    if (oper->phase == FIN_DONE) return CN_EOF;
+    if (agg->rows > 0 || agg->n_keys == 0) CN_TRY(group_row(oper, agg->rows == 0));
+    states_close(oper, 0, agg->n_items);
+    oper->phase = FIN_DONE;
+    return CN_EOF;
+}
+
+static cn_status image_write(struct tmp_stream *image, const void *bytes, uint32_t n)
+{
+    return tmp_stream_append(image, (cn_slice){bytes, n});
+}
+
+static cn_status image_read(struct tmp_reader *reader, void *dst, uint32_t n)
+{
+    for (uint32_t done = 0; done < n;) {
+        uint32_t got = 0;
+        cn_status status = tmp_stream_read(reader, (uint8_t *)dst + done, n - done, &got);
+        if (status == CN_EOF) return CN_ERR_CORRUPT_TEMP;
+        CN_TRY(status);
+        done += got;
+    }
+    return CN_OK;
+}
+
+static void slab_drop(exec_op *oper, mem_slab *slab)
+{
+    if (slab->ptr == nullptr) return;
+    exec_op_slab_put(oper, *slab);
+    *slab = (mem_slab){0};
+}
+
+/* Each state to the image: through its own park when it has one, else its bytes; paged plain states stay paged. */
+static cn_status states_park(exec_op *oper, struct tmp_stream *image, uint32_t *done)
+{
+    struct agg_priv *agg = priv_of(oper);
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    for (*done = 0; *done < agg->n_items; (*done)++) {
+        struct agg_item item;
+        uint8_t *state = nullptr;
+        CN_TRY(item_get(ctx, agg, *done, &item));
+        if (item.vt->park == nullptr && agg->is_paged) continue;
+        CN_TRY(state_load(agg, &item, &state));
+        CN_TRY(item.vt->park != nullptr ? item.vt->park(ctx, state, image)
+                                        : image_write(image, state, item.vt->state_bytes));
+    }
+    return CN_OK;
+}
+
+static cn_status states_unpark(exec_op *oper, struct tmp_reader *reader, uint32_t *done)
+{
+    struct agg_priv *agg = priv_of(oper);
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    for (*done = 0; *done < agg->n_items; (*done)++) {
+        struct agg_item item;
+        uint8_t *state = nullptr;
+        CN_TRY(item_get(ctx, agg, *done, &item));
+        if (item.vt->unpark == nullptr && agg->is_paged) continue;
+        state = agg->is_paged ? agg->states.ptr : (uint8_t *)agg->states.ptr + item.state_off;
+        CN_TRY(item.vt->unpark != nullptr ? item.vt->unpark(ctx, state, reader)
+                                          : image_read(reader, state, item.vt->state_bytes));
+        CN_TRY(state_store(agg, &item, state));
+    }
+    return CN_OK;
+}
+
+/* Parked, the states and the previous row live in one forward stream; the row's references stay counted. A failed
+ * park or unpark loses the states: the statement fails, and only what no image holds is closed. */
+static cn_status agg_park(exec_op *oper)
+{
+    struct agg_priv *agg = priv_of(oper);
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    if (agg->parked || !agg->opened) return CN_OK;
+    struct tmp_stream image;
+    uint32_t done = 0;
+    CN_TRY(tmp_stream_create(&ctx->run, TMP_FORWARD, &image));
+    cn_status status = agg->live ? states_park(oper, &image, &done) : CN_OK;
+    if (status == CN_OK && agg->n_prev > 0)
+        status = image_write(&image, agg->prev.ptr, exec_batch_bytes(agg->prev.ptr));
+    if (status == CN_OK) status = tmp_stream_seal(&image);
+    if (status == CN_OK && agg->paged_open) status = pc_array_park(&agg->paged);
+    if (status != CN_OK) {
+        tmp_stream_drop(&image);
+        if (agg->live) states_close(oper, done, agg->n_items);
+        agg->live = 0;
+        return status;
+    }
+    tmp_stream_save(&image, agg->image);
+    agg->has_image = 1;
+    agg->cached = 0;
+    slab_drop(oper, &agg->states);
+    slab_drop(oper, &agg->prev);
+    slab_drop(oper, &agg->args);
+    agg->parked = 1;
+    return CN_OK;
+}
+
+static cn_status agg_unpark(exec_op *oper)
+{
+    struct agg_priv *agg = priv_of(oper);
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    if (!agg->parked) return CN_OK;
+    if (agg->states.ptr == nullptr) CN_TRY(exec_op_slab(oper, &agg->states));
+    if (agg->n_prev > 0 && agg->prev.ptr == nullptr) CN_TRY(exec_op_slab(oper, &agg->prev));
+    if (agg->args_slab && agg->args.ptr == nullptr) CN_TRY(exec_op_slab(oper, &agg->args));
+    if (agg->paged_open) CN_TRY(pc_array_unpark(&agg->paged, 1));
+    struct tmp_stream image;
+    struct tmp_reader reader;
+    CN_TRY(tmp_stream_load(&ctx->run, agg->image, &image));
+    cn_status status = tmp_reader_open(&image, &reader);
+    if (status != CN_OK) {
+        tmp_stream_save(&image, agg->image);
+        return status;
+    }
+    uint32_t done = 0;
+    if (agg->live) status = states_unpark(oper, &reader, &done);
+    if (status == CN_OK && agg->n_prev > 0) {
+        status = image_read(&reader, agg->prev.ptr, EXEC_BATCH_HDR_BYTES);
+        uint32_t len = exec_batch_bytes(agg->prev.ptr);
+        if (status == CN_OK && (len < EXEC_BATCH_HDR_BYTES || len > MEM_SLAB_BYTES)) status = CN_ERR_CORRUPT_TEMP;
+        if (status == CN_OK)
+            status = image_read(&reader, (uint8_t *)agg->prev.ptr + EXEC_BATCH_HDR_BYTES, len - EXEC_BATCH_HDR_BYTES);
+        if (status == CN_OK) status = exec_batch_check(agg->prev.ptr, len, ctx->run.error);
+        if (status != CN_OK) exec_batch_clear(agg->prev.ptr); /* its bytes are not a batch this run made */
+    }
+    tmp_reader_close(&reader);
+    /* A forward stream read part way cannot be saved again, so it goes either way. */
+    tmp_stream_drop(&image);
+    agg->has_image = 0;
+    agg->parked = 0;
+    if (status == CN_OK) status = cache_build(ctx, agg);
+    if (status != CN_OK && agg->live) {
+        states_close(oper, 0, done);
+        agg->live = 0;
+    }
+    return status;
+}
+
+static void agg_close(exec_op *oper)
+{
+    struct agg_priv *agg = priv_of(oper);
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    if (agg->has_image) {
+        struct tmp_stream image;
+        if (tmp_stream_load(&ctx->run, agg->image, &image) == CN_OK) tmp_stream_drop(&image);
+        agg->has_image = 0;
+    } else if (agg->live && agg->states.ptr != nullptr) {
+        states_close(oper, 0, agg->n_items);
+    }
+    if (agg->prev.ptr != nullptr) exec_batch_unref(ctx->lobs, agg->prev.ptr);
+    agg->cached = 0;
+    slab_drop(oper, &agg->states);
+    slab_drop(oper, &agg->prev);
+    slab_drop(oper, &agg->args);
+    if (agg->paged_open) pc_array_close(&agg->paged);
+    agg->paged_open = 0;
+}
+
+/* The fixed items of a plan_aggregate in functions order, for a combining Sort. */
+cn_status exec_agg_layout(struct exec_ctx *ctx, plan_ref agg, plan_ref *items, uint32_t *n_items)
+{
+    struct plan_aggregate params;
+    uint64_t count = 0;
+    uint32_t fixed_len = 0;
+    *items = 0;
+    *n_items = 0;
+    uint64_t cached[2];
+    CN_TRY(exec_compiled_get(ctx, agg, cached));
+    if (cached[0] != 0) {
+        *items = cached[0];
+        *n_items = (uint32_t)cached[1];
+        return CN_OK;
+    }
+    CN_TRY(exec_object_get(ctx, agg, &params, sizeof params));
+    CN_TRY(plan_list_count(ctx->arena, params.functions, &count));
+    for (uint64_t i = 0; i < count; i++) {
+        plan_ref ref = 0;
+        struct agg_item item;
+        CN_TRY(plan_list_get(ctx->arena, params.functions, i, &ref));
+        CN_TRY(item_compile(ctx, ref, &item, &fixed_len));
+        if (item.fixed_off == UINT32_MAX) continue;
+        CN_TRY(object_new(ctx, &item, sizeof item, items));
+        (*n_items)++;
+    }
+    /* a combining Sort with no fixed item keeps an empty list, which is not cached */
+    return exec_compiled_put(ctx, agg, *items, *n_items);
+}
+
+/* Merges next's fixed states into acc's; both are packed, so each moves through aligned scratch. */
+cn_status exec_agg_merge(struct exec_ctx *ctx, plan_ref items, uint32_t n_items, uint8_t *acc, const uint8_t *next)
+{
+    uint8_t *scratch = sch_worker_scratch(ctx->sch, SCH_SCRATCH_EXPRESSION).ptr;
+    for (uint32_t i = 0; i < n_items; i++) {
+        plan_ref ref = 0;
+        struct agg_item item;
+        CN_TRY(plan_list_get(ctx->arena, items, i, &ref));
+        CN_TRY(exec_object_get(ctx, ref, &item, sizeof item));
+        memcpy(scratch, acc + item.fixed_off, item.vt->state_bytes);
+        memcpy(scratch + SORT_COMBINE_MAX, next + item.fixed_off, item.vt->state_bytes);
+        CN_TRY(item.vt->merge(scratch, scratch + SORT_COMBINE_MAX));
+        memcpy(acc + item.fixed_off, scratch, item.vt->state_bytes);
+    }
+    return CN_OK;
+}
+
+/* AggFanout: per input row, one row per collecting item that passes its filter, then one row of the fixed items'
+ * partial states. Its one slab: packed states, one aligned state, the order key, then argument copies. */
+enum : uint32_t {
+    FAN_PACKED = 0,
+    FAN_ALIGNED = SORT_COMBINE_MAX,
+    FAN_KEY = 2 * SORT_COMBINE_MAX,
+    FAN_HEAD = 32, /* room for a list's head before its items */
+    FAN_ARGS = FAN_KEY + FAN_HEAD + EXEC_KEY_WINDOW,
+    FAN_ARGS_BYTES = MEM_SLAB_BYTES - FAN_ARGS,
+};
+
+struct fanout_priv {
+    mem_slab buf;
+    plan_ref keys;
+    plan_ref items;
+    uint64_t seq;
+    uint32_t n_keys, n_items, fixed_len, pos, next;
+    uint8_t mode;
+};
+static_assert(sizeof(struct fanout_priv) <= sizeof(((exec_op *)nullptr)->priv));
+
+static cn_status fanout_open(exec_op *oper, struct exec_ctx *ctx)
+{
+    struct fanout_priv *fan = (struct fanout_priv *)(void *)oper->priv;
+    struct plan_node node;
+    struct plan_aggregate params;
+    struct plan_sem sem;
+    uint64_t count = 0;
+    CN_TRY(exec_node_get(ctx, oper->node, &node));
+    CN_TRY(exec_object_get(ctx, node.params, &params, sizeof params));
+    CN_TRY(plan_sem_get(ctx->arena, &sem));
+    fan->mode = sem.cmp_mode != 0 ? sem.cmp_mode : VAL_CMP_CYPHER;
+    CN_TRY(exec_exprs_open(ctx, params.keys, &fan->keys, &fan->n_keys));
+    CN_TRY(plan_list_count(ctx->arena, params.functions, &count));
+    if (count > UINT32_MAX) return CN_ERR_INTERNAL;
+    fan->n_items = (uint32_t)count;
+    uint64_t cached[2];
+    CN_TRY(exec_compiled_get(ctx, oper->node, cached));
+    if (cached[0] != 0) {
+        fan->items = cached[0];
+        fan->fixed_len = (uint32_t)cached[1];
+        return exec_op_slab(oper, &fan->buf);
+    }
+    for (uint32_t i = 0; i < fan->n_items; i++) {
+        plan_ref ref = 0;
+        struct agg_item item;
+        CN_TRY(plan_list_get(ctx->arena, params.functions, i, &ref));
+        CN_TRY(item_compile(ctx, ref, &item, &fan->fixed_len));
+        CN_TRY(object_new(ctx, &item, sizeof item, &fan->items));
+    }
+    if (fan->items != 0) CN_TRY(exec_compiled_put(ctx, oper->node, fan->items, fan->fixed_len));
+    return exec_op_slab(oper, &fan->buf);
+}
+
+static cn_status order_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
+{
+    struct order_sink {
+        struct val_sink base;
+        uint8_t *buf;
+        uint32_t len;
+    } *key = (struct order_sink *)(void *)sink;
+    if (n > EXEC_KEY_WINDOW - key->len) return CN_ERR_UNSUPPORTED;
+    memcpy(key->buf + key->len, bytes, n);
+    key->len += n;
+    return CN_OK;
+}
+
+/* A value set in a cell, through a temp large value of ours when its body passes the inline bound. */
+cn_status exec_cell_put(struct exec_ctx *ctx, struct exec_batch *out, uint32_t col, const val_ref *value)
+{
+    if (exec_tag_body(value->tag) != EXEC_BODY_BYTES || value->u.s.len <= FMT_INLINE_VALUE_MAX)
+        return exec_batch_cell_set(ctx, out, col, value);
+    val_ref stored;
+    CN_TRY(exec_lob_spill(ctx, value, &stored));
+    cn_status status = exec_batch_cell_set(ctx, out, col, &stored);
+    handed_drop(ctx, &stored);
+    return status;
+}
+
+/* The item's ORDER BY values as one sort key, a descending key's bytes inverted. An item with neither ORDER BY nor
+ * DISTINCT takes the input row's sequence number as its key, so its group's values stay in input order. */
+static cn_status order_key(exec_op *oper, const struct agg_item *item, const struct exec_batch *batch, uint32_t row,
+                           val_ref *out)
+{
+    struct fanout_priv *fan = (struct fanout_priv *)(void *)oper->priv;
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    struct {
+        struct val_sink base;
+        uint8_t *buf;
+        uint32_t len;
+    } sink = {{order_write}, (uint8_t *)fan->buf.ptr + FAN_KEY, 0};
+    for (uint32_t i = 0; i < item->n_order; i++) {
+        plan_ref ref = 0;
+        struct plan_sort_key spec;
+        val_ref value;
+        CN_TRY(plan_list_get(ctx->arena, item->order_specs, i, &ref));
+        CN_TRY(exec_object_get(ctx, ref, &spec, sizeof spec));
+        CN_TRY(exec_exprs_eval(ctx, item->order, i, batch, row, &value));
+        uint32_t start = sink.len;
+        exec_mode_value(fan->mode, &value);
+        cn_status status = val_key(&value, fan->mode, ctx->run.pool, &sink.base);
+        if (status == CN_ERR_UNSUPPORTED)
+            return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0, "sort key longer than 32,000 bytes");
+        CN_TRY(status);
+        if (spec.descending)
+            for (uint32_t byte = start; byte < sink.len; byte++) sink.buf[byte] = (uint8_t)~sink.buf[byte];
+    }
+    if (item->n_order == 0 && !item->distinct)
+        for (uint32_t byte = 0; byte < 8; byte++) sink.buf[sink.len++] = (uint8_t)(fan->seq >> (56 - 8 * byte));
+    *out = (val_ref){.tag = FMT_TAG_BYTES, .u.s = {sink.buf, sink.len}};
+    return CN_OK;
+}
+
+static cn_status list_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
+{
+    return order_write(sink, bytes, n);
+}
+
+/* VALUE: the one argument, or a list of several, built in the order key's room once ORDER is in the row. */
+static cn_status fanout_value(exec_op *oper, const struct agg_item *item, const struct exec_batch *batch, uint32_t row,
+                              val_ref *out)
+{
+    const struct fanout_priv *fan = (const struct fanout_priv *)(const void *)oper->priv;
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    *out = (val_ref){.tag = FMT_TAG_NULL};
+    if (item->n_args == 1) return exec_exprs_eval(ctx, item->args, 0, batch, row, out);
+    if (item->n_args == 0) return CN_OK;
+    struct {
+        struct val_sink base;
+        uint8_t *buf;
+        uint32_t len;
+    } sink = {{list_write}, (uint8_t *)fan->buf.ptr + FAN_KEY + FAN_HEAD, 0};
+    for (uint32_t i = 0; i < item->n_args; i++) {
+        val_ref value;
+        CN_TRY(exec_exprs_eval(ctx, item->args, i, batch, row, &value));
+        if (value.tag == FMT_TAG_LOB_REF)
+            return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0,
+                                  "a large argument of an aggregate of several arguments");
+        cn_status status = val_encode(&value, &sink.base);
+        if (status == CN_ERR_UNSUPPORTED)
+            return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0, "aggregate arguments above 32,000 bytes");
+        CN_TRY(status);
+    }
+    uint8_t head[FAN_HEAD];
+    base_wcursor cur = {head, head + sizeof head};
+    if (!fmt_value_head_encode(
+            &(struct fmt_value_head){.count = item->n_args, .byte_len = sink.len, .tag = FMT_TAG_LIST}, &cur))
+        return CN_ERR_INTERNAL;
+    uint32_t head_len = (uint32_t)(cur.p - head) - 1; /* the body starts after the tag */
+    memcpy(sink.buf - head_len, head + 1, head_len);
+    *out = (val_ref){.tag = FMT_TAG_LIST, .u.s = {sink.buf - head_len, head_len + sink.len}};
+    return CN_OK;
+}
+
+static cn_status fanout_keys(exec_op *oper, const struct exec_batch *batch, uint32_t row, struct exec_batch *out)
+{
+    struct fanout_priv *fan = (struct fanout_priv *)(void *)oper->priv;
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    for (uint32_t i = 0; i < fan->n_keys; i++) {
+        val_ref value;
+        CN_TRY(exec_exprs_eval(ctx, fan->keys, i, batch, row, &value));
+        CN_TRY(exec_batch_cell_set(ctx, out, i, &value));
+    }
+    return CN_OK;
+}
+
+static cn_status collect_row(exec_op *oper, const struct agg_item *item, const struct exec_batch *batch, uint32_t row,
+                             struct exec_batch *out)
+{
+    const struct fanout_priv *fan = (const struct fanout_priv *)(const void *)oper->priv;
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    uint32_t base_col = fan->n_keys;
+    val_ref value;
+    CN_TRY(fanout_keys(oper, batch, row, out));
+    value = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = fan->next};
+    CN_TRY(exec_batch_cell_set(ctx, out, base_col + PLAN_FANOUT_ORDINAL, &value));
+    CN_TRY(order_key(oper, item, batch, row, &value));
+    CN_TRY(exec_cell_put(ctx, out, base_col + PLAN_FANOUT_ORDER, &value));
+    CN_TRY(fanout_value(oper, item, batch, row, &value));
+    CN_TRY(exec_cell_put(ctx, out, base_col + PLAN_FANOUT_VALUE, &value));
+    value = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = (int64_t)fan->seq};
+    CN_TRY(exec_batch_cell_set(ctx, out, base_col + PLAN_FANOUT_IDENTITY, &value));
+    value = (val_ref){.tag = FMT_TAG_NULL};
+    return exec_batch_cell_set(ctx, out, base_col + PLAN_FANOUT_STATE, &value);
+}
+
+/* The fixed items' states from init, stepped by this row, packed in functions order. */
+static cn_status fixed_row(exec_op *oper, const struct exec_batch *batch, uint32_t row, struct exec_batch *out)
+{
+    struct fanout_priv *fan = (struct fanout_priv *)(void *)oper->priv;
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    uint8_t *buf = fan->buf.ptr;
+    for (uint32_t i = 0; i < fan->n_items; i++) {
+        plan_ref ref = 0;
+        struct agg_item item;
+        CN_TRY(plan_list_get(ctx->arena, fan->items, i, &ref));
+        CN_TRY(exec_object_get(ctx, ref, &item, sizeof item));
+        if (item.fixed_off == UINT32_MAX) continue;
+        uint8_t *state = buf + FAN_ALIGNED;
+        item.vt->init(state);
+        int8_t tri = 1;
+        if (item.has_filter) CN_TRY(exec_expr_test(&item.filter, batch, row, &tri));
+        if (tri == 1) {
+            CN_TRY(args_copy(ctx, &item, nullptr, batch, row, buf + FAN_ARGS, FAN_ARGS_BYTES));
+            cn_status status = item.vt->step(ctx, state, (const val_ref *)(void *)(buf + FAN_ARGS), item.n_args);
+            args_release(ctx, (const val_ref *)(void *)(buf + FAN_ARGS), item.n_args);
+            CN_TRY(status);
+        }
+        memcpy(buf + FAN_PACKED + item.fixed_off, state, item.vt->state_bytes);
+    }
+    uint32_t base_col = fan->n_keys;
+    CN_TRY(fanout_keys(oper, batch, row, out));
+    val_ref value = {.tag = FMT_TAG_INTEGER, .u.i = fan->n_items};
+    CN_TRY(exec_batch_cell_set(ctx, out, base_col + PLAN_FANOUT_ORDINAL, &value));
+    value = (val_ref){.tag = FMT_TAG_BYTES};
+    CN_TRY(exec_batch_cell_set(ctx, out, base_col + PLAN_FANOUT_ORDER, &value));
+    value = (val_ref){.tag = FMT_TAG_NULL};
+    CN_TRY(exec_batch_cell_set(ctx, out, base_col + PLAN_FANOUT_VALUE, &value));
+    value = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = 0};
+    CN_TRY(exec_batch_cell_set(ctx, out, base_col + PLAN_FANOUT_IDENTITY, &value));
+    value = (val_ref){.tag = FMT_TAG_BYTES, .u.s = {buf + FAN_PACKED, fan->fixed_len}};
+    return exec_cell_put(ctx, out, base_col + PLAN_FANOUT_STATE, &value);
+}
+
+static cn_status fanout_push(exec_op *oper, struct exec_batch *batch)
+{
+    struct fanout_priv *fan = (struct fanout_priv *)(void *)oper->priv;
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    struct exec_batch *out = exec_out(oper);
+    for (; fan->pos < exec_live_count(batch); fan->pos++) {
+        uint32_t row = exec_live_row(batch, fan->pos);
+        for (; fan->next <= fan->n_items; fan->next++) {
+            bool fixed = fan->next == fan->n_items;
+            struct agg_item item = {0};
+            if (!fixed) {
+                plan_ref ref = 0;
+                CN_TRY(plan_list_get(ctx->arena, fan->items, fan->next, &ref));
+                CN_TRY(exec_object_get(ctx, ref, &item, sizeof item));
+                if (item.fixed_off != UINT32_MAX) continue;
+                int8_t tri = 1;
+                if (item.has_filter) CN_TRY(exec_expr_test(&item.filter, batch, row, &tri));
+                if (tri != 1) continue;
+            }
+            CN_TRY(exec_row_begin_or_emit(oper, out));
+            cn_status status = fixed ? fixed_row(oper, batch, row, out) : collect_row(oper, &item, batch, row, out);
+            if (status != CN_OK) return exec_row_fail(oper, out, status);
+            CN_TRY(exec_row_end_or_emit(oper, out));
+        }
+        fan->next = 0;
+        fan->seq++;
+    }
+    fan->pos = 0;
+    return CN_OK;
+}
+
+static void fanout_close(exec_op *oper)
+{
+    struct fanout_priv *fan = (struct fanout_priv *)(void *)oper->priv;
+    if (fan->buf.ptr != nullptr) exec_op_slab_put(oper, fan->buf);
+    fan->buf = (mem_slab){0};
+}
+
+const exec_vtab exec_fanout_vtab = {fanout_open,  fanout_push,    nullptr,     exec_no_park,
+                                    exec_no_park, exec_no_shrink, fanout_close};
+
+const exec_vtab exec_aggregate_vtab = {agg_open, agg_push, agg_finish, agg_park, agg_unpark, exec_no_shrink, agg_close};

@@ -1,0 +1,281 @@
+#include "exec_internal.h"
+
+enum : uint32_t {
+    CY = 1u << 1 | 1u << 2, /* openCypher and GQL */
+    T_NULL = 1u << FMT_TAG_NULL,
+    T_STR = 1u << FMT_TAG_STRING,
+    T_LIST = 1u << FMT_TAG_LIST,
+    T_MAP = 1u << FMT_TAG_MAP,
+    T_NODE = 1u << FMT_TAG_NODE,
+    T_REL = 1u << FMT_TAG_RELATIONSHIP,
+    NODE_BYTES = 16,
+    REL_BYTES = 40,
+};
+enum : uint8_t { NN = FUNC_NULL_IN_NULL_OUT };
+
+static struct store_owner owner_of(const val_ref *element)
+{
+    const uint8_t *raw = element->u.raw;
+    struct store_owner owner = {.kind = element->tag, .graph = exec_u64_at(raw, 0), .node = exec_u64_at(raw, 1)};
+    if (element->tag == FMT_TAG_RELATIONSHIP) {
+        owner.type = exec_u64_at(raw, 2);
+        owner.dst = exec_u64_at(raw, 3);
+        owner.rel_id = exec_u64_at(raw, 4);
+    }
+    return owner;
+}
+
+static cn_status element_gone(struct exec_ctx *ctx, cn_status status)
+{
+    return status == CN_ERR_ENTITY_NOT_FOUND
+               ? exec_error(ctx, CN_ERR_ENTITY_NOT_FOUND, EXEC_DETAIL_DELETED_ENTITY, nullptr, 0)
+               : status;
+}
+
+struct name_sink {
+    struct val_sink base;
+    struct fn_out *text;
+};
+
+static cn_status name_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
+{
+    return fn_out_add(((struct name_sink *)(void *)sink)->text, bytes, n);
+}
+
+cn_status fn_element_name(struct exec_ctx *ctx, uint8_t kind, uint64_t id, val_ref *out)
+{
+    struct fn_out text;
+    struct name_sink sink = {{name_write}, &text};
+    fn_out_init(&text, ctx, FMT_TAG_STRING);
+    cn_status status = store_name_get(ctx->txn, kind, id, &sink.base);
+    if (status == CN_OK) return fn_out_end(&text, out);
+    fn_out_close(&text);
+    return status;
+}
+
+cn_status fn_element_labels(struct exec_ctx *ctx, const val_ref *element, cn_status (*label)(void *arg, uint64_t label),
+                            void *arg)
+{
+    if (element->tag != FMT_TAG_NODE) return fn_type_error(ctx);
+    const struct store_owner owner = owner_of(element);
+    return element_gone(ctx, store_element_labels(ctx->txn, &owner, label, arg));
+}
+
+struct label_list {
+    struct exec_ctx *ctx;
+    struct fn_out *list;
+};
+
+static cn_status label_add(void *arg, uint64_t label)
+{
+    struct label_list *labels = arg;
+    val_ref name;
+    CN_TRY(fn_element_name(labels->ctx, FMT_NAME_LABEL, label, &name));
+    return fn_out_item(labels->list, &name);
+}
+
+static cn_status fn_labels(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+{
+    if (args[0].tag != FMT_TAG_NODE) return fn_type_error(ctx);
+    struct fn_out list;
+    struct label_list walk = {ctx, &list};
+    fn_out_init(&list, ctx, FMT_TAG_LIST);
+    cn_status status = fn_element_labels(ctx, &args[0], label_add, &walk);
+    if (status == CN_OK) return fn_out_end(&list, out);
+    fn_out_close(&list);
+    return status;
+}
+
+static cn_status fn_type(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+{
+    if (args[0].tag != FMT_TAG_RELATIONSHIP) return fn_type_error(ctx);
+    return fn_element_name(ctx, FMT_NAME_RTYPE, exec_u64_at(args[0].u.raw, 2), out);
+}
+
+static cn_status prop_value(struct exec_ctx *ctx, cn_slice enc, bool is_lob, val_ref *out)
+{
+    if (is_lob) {
+        lob_loc loc;
+        CN_TRY(store_row_lob(ctx->txn, enc, &loc));
+        *out = (val_ref){.tag = FMT_TAG_LOB_REF};
+        memcpy(out->u.raw, &loc, sizeof loc);
+        return CN_OK;
+    }
+    base_cursor cur = {enc.ptr, enc.ptr + enc.len};
+    if (!val_decode(&cur, out) || cur.p != cur.end) return CN_ERR_CORRUPT_PAGE;
+    if (exec_tag_body(out->tag) != EXEC_BODY_BYTES || out->u.s.len == 0) return CN_OK;
+    uint8_t *bytes = nullptr;
+    CN_TRY(exec_func_bytes(ctx, (uint32_t)out->u.s.len, &bytes));
+    memcpy(bytes, out->u.s.ptr, out->u.s.len);
+    out->u.s.ptr = bytes;
+    return CN_OK;
+}
+
+static void put_u64(uint8_t *dst, uint64_t value)
+{
+    for (uint32_t byte = 0; byte < 8; byte++) dst[byte] = (uint8_t)(value >> (8 * byte));
+}
+
+static cn_status prop_item(struct exec_ctx *ctx, const val_ref *element, uint64_t key, uint64_t ordinal, val_ref *out)
+{
+    const uint32_t owner = element->tag == FMT_TAG_RELATIONSHIP ? REL_BYTES : NODE_BYTES;
+    uint8_t *body = nullptr;
+    CN_TRY(exec_func_bytes(ctx, 1 + owner + 2 * sizeof(uint64_t), &body));
+    body[0] = element->tag;
+    memcpy(body + 1, element->u.raw, owner);
+    put_u64(body + 1 + owner, key);
+    put_u64(body + 9 + owner, ordinal);
+    *out = (val_ref){.tag = FMT_TAG_PROPERTY, .u.s = {body, 1 + owner + 2 * sizeof(uint64_t)}};
+    return CN_OK;
+}
+
+struct prop_walk {
+    struct exec_ctx *ctx;
+    const val_ref *element;
+    uint32_t n, at;
+    val_ref *pairs;
+    uint8_t mode;
+    uint64_t last_prop, last_ordinal;
+};
+
+static cn_status prop_count(void *arg, uint64_t, cn_slice, bool)
+{
+    uint64_t *count = arg;
+    (*count)++;
+    return CN_OK;
+}
+
+static cn_status prop_fill(void *arg, uint64_t prop, cn_slice enc, bool is_lob)
+{
+    struct prop_walk *walk = arg;
+    if (walk->at == walk->n) return CN_ERR_CORRUPT_PAGE;
+    val_ref *pair = walk->pairs + 2 * walk->at;
+    CN_TRY(fn_element_name(walk->ctx, FMT_NAME_PROPERTY, prop, &pair[0]));
+    pair[1] = (val_ref){.tag = FMT_TAG_NULL};
+    const uint64_t ordinal = walk->at > 0 && prop == walk->last_prop ? walk->last_ordinal + 1 : 0;
+    if (walk->mode == FN_ENTRY_VALUE) CN_TRY(prop_value(walk->ctx, enc, is_lob, &pair[1]));
+    if (walk->mode == FN_ENTRY_ITEM) CN_TRY(prop_item(walk->ctx, walk->element, prop, ordinal, &pair[1]));
+    walk->last_prop = prop;
+    walk->last_ordinal = ordinal;
+    walk->at++;
+    return CN_OK;
+}
+
+static cn_status sort_pairs(struct exec_ctx *ctx, val_ref *pairs, uint32_t n)
+{
+    int8_t ord = 0;
+    uint8_t rel = 0;
+    for (uint32_t i = 1; i < n; i++)
+        for (uint32_t at = i; at > 0; at--) {
+            CN_TRY(val_compare(&pairs[2 * (at - 1)], &pairs[2 * at], VAL_CMP_CYPHER, ctx->vals, &ord, &rel));
+            if (ord <= 0) break;
+            const val_ref swap[2] = {pairs[2 * at], pairs[2 * at + 1]};
+            pairs[2 * at] = pairs[2 * (at - 1)];
+            pairs[2 * at + 1] = pairs[2 * (at - 1) + 1];
+            pairs[2 * (at - 1)] = swap[0];
+            pairs[2 * (at - 1) + 1] = swap[1];
+        }
+    return CN_OK;
+}
+
+cn_status fn_element_entries(struct exec_ctx *ctx, const val_ref *element, uint8_t mode, uint32_t *n, val_ref **pairs)
+{
+    const struct store_owner owner = owner_of(element);
+    uint64_t count = 0;
+    cn_status status = store_element_props(ctx->txn, &owner, prop_count, &count);
+    if (status != CN_OK) return element_gone(ctx, status);
+    const uint64_t want = count * 2 * sizeof(val_ref) + alignof(val_ref);
+    if (want > UINT32_MAX)
+        return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0, "too many properties for one element");
+    uint8_t *raw = nullptr;
+    CN_TRY(exec_func_bytes(ctx, (uint32_t)want, &raw));
+    const size_t skip = (alignof(val_ref) - (uintptr_t)raw % alignof(val_ref)) % alignof(val_ref);
+    struct prop_walk walk = {.ctx = ctx,
+                             .element = element,
+                             .n = (uint32_t)count,
+                             .pairs = (val_ref *)(void *)(raw + skip),
+                             .mode = mode};
+    status = store_element_props(ctx->txn, &owner, prop_fill, &walk);
+    if (status == CN_OK && walk.at != walk.n) status = CN_ERR_CORRUPT_PAGE;
+    if (status != CN_OK) return element_gone(ctx, status);
+    CN_TRY(sort_pairs(ctx, walk.pairs, walk.n));
+    *n = walk.n;
+    *pairs = walk.pairs;
+    return CN_OK;
+}
+
+cn_status fn_element_props(struct exec_ctx *ctx, const val_ref *element, bool values, val_ref *out)
+{
+    uint32_t n = 0;
+    val_ref *pairs = nullptr;
+    CN_TRY(fn_element_entries(ctx, element, values ? FN_ENTRY_VALUE : FN_ENTRY_KEY, &n, &pairs));
+    return exec_value_map(ctx, pairs, n, out);
+}
+
+struct item_find {
+    struct exec_ctx *ctx;
+    uint64_t key, ordinal, seen;
+    val_ref *out;
+    bool found;
+};
+
+static cn_status item_find_prop(void *arg, uint64_t prop, cn_slice enc, bool is_lob)
+{
+    struct item_find *find = arg;
+    if (find->found || prop != find->key) return CN_OK;
+    if (find->seen == find->ordinal) {
+        CN_TRY(prop_value(find->ctx, enc, is_lob, find->out));
+        find->found = true;
+    }
+    find->seen++;
+    return CN_OK;
+}
+
+cn_status fn_item_value(struct exec_ctx *ctx, const val_ref *item, val_ref *out)
+{
+    const uint8_t *body = item->u.s.ptr;
+    const uint32_t owner = body[0] == FMT_TAG_RELATIONSHIP ? REL_BYTES : NODE_BYTES;
+    val_ref element = {.tag = body[0]};
+    memcpy(element.u.raw, body + 1, owner);
+    const struct store_owner store = owner_of(&element);
+    struct item_find find = {ctx, exec_u64_at(body + 1 + owner, 0), exec_u64_at(body + 1 + owner, 1), 0, out, false};
+    *out = (val_ref){.tag = FMT_TAG_NULL};
+    return element_gone(ctx, store_element_props(ctx->txn, &store, item_find_prop, &find));
+}
+
+static cn_status fn_properties(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+{
+    uint8_t tag = fn_tag(&args[0]);
+    if (tag == FMT_TAG_MAP) {
+        *out = args[0];
+        return CN_OK;
+    }
+    if (tag != FMT_TAG_NODE && tag != FMT_TAG_RELATIONSHIP) return fn_type_error(ctx);
+    return fn_element_props(ctx, &args[0], true, out);
+}
+
+#define ROW(fname, fn, arg0, result)                                                                                   \
+    {.name = (fname),                                                                                                  \
+     .impl = (const void *)(uintptr_t)(fn), /* NOLINT(performance-no-int-to-ptr): a function pointer by contract */    \
+     .name_len = sizeof(fname) - 1,                                                                                    \
+     .langs = CY,                                                                                                      \
+     .arg_types = {(arg0)},                                                                                            \
+     .result_types = (result) | T_NULL,                                                                                \
+     .argc_min = 1,                                                                                                    \
+     .argc_max = 1,                                                                                                    \
+     .kind = FUNC_SCALAR,                                                                                              \
+     .error_rule = FUNC_ERR_ON_ARGUMENT,                                                                               \
+     .side_effect = FUNC_FX_READS,                                                                                     \
+     .flags = FUNC_DETERMINISTIC | NN}
+
+static const struct func_entry rows[] = {
+    ROW("labels", fn_labels, T_NODE, T_LIST),
+    ROW("type", fn_type, T_REL, T_STR),
+    ROW("properties", fn_properties, T_MAP | T_NODE | T_REL, T_MAP),
+};
+
+const struct func_entry *exec_fn_element_rows(uint32_t *n)
+{
+    *n = sizeof rows / sizeof rows[0];
+    return rows;
+}

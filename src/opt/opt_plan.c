@@ -1,0 +1,446 @@
+/* The compile task in turns: exact counts and the catalog's keys, a working copy of the logical tree, the rewrite
+ * passes over it, then the build from the leaves up, each node with its estimate, its bounds and the counts they came
+ * from, read segments reordered on the way, and last the Eager pass and the early-stop hints of the physical tree. */
+#include "opt_internal.h"
+
+#include <string.h>
+
+static struct opt_state *opt_st(struct opt *opt)
+{
+    return (struct opt_state *)opt->state;
+}
+
+cn_status opt_rec_get(struct opt_state *state, uint64_t index, plan_ref *ref, struct opt_rec *rec)
+{
+    CN_TRY(plan_list_get(state->arena, state->entries, index, ref));
+    return opt_read(state->arena, *ref, rec, sizeof *rec);
+}
+
+cn_status opt_walk_start(struct opt_state *state, plan_ref root)
+{
+    const struct opt_rec rec = {.node = root, .parent = UINT64_MAX};
+    plan_ref ref = 0;
+    state->entries = 0;
+    CN_TRY(opt_new(state->arena, &rec, sizeof rec, &ref));
+    CN_TRY(plan_list_append(state->arena, &state->entries, ref));
+    state->n_entries = 1;
+    state->cursor = 0;
+    state->child_next = 0;
+    return CN_OK;
+}
+
+/* Discovers the children of entry cursor, resuming at child_next, until the walk is done or the budget is spent. */
+cn_status opt_walk_step(struct opt_state *state, uint32_t *budget, bool *done)
+{
+    *done = false;
+    while (*budget > 0) {
+        if (state->cursor == state->n_entries) {
+            *done = true;
+            return CN_OK;
+        }
+        plan_ref rec_ref = 0;
+        struct opt_rec rec;
+        struct plan_node node;
+        CN_TRY(opt_rec_get(state, state->cursor, &rec_ref, &rec));
+        CN_TRY(opt_node_read(state->arena, rec.node, &node));
+        if (state->child_next == 0) state->child_first = state->n_entries;
+        (*budget)--;
+        while (state->child_next < node.child_count) {
+            if (*budget == 0) return CN_OK;
+            plan_ref child = 0, child_rec = 0;
+            CN_TRY(plan_list_get(state->arena, node.children, state->child_next, &child));
+            const struct opt_rec fresh = {.node = child, .parent = state->cursor};
+            CN_TRY(opt_new(state->arena, &fresh, sizeof fresh, &child_rec));
+            CN_TRY(plan_list_append(state->arena, &state->entries, child_rec));
+            state->n_entries++;
+            state->child_next++;
+            (*budget)--;
+        }
+        rec.first_child = state->child_first;
+        rec.child_count = node.child_count;
+        CN_TRY(opt_write(state->arena, rec_ref, &rec, sizeof rec));
+        state->child_next = 0;
+        state->cursor++;
+    }
+    return CN_OK;
+}
+
+static bool opt_needs_one_row_chunks(const struct plan_node *node)
+{
+    switch (node->op) {
+    case PLAN_OP_JOIN:
+    case PLAN_OP_TOP_K:
+    case PLAN_OP_LIMIT:
+    case PLAN_OP_ALGORITHM:
+    case PLAN_OP_APPLY: return true;
+    default: return false;
+    }
+}
+
+/* An Argument's width: the arguments of the Apply whose inner side holds it; a lone Argument has none. */
+static cn_status opt_argument_width(struct opt_state *state, const struct opt_rec *rec, uint64_t index, uint64_t *out)
+{
+    *out = 0;
+    struct opt_rec pos = *rec;
+    while (pos.parent != UINT64_MAX) {
+        plan_ref ref = 0;
+        struct opt_rec parent;
+        struct plan_node node;
+        CN_TRY(opt_rec_get(state, pos.parent, &ref, &parent));
+        CN_TRY(opt_node_read(state->arena, parent.node, &node));
+        if (node.op == PLAN_OP_APPLY && index == parent.first_child + 1) {
+            struct plan_apply params = {0};
+            if (node.params != 0) CN_TRY(opt_read(state->arena, node.params, &params, sizeof params));
+            return plan_list_count(state->arena, params.arguments, out);
+        }
+        index = pos.parent;
+        pos = parent;
+    }
+    return CN_OK;
+}
+
+/* A Filter over a Seek rechecks the equality the Seek found: its rows are those of the Scan the pair replaced, the
+ * predicate's share of the label's elements, not that share of the Seek's rows. */
+static cn_status opt_recheck_est(struct opt_state *state, const struct plan_node *node, const struct opt_rec *rec,
+                                 struct opt_est *est)
+{
+    plan_ref ref = 0;
+    struct opt_rec child;
+    struct plan_node seek;
+    struct plan_seek params;
+    struct plan_filter filter;
+    CN_TRY(opt_rec_get(state, rec->first_child, &ref, &child));
+    CN_TRY(opt_node_read(state->arena, child.node, &seek));
+    if (seek.op != PLAN_OP_SEEK || seek.child_count != 0) return CN_OK;
+    CN_TRY(opt_read(state->arena, seek.params, &params, sizeof params));
+    if (params.index == 0) return CN_OK; // a Seek by id is exact
+    CN_TRY(opt_read(state->arena, node->params, &filter, sizeof filter));
+    double all = 0, sel = 1;
+    uint8_t stats = PLAN_STATS_EXACT;
+    CN_TRY(opt_seek_rows(state, &params, &all));
+    CN_TRY(opt_selectivity(state, filter.predicate, all, PLAN_ELEMENT_NODE, &stats, &sel));
+    est->card = opt_card3(opt_mul(all, sel), 0, child.card.upper);
+    est->stats = stats;
+    return CN_OK;
+}
+
+/* One entry, children already built: its estimate, width and physical record, in place. */
+static cn_status opt_build_one(struct opt_state *state, uint64_t index)
+{
+    plan_ref rec_ref = 0;
+    struct opt_rec rec;
+    struct plan_node node;
+    CN_TRY(opt_rec_get(state, index, &rec_ref, &rec));
+    CN_TRY(opt_node_read(state->arena, rec.node, &node));
+    struct plan_card inputs[2] = {0}, sum = {0};
+    uint64_t widths[2] = {0};
+    for (uint32_t slot = 0; slot < rec.child_count; slot++) {
+        plan_ref ref = 0;
+        struct opt_rec child;
+        CN_TRY(opt_rec_get(state, rec.first_child + slot, &ref, &child));
+        if (slot < 2) {
+            inputs[slot] = child.card;
+            widths[slot] = child.width;
+        }
+        sum = (struct plan_card){opt_add(sum.est, child.card.est), opt_add(sum.lower, child.card.lower),
+                                 opt_add(sum.upper, child.card.upper)};
+    }
+    uint8_t flags = node.flags;
+    uint16_t kind = node.op;
+    if (node.op == PLAN_OP_EXPAND) {
+        struct plan_expand params;
+        CN_TRY(opt_read(state->arena, node.params, &params, sizeof params));
+        if (params.flags & PLAN_PARAM_TO_BOUND) kind = PLAN_OP_EXPAND_INTO;
+    }
+    if (node.op == PLAN_OP_APPLY && node.child_count == 2 && !(flags & PLAN_NODE_ONE_ROW_PER_CHUNK)) {
+        plan_ref inner = 0;
+        bool found = false;
+        CN_TRY(plan_list_get(state->arena, node.children, 1, &inner));
+        CN_TRY(opt_subtree_find(state->arena, inner, opt_needs_one_row_chunks, &found));
+        if (found) flags |= PLAN_NODE_ONE_ROW_PER_CHUNK;
+    }
+    struct opt_est est = {0};
+    CN_TRY(opt_estimate(state, &node, inputs, sum, &est));
+    if (node.op == PLAN_OP_FILTER && rec.child_count == 1) CN_TRY(opt_recheck_est(state, &node, &rec, &est));
+    CN_TRY(opt_width(state, &node, widths, &rec.width));
+    if (node.op == PLAN_OP_ARGUMENT && rec.width == 0) CN_TRY(opt_argument_width(state, &rec, index, &rec.width));
+    struct plan_node *pinned = nullptr;
+    CN_TRY(plan_node_pin(state->arena, rec.node, &pinned));
+    pinned->op = kind;
+    pinned->flags = flags;
+    plan_node_unpin(state->arena, rec.node);
+    CN_TRY(opt_physical_set(state, rec.node, &est, rec.width));
+    rec.card = est.card;
+    return opt_write(state->arena, rec_ref, &rec, sizeof rec);
+}
+
+/* The integer value of a constant expression; false for anything else. */
+static cn_status opt_const_int(struct opt_state *state, plan_ref ref, int64_t *out, bool *found)
+{
+    *found = false;
+    if (ref == 0) return CN_OK;
+    struct plan_expr expr;
+    CN_TRY(opt_read(state->arena, ref, &expr, sizeof expr));
+    if (expr.kind != PLAN_EXPR_CONST || expr.aux == 0 || expr.aux > FMT_INLINE_VALUE_MAX) return CN_OK;
+    void *bytes = nullptr;
+    CN_TRY(plan_arena_pin(state->arena, expr.arg, &bytes));
+    base_cursor input = {bytes, (const uint8_t *)bytes + expr.aux};
+    val_ref value;
+    if (val_decode(&input, &value) && value.tag == FMT_TAG_INTEGER && value.u.i >= 0) {
+        *out = value.u.i;
+        *found = true;
+    }
+    plan_arena_unpin(state->arena, expr.arg);
+    return CN_OK;
+}
+
+static bool opt_stops_early_stop(const struct plan_node *node)
+{
+    const struct exec_op_decl *decl = exec_op_decl_get(node->op);
+    bool sorts = node->op == PLAN_OP_JOIN || node->op == PLAN_OP_AGGREGATE || node->op == PLAN_OP_DISTINCT;
+    return node->op == PLAN_OP_EAGER || opt_writes(node) || sorts || decl == nullptr ||
+           (decl->flags & (EXEC_OP_BLOCKING | EXEC_OP_WRITES));
+}
+
+/* Below a Limit, the streaming chain gets the early-stop hint, down to the first Eager, write or blocking operator;
+ * with a constant limit its pages are the share of its rows the Limit takes. */
+static cn_status opt_early_stop(struct opt_state *state, const struct plan_node *limit)
+{
+    struct plan_limit params;
+    CN_TRY(opt_read(state->arena, limit->params, &params, sizeof params));
+    plan_ref ref = 0;
+    struct plan_node node;
+    CN_TRY(plan_list_get(state->arena, limit->children, 0, &ref));
+    CN_TRY(opt_node_read(state->arena, ref, &node));
+    int64_t count = 0, skip = 0;
+    bool counted = false, skipped = params.skip == 0;
+    CN_TRY(opt_const_int(state, params.limit, &count, &counted));
+    if (params.skip != 0) CN_TRY(opt_const_int(state, params.skip, &skip, &skipped));
+    double share = 1;
+    if (counted && skipped && node.physical != 0) {
+        struct plan_physical physical;
+        CN_TRY(opt_read(state->arena, node.physical, &physical, sizeof physical));
+        share = opt_min(1, opt_add((double)count, (double)skip) / opt_max(physical.card.est, 1));
+    }
+    while (!opt_stops_early_stop(&node)) {
+        struct plan_node *pinned = nullptr;
+        CN_TRY(plan_node_pin(state->arena, ref, &pinned));
+        pinned->flags |= PLAN_NODE_EARLY_STOP;
+        plan_node_unpin(state->arena, ref);
+        if (node.physical != 0) {
+            struct plan_physical physical;
+            CN_TRY(opt_read(state->arena, node.physical, &physical, sizeof physical));
+            physical.pages = opt_mul(physical.pages, share);
+            CN_TRY(opt_write(state->arena, node.physical, &physical, sizeof physical));
+        }
+        // An Apply streams its outer side; any other operator with more than one input ends the chain.
+        if (node.child_count == 0 || (node.child_count > 1 && node.op != PLAN_OP_APPLY)) break;
+        CN_TRY(plan_list_get(state->arena, node.children, 0, &ref));
+        CN_TRY(opt_node_read(state->arena, ref, &node));
+    }
+    return CN_OK;
+}
+
+/* After the second Eager pass: records for the Eagers it inserted, and the early-stop hints. */
+static cn_status opt_finish_one(struct opt_state *state, uint64_t index)
+{
+    plan_ref rec_ref = 0;
+    struct opt_rec rec;
+    struct plan_node node;
+    CN_TRY(opt_rec_get(state, index, &rec_ref, &rec));
+    CN_TRY(opt_node_read(state->arena, rec.node, &node));
+    if (node.physical == 0 && node.child_count > 0) {
+        plan_ref child_ref = 0;
+        struct plan_node child;
+        struct plan_physical below;
+        CN_TRY(plan_list_get(state->arena, node.children, 0, &child_ref));
+        CN_TRY(opt_node_read(state->arena, child_ref, &child));
+        CN_TRY(opt_read(state->arena, child.physical, &below, sizeof below));
+        uint64_t width = 0;
+        CN_TRY(plan_list_count(state->arena, child.columns, &width));
+        // An Eager is a temp stream written and read once: the rows of its input.
+        const struct opt_est est = {.card = below.card, .stats = below.stats_used};
+        CN_TRY(opt_physical_set(state, rec.node, &est, width));
+    }
+    if (node.op == PLAN_OP_LIMIT && node.child_count == 1) CN_TRY(opt_early_stop(state, &node));
+    if (node.op == PLAN_OP_JOIN) CN_TRY(opt_join_sorts(state, index));
+    if (state->flags & OPT_REWRITES_OFF) return CN_OK;
+    if (node.op == PLAN_OP_APPLY) CN_TRY(opt_outer_row_tag(state, rec.node));
+    if (node.op == PLAN_OP_PROJECT) CN_TRY(opt_cols_order(state, index));
+    if (node.op == PLAN_OP_SCAN) CN_TRY(opt_scan_props(state, index));
+    return CN_OK;
+}
+
+static cn_status opt_place(struct opt_state *state)
+{
+    struct plan_node root;
+    struct plan_physical physical;
+    CN_TRY(opt_node_read(state->arena, state->root, &root));
+    CN_TRY(opt_read(state->arena, root.physical, &physical, sizeof physical));
+    physical.recorded = state->recorded;
+    CN_TRY(opt_write(state->arena, root.physical, &physical, sizeof physical));
+    // A physical read set the logical node did not declare (a Seek's index) gets its barrier here.
+    return plan_place_eager(state->arena, state->root);
+}
+
+
+static cn_status opt_turn(struct opt_state *state)
+{
+    uint32_t budget = OPT_TURN_ITEMS;
+    bool done = false;
+    while (budget > 0 && state->phase != OPT_PHASE_DONE) {
+        switch (state->phase) {
+        case OPT_PHASE_COUNTS: {
+            double nodes = 0, rels = 0;
+            struct plan_sem sem;
+            CN_TRY(opt_count(state, STAT_NODES, 0, 0, &nodes));
+            CN_TRY(opt_count(state, STAT_RELS, 0, 0, &rels));
+            CN_TRY(plan_sem_get(state->arena, &sem));
+            state->nodes_all = (int64_t)nodes;
+            state->rels_all = (int64_t)rels;
+            state->cmp_mode = sem.cmp_mode;
+            budget--;
+            // With rewrites off no access path but the logical one is chosen: the catalog is not read.
+            if (!(state->flags & OPT_REWRITES_OFF)) {
+                store_constraints_open(state->txn, state->graph, &state->cat);
+                state->phase = OPT_PHASE_CATALOG;
+            } else {
+                CN_TRY(opt_walk_start(state, state->logical_root));
+                state->phase = OPT_PHASE_COPY_WALK;
+            }
+            break;
+        }
+        case OPT_PHASE_CATALOG:
+            CN_TRY(opt_catalog_step(state, &budget, &done));
+            if (!done) break;
+            CN_TRY(opt_walk_start(state, state->logical_root));
+            state->phase = OPT_PHASE_COPY_WALK;
+            break;
+        case OPT_PHASE_COPY_WALK:
+        case OPT_PHASE_PASS_WALK:
+        case OPT_PHASE_BUILD_WALK:
+        case OPT_PHASE_EAGER_WALK:
+            CN_TRY(opt_walk_step(state, &budget, &done));
+            if (!done) break;
+            state->phase++;
+            state->cursor = state->phase == OPT_PHASE_PASS || state->phase == OPT_PHASE_EAGER ? 0 : state->n_entries;
+            state->rule = 0;
+            break;
+        case OPT_PHASE_COPY: {
+            if (state->cursor > 0) {
+                CN_TRY(opt_copy_one(state, state->cursor - 1));
+                state->cursor--;
+                budget--;
+                break;
+            }
+            plan_ref ref = 0;
+            struct opt_rec rec;
+            CN_TRY(opt_rec_get(state, 0, &ref, &rec));
+            state->root = rec.copy;
+            state->pass = 0;
+            state->changed = false;
+            CN_TRY(opt_walk_start(state, state->root));
+            state->phase = (state->flags & OPT_REWRITES_OFF) ? OPT_PHASE_BUILD_WALK : OPT_PHASE_PASS_WALK;
+            break;
+        }
+        case OPT_PHASE_PASS:
+            if (state->cursor < state->n_entries) {
+                CN_TRY(opt_rewrite_one(state, state->rule, state->cursor));
+                state->cursor++;
+                budget--;
+                break;
+            }
+            state->cursor = 0;
+            if (++state->rule < OPT_RULES) break;
+            // A fixed number of passes at most: the plan after the last is the result even if one more would change it.
+            state->pass++;
+            CN_TRY(opt_walk_start(state, state->root));
+            state->phase = state->changed && state->pass < OPT_PASS_MAX ? OPT_PHASE_PASS_WALK : OPT_PHASE_BUILD_WALK;
+            state->changed = false;
+            break;
+        case OPT_PHASE_BUILD: {
+            if (state->cursor == 0) {
+                CN_TRY(opt_place(state));
+                CN_TRY(opt_walk_start(state, state->root));
+                state->phase = OPT_PHASE_EAGER_WALK;
+                budget--;
+                break;
+            }
+            uint64_t index = state->cursor - 1;
+            bool started = false;
+            CN_TRY(opt_build_one(state, index));
+            CN_TRY(opt_order_start(state, index, &started));
+            state->cursor--;
+            budget--;
+            if (started) state->phase = OPT_PHASE_ORDER;
+            break;
+        }
+        case OPT_PHASE_ORDER:
+            CN_TRY(opt_order_step(state, &budget, &done));
+            if (done) state->phase = OPT_PHASE_BUILD;
+            break;
+        case OPT_PHASE_EAGER:
+            if (state->n_commit > 0) {
+                CN_TRY(opt_cols_commit_step(state));
+                budget--;
+                break;
+            }
+            if (state->cursor < state->n_entries) {
+                CN_TRY(opt_finish_one(state, state->cursor));
+                state->cursor++;
+                budget--;
+                break;
+            }
+            struct base_error local = {0};
+            // The statement's error object carries what the final check refused.
+            CN_TRY(plan_validate(state->arena, state->root, state->run->error != nullptr ? state->run->error : &local));
+            state->result = state->root;
+            state->phase = OPT_PHASE_DONE;
+            break;
+        default: CN_ASSERT(false); return CN_ERR_INTERNAL;
+        }
+    }
+    return CN_OK;
+}
+
+cn_status opt_open(struct opt *opt, struct plan_arena *arena, plan_ref logical_root, const struct opt_env *env)
+{
+    *opt = (struct opt){0};
+    struct opt_state *state = opt_st(opt);
+    *state = (struct opt_state){.arena = arena,
+                                .txn = env->txn,
+                                .run = env->run,
+                                .costs = env->costs,
+                                .graph = env->graph,
+                                .flags = env->flags,
+                                .logical_root = logical_root,
+                                .funcs = env->funcs};
+    return CN_OK;
+}
+
+cn_status opt_step(struct opt *opt, bool *done)
+{
+    struct opt_state *state = opt_st(opt);
+    *done = false;
+    CN_ASSERT(state->arena != nullptr);
+    cn_status status = CN_OK;
+    if (state->phase != OPT_PHASE_DONE) {
+        status = opt_turn(state);
+        plan_arena_unpin_all(state->arena);
+        // Progress lives in references only: the step resumes where it stopped once frames come back.
+        if (status == CN_ERR_NO_FRAME) status = CN_OK;
+    }
+    *done = status == CN_OK && state->phase == OPT_PHASE_DONE;
+    return status;
+}
+
+plan_ref opt_result(const struct opt *opt)
+{
+    const struct opt_state *state = (const struct opt_state *)opt->state;
+    return state->phase == OPT_PHASE_DONE ? state->result : 0;
+}
+
+void opt_close(struct opt *opt)
+{
+    *opt = (struct opt){0};
+}

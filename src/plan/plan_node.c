@@ -20,7 +20,6 @@ static const char *const plan_op_names[PLAN_OP_COUNT] = {
     [PLAN_OP_DISTINCT] = "Distinct",
     [PLAN_OP_SORT] = "Sort",
     [PLAN_OP_TOP_K] = "TopK",
-    [PLAN_OP_WINDOW] = "Window",
     [PLAN_OP_JOIN] = "Join",
     [PLAN_OP_APPLY] = "Apply",
     [PLAN_OP_UNION] = "Union",
@@ -42,6 +41,7 @@ static const char *const plan_op_names[PLAN_OP_COUNT] = {
     [PLAN_OP_MERGE] = "Merge",
     [PLAN_OP_UPDATE_QUADS] = "UpdateQuads",
     [PLAN_OP_LOAD] = "Load",
+    [PLAN_OP_COPY_FROM] = "CopyFrom",
     [PLAN_OP_CATALOG] = "Catalog",
     [PLAN_OP_RESULT] = "Result",
     [PLAN_OP_CONSTRUCT_GRAPH] = "ConstructGraph",
@@ -53,7 +53,6 @@ static const char *const plan_op_names[PLAN_OP_COUNT] = {
     [PLAN_OP_SPOOL] = "Spool",
     [PLAN_OP_ANALYZE] = "Analyze",
     [PLAN_OP_ALGORITHM] = "Algorithm",
-    [PLAN_OP_INDEX_SEARCH] = "IndexSearch",
     [PLAN_OP_AGG_FANOUT] = "AggFanout",
     [PLAN_OP_FILE_READ] = "FileRead",
     [PLAN_OP_FILE_WRITE] = "FileWrite",
@@ -85,6 +84,7 @@ static void plan_arity(uint16_t oper, uint32_t *min, uint32_t *max)
     case PLAN_OP_SEEK:
     case PLAN_OP_PROCEDURE_CALL:
     case PLAN_OP_LOAD:
+    case PLAN_OP_COPY_FROM:
     case PLAN_OP_CATALOG: *min = 0; break;
     case PLAN_OP_JOIN:
     case PLAN_OP_APPLY:
@@ -99,6 +99,8 @@ static void plan_arity(uint16_t oper, uint32_t *min, uint32_t *max)
         *max = UINT32_MAX;
         break;
     case PLAN_OP_REPEAT: *max = 2; break;
+    case PLAN_OP_PROJECT:
+    case PLAN_OP_PATH_SEARCH: *max = UINT32_MAX; break; // its input, then the inline sub-plans of its expressions
     default: break;
     }
 }
@@ -452,6 +454,7 @@ static cn_status plan_eager_insert(struct plan_arena *arena, const struct plan_e
     struct plan_node *pinned = nullptr;
     CN_TRY(plan_node_pin(arena, eager, &pinned));
     pinned->eager_reason = (uint8_t)site->reason;
+    pinned->columns = child_node.columns; // a stage cut passes its input's row through
     plan_node_unpin(arena, eager);
     CN_TRY(plan_node_child_add(arena, eager, child));
     return plan_list_set(arena, parent.children, site->child_pos, eager);
@@ -480,7 +483,23 @@ cn_status plan_place_eager(struct plan_arena *arena, plan_ref root)
     return status;
 }
 
-cn_status plan_validate(struct plan_arena *arena, plan_ref root, cn_error *err)
+/* Whether node may have no output columns: an operator that can add none (an Argument with no caller, an empty Values,
+ * Project, Aggregate, Union or Result, a Catalog, a procedure without outputs), or any operator over an empty row. */
+static cn_status plan_may_be_empty(struct plan_arena *arena, const struct plan_node *node, bool *out)
+{
+    *out = node->op == PLAN_OP_ARGUMENT || node->op == PLAN_OP_VALUES || node->op == PLAN_OP_PROJECT ||
+           node->op == PLAN_OP_AGGREGATE || node->op == PLAN_OP_UNION || node->op == PLAN_OP_RESULT ||
+           node->op == PLAN_OP_CATALOG || node->op == PLAN_OP_PROCEDURE_CALL;
+    if (*out || node->child_count == 0) return CN_OK;
+    plan_ref child = 0;
+    struct plan_node input;
+    CN_TRY(plan_list_get(arena, node->children, 0, &child));
+    CN_TRY(plan_node_read(arena, child, &input));
+    *out = input.columns == 0;
+    return CN_OK;
+}
+
+cn_status plan_validate(struct plan_arena *arena, plan_ref root, struct base_error *err)
 {
     struct plan_arena_state *state = plan_state(arena);
     state->readonly_root = 0;
@@ -488,8 +507,8 @@ cn_status plan_validate(struct plan_arena *arena, plan_ref root, cn_error *err)
     struct plan_walk walk = {0};
     CN_TRY(plan_walk_build(arena, root, &walk));
     cn_status status = CN_OK;
-    bool writes_any = false;
-    uint16_t root_op = 0;
+    bool writes_any = false, columns_any = false;
+    uint16_t root_op = 0, bare_op = 0;
     for (uint64_t i = 0; i < walk.count && status == CN_OK; i++) {
         struct plan_walk_rec rec;
         struct plan_node node;
@@ -504,11 +523,19 @@ cn_status plan_validate(struct plan_arena *arena, plan_ref root, cn_error *err)
             status = base_error_set(err, CN_ERR_INTERNAL, node.op, "plan operator with a wrong number of inputs");
             break;
         }
+        bool empty_ok = true;
+        columns_any = columns_any || node.columns != 0;
+        if (node.columns == 0 && bare_op == 0) status = plan_may_be_empty(arena, &node, &empty_ok);
+        if (status != CN_OK) break;
+        if (!empty_ok) bare_op = node.op;
         uint64_t writes = 0;
         status = plan_effect_count(arena, &node.writes, &writes);
         writes_any = writes_any || writes != 0;
     }
     pc_array_close(&walk.recs);
+    // A plan built by hand for a test may carry no columns at all; one that has them has them on every node.
+    if (status == CN_OK && columns_any && bare_op != 0)
+        status = base_error_set(err, CN_ERR_INTERNAL, bare_op, "plan operator with no output columns");
     if (status != CN_OK) return status;
     state->readonly_root = root;
     state->readonly = !writes_any || root_op == PLAN_OP_EXPLAIN;
