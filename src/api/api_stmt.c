@@ -929,7 +929,7 @@ static cn_status run_new(struct api_runtime *runtime, struct api_stmt *stmt, str
     run->account = account;
     run->grant = grant;
     run->chunk = chunk;
-    run->credit = 2;
+    run->credit = api_stmt_credit(stmt);
     run->summary.struct_size = sizeof run->summary;
     base_error_set(&run->error, CN_OK, 0, nullptr);
     run->vals.zones = val_tz_table();
@@ -954,7 +954,7 @@ static cn_status run_new(struct api_runtime *runtime, struct api_stmt *stmt, str
     };
     run->phase_start_ns = os_now_monotonic_ns();
     status = os_random(&run->ctx.seed, sizeof run->ctx.seed);
-    if (status == CN_OK) status = sch_owner_open(runtime->sch, SCH_TICKETS_DEFAULT, &run->conn->cancel, &run->owner);
+    if (status == CN_OK) status = sch_owner_open(runtime->sch, api_stmt_tickets(stmt), &run->conn->cancel, &run->owner);
     if (status != CN_OK) {
         run_free(run);
         return base_error_set(error, status, 0, "the statement could not start");
@@ -1028,6 +1028,96 @@ static void call_end(struct call *call)
     api_leave();
 }
 
+cn_status api_text_copy(void *ctx, uint64_t offset, uint8_t *dst, uint32_t n)
+{
+    const struct api_text *text = ctx;
+    memcpy(dst, text->bytes + offset, n);
+    return CN_OK;
+}
+
+cn_status api_stmt_compile(struct api_runtime *runtime, struct api_conn *conn, uint32_t conn_slot, uint32_t lang,
+                           uint32_t flags, uint64_t len, api_text_fill_fn *fill, void *fill_ctx,
+                           struct api_stmt **out, struct base_error *error)
+{
+    *out = nullptr;
+    uint64_t pieces = (len + API_TEXT_PIECE - 1) / API_TEXT_PIECE;
+    mem_account account = 0;
+    mem_chunk chunk = {0};
+    struct api_stmt *stmt = nullptr;
+    struct api_run *run = nullptr;
+    struct txn *own = nullptr;
+    void *object = nullptr;
+    uint32_t want = pieces / 2 + 4 > UINT16_MAX ? UINT16_MAX : (uint32_t)(pieces / 2 + 4);
+    cn_status status = pieces > MEM_CHUNK_ALLOC_MAX / sizeof(uint8_t *) ? CN_ERR_MEMORY_LIMIT : CN_OK;
+    if (status != CN_OK)
+        base_error_set(error, status, 0, "the statement text is larger than the memory limit allows");
+    if (status == CN_OK) {
+        status = buf_account_open(runtime->pool, 1, want, &account);
+        if (status == CN_OK) status = mem_chunk_init(runtime->mem, account, &chunk);
+        if (status == CN_OK) status = mem_chunk_alloc(&chunk, sizeof *stmt, 8, &object);
+        if (status == CN_OK) {
+            stmt = object;
+            *stmt = (struct api_stmt){.conn = conn,
+                                      .engine = conn_engine(runtime, conn),
+                                      .conn_slot = conn_slot,
+                                      .lang = lang,
+                                      .flags = flags,
+                                      .account = account,
+                                      .text_len = len};
+            status = mem_chunk_alloc(&chunk, (uint32_t)(pieces * sizeof(uint8_t *)), 8, &object);
+            stmt->pieces = object;
+        }
+        for (uint64_t i = 0; status == CN_OK && i < pieces; i++) {
+            uint64_t part = len - i * API_TEXT_PIECE < API_TEXT_PIECE ? len - i * API_TEXT_PIECE : API_TEXT_PIECE;
+            status = mem_chunk_alloc(&chunk, (uint32_t)part, 1, &object);
+            // Each piece takes a slab of its own, so a long text outgrows the grant the account opened with.
+            while (status == CN_ERR_NO_GRANT && mem_grant_grow(runtime->mem, account, 1))
+                status = mem_chunk_alloc(&chunk, (uint32_t)part, 1, &object);
+            if (status != CN_OK) break;
+            status = fill(fill_ctx, i * API_TEXT_PIECE, object, (uint32_t)part);
+            if (status != CN_OK) break;
+            stmt->pieces[i] = object;
+            if (i == 0 && lang == CN_LANG_OPENCYPHER) stmt->flags |= text_prefix_flag(object, part);
+        }
+        if (status != CN_OK)
+            status = base_error_set(error, status == CN_ERR_NO_GRANT ? CN_ERR_MEMORY_LIMIT : status, 0,
+                                    "no memory for the statement");
+        else if (stmt->flags & CN_PROFILE)
+            status = base_error_set(error, CN_ERR_UNSUPPORTED, 0, "PROFILE is not supported yet");
+    }
+    if (status == CN_OK) {
+        stmt->chunk = chunk;
+        status = run_new(runtime, stmt, &run, error);
+    }
+    if (status == CN_OK) {
+        // Names bind against the open transaction's snapshot, or a snapshot of their own.
+        run->txn = conn->txn;
+        if (run->txn == nullptr) {
+            status = txn_begin(ckpt_txn_mgr(stmt->engine->ckpt), TXN_READ_ONLY, nullptr, stmt->engine->busy_timeout_ms,
+                               &own);
+            run->txn = own;
+            if (status != CN_OK) base_error_set(error, status, 0, "no snapshot for the compile");
+        }
+        run->ctx.txn = run->txn;
+        if (status == CN_OK) {
+            status = run_task(run, API_OP_PREPARE, true);
+            if (status != CN_OK) *error = run->error;
+        }
+        if (own != nullptr) txn_rollback(own);
+        run->txn = nullptr;
+        (void)run_task(run, API_OP_DESTROY, false);
+        run_free(run);
+        chunk = stmt->chunk; // the compile added the parameter table
+    }
+    if (status == CN_OK) {
+        *out = stmt;
+    } else if (account != 0) {
+        if (chunk.first != nullptr) mem_chunk_deinit(&chunk);
+        mem_account_close(runtime->mem, account);
+    }
+    return status;
+}
+
 cn_status cn_prepare(cn_conn handle, uint32_t lang, const char *text, uint64_t len, uint32_t flags, cn_stmt *out,
                      cn_error *err)
 {
@@ -1043,86 +1133,24 @@ cn_status cn_prepare(cn_conn handle, uint32_t lang, const char *text, uint64_t l
     struct api_runtime *runtime = call.runtime;
     struct api_conn *conn = call.conn;
     atomic_store_explicit(&conn->state, CN_PROGRESS_COMPILING, memory_order_relaxed);
-    uint64_t pieces = (len + API_TEXT_PIECE - 1) / API_TEXT_PIECE;
-    mem_account account = 0;
-    mem_chunk chunk = {0};
-    struct api_stmt *stmt = nullptr;
-    struct api_run *run = nullptr;
-    struct txn *own = nullptr;
-    void *object = nullptr;
-    uint32_t want = pieces / 2 + 4 > UINT16_MAX ? UINT16_MAX : (uint32_t)(pieces / 2 + 4);
     cn_status status = conn->dead ? CN_ERR_MISUSE
                        : (atomic_load_explicit(&conn->restrict_mode, memory_order_acquire) & CN_CONN_TEMPLATES_ONLY)
                              ? CN_ERR_NOT_ALLOWED
-                             : pieces > MEM_CHUNK_ALLOC_MAX / sizeof(uint8_t *) ? CN_ERR_MEMORY_LIMIT
-                                                                                : CN_OK;
+                             : CN_OK;
     if (status != CN_OK)
         base_error_set(&error, status, 0,
                        status == CN_ERR_MISUSE ? "the connection's commit outcome is unknown: disconnect"
-                       : status == CN_ERR_NOT_ALLOWED ? "this connection runs templates only"
-                                                      : "the statement text is larger than the memory limit allows");
-    if (status == CN_OK) {
-        status = buf_account_open(runtime->pool, 1, want, &account);
-        if (status == CN_OK) status = mem_chunk_init(runtime->mem, account, &chunk);
-        if (status == CN_OK) status = mem_chunk_alloc(&chunk, sizeof *stmt, 8, &object);
-        if (status == CN_OK) {
-            stmt = object;
-            *stmt = (struct api_stmt){.conn = conn,
-                                      .engine = conn_engine(runtime, conn),
-                                      .conn_slot = call.slot,
-                                      .lang = lang,
-                                      .flags = flags,
-                                      .account = account,
-                                      .text_len = len};
-            status = mem_chunk_alloc(&chunk, (uint32_t)(pieces * sizeof(uint8_t *)), 8, &object);
-            stmt->pieces = object;
-        }
-        for (uint64_t i = 0; status == CN_OK && i < pieces; i++) {
-            uint64_t part = len - i * API_TEXT_PIECE < API_TEXT_PIECE ? len - i * API_TEXT_PIECE : API_TEXT_PIECE;
-            status = mem_chunk_alloc(&chunk, (uint32_t)part, 1, &object);
-            if (status != CN_OK) break;
-            memcpy(object, text + i * API_TEXT_PIECE, part);
-            stmt->pieces[i] = object;
-            if (i == 0 && lang == CN_LANG_OPENCYPHER) stmt->flags |= text_prefix_flag(object, part);
-        }
-        if (status != CN_OK)
-            base_error_set(&error, status == CN_ERR_NO_GRANT ? CN_ERR_MEMORY_LIMIT : status, 0,
-                           "no memory for the statement");
-        else if (stmt->flags & CN_PROFILE)
-            base_error_set(&error, CN_ERR_UNSUPPORTED, 0, "PROFILE is not supported yet");
-        status = error.code;
-    }
-    if (status == CN_OK) {
-        stmt->chunk = chunk;
-        status = run_new(runtime, stmt, &run, &error);
-    }
-    if (status == CN_OK) {
-        // Names bind against the open transaction's snapshot, or a snapshot of their own.
-        run->txn = conn->txn;
-        if (run->txn == nullptr) {
-            status = txn_begin(ckpt_txn_mgr(stmt->engine->ckpt), TXN_READ_ONLY, nullptr, stmt->engine->busy_timeout_ms,
-                               &own);
-            run->txn = own;
-            if (status != CN_OK) base_error_set(&error, status, 0, "no snapshot for the compile");
-        }
-        run->ctx.txn = run->txn;
-        if (status == CN_OK) {
-            status = run_task(run, API_OP_PREPARE, true);
-            if (status != CN_OK) error = run->error;
-        }
-        if (own != nullptr) txn_rollback(own);
-        run->txn = nullptr;
-        (void)run_task(run, API_OP_DESTROY, false);
-        run_free(run);
-        chunk = stmt->chunk; // the compile added the parameter table
-    }
+                                               : "this connection runs templates only");
+    struct api_stmt *stmt = nullptr;
+    struct api_text source = {.bytes = text};
+    if (status == CN_OK)
+        status = api_stmt_compile(runtime, conn, call.slot, lang, flags, len, api_text_copy, &source, &stmt, &error);
     if (status == CN_OK) {
         status = api_handle_new(runtime, CN_KIND_STMT, stmt, call.slot, &out->v);
-        if (status != CN_OK) base_error_set(&error, status, 0, "the handle table is full");
-    }
-    if (status != CN_OK && account != 0) {
-        if (chunk.first != nullptr) mem_chunk_deinit(&chunk);
-        mem_account_close(runtime->mem, account);
+        if (status != CN_OK) {
+            api_stmt_destroy(runtime, stmt);
+            base_error_set(&error, status, 0, "the handle table is full");
+        }
     }
     call_end(&call);
     return api_error_out(err, &error);
@@ -1133,6 +1161,7 @@ void api_stmt_destroy(struct api_runtime *runtime, void *object)
     struct api_stmt *stmt = object;
     mem_account account = stmt->account;
     mem_chunk chunk = stmt->chunk;
+    api_writer_stmt_destroy(runtime, stmt);
     mem_chunk_deinit(&chunk);
     mem_account_close(runtime->mem, account);
 }

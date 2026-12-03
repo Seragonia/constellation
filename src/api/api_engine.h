@@ -23,6 +23,17 @@ enum : uint32_t {
     API_DB_ACCOUNT_SLABS = API_ENGINE_ACCOUNT_WANT + STORE_INTERN_SLABS + ALG_JOB_TABLE_SLABS + 1
 };
 
+enum : uint32_t { API_TMPL_PAGES = 64, API_TMPL_PAGE_BUCKETS = 1024 };
+
+/* The statement templates of one database (api_template.c): records chained in buckets, the buckets in pages made on
+ * demand. add serializes an add (check, compile and store) and ranks below lock, which guards the pages and the count. */
+struct api_templates {
+    os_mutex add;
+    os_mutex lock;
+    struct api_tmpl **pages[API_TMPL_PAGES];
+    uint64_t count;
+};
+
 /* One open database. Everything is set by api_engine_open and constant until api_engine_close, so statements read
  * the fields without a lock. */
 struct api_engine {
@@ -41,6 +52,7 @@ struct api_engine {
     struct exec_funcs *funcs;
     struct alg_env alg; /* exec_ctx.host of every statement */
     struct io_fs fs;    /* exec_ctx.fs of every statement; its grants change under its own lock */
+    struct api_templates templates;
     uint32_t threads;
     uint32_t busy_timeout_ms;
     uint8_t slot; /* the file's pool slot */
@@ -48,6 +60,7 @@ struct api_engine {
     bool read_only;
     bool jobs_open;
     struct engine_maint *maint; /* the maintenance task's state; null for a read-only open */
+    uint8_t db_id[16];
     char temp_name[72]; /* cn-<db_id hex>-<random hex> */
 };
 
@@ -71,4 +84,8 @@ void api_engine_pages(struct api_engine *engine, uint64_t *file_pages, uint64_t 
 bool api_engine_maint_busy(struct api_engine *engine);
 /* Halt status, background check state and corruption record; never blocks. */
 void api_engine_health(struct api_engine *engine, struct cn_db_health *out);
+/* The templates' locks, set up right after the engine object exists; torn down by api_engine_close before the temp
+ * space closes, dropping the streams of the templates still registered. */
+void api_templates_open(struct api_engine *engine);
+void api_templates_close(struct api_engine *engine);
 #endif

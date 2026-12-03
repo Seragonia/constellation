@@ -146,6 +146,7 @@ static void api_destroy(struct api_runtime *runtime, uint8_t kind, void *object)
     case CN_KIND_RESULT: api_result_destroy(runtime, object); break;
     case CN_KIND_BATCH: api_batch_destroy(runtime, object); break;
     case CN_KIND_VALUE_READER: api_reader_destroy(runtime, object); break;
+    case CN_KIND_VALUE_WRITER: break; // its builders went at close; the object lives in its statement's chunk
     default: CN_ASSERT(false);
     }
 }

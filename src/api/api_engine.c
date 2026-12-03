@@ -202,6 +202,7 @@ static cn_status engine_open(struct api_engine *engine, const char *path, uint64
         CN_TRY(os_random(db_id, sizeof db_id));
     else
         CN_TRY(engine_run(engine, &step, ENGINE_READ_ID));
+    memcpy(engine->db_id, db_id, sizeof db_id);
 
     if (options->temp_dir != nullptr) {
         memcpy(scratch, options->temp_dir, options->temp_dir_len);
@@ -455,6 +456,7 @@ cn_status api_engine_open(struct mem_runtime *mem, struct sch *sch, buf_pool *po
                                   .threads = options->threads,
                                   .busy_timeout_ms = options->busy_timeout_ms,
                                   .read_only = (options->flags & CN_OPEN_READ_ONLY) != 0};
+    api_templates_open(engine);
     void *grants = nullptr;
     io_fs_init(&engine->fs, options->file_access, nullptr);
     status = mem_chunk_alloc(&engine->chunk, IO_GRANTS_MAX * sizeof(struct io_grant), 8, &grants);
@@ -505,6 +507,7 @@ void api_engine_close(struct api_engine *engine)
     if (engine->attached) (void)engine_run(engine, &step, ENGINE_DISCARD);
     if (engine->file != nullptr) os_file_close(engine->file);
     io_fs_deinit(&engine->fs);
+    api_templates_close(engine);
     if (engine->temp != nullptr) (void)engine_run(engine, &step, ENGINE_TEMP_CLOSE);
     if (engine->temp_file != nullptr) os_file_close(engine->temp_file);
     if (engine->temp_dir != nullptr) {

@@ -17,12 +17,16 @@ enum : uint32_t {
     API_READER_DEPTH = 336 /* a 1,000-byte value nests no deeper */
 };
 
+struct api_lob;
+struct api_writer;
+
 /* A parameter: its name from the compile, and the encoding of the value bound last, value null while unbound. */
 struct api_param {
     const uint8_t *name;
     uint8_t *value;
     uint32_t name_len;
     uint32_t value_len;
+    struct api_writer *writer; /* the writer of this parameter, open or last used; null until one is made */
 };
 
 /* The plan of the statement's last compile, kept for its next executions: the compile arena's pages in the
@@ -59,6 +63,9 @@ struct api_stmt {
     struct api_plan plan;
     uint64_t compiles; /* executions that compiled their plan */
     uint64_t ops[2];   /* the operators of the last compiled plan, one bit per plan_op */
+    uint32_t credit;   /* result batches a run may hold, 0 for the default */
+    uint32_t tickets;  /* scheduler tickets of a run, 0 for the default */
+    struct api_lob *lobs; /* temp large values of the parameters bound by writers, given back at destroy */
 };
 
 struct api_column {
@@ -155,10 +162,32 @@ struct api_run {
     struct val_ctx vals;
 };
 
+/* Statement text read piece by piece: fills dst with n bytes from offset of the text. */
+typedef cn_status api_text_fill_fn(void *ctx, uint64_t offset, uint8_t *dst, uint32_t n);
+/* A text in the caller's memory, read by api_text_copy. */
+struct api_text {
+    const char *bytes;
+};
+cn_status api_text_copy(void *ctx, uint64_t offset, uint8_t *dst, uint32_t n);
+/* The statement of len bytes that fill reads, compiled for conn: checked against the connection's open transaction
+ * and its read-only proof kept. *out is the statement object, which the caller frees with api_stmt_destroy or gives
+ * to a handle of conn_slot. */
+[[nodiscard]] cn_status api_stmt_compile(struct api_runtime *runtime, struct api_conn *conn, uint32_t conn_slot,
+                                         uint32_t lang, uint32_t flags, uint64_t len, api_text_fill_fn *fill,
+                                         void *fill_ctx, struct api_stmt **out, struct base_error *error);
+
 /* Test hook: how many executions of the statement compiled their plan, the others having reused the kept one. */
 cn_status api_stmt_compiles(cn_stmt handle, uint64_t *out);
 /* Test hook: whether the plan the statement last compiled holds an operator of kind op. */
 cn_status api_stmt_plan_has(cn_stmt handle, uint16_t op, bool *out);
+
+/* api_value_w.c: the temp large values of writers given back at destroy, and the statement's run defaults. */
+void api_writer_stmt_destroy(struct api_runtime *runtime, struct api_stmt *stmt);
+uint32_t api_stmt_credit(const struct api_stmt *stmt);
+uint32_t api_stmt_tickets(const struct api_stmt *stmt);
+/* Test hook: the content of a string or bytes parameter from off, its length and the bytes copied. */
+cn_status api_stmt_param_read(cn_stmt handle, const char *name, uint64_t name_len, uint64_t off, uint8_t *dst,
+                              uint32_t cap, uint32_t *n, uint64_t *len);
 
 /* api_value.c */
 void api_value_from_val(const val_ref *value, cn_value *out);
