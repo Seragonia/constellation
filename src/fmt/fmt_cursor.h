@@ -5,9 +5,9 @@
 #include "fmt.h"
 
 /* Codecs work on a copy of the cursor and commit it only when the whole structure was read or written. */
-static inline bool fmt_rd_commit(base_cursor *input, base_cursor cur, bool ok, void *out, size_t size)
+static inline bool fmt_rd_commit(base_cursor *input, base_cursor cur, bool passed, void *out, size_t size)
 {
-    if (!ok) {
+    if (!passed) {
         memset(out, 0, size);
         return false;
     }
@@ -15,10 +15,10 @@ static inline bool fmt_rd_commit(base_cursor *input, base_cursor cur, bool ok, v
     return true;
 }
 
-static inline bool fmt_wr_commit(base_wcursor *out, base_wcursor cur, bool ok)
+static inline bool fmt_wr_commit(base_wcursor *out, base_wcursor cur, bool passed)
 {
-    if (ok) *out = cur;
-    return ok;
+    if (passed) *out = cur;
+    return passed;
 }
 
 [[nodiscard]] static inline bool fmt_wr_zeros(base_wcursor *cur, size_t n)
@@ -56,14 +56,6 @@ static inline bool fmt_wr_commit(base_wcursor *out, base_wcursor cur, bool ok)
     return true;
 }
 
-/* Value head layout per tag: the fixed body length in the low byte, then flags for what follows it. */
-enum : uint16_t {
-    FMT_HEAD_FIXED_MASK = 0xFF,
-    FMT_HEAD_KNOWN = 0x100,
-    FMT_HEAD_COUNT = 0x200,
-    FMT_HEAD_BYTE_LEN = 0x400
-};
-uint16_t fmt_value_head_layout(uint8_t tag);
 /* body is a whole value encoding after its tag: a valid head, then exactly the bytes it implies where fmt can tell. */
 bool fmt_value_body_valid(uint8_t tag, cn_slice body);
 

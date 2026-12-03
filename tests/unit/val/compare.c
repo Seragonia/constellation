@@ -249,17 +249,17 @@ static void refusals(int *failed)
     uint8_t rel = 0;
     for (uint32_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
         struct test_sink sink = test_sink_of(key, sizeof key);
-        CN_CHECK(val_key(&refused[i], VAL_CMP_CYPHER, &sink.sink) == CN_ERR_TYPE);
+        CN_CHECK(val_key(&refused[i], VAL_CMP_CYPHER, nullptr, &sink.sink) == CN_ERR_TYPE);
         CN_CHECK(val_equal(&refused[i], &one, VAL_CMP_CYPHER, &ctx, &tri) == CN_ERR_TYPE && tri == -1);
         CN_CHECK(val_compare(&one, &refused[i], VAL_CMP_CYPHER, &ctx, &ord, &rel) == CN_ERR_TYPE);
         CN_CHECK(ord == 0 && rel == VAL_REL_NULL);
     }
-    // shortcut: until lob lands a large value is refused; its test moves to s_val_large then.
+    // A large value needs a pool to be read; ctx has none.
     val_ref large = {.tag = FMT_TAG_LOB_REF};
     struct test_sink sink = test_sink_of(key, sizeof key);
-    CN_CHECK(val_key(&large, VAL_CMP_CYPHER, &sink.sink) == CN_ERR_UNSUPPORTED);
-    CN_CHECK(val_equal(&large, &one, VAL_CMP_CYPHER, &ctx, &tri) == CN_ERR_UNSUPPORTED);
-    CN_CHECK(val_compare(&one, &large, VAL_CMP_CYPHER, &ctx, &ord, &rel) == CN_ERR_UNSUPPORTED);
+    CN_CHECK(val_key(&large, VAL_CMP_CYPHER, nullptr, &sink.sink) == CN_ERR_ARGUMENT);
+    CN_CHECK(val_equal(&large, &one, VAL_CMP_CYPHER, &ctx, &tri) == CN_ERR_ARGUMENT);
+    CN_CHECK(val_compare(&one, &large, VAL_CMP_CYPHER, &ctx, &ord, &rel) == CN_ERR_ARGUMENT);
     val_ref two = lit("2");
     CN_CHECK(val_dec_add(&large, &two, &sink.sink) == CN_ERR_UNSUPPORTED);
     CN_CHECK(val_dec_sub(&two, &large, &sink.sink) == CN_ERR_UNSUPPORTED);
@@ -272,8 +272,8 @@ static void refusals(int *failed)
         lit("['aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 2]");
-    CN_CHECK(val_key(&short_value, VAL_CMP_CYPHER, &refusing) == CN_ERR_MEMORY_LIMIT);
-    CN_CHECK(val_key(&long_value, VAL_CMP_CYPHER, &refusing) == CN_ERR_MEMORY_LIMIT);
+    CN_CHECK(val_key(&short_value, VAL_CMP_CYPHER, nullptr, &refusing) == CN_ERR_MEMORY_LIMIT);
+    CN_CHECK(val_key(&long_value, VAL_CMP_CYPHER, nullptr, &refusing) == CN_ERR_MEMORY_LIMIT);
     CN_CHECK(val_dec_text(&short_value, &refusing) == CN_ERR_MEMORY_LIMIT);
     CN_CHECK(val_dec_add(&short_value, &short_value, &refusing) == CN_ERR_MEMORY_LIMIT);
     CN_CHECK(val_dec_mul(&short_value, &short_value, &refusing) == CN_ERR_MEMORY_LIMIT);
@@ -346,7 +346,7 @@ static cn_status status_in(uint8_t mode, const char *left, const char *right)
     int8_t ord = 0;
     uint8_t rel = 0;
     struct test_sink sink = test_sink_of(key, sizeof key);
-    cn_status key_status = val_key(&first, mode, &sink.sink);
+    cn_status key_status = val_key(&first, mode, nullptr, &sink.sink);
     cn_status eq_status = val_equal(&first, &second, mode, &ctx, &tri);
     cn_status cmp_status = val_compare(&first, &second, mode, &ctx, &ord, &rel);
     if (eq_status != cmp_status) return CN_ERR_INTERNAL;
@@ -401,7 +401,7 @@ static void sql_mode(int *failed)
     for (uint32_t i = 0; i < sizeof keyless / sizeof keyless[0]; i++) {
         val_ref value = lit(keyless[i]);
         struct test_sink sink = test_sink_of(key, sizeof key);
-        CN_CHECK(val_key(&value, VAL_CMP_SQL, &sink.sink) == CN_ERR_TYPE);
+        CN_CHECK(val_key(&value, VAL_CMP_SQL, nullptr, &sink.sink) == CN_ERR_TYPE);
     }
     val_ref decided_early = lit("[1, dur(1,1,0,0)]");
     val_ref two = lit("[2]");
@@ -608,7 +608,7 @@ static void modes_random(int *failed)
         for (uint32_t i = 0; i < N_VALUES; i++) {
             val_ref first = lit(values[i]);
             struct test_sink sink = test_sink_of(left_key, sizeof left_key);
-            if (val_key(&first, mode, &sink.sink) != CN_OK) continue;
+            if (val_key(&first, mode, nullptr, &sink.sink) != CN_OK) continue;
             for (uint32_t j = 0; j < N_VALUES; j++) {
                 first = lit(values[i]);
                 val_ref second = lit(values[j]);
@@ -618,7 +618,7 @@ static void modes_random(int *failed)
                 uint8_t rel = 0;
                 uint8_t back_rel = 0;
                 struct test_sink right_sink = test_sink_of(right_key, sizeof right_key);
-                if (val_key(&second, mode, &right_sink.sink) != CN_OK) continue;
+                if (val_key(&second, mode, nullptr, &right_sink.sink) != CN_OK) continue;
                 cn_status status = val_compare(&first, &second, mode, &ctx, &ord, &rel);
                 if (status == CN_ERR_TYPE && mode == VAL_CMP_SQL) continue;
                 if (status != CN_OK) printf("  mode %u: %s vs %s: %d\n", mode, values[i], values[j], (int)status);
@@ -638,8 +638,8 @@ static void modes_random(int *failed)
     val_ref one = lit("1");
     int8_t tri = 0;
     struct test_sink sink = test_sink_of(key, sizeof key);
-    CN_CHECK(val_key(&one, 0, &sink.sink) == CN_ERR_ARGUMENT);
-    CN_CHECK(val_key(&one, VAL_CMP_SPARQL_VALUE + 1, &sink.sink) == CN_ERR_ARGUMENT);
+    CN_CHECK(val_key(&one, 0, nullptr, &sink.sink) == CN_ERR_ARGUMENT);
+    CN_CHECK(val_key(&one, VAL_CMP_SPARQL_VALUE + 1, nullptr, &sink.sink) == CN_ERR_ARGUMENT);
     CN_CHECK(val_equal(&one, &one, VAL_CMP_SPARQL_VALUE + 1, &ctx, &tri) == CN_ERR_ARGUMENT);
 }
 
@@ -839,6 +839,7 @@ CN_TEST(u_val_modes)
         {"'a\\0'", "'a\\0b'", 1},
         {"'a'", "'a\\0'", 1},
         {"{a: 1, b: null}", "{a: 2, b: 1}", -1},
+        {"[[1], {a: null}]", "[[2], {a: null}]", 1},
     };
     for (uint32_t i = 0; i < sizeof less_cases / sizeof less_cases[0]; i++)
         CN_CHECK(less(rel_of(less_cases[i].left, less_cases[i].right)) == less_cases[i].want);
@@ -918,7 +919,7 @@ CN_TEST(u_val_key_prefix_free)
         for (uint32_t i = 0; i < N_VALUES; i++) {
             val_ref value = lit(values[i]);
             struct test_sink sink = test_sink_of(keys[i], sizeof keys[i]);
-            lens[i] = val_key(&value, mode, &sink.sink) == CN_OK ? sink.len : 0;
+            lens[i] = val_key(&value, mode, nullptr, &sink.sink) == CN_OK ? sink.len : 0;
             keyed += lens[i] != 0;
         }
         CN_CHECK(keyed >= 20);

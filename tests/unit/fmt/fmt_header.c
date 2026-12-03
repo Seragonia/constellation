@@ -95,7 +95,7 @@ static_assert(FMT_SUMMARY_INT_BYTES == 1 + 2 + 8 + 8 && FMT_SUMMARY_FLOAT_BYTES 
 static_assert(FMT_SUMMARY_PREFIX_BYTES == 1 + 2 + 8 + 8 && FMT_SUMMARY_SIGNATURE_BYTES == 1 + 8);
 static_assert(FMT_SUMMARY_FLOAT_BYTES <= FMT_INNER_SUMMARY_MAX);
 static_assert(FMT_NODE_ROW_BYTES == 2 * 8 && FMT_VEC_OWNER_ROW_BYTES == 2 * 8);
-static_assert(FMT_GRAPHS_ROW_BYTES == 1 + 8 && FMT_VEC_CENT_TAIL_BYTES == 8 + 1);
+static_assert(FMT_GRAPHS_ROW_BYTES == 1 + 8 + 8 && FMT_VEC_CENT_TAIL_BYTES == 8 + 1);
 static_assert(FMT_STATUS_ROW_BYTES == 8 + 8 + 1 && 2 + 8 + FMT_STATUS_ROW_BYTES == 27);
 static_assert(FMT_FREED_RUN_ROW_BYTES == 1 + 8 + 8 + 8 && FMT_FREED_LOB_ROW_BYTES == 1 + 8 + sizeof(struct fmt_lob));
 static_assert(FMT_SM_INDEX_ENTRY_BYTES == sizeof(fmt_pref) + 2 &&

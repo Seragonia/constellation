@@ -363,7 +363,7 @@ uint32_t lit_key(const val_ref *value, uint8_t *key, uint32_t cap)
 uint32_t lit_key_in(uint8_t mode, const val_ref *value, uint8_t *key, uint32_t cap)
 {
     struct test_sink sink = test_sink_of(key, cap);
-    cn_status status = val_key(value, mode, &sink.sink);
+    cn_status status = val_key(value, mode, nullptr, &sink.sink);
     CN_ASSERT(status == CN_OK);
     return sink.len;
 }

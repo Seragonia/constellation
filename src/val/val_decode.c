@@ -145,7 +145,7 @@ bool val_decode(base_cursor *input, val_ref *out)
     bool container =
         out->tag == FMT_TAG_LIST || out->tag == FMT_TAG_SET || out->tag == FMT_TAG_MAP || out->tag == FMT_TAG_PATH;
     if (ok && container) {
-        val_walk_init(&walk, out);
+        val_walk_init(&walk, out, nullptr);
         while (ok && item.ev != VAL_EV_DONE) ok = val_walk_next(&walk, &item);
     }
     if (!ok) {
@@ -154,16 +154,4 @@ bool val_decode(base_cursor *input, val_ref *out)
     }
     *input = cur;
     return true;
-}
-
-void val_literal_of(cn_slice body, struct val_literal *literal)
-{
-    base_cursor cur = {body.ptr, body.ptr + body.len};
-    uint64_t lexical_len = 0;
-    uint64_t language_len = 0;
-    *literal = (struct val_literal){0};
-    bool ok = base_rd_leb128(&cur, &lexical_len) && slice_read(&cur, lexical_len, &literal->lexical) &&
-              base_rd_u64le(&cur, &literal->datatype) && base_rd_leb128(&cur, &language_len) &&
-              slice_read(&cur, language_len, &literal->language) && base_rd_u8(&cur, &literal->direction);
-    CN_ASSERT(ok);
 }

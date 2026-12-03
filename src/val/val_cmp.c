@@ -11,15 +11,20 @@ struct outcome {
     uint8_t eq : 2;
     uint8_t rel : 3;
     uint8_t ord : 2;
-    uint8_t map_null : 1;
 };
 
+/* The outcome so far over both walks, depth the containers open on both sides. rel_depth counts the open containers
+ * that hold the pair which decided the relation; null_depth is the outermost open container whose relation ends null
+ * (a Cypher map with a null entry, any Gremlin collection), UINT64_MAX for none. */
 struct val_cmp {
     struct val_walk left;
     struct val_walk right;
-    uint32_t depth;
+    uint64_t depth;
+    uint64_t rel_depth;
+    uint64_t null_depth;
     uint8_t mode;
-    struct outcome levels[VAL_WALK_DEPTH + 2];
+    struct outcome total;
+    struct val_large large[2];
 };
 static_assert(sizeof(struct val_cmp) <= sizeof(((struct val_ctx *)nullptr)->scratch) && alignof(struct val_cmp) <= 16);
 
@@ -35,18 +40,18 @@ static uint8_t rel_of(int order)
 
 static struct outcome ordered(int order)
 {
-    return (struct outcome){order == 0 ? EQ_TRUE : EQ_FALSE, rel_of(order), ord_of(order), 0};
+    return (struct outcome){order == 0 ? EQ_TRUE : EQ_FALSE, rel_of(order), ord_of(order)};
 }
 
 /* Equal or not, never less or greater. */
 static struct outcome unordered(int order)
 {
-    return (struct outcome){order == 0 ? EQ_TRUE : EQ_FALSE, VAL_REL_NULL, ord_of(order), 0};
+    return (struct outcome){order == 0 ? EQ_TRUE : EQ_FALSE, VAL_REL_NULL, ord_of(order)};
 }
 
 static struct outcome outcome_of(uint8_t equal, uint8_t rel, int order)
 {
-    return (struct outcome){equal, rel, ord_of(order), 0};
+    return (struct outcome){equal, rel, ord_of(order)};
 }
 
 /* The order of the two values' keys for temporals of one tag (and SPARQL's zoned or local pairs, see below). */
@@ -175,27 +180,51 @@ static int property_order(cn_slice left, cn_slice right)
     return order != 0 ? order : ids_order(left_owner + VAL_REL_BYTES, right_owner + VAL_REL_BYTES, 2);
 }
 
-static int literal_order(cn_slice left, cn_slice right)
+static int literal_order(const struct val_span *left, const struct val_span *right)
 {
     struct val_literal first;
     struct val_literal second;
-    val_literal_of(left, &first);
-    val_literal_of(right, &second);
-    int order = val_bytes_order(first.lexical, second.lexical);
-    if (order == 0) order = val_bytes_order(first.language, second.language);
+    bool ok = val_literal_of(left, &first) && val_literal_of(right, &second);
+    if (!ok) return 0;
+    int order = val_span_order(&first.lexical, &second.lexical);
+    if (order == 0) order = val_span_order(&first.language, &second.language);
     if (order == 0) order = (first.datatype > second.datatype) - (first.datatype < second.datatype);
     return order != 0 ? order : val_sign(first.direction, second.direction);
 }
 
+/* An item's bytes, or its large value's (large not null). */
+static struct val_span span_of(const val_ref *value, const struct val_span *large)
+{
+    if (large != nullptr) return *large;
+    if (value->tag == FMT_TAG_UUID) return (struct val_span){.ptr = value->u.raw, .len = 16};
+    return (struct val_span){.ptr = value->u.s.ptr, .len = value->u.s.len};
+}
+
+static int span_pair_order(const val_ref *left, const val_ref *right, const struct val_span *large_left,
+                           const struct val_span *large_right)
+{
+    struct val_span first = span_of(left, large_left);
+    struct val_span second = span_of(right, large_right);
+    return val_span_order(&first, &second);
+}
+
+static bool num_of(const val_ref *value, const struct val_span *large, struct val_num *num)
+{
+    if (large != nullptr) return val_num_from_span(large, num);
+    bool ok = val_num_from_ref(value, num);
+    CN_ASSERT(ok);
+    return true;
+}
+
 /* NaN: Cypher and SPARQL make it equal to nothing and every relational test false, Gremlin too, while SQL makes it
  * equal to itself and above every number. Gremlin orders equal numbers of different types by type, a term -0.0 first.
- */
-static struct outcome number_pair(uint8_t mode, const val_ref *left, const val_ref *right)
+ * A large decimal that cannot be read leaves its error in its status. */
+static struct outcome number_pair(uint8_t mode, const val_ref *left, const val_ref *right,
+                                  const struct val_span *large_left, const struct val_span *large_right)
 {
     struct val_num left_num;
     struct val_num right_num;
-    bool ok = val_num_from_ref(left, &left_num) && val_num_from_ref(right, &right_num);
-    CN_ASSERT(ok);
+    if (!num_of(left, large_left, &left_num) || !num_of(right, large_right, &right_num)) return ordered(0);
     int order = val_num_compare(&left_num, &right_num);
     bool nan = left_num.number_class == FMT_NUM_NAN || right_num.number_class == FMT_NUM_NAN;
     int tie = 0;
@@ -239,9 +268,11 @@ static cn_status rank_mismatch(uint8_t mode, const val_ref *left, const val_ref 
     return CN_OK;
 }
 
-/* Two values of one rank that are not both containers. */
-static cn_status rank_pair(uint8_t mode, const val_ref *left, const val_ref *right, struct outcome *out)
+/* Two values of one rank that are not both containers; a large one stands as its inner tag with its bytes in a span. */
+static cn_status rank_pair(uint8_t mode, const val_ref *left, const val_ref *right, const struct val_span *large_left,
+                           const struct val_span *large_right, struct outcome *out)
 {
+    int order = 0;
     bool term = mode == VAL_CMP_SPARQL_TERM;
     switch (left->tag) {
     case FMT_TAG_NULL: *out = mode == VAL_CMP_GREMLIN ? ordered(0) : outcome_of(EQ_NULL, VAL_REL_NULL, 0); break;
@@ -250,28 +281,28 @@ static cn_status rank_pair(uint8_t mode, const val_ref *left, const val_ref *rig
     case FMT_TAG_TRUE: *out = ordered(val_sign(left->tag, right->tag)); break;
     case FMT_TAG_INTEGER:
     case FMT_TAG_FLOAT:
-    case FMT_TAG_DECIMAL: *out = number_pair(mode, left, right); break;
+    case FMT_TAG_DECIMAL: *out = number_pair(mode, left, right, large_left, large_right); break;
     case FMT_TAG_STRING:
-    case FMT_TAG_UUID: *out = ordered(val_bytes_order(left->u.s, right->u.s)); break;
-    case FMT_TAG_BYTES: {
-        int order = val_bytes_order(left->u.s, right->u.s);
+    case FMT_TAG_UUID: *out = ordered(span_pair_order(left, right, large_left, large_right)); break;
+    case FMT_TAG_BYTES:
+        order = span_pair_order(left, right, large_left, large_right);
         *out = mode == VAL_CMP_SQL ? ordered(order) : unordered(order);
         break;
-    }
-    case FMT_TAG_IRI: *out = (term ? ordered : unordered)(val_bytes_order(left->u.s, right->u.s)); break;
+    case FMT_TAG_IRI: *out = (term ? ordered : unordered)(span_pair_order(left, right, large_left, large_right)); break;
     case FMT_TAG_BLANK_NODE: *out = (term ? ordered : unordered)(ids_order(left->u.raw, right->u.raw, 1)); break;
     case FMT_TAG_RDF_LITERAL: {
-        int order = literal_order(left->u.s, right->u.s);
+        struct val_span first = span_of(left, large_left);
+        struct val_span second = span_of(right, large_right);
+        order = literal_order(&first, &second);
         *out = term ? ordered(order) : outcome_of(order == 0 ? EQ_TRUE : EQ_NULL, VAL_REL_NULL, order);
         break;
     }
     case FMT_TAG_NODE:
-    case FMT_TAG_RELATIONSHIP: {
-        int order = left->tag == FMT_TAG_NODE ? ids_order(left->u.raw, right->u.raw, 2)
-                                              : relationship_order(left->u.raw, right->u.raw);
+    case FMT_TAG_RELATIONSHIP:
+        order = left->tag == FMT_TAG_NODE ? ids_order(left->u.raw, right->u.raw, 2)
+                                          : relationship_order(left->u.raw, right->u.raw);
         *out = mode == VAL_CMP_CYPHER ? ordered(order) : unordered(order);
         break;
-    }
     case FMT_TAG_PROPERTY: *out = unordered(property_order(left->u.s, right->u.s)); break;
     case FMT_TAG_DURATION:
         if (mode == VAL_CMP_CYPHER || mode == VAL_CMP_GREMLIN) {
@@ -290,41 +321,56 @@ static cn_status rank_pair(uint8_t mode, const val_ref *left, const val_ref *rig
     return CN_OK;
 }
 
-/* Items that are not both containers of one kind: values of one rank compare, others order by rank. The UUID body is
- * raw, so it is read as a 16-byte slice. */
-static cn_status pair_outcome(uint8_t mode, const val_ref *left, const val_ref *right, struct outcome *out)
+/* Items that are not both containers of one kind: values of one rank compare, others order by rank. An item longer
+ * than an inline value stands as its tag with its bytes in its span. */
+static cn_status pair_outcome(uint8_t mode, const struct val_item *left, const struct val_item *right,
+                              struct outcome *out)
 {
-    int order = val_sign(val_rank(mode, left->tag), val_rank(mode, right->tag));
-    if (order != 0) return rank_mismatch(mode, left, right, order, out);
-    if (left->tag != FMT_TAG_UUID) return rank_pair(mode, left, right, out);
-    val_ref left_uuid = {.tag = FMT_TAG_UUID, .u.s = {left->u.raw, 16}};
-    val_ref right_uuid = {.tag = FMT_TAG_UUID, .u.s = {right->u.raw, 16}};
-    return rank_pair(mode, &left_uuid, &right_uuid, out);
+    const struct val_span *left_span = left->span.large != nullptr ? &left->span : nullptr;
+    const struct val_span *right_span = right->span.large != nullptr ? &right->span : nullptr;
+    int order = val_sign(val_rank(mode, left->v.tag), val_rank(mode, right->v.tag));
+    if (order != 0) return rank_mismatch(mode, &left->v, &right->v, order, out);
+    return rank_pair(mode, &left->v, &right->v, left_span, right_span, out);
 }
 
-/* Folds one item's outcome into its container's: equality is a conjunction where false wins over null, the first item
- * that is not equal decides the relation and the order. */
-static void fold(struct outcome *level, struct outcome item)
+/* Folds one pair's outcome, or a container's length difference, into the total: equality is a conjunction where false
+ * wins over null, and the first pair that is not equal in walk order decides the relation and the order. A relation
+ * decided inside a container whose relation ends null is null. */
+static void fold(struct val_cmp *cmp, struct outcome item)
 {
-    if (item.eq == EQ_FALSE || (item.eq == EQ_NULL && level->eq == EQ_TRUE)) level->eq = item.eq;
-    if (level->rel == REL_OPEN && item.rel != VAL_REL_EQ) level->rel = item.rel;
-    if (level->ord == ORD_SAME) level->ord = item.ord;
+    struct outcome *total = &cmp->total;
+    if (item.eq == EQ_FALSE || (item.eq == EQ_NULL && total->eq == EQ_TRUE)) total->eq = item.eq;
+    if (total->ord == ORD_SAME) total->ord = item.ord;
+    if (total->rel != REL_OPEN || item.rel == VAL_REL_EQ) return;
+    total->rel = cmp->null_depth <= cmp->depth ? VAL_REL_NULL : item.rel;
+    cmp->rel_depth = cmp->depth;
 }
 
-/* Closes a container whose left side has fewer (-1), as many (0) or more (1) items; missing items sort first. In
- * Cypher a map with a null entry is incomparable; in Gremlin no collection is. */
-static struct outcome close_level(uint8_t mode, struct outcome level, int length_order, bool map)
+/* The innermost open container's relation ends null, and so does a relation decided inside it. */
+static void null_here(struct val_cmp *cmp)
 {
-    if (length_order != 0) fold(&level, ordered(length_order));
-    if (level.rel == REL_OPEN) level.rel = VAL_REL_EQ;
-    if ((map && level.map_null && mode == VAL_CMP_CYPHER) || mode == VAL_CMP_GREMLIN) level.rel = VAL_REL_NULL;
-    level.map_null = 0;
-    return level;
+    if (cmp->null_depth > cmp->depth) cmp->null_depth = cmp->depth;
+    if (cmp->total.rel != REL_OPEN && cmp->rel_depth >= cmp->depth) cmp->total.rel = VAL_REL_NULL;
+}
+
+/* Closes the innermost container, whose left side has fewer (-1), as many (0) or more (1) items; missing items sort
+ * first. A container ending null with nothing decided yet decides null. */
+static void close_level(struct val_cmp *cmp, int length_order)
+{
+    if (length_order != 0) fold(cmp, ordered(length_order));
+    if (cmp->total.rel == REL_OPEN && cmp->null_depth <= cmp->depth) {
+        cmp->total.rel = VAL_REL_NULL;
+        cmp->rel_depth = cmp->depth;
+    }
+    if (cmp->null_depth == cmp->depth) cmp->null_depth = UINT64_MAX;
+    if (cmp->rel_depth == cmp->depth) cmp->rel_depth--;
+    cmp->depth--;
 }
 
 static cn_status next_both(struct val_cmp *cmp, struct val_item *left, struct val_item *right)
 {
-    if (!val_walk_next(&cmp->left, left) || !val_walk_next(&cmp->right, right)) return CN_ERR_INTERNAL;
+    if (!val_walk_next(&cmp->left, left)) return val_walk_error(&cmp->left);
+    if (!val_walk_next(&cmp->right, right)) return val_walk_error(&cmp->right);
     return CN_OK;
 }
 
@@ -334,9 +380,8 @@ static cn_status skip_begun(struct val_walk *walk, const struct val_item *item)
     bool map_null = false;
     struct val_item end;
     if (item->ev != VAL_EV_BEGIN) return CN_OK;
-    if (!val_walk_skip_rest(walk, &map_null) || !val_walk_next(walk, &end) || end.ev != VAL_EV_END)
-        return CN_ERR_INTERNAL;
-    return CN_OK;
+    if (!val_walk_skip_rest(walk, &map_null) || !val_walk_next(walk, &end)) return val_walk_error(walk);
+    return end.ev == VAL_EV_END ? CN_OK : CN_ERR_INTERNAL;
 }
 
 /* One side ended its container first: the other side's rest is skipped, noting a null map entry. */
@@ -349,48 +394,49 @@ static cn_status close_uneven(struct val_cmp *cmp, struct val_item *left, struct
     bool map_null = false;
     if (pending->ev != VAL_EV_END) {
         CN_TRY(skip_begun(longer, pending));
-        if (!val_walk_skip_rest(longer, &map_null) || !val_walk_next(longer, pending) || pending->ev != VAL_EV_END)
-            return CN_ERR_INTERNAL;
+        if (!val_walk_skip_rest(longer, &map_null) || !val_walk_next(longer, pending)) return val_walk_error(longer);
+        if (pending->ev != VAL_EV_END) return CN_ERR_INTERNAL;
     }
     CN_ASSERT(cmp->depth > 0);
-    struct outcome *level = &cmp->levels[cmp->depth];
-    level->map_null |= map_null;
-    struct outcome closed = close_level(cmp->mode, *level, length_order, pending->v.tag == FMT_TAG_MAP);
-    cmp->depth--;
-    fold(&cmp->levels[cmp->depth], closed);
+    if (map_null && cmp->mode == VAL_CMP_CYPHER) null_here(cmp);
+    close_level(cmp, length_order);
     return CN_OK;
 }
 
 static cn_status pair_step(struct val_cmp *cmp, const struct val_item *left, const struct val_item *right)
 {
-    struct outcome *level = &cmp->levels[cmp->depth];
-    if (left->in == VAL_IN_MAP && (left->v.tag == FMT_TAG_NULL || right->v.tag == FMT_TAG_NULL)) level->map_null = 1;
+    if (left->in == VAL_IN_MAP && cmp->mode == VAL_CMP_CYPHER &&
+        (left->v.tag == FMT_TAG_NULL || right->v.tag == FMT_TAG_NULL))
+        null_here(cmp);
     if (left->ev == VAL_EV_KEY) {
         if (right->ev != VAL_EV_KEY) return CN_ERR_INTERNAL;
-        int order = val_bytes_order(left->v.u.s, right->v.u.s);
-        if (order != 0) fold(level, ordered(order));
+        struct val_span first = val_item_bytes(left);
+        struct val_span second = val_item_bytes(right);
+        int order = val_span_order(&first, &second);
+        if (order != 0) fold(cmp, ordered(order));
         return CN_OK;
     }
     if (left->ev == VAL_EV_BEGIN && right->ev == VAL_EV_BEGIN && left->v.tag == right->v.tag) {
-        cmp->levels[++cmp->depth] = (struct outcome){EQ_TRUE, REL_OPEN, ORD_SAME, 0};
+        cmp->depth++;
+        if (cmp->mode == VAL_CMP_GREMLIN) null_here(cmp);
         return CN_OK;
     }
     struct outcome item;
-    CN_TRY(pair_outcome(cmp->mode, &left->v, &right->v, &item));
+    CN_TRY(pair_outcome(cmp->mode, left, right, &item));
     CN_TRY(skip_begun(&cmp->left, left));
     CN_TRY(skip_begun(&cmp->right, right));
-    fold(level, item);
+    fold(cmp, item);
     return CN_OK;
 }
 
 /* Every item must have a rank, also in parts the comparison skips, so equality fails exactly where val_key does. */
-static cn_status ranked(uint8_t mode, const val_ref *value)
+static cn_status ranked(uint8_t mode, const val_ref *value, struct val_large *large)
 {
     struct val_walk walk;
     struct val_item item;
-    val_walk_init(&walk, value);
+    val_walk_init(&walk, value, large);
     for (;;) {
-        if (!val_walk_next(&walk, &item)) return CN_ERR_INTERNAL;
+        if (!val_walk_next(&walk, &item)) return val_walk_error(&walk);
         if (item.ev == VAL_EV_DONE) return CN_OK;
         if ((item.ev == VAL_EV_SCALAR || item.ev == VAL_EV_BEGIN) && !val_keyable(mode, &item.v)) return CN_ERR_TYPE;
     }
@@ -400,18 +446,26 @@ static cn_status compare(const val_ref *left, const val_ref *right, uint8_t mode
                          struct outcome *out)
 {
     if (mode < VAL_CMP_CYPHER || mode > VAL_CMP_SPARQL_VALUE) return CN_ERR_ARGUMENT;
-    // shortcut: large values are compared through val_reader, which comes with lob; until then they are refused.
-    if (left->tag == FMT_TAG_LOB_REF || right->tag == FMT_TAG_LOB_REF) return CN_ERR_UNSUPPORTED;
-    CN_TRY(ranked(mode, left));
-    CN_TRY(ranked(mode, right));
     struct val_cmp *cmp = (struct val_cmp *)(void *)ctx->scratch;
-    struct val_item left_item;
-    struct val_item right_item;
-    val_walk_init(&cmp->left, left);
-    val_walk_init(&cmp->right, right);
+    const val_ref *values[2] = {left, right};
+    struct val_large *larges[2] = {nullptr, nullptr};
+    for (uint32_t i = 0; i < 2; i++) {
+        if (values[i]->tag == FMT_TAG_LOB_REF) {
+            if (ctx->pool == nullptr) return CN_ERR_ARGUMENT;
+            larges[i] = &cmp->large[i];
+            val_large_init(larges[i], ctx->pool, values[i]);
+        }
+        CN_TRY(ranked(mode, values[i], larges[i]));
+    }
+    struct val_item left_item = {0};
+    struct val_item right_item = {0};
+    val_walk_init(&cmp->left, left, larges[0]);
+    val_walk_init(&cmp->right, right, larges[1]);
     cmp->depth = 0;
+    cmp->rel_depth = 0;
+    cmp->null_depth = UINT64_MAX;
     cmp->mode = mode;
-    cmp->levels[0] = (struct outcome){EQ_TRUE, REL_OPEN, ORD_SAME, 0};
+    cmp->total = (struct outcome){EQ_TRUE, REL_OPEN, ORD_SAME};
     for (;;) {
         CN_TRY(next_both(cmp, &left_item, &right_item));
         if (left_item.ev == VAL_EV_DONE || right_item.ev == VAL_EV_DONE) break;
@@ -422,7 +476,10 @@ static cn_status compare(const val_ref *left, const val_ref *right, uint8_t mode
         CN_TRY(pair_step(cmp, &left_item, &right_item));
     }
     if (left_item.ev != right_item.ev || cmp->depth != 0) return CN_ERR_INTERNAL;
-    *out = close_level(VAL_CMP_CYPHER, cmp->levels[0], 0, false);
+    for (uint32_t i = 0; i < 2; i++)
+        if (larges[i] != nullptr && larges[i]->status != CN_OK) return larges[i]->status;
+    *out = cmp->total;
+    if (out->rel == REL_OPEN) out->rel = VAL_REL_EQ;
     return CN_OK;
 }
 
@@ -445,4 +502,32 @@ cn_status val_compare(const val_ref *left, const val_ref *right, uint8_t mode, s
     *ord = (int8_t)(result.ord == ORD_LESS ? -1 : result.ord == ORD_MORE ? 1 : 0);
     *rel = result.rel;
     return CN_OK;
+}
+
+/* Tag pairs whose equality is not key equivalence, null, unbound and NaN at the top left out: numbers of two tags in
+ * Gremlin and, against a double, in SPARQL values; and two containers of one kind whose null or NaN items make equality
+ * null or false while the keys match. Literals of other datatypes are equal only when identical, as their keys are. */
+static bool pair_is_key(uint8_t mode, uint8_t left, uint8_t right)
+{
+    static const uint32_t holding[] = {
+        [VAL_CMP_CYPHER] = 1u << FMT_TAG_LIST | 1u << FMT_TAG_MAP,
+        [VAL_CMP_SQL] = 1u << FMT_TAG_LIST,
+        [VAL_CMP_GREMLIN] = 1u << FMT_TAG_LIST | 1u << FMT_TAG_MAP,
+        [VAL_CMP_SPARQL_TERM] = 0,
+        [VAL_CMP_SPARQL_VALUE] = 0,
+    };
+    uint32_t numbers = 1u << FMT_TAG_INTEGER | 1u << FMT_TAG_FLOAT | 1u << FMT_TAG_DECIMAL;
+    bool mixed = (numbers >> left & 1) && (numbers >> right & 1) && left != right &&
+                 (mode == VAL_CMP_GREMLIN ||
+                  (mode == VAL_CMP_SPARQL_VALUE && (left == FMT_TAG_FLOAT || right == FMT_TAG_FLOAT)));
+    return !mixed && !(left == right && (holding[mode] >> left & 1));
+}
+
+bool val_mode_eq_is_key(uint8_t mode, uint32_t tags_left, uint32_t tags_right)
+{
+    CN_ASSERT(mode >= VAL_CMP_CYPHER && mode <= VAL_CMP_SPARQL_VALUE);
+    for (uint8_t left = 0; left < 32; left++)
+        for (uint8_t right = 0; right < 32; right++)
+            if ((tags_left >> left & 1) && (tags_right >> right & 1) && !pair_is_key(mode, left, right)) return false;
+    return true;
 }

@@ -59,7 +59,7 @@ enum : uint32_t {
     FMT_SUMMARY_PREFIX_BYTES = 19,
     FMT_SUMMARY_SIGNATURE_BYTES = 9,
     FMT_NODE_ROW_BYTES = 16,
-    FMT_GRAPHS_ROW_BYTES = 9,
+    FMT_GRAPHS_ROW_BYTES = 17,
     FMT_STATUS_ROW_BYTES = 17,
     FMT_FREED_RUN_ROW_BYTES = 25,
     FMT_FREED_LOB_ROW_BYTES = 41,
@@ -397,6 +397,53 @@ struct fmt_sm_leaf_hdr {
     uint32_t first_free;
 };
 
+/* The KS_CATALOG kind after store's CAT_SETTING; its descriptor is the SDL as a bytes value, a large value over inline.
+ */
+enum : uint8_t { CAT_GRAPHQL_SCHEMA = 8 };
+
+/* The kind byte of KS_NAMES and KS_NAMEID keys; SCHEMA names constraints and indexes. */
+enum fmt_name_kind : uint8_t {
+    FMT_NAME_LABEL = 1,
+    FMT_NAME_RTYPE,
+    FMT_NAME_PROPERTY,
+    FMT_NAME_GRAPH,
+    FMT_NAME_LABEL_SET,
+    FMT_NAME_PROP_SET,
+    FMT_NAME_SCHEMA,
+};
+
+/* The property key "@id" of user-supplied element ids (06-model.md): interned with this id when a database is created,
+ * above every id the catalog sequence hands out. */
+enum : uint64_t { FMT_PROP_USERID = (1ull << 63) - 1 };
+
+/* A decoded KS_NAMES key: kind and its value component, borrowed; n_ids counts a set's ids. */
+struct fmt_names_key {
+    cn_slice component;
+    uint32_t n_ids;
+    uint8_t kind;
+};
+
+enum fmt_ks_class : uint8_t { FMT_KS_CLASS_D = 1, FMT_KS_CLASS_DICT, FMT_KS_CLASS_M };
+enum fmt_ks_summary : uint8_t { FMT_KS_SUMMARY_NONE, FMT_KS_SUMMARY_VALUE, FMT_KS_SUMMARY_SIGNATURE };
+
+/* A keyspace registry row. leaf_kind is the base tree's leaf page type (meta is slotted); arity, key_cols and
+ * has_value describe packed blocks and are 0 for slotted leaves. summary: VALUE gives kinds 1-3 by the values,
+ * SIGNATURE kind 4 on packed column summary_col. guard_col 0: the key guard hashes the whole logical key; else the
+ * guard key is graph and the key column guard_col (1-based after graph), the node a write touches. */
+struct fmt_keyspace_info {
+    uint16_t tag;
+    uint8_t ks_class;
+    bool merge_sum;
+    bool per_index;
+    uint8_t leaf_kind;
+    uint8_t arity;
+    uint8_t key_cols;
+    bool has_value;
+    uint8_t summary;
+    uint8_t summary_col;
+    uint8_t guard_col;
+};
+
 /* One SM_INDEX entry: the child page and the free hint, never below the free pages of any leaf under it. */
 struct fmt_sm_index_entry {
     fmt_pref child;
@@ -419,9 +466,11 @@ struct fmt_node_row {
     uint64_t prop_set;
 };
 
+/* catalog_id: the graph's KS_CATALOG descriptor. */
 struct fmt_graphs_row {
     uint64_t generation;
     uint8_t flags;
+    uint64_t catalog_id;
 };
 
 struct fmt_status_row {
@@ -578,6 +627,14 @@ uint64_t fmt_batch_payload_max(uint32_t page_size, uint32_t log_blocks);
 /* A PUT's encoding stops after value_len; the caller writes or reads the value bytes. */
 [[nodiscard]] bool fmt_log_record_encode(const struct fmt_log_record *record, base_wcursor *out);
 [[nodiscard]] bool fmt_log_record_decode(base_cursor *input, struct fmt_log_record *out);
+/* Value head layout per tag: the fixed body length in the low byte, then flags for what follows it. */
+enum : uint16_t {
+    FMT_HEAD_FIXED_MASK = 0xFF,
+    FMT_HEAD_KNOWN = 0x100,
+    FMT_HEAD_COUNT = 0x200,
+    FMT_HEAD_BYTE_LEN = 0x400
+};
+uint16_t fmt_value_head_layout(uint8_t tag);
 /* Leaves the cursor at the first byte of the variable body. */
 [[nodiscard]] bool fmt_value_head_encode(const struct fmt_value_head *head, base_wcursor *out);
 [[nodiscard]] bool fmt_value_head_decode(base_cursor *input, struct fmt_value_head *out);
@@ -587,6 +644,15 @@ uint64_t fmt_batch_payload_max(uint32_t page_size, uint32_t log_blocks);
 [[nodiscard]] bool fmt_leaf_cell_decode(base_cursor *input, struct fmt_leaf_cell *out);
 [[nodiscard]] bool fmt_sm_leaf_hdr_encode(const struct fmt_sm_leaf_hdr *hdr, base_wcursor *out);
 [[nodiscard]] bool fmt_sm_leaf_hdr_decode(base_cursor *input, struct fmt_sm_leaf_hdr *out);
+/* The registry row of a keyspace tag, nullptr for a tag the registry lacks. */
+const struct fmt_keyspace_info *fmt_keyspace(uint16_t tag);
+/* A whole KS_NAMES key. A name (label, type, property, graph): the string key component, UTF-8 with 0x00 as 0x00 0xFF,
+ * then 0x00 0x00. A label or property set: 0x01 and the id as u64 BE per id, strictly ascending, then 0x00. false on
+ * a kind of the other form, ill-formed UTF-8, unsorted ids or a short buffer. A component above 400 bytes is cut by
+ * the caller (fmt_key_cut); the decoder reads uncut keys and stops after the component. */
+[[nodiscard]] bool fmt_names_key_encode_name(uint8_t kind, cn_slice name, base_wcursor *out);
+[[nodiscard]] bool fmt_names_key_encode_set(uint8_t kind, const uint64_t *ids, uint32_t n, base_wcursor *out);
+[[nodiscard]] bool fmt_names_key_decode(base_cursor *input, struct fmt_names_key *out);
 [[nodiscard]] bool fmt_sm_index_entry_encode(const struct fmt_sm_index_entry *entry, base_wcursor *out);
 [[nodiscard]] bool fmt_sm_index_entry_decode(base_cursor *input, struct fmt_sm_index_entry *out);
 [[nodiscard]] bool fmt_summary_encode(const struct fmt_summary *summary, base_wcursor *out);

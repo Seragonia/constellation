@@ -30,8 +30,8 @@ enum : uint64_t { FIRST_ALLOCATABLE_PAGE = FMT_LOG_RUN_OFFSET / FMT_PAGE_SIZE };
 bool fmt_graphs_row_encode(const struct fmt_graphs_row *row, base_wcursor *out)
 {
     base_wcursor cur = *out;
-    bool ok =
-        (row->flags & ~GRAPHS_FLAGS_KNOWN) == 0 && base_wr_u8(&cur, row->flags) && base_wr_u64le(&cur, row->generation);
+    bool ok = (row->flags & ~GRAPHS_FLAGS_KNOWN) == 0 && base_wr_u8(&cur, row->flags) &&
+              base_wr_u64le(&cur, row->generation) && base_wr_u64le(&cur, row->catalog_id);
     return fmt_wr_commit(out, cur, ok);
 }
 
@@ -40,7 +40,7 @@ bool fmt_graphs_row_decode(base_cursor *input, struct fmt_graphs_row *out)
     *out = (struct fmt_graphs_row){0};
     base_cursor cur = *input;
     bool ok = base_rd_u8(&cur, &out->flags) && (out->flags & ~GRAPHS_FLAGS_KNOWN) == 0 &&
-              base_rd_u64le(&cur, &out->generation);
+              base_rd_u64le(&cur, &out->generation) && base_rd_u64le(&cur, &out->catalog_id);
     return fmt_rd_commit(input, cur, ok, out, sizeof *out);
 }
 

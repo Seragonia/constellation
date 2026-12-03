@@ -101,11 +101,10 @@ static void put_ids(struct val_out *out, const uint8_t *raw, uint64_t count)
     for (uint64_t i = 0; i < count; i++) put_be(out, (uint64_t)val_rd_i64(raw + 8 * i), 8);
 }
 
-/* 0x00 inside the text becomes 0x00 0xFF, and 0x00 0x00 ends it, so a prefix sorts first. */
-static void put_string(struct val_out *out, cn_slice text)
+/* 0x00 inside the text becomes 0x00 0xFF. */
+static void put_escaped(struct val_out *out, cn_slice text)
 {
     static const uint8_t escaped_zero[2] = {0x00, ESCAPE};
-    static const uint8_t end[2] = {0x00, 0x00};
     uint64_t run = 0;
     for (uint64_t i = 0; i < text.len; i++) {
         if (text.ptr[i] != 0) continue;
@@ -114,16 +113,38 @@ static void put_string(struct val_out *out, cn_slice text)
         run = i + 1;
     }
     val_out_put(out, text.ptr + run, text.len - run);
+}
+
+/* The escaped text, then 0x00 0x00, so a prefix sorts first. */
+static void put_string(struct val_out *out, cn_slice text)
+{
+    static const uint8_t end[2] = {0x00, 0x00};
+    put_escaped(out, text);
+    val_out_put(out, end, sizeof end);
+}
+
+/* As put_string; a large value's text is read in pieces, and a read error stays in its status. */
+static void put_span(struct val_out *out, const struct val_span *text)
+{
+    static const uint8_t end[2] = {0x00, 0x00};
+    uint8_t piece[256];
+    if (text->large == nullptr) {
+        put_string(out, (cn_slice){text->ptr, text->len});
+        return;
+    }
+    for (uint64_t pos = 0; pos < text->len; pos += sizeof piece) {
+        uint32_t n = text->len - pos < sizeof piece ? (uint32_t)(text->len - pos) : (uint32_t)sizeof piece;
+        const uint8_t *bytes = val_span_at(text, pos, piece, n);
+        if (bytes == nullptr) return;
+        put_escaped(out, (cn_slice){bytes, n});
+    }
     val_out_put(out, end, sizeof end);
 }
 
 /* Gremlin keeps the numeric type after the value, so 1 and 1.0 are not equivalent; a term keeps -0.0 apart. */
-static void put_number(struct val_out *out, uint8_t mode, const val_ref *value)
+static void put_number(struct val_out *out, uint8_t mode, const val_ref *value, const struct val_num *num)
 {
-    struct val_num num;
-    bool ok = val_num_from_ref(value, &num);
-    CN_ASSERT(ok);
-    val_num_key(&num, out);
+    val_num_key(num, out);
     if (mode == VAL_CMP_GREMLIN) val_out_byte(out, value->tag);
     if (mode == VAL_CMP_SPARQL_TERM && value->tag == FMT_TAG_FLOAT) val_out_byte(out, !val_negative_zero(value));
 }
@@ -168,14 +189,15 @@ static void put_temporal(struct val_out *out, uint8_t mode, uint8_t tag, const u
         val_out_byte(out, tag == FMT_TAG_LOCAL_TIME || tag == FMT_TAG_LOCAL_DATETIME);
 }
 
-static void put_literal(struct val_out *out, cn_slice body)
+static bool put_literal(struct val_out *out, const struct val_span *body)
 {
     struct val_literal literal;
-    val_literal_of(body, &literal);
-    put_string(out, literal.lexical);
-    put_string(out, literal.language);
+    if (!val_literal_of(body, &literal)) return false;
+    put_span(out, &literal.lexical);
+    put_span(out, &literal.language);
     put_be(out, literal.datatype, 8);
     val_out_byte(out, literal.direction);
+    return true;
 }
 
 /* A relationship is its graph and rel_id; its endpoints and type do not take part in its identity. */
@@ -208,7 +230,13 @@ static void put_scalar(struct val_out *out, uint8_t mode, const val_ref *value)
     case FMT_TAG_TRUE: val_out_byte(out, 1); break;
     case FMT_TAG_INTEGER:
     case FMT_TAG_FLOAT:
-    case FMT_TAG_DECIMAL: put_number(out, mode, value); break;
+    case FMT_TAG_DECIMAL: {
+        struct val_num num;
+        bool ok = val_num_from_ref(value, &num);
+        CN_ASSERT(ok);
+        put_number(out, mode, value, &num);
+        break;
+    }
     case FMT_TAG_STRING:
     case FMT_TAG_BYTES:
     case FMT_TAG_IRI: put_string(out, value->u.s); break;
@@ -222,7 +250,11 @@ static void put_scalar(struct val_out *out, uint8_t mode, const val_ref *value)
     case FMT_TAG_RELATIONSHIP: put_relationship(out, raw); break;
     case FMT_TAG_UUID: val_out_put(out, raw, 16); break;
     case FMT_TAG_BLANK_NODE: put_ids(out, raw, 1); break;
-    case FMT_TAG_RDF_LITERAL: put_literal(out, value->u.s); break;
+    case FMT_TAG_RDF_LITERAL: {
+        bool ok = put_literal(out, &(struct val_span){.ptr = value->u.s.ptr, .len = value->u.s.len});
+        CN_ASSERT(ok);
+        break;
+    }
     case FMT_TAG_PROPERTY: put_property(out, value->u.s); break;
     default: put_temporal(out, mode, value->tag, raw); break;
     }
@@ -237,30 +269,70 @@ bool val_keyable(uint8_t mode, const val_ref *item)
     return interval.order_class != VAL_INTERVAL_MIXED;
 }
 
-cn_status val_key(const val_ref *value, uint8_t mode, struct val_sink *key_out)
+/* An item longer than an inline value, read from its span in pieces; a read error stays in the large value's status. */
+static void put_big(struct val_out *out, uint8_t mode, const struct val_item *item)
 {
-    if (mode < VAL_CMP_CYPHER || mode > VAL_CMP_SPARQL_VALUE) return CN_ERR_ARGUMENT;
-    // shortcut: a large value is keyed through val_reader, which comes with lob; until then it is refused.
-    if (value->tag == FMT_TAG_LOB_REF) return CN_ERR_UNSUPPORTED;
-    struct val_out out = {.sink = key_out};
+    struct val_num num;
+    val_out_byte(out, val_rank(mode, item->v.tag));
+    switch (item->v.tag) {
+    case FMT_TAG_STRING:
+    case FMT_TAG_BYTES:
+    case FMT_TAG_IRI: put_span(out, &item->span); break;
+    case FMT_TAG_RDF_LITERAL: (void)put_literal(out, &item->span); break;
+    case FMT_TAG_DECIMAL:
+        if (val_num_from_span(&item->span, &num)) put_number(out, mode, &item->v, &num);
+        break;
+    default: (void)val_large_fail(item->span.large); break;
+    }
+}
+
+/* Out of line, so its walk never shares a frame with a large value's window. */
+[[gnu::noinline]] static cn_status key_walk(struct val_out *out, uint8_t mode, const val_ref *value,
+                                            struct val_large *large)
+{
     struct val_walk walk;
     struct val_item item = {0};
-    val_walk_init(&walk, value);
-    while (out.status == CN_OK) {
-        if (!val_walk_next(&walk, &item)) return CN_ERR_INTERNAL;
+    val_walk_init(&walk, value, large);
+    while (out->status == CN_OK) {
+        if (!val_walk_next(&walk, &item)) return val_walk_error(&walk);
         if (item.ev == VAL_EV_DONE) break;
         if ((item.ev == VAL_EV_SCALAR || item.ev == VAL_EV_BEGIN) && item.in != VAL_IN_NONE && item.in != VAL_IN_MAP)
-            val_out_byte(&out, ITEM_MARK);
+            val_out_byte(out, ITEM_MARK);
         if (item.ev != VAL_EV_KEY && item.ev != VAL_EV_END && !val_keyable(mode, &item.v)) return CN_ERR_TYPE;
         switch (item.ev) {
-        case VAL_EV_SCALAR: put_scalar(&out, mode, &item.v); break;
-        case VAL_EV_BEGIN: val_out_byte(&out, val_rank(mode, item.v.tag)); break;
-        case VAL_EV_KEY:
-            val_out_byte(&out, ITEM_MARK);
-            put_string(&out, item.v.u.s);
+        case VAL_EV_SCALAR:
+            if (item.span.large != nullptr)
+                put_big(out, mode, &item);
+            else
+                put_scalar(out, mode, &item.v);
             break;
-        default: val_out_byte(&out, END_MARK); break;
+        case VAL_EV_BEGIN: val_out_byte(out, val_rank(mode, item.v.tag)); break;
+        case VAL_EV_KEY: {
+            struct val_span text = val_item_bytes(&item);
+            val_out_byte(out, ITEM_MARK);
+            put_span(out, &text);
+            break;
+        }
+        default: val_out_byte(out, END_MARK); break;
         }
     }
-    return val_out_flush(&out);
+    if (large != nullptr && large->status != CN_OK) return large->status;
+    return val_out_flush(out);
+}
+
+/* Holds the large value's window apart from the walk's frame. */
+[[gnu::noinline]] static cn_status key_large(struct val_out *out, uint8_t mode, const val_ref *value,
+                                             struct buf_pool *pool)
+{
+    struct val_large large;
+    val_large_init(&large, pool, value);
+    return key_walk(out, mode, value, &large);
+}
+
+cn_status val_key(const val_ref *value, uint8_t mode, struct buf_pool *pool, struct val_sink *key_out)
+{
+    struct val_out out = {.sink = key_out};
+    if (mode < VAL_CMP_CYPHER || mode > VAL_CMP_SPARQL_VALUE) return CN_ERR_ARGUMENT;
+    if (value->tag != FMT_TAG_LOB_REF) return key_walk(&out, mode, value, nullptr);
+    return pool == nullptr ? CN_ERR_ARGUMENT : key_large(&out, mode, value, pool);
 }

@@ -3,8 +3,26 @@
 
 static const uint32_t pow10[10] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000};
 
+/* A large decimal's limbs come through its cache, centred on the missed index as digits are read either way. A read
+ * error gives 0 and stays in the large value's status. */
+static uint32_t large_limb(const struct val_num *num, uint64_t index)
+{
+    struct val_large *large = num->large;
+    CN_ASSERT(index < num->n_limbs);
+    if (index < large->cache_first || index - large->cache_first >= large->cache_n) {
+        uint64_t first = index > VAL_LIMB_CACHE / 2 ? index - VAL_LIMB_CACHE / 2 : 0;
+        uint64_t n = num->n_limbs - first < VAL_LIMB_CACHE ? num->n_limbs - first : VAL_LIMB_CACHE;
+        large->cache_first = first;
+        large->cache_n = 0;
+        if (!val_large_read(large, num->limbs_at + 4 * first, large->limbs, (uint32_t)(4 * n))) return 0;
+        large->cache_n = (uint32_t)n;
+    }
+    return val_rd_u32(large->limbs + 4 * (index - large->cache_first));
+}
+
 static uint32_t limb_at(const struct val_num *num, uint64_t index)
 {
+    if (num->large != nullptr) return large_limb(num, index);
     return num->limb_bytes ? val_rd_u32(num->limb_bytes + 4 * index) : num->own[index];
 }
 
@@ -51,7 +69,7 @@ static void num_finish(struct val_num *num, bool negative, int64_t exp10)
     uint64_t full_digits = num->top_digits + 9 * (num->n_limbs - 1);
     uint64_t trailing = 0;
     uint64_t low = 0;
-    while (limb_at(num, low) == 0) low++, trailing += 9;
+    while (low + 1 < num->n_limbs && limb_at(num, low) == 0) low++, trailing += 9;
     for (uint32_t limb = limb_at(num, low); limb % 10 == 0; limb /= 10) trailing++;
     num->n_digits = full_digits - trailing;
     // 0.D x 10^(digits + exp10) with exp10 = 2q + r; an odd decimal exponent takes one leading zero digit.
@@ -127,6 +145,27 @@ bool val_num_from_ref(const val_ref *value, struct val_num *num)
     }
     default: return false;
     }
+}
+
+/* The head as inline: sign, scale and limb count, here read from the large value; limbs stay there. */
+bool val_num_from_span(const struct val_span *body, struct val_num *num)
+{
+    uint8_t head[19];
+    struct val_large *large = body->large;
+    *num = (struct val_num){0};
+    uint32_t n = body->len < sizeof head ? (uint32_t)body->len : (uint32_t)sizeof head;
+    if (!val_large_read(large, body->off, head, n)) return false;
+    base_cursor cur = {head + 9, head + n};
+    if (n < 10 || head[0] > 1 || !base_rd_leb128(&cur, &num->n_limbs)) return val_large_fail(large);
+    uint64_t start = (uint64_t)(cur.p - head);
+    if (num->n_limbs > (body->len - start) / 4 || 4 * num->n_limbs != body->len - start) return val_large_fail(large);
+    num->large = large;
+    num->limbs_at = body->off + start;
+    large->cache_n = 0;
+    int64_t scale = val_rd_i64(head + 1);
+    if (scale == INT64_MIN || num->n_limbs == 0 || limb_at(num, num->n_limbs - 1) == 0) return val_large_fail(large);
+    num_finish(num, head[0] != 0, 0 - scale);
+    return large->status == CN_OK;
 }
 
 /* 128-bit two's complement as two words, enough for months x 2,629,746 x 10^9 plus the rest. */

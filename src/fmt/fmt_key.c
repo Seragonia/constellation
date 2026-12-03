@@ -1,5 +1,5 @@
 /* Order-preserving number keys, cut long components and their keyed hash. */
-#include "fmt.h"
+#include "fmt_cursor.h"
 
 enum : uint8_t { EXP_POSITIVE_BASE = 0x80, EXP_NEGATIVE_BASE = 0x7F, BASE100_DIGIT_MAX = 99 };
 
@@ -85,3 +85,75 @@ static void key_hash_siphash(const uint8_t key16[16], struct fmt_hash_state *sta
 
 void (*fmt_key_hash)(const uint8_t key16[16], struct fmt_hash_state *state, cn_slice bytes, bool last,
                      uint8_t out[16]) = key_hash_siphash;
+
+static bool names_set(uint8_t kind)
+{
+    return kind == FMT_NAME_LABEL_SET || kind == FMT_NAME_PROP_SET;
+}
+
+static bool names_head(uint8_t kind, base_wcursor *cur)
+{
+    return kind >= FMT_NAME_LABEL && kind <= FMT_NAME_SCHEMA && base_wr_u8(cur, FMT_KS_NAMES >> 8) &&
+           base_wr_u8(cur, FMT_KS_NAMES & 0xFF) && base_wr_u8(cur, kind);
+}
+
+bool fmt_names_key_encode_name(uint8_t kind, cn_slice name, base_wcursor *out)
+{
+    base_wcursor cur = *out;
+    bool ok = !names_set(kind) && names_head(kind, &cur) && base_utf8_check(name.ptr, name.len) == name.len;
+    for (uint64_t i = 0; ok && i < name.len; i++)
+        ok = base_wr_u8(&cur, name.ptr[i]) && (name.ptr[i] != 0 || base_wr_u8(&cur, 0xFF));
+    ok = ok && base_wr_u8(&cur, 0) && base_wr_u8(&cur, 0);
+    return fmt_wr_commit(out, cur, ok);
+}
+
+bool fmt_names_key_encode_set(uint8_t kind, const uint64_t *ids, uint32_t n, base_wcursor *out)
+{
+    base_wcursor cur = *out;
+    bool ok = names_set(kind) && names_head(kind, &cur);
+    for (uint32_t i = 0; ok && i < n; i++)
+        ok = (i == 0 || ids[i - 1] < ids[i]) && base_wr_u8(&cur, 1) && base_wr_u64be(&cur, ids[i]);
+    ok = ok && base_wr_u8(&cur, 0);
+    return fmt_wr_commit(out, cur, ok);
+}
+
+/* The component ends at its terminator; in a name, 0x00 is followed by 0xFF (a 0x00 byte) or 0x00 (the end), and the
+ * bytes are UTF-8. */
+static bool names_component(base_cursor *cur, uint8_t kind, struct fmt_names_key *out)
+{
+    const uint8_t *start = cur->p;
+    const uint8_t *run_start = cur->p;
+    uint64_t prev = 0;
+    for (;;) {
+        uint8_t byte = 0;
+        if (!base_rd_u8(cur, &byte)) return false;
+        if (names_set(kind)) {
+            uint64_t id = 0;
+            if (byte == 0) break;
+            if (byte != 1 || !base_rd_u64be(cur, &id) || (out->n_ids != 0 && id <= prev)) return false;
+            prev = id;
+            out->n_ids++;
+        } else if (byte == 0) {
+            // UTF-8 never holds 0x00 inside a character, so each run between escapes is checked alone.
+            size_t run = (size_t)(cur->p - 1 - run_start);
+            if (base_utf8_check(run_start, run) != run || !base_rd_u8(cur, &byte) || (byte != 0 && byte != 0xFF))
+                return false;
+            run_start = cur->p;
+            if (byte == 0) break;
+        }
+    }
+    out->component = (cn_slice){start, (uint64_t)(cur->p - start)};
+    return true;
+}
+
+bool fmt_names_key_decode(base_cursor *input, struct fmt_names_key *out)
+{
+    base_cursor cur = *input;
+    uint8_t tag_high = 0;
+    uint8_t tag_low = 0;
+    *out = (struct fmt_names_key){0};
+    bool ok = base_rd_u8(&cur, &tag_high) && base_rd_u8(&cur, &tag_low) && (tag_high << 8 | tag_low) == FMT_KS_NAMES &&
+              base_rd_u8(&cur, &out->kind) && out->kind >= FMT_NAME_LABEL && out->kind <= FMT_NAME_SCHEMA &&
+              names_component(&cur, out->kind, out);
+    return fmt_rd_commit(input, cur, ok, out, sizeof *out);
+}

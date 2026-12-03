@@ -17,17 +17,90 @@ enum : uint32_t {
 enum val_ev : uint8_t { VAL_EV_SCALAR = 1, VAL_EV_BEGIN, VAL_EV_KEY, VAL_EV_END, VAL_EV_DONE };
 enum val_in : uint8_t { VAL_IN_NONE, VAL_IN_LIST, VAL_IN_MAP, VAL_IN_PATH };
 
+/* Bytes in memory (large null) or at off in a large value. */
+struct val_span {
+    const uint8_t *ptr;
+    struct val_large *large;
+    uint64_t off;
+    uint64_t len;
+};
+
 /* One walk step. SCALAR and BEGIN carry the value (BEGIN: a list, set, map or path; END: its tag), KEY a map key as a
- * string; in is the container holding the item, or for END the one holding the closed container. */
+ * string; in is the container holding the item, or for END the one holding the closed container. An item of a large
+ * value longer than an inline value has v.u.s.ptr null and span over the bytes u.s would hold. */
 struct val_item {
     val_ref v;
+    struct val_span span;
     uint8_t ev;
     uint8_t in;
     bool reversed;
 };
 
-/* Walks an inline value depth first with an explicit stack, checking every item as a whole value. A frame packs the
- * container's end offset from base (11 bits), the items left (12 bits; a map counts keys and values) and the kind. */
+/* The bytes u.s holds of an item: its span when it is longer than an inline value. */
+static inline struct val_span val_item_bytes(const struct val_item *item)
+{
+    if (item->span.large != nullptr) return item->span;
+    return (struct val_span){.ptr = item->v.u.s.ptr, .len = item->v.u.s.len};
+}
+
+/* A large value read through lob_read; status keeps the first error, a read error or CN_ERR_CORRUPT_PAGE for content
+ * that breaks its layout. A walk brings it into window piece by piece, fill being the offset just past the window;
+ * limbs caches a long decimal's limbs. */
+enum : uint32_t { VAL_WINDOW = 1536, VAL_LIMB_CACHE = 64, VAL_DEEP_FRAMES = 32 };
+struct val_large {
+    struct buf_pool *pool;
+    lob_loc loc;
+    uint64_t fill;
+    uint64_t cache_first;
+    uint32_t cache_n;
+    cn_status status;
+    uint8_t limbs[4 * VAL_LIMB_CACHE];
+    uint8_t window[VAL_WINDOW];
+};
+
+/* value is a LOB_REF; pool reads it. */
+void val_large_init(struct val_large *large, struct buf_pool *pool, const val_ref *value);
+/* Exactly n bytes at off, inside the value; false, with the status kept, on a read error. */
+[[nodiscard]] bool val_large_read(struct val_large *large, uint64_t off, uint8_t *dst, uint32_t n);
+/* Content that breaks its layout: CN_ERR_CORRUPT_PAGE unless an error came first. Returns false. */
+bool val_large_fail(struct val_large *large);
+
+static inline bool val_is_container(uint8_t tag)
+{
+    return tag == FMT_TAG_LIST || tag == FMT_TAG_SET || tag == FMT_TAG_MAP || tag == FMT_TAG_PATH;
+}
+
+/* n bytes at pos, in place or read into buf; nullptr after a read error. */
+const uint8_t *val_span_at(const struct val_span *span, uint64_t pos, uint8_t *buf, uint32_t n);
+/* Byte order as val_bytes_order; 0 after a read error, which the large value keeps. */
+int val_span_order(const struct val_span *left, const struct val_span *right);
+
+/* An RDF literal's parts: lexical form and language as spans of its body. */
+struct val_literal {
+    struct val_span lexical;
+    struct val_span language;
+    uint64_t datatype;
+    uint8_t direction;
+};
+
+/* false after a read error or for a body that breaks the literal layout, which a large body keeps as its status. */
+[[nodiscard]] bool val_literal_of(const struct val_span *body, struct val_literal *literal);
+
+/* A list, set or map longer than an inline value inside a large one: its end, the items left (a map counts keys and
+ * values), and its last key's offset and length (UINT64_MAX before the first). */
+struct val_deep {
+    uint64_t end;
+    uint64_t left;
+    uint64_t key_at;
+    uint64_t key_len;
+    bool map;
+};
+
+/* Walks a value depth first with an explicit stack, checking every item as a whole value. A frame packs the
+ * container's end offset from base (11 bits), the items left (12 bits; a map counts keys and values) and the kind. A
+ * large value is read through large's window from at up to stop: its longer containers are deep frames below the short
+ * ones, level n_deep in deep[(n_deep - 1) % VAL_DEEP_FRAMES] for the last n_known levels, and a long path ends at
+ * path_stop. */
 struct val_walk {
     const uint8_t *base;
     base_cursor cur;
@@ -37,17 +110,35 @@ struct val_walk {
     uint64_t path_graph;
     uint64_t path_node;
     uint8_t stashed_node[VAL_NODE_BYTES];
+    struct val_large *large;
+    const uint8_t *large_end;
+    uint64_t at;
+    uint64_t stop;
+    uint64_t path_stop;
+    uint64_t n_deep;
+    uint32_t n_known;
     uint32_t depth;
     uint8_t state;
     uint8_t path_phase;
+    bool path_deep;
     uint32_t frames[VAL_WALK_DEPTH];
+    struct val_deep deep[VAL_DEEP_FRAMES];
 };
 
-void val_walk_init(struct val_walk *walk, const val_ref *v);
+/* large reads v when it is a LOB_REF, and is nullptr otherwise. */
+void val_walk_init(struct val_walk *walk, const val_ref *v, struct val_large *large);
+/* Walks the len bytes at start of large as a value of tag: its encoding after the tag. */
+void val_walk_init_at(struct val_walk *walk, struct val_large *large, uint8_t tag, uint64_t start, uint64_t len);
+/* The items of a list (or a map's keys and values) whose item encodings are the len bytes at 0 of large, which must
+ * be whole. */
+[[nodiscard]] bool val_walk_count(struct val_walk *walk, struct val_large *large, bool map, uint64_t len,
+                                  uint64_t *count);
 /* false when the value breaks a rule; then the walk is over. */
 [[nodiscard]] bool val_walk_next(struct val_walk *walk, struct val_item *item);
 /* Ends the innermost open container: its END comes next. map_null is set when a skipped map entry holds null. */
 [[nodiscard]] bool val_walk_skip_rest(struct val_walk *walk, bool *map_null);
+/* Why a walk returned false: its large value's status, CN_ERR_CORRUPT_PAGE for large content, else a bug. */
+cn_status val_walk_error(const struct val_walk *walk);
 /* Reads one value at the cursor; a nested one may not be a large-value reference, unbound or a MERGE_SUM pair. */
 [[nodiscard]] bool val_value_read(base_cursor *cur, bool nested, val_ref *out);
 
@@ -56,16 +147,6 @@ uint8_t val_rank(uint8_t mode, uint8_t tag);
 /* Whether an item has a key in the mode: a rank, and in SQL a duration that is one kind of interval. */
 bool val_keyable(uint8_t mode, const val_ref *item);
 
-/* An RDF literal's parts, borrowed from its decoded body. */
-struct val_literal {
-    cn_slice lexical;
-    cn_slice language;
-    uint64_t datatype;
-    uint8_t direction;
-};
-
-void val_literal_of(cn_slice body, struct val_literal *literal);
-
 /* Days in a month of the proleptic Gregorian calendar. */
 uint32_t val_month_days(int64_t year, uint32_t month);
 
@@ -73,10 +154,12 @@ uint32_t val_month_days(int64_t year, uint32_t month);
 [[nodiscard]] bool val_temporal_valid(uint8_t tag, const uint8_t *fixed);
 
 /* A number as fmt's key sees it: class, base-100 exponent and digits 0.d1..dk, read from base-10^9 limbs of the
- * integer D (borrowed decimal limbs or own) with shift leading zero digits. */
+ * integer D (borrowed decimal limbs, a large decimal's limbs or own) with shift leading zero digits. */
 enum { VAL_NUM_OWN_LIMBS = 90 };
 struct val_num {
     const uint8_t *limb_bytes;
+    struct val_large *large;
+    uint64_t limbs_at;
     uint64_t n_limbs;
     uint64_t exp_abs;
     uint64_t n_digits;
@@ -94,6 +177,9 @@ uint32_t val_num_decimal_digits(const struct val_num *num, uint8_t *dst, uint32_
 double val_num_to_double(const struct val_num *num);
 /* false when v is not an integer, float or decimal. */
 [[nodiscard]] bool val_num_from_ref(const val_ref *v, struct val_num *num);
+/* A decimal's bytes after its tag in a large value, whose limbs are read through its cache; false after a read error
+ * or for a broken layout. */
+[[nodiscard]] bool val_num_from_span(const struct val_span *body, struct val_num *num);
 /* The duration's approximate length in nanoseconds: months of 30.436875 days, days of 24 hours. */
 void val_num_from_duration(const uint8_t *fixed, struct val_num *num);
 
@@ -133,6 +219,8 @@ struct val_out {
 void val_out_put(struct val_out *out, const uint8_t *bytes, uint64_t n);
 [[nodiscard]] cn_status val_out_flush(struct val_out *out);
 void val_num_key(const struct val_num *num, struct val_out *out);
+/* A decimal or integer in the to-scientific-string form of the General Decimal Arithmetic. */
+[[nodiscard]] cn_status val_dec_sci_text(const val_ref *value, struct val_sink *sink);
 
 static inline void val_out_byte(struct val_out *out, uint8_t byte)
 {

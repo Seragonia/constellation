@@ -1,4 +1,4 @@
-set(FMT_SOURCES fmt_cell.c fmt_key.c fmt_log.c fmt_packed.c fmt_page.c fmt_ref.c fmt_root.c fmt_row.c fmt_value.c)
+set(FMT_SOURCES fmt_cell.c fmt_key.c fmt_keyspace.c fmt_log.c fmt_packed.c fmt_page.c fmt_ref.c fmt_root.c fmt_row.c fmt_value.c)
 add_library(fmt STATIC ${FMT_SOURCES})
 target_include_directories(fmt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(fmt PUBLIC base)

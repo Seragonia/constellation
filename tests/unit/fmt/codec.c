@@ -87,7 +87,7 @@ CODEC_CASE(summary, struct fmt_summary, {.kind = FMT_SUMMARY_NONE},
            {.min = 0x6162630000000000, .max = big, .type_mask = 0xFFF, .kind = FMT_SUMMARY_PREFIX},
            {.sig = UINT64_MAX, .kind = FMT_SUMMARY_SIGNATURE})
 CODEC_CASE(node_row, struct fmt_node_row, {0, 0}, {big, UINT64_MAX})
-CODEC_CASE(graphs_row, struct fmt_graphs_row, {0, 0}, {big, FMT_GRAPHS_EXPLICIT | FMT_GRAPHS_DROPPED})
+CODEC_CASE(graphs_row, struct fmt_graphs_row, {0, 0, 0}, {big, FMT_GRAPHS_EXPLICIT | FMT_GRAPHS_DROPPED, UINT64_MAX})
 CODEC_CASE(status_row, struct fmt_status_row, {big, 7, 0}, {UINT64_MAX, UINT64_MAX, FMT_STATUS_OUTCOME_ONLY})
 CODEC_CASE(freed_row, struct fmt_freed_row,
            {.start_page = FMT_SM_PAGES_MAX - leaf_pages, .n_pages = leaf_pages, .kind = FMT_FREED_RUN},
@@ -203,9 +203,10 @@ CN_TEST(u_fmt_codec_layout)
 {
     uint8_t bytes[64] = {0};
     base_wcursor out = {bytes, bytes + sizeof bytes};
-    struct fmt_graphs_row graphs = {0x0102030405060708, FMT_GRAPHS_DROPPED};
+    struct fmt_graphs_row graphs = {0x0102030405060708, FMT_GRAPHS_DROPPED, 0x1112131415161718};
     CN_CHECK(fmt_graphs_row_encode(&graphs, &out) && out.p == bytes + FMT_GRAPHS_ROW_BYTES);
-    CN_CHECK(bytes[0] == FMT_GRAPHS_DROPPED && bytes[1] == 0x08 && bytes[8] == 0x01);
+    CN_CHECK(bytes[0] == FMT_GRAPHS_DROPPED && bytes[1] == 0x08 && bytes[8] == 0x01 && bytes[9] == 0x18 &&
+             bytes[16] == 0x11);
 
     out = (base_wcursor){bytes, bytes + sizeof bytes};
     struct fmt_leaf_cell lob_cell = {{pattern, 2}, {pattern, 32}, true};
@@ -508,7 +509,7 @@ CN_TEST(u_fmt_field_rules)
     status[16] = 2;
     CN_CHECK(decode_fails(status_row_decode, status, sizeof status));
     out = (base_wcursor){written, written + sizeof written};
-    struct fmt_graphs_row graphs_row = {1, 4};
+    struct fmt_graphs_row graphs_row = {1, 4, 1};
     struct fmt_status_row status_row = {1, 2, 2};
     CN_CHECK(!fmt_graphs_row_encode(&graphs_row, &out) && !fmt_status_row_encode(&status_row, &out) &&
              out.p == written);

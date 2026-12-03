@@ -1,8 +1,10 @@
-/* Layer 8: value decoding, comparison and keys per mode, decimal and temporal arithmetic. Pure; any thread. */
+/* Layer 8: value encoding and decoding, comparison and keys per mode, decimal and temporal arithmetic: pure, any
+ * thread. Builders and readers: engine workers, as they may fix temp pages. */
 #ifndef CN_VAL_H
 #define CN_VAL_H
 
 #include "base.h"
+#include "bt.h"
 #include "fmt.h"
 
 /* Comparison modes; each mode has one equality, one relational outcome, one total order and one key. */
@@ -47,11 +49,12 @@ struct val_sink {
 
 struct val_tz;
 
-/* Comparison context: the zone table and the comparison walk's state. Single owner. */
+/* Comparison context: the zone table, the pool that reads large values, and the comparison walk's state with a window
+ * per side. Single owner. */
 struct val_ctx {
     const struct val_tz *zones;
-    const _Atomic(uint32_t) *cancel; /* the statement's flag, from run_ctx; a tail comparison checks it every 1 MiB */
-    alignas(16) uint8_t scratch[4096];
+    struct buf_pool *pool;
+    alignas(16) uint8_t scratch[12288];
 };
 
 /* One whole inline value encoding (at most FMT_INLINE_VALUE_MAX bytes, items of lists, sets and maps checked as whole
@@ -60,12 +63,86 @@ struct val_ctx {
  * fmt_lob in raw, not yet bound to a file. */
 [[nodiscard]] bool val_decode(base_cursor *input, val_ref *out);
 
-/* The normalized key of v in mode: equal keys exactly for equivalent values, memcmp order the total order, and no key
- * a proper prefix of another. CN_ERR_TYPE for a type the mode does not order; CN_ERR_UNSUPPORTED for a large value
- * (LOB_REF) until lob lands, so a sorter gets that error before sort_add; sink errors pass through. */
-[[nodiscard]] cn_status val_key(const val_ref *value, uint8_t mode, struct val_sink *key_out);
+/* The value encoding of value, checked with val_decode before the sink sees a byte, so it is exactly what the decoder
+ * reads back. CN_ERR_ARGUMENT for a value the decoder would refuse; CN_ERR_UNSUPPORTED for a large value (LOB_REF) or
+ * one whose encoding passes FMT_INLINE_VALUE_MAX until lob lands; sink errors pass through. */
+[[nodiscard]] cn_status val_encode(const val_ref *value, struct val_sink *sink);
 
-/* tri: 1 true, 0 false, -1 null (unknown). CN_ERR_TYPE as val_key. */
+/* Collects one string, bytes, IRI, list or map value: appends are its content, or whole item encodings of any length,
+ * a map's keys (LEB128 length, then the bytes) before their values, that may be split across appends. Holds one temp
+ * page from init to close, pinned once an inline value is finished; a value past an inline one goes on as a temp large
+ * value. */
+struct val_builder {
+    struct run_ctx *ctx;
+    struct buf_frame *frame;
+    uint64_t page;
+    uint64_t id;
+    uint32_t len;
+    cn_status status;
+    uint8_t tag;
+    bool open;
+    bool large;
+    struct lob_writer lob;
+};
+
+/* Streams the content of a string, bytes or IRI value: len bytes, after skip in a large one. */
+struct val_reader {
+    val_ref value;
+    struct run_ctx *ctx;
+    uint64_t pos;
+    uint64_t skip;
+    uint64_t len;
+};
+
+/* CN_ERR_TYPE for another tag; the errors of tmp_pages_alloc and buf_new. Close it even when this fails. */
+[[nodiscard]] cn_status val_builder_init(struct val_builder *builder, struct run_ctx *ctx, uint8_t tag);
+/* Temp and large-value errors. The first error sticks. */
+[[nodiscard]] cn_status val_builder_append(struct val_builder *builder, cn_slice bytes);
+/* An inline out borrows the pinned page until val_builder_close. A value whose encoding passes FMT_INLINE_VALUE_MAX
+ * is a LOB_REF whose lob_loc holds the encoding after the tag; it is the caller's temp large value, to drop with
+ * lob_drop_temp. CN_ERR_ARGUMENT for content the decoder refuses (bad UTF-8, a body that is not whole items, map keys
+ * out of order), also in items longer than an inline value. Finish once. */
+[[nodiscard]] cn_status val_builder_finish(struct val_builder *builder, val_ref *out);
+/* Unpins and frees the page and a large value not yet finished; safe on a zeroed or failed builder. */
+void val_builder_close(struct val_builder *builder);
+/* CN_ERR_TYPE for a value without byte content, also a large one; large values are read through lob_read, past their
+ * length, which must match: read errors, CN_ERR_CORRUPT_PAGE. The reader borrows what value borrows. */
+[[nodiscard]] cn_status val_reader_open(struct val_reader *reader, const val_ref *value, struct run_ctx *ctx);
+/* Reads min(cap, bytes left); CN_EOF with *n 0 at the end. */
+[[nodiscard]] cn_status val_reader_read(struct val_reader *reader, uint8_t *dst, uint32_t cap, uint32_t *n);
+/* The value's content as a base_src read by position through reader, which must outlive out. Errors as open. */
+[[nodiscard]] cn_status val_src_open(struct base_src *out, struct val_reader *reader, const val_ref *value,
+                                     struct run_ctx *ctx);
+
+/* The items of a list, set or map, inline or large, one per call in fixed memory. It holds no page between calls, so
+ * its owner may stop on CN_WAIT and call again later; the value, and a large value's pool, must outlive it. */
+struct val_items {
+    alignas(16) uint8_t state[6144];
+};
+
+/* CN_ERR_TYPE for a value of another kind; CN_ERR_ARGUMENT for a large value (LOB_REF) with a nullptr pool. Call next
+ * only after open succeeds. */
+[[nodiscard]] cn_status val_items_open(struct val_items *items, const val_ref *value, struct buf_pool *pool);
+/* The next item, CN_EOF after the last: a map's key as a string and its value, a null key in a list or set. A key or
+ * value longer than an inline value comes with u.s.ptr nullptr and its length in u.s.len, to read with val_items_read
+ * or, for a list, set or map, to open with val_items_open_item; a shorter one comes whole. Both borrow until the next
+ * call. Read errors, and CN_ERR_CORRUPT_PAGE for a large value that breaks its layout, end the reading. */
+[[nodiscard]] cn_status val_items_next(struct val_items *items, val_ref *key, val_ref *value);
+/* Up to cap bytes from off of what u.s holds for the last key (key true) or value; *n is 0 at the end. CN_ERR_TYPE for
+ * an item without such bytes, CN_ERR_ARGUMENT for off past them, read errors. */
+[[nodiscard]] cn_status val_items_read(const struct val_items *items, bool key, uint64_t off, uint8_t *dst,
+                                       uint32_t cap, uint32_t *n);
+/* Opens the items of parent's last value, a list, set or map of any length; parent must not move while child reads
+ * a short one. Errors as val_items_open. */
+[[nodiscard]] cn_status val_items_open_item(struct val_items *child, const struct val_items *parent);
+
+/* The normalized key of v in mode: equal keys exactly for equivalent values, memcmp order the total order, and no key
+ * a proper prefix of another. A large value (LOB_REF) is read through pool and keys as its inline twin would.
+ * CN_ERR_TYPE for a type the mode does not order; CN_ERR_ARGUMENT for a large value with a nullptr pool; read errors,
+ * CN_ERR_CORRUPT_PAGE for a large value that breaks its layout, and sink errors pass through. */
+[[nodiscard]] cn_status val_key(const val_ref *value, uint8_t mode, struct buf_pool *pool, struct val_sink *key_out);
+
+/* tri: 1 true, 0 false, -1 null (unknown). Errors as val_key, large values read through ctx->pool. */
 [[nodiscard]] cn_status val_equal(const val_ref *left, const val_ref *right, uint8_t mode, struct val_ctx *ctx,
                                   int8_t *tri);
 
@@ -73,11 +150,10 @@ struct val_ctx {
 [[nodiscard]] cn_status val_compare(const val_ref *left, const val_ref *right, uint8_t mode, struct val_ctx *ctx,
                                     int8_t *ord, uint8_t *rel);
 
-/* sort_tail_cmp for keys longer than the sorter's prefix: memcmp of the two full keys, large values a_ref and b_ref
- * (40-byte lob_loc), from byte from, streamed through buf_a and buf_b (4 KiB each). CN_ERR_CANCELLED when
- * val_ctx->cancel is set, checked every 1 MiB. Later layer: defined with lob. */
-[[nodiscard]] cn_status val_compare_tail(void *val_ctx, const uint8_t *a_ref, const uint8_t *b_ref, uint64_t from,
-                                         uint8_t *buf_a, uint8_t *buf_b, int8_t *ord);
+/* Whether equality in mode, between values whose tags are in the bit sets tags_left and tags_right (bit 1 << tag),
+ * is exactly key equivalence, leaving out null, unbound and NaN, which a key operation never matches. When false, keys
+ * only find candidates and val_equal decides. */
+[[nodiscard]] bool val_mode_eq_is_key(uint8_t mode, uint32_t tags_left, uint32_t tags_right);
 
 /* Decimal text [+-](digits[.[digits]]|.digits)[(e|E)[+-]digits], read in pieces from text, to its decimal value
  * encoding. CN_ERR_ARGUMENT for other text or a scale outside +-(2^63 - 1); source errors pass through. */
@@ -114,6 +190,26 @@ enum val_round : uint8_t { VAL_ROUND_DOWN, VAL_ROUND_HALF_UP, VAL_ROUND_HALF_EVE
  * -Infinity. */
 [[nodiscard]] cn_status val_float_text(double value, struct val_sink *sink);
 
+/* A decimal or integer as its sign, scale and the ASCII digits of its magnitude (value = digits x 10^-scale), the
+ * first digit not zero unless the value is zero; the digits stop at the sink's first error. */
+[[nodiscard]] cn_status val_dec_digits(const val_ref *value, bool *negative, int64_t *scale, struct val_sink *digits);
+
+enum : uint8_t { VAL_TEXT_PLAIN = 1, VAL_TEXT_JSON };
+/* A scalar as text. Numbers: integer digits, float text, decimals in the to-scientific-string form (plain when the
+ * exponent is at most 0 and the adjusted exponent at least -6, else 1.25E+7). Temporals in ISO 8601 extended form:
+ * 2015-07-21, years outside 0-9999 signed with at least four digits; 21:40:32.142, the fraction without trailing
+ * zeros; offsets Z or +01:00 (+01:00:30 with seconds); a named zone in brackets after the offset; durations
+ * P1Y2M3DT4H5M6.5S, each part signed, PT0S when zero. Bytes in lower-case hex, UUIDs 8-4-4-4-12, blank nodes _:b7, an
+ * RDF literal its lexical form; null and unbound are null. JSON quotes and escapes every text that is not a JSON
+ * number, boolean or null, and gives NaN and the infinities as "NaN", "Infinity" and "-Infinity". CN_ERR_TYPE for a
+ * list, set, map, node, relationship, path, vector or property, CN_ERR_UNSUPPORTED for a large value. */
+[[nodiscard]] cn_status val_text(const val_ref *value, uint8_t style, struct val_sink *sink);
+
+/* The temporal text val_text prints, also with HH:MM and no seconds, and with a sign and four to nine year digits,
+ * to the value encoding of tag. A zone in brackets needs the offset the zone has at that local time. CN_ERR_ARGUMENT
+ * for any other text or a value out of range, CN_ERR_TYPE for a tag that is not temporal. */
+[[nodiscard]] cn_status val_temporal_parse(uint8_t tag, cn_slice text, struct val_sink *sink);
+
 /* Proleptic Gregorian calendar, years -999,999,999 to 999,999,999. false outside it. */
 [[nodiscard]] bool val_date_from_civil(int64_t year, uint32_t month, uint32_t day, int64_t *days);
 void val_date_to_civil(int64_t days, int64_t *year, uint32_t *month, uint32_t *day);
@@ -142,5 +238,36 @@ cn_slice val_tz_version(const struct val_tz *zones);
  * preferred, and the time part moves the instant. */
 [[nodiscard]] cn_status val_temporal_add(const val_ref *temporal, const val_ref *dur, const struct val_tz *zones,
                                          val_ref *out);
+
+/* Exact sums: a two's-complement fixed-point integer, limb 0 lowest, whose bit 0 is 2^-1074 (36 limbs: every double,
+ * with 2^64 additions of carry room) or 2^-2148 (72 limbs: every product of two doubles). Every add carries, so a sum
+ * has one form whatever the order of the adds. Zeroed to start. */
+enum : uint32_t { VAL_XACC36_LIMBS = 36, VAL_XACC72_LIMBS = 72, VAL_XACC36_BYTES = 288, VAL_XACC72_BYTES = 576 };
+struct val_xacc36 {
+    int64_t limb[VAL_XACC36_LIMBS];
+    uint64_t pinf, ninf, nan;
+};
+struct val_xacc72 {
+    int64_t limb[VAL_XACC72_LIMBS];
+};
+/* Infinities and NaN are counted, every finite double adds exactly. */
+void val_xacc_add(struct val_xacc36 *acc, double value);
+void val_xacc_add_acc(struct val_xacc36 *acc, const struct val_xacc36 *other);
+/* To nearest, ties to even; a total past the binary64 range is an infinity; NaN after a NaN or both infinities. */
+double val_xacc_round(const struct val_xacc36 *acc);
+/* The sign of left - right; both without infinities or NaN. */
+int val_xacc_cmp(const struct val_xacc36 *left, const struct val_xacc36 *right);
+/* Fixed length, so prefix-free; memcmp orders encodings as val_xacc_cmp orders sums. false with an infinity or NaN. */
+[[nodiscard]] bool val_xacc_encode(const struct val_xacc36 *acc, uint8_t out[VAL_XACC36_BYTES]);
+void val_xacc_decode(const uint8_t bytes[VAL_XACC36_BYTES], struct val_xacc36 *out);
+/* The exact product of two finite doubles. */
+void val_xacc_add_product(struct val_xacc72 *acc, double left, double right);
+void val_xacc72_add_acc(struct val_xacc72 *acc, const struct val_xacc72 *other);
+/* Multiplies the sum by 2^bits, 0 < bits < 64. */
+void val_xacc72_shift(struct val_xacc72 *acc, uint32_t bits);
+double val_xacc72_round(const struct val_xacc72 *acc);
+int val_xacc72_cmp(const struct val_xacc72 *left, const struct val_xacc72 *right);
+void val_xacc72_encode(const struct val_xacc72 *acc, uint8_t out[VAL_XACC72_BYTES]);
+void val_xacc72_decode(const uint8_t bytes[VAL_XACC72_BYTES], struct val_xacc72 *out);
 
 #endif

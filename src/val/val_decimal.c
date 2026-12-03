@@ -497,6 +497,31 @@ static void put_zeros(struct val_out *out, uint64_t count)
     }
 }
 
+/* The magnitude's digits, the first one not zero unless the number is zero; a point after digit point when below len.
+ */
+static uint64_t digit_count(const struct dec *number, uint32_t *top_digits)
+{
+    uint64_t limbs = number->n == 0 ? 1 : number->n;
+    *top_digits = 1;
+    while (*top_digits < 9 && dec_limb(number, limbs - 1) >= pow10[*top_digits]) (*top_digits)++;
+    return *top_digits + 9 * (limbs - 1);
+}
+
+static void put_digits(const struct dec *number, uint64_t point, struct val_out *out)
+{
+    uint32_t top_digits = 0;
+    uint64_t limbs = number->n == 0 ? 1 : number->n;
+    (void)digit_count(number, &top_digits);
+    uint64_t pos = 0;
+    for (uint64_t left = limbs; left > 0 && out->status == CN_OK; left--) {
+        uint32_t limb = dec_limb(number, left - 1);
+        for (uint32_t place = left == limbs ? top_digits : 9; place > 0; place--, pos++) {
+            if (pos == point && pos != 0) val_out_byte(out, '.');
+            val_out_byte(out, (uint8_t)('0' + limb / pow10[place - 1] % 10));
+        }
+    }
+}
+
 /* Zero prints as one digit 0, so 0 with scale 2 is 0.00. */
 cn_status val_dec_text(const val_ref *value, struct val_sink *sink)
 {
@@ -504,23 +529,51 @@ cn_status val_dec_text(const val_ref *value, struct val_sink *sink)
     CN_TRY(dec_from_ref(value, &number));
     struct val_out out = {.sink = sink};
     if (number.negative) val_out_byte(&out, '-');
-    uint64_t limbs = number.n == 0 ? 1 : number.n;
-    uint32_t top_digits = 1;
-    while (top_digits < 9 && dec_limb(&number, limbs - 1) >= pow10[top_digits]) top_digits++;
-    uint64_t len = top_digits + 9 * (limbs - 1);
+    uint32_t top_digits = 0;
+    uint64_t len = digit_count(&number, &top_digits);
     uint64_t whole = number.scale <= 0 ? len : (uint64_t)number.scale < len ? len - (uint64_t)number.scale : 0;
     if (whole == 0) {
         val_out_put(&out, (const uint8_t *)"0.", 2);
         put_zeros(&out, (uint64_t)number.scale - len);
     }
-    uint64_t pos = 0;
-    for (uint64_t left = limbs; left > 0 && out.status == CN_OK; left--) {
-        uint32_t limb = dec_limb(&number, left - 1);
-        for (uint32_t place = left == limbs ? top_digits : 9; place > 0; place--, pos++) {
-            if (pos == whole && whole != 0) val_out_byte(&out, '.');
-            val_out_byte(&out, (uint8_t)('0' + limb / pow10[place - 1] % 10));
-        }
-    }
+    put_digits(&number, whole, &out);
     if (number.scale < 0 && number.n != 0) put_zeros(&out, 0 - (uint64_t)number.scale);
+    return val_out_flush(&out);
+}
+
+cn_status val_dec_digits(const val_ref *value, bool *negative, int64_t *scale, struct val_sink *digits)
+{
+    struct dec number;
+    *negative = false;
+    *scale = 0;
+    CN_TRY(dec_from_ref(value, &number));
+    *negative = number.negative;
+    *scale = number.scale;
+    struct val_out out = {.sink = digits};
+    put_digits(&number, UINT64_MAX, &out);
+    return val_out_flush(&out);
+}
+
+/* The General Decimal Arithmetic to-scientific-string: plain when the exponent is at most 0 and the adjusted exponent
+ * at least -6, else one digit, the others after a point, and E with the signed adjusted exponent. */
+cn_status val_dec_sci_text(const val_ref *value, struct val_sink *sink)
+{
+    struct dec number;
+    CN_TRY(dec_from_ref(value, &number));
+    uint32_t top_digits = 0;
+    uint64_t len = digit_count(&number, &top_digits);
+    // The adjusted exponent len - 1 - scale, as a sign and a magnitude below 2^64.
+    bool below = number.scale >= 0 && (uint64_t)number.scale > len - 1;
+    uint64_t magnitude = below ? (uint64_t)number.scale - (len - 1) : len - 1 - (uint64_t)number.scale;
+    if (number.scale >= 0 && (!below || magnitude <= 6)) return val_dec_text(value, sink);
+    struct val_out out = {.sink = sink};
+    if (number.negative) val_out_byte(&out, '-');
+    put_digits(&number, 1, &out);
+    val_out_put(&out, (const uint8_t *)(below ? "E-" : "E+"), 2);
+    uint8_t text[20];
+    uint32_t n = 0;
+    do text[sizeof text - ++n] = (uint8_t)('0' + magnitude % 10);
+    while ((magnitude /= 10) != 0);
+    val_out_put(&out, text + sizeof text - n, n);
     return val_out_flush(&out);
 }

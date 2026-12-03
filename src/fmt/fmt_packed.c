@@ -344,8 +344,8 @@ static bool value_scalar(const struct fmt_value_ref *value, uint8_t tag, uint64_
 }
 
 /* A keyspace's row of the packed payload table: whether its leaves are packed, its column count and key columns,
- * whether its blocks carry a value vector, the encodings that vector may take and the tags its values may have, as bit
- * sets. */
+ * whether its blocks carry a value vector (all from the registry), the encodings that vector may take and the tags its
+ * values may have, as bit sets. */
 struct payload_form {
     bool packed;
     uint8_t arity;
@@ -364,27 +364,20 @@ static struct payload_form payload_form(uint16_t keyspace)
         PROPERTY_TAGS = ((2u << FMT_TAG_MERGE_SUM) - 1) & ~NOT_PROPERTY,
         TERM_TAGS = (1u << FMT_TAG_IRI) | (1u << FMT_TAG_BLANK_NODE) | (1u << FMT_TAG_RDF_LITERAL),
     };
+    const struct fmt_keyspace_info *info = fmt_keyspace(keyspace);
+    if (info == nullptr || info->leaf_kind != FMT_PAGE_LEAF_PACKED) return (struct payload_form){0};
+    struct payload_form form = {true, info->arity, info->key_cols, info->has_value, 0, 0};
     switch (keyspace) {
-    case FMT_KS_NODE: return (struct payload_form){true, 3, 1, false, 0, 0};
-    case FMT_KS_OUT: return (struct payload_form){true, 5, 4, false, 0, 0};
-    case FMT_KS_LABEL: return (struct payload_form){true, 2, 2, false, 0, 0};
-    case FMT_KS_RTYPE: return (struct payload_form){true, 3, 3, false, 0, 0};
-    case FMT_KS_IN:
-    case FMT_KS_SPOG:
-    case FMT_KS_POSG:
-    case FMT_KS_OSPG:
-    case FMT_KS_GSPO: return (struct payload_form){true, 4, 4, false, 0, 0};
     case FMT_KS_NPROP:
-    case FMT_KS_EPROP: return (struct payload_form){true, 2, 2, true, ALL_VENCS, PROPERTY_TAGS};
-    case FMT_KS_ID2TERM:
-        return (struct payload_form){true, 1, 1, true, (1u << FMT_VENC_VAR) | (1u << FMT_VENC_DICT), TERM_TAGS};
-    case FMT_KS_FT_POST: return (struct payload_form){true, 2, 2, true, 1u << FMT_VENC_VAR, 1u << FMT_TAG_BYTES};
-    case FMT_KS_FT_DOC: return (struct payload_form){true, 1, 1, true, 1u << FMT_VENC_VAR, 1u << FMT_TAG_BYTES};
+    case FMT_KS_EPROP: form.vencs = ALL_VENCS, form.tags = PROPERTY_TAGS; break;
+    case FMT_KS_ID2TERM: form.vencs = (1u << FMT_VENC_VAR) | (1u << FMT_VENC_DICT), form.tags = TERM_TAGS; break;
+    case FMT_KS_FT_POST:
+    case FMT_KS_FT_DOC: form.vencs = 1u << FMT_VENC_VAR, form.tags = 1u << FMT_TAG_BYTES; break;
     case FMT_KS_STATDELTA:
-        return (struct payload_form){true, 4, 4, true, 1u << FMT_VENC_FIXED, 1u << FMT_TAG_MERGE_SUM};
-    case FMT_KS_FT_STAT: return (struct payload_form){true, 2, 2, true, 1u << FMT_VENC_FIXED, 1u << FMT_TAG_MERGE_SUM};
-    default: return (struct payload_form){0};
+    case FMT_KS_FT_STAT: form.vencs = 1u << FMT_VENC_FIXED, form.tags = 1u << FMT_TAG_MERGE_SUM; break;
+    default: break;
     }
+    return form;
 }
 
 /* A value fits its row when its tag does, a large-value reference by the tag of its content. */
