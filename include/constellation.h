@@ -150,8 +150,8 @@ CN_API uint32_t cn_abi_version(void); /* major << 16 | minor */
 CN_API const char *cn_version_string(void);
 
 typedef struct cn_error {
-    uint64_t opaque[97];
-} cn_error; /* 776 bytes of caller memory */
+    uint64_t opaque[99];
+} cn_error; /* 792 bytes of caller memory */
 CN_API uint32_t cn_error_code(const cn_error *);
 CN_API uint32_t cn_error_detail(const cn_error *);
 CN_API uint32_t cn_error_phase(const cn_error *);

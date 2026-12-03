@@ -122,7 +122,12 @@ typedef struct cn_slice {
     uint64_t len;
 } cn_slice;
 
-enum { BASE_ERROR_MESSAGE_BYTES = 403, BASE_DIAG_NAME_BYTES = 64, BASE_DIAG_SUGGESTIONS = 3 };
+enum {
+    BASE_ERROR_MESSAGE_BYTES = 403,
+    BASE_LANGUAGE_CODE_BYTES = 64,
+    BASE_DIAG_NAME_BYTES = 64,
+    BASE_DIAG_SUGGESTIONS = 3
+};
 
 /* Kept in the connection or statement; the api copies it into the caller's cn_error with memcpy, never a cast. */
 struct base_error {
@@ -133,7 +138,7 @@ struct base_error {
     uint32_t phase;
     uint8_t retryable;
     uint8_t token[32];
-    char language_code[48];
+    char language_code[BASE_LANGUAGE_CODE_BYTES]; /* the longest TCK name is 49 bytes */
     char message[BASE_ERROR_MESSAGE_BYTES];
     /* Diagnostics: names[0] is the offending name, names[1..] the suggestions, closest first. */
     uint8_t diag_kind;
@@ -143,7 +148,7 @@ struct base_error {
     uint8_t pad[2];
     uint8_t names[1 + BASE_DIAG_SUGGESTIONS][BASE_DIAG_NAME_BYTES];
 };
-static_assert(sizeof(struct base_error) == 776 && alignof(struct base_error) <= 8);
+static_assert(sizeof(struct base_error) == 792 && alignof(struct base_error) <= 8);
 
 /* Returns code. Clears err (may be nullptr) and sets code, detail and message (borrowed NUL-terminated UTF-8, may be
  * nullptr), cut to 402 bytes on a character boundary; position becomes UINT64_MAX. Never allocates. Any thread. */
