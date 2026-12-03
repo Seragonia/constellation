@@ -34,7 +34,7 @@ CN_TEST(u_sec_fs_read_grants)
     struct io_test *test = &path_test;
     struct base_error error;
     struct io_fs fs;
-    char cwd[MAX_PATH], dir_a[MAX_PATH], dir_b[MAX_PATH], in_a[MAX_PATH], in_b[MAX_PATH], db[MAX_PATH], link[MAX_PATH],
+    static char cwd[MAX_PATH], dir_a[MAX_PATH], dir_b[MAX_PATH], in_a[MAX_PATH], in_b[MAX_PATH], db[MAX_PATH], link[MAX_PATH],
         dotted[MAX_PATH], upper[MAX_PATH];
     uint8_t first = 0;
     uint32_t detail = 0;

@@ -115,6 +115,7 @@ struct sort_state {
     uint32_t last_key_len;
     uint32_t pend_key_len;
     uint32_t pend_acc_len;
+    uint32_t grown; /* slabs the run area took beyond g with mem_grant_grow */
     uint64_t emitted;
     uint64_t pend_seq;
     uint64_t group_left;

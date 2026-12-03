@@ -385,7 +385,7 @@ cn_status sort_slab_take(struct sort_state *sst, mem_slab *out)
  * stream's tail and its cache. */
 uint32_t sort_area_budget(const struct sort_state *sst)
 {
-    return sst->spec.slabs - 2 - (sst->spec.long_keys ? 2u : 0u);
+    return sst->spec.slabs - 2 - (sst->spec.long_keys ? 2u : 0u) + sst->grown;
 }
 
 /* Places a record in the area: stored, or not when the area is full. A long key goes whole to the key stream first,
@@ -404,6 +404,11 @@ cn_status sort_area_add(struct sort_state *sst, const uint8_t *key, uint32_t key
     uint32_t slabs_needed = sst->rec_slabs + sst->ent_slabs + (need_rec ? 1u : 0u) + (need_ent ? 1u : 0u);
     bool caps =
         (need_rec && sst->rec_slabs == SORT_RUN_SLABS_MAX) || (need_ent && sst->ent_slabs == SORT_RUN_SLABS_MAX);
+    // Past g the area grows while the account's grant does (10-operators.md rule 2); a refusal means: write the run.
+    if (!caps && slabs_needed > sort_area_budget(sst)) {
+        const uint32_t extra = slabs_needed - sort_area_budget(sst);
+        if (mem_grant_grow(sst->ctx->runtime, sst->ctx->account, extra)) sst->grown += extra;
+    }
     if (caps || slabs_needed > sort_area_budget(sst)) {
         if (sst->ent_n == 0) return sort_fail(sst, CN_ERR_INTERNAL);
         return CN_OK;
