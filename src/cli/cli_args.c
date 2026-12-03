@@ -65,6 +65,15 @@ static uint32_t cli_lookup(const struct cli_name *names, uint32_t count, const c
     return 0;
 }
 
+uint32_t cli_format_parse(const char *name)
+{
+    static const struct cli_name formats[] = {
+        {"table", CLI_FORMAT_TABLE}, {"csv", CLI_FORMAT_CSV},     {"tsv", CLI_FORMAT_TSV},
+        {"json", CLI_FORMAT_JSON},   {"jsonl", CLI_FORMAT_JSONL},
+    };
+    return cli_lookup(formats, sizeof formats / sizeof formats[0], name);
+}
+
 uint32_t cli_lang_parse(const char *name)
 {
     static const struct cli_name langs[] = {
@@ -178,10 +187,6 @@ static bool cli_option_value(struct cli_options *opts, uint32_t option, const ch
                              void (*repeat)(void *ctx, uint32_t kind, const char *value), void *ctx,
                              const char **message)
 {
-    static const struct cli_name formats[] = {
-        {"table", CLI_FORMAT_TABLE}, {"csv", CLI_FORMAT_CSV},     {"tsv", CLI_FORMAT_TSV},
-        {"json", CLI_FORMAT_JSON},   {"jsonl", CLI_FORMAT_JSONL},
-    };
     static const struct cli_name scopes[] = {{"process", CN_LIMIT_PROCESS + 1}, {"engine", CN_LIMIT_ENGINE + 1}};
     uint32_t found = 0, repeat_kind = 0;
     const char *name = nullptr, *param_value = nullptr;
@@ -208,7 +213,7 @@ static bool cli_option_value(struct cli_options *opts, uint32_t option, const ch
         return opts->lang != 0;
     case CLI_OPT_FORMAT:
         *message = "table, csv, tsv, json or jsonl";
-        opts->format = cli_lookup(formats, sizeof formats / sizeof formats[0], value);
+        opts->format = cli_format_parse(value);
         return opts->format != 0;
     case CLI_OPT_TEMP_DIR: opts->temp_dir = value; return true;
     case CLI_OPT_FILE: opts->file = value; return true;

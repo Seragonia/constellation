@@ -2,7 +2,6 @@
  * lists, maps and paths. */
 #include "api_stmt.h"
 
-enum reader_state : uint8_t { READER_START = 0, READER_RUN, READER_TOP_DONE, READER_ENDED };
 enum : int64_t { DAY_SECONDS = 86400, SECOND_NANOS = 1000000000 };
 
 static int64_t raw_i64(const uint8_t *raw, uint32_t at)
@@ -264,7 +263,7 @@ static void batch_end(struct api_runtime *runtime, cn_batch handle)
 
 /* The cell as val reads it; CN_ERR_ARGUMENT outside the batch. A column past the physical ones lives in the row's
  * overflow body, which only a worker reads. */
-static cn_status batch_cell(const struct api_batch *batch, uint32_t col, uint32_t row, val_ref *out)
+cn_status batch_cell(const struct api_batch *batch, uint32_t col, uint32_t row, val_ref *out)
 {
     const struct exec_batch *rows = batch->slab.ptr;
     if (col >= rows->n_cols || row >= rows->rows) return CN_ERR_ARGUMENT;
@@ -304,14 +303,14 @@ cn_status cn_batch_release(cn_batch batch)
     return api_handle_close(batch.v, CN_KIND_BATCH, nullptr);
 }
 
-static void batch_lock(struct api_batch *batch)
+void batch_lock(struct api_batch *batch)
 {
     uint32_t idle = 0;
     while (!atomic_compare_exchange_weak_explicit(&batch->lock, &idle, 1, memory_order_acquire, memory_order_relaxed))
         idle = 0;
 }
 
-static void batch_unlock(struct api_batch *batch)
+void batch_unlock(struct api_batch *batch)
 {
     atomic_store_explicit(&batch->lock, 0, memory_order_release);
 }
@@ -501,8 +500,6 @@ cn_status cn_value_reader_open(cn_batch handle, uint32_t col, uint32_t row, cn_v
     status = batch_cell(batch, col, row, &cell);
     if (status != CN_OK) {
         base_error_set(&error, status, 0, "no such cell in this batch");
-    } else if (cell.tag == FMT_TAG_LOB_REF) {
-        base_error_set(&error, CN_ERR_UNSUPPORTED, 0, "values above 1,000 bytes are not readable yet");
     } else {
         batch_lock(batch);
         bool taken = batch->reader_open;

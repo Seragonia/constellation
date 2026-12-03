@@ -78,6 +78,36 @@ cn_status cli_args_parse(uint32_t argc, const char *const *argv, struct cli_opti
 bool cli_size_parse(const char *text, uint64_t *out);
 /* A language name to CN_LANG_*, 0 when unknown. */
 uint32_t cli_lang_parse(const char *name);
+/* A format name to CLI_FORMAT_*, 0 when unknown. */
+uint32_t cli_format_parse(const char *name);
+
+/* The dot commands of the interactive input. CLI_DOT_UNKNOWN is any other word. */
+enum : uint32_t {
+    CLI_DOT_HELP = 1,
+    CLI_DOT_PARAM,
+    CLI_DOT_PARAMS,
+    CLI_DOT_RUN,
+    CLI_DOT_FORMAT,
+    CLI_DOT_LANGUAGE,
+    CLI_DOT_TIMER,
+    CLI_DOT_MEMORY,
+    CLI_DOT_OPEN,
+    CLI_DOT_READ,
+    CLI_DOT_QUIT,
+    CLI_DOT_TEMPLATES,
+    CLI_DOT_SCHEMA,
+    CLI_DOT_GRAMMAR,
+    CLI_DOT_OUTPUT,
+    CLI_DOT_UNKNOWN,
+};
+struct cli_dot {
+    uint32_t kind;
+    const char *word; /* the word after the dot */
+    char *arg;        /* the rest of the line, blanks trimmed at both ends */
+};
+/* A dot command line: NUL-terminated, its first non-blank character a dot. It is cut in place, so word and arg point
+ * into line. */
+void cli_dot_parse(char *line, struct cli_dot *out);
 /* name=type:value: the name, the CN_TYPE_* the engine parses the value as, and the value. */
 bool cli_param_parse(const char *text, const char **name, uint32_t *name_len, uint32_t *type, const char **value);
 

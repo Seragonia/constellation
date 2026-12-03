@@ -20,13 +20,21 @@ enum : uint32_t {
 struct api_lob;
 struct api_writer;
 
-/* A parameter: its name from the compile, and the encoding of the value bound last, value null while unbound. */
+/* A parameter: its name from the compile, and the encoding of the value bound last, value null while unbound. A host
+ * source or sink bound by cn_bind_source or cn_bind_sink is kept in host, copied with the parameter, while value is
+ * null. */
+enum : uint8_t { API_HOST_NONE, API_HOST_SOURCE, API_HOST_SINK };
 struct api_param {
     const uint8_t *name;
     uint8_t *value;
     uint32_t name_len;
     uint32_t value_len;
     struct api_writer *writer; /* the writer of this parameter, open or last used; null until one is made */
+    uint8_t host_kind;
+    union {
+        cn_source source;
+        cn_sink sink;
+    } host;
 };
 
 /* The plan of the statement's last compile, kept for its next executions: the compile arena's pages in the
@@ -82,7 +90,21 @@ struct api_reader_frame {
     uint8_t phase;
 };
 
+enum reader_state : uint8_t { READER_START = 0, READER_RUN, READER_TOP_DONE, READER_ENDED };
+
 struct api_batch;
+/* A cn_lob: a string or bytes cell of its batch, read from its bytes when small, else through its locator. The batch
+ * holds it alive; in_use is the flag of the batch or the reader it lives in, cleared when the handle is destroyed. */
+struct api_cell_lob {
+    struct api_batch *batch;
+    bool *in_use;
+    const uint8_t *bytes; /* small: borrowed from the batch */
+    lob_loc loc;          /* large */
+    uint64_t skip;        /* large: the stored bytes before the content, its length head */
+    uint64_t len;
+    bool large;
+};
+
 struct api_reader {
     struct api_batch *batch;
     val_ref top;
@@ -90,6 +112,8 @@ struct api_reader {
     uint32_t depth;
     uint8_t state;
     uint8_t key_buf[8];
+    bool lob_open;
+    struct api_cell_lob lob;
     struct api_reader_frame frames[API_READER_DEPTH];
 };
 
@@ -107,6 +131,8 @@ struct api_batch {
     } aux_col[API_AUX_COLS];
     _Atomic uint32_t lock; /* the aux area and the reader slot */
     bool reader_open;
+    bool lob_open;
+    struct api_cell_lob lob;
     struct api_reader reader;
 };
 
@@ -188,6 +214,11 @@ uint32_t api_stmt_tickets(const struct api_stmt *stmt);
 /* Test hook: the content of a string or bytes parameter from off, its length and the bytes copied. */
 cn_status api_stmt_param_read(cn_stmt handle, const char *name, uint64_t name_len, uint64_t off, uint8_t *dst,
                               uint32_t cap, uint32_t *n, uint64_t *len);
+
+/* api_value.c: the cell of a batch as val reads it, and the batch's short lock (its aux area and reader and lob slots). */
+cn_status batch_cell(const struct api_batch *batch, uint32_t col, uint32_t row, val_ref *out);
+void batch_lock(struct api_batch *batch);
+void batch_unlock(struct api_batch *batch);
 
 /* api_value.c */
 void api_value_from_val(const val_ref *value, cn_value *out);

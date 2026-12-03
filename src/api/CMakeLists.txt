@@ -1,5 +1,5 @@
 # unit_api links a double of api_engine.c, which therefore holds no function another api file calls.
-add_library(api STATIC api_admin.c api_conn.c api_engine.c api_error.c api_handle.c api_runtime.c api_stmt.c api_template.c api_value.c api_value_w.c)
+add_library(api STATIC api_admin.c api_conn.c api_engine.c api_error.c api_handle.c api_lob.c api_runtime.c api_source.c api_stmt.c api_template.c api_value.c api_value_w.c)
 target_include_directories(api PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
 target_compile_definitions(api PUBLIC CN_BUILDING)
 target_link_libraries(api PUBLIC lang lang_frontends opt exec alg io ld fts vec ckpt store txn tmp buf sch mem os base)

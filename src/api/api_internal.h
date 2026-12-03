@@ -105,6 +105,8 @@ static inline uint32_t api_slot_of(uint64_t handle)
                                        uint64_t *out);
 /* Idempotent close: the first call sets closing, runs on_close and drops the owner's reference. */
 cn_status api_handle_close(uint64_t handle, uint8_t kind, void (*on_close)(struct api_runtime *runtime, void *object));
+/* api_template.c: a template builder, freed with its handle; a builder still open drops its temp stream. */
+void api_tmpl_builder_destroy(struct api_runtime *runtime, void *object);
 struct api_slot *api_slot_at(struct api_runtime *runtime, uint32_t slot);
 
 cn_status api_table_init(struct api_runtime *runtime, uint64_t gen_floor);
@@ -123,6 +125,7 @@ void api_stmt_destroy(struct api_runtime *runtime, void *stmt);
 void api_result_destroy(struct api_runtime *runtime, void *result);
 void api_batch_destroy(struct api_runtime *runtime, void *batch);
 void api_reader_destroy(struct api_runtime *runtime, void *reader);
+void api_lob_destroy(struct api_runtime *runtime, void *lob);
 
 /* store_open's sizes: one maintenance claim per kind of background task, and the catalog cache of 01-memory.md. */
 enum : uint32_t { API_CLAIM_SLOTS = 4 };

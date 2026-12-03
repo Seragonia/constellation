@@ -314,6 +314,81 @@ CN_TEST(u_api_template_long_text)
     free(text);
 }
 
+/* A template of 3 MiB text added in pieces of sizes that cycle, then prepared and run; the refusals of the piece calls
+ * leave no template behind. */
+CN_TEST(u_api_template_pieces)
+{
+    static const uint64_t sizes[] = {1, 7, 4099, 65537, 70001};
+    static const char head[] = "RETURN '";
+    static const char tail[] = "' AS s";
+    const uint64_t total = 3u << 20;
+    const uint64_t body = total - (sizeof head - 1) - (sizeof tail - 1);
+    char path[MAX_PATH];
+    cn_db database, none = {0};
+    cn_conn conn;
+    cn_stmt stmt;
+    cn_stmt_builder builder, closed = {0};
+    cn_result result;
+    cn_batch batch;
+    cn_value value;
+    cn_lob lob;
+    uint64_t size = 0;
+    char *text = malloc(total);
+    CN_CHECK(text != nullptr);
+    memcpy(text, head, sizeof head - 1);
+    memset(text + sizeof head - 1, 'x', body);
+    memcpy(text + sizeof head - 1 + body, tail, sizeof tail - 1);
+    scratch_path(path, sizeof path, "template_pieces");
+    CN_CHECK(db_open_at(path, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+
+    CN_CHECK(cn_template_add_begin(database, "long", 4, CN_LANG_OPENCYPHER, &builder, nullptr) == CN_OK);
+    CN_CHECK(cn_template_add_append(builder, text, 0, nullptr) == CN_OK);
+    for (uint64_t at = 0, k = 0; at < total; k++) {
+        uint64_t n = total - at < sizes[k % 5] ? total - at : sizes[k % 5];
+        CN_CHECK(cn_template_add_append(builder, text + at, n, nullptr) == CN_OK);
+        at += n;
+    }
+    CN_CHECK(cn_template_add_end(builder, nullptr) == CN_OK);
+    CN_CHECK(cn_template_add_end(builder, nullptr) == CN_ERR_HANDLE_CLOSED);
+    CN_CHECK(cn_template_add_append(builder, "x", 1, nullptr) == CN_ERR_HANDLE_CLOSED);
+    CN_CHECK(prepare_template(conn, "long", &stmt) == CN_OK);
+    CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK);
+    CN_CHECK(cn_result_next(result, &batch, nullptr) == CN_OK);
+    CN_CHECK(cn_batch_value(batch, 0, 0, &value) == CN_OK && value.flags == CN_VALUE_LARGE);
+    CN_CHECK(cn_lob_open(batch, 0, 0, &lob, nullptr) == CN_OK);
+    CN_CHECK(cn_lob_size(lob, &size) == CN_OK && size == body);
+    CN_CHECK(cn_lob_close(lob) == CN_OK);
+    CN_CHECK(cn_batch_release(batch) == CN_OK);
+    CN_CHECK(cn_result_next(result, &batch, nullptr) == CN_EOF);
+    CN_CHECK(cn_result_close(result) == CN_OK);
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK);
+
+    CN_CHECK(cn_template_add_begin(database, nullptr, 3, CN_LANG_OPENCYPHER, &builder, nullptr) == CN_ERR_ARGUMENT);
+    CN_CHECK(cn_template_add_begin(database, "a", 1, CN_LANG_OPENCYPHER, nullptr, nullptr) == CN_ERR_ARGUMENT);
+    CN_CHECK(cn_template_add_begin(database, "long", 4, CN_LANG_OPENCYPHER, &builder, nullptr) == CN_ERR_ARGUMENT);
+    CN_CHECK(cn_template_add_begin(none, "x", 1, CN_LANG_OPENCYPHER, &builder, nullptr) == CN_ERR_HANDLE_CLOSED);
+    CN_CHECK(cn_template_add_append(closed, "x", 1, nullptr) == CN_ERR_HANDLE_CLOSED);
+    CN_CHECK(cn_template_add_end(closed, nullptr) == CN_ERR_HANDLE_CLOSED);
+
+    CN_CHECK(cn_template_add_begin(database, "bad", 3, CN_LANG_OPENCYPHER, &builder, nullptr) == CN_OK);
+    CN_CHECK(cn_template_add_append(builder, "RETURN", 6, nullptr) == CN_OK);
+    CN_CHECK(cn_template_add_append(builder, nullptr, 2, nullptr) == CN_ERR_ARGUMENT);
+    CN_CHECK(cn_template_add_end(builder, nullptr) != CN_OK);
+    CN_CHECK(prepare_template(conn, "bad", &stmt) == CN_ERR_ARGUMENT);
+
+    CN_CHECK(cn_template_add_begin(database, "write", 5, CN_LANG_OPENCYPHER, &builder, nullptr) == CN_OK);
+    CN_CHECK(cn_template_add_append(builder, "CREATE (:W)", 11, nullptr) == CN_OK);
+    CN_CHECK(cn_template_add_end(builder, nullptr) == CN_ERR_NOT_ALLOWED);
+    CN_CHECK(prepare_template(conn, "write", &stmt) == CN_ERR_ARGUMENT);
+
+    CN_CHECK(add_template(database, "bad", CN_LANG_OPENCYPHER, "RETURN 5 AS five", nullptr) == CN_OK);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path));
+    free(text);
+}
+
 /* Templates live until the database closes: a database closed with templates and a prepared statement from one
  * closes with no leak, and a reopen has none of them. */
 CN_TEST(u_api_template_lifetime)

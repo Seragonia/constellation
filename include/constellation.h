@@ -278,6 +278,11 @@ CN_API cn_status cn_events_read(cn_db, cn_event *out, uint32_t cap, uint32_t *n,
 /* Templates */
 CN_API cn_status cn_template_add(cn_db, const char *name, uint64_t name_len, uint32_t lang, const char *text,
                                  uint64_t len, cn_error *); /* read-only statements; a used name is CN_ERR_ARGUMENT */
+/* The same template in pieces: begin, append each piece in order, end. end frees the builder in every case. */
+CN_API cn_status cn_template_add_begin(cn_db, const char *name, uint64_t name_len, uint32_t lang, cn_stmt_builder *out,
+                                       cn_error *);
+CN_API cn_status cn_template_add_append(cn_stmt_builder, const char *text, uint64_t len, cn_error *);
+CN_API cn_status cn_template_add_end(cn_stmt_builder, cn_error *);
 
 /* Connections */
 #define CN_CONN_READ_ONLY      1u

@@ -260,3 +260,25 @@ CN_TEST(u_cli_output_text)
     cli_out_bytes(&out, "abcdef", 6);
     CN_CHECK(cli_out_flush(&out) == CN_ERR_IO && cli_test_sink_len == 0);
 }
+
+static bool cli_test_dot(const char *text, uint32_t kind, const char *word, const char *arg)
+{
+    char line[64];
+    struct cli_dot dot;
+    strcpy(line, text);
+    cli_dot_parse(line, &dot);
+    return dot.kind == kind && strcmp(dot.word, word) == 0 && strcmp(dot.arg, arg) == 0;
+}
+
+CN_TEST(u_cli_dot_parse)
+{
+    CN_CHECK(cli_test_dot("  .param a=int:1  ", CLI_DOT_PARAM, "param", "a=int:1"));
+    CN_CHECK(cli_test_dot(".run", CLI_DOT_RUN, "run", ""));
+    CN_CHECK(cli_test_dot(".read   my file.cy   ", CLI_DOT_READ, "read", "my file.cy"));
+    CN_CHECK(cli_test_dot(".quit   ", CLI_DOT_QUIT, "quit", ""));
+    CN_CHECK(cli_test_dot(".format   csv", CLI_DOT_FORMAT, "format", "csv"));
+    CN_CHECK(cli_test_dot(".RUN x", CLI_DOT_UNKNOWN, "RUN", "x"));
+    CN_CHECK(cli_test_dot("..x", CLI_DOT_UNKNOWN, ".x", ""));
+    CN_CHECK(cli_test_dot(".templates", CLI_DOT_TEMPLATES, "templates", ""));
+    CN_CHECK(cli_test_dot(".", CLI_DOT_UNKNOWN, "", ""));
+}
