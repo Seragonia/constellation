@@ -1,7 +1,7 @@
 /* Statement templates: read-only statements a host registers per open database and prepares by name. The name and
  * the text of a template live in one temp stream, kept as its saved bytes; the records sit in buckets of pages keyed by
  * the SipHash of the name, and a lookup compares the full name. */
-#include "api_stmt.h"
+#include "api_builder.h"
 
 enum : uint64_t { TMPL_BUCKETS = (uint64_t)API_TMPL_PAGES * API_TMPL_PAGE_BUCKETS };
 enum : uint32_t { TMPL_CHUNK = 1024 };
@@ -28,12 +28,6 @@ enum tmpl_op : uint8_t {
     TMPL_STORE_PIECES
 };
 
-/* A piece of a template's text added by cn_template_add_append: its bytes follow the header in the builder's chunk. */
-struct api_tmpl_piece {
-    struct api_tmpl_piece *next;
-    uint32_t len;
-};
-
 struct tmpl_job {
     enum tmpl_op op;
     struct api_engine *engine;
@@ -46,7 +40,8 @@ struct tmpl_job {
     cn_slice text;
     uint8_t *saved;
     struct tmp_stream *stream;
-    const struct api_tmpl_piece *pieces;
+    const struct api_pieces *name_pieces;
+    const struct api_pieces *pieces;
     uint64_t offset;
     uint8_t *dst;
     uint32_t n;
@@ -90,13 +85,19 @@ static cn_status tmpl_name_equal(const struct tmpl_job *job, const struct api_tm
     uint8_t scratch[TMP_SAVED_BYTES];
     tmpl_ctx(job, &ctx);
     CN_TRY(tmp_stream_load(&ctx, rec->saved, &stream));
+    struct api_pieces_cursor cursor = {0};
+    if (job->name_pieces != nullptr) api_pieces_cursor_init(&cursor, job->name_pieces);
     cn_status status = CN_OK;
     bool same = true;
     for (uint64_t at = 0; status == CN_OK && same && at < job->name_len;) {
-        uint8_t buf[TMPL_CHUNK];
+        uint8_t buf[TMPL_CHUNK], want[TMPL_CHUNK];
         uint32_t n = job->name_len - at < TMPL_CHUNK ? (uint32_t)(job->name_len - at) : TMPL_CHUNK;
         status = tmpl_read(&stream, at, buf, n);
-        if (status == CN_OK && memcmp(buf, job->name + at, n) != 0) same = false;
+        if (status == CN_OK && job->name_pieces != nullptr)
+            status = api_pieces_fill(&cursor, at, want, n);
+        else if (status == CN_OK)
+            memcpy(want, job->name + at, n);
+        if (status == CN_OK && memcmp(buf, want, n) != 0) same = false;
         at += n;
     }
     if (stream.status == CN_OK) tmp_stream_save(&stream, scratch);
@@ -155,16 +156,23 @@ static cn_status tmpl_close_all(struct tmpl_job *job)
     return result;
 }
 
-/* The name, then each piece, in one temp stream sealed and saved: the layout tmpl_store writes. */
+static cn_status tmpl_append_list(struct tmp_stream *stream, const struct api_pieces *list)
+{
+    cn_status status = CN_OK;
+    for (const struct api_piece *piece = list->first; status == CN_OK && piece != nullptr; piece = piece->next)
+        status = tmp_stream_append(stream, (cn_slice){.ptr = (const uint8_t *)(piece + 1), .len = piece->len});
+    return status;
+}
+
+/* The name, then the text, in one temp stream sealed and saved: the layout tmpl_store writes. */
 static cn_status tmpl_store_pieces(struct tmpl_job *job)
 {
     struct run_ctx ctx;
     struct tmp_stream stream;
     tmpl_ctx(job, &ctx);
     CN_TRY(tmp_stream_create(&ctx, TMP_REWINDABLE, &stream));
-    cn_status status = tmp_stream_append(&stream, (cn_slice){.ptr = job->name, .len = job->name_len});
-    for (const struct api_tmpl_piece *piece = job->pieces; status == CN_OK && piece != nullptr; piece = piece->next)
-        status = tmp_stream_append(&stream, (cn_slice){.ptr = (const uint8_t *)(piece + 1), .len = piece->len});
+    cn_status status = tmpl_append_list(&stream, job->name_pieces);
+    if (status == CN_OK) status = tmpl_append_list(&stream, job->pieces);
     if (status == CN_OK) status = tmp_stream_seal(&stream);
     if (status == CN_OK) {
         tmp_stream_save(&stream, job->saved);
@@ -346,105 +354,34 @@ static cn_status tmpl_add(struct api_runtime *runtime, struct api_engine *engine
     return status;
 }
 
-/* A template added in pieces. Its name and text stay in the builder's own chunk until the end, where the text is
- * checked as a statement like tmpl_add does and the name and text are written to a temp stream in one job. The chunk is
- * freed with the handle, so an open builder holds no temp space. */
-struct api_tmpl_builder {
-    struct api_engine *engine;
-    mem_account account;
-    mem_chunk chunk;
-    struct api_tmpl_piece *first, *last;
-    uint8_t *name;
-    uint8_t saved[TMP_SAVED_BYTES];
-    uint64_t name_len;
-    uint64_t hash;
-    uint64_t text_len;
-    uint32_t db_slot;
-    uint32_t lang;
-    bool failed;
-};
-
-/* The text of the pieces as the statement reads it: cur keeps the piece the last read ended in. */
-struct tmpl_cursor {
-    const struct api_tmpl_piece *first, *piece;
-    uint64_t start;
-};
-
-static cn_status tmpl_piece_fill(void *ctx, uint64_t offset, uint8_t *dst, uint32_t n)
+/* The hash of a name held in pieces: the same SipHash as tmpl_hash of the whole name. */
+static uint64_t tmpl_hash_pieces(const struct api_pieces *name)
 {
-    struct tmpl_cursor *cur = ctx;
-    if (offset < cur->start) {
-        cur->piece = cur->first;
-        cur->start = 0;
-    }
-    while (n > 0) {
-        while (cur->piece != nullptr && offset >= cur->start + cur->piece->len) {
-            cur->start += cur->piece->len;
-            cur->piece = cur->piece->next;
-        }
-        if (cur->piece == nullptr) return CN_ERR_INTERNAL;
-        uint64_t take = cur->start + cur->piece->len - offset;
-        if (take > n) take = n;
-        memcpy(dst, (const uint8_t *)(cur->piece + 1) + (offset - cur->start), (size_t)take);
-        dst += take;
-        offset += take;
-        n -= (uint32_t)take;
-    }
-    return CN_OK;
+    base_siphash state;
+    base_siphash_init(&state, tmpl_key, 1, 3, false);
+    for (const struct api_piece *piece = name->first; piece != nullptr; piece = piece->next)
+        base_siphash_update(&state, (const uint8_t *)(piece + 1), piece->len);
+    return base_siphash_final(&state, nullptr);
 }
 
-static cn_status tmpl_chunk_alloc(mem_runtime *mem, mem_account account, mem_chunk *chunk, uint32_t size, void **out)
+static cn_status tmpl_find_pieces(struct api_engine *engine, const struct api_pieces *name, struct api_tmpl **found,
+                                  struct base_error *error)
 {
-    cn_status status = mem_chunk_alloc(chunk, size, 8, out);
-    while (status == CN_ERR_NO_GRANT && mem_grant_grow(mem, account, 1)) status = mem_chunk_alloc(chunk, size, 8, out);
+    uint64_t hash = tmpl_hash_pieces(name);
+    struct tmpl_job job = {.op = TMPL_FIND,
+                           .engine = engine,
+                           .error = error,
+                           .name_pieces = name,
+                           .name_len = name->len,
+                           .hash = hash,
+                           .head = tmpl_head(engine, hash)};
+    cn_status status = tmpl_run(&job);
+    *found = job.found;
     return status;
 }
 
-static cn_status tmpl_builder_new(struct api_runtime *runtime, struct api_engine *engine, uint32_t db_slot,
-                                  uint32_t lang, const char *name, uint64_t name_len, struct api_tmpl_builder **out,
-                                  struct base_error *error)
-{
-    *out = nullptr;
-    if (name_len > MEM_CHUNK_ALLOC_MAX)
-        return base_error_set(error, CN_ERR_MEMORY_LIMIT, 0,
-                              "the template name is larger than the memory limit allows");
-    mem_account account = 0;
-    mem_chunk chunk = {0};
-    void *object = nullptr, *name_mem = nullptr;
-    cn_status status = buf_account_open(runtime->pool, 1, 2, &account);
-    if (status == CN_OK) status = mem_chunk_init(runtime->mem, account, &chunk);
-    if (status == CN_OK)
-        status = tmpl_chunk_alloc(runtime->mem, account, &chunk, sizeof(struct api_tmpl_builder), &object);
-    if (status == CN_OK)
-        status = tmpl_chunk_alloc(runtime->mem, account, &chunk, (uint32_t)(name_len == 0 ? 1 : name_len), &name_mem);
-    if (status == CN_OK) {
-        struct api_tmpl_builder *b = object;
-        if (name_len != 0) memcpy(name_mem, name, name_len);
-        *b = (struct api_tmpl_builder){.engine = engine,
-                                       .account = account,
-                                       .chunk = chunk,
-                                       .name = name_mem,
-                                       .name_len = name_len,
-                                       .hash = tmpl_hash((const uint8_t *)name, name_len),
-                                       .db_slot = db_slot,
-                                       .lang = lang};
-        *out = b;
-        return CN_OK;
-    }
-    mem_chunk_deinit(&chunk);
-    mem_account_close(runtime->mem, account);
-    return base_error_set(error, status, 0, "no memory for the template");
-}
-
-void api_tmpl_builder_destroy(struct api_runtime *runtime, void *object)
-{
-    struct api_tmpl_builder *b = object;
-    mem_account account = b->account;
-    mem_chunk chunk = b->chunk;
-    mem_chunk_deinit(&chunk);
-    mem_account_close(runtime->mem, account);
-}
-
+/* A template added in pieces: its name and text are appended to a builder's lists. The end checks the text as tmpl_add
+ * does and stores the name and text in one temp stream, under the add lock. */
 static cn_status tmpl_builder_begin(struct api_runtime *runtime, struct api_engine *engine, uint32_t db_slot,
                                     uint32_t lang, const char *name, uint64_t name_len, cn_stmt_builder *out,
                                     struct base_error *error)
@@ -454,81 +391,60 @@ static cn_status tmpl_builder_begin(struct api_runtime *runtime, struct api_engi
     if (status == CN_OK && existing != nullptr)
         return base_error_set(error, CN_ERR_ARGUMENT, 0, "a template of this name is registered");
     if (status != CN_OK) return status;
-    struct api_tmpl_builder *b = nullptr;
-    status = tmpl_builder_new(runtime, engine, db_slot, lang, name, name_len, &b, error);
+    struct api_builder *b = nullptr;
+    status = api_builder_new(runtime, engine, API_BUILDER_TEMPLATE, &b, error);
     if (status != CN_OK) return status;
-    status = api_handle_new(runtime, CN_KIND_STMT_BUILDER, b, db_slot, &out->v);
+    b->lang = lang;
+    b->parent = db_slot;
+    status = api_builder_append(b, &b->name, (const uint8_t *)name, name_len, error);
+    if (status == CN_OK) status = api_handle_new(runtime, CN_KIND_STMT_BUILDER, b, db_slot, &out->v);
     if (status != CN_OK) {
-        api_tmpl_builder_destroy(runtime, b);
-        return base_error_set(error, status, 0, "the handle table is full");
-    }
-    return CN_OK;
-}
-
-/* Each piece is cut into pieces of API_TEXT_PIECE bytes, so every allocation fits a chunk. */
-static cn_status tmpl_builder_append(struct api_tmpl_builder *b, const char *text, uint64_t len,
-                                     struct base_error *error)
-{
-    for (uint64_t at = 0; at < len;) {
-        uint32_t n = len - at < API_TEXT_PIECE ? (uint32_t)(len - at) : API_TEXT_PIECE;
-        void *object = nullptr;
-        cn_status status = tmpl_chunk_alloc(b->engine->mem, b->account, &b->chunk,
-                                            (uint32_t)sizeof(struct api_tmpl_piece) + n, &object);
-        if (status != CN_OK) {
-            b->failed = true;
-            return base_error_set(error, status, 0, "no memory for the template text");
-        }
-        struct api_tmpl_piece *piece = object;
-        *piece = (struct api_tmpl_piece){.len = n};
-        memcpy(piece + 1, text + at, n);
-        if (b->last == nullptr)
-            b->first = piece;
-        else
-            b->last->next = piece;
-        b->last = piece;
-        b->text_len += n;
-        at += n;
+        api_builder_destroy(runtime, b);
+        return base_error_set(error, status, 0, "the template builder could not be opened");
     }
     return CN_OK;
 }
 
 /* Under the add lock, as tmpl_add: the name is new, the text parses and is read-only, and the record is inserted. */
-static cn_status tmpl_builder_end(struct api_runtime *runtime, struct api_tmpl_builder *b, struct base_error *error)
+static cn_status tmpl_builder_end(struct api_runtime *runtime, struct api_builder *b, struct base_error *error)
 {
     struct api_engine *engine = b->engine;
     struct api_templates *table = &engine->templates;
+    uint64_t hash = tmpl_hash_pieces(&b->name);
     os_mutex_lock(&table->add);
     struct api_tmpl *existing = nullptr;
     cn_status status = CN_OK;
     if (b->failed)
         status = base_error_set(error, CN_ERR_MISUSE, 0, "an earlier append of this template failed");
     else
-        status = tmpl_find(engine, b->name, b->name_len, &existing, error);
+        status = tmpl_find_pieces(engine, &b->name, &existing, error);
     if (status == CN_OK && existing != nullptr)
         status = base_error_set(error, CN_ERR_ARGUMENT, 0, "a template of this name is registered");
     if (status == CN_OK) {
-        struct tmpl_cursor cursor = {.first = b->first, .piece = b->first};
-        struct api_conn check = {.db_slot = b->db_slot};
+        struct api_pieces_cursor cursor;
+        api_pieces_cursor_init(&cursor, &b->text);
+        struct api_conn check = {.db_slot = b->parent};
         struct api_stmt *stmt = nullptr;
-        status = api_stmt_compile(runtime, &check, 0, b->lang, 0, b->text_len, tmpl_piece_fill, &cursor, &stmt, error);
+        status = api_stmt_compile(runtime, &check, 0, b->lang, 0, b->text.len, api_pieces_fill, &cursor, &stmt, error);
         if (status == CN_OK && !stmt->read_only)
             status = base_error_set(error, CN_ERR_NOT_ALLOWED, 0, "a template must be read-only");
         if (stmt != nullptr) api_stmt_destroy(runtime, stmt);
     }
+    uint8_t saved[TMP_SAVED_BYTES];
     bool stored = false;
     if (status == CN_OK) {
         struct tmpl_job store = {.op = TMPL_STORE_PIECES,
                                  .engine = engine,
                                  .error = error,
-                                 .name = b->name,
-                                 .name_len = b->name_len,
-                                 .pieces = b->first,
-                                 .saved = b->saved};
+                                 .name_pieces = &b->name,
+                                 .name_len = b->name.len,
+                                 .pieces = &b->text,
+                                 .saved = saved};
         status = tmpl_run(&store);
         stored = status == CN_OK;
     }
-    if (status == CN_OK) status = tmpl_insert(engine, b->saved, b->hash, b->name_len, b->text_len, b->lang, error);
-    if (status != CN_OK && stored) tmpl_discard(engine, b->saved);
+    if (status == CN_OK) status = tmpl_insert(engine, saved, hash, b->name.len, b->text.len, b->lang, error);
+    if (status != CN_OK && stored) tmpl_discard(engine, saved);
     os_mutex_unlock(&table->add);
     return status;
 }
@@ -582,7 +498,13 @@ cn_status cn_template_add_append(cn_stmt_builder handle, const char *text, uint6
     if (status != CN_OK) {
         base_error_set(&error, status, 0, "the template builder is closed");
     } else {
-        status = tmpl_builder_append(object, text, len, &error);
+        struct api_builder *b = object;
+        if (b->kind != API_BUILDER_TEMPLATE)
+            base_error_set(&error, CN_ERR_MISUSE, 0, "this builder adds a statement: use cn_prepare_append");
+        else if (b->failed)
+            base_error_set(&error, CN_ERR_MISUSE, 0, "an earlier append of this template failed");
+        else
+            status = api_builder_append(b, &b->text, (const uint8_t *)text, len, &error);
         api_release(runtime, api_slot_of(handle.v));
     }
     api_leave();
@@ -606,7 +528,14 @@ cn_status cn_template_add_end(cn_stmt_builder handle, cn_error *err)
         api_leave();
         return api_error_out(err, &error);
     }
-    status = tmpl_builder_end(runtime, object, &error);
+    struct api_builder *b = object;
+    if (b->kind != API_BUILDER_TEMPLATE) {
+        base_error_set(&error, CN_ERR_MISUSE, 0, "this builder adds a statement: end it with cn_prepare_end");
+        api_release(runtime, api_slot_of(handle.v));
+        api_leave();
+        return api_error_out(err, &error);
+    }
+    status = tmpl_builder_end(runtime, b, &error);
     if (status != CN_OK && error.code != status) base_error_set(&error, status, 0, "the template could not be added");
     api_release(runtime, api_slot_of(handle.v));
     api_leave();

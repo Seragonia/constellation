@@ -72,6 +72,8 @@ struct api_runtime {
     uint32_t scope;
     uint32_t db_count;
     uint64_t limit;
+    mem_account cli_account; /* the CLI's account, 0 unless the CLI enabled it (api_cli.h) */
+    uint32_t cli_extra;      /* slabs the CLI's account grew beyond its initial grant */
     os_mutex lock; /* the free list and the object pools */
     struct api_slot *pages[API_PAGES_MAX];
     uint32_t page_count;
@@ -105,8 +107,10 @@ static inline uint32_t api_slot_of(uint64_t handle)
                                        uint64_t *out);
 /* Idempotent close: the first call sets closing, runs on_close and drops the owner's reference. */
 cn_status api_handle_close(uint64_t handle, uint8_t kind, void (*on_close)(struct api_runtime *runtime, void *object));
-/* api_template.c: a template builder, freed with its handle; a builder still open drops its temp stream. */
-void api_tmpl_builder_destroy(struct api_runtime *runtime, void *object);
+/* api_builder.c: a statement or template builder, freed with its handle. */
+void api_builder_destroy(struct api_runtime *runtime, void *object);
+/* The runtime calls may use, null when none is open. */
+struct api_runtime *api_runtime_live(void);
 struct api_slot *api_slot_at(struct api_runtime *runtime, uint32_t slot);
 
 cn_status api_table_init(struct api_runtime *runtime, uint64_t gen_floor);

@@ -326,6 +326,9 @@ CN_API cn_status cn_prepare(cn_conn, uint32_t lang, const char *text, uint64_t l
 CN_API cn_status cn_prepare_begin(cn_conn, uint32_t lang, uint32_t flags, cn_stmt_builder *out, cn_error *);
 CN_API cn_status cn_prepare_append(cn_stmt_builder, const char *text, uint64_t len, cn_error *);
 CN_API cn_status cn_prepare_end(cn_stmt_builder, cn_stmt *out, cn_error *); /* frees the builder in every case */
+/* Frees a builder that is not ended, for a template or a statement; idempotent. A builder holds its connection or
+ * database until it is ended or aborted, so the file stays open until then. */
+CN_API cn_status cn_stmt_builder_abort(cn_stmt_builder);
 CN_API cn_status cn_template_prepare(cn_conn, const char *name, uint64_t name_len, cn_stmt *out, cn_error *);
 CN_API cn_status cn_stmt_param_count(cn_stmt, uint32_t *n);
 CN_API cn_status cn_stmt_param_name(cn_stmt, uint32_t index, uint64_t offset, char *buf, uint32_t cap, uint32_t *n,

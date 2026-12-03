@@ -1,9 +1,11 @@
 #include "api_internal.h"
+#include "api_cli.h"
 #include "store.h"
 
 /* One runtime per process. g_open_lock serializes opens and the runtime's end; g_live is the runtime calls may use;
  * g_calls counts calls inside it, so its end waits for them. */
 static struct api_runtime g_runtime;
+static bool g_cli_mode; /* set by api_runtime_cli_enable; the runtime then has the CLI's account */
 static _Atomic(struct api_runtime *) g_live;
 static _Atomic uint32_t g_calls;
 static _Atomic uint32_t g_open_lock;
@@ -35,6 +37,16 @@ static cn_status api_entry_check(void)
     return CN_OK;
 }
 
+void api_runtime_cli_enable(void)
+{
+    g_cli_mode = true;
+}
+
+struct api_runtime *api_runtime_live(void)
+{
+    return atomic_load_explicit(&g_live, memory_order_seq_cst);
+}
+
 cn_status api_enter(struct api_runtime **out)
 {
     *out = nullptr;
@@ -57,9 +69,11 @@ static void api_runtime_end(struct api_runtime *runtime)
     mem_pool_deinit(&runtime->dbs);
     api_table_deinit(runtime);
     api_gen_floor = runtime->gen_max;
+    if (runtime->cli_account != 0) mem_account_close(runtime->mem, runtime->cli_account);
     mem_runtime_deinit(runtime->mem);
     os_mutex_deinit(&runtime->lock);
     memset(runtime, 0, sizeof *runtime);
+    g_cli_mode = false;
 }
 
 void api_leave(void)
@@ -204,12 +218,22 @@ static cn_status api_runtime_start(const cn_open_options *options, struct base_e
     cn_status status = os_runtime_claim();
     if (status != CN_OK) return base_error_set(error, status, 0, "another copy of the engine runs in this process");
     const struct mem_terms terms = {.fixed_bytes = api_fixed_bytes,
+                                    .cli_slabs = g_cli_mode ? API_CLI_SLABS : 0,
                                     .db_slabs = API_DB_ACCOUNT_SLABS,
                                     .commit_all = (options->flags & CN_OPEN_COMMIT_ARENA) != 0};
     status =
         mem_runtime_init(options->memory_limit, options->threads, options->limit_scope, &terms, &runtime->mem, error);
     if (status != CN_OK) {
         return status;
+    }
+    if (g_cli_mode) {
+        status = mem_account_open(runtime->mem, API_CLI_SLABS, API_CLI_SLABS, &runtime->cli_account);
+        if (status != CN_OK) {
+            mem_runtime_deinit(runtime->mem);
+            memset(runtime, 0, sizeof *runtime);
+            return base_error_set(error, status == CN_ERR_NO_GRANT ? CN_ERR_MEMORY_LIMIT : status, 0,
+                                  "the CLI's memory account could not open");
+        }
     }
     os_mutex_init(&runtime->lock, OS_RANK_TXN_TABLES);
     status = sch_runtime_start(runtime->mem, options->threads, &runtime->sch);
