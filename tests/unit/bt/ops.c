@@ -222,8 +222,76 @@ static void height_body(void *arg, uint32_t, int *failed)
         CN_CHECK(shape_of(test, &tree, &shape) && shape.ordered && shape.entries == n);
         CN_CHECK(shape.min_children >= 3 && shape.root_children >= 2);
         CN_CHECK(tree.ref.height <= 2 + log((double)shape.leaves / 2) / log(3.0) + 1e-9);
+        // A delta trim: nine keys in ten go, each followed by the merges on its path.
+        for (uint32_t id = 0; id < n; id++) {
+            if (id % 10 == 0) continue;
+            cn_slice key = bt_test_key(kbuf, id, 504, 0);
+            CN_CHECK(bt_test_del(test, &tree, key) == CN_OK);
+            struct sm_edit *edit = &test->s.edit;
+            CN_CHECK(bt_test_begin(test, edit, &tree, 1) == CN_OK);
+            CN_CHECK(bt_test_end(test, edit, bt_rebalance(bt_test_pool(test), test->s.sm, edit, &tree, key)) == CN_OK);
+            if (id % 500 == 0) bt_test_publish(test);
+        }
+        CN_CHECK(shape_of(test, &tree, &shape) && shape.ordered && shape.entries == n / 10);
+        CN_CHECK(shape.min_children >= 3 && (tree.ref.height == 1 || shape.root_children >= 2));
+        CN_CHECK(shape.leaves <= shape.entries / 2 + 1 && atomic_load(&tree.n_pages) == shape.pages);
+        CN_CHECK(tree.ref.height <= 2 + log((double)shape.leaves / 2) / log(3.0) + 1e-9);
         CN_CHECK(bt_test_release(test) == CN_OK);
     }
+}
+
+static uint32_t path_of(struct bt_test *test, const bt_tree *tree, cn_slice key, fmt_pref *path);
+static bool value_is(struct bt_test *test, const bt_tree *tree, cn_slice key, cn_slice want);
+
+static fmt_pref leaf_holding(struct bt_test *test, const bt_tree *tree, cn_slice key)
+{
+    fmt_pref path[FMT_TREE_HEIGHT_MAX];
+    uint32_t n = path_of(test, tree, key, path);
+    return n == 0 ? (fmt_pref){0} : path[n - 1];
+}
+
+/* Two leaves merge only when their bytes fit in one page: a one-key left leaf beside a full right one that loses a key
+ * at a time, each step 22 bytes, below the 34 bytes of slot header that a careless fit test would count as room. */
+static void merge_edge_body(void *arg, uint32_t, int *failed)
+{
+    struct bt_test *test = arg;
+    uint8_t kbuf[KEY_BYTES], vbuf[16];
+    const struct fmt_tree_ref empty = {.leaf_kind = FMT_PAGE_LEAF_SLOTTED};
+    struct shape shape = {0};
+    bt_tree probe, tree;
+    bt_tree_init(&probe, &empty, TREE_ID + 5, 0);
+    uint32_t n = 0;
+    for (; shape.leaves < 3; n++) {
+        CN_CHECK(bt_test_put(test, &probe, bt_test_key(kbuf, n, 0, 0), bt_test_val(vbuf, n, 0, 8), BT_PUT_UPSERT) ==
+                 CN_OK);
+        CN_CHECK(shape_of(test, &probe, &shape));
+    }
+    // The key that made the third leaf did not fit the second one: without it, that leaf is full.
+    bt_tree_init(&tree, &empty, TREE_ID + 6, 0);
+    for (uint32_t id = 0; id + 1 < n; id++)
+        CN_CHECK(bt_test_put(test, &tree, bt_test_key(kbuf, id, 0, 0), bt_test_val(vbuf, id, 0, 8), BT_PUT_UPSERT) ==
+                 CN_OK);
+    CN_CHECK(shape_of(test, &tree, &shape) && shape.leaves == 2);
+    fmt_pref left = leaf_holding(test, &tree, bt_test_key(kbuf, 0, 0, 0));
+    uint32_t first_right = 1;
+    for (; bt_test_pref_eq(leaf_holding(test, &tree, bt_test_key(kbuf, first_right, 0, 0)), left); first_right++)
+        CN_CHECK(bt_test_del(test, &tree, bt_test_key(kbuf, first_right, 0, 0)) == CN_OK);
+    uint32_t last = n - 2;
+    for (;;) {
+        struct sm_edit *edit = &test->s.edit;
+        CN_CHECK(bt_test_begin(test, edit, &tree, 1) == CN_OK);
+        CN_CHECK(bt_test_end(test, edit,
+                             bt_rebalance(bt_test_pool(test), test->s.sm, edit, &tree, bt_test_key(kbuf, 0, 0, 0))) ==
+                 CN_OK);
+        CN_CHECK(shape_of(test, &tree, &shape) && shape.ordered && shape.entries == 2 + last - first_right);
+        if (shape.leaves == 1 || last == first_right) break;
+        CN_CHECK(bt_test_del(test, &tree, bt_test_key(kbuf, last--, 0, 0)) == CN_OK);
+    }
+    CN_CHECK(shape.leaves == 1 && last > first_right + 100);
+    CN_CHECK(value_is(test, &tree, bt_test_key(kbuf, 0, 0, 0), bt_test_val(vbuf, 0, 0, 8)));
+    for (uint32_t id = first_right; id <= last; id++)
+        CN_CHECK(value_is(test, &tree, bt_test_key(kbuf, id, 0, 0), bt_test_val(vbuf, id, 0, 8)));
+    CN_CHECK(bt_test_release(test) == CN_OK);
 }
 
 CN_TEST(u_bt_height_adversarial)
@@ -231,6 +299,7 @@ CN_TEST(u_bt_height_adversarial)
     struct bt_test *test = &ops_test;
     CN_CHECK(bt_test_start(test, 1, 0) == CN_OK);
     CN_CHECK(buf_test_run(&test->s.base, 1, height_body, test));
+    CN_CHECK(buf_test_run(&test->s.base, 1, merge_edge_body, test));
     bt_test_stop(test);
 }
 
@@ -684,11 +753,67 @@ static void reuse_body(void *arg, uint32_t, int *failed)
     bt_cursor_close(&cur);
 }
 
+/* A packed leaf is never changed in place, so its cursor sees the release only through the counter it saved. */
+static void packed_reuse_body(void *arg, uint32_t, int *failed)
+{
+    struct bt_test *test = arg;
+    static struct bt_builder bld;
+    static struct fmt_block block;
+    static struct bt_free_plan plan;
+    static bt_cursor cur;
+    uint8_t kbuf[KEY_BYTES], vbuf[16], zero[16] = {0};
+    uint64_t owner = bt_test_owner(test);
+    CN_CHECK(bt_build_begin(&bld, &test->ctx, &test->meta, test->s.sm, owner, FMT_KS_LABEL, FMT_PAGE_LEAF_PACKED, 2, 2,
+                            TREE_ID + 2, false) == CN_OK);
+    memset(&block, 0, sizeof block);
+    block.n_rows = 100;
+    block.keyspace = FMT_KS_LABEL;
+    block.arity = 2;
+    block.key_cols = 2;
+    for (uint32_t row = 0; row < 100; row++) block.columns[1][row] = row;
+    CN_CHECK(bt_build_add_block(&bld, &block, nullptr) == CN_OK);
+    bt_tree tree, other;
+    CN_CHECK(bt_build_end(&bld, &tree) == CN_OK && tree.ref.height == 1);
+    CN_CHECK(bt_test_publish_owner(test, owner) == CN_OK);
+    fmt_pref leaf = tree.ref.root;
+    CN_CHECK(bt_seek(&cur, bt_test_pool(test), test->s.sm, &tree, (cn_slice){zero, 16}, BT_GE) == CN_OK);
+    CN_CHECK(bt_cursor_leaf(&cur) == leaf.page_id);
+    // The tree goes and its leaf's id comes back in another tree with a newer generation.
+    struct sm_edit *edit = &test->s.edit;
+    for (bool done = false; !done;) {
+        CN_CHECK(bt_free_tree_plan(&test->ctx, &tree, test->s.sm, 64, &plan) == CN_OK);
+        CN_CHECK(bt_test_begin(test, edit, &tree, 2) == CN_OK);
+        CN_CHECK(bt_test_end(test, edit,
+                             bt_free_tree_step(bt_test_pool(test), test->s.sm, &test->meta, edit, &tree, &plan,
+                                               &done)) == CN_OK);
+        bt_free_plan_drop(&plan);
+    }
+    for (uint32_t i = 0; i < 3; i++) bt_test_publish(test);
+    CN_CHECK(bt_test_release(test) == CN_OK);
+    const struct fmt_tree_ref empty = {.leaf_kind = FMT_PAGE_LEAF_SLOTTED};
+    bt_tree_init(&other, &empty, TREE_ID + 3, 0);
+    bool reused = false;
+    for (uint64_t id = 0; id < 3000 && !reused; id++) {
+        CN_CHECK(bt_test_put(test, &other, bt_test_key(kbuf, id, 0, 0), bt_test_val(vbuf, id, 1, 16), BT_PUT_UPSERT) ==
+                 CN_OK);
+        buf_frame *frame = nullptr;
+        fmt_pref now = {leaf.page_id, buf_epoch(bt_test_pool(test), test->s.file.slot)};
+        reused = buf_try_fix_resident(bt_test_pool(test), test->s.file.slot, now, BUF_SHARED, &frame);
+        if (reused) buf_unfix(bt_test_pool(test), frame, BUF_SHARED);
+    }
+    CN_CHECK(reused);
+    uint64_t records = sm_corruption_mark(test->s.sm);
+    CN_CHECK(bt_block(&cur, &block) == CN_EOF && sm_corruption_mark(test->s.sm) == records);
+    CN_CHECK(bt_next(&cur) == CN_EOF && sm_corruption_mark(test->s.sm) == records && bt_cursor_leaf(&cur) == 0);
+    bt_cursor_close(&cur);
+}
+
 CN_TEST(u_bt_cursor_release_reuse)
 {
     struct bt_test *test = &ops_test;
     CN_CHECK(bt_test_start(test, 1, 0) == CN_OK);
     CN_CHECK(buf_test_run(&test->s.base, 1, reuse_body, test));
+    CN_CHECK(buf_test_run(&test->s.base, 1, packed_reuse_body, test));
     bt_test_stop(test);
 }
 

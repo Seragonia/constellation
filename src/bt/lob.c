@@ -52,7 +52,7 @@ static cn_status page_take(struct lob_writer *writer, bool index, uint64_t *page
         uint64_t first = 0;
         if (writer->target.meta != nullptr) {
             memset(slab_edit(writer), 0, sizeof(struct sm_edit));
-            CN_TRY(bt_meta_stage_run(writer->target.meta, writer->target.sm, slab_edit(writer), writer->target.owner,
+            CN_TRY(bt_meta_stage_run(writer->target.meta, writer->target.sm, slab_edit(writer), writer->target.owner, 0,
                                      RUN_PAGES, &writer->wait, &first));
             writer->run_pages[row] = RUN_PAGES;
         } else {
@@ -168,7 +168,7 @@ cn_status lob_write_end(struct lob_writer *writer, lob_loc *out)
     }
     if (writer->target.meta != nullptr && writer->run_used[0] < writer->run_pages[0]) {
         memset(slab_edit(writer), 0, sizeof(struct sm_edit));
-        CN_TRY(bt_meta_stage_trim(writer->target.meta, writer->target.sm, slab_edit(writer), writer->target.owner,
+        CN_TRY(bt_meta_stage_trim(writer->target.meta, writer->target.sm, slab_edit(writer), writer->target.owner, 0,
                                   writer->run_first[0], writer->run_used[0], &writer->wait));
         writer->run_pages[0] = writer->run_used[0];
     }
@@ -204,11 +204,18 @@ struct walk {
     uint8_t file;
     uint32_t lease;
     bool exact; /* a live value: every index page holds exactly the entries its range needs */
+    bool lost;  /* a temp drop: a page whose write failed is read from the frame buf kept */
 };
 
 static cn_status walk_fix(const struct walk *walk, fmt_pref pref, uint8_t type, buf_frame **out)
 {
     cn_status status = buf_fix_leased(walk->pool, walk->file, walk->lease, pref, type, 0, BUF_SHARED, out);
+    // Else one lost index page would keep every extent below it until the temp file closes.
+    if (status != CN_OK && status != CN_ERR_HANDLE_CLOSED && walk->lost &&
+        buf_fix_lost(walk->pool, walk->file, pref.page_id, out)) {
+        buf_latch(walk->pool, *out, BUF_SHARED);
+        return CN_OK;
+    }
     if (status == CN_ERR_CORRUPT_PAGE && walk->sm != nullptr) sm_corruption_seen(walk->sm, pref.page_id);
     return status;
 }
@@ -245,6 +252,11 @@ static cn_status lob_path(const struct walk *walk, const struct fmt_lob *lob, ui
     return CN_OK;
 }
 
+lob_loc lob_loc_of(buf_pool *pool, const struct sm *map, const struct fmt_lob *lob)
+{
+    return (lob_loc){.lob = *lob, .file = map->slot, .lease = buf_file_lease(pool, map->slot)};
+}
+
 cn_status lob_read(buf_pool *pool, struct sm *map, const lob_loc *loc, uint64_t off, uint8_t *dst, uint32_t cap,
                    uint32_t *n)
 {
@@ -252,7 +264,8 @@ cn_status lob_read(buf_pool *pool, struct sm *map, const lob_loc *loc, uint64_t 
     const struct fmt_lob *lob = &loc->lob;
     if (off > lob->len || lob->depth >= FMT_LOB_DEPTH_MAX) return CN_ERR_ARGUMENT;
     if (off == lob->len) return CN_EOF;
-    struct walk walk = {pool, map != nullptr && map->slot == loc->file ? map : nullptr, loc->file, loc->lease, true};
+    struct walk walk = {pool, map != nullptr && map->slot == loc->file ? map : nullptr, loc->file, loc->lease, true,
+                        false};
     fmt_pref path[FMT_LOB_DEPTH_MAX + 1];
     uint64_t n_data = data_pages(lob->len);
     while (*n < cap && off < lob->len) {
@@ -281,7 +294,7 @@ cn_status lob_release_plan(buf_pool *pool, struct sm *map, const struct fmt_lob 
 {
     memset(out, 0, sizeof *out);
     if (lob->depth >= FMT_LOB_DEPTH_MAX || lob->len == 0) return CN_ERR_CORRUPT_PAGE;
-    struct walk walk = {pool, map, map->slot, buf_file_lease(pool, map->slot), false};
+    struct walk walk = {pool, map, map->slot, buf_file_lease(pool, map->slot), false, false};
     fmt_pref path[FMT_LOB_DEPTH_MAX + 1];
     uint64_t kid = data_pages(lob->len) - 1;
     CN_TRY(lob_path(&walk, lob, kid, path));
@@ -346,7 +359,7 @@ static void drop_end(struct drop *drop)
 void lob_drop_temp(const struct run_ctx *ctx, const lob_loc *loc)
 {
     struct drop drop = {(struct run_ctx *)ctx, {0}, {false}};
-    struct walk walk = {ctx->pool, nullptr, loc->file, loc->lease, true};
+    struct walk walk = {ctx->pool, nullptr, loc->file, loc->lease, true, true};
     const struct fmt_lob *lob = &loc->lob;
     uint64_t n_data = data_pages(lob->len);
     fmt_pref path[FMT_LOB_DEPTH_MAX + 1];
@@ -380,7 +393,7 @@ void lob_write_abort(struct lob_writer *writer)
                 }
                 loc.lob =
                     (struct fmt_lob){.root = pref, .len = span_of(level + 1) * DATA_BYTES, .depth = (uint8_t)level};
-                struct walk walk = {pool_of(&writer->target), nullptr, loc.file, loc.lease, true};
+                struct walk walk = {pool_of(&writer->target), nullptr, loc.file, loc.lease, true, true};
                 fmt_pref path[FMT_LOB_DEPTH_MAX + 1];
                 uint64_t n_data = span_of(level + 1);
                 for (uint64_t k = 0; k < n_data; k++) {

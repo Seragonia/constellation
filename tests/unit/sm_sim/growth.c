@@ -232,7 +232,8 @@ CN_TEST(u_sm_free_hint)
 
 /* Writes one sealed map page of generation 1 at id: an SM_INDEX page of n entries, every one but the last naming
  * page 200 with hint 0, or, with n 0, an SM_LEAF whose last free pages are clear. */
-static cn_status max_page(struct sm_test *test, uint64_t id, uint32_t n, uint64_t last_child, uint32_t free)
+static cn_status max_page(struct sm_test *test, uint64_t id, uint32_t n, uint64_t last_child, uint32_t free,
+                          uint32_t skew)
 {
     uint8_t *page = test->base.scratch;
     memset(page, 0, FMT_PAGE_SIZE);
@@ -251,7 +252,7 @@ static cn_status max_page(struct sm_test *test, uint64_t id, uint32_t n, uint64_
         encoded = fmt_sm_index_entry_encode(&ent, &out);
     }
     if (n == 0) {
-        const struct fmt_sm_leaf_hdr leaf = {.free_count = free, .first_free = FMT_SM_LEAF_PAGES - free};
+        const struct fmt_sm_leaf_hdr leaf = {.free_count = free, .first_free = FMT_SM_LEAF_PAGES - free + skew};
         encoded = encoded && fmt_sm_leaf_hdr_encode(&leaf, &out);
         memset(page + FMT_SM_LEAF_BITMAP_OFFSET, 0xff, (FMT_SM_LEAF_PAGES - free) / 8);
     }
@@ -265,16 +266,25 @@ static void size_max_body(void *arg, uint32_t, int *failed)
     struct sm_test *test = arg;
     // A map of height 4 over the largest file, all full but the last leaf, which is the last entry of every index.
     const uint32_t free = 200;
-    CN_CHECK(max_page(test, 201, FMT_SM_INDEX_ENTRIES, 202, free) == CN_OK);
-    CN_CHECK(max_page(test, 202, FMT_SM_INDEX_ENTRIES, 203, free) == CN_OK);
-    CN_CHECK(max_page(test, 203, FMT_SM_INDEX_ENTRIES, 204, free) == CN_OK);
-    CN_CHECK(max_page(test, 204, 0, 0, free) == CN_OK);
+    CN_CHECK(max_page(test, 201, FMT_SM_INDEX_ENTRIES, 202, free, 0) == CN_OK);
+    CN_CHECK(max_page(test, 202, FMT_SM_INDEX_ENTRIES, 203, free, 0) == CN_OK);
+    CN_CHECK(max_page(test, 203, FMT_SM_INDEX_ENTRIES, 204, free, 0) == CN_OK);
+    // First a last leaf whose first_free disagrees with its bits: corrupt, though its count is right.
+    CN_CHECK(max_page(test, 204, 0, 0, free, 1) == CN_OK);
     sm_close(test->sm);
     test->root =
         (struct fmt_root){.sm_root = {201, 1}, .sm_height = 4, .sm_free_pages = free, .file_pages = FMT_SM_PAGES_MAX};
     CN_CHECK(sm_open(test->base.runtime, test->base.pool, test->base.sch, &test->gate, test->file.slot, test->file.file,
                      &test->root, 0, &test->sm) == CN_OK);
     struct sm_edit *edit = &test->edit;
+    memset(edit, 0, sizeof *edit);
+    CN_CHECK(sm_reserve_pages(test->sm, edit, 100, SM_RELEASE) == CN_ERR_CORRUPT_PAGE);
+    CN_CHECK(sm_corruption_page(test->sm) == 204);
+    sm_close(test->sm);
+    (void)buf_test_evicts(test->base.pool, test->file.slot, 204);
+    CN_CHECK(max_page(test, 204, 0, 0, free, 0) == CN_OK);
+    CN_CHECK(sm_open(test->base.runtime, test->base.pool, test->base.sch, &test->gate, test->file.slot, test->file.file,
+                     &test->root, 0, &test->sm) == CN_OK);
     uint64_t resizes = os_sim_calls(OS_SIM_CALL_RESIZE);
     memset(edit, 0, sizeof *edit);
     CN_CHECK(sm_reserve_pages(test->sm, edit, 100, SM_RELEASE) == CN_OK);

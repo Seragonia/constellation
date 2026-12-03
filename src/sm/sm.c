@@ -36,8 +36,6 @@ struct sm_path {
     uint16_t entry[HEIGHT_MAX]; /* entry of page d that leads to depth d + 1 */
 };
 
-/* ---- page bytes ---- */
-
 static uint32_t rd_u32(const uint8_t *ptr)
 {
     return (uint32_t)ptr[0] | (uint32_t)ptr[1] << 8 | (uint32_t)ptr[2] << 16 | (uint32_t)ptr[3] << 24;
@@ -81,7 +79,6 @@ static uint32_t leaf_free(const uint8_t *leaf)
     return rd_u32(leaf + LEAF_COUNT_AT);
 }
 
-/* The lowest clear bit at or after from, or LEAF_PAGES. */
 static uint32_t leaf_next_clear(const uint8_t *leaf, uint32_t from)
 {
     for (uint32_t i = from; i < LEAF_PAGES;) {
@@ -187,8 +184,6 @@ static bool leaf_valid(const uint8_t *leaf, uint64_t leaf_index, uint64_t first_
     return true;
 }
 
-/* ---- state ---- */
-
 static uint64_t span_of(uint32_t height, uint32_t depth)
 {
     uint64_t span = 1;
@@ -263,7 +258,6 @@ static uint64_t maint_for(uint64_t file_pages)
     return want < GROWTH_MAX ? want : GROWTH_MAX;
 }
 
-/* Takes pages from the reservation: the edit's count, its slot and the global count. */
 static void reservation_use(struct sm *map, struct sm_edit *edit, uint32_t n)
 {
     CN_ASSERT(edit->reserved >= n);
@@ -380,14 +374,11 @@ uint64_t sm_free_pages(struct sm *map)
     return free_pages;
 }
 
-/* ---- pages ---- */
-
 static uint64_t epoch_of(const struct sm *map)
 {
     return buf_epoch(map->pool, map->slot);
 }
 
-/* One more pin of a pinned frame, with mode. */
 static buf_frame *sm_again(struct sm *map, buf_frame *pinned, enum buf_mode mode)
 {
     buf_frame *frame = nullptr;
@@ -671,8 +662,6 @@ static cn_status sm_current(struct sm *map, struct sm_edit *edit, uint64_t leaf_
     }
 }
 
-/* ---- next-fit search ---- */
-
 struct sm_search {
     uint32_t need;
     bool contiguous;
@@ -736,7 +725,6 @@ static cn_status search_page(struct sm *map, struct sm_search *search, fmt_pref 
     return status;
 }
 
-/* From the cursor to the end, then from the start to the cursor: each leaf at most once. */
 static cn_status sm_search(struct sm *map, struct sm_search *search)
 {
     search->found = UINT64_MAX;
@@ -757,8 +745,6 @@ static void sm_lower_stale(struct sm *map, const struct sm_search *search)
     for (uint32_t i = 0; i < search->n_stale; i++)
         (void)sm_current(map, nullptr, search->stale[i], MODE_LOWER, 0, 0, nullptr);
 }
-
-/* ---- growth ---- */
 
 static cn_status grow_refused(struct sm_edit *edit, cn_status status, const char *what, uint64_t bytes)
 {
@@ -970,8 +956,6 @@ static cn_status sm_grow(struct sm *map, struct sm_edit *edit, uint32_t need)
         CN_TRY(sm_make_room(map));
     }
 }
-
-/* ---- edits ---- */
 
 cn_status sm_reserve_pages(struct sm *map, struct sm_edit *edit, uint32_t n, enum sm_class cls)
 {

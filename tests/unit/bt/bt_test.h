@@ -1,5 +1,5 @@
-/* Helpers for the bt tests: the sm fixture with a meta tree, a temp space and a statement account, edits run whole,
- * releases done by bt_meta_release_step, and keys and values that are functions of an id. */
+/* Helpers for the fixture tests: the sm fixture with a meta tree, a temp space and a statement account, edits run
+ * whole, releases done by bt_meta_release_step, and keys and values that are functions of an id. */
 #ifndef CN_BT_TEST_H
 #define CN_BT_TEST_H
 
@@ -21,117 +21,123 @@ struct bt_test {
     uint64_t next_owner;
 };
 
-static inline buf_pool *bt_test_pool(struct bt_test *t)
+static inline buf_pool *bt_test_pool(struct bt_test *fixture)
 {
-    return t->s.base.pool;
+    return fixture->s.base.pool;
 }
 
 /* A new database at epoch 1 with an empty meta tree; temp_max_bytes 0 is the largest temp file. */
-static inline cn_status bt_test_start(struct bt_test *t, uint32_t n_workers, uint64_t temp_max_bytes)
+static inline cn_status bt_test_start(struct bt_test *fixture, uint32_t n_workers, uint64_t temp_max_bytes)
 {
-    CN_TRY(sm_test_start(&t->s, n_workers, 0));
-    t->meta = (struct bt_meta){0};
-    t->temp = nullptr;
-    t->temp_file = (struct buf_test_file){0};
-    t->next_owner = 1;
+    CN_TRY(sm_test_start(&fixture->s, n_workers, 0));
+    fixture->meta = (struct bt_meta){0};
+    fixture->temp = nullptr;
+    fixture->temp_file = (struct buf_test_file){0};
+    fixture->next_owner = 1;
     const struct fmt_tree_ref empty = {.leaf_kind = FMT_PAGE_LEAF_SLOTTED};
-    bt_meta_init(&t->meta, t->s.sm, &empty, 0);
-    CN_TRY(mem_account_open(t->s.base.runtime, BT_TEST_SLABS, BT_TEST_SLABS, &t->account));
-    char path[MAX_PATH];
+    bt_meta_init(&fixture->meta, fixture->s.sm, &empty, 0);
+    CN_TRY(mem_account_open(fixture->s.base.runtime, BT_TEST_SLABS, BT_TEST_SLABS, &fixture->account));
+    char path[MAX_PATH] = "C:\\fixture.tmp";
+#ifndef BUF_TEST_SIM
     GetCurrentDirectoryA(MAX_PATH, path);
     size_t len = strlen(path);
     snprintf(path + len, MAX_PATH - len, "\\bt_%lu.tmp", GetCurrentProcessId());
-    CN_TRY(os_file_open(path, OS_READ | OS_WRITE | OS_TEMP | OS_DIRECT, &t->temp_file.file, nullptr));
-    CN_TRY(tmp_space_open(t->s.base.runtime, t->account, t->s.base.sch, t->s.base.pool, t->temp_file.file,
-                          temp_max_bytes, &t->temp));
-    t->ctx = (struct run_ctx){.runtime = t->s.base.runtime,
-                              .account = t->account,
-                              .temp = t->temp,
-                              .pool = t->s.base.pool,
-                              .error = &t->error};
+#endif
+    CN_TRY(os_file_open(path, OS_READ | OS_WRITE | OS_TEMP | OS_DIRECT, &fixture->temp_file.file, nullptr));
+    CN_TRY(tmp_space_open(fixture->s.base.runtime, fixture->account, fixture->s.base.sch, fixture->s.base.pool,
+                          fixture->temp_file.file, temp_max_bytes, &fixture->temp));
+    fixture->ctx = (struct run_ctx){.runtime = fixture->s.base.runtime,
+                                    .account = fixture->account,
+                                    .temp = fixture->temp,
+                                    .pool = fixture->s.base.pool,
+                                    .error = &fixture->error};
     return CN_OK;
 }
 
 static void bt_test_close_body(void *arg, uint32_t, int *)
 {
-    struct bt_test *t = arg;
-    tmp_space_close(t->temp);
-    t->temp = nullptr;
+    struct bt_test *fixture = arg;
+    tmp_space_close(fixture->temp);
+    fixture->temp = nullptr;
 }
 
-static inline void bt_test_stop(struct bt_test *t)
+static inline void bt_test_stop(struct bt_test *fixture)
 {
-    if (t->temp != nullptr) (void)buf_test_run(&t->s.base, 1, bt_test_close_body, t);
-    if (t->temp_file.file != nullptr) os_file_close(t->temp_file.file);
-    t->temp_file.file = nullptr;
-    if (t->account != 0) mem_account_close(t->s.base.runtime, t->account);
-    t->account = 0;
-    sm_test_stop(&t->s);
+    if (fixture->temp != nullptr) (void)buf_test_run(&fixture->s.base, 1, bt_test_close_body, fixture);
+    if (fixture->temp_file.file != nullptr) os_file_close(fixture->temp_file.file);
+    fixture->temp_file.file = nullptr;
+    if (fixture->account != 0) mem_account_close(fixture->s.base.runtime, fixture->account);
+    fixture->account = 0;
+    sm_test_stop(&fixture->s);
 }
 
 /* Worker: an edit of ops operations on tree, with its flushes. */
-static inline cn_status bt_test_begin(struct bt_test *t, struct sm_edit *edit, const bt_tree *tree, uint32_t ops)
+static inline cn_status bt_test_begin(struct bt_test *fixture, struct sm_edit *edit, const bt_tree *tree, uint32_t ops)
 {
     memset(edit, 0, sizeof *edit);
-    CN_TRY(sch_edit_begin(t->s.base.sch, &t->s.gate, &t->wait));
-    uint32_t pages = ops * bt_op_pages(tree, t->s.sm) + (ops + 2) * bt_op_pages(&t->meta.tree, t->s.sm);
-    cn_status status = sm_reserve_pages(t->s.sm, edit, pages, SM_ORDINARY);
-    if (status != CN_OK) sch_edit_end(t->s.base.sch, &t->s.gate);
+    CN_TRY(sch_edit_begin(fixture->s.base.sch, &fixture->s.gate, &fixture->wait));
+    uint32_t pages =
+        ops * bt_op_pages(tree, fixture->s.sm) + (ops + 2) * bt_op_pages(&fixture->meta.tree, fixture->s.sm);
+    cn_status status = sm_reserve_pages(fixture->s.sm, edit, pages, SM_ORDINARY);
+    if (status != CN_OK) sch_edit_end(fixture->s.base.sch, &fixture->s.gate);
     return status;
 }
 
-static inline cn_status bt_test_end(struct bt_test *t, struct sm_edit *edit, cn_status status)
+static inline cn_status bt_test_end(struct bt_test *fixture, struct sm_edit *edit, cn_status status)
 {
     if (status == CN_OK || status == CN_EOF) {
-        cn_status flushed = bt_meta_flush_frees(&t->meta, t->s.sm, edit);
+        cn_status flushed = bt_meta_flush_frees(&fixture->meta, fixture->s.sm, edit);
         if (flushed != CN_OK) status = flushed;
     }
-    sm_unreserve_pages(t->s.sm, edit);
-    sch_edit_end(t->s.base.sch, &t->s.gate);
+    sm_unreserve_pages(fixture->s.sm, edit);
+    sch_edit_end(fixture->s.base.sch, &fixture->s.gate);
     return status;
 }
 
-static inline cn_status bt_test_put(struct bt_test *t, bt_tree *tree, cn_slice key, cn_slice val, uint32_t flags)
+static inline cn_status bt_test_put(struct bt_test *fixture, bt_tree *tree, cn_slice key, cn_slice val, uint32_t flags)
 {
-    struct sm_edit *edit = &t->s.edit;
-    CN_TRY(bt_test_begin(t, edit, tree, 1));
-    return bt_test_end(t, edit, bt_put(bt_test_pool(t), t->s.sm, edit, tree, key, val, flags, nullptr));
+    struct sm_edit *edit = &fixture->s.edit;
+    CN_TRY(bt_test_begin(fixture, edit, tree, 1));
+    return bt_test_end(fixture, edit,
+                       bt_put(bt_test_pool(fixture), fixture->s.sm, edit, tree, key, val, flags, nullptr));
 }
 
-static inline cn_status bt_test_del(struct bt_test *t, bt_tree *tree, cn_slice key)
+static inline cn_status bt_test_del(struct bt_test *fixture, bt_tree *tree, cn_slice key)
 {
-    struct sm_edit *edit = &t->s.edit;
-    CN_TRY(bt_test_begin(t, edit, tree, 1));
-    return bt_test_end(t, edit, bt_del(bt_test_pool(t), t->s.sm, edit, tree, key, nullptr));
+    struct sm_edit *edit = &fixture->s.edit;
+    CN_TRY(bt_test_begin(fixture, edit, tree, 1));
+    return bt_test_end(fixture, edit, bt_del(bt_test_pool(fixture), fixture->s.sm, edit, tree, key, nullptr));
 }
 
 /* A simulated root publication: both root slots then hold epochs up to the one before. */
-static inline void bt_test_publish(struct bt_test *t)
+static inline void bt_test_publish(struct bt_test *fixture)
 {
-    buf_epoch_advance(bt_test_pool(t), t->s.file.slot);
+    buf_epoch_advance(bt_test_pool(fixture), fixture->s.file.slot);
 }
 
 /* Releases every freed row both root slots allow, with no view, step after step while one changes something. */
-static inline cn_status bt_test_release(struct bt_test *t)
+static inline cn_status bt_test_release(struct bt_test *fixture)
 {
-    uint64_t epoch = buf_epoch(bt_test_pool(t), t->s.file.slot);
+    uint64_t epoch = buf_epoch(bt_test_pool(fixture), fixture->s.file.slot);
     if (epoch < 3) return CN_OK;
     for (uint64_t rows = UINT64_MAX, free_pages = 0;
-         rows != bt_meta_freed_rows(&t->meta) || free_pages != t->s.sm->free_pages;) {
-        rows = bt_meta_freed_rows(&t->meta);
-        free_pages = t->s.sm->free_pages;
-        CN_TRY(bt_meta_release_step(&t->meta, t->s.sm, &t->s.edit, epoch - 2, nullptr, 0, 64, &t->wait));
+         rows != bt_meta_freed_rows(&fixture->meta) || free_pages != fixture->s.sm->free_pages;) {
+        rows = bt_meta_freed_rows(&fixture->meta);
+        free_pages = fixture->s.sm->free_pages;
+        CN_TRY(bt_meta_release_step(&fixture->meta, fixture->s.sm, &fixture->s.edit, epoch - 2, nullptr, 0, 64,
+                                    &fixture->wait));
     }
     return CN_OK;
 }
 
 /* KS_FREED rows of meta, and the large values among them. */
-static inline cn_status bt_test_freed(struct bt_test *t, uint64_t *rows, uint64_t *lobs)
+static inline cn_status bt_test_freed(struct bt_test *fixture, uint64_t *rows, uint64_t *lobs)
 {
     static bt_cursor cur;
     *rows = *lobs = 0;
     const uint8_t tag[2] = {0x80, 0x04};
-    cn_status status = bt_seek(&cur, bt_test_pool(t), t->s.sm, &t->meta.tree, (cn_slice){tag, 2}, BT_GE);
+    cn_status status =
+        bt_seek(&cur, bt_test_pool(fixture), fixture->s.sm, &fixture->meta.tree, (cn_slice){tag, 2}, BT_GE);
     for (; status == CN_OK; status = bt_next(&cur)) {
         cn_slice key, val;
         bool lob = false;
@@ -145,18 +151,20 @@ static inline cn_status bt_test_freed(struct bt_test *t, uint64_t *rows, uint64_
 }
 
 /* Rows of meta under a two-byte tag and an eight-byte owner, or under the tag alone when owner is 0. */
-static inline uint64_t bt_test_rows(struct bt_test *t, uint16_t tag, uint64_t owner)
+static inline uint64_t bt_test_rows(struct bt_test *fixture, uint16_t tag, uint64_t owner)
 {
     static bt_cursor cur;
     uint8_t prefix[10] = {(uint8_t)(tag >> 8), (uint8_t)tag};
     for (uint32_t i = 0; i < 8; i++) prefix[2 + i] = (uint8_t)(owner >> (56 - 8 * i));
-    cn_slice p = {prefix, owner == 0 ? 2u : 10u};
+    cn_slice scope = {prefix, owner == 0 ? 2u : 10u};
     uint64_t n = 0;
-    cn_status status = bt_seek(&cur, bt_test_pool(t), t->s.sm, &t->meta.tree, p, BT_GE);
+    cn_status status = bt_seek(&cur, bt_test_pool(fixture), fixture->s.sm, &fixture->meta.tree, scope, BT_GE);
     for (; status == CN_OK; status = bt_next(&cur)) {
         cn_slice key, val;
         bool lob = false;
-        if (bt_entry(&cur, &key, &val, &lob) != CN_OK || key.len < p.len || memcmp(key.ptr, p.ptr, p.len) != 0) break;
+        if (bt_entry(&cur, &key, &val, &lob) != CN_OK || key.len < scope.len ||
+            memcmp(key.ptr, scope.ptr, scope.len) != 0)
+            break;
         n++;
     }
     bt_cursor_close(&cur);
@@ -164,12 +172,13 @@ static inline uint64_t bt_test_rows(struct bt_test *t, uint16_t tag, uint64_t ow
 }
 
 /* Publishes owner in an edit of its own, then retires its rows. */
-static inline cn_status bt_test_publish_owner(struct bt_test *t, uint64_t owner)
+static inline cn_status bt_test_publish_owner(struct bt_test *fixture, uint64_t owner)
 {
-    struct sm_edit *edit = &t->s.edit;
-    CN_TRY(bt_test_begin(t, edit, &t->meta.tree, 1));
-    CN_TRY(bt_test_end(t, edit, bt_meta_publish(&t->meta, t->s.sm, edit, owner)));
-    for (bool done = false; !done;) CN_TRY(bt_meta_retire_step(&t->meta, t->s.sm, edit, owner, 16, &t->wait, &done));
+    struct sm_edit *edit = &fixture->s.edit;
+    CN_TRY(bt_test_begin(fixture, edit, &fixture->meta.tree, 1));
+    CN_TRY(bt_test_end(fixture, edit, bt_meta_publish(&fixture->meta, fixture->s.sm, edit, owner)));
+    for (bool done = false; !done;)
+        CN_TRY(bt_meta_retire_step(&fixture->meta, fixture->s.sm, edit, owner, 16, &fixture->wait, &done));
     return CN_OK;
 }
 
@@ -194,14 +203,14 @@ static inline cn_slice bt_test_val(uint8_t *buf, uint64_t id, uint64_t seed, uin
     return (cn_slice){buf, len};
 }
 
-static inline bool bt_test_pref_eq(fmt_pref a, fmt_pref b)
+static inline bool bt_test_pref_eq(fmt_pref lhs, fmt_pref rhs)
 {
-    return a.page_id == b.page_id && a.write_gen == b.write_gen;
+    return lhs.page_id == rhs.page_id && lhs.write_gen == rhs.write_gen;
 }
 
-static inline uint64_t bt_test_owner(struct bt_test *t)
+static inline uint64_t bt_test_owner(struct bt_test *fixture)
 {
-    return t->next_owner++;
+    return fixture->next_owner++;
 }
 
 #endif

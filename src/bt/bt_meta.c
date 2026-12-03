@@ -7,6 +7,7 @@ enum : uint32_t {
     KS_STAGED = 0x8005,
     KS_OWNER = 0x8007,
     ROW_KEY = 18,
+    STAGED_KEY = 26,
     FREED_VAL_MAX = 64,
     /* Rows one edit of a retirement or reclaim step changes. */
     EDIT_ROWS = 16,
@@ -24,12 +25,21 @@ static uint64_t get_be(const uint8_t *ptr, uint32_t n)
     return val;
 }
 
-/* tag, then up to two u64 components. */
 static cn_slice row_key(uint8_t *buf, uint32_t tag, uint64_t lhs, uint64_t rhs, uint32_t n_parts)
 {
     put_be(buf, tag, 2);
     put_be(buf + 2, lhs, 8);
     put_be(buf + 10, rhs, 8);
+    return (cn_slice){buf, 2 + 8 * n_parts};
+}
+
+/* KS_STAGED: owner, build, first page; n_parts 1 or 2 give the owner or (owner, build) prefix. */
+static cn_slice staged_key(uint8_t *buf, uint64_t owner, uint64_t build, uint64_t first, uint32_t n_parts)
+{
+    put_be(buf, KS_STAGED, 2);
+    put_be(buf + 2, owner, 8);
+    put_be(buf + 10, build, 8);
+    put_be(buf + 18, first, 8);
     return (cn_slice){buf, 2 + 8 * n_parts};
 }
 
@@ -76,7 +86,6 @@ static cn_status flush_if_full(struct bt_meta *meta, struct sm *map, struct sm_e
     return sm_pending_count(edit) > SM_PENDING_FLUSH_AT ? bt_meta_flush_frees(meta, map, edit) : CN_OK;
 }
 
-/* Opens an edit with its whole reservation; nothing is held on a failure. */
 static cn_status edit_open(struct sm *map, struct sm_edit *edit, uint32_t pages, enum sm_class cls,
                            struct sch_wait_desc *wait)
 {
@@ -87,7 +96,6 @@ static cn_status edit_open(struct sm *map, struct sm_edit *edit, uint32_t pages,
     return status;
 }
 
-/* The last flush and the end of the edit, on every path. */
 static cn_status edit_close(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, cn_status status)
 {
     if (status == CN_OK) status = bt_meta_flush_frees(meta, map, edit);
@@ -97,7 +105,7 @@ static cn_status edit_close(struct bt_meta *meta, struct sm *map, struct sm_edit
     return status;
 }
 
-cn_status bt_meta_stage_run(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t owner,
+cn_status bt_meta_stage_run(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t owner, uint64_t build,
                             uint32_t n_pages, struct sch_wait_desc *wait, uint64_t *first_page)
 {
     *first_page = 0;
@@ -105,9 +113,9 @@ cn_status bt_meta_stage_run(struct bt_meta *meta, struct sm *map, struct sm_edit
     uint64_t first = 0;
     cn_status status = sm_claim_run(map, edit, n_pages, &first);
     if (status == CN_OK) {
-        uint8_t key[ROW_KEY], val[8];
+        uint8_t key[STAGED_KEY], val[8];
         pg_put64(val, n_pages);
-        status = bt_put(map->pool, map, edit, &meta->tree, row_key(key, KS_STAGED, owner, first, 2), (cn_slice){val, 8},
+        status = bt_put(map->pool, map, edit, &meta->tree, staged_key(key, owner, build, first, 3), (cn_slice){val, 8},
                         BT_PUT_UPSERT, nullptr);
     }
     // The row and the bits in one edit: a checkpoint captures both or neither.
@@ -117,10 +125,9 @@ cn_status bt_meta_stage_run(struct bt_meta *meta, struct sm *map, struct sm_edit
     return status;
 }
 
-/* Up to max rows of a keyspace from prefix on, copied out: keys (18 bytes) and the u64 value. */
 struct rows {
     uint32_t n;
-    uint8_t keys[BT_STEP_ROWS][ROW_KEY];
+    uint8_t keys[BT_STEP_ROWS][STAGED_KEY];
     uint64_t vals[BT_STEP_ROWS];
 };
 
@@ -134,12 +141,12 @@ static cn_status rows_read(struct bt_meta *meta, struct sm *map, cn_slice prefix
         bool lob = false;
         status = bt_entry(&cursor, &key, &val, &lob);
         if (status != CN_OK || key.len < prefix.len || memcmp(key.ptr, prefix.ptr, prefix.len) != 0) break;
-        if (key.len != ROW_KEY || val.len != 8 || lob) {
+        if (key.len != STAGED_KEY || val.len != 8 || lob) {
             sm_corruption_seen(map, 0);
             status = CN_ERR_CORRUPT_PAGE;
             break;
         }
-        memcpy(out->keys[out->n], key.ptr, ROW_KEY);
+        memcpy(out->keys[out->n], key.ptr, STAGED_KEY);
         out->vals[out->n++] = pg_u64(val.ptr);
         status = bt_next(&cursor);
     }
@@ -147,12 +154,12 @@ static cn_status rows_read(struct bt_meta *meta, struct sm *map, cn_slice prefix
     return status == CN_EOF ? CN_OK : status;
 }
 
-cn_status bt_meta_stage_trim(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t owner,
+cn_status bt_meta_stage_trim(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t owner, uint64_t build,
                              uint64_t first_page, uint32_t used, struct sch_wait_desc *wait)
 {
     struct rows rows;
-    uint8_t key[ROW_KEY];
-    cn_slice staged = row_key(key, KS_STAGED, owner, first_page, 2);
+    uint8_t key[STAGED_KEY];
+    cn_slice staged = staged_key(key, owner, build, first_page, 3);
     CN_TRY(rows_read(meta, map, staged, 1, &rows));
     if (rows.n == 0 || used >= rows.vals[0]) return CN_OK;
     uint64_t n = rows.vals[0];
@@ -184,17 +191,17 @@ cn_status bt_meta_retire_step(struct bt_meta *meta, struct sm *map, struct sm_ed
                               uint32_t max_rows, struct sch_wait_desc *wait, bool *done)
 {
     struct rows rows;
-    uint8_t prefix[ROW_KEY];
+    uint8_t prefix[STAGED_KEY];
     *done = false;
     max_rows = max_rows < EDIT_ROWS ? max_rows : EDIT_ROWS;
-    CN_TRY(rows_read(meta, map, row_key(prefix, KS_STAGED, owner, 0, 1), max_rows, &rows));
+    CN_TRY(rows_read(meta, map, staged_key(prefix, owner, 0, 0, 1), max_rows, &rows));
     CN_TRY(edit_open(map, edit, step_pages(meta, map, rows.n + 1), SM_RELEASE, wait));
     cn_status status = CN_OK;
     // Rows only: the tree or entry that the publication linked owns the pages.
     for (uint32_t i = 0; i < rows.n && status == CN_OK; i++) {
         status = flush_if_full(meta, map, edit);
         if (status == CN_OK)
-            status = bt_del(map->pool, map, edit, &meta->tree, (cn_slice){rows.keys[i], ROW_KEY}, nullptr);
+            status = bt_del(map->pool, map, edit, &meta->tree, (cn_slice){rows.keys[i], STAGED_KEY}, nullptr);
     }
     if (status == CN_OK && rows.n < max_rows) {
         status = bt_del(map->pool, map, edit, &meta->tree, row_key(prefix, KS_OWNER, owner, 0, 1), nullptr);
@@ -219,24 +226,37 @@ static cn_status run_release(struct bt_meta *meta, struct sm *map, struct sm_edi
     return edit_close(meta, map, edit, status);
 }
 
-cn_status bt_meta_reclaim_step(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t owner,
-                               uint32_t max_runs, struct sch_wait_desc *wait, bool *done)
+static cn_status reclaim_rows(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, cn_slice prefix,
+                              uint32_t max_runs, struct sch_wait_desc *wait, bool *done)
 {
     struct rows rows;
-    uint8_t prefix[ROW_KEY];
     *done = false;
     max_runs = max_runs < BT_STEP_ROWS ? max_runs : BT_STEP_ROWS;
-    CN_TRY(rows_read(meta, map, row_key(prefix, KS_STAGED, owner, 0, 1), max_runs, &rows));
+    CN_TRY(rows_read(meta, map, prefix, max_runs, &rows));
     if (rows.n == 0) *done = true;
     for (uint32_t i = 0; i < rows.n; i++) {
-        uint64_t first = get_be(rows.keys[i] + 10, 8);
-        cn_status status = run_release(meta, map, edit, (cn_slice){rows.keys[i], ROW_KEY}, first, rows.vals[i], wait);
+        uint64_t first = get_be(rows.keys[i] + 18, 8);
+        cn_status status =
+            run_release(meta, map, edit, (cn_slice){rows.keys[i], STAGED_KEY}, first, rows.vals[i], wait);
         if (status != CN_OK && status != CN_ERR_BUSY) return status;
     }
     return CN_OK;
 }
 
-/* The next KS_FREED row at or after from, copied out; false at the end. */
+cn_status bt_meta_reclaim_step(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t owner,
+                               uint32_t max_runs, struct sch_wait_desc *wait, bool *done)
+{
+    uint8_t prefix[STAGED_KEY];
+    return reclaim_rows(meta, map, edit, staged_key(prefix, owner, 0, 0, 1), max_runs, wait, done);
+}
+
+cn_status bt_meta_reclaim_build_step(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t owner,
+                                     uint64_t build, uint32_t max_runs, struct sch_wait_desc *wait, bool *done)
+{
+    uint8_t prefix[STAGED_KEY];
+    return reclaim_rows(meta, map, edit, staged_key(prefix, owner, build, 0, 2), max_runs, wait, done);
+}
+
 struct freed {
     uint8_t key[ROW_KEY];
     struct fmt_freed_row row;

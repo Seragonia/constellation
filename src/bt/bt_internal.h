@@ -31,27 +31,27 @@ enum : uint32_t {
 /* Tree statuses inside bt: a restart after the miss was read, or one in exclusive mode. */
 enum : cn_status { BT_RESTART = 1000u, BT_PESSIMISTIC = 1001u };
 
-static inline uint16_t pg_u16(const uint8_t *p)
+static inline uint16_t pg_u16(const uint8_t *ptr)
 {
-    return (uint16_t)(p[0] | p[1] << 8);
+    return (uint16_t)(ptr[0] | ptr[1] << 8);
 }
 
-static inline void pg_put16(uint8_t *p, uint32_t v)
+static inline void pg_put16(uint8_t *ptr, uint32_t val)
 {
-    p[0] = (uint8_t)v;
-    p[1] = (uint8_t)(v >> 8);
+    ptr[0] = (uint8_t)val;
+    ptr[1] = (uint8_t)(val >> 8);
 }
 
-static inline uint64_t pg_u64(const uint8_t *p)
+static inline uint64_t pg_u64(const uint8_t *ptr)
 {
-    uint64_t v = 0;
-    for (uint32_t i = 0; i < 8; i++) v |= (uint64_t)p[i] << (8 * i);
-    return v;
+    uint64_t val = 0;
+    for (uint32_t i = 0; i < 8; i++) val |= (uint64_t)ptr[i] << (8 * i);
+    return val;
 }
 
-static inline void pg_put64(uint8_t *p, uint64_t v)
+static inline void pg_put64(uint8_t *ptr, uint64_t val)
 {
-    for (uint32_t i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * i));
+    for (uint32_t i = 0; i < 8; i++) ptr[i] = (uint8_t)(val >> (8 * i));
 }
 
 static inline uint32_t pg_n(const uint8_t *page)
@@ -69,17 +69,17 @@ static inline fmt_pref pg_pref(const uint8_t *page)
     return (fmt_pref){pg_u64(page + HDR_ID_AT), pg_u64(page + HDR_GEN_AT)};
 }
 
-static inline bool pref_eq(fmt_pref a, fmt_pref b)
+static inline bool pref_eq(fmt_pref lhs, fmt_pref rhs)
 {
-    return a.page_id == b.page_id && a.write_gen == b.write_gen;
+    return lhs.page_id == rhs.page_id && lhs.write_gen == rhs.write_gen;
 }
 
 /* Byte order, a shorter key first when it prefixes the other. */
-static inline int key_cmp(cn_slice a, cn_slice b)
+static inline int key_cmp(cn_slice lhs, cn_slice rhs)
 {
-    uint64_t n = a.len < b.len ? a.len : b.len;
-    int c = n == 0 ? 0 : memcmp(a.ptr, b.ptr, n);
-    return c != 0 ? c : (a.len < b.len ? -1 : a.len > b.len);
+    uint64_t n = lhs.len < rhs.len ? lhs.len : rhs.len;
+    int cmp = n == 0 ? 0 : memcmp(lhs.ptr, rhs.ptr, n);
+    return cmp != 0 ? cmp : (lhs.len < rhs.len ? -1 : lhs.len > rhs.len);
 }
 
 static inline uint32_t slots_at(bool inner)
@@ -89,9 +89,9 @@ static inline uint32_t slots_at(bool inner)
 
 /* bt_page.c: untrusted page bytes. A page that passes page_valid and whose cells decode cannot make bt trap. */
 bool page_valid(const uint8_t *page, uint8_t type, uint32_t tree_id, uint32_t level);
-bool leaf_cell(const uint8_t *page, uint32_t i, struct fmt_leaf_cell *out);
-bool inner_cell(const uint8_t *page, uint32_t i, struct fmt_inner_cell *out);
-uint32_t cell_size(const uint8_t *page, uint32_t i, bool inner);
+bool leaf_cell(const uint8_t *page, uint32_t idx, struct fmt_leaf_cell *out);
+bool inner_cell(const uint8_t *page, uint32_t idx, struct fmt_inner_cell *out);
+uint32_t cell_size(const uint8_t *page, uint32_t idx, bool inner);
 /* Free bytes once compacted, or UINT32_MAX when the cells overrun the page (corrupt). */
 uint32_t page_room(const uint8_t *page, bool inner);
 bool page_compact(uint8_t *page, bool inner);
@@ -100,12 +100,12 @@ bool leaf_find(const uint8_t *page, cn_slice key, bool after, uint32_t *slot, bo
 /* The entry whose range holds key: the last with key_i <= key, or < key when before. */
 bool inner_find(const uint8_t *page, cn_slice key, bool before, uint32_t *entry);
 /* Inserts a cell at slot i; the caller checked page_room. */
-void leaf_insert(uint8_t *page, uint32_t i, cn_slice key, cn_slice val, bool lob);
-void inner_insert(uint8_t *page, uint32_t i, const struct fmt_inner_cell *cell);
-void slot_remove(uint8_t *page, uint32_t i, bool inner);
-void inner_set_child(uint8_t *page, uint32_t i, fmt_pref child);
+void leaf_insert(uint8_t *page, uint32_t idx, cn_slice key, cn_slice val, bool lob);
+void inner_insert(uint8_t *page, uint32_t idx, const struct fmt_inner_cell *cell);
+void slot_remove(uint8_t *page, uint32_t idx, bool inner);
+void inner_set_child(uint8_t *page, uint32_t idx, fmt_pref child);
 /* Appends cell i of src to dst as raw bytes; the caller checked the room. */
-void cell_append(uint8_t *dst, const uint8_t *src, uint32_t i, bool inner);
+void cell_append(uint8_t *dst, const uint8_t *src, uint32_t idx, bool inner);
 /* Keeps the first n slots; their cells' space is reclaimed by the next compaction. */
 void slots_truncate(uint8_t *page, uint32_t n, bool inner);
 void leaf_init(uint8_t *page);
@@ -113,8 +113,8 @@ void inner_init(uint8_t *page, uint32_t level);
 /* The shortest prefix of high that is above low, into out; its length. */
 uint32_t separator(cn_slice low, cn_slice high, uint8_t *out);
 /* Packed leaves: block i's directory entry, and its first row's key columns as 8-byte big-endian words. */
-bool packed_block(const uint8_t *page, uint32_t i, uint32_t *off, uint32_t *n_rows, uint32_t *len);
-bool packed_first_key(const uint8_t *page, uint32_t i, uint8_t key_cols, uint8_t *out, uint32_t *len);
+bool packed_block(const uint8_t *page, uint32_t idx, uint32_t *off, uint32_t *n_rows, uint32_t *len);
+bool packed_first_key(const uint8_t *page, uint32_t idx, uint8_t key_cols, uint8_t *out, uint32_t *len);
 void key_of_columns(const uint64_t *cols, uint8_t key_cols, uint8_t *out);
 
 /* bt_cursor.c and bt_write.c: one fix of a tree page during a descent. */
@@ -144,7 +144,7 @@ void tree_root(const bt_tree *tree, fmt_pref *root, uint32_t *height);
 struct packed_form {
     uint16_t keyspace;
     bool has_value;
-    uint8_t summary_kind;   /* 0 none, 4 signature */
+    uint8_t summary_kind;   /* 0 none, 1 kinds 1-3 from the caller's row summaries, 4 signature */
     uint8_t summary_column; /* for kind 4 */
 };
 const struct packed_form *packed_form_of(uint16_t keyspace);

@@ -72,6 +72,8 @@ cn_status bt_block(bt_cursor *cur, struct fmt_block *out);
 /* True if the zone map of the current leaf proves no row matches; the cursor then stands after that leaf. */
 bool bt_skip_child(bt_cursor *cur, const struct bt_pred *pred);
 void bt_cursor_close(bt_cursor *cur);
+/* The page id of the leaf the cursor stands on, 0 when it stands on none. */
+uint64_t bt_cursor_leaf(const bt_cursor *cur);
 /* Under the prefix's key guard: the group's entries in order. A page that is not resident is not read: no I/O starts,
  * nothing changes, and CN_MISS returns holding no pin; the caller releases its guards, calls bt_miss_wait holding
  * nothing, retakes them in order and calls again. */
@@ -100,10 +102,10 @@ uint32_t bt_op_pages(const bt_tree *tree, const struct sm *map);
 cn_status bt_meta_flush_frees(struct bt_meta *meta, struct sm *map, struct sm_edit *edit);
 /* The steps below open and end their own edit in edit, the caller's zeroed task state, and return CN_WAIT while a
  * freeze is pending. n_pages at most 64; the row and the bits in one edit (rule 10). */
-cn_status bt_meta_stage_run(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t owner,
+cn_status bt_meta_stage_run(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t owner, uint64_t build,
                             uint32_t n_pages, struct sch_wait_desc *wait, uint64_t *first_page);
 /* Gives back the unused tail of a run, which has no frame. */
-cn_status bt_meta_stage_trim(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t owner,
+cn_status bt_meta_stage_trim(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t owner, uint64_t build,
                              uint64_t first_page, uint32_t used, struct sch_wait_desc *wait);
 /* Inserts KS_OWNER(owner) inside the publishing edit. */
 cn_status bt_meta_publish(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t owner);
@@ -118,6 +120,9 @@ cn_status bt_meta_release_step(struct bt_meta *meta, struct sm *map, struct sm_e
 /* An unpublished owner. */
 cn_status bt_meta_reclaim_step(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t owner,
                                uint32_t max_runs, struct sch_wait_desc *wait, bool *done);
+/* The runs of one build of an unpublished owner, as an aborted build leaves them; the owner's other builds stay. */
+cn_status bt_meta_reclaim_build_step(struct bt_meta *meta, struct sm *map, struct sm_edit *edit, uint64_t owner,
+                                     uint64_t build, uint32_t max_runs, struct sch_wait_desc *wait, bool *done);
 /* The root's freed_runs, read under the exclusive freeze gate. */
 uint64_t bt_meta_freed_rows(const struct bt_meta *meta);
 
@@ -129,6 +134,7 @@ struct bt_builder {
     struct sm *sm;
     mem_slab slabs[2];
     uint64_t owner;
+    uint64_t build; /* the KS_STAGED build its runs go under: 0 unless set after bt_build_begin */
     uint64_t run_first;
     uint32_t run_pages;
     uint32_t run_used;
@@ -139,6 +145,7 @@ struct bt_builder {
     uint64_t n_entries;
     uint64_t n_pages;
     uint64_t leaf_rows;
+    struct fmt_summary leaf_sum; /* the union over the open leaf's rows */
     uint16_t keyspace;
     uint8_t leaf_kind;
     uint8_t arity;
@@ -154,8 +161,9 @@ cn_status bt_build_begin(struct bt_builder *bld, const struct run_ctx *ctx, stru
                          uint32_t tree_id, bool leaves_only);
 cn_status bt_build_add(struct bt_builder *bld, cn_slice key, cn_slice val, bool val_is_lob);
 /* CN_WAIT while a freeze is pending, with part of the block taken: wait on b->wait and call again with the same block.
- * After any other error the builder only aborts. */
-cn_status bt_build_add_block(struct bt_builder *bld, const struct fmt_block *block);
+ * After any other error the builder only aborts. row_sums: one summary of kind 1-3 per row, computed by the caller, for
+ * a keyspace with value summaries (KS_NPROP), else nullptr; the leaf's summary is their union. */
+cn_status bt_build_add_block(struct bt_builder *bld, const struct fmt_block *block, const struct fmt_summary *row_sums);
 /* leaves_only: the inner cells of sealed leaves, key and summary borrowed until the next call. */
 uint32_t bt_build_take_cells(struct bt_builder *bld, struct fmt_inner_cell *out, uint32_t max);
 /* An empty input gives the empty reference. In leaves_only mode the cells stay to take until bt_build_abort. */
@@ -169,6 +177,10 @@ void bt_build_abort(struct bt_builder *bld);
 cn_status bt_splice(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_tree *tree, cn_slice from, cn_slice dst,
                     const struct fmt_inner_cell *cells, uint32_t n);
 
+/* Inside the caller's edit: underfull pages on the path of key merge with a sibling or take cells from it, slotted
+ * leaves included, and a root with one child goes. For a delta trim after its deletes; a no-op at height 1. */
+cn_status bt_rebalance(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_tree *tree, cn_slice key);
+
 /* Up to BT_PLAN_PAGES pages from the left of a tree and the large values of their entries, read before the edit. */
 struct bt_free_plan {
     mem_slab slab;
@@ -177,7 +189,6 @@ struct bt_free_plan {
     uint32_t n_lobs;
     uint32_t n_parents_freed; /* inner pages emptied, the last ones of pages */
     bool whole;               /* the plan frees the whole tree */
-    fmt_pref parent;          /* the level-1 page whose children are listed, or the root */
     fmt_pref pages[BT_PLAN_PAGES];
 };
 
@@ -230,6 +241,8 @@ cn_status lob_write(struct lob_writer *writer, cn_slice bytes);
 cn_status lob_write_end(struct lob_writer *writer, lob_loc *out);
 /* Safe on a zeroed or half-written writer; a temp value is dropped, a database one stays with its owner. */
 void lob_write_abort(struct lob_writer *writer);
+/* The locator of a database value stored in map's file, bound to that file's current lease. */
+lob_loc lob_loc_of(buf_pool *pool, const struct sm *map, const struct fmt_lob *lob);
 /* CN_EOF with *n 0 at len; off above len is CN_ERR_ARGUMENT. */
 cn_status lob_read(buf_pool *pool, struct sm *map, const lob_loc *loc, uint64_t off, uint8_t *dst, uint32_t cap,
                    uint32_t *n);

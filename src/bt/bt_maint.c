@@ -145,7 +145,6 @@ static cn_status plan_read(struct sm *map, const bt_tree *tree, uint32_t max_pag
             out->n_pages--;
         }
     }
-    if (!out->whole) out->parent = path[1 + out->n_parents_freed];
     return out->n_pages == 0 && !out->whole ? CN_ERR_ARGUMENT : CN_OK;
 }
 

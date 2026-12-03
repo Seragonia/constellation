@@ -109,7 +109,6 @@ struct wop {
     uint32_t sep_len;
 };
 
-/* Frames a descent holds: the parent, the node, and a new page in flight. */
 struct held {
     buf_frame *parent, *node, *extra;
     enum buf_mode parent_mode, node_mode;
@@ -137,7 +136,6 @@ static cn_status page_new(struct wop *wop, buf_frame *source, uint8_t type, uint
     return status;
 }
 
-/* Copies a page of an older epoch into this one and links the copy from its parent, or from the tree. */
 static cn_status make_current(struct wop *wop, buf_frame **frame, buf_frame *parent, uint32_t entry)
 {
     if (!buf_needs_cow(wop->fx.pool, *frame)) return CN_OK;
@@ -239,7 +237,6 @@ static cn_status split_inner(struct wop *wop, struct held *held, uint32_t entry)
     return CN_OK;
 }
 
-/* The cell this write installs: its value, after the increment of BT_PUT_ADD. */
 struct new_cell {
     cn_slice val;
     bool lob;
@@ -368,7 +365,6 @@ static cn_status leaf_apply(struct wop *wop, struct held *held, uint32_t entry, 
     return CN_OK;
 }
 
-/* An empty tree gets a root leaf holding the entry. */
 static cn_status first_leaf(struct wop *wop, struct held *held)
 {
     buf_frame *leaf = nullptr;
@@ -386,27 +382,245 @@ static cn_status first_leaf(struct wop *wop, struct held *held)
 
 static uint32_t room_wanted(const struct wop *wop, uint32_t level)
 {
-    return wop->kind == WOP_SPLICE && level == wop->stop && wop->need > INNER_ROOM ? wop->need : INNER_ROOM;
+    // A splice splits its own page only once it knows where the replaced range lies.
+    return wop->kind == WOP_SPLICE && level == wop->stop ? 0 : INNER_ROOM;
+}
+
+/* Gives inner cell i the key, which may point anywhere, the same page included. */
+static void inner_rekey(uint8_t *page, uint32_t entry_at, cn_slice key)
+{
+    struct fmt_inner_cell cell;
+    uint8_t copy[FMT_INNER_CELL_MAX], key_copy[KEY_BUF];
+    bool done = inner_cell(page, entry_at, &cell);
+    base_wcursor out = {copy, copy + sizeof copy};
+    done = done && fmt_inner_cell_encode(&cell, &out);
+    base_cursor src = {copy, out.p};
+    done = done && fmt_inner_cell_decode(&src, &cell);
+    CN_ASSERT(done && key.len <= sizeof key_copy);
+    if (key.len > 0) memcpy(key_copy, key.ptr, key.len);
+    cell.key = (cn_slice){key_copy, key.len};
+    slot_remove(page, entry_at, true);
+    inner_insert(page, entry_at, &cell);
 }
 
 /* Entry 0 of an inner page covers everything below entry 1, so its key is empty. */
 static void first_key_clear(uint8_t *page)
 {
     struct fmt_inner_cell cell;
-    if (pg_n(page) == 0 || !inner_cell(page, 0, &cell) || cell.key.len == 0) return;
-    uint8_t copy[FMT_INNER_CELL_MAX];
-    base_wcursor out = {copy, copy + sizeof copy};
-    bool done = fmt_inner_cell_encode(&cell, &out);
-    base_cursor src = {copy, out.p};
-    done = done && fmt_inner_cell_decode(&src, &cell);
-    CN_ASSERT(done);
-    cell.key = (cn_slice){nullptr, 0};
-    slot_remove(page, 0, true);
-    inner_insert(page, 0, &cell);
+    if (pg_n(page) > 0 && inner_cell(page, 0, &cell) && cell.key.len > 0) inner_rekey(page, 0, (cn_slice){nullptr, 0});
 }
 
-/* Splice or left trim on the latched, current page at level stop. Every check comes before the first change. */
-static cn_status inner_apply(struct wop *wop, struct held *held)
+static uint32_t page_used(const uint8_t *page, bool inner)
+{
+    return PS - slots_at(inner) - page_room(page, inner);
+}
+
+static uint64_t rows_of(const uint8_t *page)
+{
+    if (pg_level(page) == 0) return pg_n(page);
+    uint64_t rows = 0;
+    for (uint32_t i = 0; i < pg_n(page); i++) {
+        struct fmt_inner_cell cell = {0};
+        if (inner_cell(page, i, &cell)) rows += cell.rows;
+    }
+    return rows;
+}
+
+static bool underfull(const uint8_t *page, bool packed_leaves)
+{
+    if (pg_level(page) > 0) return pg_n(page) < 3;
+    return !packed_leaves && page_used(page, false) < (PS - LEAF_SLOTS_AT) / 4;
+}
+
+/* Moves the first k cells of the right page to the end of the left one, or the last k of the left to the front of the
+ * right; the parent's separator follows. False, with nothing changed, when a page has no room. */
+static bool cells_shift(uint8_t *parent, uint32_t left_at, uint8_t *left, uint8_t *right, uint32_t count, bool to_left)
+{
+    struct fmt_inner_cell sep_cell, edge;
+    uint8_t sep[KEY_BUF], next[KEY_BUF];
+    uint32_t n_left = pg_n(left), moved = 0;
+    if (!inner_cell(parent, left_at + 1, &sep_cell)) return false;
+    memcpy(sep, sep_cell.key.ptr, sep_cell.key.len);
+    uint32_t sep_len = (uint32_t)sep_cell.key.len;
+    const uint8_t *from = to_left ? right : left;
+    uint32_t first = to_left ? 0 : n_left - count;
+    for (uint32_t i = first; i < first + count; i++) moved += cell_size(from, i, true) + 2;
+    // The cell that becomes the right page's first gives its key dst_page the parent.
+    if (!inner_cell(from, to_left ? count : first, &edge)) return false;
+    memcpy(next, edge.key.ptr, edge.key.len);
+    uint32_t next_len = (uint32_t)edge.key.len;
+    const uint8_t *dst_page = to_left ? left : right;
+    if (page_room(dst_page, true) < moved + sep_len || page_room(parent, true) + sep_len < next_len) return false;
+    uint64_t rows = 0;
+    if (to_left) {
+        for (uint32_t i = 0; i < count; i++) {
+            struct fmt_inner_cell cell;
+            bool decoded = inner_cell(right, i, &cell);
+            CN_ASSERT(decoded);
+            if (i == 0) cell.key = (cn_slice){sep, sep_len};
+            inner_insert(left, n_left + i, &cell);
+            rows += cell.rows;
+        }
+        for (uint32_t i = count; i-- > 0;) slot_remove(right, i, true);
+        first_key_clear(right);
+    } else {
+        inner_rekey(right, 0, (cn_slice){sep, sep_len});
+        for (uint32_t i = 0; i < count; i++) {
+            struct fmt_inner_cell cell;
+            bool decoded = inner_cell(left, first + i, &cell);
+            CN_ASSERT(decoded);
+            inner_insert(right, i, &cell);
+            rows += cell.rows;
+        }
+        slots_truncate(left, first, true);
+        first_key_clear(right);
+    }
+    inner_rekey(parent, left_at + 1, (cn_slice){next, next_len});
+    struct fmt_inner_cell left_cell = {0}, right_cell = {0};
+    bool decoded = inner_cell(parent, left_at, &left_cell) && inner_cell(parent, left_at + 1, &right_cell);
+    CN_ASSERT(decoded);
+    set_rows(parent, left_at, to_left ? left_cell.rows + rows : left_cell.rows - rows);
+    set_rows(parent, left_at + 1, to_left ? right_cell.rows - rows : right_cell.rows + rows);
+    return true;
+}
+
+/* Children le and le + 1 of the parent, all latched exclusive and current. When one is underfull, the right page
+ * merges into the left if both fit in one page, or inner pages trade cells until each has 3. *merged when the right
+ * page went; it is freed in the edit unchanged, so a cursor saved on it reads it as it was, like a copied page. */
+static void pair_balance(struct wop *wop, buf_frame *parent_frame, uint32_t left_at, buf_frame *left_frame,
+                         buf_frame *right_frame, bool *merged)
+{
+    uint8_t *parent = buf_data(parent_frame), *left = buf_data(left_frame), *right = buf_data(right_frame);
+    bool inner = pg_level(left) > 0, packed_leaves = wop->tree->ref.leaf_kind == FMT_PAGE_LEAF_PACKED;
+    uint32_t n_left = pg_n(left), n_right = pg_n(right);
+    struct fmt_inner_cell sep_cell, left_cell = {0}, right_cell = {0};
+    *merged = false;
+    if (!inner && packed_leaves) return;
+    if (!underfull(left, packed_leaves) && !underfull(right, packed_leaves)) return;
+    bool decoded = inner_cell(parent, left_at + 1, &sep_cell) && inner_cell(parent, left_at, &left_cell) &&
+                   inner_cell(parent, left_at + 1, &right_cell);
+    CN_ASSERT(decoded);
+    uint32_t sep_len = inner ? (uint32_t)sep_cell.key.len : 0;
+    if (page_used(left, inner) + page_used(right, inner) + sep_len <= PS - slots_at(inner) &&
+        n_left + n_right <= SLOTS_MAX) {
+        uint8_t sep[KEY_BUF];
+        memcpy(sep, sep_cell.key.ptr, sep_len);
+        for (uint32_t i = 0; i < n_right; i++) {
+            if (!inner) {
+                cell_append(left, right, i, false);
+                continue;
+            }
+            struct fmt_inner_cell cell;
+            decoded = inner_cell(right, i, &cell);
+            CN_ASSERT(decoded);
+            if (i == 0) cell.key = (cn_slice){sep, sep_len};
+            inner_insert(left, n_left + i, &cell);
+        }
+        set_rows(parent, left_at, left_cell.rows + right_cell.rows);
+        slot_remove(parent, left_at + 1, true);
+        fmt_pref gone = pg_pref(right);
+        sm_free(wop->fx.edit, gone.page_id, 1, gone.write_gen);
+        atomic_fetch_sub_explicit(&wop->tree->n_pages, 1, memory_order_relaxed);
+        *merged = true;
+    } else if (inner && n_left < 3 && n_right >= 6 - n_left) {
+        if (!cells_shift(parent, left_at, left, right, 3 - n_left, true)) return;
+        buf_mark_dirty(wop->fx.pool, right_frame);
+    } else if (inner && n_right < 3 && n_left >= 6 - n_right) {
+        if (!cells_shift(parent, left_at, left, right, 3 - n_right, false)) return;
+        buf_mark_dirty(wop->fx.pool, right_frame);
+    } else {
+        return;
+    }
+    buf_mark_dirty(wop->fx.pool, left_frame);
+    buf_mark_dirty(wop->fx.pool, parent_frame);
+}
+
+/* The splice's result does not fit in its page: a new right page takes the cells from a cut outside [ent0, ent1),
+ * the one that balances bytes best and leaves both halves 3 children when it can. The node becomes the half that holds
+ * the range, the other half goes to extra, and *left_entry is the left half's entry in the parent. */
+static cn_status splice_split(struct wop *wop, struct held *held, uint32_t entry, uint32_t added, uint32_t *ent0,
+                              uint32_t *ent1, uint32_t *left_entry)
+{
+    uint8_t *page = buf_data(held->node);
+    uint32_t n = pg_n(page), cap = PS - INNER_SLOTS_AT, best = 0, best_score = UINT32_MAX;
+    uint16_t size[SLOTS_MAX + 1] = {0};
+    for (uint32_t j = 0; j < n; j++) {
+        struct fmt_inner_cell cell;
+        if (!inner_cell(page, j, &cell)) return CN_ERR_CORRUPT_PAGE;
+        size[j + 1] = (uint16_t)(size[j] + cell_size(page, j, true) + 2);
+    }
+    for (uint32_t cut = 1; cut < n; cut++) {
+        struct fmt_inner_cell cut_cell;
+        if ((cut > *ent0 && cut < *ent1) || !inner_cell(page, cut, &cut_cell)) continue;
+        uint32_t key_c = (uint32_t)cut_cell.key.len, left_bytes = 0, right_bytes = 0, left_n = 0, right_n = 0;
+        if (cut <= *ent0) {
+            left_bytes = size[cut];
+            right_bytes =
+                size[*ent0] - size[cut] + added + size[n] - size[*ent1] - (cut < *ent0 ? key_c : wop->sep_len);
+            left_n = cut;
+            right_n = *ent0 - cut + wop->n_cells + n - *ent1;
+        } else {
+            left_bytes = size[*ent0] + added + size[cut] - size[*ent1];
+            right_bytes = size[n] - size[cut] - key_c;
+            left_n = *ent0 + wop->n_cells + cut - *ent1;
+            right_n = n - cut;
+        }
+        if (left_bytes > cap || right_bytes > cap || left_n == 0 || right_n == 0 || left_n > SLOTS_MAX ||
+            right_n > SLOTS_MAX)
+            continue;
+        uint32_t score = (left_n < 3 || right_n < 3 ? cap + 1 : 0) +
+                         (left_bytes > right_bytes ? left_bytes - right_bytes : right_bytes - left_bytes);
+        if (score < best_score) {
+            best_score = score;
+            best = cut;
+        }
+    }
+    if (best == 0) return CN_ERR_ARGUMENT;
+    if (held->parent == nullptr) {
+        CN_TRY(grow_root(wop, held));
+        entry = 0;
+    }
+    uint8_t sep[KEY_BUF];
+    uint32_t sep_len = 0;
+    struct fmt_inner_cell cut;
+    bool decoded = inner_cell(page, best, &cut);
+    CN_ASSERT(decoded);
+    if (best == *ent0) {
+        memcpy(sep, wop->sep, wop->sep_len);
+        sep_len = wop->sep_len;
+    } else {
+        memcpy(sep, cut.key.ptr, cut.key.len);
+        sep_len = (uint32_t)cut.key.len;
+    }
+    buf_frame *sib = nullptr;
+    CN_TRY(page_new(wop, nullptr, FMT_PAGE_INNER, pg_pref(page).page_id, &sib));
+    uint8_t *right = buf_data(sib);
+    inner_init(right, pg_level(page));
+    cut.key = (cn_slice){nullptr, 0};
+    inner_insert(right, 0, &cut);
+    for (uint32_t j = best + 1; j < n; j++) cell_append(right, page, j, true);
+    slots_truncate(page, best, true);
+    bool compacted = page_compact(page, true);
+    CN_ASSERT(compacted);
+    const struct fmt_inner_cell upper = {.child = pg_pref(right), .key = {sep, sep_len}};
+    inner_insert(buf_data(held->parent), entry + 1, &upper);
+    buf_mark_dirty(wop->fx.pool, held->parent);
+    atomic_fetch_add_explicit(&wop->tree->n_pages, 1, memory_order_relaxed);
+    *left_entry = entry;
+    if (best <= *ent0) {
+        held->extra = held->node;
+        held->node = sib;
+        *ent0 -= best;
+        *ent1 -= best;
+    } else {
+        held->extra = sib;
+    }
+    return CN_OK;
+}
+
+/* Splice or left trim on the latched, current page at level stop, entry in the held parent. Every check comes before
+ * the first change. */
+static cn_status inner_apply(struct wop *wop, struct held *held, uint32_t entry)
 {
     uint8_t *page = buf_data(held->node);
     uint32_t n = pg_n(page), ent0 = 0, ent1 = 0, removed = 0;
@@ -444,21 +658,31 @@ static cn_status inner_apply(struct wop *wop, struct held *held)
         held_drop(wop, held);
         return corrupt(&wop->fx, here);
     }
+    bool split = false;
+    uint32_t left_entry = 0;
     if (wop->kind == WOP_SPLICE) {
         uint32_t need = 0;
         for (uint32_t i = 0; i < wop->n_cells; i++) {
             uint32_t key = i == 0 ? 0 : (uint32_t)wop->cells[i].key.len;
-            need +=
-                INNER_CELL_HEAD + key + (wop->cells[i].summary.len == 0 ? 1 : (uint32_t)wop->cells[i].summary.len) + 2;
+            need += INNER_CELL_HEAD + key + (uint32_t)wop->cells[i].summary.len + 2;
             rows_in += wop->cells[i].rows;
         }
-        if (ent1 <= ent0 || room + removed < need + KEY_BUF || n - (ent1 - ent0) + wop->n_cells == 0)
-            return CN_ERR_ARGUMENT;
+        if (ent1 <= ent0 || n - (ent1 - ent0) + wop->n_cells == 0) return CN_ERR_ARGUMENT;
         struct fmt_inner_cell first;
         bool decoded = inner_cell(page, ent0, &first);
         CN_ASSERT(decoded);
         wop->sep_len = (uint32_t)first.key.len;
         memcpy(wop->sep, first.key.ptr, first.key.len);
+        if (room + removed < need + wop->sep_len) {
+            cn_status status = splice_split(wop, held, entry, need + wop->sep_len, &ent0, &ent1, &left_entry);
+            if (status == CN_ERR_CORRUPT_PAGE) {
+                held_drop(wop, held);
+                return corrupt(&wop->fx, here);
+            }
+            CN_TRY(status);
+            split = true;
+            page = buf_data(held->node);
+        }
     }
     for (uint32_t i = ent1; i-- > ent0;) slot_remove(page, i, true);
     bool compacted = page_compact(page, true);
@@ -471,6 +695,27 @@ static cn_status inner_apply(struct wop *wop, struct held *held)
     }
     first_key_clear(page);
     buf_mark_dirty(wop->fx.pool, held->node);
+    if (held->parent != nullptr) {
+        uint8_t *parent = buf_data(held->parent);
+        if (split) {
+            buf_frame *left_frame = held->node, *right_frame = held->extra;
+            uint32_t left_at = left_entry;
+            struct fmt_inner_cell rcell;
+            bool decoded = inner_cell(parent, left_at + 1, &rcell);
+            CN_ASSERT(decoded);
+            if (!pref_eq(rcell.child, pg_pref(buf_data(right_frame)))) {
+                left_frame = held->extra;
+                right_frame = held->node;
+            }
+            set_rows(parent, left_at, rows_of(buf_data(left_frame)));
+            set_rows(parent, left_at + 1, rows_of(buf_data(right_frame)));
+            bool merged = false;
+            pair_balance(wop, held->parent, left_at, left_frame, right_frame, &merged);
+        } else {
+            set_rows(parent, entry, rows_of(page));
+        }
+        buf_mark_dirty(wop->fx.pool, held->parent);
+    }
     atomic_fetch_add_explicit(&wop->tree->n_pages, wop->n_cells, memory_order_relaxed);
     atomic_fetch_sub_explicit(&wop->tree->n_pages, wop->kind == WOP_SPLICE ? ent1 - ent0 : 0, memory_order_relaxed);
     atomic_fetch_add_explicit(&wop->tree->n_entries, rows_in, memory_order_relaxed);
@@ -523,12 +768,13 @@ static cn_status write_try(struct wop *wop, bool pess)
     if (pess) {
         status = make_current(wop, &held.node, nullptr, 0);
         uint32_t room = status == CN_OK && level > 0 ? page_room(buf_data(held.node), true) : UINT32_MAX;
-        if (status == CN_OK && room < room_wanted(wop, level) && pg_n(buf_data(held.node)) >= 6) {
+        if (status == CN_OK && room < room_wanted(wop, level)) {
             status = grow_root(wop, &held);
             if (status == CN_OK) status = split_inner(wop, &held, 0);
         }
-        // Past the root only a root leaf can still change the tree's reference, through its split.
-        if (status == CN_OK && level > 0 && held.parent == nullptr) {
+        // Past the root only a root leaf, or a splice's own root page, can still change the tree's reference.
+        if (status == CN_OK && level > 0 && held.parent == nullptr &&
+            !(wop->kind == WOP_SPLICE && level == wop->stop)) {
             sch_latch_release_excl(&tree->root_latch, OS_RANK_TREE_LATCH);
             held.root_latch = false;
         }
@@ -560,8 +806,7 @@ static cn_status write_try(struct wop *wop, bool pess)
         level--;
         if (pess) {
             status = make_current(wop, &held.node, held.parent, entry);
-            if (status == CN_OK && level > 0 && page_room(buf_data(held.node), true) < room_wanted(wop, level) &&
-                pg_n(buf_data(held.node)) >= 6)
+            if (status == CN_OK && level > 0 && page_room(buf_data(held.node), true) < room_wanted(wop, level))
                 status = split_inner(wop, &held, entry);
         } else if (held.parent != nullptr) {
             buf_unfix(fix->pool, held.parent, held.parent_mode);
@@ -570,7 +815,7 @@ static cn_status write_try(struct wop *wop, bool pess)
     }
     if (status == CN_OK && !pess && buf_needs_cow(fix->pool, held.node)) status = BT_PESSIMISTIC;
     if (status == CN_OK && wop->kind != WOP_ENTRY) {
-        status = inner_apply(wop, &held);
+        status = inner_apply(wop, &held, entry);
     } else if (status == CN_OK) {
         // After a split of the parent the key's entry may have moved one to the right.
         if (held.parent != nullptr) {
@@ -598,6 +843,125 @@ static cn_status write_run(struct wop *wop, bool pess)
         } else if (status != BT_RESTART) {
             return status;
         }
+    }
+}
+
+/* Holds the key's path exclusive from the root down to level low and, bottom-up, balances each underfull page with a
+ * sibling, then drops roots that have one child. A missing page is read once everything is released. */
+/* Where a rebalance stopped: the page to read or judged corrupt, and its level. */
+struct rebalance_at {
+    fmt_pref want;
+    uint32_t miss_level;
+    bool resident;
+    bool bad;
+};
+
+/* Holding root_latch exclusive: from the root down to level along the key, each page current, coupling so that only
+ * the page at level and its parent stay fixed exclusive; *entry is the parent's entry of that page. */
+static cn_status path_to(struct wop *wop, uint32_t level, buf_frame **upper, buf_frame **node, uint32_t *entry,
+                         struct rebalance_at *where)
+{
+    struct bt_fix *fix = &wop->fx;
+    uint32_t top = wop->tree->ref.height - 1u;
+    where->want = wop->tree->ref.root;
+    *upper = nullptr;
+    *node = nullptr;
+    for (uint32_t depth = top + 1; depth-- > level;) {
+        buf_frame *next = nullptr;
+        where->miss_level = depth;
+        CN_TRY(fix_resident(fix, where->want, depth, BUF_EXCLUSIVE, &next, &where->resident));
+        if (!where->resident) return CN_OK;
+        cn_status status = make_current(wop, &next, *node, *entry);
+        if (*upper != nullptr) buf_unfix(fix->pool, *upper, BUF_EXCLUSIVE);
+        *upper = *node;
+        *node = next;
+        if (status != CN_OK) return status;
+        struct fmt_inner_cell cell;
+        if (depth == level) return CN_OK;
+        if (!inner_find(buf_data(next), wop->key, false, entry) || !inner_cell(buf_data(next), *entry, &cell)) {
+            where->bad = true;
+            where->want = pg_pref(buf_data(next));
+            return CN_OK;
+        }
+        where->want = cell.child;
+    }
+    return CN_OK;
+}
+
+static cn_status rebalance_try(struct wop *wop, uint32_t low)
+{
+    struct bt_fix *fix = &wop->fx;
+    bt_tree *tree = wop->tree;
+    sch_latch_excl(&tree->root_latch, OS_RANK_TREE_LATCH);
+    CN_ASSERT(tree->ref.height >= 1 && tree->ref.height <= FMT_TREE_HEIGHT_MAX);
+    uint32_t top = tree->ref.height - 1u;
+    bool packed = tree->ref.leaf_kind == FMT_PAGE_LEAF_PACKED;
+    struct rebalance_at where = {.want = tree->ref.root, .resident = true};
+    cn_status status = CN_OK;
+    // Bottom-up, the path walked again for each level, so a level holds its parent and two children, never the path.
+    // A level frees at most two pages and copies a few space-map pages; a pathologically tall tree stops before the
+    // edit's pending-free buffer would overflow and keeps an underfull page.
+    for (uint32_t level = low;
+         status == CN_OK && where.resident && !where.bad && level < top && fix->edit->n_pending + 8 <= SM_PENDING_MAX;
+         level++) {
+        buf_frame *upper = nullptr, *node = nullptr, *sib = nullptr;
+        uint32_t here = 0;
+        status = path_to(wop, level, &upper, &node, &here, &where);
+        uint32_t n = status == CN_OK && where.resident && !where.bad ? pg_n(buf_data(upper)) : 0;
+        if (n >= 2 && underfull(buf_data(node), packed)) {
+            uint32_t other = here + 1 < n ? here + 1 : here - 1;
+            struct fmt_inner_cell cell;
+            where.bad = !inner_cell(buf_data(upper), other, &cell);
+            where.want = where.bad ? pg_pref(buf_data(upper)) : cell.child;
+            where.miss_level = level;
+            if (!where.bad) status = fix_resident(fix, where.want, level, BUF_EXCLUSIVE, &sib, &where.resident);
+            if (status == CN_OK && sib != nullptr) status = make_current(wop, &sib, upper, other);
+            if (status == CN_OK && sib != nullptr) {
+                bool merged = false;
+                uint32_t left_at = other < here ? other : here;
+                pair_balance(wop, upper, left_at, other < here ? sib : node, other < here ? node : sib, &merged);
+            }
+        }
+        if (sib != nullptr) buf_unfix(fix->pool, sib, BUF_EXCLUSIVE);
+        if (node != nullptr) buf_unfix(fix->pool, node, BUF_EXCLUSIVE);
+        if (upper != nullptr) buf_unfix(fix->pool, upper, BUF_EXCLUSIVE);
+    }
+    while (status == CN_OK && where.resident && !where.bad && top > low) {
+        buf_frame *root = nullptr;
+        where.want = tree->ref.root;
+        where.miss_level = top;
+        status = fix_resident(fix, where.want, top, BUF_EXCLUSIVE, &root, &where.resident);
+        if (status != CN_OK || !where.resident) break;
+        const uint8_t *page = buf_data(root);
+        struct fmt_inner_cell cell;
+        bool one = pg_n(page) == 1;
+        where.bad = one && !inner_cell(page, 0, &cell);
+        if (one && !where.bad) {
+            fmt_pref old = pg_pref(page);
+            tree->ref.root = cell.child;
+            tree->ref.height--;
+            sm_free(fix->edit, old.page_id, 1, old.write_gen);
+            atomic_fetch_sub_explicit(&tree->n_pages, 1, memory_order_relaxed);
+            top--;
+        }
+        buf_unfix(fix->pool, root, BUF_EXCLUSIVE);
+        if (!one) break;
+    }
+    sch_latch_release_excl(&tree->root_latch, OS_RANK_TREE_LATCH);
+    if (status != CN_OK) return status;
+    if (where.bad) return corrupt(fix, where.want);
+    return where.resident ? CN_OK : fix_missing(fix, where.want, where.miss_level);
+}
+
+static cn_status rebalance(struct wop *wop, uint32_t low)
+{
+    for (;;) {
+        wop->fx.release_gen = sm_release_gen(wop->fx.sm);
+        if (wop->tree->ref.height <= low + 1) return CN_OK;
+        cn_status status = rebalance_try(wop, low);
+        if (status == CN_ERR_NO_FRAME)
+            status = buf_clean_step(wop->fx.pool, 16) == CN_ERR_IO_HALTED ? CN_ERR_IO_HALTED : BT_RESTART;
+        if (status != BT_RESTART) return status;
     }
 }
 
@@ -675,7 +1039,14 @@ cn_status bt_splice(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_tre
                       .cells = cells,
                       .n_cells = n};
     if (tree->ref.height <= 1) return n == 0 ? CN_ERR_ARGUMENT : splice_root(&wop, cells, n);
-    return write_run(&wop, true);
+    CN_TRY(write_run(&wop, true));
+    return rebalance(&wop, 1);
+}
+
+cn_status bt_rebalance(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_tree *tree, cn_slice key)
+{
+    struct wop wop = {.fx = {.pool = pool, .sm = map, .tree = tree, .edit = edit}, .tree = tree, .key = key};
+    return rebalance(&wop, tree->ref.leaf_kind == FMT_PAGE_LEAF_PACKED ? 1 : 0);
 }
 
 cn_status write_trim_left(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_tree *tree,

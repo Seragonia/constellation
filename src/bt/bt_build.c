@@ -4,7 +4,7 @@
 #include "bt_internal.h"
 
 static const struct packed_form forms[] = {
-    {FMT_KS_NODE, false, 0, 0},     {FMT_KS_NPROP, true, 0, 0},   {FMT_KS_OUT, false, 0, 0},
+    {FMT_KS_NODE, false, 0, 0},     {FMT_KS_NPROP, true, 1, 0},   {FMT_KS_OUT, false, 0, 0},
     {FMT_KS_IN, false, 0, 0},       {FMT_KS_EPROP, true, 0, 0},   {FMT_KS_LABEL, false, 0, 0},
     {FMT_KS_RTYPE, false, 0, 0},    {FMT_KS_SPOG, false, 4, 1},   {FMT_KS_POSG, false, 0, 0},
     {FMT_KS_OSPG, false, 4, 2},     {FMT_KS_GSPO, false, 0, 0},   {FMT_KS_ID2TERM, true, 0, 0},
@@ -22,7 +22,6 @@ const struct packed_form *packed_form_of(uint16_t keyspace)
 enum : uint32_t {
     KEY_SLOT = 528,
     LEVELS_MAX = MEM_SLAB_BYTES / PS,
-    /* Slab 0. */
     LEAF_AT = 0,
     DIR_AT = LEAF_AT + PS, /* packed: {len, n} of each block */
     SCRATCH_AT = DIR_AT + PS,
@@ -32,7 +31,6 @@ enum : uint32_t {
     PREV_AT = LAST_AT + KEY_SLOT,
     BLOCK_AT = PREV_AT + KEY_SLOT,
     EDIT_AT = (BLOCK_AT + (uint32_t)sizeof(struct fmt_block) + 7) & ~7u,
-    /* Slab 1 in leaves_only mode: the cells of sealed leaves. */
     CELL_SLOT = 640,
     CELLS_MAX = MEM_SLAB_BYTES / CELL_SLOT,
     RUN_PAGES = 64,
@@ -51,7 +49,6 @@ static uint8_t *level_page(struct bt_builder *bld, uint32_t level)
     return (uint8_t *)bld->slabs[1].ptr + (size_t)(level - 1) * PS;
 }
 
-/* A key slot: u16 length, then the bytes. */
 static cn_slice key_get(struct bt_builder *bld, uint32_t off)
 {
     return (cn_slice){at0(bld, off) + 2, pg_u16(at0(bld, off))};
@@ -101,12 +98,13 @@ static cn_status pages_ensure(struct bt_builder *bld, uint32_t need)
     struct sm_edit *edit = (struct sm_edit *)at0(bld, EDIT_AT);
     if (bld->run_used < bld->run_pages) {
         memset(edit, 0, sizeof *edit);
-        CN_TRY(bt_meta_stage_trim(bld->meta, bld->sm, edit, bld->owner, bld->run_first, bld->run_used, &bld->wait));
+        CN_TRY(bt_meta_stage_trim(bld->meta, bld->sm, edit, bld->owner, bld->build, bld->run_first, bld->run_used,
+                                  &bld->wait));
         bld->run_pages = bld->run_used;
     }
     uint64_t first = 0;
     memset(edit, 0, sizeof *edit);
-    CN_TRY(bt_meta_stage_run(bld->meta, bld->sm, edit, bld->owner, RUN_PAGES, &bld->wait, &first));
+    CN_TRY(bt_meta_stage_run(bld->meta, bld->sm, edit, bld->owner, bld->build, RUN_PAGES, &bld->wait, &first));
     bld->run_first = first;
     bld->run_pages = RUN_PAGES;
     bld->run_used = 0;
@@ -131,6 +129,44 @@ static cn_status page_write(struct bt_builder *bld, const uint8_t *image, uint8_
 
 static cn_status cell_push(struct bt_builder *bld, uint32_t level, struct fmt_inner_cell *cell);
 
+static bool f64_less(uint64_t lhs, uint64_t rhs)
+{
+    double left, right;
+    memcpy(&left, &lhs, 8);
+    memcpy(&right, &rhs, 8);
+    return left < right;
+}
+
+/* Two kinds that differ give kind 0, which never skips. */
+static void summary_union(struct fmt_summary *acc, const struct fmt_summary *add, bool first)
+{
+    if (first || acc->kind != add->kind) {
+        *acc = first ? *add : (struct fmt_summary){0};
+        return;
+    }
+    bool lower = false, higher = false;
+    switch (acc->kind) {
+    case FMT_SUMMARY_INT:
+        lower = (int64_t)add->min < (int64_t)acc->min;
+        higher = (int64_t)add->max > (int64_t)acc->max;
+        break;
+    case FMT_SUMMARY_FLOAT:
+        lower = f64_less(add->min, acc->min);
+        higher = f64_less(acc->max, add->max);
+        break;
+    case FMT_SUMMARY_PREFIX:
+        lower = add->min < acc->min;
+        higher = add->max > acc->max;
+        break;
+    default: break;
+    }
+    if (lower) acc->min = add->min;
+    if (higher) acc->max = add->max;
+    acc->type_mask |= add->type_mask;
+    acc->has_nan |= add->has_nan;
+    acc->sig |= add->sig;
+}
+
 /* The rows and the summary union of an inner page's cells. */
 static void page_totals(const uint8_t *page, uint64_t *rows, struct fmt_summary *sum)
 {
@@ -145,13 +181,7 @@ static void page_totals(const uint8_t *page, uint64_t *rows, struct fmt_summary 
         decoded = fmt_summary_decode(&cur, &summary);
         CN_ASSERT(decoded);
         *rows += cell.rows;
-        if (i == 0) {
-            *sum = summary;
-        } else if (summary.kind == FMT_SUMMARY_SIGNATURE && sum->kind == FMT_SUMMARY_SIGNATURE) {
-            sum->sig |= summary.sig;
-        } else {
-            *sum = (struct fmt_summary){0};
-        }
+        summary_union(sum, &summary, i == 0);
     }
 }
 
@@ -230,7 +260,6 @@ static bool packed(const struct bt_builder *bld)
     return bld->leaf_kind == FMT_PAGE_LEAF_PACKED;
 }
 
-/* Bytes the open packed leaf holds: the head, the directory and the blocks. */
 static uint32_t packed_used(struct bt_builder *bld)
 {
     uint32_t n = pg_n(at0(bld, LEAF_AT)), used = PACKED_HEAD + 4 * n;
@@ -284,9 +313,7 @@ static cn_status leaf_seal(struct bt_builder *bld)
     if (bld->n_entries > bld->leaf_rows)
         cell.key = (cn_slice){key, separator(key_get(bld, PREV_AT), key_get(bld, FIRST_AT), key)};
     const struct packed_form *form = packed(bld) ? packed_form_of(bld->keyspace) : nullptr;
-    struct fmt_summary sum = {0};
-    if (form != nullptr && form->summary_kind == FMT_SUMMARY_SIGNATURE)
-        sum = (struct fmt_summary){.kind = FMT_SUMMARY_SIGNATURE, .sig = pg_u64(at0(bld, DIR_AT + PS - 8))};
+    struct fmt_summary sum = form != nullptr && form->summary_kind != 0 ? bld->leaf_sum : (struct fmt_summary){0};
     base_wcursor out = {sum_bytes, sum_bytes + sizeof sum_bytes};
     bool encoded = fmt_summary_encode(&sum, &out);
     CN_ASSERT(encoded);
@@ -294,7 +321,6 @@ static cn_status leaf_seal(struct bt_builder *bld)
     key_set(bld, PREV_AT, key_get(bld, LAST_AT));
     memset(leaf, 0, PS);
     leaf_init(leaf);
-    pg_put64(at0(bld, DIR_AT + PS - 8), 0);
     bld->leaf_rows = 0;
     if (!bld->leaves_only) return cell_push(bld, 1, &cell);
     CN_ASSERT(bld->n_cells < CELLS_MAX);
@@ -341,7 +367,6 @@ cn_status bt_build_add(struct bt_builder *bld, cn_slice key, cn_slice val, bool 
     return CN_OK;
 }
 
-/* Rows [start, start + n) of src as a block of their own. */
 static void block_slice(struct fmt_block *dst, const struct fmt_block *src, uint32_t start, uint32_t n)
 {
     dst->n_rows = n;
@@ -378,14 +403,22 @@ static uint32_t block_fit(struct bt_builder *bld, const struct fmt_block *block,
     return low;
 }
 
-cn_status bt_build_add_block(struct bt_builder *bld, const struct fmt_block *block)
+cn_status bt_build_add_block(struct bt_builder *bld, const struct fmt_block *block, const struct fmt_summary *row_sums)
 {
     CN_ASSERT(bld->started && packed(bld));
     cells_settle(bld);
     const struct packed_form *form = packed_form_of(bld->keyspace);
     if (block->keyspace != bld->keyspace || block->arity != bld->arity || block->key_cols != bld->key_cols ||
-        block->has_value != form->has_value || block->n_rows == 0 || block->n_rows > FMT_BLOCK_ROWS_MAX)
+        block->has_value != form->has_value || block->n_rows == 0 || block->n_rows > FMT_BLOCK_ROWS_MAX ||
+        (row_sums != nullptr) != (form->summary_kind == 1))
         return CN_ERR_ARGUMENT;
+    for (uint32_t row = 0; row_sums != nullptr && row < block->n_rows; row++) {
+        uint8_t bytes[FMT_INNER_SUMMARY_MAX];
+        base_wcursor out = {bytes, bytes + sizeof bytes};
+        if (row_sums[row].kind < FMT_SUMMARY_INT || row_sums[row].kind > FMT_SUMMARY_PREFIX ||
+            !fmt_summary_encode(&row_sums[row], &out))
+            return CN_ERR_ARGUMENT;
+    }
     uint8_t first[8 * FMT_ARITY_MAX], last[8 * FMT_ARITY_MAX];
     uint64_t cols[FMT_ARITY_MAX];
     uint32_t start = bld->resume;
@@ -414,11 +447,11 @@ cn_status bt_build_add_block(struct bt_builder *bld, const struct fmt_block *blo
         for (uint32_t col = 0; col < bld->key_cols; col++) cols[col] = block->columns[col][start + fit - 1];
         key_of_columns(cols, bld->key_cols, last);
         key_taken(bld, first_key, (cn_slice){last, (size_t)8u * bld->key_cols});
-        if (form->summary_kind == FMT_SUMMARY_SIGNATURE) {
-            uint64_t sig = pg_u64(at0(bld, DIR_AT + PS - 8));
-            for (uint32_t row = start; row < start + fit; row++)
-                sig |= 1ull << (block->columns[form->summary_column][row] % 64);
-            pg_put64(at0(bld, DIR_AT + PS - 8), sig);
+        for (uint32_t row = start; form->summary_kind != 0 && row < start + fit; row++) {
+            const struct fmt_summary sig = {.kind = FMT_SUMMARY_SIGNATURE,
+                                            .sig = 1ull << (block->columns[form->summary_column][row] % 64)};
+            summary_union(&bld->leaf_sum, row_sums != nullptr ? &row_sums[row] : &sig,
+                          bld->leaf_rows == 0 && row == start);
         }
         bld->leaf_rows += fit;
         bld->n_entries += fit;
@@ -474,7 +507,8 @@ cn_status bt_build_end(struct bt_builder *bld, bt_tree *out)
     if (bld->run_used < bld->run_pages) {
         struct sm_edit *edit = (struct sm_edit *)at0(bld, EDIT_AT);
         memset(edit, 0, sizeof *edit);
-        CN_TRY(bt_meta_stage_trim(bld->meta, bld->sm, edit, bld->owner, bld->run_first, bld->run_used, &bld->wait));
+        CN_TRY(bt_meta_stage_trim(bld->meta, bld->sm, edit, bld->owner, bld->build, bld->run_first, bld->run_used,
+                                  &bld->wait));
         bld->run_pages = bld->run_used;
     }
     ref.n_pages = bld->n_pages;

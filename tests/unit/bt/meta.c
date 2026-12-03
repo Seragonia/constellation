@@ -7,7 +7,6 @@ enum : uint32_t { TREE_ID = 93, KEY_BYTES = 64 };
 
 static struct bt_test meta_test;
 
-/* Inside the edit: one new page with a frame of its own. */
 static cn_status new_page(struct bt_test *test, struct sm_edit *edit, fmt_pref *out)
 {
     uint64_t page = sm_alloc(test->s.sm, edit, 0);
@@ -40,7 +39,6 @@ static cn_status release_once(struct bt_test *test, const uint64_t *views, uint3
     return bt_meta_release_step(&test->meta, test->s.sm, &test->s.edit, epoch - 2, views, n_views, 64, &test->wait);
 }
 
-/* Steps until nothing more is released. */
 static cn_status release_all(struct bt_test *test, const uint64_t *views, uint32_t n_views)
 {
     for (uint64_t rows = UINT64_MAX, free_pages = 0;
@@ -52,7 +50,6 @@ static cn_status release_all(struct bt_test *test, const uint64_t *views, uint32
     return CN_OK;
 }
 
-/* Whether a KS_FREED run row holds page. */
 static bool freed_has(struct bt_test *test, uint64_t page)
 {
     static bt_cursor cur;
@@ -76,8 +73,6 @@ static void publish_n(struct bt_test *test, uint32_t n)
 {
     for (uint32_t i = 0; i < n; i++) bt_test_publish(test);
 }
-
-/* ---- u_sm_release_skip_busy ---- */
 
 static void skip_busy_body(void *arg, uint32_t, int *failed)
 {
@@ -108,8 +103,6 @@ CN_TEST(u_sm_release_skip_busy)
     CN_CHECK(buf_test_run(&test->s.base, 1, skip_busy_body, test));
     bt_test_stop(test);
 }
-
-/* ---- u_sm_release_waits_for_io ---- */
 
 /* The single worker serves no I/O between the prefetch and the release step, so the read is still in flight. */
 static void waits_io_body(void *arg, uint32_t, int *failed)
@@ -143,8 +136,6 @@ CN_TEST(u_sm_release_waits_for_io)
     CN_CHECK(buf_test_run(&test->s.base, 1, waits_io_body, test));
     bt_test_stop(test);
 }
-
-/* ---- u_sm_release_window ---- */
 
 static void window_body(void *arg, uint32_t, int *failed)
 {
@@ -181,8 +172,6 @@ CN_TEST(u_sm_release_window)
     CN_CHECK(buf_test_run(&test->s.base, 1, window_body, test));
     bt_test_stop(test);
 }
-
-/* ---- u_sm_pending_bound ---- */
 
 /* A tree of small large values freed whole in one step: the pending buffer flushes as it goes, and every value gets
  * one KS_FREED row. */
@@ -231,8 +220,6 @@ CN_TEST(u_sm_pending_bound)
     CN_CHECK(buf_test_run(&test->s.base, 1, pending_body, test));
     bt_test_stop(test);
 }
-
-/* ---- u_tree_corruption_seen ---- */
 
 /* Writes page out, drops its frame, and flips one body byte on disk. */
 static bool flip(struct bt_test *test, fmt_pref page)
@@ -334,8 +321,6 @@ CN_TEST(u_tree_corruption_seen)
     CN_CHECK(buf_test_run(&test->s.base, 1, corruption_body, test));
     bt_test_stop(test);
 }
-
-/* ---- u_tree_release_pins ---- */
 
 /* A two-level large value released step by step under a meta tree of height 3 or more; every pin a step takes stays
  * below the cap that buf_fix traps on. */

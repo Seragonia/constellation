@@ -327,7 +327,8 @@ cn_status bt_block(bt_cursor *cursor, struct fmt_block *out)
     }
 }
 
-/* Kind 4: a signature of the summarized column's ids mod 64; kind 3: the first 8 bytes of the normalized keys. */
+/* Kind 4: a signature of the summarized column's ids mod 64; kind 3: the first 8 bytes of the value column's normalized
+ * keys. Kinds 1 and 2 never skip: the bounds are normalized keys, which bt cannot read as numbers. */
 bool bt_skip_child(bt_cursor *cursor, const struct bt_pred *pred)
 {
     struct bt_cur *cur = cur_of(cursor);
@@ -335,6 +336,9 @@ bool bt_skip_child(bt_cursor *cursor, const struct bt_pred *pred)
     struct fmt_summary sum;
     base_cursor src = {cur->summary, cur->summary + cur->sum_len};
     if (!fmt_summary_decode(&src, &sum)) return false;
+    const struct packed_form *form = packed_form_of(cur->tree->keyspace);
+    if (form == nullptr || pred->column != (sum.kind == 4 ? form->summary_column : cur->tree->ref.key_cols))
+        return false;
     bool skip = false;
     if (sum.kind == 4 && pred->low.len == 8 && pred->high.len == 8 && memcmp(pred->low.ptr, pred->high.ptr, 8) == 0) {
         uint64_t id = 0;
@@ -360,6 +364,12 @@ void bt_cursor_close(bt_cursor *cursor)
     struct bt_cur *cur = cur_of(cursor);
     cur_release(cur);
     cur->state = CUR_NONE;
+}
+
+uint64_t bt_cursor_leaf(const bt_cursor *cursor)
+{
+    const struct bt_cur *cur = (const struct bt_cur *)cursor->opaque;
+    return cur->state == CUR_ON ? cur->leaf.page_id : 0;
 }
 
 static cn_status group_check(struct bt_cur *cur, cn_status status, cn_slice prefix)

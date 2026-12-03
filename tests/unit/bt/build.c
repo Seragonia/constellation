@@ -86,8 +86,6 @@ static bool leaves_of(struct bt_test *test, const bt_tree *tree, struct leaves *
 
 static struct leaves leaves_scratch;
 
-/* ---- u_bt_build_full ---- */
-
 static uint32_t entry_len(uint64_t id)
 {
     return (uint32_t)(id * 37 % 700);
@@ -100,7 +98,6 @@ static void build_body(void *arg, uint32_t, int *failed)
     static bt_cursor cur;
     static uint8_t kbuf[KEY_BYTES], vbuf[1024];
     const uint32_t n = 20000;
-    // Slotted, with keys of up to 512 bytes and values of up to 700.
     uint64_t owner = bt_test_owner(test);
     CN_CHECK(bt_build_begin(&bld, &test->ctx, &test->meta, test->s.sm, owner, 0, FMT_PAGE_LEAF_SLOTTED, 0, 0, TREE_ID,
                             false) == CN_OK);
@@ -115,7 +112,6 @@ static void build_body(void *arg, uint32_t, int *failed)
     CN_CHECK(leaves_of(test, &tree, lvs) && lvs->not_full == 0 && lvs->min_children >= 3);
     CN_CHECK(lvs->n + 1 < tree.ref.n_pages && tree.ref.n_pages < lvs->n * 11 / 10 + 2);
     CN_CHECK(bt_test_rows(test, 0x8005, owner) > 0);
-    // Read back equal, forward and by seeks.
     CN_CHECK(bt_seek(&cur, bt_test_pool(test), test->s.sm, &tree, (cn_slice){kbuf, 0}, BT_GE) == CN_OK);
     for (uint64_t id = 0; id < n; id++) {
         cn_slice key, val, got_key, got_val;
@@ -133,11 +129,9 @@ static void build_body(void *arg, uint32_t, int *failed)
              CN_OK);
     CN_CHECK(bt_test_publish_owner(test, owner) == CN_OK);
     CN_CHECK(bt_test_rows(test, 0x8005, owner) == 0 && bt_test_rows(test, 0x8007, owner) == 0);
-    // An empty input gives the empty reference.
     CN_CHECK(bt_build_begin(&bld, &test->ctx, &test->meta, test->s.sm, owner + 1, 0, FMT_PAGE_LEAF_SLOTTED, 0, 0,
                             TREE_ID, false) == CN_OK);
     CN_CHECK(bt_build_end(&bld, &tree) == CN_OK && tree.ref.root.page_id == 0 && tree.ref.n_entries == 0);
-    // One leaf of input gives that leaf as the root.
     CN_CHECK(bt_build_begin(&bld, &test->ctx, &test->meta, test->s.sm, owner + 2, 0, FMT_PAGE_LEAF_SLOTTED, 0, 0,
                             TREE_ID, false) == CN_OK);
     for (uint64_t id = 0; id < 3; id++)
@@ -145,7 +139,6 @@ static void build_body(void *arg, uint32_t, int *failed)
     CN_CHECK(bt_build_end(&bld, &tree) == CN_OK && tree.ref.height == 1 && tree.ref.n_entries == 3);
 }
 
-/* KS_LABEL blocks of 128 rows: (label, node). */
 static void label_block(struct fmt_block *block, uint64_t first, uint32_t rows)
 {
     memset(block, 0, sizeof *block);
@@ -172,7 +165,7 @@ static void packed_body(void *arg, uint32_t, int *failed)
                             TREE_ID, false) == CN_OK);
     for (uint64_t id = 0; id < n; id += 128) {
         label_block(&block, id, (uint32_t)(n - id < 128 ? n - id : 128));
-        CN_CHECK(bt_build_add_block(&bld, &block) == CN_OK);
+        CN_CHECK(bt_build_add_block(&bld, &block, nullptr) == CN_OK);
     }
     bt_tree tree;
     CN_CHECK(bt_build_end(&bld, &tree) == CN_OK && tree.ref.n_entries == n);
@@ -205,11 +198,11 @@ static void packed_body(void *arg, uint32_t, int *failed)
     CN_CHECK(bt_build_begin(&bld, &test->ctx, &test->meta, test->s.sm, owner, FMT_KS_LABEL, FMT_PAGE_LEAF_PACKED, 2, 2,
                             TREE_ID, false) == CN_OK);
     label_block(&block, 1000, 10);
-    CN_CHECK(bt_build_add_block(&bld, &block) == CN_OK);
+    CN_CHECK(bt_build_add_block(&bld, &block, nullptr) == CN_OK);
     label_block(&block, 500, 10);
-    CN_CHECK(bt_build_add_block(&bld, &block) == CN_ERR_ARGUMENT);
+    CN_CHECK(bt_build_add_block(&bld, &block, nullptr) == CN_ERR_ARGUMENT);
     block.keyspace = FMT_KS_NODE;
-    CN_CHECK(bt_build_add_block(&bld, &block) == CN_ERR_ARGUMENT);
+    CN_CHECK(bt_build_add_block(&bld, &block, nullptr) == CN_ERR_ARGUMENT);
     bt_build_abort(&bld);
     CN_CHECK(bt_test_publish_owner(test, owner) == CN_OK);
 }
@@ -239,7 +232,7 @@ static void skip_body(void *arg, uint32_t, int *failed)
             block.columns[2][row] = i;
             block.columns[3][row] = 1;
         }
-        CN_CHECK(bt_build_add_block(&bld, &block) == CN_OK);
+        CN_CHECK(bt_build_add_block(&bld, &block, nullptr) == CN_OK);
     }
     bt_tree tree;
     CN_CHECK(bt_build_end(&bld, &tree) == CN_OK && tree.ref.height >= 2);
@@ -249,6 +242,7 @@ static void skip_body(void *arg, uint32_t, int *failed)
     const struct bt_pred pred = {.column = 1, .low = {page, 8}, .high = {page, 8}};
     CN_CHECK(bt_seek(&cur, bt_test_pool(test), test->s.sm, &tree, (cn_slice){zero, 32}, BT_GE) == CN_OK);
     uint32_t skipped = 0, kept = 0;
+    // NOLINTNEXTLINE(bugprone-infinite-loop): the increment's bt_next sets status
     for (cn_status status = CN_OK; status == CN_OK; status = bt_next(&cur)) {
         if (bt_skip_child(&cur, &pred)) {
             skipped++;
@@ -261,6 +255,193 @@ static void skip_body(void *arg, uint32_t, int *failed)
     CN_CHECK(bt_test_publish_owner(test, owner) == CN_OK);
 }
 
+/* KS_NPROP rows: property 0 has kind 1 row summaries, 1 kind 3, 2 both in turn; values and node ids equal the row id.
+ */
+static void nprop_block(struct fmt_block *block, struct fmt_summary *sums, uint64_t first, uint32_t rows)
+{
+    memset(block, 0, sizeof *block);
+    block->n_rows = rows;
+    block->keyspace = FMT_KS_NPROP;
+    block->arity = 2;
+    block->key_cols = 2;
+    block->has_value = true;
+    for (uint32_t row = 0; row < rows; row++) {
+        uint64_t id = first + row, prop = id / 20000;
+        block->columns[0][row] = prop;
+        block->columns[1][row] = id;
+        block->values[row] = (struct fmt_value_ref){{nullptr, 0}, id, FMT_TAG_INTEGER};
+        bool prefix = prop == 1 || (prop == 2 && id % 2 == 1);
+        sums[row] = (struct fmt_summary){.kind = prefix ? FMT_SUMMARY_PREFIX : FMT_SUMMARY_INT,
+                                         .type_mask = FMT_CLASS_INTEGER,
+                                         .min = id,
+                                         .max = id};
+    }
+}
+
+/* A probe for value v over the whole tree: the row holding v is never skipped. */
+static bool probe_value(struct bt_test *test, const bt_tree *tree, uint64_t want, uint16_t column, uint32_t *skipped)
+{
+    static bt_cursor cur;
+    static struct fmt_block out;
+    uint8_t zero[16] = {0}, bound[8];
+    for (uint32_t i = 0; i < 8; i++) bound[i] = (uint8_t)(want >> (56 - 8 * i));
+    const struct bt_pred pred = {.column = column, .low = {bound, 8}, .high = {bound, 8}};
+    bool found = false;
+    *skipped = 0;
+    if (bt_seek(&cur, bt_test_pool(test), test->s.sm, tree, (cn_slice){zero, 16}, BT_GE) != CN_OK) return false;
+    // NOLINTNEXTLINE(bugprone-infinite-loop): the increment's bt_next sets status
+    for (cn_status status = CN_OK; status == CN_OK; status = bt_next(&cur)) {
+        if (bt_skip_child(&cur, &pred)) {
+            (*skipped)++;
+            continue;
+        }
+        if (bt_block(&cur, &out) != CN_OK) return false;
+        for (uint32_t row = 0; row < out.n_rows; row++) found = found || out.columns[1][row] == want;
+    }
+    bt_cursor_close(&cur);
+    return found;
+}
+
+static void value_summary_body(void *arg, uint32_t, int *failed)
+{
+    struct bt_test *test = arg;
+    static struct bt_builder bld;
+    static struct fmt_block block;
+    static struct fmt_summary sums[FMT_BLOCK_ROWS_MAX];
+    const uint64_t n = 60000;
+    uint64_t owner = bt_test_owner(test);
+    // The caller's summaries are required for KS_NPROP, refused elsewhere, and must be kinds 1 to 3 that encode.
+    for (uint32_t bad = 0; bad < 4; bad++) {
+        uint16_t keyspace = bad == 1 ? FMT_KS_LABEL : FMT_KS_NPROP;
+        CN_CHECK(bt_build_begin(&bld, &test->ctx, &test->meta, test->s.sm, owner, keyspace, FMT_PAGE_LEAF_PACKED, 2, 2,
+                                TREE_ID, false) == CN_OK);
+        nprop_block(&block, sums, 0, 10);
+        if (bad == 1) {
+            label_block(&block, 0, 10);
+        } else if (bad == 2) {
+            sums[3].kind = FMT_SUMMARY_SIGNATURE;
+        } else if (bad == 3) {
+            sums[3].type_mask = 1u << 13;
+        }
+        CN_CHECK(bt_build_add_block(&bld, &block, bad == 0 ? nullptr : sums) == CN_ERR_ARGUMENT);
+        bt_build_abort(&bld);
+    }
+    CN_CHECK(bt_build_begin(&bld, &test->ctx, &test->meta, test->s.sm, owner, FMT_KS_NPROP, FMT_PAGE_LEAF_PACKED, 2, 2,
+                            TREE_ID + 1, false) == CN_OK);
+    for (uint64_t id = 0; id < n; id += 100) {
+        nprop_block(&block, sums, id, 100);
+        CN_CHECK(bt_build_add_block(&bld, &block, sums) == CN_OK);
+    }
+    bt_tree tree;
+    CN_CHECK(bt_build_end(&bld, &tree) == CN_OK && tree.ref.n_entries == n && tree.ref.height >= 2);
+    // Kind 3 skips every leaf of property 1 but the one holding v, and nothing on another column.
+    uint32_t skipped = 0;
+    CN_CHECK(probe_value(test, &tree, 31234, 2, &skipped) && skipped > 0);
+    uint32_t prop1_skips = skipped;
+    CN_CHECK(probe_value(test, &tree, 31234, 1, &skipped) && skipped == 0);
+    // Only the leaves of property 1 skip: kind 1 bounds are not read, and a leaf of both kinds has no summary.
+    CN_CHECK(probe_value(test, &tree, 5000, 2, &skipped) && skipped == prop1_skips + 1);
+    CN_CHECK(probe_value(test, &tree, 45000, 2, &skipped) && skipped == prop1_skips + 1);
+    CN_CHECK(bt_test_publish_owner(test, owner) == CN_OK);
+}
+
+CN_TEST(u_bt_value_summary)
+{
+    struct bt_test *test = &build_test;
+    CN_CHECK(bt_test_start(test, 1, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test->s.base, 1, value_summary_body, test));
+    bt_test_stop(test);
+}
+
+/* KS_STAGED runs of one build of owner: their count and pages. */
+static uint64_t staged_pages(struct bt_test *test, uint64_t owner, uint64_t build, uint64_t *runs)
+{
+    static bt_cursor cur;
+    uint8_t prefix[18] = {0x80, 0x05};
+    for (uint32_t i = 0; i < 8; i++) {
+        prefix[2 + i] = (uint8_t)(owner >> (56 - 8 * i));
+        prefix[10 + i] = (uint8_t)(build >> (56 - 8 * i));
+    }
+    uint64_t pages = 0;
+    *runs = 0;
+    cn_status status = bt_seek(&cur, bt_test_pool(test), test->s.sm, &test->meta.tree, (cn_slice){prefix, 18}, BT_GE);
+    for (; status == CN_OK; status = bt_next(&cur)) {
+        cn_slice key, val;
+        bool lob = false;
+        if (bt_entry(&cur, &key, &val, &lob) != CN_OK || key.len != 26 || memcmp(key.ptr, prefix, 18) != 0) break;
+        pages += (uint64_t)val.ptr[0] | (uint64_t)val.ptr[1] << 8;
+        (*runs)++;
+    }
+    bt_cursor_close(&cur);
+    return pages;
+}
+
+/* Two builds under one owner: reclaiming the aborted one frees its runs and leaves the other's tree whole. */
+static void build_reclaim_body(void *arg, uint32_t, int *failed)
+{
+    struct bt_test *test = arg;
+    static struct bt_builder bld;
+    static uint8_t kbuf[KEY_BYTES], vbuf[1024];
+    const uint32_t n = 3000;
+    uint64_t owner = bt_test_owner(test);
+    bt_tree kept;
+    for (uint64_t build = 1; build <= 2; build++) {
+        CN_CHECK(bt_build_begin(&bld, &test->ctx, &test->meta, test->s.sm, owner, 0, FMT_PAGE_LEAF_SLOTTED, 0, 0,
+                                TREE_ID, false) == CN_OK);
+        bld.build = build;
+        for (uint64_t id = 0; id < n; id++)
+            CN_CHECK(bt_build_add(&bld, bt_test_key(kbuf, id, 0, 0), bt_test_val(vbuf, id, build, 600), false) ==
+                     CN_OK);
+        if (build == 1) {
+            CN_CHECK(bt_build_end(&bld, &kept) == CN_OK && kept.ref.n_entries == n);
+        } else {
+            bt_build_abort(&bld);
+        }
+    }
+    uint64_t runs_kept = 0, runs_gone = 0;
+    uint64_t kept_pages = staged_pages(test, owner, 1, &runs_kept),
+             gone_pages = staged_pages(test, owner, 2, &runs_gone);
+    CN_CHECK(kept_pages > 0 && gone_pages > 0 && runs_gone > 1);
+    bt_test_publish(test);
+    uint64_t free_before = test->s.sm->free_pages;
+    struct sch_wait_desc wait = {0};
+    for (bool done = false; !done;)
+        CN_CHECK(bt_meta_reclaim_build_step(&test->meta, test->s.sm, &test->s.edit, owner, 2, 4, &wait, &done) ==
+                 CN_OK);
+    uint64_t runs = 0, freed = test->s.sm->free_pages - free_before;
+    CN_CHECK(staged_pages(test, owner, 2, &runs) == 0 && runs == 0);
+    CN_CHECK(staged_pages(test, owner, 1, &runs) == kept_pages && runs == runs_kept);
+    // Each run's edit may copy a meta path; no more than the build's pages come back.
+    CN_CHECK(freed <= gone_pages && freed + runs_gone * (test->meta.tree.ref.height + 2) >= gone_pages);
+    // The freed pages are taken again by new writes, and the kept tree still reads back.
+    bt_tree other;
+    const struct fmt_tree_ref empty = {.leaf_kind = FMT_PAGE_LEAF_SLOTTED};
+    bt_tree_init(&other, &empty, TREE_ID + 1, 0);
+    for (uint64_t id = 0; id < gone_pages * 3; id++)
+        CN_CHECK(bt_test_put(test, &other, bt_test_key(kbuf, id, 0, 0), bt_test_val(vbuf, id, 9, 900), BT_PUT_UPSERT) ==
+                 CN_OK);
+    static bt_cursor cur;
+    CN_CHECK(bt_seek(&cur, bt_test_pool(test), test->s.sm, &kept, (cn_slice){kbuf, 0}, BT_GE) == CN_OK);
+    for (uint64_t id = 0; id < n; id++) {
+        cn_slice key, val;
+        bool lob = false;
+        cn_slice want = bt_test_val(vbuf, id, 1, 600);
+        CN_CHECK(bt_entry(&cur, &key, &val, &lob) == CN_OK && val.len == want.len &&
+                 memcmp(val.ptr, want.ptr, want.len) == 0);
+        CN_CHECK(bt_next(&cur) == (id + 1 < n ? CN_OK : CN_EOF));
+    }
+    bt_cursor_close(&cur);
+    CN_CHECK(bt_test_publish_owner(test, owner) == CN_OK);
+}
+
+CN_TEST(u_bt_build_reclaim_one)
+{
+    struct bt_test *test = &build_test;
+    CN_CHECK(bt_test_start(test, 1, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test->s.base, 1, build_reclaim_body, test));
+    bt_test_stop(test);
+}
+
 CN_TEST(u_bt_build_full)
 {
     struct bt_test *test = &build_test;
@@ -271,9 +452,6 @@ CN_TEST(u_bt_build_full)
     bt_test_stop(test);
 }
 
-/* ---- splice and free ---- */
-
-/* The key of entry i of the root, copied. */
 static cn_slice root_key(struct bt_test *test, const bt_tree *tree, uint32_t idx, uint8_t *buf)
 {
     buf_frame *frame = nullptr;
@@ -410,8 +588,6 @@ CN_TEST(u_bt_splice_free)
     bt_test_stop(test);
 }
 
-/* ---- large values ---- */
-
 static uint8_t lob_byte(uint64_t off)
 {
     return (uint8_t)(off * 2654435761u >> 13);
@@ -538,6 +714,8 @@ static void random_body(void *arg, uint32_t, int *failed)
         }
         CN_CHECK(status == CN_OK && loc.lob.len == lens[i] && loc.lob.depth == depths[i]);
         CN_CHECK(lob_check(test, &loc, &rng, written_byte));
+        lob_loc again = lob_loc_of(bt_test_pool(test), test->s.sm, &loc.lob);
+        CN_CHECK(again.file == loc.file && again.lease == loc.lease && lob_check(test, &again, &rng, written_byte));
     }
     CN_CHECK(bt_test_publish_owner(test, owner) == CN_OK);
     // Depths 3 and 4, past 2^32 bytes.
@@ -653,8 +831,6 @@ CN_TEST(u_bt_lob_replace_frees)
     bt_test_stop(test);
 }
 
-/* ---- u_bt_height_5_6 ---- */
-
 /* Keys of cells first and last of the level-1 page that holds probe, copied; last stops at the page's last cell. */
 static bool level1_keys(struct bt_test *test, const bt_tree *tree, cn_slice probe, uint32_t first, uint32_t last,
                         uint8_t *from, cn_slice *lhs, uint8_t *dst, cn_slice *rhs)
@@ -756,6 +932,152 @@ static void tall_body(void *arg, uint32_t, int *failed)
                                      BT_PUT_UPSERT) == CN_OK);
         bt_test_publish(test);
     }
+}
+
+enum : uint32_t { SHAPE_IDS = 20000 };
+
+static struct {
+    bool present[SHAPE_IDS];
+    uint8_t seed[SHAPE_IDS];
+    uint16_t len[SHAPE_IDS];
+} shape_model;
+
+static bool shape_reads(struct bt_test *test, const bt_tree *tree)
+{
+    static bt_cursor cur;
+    static uint8_t kbuf[KEY_BYTES], vbuf[2048];
+    cn_status status = bt_seek(&cur, bt_test_pool(test), test->s.sm, tree, (cn_slice){kbuf, 0}, BT_GE);
+    bool ok = status == CN_OK;
+    for (uint32_t id = 0; ok && id < SHAPE_IDS; id++) {
+        if (!shape_model.present[id]) continue;
+        cn_slice key = bt_test_key(kbuf, id, 504, 0), got_key, val;
+        bool lob = false;
+        cn_slice want = bt_test_val(vbuf, id, shape_model.seed[id], shape_model.len[id]);
+        ok = status == CN_OK && bt_entry(&cur, &got_key, &val, &lob) == CN_OK && key_order(got_key, key) == 0 &&
+             val.len == want.len && memcmp(val.ptr, want.ptr, want.len) == 0;
+        status = bt_next(&cur);
+    }
+    bt_cursor_close(&cur);
+    return ok && status == CN_EOF;
+}
+
+/* The level-1 page that holds probe: its number of children, the child that holds probe, and the key of the page after
+ * it, empty for the last. */
+static bool level1_upper(struct bt_test *test, const bt_tree *tree, cn_slice probe, uint32_t *n_out, uint32_t *child,
+                         uint8_t *buf, cn_slice *upper)
+{
+    fmt_pref pref = tree->ref.root;
+    *upper = (cn_slice){buf, 0};
+    for (uint32_t level = tree->ref.height - 1u; level >= 1; level--) {
+        buf_frame *frame = nullptr;
+        if (buf_fix(bt_test_pool(test), test->s.file.slot, pref, FMT_PAGE_INNER, tree->tree_id, BUF_SHARED, &frame) !=
+            CN_OK)
+            return false;
+        const uint8_t *page = buf_data(frame);
+        uint32_t n = rd16(page + 28);
+        bool ok = true, past = false;
+        *n_out = n;
+        for (uint32_t i = 0; ok && i < n && !past; i++) {
+            struct fmt_inner_cell cell = {0};
+            base_cursor cur = {page + rd16(page + 32 + (size_t)2 * i), page + FMT_PAGE_SIZE};
+            ok = fmt_inner_cell_decode(&cur, &cell);
+            past = ok && i > 0 && key_order(cell.key, probe) > 0;
+            if (ok && !past) pref = cell.child, *child = i;
+            if (past && level > 1) *upper = (cn_slice){buf, cell.key.len}, memcpy(buf, cell.key.ptr, cell.key.len);
+        }
+        buf_unfix(bt_test_pool(test), frame, BUF_SHARED);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/* Splices that grow a level-1 page past full and that shrink it to one child, at random places of a tree of
+ * full-length separators: the page splits outside the replaced range or merges with a neighbour, and the tree keeps
+ * its fanout and every key. */
+// cppcheck-suppress constParameterCallback ; CN_CHECK writes it
+static void splice_shape_body(void *arg, uint32_t, int *failed)
+{
+    struct bt_test *test = arg;
+    static struct bt_builder bld;
+    static struct fmt_inner_cell cells[64];
+    static uint8_t kbuf[KEY_BYTES], vbuf[2048], from_buf[KEY_BYTES], to_buf[KEY_BYTES], up_buf[KEY_BYTES];
+    bt_tree tree;
+    const struct fmt_tree_ref empty = {.leaf_kind = FMT_PAGE_LEAF_SLOTTED};
+    bt_tree_init(&tree, &empty, TREE_ID, 0);
+    memset(&shape_model, 0, sizeof shape_model);
+    // One id in 8, so that splices have new keys to add between them.
+    for (uint32_t id = 0; id < SHAPE_IDS; id += 8) {
+        CN_CHECK(bt_test_put(test, &tree, bt_test_key(kbuf, id, 504, 0), bt_test_val(vbuf, id, 0, 1), BT_PUT_UPSERT) ==
+                 CN_OK);
+        shape_model.present[id] = true;
+        shape_model.len[id] = 1;
+    }
+    uint64_t rng = 7;
+    uint32_t split = 0, shrank = 0;
+    for (uint32_t round = 1; round <= 160; round++) {
+        bool grow = round <= 120;
+        // Growing: the child holding a key that moves slowly through one region becomes three, so the level-1 pages
+        // there fill up and split. Shrinking: all children but the first become one.
+        uint64_t probe_id = grow ? 4000 + 24 * round : bt_test_rand(&rng) % SHAPE_IDS;
+        cn_slice probe = bt_test_key(kbuf, probe_id, 504, 0), from = {0}, dst = {0}, upper = {0};
+        uint32_t n = 0, child = 0;
+        if (!level1_upper(test, &tree, probe, &n, &child, up_buf, &upper) || (grow && child == 0)) continue;
+        // A range of two children puts a split's cut next to it on either side.
+        uint32_t first = grow ? child : 1, last = first + 1 + (grow && round % 3 != 0 && first + 2 <= n);
+        if (!level1_keys(test, &tree, probe, first, last, from_buf, &from, to_buf, &dst)) continue;
+        if (!grow || last == n) dst = (cn_slice){to_buf, 0};
+        cn_slice end = dst.len > 0 ? dst : upper;
+        uint32_t removed = grow ? last - first : n - first, count = 0;
+        for (uint32_t id = 0; id < SHAPE_IDS; id++) {
+            cn_slice key = bt_test_key(kbuf, id, 504, 0);
+            count += key_order(key, from) >= 0 && (end.len == 0 || key_order(key, end) < 0);
+        }
+        // Three new leaves of 2 large entries spread over the range, or one leaf of a single entry.
+        uint32_t want = grow ? 6 : 1, step = count / want > 0 ? count / want : 1, seen = 0, len = grow ? 1000 : 1;
+        uint64_t owner = bt_test_owner(test);
+        CN_CHECK(bt_build_begin(&bld, &test->ctx, &test->meta, test->s.sm, owner, 0, FMT_PAGE_LEAF_SLOTTED, 0, 0,
+                                TREE_ID, true) == CN_OK);
+        for (uint32_t id = 0; id < SHAPE_IDS; id++) {
+            cn_slice key = bt_test_key(kbuf, id, 504, 0);
+            if (key_order(key, from) < 0 || (end.len > 0 && key_order(key, end) >= 0)) continue;
+            bool take = seen % step == 0 && seen / step < want;
+            seen++;
+            shape_model.present[id] = take;
+            shape_model.seed[id] = (uint8_t)round;
+            shape_model.len[id] = (uint16_t)len;
+            if (take) CN_CHECK(bt_build_add(&bld, key, bt_test_val(vbuf, id, round, len), false) == CN_OK);
+        }
+        bt_tree unused;
+        CN_CHECK(bt_build_end(&bld, &unused) == CN_OK);
+        uint32_t n_cells = bt_build_take_cells(&bld, cells, 64);
+        struct sm_edit *edit = &test->s.edit;
+        uint64_t pages = atomic_load(&tree.n_pages);
+        CN_CHECK(bt_test_begin(test, edit, &tree, 2) == CN_OK);
+        cn_status status = bt_splice(bt_test_pool(test), test->s.sm, edit, &tree, from, dst, cells, n_cells);
+        if (status == CN_OK) status = bt_meta_publish(&test->meta, test->s.sm, edit, owner);
+        CN_CHECK(bt_test_end(test, edit, status) == CN_OK);
+        bt_build_abort(&bld);
+        for (bool done = false; !done;)
+            CN_CHECK(bt_meta_retire_step(&test->meta, test->s.sm, edit, owner, 16, &test->wait, &done) == CN_OK);
+        // More pages than the leaves added means an inner page split; fewer than removed, a merge.
+        int64_t delta = (int64_t)atomic_load(&tree.n_pages) - (int64_t)pages, leaves = (int64_t)n_cells - removed;
+        split += delta > leaves;
+        shrank += delta < leaves;
+        struct leaves *lvs = &leaves_scratch;
+        CN_CHECK(leaves_of(test, &tree, lvs) && lvs->min_children >= 3);
+        CN_CHECK(shape_reads(test, &tree));
+        if (*failed) return;
+        bt_test_publish(test);
+    }
+    CN_CHECK(split >= 3 && shrank >= 20);
+}
+
+CN_TEST(u_bt_splice_shape)
+{
+    struct bt_test *test = &build_test;
+    CN_CHECK(bt_test_start(test, 1, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test->s.base, 1, splice_shape_body, test));
+    bt_test_stop(test);
 }
 
 CN_TEST(u_bt_height_5_6)
