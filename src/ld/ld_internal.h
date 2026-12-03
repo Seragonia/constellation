@@ -43,7 +43,7 @@ enum ld_phase : uint8_t {
     LD_PH_PARSE,       /* the node sources, row by row, into NROWS; data label names into the names sorter */
     LD_PH_NAMES_LABEL, /* the label names found in data: interned in one batch, their occurrences joined with their ids */
     LD_PH_NODE_JOIN,   /* NROWS with their data label ids: keyed rows into the node sorter, unkeyed rows into NOKEY */
-    LD_PH_NODE_IDS,    /* sorted nodes to ids, duplicates refused, into NODES and KEYS; unkeyed nodes after them */
+    LD_PH_NODE_IDS,    /* sorted nodes to ids, duplicates resolved by the policy, into NODES and KEYS; unkeyed nodes after them */
     LD_PH_NODE_BUILD,  /* KS_NODE; PROPS and LABELS streams with the counts */
     LD_PH_SORT_PROPS,  /* PROPS sorted by (property, node) */
     LD_PH_BUILD_PROPS, /* KS_NPROP */
@@ -217,7 +217,7 @@ struct ld_state {
     uint64_t cur_id;
     uint64_t prev_seq;
     uint64_t group_seq;   /* the first load row of the current run of equal keys in NODE_IDS */
-    bool group_load, group_existing; /* the run holds a load row, an existing node */
+    bool group_load, group_existing; /* the run holds a load row, an existing node; the held one is the existing node */
     uint64_t n_kprops;    /* ids in kprops */
     uint64_t n_keys;      /* the records of KEYS */
     uint64_t km_slabs;    /* slabs in keymap */
@@ -239,6 +239,7 @@ struct ld_state {
     uint32_t sub;         /* the place inside a phase */
     uint32_t batch_row, batch_rows;
     uint32_t rec_len;
+    uint32_t cand_len; /* the payload length of the held candidate of NODE_IDS, in pay; rec_len is its key's */
     uint32_t set_len, cache_len, rel_set_len, rel_cache_len;
     uint32_t rel_cols, rel_type_index;
     uint32_t rel_types, rel_props, n_stats;

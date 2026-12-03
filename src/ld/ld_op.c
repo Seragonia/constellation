@@ -154,6 +154,7 @@ struct copy_state {
     uint64_t n_lists, n_cols;
     uint32_t n_sources, pre;
     uint8_t stage;
+    uint8_t duplicates; /* LD_DUP_ERROR, or the policy the duplicates option named */
     bool pcs_open, batch_held, file_open, reader_open, read_done, job_open;
 };
 static_assert(sizeof(struct copy_state) <= MEM_SLAB_BYTES);
@@ -570,8 +571,14 @@ static cn_status option_key(struct copy_state *st, cn_slice key, uint8_t id, con
         CN_TRY(value_string(st, key, parent, v, &text));
         if (slice_is(text, "error"))
             return CN_OK;
-        if (slice_is(text, "first") || slice_is(text, "last"))
-            return copy_unsupported(st, key, "key");
+        if (slice_is(text, "first")) {
+            st->duplicates = LD_DUP_FIRST;
+            return CN_OK;
+        }
+        if (slice_is(text, "last")) {
+            st->duplicates = LD_DUP_LAST;
+            return CN_OK;
+        }
         return key_error(st, key);
     case CK_MISSING:
         CN_TRY(value_string(st, key, parent, v, &text));
@@ -1080,7 +1087,7 @@ static cn_status copy_job(struct copy_state *st)
                                     .n_sources = st->n_sources,
                                     .source = copy_source_at,
                                     .ctx = st,
-                                    .duplicates = LD_DUP_ERROR,
+                                    .duplicates = st->duplicates,
                                     .missing = LD_MISSING_ERROR,
                                     .on_error = IO_ON_ERROR_STOP};
         st->env = (struct ld_env){.exec = st->ctx};

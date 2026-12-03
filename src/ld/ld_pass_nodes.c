@@ -23,6 +23,69 @@ static cn_status node_record(struct ld_state *st, uint64_t id, cn_slice payload)
     return ld_stream_put(st, LD_S_NODES, payload.ptr, (uint32_t)payload.len);
 }
 
+/* The lob refs of a node record's properties: a row that is not kept releases its temp large values here. */
+static void release_lobs(struct ld_state *st, const uint8_t *payload, uint32_t len)
+{
+    uint32_t pos = props_at(payload);
+    while (pos + 12 <= len) {
+        const uint32_t enc_len = get_u32le(payload + pos + 8);
+        if (enc_len > 0 && payload[pos + 12] == FMT_TAG_LOB_REF) {
+            lob_loc loc;
+            memcpy(&loc, payload + pos + 13, sizeof loc);
+            lob_drop_temp(&st->exec->run, &loc);
+        }
+        pos += 12 + enc_len;
+    }
+}
+
+/* The candidate of a key is the row kept so far: its key in aux, its payload in pay. Emitted when the next key comes. */
+static cn_status emit_candidate(struct ld_state *st)
+{
+    uint8_t id_bytes[8];
+    if (st->group_existing) {
+        put_u64le(id_bytes, get_u64le(st->pay.ptr) | 1ull << 63);
+        CN_TRY(ld_put_var(st, LD_S_KEYS, st->aux.ptr, st->rec_len, id_bytes, 8));
+    } else {
+        const uint64_t id = st->base_id + st->result.nodes_loaded;
+        put_u64le(id_bytes, id);
+        CN_TRY(ld_put_var(st, LD_S_KEYS, st->aux.ptr, st->rec_len, id_bytes, 8));
+        CN_TRY(node_record(st, id, (cn_slice){st->pay.ptr, st->cand_len}));
+        st->result.nodes_loaded++;
+    }
+    st->n_keys++;
+    return CN_OK;
+}
+
+static void hold(struct ld_state *st, cn_slice key, cn_slice payload, uint64_t seq, bool existing)
+{
+    memcpy(st->aux.ptr, key.ptr, key.len);
+    memcpy(st->pay.ptr, payload.ptr, payload.len);
+    st->rec_len = (uint32_t)key.len;
+    st->cand_len = (uint32_t)payload.len;
+    st->prev_seq = seq;
+    st->group_existing = existing;
+    st->group_load = !existing;
+    if (!existing)
+        st->group_seq = seq;
+}
+
+/* The duplicate policy error: a load row repeating a load row, or a load row and an existing node of one key. */
+static cn_status duplicate_error(struct ld_state *st, uint64_t seq, bool existing)
+{
+    char message[160];
+    if (!existing && st->group_load) {
+        snprintf(message, sizeof message, "duplicate key: row %llu of source %llu repeats row %llu of source %llu",
+                 (unsigned long long)(seq & (LD_ROWS_PER_SOURCE_MAX - 1)), (unsigned long long)(seq >> 48),
+                 (unsigned long long)(st->prev_seq & (LD_ROWS_PER_SOURCE_MAX - 1)),
+                 (unsigned long long)(st->prev_seq >> 48));
+        return ld_fail(st, CN_ERR_CONSTRAINT, message);
+    }
+    const uint64_t row = existing ? st->group_seq : seq;
+    snprintf(message, sizeof message, "duplicate key: row %llu of source %llu: the key already exists in the graph",
+             (unsigned long long)(row & (LD_ROWS_PER_SOURCE_MAX - 1)), (unsigned long long)(row >> 48));
+    return ld_fail(st, CN_ERR_CONSTRAINT, message);
+}
+
 cn_status ld_pass_node_ids(struct ld_state *st)
 {
     uint8_t *aux = st->aux.ptr;
@@ -33,9 +96,9 @@ cn_status ld_pass_node_ids(struct ld_state *st)
         st->sub = 1;
     }
     if (st->sub == 1) {
+        // The ids run from the instance's first id. One is taken here, the rest after the pass: a dropped row takes none.
         if (st->n_nodes != 0 && !st->append)
-            CN_TRY(txn_seq_take(st->exec->txn, FMT_SEQ_NODE, st->instance, st->n_nodes, &st->wait, &st->base_id));
-        // A new instance's ids are its sequence's first value plus the key rank.
+            CN_TRY(txn_seq_take(st->exec->txn, FMT_SEQ_NODE, st->instance, 1, &st->wait, &st->base_id));
         CN_TRY(ld_stream_open(st, LD_S_NODES));
         st->sub = 2;
     }
@@ -49,51 +112,37 @@ cn_status ld_pass_node_ids(struct ld_state *st)
             // An existing node's record is its real id alone (append mode); a load node's record starts with its sequence.
             const bool existing = payload.len == 8;
             const uint64_t seq = existing ? 0 : get_u64le(payload.ptr);
-            // The key is the key label's rank, then the key's encodings: a duplicate has the same key.
-            const bool same = st->rec_len != 0 && key.len == st->rec_len && memcmp(key.ptr, aux, key.len) == 0;
+            // A group is the adjacent records of one key, in input order. Two existing nodes of one key are not grouped.
+            const bool same = st->rec_len != 0 && key.len == st->rec_len && memcmp(key.ptr, aux, key.len) == 0 &&
+                              !(existing && st->group_existing);
             if (!same) {
-                st->group_load = false;
-                st->group_existing = false;
-            }
-            if (same && !existing && st->group_load) {
-                char message[160];
-                snprintf(message, sizeof message, "duplicate key: row %llu of source %llu repeats row %llu of source %llu",
-                         (unsigned long long)(seq & (LD_ROWS_PER_SOURCE_MAX - 1)), (unsigned long long)(seq >> 48),
-                         (unsigned long long)(st->prev_seq & (LD_ROWS_PER_SOURCE_MAX - 1)),
-                         (unsigned long long)(st->prev_seq >> 48));
-                return ld_fail(st, CN_ERR_CONSTRAINT, message);
-            }
-            if (same && ((!existing && st->group_existing) || (existing && st->group_load))) {
-                char message[160];
-                const uint64_t row = existing ? st->group_seq : seq;
-                snprintf(message, sizeof message, "duplicate key: row %llu of source %llu: the key already exists in the graph",
-                         (unsigned long long)(row & (LD_ROWS_PER_SOURCE_MAX - 1)), (unsigned long long)(row >> 48));
-                return ld_fail(st, CN_ERR_CONSTRAINT, message);
-            }
-            if (existing) {
-                st->group_existing = true;
-            } else if (!st->group_load) {
-                st->group_load = true;
-                st->group_seq = seq;
-            }
-            memcpy(aux, key.ptr, key.len);
-            st->rec_len = (uint32_t)key.len;
-            st->prev_seq = seq;
-            uint8_t id_bytes[8];
-            if (existing) {
-                // The node exists: no rank and no node record; its key maps to its real id, marked with bit 63.
-                put_u64le(id_bytes, get_u64le(payload.ptr) | 1ull << 63);
-                CN_TRY(ld_put_var(st, LD_S_KEYS, key.ptr, (uint32_t)key.len, id_bytes, 8));
-                st->n_keys++;
+                if (st->rec_len != 0)
+                    CN_TRY(emit_candidate(st));
+                hold(st, key, payload, seq, existing);
                 continue;
             }
-            const uint64_t id = st->base_id + st->result.nodes_loaded;
-            put_u64le(id_bytes, id);
-            CN_TRY(ld_put_var(st, LD_S_KEYS, key.ptr, (uint32_t)key.len, id_bytes, 8));
-            st->n_keys++;
-            CN_TRY(node_record(st, id, payload));
-            st->result.nodes_loaded++;
+            if (st->spec.duplicates == LD_DUP_ERROR)
+                return duplicate_error(st, seq, existing);
+            if (st->spec.duplicates == LD_DUP_LAST) {
+                // The later row replaces the held one; an existing node of the key is not available for it.
+                if (existing || st->group_existing)
+                    return ld_fail(st, CN_ERR_UNSUPPORTED, "duplicates: 'last' against a key that already exists in the "
+                                                           "graph is not available yet");
+                release_lobs(st, st->pay.ptr, st->cand_len);
+                st->result.duplicates_dropped++;
+                hold(st, key, payload, seq, false);
+            } else if (existing) {
+                // FIRST: the existing node was there first, so it replaces the held load row, which is dropped.
+                release_lobs(st, st->pay.ptr, st->cand_len);
+                st->result.duplicates_dropped++;
+                hold(st, key, payload, seq, true);
+            } else {
+                release_lobs(st, payload.ptr, (uint32_t)payload.len);
+                st->result.duplicates_dropped++;
+            }
         }
+        if (st->rec_len != 0)
+            CN_TRY(emit_candidate(st));
         ld_sort_close(st);
         CN_TRY(ld_reader_open(st, 0, LD_S_NOKEY));
         st->sub = 3;
@@ -113,6 +162,16 @@ cn_status ld_pass_node_ids(struct ld_state *st)
         ld_stream_drop(st, LD_S_NOKEY);
         CN_TRY(ld_stream_seal(st, LD_S_NODES));
         CN_TRY(ld_stream_seal(st, LD_S_KEYS));
+        st->sub = 4;
+    }
+    if (st->sub == 4) {
+        // The instance's sequence then ends after the ids kept, as the ids are the rank from the first one.
+        if (st->result.nodes_loaded > 1 && !st->append) {
+            uint64_t next = 0;
+            CN_TRY(txn_seq_take(st->exec->txn, FMT_SEQ_NODE, st->instance, st->result.nodes_loaded - 1, &st->wait, &next));
+            if (next != st->base_id + 1)
+                return CN_ERR_INTERNAL;
+        }
     }
     return CN_OK;
 }

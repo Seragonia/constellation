@@ -1963,3 +1963,217 @@ CN_TEST(u_ld_keymap_missing_end)
 {
     run_fixture(failed, keymap_missing_body);
 }
+
+enum : uint32_t { DUP_ROWS = 1000, DUP_SECOND = 50, DUP_DISTINCT = 800, DUP_DROPPED = 250, DUP_BYTES = 48 };
+static char csv_dup_first[DUP_ROWS * DUP_BYTES + 64];
+static char csv_dup_second[DUP_SECOND * DUP_BYTES + 64];
+static size_t dup_first_len, dup_second_len;
+static const char dup_knows[] = "src,dst,since\n1,2,2019\n5,1000,2020\n60,301,2021\n";
+static const uint8_t dup_person_roles[3] = {LD_COL_KEY, LD_COL_PROPERTY, LD_COL_PROPERTY};
+static const uint8_t dup_knows_roles[3] = {LD_COL_SRC_KEY, LD_COL_DST_KEY, LD_COL_PROPERTY};
+
+/* The key of row r of source 0: keys 1 to 100 come three times each, at rows k - 1, k + 99 and k + 199; keys 301 to 1000
+ * come once each. */
+static uint32_t dup_key(uint32_t row)
+{
+    return row < 300 ? row % 100 + 1 : row + 1;
+}
+
+static void dup_texts(void)
+{
+    dup_first_len = (size_t)snprintf(csv_dup_first, sizeof csv_dup_first, "id,name,age\n");
+    for (uint32_t r = 0; r < DUP_ROWS; r++)
+        dup_first_len += (size_t)snprintf(csv_dup_first + dup_first_len, sizeof csv_dup_first - dup_first_len,
+                                          "%u,s0-r%u,%u\n", dup_key(r), r, r);
+    dup_second_len = (size_t)snprintf(csv_dup_second, sizeof csv_dup_second, "id,name,age\n");
+    for (uint32_t k = 1; k <= DUP_SECOND; k++)
+        dup_second_len += (size_t)snprintf(csv_dup_second + dup_second_len, sizeof csv_dup_second - dup_second_len,
+                                           "%u,s1-k%u,%u\n", k, k, 1000 + k);
+}
+
+/* Source 0 and source 1 are Person sources, then the KNOWS source, in list order. */
+static void dup_descs(struct src_desc *d)
+{
+    desc_init(&d[0], csv_dup_first, dup_first_len);
+    d[0].kind = LD_NODES;
+    desc_labels(&d[0], "Person", nullptr);
+    d[0].key_label = text_of("Person");
+    desc_roles(&d[0], dup_person_roles, 3);
+    desc_init(&d[1], csv_dup_second, dup_second_len);
+    d[1].kind = LD_NODES;
+    desc_labels(&d[1], "Person", nullptr);
+    d[1].key_label = text_of("Person");
+    desc_roles(&d[1], dup_person_roles, 3);
+    desc_init(&d[2], dup_knows, sizeof dup_knows - 1);
+    d[2].kind = LD_RELS;
+    d[2].type = text_of("KNOWS");
+    d[2].src_label = text_of("Person");
+    d[2].dst_label = text_of("Person");
+    desc_roles(&d[2], dup_knows_roles, 3);
+}
+
+/* Runs the load of the descriptors, listed by order, into the graph named name with the duplicate policy. */
+static cn_status policy_load(struct src_desc *descs, const uint32_t *order, uint32_t n, const char *name, uint8_t policy,
+                             uint64_t instance_seq, struct ld_result *result)
+{
+    for (uint32_t i = 0; i < n; i++)
+        descs[order[i]].memory.pos = 0;
+    static struct list_load load;
+    load = (struct list_load){.descs = descs, .order = order, .n = n};
+    struct ld_spec job_spec = {.graph = text_of(name), .n_sources = n, .source = list_source, .ctx = &load,
+                               .duplicates = policy};
+    return run_load(&job_spec, instance_seq, ld_test.b.ctx.account, result);
+}
+
+static bool node_is(struct txn *txn, uint64_t graph, uint64_t node, uint64_t name_prop, uint64_t age_prop, const char *text,
+                    int64_t age)
+{
+    struct prop_read read;
+    int64_t value = 0;
+    return node_prop(txn, graph, node, name_prop, &read) && name_is(read.value, text) &&
+           node_prop(txn, graph, node, age_prop, &read) && decode_int(read.value, &value) && value == age;
+}
+
+/* The kept rows of the policy load: keys 1 to 100 are nodes 0 to 99 and keys 301 to 1000 are nodes 100 to 799. With first,
+ * key k keeps row k - 1 of source 0; with last, keys 1 to 50 keep source 1 and keys 51 to 100 keep row k + 199. */
+static void dup_check(struct txn *txn, const char *name, bool last, int *failed)
+{
+    bool found = false;
+    const uint64_t graph = graph_of(txn, name, &found);
+    CN_CHECK(found);
+    CN_CHECK(stat_of(txn, graph, STAT_NODES, 0, 0) == DUP_DISTINCT);
+    const uint64_t name_prop = prop_id(txn, "name"), age_prop = prop_id(txn, "age"), since = prop_id(txn, "since");
+    const uint64_t type = rel_type_id(txn);
+    CN_CHECK(name_prop != 0 && age_prop != 0 && since != 0 && type != 0);
+    if (!last) {
+        CN_CHECK(node_is(txn, graph, 0, name_prop, age_prop, "s0-r0", 0));
+        CN_CHECK(node_is(txn, graph, 49, name_prop, age_prop, "s0-r49", 49));
+        CN_CHECK(node_is(txn, graph, 99, name_prop, age_prop, "s0-r99", 99));
+        CN_CHECK(node_is(txn, graph, 100, name_prop, age_prop, "s0-r300", 300));
+        CN_CHECK(node_is(txn, graph, 799, name_prop, age_prop, "s0-r999", 999));
+    } else {
+        CN_CHECK(node_is(txn, graph, 0, name_prop, age_prop, "s1-k1", 1001));
+        CN_CHECK(node_is(txn, graph, 49, name_prop, age_prop, "s1-k50", 1050));
+        CN_CHECK(node_is(txn, graph, 50, name_prop, age_prop, "s0-r250", 250));
+        CN_CHECK(node_is(txn, graph, 99, name_prop, age_prop, "s0-r299", 299));
+        CN_CHECK(node_is(txn, graph, 100, name_prop, age_prop, "s0-r300", 300));
+        CN_CHECK(node_is(txn, graph, 799, name_prop, age_prop, "s0-r999", 999));
+    }
+    // The KNOWS rows name the keys 1-2, 5-1000 and 60-301: each end is the kept node of its key.
+    struct prop_read read;
+    int64_t value = 0;
+    CN_CHECK(rel_prop(txn, graph, 0, type, 1, 0, since, &read) && decode_int(read.value, &value) && value == 2019);
+    CN_CHECK(rel_prop(txn, graph, 4, type, 799, 1, since, &read) && decode_int(read.value, &value) && value == 2020);
+    CN_CHECK(rel_prop(txn, graph, 59, type, 100, 2, since, &read) && decode_int(read.value, &value) && value == 2021);
+    uint8_t key[64];
+    uint32_t key_len = 0;
+    CN_CHECK(count_rows(txn, FMT_KS_OUT, graph, key, sizeof key, &key_len) == 3);
+}
+
+static void dup_run(uint8_t policy, const char *name, bool last, int *failed)
+{
+    dup_texts();
+    static struct src_desc descs[3];
+    dup_descs(descs);
+    static const uint32_t order[3] = {0, 1, 2};
+    struct ld_result result = {0};
+    CN_CHECK(policy_load(descs, order, 3, name, policy, 0, &result) == CN_OK);
+    CN_CHECK(result.nodes_loaded == DUP_DISTINCT && result.rels_loaded == 3 && result.duplicates_dropped == DUP_DROPPED);
+    CN_CHECK(result.rows_read ==
+             result.nodes_loaded + result.rels_loaded + result.duplicates_dropped + result.rows_rejected);
+    struct txn *txn = nullptr;
+    CN_CHECK(read_begin(&txn) == CN_OK);
+    dup_check(txn, name, last, failed);
+    txn_rollback(txn);
+}
+
+static void dup_first_body(void *, uint32_t, int *failed)
+{
+    dup_run(LD_DUP_FIRST, "f", false, failed);
+}
+
+static void dup_last_body(void *, uint32_t, int *failed)
+{
+    dup_run(LD_DUP_LAST, "l", true, failed);
+}
+
+/* The same input with the error policy: the load fails, and no graph is published. */
+static void dup_error_body(void *, uint32_t, int *failed)
+{
+    dup_texts();
+    static struct src_desc descs[3];
+    dup_descs(descs);
+    static const uint32_t order[3] = {0, 1, 2};
+    struct ld_result result = {0};
+    CN_CHECK(policy_load(descs, order, 3, "e", LD_DUP_ERROR, 0, &result) == CN_ERR_CONSTRAINT);
+    CN_CHECK(ld_test.b.ctx.error != nullptr && strstr(ld_test.b.ctx.error->message, "duplicate key") != nullptr);
+    struct txn *txn = nullptr;
+    CN_CHECK(read_begin(&txn) == CN_OK);
+    bool found = false;
+    graph_of(txn, "e", &found);
+    CN_CHECK(!found);
+    txn_rollback(txn);
+}
+
+/* A load into g, which holds the keys 1 to 1000 of append_first: a key the graph holds keeps the graph's node under first,
+ * and its load rows are dropped; the key 1001 keeps its first row. */
+static void append_first_policy_body(void *, uint32_t, int *failed)
+{
+    append_first(failed);
+    static const char rows[] = "id,name,age\n1000,x,1\n1000,y,2\n1001,z,3\n1001,w,4\n";
+    static struct src_desc descs[1];
+    desc_init(&descs[0], rows, sizeof rows - 1);
+    desc_labels(&descs[0], "Person", nullptr);
+    descs[0].key_label = text_of("Person");
+    desc_roles(&descs[0], dup_person_roles, 3);
+    descs[0].kind = LD_NODES;
+    static const uint32_t order[1] = {0};
+    struct ld_result result = {0};
+    CN_CHECK(policy_load(descs, order, 1, "g", LD_DUP_FIRST, ld_test.seq_next[FMT_SEQ_NODE], &result) == CN_OK);
+    CN_CHECK(result.path == LD_PATH_APPEND && result.nodes_loaded == 1 && result.duplicates_dropped == 3);
+    CN_CHECK(result.rows_read == 4 && result.rows_read == result.nodes_loaded + result.duplicates_dropped);
+    struct txn *txn = nullptr;
+    CN_CHECK(read_begin(&txn) == CN_OK);
+    bool found = false;
+    const uint64_t graph = graph_of(txn, "g", &found);
+    CN_CHECK(found && stat_of(txn, graph, STAT_NODES, 0, 0) == 1001);
+    const uint64_t name_prop = prop_id(txn, "name"), age_prop = prop_id(txn, "age");
+    CN_CHECK(name_prop != 0 && age_prop != 0);
+    CN_CHECK(node_is(txn, graph, 999, name_prop, age_prop, "n1000", 10));
+    CN_CHECK(node_is(txn, graph, 1000, name_prop, age_prop, "z", 3));
+    txn_rollback(txn);
+}
+
+/* LAST against a key the graph holds: not available yet, and the graph is unchanged. */
+static void append_last_body(void *, uint32_t, int *failed)
+{
+    append_first(failed);
+    static const char rows[] = "id,name,age\n1000,x,1\n";
+    static struct src_desc descs[1];
+    desc_init(&descs[0], rows, sizeof rows - 1);
+    desc_labels(&descs[0], "Person", nullptr);
+    descs[0].key_label = text_of("Person");
+    desc_roles(&descs[0], dup_person_roles, 3);
+    descs[0].kind = LD_NODES;
+    static const uint32_t order[1] = {0};
+    struct ld_result result = {0};
+    CN_CHECK(policy_load(descs, order, 1, "g", LD_DUP_LAST, ld_test.seq_next[FMT_SEQ_NODE], &result) == CN_ERR_UNSUPPORTED);
+    CN_CHECK(ld_test.b.ctx.error != nullptr &&
+             strstr(ld_test.b.ctx.error->message,
+                    "duplicates: 'last' against a key that already exists in the graph is not available yet") != nullptr);
+    struct txn *txn = nullptr;
+    CN_CHECK(read_begin(&txn) == CN_OK);
+    bool found = false;
+    const uint64_t graph = graph_of(txn, "g", &found);
+    CN_CHECK(found && stat_of(txn, graph, STAT_NODES, 0, 0) == 1000);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_ld_duplicates_policy)
+{
+    run_fixture(failed, dup_first_body);
+    run_fixture(failed, dup_last_body);
+    run_fixture(failed, dup_error_body);
+    run_fixture(failed, append_first_policy_body);
+    run_fixture(failed, append_last_body);
+}

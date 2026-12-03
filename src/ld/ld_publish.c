@@ -134,8 +134,8 @@ static cn_status stat_add(struct ld_state *st, uint8_t stat, uint64_t a, uint64_
 
 static cn_status collect_stats(struct ld_state *st)
 {
-    if (st->n_nodes > 0)
-        CN_TRY(stat_add(st, STAT_NODES, 0, 0, st->n_nodes));
+    if (st->result.nodes_loaded > 0)
+        CN_TRY(stat_add(st, STAT_NODES, 0, 0, st->result.nodes_loaded));
     for (uint64_t i = 0; i < st->n_glabels; i++) {
         struct ld_count lab = {0};
         CN_TRY(ld_vec_get(&st->labels, i, &lab));

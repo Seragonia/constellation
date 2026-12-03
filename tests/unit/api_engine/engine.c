@@ -1338,7 +1338,38 @@ CN_TEST(u_api_copy_types)
     copy_files_remove();
 }
 
-static const char kinds_csv[] = "id,name,kind\n1,Ann,A\n2,Bob,B\n3,Cid,A\n4,Dan,B\n5,Eve,A\n";
+static const char dup_csv[] = "id,name,age\n1,Ann,30\n2,Bob,40\n1,Ann2,31\n3,Cid,50\n1,Ann3,32\n";
+
+/* COPY with duplicates through the C API (u_api_copy_duplicates): first keeps the first row of a repeated key and last the
+ * last one; the result row counts the dropped rows, and the kept properties read back by MATCH. */
+CN_TEST(u_api_copy_duplicates)
+{
+    cn_db database;
+    cn_conn conn;
+    char path[MAX_PATH];
+    CN_CHECK(copy_files());
+    snprintf(path, sizeof path, "%s/dups.csv", granted_dir);
+    CN_CHECK(write_text(path, dup_csv));
+    CN_CHECK(db_open_granted(scratch_path("copy_dups"), &database) == CN_OK);
+    CN_CHECK(cn_fs_grant(database, granted_dir, strlen(granted_dir), CN_FS_READ, &last_error) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    snprintf(copy_text, sizeof copy_text,
+             "COPY Person FROM '%s' {key: 'id', header: true} OPTIONS {duplicates: 'first'}", path);
+    S(conn, copy_text, "5,3,0,0,0,2,0;");
+    snprintf(copy_text, sizeof copy_text,
+             "COPY Pal FROM '%s' {key: 'id', header: true} OPTIONS {duplicates: 'last'}", path);
+    S(conn, copy_text, "5,3,0,0,0,2,0;");
+    S(conn, "MATCH (p:Person {id: 1}) RETURN p.name, p.age", "Ann,30;");
+    S(conn, "MATCH (p:Pal {id: 1}) RETURN p.name, p.age", "Ann3,32;");
+    S(conn, "MATCH (n) RETURN count(*)", "6;");
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(db_path));
+    DeleteFileA(path);
+    copy_files_remove();
+}
+
+static const char kinds_csv[] ="id,name,kind\n1,Ann,A\n2,Bob,B\n3,Cid,A\n4,Dan,B\n5,Eve,A\n";
 static const char typed_csv[] = "src,dst,t\n1,2,X\n2,3,Y\n1,3,X\n";
 
 /* The run of text fails as CN_ERR_SEMANTIC and its message names word. */
