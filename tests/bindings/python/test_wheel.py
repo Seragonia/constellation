@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import importlib.util
 import shutil
 import subprocess
 import sys
@@ -11,8 +12,11 @@ from pathlib import Path
 import constellation
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "bindings" / "python"))
-import make_wheel
+# Loaded by path: a sys.path entry would make later tests in this process import the source package.
+_MAKE_WHEEL = Path(__file__).resolve().parents[3] / "bindings" / "python" / "make_wheel.py"
+_spec = importlib.util.spec_from_file_location("make_wheel", _MAKE_WHEEL)
+make_wheel = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(make_wheel)
 
 
 @pytest.fixture(scope="module")
