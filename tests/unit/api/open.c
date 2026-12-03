@@ -31,7 +31,7 @@ CN_TEST(u_api_open_flags)
     CN_CHECK(api_test_refused(opts, CN_ERR_ARGUMENT, "CN_OPEN_ACCEPT_LOG_LOSS with a read-only open"));
     opts.flags = CN_OPEN_IMAGE_ONLY;
     CN_CHECK(api_test_refused(opts, CN_ERR_ARGUMENT, "CN_OPEN_IMAGE_ONLY without CN_OPEN_READ_ONLY"));
-    opts.flags = 0x80;
+    opts.flags = 0x100;
     CN_CHECK(api_test_refused(opts, CN_ERR_MISUSE, "flags holds an unknown CN_OPEN_ bit"));
     opts.flags = 0;
     opts.limit_scope = 2;
@@ -127,7 +127,8 @@ CN_TEST(u_api_struct_size)
     struct cn_memory_stats stats = {.struct_size = sizeof stats};
     CN_CHECK(cn_memory_stats(database, &stats) == CN_OK);
     CN_CHECK(stats.limit == 64ull << 20 && stats.scope == CN_LIMIT_ENGINE && stats.arena_bytes > 0);
-    CN_CHECK(stats.stack_bytes == 2ull * MEM_STACK_BYTES && stats.reserve_bytes == 0);
+    // The runtime's buffer pool holds the cleaner's slab of stable copies.
+    CN_CHECK(stats.stack_bytes == 2ull * MEM_STACK_BYTES && stats.reserve_bytes == MEM_SLAB_BYTES);
     CN_CHECK(cn_close(database) == CN_OK);
 }
 

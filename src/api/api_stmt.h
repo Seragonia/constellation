@@ -1,0 +1,168 @@
+/* Private to api/: the objects behind statement, result, batch and value-reader handles. */
+#ifndef CN_API_STMT_H
+#define CN_API_STMT_H
+
+#include "api_internal.h"
+#include "exec.h"
+#include "lang.h"
+#include "opt.h"
+
+enum : uint32_t {
+    API_TEXT_PIECE = 32768,
+    API_PARAM_BYTES = FMT_INLINE_VALUE_MAX + 8,
+    API_HELD_MAX = 2,      /* result batches of a writing statement kept in memory before the spool */
+    API_RUN_OVERHEAD = 5,  /* control, the large-value table, the compile window or two held batches */
+    API_RUN_WANT = 64,     /* slabs asked for one execution */
+    API_AUX_COLS = 6,      /* typed column copies one batch can hold */
+    API_READER_DEPTH = 336 /* a 1,000-byte value nests no deeper */
+};
+
+/* A parameter: its name from the compile, and the encoding of the value bound last, value null while unbound. */
+struct api_param {
+    const uint8_t *name;
+    uint8_t *value;
+    uint32_t name_len;
+    uint32_t value_len;
+};
+
+/* The plan of the statement's last compile, kept for its next executions: the compile arena's pages in the
+ * statement's own memory, valid for one catalog version, graph and vector of parameter types, and for one set of
+ * parameter values when the plan's shape depends on them. */
+struct api_plan {
+    uint8_t **pages;
+    uint64_t cap_pages;
+    struct plan_arena_image image;
+    plan_ref logical, physical;
+    uint64_t catalog_version, graph, key;
+    uint64_t fresh_snapshot; /* with fresh_known: the snapshot its counts were last read at */
+    uint64_t fresh_txn;      /* the writing transaction that read them last, 0 for none */
+    uint64_t fresh_gap;      /* executions from that check to its next in the same transaction: 1, 2, 4, ... */
+    uint64_t fresh_left;     /* of them, those still to run without a check */
+    bool valid, value_keyed, read_only;
+    bool fresh_known; /* the last count check ran in a transaction that had written nothing */
+};
+
+struct api_stmt {
+    struct api_conn *conn;
+    struct api_engine *engine;
+    uint32_t conn_slot;
+    uint32_t lang;
+    uint32_t flags;
+    mem_account account;
+    mem_chunk chunk;
+    uint8_t **pieces; /* the text, API_TEXT_PIECE bytes each */
+    uint64_t text_len;
+    struct api_param *params;
+    uint32_t n_params;
+    bool read_only; /* what the last compile proved */
+    _Atomic uint32_t result_open;
+    struct api_plan plan;
+    uint64_t compiles; /* executions that compiled their plan */
+    uint64_t ops[2];   /* the operators of the last compiled plan, one bit per plan_op */
+};
+
+struct api_column {
+    const uint8_t *name;
+    uint64_t name_len;
+};
+
+/* A container the reader is inside: where it ends in the value, the items left, and for a map or path which part
+ * comes next. */
+struct api_reader_frame {
+    uint16_t end;
+    uint16_t left;
+    uint8_t tag;
+    uint8_t phase;
+};
+
+struct api_batch;
+struct api_reader {
+    struct api_batch *batch;
+    val_ref top;
+    base_cursor cur;
+    uint32_t depth;
+    uint8_t state;
+    uint8_t key_buf[8];
+    struct api_reader_frame frames[API_READER_DEPTH];
+};
+
+struct api_batch {
+    struct api_run *run;
+    struct api_batch *next; /* the run's free list or released list */
+    mem_slab slab;
+    mem_slab aux; /* typed column copies, taken at the first typed read */
+    uint32_t aux_used;
+    uint32_t aux_cols;
+    struct {
+        uint32_t col;
+        uint32_t kind;
+        uint32_t offset;
+    } aux_col[API_AUX_COLS];
+    _Atomic uint32_t lock; /* the aux area and the reader slot */
+    bool reader_open;
+    struct api_reader reader;
+};
+
+enum api_run_op : uint8_t { API_OP_PREPARE = 1, API_OP_EXECUTE, API_OP_NEXT, API_OP_CLOSE, API_OP_DRAIN, API_OP_DESTROY };
+
+/* One execution, and the compile of a prepare: its account, its plan, its transaction's statement and its rows. The
+ * result handle owns it; batches keep it alive until the last is released. Only the holder of busy touches it. */
+struct api_run {
+    struct api_runtime *runtime;
+    struct api_engine *engine;
+    struct api_conn *conn;
+    struct api_stmt *stmt;
+    struct sch_owner *owner;
+    mem_account account;
+    uint32_t grant;
+    mem_chunk chunk;
+    _Atomic uint32_t busy;
+    _Atomic uint32_t cancelled; /* run_ctx.cancel: nonzero is cancelled */
+    _Atomic uint32_t released_lock;
+    struct api_batch *released; /* batches the host released, until a task gives their slabs back */
+    struct api_batch *free_batches;
+    struct api_batch *out_batch;
+    uint32_t outstanding;
+    uint32_t credit;
+    struct base_error error;
+    struct plan_arena arena;
+    struct exec_ctx ctx;
+    struct lang_compile *compile;
+    struct lang_param *param_types;
+    struct lang_param_types types;
+    struct opt opt;
+    struct exec_stmt exec;
+    struct exec_spool spool;
+    struct txn *txn;
+    struct cn_commit_info commit;
+    plan_ref logical, physical;
+    struct api_param *params;
+    struct api_column *cols;
+    uint32_t n_params;
+    uint32_t n_cols;
+    mem_slab ready; /* the next batch to hand out */
+    mem_slab held[API_HELD_MAX];
+    uint32_t n_held, held_at;
+    cn_summary summary;
+    uint64_t phase_start_ns;
+    uint64_t graph, fresh_pos;
+    uint8_t op;
+    uint8_t phase;
+    bool arena_open, compile_open, opt_open, exec_open, stmt_begun, spool_open, spooled;
+    bool own_txn, read_only, streaming, finished, retry_writes, txn_unknown;
+    bool plan_read_only; /* the plan writes nothing */
+    bool fresh_checked;  /* this execution read the kept plan's counts again */
+    struct val_ctx vals;
+};
+
+/* Test hook: how many executions of the statement compiled their plan, the others having reused the kept one. */
+cn_status api_stmt_compiles(cn_stmt handle, uint64_t *out);
+/* Test hook: whether the plan the statement last compiled holds an operator of kind op. */
+cn_status api_stmt_plan_has(cn_stmt handle, uint16_t op, bool *out);
+
+/* api_value.c */
+void api_value_from_val(const val_ref *value, cn_value *out);
+/* The val_ref of a scalar cn_value, its fixed body built in out->u.raw; CN_ERR_ARGUMENT for a value no bind takes. */
+[[nodiscard]] cn_status api_value_to_val(const cn_value *value, val_ref *out);
+
+#endif

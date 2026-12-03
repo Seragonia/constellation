@@ -1,0 +1,62 @@
+# Conformance adapters: self-tests always; the TCK suite (one ctest per feature file) with -DCN_TCK=ON, run as
+# ctest -L tck once the C API library exists.
+find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
+set(CN_ADAPTERS ${CMAKE_CURRENT_SOURCE_DIR})
+
+cn_add_test(x_cypher_harness_selftest COMMAND ${Python3_EXECUTABLE} -m unittest test_tck WORKING_DIRECTORY ${CN_ADAPTERS})
+cn_add_test(x_harness_counts COMMAND ${Python3_EXECUTABLE} -I ${CN_ADAPTERS}/tck.py --count)
+
+cn_add_test(x_harness_gremlin_values COMMAND ${Python3_EXECUTABLE} -I ${CN_ADAPTERS}/test_gremlin.py)
+
+# x_harness_no_popup: broken_dep imports from broken_missing, whose DLL is deleted right after it links; the import
+# library stays for broken_dep's link.
+add_library(broken_missing SHARED broken/broken_missing.c)
+add_library(broken_dep SHARED broken/broken_dep.c)
+target_link_libraries(broken_dep PRIVATE broken_missing)
+add_custom_command(TARGET broken_missing POST_BUILD COMMAND ${CMAKE_COMMAND} -E rm -f $<TARGET_FILE:broken_missing>)
+add_library(broken_trap SHARED broken/broken_trap.c)
+cn_add_test(x_harness_no_popup
+  COMMAND ${Python3_EXECUTABLE} test_no_popup.py $<TARGET_FILE:broken_dep> $<TARGET_FILE:broken_trap>
+  WORKING_DIRECTORY ${CN_ADAPTERS})
+set_tests_properties(x_harness_no_popup PROPERTIES TIMEOUT 60 ENVIRONMENT "CN_SANITIZER_DLL_DIR=${CN_SANITIZER_DLL_DIR}")
+
+option(CN_TCK "Register one ctest per openCypher TCK feature file" OFF)
+if(CN_TCK)
+  execute_process(COMMAND ${Python3_EXECUTABLE} -I ${CN_ADAPTERS}/tck.py --list
+                  OUTPUT_VARIABLE tck_list COMMAND_ERROR_IS_FATAL ANY)
+  string(REPLACE "\n" ";" tck_list "${tck_list}")
+  foreach(entry IN LISTS tck_list)
+    if(entry)
+      string(REPLACE "|" ";" fields "${entry}")
+      list(GET fields 0 feature)
+      list(GET fields 1 cases)
+      get_filename_component(name ${feature} NAME_WE)
+      cn_add_test(c_cypher_tck_${name} COMMAND ${Python3_EXECUTABLE} -I ${CN_ADAPTERS}/tck.py --feature ${feature})
+      math(EXPR timeout "${cases} * 10")
+      set_tests_properties(c_cypher_tck_${name} PROPERTIES TIMEOUT ${timeout} LABELS tck
+                           ENVIRONMENT "CN_SANITIZER_DLL_DIR=${CN_SANITIZER_DLL_DIR}")
+    endif()
+  endforeach()
+endif()
+
+# c_gremlin_features waits on the engine: the C API library that runs statements is not built yet. With
+# -DCN_GREMLIN_FEATURES=ON it runs one ctest per TinkerPop feature file.
+option(CN_GREMLIN_FEATURES "Register one ctest per TinkerPop Gremlin feature file" OFF)
+if(CN_GREMLIN_FEATURES)
+  execute_process(COMMAND ${Python3_EXECUTABLE} -I ${CN_ADAPTERS}/gremlin.py --list
+                  OUTPUT_VARIABLE gremlin_list COMMAND_ERROR_IS_FATAL ANY)
+  string(REPLACE "
+" ";" gremlin_list "${gremlin_list}")
+  foreach(entry IN LISTS gremlin_list)
+    if(entry)
+      string(REPLACE "|" ";" fields "${entry}")
+      list(GET fields 0 feature)
+      list(GET fields 1 cases)
+      get_filename_component(name ${feature} NAME_WE)
+      cn_add_test(c_gremlin_features_${name} COMMAND ${Python3_EXECUTABLE} -I ${CN_ADAPTERS}/gremlin.py --feature ${feature})
+      math(EXPR timeout "${cases} * 10")
+      set_tests_properties(c_gremlin_features_${name} PROPERTIES TIMEOUT ${timeout} LABELS gremlin
+                           ENVIRONMENT "CN_SANITIZER_DLL_DIR=${CN_SANITIZER_DLL_DIR}")
+    endif()
+  endforeach()
+endif()

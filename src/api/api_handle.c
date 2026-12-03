@@ -142,6 +142,10 @@ static void api_destroy(struct api_runtime *runtime, uint8_t kind, void *object)
     switch (kind) {
     case CN_KIND_DB: api_db_destroy(runtime, object); break;
     case CN_KIND_CONN: api_conn_destroy(runtime, object); break;
+    case CN_KIND_STMT: api_stmt_destroy(runtime, object); break;
+    case CN_KIND_RESULT: api_result_destroy(runtime, object); break;
+    case CN_KIND_BATCH: api_batch_destroy(runtime, object); break;
+    case CN_KIND_VALUE_READER: api_reader_destroy(runtime, object); break;
     default: CN_ASSERT(false);
     }
 }

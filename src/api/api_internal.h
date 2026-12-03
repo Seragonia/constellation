@@ -3,6 +3,11 @@
 #define CN_API_INTERNAL_H
 
 #include "api_engine.h"
+
+/* Test hook: api_engine_delta of an open database. */
+cn_status api_db_delta(cn_db handle, uint64_t *bytes, uint64_t *cap, uint64_t *tasks);
+cn_status api_db_pages(cn_db handle, uint64_t *file_pages, uint64_t *free_pages);
+cn_status api_db_maint_busy(cn_db handle, bool *busy);
 #include "base.h"
 #include "constellation.h"
 #include "mem.h"
@@ -53,11 +58,15 @@ struct api_conn {
     cn_poll_fn poll;
     void *poll_ctx;
     _Atomic uint64_t call_start_ns;
+    struct txn *txn;    /* the transaction cn_begin opened, or null: autocommit */
+    bool txn_read_only; /* that transaction's */
+    bool dead;          /* a commit ended CN_COMMIT_UNKNOWN: only cn_disconnect is left */
 };
 
 struct api_runtime {
     mem_runtime *mem;
     struct sch *sch;
+    buf_pool *pool; /* one for every database of the runtime */
     uint32_t pid;
     uint32_t threads;
     uint32_t scope;
@@ -108,6 +117,24 @@ uint32_t api_connections_max(uint32_t arena_slabs);
 /* Per-kind destruction, run by the thread that drops the last reference. */
 void api_db_destroy(struct api_runtime *runtime, struct api_db *database);
 void api_conn_destroy(struct api_runtime *runtime, struct api_conn *conn);
+/* Rolls back the transaction a closing connection left open. */
+void api_conn_txn_drop(struct api_runtime *runtime, struct api_conn *conn);
+void api_stmt_destroy(struct api_runtime *runtime, void *stmt);
+void api_result_destroy(struct api_runtime *runtime, void *result);
+void api_batch_destroy(struct api_runtime *runtime, void *batch);
+void api_reader_destroy(struct api_runtime *runtime, void *reader);
+
+/* store_open's sizes: one maintenance claim per kind of background task, and the catalog cache of 01-memory.md. */
+enum : uint32_t { API_CLAIM_SLOTS = 4 };
+static inline uint32_t api_cat_entries(uint32_t arena_slabs)
+{
+    uint32_t entries = 256;
+    while (entries < 65536 && entries * 2 <= arena_slabs) entries *= 2;
+    return entries;
+}
+
+/* Host thread: runs turn as one worker task of its own owner and returns its status. */
+[[nodiscard]] cn_status api_task_run(struct sch *sch, sch_turn_fn *turn, void *state);
 
 /* A call on a connection: CN_ERR_BUSY_CONNECTION while another runs; publishes a new call_seq with the cancel bit
  * clear. api_call_end clears the running bit, so a late cn_cancel reaches nothing. */

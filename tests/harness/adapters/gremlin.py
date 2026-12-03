@@ -1,0 +1,887 @@
+"""Gherkin adapter for the TinkerPop 3.8.3 Gremlin feature files: reads them unmodified, loads the toy graphs from
+GraphSON, runs each scenario in a child process through the C API and judges it as the gremlin-python feature runner
+does: values in TinkerPop's test grammar, numbers compared by family, error messages by the step's own rule.
+
+Usage: gremlin.py --count                 check the pinned file and scenario counts
+       gremlin.py --excluded              list the scenarios excluded by tag, with the tag
+       gremlin.py --feature <path>        run every scenario of one feature file
+"""
+
+import argparse
+import ctypes
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+HARNESS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(HARNESS))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import check  # noqa: E402 - the harness directory is added above
+import tck  # noqa: E402 - the Gherkin reader is shared with the openCypher adapter
+from check import Result, Value  # noqa: E402
+
+ROOT = HARNESS.parents[1]
+TINKERPOP = ROOT / "downloads" / "apache-tinkerpop-3.8.3-src" / "tinkerpop-3.8.3"
+FEATURES = TINKERPOP / "gremlin-test" / "src" / "main" / "resources" / "org" / "apache" / "tinkerpop" / "gremlin"
+FEATURES = FEATURES / "test" / "features"
+DATA = TINKERPOP / "data"
+GRAPHS = {"modern": "tinkerpop-modern.json", "crew": "tinkerpop-crew.json", "grateful": "grateful-dead.json"}
+PIN_FILES, PIN_SCENARIOS = 159, 2095
+CASE_TIMEOUT_S = 60
+EXIT_OK, EXIT_FAILED, EXIT_HARNESS, EXIT_CRASH = 0, 1, 2, 3
+CN_LANG_OPENCYPHER, CN_LANG_GREMLIN = 1, 4
+CN_OK, CN_EOF = 0, 1
+WINDOWS_ERROR_MODE = 0x0001 | 0x0002 | 0x8000
+# Tags whose scenarios need what the engine does not have; each is listed and counted as not passing.
+EXCLUDED_TAGS = {
+    "@GraphComputerOnly": "needs a GraphComputer (16-languages.md, X25)",
+    "@MultiProperties": "a vertex property with several values",
+    "@MetaProperties": "properties on vertex properties",
+    "@UserSuppliedVertexPropertyIds": "vertex property identities",
+    "@WithVertexProgramStrategy": "needs a GraphComputer (16-languages.md, X25)",
+    "@WithVertexProgramRestrictionStrategy": "needs a GraphComputer (16-languages.md, X25)",
+}
+PARAM_STEP = re.compile(r'using the (parameter|side effect) (\w+) defined as "(.*)"')
+COUNT_STEP = re.compile(r'the graph should return (\d+) for count of "(.*)"')
+ERROR_STEP = re.compile(
+    r'the traversal will raise an error(?: with message (containing|starting with|ending with) text of "(.*)")?'
+)
+RESULT_COUNT_STEP = re.compile(r"the result should have a count of (\d+)")
+NUMBER_SUFFIX = {"i": "int", "l": "int", "s": "int", "b": "int", "n": "int", "f": "float", "d": "float", "m": "decimal"}
+
+
+class HarnessError(Exception):
+    """The run cannot proceed: a feature file, the counts, a graph or the library is unusable."""
+
+
+class CaseError(Exception):
+    """The scenario cannot pass; the message says why."""
+
+
+# Toy graphs
+
+
+@dataclass(slots=True)
+class Graph:
+    """A GraphSON graph: vertices (id, label, properties) and edges (id, label, out id, in id, properties). A vertex
+    property with several values keeps them as a list."""
+
+    vertices: list[tuple[Any, str, dict[str, Any]]] = field(default_factory=list)
+    edges: list[tuple[Any, str, Any, Any, dict[str, Any]]] = field(default_factory=list)
+
+
+GRAPHSON_TYPES = {
+    "g:Int32": int, "g:Int64": int, "gx:Int16": int, "gx:Byte": int, "gx:BigInteger": int,
+    "g:Float": float, "g:Double": float, "gx:BigDecimal": lambda value: Decimal(str(value)),
+    "g:List": lambda value: [graphson_value(item) for item in value],
+    "g:Set": lambda value: [graphson_value(item) for item in value],
+    "g:Map": lambda value: {graphson_value(value[i]): graphson_value(value[i + 1]) for i in range(0, len(value), 2)},
+}  # fmt: skip
+
+
+def graphson_value(obj: Any) -> Any:
+    """A GraphSON 3 value as a Python value: typed numbers unwrapped, lists and maps in place."""
+    if isinstance(obj, dict) and "@type" in obj:
+        convert = GRAPHSON_TYPES.get(obj["@type"])
+        return convert(obj.get("@value")) if convert is not None else obj.get("@value")
+    if isinstance(obj, list):
+        return [graphson_value(item) for item in obj]
+    if isinstance(obj, dict):
+        return {key: graphson_value(item) for key, item in obj.items()}
+    return obj
+
+
+def load_graphson(path: Path) -> Graph:
+    """The adjacency-list GraphSON of TinkerPop's data directory: one vertex per line with its outgoing edges."""
+    graph = Graph()
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            vertex = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise HarnessError(f"{path}:{number}: {error}") from error
+        props: dict[str, Any] = {}
+        for key, entries in vertex.get("properties", {}).items():
+            values = [graphson_value(entry["value"]) for entry in entries]
+            props[key] = values[0] if len(values) == 1 else values
+        vid = graphson_value(vertex["id"])
+        graph.vertices.append((vid, vertex["label"], props))
+        for label, edges in vertex.get("outE", {}).items():
+            for edge in edges:
+                edge_props = {key: graphson_value(value) for key, value in edge.get("properties", {}).items()}
+                graph.edges.append((graphson_value(edge["id"]), label, vid, graphson_value(edge["inV"]), edge_props))
+    return graph
+
+
+def cypher_name(name: str) -> str:
+    return "`" + name.replace("`", "``") + "`"
+
+
+def load_statements(graph: Graph) -> Iterator[tuple[str, dict[str, Any]]]:
+    """openCypher statements and their parameters that create the graph; _tid joins edges to their ends, then goes."""
+    for vid, label, props in graph.vertices:
+        yield f"CREATE (n:{cypher_name(label)}) SET n = $p", {"p": {**props, "_tid": vid}}
+    for _, label, out_id, in_id, props in graph.edges:
+        text = f"MATCH (a), (b) WHERE a._tid = $o AND b._tid = $i CREATE (a)-[r:{cypher_name(label)}]->(b) SET r = $p"
+        yield text, {"o": out_id, "i": in_id, "p": props}
+    yield "MATCH (n) REMOVE n._tid", {}
+
+
+# The value grammar of the feature files
+
+
+@dataclass(slots=True)
+class Index:
+    """The loaded graph's elements by the names the feature files use: vertices by their name property, edges as
+    out-label->in."""
+
+    vertices: dict[str, int] = field(default_factory=dict)
+    edges: dict[str, int] = field(default_factory=dict)
+    names: dict[int, str] = field(default_factory=dict)
+
+
+def _split_top(text: str) -> list[str]:
+    """The comma-separated items of a list body, commas inside brackets and braces kept."""
+    items, depth, start = [], 0, 0
+    for index, char in enumerate(text):
+        if char in "[{":
+            depth += 1
+        elif char in "]}":
+            depth -= 1
+        elif char == "," and depth == 0:
+            items.append(text[start:index].strip())
+            start = index + 1
+    if text.strip():
+        items.append(text[start:].strip())
+    return items
+
+
+def _number(body: str, suffix: str | None) -> Value:
+    if body in ("NaN", "Infinity", "-Infinity"):
+        return Value("float", float(body.replace("Infinity", "inf")))
+    family = NUMBER_SUFFIX.get(suffix or "", "")
+    if not family:
+        family = "int" if re.fullmatch(r"-?\d+", body) else "float"
+    if family == "int":
+        return Value("int", int(Decimal(body)))
+    if family == "decimal":
+        return Value("decimal", str(Decimal(body).normalize()))
+    number = float(body)
+    return Value("float", 0.0 if number == 0 else number)
+
+
+def map_key(value: Value) -> str:
+    """A map key as the checker keeps it: strings as they are, any other value by its canonical form."""
+    return value.payload if value.kind == "string" else json.dumps(value.canonical(), separators=(",", ":"))
+
+
+def _map_value(obj: Any, index: Index) -> Value:
+    """A map, list or scalar of m[...]: strings inside follow the value grammar, plain JSON numbers stay numbers."""
+    if isinstance(obj, dict):
+        entries = sorted((map_key(parse_value(key, index)), _map_value(item, index)) for key, item in obj.items())
+        return Value("map", tuple(entries))
+    if isinstance(obj, list):
+        return Value("list", tuple(_map_value(item, index) for item in obj))
+    if isinstance(obj, str):
+        return parse_value(obj, index)
+    if obj is None:
+        return check.NULL
+    kind = "bool" if isinstance(obj, bool) else "int" if isinstance(obj, int) else "float"
+    return Value(kind, obj if kind != "float" else float(obj))
+
+
+def element(kind: str, name: str, index: Index) -> int:
+    table = index.vertices if kind == "v" else index.edges
+    try:
+        return table[name]
+    except KeyError:
+        raise CaseError(f"the graph has no {'vertex' if kind == 'v' else 'edge'} {name}") from None
+
+
+def instant(text: str) -> str:
+    """A datetime as one UTC instant, so offsets and Z compare equal."""
+    return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(UTC).isoformat()
+
+
+def _element_value(prefix: str, body: str, suffix: str | None, index: Index) -> Value:
+    ident = element(prefix, body, index)
+    if suffix == "id":
+        return Value("int", ident)
+    if suffix == "sid":
+        return Value("string", str(ident))
+    return Value("node", (ident, (), ())) if prefix == "v" else Value("rel", (ident, "", ()))
+
+
+def _set_value(body: str, index: Index) -> Value:
+    items = [parse_value(item, index) for item in _split_top(body)]
+    return Value("set", sorted((item.canonical() for item in items), key=json.dumps))
+
+
+def _property_value(body: str, index: Index) -> Value:
+    key, _, value = body.partition("->")
+    return Value("property", [key, parse_value(value, index).canonical()])
+
+
+def _lambda_value(*_: object) -> Value:
+    raise CaseError("the scenario passes a lambda, which Gremlin text in Constellation refuses")
+
+
+GRAMMAR = {
+    "d": lambda body, suffix, _: _number(body, suffix),
+    "v": lambda body, suffix, index: _element_value("v", body, suffix, index),
+    "e": lambda body, suffix, index: _element_value("e", body, suffix, index),
+    "p": lambda body, _, index: Value("path", tuple(parse_value(item, index) for item in _split_top(body))),
+    "l": lambda body, _, index: Value("list", tuple(parse_value(item, index) for item in _split_top(body))),
+    "s": lambda body, _, index: _set_value(body, index),
+    "m": lambda body, _, index: _map_value(json.loads(body), index),
+    "t": lambda body, *_: Value("string", "~" + body),
+    "D": lambda body, *_: Value("string", "~" + body),
+    "M": lambda body, *_: Value("string", "~" + body),
+    "vp": lambda body, _, index: _property_value(body, index),
+    "str": lambda body, suffix, _: Value("string", body + (f".{suffix}" if suffix else "")),
+    "dt": lambda body, *_: Value("temporal", ("datetime", instant(body))),
+    "uuid": lambda body, *_: Value("uuid", body.lower()),
+    "c": _lambda_value,
+}
+WORDS = {"null": check.NULL, "true": Value("bool", True), "false": Value("bool", False)}
+
+
+def parse_value(text: str, index: Index) -> Value:
+    """One cell or parameter in TinkerPop's grammar: d[x].i, v[name], v[name].id, e[a-label->b], p[...], l[...],
+    s[...], m[{...}], t[id], D[OUT], M[inV], vp[key->value], str[...], dt[...], uuid[...], null, true, false; any
+    other text is a string. T, Direction and Merge tokens are strings with a ~ prefix, as the lowering writes them."""
+    text = text.strip()
+    if text in WORDS:
+        return WORDS[text]
+    match = re.fullmatch(r"(\w+)\[(.*)\](?:\.(\w+))?", text, re.DOTALL)
+    if match is None or match.group(1) not in GRAMMAR:
+        return Value("string", text)
+    prefix, body, suffix = match.groups()
+    return GRAMMAR[prefix](body, suffix, index)
+
+
+# Scenarios
+
+
+@dataclass(slots=True)
+class Scenario:
+    case_id: str
+    tags: tuple[str, ...]
+    graph: str | None = None
+    initializer: str = ""
+    params: list[tuple[str, str]] = field(default_factory=list)
+    side_effects: list[tuple[str, str]] = field(default_factory=list)
+    traversal: str = ""
+    action: str = "list"  # "list" or "next"
+    expect: str = ""  # unordered, ordered, of, empty, count, error, tree, nothing
+    table: list[str] = field(default_factory=list)
+    count: int | None = None
+    error: tuple[str, str] | None = None  # rule, text
+    tree: str = ""
+    subgraph: dict[str, list[str]] = field(default_factory=dict)  # "vertices" or "edges": cells
+    graph_counts: list[tuple[int, str]] = field(default_factory=list)
+    excluded: str = ""
+
+
+def _graph(scenario: Scenario, _step: tck.Step, match: re.Match[str]) -> None:
+    scenario.graph = None if match.group(1) == "empty" else match.group(1)
+
+
+def _param(scenario: Scenario, _step: tck.Step, match: re.Match[str]) -> None:
+    target = scenario.params if match.group(1) == "parameter" else scenario.side_effects
+    target.append((match.group(2), match.group(3).replace('\\"', '"')))
+
+
+def _rows(scenario: Scenario, step: tck.Step, match: re.Match[str]) -> None:
+    scenario.expect, scenario.table = match.group(1), [row[0] for row in step.table[1:]]
+
+
+def _count(scenario: Scenario, _step: tck.Step, match: re.Match[str]) -> None:
+    scenario.count = int(match.group(1))
+    scenario.expect = scenario.expect or "count"
+
+
+def _error(scenario: Scenario, _step: tck.Step, match: re.Match[str]) -> None:
+    scenario.expect, scenario.error = "error", (match.group(1) or "", match.group(2) or "")
+
+
+def _subgraph(scenario: Scenario, step: tck.Step, _match: re.Match[str]) -> None:
+    scenario.expect = "subgraph"
+    scenario.subgraph[step.table[0][0]] = [row[0] for row in step.table[1:]]
+
+
+def _graph_count(scenario: Scenario, _step: tck.Step, match: re.Match[str]) -> None:
+    scenario.graph_counts.append((int(match.group(1)), match.group(2).replace('\\"', '"')))
+
+
+def _set(name: str, value: Any) -> Any:
+    def apply(scenario: Scenario, step: tck.Step, _match: re.Match[str]) -> None:
+        setattr(scenario, name, step.doc or "" if value is None else value)
+
+    return apply
+
+
+STEPS = (
+    (re.compile("an unsupported test"), _set("excluded", "an upstream unsupported test")),
+    (re.compile("the (.*) graph"), _graph),
+    (re.compile("the graph initializer of"), _set("initializer", None)),
+    (PARAM_STEP, _param),
+    (re.compile("the traversal of"), _set("traversal", None)),
+    (re.compile("iterated to list"), _set("action", "list")),
+    (re.compile("iterated next"), _set("action", "next")),
+    (re.compile("the result should be (unordered|ordered|of)"), _rows),
+    (re.compile("the result should be empty"), _set("expect", "empty")),
+    (RESULT_COUNT_STEP, _count),
+    (ERROR_STEP, _error),
+    (re.compile("the result should be a tree with a structure of"), _set("expect", "tree")),
+    (re.compile("the result should be a subgraph with the following"), _subgraph),
+    (COUNT_STEP, _graph_count),
+    (re.compile("nothing should happen because"), _set("expect", "nothing")),
+)
+
+
+def build_scenario(feature: tck.Feature, definition: tck.Definition) -> Scenario:
+    scenario = Scenario(f"{feature.name}: {definition.name}", definition.tags)
+    for step in definition.steps:
+        for pattern, apply in STEPS:
+            if (match := pattern.fullmatch(step.text)) is not None:
+                apply(scenario, step, match)
+                if scenario.expect == "tree" and not scenario.tree:
+                    scenario.tree = step.doc or ""
+                break
+        else:
+            raise HarnessError(f"{feature.path}:{definition.line}: unknown step {step.text!r}")
+    for tag in definition.tags:
+        if tag in EXCLUDED_TAGS:
+            scenario.excluded = f"{tag}: {EXCLUDED_TAGS[tag]}"
+    if not scenario.excluded and (not scenario.traversal or not scenario.expect):
+        raise HarnessError(f"{feature.path}:{definition.line}: a scenario needs a traversal and an outcome")
+    return scenario
+
+
+def scenarios(feature: tck.Feature) -> list[Scenario]:
+    return [build_scenario(feature, definition) for definition in feature.definitions]
+
+
+def discover(root: Path = FEATURES) -> list[tck.Feature]:
+    return [tck.parse_feature(path) for path in sorted(root.rglob("*.feature"))]
+
+
+def check_counts(features: Sequence[tck.Feature]) -> tuple[int, int]:
+    files, total = len(features), sum(len(feature.definitions) for feature in features)
+    if (files, total) != (PIN_FILES, PIN_SCENARIOS):
+        raise HarnessError(f"TinkerPop counts {files}/{total}, pinned {PIN_FILES}/{PIN_SCENARIOS}")
+    return files, total
+
+
+# Judging
+
+
+def tree_lines(text: str) -> dict[str, Any]:
+    """The expected tree, |--name lines indented three spaces per level, as nested dicts."""
+    root: dict[str, Any] = {}
+    stack: list[tuple[int, dict[str, Any]]] = [(-1, root)]
+    for line in text.splitlines():
+        if "|--" not in line:
+            continue
+        depth = line.index("|--") // 3
+        while stack[-1][0] >= depth:
+            stack.pop()
+        node: dict[str, Any] = {}
+        stack[-1][1][line.split("|--", 1)[1].strip()] = node
+        stack.append((depth, node))
+    return root
+
+
+def same_tree(expected: dict[str, Any], actual: Value, index: Index) -> bool:
+    if actual.kind != "map" or len(actual.payload) != len(expected):
+        return False
+    for key, child in actual.payload:
+        name = key
+        if key.startswith("["):
+            decoded = json.loads(key)
+            name = index.names.get(decoded[1][0], key) if decoded[0] in ("node", "rel") else key
+        if name not in expected or not same_tree(expected[name], child, index):
+            return False
+    return True
+
+
+def message_matches(rule: str, want: str, got: str) -> bool:
+    if rule == "starting with":
+        return got.startswith(want)
+    if rule == "ending with":
+        return got.endswith(want)
+    return want in got
+
+
+def subgraph_problems(scenario: Scenario, rows: list[Value], index: Index) -> list[str]:
+    """A subgraph comes back as a map of "vertices" and "edges" lists; each is compared as a bag."""
+    if len(rows) != 1 or rows[0].kind != "map":
+        return ["expected one subgraph value"]
+    parts = dict(rows[0].payload)
+    problems = []
+    for part, cells in scenario.subgraph.items():
+        got = parts.get(part)
+        items = list(got.payload) if got is not None and got.kind == "list" else []
+        expected = Result("ok", ("result",), [(parse_value(cell, index),) for cell in cells])
+        actual = Result("ok", ("result",), [(item,) for item in items])
+        problems += [f"subgraph {part}: {problem}" for problem in check.check_result(expected, actual)]
+    return problems
+
+
+def error_problems(scenario: Scenario, outcome: dict[str, Any]) -> list[str]:
+    if outcome["status"] != "error":
+        return ["expected an error, got a result"]
+    rule, want = scenario.error or ("", "")
+    if want and not message_matches(rule, want, outcome["message"]):
+        return [f"error message: expected {rule or 'containing'} {want!r}, got {outcome['message']!r}"]
+    return []
+
+
+def row_problems(scenario: Scenario, rows: list[Value], index: Index) -> list[str]:
+    problems = []
+    if scenario.count is not None and len(rows) != scenario.count:
+        problems.append(f"count: expected {scenario.count}, got {len(rows)}")
+    if scenario.expect == "empty" and rows:
+        problems.append(f"expected no result, got {len(rows)}")
+    if scenario.expect in ("unordered", "ordered"):
+        want = [(parse_value(cell, index),) for cell in scenario.table]
+        kind = "ordered" if scenario.expect == "ordered" else "bag"
+        expected = Result("ok", ("result",), want, kind)
+        actual = Result("ok", ("result",), [(row,) for row in rows], kind)
+        problems += check.check_result(expected, actual)
+    elif scenario.expect == "of":
+        allowed = {check.row_key((parse_value(cell, index),)) for cell in scenario.table}
+        problems += [f"unexpected result {row.canonical()}" for row in rows if check.row_key((row,)) not in allowed]
+    return problems
+
+
+def judge(scenario: Scenario, outcome: dict[str, Any], index: Index) -> list[str]:
+    """Problems of one outcome: {"status": "ok", "rows": [Value...]} or {"status": "error", "message": text}."""
+    if scenario.expect == "error":
+        return error_problems(scenario, outcome)
+    if outcome["status"] != "ok":
+        return [f"unexpected error: {outcome['message']}"]
+    rows: list[Value] = outcome["rows"]
+    if scenario.expect == "tree":
+        expected = tree_lines(scenario.tree)
+        return [] if len(rows) == 1 and same_tree(expected, rows[0], index) else ["the tree differs"]
+    if scenario.expect == "subgraph":
+        return subgraph_problems(scenario, rows, index)
+    return row_problems(scenario, rows, index)
+
+
+# Child: one scenario, one fresh in-memory database, through the C API.
+
+
+class CnValue(ctypes.Structure):
+    _fields_ = (("type", ctypes.c_uint32), ("flags", ctypes.c_uint32), ("raw", ctypes.c_uint8 * 40))
+
+    def word(self, index: int) -> int:
+        return int.from_bytes(bytes(self.raw[index * 8 : index * 8 + 8]), "little")
+
+    def signed(self) -> int:
+        return int.from_bytes(bytes(self.raw[0:8]), "little", signed=True)
+
+    def double(self) -> float:
+        return ctypes.c_double.from_buffer_copy(bytes(self.raw[0:8])).value
+
+
+class Handle(ctypes.Structure):
+    _fields_ = (("v", ctypes.c_uint64),)
+
+
+class CnError(ctypes.Structure):
+    _fields_ = (("opaque", ctypes.c_uint64 * 97),)
+
+
+CN_TYPE = {
+    "NULL": 1, "BOOL": 2, "INT64": 3, "FLOAT64": 4, "DECIMAL": 5, "STRING": 6, "BYTES": 7, "DATE": 8,
+    "LOCAL_TIME": 9, "TIME": 10, "LOCAL_DATETIME": 11, "DATETIME": 12, "DURATION": 13, "UUID": 14, "VECTOR": 15,
+    "NODE": 16, "RELATIONSHIP": 17, "PATH": 18, "LIST": 19, "SET": 20, "MAP": 21, "JSON": 25,
+}  # fmt: skip
+VE_SCALAR, VE_LARGE, VE_MAP_KEY, VE_PATH_NODE, VE_PATH_REL, VE_END = 1, 2, 6, 9, 10, 12
+BEGIN_EVENTS = {3: "list", 5: "map", 8: "path"}
+CN_TEXT_PLAIN = 1
+CN_PART_LABELS, CN_PART_PROPERTY = 1, 3
+TEMPORAL = {8: "date", 9: "local_time", 10: "time", 11: "local_datetime", 12: "datetime", 13: "duration"}
+REQUIRED_EXPORTS = (
+    "cn_open", "cn_close", "cn_connect", "cn_disconnect", "cn_prepare", "cn_stmt_close", "cn_bind_value",
+    "cn_bind_text", "cn_execute", "cn_result_next", "cn_result_close", "cn_batch_rows", "cn_batch_value",
+    "cn_batch_release", "cn_value_reader_open", "cn_value_reader_next", "cn_value_reader_close", "cn_value_text",
+    "cn_element_open", "cn_error_message",
+)  # fmt: skip
+
+
+def closed(frame: list[Any]) -> Value:
+    """The value of a finished container frame [kind, items, type, key]."""
+    kind, items, declared, _ = frame
+    if kind == "map":
+        return Value("map", tuple(sorted(items)))
+    if declared == CN_TYPE["SET"]:
+        return Value("set", sorted((item.canonical() for item in items), key=json.dumps))
+    return Value(kind, tuple(items))
+
+
+def _float(value: float) -> Value:
+    return Value("float", 0.0 if value == 0 else value)
+
+
+SCALARS = {
+    CN_TYPE["NULL"]: lambda _driver, _value: check.NULL,
+    CN_TYPE["BOOL"]: lambda _driver, value: Value("bool", bool(value.raw[0])),
+    CN_TYPE["INT64"]: lambda _driver, value: Value("int", value.signed()),
+    CN_TYPE["FLOAT64"]: lambda _driver, value: _float(value.double()),
+    CN_TYPE["DECIMAL"]: lambda driver, value: Value("decimal", str(Decimal(driver.text(value)).normalize())),
+    CN_TYPE["STRING"]: lambda driver, value: Value("string", driver.text(value)),
+    CN_TYPE["UUID"]: lambda driver, value: Value("uuid", driver.text(value).lower()),
+    CN_TYPE["DATETIME"]: lambda driver, value: Value("temporal", ("datetime", instant(driver.text(value)))),
+    CN_TYPE["NODE"]: lambda _driver, value: Value("node", (value.word(1), (), ())),
+    CN_TYPE["RELATIONSHIP"]: lambda _driver, value: Value("rel", (value.word(1), "", ())),
+}
+
+
+class Driver:
+    """The C API of 20-c-api.md through ctypes: statements, parameters, results and value readers."""
+
+    def __init__(self, lib: ctypes.CDLL) -> None:
+        missing = [name for name in REQUIRED_EXPORTS if not hasattr(lib, name)]
+        if missing:
+            raise CaseError(f"the library lacks the C API: {', '.join(missing)}")
+        self.lib = lib
+        lib.cn_error_message.restype = ctypes.c_char_p
+        self.error = CnError()
+        self.db, self.conn = Handle(), Handle()
+        self.call("cn_open", None, ctypes.c_uint64(0), None, ctypes.byref(self.db), ctypes.byref(self.error))
+        self.call("cn_connect", self.db, ctypes.byref(self.conn), ctypes.byref(self.error))
+
+    def close(self) -> None:
+        self.lib.cn_disconnect(self.conn)
+        self.lib.cn_close(self.db)
+
+    def call(self, name: str, *args: Any) -> int:
+        status = getattr(self.lib, name)(*args)
+        if status not in (CN_OK, CN_EOF):
+            raise EngineError(self.lib.cn_error_message(ctypes.byref(self.error)).decode("utf-8", "replace"))
+        return status
+
+    def text(self, value: CnValue) -> str:
+        buf, n, done, out = ctypes.create_string_buffer(4096), ctypes.c_uint32(), ctypes.c_uint8(), b""
+        offset = 0
+        while not done.value:
+            self.call("cn_value_text", ctypes.byref(value), CN_TEXT_PLAIN, ctypes.c_uint64(offset), buf, 4096,
+                      ctypes.byref(n), ctypes.byref(done))  # fmt: skip
+            out += buf.raw[: n.value]
+            offset += n.value
+        return out.decode("utf-8")
+
+    def scalar(self, value: CnValue) -> Value:
+        convert = SCALARS.get(value.type)
+        if convert is not None:
+            return convert(self, value)
+        if value.type in TEMPORAL:
+            return Value("temporal", (TEMPORAL[value.type], self.text(value)))
+        raise CaseError(f"a result value of type {value.type} the adapter does not read")
+
+    def read(self, batch: Handle, col: int, row: int) -> Value:
+        top = CnValue()
+        self.call("cn_batch_value", batch, col, row, ctypes.byref(top))
+        if top.type not in (CN_TYPE["LIST"], CN_TYPE["SET"], CN_TYPE["MAP"], CN_TYPE["PATH"]):
+            return self.scalar(top)
+        reader = Handle()
+        self.call("cn_value_reader_open", batch, col, row, ctypes.byref(reader), ctypes.byref(self.error))
+        try:
+            return self.walk(reader)
+        finally:
+            self.lib.cn_value_reader_close(reader)
+
+    def walk(self, reader: Handle) -> Value:
+        """A container from its events: lists, sets, maps and paths nest on a stack of [kind, items, type, key]."""
+        stack: list[list[Any]] = []
+        event, value = ctypes.c_uint32(), CnValue()
+        while True:
+            self.call("cn_value_reader_next", reader, ctypes.byref(event), ctypes.byref(value),
+                      ctypes.byref(self.error))  # fmt: skip
+            code = event.value
+            if code == VE_END:
+                return check.NULL
+            if code == VE_LARGE:
+                raise CaseError("a large value inside a container")
+            if code in BEGIN_EVENTS:
+                stack.append([BEGIN_EVENTS[code], [], value.type, None])
+                continue
+            if code == VE_MAP_KEY:
+                stack[-1][3] = self.text(value)
+                continue
+            done = self.scalar(value) if code in (VE_SCALAR, VE_PATH_NODE, VE_PATH_REL) else closed(stack.pop())
+            if not stack:
+                return done
+            stack[-1][1].append((stack[-1][3] or "", done) if stack[-1][0] == "map" else done)
+
+    def bind(self, stmt: Handle, name: str, value: Value) -> None:
+        raw = name.encode("utf-8")
+        if value.kind in ("list", "map", "set"):
+            text = json.dumps(value.to_json() if value.kind != "set" else [json_of(item) for item in value.payload])
+            data = text.encode("utf-8")
+            self.call("cn_bind_text", stmt, raw, ctypes.c_uint64(len(raw)), CN_TYPE["JSON"], data,
+                      ctypes.c_uint64(len(data)), ctypes.byref(self.error))  # fmt: skip
+            return
+        cell, keep = CnValue(), None
+        match value.kind:
+            case "null":
+                cell.type = CN_TYPE["NULL"]
+            case "bool":
+                cell.type, cell.raw[0] = CN_TYPE["BOOL"], int(value.payload)
+            case "int":
+                cell.type = CN_TYPE["INT64"]
+                ctypes.memmove(cell.raw, ctypes.byref(ctypes.c_int64(value.payload)), 8)
+            case "float":
+                cell.type = CN_TYPE["FLOAT64"]
+                ctypes.memmove(cell.raw, ctypes.byref(ctypes.c_double(value.payload)), 8)
+            case "string":
+                keep = ctypes.create_string_buffer(value.payload.encode("utf-8"))
+                cell.type = CN_TYPE["STRING"]
+                length = len(value.payload.encode("utf-8"))
+                ctypes.memmove(cell.raw, ctypes.byref(ctypes.c_void_p(ctypes.addressof(keep))), 8)
+                ctypes.memmove(ctypes.addressof(cell.raw) + 8, ctypes.byref(ctypes.c_uint64(length)), 8)
+            case _:
+                raise CaseError(f"a parameter of kind {value.kind} the adapter cannot bind")
+        self.call("cn_bind_value", stmt, raw, ctypes.c_uint64(len(raw)), ctypes.byref(cell))
+        del keep
+
+    def run(self, lang: int, text: str, params: dict[str, Value], limit: int | None = None) -> list[list[Value]]:
+        """Every row of one statement, at most limit."""
+        data = text.encode("utf-8")
+        stmt, result, batch = Handle(), Handle(), Handle()
+        self.call("cn_prepare", self.conn, lang, data, ctypes.c_uint64(len(data)), 0, ctypes.byref(stmt),
+                  ctypes.byref(self.error))  # fmt: skip
+        rows: list[list[Value]] = []
+        try:
+            for name, value in params.items():
+                self.bind(stmt, name, value)
+            self.call("cn_execute", stmt, ctypes.byref(result), ctypes.byref(self.error))
+            try:
+                while limit is None or len(rows) < limit:
+                    status = self.call("cn_result_next", result, ctypes.byref(batch), ctypes.byref(self.error))
+                    if status == CN_EOF:
+                        break
+                    try:
+                        count = ctypes.c_uint32()
+                        self.call("cn_batch_rows", batch, ctypes.byref(count))
+                        rows += [[self.read(batch, 0, row)] for row in range(count.value)]
+                    finally:
+                        self.lib.cn_batch_release(batch)
+            finally:
+                self.lib.cn_result_close(result)
+        finally:
+            self.lib.cn_stmt_close(stmt)
+        return rows if limit is None else rows[:limit]
+
+    def element_text(self, batch: Handle, cell: CnValue, part: int, key: str) -> str | None:
+        reader, raw = Handle(), key.encode("utf-8")
+        self.call("cn_element_open", batch, ctypes.byref(cell), part, raw, ctypes.c_uint64(len(raw)),
+                  ctypes.byref(reader), ctypes.byref(self.error))  # fmt: skip
+        try:
+            value = self.walk(reader)
+        finally:
+            self.lib.cn_value_reader_close(reader)
+        if value.kind == "list" and value.payload:
+            value = value.payload[0]
+        return value.payload if value.kind == "string" else None
+
+    def index(self) -> Index:
+        """The vertices by name and the edges as out-label->in, read back through openCypher."""
+        index = Index()
+        for text, kind in (("MATCH (n) RETURN n", "v"), ("MATCH ()-[r]->() RETURN r", "e")):
+            data = text.encode("utf-8")
+            stmt, result, batch = Handle(), Handle(), Handle()
+            self.call("cn_prepare", self.conn, CN_LANG_OPENCYPHER, data, ctypes.c_uint64(len(data)), 0,
+                      ctypes.byref(stmt), ctypes.byref(self.error))  # fmt: skip
+            self.call("cn_execute", stmt, ctypes.byref(result), ctypes.byref(self.error))
+            while self.call("cn_result_next", result, ctypes.byref(batch), ctypes.byref(self.error)) != CN_EOF:
+                count = ctypes.c_uint32()
+                self.call("cn_batch_rows", batch, ctypes.byref(count))
+                for row in range(count.value):
+                    cell = CnValue()
+                    self.call("cn_batch_value", batch, 0, row, ctypes.byref(cell))
+                    ident = cell.word(1)
+                    if kind == "v":
+                        name = self.element_text(batch, cell, CN_PART_PROPERTY, "name")
+                        if name is not None:
+                            index.vertices.setdefault(name, ident)
+                            index.names[ident] = name
+                        continue
+                    label = self.element_text(batch, cell, CN_PART_LABELS, "") or ""
+                    out_name = index.names.get(cell.word(2), str(cell.word(2)))
+                    in_name = index.names.get(cell.word(3), str(cell.word(3)))
+                    index.edges[f"{out_name}-{label}->{in_name}"] = ident
+                self.lib.cn_batch_release(batch)
+            self.lib.cn_result_close(result)
+            self.lib.cn_stmt_close(stmt)
+        return index
+
+
+class EngineError(Exception):
+    """The engine returned an error; the message is its text."""
+
+
+def json_of(canonical: list[Any]) -> Any:
+    """A set element's canonical form back to plain JSON, for scalar elements."""
+    kind, body = canonical
+    return None if kind == "null" else body
+
+
+def load_graph(driver: Driver, name: str) -> None:
+    if name not in GRAPHS:
+        raise CaseError(f"no loader for the {name} graph")
+    for text, params in load_statements(load_graphson(DATA / GRAPHS[name])):
+        values = {key: _map_value(value, Index()) for key, value in params.items()}
+        driver.run(CN_LANG_OPENCYPHER, text, values)
+
+
+def run_scenario(driver: Driver, scenario: Scenario) -> list[str]:
+    if scenario.graph is not None:
+        load_graph(driver, scenario.graph)
+    if scenario.initializer:
+        driver.run(CN_LANG_GREMLIN, scenario.initializer, {})
+    index = driver.index()
+    params = {name: parse_value(text, index) for name, text in scenario.params}
+    traversal = scenario.traversal
+    # gremlin-python sets side effects on the source; here they are withSideEffect() over a parameter each.
+    for number, (name, text) in enumerate(scenario.side_effects):
+        params[f"side_effect_{number}"] = parse_value(text, index)
+        traversal = re.sub(r"^g\.", f'g.withSideEffect("{name}", side_effect_{number}).', traversal.lstrip())
+    try:
+        rows = driver.run(CN_LANG_GREMLIN, traversal, params, 1 if scenario.action == "next" else None)
+        values = [row[0] for row in rows]
+        if scenario.action == "next" and values and values[0].kind == "list":
+            values = list(values[0].payload)
+        outcome: dict[str, Any] = {"status": "ok", "rows": values}
+    except EngineError as error:
+        outcome = {"status": "error", "message": str(error)}
+    problems = judge(scenario, outcome, index)
+    for want, text in scenario.graph_counts:
+        got = len(driver.run(CN_LANG_GREMLIN, text, params))
+        if got != want:
+            problems.append(f"graph count of {text}: expected {want}, got {got}")
+    return problems
+
+
+def child_main() -> int:
+    request = json.load(sys.stdin)
+    if sys.platform == "win32":
+        ctypes.windll.kernel32.SetErrorMode(WINDOWS_ERROR_MODE)
+        if os.environ.get("CN_SANITIZER_DLL_DIR"):
+            os.add_dll_directory(os.environ["CN_SANITIZER_DLL_DIR"])
+    try:
+        lib = ctypes.CDLL(request["library"])
+    except OSError as error:
+        print(f"harness error: cannot load {request['library']}: {error}", file=sys.stderr)
+        return EXIT_HARNESS
+    feature = tck.parse_feature(Path(request["feature"]))
+    scenario = scenarios(feature)[request["index"]]
+    try:
+        driver = Driver(lib)
+        try:
+            problems = run_scenario(driver, scenario)
+        finally:
+            driver.close()
+    except OSError as error:
+        print(f"crash in the library: {error}", file=sys.stderr)
+        return EXIT_CRASH
+    except (CaseError, EngineError) as failure:
+        problems = [str(failure)]
+    Path(request["out"]).write_text(json.dumps(problems), encoding="utf-8")
+    return EXIT_OK
+
+
+# Parent
+
+
+def find_library() -> Path | None:
+    return tck.find_library()
+
+
+def run_child(path: Path, index: int, library: Path) -> list[str]:
+    argv = [sys.executable, "-I", str(Path(__file__).resolve()), "--child"]
+    with tempfile.TemporaryDirectory() as work:
+        out = Path(work) / "problems.json"
+        request = {"library": str(library), "feature": str(path), "index": index, "out": str(out)}
+        try:
+            done = subprocess.run(  # noqa: S603 - argv is built here; no shell
+                argv, input=json.dumps(request), capture_output=True, encoding="utf-8", errors="replace",
+                check=False, timeout=CASE_TIMEOUT_S,
+            )  # fmt: skip
+        except subprocess.TimeoutExpired:
+            return [f"timed out after {CASE_TIMEOUT_S} s"]
+        if done.returncode == EXIT_HARNESS:
+            raise HarnessError(done.stderr.strip())
+        if done.returncode != EXIT_OK:
+            return [f"child ended with code {done.returncode:#x}: {done.stderr.strip()[-300:]}"]
+        return json.loads(out.read_text(encoding="utf-8")) if out.is_file() else ["no report written"]
+
+
+def run_feature(path: Path, library: Path | None) -> int:
+    feature = tck.parse_feature(path)
+    failed = excluded = 0
+    cases = scenarios(feature)
+    for index, scenario in enumerate(cases):
+        if scenario.excluded:
+            excluded += 1
+            print(f"EXCLUDED {scenario.case_id} ({scenario.excluded})")
+            continue
+        problems = ["no constellation library is built"] if library is None else run_child(path, index, library)
+        failed += bool(problems)
+        print(f"{'FAIL' if problems else 'PASS'} {scenario.case_id}")
+        for problem in problems:
+            print(f"    {problem}")
+    passed = len(cases) - failed - excluded
+    print(f"{path.name}: {len(cases)} scenario(s), {passed} passed, {failed} failed, {excluded} excluded")
+    return EXIT_FAILED if failed or excluded else EXIT_OK
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="TinkerPop Gremlin feature adapter")
+    parser.add_argument("--count", action="store_true", help="check the pinned counts")
+    parser.add_argument("--list", action="store_true", help="after the count check, print path|scenarios per file")
+    parser.add_argument("--excluded", action="store_true", help="list the scenarios excluded by tag")
+    parser.add_argument("--feature", type=Path, help="run one feature file")
+    parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    try:
+        if args.child:
+            return child_main()
+        if args.count or args.list or args.excluded:
+            features = discover()
+            files, total = check_counts(features)
+            if args.count:
+                print(f"TinkerPop files {files}, scenarios {total}")
+            for feature in features:
+                if args.list:
+                    print(f"{feature.path.as_posix()}|{len(feature.definitions)}")
+                for scenario in scenarios(feature) if args.excluded else ():
+                    if scenario.excluded:
+                        print(f"{scenario.case_id}\t{scenario.excluded}")
+            return EXIT_OK
+        if args.feature:
+            return run_feature(args.feature, find_library())
+    except HarnessError as error:
+        print(f"harness error: {error}", file=sys.stderr)
+        return EXIT_HARNESS
+    parser.print_usage()
+    return EXIT_HARNESS
+
+
+if __name__ == "__main__":
+    sys.exit(main())

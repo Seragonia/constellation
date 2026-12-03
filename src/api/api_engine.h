@@ -2,22 +2,73 @@
 #ifndef CN_API_ENGINE_H
 #define CN_API_ENGINE_H
 
+#include "alg.h"
 #include "base.h"
+#include "buf.h"
+#include "ckpt.h"
 #include "constellation.h"
+#include "io.h"
+#include "mem.h"
+#include "os.h"
+#include "store.h"
+#include "tmp.h"
 
-struct api_engine;
-struct mem_runtime;
+struct exec_funcs;
 struct sch;
+
+/* What one open takes in accounts beside its tables, part of the minimum limit: the engine's, name interning's, the
+ * job table's and one prepared statement's at its minimum of 1. */
+enum : uint32_t {
+    API_ENGINE_ACCOUNT_WANT = 8,
+    API_DB_ACCOUNT_SLABS = API_ENGINE_ACCOUNT_WANT + STORE_INTERN_SLABS + ALG_JOB_TABLE_SLABS + 1
+};
+
+/* One open database. Everything is set by api_engine_open and constant until api_engine_close, so statements read
+ * the fields without a lock. */
+struct api_engine {
+    struct mem_runtime *mem;
+    struct sch *sch;
+    buf_pool *pool;
+    mem_account account; /* the database's: this object, the temp space and the function registry */
+    mem_chunk chunk;
+    os_file *file;
+    os_dir *made_dir; /* during an open that created the file: its directory, to take the name back if the open fails */
+    os_dir *temp_parent;
+    os_dir *temp_dir; /* the private directory of the temp file, and of an in-memory database's file */
+    os_file *temp_file;
+    struct tmp_space *temp;
+    struct ckpt *ckpt;
+    struct exec_funcs *funcs;
+    struct alg_env alg; /* exec_ctx.host of every statement */
+    struct io_fs fs;    /* exec_ctx.fs of every statement; its grants change under its own lock */
+    uint32_t threads;
+    uint32_t busy_timeout_ms;
+    uint8_t slot; /* the file's pool slot */
+    bool attached;
+    bool read_only;
+    bool jobs_open;
+    struct engine_maint *maint; /* the maintenance task's state; null for a read-only open */
+    char temp_name[72]; /* cn-<db_id hex>-<random hex> */
+};
 
 /* path null: in-memory. Runs recovery and fills *recovery; on failure nothing stays open and error names the cause
  * (an unreadable log block in its position, phase CN_PHASE_OPEN). Host thread. */
-[[nodiscard]] cn_status api_engine_open(struct mem_runtime *mem, struct sch *sch, const char *path, uint64_t path_len,
-                                        const cn_open_options *options, struct api_engine **out,
+[[nodiscard]] cn_status api_engine_open(struct mem_runtime *mem, struct sch *sch, buf_pool *pool, const char *path,
+                                        uint64_t path_len, const cn_open_options *options, struct api_engine **out,
                                         struct cn_recovery_info *recovery, struct base_error *error);
 /* Clean close: checkpoints when it can, then closes the file and releases the lock whatever the checkpoint did. Any
  * host thread, after the last statement of the database ended. */
 void api_engine_close(struct api_engine *engine);
+/* After a commit, any thread: starts the maintenance task (drain, trim, purge; 05-tree.md) when the delta is above
+ * its cap, or to release freed pages after a checkpoint, and none runs. A task that cannot start or be admitted at
+ * once is left to the next commit. */
+void api_engine_maintain(struct api_engine *engine);
+/* Test hook: the delta's bytes and cap, and the draining maintenance tasks started so far. */
+void api_engine_delta(struct api_engine *engine, uint64_t *bytes, uint64_t *cap, uint64_t *tasks);
+/* Test hook: the file's pages and those of them free for ordinary writes. */
+void api_engine_pages(struct api_engine *engine, uint64_t *file_pages, uint64_t *free_pages);
+/* Test hook: whether a maintenance task runs. */
+bool api_engine_maint_busy(struct api_engine *engine);
 /* Halt status, background check state and corruption record; never blocks. */
 void api_engine_health(struct api_engine *engine, struct cn_db_health *out);
-
 #endif

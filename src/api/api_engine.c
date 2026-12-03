@@ -1,0 +1,527 @@
+/* One open database: its file, its temp space, recovery, the store and the registries statements run with. */
+#include "api_internal.h"
+#include "exec.h"
+#include "fts.h"
+#include "ld.h"
+#include "opt.h"
+#include "store.h"
+#include "vec.h"
+
+enum : uint64_t { ENGINE_LOG_BYTES = 8ull << 20 };
+enum : uint32_t { ENGINE_ACCOUNT_MIN = 3, ENGINE_PATH_MAX = 32768 };
+enum engine_op : uint8_t { ENGINE_READ_ID, ENGINE_CREATE, ENGINE_RECOVER, ENGINE_DISCARD, ENGINE_TEMP_CLOSE, ENGINE_JOBS };
+
+/* One step of the open or the close that must run on a worker. */
+struct engine_step {
+    struct api_engine *engine;
+    const struct ckpt_deps *deps;
+    const struct ckpt_create_opts *create;
+    struct cn_recovery_info *recovery;
+    struct base_error *error;
+    uint8_t *db_id;
+    uint32_t open_flags;
+    uint8_t op;
+};
+
+static cn_status maint_open(struct api_engine *engine);
+static void maint_close(struct api_engine *engine);
+
+/* The db_id of an existing file, from the first root slot whose prologue is whole. Recovery judges the rest. */
+static cn_status engine_read_id(struct engine_step *step)
+{
+    struct api_engine *engine = step->engine;
+    uint8_t *buf = sch_worker_scratch(engine->sch, SCH_SCRATCH_DECODE).ptr;
+    static const uint64_t offsets[2] = {FMT_SLOT_A_OFFSET, FMT_SLOT_B_OFFSET};
+    for (uint32_t slot = 0; slot < 2; slot++) {
+        os_io req = {.file = engine->file, .offset = offsets[slot], .buf = buf, .len = FMT_PAGE_SIZE, .op = OS_IO_READ};
+        os_io *one = &req;
+        CN_TRY(os_io_submit(&one, 1));
+        sch_wait_io(engine->sch, &req);
+        // A short read is a file that ends before the slot: no prologue there, which is not an I/O error.
+        if (req.status != CN_OK && req.status != CN_ERR_CORRUPT_TRUNCATED) return req.status;
+        struct fmt_prologue prologue;
+        if (req.done_len >= FMT_PROLOGUE_BYTES &&
+            fmt_prologue_check((base_cursor){buf, buf + FMT_PROLOGUE_BYTES}, &prologue) == CN_OK) {
+            memcpy(step->db_id, prologue.db_id, sizeof prologue.db_id);
+            return CN_OK;
+        }
+    }
+    return base_error_set(step->error, CN_ERR_CORRUPT_ROOT, 0, "the file holds no root record of a database");
+}
+
+static enum sch_turn_result engine_turn(void *state, struct sch_wait_desc *, cn_status *status)
+{
+    struct engine_step *step = state;
+    struct api_engine *engine = step->engine;
+    *status = CN_OK;
+    switch (step->op) {
+    case ENGINE_READ_ID: *status = engine_read_id(step); break;
+    case ENGINE_CREATE: *status = ckpt_create(step->deps, step->create, step->error); break;
+    case ENGINE_RECOVER:
+        *status = ckpt_recover(step->deps, step->open_flags, step->recovery, &engine->ckpt, step->error);
+        break;
+    case ENGINE_DISCARD:
+        buf_discard_file(engine->pool, engine->slot);
+        engine->attached = false;
+        break;
+    case ENGINE_TEMP_CLOSE:
+        tmp_space_close(engine->temp);
+        engine->temp = nullptr;
+        break;
+    case ENGINE_JOBS:
+        *status = job_resume_all(&engine->alg);
+        // A delta left above its cap by the last close is drained from the open on.
+        api_engine_maintain(engine);
+        break;
+    default: *status = CN_ERR_INTERNAL;
+    }
+    return SCH_DONE;
+}
+
+static cn_status engine_run(struct api_engine *engine, struct engine_step *step, uint8_t op)
+{
+    step->engine = engine;
+    step->op = op;
+    return api_task_run(engine->sch, engine_turn, step);
+}
+
+static void hex(char *out, const uint8_t *bytes, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        out[2 * i] = "0123456789abcdef"[bytes[i] >> 4];
+        out[2 * i + 1] = "0123456789abcdef"[bytes[i] & 15];
+    }
+}
+
+/* The private temp directory under dir and the temp file in it; an in-memory database's file lives there too. */
+static cn_status engine_temp_open(struct api_engine *engine, const char *dir, const uint8_t db_id[16],
+                                  uint64_t temp_max_bytes, bool in_memory, char *scratch, struct base_error *error)
+{
+    uint8_t random[16];
+    CN_TRY(os_random(random, sizeof random));
+    memcpy(engine->temp_name, "cn-", 3);
+    hex(engine->temp_name + 3, db_id, 16);
+    engine->temp_name[35] = '-';
+    hex(engine->temp_name + 36, random, 16);
+    engine->temp_name[68] = '\0';
+    cn_status found = os_dir_open(dir, &engine->temp_parent, error);
+    if (found == CN_ERR_NOT_FOUND) return base_error_set(error, CN_ERR_IO, 0, "the temp directory does not exist");
+    CN_TRY(found);
+    CN_TRY(os_dir_create_dir(engine->temp_parent, engine->temp_name, &engine->temp_dir, error));
+    CN_TRY(os_dir_canonical(engine->temp_dir, scratch, ENGINE_PATH_MAX - 8));
+    size_t len = strlen(scratch);
+    memcpy(scratch + len, "\\temp", 6);
+    CN_TRY(os_file_open(scratch, OS_READ | OS_WRITE | OS_TEMP | OS_DIRECT, &engine->temp_file, error));
+    CN_TRY(tmp_space_open(engine->mem, engine->account, engine->sch, engine->pool, engine->temp_file, temp_max_bytes,
+                          &engine->temp));
+    if (!in_memory) return CN_OK;
+    memcpy(scratch + len, "\\data", 6);
+    return os_file_open(scratch, OS_READ | OS_WRITE | OS_TEMP | OS_DIRECT, &engine->file, error);
+}
+
+/* The database's directory: the path up to its last separator, or the current directory. */
+static void engine_dir_of(char *out, const char *db_path, uint64_t path_len)
+{
+    memcpy(out, db_path, path_len);
+    out[path_len] = '\0';
+    char *path = out, *cut = nullptr;
+    for (char *at = path; *at != '\0'; at++)
+        if (*at == '\\' || *at == '/') cut = at;
+    if (cut == nullptr) {
+        memcpy(path, ".", 2);
+    } else {
+        // "C:\file" keeps the root's separator.
+        cut[cut == path || cut[-1] == ':' ? 1 : 0] = '\0';
+    }
+}
+
+static cn_status engine_file_open(struct api_engine *engine, const char *path, uint32_t flags, bool *created,
+                                  struct base_error *error)
+{
+    uint32_t mode = OS_READ | OS_DIRECT | (engine->read_only ? OS_LOCK_SHARED : OS_WRITE | OS_LOCK_EXCLUSIVE);
+    *created = false;
+    cn_status status = CN_ERR_NOT_FOUND;
+    if (!(flags & CN_OPEN_CREATE)) status = os_file_open(path, mode, &engine->file, error);
+    if (status != CN_ERR_NOT_FOUND) return status;
+    if (engine->read_only || (flags & CN_OPEN_MUST_EXIST))
+        return base_error_set(error, CN_ERR_IO, 0, "the database file does not exist");
+    status = os_file_open(path, mode | OS_CREATE_NEW, &engine->file, error);
+    *created = status == CN_OK;
+    if (status == CN_ERR_FILE_EXISTS) base_error_set(error, status, 0, "the database file already exists");
+    return status;
+}
+
+/* Binds the file to a pool slot, which takes the database's share of the reserves: while a memory admission waits the
+ * share is refused, so the open retries until the busy timeout. */
+static cn_status engine_attach(struct api_engine *engine, uint32_t seed, struct base_error *error)
+{
+    uint64_t deadline = os_now_monotonic_ns() + (uint64_t)engine->busy_timeout_ms * 1000000;
+    for (;;) {
+        cn_status status = buf_file_attach(engine->pool, engine->file, false, seed, &engine->slot);
+        engine->attached = status == CN_OK;
+        if (status != CN_ERR_NO_GRANT) return status;
+        if (engine->busy_timeout_ms != UINT32_MAX && os_now_monotonic_ns() >= deadline)
+            return base_error_set(error, CN_ERR_BUSY, 0,
+                                  "memory admissions kept the open waiting past busy_timeout_ms");
+        _Atomic uint32_t never = 0;
+        os_park(&never, 0, 1);
+    }
+}
+
+static cn_status engine_registries(struct api_engine *engine)
+{
+    CN_TRY(exec_funcs_open(&engine->funcs, engine->mem, engine->account));
+    CN_TRY(opt_register());
+    CN_TRY(alg_register(engine->funcs));
+    CN_TRY(ld_register());
+    CN_TRY(fts_register(engine->funcs));
+    return vec_register(engine->funcs);
+}
+
+static cn_status engine_open(struct api_engine *engine, const char *path, uint64_t path_len,
+                             const cn_open_options *options, struct cn_recovery_info *recovery, struct base_error *error)
+{
+    void *scratch_mem = nullptr;
+    CN_TRY(mem_chunk_alloc(&engine->chunk, ENGINE_PATH_MAX, 1, &scratch_mem));
+    char *scratch = scratch_mem;
+    bool in_memory = path == nullptr, created = in_memory;
+    uint8_t db_id[16];
+    struct engine_step step = {.error = error, .db_id = db_id};
+    if (path_len >= ENGINE_PATH_MAX - 8 || options->temp_dir_len >= ENGINE_PATH_MAX - 8)
+        return base_error_set(error, CN_ERR_ARGUMENT, 0, "a path is longer than 32,759 bytes");
+    if (!in_memory) {
+        memcpy(scratch, path, path_len);
+        scratch[path_len] = '\0';
+        CN_TRY(engine_file_open(engine, scratch, options->flags, &created, error));
+        if (created) {
+            engine_dir_of(scratch, path, path_len);
+            CN_TRY(os_dir_open(scratch, &engine->made_dir, error));
+        }
+    }
+    if (created)
+        CN_TRY(os_random(db_id, sizeof db_id));
+    else
+        CN_TRY(engine_run(engine, &step, ENGINE_READ_ID));
+
+    if (options->temp_dir != nullptr) {
+        memcpy(scratch, options->temp_dir, options->temp_dir_len);
+        scratch[options->temp_dir_len] = '\0';
+    } else if (in_memory) {
+        memcpy(scratch, ".", 2);
+    } else {
+        engine_dir_of(scratch, path, path_len);
+    }
+    CN_TRY(engine_temp_open(engine, scratch, db_id, options->temp_max_bytes, in_memory, scratch, error));
+
+    uint32_t seed = (uint32_t)db_id[0] | (uint32_t)db_id[1] << 8 | (uint32_t)db_id[2] << 16 | (uint32_t)db_id[3] << 24;
+    struct mem_stats stats;
+    mem_stats_read(engine->mem, &stats);
+    struct ckpt_deps deps = {.mem = engine->mem,
+                             .sch = engine->sch,
+                             .buf = engine->pool,
+                             .file = engine->file,
+                             .temp = engine->temp,
+                             .arena_bytes = stats.arena_bytes,
+                             .max_file_bytes = options->max_file_bytes,
+                             .claim_slots = API_CLAIM_SLOTS,
+                             .cat_entries = api_cat_entries((uint32_t)(stats.arena_bytes / MEM_SLAB_BYTES)),
+                             .accept_log_loss_block = (options->flags & CN_OPEN_ACCEPT_LOG_LOSS)
+                                                          ? options->accept_log_loss_block
+                                                          : LOG_SCAN_ACCEPT_NONE};
+    step.deps = &deps;
+    CN_TRY(engine_attach(engine, seed, error));
+    deps.db_slot = engine->slot;
+    if (created) {
+        struct ckpt_create_opts create = {.log_bytes = options->log_bytes != 0 ? options->log_bytes : ENGINE_LOG_BYTES,
+                                          .wall_ns = os_now_wall_ns()};
+        memcpy(create.db_id, db_id, sizeof db_id);
+        step.create = &create;
+        CN_TRY(engine_run(engine, &step, ENGINE_CREATE));
+        if (!in_memory) {
+            // The new name is durable before the first commit is acknowledged.
+            bool verified = false;
+            memcpy(scratch, path, path_len);
+            scratch[path_len] = '\0';
+            CN_TRY(os_file_create_durable(engine->file, scratch, &verified));
+        }
+        // Recovery starts from a slot with no frame of the creation left.
+        CN_TRY(engine_run(engine, &step, ENGINE_DISCARD));
+        CN_TRY(engine_attach(engine, seed, error));
+        deps.db_slot = engine->slot;
+    }
+    step.recovery = recovery;
+    step.open_flags = options->flags & (CKPT_OPEN_READ_ONLY | CKPT_OPEN_ACCEPT_LOG_LOSS | CKPT_OPEN_IMAGE_ONLY);
+    CN_TRY(engine_run(engine, &step, ENGINE_RECOVER));
+    CN_TRY(store_start(ckpt_store(engine->ckpt)));
+    CN_TRY(engine_registries(engine));
+    engine->alg = (struct alg_env){.mgr = ckpt_txn_mgr(engine->ckpt),
+                                   .ckpt = engine->ckpt,
+                                   .store = ckpt_store(engine->ckpt),
+                                   .sch = engine->sch,
+                                   .runtime = engine->mem,
+                                   .temp = engine->temp,
+                                   .pool = engine->pool};
+    CN_TRY(job_table_open(&engine->alg));
+    engine->jobs_open = true;
+    if (engine->read_only) return CN_OK;
+    CN_TRY(maint_open(engine));
+    return engine_run(engine, &step, ENGINE_JOBS);
+}
+
+/* The maintenance task: one at a time per database. */
+enum maint_phase : uint8_t { MAINT_ADMIT, MAINT_DRAIN, MAINT_TRIM, MAINT_PURGE, MAINT_END };
+struct engine_maint {
+    struct api_engine *engine;
+    struct sch_owner *owner;
+    struct sch_task *task;
+    _Atomic uint32_t cancel;
+    _Atomic uint32_t busy;
+    struct mem_admission queue;
+    mem_account account;
+    struct run_ctx ctx;
+    struct base_error error;
+    struct store_maint steps;
+    struct ckpt_release release;
+    uint32_t space_ticket;    /* the checkpoint this task's frees asked for, 0 for none */
+    _Atomic uint64_t started; /* tasks that drain */
+    uint8_t phase;
+    bool admitted;
+    bool drain;
+};
+
+static enum sch_turn_result maint_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
+{
+    struct engine_maint *maint = state;
+    struct api_engine *engine = maint->engine;
+    struct store *store = ckpt_store(engine->ckpt);
+    cn_status step = CN_ERR_CANCELLED;
+    *status = CN_OK;
+    if (atomic_load_explicit(&maint->cancel, memory_order_acquire) == 0) {
+        uint64_t bytes = 0, cap = 0;
+        if (maint->phase == MAINT_ADMIT) {
+            step = mem_admit(engine->mem, MEM_BACKGROUND_MIN_SLABS, MEM_BACKGROUND_MIN_SLABS, MEM_ADMIT_BACKGROUND,
+                             &maint->queue, &maint->account);
+            // No waiting for memory: the next commit asks again.
+            if (step == CN_WAIT) mem_admit_cancel(engine->mem, &maint->queue);
+            if (step == CN_WAIT) step = CN_ERR_BUSY;
+            if (step == CN_OK) {
+                maint->admitted = true;
+                maint->ctx.account = maint->account;
+                maint->phase = maint->drain ? MAINT_DRAIN : MAINT_END;
+            }
+        } else if (maint->release.open || ckpt_release_due(engine->ckpt)) {
+            // Between drain steps, so each drain writes into the pages the ones before it freed.
+            step = ckpt_release_step(engine->ckpt, &maint->ctx, &maint->release, wait);
+            // A failed pass releases again after the next checkpoint; the drain goes on.
+            if (step != CN_WAIT) step = CN_OK;
+        } else if (maint->space_ticket != 0) {
+            // The release above then gives back the frees before the next writes need pages: a drain that ran on would
+            // grow the file whenever it outpaced the checkpoint.
+            cn_status ended = CN_OK;
+            step = ckpt_wait(engine->ckpt, maint->space_ticket, wait, &ended);
+            if (step != CN_WAIT) {
+                maint->space_ticket = 0;
+                step = CN_OK;
+            }
+        } else if (maint->phase == MAINT_END) {
+            store_delta_size(store, &bytes, &cap);
+            step = CN_EOF;
+            // A commit that found this task releasing started no drain.
+            if (!maint->drain && bytes > cap) {
+                maint->drain = true;
+                maint->phase = MAINT_DRAIN;
+                atomic_fetch_add_explicit(&maint->started, 1, memory_order_relaxed);
+                step = CN_OK;
+            }
+        } else if (maint->phase == MAINT_DRAIN) {
+            step = store_drain_step(store, &maint->ctx, &maint->steps, wait);
+        } else if (maint->phase == MAINT_TRIM) {
+            step = store_trim_step(store, &maint->ctx, &maint->steps, wait);
+        } else {
+            step = store_purge_step(store, &maint->ctx, &maint->steps, wait);
+        }
+        if (maint->phase >= MAINT_DRAIN && maint->phase < MAINT_END)
+            ckpt_space_check(engine->ckpt, false, &maint->space_ticket);
+    }
+    if (step == CN_WAIT) return SCH_WAIT;
+    if (step == CN_OK) return SCH_AGAIN;
+    if (step == CN_EOF && maint->phase < MAINT_END) {
+        // The next statement's writes would otherwise grow the file by the pages the trim and purge freed.
+        if (++maint->phase == MAINT_END) ckpt_space_check(engine->ckpt, true, &maint->space_ticket);
+        return SCH_AGAIN;
+    }
+    // Done, cancelled or failed: a failed step left the delta as it was, and the next commit starts another task.
+    store_maint_drop(&maint->steps);
+    if (maint->admitted) mem_account_close(engine->mem, maint->account);
+    atomic_store_explicit(&maint->busy, 0, memory_order_release);
+    return SCH_DONE;
+}
+
+void api_engine_maintain(struct api_engine *engine)
+{
+    struct engine_maint *maint = engine->maint;
+    uint64_t bytes = 0, cap = 0;
+    uint32_t idle = 0;
+    if (maint == nullptr) return;
+    store_delta_size(ckpt_store(engine->ckpt), &bytes, &cap);
+    bool drain = bytes > cap;
+    if ((!drain && !ckpt_release_due(engine->ckpt)) ||
+        !atomic_compare_exchange_strong_explicit(&maint->busy, &idle, 1, memory_order_acq_rel, memory_order_relaxed))
+        return;
+    memset(&maint->steps, 0, sizeof maint->steps);
+    memset(&maint->queue, 0, sizeof maint->queue);
+    memset(&maint->release, 0, sizeof maint->release);
+    maint->space_ticket = 0;
+    maint->phase = MAINT_ADMIT;
+    maint->admitted = false;
+    maint->drain = drain;
+    maint->ctx = (struct run_ctx){.runtime = engine->mem,
+                                  .temp = engine->temp,
+                                  .pool = engine->pool,
+                                  .cancel = &maint->cancel,
+                                  .error = &maint->error};
+    if (drain) atomic_fetch_add_explicit(&maint->started, 1, memory_order_relaxed);
+    if (sch_task_spawn(engine->sch, maint->owner, SCH_CLASS_TREE_MAINTENANCE, maint_turn, maint, &maint->task) != CN_OK)
+        atomic_store_explicit(&maint->busy, 0, memory_order_release);
+}
+
+void api_engine_pages(struct api_engine *engine, uint64_t *file_pages, uint64_t *free_pages)
+{
+    struct sm *map = txn_mgr_env(ckpt_txn_mgr(engine->ckpt))->sm;
+    *file_pages = sm_file_pages(map);
+    *free_pages = sm_free_pages(map);
+}
+
+bool api_engine_maint_busy(struct api_engine *engine)
+{
+    return engine->maint != nullptr && atomic_load_explicit(&engine->maint->busy, memory_order_acquire) != 0;
+}
+
+void api_engine_delta(struct api_engine *engine, uint64_t *bytes, uint64_t *cap, uint64_t *tasks)
+{
+    store_delta_size(ckpt_store(engine->ckpt), bytes, cap);
+    *tasks = engine->maint == nullptr ? 0 : atomic_load_explicit(&engine->maint->started, memory_order_relaxed);
+}
+
+static cn_status maint_open(struct api_engine *engine)
+{
+    void *object = nullptr;
+    CN_TRY(mem_chunk_alloc(&engine->chunk, sizeof(struct engine_maint), 16, &object));
+    struct engine_maint *maint = object;
+    memset(maint, 0, sizeof *maint);
+    maint->engine = engine;
+    CN_TRY(sch_owner_open(engine->sch, SCH_TICKETS_DEFAULT, &maint->cancel, &maint->owner));
+    engine->maint = maint;
+    return CN_OK;
+}
+
+/* Cancels the task and waits for its last turn. */
+static void maint_close(struct api_engine *engine)
+{
+    struct engine_maint *maint = engine->maint;
+    if (maint == nullptr) return;
+    engine->maint = nullptr;
+    atomic_store_explicit(&maint->cancel, 1, memory_order_release);
+    sch_wake(engine->sch, &maint->cancel);
+    sch_owner_close(engine->sch, maint->owner);
+}
+
+cn_status api_engine_open(struct mem_runtime *mem, struct sch *sch, buf_pool *pool, const char *path,
+                          uint64_t path_len, const cn_open_options *options, struct api_engine **out,
+                          struct cn_recovery_info *recovery, struct base_error *error)
+{
+    *out = nullptr;
+    mem_account account = 0;
+    cn_status status = buf_account_open(pool, ENGINE_ACCOUNT_MIN, API_ENGINE_ACCOUNT_WANT, &account);
+    // An admission that waits holds the open back like any shortage: the caller's limit is too small for now.
+    if (status != CN_OK)
+        return base_error_set(error, status == CN_ERR_NO_GRANT ? CN_ERR_MEMORY_LIMIT : status, 0,
+                              "no memory left for another open database");
+    mem_chunk chunk = {0};
+    void *object = nullptr;
+    status = mem_chunk_init(mem, account, &chunk);
+    if (status == CN_OK) status = mem_chunk_alloc(&chunk, sizeof(struct api_engine), 8, &object);
+    if (status != CN_OK) {
+        if (chunk.first != nullptr) mem_chunk_deinit(&chunk);
+        mem_account_close(mem, account);
+        return base_error_set(error, status, 0, "no memory left for another open database");
+    }
+    struct api_engine *engine = object;
+    *engine = (struct api_engine){.mem = mem,
+                                  .sch = sch,
+                                  .pool = pool,
+                                  .account = account,
+                                  .chunk = chunk,
+                                  .threads = options->threads,
+                                  .busy_timeout_ms = options->busy_timeout_ms,
+                                  .read_only = (options->flags & CN_OPEN_READ_ONLY) != 0};
+    void *grants = nullptr;
+    io_fs_init(&engine->fs, options->file_access, nullptr);
+    status = mem_chunk_alloc(&engine->chunk, IO_GRANTS_MAX * sizeof(struct io_grant), 8, &grants);
+    engine->fs.grants = grants;
+    if (status == CN_OK) status = engine_open(engine, path, path_len, options, recovery, error);
+    if (status == CN_OK) status = os_file_identity(engine->file, &engine->fs.db_id);
+    if (status == CN_OK) {
+        // A probe that found no file left its refusal in the error.
+        base_error_set(error, CN_OK, 0, nullptr);
+        if (engine->made_dir != nullptr) os_dir_close(engine->made_dir);
+        engine->made_dir = nullptr;
+        *out = engine;
+        return CN_OK;
+    }
+    // A shortage no layer below put into words is the limit's: the grant statuses never reach the host.
+    if (status == CN_ERR_NO_GRANT || status == CN_ERR_NO_FRAME)
+        status = base_error_set(error, CN_ERR_MEMORY_LIMIT, 0, "memory_limit leaves no room to open this database");
+    if (error->code != status) base_error_set(error, status, 0, "the database could not be opened");
+    error->phase = CN_PHASE_OPEN;
+    os_dir *made_dir = engine->made_dir;
+    api_engine_close(engine);
+    if (made_dir != nullptr) {
+        // The file this open created holds no database: its name goes, so the next open creates it again.
+        char name[OS_DIR_NAME_BYTES];
+        uint64_t at = path_len;
+        while (at > 0 && path[at - 1] != '\\' && path[at - 1] != '/') at--;
+        if (path_len - at < sizeof name) {
+            memcpy(name, path + at, path_len - at);
+            name[path_len - at] = '\0';
+            (void)os_dir_remove(made_dir, name);
+        }
+        os_dir_close(made_dir);
+    }
+    return status;
+}
+
+void api_engine_close(struct api_engine *engine)
+{
+    struct engine_step step = {0};
+    if (engine->jobs_open) job_table_close(&engine->alg);
+    maint_close(engine);
+    if (engine->ckpt != nullptr) {
+        // The file closes whatever the last checkpoint did; a halt's status was already given to its statements.
+        if (!engine->read_only) (void)ckpt_close_clean(engine->ckpt);
+        ckpt_close(engine->ckpt);
+    }
+    if (engine->funcs != nullptr) exec_funcs_close(engine->funcs);
+    if (engine->attached) (void)engine_run(engine, &step, ENGINE_DISCARD);
+    if (engine->file != nullptr) os_file_close(engine->file);
+    io_fs_deinit(&engine->fs);
+    if (engine->temp != nullptr) (void)engine_run(engine, &step, ENGINE_TEMP_CLOSE);
+    if (engine->temp_file != nullptr) os_file_close(engine->temp_file);
+    if (engine->temp_dir != nullptr) {
+        os_dir_close(engine->temp_dir);
+        (void)os_dir_remove(engine->temp_parent, engine->temp_name);
+    }
+    if (engine->temp_parent != nullptr) os_dir_close(engine->temp_parent);
+    mem_runtime *mem = engine->mem;
+    mem_account account = engine->account;
+    mem_chunk chunk = engine->chunk;
+    mem_chunk_deinit(&chunk);
+    mem_account_close(mem, account);
+}
+
+void api_engine_health(struct api_engine *engine, struct cn_db_health *out)
+{
+    out->halted = ckpt_halted(engine->ckpt);
+    out->corruption_page = ckpt_corruption_page(engine->ckpt);
+    out->check_state = CN_HEALTH_CHECK_NONE;
+}

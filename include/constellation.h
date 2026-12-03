@@ -175,6 +175,7 @@ CN_API cn_status cn_error_suggestion(const cn_error *, uint32_t index, char *buf
 #define CN_OPEN_ALLOW_UNVERIFIED_FS  0x10u
 #define CN_OPEN_ACCEPT_LOG_LOSS      0x20u /* read-write; only with accept_log_loss_block */
 #define CN_OPEN_IMAGE_ONLY           0x40u /* read-only: the checkpointed image, no replay */
+#define CN_OPEN_COMMIT_ARENA         0x80u /* the first open commits all engine memory, so no later commit can fail */
 
 #define CN_LIMIT_ENGINE  0u
 #define CN_LIMIT_PROCESS 1u /* only with an OS cap at or below memory_limit already in place */

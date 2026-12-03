@@ -120,6 +120,7 @@ enum : uint32_t {
     CLI_OPT_CREATE,
     CLI_OPT_MUST_EXIST,
     CLI_OPT_IMAGE_ONLY,
+    CLI_OPT_COMMIT_MEMORY,
     CLI_OPT_NO_FILES,
     CLI_OPT_CONTINUE,
     CLI_OPT_ESCAPE,
@@ -158,6 +159,7 @@ static const struct cli_name cli_options_table[] = {
     {"--create", CLI_OPT_CREATE},
     {"--must-exist", CLI_OPT_MUST_EXIST},
     {"--image-only", CLI_OPT_IMAGE_ONLY},
+    {"--commit-memory", CLI_OPT_COMMIT_MEMORY},
     {"--no-file-access", CLI_OPT_NO_FILES},
     {"--continue-on-error", CLI_OPT_CONTINUE},
     {"--escape-controls", CLI_OPT_ESCAPE},
@@ -238,6 +240,7 @@ static void cli_option_flag(struct cli_options *opts, uint32_t option)
     case CLI_OPT_CREATE: opts->open_flags |= CN_OPEN_CREATE; break;
     case CLI_OPT_MUST_EXIST: opts->open_flags |= CN_OPEN_MUST_EXIST; break;
     case CLI_OPT_IMAGE_ONLY: opts->open_flags |= CN_OPEN_IMAGE_ONLY | CN_OPEN_READ_ONLY; break;
+    case CLI_OPT_COMMIT_MEMORY: opts->open_flags |= CN_OPEN_COMMIT_ARENA; break;
     case CLI_OPT_NO_FILES: opts->file_access = CN_FS_NONE; break;
     case CLI_OPT_CONTINUE: opts->continue_on_error = true; break;
     case CLI_OPT_ESCAPE: opts->escape_controls = true; break;

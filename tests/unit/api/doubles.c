@@ -1,13 +1,9 @@
 /* Test doubles for calls whose layers are not built yet: the per-database engine (ckpt) and the machine size. */
 #include "api_test.h"
 
-struct api_engine {
-    uint32_t id;
-};
-
 struct api_double api_double;
 
-cn_status api_engine_open(struct mem_runtime *, struct sch *, const char *path, uint64_t path_len,
+cn_status api_engine_open(struct mem_runtime *, struct sch *, buf_pool *, const char *path, uint64_t path_len,
                           const cn_open_options *options, struct api_engine **out, struct cn_recovery_info *recovery,
                           struct base_error *error)
 {
@@ -23,8 +19,8 @@ cn_status api_engine_open(struct mem_runtime *, struct sch *, const char *path, 
     }
     static struct api_engine engines[64];
     for (uint32_t i = 0; i < 64; i++) {
-        if (engines[i].id == 0) {
-            engines[i].id = i + 1;
+        if (!engines[i].attached) {
+            engines[i].attached = true;
             recovery->batches = 5;
             api_double.engines_open++;
             *out = &engines[i];
@@ -36,8 +32,27 @@ cn_status api_engine_open(struct mem_runtime *, struct sch *, const char *path, 
 
 void api_engine_close(struct api_engine *engine)
 {
-    engine->id = 0;
+    engine->attached = false;
     api_double.engines_open--;
+}
+
+void api_engine_maintain(struct api_engine *)
+{
+}
+
+void api_engine_pages(struct api_engine *, uint64_t *file_pages, uint64_t *free_pages)
+{
+    *file_pages = *free_pages = 0;
+}
+
+bool api_engine_maint_busy(struct api_engine *)
+{
+    return false;
+}
+
+void api_engine_delta(struct api_engine *, uint64_t *bytes, uint64_t *cap, uint64_t *tasks)
+{
+    *bytes = *cap = *tasks = 0;
 }
 
 void api_engine_health(struct api_engine *, struct cn_db_health *out)
