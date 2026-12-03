@@ -18,6 +18,10 @@ enum : uint32_t {
     BT_STEP_ROWS = 64,
     /* Pages a free plan lists at most. */
     BT_PLAN_PAGES = 64,
+    /* Bytes the cells of one bt_splice may take, half an inner page past its head; each cell costs its key, its
+     * summary and BT_SPLICE_CELL more. */
+    BT_SPLICE_ROOM = (FMT_PAGE_SIZE - 32) / 2,
+    BT_SPLICE_CELL = 28 + 3,
     BT_TREE_ID_META = 1,
     BT_TREE_ID_DELTA = 2,
 };
@@ -88,14 +92,15 @@ cn_status bt_group_next(bt_cursor *cur, cn_slice prefix);
  * with prefix and need not exist, with the CN_MISS rules of bt_group_first; CN_EOF if there is none. A resumed check
  * costs one descent instead of a walk from the group's start. */
 cn_status bt_group_seek(bt_cursor *cur, cn_slice prefix, cn_slice after_key);
-/* Holding nothing: reads the page the last CN_MISS named. */
+/* Holding nothing: reads the page the last CN_MISS named, or cleans frames when it found none clean. */
 cn_status bt_miss_wait(bt_cursor *cur);
 
 /* Inside the caller's edit, holding no pin or latch; miss is null except under a key guard (an install or a trim),
- * where a page that is not resident gives CN_MISS as for bt_group_first, and the copies and splits made before it are
- * not logical changes. BT_PUT_ADD takes the delta flag 0x02 and an i64 (little-endian) and adds it to an entry of the
- * same key, which must have the same form; CN_ERR_ARGUMENT on an overflow or another form, before any change. A
- * replaced or deleted large value goes to sm_free_lob. bt_del returns CN_EOF when the key is absent. */
+ * where a page that is not resident, or no clean frame, gives CN_MISS as for bt_group_first (bt_miss_wait then reads
+ * the page or cleans), and the copies and splits made before it are not logical changes. BT_PUT_ADD takes the delta
+ * flag 0x02 and an i64 (little-endian) and adds it to an entry of the same key, which must have the same form;
+ * CN_ERR_ARGUMENT on an overflow or another form, before any change. A replaced or deleted large value goes to
+ * sm_free_lob. bt_del returns CN_EOF when the key is absent. */
 cn_status bt_put(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_tree *tree, cn_slice key, cn_slice val,
                  uint32_t flags, bt_cursor *miss);
 cn_status bt_del(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_tree *tree, cn_slice key, bt_cursor *miss);
@@ -176,9 +181,10 @@ cn_status bt_build_end(struct bt_builder *bld, bt_tree *out);
 /* Safe on a zeroed or half-built builder; the staged runs stay with owner for reclaim. */
 void bt_build_abort(struct bt_builder *bld);
 
-/* Drain splice: the child references of [from, to) in the level-1 parent holding from become cells, which fit in half
- * an inner page, inside the caller's edit; the first cell takes the key of the entry it replaces. The replaced children
- * are the caller's to free. CN_ERR_ARGUMENT, before any logical change, when the cells do not fit. */
+/* Drain splice: the child references of [from, to) in the level-1 parent holding from become cells, which fit in
+ * BT_SPLICE_ROOM, inside the caller's edit; the first cell takes the key of the entry it replaces. A splice that leaves
+ * the parent no child removes and frees it. The replaced children are the caller's to free. CN_ERR_ARGUMENT, before
+ * any logical change, when the cells do not fit or would leave the root, or a parent's only child, with no child. */
 cn_status bt_splice(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_tree *tree, cn_slice from, cn_slice dst,
                     const struct fmt_inner_cell *cells, uint32_t n);
 

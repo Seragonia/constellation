@@ -2,6 +2,8 @@
 #include "pc_internal.h"
 #include "pc_test.h"
 
+enum : uint32_t { RUN_BYTES = 1u << 16 };
+
 static void pc_array_edges_body(void *arg, uint32_t, int *failed)
 {
     struct pc_test *test = arg;
@@ -42,10 +44,13 @@ static void pc_array_index_body(void *arg, uint32_t, int *failed)
     struct pc_test *test = arg;
     struct pc_array arr = {0};
     CN_CHECK(pc_array_open(&arr, &test->base.ctx, 8, 0) == CN_OK);
+    CN_CHECK(pc_array_size(&arr) == 0);
     uint64_t val1 = 11, val2 = 22, val3 = 33;
     CN_CHECK(pc_array_set(&arr, (1ull << 32) + 1, &val1) == CN_OK);
+    CN_CHECK(pc_array_size(&arr) == (1ull << 32) + 2);
     CN_CHECK(pc_array_set(&arr, 1ull << 63, &val2) == CN_OK);
     CN_CHECK(pc_array_set(&arr, 5, &val3) == CN_OK);
+    CN_CHECK(pc_array_size(&arr) == (1ull << 63) + 1);
     uint64_t got = 0;
     CN_CHECK(pc_array_get(&arr, (1ull << 32) + 1, &got) == CN_OK && got == val1);
     CN_CHECK(pc_array_get(&arr, 1ull << 63, &got) == CN_OK && got == val2);
@@ -60,6 +65,107 @@ CN_TEST(u_pc_index_past_2_32)
     static struct pc_test test;
     CN_CHECK(pc_test_start(&test, 0) == CN_OK);
     CN_CHECK(buf_test_run(&test.base.base, 1, pc_array_index_body, &test));
+    pc_test_stop(&test);
+}
+
+/* Runs across leaves, holes, slabs and the end of the grant read what the per-element calls read, and a paged run
+ * fixes each of its leaves once. */
+static void pc_runs_body(void *arg, uint32_t, int *failed)
+{
+    struct pc_test *test = arg;
+    static const uint32_t sizes[] = {1, 8, 24, 512};
+    static uint8_t run[RUN_BYTES], back[8 * PC_ELEM_MAX];
+    uint8_t value[PC_ELEM_MAX], got[PC_ELEM_MAX];
+    for (uint32_t size = 0; size < 4; size++) {
+        uint32_t elem = sizes[size];
+        uint64_t per = pc_per_leaf(elem);
+        uint64_t span = 2 * per + per / 2 + 3;
+        for (uint32_t grant = 0; grant < 2; grant++) {
+            struct pc_array arr = {0};
+            uint64_t hint = grant != 0 ? span + MEM_SLAB_BYTES / elem : 0;
+            CN_CHECK(pc_array_open(&arr, &test->base.ctx, elem, hint) == CN_OK);
+            const struct pc_arr *state = (const struct pc_arr *)arr.state;
+            CN_CHECK(state->in_grant == grant);
+            for (uint64_t i = 0; i < span; i += 3) {
+                pc_test_value(i, elem, value);
+                CN_CHECK(pc_array_set(&arr, i, value) == CN_OK);
+            }
+            CN_CHECK(pc_array_read_run(&arr, 0, 0, run) == CN_OK && pc_array_write_run(&arr, span, 0, run) == CN_OK);
+            CN_CHECK(pc_array_size(&arr) == span - (span - 1) % 3);
+            /* Two whole leaves, then a run from offset 1 past the size, where holes and an absent leaf read as zero. */
+            struct buf_stats before, after;
+            buf_stats_read(test->base.base.pool, &before);
+            CN_CHECK(pc_array_read_run(&arr, 0, 2 * per, run) == CN_OK);
+            buf_stats_read(test->base.base.pool, &after);
+            uint64_t fixes = after.hits + after.misses - before.hits - before.misses;
+            CN_CHECK(fixes == (grant != 0 ? 0 : 2 * (state->height + 1)));
+            uint64_t len = span + per;
+            CN_CHECK(len * elem <= RUN_BYTES);
+            CN_CHECK(pc_array_read_run(&arr, 1, len, run) == CN_OK);
+            for (uint64_t i = 0; i < len; i++) {
+                CN_CHECK(pc_array_get(&arr, i + 1, got) == CN_OK && memcmp(got, run + i * elem, elem) == 0);
+                pc_test_value(i + 1, elem, value);
+                CN_CHECK(((i + 1) % 3 == 0 && i + 1 < span) == (memcmp(got, value, elem) == 0));
+            }
+            if (grant != 0) {
+                /* Across the boundary of the two slabs, and past the grant's end, which reads as zero. */
+                uint64_t edge = state->per_slab - 3, end = (uint64_t)state->per_slab * state->n_slabs;
+                for (uint64_t i = 0; i < 6; i++) pc_test_value(edge + i + 11, elem, run + i * elem);
+                CN_CHECK(pc_array_write_run(&arr, edge, 6, run) == CN_OK && state->in_grant == 1);
+                CN_CHECK(pc_array_size(&arr) == edge + 6);
+                CN_CHECK(pc_array_read_run(&arr, edge - 1, 8, back) == CN_OK);
+                CN_CHECK(memcmp(back + elem, run, 6 * (size_t)elem) == 0);
+                CN_CHECK(pc_array_get(&arr, edge - 1, got) == CN_OK && memcmp(got, back, elem) == 0);
+                CN_CHECK(pc_array_get(&arr, edge + 6, got) == CN_OK &&
+                         memcmp(got, back + (7 * (size_t)elem), elem) == 0);
+                memset(back, 0xFF, sizeof(back));
+                CN_CHECK(pc_array_read_run(&arr, end - 2, 4, back) == CN_OK && back[0] == 0);
+                for (uint32_t byte = 0; byte < 2 * elem; byte++) CN_CHECK(back[(2 * (size_t)elem) + byte] == 0);
+            }
+            /* A write across a leaf boundary; in a grant it also crosses the grant's end, which moves it to pages. */
+            uint64_t first = grant != 0 ? (uint64_t)state->per_slab * state->n_slabs - 2 : per - 3;
+            for (uint64_t i = 0; i < per + 6; i++) pc_test_value(first + i + 7, elem, run + i * elem);
+            CN_CHECK(pc_array_write_run(&arr, first, per + 6, run) == CN_OK);
+            CN_CHECK(state->in_grant == 0);
+            CN_CHECK(pc_array_size(&arr) == (first + per + 6 > span ? first + per + 6 : span - (span - 1) % 3));
+            for (uint64_t i = 0; i < per + 6; i++) {
+                pc_test_value(first + i + 7, elem, value);
+                CN_CHECK(pc_array_get(&arr, first + i, got) == CN_OK && memcmp(got, value, elem) == 0);
+            }
+            for (uint64_t i = 0; i < first; i++) {
+                pc_test_value(i, elem, value);
+                CN_CHECK(pc_array_get(&arr, i, got) == CN_OK);
+                CN_CHECK((i % 3 == 0 && i < span) == (memcmp(got, value, elem) == 0));
+            }
+            /* Past the tree's capacity, at an index whose digits would name leaf 0, everything reads as zero. */
+            uint64_t beyond = pc_capacity(state->height, elem) * 64;
+            memset(back, 0xFF, sizeof(back));
+            CN_CHECK(state->height == 1 && pc_array_read_run(&arr, beyond, 2, back) == CN_OK);
+            for (uint32_t byte = 0; byte < 2 * elem; byte++) CN_CHECK(back[byte] == 0);
+            /* A run across a leaf boundary near 2^62, on a tree grown for it. */
+            uint64_t high = (1ull << 62) / per * per - 3;
+            for (uint64_t i = 0; i < 6; i++) pc_test_value(high + i, elem, run + i * elem);
+            CN_CHECK(pc_array_write_run(&arr, high, 6, run) == CN_OK);
+            CN_CHECK(pc_array_read_run(&arr, high - 1, 8, back) == CN_OK);
+            for (uint64_t i = 0; i < 8; i++) {
+                if (i == 0 || i == 7) {
+                    for (uint32_t byte = 0; byte < elem; byte++) CN_CHECK(back[(i * elem) + byte] == 0);
+                } else {
+                    CN_CHECK(memcmp(back + (i * elem), run + ((i - 1) * elem), elem) == 0);
+                }
+            }
+            pc_array_close(&arr);
+            CN_CHECK(tmp_test_balanced(&test->base, 0));
+        }
+    }
+    (void)failed;
+}
+
+CN_TEST(u_pc_array_runs)
+{
+    static struct pc_test test;
+    CN_CHECK(pc_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, pc_runs_body, &test));
     pc_test_stop(&test);
 }
 
@@ -182,8 +288,11 @@ static void pc_park_body(void *arg, uint32_t, int *failed)
         uint64_t val = i * 3 + 1;
         CN_CHECK(pc_array_set(&arr, i, &val) == CN_OK);
     }
+    // The last set index is 994, in the grant and after a park.
+    CN_CHECK(pc_array_size(&arr) == 995);
     CN_CHECK(pc_array_park(&arr) == CN_OK);
     CN_CHECK(pc_array_park(&arr) == CN_OK);
+    CN_CHECK(pc_array_size(&arr) == 995);
     for (uint64_t i = 0; i < 1000; i++) {
         uint64_t got = 99;
         CN_CHECK(pc_array_get(&arr, i, &got) == CN_OK);

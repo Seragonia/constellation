@@ -7,6 +7,7 @@ struct buf_sweep {
     uint32_t budget;
     bool busy;
     bool stuck;
+    bool temp_dirty; /* passed a dirty frame of a temp file that still writes */
     bool take_lost;
 };
 
@@ -521,6 +522,8 @@ static buf_frame *buf_clock_pick(buf_pool *pool, struct buf_sweep *sweep)
             bool halted = atomic_load_explicit(&pool->slots[file].halted, memory_order_relaxed) != CN_OK;
             sweep->stuck |= halted;
             sweep->busy |= !halted;
+            sweep->temp_dirty |=
+                !halted && atomic_load_explicit(&pool->slots[file].kind, memory_order_relaxed) == BUF_FILE_TEMP;
         } else {
             picked = frame;
         }
@@ -561,13 +564,20 @@ cn_status buf_frame_take(buf_pool *pool, bool may_clean, uint32_t reserve, buf_f
         os_mutex_lock(&pool->clock_lock);
         buf_frame *frame = buf_listed_take(pool, BUF_LIST_CACHE);
         os_mutex_unlock(&pool->clock_lock);
-        if (frame == nullptr) frame = buf_evict(pool, &sweep);
+        bool evicted = frame == nullptr;
+        if (evicted) frame = buf_evict(pool, &sweep);
         if (frame == nullptr && reserve != BUF_LIST_CACHE) {
             os_mutex_lock(&pool->clock_lock);
             frame = buf_listed_take(pool, reserve);
             os_mutex_unlock(&pool->clock_lock);
         }
         if (frame != nullptr) {
+            // No checkpoint writes temp pages: once the cache is full, the temp pages the hand passed are written now,
+            // and while half the cache holds dirty temp pages, also those it has yet to reach. Else a working set
+            // cycles through the few clean frames while the dirty ones stay. A cache that still grows writes none.
+            uint64_t temp_dirty = atomic_load_explicit(&pool->temp_dirty, memory_order_relaxed);
+            bool behind = sweep.temp_dirty || temp_dirty > used / 2;
+            if (may_clean && evicted && behind && os_rank_held() == 0) buf_clean_ask(pool);
             *out = frame;
             return CN_OK;
         }

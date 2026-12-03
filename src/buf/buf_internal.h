@@ -135,7 +135,8 @@ struct buf_pool {
     _Atomic uint64_t evictions;
     _Atomic uint64_t frames_resident;
     _Atomic uint64_t frames_dirty;
-    struct buf_slot *slots; /* BUF_FILES entries, in a slab of their own */
+    _Atomic uint64_t temp_dirty; /* the share of temp files, which no checkpoint writes */
+    struct buf_slot *slots;      /* BUF_FILES entries, in a slab of their own */
     struct buf_request clean_reqs[BUF_BATCH];
     struct buf_request prefetch_reqs[BUF_PREFETCH_MAX];
     uint32_t *bucket_slabs[BUF_BUCKET_SLABS_MAX];
@@ -161,6 +162,8 @@ static inline void buf_dirty_count(buf_pool *pool, const buf_frame *frame, int64
     struct buf_slot *slot = buf_slot_of(pool, atomic_load_explicit(&frame->file, memory_order_relaxed));
     atomic_fetch_add_explicit(&pool->frames_dirty, (uint64_t)delta, memory_order_relaxed);
     atomic_fetch_add_explicit(&slot->dirty, (uint64_t)delta, memory_order_relaxed);
+    if (atomic_load_explicit(&slot->kind, memory_order_relaxed) == BUF_FILE_TEMP)
+        atomic_fetch_add_explicit(&pool->temp_dirty, (uint64_t)delta, memory_order_relaxed);
 }
 
 static inline uint32_t buf_residency(uint32_t state)
@@ -235,5 +238,7 @@ void buf_submit(struct buf_request **reqs, uint32_t n);
 /* Holding no latch: one cleaning batch, then a wait until no cleaning write is in flight. Returns the frames the batch
  * examined, all of them when none is dirty. */
 uint32_t buf_clean_and_wait(buf_pool *pool);
+/* Holding no latch: a cleaning batch unless the previous one's writes are in flight; never waits for a write. */
+void buf_clean_ask(buf_pool *pool);
 
 #endif

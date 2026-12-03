@@ -8,7 +8,7 @@
 static const struct {
     uint32_t n_workers, library_slabs, cli_slabs;
     uint64_t cli_limit;
-} mem_test_minimums[] = {{1, 67, 71, 10158080}, {8, 87, 91, 13303808}, {64, 245, 249, 38338560}};
+} mem_test_minimums[] = {{1, 74, 78, 10616832}, {8, 93, 97, 13697024}, {64, 251, 255, 38731776}};
 
 /* Fixed tables that grow with the arena, like the caches. */
 static uint64_t mem_test_growing_bytes(uint32_t arena_slabs, uint32_t n_workers, uint32_t, void *ctx)
@@ -29,7 +29,7 @@ static uint64_t mem_test_unbounded_bytes(uint32_t arena_slabs, uint32_t n_worker
 static uint32_t mem_test_min_slabs(const struct mem_terms *terms, uint32_t n_workers)
 {
     uint64_t floors =
-        8 + (96 + 12ull * n_workers + 15) / 16 + 2ull * n_workers + 16 + 4ull * 3 + 8 + 3 + terms->cli_slabs;
+        8 + (96 + 12ull * n_workers + 15) / 16 + 2ull * n_workers + 19 + 4ull * 3 + 8 + 3 + terms->cli_slabs;
     for (uint32_t slabs = 1; slabs < 100000; slabs++) {
         uint64_t tables = terms->fixed_bytes(slabs, n_workers, 4, terms->ctx) + 80ull * 32;
         uint64_t needed = (tables + 65535) / 65536 + ((uint64_t)slabs * 1159 + 65535) / 65536 + floors;

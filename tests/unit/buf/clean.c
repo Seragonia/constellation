@@ -239,3 +239,55 @@ CN_TEST(u_buf_shrink_grow)
     CN_CHECK(buf_test_run(&run.test, 1, shrink_grow_body, &run));
     clean_close(&run);
 }
+
+enum : uint32_t { TEMP_ROUNDS = 8 };
+
+/* A temp file's dirty pages fill the cache, then a working set of a quarter of it is read round after round: each
+ * miss whose sweep passed dirty frames asks for a cleaning batch, so the set ends resident. */
+static void temp_dirty_body(void *arg, uint32_t, int *failed)
+{
+    struct clean_run *run = arg;
+    struct buf_test *test = &run->test;
+    buf_pool *pool = test->pool;
+    const uint64_t dirty_at = 1ull << 20;
+    uint64_t id = dirty_at;
+    for (; buf_test_stats(test).evictions == 0; id++) {
+        buf_frame *frame = nullptr;
+        CN_CHECK(buf_test_new(test, &run->db, id, (uint8_t)id, &frame) == CN_OK);
+        buf_unfix(pool, frame, BUF_EXCLUSIVE);
+    }
+    const uint32_t attached = atomic_load_explicit(&pool->frames_attached, memory_order_relaxed);
+    const uint32_t set = attached / 4;
+    CN_CHECK(buf_test_stats(test).frames_dirty * 10 > (uint64_t)attached * 9);
+    for (uint64_t page = 0; page < set; page++) CN_CHECK(buf_test_put(test, &run->db, page, 0, (uint8_t)page) == CN_OK);
+    uint64_t misses = 0;
+    for (uint32_t round = 0; round < TEMP_ROUNDS; round++) {
+        uint64_t before = buf_test_stats(test).misses;
+        for (uint64_t page = 0; page < set; page++) {
+            buf_frame *frame = nullptr;
+            CN_CHECK(buf_test_fix(test, &run->db, page, 0, BUF_SHARED, &frame) == CN_OK);
+            CN_CHECK(buf_data(frame)[BUF_TEST_FILL_AT] == (uint8_t)page);
+            buf_unfix(pool, frame, BUF_SHARED);
+        }
+        misses = buf_test_stats(test).misses - before;
+    }
+    // Without the batches, the clean frames stay one batch's worth and every read of the cycle misses.
+    CN_CHECK(misses * 10 < set);
+    // The dirty pages still read back as written.
+    for (uint64_t page = dirty_at; page < id; page += 97) {
+        buf_frame *frame = nullptr;
+        CN_CHECK(buf_test_fix(test, &run->db, page, 0, BUF_SHARED, &frame) == CN_OK);
+        CN_CHECK(buf_data(frame)[FMT_PAGE_HDR_BYTES] == (uint8_t)page);
+        buf_unfix(pool, frame, BUF_SHARED);
+    }
+}
+
+CN_TEST(u_buf_temp_dirty_clean)
+{
+    static struct clean_run run;
+    run = (struct clean_run){0};
+    CN_CHECK(buf_test_start(&run.test, 1, 16ull << 20) == CN_OK);
+    CN_CHECK(buf_test_file_open(&run.test, &run.db, "temp_dirty", true, BUF_TEST_SEED));
+    CN_CHECK(buf_test_run(&run.test, 1, temp_dirty_body, &run));
+    clean_close(&run);
+}

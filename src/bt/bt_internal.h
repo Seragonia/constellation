@@ -26,6 +26,7 @@ enum : uint32_t {
     VAL_MAX = FMT_INLINE_VALUE_MAX + 1,
     LOB_BYTES = 32,
     DELTA_ADD = 0x02,
+    BT_CLEAN_BATCH = 16, /* pages one cleaning step writes when no clean frame is left */
 };
 
 /* Tree statuses inside bt: a restart after the miss was read, or one in exclusive mode. */

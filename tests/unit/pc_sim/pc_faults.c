@@ -3,7 +3,7 @@
 #include "os_sim.h"
 #include "pc_test.h"
 
-enum : uint32_t { FAULT_ELEMS = 1500, FAULT_CLASSES = 4 };
+enum : uint32_t { FAULT_ELEMS = 1500, FAULT_CLASSES = 4, FAULT_RUN_FIRST = 7000000 };
 static const uint32_t fault_classes[FAULT_CLASSES] = {OS_SIM_CALL_READ, OS_SIM_CALL_WRITE, OS_SIM_CALL_PORT,
                                                       OS_SIM_CALL_COMMIT};
 
@@ -41,6 +41,13 @@ static cn_status fault_scenario(struct pc_test *test)
         uint64_t got = 0;
         status = pc_array_get(&arr, i % 3 == 0 ? i * 4099 : i, &got);
     }
+    /* A dense run written and read back across leaves; a wrong value read without an error is a silent fault. */
+    static uint64_t run[FAULT_ELEMS];
+    for (uint64_t i = 0; i < FAULT_ELEMS; i++) run[i] = i * 7 + 3;
+    if (status == CN_OK) status = pc_array_write_run(&arr, FAULT_RUN_FIRST, FAULT_ELEMS, run);
+    if (status == CN_OK) status = pc_array_read_run(&arr, FAULT_RUN_FIRST, FAULT_ELEMS, run);
+    for (uint64_t i = 0; i < FAULT_ELEMS && status == CN_OK; i++)
+        if (run[i] != i * 7 + 3) status = CN_ERR_INTERNAL;
     pc_stack_close(&stk);
     pc_array_close(&arr);
     return status;
@@ -94,6 +101,7 @@ CN_TEST(f_pc_fault_sweep)
                 CN_CHECK(fault_run_once(&run, 0));
                 /* A commit fault at open is the disk path (paged mode), so it may leave the scenario untouched. */
                 CN_CHECK(run.result != CN_OK || klass == 3);
+                CN_CHECK(run.result != CN_ERR_INTERNAL);
                 /* Pages a damaged or unreadable read names may stay counted as used; nothing else may. */
                 bool damaged = klass == 0 || klass == 2 || faults[klass][fault] == OS_SIM_LOST ||
                                faults[klass][fault] == OS_SIM_MISDIRECT;

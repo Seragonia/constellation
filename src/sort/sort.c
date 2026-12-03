@@ -97,24 +97,63 @@ uint32_t sort_ref_length(const uint8_t *ref)
     return (uint32_t)ref[8] | (uint32_t)ref[9] << 8 | (uint32_t)ref[10] << 16 | (uint32_t)ref[11] << 24;
 }
 
+static void sort_ref_point(uint8_t *ref, uint64_t off)
+{
+    for (uint32_t idx = 0; idx < 8; idx++) ref[idx] = (uint8_t)(off >> (8 * idx));
+}
+
+/* The tail of the key at off, past the prefix, from a cache slot; a miss reads it into the slot that does not hold
+ * keep, the other key of the comparison. nullptr on an error, which is sticky. */
+static const uint8_t *sort_tail_cached(struct sort_state *sst, uint64_t off, uint32_t len, uint64_t keep)
+{
+    struct sort_work *work = sort_work_of(sst);
+    for (uint32_t slot = 0; slot < 2; slot++)
+        if (work->cache_len[slot] == len && work->cache_off[slot] == off) return work->cache[slot];
+    uint32_t slot = work->cache_len[0] != 0 && work->cache_off[0] == keep ? 1 : 0;
+    work->cache_len[slot] = 0;
+    uint32_t prefix = sst->spec.prefix_len;
+    if (sort_keys_read(sst, off + prefix, work->cache[slot], len - prefix) != CN_OK) return nullptr;
+    work->cache_off[slot] = off;
+    work->cache_len[slot] = len;
+    return work->cache[slot];
+}
+
 /* Orders two long stored keys (equal prefixes) by their whole keys in the key stream: -1, 0 or 1; 0 when they are
- * equal. Errors are sticky and return 0. */
+ * equal. Each record has its own copy of its key in the stream, often in another extent than the key it is compared
+ * with: equal keys are pointed at one copy, and two tails stay cached, else every tie reads two extents. Errors are
+ * sticky and return 0. */
 int sort_tail_order(struct sort_state *sst, const uint8_t *key_a, const uint8_t *key_b)
 {
     struct sort_work *work = sort_work_of(sst);
     uint32_t prefix = sst->spec.prefix_len;
     uint64_t off_a = sort_ref_offset(key_a + prefix), off_b = sort_ref_offset(key_b + prefix);
-    uint64_t len_a = sort_ref_length(key_a + prefix), len_b = sort_ref_length(key_b + prefix);
-    uint64_t common = len_a < len_b ? len_a : len_b;
-    for (uint64_t pos = prefix; pos < common;) {
-        uint32_t chunk = common - pos < SORT_TAIL_BUF_BYTES ? (uint32_t)(common - pos) : SORT_TAIL_BUF_BYTES;
-        if (sort_keys_read(sst, off_a + pos, work->tail_a, chunk) != CN_OK) return 0;
-        if (sort_keys_read(sst, off_b + pos, work->tail_b, chunk) != CN_OK) return 0;
-        int cmp = memcmp(work->tail_a, work->tail_b, chunk);
-        if (cmp != 0) return cmp < 0 ? -1 : 1;
-        pos += chunk;
+    uint32_t len_a = sort_ref_length(key_a + prefix), len_b = sort_ref_length(key_b + prefix);
+    uint32_t common = len_a < len_b ? len_a : len_b;
+    int order = len_a == len_b ? 0 : (len_a < len_b ? -1 : 1);
+    int cmp = 0;
+    if (len_a - prefix <= SORT_TAIL_CACHE_BYTES && len_b - prefix <= SORT_TAIL_CACHE_BYTES) {
+        const uint8_t *tail_a = sort_tail_cached(sst, off_a, len_a, off_b);
+        const uint8_t *tail_b = tail_a == nullptr ? nullptr : sort_tail_cached(sst, off_b, len_b, off_a);
+        if (tail_b == nullptr) return 0;
+        cmp = memcmp(tail_a, tail_b, common - prefix);
+    } else {
+        for (uint32_t pos = prefix; pos < common && cmp == 0;) {
+            uint32_t chunk = common - pos < SORT_TAIL_BUF_BYTES ? common - pos : SORT_TAIL_BUF_BYTES;
+            if (sort_keys_read(sst, off_a + pos, work->tail_a, chunk) != CN_OK) return 0;
+            if (sort_keys_read(sst, off_b + pos, work->tail_b, chunk) != CN_OK) return 0;
+            cmp = memcmp(work->tail_a, work->tail_b, chunk);
+            pos += chunk;
+        }
     }
-    return len_a == len_b ? 0 : (len_a < len_b ? -1 : 1);
+    if (cmp != 0) return cmp < 0 ? -1 : 1;
+    if (order == 0) {
+        // Both stored keys are in the sorter's own memory. Pointing both at the older copy keeps a group of equal keys
+        // on few copies through every later run, so a merge reads each group's key about once per input.
+        uint64_t low = off_a < off_b ? off_a : off_b;
+        sort_ref_point((uint8_t *)key_a + prefix, low);
+        sort_ref_point((uint8_t *)key_b + prefix, low);
+    }
+    return order;
 }
 
 /* Keys compare by memcmp of their common part (at most prefix_len bytes), then the shorter key first, then the whole

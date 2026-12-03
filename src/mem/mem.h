@@ -8,7 +8,7 @@ enum : uint32_t {
     MEM_SLAB_BYTES = 65536,
     MEM_CHUNK_ALLOC_MAX = 65472,
     MEM_STACK_BYTES = 262144,
-    MEM_STATEMENT_MIN_SLABS = 16,
+    MEM_STATEMENT_MIN_SLABS = 19,
     MEM_BACKGROUND_MIN_SLABS = 8,
     MEM_TXN_SLABS = 3, /* X: one read-write transaction's account at its serializable size */
 };

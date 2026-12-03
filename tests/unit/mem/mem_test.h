@@ -17,10 +17,10 @@ static inline uint64_t mem_test_fixed_bytes(uint32_t arena_slabs, uint32_t n_wor
     (void)ctx;
     uint64_t arena = (uint64_t)arena_slabs * MEM_SLAB_BYTES, statements = 4;
     uint64_t txn = mem_test_clamp(arena / 524288, 16, 1024), connections = mem_test_clamp(arena / 1048576, 4, 1024);
-    uint64_t views = txn + statements + 2;
+    uint64_t views = txn + statements + 2 + 4;
     return txn * 1024 + txn * 2 * 8 + (txn + statements) * 16 + views * 256 +
            mem_test_clamp(arena / 262144, 256, 65536) * 32 + 1024 * 4 + 64 * 32 +
-           mem_test_clamp(arena / 65536, 256, 65536) * 256 + 32 * 512 + txn * 32 + 5ull * MEM_SLAB_BYTES +
+           mem_test_clamp(arena / 65536, 256, 65536) * 256 + 32 * 512 + 3ull * MEM_SLAB_BYTES + 5ull * MEM_SLAB_BYTES +
            (connections + 4 * statements + 64) * 32 + 512 + connections * (256 + 256) + 2ull * MEM_SLAB_BYTES +
            mem_test_clamp(arena / 262144, 64, 4096) * 32 + (statements + 16) * 48 + 896ull * n_workers;
 }

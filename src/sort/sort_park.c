@@ -97,10 +97,11 @@ static cn_status sort_park_write(struct sort_state *sst, struct tmp_stream *imag
     uint64_t limit_left = sst->spec.limit == UINT64_MAX ? UINT64_MAX : sst->spec.limit - sst->emitted;
     if (sst->phase != SORT_PH_READY) limit_left = sst->spec.limit;
     sort_put_u64(head + 8, limit_left);
-    sort_put_u32(head + 16, sst->last_key_len);
-    sort_put_u32(head + 20, sst->pend_key_len);
-    sort_put_u64(head + 24, sst->pend_seq);
-    sort_put_u32(head + 32, sst->pend_acc_len);
+    // A flushed pending record or a reset last key leaves its lengths behind; the image keeps only live ones.
+    sort_put_u32(head + 16, sst->has_last ? sst->last_key_len : 0);
+    sort_put_u32(head + 20, sst->has_pend ? sst->pend_key_len : 0);
+    sort_put_u64(head + 24, sst->has_pend ? sst->pend_seq : 0);
+    sort_put_u32(head + 32, sst->has_pend ? sst->pend_acc_len : 0);
     CN_TRY(sort_img_put(sst, image, head, SORT_IMG_HEAD));
     if (keys_saved != nullptr) CN_TRY(sort_img_put(sst, image, keys_saved, TMP_SAVED_BYTES));
     if (sst->has_last) CN_TRY(sort_img_put(sst, image, work->last_key, sst->last_key_len));
@@ -162,7 +163,11 @@ cn_status sort_park(struct sorter *sst)
             input->parked = true;
         }
     }
-    if (state->phase == SORT_PH_DONE) state->n_inputs = 0;
+    if (state->phase == SORT_PH_DONE) {
+        // The output ended with its inputs open, all read or cut by the limit: no unpark reads them again.
+        for (uint32_t idx = 0; idx < state->n_inputs; idx++) sort_input_close(state, idx);
+        state->n_inputs = 0;
+    }
     CN_TRY(sort_fail(state, tmp_stream_create(state->ctx, TMP_FORWARD, &work->out_stream)));
     state->out_open = true;
     cn_status status = sort_park_write(state, &work->out_stream, state->spec.long_keys ? keys_saved : nullptr);

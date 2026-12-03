@@ -194,6 +194,23 @@ static uint32_t buf_clean_pick(buf_pool *pool, struct buf_request **batch, uint3
     return visited;
 }
 
+/* Picks a batch and submits it in page order from the copies. Caller holds the clean lock, with the previous batch's
+ * writes done. */
+static uint32_t buf_clean_submit(buf_pool *pool, uint32_t max_pages)
+{
+    struct buf_request *batch[BUF_BATCH];
+    uint32_t count = 0;
+    uint32_t examined = buf_clean_pick(pool, batch, max_pages < BUF_BATCH ? max_pages : BUF_BATCH, &count);
+    for (uint32_t i = 1; i < count; i++) {
+        struct buf_request *req = batch[i];
+        uint32_t slot = i;
+        for (; slot > 0 && buf_page_before(req->frame, batch[slot - 1]->frame); slot--) batch[slot] = batch[slot - 1];
+        batch[slot] = req;
+    }
+    buf_submit(batch, count);
+    return examined;
+}
+
 /* One batch, submitted in page order from the copies. No pin or latch outlives the call. Returns what the pick
  * examined. */
 static uint32_t buf_clean_batch(buf_pool *pool, uint32_t max_pages)
@@ -206,18 +223,17 @@ static uint32_t buf_clean_batch(buf_pool *pool, uint32_t max_pages)
         if (buf_requests_idle(pool->clean_reqs, BUF_BATCH)) break;
         os_mutex_unlock(&pool->clean_lock);
     }
-    struct buf_request *batch[BUF_BATCH];
-    uint32_t count = 0;
-    uint32_t examined = buf_clean_pick(pool, batch, max_pages < BUF_BATCH ? max_pages : BUF_BATCH, &count);
-    for (uint32_t i = 1; i < count; i++) {
-        struct buf_request *req = batch[i];
-        uint32_t slot = i;
-        for (; slot > 0 && buf_page_before(req->frame, batch[slot - 1]->frame); slot--) batch[slot] = batch[slot - 1];
-        batch[slot] = req;
-    }
-    buf_submit(batch, count);
+    uint32_t examined = buf_clean_submit(pool, max_pages);
     os_mutex_unlock(&pool->clean_lock);
     return examined;
+}
+
+void buf_clean_ask(buf_pool *pool)
+{
+    CN_ASSERT(os_rank_held() == 0);
+    os_mutex_lock(&pool->clean_lock);
+    if (buf_requests_idle(pool->clean_reqs, BUF_BATCH)) (void)buf_clean_submit(pool, BUF_BATCH);
+    os_mutex_unlock(&pool->clean_lock);
 }
 
 cn_status buf_clean_step(buf_pool *pool, uint32_t max_pages)

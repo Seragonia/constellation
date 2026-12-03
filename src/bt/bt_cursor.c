@@ -18,6 +18,7 @@ struct bt_cur {
     uint16_t val_len;
     uint8_t state;
     uint8_t miss_type;
+    bool miss_clean; /* the last CN_MISS found no clean frame: bt_miss_wait cleans instead of reading */
     bool forward;
     bool has_bound; /* forward: the next leaf starts at bound; backward: the previous one ends below it */
     bool val_lob;
@@ -47,6 +48,7 @@ void cursor_set_miss(bt_cursor *cursor, buf_pool *pool, struct sm *map, const bt
     cur->tree = tree;
     cur->miss = pref;
     cur->miss_type = type;
+    cur->miss_clean = pref.page_id == 0;
 }
 
 static void cur_release(struct bt_cur *cur)
@@ -422,6 +424,10 @@ cn_status bt_group_seek(bt_cursor *cursor, cn_slice prefix, cn_slice after_key)
 cn_status bt_miss_wait(bt_cursor *cursor)
 {
     struct bt_cur *cur = cur_of(cursor);
+    if (cur->miss_clean) {
+        cur->miss_clean = false;
+        return buf_clean_step(cur->pool, BT_CLEAN_BATCH) == CN_ERR_IO_HALTED ? CN_ERR_IO_HALTED : CN_OK;
+    }
     if (cur->miss.page_id == 0) return CN_OK;
     uint64_t gen = sm_release_gen(cur->sm);
     buf_frame *frame = nullptr;

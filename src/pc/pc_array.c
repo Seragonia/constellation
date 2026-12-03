@@ -20,6 +20,14 @@ uint64_t pc_capacity(uint8_t height, uint32_t elem)
     return cap;
 }
 
+/* The leaves a tree of the height holds. */
+static uint64_t pc_leaves(uint8_t height)
+{
+    uint64_t cap = 1;
+    for (uint32_t i = 0; i < height; i++) cap = cap > UINT64_MAX / PC_FANOUT ? UINT64_MAX : cap * PC_FANOUT;
+    return cap;
+}
+
 /* The fanout of level lvl's digit for a leaf number. */
 static uint64_t pc_digit(uint64_t leaf_no, uint32_t lvl)
 {
@@ -137,33 +145,30 @@ void pc_free_extents(struct pc_arr *arr)
     arr->ctx = saved;
 }
 
-cn_status pc_paged_get(struct pc_arr *arr, uint64_t index, void *dst)
+/* The page of leaf leaf_no, or false when it or a page on its path is absent. */
+static cn_status pc_leaf_find(struct pc_arr *arr, uint64_t leaf_no, uint64_t *leaf, bool *found)
 {
-    memset(dst, 0, arr->elem);
-    if (arr->root == 0 || index >= pc_capacity(arr->height, arr->elem)) return CN_OK;
-    uint64_t per = pc_per_leaf(arr->elem);
+    *found = false;
+    if (arr->root == 0 || leaf_no >= pc_leaves(arr->height)) return CN_OK;
     uint64_t node = arr->root;
     for (uint32_t lvl = arr->height; lvl > 0; lvl--) {
         uint64_t value = 0;
-        CN_TRY(pc_entry_read(arr, node, (uint32_t)pc_digit(index / per, lvl - 1), &value));
+        CN_TRY(pc_entry_read(arr, node, (uint32_t)pc_digit(leaf_no, lvl - 1), &value));
         if (value == 0) return CN_OK;
         node = value - 1;
     }
-    buf_frame *frame = nullptr;
-    CN_TRY(pc_fix(arr, node, FMT_PAGE_TEMP_DATA, BUF_SHARED, &frame));
-    memcpy(dst, buf_data(frame) + FMT_PAGE_HDR_BYTES + (index % per) * arr->elem, arr->elem);
-    buf_unfix(arr->ctx->pool, frame, BUF_SHARED);
+    *leaf = node;
+    *found = true;
     return CN_OK;
 }
 
-/* Grows the tree until it holds index, then descends, making each missing page before its parent is written. The root
- * and the height change last, so a failed call leaves the reachable contents as they were. */
-cn_status pc_paged_set(struct pc_arr *arr, uint64_t index, const void *src)
+/* Grows the tree until it holds leaf_no, then descends, making each missing page before its parent is written. New
+ * pages read as holes, and the root and the height change last, so a failed call leaves the contents as they were. */
+static cn_status pc_leaf_make(struct pc_arr *arr, uint64_t leaf_no, uint64_t *leaf)
 {
-    uint64_t per = pc_per_leaf(arr->elem);
     uint64_t root = arr->root;
     uint8_t height = arr->height;
-    while (index >= pc_capacity(height, arr->elem)) {
+    while (leaf_no >= pc_leaves(height)) {
         CN_ASSERT(height < PC_HEIGHT_MAX);
         uint64_t top = 0;
         CN_TRY(pc_page_new(arr, FMT_PAGE_TEMP_INDEX, &top));
@@ -174,7 +179,7 @@ cn_status pc_paged_set(struct pc_arr *arr, uint64_t index, const void *src)
     if (root == 0) CN_TRY(pc_page_new(arr, height == 0 ? FMT_PAGE_TEMP_DATA : FMT_PAGE_TEMP_INDEX, &root));
     uint64_t node = root;
     for (uint32_t lvl = height; lvl > 0; lvl--) {
-        uint32_t digit = (uint32_t)pc_digit(index / per, lvl - 1);
+        uint32_t digit = (uint32_t)pc_digit(leaf_no, lvl - 1);
         uint64_t value = 0;
         CN_TRY(pc_entry_read(arr, node, digit, &value));
         if (value == 0) {
@@ -185,15 +190,65 @@ cn_status pc_paged_set(struct pc_arr *arr, uint64_t index, const void *src)
         }
         node = value - 1;
     }
-    buf_frame *frame = nullptr;
-    CN_TRY(pc_fix(arr, node, FMT_PAGE_TEMP_DATA, BUF_EXCLUSIVE, &frame));
-    memcpy(buf_data(frame) + FMT_PAGE_HDR_BYTES + (index % per) * arr->elem, src, arr->elem);
-    buf_mark_dirty(arr->ctx->pool, frame);
-    buf_unfix(arr->ctx->pool, frame, BUF_EXCLUSIVE);
     arr->root = root;
     arr->height = height;
-    if (index >= arr->size) arr->size = index + 1;
+    *leaf = node;
     return CN_OK;
+}
+
+static cn_status pc_paged_read_run(struct pc_arr *arr, uint64_t first, uint64_t n, uint8_t *dst)
+{
+    uint64_t per = pc_per_leaf(arr->elem);
+    while (n > 0) {
+        uint64_t off = first % per;
+        uint64_t take = per - off < n ? per - off : n;
+        uint64_t leaf = 0;
+        bool found = false;
+        CN_TRY(pc_leaf_find(arr, first / per, &leaf, &found));
+        if (!found) {
+            memset(dst, 0, take * arr->elem);
+        } else {
+            buf_frame *frame = nullptr;
+            CN_TRY(pc_fix(arr, leaf, FMT_PAGE_TEMP_DATA, BUF_SHARED, &frame));
+            memcpy(dst, buf_data(frame) + FMT_PAGE_HDR_BYTES + off * arr->elem, take * arr->elem);
+            buf_unfix(arr->ctx->pool, frame, BUF_SHARED);
+        }
+        dst += take * arr->elem;
+        first += take;
+        n -= take;
+    }
+    return CN_OK;
+}
+
+static cn_status pc_paged_write_run(struct pc_arr *arr, uint64_t first, uint64_t n, const uint8_t *src)
+{
+    uint64_t per = pc_per_leaf(arr->elem);
+    while (n > 0) {
+        uint64_t off = first % per;
+        uint64_t take = per - off < n ? per - off : n;
+        uint64_t leaf = 0;
+        CN_TRY(pc_leaf_make(arr, first / per, &leaf));
+        buf_frame *frame = nullptr;
+        CN_TRY(pc_fix(arr, leaf, FMT_PAGE_TEMP_DATA, BUF_EXCLUSIVE, &frame));
+        memcpy(buf_data(frame) + FMT_PAGE_HDR_BYTES + off * arr->elem, src, take * arr->elem);
+        buf_mark_dirty(arr->ctx->pool, frame);
+        buf_unfix(arr->ctx->pool, frame, BUF_EXCLUSIVE);
+        src += take * arr->elem;
+        first += take;
+        n -= take;
+        if (first > arr->size) arr->size = first;
+    }
+    return CN_OK;
+}
+
+cn_status pc_paged_get(struct pc_arr *arr, uint64_t index, void *dst)
+{
+    return pc_paged_read_run(arr, index, 1, dst);
+}
+
+cn_status pc_paged_set(struct pc_arr *arr, uint64_t index, const void *src)
+{
+    return pc_paged_write_run(arr, index, 1, src);
 }
 
 static mem_slab *pc_dir(struct pc_arr *arr)
@@ -326,6 +381,52 @@ cn_status pc_array_set(struct pc_array *arr, uint64_t index, const void *src)
     return pc_paged_set(state, index, src);
 }
 
+/* How many of n elements from first lie in first's slab. */
+static uint64_t pc_slab_take_n(const struct pc_arr *arr, uint64_t first, uint64_t n)
+{
+    uint64_t left = arr->per_slab - first % arr->per_slab;
+    return left < n ? left : n;
+}
+
+/* In-grant elements past the grant read as zero; a write past it first moves the array to pages, as set does. */
+cn_status pc_array_read_run(struct pc_array *arr, uint64_t first, uint64_t n, void *dst)
+{
+    struct pc_arr *state = (struct pc_arr *)arr->state;
+    CN_ASSERT(n <= UINT64_MAX - first);
+    if (!state->in_grant) return pc_paged_read_run(state, first, n, dst);
+    uint8_t *out = dst;
+    while (n > 0) {
+        uint64_t take = pc_slab_take_n(state, first, n);
+        if (pc_fits_in_grant(state, first))
+            memcpy(out, pc_in_grant_elem(state, first), take * state->elem);
+        else
+            memset(out, 0, take * state->elem);
+        out += take * state->elem;
+        first += take;
+        n -= take;
+    }
+    return CN_OK;
+}
+
+cn_status pc_array_write_run(struct pc_array *arr, uint64_t first, uint64_t n, const void *src)
+{
+    struct pc_arr *state = (struct pc_arr *)arr->state;
+    CN_ASSERT(n <= UINT64_MAX - first);
+    if (n == 0) return CN_OK;
+    if (state->in_grant && !pc_fits_in_grant(state, first + n - 1)) CN_TRY(pc_array_move_to_pages(state));
+    if (!state->in_grant) return pc_paged_write_run(state, first, n, src);
+    if (first + n > state->size) state->size = first + n;
+    const uint8_t *from = src;
+    while (n > 0) {
+        uint64_t take = pc_slab_take_n(state, first, n);
+        memcpy(pc_in_grant_elem(state, first), from, take * state->elem);
+        from += take * state->elem;
+        first += take;
+        n -= take;
+    }
+    return CN_OK;
+}
+
 cn_status pc_array_park(struct pc_array *arr)
 {
     return pc_array_move_to_pages((struct pc_arr *)arr->state);
@@ -355,6 +456,11 @@ void pc_array_close(struct pc_array *arr)
     struct pc_arr *state = (struct pc_arr *)arr->state;
     pc_array_close_state(state);
     memset(state, 0, sizeof(*state));
+}
+
+uint64_t pc_array_size(const struct pc_array *arr)
+{
+    return ((const struct pc_arr *)arr->state)->size;
 }
 
 /* The bitmap: bit b is bit b % 64 of element b / 64. */

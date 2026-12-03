@@ -601,6 +601,86 @@ CN_TEST(u_bt_guard_miss)
     bt_test_stop(test);
 }
 
+/* Under a key guard no page is written: with every frame dirty and the cache unable to grow, a write returns CN_MISS
+ * with no change instead of cleaning, bt_miss_wait cleans, and the retried write applies once. */
+static void guard_frame_body(void *arg, uint32_t, int *failed)
+{
+    struct bt_test *test = arg;
+    static uint8_t kbuf[KEY_BYTES], vbuf[1000];
+    static mem_slab held[1024];
+    static bt_cursor cur;
+    static _Atomic uint32_t guard;
+    bt_tree tree;
+    const struct fmt_tree_ref empty = {.leaf_kind = FMT_PAGE_LEAF_SLOTTED};
+    bt_tree_init(&tree, &empty, TREE_ID, 0);
+    for (uint64_t id = 0; id < 50; id++)
+        CN_CHECK(bt_test_put(test, &tree, bt_test_key(kbuf, id, 0, 0), bt_test_val(vbuf, id, 0, 600), BT_PUT_UPSERT) ==
+                 CN_OK);
+    // The cache keeps the frames it has and takes no more.
+    mem_runtime *runtime = test->s.base.runtime;
+    mem_account hog = 0;
+    uint32_t n_held = 0;
+    CN_CHECK(mem_account_open(runtime, 0, 1024, &hog) == CN_OK);
+    while (n_held < 1024 && mem_slab_get(runtime, hog, &held[n_held]) == CN_OK) n_held++;
+    struct sm_edit *edit = &test->s.edit;
+    uint64_t id = 1000;
+    cn_status status = CN_OK;
+    for (; id < 20000 && status == CN_OK; id++) {
+        uint64_t entries = atomic_load(&tree.n_entries);
+        CN_CHECK(bt_test_begin(test, edit, &tree, 2) == CN_OK);
+        sch_latch_excl(&guard, OS_RANK_KEY_GUARD);
+        status = bt_put(bt_test_pool(test), test->s.sm, edit, &tree, bt_test_key(kbuf, id, 0, 0),
+                        bt_test_val(vbuf, id, 0, 600), BT_PUT_UPSERT, &cur);
+        sch_latch_release_excl(&guard, OS_RANK_KEY_GUARD);
+        CN_CHECK(bt_test_end(test, edit, status == CN_MISS ? CN_OK : status) == CN_OK);
+        CN_CHECK(status == CN_OK || (status == CN_MISS && atomic_load(&tree.n_entries) == entries));
+    }
+    CN_CHECK(status == CN_MISS);
+    id--;
+    // The caller's loop: each turn holds nothing while bt_miss_wait cleans, then retakes the guard.
+    uint32_t turns = 0;
+    for (; status == CN_MISS && turns < 1000; turns++) {
+        CN_CHECK(bt_miss_wait(&cur) == CN_OK);
+        CN_CHECK(bt_test_begin(test, edit, &tree, 2) == CN_OK);
+        sch_latch_excl(&guard, OS_RANK_KEY_GUARD);
+        status = bt_put(bt_test_pool(test), test->s.sm, edit, &tree, bt_test_key(kbuf, id, 0, 0),
+                        bt_test_val(vbuf, id, 0, 600), BT_PUT_UPSERT, &cur);
+        sch_latch_release_excl(&guard, OS_RANK_KEY_GUARD);
+        CN_CHECK(bt_test_end(test, edit, status == CN_MISS ? CN_OK : status) == CN_OK);
+    }
+    CN_CHECK(status == CN_OK);
+    CN_CHECK(atomic_load(&tree.n_entries) == 50 + (id - 1000) + 1);
+    CN_CHECK(value_is(test, &tree, bt_test_key(kbuf, id, 0, 0), bt_test_val(vbuf, id, 0, 600)));
+    // After a publish every page a delete or a balance changes is copied first, into frames the full cache lacks.
+    bt_test_publish(test);
+    uint32_t missed = 0;
+    for (uint64_t del = 1000; del <= id; del++) {
+        status = CN_MISS;
+        for (turns = 0; status == CN_MISS && turns < 1000; turns++) {
+            if (turns > 0) CN_CHECK(bt_miss_wait(&cur) == CN_OK);
+            CN_CHECK(bt_test_begin(test, edit, &tree, 2) == CN_OK);
+            sch_latch_excl(&guard, OS_RANK_KEY_GUARD);
+            status = bt_del(bt_test_pool(test), test->s.sm, edit, &tree, bt_test_key(kbuf, del, 0, 0), &cur);
+            sch_latch_release_excl(&guard, OS_RANK_KEY_GUARD);
+            CN_CHECK(bt_test_end(test, edit, status == CN_MISS ? CN_OK : status) == CN_OK);
+            missed += status == CN_MISS;
+        }
+        CN_CHECK(status == CN_OK);
+    }
+    CN_CHECK(missed > 0 && atomic_load(&tree.n_entries) == 50);
+    for (uint32_t i = 0; i < n_held; i++) mem_slab_put(runtime, hog, held[i]);
+    mem_account_close(runtime, hog);
+    (void)failed;
+}
+
+CN_TEST(u_bt_guard_no_frame)
+{
+    struct bt_test *test = &ops_test;
+    CN_CHECK(bt_test_start(test, 1, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test->s.base, 1, guard_frame_body, test));
+    bt_test_stop(test);
+}
+
 /* A resumed group check: after each key of a group over several cold leaves, one seek and the walk on give the same
  * entries as one walk from the start. */
 static void seek_body(void *arg, uint32_t, int *failed)

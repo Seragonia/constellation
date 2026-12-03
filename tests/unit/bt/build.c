@@ -69,7 +69,8 @@ static bool leaves_walk(struct bt_test *test, const bt_tree *tree, fmt_pref pref
     for (uint32_t i = 0; i < n; i++) {
         struct fmt_inner_cell cell;
         base_cursor cur = {page + rd16(page + 32 + (size_t)2 * i), page + FMT_PAGE_SIZE};
-        if (!fmt_inner_cell_decode(&cur, &cell)) return false;
+        // Entry 0 has an empty key (04-format.md).
+        if (!fmt_inner_cell_decode(&cur, &cell) || (i == 0 && cell.key.len > 0)) return false;
         if (!leaves_walk(test, tree, cell.child, level - 1, height, out)) return false;
     }
     return true;
@@ -1126,6 +1127,127 @@ CN_TEST(u_bt_splice_shape)
     struct bt_test *test = &build_test;
     CN_CHECK(bt_test_start(test, 1, 0) == CN_OK);
     CN_CHECK(buf_test_run(&test->s.base, 1, splice_shape_body, test));
+    bt_test_stop(test);
+}
+
+/* The page id of the level-1 page whose range holds key, and with kids, its children. */
+static uint64_t level1_id(struct bt_test *test, const bt_tree *tree, cn_slice key, fmt_pref *kids, uint32_t *n_kids)
+{
+    fmt_pref pref = tree->ref.root;
+    for (uint32_t level = tree->ref.height - 1u; level >= (kids != nullptr ? 1u : 2u); level--) {
+        buf_frame *frame = nullptr;
+        if (buf_fix(bt_test_pool(test), test->s.file.slot, pref, FMT_PAGE_INNER, tree->tree_id, BUF_SHARED, &frame) !=
+            CN_OK)
+            return 0;
+        const uint8_t *page = buf_data(frame);
+        bool ok = true;
+        for (uint32_t i = 0; ok && i < rd16(page + 28); i++) {
+            struct fmt_inner_cell cell = {0};
+            base_cursor cur = {page + rd16(page + 32 + (size_t)2 * i), page + FMT_PAGE_SIZE};
+            ok = fmt_inner_cell_decode(&cur, &cell);
+            if (level == 1) kids[(*n_kids = i + 1) - 1] = cell.child;
+            ok = ok && (level == 1 || i == 0 || key_order(cell.key, key) <= 0);
+            if (ok && level > 1) pref = cell.child;
+        }
+        buf_unfix(bt_test_pool(test), frame, BUF_SHARED);
+    }
+    return pref.page_id;
+}
+
+/* Frees the tree from its left, then releases until nothing changes: the pages still in use but meta's. */
+static void used_after_free(struct bt_test *test, bt_tree *tree, uint64_t *used, int *failed)
+{
+    static struct bt_free_plan plan;
+    struct sm_edit *edit = &test->s.edit;
+    for (bool done = false; !done;) {
+        CN_CHECK(bt_free_tree_plan(&test->ctx, tree, test->s.sm, 64, &plan) == CN_OK);
+        CN_CHECK(bt_test_begin(test, edit, tree, 2) == CN_OK);
+        CN_CHECK(bt_test_end(test, edit,
+                             bt_free_tree_step(bt_test_pool(test), test->s.sm, &test->meta, edit, tree, &plan,
+                                               &done)) == CN_OK);
+        bt_free_plan_drop(&plan);
+        if (*failed) return;
+    }
+    for (uint32_t round = 0; round < 3; round++) {
+        bt_test_publish(test);
+        bt_test_publish(test);
+        CN_CHECK(bt_test_release(test) == CN_OK);
+    }
+    *used = test->s.sm->file_pages - test->s.sm->free_pages - atomic_load(&test->meta.tree.n_pages);
+}
+
+/* One full-length key in 8, as for the shape test. */
+static void parent_tree(struct bt_test *test, bt_tree *tree, int *failed)
+{
+    static uint8_t kbuf[KEY_BYTES], vbuf[8];
+    const struct fmt_tree_ref empty = {.leaf_kind = FMT_PAGE_LEAF_SLOTTED};
+    bt_tree_init(tree, &empty, TREE_ID, 0);
+    memset(&shape_model, 0, sizeof shape_model);
+    for (uint32_t id = 0; id < SHAPE_IDS; id += 8) {
+        CN_CHECK(bt_test_put(test, tree, bt_test_key(kbuf, id, 504, 0), bt_test_val(vbuf, id, 0, 1), BT_PUT_UPSERT) ==
+                 CN_OK);
+        shape_model.present[id] = true;
+        shape_model.len[id] = 1;
+    }
+    bt_test_publish(test);
+}
+
+/* Splices with no cells that empty a whole level-1 page, the leftmost, the rightmost and random ones, until the tree
+ * is two levels high: each removes the page from its parent and frees it, and the tree keeps its fanout and every
+ * other key. */
+// cppcheck-suppress constParameterCallback ; CN_CHECK writes it
+static void splice_parent_body(void *arg, uint32_t, int *failed)
+{
+    struct bt_test *test = arg;
+    static uint8_t kbuf[KEY_BYTES], from_buf[KEY_BYTES];
+    static bool inside[SHAPE_IDS];
+    static fmt_pref kids[FMT_PAGE_SIZE / 16];
+    bt_tree tree;
+    // The same tree freed with no splice: the pages left in use without a leak.
+    parent_tree(test, &tree, failed);
+    uint64_t kept = 0, used = 0;
+    used_after_free(test, &tree, &kept, failed);
+    parent_tree(test, &tree, failed);
+    CN_CHECK(tree.ref.height >= 4);
+    uint64_t rng = 11;
+    uint32_t removed = 0;
+    for (uint32_t round = 0; tree.ref.height >= 3 && round < 200; round++) {
+        // The first and the last present ids, then random ones.
+        uint32_t probe = round == 1 ? SHAPE_IDS - 1 : round == 0 ? 0 : (uint32_t)(bt_test_rand(&rng) % SHAPE_IDS);
+        while (!shape_model.present[probe]) probe = round == 1 ? probe - 1 : (probe + 1) % SHAPE_IDS;
+        uint64_t page = level1_id(test, &tree, bt_test_key(kbuf, probe, 504, 0), nullptr, nullptr);
+        cn_slice from = {0};
+        for (uint32_t id = 0; id < SHAPE_IDS; id++) {
+            cn_slice key = bt_test_key(kbuf, id, 504, 0);
+            inside[id] = shape_model.present[id] && level1_id(test, &tree, key, nullptr, nullptr) == page;
+            if (inside[id] && from.len == 0) from = (cn_slice){from_buf, key.len}, memcpy(from_buf, key.ptr, key.len);
+        }
+        uint32_t n_kids = 0;
+        level1_id(test, &tree, from, kids, &n_kids);
+        struct sm_edit *edit = &test->s.edit;
+        CN_CHECK(bt_test_begin(test, edit, &tree, 2) == CN_OK);
+        cn_status status = bt_splice(bt_test_pool(test), test->s.sm, edit, &tree, from, (cn_slice){0}, nullptr, 0);
+        for (uint32_t i = 0; status == CN_OK && i < n_kids; i++) sm_free(edit, kids[i].page_id, 1, kids[i].write_gen);
+        CN_CHECK(bt_test_end(test, edit, status) == CN_OK && status == CN_OK);
+        for (uint32_t id = 0; id < SHAPE_IDS; id++) shape_model.present[id] &= !inside[id];
+        removed++;
+        struct leaves *lvs = &leaves_scratch;
+        CN_CHECK(leaves_of(test, &tree, lvs) && lvs->min_children >= 3);
+        CN_CHECK(shape_reads(test, &tree));
+        CN_CHECK(tree.ref.height < 3 || level1_id(test, &tree, from, nullptr, nullptr) != page);
+        if (*failed) return;
+        bt_test_publish(test);
+    }
+    CN_CHECK(tree.ref.height == 2 && removed >= 3);
+    used_after_free(test, &tree, &used, failed);
+    CN_CHECK(used == kept);
+}
+
+CN_TEST(u_bt_splice_parent)
+{
+    struct bt_test *test = &build_test;
+    CN_CHECK(bt_test_start(test, 1, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test->s.base, 1, splice_parent_body, test));
     bt_test_stop(test);
 }
 

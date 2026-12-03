@@ -658,7 +658,7 @@ static cn_status inner_apply(struct wop *wop, struct held *held, uint32_t entry)
         held_drop(wop, held);
         return corrupt(&wop->fx, here);
     }
-    bool split = false;
+    bool split = false, gone = false;
     uint32_t left_entry = 0;
     if (wop->kind == WOP_SPLICE) {
         uint32_t need = 0;
@@ -667,7 +667,10 @@ static cn_status inner_apply(struct wop *wop, struct held *held, uint32_t entry)
             need += INNER_CELL_HEAD + key + (uint32_t)wop->cells[i].summary.len + 2;
             rows_in += wop->cells[i].rows;
         }
-        if (ent1 <= ent0 || n - (ent1 - ent0) + wop->n_cells == 0) return CN_ERR_ARGUMENT;
+        // A splice that empties its page removes it from the parent; the root, or a parent's only child, stays.
+        gone = n - (ent1 - ent0) + wop->n_cells == 0;
+        if (ent1 <= ent0 || (gone && (held->parent == nullptr || pg_n(buf_data(held->parent)) < 2)))
+            return CN_ERR_ARGUMENT;
         struct fmt_inner_cell first;
         bool decoded = inner_cell(page, ent0, &first);
         CN_ASSERT(decoded);
@@ -711,6 +714,11 @@ static cn_status inner_apply(struct wop *wop, struct held *held, uint32_t entry)
             set_rows(parent, left_at + 1, rows_of(buf_data(right_frame)));
             bool merged = false;
             pair_balance(wop, held->parent, left_at, left_frame, right_frame, &merged);
+        } else if (gone) {
+            slot_remove(parent, entry, true);
+            first_key_clear(parent);
+            sm_free(wop->fx.edit, here.page_id, 1, here.write_gen);
+            atomic_fetch_sub_explicit(&wop->tree->n_pages, 1, memory_order_relaxed);
         } else {
             set_rows(parent, entry, rows_of(page));
         }
@@ -828,16 +836,24 @@ static cn_status write_try(struct wop *wop, bool pess)
     return status;
 }
 
+/* No clean frame. Cleaning submits writes, which no key guard may hold across: under one, the caller cleans in
+ * bt_miss_wait once it holds nothing. */
+static cn_status no_frame(struct bt_fix *fix)
+{
+    if (fix->miss == nullptr)
+        return buf_clean_step(fix->pool, BT_CLEAN_BATCH) == CN_ERR_IO_HALTED ? CN_ERR_IO_HALTED : BT_RESTART;
+    cursor_set_miss(fix->miss, fix->pool, fix->sm, fix->tree, (fmt_pref){0}, 0);
+    return CN_MISS;
+}
+
 static cn_status write_run(struct wop *wop, bool pess)
 {
     for (;;) {
         wop->fx.release_gen = sm_release_gen(wop->fx.sm);
         wop->sep_len = 0;
         cn_status status = write_try(wop, pess);
-        if (status == CN_ERR_NO_FRAME) {
-            // A stale frame of a reused id, or no clean frame: cleaning frees one, and the descent starts again.
-            status = buf_clean_step(wop->fx.pool, 16) == CN_ERR_IO_HALTED ? CN_ERR_IO_HALTED : BT_RESTART;
-        }
+        // A stale frame of a reused id, or no clean frame: cleaning frees one, and the descent starts again.
+        if (status == CN_ERR_NO_FRAME) status = no_frame(&wop->fx);
         if (status == BT_PESSIMISTIC) {
             pess = true;
         } else if (status != BT_RESTART) {
@@ -959,8 +975,7 @@ static cn_status rebalance(struct wop *wop, uint32_t low)
         wop->fx.release_gen = sm_release_gen(wop->fx.sm);
         if (wop->tree->ref.height <= low + 1) return CN_OK;
         cn_status status = rebalance_try(wop, low);
-        if (status == CN_ERR_NO_FRAME)
-            status = buf_clean_step(wop->fx.pool, 16) == CN_ERR_IO_HALTED ? CN_ERR_IO_HALTED : BT_RESTART;
+        if (status == CN_ERR_NO_FRAME) status = no_frame(&wop->fx);
         if (status != BT_RESTART) return status;
     }
 }
@@ -1022,13 +1037,15 @@ static cn_status splice_root(struct wop *wop, const struct fmt_inner_cell *cells
     return status;
 }
 
+static_assert(BT_SPLICE_ROOM == (PS - INNER_SLOTS_AT) / 2 && BT_SPLICE_CELL == INNER_CELL_HEAD + 3);
+
 cn_status bt_splice(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_tree *tree, cn_slice from, cn_slice dst,
                     const struct fmt_inner_cell *cells, uint32_t n)
 {
     uint32_t need = 0;
     for (uint32_t i = 0; i < n; i++)
-        need += INNER_CELL_HEAD + (uint32_t)cells[i].key.len + (uint32_t)cells[i].summary.len + 3;
-    if (need > (PS - INNER_SLOTS_AT) / 2) return CN_ERR_ARGUMENT;
+        need += BT_SPLICE_CELL + (uint32_t)cells[i].key.len + (uint32_t)cells[i].summary.len;
+    if (need > BT_SPLICE_ROOM) return CN_ERR_ARGUMENT;
     struct wop wop = {.fx = {.pool = pool, .sm = map, .tree = tree, .edit = edit},
                       .tree = tree,
                       .key = from,

@@ -30,11 +30,17 @@ struct pc_pq {
 cn_status pc_array_open(struct pc_array *arr, struct run_ctx *ctx, uint32_t elem_size, uint64_t size_hint);
 cn_status pc_array_get(struct pc_array *arr, uint64_t index, void *dst); /* never allocates; holes read as zero */
 cn_status pc_array_set(struct pc_array *arr, uint64_t index, const void *src);
+/* Elements [first, first + n) to or from a buffer of n elements, each leaf page fixed once; holes read as zero.
+ * A failed write may leave a prefix of the run written. */
+cn_status pc_array_read_run(struct pc_array *arr, uint64_t first, uint64_t n, void *dst);
+cn_status pc_array_write_run(struct pc_array *arr, uint64_t first, uint64_t n, const void *src);
 /* Moves in-grant contents to pages and gives the slabs back; idempotent. */
 cn_status pc_array_park(struct pc_array *arr);
 /* Moves the paged contents back into slabs of the grant when they fit in at most slabs slabs; else stays paged. */
 cn_status pc_array_unpark(struct pc_array *arr, uint32_t slabs);
 void pc_array_close(struct pc_array *arr);
+/* One past the highest index ever set; 0 for a new array. */
+uint64_t pc_array_size(const struct pc_array *arr);
 
 /* On an array of elem_size 8, one bit per 64 bits of the words. */
 cn_status pc_bitmap_test(struct pc_array *arr, uint64_t bit, bool *out);
