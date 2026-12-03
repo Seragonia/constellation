@@ -8,6 +8,7 @@
 #include "exec.h"
 #include "io.h"
 #include "ld.h"
+#include "ld_internal.h"
 #include "store.h"
 #include "store_internal.h"
 #include "txn_test.h"
@@ -15,6 +16,8 @@
 enum : uint64_t { G_FIRST = 200, ROWS_BIG = 100000, ROWS_RELS = 500000, NAME_LONG = 5000, CAPPED_SLABS = 24 };
 
 static struct txn_test ld_test;
+/* Whether the last load that succeeded resolved its relationship ends through the key map. */
+static bool keymap_last;
 static char csv_big[ROWS_BIG * 32];
 static char csv_long[NAME_LONG + 64];
 
@@ -219,8 +222,10 @@ static cn_status run_load(struct ld_spec *job_spec, uint64_t instance_seq_node, 
             status = CN_OK;
         }
     }
-    if (status == CN_OK)
+    if (status == CN_OK) {
         ld_job_result(&job, result);
+        keymap_last = ((const struct ld_state *)(const void *)job.state)->keymap_used;
+    }
     ld_job_close(&job);
     if (exec.lobs != nullptr)
         exec_lobs_close(exec.lobs);
@@ -1762,4 +1767,199 @@ CN_TEST(u_ld_append_existing_duplicate)
 CN_TEST(u_ld_append_no_key)
 {
     run_fixture(failed, no_key_body);
+}
+
+enum : uint32_t { KM_PEOPLE = 1500, KM_FIRMS = 60, KM_KNOWS = 2000, KM_WORKS = 1500, KM_LIKES = 1500 };
+static char km_people[KM_PEOPLE * 40 + 64];
+static char km_firms[KM_FIRMS * 40 + 64];
+static char km_knows[KM_KNOWS * 40 + 64];
+static char km_works[KM_WORKS * 40 + 64];
+static char km_likes[KM_LIKES * 40 + 64];
+
+static void fnv_add(uint64_t *hash, const uint8_t *bytes, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        *hash ^= bytes[i];
+        *hash *= 1099511628211ull;
+    }
+}
+
+/* A hash of every row of a keyspace of graph, keys without the tag and the graph, and of the number of rows. Two graphs
+ * loaded alike give the same hash. */
+static cn_status digest_rows(struct txn *txn, uint16_t keyspace, uint64_t graph, uint64_t *hash, uint64_t *rows)
+{
+    uint8_t lo[10] = {0}, hi[42];
+    memset(hi, 0xFF, sizeof hi);
+    lo[0] = (uint8_t)(keyspace >> 8);
+    lo[1] = (uint8_t)keyspace;
+    hi[0] = lo[0];
+    hi[1] = lo[1];
+    put_be(lo + 2, graph);
+    put_be(hi + 2, graph);
+    static struct store_iter iter;
+    *hash = 1469598103934665603ull;
+    *rows = 0;
+    CN_TRY(store_iter_open(&iter, txn, &ld_test.b.ctx, keyspace, graph, 0, (cn_slice){lo, sizeof lo},
+                           (cn_slice){hi, sizeof hi}, nullptr));
+    const struct store_rows *batch = nullptr;
+    cn_status status = CN_OK;
+    while ((status = store_iter_next_rows(&iter, &batch)) == CN_OK) {
+        for (uint32_t i = 0; i < batch->n; i++) {
+            const cn_slice key = batch->row[i].key, value = batch->row[i].value;
+            fnv_add(hash, key.ptr + 10, key.len - 10);
+            fnv_add(hash, value.ptr, value.len);
+            (*rows)++;
+        }
+    }
+    store_iter_close(&iter);
+    return status == CN_EOF ? CN_OK : status;
+}
+
+/* Two Person nodes and a Company with a composite key, and five relationship sources: KNOWS, WORKS_AT (a target with a
+ * composite key) and LIKES (a source with a composite key). Loaded with the key map and with it refused, the graphs match,
+ * row for row in every keyspace, and the load with the refused map does not resolve through it. */
+static void keymap_body(void *, uint32_t, int *failed)
+{
+    size_t people = (size_t)snprintf(km_people, sizeof km_people, "id,name,age\n");
+    for (uint32_t i = 1; i <= KM_PEOPLE; i++)
+        people += (size_t)snprintf(km_people + people, sizeof km_people - people, "%u,p%u,%u\n", i, i, i % 90);
+    size_t firms = (size_t)snprintf(km_firms, sizeof km_firms, "code,name,city\n");
+    for (uint32_t i = 1; i <= KM_FIRMS; i++)
+        firms += (size_t)snprintf(km_firms + firms, sizeof km_firms - firms, "%u,f%u,C%u\n", i, i, i % 7);
+    size_t knows = (size_t)snprintf(km_knows, sizeof km_knows, "src,dst,since\n");
+    for (uint32_t i = 0; i < KM_KNOWS; i++) {
+        const uint32_t src = i % KM_PEOPLE + 1, dst = i * 7 % KM_PEOPLE + 1;
+        if (i % 7 == 0)
+            knows += (size_t)snprintf(km_knows + knows, sizeof km_knows - knows, "%u,%u,\n", src, dst);
+        else
+            knows += (size_t)snprintf(km_knows + knows, sizeof km_knows - knows, "%u,%u,%u\n", src, dst, 2000 + i % 20);
+    }
+    size_t works = (size_t)snprintf(km_works, sizeof km_works, "src,code,firm,since\n");
+    for (uint32_t i = 0; i < KM_WORKS; i++) {
+        const uint32_t src = i % KM_PEOPLE + 1, code = i % KM_FIRMS + 1;
+        if (i % 5 == 0)
+            works += (size_t)snprintf(km_works + works, sizeof km_works - works, "%u,%u,f%u,\n", src, code, code);
+        else
+            works += (size_t)snprintf(km_works + works, sizeof km_works - works, "%u,%u,f%u,%u\n", src, code, code,
+                                      2015 + i % 5);
+    }
+    size_t likes = (size_t)snprintf(km_likes, sizeof km_likes, "code,firm,dst\n");
+    for (uint32_t i = 0; i < KM_LIKES; i++) {
+        const uint32_t code = i % KM_FIRMS + 1, dst = i * 3 % KM_PEOPLE + 1;
+        likes += (size_t)snprintf(km_likes + likes, sizeof km_likes - likes, "%u,f%u,%u\n", code, code, dst);
+    }
+
+    static const uint8_t person_roles[3] = {LD_COL_KEY, LD_COL_PROPERTY, LD_COL_PROPERTY};
+    static const uint8_t firm_roles[3] = {LD_COL_KEY, LD_COL_KEY, LD_COL_PROPERTY};
+    static const uint8_t knows_roles[3] = {LD_COL_SRC_KEY, LD_COL_DST_KEY, LD_COL_PROPERTY};
+    static const uint8_t works_roles[4] = {LD_COL_SRC_KEY, LD_COL_DST_KEY, LD_COL_DST_KEY, LD_COL_PROPERTY};
+    static const uint8_t likes_roles[3] = {LD_COL_SRC_KEY, LD_COL_SRC_KEY, LD_COL_DST_KEY};
+    static struct src_desc descs[5];
+
+    desc_init(&descs[0], km_people, people);
+    descs[0].kind = LD_NODES;
+    desc_labels(&descs[0], "Person", nullptr);
+    descs[0].key_label = text_of("Person");
+    desc_roles(&descs[0], person_roles, 3);
+
+    desc_init(&descs[1], km_firms, firms);
+    descs[1].kind = LD_NODES;
+    desc_labels(&descs[1], "Company", nullptr);
+    descs[1].key_label = text_of("Company");
+    desc_roles(&descs[1], firm_roles, 3);
+
+    desc_init(&descs[2], km_knows, knows);
+    descs[2].kind = LD_RELS;
+    descs[2].type = text_of("KNOWS");
+    descs[2].src_label = text_of("Person");
+    descs[2].dst_label = text_of("Person");
+    desc_roles(&descs[2], knows_roles, 3);
+
+    desc_init(&descs[3], km_works, works);
+    descs[3].kind = LD_RELS;
+    descs[3].type = text_of("WORKS_AT");
+    descs[3].src_label = text_of("Person");
+    descs[3].dst_label = text_of("Company");
+    desc_roles(&descs[3], works_roles, 4);
+
+    desc_init(&descs[4], km_likes, likes);
+    descs[4].kind = LD_RELS;
+    descs[4].type = text_of("LIKES");
+    descs[4].src_label = text_of("Company");
+    descs[4].dst_label = text_of("Person");
+    desc_roles(&descs[4], likes_roles, 3);
+
+    static const uint32_t order[5] = {0, 1, 2, 3, 4};
+    struct ld_result on = {0}, off = {0};
+    CN_CHECK(load_list(descs, order, 5, "k_on", ld_test.b.ctx.account, &on) == CN_OK);
+    CN_CHECK(keymap_last);
+    CN_CHECK(on.nodes_loaded == KM_PEOPLE + KM_FIRMS && on.rels_loaded == KM_KNOWS + KM_WORKS + KM_LIKES);
+
+    // Every grant is refused from here: the key map is not built, and the merges resolve the ends.
+    mem_account hog = 0;
+    CN_CHECK(mem_account_open(ld_test.b.s.base.runtime, 0, UINT32_MAX, &hog) == CN_OK);
+    const cn_status status = load_list(descs, order, 5, "k_off", ld_test.b.ctx.account, &off);
+    mem_account_close(ld_test.b.s.base.runtime, hog);
+    CN_CHECK(status == CN_OK && !keymap_last);
+    CN_CHECK(off.nodes_loaded == on.nodes_loaded && off.rels_loaded == on.rels_loaded);
+
+    struct txn *txn = nullptr;
+    CN_CHECK(read_begin(&txn) == CN_OK);
+    bool found_on = false, found_off = false;
+    const uint64_t graph_on = graph_of(txn, "k_on", &found_on), graph_off = graph_of(txn, "k_off", &found_off);
+    CN_CHECK(found_on && found_off);
+    static const uint16_t spaces[] = {FMT_KS_NODE,   FMT_KS_LABEL, FMT_KS_NPROP,     FMT_KS_OUT,
+                                      FMT_KS_IN,     FMT_KS_RTYPE, FMT_KS_EPROP,     FMT_KS_STATDELTA};
+    for (uint32_t i = 0; i < sizeof spaces / sizeof spaces[0]; i++) {
+        uint64_t hash_on = 0, rows_on = 0, hash_off = 0, rows_off = 0;
+        CN_CHECK(digest_rows(txn, spaces[i], graph_on, &hash_on, &rows_on) == CN_OK);
+        CN_CHECK(digest_rows(txn, spaces[i], graph_off, &hash_off, &rows_off) == CN_OK);
+        CN_CHECK(rows_on > 0 && rows_on == rows_off && hash_on == hash_off);
+    }
+    CN_CHECK(stat_of(txn, graph_on, STAT_RELS, 0, 0) == KM_KNOWS + KM_WORKS + KM_LIKES);
+    CN_CHECK(stat_of(txn, graph_off, STAT_RELS, 0, 0) == KM_KNOWS + KM_WORKS + KM_LIKES);
+    CN_CHECK(stat_of(txn, graph_on, STAT_NODES, 0, 0) == KM_PEOPLE + KM_FIRMS);
+    txn_rollback(txn);
+}
+
+/* A relationship to a missing source and one to a missing target: the load fails with the message of the merges, the same
+ * with the key map and with it refused, and the graph does not appear. */
+static void keymap_missing_body(void *, uint32_t, int *failed)
+{
+    static const char persons[] = "id,name,age\n1,Ann,34\n2,Bob,41\n";
+    static const char rels[] = "src,dst,since\n1,2,2019\n1,9,2020\n8,2,2021\n";
+    struct ld_result result = {0};
+    CN_CHECK(load_full(persons, sizeof persons - 1, rels, sizeof rels - 1, "mon", 0, ld_test.b.ctx.account, &result) ==
+             CN_ERR_CONSTRAINT);
+    CN_CHECK(ld_test.b.ctx.error != nullptr);
+    char on_message[256] = "";
+    snprintf(on_message, sizeof on_message, "%s", ld_test.b.ctx.error->message);
+    CN_CHECK(strstr(on_message, "has no source node") != nullptr);
+
+    mem_account hog = 0;
+    CN_CHECK(mem_account_open(ld_test.b.s.base.runtime, 0, UINT32_MAX, &hog) == CN_OK);
+    const cn_status off = load_full(persons, sizeof persons - 1, rels, sizeof rels - 1, "moff", 0, ld_test.b.ctx.account,
+                                    &result);
+    mem_account_close(ld_test.b.s.base.runtime, hog);
+    CN_CHECK(off == CN_ERR_CONSTRAINT);
+    CN_CHECK(ld_test.b.ctx.error != nullptr && strcmp(ld_test.b.ctx.error->message, on_message) == 0);
+
+    struct txn *txn = nullptr;
+    CN_CHECK(read_begin(&txn) == CN_OK);
+    bool found = false;
+    graph_of(txn, "mon", &found);
+    CN_CHECK(!found);
+    graph_of(txn, "moff", &found);
+    CN_CHECK(!found);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_ld_keymap_equal)
+{
+    run_fixture(failed, keymap_body);
+}
+
+CN_TEST(u_ld_keymap_missing_end)
+{
+    run_fixture(failed, keymap_missing_body);
 }

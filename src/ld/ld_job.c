@@ -231,6 +231,7 @@ cn_status ld_bulk_step(struct ld_job *job, bool *done)
         case LD_PH_BUILD_LABELS: status = ld_pass_build_labels(st); break;
         case LD_PH_REL_PARSE: status = ld_pass_rel_parse(st); break;
         case LD_PH_NAMES_TYPE: status = ld_pass_names(st, FMT_NAME_RTYPE); break;
+        case LD_PH_KEYMAP: status = ld_pass_keymap(st); break;
         case LD_PH_REL_JOIN: status = ld_pass_rel_join(st); break;
         case LD_PH_REL_SORT_SRC: status = ld_pass_rel_sort_src(st); break;
         case LD_PH_REL_MERGE_SRC: status = ld_pass_rel_merge_src(st); break;
@@ -260,6 +261,9 @@ cn_status ld_bulk_step(struct ld_job *job, bool *done)
         // Append mode: the labels are the store's, as the reverse and type entries and the statistics are.
         if (st->append && st->phase == LD_PH_SORT_LABELS)
             st->phase = LD_PH_REL_PARSE;
+        // The relationship ends were resolved in the key map: the source and target sorts and merges are not needed.
+        if (st->phase == LD_PH_REL_SORT_SRC && st->keymap_used)
+            st->phase = LD_PH_REL_SORT_ORDER;
         // No relationship source, or no relationship: the passes that only build relationship trees are skipped.
         if (st->phase == LD_PH_REL_PARSE && st->n_rel_sources == 0)
             st->phase = LD_PH_STATS;
@@ -292,6 +296,7 @@ void ld_job_close(struct ld_job *job)
     struct run_ctx *run = &st->exec->run;
     for (uint32_t r = 0; r < 2; r++)
         ld_reader_close(st, r);
+    ld_keymap_release(st);
     if (st->sorter_open)
         ld_sort_close(st);
     if (st->build_open) {

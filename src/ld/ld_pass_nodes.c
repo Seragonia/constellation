@@ -84,11 +84,13 @@ cn_status ld_pass_node_ids(struct ld_state *st)
                 // The node exists: no rank and no node record; its key maps to its real id, marked with bit 63.
                 put_u64le(id_bytes, get_u64le(payload.ptr) | 1ull << 63);
                 CN_TRY(ld_put_var(st, LD_S_KEYS, key.ptr, (uint32_t)key.len, id_bytes, 8));
+                st->n_keys++;
                 continue;
             }
             const uint64_t id = st->base_id + st->result.nodes_loaded;
             put_u64le(id_bytes, id);
             CN_TRY(ld_put_var(st, LD_S_KEYS, key.ptr, (uint32_t)key.len, id_bytes, 8));
+            st->n_keys++;
             CN_TRY(node_record(st, id, payload));
             st->result.nodes_loaded++;
         }

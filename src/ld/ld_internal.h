@@ -51,7 +51,8 @@ enum ld_phase : uint8_t {
     LD_PH_BUILD_LABELS,/* KS_LABEL */
     LD_PH_REL_PARSE,   /* relationship rows of every relationship source into RROWS; data type names into the names sorter */
     LD_PH_NAMES_TYPE,  /* the type names found in data, as the label names */
-    LD_PH_REL_JOIN,    /* RROWS with their data type ids, into the source sorter */
+    LD_PH_KEYMAP,      /* the node keys in a map, when the relationship ends can be resolved in it (ld_keymap.c) */
+    LD_PH_REL_JOIN,    /* RROWS with their data type ids, into the source sorter, or into END2 through the key map */
     LD_PH_REL_SORT_SRC,
     LD_PH_REL_MERGE_SRC, /* source keys merged with KEYS: END1 */
     LD_PH_REL_SORT_DST,
@@ -192,6 +193,7 @@ struct ld_state {
     struct ld_vec rprops;     /* the relationship properties, with their counts */
     struct ld_vec set_ids;    /* the property ids of the current row's set, in order: any count */
     struct ld_vec nmap;       /* append mode: the id the store gave each node, by its rank */
+    struct ld_vec keymap;     /* the key map's slabs: the table's first (slot i in slab i / KM_SLOTS_PER_SLAB), then the key slabs */
     struct val_ref lob; /* a property's temp large value, held until its row is in the build */
     uint64_t set_cache[LD_SET_CACHE_MAX];
     uint64_t rel_set_cache[LD_SET_CACHE_MAX];
@@ -217,6 +219,11 @@ struct ld_state {
     uint64_t group_seq;   /* the first load row of the current run of equal keys in NODE_IDS */
     bool group_load, group_existing; /* the run holds a load row, an existing node */
     uint64_t n_kprops;    /* ids in kprops */
+    uint64_t n_keys;      /* the records of KEYS */
+    uint64_t km_slabs;    /* slabs in keymap */
+    uint64_t km_mask;     /* the table's slots - 1 */
+    uint64_t km_cur;      /* the list index of the key slab being filled */
+    uint32_t km_used;     /* bytes used in that key slab */
     uint64_t ex_rank;     /* append mode: the key label whose existing nodes are being read */
     uint64_t ex_node;     /* the next node id of ex_rank to read */
     uint64_t rows_read;
@@ -239,6 +246,8 @@ struct ld_state {
     bool stmt_open, source_open, file_open, reader_open, batch_open, sorter_open, build_open;
     bool stream_open[LD_S_COUNT], wait_armed, rec_loaded, set_cached, rel_cached, lob_held;
     bool have_k;
+    bool keymap_on;   /* the key map is built and the relationship ends are looked up in it */
+    bool keymap_used; /* every relationship end was resolved through the map: the source and target sorts are skipped */
     bool append; /* the graph holds nodes: the rows are written through the store, with the ids it gives */
     uint32_t kcur_len; /* the current key of KEYS, at WORK_PREV_AT */
     uint64_t kcur_id;
@@ -394,5 +403,10 @@ cn_status ld_append_nodes(struct ld_state *st);
 cn_status ld_append_props(struct ld_state *st);
 cn_status ld_append_rels(struct ld_state *st);
 cn_status ld_append_eprops(struct ld_state *st);
+
+/* The key map (ld_keymap.c): built from KEYS; keymap_on stays false when a grant is refused. */
+cn_status ld_pass_keymap(struct ld_state *st);
+cn_status ld_keymap_find(struct ld_state *st, const uint8_t *key, uint32_t len, bool *found, uint64_t *id);
+void ld_keymap_release(struct ld_state *st);
 
 #endif

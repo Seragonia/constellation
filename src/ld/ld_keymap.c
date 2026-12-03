@@ -1,0 +1,174 @@
+/* The key map: the load's node keys in memory, so a relationship's ends are two hash lookups while its row is read. It
+ * lives only in slabs the grant gave beyond the job's minimum; when a grow is refused the load uses the sort-merge
+ * passes. */
+#include <string.h>
+
+#include "ld_internal.h"
+
+enum : uint32_t { KM_SLOT_BYTES = 16, KM_SLOTS_PER_SLAB = MEM_SLAB_BYTES / KM_SLOT_BYTES, KM_EMPTY = UINT32_MAX };
+
+struct km_slot {
+    uint32_t slab;
+    uint32_t offset;
+    uint64_t id;
+};
+static_assert(sizeof(struct km_slot) == KM_SLOT_BYTES);
+
+static uint64_t km_hash(const uint8_t *key, uint32_t len)
+{
+    static const char seed[] = "constellation-km";
+    base_siphash state;
+    base_siphash_init(&state, (const uint8_t *)seed, 1, 3, false);
+    base_siphash_update(&state, key, len);
+    return base_siphash_final(&state, nullptr);
+}
+
+static bool km_take(struct ld_state *st, mem_slab *out)
+{
+    struct run_ctx *run = &st->exec->run;
+    if (!mem_grant_grow(run->runtime, run->account, 1)) return false;
+    if (mem_slab_get(run->runtime, run->account, out) == CN_OK) return true;
+    (void)mem_grant_shrink(run->runtime, run->account, 1);
+    return false;
+}
+
+static cn_status km_keep(struct ld_state *st, mem_slab slab)
+{
+    struct run_ctx *run = &st->exec->run;
+    const cn_status status = ld_vec_put(&st->keymap, st->km_slabs, &slab);
+    if (status != CN_OK) {
+        mem_slab_put(run->runtime, run->account, slab);
+        (void)mem_grant_shrink(run->runtime, run->account, 1);
+        return status;
+    }
+    st->km_slabs++;
+    return CN_OK;
+}
+
+static cn_status km_slot(struct ld_state *st, uint64_t index, struct km_slot **out)
+{
+    mem_slab slab = {nullptr};
+    CN_TRY(ld_vec_get(&st->keymap, index / KM_SLOTS_PER_SLAB, &slab));
+    *out = (struct km_slot *)(void *)((uint8_t *)slab.ptr + (index % KM_SLOTS_PER_SLAB) * sizeof(struct km_slot));
+    return CN_OK;
+}
+
+static cn_status km_insert(struct ld_state *st, const uint8_t *key, uint32_t klen, uint64_t id, bool *fits)
+{
+    if ((uint64_t)klen + 4 > MEM_SLAB_BYTES) {
+        *fits = false;
+        return CN_OK;
+    }
+    if (st->km_used + 4 + klen > MEM_SLAB_BYTES) {
+        mem_slab slab = {nullptr};
+        if (!km_take(st, &slab)) {
+            *fits = false;
+            return CN_OK;
+        }
+        st->km_cur = st->km_slabs;
+        CN_TRY(km_keep(st, slab));
+        st->km_used = 0;
+    }
+    mem_slab cur = {nullptr};
+    CN_TRY(ld_vec_get(&st->keymap, st->km_cur, &cur));
+    uint8_t *at = (uint8_t *)cur.ptr + st->km_used;
+    put_u32le(at, klen);
+    memcpy(at + 4, key, klen);
+    const uint32_t offset = st->km_used;
+    st->km_used += 4 + klen;
+    uint64_t index = km_hash(key, klen) & st->km_mask;
+    for (;;) {
+        struct km_slot *slot = nullptr;
+        CN_TRY(km_slot(st, index, &slot));
+        if (slot->slab == KM_EMPTY) {
+            slot->slab = (uint32_t)st->km_cur;
+            slot->offset = offset;
+            slot->id = id;
+            return CN_OK;
+        }
+        index = (index + 1) & st->km_mask;
+    }
+}
+
+static cn_status km_build(struct ld_state *st, bool *fits)
+{
+    uint64_t slots = 2;
+    while (slots < 2 * st->n_keys) slots <<= 1;
+    const uint64_t table = (slots + KM_SLOTS_PER_SLAB - 1) / KM_SLOTS_PER_SLAB;
+    for (uint64_t i = 0; i < table; i++) {
+        mem_slab slab = {nullptr};
+        if (!km_take(st, &slab)) {
+            *fits = false;
+            return CN_OK;
+        }
+        memset(slab.ptr, 0xFF, MEM_SLAB_BYTES);
+        CN_TRY(km_keep(st, slab));
+    }
+    st->km_mask = slots - 1;
+    st->km_cur = 0;
+    st->km_used = MEM_SLAB_BYTES;
+    uint8_t *key = st->aux.ptr;
+    uint8_t *id = st->pay.ptr;
+    CN_TRY(ld_reader_open(st, 0, LD_S_KEYS));
+    for (;;) {
+        uint32_t klen = 0, plen = 0;
+        const cn_status status = ld_read_var(st, 0, key, &klen, id, &plen, SORT_RECORD_MAX, 8);
+        if (status == CN_EOF) break;
+        CN_TRY(status);
+        if (plen != 8) return CN_ERR_CORRUPT_TEMP;
+        CN_TRY(km_insert(st, key, klen, get_u64le(id), fits));
+        if (!*fits) break;
+    }
+    ld_reader_close(st, 0);
+    return CN_OK;
+}
+
+cn_status ld_pass_keymap(struct ld_state *st)
+{
+    if (st->n_keys == 0) return CN_OK;
+    CN_TRY(ld_vec_open(st, &st->keymap, sizeof(mem_slab)));
+    bool fits = true;
+    CN_TRY(km_build(st, &fits));
+    if (!fits) {
+        ld_keymap_release(st);
+        return CN_OK;
+    }
+    st->keymap_on = true;
+    return CN_OK;
+}
+
+cn_status ld_keymap_find(struct ld_state *st, const uint8_t *key, uint32_t len, bool *found, uint64_t *id)
+{
+    uint64_t index = km_hash(key, len) & st->km_mask;
+    *found = false;
+    for (;;) {
+        struct km_slot *slot = nullptr;
+        CN_TRY(km_slot(st, index, &slot));
+        if (slot->slab == KM_EMPTY) return CN_OK;
+        mem_slab slab = {nullptr};
+        CN_TRY(ld_vec_get(&st->keymap, slot->slab, &slab));
+        const uint8_t *stored = (const uint8_t *)slab.ptr + slot->offset;
+        if (get_u32le(stored) == len && memcmp(stored + 4, key, len) == 0) {
+            *found = true;
+            *id = slot->id;
+            return CN_OK;
+        }
+        index = (index + 1) & st->km_mask;
+    }
+}
+
+void ld_keymap_release(struct ld_state *st)
+{
+    struct run_ctx *run = &st->exec->run;
+    for (uint64_t i = 0; i < st->km_slabs; i++) {
+        mem_slab slab = {nullptr};
+        if (ld_vec_get(&st->keymap, i, &slab) == CN_OK) mem_slab_put(run->runtime, run->account, slab);
+    }
+    if (st->km_slabs != 0) (void)mem_grant_shrink(run->runtime, run->account, (uint32_t)st->km_slabs);
+    ld_vec_close(&st->keymap);
+    st->km_slabs = 0;
+    st->km_mask = 0;
+    st->km_cur = 0;
+    st->km_used = 0;
+    st->keymap_on = false;
+}

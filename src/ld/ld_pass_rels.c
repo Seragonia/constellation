@@ -274,8 +274,41 @@ cn_status ld_pass_rel_parse(struct ld_state *st)
     }
 }
 
-/* The relationship rows with their type ids: a row whose type is a name takes the id joined with its occurrence. Each row
- * goes to the source sorter with its key. */
+static cn_status km_row(struct ld_state *st, const uint8_t *src, uint32_t src_len, const uint8_t *pay, uint32_t plen,
+                        uint64_t seq, bool *resolved)
+{
+    const uint32_t dst_len = get_u32le(pay + 8);
+    const uint32_t props_at = 20 + dst_len;
+    bool found = false;
+    uint64_t src_id = 0, dst_id = 0;
+    CN_TRY(ld_keymap_find(st, src, src_len, &found, &src_id));
+    *resolved = found;
+    if (!found)
+        return CN_OK;
+    CN_TRY(ld_keymap_find(st, pay + 12, dst_len, &found, &dst_id));
+    *resolved = found;
+    if (!found)
+        return CN_OK;
+    uint8_t key[32];
+    put_u64be(key, src_id);
+    put_u64be(key + 8, get_u64le(pay + 12 + dst_len));
+    put_u64be(key + 16, dst_id);
+    put_u64be(key + 24, seq);
+    return ld_put_var(st, LD_S_END2, key, sizeof key, pay + props_at, plen - props_at);
+}
+
+/* A missing end is named by the merges, so the rows are joined again into the sorter. */
+static cn_status km_back(struct ld_state *st)
+{
+    ld_reader_close(st, 0);
+    ld_reader_close(st, 1);
+    ld_stream_drop(st, LD_S_END2);
+    ld_keymap_release(st);
+    st->sub = 0;
+    return ld_pass_rel_join(st);
+}
+
+/* With the key map on, each row's END2 record is written here, from the map; otherwise it goes to the source sorter. */
 cn_status ld_pass_rel_join(struct ld_state *st)
 {
     uint8_t *work = st->work.ptr;
@@ -283,7 +316,12 @@ cn_status ld_pass_rel_join(struct ld_state *st)
     if (st->sub == 0) {
         CN_TRY(ld_reader_open(st, 0, LD_S_RROWS));
         CN_TRY(ld_reader_open(st, 1, LD_S_IDS_SORTED));
-        CN_TRY(ld_sort_open(st, SORT_RECORD_MAX));
+        if (st->keymap_on) {
+            CN_TRY(ld_stream_open(st, LD_S_END2));
+            st->n_rels = 0;
+        } else {
+            CN_TRY(ld_sort_open(st, SORT_RECORD_MAX));
+        }
         CN_TRY(ld_ids_advance(st));
         st->sub = 1;
     }
@@ -303,13 +341,26 @@ cn_status ld_pass_rel_join(struct ld_state *st)
             put_u64le(pay + 12 + get_u32le(pay + 8), st->ids_id);
             CN_TRY(ld_ids_advance(st));
         }
-        CN_TRY(ld_sort_add(st, work, klen, seq, pay, plen));
+        if (!st->keymap_on) {
+            CN_TRY(ld_sort_add(st, work, klen, seq, pay, plen));
+            continue;
+        }
+        bool resolved = false;
+        CN_TRY(km_row(st, work, klen, pay, plen, seq, &resolved));
+        if (!resolved)
+            return km_back(st);
+        st->n_rels++;
     }
+    const bool via_map = st->keymap_on;
     ld_reader_close(st, 0);
     ld_reader_close(st, 1);
     ld_stream_drop(st, LD_S_RROWS);
     ld_stream_drop(st, LD_S_IDS_SORTED);
-    return CN_OK;
+    if (!via_map)
+        return CN_OK;
+    ld_keymap_release(st);
+    st->keymap_used = true;
+    return ld_stream_seal(st, LD_S_END2);
 }
 
 /* The sorted relationship rows back out as RS: source key, then the payload. */
