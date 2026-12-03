@@ -75,7 +75,8 @@ struct txn_rw {
     bool ranges_open;
     bool ranges_full;
     bool system;
-    bool own_account; /* admitted by txn_begin, closed at the end */
+    bool catalog_changed; /* txn_catalog_set: its publication raises the catalog version */
+    bool own_account;     /* admitted by txn_begin, closed at the end */
     mem_account account;
     struct run_ctx ctx;
     struct tmp_stream redo;

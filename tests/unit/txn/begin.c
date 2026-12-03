@@ -160,3 +160,112 @@ CN_TEST(u_txn_ids_near_limit)
     CN_CHECK(buf_test_run(&test->b.s.base, 1, ids_body, test));
     txn_test_stop(test);
 }
+
+struct begin_job {
+    struct txn_mgr *mgr;
+    const _Atomic uint32_t *cancel;
+    struct view *view;
+    uint64_t snapshot;
+    mem_account account;
+    _Atomic uint32_t turns;
+    cn_status first;
+    cn_status status;
+    struct txn *txn;
+};
+
+/* A task's BEGIN: a writer, or a reader on view when one is set. */
+static enum sch_turn_result begin_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
+{
+    struct begin_job *job = state;
+    cn_status got = job->view != nullptr
+                        ? txn_begin_view_task(job->mgr, job->view, job->snapshot, job->cancel, wait, &job->txn)
+                        : txn_begin_task(job->mgr, 0, job->account, job->cancel, wait, &job->txn);
+    if (atomic_load_explicit(&job->turns, memory_order_relaxed) == 0) job->first = got;
+    atomic_fetch_add_explicit(&job->turns, 1, memory_order_release);
+    if (got == CN_WAIT) return SCH_WAIT;
+    job->status = got;
+    *status = got;
+    return SCH_DONE;
+}
+
+/* Spawns job's task, lets it wait, runs release, and returns once the task has ended. */
+static void begin_job_run(struct txn_test *test, struct begin_job *job, _Atomic uint32_t *cancel,
+                          void (*release)(struct txn_test *, void *), void *ctx)
+{
+    struct sch *sch = test->b.s.base.sch;
+    struct sch_owner *owner = nullptr;
+    struct sch_task *task = nullptr;
+    if (sch_owner_open(sch, SCH_TICKETS_DEFAULT, cancel, &owner) != CN_OK) return;
+    if (sch_task_spawn(sch, owner, SCH_CLASS_STATEMENT, begin_turn, job, &task) == CN_OK) {
+        while (atomic_load_explicit(&job->turns, memory_order_acquire) == 0) {
+        }
+        release(test, ctx);
+    }
+    sch_owner_close(sch, owner);
+}
+
+static void gate_clear(struct txn_test *test, void *)
+{
+    txn_begin_gate_set(test->mgr, TXN_GATE_CKPT, false, CN_OK);
+}
+
+static void head_free(struct txn_test *, void *ctx)
+{
+    txn_rollback(ctx);
+}
+
+static void owner_cancel(struct txn_test *test, void *ctx)
+{
+    _Atomic uint32_t *cancel = ctx;
+    atomic_fetch_or_explicit(cancel, 1, memory_order_release);
+    sch_wake(test->b.s.base.sch, cancel);
+}
+
+CN_TEST(u_txn_begin_task)
+{
+    struct txn_test *test = &begin_test;
+    CN_CHECK(txn_test_start(test, 0) == CN_OK);
+    struct txn_mgr *mgr = test->mgr;
+    mem_account account = 0;
+    CN_CHECK(mem_account_open(test->b.s.base.runtime, TXN_RW_SLABS, TXN_RW_SLABS, &account) == CN_OK);
+    struct sch_wait_desc wait = {0};
+    struct txn *txn = nullptr, *reader = nullptr;
+    // A gate arms the wait on the manager's word, a gate's status refuses, a cancel ends the wait; readers pass.
+    txn_begin_gate_set(mgr, TXN_GATE_CKPT, true, CN_OK);
+    CN_CHECK(txn_begin_task(mgr, 0, account, nullptr, &wait, &txn) == CN_WAIT && txn == nullptr);
+    CN_CHECK(wait.word == &mgr->wake_word && wait.value == atomic_load_explicit(&mgr->wake_word, memory_order_relaxed));
+    _Atomic uint32_t cancelled = 1;
+    CN_CHECK(txn_begin_task(mgr, 0, account, &cancelled, &wait, &txn) == CN_ERR_CANCELLED && txn == nullptr);
+    CN_CHECK(txn_begin_task(mgr, TXN_READ_ONLY, 0, nullptr, &wait, &reader) == CN_OK);
+    txn_begin_gate_set(mgr, TXN_GATE_DELTA, true, CN_ERR_DISK_FULL);
+    CN_CHECK(txn_begin_task(mgr, 0, account, nullptr, &wait, &txn) == CN_ERR_DISK_FULL && txn == nullptr);
+    txn_begin_gate_set(mgr, TXN_GATE_DELTA, false, CN_OK);
+    // A task waits on the gate and resumes when the clear changes the word.
+    struct begin_job writer = {.mgr = mgr, .account = account};
+    begin_job_run(test, &writer, nullptr, gate_clear, nullptr);
+    CN_CHECK(writer.first == CN_WAIT && writer.status == CN_OK && writer.txn != nullptr);
+    txn_rollback(writer.txn);
+    // With the table full, a view's BEGIN waits for a free head and reads at the view's csn.
+    static struct txn *readers[4096];
+    // The reader holds the last head.
+    uint32_t n = mgr->heads_max - 1, last = n - 1;
+    CN_CHECK(n >= 1 && n <= 4096);
+    for (uint32_t i = 0; i < n; i++)
+        CN_CHECK(txn_begin_task(mgr, TXN_READ_ONLY, 0, nullptr, &wait, &readers[i]) == CN_OK);
+    struct begin_job viewer = {.mgr = mgr, .view = txn_view(reader), .snapshot = txn_snapshot(reader)};
+    begin_job_run(test, &viewer, nullptr, head_free, readers[last]);
+    CN_CHECK(viewer.first == CN_WAIT && viewer.status == CN_OK);
+    CN_CHECK(txn_view(viewer.txn) == txn_view(reader) && txn_snapshot(viewer.txn) == txn_snapshot(reader));
+    txn_rollback(viewer.txn);
+    // A cancel while the task waits wakes it, and its BEGIN returns CN_ERR_CANCELLED.
+    CN_CHECK(txn_begin_task(mgr, TXN_READ_ONLY, 0, nullptr, &wait, &readers[last]) == CN_OK);
+    _Atomic uint32_t cancel = 0;
+    struct begin_job stopped = {.mgr = mgr, .cancel = &cancel, .account = account};
+    begin_job_run(test, &stopped, &cancel, owner_cancel, &cancel);
+    CN_CHECK(stopped.first == CN_WAIT && stopped.status == CN_ERR_CANCELLED && stopped.txn == nullptr);
+    for (uint32_t i = 0; i < n; i++) txn_rollback(readers[i]);
+    txn_rollback(reader);
+    mem_account_close(test->b.s.base.runtime, account);
+    CN_CHECK(mgr->n_heads == 0);
+    txn_test_stop(test);
+}

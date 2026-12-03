@@ -127,6 +127,11 @@ const struct txn_env *txn_mgr_env(const struct txn_mgr *mgr);
  * (CN_ERR_DISK_FULL) for read-write transactions. */
 [[nodiscard]] cn_status txn_begin(struct txn_mgr *mgr, uint32_t flags, const _Atomic uint32_t *cancel,
                                   uint32_t busy_timeout_ms, struct txn **out);
+/* txn_begin from a task: CN_WAIT with wait armed while the table is full or a gate holds a writer, never a park;
+ * CN_ERR_CANCELLED, or a begin_gate status. account is the caller's, open for a read-write transaction's slabs (redo
+ * list and read ranges) and closed by the caller after the transaction ends; 0 for a read-only one. */
+[[nodiscard]] cn_status txn_begin_task(struct txn_mgr *mgr, uint32_t flags, mem_account account,
+                                       const _Atomic uint32_t *cancel, struct sch_wait_desc *wait, struct txn **out);
 /* A bulk load's read-write transaction, from a background task: checks every index gate of graph and registers the
  * snapshot in one hold. CN_WAIT with w armed while a gate of graph stands, registering nothing; CN_ERR_CANCELLED,
  * CN_ERR_BUSY when the table is full. account is the caller's, with room for the transaction's 2 slabs (redo list and
@@ -188,9 +193,10 @@ void txn_conflict(const struct txn *txn, uint16_t *keyspace, uint64_t *other);
 void txn_conflict_note(struct txn *txn, uint16_t keyspace, uint64_t other);
 /* store's per-statement state, opaque here: null at each statement start, cleared through env->stmt_clear. */
 void **txn_stmt_state(struct txn *txn);
-/* store, when a catalog change publishes. */
-void txn_catalog_set(struct txn_mgr *mgr, uint64_t version);
-/* ckpt at C3, under the exclusive freeze gate: the last version txn_catalog_set wrote. */
+/* store, whenever it writes KS_CATALOG: the transaction's publication raises the catalog version to its csn, so
+ * transactions that begin afterwards read the new version. */
+void txn_catalog_set(struct txn *txn);
+/* ckpt at C3, under the exclusive freeze gate: the csn of the last published catalog change. */
 uint64_t txn_catalog_current(struct txn_mgr *mgr);
 
 /* Holding no page latch. guarded: under a key guard, a page that is not resident gives CN_MISS (txn_miss_wait). A
@@ -247,6 +253,17 @@ void txn_key_unguard_n(struct txn_mgr *mgr, const uint32_t *indexes, uint32_t n)
 
 /* Under the exclusive freeze gate: freezes the current view, makes a new current one at epoch. */
 void txn_view_publish(struct txn_mgr *mgr, uint64_t epoch);
+/* ckpt, for a durable pin of the root: a frozen view of that image, referenced until txn_view_drop. Cannot fail. */
+struct view *txn_view_pin(struct txn_mgr *mgr, uint64_t epoch, const struct fmt_tree_ref *meta,
+                          const struct fmt_tree_ref *delta);
+void txn_view_drop(struct txn_mgr *mgr, struct view *view);
+/* Host thread: a read-only transaction on a durable pin's view (ckpt_pin_view) at the pin's csn; waits as txn_begin. */
+[[nodiscard]] cn_status txn_begin_view(struct txn_mgr *mgr, struct view *view, uint64_t snapshot,
+                                       const _Atomic uint32_t *cancel, uint32_t busy_timeout_ms, struct txn **out);
+/* txn_begin_view from a task, waiting as txn_begin_task. */
+[[nodiscard]] cn_status txn_begin_view_task(struct txn_mgr *mgr, struct view *view, uint64_t snapshot,
+                                            const _Atomic uint32_t *cancel, struct sch_wait_desc *wait,
+                                            struct txn **out);
 /* Sorted epochs of referenced views; the count, at most max. */
 uint32_t txn_view_epochs(struct txn_mgr *mgr, uint64_t *out, uint32_t max);
 /* C3, under the exclusive freeze gate. */

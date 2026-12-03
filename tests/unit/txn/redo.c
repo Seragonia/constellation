@@ -296,12 +296,21 @@ static void gates_body(void *arg, uint32_t, int *failed)
     struct txn *sys = nullptr, *sys2 = nullptr;
     CN_CHECK(txn_system_begin(mgr, &sys) == CN_OK && txn_system_begin(mgr, &sys2) == CN_ERR_BUSY);
     CN_CHECK(txn_test_write(test, sys, 2, 1) == CN_OK);
+    // A catalog write raises the version to the csn at publication; a transaction begun before keeps its own.
+    struct txn *before_cat = begin(test, TXN_READ_ONLY);
+    CN_CHECK(before_cat != nullptr);
+    uint64_t cat_before = txn_catalog_version(before_cat);
+    txn_catalog_set(sys);
     uint64_t sys_id = txn_id(sys), sys_nonce = txn_nonce(sys);
     CN_CHECK(txn_id_live(mgr, sys_id, sys_nonce) && !txn_id_live(mgr, sys_id, sys_nonce + 1));
     CN_CHECK(txn_test_publish(test, sys) == CN_OK && !txn_id_live(mgr, sys_id, sys_nonce));
     const struct fmt_tree_ref delta = txn_delta_ref(mgr);
-    txn_catalog_set(mgr, 41);
-    CN_CHECK(txn_catalog_current(mgr) == 41);
+    CN_CHECK(txn_catalog_current(mgr) == sys->rw->csn && sys->rw->csn > cat_before);
+    CN_CHECK(txn_catalog_version(before_cat) == cat_before);
+    txn_rollback(before_cat);
+    struct txn *after_cat = begin(test, TXN_READ_ONLY);
+    CN_CHECK(after_cat != nullptr && txn_catalog_version(after_cat) == sys->rw->csn);
+    txn_rollback(after_cat);
     CN_CHECK(memcmp(&delta, &mgr->delta.ref, sizeof delta) == 0);
     txn_system_end(sys);
     CN_CHECK(txn_system_begin(mgr, &sys) == CN_OK);

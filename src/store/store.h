@@ -1,0 +1,372 @@
+/* Layer 9: the graph model over keyspaces: catalog, statistics, the merged stream of base and delta, graph writes and
+ * the maintenance claims of drain, trim and purge. Engine workers, inside a transaction, unless stated. */
+#ifndef CN_STORE_H
+#define CN_STORE_H
+
+#include "base.h"
+#include "bt.h"
+#include "fmt.h"
+#include "sch.h"
+#include "val.h"
+
+struct txn;
+struct txn_mgr;
+struct store;
+
+enum : uint8_t { STAT_NODES = 1, STAT_RELS, STAT_QUADS, STAT_PROP_VALUES, STAT_INDEX_KEYS };
+enum : uint8_t { STORE_GRAPH_CREATE = 1, STORE_GRAPH_CLEAR, STORE_GRAPH_DROP };
+/* A graph descriptor's body length, and its options bits. */
+enum : uint32_t { STORE_GRAPH_DESC_BYTES = 25 };
+/* The descriptor's model byte. A name created by store_graph_create or store_graph_replace is LPG. */
+enum : uint8_t { STORE_MODEL_LPG = 1, STORE_MODEL_RDF = 2 };
+enum : uint64_t { STORE_GRAPH_INDEX = 1u << 0 };
+enum : uint8_t { CAT_GRAPH = 1, CAT_CONSTRAINT, CAT_INDEX, CAT_FT_INDEX, CAT_VEC_INDEX, CAT_PROCEDURE, CAT_SETTING };
+enum : uint32_t { STORE_ROWS_MAX = 128, STORE_ITER_BYTES = 10240, STORE_WSTATE_BYTES = 256, STORE_BUILD_BYTES = 512 };
+
+/* kind FMT_TAG_NODE: node; FMT_TAG_RELATIONSHIP: node is the source, then type, dst and rel_id. */
+struct store_owner {
+    uint8_t kind;
+    uint8_t pad[7];
+    uint64_t graph, node, type, dst, rel_id;
+};
+static_assert(sizeof(struct store_owner) == 48);
+
+/* One descriptor as of one catalog version; body holds len bytes, the rest zero. */
+struct cat_entry {
+    uint64_t catalog_version, id;
+    uint8_t kind, state;
+    uint16_t len;
+    uint8_t pad[4];
+    uint8_t body[232];
+};
+static_assert(sizeof(struct cat_entry) == 256);
+
+struct store_shape {
+    uint64_t pages, entries;
+    uint8_t height;
+    uint8_t pad[7];
+};
+
+/* Slotted keyspaces: visible rows as logical keys and value encodings without the delta flag, in the iterator's slab
+ * until its next call. A MERGE_SUM row's value is the integer encoding of its sum. */
+struct store_row {
+    cn_slice key, value;
+    uint64_t leaf; /* the base leaf page the row came from; 0 for a row from the delta */
+    bool value_is_lob;
+    uint8_t pad[7];
+};
+struct store_rows {
+    uint32_t n;
+    uint32_t pad;
+    struct store_row row[STORE_ROWS_MAX];
+};
+
+struct store_iter {
+    alignas(8) uint8_t opaque[STORE_ITER_BYTES];
+};
+
+/* One per writing operator, zeroed before each change. A call that returns CN_WAIT armed wait and keeps in wst which
+ * redo records it appended and which installs it made; the caller calls again with the same arguments and wst. */
+struct store_wstate {
+    alignas(8) uint8_t opaque[STORE_WSTATE_BYTES];
+};
+
+/* Decoded CAT_INDEX, CAT_FT_INDEX, CAT_VEC_INDEX and CAT_CONSTRAINT descriptors (06-model.md, "Catalog descriptors").
+ */
+enum : uint8_t { CAT_ELEM_NODE = 1, CAT_ELEM_REL = 2 };
+enum : uint8_t { CAT_INDEX_VALUE = 1, CAT_INDEX_FTS = 2, CAT_INDEX_VEC = 3 };
+enum : uint8_t {
+    CAT_CONSTRAINT_UNIQUE = 1,
+    CAT_CONSTRAINT_NOT_NULL,
+    CAT_CONSTRAINT_NODE_KEY,
+    CAT_CONSTRAINT_TYPE,
+    CAT_CONSTRAINT_ENDPOINT,
+    CAT_CONSTRAINT_FOREIGN_KEY
+};
+enum : uint32_t { CAT_PROPS_MAX = 8 };
+struct cat_index {
+    uint64_t id, graph;
+    uint64_t label;     /* a label id on nodes, a relationship type id on relationships */
+    uint64_t key_index; /* the index component of its KS_KEY entries; 0 when it keeps none */
+    uint64_t props[CAT_PROPS_MAX];
+    cn_slice spec; /* kind-specific bytes (fts_tok_spec, vec_spec), borrowed from the cat_entry */
+    uint8_t index_kind, element, n_props;
+    uint8_t pad[5];
+};
+struct cat_constraint {
+    uint64_t id, graph, label, key_index;
+    uint64_t props[CAT_PROPS_MAX];
+    cn_slice
+        spec; /* TYPE: the value tag; ENDPOINT: source and target label ids; FOREIGN_KEY: the parent constraint id */
+    uint8_t kind, element, n_props;
+    bool unique;
+    uint8_t pad[4];
+};
+/* CN_ERR_CORRUPT_PAGE for a body that breaks the layout; out->spec borrows entry. */
+[[nodiscard]] cn_status store_cat_index_decode(const struct cat_entry *entry, struct cat_index *out);
+[[nodiscard]] cn_status store_cat_constraint_decode(const struct cat_entry *entry, struct cat_constraint *out);
+
+/* The index-maintenance table of fts and vec (06-model.md). */
+struct store_index_prep {
+    uint64_t ids[2];
+    uint32_t done; /* installs and appends on_change completed */
+};
+struct store_index_stmt {
+    alignas(8) uint8_t state[256];
+};
+struct store_index_ops {
+    cn_status (*prepare)(struct txn *, const struct cat_index *, const val_ref *new_v, struct store_index_stmt *stmt,
+                         struct sch_wait_desc *wait, struct store_index_prep *out);
+    cn_status (*on_change)(struct txn *, const struct cat_index *, const struct store_owner *, uint64_t prop,
+                           const val_ref *old_v, const val_ref *new_v, struct store_index_stmt *stmt,
+                           const struct run_ctx *ctx, struct store_wstate *wst, struct sch_wait_desc *wait,
+                           struct store_index_prep *prep);
+    cn_status (*flush_step)(struct txn *, const struct cat_index *, struct store_index_stmt *stmt,
+                            const struct run_ctx *ctx, struct store_wstate *wst, struct sch_wait_desc *wait,
+                            bool *done);
+    void (*stmt_drop)(struct store_index_stmt *stmt);
+};
+/* Before workers start: the table of one index kind. */
+[[nodiscard]] cn_status store_index_ops_set(uint8_t index_kind, const struct store_index_ops *ops);
+/* The operator that opens a writing statement, before its first store write: the statement's state, a slab of ctx's
+ * account, through which writes report a constraint by name in ctx->error. store_index_register opens it too. */
+[[nodiscard]] cn_status store_stmt_open(struct txn *txn, const struct run_ctx *ctx);
+/* The operator that opens a writing statement, for each index its writes may cover: the statement's state takes one
+ * entry, in a slab of ctx's account at the first call; CN_ERR_MEMORY_LIMIT past STORE_STMT_INDEXES. */
+[[nodiscard]] cn_status store_index_register(struct txn *txn, const struct run_ctx *ctx, uint8_t index_kind,
+                                             const struct cat_index *index);
+/* The element whose @id is id, kind FMT_TAG_NODE or FMT_TAG_RELATIONSHIP, at the snapshot (Gremlin g.V(id), imports
+ * that keep ids); found false when none. Engine worker. */
+[[nodiscard]] cn_status store_userid_find(struct txn *txn, uint64_t graph, uint8_t kind, const val_ref *id, bool *found,
+                                          struct store_owner *out);
+/* exec, in the end-of-statement checks after the deleted-node check (07-mvcc.md): every foreign-key group the
+ * statement touched holds no visible child without a visible parent (NO ACTION). CN_ERR_CONSTRAINT names the foreign
+ * key in the statement's run_ctx error; temp-file errors pass through. */
+[[nodiscard]] cn_status store_stmt_check(struct txn *txn);
+/* exec, at every Eager barrier and before the statement ends: each registered index's flush_step until done, with
+ * ctx and its cat_index; CN_WAIT with wait armed and the place kept in wst. */
+[[nodiscard]] cn_status store_index_flush(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                          const struct run_ctx *ctx);
+
+/* txn_env.stmt_clear: drops a statement's index-maintenance state. Never fails or waits. */
+void store_stmt_clear(void *store, void *state);
+
+/* Any thread, an engine worker included, after txn_mgr_open; the caller stores the result in its txn_env's store
+ * field. claim_slots is the number of background task slots; cat_entries a power of two; hash_key the database's key
+ * for cut keys, the root's random db_id. MEM_ACC_FIXED. */
+[[nodiscard]] cn_status store_open(mem_runtime *runtime, struct txn_mgr *mgr,
+                                   const uint8_t hash_key[FMT_KEY_HASH_BYTES], uint32_t claim_slots,
+                                   uint32_t cat_entries, struct store **out);
+/* Host thread, once after store_open and before the first statement: starts the interning task. CN_ERR_MISUSE on a
+ * second call. */
+[[nodiscard]] cn_status store_start(struct store *store);
+/* After every statement ended. A started store is closed on the host thread, which parks until its interning task
+ * ends; a store never started closes on any thread. */
+void store_close(struct store *store);
+uint64_t store_fixed_bytes(uint32_t claim_slots, uint32_t cat_entries);
+
+[[nodiscard]] cn_status store_graph_resolve(struct txn *txn, const struct base_src *name, uint64_t *graph);
+/* The graph named "default" at the snapshot: its instance and catalog id. CN_ERR_ENTITY_NOT_FOUND when the name is
+ * gone. */
+[[nodiscard]] cn_status store_graph_default(struct txn *txn, uint64_t *instance, uint64_t *catalog_id);
+/* ckpt_create, inside its system transaction, on an engine worker: the default graph's name ("default"), its
+ * descriptor and the KS_GRAPHS(instance, 0) row; CN_ERR_ARGUMENT when the name exists. Instance 1 is reserved for it,
+ * so every instance allocator starts at 2. Resumes like a change. */
+[[nodiscard]] cn_status store_graph_create(struct txn *sys, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                           const struct base_src *name, uint64_t instance);
+/* Points the graph name at instance new_graph, creating the name and its descriptor when missing; new_graph 0 drops
+ * the name. Resumes like a change. */
+[[nodiscard]] cn_status store_graph_replace(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                            const struct base_src *name, uint64_t new_graph);
+[[nodiscard]] cn_status store_node_create(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                          uint64_t graph, uint64_t label_set, uint64_t *node);
+[[nodiscard]] cn_status store_node_delete(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                          uint64_t graph, uint64_t node, bool detach);
+[[nodiscard]] cn_status store_node_set_labels(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                              uint64_t graph, uint64_t node, uint64_t label_set);
+/* null deletes */
+[[nodiscard]] cn_status store_prop_set(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                       const struct store_owner *owner, uint64_t prop, const val_ref *value);
+[[nodiscard]] cn_status store_rel_create(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                         uint64_t graph, uint64_t src, uint64_t type, uint64_t dst, uint64_t *rel_id);
+[[nodiscard]] cn_status store_rel_delete(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                         uint64_t graph, uint64_t src, uint64_t type, uint64_t dst, uint64_t rel_id);
+[[nodiscard]] cn_status store_quad_put(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                       uint64_t graph, const uint64_t spog[4], bool *was_new);
+[[nodiscard]] cn_status store_quad_del(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                       uint64_t graph, const uint64_t spog[4], bool *existed);
+[[nodiscard]] cn_status store_named_graph_op(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                             uint64_t graph, uint64_t named_graph, uint8_t action, bool silent);
+/* kind: FMT_NAME_LABEL to FMT_NAME_GRAPH or FMT_NAME_SCHEMA in KS_NAMES (graph 0, a string entry); 0 in KS_TERM2ID
+ * (any term; an inline one returns its inline id) and KS_FT_TERM (strings, CN_ERR_TYPE otherwise); index: the
+ * KS_FT_TERM index, else 0. Every missing entry queued at once; one CN_WAIT until their system transaction is
+ * acknowledged. Names and terms of any length, a large value (LOB_REF) included. Needs the statement state of
+ * store_stmt_open, whose end cancels a request still queued: CN_ERR_ARGUMENT without it. */
+[[nodiscard]] cn_status store_intern_n(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                       uint16_t dict_keyspace, uint8_t kind, uint64_t graph, uint64_t index,
+                                       const val_ref *entries, uint32_t n, uint64_t *ids);
+/* The same for n entries read through entry(ctx, idx, &val); each id is given to id(ctx, idx, id), new ids in
+ * submission order. */
+[[nodiscard]] cn_status store_intern_each(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                          uint16_t dict_keyspace, uint8_t kind, uint64_t graph, uint64_t index,
+                                          uint64_t n, cn_status (*entry)(void *ctx, uint64_t idx, val_ref *val),
+                                          cn_status (*id)(void *ctx, uint64_t idx, uint64_t id), void *ctx);
+/* The id of the label set or property set (kind FMT_NAME_LABEL_SET or FMT_NAME_PROP_SET) of n strictly ascending ids,
+ * interned like store_intern_n; CN_ERR_ARGUMENT for ids out of order. */
+[[nodiscard]] cn_status store_intern_set(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                         uint8_t kind, const uint64_t *ids, uint32_t n, uint64_t *set_id);
+/* The KS_KEY range [low, high) of an equality probe on index's tuple values[0..n), each bound at most FMT_KEY_MAX
+ * bytes: the tuple's value component as store writes it, cut past 400 bytes with the database's hash, so a cut range
+ * also holds other tuples with the same cut and the caller compares the full values. CN_ERR_ARGUMENT for n of 0 or past
+ * CAT_PROPS_MAX. */
+[[nodiscard]] cn_status store_index_range(const struct txn *txn, uint64_t graph, uint64_t index, const val_ref *values,
+                                          uint32_t n, uint8_t *low, uint32_t *low_len, uint8_t *high,
+                                          uint32_t *high_len);
+/* A term's id in graph's KS_TERM2ID at the latest committed state, or its inline id; no interning. */
+[[nodiscard]] cn_status store_term_find(struct txn *txn, uint64_t graph, const val_ref *term, bool *found,
+                                        uint64_t *id);
+/* A full-text term's id in KS_FT_TERM of graph's index at the latest committed state; no interning. CN_ERR_TYPE for a
+ * term that is not a string. */
+[[nodiscard]] cn_status store_ft_term_find(struct txn *txn, uint64_t graph, uint64_t index, const val_ref *term,
+                                           bool *found, uint64_t *id);
+/* The term of id, written to out: decoded from an inline id, else read from KS_ID2TERM; CN_ERR_ENTITY_NOT_FOUND. */
+[[nodiscard]] cn_status store_term_get(struct txn *txn, uint64_t graph, uint64_t id, struct val_sink *out);
+/* The text of the label, type or property name id at the transaction's view, any length; CN_ERR_ENTITY_NOT_FOUND for an
+ * unknown id, CN_ERR_ARGUMENT for a set kind. */
+[[nodiscard]] cn_status store_name_get(struct txn *txn, uint8_t kind, uint64_t id, struct val_sink *out);
+/* The generic installs of the index keyspaces. store_put stores a value encoding, a LOB_REF past the inline limit
+ * as a database large value (CN_ERR_MISUSE without the statement state); store_put_raw stores the bytes a keyspace
+ * whose 04-format.md value is a fixed layout keeps (KS_FT_OWNER's doc u64, KS_FT_POST, KS_FT_DOC), 1 to
+ * FMT_INLINE_VALUE_MAX bytes. */
+[[nodiscard]] cn_status store_put(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                  cn_slice logical_key, const val_ref *value);
+[[nodiscard]] cn_status store_put_raw(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                      cn_slice logical_key, cn_slice bytes);
+[[nodiscard]] cn_status store_del(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                  cn_slice logical_key);
+/* A Gremlin multi-property value (ordinal >= 1, meta 0) or meta-property meta of the value at ordinal, KS_PMETA,
+ * written together with the owner's record key unchanged (06-model.md); CN_ERR_ENTITY_NOT_FOUND for an owner the
+ * writer does not see. A LOB_REF value needs the statement state, as store_put. */
+[[nodiscard]] cn_status store_pmeta_put(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                        const struct store_owner *owner, uint64_t prop, uint64_t ordinal, uint64_t meta,
+                                        const val_ref *value);
+[[nodiscard]] cn_status store_pmeta_del(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                        const struct store_owner *owner, uint64_t prop, uint64_t ordinal,
+                                        uint64_t meta);
+/* MERGE_SUM keyspaces. */
+[[nodiscard]] cn_status store_add(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                  cn_slice logical_key, int64_t delta);
+/* Per-row rules only, from the after-image; never reads other rows. CN_ERR_CONSTRAINT names the constraint in err:
+ * CN_DIAG_OTHER, its catalog id in decimal. */
+[[nodiscard]] cn_status store_check_row(struct txn *txn, const struct store_owner *owner,
+                                        const struct base_src *after_image, struct base_error *err);
+/* Whether the graph's catalog entry has a version committed after the transaction's snapshot, at the latest committed
+ * state. */
+[[nodiscard]] cn_status store_graph_changed(struct txn *txn, uint64_t graph, bool *changed);
+/* The declared constraints and indexes of a graph at the snapshot, resumable from the cursor alone. */
+struct store_cat_cursor {
+    uint64_t graph;
+    uint64_t next_id;
+    uint8_t kind;
+    bool done;
+    uint8_t pad[6];
+};
+void store_constraints_open(struct txn *txn, uint64_t graph, struct store_cat_cursor *cur);
+/* CN_EOF after the last. */
+[[nodiscard]] cn_status store_constraints_next(struct txn *txn, struct store_cat_cursor *cur, struct cat_entry *out);
+
+/* low and high: logical keys, [low, high), high empty for the end of the base tree's range; index 0 outside index
+ * keyspaces. One slab of ctx's account until store_iter_close. pred may be null, else borrowed until the close: it only
+ * lets the iterator pass over base leaves whose zone maps refuse it, so the caller still filters the rows. */
+[[nodiscard]] cn_status store_iter_open(struct store_iter *iter, struct txn *txn, const struct run_ctx *ctx,
+                                        uint16_t keyspace, uint64_t graph, uint64_t index, cn_slice low, cn_slice high,
+                                        const struct bt_pred *pred);
+/* Packed keyspaces; CN_EOF after the last row. */
+[[nodiscard]] cn_status store_iter_next_block(struct store_iter *iter, struct fmt_block *out);
+/* Every keyspace; a packed row's value is its other columns (u64 LE) then its value. CN_EOF after the last row. */
+[[nodiscard]] cn_status store_iter_next_rows(struct store_iter *iter, const struct store_rows **out);
+/* Releases pins and the slab; safe on a zeroed iterator. */
+void store_iter_close(struct store_iter *iter);
+/* A base tree of one keyspace built from sorted rows, pages written once under the transaction's staging owner. */
+struct store_tree_build {
+    alignas(8) uint8_t opaque[STORE_BUILD_BYTES];
+};
+/* A built tree: the KS_TREEDIR row store_tree_publish installs. */
+struct store_tree_ref {
+    uint16_t keyspace;
+    uint8_t pad[6];
+    uint64_t graph, sub_id;
+    struct fmt_tree_ref ref;
+};
+/* sub_id is the index of a 0x04xx keyspace, else 0. Needs the statement state (store_stmt_open), whose run_ctx holds
+ * the builder's slabs; one staging owner per transaction holds every tree it builds. */
+[[nodiscard]] cn_status store_tree_build_open(struct txn *txn, uint16_t keyspace, uint64_t graph, uint64_t sub_id,
+                                              struct store_tree_build *builder);
+/* Logical keys in strictly ascending order. With value_is_lob the value is a temp large value's lob_loc (after a packed
+ * keyspace's other columns), copied under the build. CN_WAIT while a freeze is pending: wait on wait and call again
+ * with the same row. */
+[[nodiscard]] cn_status store_tree_build_add(struct store_tree_build *builder, struct sch_wait_desc *wait, cn_slice key,
+                                             cn_slice value, bool value_is_lob);
+/* CN_WAIT while a freeze is pending: wait on wait and call again. */
+[[nodiscard]] cn_status store_tree_build_end(struct store_tree_build *builder, struct sch_wait_desc *wait,
+                                             struct store_tree_ref *out);
+/* Safe on a zeroed, half-built or ended builder: a build not ended gives back every page it staged, and the
+ * transaction's other trees stay. CN_WAIT while a freeze is pending: wait on wait and call again. */
+[[nodiscard]] cn_status store_tree_build_abort(struct store_tree_build *builder, struct sch_wait_desc *wait);
+/* Records refs[0..n) for the caller's commit through txn_publish_set, so the commit takes the checkpoint path and
+ * installs them with the owner's publication; refs is borrowed until the commit returns. */
+[[nodiscard]] cn_status store_tree_publish(struct txn *txn, const struct store_tree_ref *refs, uint64_t n);
+/* A large row's value (value_is_lob) is its fmt_lob; this binds it to the database file for lob_read, valid while the
+ * transaction's view is. CN_ERR_CORRUPT_PAGE when value is no fmt_lob. */
+[[nodiscard]] cn_status store_row_lob(const struct txn *txn, cn_slice value, lob_loc *out);
+
+/* A name's id at the latest committed state, without interning; *found false when absent. */
+[[nodiscard]] cn_status store_name_find(struct txn *txn, uint8_t kind, const struct base_src *name, bool *found,
+                                        uint64_t *id);
+/* Point read (engine worker; uses its decode scratch slab within the call). CN_ERR_ENTITY_NOT_FOUND when no version is
+ * visible. */
+[[nodiscard]] cn_status store_catalog_get(struct txn *txn, uint8_t kind, uint64_t id, struct cat_entry *out);
+/* The descriptor's whole stored value, for bodies past cat_entry's: the KS_CATALOG value encoding (a bytes value of
+ * state u8 and body), or with *is_lob its large-value reference. Point read as above; CN_ERR_ENTITY_NOT_FOUND, and
+ * CN_ERR_ARGUMENT when cap is below FMT_INLINE_VALUE_MAX + 1. Not cached. */
+[[nodiscard]] cn_status store_catalog_read(struct txn *txn, uint8_t kind, uint64_t id, uint8_t *val, uint32_t cap,
+                                           uint32_t *len, bool *is_lob);
+/* Point read (engine worker; uses its decode scratch slab within the call); 0 when the key has no row. */
+[[nodiscard]] cn_status store_stat_read(struct txn *txn, uint64_t graph, uint8_t stat, const uint64_t subject[3],
+                                        int64_t *value);
+/* An element's labels (a relationship: its type) and its properties at the transaction's view, one call each, streamed:
+ * a callback error stops the walk and is returned. CN_ERR_ENTITY_NOT_FOUND when the element is not visible. */
+[[nodiscard]] cn_status store_element_labels(struct txn *txn, const struct store_owner *owner,
+                                             cn_status (*label)(void *ctx, uint64_t label), void *ctx);
+[[nodiscard]] cn_status
+store_element_props(struct txn *txn, const struct store_owner *owner,
+                    cn_status (*prop)(void *ctx, uint64_t prop, cn_slice value_enc, bool is_lob), void *ctx);
+/* Point read (engine worker; uses its decode scratch slab within the call). The base tree's; zero when it has none. */
+[[nodiscard]] cn_status store_tree_shape(struct txn *txn, uint16_t keyspace, uint64_t graph, uint64_t index,
+                                         struct store_shape *out);
+
+/* A background task's drain, trim or purge state between its steps, zeroed before the first. A step takes 4 slabs of
+ * ctx's grant and more while it builds or frees, holds the base tree's maintenance claim to its end, and returns
+ * CN_WAIT with wait armed: call again with the same task. CN_ERR_BUSY: another step holds the tree, try later. */
+enum : uint32_t { STORE_MAINT_BYTES = 2560 };
+struct store_maint {
+    alignas(8) uint8_t opaque[STORE_MAINT_BYTES];
+};
+/* One step: a trim step while a KS_DRAIN row is left, else one drain step (05-tree.md, Drain) of the next base tree
+ * whose delta holds a version committed at or below the merge horizon, from where the last step stopped. Sets and
+ * clears the begin gate. CN_EOF once a pass over the delta found nothing to fold. */
+[[nodiscard]] cn_status store_drain_step(struct store *store, const struct run_ctx *ctx, struct store_maint *maint,
+                                         struct sch_wait_desc *wait);
+/* One trim step (64 delta leaves) of the first KS_DRAIN row, deleted with its range's last entries; CN_EOF when no row
+ * is left. */
+[[nodiscard]] cn_status store_trim_step(struct store *store, const struct run_ctx *ctx, struct store_maint *maint,
+                                        struct sch_wait_desc *wait);
+/* One purge step: finds the next graph instance whose DROPPED row committed below the merge horizon, or deletes 64
+ * delta leaves or frees 64 pages of the one being purged. CN_EOF when no such instance is left. */
+[[nodiscard]] cn_status store_purge_step(struct store *store, const struct run_ctx *ctx, struct store_maint *maint,
+                                         struct sch_wait_desc *wait);
+/* Ends a task that a step left in CN_WAIT: its slabs, transaction and claim go back, and its staged pages stay with
+ * their unpublished owner for the next open's reclaim. Safe on any task. */
+void store_maint_drop(struct store_maint *maint);
+
+#endif
