@@ -1,0 +1,689 @@
+# The SPARQL 1.1 Query and Update grammar the parser runs: our own production names and layout, generated into
+# grammar.c by grammar.py (LL(1) tables, token kinds, the production table). Terminals: 'quoted' keywords and
+# punctuation, UPPER_CASE scanner tokens. Each production lists one accepted and one rejected statement for
+# c_sparql_grammar_cov, and its source in the SPARQL 1.1 texts.
+
+Request ::= Prologue ( QueryForm ValuesClause? | UpdateTail )
+    accept: SELECT * WHERE { ?s ?p ?o }
+    reject: SELECT * WHERE { ?s ?p ?o } }
+    source: Query 19.8 [1] [2], Update [3]
+
+Prologue ::= ( BaseDecl | PrefixDecl )*
+    accept: BASE <http://e/> PREFIX e: <x#> ASK {}
+    reject: PREFIX e: ASK {}
+    source: Query 19.8 [4]
+
+BaseDecl ::= 'BASE' IRIREF
+    accept: BASE <http://e/> ASK {}
+    reject: BASE e:x ASK {}
+    source: Query 19.8 [5]
+
+PrefixDecl ::= 'PREFIX' PNAME_NS IRIREF
+    accept: PREFIX e: <http://e/> ASK {}
+    reject: PREFIX e:x <http://e/> ASK {}
+    source: Query 19.8 [6]
+
+QueryForm ::= SelectQuery | ConstructQuery | DescribeQuery | AskQuery
+    accept: ASK {}
+    reject: QUERY {}
+    source: Query 19.8 [2]
+
+SelectQuery ::= SelectClause DatasetClause* WhereClause SolutionModifier
+    accept: SELECT ?s FROM <g> WHERE { ?s ?p ?o }
+    reject: SELECT ?s FROM <g>
+    source: Query 19.8 [7]
+
+SubSelect ::= SelectClause WhereClause SolutionModifier ValuesClause?
+    accept: SELECT * { { SELECT ?s { ?s ?p ?o } LIMIT 1 } }
+    reject: SELECT * { { SELECT ?s FROM <g> { ?s ?p ?o } } }
+    source: Query 19.8 [8]
+
+SelectClause ::= 'SELECT' ( 'DISTINCT' | 'REDUCED' )? ( SelectItem+ | '*' )
+    accept: SELECT DISTINCT ?s (1 AS ?one) { ?s ?p ?o }
+    reject: SELECT DISTINCT { ?s ?p ?o }
+    source: Query 19.8 [9]
+
+SelectItem ::= Var | '(' Expression 'AS' Var ')'
+    accept: SELECT (?o + 1 AS ?n) { ?s ?p ?o }
+    reject: SELECT (?o + 1) { ?s ?p ?o }
+    source: Query 19.8 [9]
+
+ConstructQuery ::= 'CONSTRUCT' ( ConstructTemplate DatasetClause* WhereClause SolutionModifier | DatasetClause* 'WHERE' '{' TriplesTemplate? '}' SolutionModifier )
+    accept: CONSTRUCT WHERE { ?s ?p ?o }
+    reject: CONSTRUCT { ?s ?p ?o }
+    source: Query 19.8 [10]
+
+DescribeQuery ::= 'DESCRIBE' ( VarOrIri+ | '*' ) DatasetClause* WhereClause? SolutionModifier
+    accept: DESCRIBE <x> ?s WHERE { ?s ?p ?o }
+    reject: DESCRIBE WHERE { ?s ?p ?o }
+    source: Query 19.8 [11]
+
+AskQuery ::= 'ASK' DatasetClause* WhereClause SolutionModifier
+    accept: ASK FROM NAMED <g> { ?s ?p ?o }
+    reject: ASK ?s { ?s ?p ?o }
+    source: Query 19.8 [12]
+
+DatasetClause ::= 'FROM' 'NAMED'? Iri
+    accept: SELECT * FROM <a> FROM NAMED <b> {}
+    reject: SELECT * FROM NAMED {}
+    source: Query 19.8 [13] [14] [15] [16]
+
+WhereClause ::= 'WHERE'? GroupGraphPattern
+    accept: SELECT * WHERE {}
+    reject: SELECT * WHERE
+    source: Query 19.8 [17]
+
+SolutionModifier ::= GroupClause? HavingClause? OrderClause? LimitOffsetClauses?
+    accept: SELECT ?s { ?s ?p ?o } GROUP BY ?s HAVING (COUNT(?o) > 1) ORDER BY ?s LIMIT 5
+    reject: SELECT ?s { ?s ?p ?o } LIMIT 5 ORDER BY ?s
+    source: Query 19.8 [18]
+
+GroupClause ::= 'GROUP' 'BY' GroupCondition+
+    accept: SELECT ?s { ?s ?p ?o } GROUP BY ?s
+    reject: SELECT ?s { ?s ?p ?o } GROUP ?s
+    source: Query 19.8 [19]
+
+GroupCondition ::= BuiltInCall | FunctionCall | '(' Expression ( 'AS' Var )? ')' | Var
+    accept: SELECT ?k { ?s ?p ?o } GROUP BY (STR(?o) AS ?k)
+    reject: SELECT ?k { ?s ?p ?o } GROUP BY (STR(?o) AS 1)
+    source: Query 19.8 [20]
+
+HavingClause ::= 'HAVING' Constraint+
+    accept: SELECT ?s { ?s ?p ?o } GROUP BY ?s HAVING (COUNT(*) > 2)
+    reject: SELECT ?s { ?s ?p ?o } GROUP BY ?s HAVING
+    source: Query 19.8 [21] [22]
+
+OrderClause ::= 'ORDER' 'BY' OrderCondition+
+    accept: SELECT * { ?s ?p ?o } ORDER BY DESC(?o) ?s
+    reject: SELECT * { ?s ?p ?o } ORDER BY
+    source: Query 19.8 [23]
+
+OrderCondition ::= ( 'ASC' | 'DESC' ) BrackettedExpression | Constraint | Var
+    accept: SELECT * { ?s ?p ?o } ORDER BY ASC(?o)
+    reject: SELECT * { ?s ?p ?o } ORDER BY ASC ?o
+    source: Query 19.8 [24]
+
+LimitOffsetClauses ::= LimitClause OffsetClause? | OffsetClause LimitClause?
+    accept: SELECT * { ?s ?p ?o } OFFSET 2 LIMIT 3
+    reject: SELECT * { ?s ?p ?o } OFFSET 2 OFFSET 3
+    source: Query 19.8 [25]
+
+LimitClause ::= 'LIMIT' INTEGER
+    accept: SELECT * { ?s ?p ?o } LIMIT 10
+    reject: SELECT * { ?s ?p ?o } LIMIT 1.5
+    source: Query 19.8 [26]
+
+OffsetClause ::= 'OFFSET' INTEGER
+    accept: SELECT * { ?s ?p ?o } OFFSET 10
+    reject: SELECT * { ?s ?p ?o } OFFSET ?n
+    source: Query 19.8 [27]
+
+ValuesClause ::= 'VALUES' DataBlock
+    accept: SELECT * { ?s ?p ?o } VALUES ?s { <a> }
+    reject: SELECT * { ?s ?p ?o } VALUES { <a> }
+    source: Query 19.8 [28]
+
+UpdateTail ::= ( Update1 ( ';' Update )? )?
+    accept: CLEAR ALL ; CLEAR DEFAULT
+    reject: CLEAR ALL ; ; CLEAR DEFAULT
+    source: Update 19.8 [3]
+
+Update ::= Prologue UpdateTail
+    accept: CLEAR ALL ; PREFIX e: <http://e/> CLEAR GRAPH e:g
+    reject: CLEAR ALL ; PREFIX e: <http://e/> SELECT * {}
+    source: Update 19.8 [29]
+
+Update1 ::= Load | Clear | Drop | Add | Move | Copy | Create | DeleteOp | InsertOp | WithModify
+    accept: DROP SILENT ALL
+    reject: REMOVE ALL
+    source: Update 19.8 [30]
+
+Load ::= 'LOAD' 'SILENT'? Iri ( 'INTO' GraphRef )?
+    accept: LOAD SILENT <file:x.ttl> INTO GRAPH <g>
+    reject: LOAD <file:x.ttl> INTO <g>
+    source: Update 19.8 [31]
+
+Clear ::= 'CLEAR' 'SILENT'? GraphRefAll
+    accept: CLEAR SILENT NAMED
+    reject: CLEAR <g>
+    source: Update 19.8 [32]
+
+Drop ::= 'DROP' 'SILENT'? GraphRefAll
+    accept: DROP GRAPH <g>
+    reject: DROP
+    source: Update 19.8 [33]
+
+Create ::= 'CREATE' 'SILENT'? GraphRef
+    accept: CREATE SILENT GRAPH <g>
+    reject: CREATE DEFAULT
+    source: Update 19.8 [34]
+
+Add ::= 'ADD' 'SILENT'? GraphOrDefault 'TO' GraphOrDefault
+    accept: ADD DEFAULT TO <g>
+    reject: ADD DEFAULT <g>
+    source: Update 19.8 [35]
+
+Move ::= 'MOVE' 'SILENT'? GraphOrDefault 'TO' GraphOrDefault
+    accept: MOVE SILENT GRAPH <a> TO DEFAULT
+    reject: MOVE <a>
+    source: Update 19.8 [36]
+
+Copy ::= 'COPY' 'SILENT'? GraphOrDefault 'TO' GraphOrDefault
+    accept: COPY <a> TO GRAPH <b>
+    reject: COPY <a> TO ALL
+    source: Update 19.8 [37]
+
+DeleteOp ::= 'DELETE' ( 'DATA' QuadData | 'WHERE' QuadPattern | QuadPattern InsertClause? UsingClause* 'WHERE' GroupGraphPattern )
+    accept: DELETE { ?s ?p ?o } INSERT { ?s ?p 1 } USING <g> WHERE { ?s ?p ?o }
+    reject: DELETE { ?s ?p ?o }
+    source: Update 19.8 [39] [40] [41]
+
+InsertOp ::= 'INSERT' ( 'DATA' QuadData | QuadPattern UsingClause* 'WHERE' GroupGraphPattern )
+    accept: INSERT DATA { <a> <b> <c> }
+    reject: INSERT DATA <a> <b> <c>
+    source: Update 19.8 [38] [41]
+
+WithModify ::= 'WITH' Iri ( DeleteClause InsertClause? | InsertClause ) UsingClause* 'WHERE' GroupGraphPattern
+    accept: WITH <g> DELETE { ?s ?p ?o } WHERE { ?s ?p ?o }
+    reject: WITH <g> WHERE { ?s ?p ?o }
+    source: Update 19.8 [41]
+
+DeleteClause ::= 'DELETE' QuadPattern
+    accept: WITH <g> DELETE { ?s <p> ?o } INSERT { ?s <q> ?o } WHERE { ?s <p> ?o }
+    reject: WITH <g> DELETE WHERE { ?s ?p ?o }
+    source: Update 19.8 [42]
+
+InsertClause ::= 'INSERT' QuadPattern
+    accept: WITH <g> INSERT { ?s <q> ?o } WHERE { ?s <p> ?o }
+    reject: WITH <g> INSERT DATA { <a> <b> <c> }
+    source: Update 19.8 [43]
+
+UsingClause ::= 'USING' 'NAMED'? Iri
+    accept: INSERT { ?s ?p ?o } USING NAMED <g> WHERE { GRAPH <g> { ?s ?p ?o } }
+    reject: INSERT { ?s ?p ?o } USING NAMED WHERE { ?s ?p ?o }
+    source: Update 19.8 [44]
+
+GraphOrDefault ::= 'DEFAULT' | 'GRAPH'? Iri
+    accept: ADD GRAPH <a> TO <b>
+    reject: ADD NAMED TO <b>
+    source: Update 19.8 [45]
+
+GraphRef ::= 'GRAPH' Iri
+    accept: CREATE GRAPH <g>
+    reject: CREATE GRAPH ?g
+    source: Update 19.8 [46]
+
+GraphRefAll ::= GraphRef | 'DEFAULT' | 'NAMED' | 'ALL'
+    accept: CLEAR ALL
+    reject: CLEAR ANY
+    source: Update 19.8 [47]
+
+QuadPattern ::= '{' Quads '}'
+    accept: DELETE WHERE { ?s ?p ?o GRAPH ?g { ?a ?b ?c } }
+    reject: DELETE WHERE { ?s ?p ?o
+    source: Update 19.8 [48]
+
+QuadData ::= '{' Quads '}'
+    accept: INSERT DATA { <a> <b> <c> GRAPH <g> { <a> <b> 1 } }
+    reject: INSERT DATA { <a> <b> }
+    source: Update 19.8 [49]
+
+Quads ::= TriplesTemplate? ( QuadsNotTriples '.'? TriplesTemplate? )*
+    accept: INSERT DATA { <a> <b> <c> . GRAPH <g> { <a> <b> <c> } . <d> <e> <f> }
+    reject: INSERT DATA { <a> <b> <c> . . <d> <e> <f> }
+    source: Update 19.8 [50]
+
+QuadsNotTriples ::= 'GRAPH' VarOrIri '{' TriplesTemplate? '}'
+    accept: DELETE WHERE { GRAPH ?g { ?s ?p ?o } }
+    reject: DELETE WHERE { GRAPH { ?s ?p ?o } }
+    source: Update 19.8 [51]
+
+TriplesTemplate ::= TriplesSameSubject ( '.' TriplesTemplate? )?
+    accept: INSERT DATA { <a> <b> <c> . <a> <b> <d> . }
+    reject: INSERT DATA { <a> <b> <c> <a> <b> <d> }
+    source: Query 19.8 [52]
+
+GroupGraphPattern ::= '{' ( SubSelect | GroupGraphPatternSub ) '}'
+    accept: SELECT * { { ?s ?p ?o } }
+    reject: SELECT * { { ?s ?p ?o }
+    source: Query 19.8 [53]
+
+GroupGraphPatternSub ::= TriplesBlock? ( GraphPatternNotTriples '.'? TriplesBlock? )*
+    accept: SELECT * { ?s ?p ?o OPTIONAL { ?s ?q ?r } . ?r ?x ?y }
+    reject: SELECT * { ?s ?p ?o . . ?r ?x ?y }
+    source: Query 19.8 [54]
+
+TriplesBlock ::= TriplesSameSubjectPath ( '.' TriplesBlock? )?
+    accept: SELECT * { ?s ?p ?o . ?o ?q ?r . }
+    reject: SELECT * { ?s ?p ?o ?o ?q ?r }
+    source: Query 19.8 [55]
+
+GraphPatternNotTriples ::= GroupOrUnionGraphPattern | OptionalGraphPattern | MinusGraphPattern | GraphGraphPattern | ServiceGraphPattern | Filter | Bind | InlineData
+    accept: SELECT * { MINUS { ?s ?p ?o } }
+    reject: SELECT * { EXCEPT { ?s ?p ?o } }
+    source: Query 19.8 [56]
+
+OptionalGraphPattern ::= 'OPTIONAL' GroupGraphPattern
+    accept: SELECT * { ?s ?p ?o OPTIONAL { ?o ?q ?r } }
+    reject: SELECT * { ?s ?p ?o OPTIONAL ?o ?q ?r }
+    source: Query 19.8 [57]
+
+GraphGraphPattern ::= 'GRAPH' VarOrIri GroupGraphPattern
+    accept: SELECT * { GRAPH ?g { ?s ?p ?o } }
+    reject: SELECT * { GRAPH "g" { ?s ?p ?o } }
+    source: Query 19.8 [58]
+
+ServiceGraphPattern ::= 'SERVICE' 'SILENT'? VarOrIri GroupGraphPattern
+    accept: SELECT * { SERVICE SILENT <http://e/sparql> { ?s ?p ?o } }
+    reject: SELECT * { SERVICE { ?s ?p ?o } }
+    source: Query 19.8 [59]
+
+Bind ::= 'BIND' '(' Expression 'AS' Var ')'
+    accept: SELECT * { ?s ?p ?o BIND (?o * 2 AS ?d) }
+    reject: SELECT * { ?s ?p ?o BIND (?o * 2) }
+    source: Query 19.8 [60]
+
+InlineData ::= 'VALUES' DataBlock
+    accept: SELECT * { VALUES ?x { 1 2 } }
+    reject: SELECT * { VALUES ?x 1 }
+    source: Query 19.8 [61]
+
+DataBlock ::= InlineDataOneVar | InlineDataFull
+    accept: SELECT * { VALUES (?x ?y) { (1 UNDEF) } }
+    reject: SELECT * { VALUES 1 { 1 } }
+    source: Query 19.8 [62]
+
+InlineDataOneVar ::= Var '{' DataBlockValue* '}'
+    accept: SELECT * { VALUES ?x { <a> "b" 3 true UNDEF } }
+    reject: SELECT * { VALUES ?x { ?y } }
+    source: Query 19.8 [63]
+
+InlineDataFull ::= ( NIL | '(' Var* ')' ) '{' ( '(' DataBlockValue* ')' | NIL )* '}'
+    accept: SELECT * { VALUES (?x ?y) { (1 2) (3 UNDEF) } VALUES () { () } }
+    reject: SELECT * { VALUES (?x ?y) { 1 2 } }
+    source: Query 19.8 [64]
+
+DataBlockValue ::= Iri | RDFLiteral | NumericLiteral | BooleanLiteral | 'UNDEF'
+    accept: SELECT * { VALUES ?x { "a"@en "1"^^<t> -2.5 false } }
+    reject: SELECT * { VALUES ?x { _:b } }
+    source: Query 19.8 [65]
+
+MinusGraphPattern ::= 'MINUS' GroupGraphPattern
+    accept: SELECT * { ?s ?p ?o MINUS { ?s <q> ?o } }
+    reject: SELECT * { ?s ?p ?o MINUS }
+    source: Query 19.8 [66]
+
+GroupOrUnionGraphPattern ::= GroupGraphPattern ( 'UNION' GroupGraphPattern )*
+    accept: SELECT * { { ?s <a> ?o } UNION { ?s <b> ?o } UNION { ?s <c> ?o } }
+    reject: SELECT * { { ?s <a> ?o } UNION }
+    source: Query 19.8 [67]
+
+Filter ::= 'FILTER' Constraint
+    accept: SELECT * { ?s ?p ?o FILTER (?o > 1) FILTER isIRI(?s) FILTER <f>(?o) }
+    reject: SELECT * { ?s ?p ?o FILTER ?o > 1 }
+    source: Query 19.8 [68]
+
+Constraint ::= BrackettedExpression | BuiltInCall | FunctionCall
+    accept: SELECT * { ?s ?p ?o FILTER REGEX(?o, "a") }
+    reject: SELECT * { ?s ?p ?o FILTER "a" }
+    source: Query 19.8 [69]
+
+FunctionCall ::= Iri ArgList
+    accept: SELECT * { ?s ?p ?o FILTER <http://e/f>(?o, 1) }
+    reject: SELECT * { ?s ?p ?o FILTER <http://e/f> }
+    source: Query 19.8 [70]
+
+ArgList ::= NIL | '(' 'DISTINCT'? Expression ( ',' Expression )* ')'
+    accept: SELECT (<f>(DISTINCT ?o, 2) AS ?x) (<g>() AS ?y) { ?s ?p ?o } GROUP BY ?o
+    reject: SELECT (<f>(?o,) AS ?x) { ?s ?p ?o }
+    source: Query 19.8 [71]
+
+ExpressionList ::= NIL | '(' Expression ( ',' Expression )* ')'
+    accept: SELECT * { ?s ?p ?o FILTER (?o IN (1, 2, 3)) FILTER (?s NOT IN ()) }
+    reject: SELECT * { ?s ?p ?o FILTER (?o IN 1) }
+    source: Query 19.8 [72]
+
+ConstructTemplate ::= '{' ConstructTriples? '}'
+    accept: CONSTRUCT { ?s <p> ?o . } WHERE { ?s ?q ?o }
+    reject: CONSTRUCT { GRAPH <g> { ?s <p> ?o } } WHERE { ?s ?q ?o }
+    source: Query 19.8 [73]
+
+ConstructTriples ::= TriplesSameSubject ( '.' ConstructTriples? )?
+    accept: CONSTRUCT { ?s <p> ?o . ?o <q> ?s } WHERE { ?s ?r ?o }
+    reject: CONSTRUCT { ?s <p> ?o ?o <q> ?s } WHERE { ?s ?r ?o }
+    source: Query 19.8 [74]
+
+TriplesSameSubject ::= VarOrTerm PropertyListNotEmpty | TriplesNode PropertyList
+    accept: CONSTRUCT { [ <p> 1 ] . (1 2) <q> 3 } WHERE {}
+    reject: CONSTRUCT { <a> } WHERE {}
+    source: Query 19.8 [75]
+
+PropertyList ::= PropertyListNotEmpty?
+    accept: CONSTRUCT { [ <p> 1 ] } WHERE {}
+    reject: CONSTRUCT { [ <p> 1 ] <q> } WHERE {}
+    source: Query 19.8 [76]
+
+PropertyListNotEmpty ::= Verb ObjectList ( ';' ( Verb ObjectList )? )*
+    accept: CONSTRUCT { <a> <p> 1 ; <q> 2 ; } WHERE {}
+    reject: CONSTRUCT { <a> <p> 1 ; <q> } WHERE {}
+    source: Query 19.8 [77]
+
+Verb ::= VarOrIri | 'a'
+    accept: CONSTRUCT { <a> a <C> } WHERE {}
+    reject: CONSTRUCT { <a> "p" <C> } WHERE {}
+    source: Query 19.8 [78]
+
+ObjectList ::= Object ( ',' Object )*
+    accept: CONSTRUCT { <a> <p> 1, 2, 3 } WHERE {}
+    reject: CONSTRUCT { <a> <p> 1, } WHERE {}
+    source: Query 19.8 [79]
+
+Object ::= GraphNode
+    accept: CONSTRUCT { <a> <p> [ <q> 1 ] } WHERE {}
+    reject: CONSTRUCT { <a> <p> FILTER } WHERE {}
+    source: Query 19.8 [80]
+
+TriplesSameSubjectPath ::= VarOrTerm PropertyListPathNotEmpty | TriplesNodePath PropertyListPath
+    accept: SELECT * { [ <p> ?o ] . (?a ?b) <q>/<r> ?c }
+    reject: SELECT * { ?s }
+    source: Query 19.8 [81]
+
+PropertyListPath ::= PropertyListPathNotEmpty?
+    accept: SELECT * { [ <p>* ?o ] }
+    reject: SELECT * { [ <p> ?o ] ?q }
+    source: Query 19.8 [82]
+
+PropertyListPathNotEmpty ::= ( VerbPath | VerbSimple ) ObjectListPath ( ';' ( ( VerbPath | VerbSimple ) ObjectList )? )*
+    accept: SELECT * { ?s <p>+ ?o ; ?q ?r ; }
+    reject: SELECT * { ?s <p>+ ?o ; ?q }
+    source: Query 19.8 [83]
+
+VerbPath ::= Path
+    accept: SELECT * { ?s ^<p> ?o }
+    reject: SELECT * { ?s ^?p ?o }
+    source: Query 19.8 [84]
+
+VerbSimple ::= Var
+    accept: SELECT * { ?s ?p ?o }
+    reject: SELECT * { ?s $ ?o }
+    source: Query 19.8 [85]
+
+ObjectListPath ::= ObjectPath ( ',' ObjectPath )*
+    accept: SELECT * { ?s <p> ?a, [ <q> ?b ] }
+    reject: SELECT * { ?s <p> ?a ?b }
+    source: Query 19.8 [86]
+
+ObjectPath ::= GraphNodePath
+    accept: SELECT * { ?s <p> ( ?a ?b ) }
+    reject: SELECT * { ?s <p> . }
+    source: Query 19.8 [87]
+
+Path ::= PathAlternative
+    accept: SELECT * { ?s (<p>|<q>)/<r> ?o }
+    reject: SELECT * { ?s (<p>|) ?o }
+    source: Query 19.8 [88]
+
+PathAlternative ::= PathSequence ( '|' PathSequence )*
+    accept: SELECT * { ?s <p>|<q>|<r> ?o }
+    reject: SELECT * { ?s <p>|?q ?o }
+    source: Query 19.8 [89]
+
+PathSequence ::= PathEltOrInverse ( '/' PathEltOrInverse )*
+    accept: SELECT * { ?s <p>/^<q>/<r> ?o }
+    reject: SELECT * { ?s <p>/ ?o }
+    source: Query 19.8 [90]
+
+PathElt ::= PathPrimary PathMod?
+    accept: SELECT * { ?s <p>? ?o }
+    reject: SELECT * { ?s <p>{2} ?o }
+    source: Query 19.8 [91]
+
+PathEltOrInverse ::= PathElt | '^' PathElt
+    accept: SELECT * { ?s ^(<p>/<q>) ?o }
+    reject: SELECT * { ?s ^^<p> ?o }
+    source: Query 19.8 [92]
+
+PathMod ::= '?' | '*' | '+'
+    accept: SELECT * { ?s <p>* ?o }
+    reject: SELECT * { ?s <p>** ?o }
+    source: Query 19.8 [93]
+
+PathPrimary ::= Iri | 'a' | '!' PathNegatedPropertySet | '(' Path ')'
+    accept: SELECT * { ?s !<p> ?o . ?o (a) ?c }
+    reject: SELECT * { ?s ! ?o }
+    source: Query 19.8 [94]
+
+PathNegatedPropertySet ::= PathOneInPropertySet | '(' ( PathOneInPropertySet ( '|' PathOneInPropertySet )* )? ')' | NIL
+    accept: SELECT * { ?s !(<p>|^<q>|a) ?o . ?o !() ?x }
+    reject: SELECT * { ?s !(<p>/<q>) ?o }
+    source: Query 19.8 [95]
+
+PathOneInPropertySet ::= Iri | 'a' | '^' ( Iri | 'a' )
+    accept: SELECT * { ?s !^a ?o }
+    reject: SELECT * { ?s !^^a ?o }
+    source: Query 19.8 [96]
+
+TriplesNode ::= Collection | BlankNodePropertyList
+    accept: CONSTRUCT { (1) <p> 2 } WHERE {}
+    reject: CONSTRUCT { (1 <p> 2 } WHERE {}
+    source: Query 19.8 [98]
+
+BlankNodePropertyList ::= '[' PropertyListNotEmpty ']'
+    accept: CONSTRUCT { [ <p> 1 ; <q> 2 ] <r> 3 } WHERE {}
+    reject: CONSTRUCT { [ <p> ] <r> 3 } WHERE {}
+    source: Query 19.8 [99]
+
+TriplesNodePath ::= CollectionPath | BlankNodePropertyListPath
+    accept: SELECT * { (?a) <p> ?b }
+    reject: SELECT * { (?a <p> ?b }
+    source: Query 19.8 [100]
+
+BlankNodePropertyListPath ::= '[' PropertyListPathNotEmpty ']'
+    accept: SELECT * { [ <p>/<q> ?o ] <r> ?x }
+    reject: SELECT * { [ <p>/<q> ] <r> ?x }
+    source: Query 19.8 [101]
+
+Collection ::= '(' GraphNode+ ')'
+    accept: CONSTRUCT { <a> <p> (1 (2 3) [ <q> 4 ]) } WHERE {}
+    reject: CONSTRUCT { <a> <p> (1 . 2) } WHERE {}
+    source: Query 19.8 [102]
+
+CollectionPath ::= '(' GraphNodePath+ ')'
+    accept: SELECT * { ?s <p> (?a (?b)) }
+    reject: SELECT * { ?s <p> (?a, ?b) }
+    source: Query 19.8 [103]
+
+GraphNode ::= VarOrTerm | TriplesNode
+    accept: CONSTRUCT { <a> <p> (?x) } WHERE { ?a ?b ?x }
+    reject: CONSTRUCT { <a> <p> (^<q>) } WHERE {}
+    source: Query 19.8 [104]
+
+GraphNodePath ::= VarOrTerm | TriplesNodePath
+    accept: SELECT * { ?s <p> [ <q> ?o ] }
+    reject: SELECT * { ?s <p> [ ] ] }
+    source: Query 19.8 [105]
+
+VarOrTerm ::= Var | GraphTerm
+    accept: SELECT * { ?s <p> "o" }
+    reject: SELECT * { ?s <p> STR }
+    source: Query 19.8 [106]
+
+VarOrIri ::= Var | Iri
+    accept: DESCRIBE ?x <y> WHERE { ?x ?p ?o }
+    reject: DESCRIBE "x"
+    source: Query 19.8 [107]
+
+Var ::= VAR
+    accept: SELECT $x { $x ?p ?o }
+    reject: SELECT x { ?x ?p ?o }
+    source: Query 19.8 [108]
+
+GraphTerm ::= Iri | RDFLiteral | NumericLiteral | BooleanLiteral | BlankNode | NIL
+    accept: SELECT * { _:b <p> () . [] <q> true }
+    reject: SELECT * { _:b <p> UNDEF }
+    source: Query 19.8 [109]
+
+Expression ::= ConditionalOrExpression
+    accept: SELECT * { FILTER (1) }
+    reject: SELECT * { FILTER () }
+    source: Query 19.8 [110]
+
+ConditionalOrExpression ::= ConditionalAndExpression ( '||' ConditionalAndExpression )*
+    accept: SELECT * { FILTER (?a || ?b || ?c) }
+    reject: SELECT * { FILTER (?a || ) }
+    source: Query 19.8 [111]
+
+ConditionalAndExpression ::= ValueLogical ( '&&' ValueLogical )*
+    accept: SELECT * { FILTER (?a && ?b) }
+    reject: SELECT * { FILTER (?a & ?b) }
+    source: Query 19.8 [112]
+
+ValueLogical ::= RelationalExpression
+    accept: SELECT * { FILTER (?a = ?b) }
+    reject: SELECT * { FILTER (?a = ) }
+    source: Query 19.8 [113]
+
+RelationalExpression ::= NumericExpression ( '=' NumericExpression | '!=' NumericExpression | '<' NumericExpression | '>' NumericExpression | '<=' NumericExpression | '>=' NumericExpression | 'IN' ExpressionList | 'NOT' 'IN' ExpressionList )?
+    accept: SELECT * { FILTER (?a != ?b) FILTER (?a <= 2) FILTER (?a NOT IN (1)) }
+    reject: SELECT * { FILTER (?a < ?b < ?c) }
+    source: Query 19.8 [114]
+
+NumericExpression ::= AdditiveExpression
+    accept: SELECT * { FILTER (?a + 1 > 2) }
+    reject: SELECT * { FILTER (?a + > 2) }
+    source: Query 19.8 [115]
+
+AdditiveExpression ::= MultiplicativeExpression ( '+' MultiplicativeExpression | '-' MultiplicativeExpression | SignedNumber ( '*' UnaryExpression | '/' UnaryExpression )* )*
+    accept: SELECT * { FILTER (?a - 1 + ?b -2 * ?c +3) }
+    reject: SELECT * { FILTER (?a - - ) }
+    source: Query 19.8 [116]
+
+SignedNumber ::= INTEGER_POSITIVE | DECIMAL_POSITIVE | DOUBLE_POSITIVE | INTEGER_NEGATIVE | DECIMAL_NEGATIVE | DOUBLE_NEGATIVE
+    accept: SELECT * { FILTER (?a +2.5) }
+    reject: SELECT * { FILTER (?a +2.5.) }
+    source: Query 19.8 [116] [131] [132]
+
+MultiplicativeExpression ::= UnaryExpression ( '*' UnaryExpression | '/' UnaryExpression )*
+    accept: SELECT * { FILTER (?a * 2 / ?b) }
+    reject: SELECT * { FILTER (?a * / ?b) }
+    source: Query 19.8 [117]
+
+UnaryExpression ::= '!' PrimaryExpression | '+' PrimaryExpression | '-' PrimaryExpression | PrimaryExpression
+    accept: SELECT * { FILTER (!?a && -?b) }
+    reject: SELECT * { FILTER (!) }
+    source: Query 19.8 [118]
+
+PrimaryExpression ::= BrackettedExpression | BuiltInCall | IriOrFunction | RDFLiteral | NumericLiteral | BooleanLiteral | Var
+    accept: SELECT * { FILTER ("a" < 2 || true) }
+    reject: SELECT * { FILTER (_:b) }
+    source: Query 19.8 [119]
+
+BrackettedExpression ::= '(' Expression ')'
+    accept: SELECT * { FILTER ((1 + 2) * 3) }
+    reject: SELECT * { FILTER ((1 + 2) * 3 }
+    source: Query 19.8 [120]
+
+BuiltInCall ::= Aggregate | Call0 | Call1 | Call2 | BnodeCall | ListCall | IfCall | BoundCall | RegexCall | SubstrCall | ReplaceCall | ExistsCall | NotExistsCall
+    accept: SELECT * { FILTER BOUND(?x) }
+    reject: SELECT * { FILTER BOUND(1) }
+    source: Query 19.8 [121]
+
+Call0 ::= ( 'RAND' | 'NOW' | 'UUID' | 'STRUUID' ) NIL
+    accept: SELECT (NOW() AS ?t) (RAND() AS ?r) {}
+    reject: SELECT (NOW(1) AS ?t) {}
+    source: Query 19.8 [121]
+
+Call1 ::= ( 'STR' | 'LANG' | 'DATATYPE' | 'IRI' | 'URI' | 'ABS' | 'CEIL' | 'FLOOR' | 'ROUND' | 'STRLEN' | 'UCASE' | 'LCASE' | 'ENCODE_FOR_URI' | 'YEAR' | 'MONTH' | 'DAY' | 'HOURS' | 'MINUTES' | 'SECONDS' | 'TIMEZONE' | 'TZ' | 'MD5' | 'SHA1' | 'SHA256' | 'SHA384' | 'SHA512' | 'ISIRI' | 'ISURI' | 'ISBLANK' | 'ISLITERAL' | 'ISNUMERIC' ) '(' Expression ')'
+    accept: SELECT (STRLEN(STR(?x)) AS ?n) { ?x ?p ?o }
+    reject: SELECT (STRLEN(?x, 1) AS ?n) { ?x ?p ?o }
+    source: Query 19.8 [121]
+
+Call2 ::= ( 'LANGMATCHES' | 'CONTAINS' | 'STRSTARTS' | 'STRENDS' | 'STRBEFORE' | 'STRAFTER' | 'STRLANG' | 'STRDT' | 'SAMETERM' ) '(' Expression ',' Expression ')'
+    accept: SELECT * { ?s ?p ?o FILTER LANGMATCHES(LANG(?o), "en") }
+    reject: SELECT * { ?s ?p ?o FILTER CONTAINS(?o) }
+    source: Query 19.8 [121]
+
+BnodeCall ::= 'BNODE' ( '(' Expression ')' | NIL )
+    accept: SELECT (BNODE() AS ?b) (BNODE("x") AS ?c) {}
+    reject: SELECT (BNODE AS ?b) {}
+    source: Query 19.8 [121]
+
+ListCall ::= ( 'CONCAT' | 'COALESCE' ) ExpressionList
+    accept: SELECT (CONCAT("a", "b") AS ?c) (COALESCE() AS ?d) {}
+    reject: SELECT (CONCAT "a" AS ?c) {}
+    source: Query 19.8 [121]
+
+IfCall ::= 'IF' '(' Expression ',' Expression ',' Expression ')'
+    accept: SELECT (IF(?x, 1, 2) AS ?y) {}
+    reject: SELECT (IF(?x, 1) AS ?y) {}
+    source: Query 19.8 [121]
+
+BoundCall ::= 'BOUND' '(' Var ')'
+    accept: SELECT * { OPTIONAL { ?s ?p ?o } FILTER (!BOUND(?o)) }
+    reject: SELECT * { FILTER BOUND(?o, ?p) }
+    source: Query 19.8 [121]
+
+RegexCall ::= 'REGEX' '(' Expression ',' Expression ( ',' Expression )? ')'
+    accept: SELECT * { ?s ?p ?o FILTER REGEX(?o, "^a", "i") }
+    reject: SELECT * { ?s ?p ?o FILTER REGEX(?o) }
+    source: Query 19.8 [122]
+
+SubstrCall ::= 'SUBSTR' '(' Expression ',' Expression ( ',' Expression )? ')'
+    accept: SELECT (SUBSTR("abc", 2, 1) AS ?s) {}
+    reject: SELECT (SUBSTR("abc", 2, 1, 0) AS ?s) {}
+    source: Query 19.8 [123]
+
+ReplaceCall ::= 'REPLACE' '(' Expression ',' Expression ',' Expression ( ',' Expression )? ')'
+    accept: SELECT (REPLACE("abc", "b", "x", "i") AS ?s) {}
+    reject: SELECT (REPLACE("abc", "b") AS ?s) {}
+    source: Query 19.8 [124]
+
+ExistsCall ::= 'EXISTS' GroupGraphPattern
+    accept: SELECT * { ?s ?p ?o FILTER EXISTS { ?o ?q ?r } }
+    reject: SELECT * { ?s ?p ?o FILTER EXISTS ?o }
+    source: Query 19.8 [125]
+
+NotExistsCall ::= 'NOT' 'EXISTS' GroupGraphPattern
+    accept: SELECT * { ?s ?p ?o FILTER NOT EXISTS { ?o ?q ?r } }
+    reject: SELECT * { ?s ?p ?o FILTER NOT { ?o ?q ?r } }
+    source: Query 19.8 [126]
+
+Aggregate ::= 'COUNT' '(' 'DISTINCT'? ( '*' | Expression ) ')' | ( 'SUM' | 'MIN' | 'MAX' | 'AVG' | 'SAMPLE' ) '(' 'DISTINCT'? Expression ')' | 'GROUP_CONCAT' '(' 'DISTINCT'? Expression ( ';' 'SEPARATOR' '=' String )? ')'
+    accept: SELECT (COUNT(DISTINCT *) AS ?n) (GROUP_CONCAT(?o ; SEPARATOR = ",") AS ?g) (SUM(?o) AS ?t) { ?s ?p ?o }
+    reject: SELECT (SUM(*) AS ?n) { ?s ?p ?o }
+    source: Query 19.8 [127]
+
+IriOrFunction ::= Iri ArgList?
+    accept: SELECT * { ?s ?p ?o FILTER (?o = <x> || <f>(?o)) }
+    reject: SELECT * { ?s ?p ?o FILTER (<f>(?o) ?o) }
+    source: Query 19.8 [128]
+
+RDFLiteral ::= String ( LANGTAG | '^^' Iri )?
+    accept: SELECT * { ?s ?p "a"@en-GB, "1"^^<http://www.w3.org/2001/XMLSchema#integer> }
+    reject: SELECT * { ?s ?p "a"^^"b" }
+    source: Query 19.8 [129]
+
+NumericLiteral ::= INTEGER | DECIMAL | DOUBLE | SignedNumber
+    accept: SELECT * { ?s ?p 1, 2.5, 1e3, -4, +.5 }
+    reject: SELECT * { ?s ?p 1e }
+    source: Query 19.8 [130] [131] [132] [133]
+
+BooleanLiteral ::= 'true' | 'false'
+    accept: ASK { FILTER (true || FALSE) }
+    reject: ASK { FILTER (yes) }
+    source: Query 19.8 [134]
+
+String ::= STRING
+    accept: SELECT * { ?s ?p 'a', "b", '''c''', """d""" }
+    reject: SELECT * { ?s ?p "d }
+    source: Query 19.8 [135]
+
+Iri ::= IRIREF | PNAME_LN | PNAME_NS
+    accept: PREFIX e: <http://e/> SELECT * { e:s e: <o> }
+    reject: SELECT * { <a b> ?p ?o }
+    source: Query 19.8 [136] [137]
+
+BlankNode ::= BLANK_NODE_LABEL | ANON
+    accept: SELECT * { _:a ?p [] }
+    reject: SELECT * { _: ?p ?o }
+    source: Query 19.8 [138]

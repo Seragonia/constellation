@@ -1,0 +1,64 @@
+/* u_gremlin_feature_syntax: the traversal of every 3.8.3 feature scenario passes the check phase, except those that
+ * expect an error the front end raises at compile time, which fail with a message containing the expected text. */
+#include "gremlin_test.h"
+
+struct gremlin_feature {
+    const char *name;
+    const char *text;
+    const char *error; /* the expected message text; null when the scenario expects no error */
+};
+
+#include "features.inc"
+
+/* Errors TinkerPop raises while building the traversal, which this front end raises in its check phase. */
+static const char *const compile_time_errors[] = {
+    GREMLIN_MSG_READ_ONLY,
+    GREMLIN_MSG_REPEAT_UNDEFINED,
+    GREMLIN_MSG_INJECT_IN_REPEAT,
+    GREMLIN_MSG_PICK_TRAVERSAL,
+    GREMLIN_MSG_COMPUTER,
+    GREMLIN_MSG_EDGE_LABEL,
+    "step can only have one by modulator",
+    "asNumber() requires a numeric type token",
+};
+
+static bool compile_time(const char *error)
+{
+    for (size_t i = 0; i < sizeof compile_time_errors / sizeof compile_time_errors[0]; i++)
+        if (error != nullptr && *error != '\0' &&
+            (strstr(compile_time_errors[i], error) != nullptr || strstr(error, compile_time_errors[i]) != nullptr))
+            return true;
+    return false;
+}
+
+static void features_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    struct gremlin_state state;
+    uint32_t checked = 0, raised = 0;
+    for (size_t i = 0; i < sizeof gremlin_features / sizeof gremlin_features[0]; i++) {
+        const struct gremlin_feature *row = &gremlin_features[i];
+        cn_status status = gremlin_test_run(test, row->text, false, &state);
+        bool matches = status != CN_OK && strstr(test->base.error.message, row->error ? row->error : "") != nullptr;
+        bool ok = row->error == nullptr      ? status == CN_OK
+                  : compile_time(row->error) ? matches
+                                             : status == CN_OK || matches;
+        if (!ok) {
+            printf("  %s: status %u '%s', want '%s': %s\n", row->name, status, test->base.error.message,
+                   row->error ? row->error : "", row->text);
+            *failed = 1;
+        }
+        raised += row->error != nullptr && status != CN_OK;
+        checked++;
+    }
+    CN_CHECK(checked == 2084 && raised > 0);
+}
+
+CN_TEST(u_gremlin_feature_syntax)
+{
+    struct plan_test test;
+    CN_CHECK(plan_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, features_body, &test));
+    CN_CHECK(plan_test_close(&test));
+    plan_test_stop(&test);
+}

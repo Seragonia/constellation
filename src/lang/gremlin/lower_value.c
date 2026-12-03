@@ -1,0 +1,526 @@
+/* Gremlin values and predicates as plan expressions: literals, collections, parameters, enum tokens, nested
+ * traversals as SUBQUERY values, and P and TextP predicates. Collections and predicate chains use an arena stack. */
+#include "lower_internal.h"
+
+#include "fmt.h"
+#include "val.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+enum : uint32_t { CONST_BYTES_MAX = 4000 };
+
+/* Counts, then copies, the bytes of one encoded constant. */
+struct copy_sink {
+    struct val_sink sink;
+    uint8_t *bytes; /* null while counting */
+    uint32_t len;
+};
+
+static cn_status copy_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
+{
+    struct copy_sink *copy = (struct copy_sink *)sink;
+    if (n > PLAN_OBJECT_MAX - copy->len) return CN_ERR_UNSUPPORTED;
+    if (copy->bytes != nullptr) memcpy(copy->bytes + copy->len, bytes, n);
+    copy->len += n;
+    return CN_OK;
+}
+
+cn_status gr_const(struct lower_ctx *ctx, uint64_t pos, const val_ref *value, plan_ref *out)
+{
+    struct plan_arena *arena = ctx->arena;
+    struct copy_sink sink = {{copy_write}, nullptr, 0};
+    if (val_encode(value, &sink.sink) != CN_OK)
+        return gremlin_error(ctx->parser, CN_ERR_UNSUPPORTED, GREMLIN_DETAIL_NOT_SUPPORTED, CN_DIAG_UNSUPPORTED, pos,
+                             "constants above 4,000 bytes are not supported yet");
+    uint32_t len = sink.len;
+    plan_ref ref = 0;
+    CN_TRY(plan_arena_alloc(arena, len == 0 ? 1 : len, &ref));
+    struct copy_sink copy = {{copy_write}, nullptr, 0};
+    CN_TRY(plan_arena_pin(arena, ref, (void **)&copy.bytes));
+    cn_status status = val_encode(value, &copy.sink);
+    plan_arena_unpin(arena, ref);
+    CN_TRY(status);
+    return gr_expr(arena, PLAN_EXPR_CONST, 0, ref, len, out);
+}
+
+cn_status gr_int(struct lower_ctx *ctx, int64_t number, plan_ref *out)
+{
+    val_ref value = {.tag = FMT_TAG_INTEGER, .u.i = number};
+    return gr_const(ctx, 0, &value, out);
+}
+
+cn_status gr_bool(struct lower_ctx *ctx, bool yes, plan_ref *out)
+{
+    val_ref value = {.tag = yes ? FMT_TAG_TRUE : FMT_TAG_FALSE};
+    return gr_const(ctx, 0, &value, out);
+}
+
+cn_status gr_cstring(struct lower_ctx *ctx, const char *text, plan_ref *out)
+{
+    val_ref value = {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)text, strlen(text)}};
+    return gr_const(ctx, 0, &value, out);
+}
+
+/* The token a literal node was made from, its sign removed. */
+static struct lang_token literal_token(const struct lang_ast *ast)
+{
+    struct lang_token token = {
+        .kind = (uint16_t)(ast->token >> 16), .flags = (uint16_t)ast->token, .offset = ast->offset, .len = ast->len};
+    if (ast->flags & GREMLIN_LITERAL_SIGNED) {
+        token.offset++;
+        token.len--;
+    }
+    return token;
+}
+
+static cn_status refuse_at(struct lower_ctx *ctx, uint64_t pos, const char *message)
+{
+    return gremlin_error(ctx->parser, CN_ERR_UNSUPPORTED, GREMLIN_DETAIL_NOT_SUPPORTED, CN_DIAG_UNSUPPORTED, pos,
+                         message);
+}
+
+/* A number or string literal. */
+static cn_status literal_expr(struct lower_ctx *ctx, const struct lang_ast *ast, plan_ref *out)
+{
+    struct plan_arena *arena = ctx->arena;
+    bool negative = (ast->flags & GREMLIN_LITERAL_NEGATIVE) != 0;
+    struct lang_token token = literal_token(ast);
+    val_ref value = {.tag = FMT_TAG_NULL};
+    if (token.kind == GREMLIN_KW_INFINITY) {
+        value = (val_ref){.tag = FMT_TAG_FLOAT, .u.f = negative ? -INFINITY : INFINITY};
+        return gr_const(ctx, ast->offset, &value, out);
+    }
+    if (token.kind == LANG_TOK_STRING) {
+        uint64_t len = 0;
+        CN_TRY(lang_token_text(ctx->parser->scanner, &token, nullptr, 0, &len));
+        if (len > CONST_BYTES_MAX)
+            return refuse_at(ctx, ast->offset, "string literals above 4,000 bytes are not supported yet");
+        plan_ref text = 0;
+        uint8_t *bytes = nullptr;
+        CN_TRY(plan_arena_alloc(arena, len == 0 ? 1 : (uint32_t)len, &text));
+        CN_TRY(plan_arena_pin(arena, text, (void **)&bytes));
+        cn_status status = lang_token_text(ctx->parser->scanner, &token, bytes, (uint32_t)len, &len);
+        value = (val_ref){.tag = FMT_TAG_STRING, .u.s = {bytes, len}};
+        if (status == CN_OK) status = gr_const(ctx, ast->offset, &value, out);
+        plan_arena_unpin(arena, text);
+        return status;
+    }
+    uint8_t text[64];
+    if (token.len >= 64)
+        return refuse_at(ctx, ast->offset, "number literals above 63 characters are not supported yet");
+    uint32_t n = 0;
+    CN_TRY(lang_scan_read(ctx->parser->scanner, token.offset, text, (uint32_t)token.len, &n));
+    uint8_t suffix = n > 0 && (token.flags & LANG_NUM_SUFFIX) ? text[n - 1] : 0;
+    if (suffix == 'n' || suffix == 'N' || suffix == 'm' || suffix == 'M')
+        return refuse_at(ctx, ast->offset, "BigInteger and BigDecimal literals are not supported yet");
+    if (token.kind == LANG_TOK_INTEGER) {
+        int64_t number = 0;
+        CN_TRY(bind_integer(ctx->parser->scanner, &token, negative, &number));
+        return gr_int(ctx, number, out);
+    }
+    uint32_t len = 0;
+    if (negative) text[len++] = '-';
+    CN_TRY(lang_scan_read(ctx->parser->scanner, token.offset, text + len, (uint32_t)token.len, &n));
+    uint32_t end = len + n;
+    for (uint32_t i = len; i < end; i++)
+        if (text[i] != '_') text[len++] = text[i];
+    if (suffix != 0) len--;
+    cn_slice digits = {text, len};
+    struct base_src src = base_src_slice(&digits);
+    value.tag = FMT_TAG_FLOAT;
+    CN_TRY(val_float_parse(&src, &value.u.f));
+    return gr_const(ctx, ast->offset, &value, out);
+}
+
+/* The source text of a call's name as a string constant: an enum token's member. */
+static cn_status word_expr(struct lower_ctx *ctx, const struct lang_ast *ast, plan_ref *out)
+{
+    char text[65];
+    CN_TRY(gremlin_text(ctx->parser, ast->offset, ast->len, text, sizeof text));
+    char *paren = strchr(text, '(');
+    if (paren != nullptr) *paren = '\0';
+    return gr_cstring(ctx, text, out);
+}
+
+/* A parameter: its index in order of first use. */
+static cn_status param_expr(struct lower_ctx *ctx, const struct lang_ast *ast, plan_ref *out)
+{
+    uint8_t text[1000];
+    uint32_t n = 0;
+    if (ast->len > sizeof text)
+        return refuse_at(ctx, ast->offset, "parameter names above 1,000 bytes are not supported");
+    CN_TRY(lang_scan_read(ctx->parser->scanner, ast->offset, text, (uint32_t)ast->len, &n));
+    plan_ref name = 0;
+    CN_TRY(gr_name(ctx, text, n, 0, &name));
+    uint64_t count = 0;
+    CN_TRY(plan_list_count(ctx->arena, ctx->state->params, &count));
+    uint64_t index = count;
+    for (uint64_t i = 0; i < count; i++) {
+        plan_ref known = 0;
+        CN_TRY(plan_list_get(ctx->arena, ctx->state->params, i, &known));
+        if (gr_name_equal(ctx->arena, known, name)) {
+            index = i;
+            break;
+        }
+    }
+    if (index == count) CN_TRY(plan_list_append(ctx->arena, &ctx->state->params, name));
+    return gr_expr(ctx->arena, PLAN_EXPR_PARAM, 0, index, name, out);
+}
+
+/* A map key's name record: a string, or a T or Direction token as ~id, ~label, ~key, ~value, ~out, ~in. */
+static cn_status map_key(struct lower_ctx *ctx, plan_ref key, plan_ref *name)
+{
+    struct lang_ast ast;
+    CN_TRY(gremlin_ast_get(ctx->arena, key, &ast));
+    bool paren = ast.kind == GREMLIN_AST_PAREN;
+    if (paren) {
+        CN_TRY(plan_list_get(ctx->arena, ast.children, 0, &key));
+        CN_TRY(gremlin_ast_get(ctx->arena, key, &ast));
+    }
+    uint8_t text[1000];
+    uint32_t len = 0;
+    bool is_string = false;
+    CN_TRY(gr_string(ctx, key, text, sizeof text, &len, &is_string));
+    if (is_string) return gr_name(ctx, text, len, FMT_NAME_PROPERTY, name);
+    plan_ref receiver = 0;
+    if (ast.kind == GREMLIN_AST_CALL) CN_TRY(plan_list_get(ctx->arena, ast.children, 0, &receiver));
+    /* Groovy reads [name: 1] as the string "name"; only (id) in parentheses is the T token. */
+    bool naked = !paren && ast.kind == GREMLIN_AST_CALL && (ast.flags & GREMLIN_CALL_PARENS) == 0 && receiver == 0;
+    if (naked) {
+        if (ast.len > sizeof text) return refuse_at(ctx, ast.offset, "map keys above 1,000 bytes are not supported");
+        CN_TRY(lang_scan_read(ctx->parser->scanner, ast.offset, text, (uint32_t)ast.len, &len));
+        return gr_name(ctx, text, len, FMT_NAME_PROPERTY, name);
+    }
+    uint16_t member = 0;
+    CN_TRY(gr_enum(ctx->arena, key, GREMLIN_ENUM_T, &member));
+    if (member == 0) CN_TRY(gr_enum(ctx->arena, key, GREMLIN_ENUM_DIRECTION, &member));
+    if (member == 0)
+        return refuse_at(ctx, ast.offset, "map keys other than strings, T and Direction are not supported yet");
+    char word[24];
+    CN_TRY(gremlin_text(ctx->parser, ast.offset, ast.len, word, sizeof word));
+    const char *dot = strrchr(word, '.');
+    const char *member_text = dot != nullptr ? dot + 1 : word;
+    char tilde[24] = "~";
+    for (uint32_t i = 0; member_text[i] != '\0' && i + 2 < sizeof tilde; i++)
+        tilde[i + 1] = (char)(member_text[i] | 0x20);
+    return gr_name(ctx, (const uint8_t *)tilde, (uint32_t)strlen(tilde), 0, name);
+}
+
+/* One pending item of a collection: its tree node and the expression it is appended to. */
+struct value_work {
+    plan_ref below;
+    plan_ref node;
+    plan_ref parent;
+    plan_ref key; /* for a map entry: the key's name record */
+};
+
+/* A leaf value, or a collection's empty container whose items are queued. */
+static cn_status value_one(struct step_ctx *step, plan_ref ref, uint32_t role, struct lower_subs *subs, plan_ref *out,
+                           plan_ref *queue)
+{
+    struct lower_ctx *ctx = step->ctx;
+    struct plan_arena *arena = ctx->arena;
+    struct lang_ast ast;
+    CN_TRY(gremlin_ast_get(arena, ref, &ast));
+    while (ast.kind == GREMLIN_AST_PAREN) {
+        CN_TRY(plan_list_get(arena, ast.children, 0, &ref));
+        CN_TRY(gremlin_ast_get(arena, ref, &ast));
+    }
+    *out = 0;
+    switch (ast.kind) {
+    case LANG_AST_LITERAL: return literal_expr(ctx, &ast, out);
+    case GREMLIN_AST_MAP_EMPTY: return gr_expr(arena, PLAN_EXPR_MAP, 0, 0, 0, out);
+    case GREMLIN_AST_LIST:
+    case GREMLIN_AST_SET: {
+        uint64_t count = 0;
+        if (ast.children != 0) CN_TRY(plan_list_count(arena, ast.children, &count));
+        bool map = false;
+        if (count > 0) {
+            plan_ref first = 0;
+            struct lang_ast first_ast;
+            CN_TRY(plan_list_get(arena, ast.children, 0, &first));
+            CN_TRY(gremlin_ast_get(arena, first, &first_ast));
+            map = first_ast.kind == GREMLIN_AST_ENTRY;
+        }
+        CN_TRY(gr_expr(arena, map ? PLAN_EXPR_MAP : PLAN_EXPR_LIST, 0, 0, 0, out));
+        // Queued last item first, so items are appended in order.
+        for (uint64_t i = count; i > 0; i--) {
+            struct value_work work = {.below = *queue, .parent = *out};
+            CN_TRY(plan_list_get(arena, ast.children, i - 1, &work.node));
+            if (map) {
+                struct lang_ast entry;
+                plan_ref key = 0;
+                CN_TRY(gremlin_ast_get(arena, work.node, &entry));
+                if (entry.kind != GREMLIN_AST_ENTRY)
+                    return refuse_at(ctx, entry.offset, "a map mixes entries and values");
+                CN_TRY(plan_list_get(arena, entry.children, 0, &key));
+                CN_TRY(plan_list_get(arena, entry.children, 1, &work.node));
+                CN_TRY(map_key(ctx, key, &work.key));
+            }
+            CN_TRY(gr_new(arena, &work, sizeof work, queue));
+        }
+        return CN_OK;
+    }
+    case GREMLIN_AST_CALL: break;
+    default: return refuse_at(ctx, ast.offset, "this Gremlin value is not supported here yet");
+    }
+    switch (ast.op) {
+    case GREMLIN_KW_TRUE: return gr_bool(ctx, true, out);
+    case GREMLIN_KW_FALSE: return gr_bool(ctx, false, out);
+    case GREMLIN_KW_NULL: {
+        val_ref null_value = {.tag = FMT_TAG_NULL};
+        return gr_const(ctx, ast.offset, &null_value, out);
+    }
+    case GREMLIN_KW_NAN: {
+        val_ref nan_value = {.tag = FMT_TAG_FLOAT, .u.f = NAN};
+        return gr_const(ctx, ast.offset, &nan_value, out);
+    }
+    case GREMLIN_KW_INFINITY: {
+        val_ref inf_value = {.tag = FMT_TAG_FLOAT, .u.f = INFINITY};
+        return gr_const(ctx, ast.offset, &inf_value, out);
+    }
+    default: break;
+    }
+    if (gr_is_traversal(arena, ref)) {
+        plan_ref plan = 0;
+        struct lower_request request = gr_request_of(ref, role, HAND_SUB);
+        CN_TRY(gr_child(step, &request, &plan));
+        if (step->planning) return gr_expr(arena, PLAN_EXPR_CONST, 0, 0, 0, out);
+        return gr_sub(arena, subs, plan, PLAN_SUBQUERY_VALUE, out);
+    }
+    plan_ref receiver = 0;
+    if (ast.children != 0) CN_TRY(plan_list_get(arena, ast.children, 0, &receiver));
+    if (ast.op == 0 && receiver == 0 && (ast.flags & GREMLIN_CALL_PARENS) == 0) return param_expr(ctx, &ast, out);
+    if (ast.flags & GREMLIN_CALL_PARENS) {
+        uint64_t args = 0;
+        CN_TRY(gr_args(arena, &ast, &args));
+        // datetime('...'), UUID('...') and enum members that take a value: a registry conversion of the text.
+        if ((ast.op == GREMLIN_KW_DATETIME || ast.op == GREMLIN_KW_UUID) && args <= 1) {
+            plan_ref text = 0;
+            if (args == 1) {
+                plan_ref arg = 0;
+                struct lang_ast text_ast;
+                CN_TRY(gr_arg(arena, &ast, 0, &arg));
+                CN_TRY(gremlin_ast_get(arena, arg, &text_ast));
+                if (text_ast.kind != LANG_AST_LITERAL) return gr_unsupported(ctx, &ast);
+                CN_TRY(literal_expr(ctx, &text_ast, &text));
+            } else {
+                val_ref null_value = {.tag = FMT_TAG_NULL};
+                CN_TRY(gr_const(ctx, ast.offset, &null_value, &text));
+            }
+            return gr_call_expr(ctx, &ast, ast.op == GREMLIN_KW_UUID ? "uuid" : "datetime", &text, 1, out);
+        }
+        return refuse_at(ctx, ast.offset, "this Gremlin value is not supported here yet");
+    }
+    return word_expr(ctx, &ast, out);
+}
+
+cn_status gr_value(struct step_ctx *step, plan_ref ref, uint32_t role, struct lower_subs *subs, plan_ref *out)
+{
+    struct plan_arena *arena = step->ctx->arena;
+    plan_ref queue = 0;
+    CN_TRY(value_one(step, ref, role, subs, out, &queue));
+    while (queue != 0) {
+        struct value_work work;
+        CN_TRY(gr_read(arena, queue, &work, sizeof work));
+        queue = work.below;
+        plan_ref item = 0;
+        CN_TRY(value_one(step, work.node, role, subs, &item, &queue));
+        if (work.key != 0) {
+            plan_ref entry = 0;
+            CN_TRY(gr_expr(arena, PLAN_EXPR_PROP, 0, PLAN_ID_ANY, work.key, &entry));
+            CN_TRY(gr_expr_child(arena, entry, item));
+            item = entry;
+        }
+        CN_TRY(gr_expr_child(arena, work.parent, item));
+    }
+    return CN_OK;
+}
+
+/* Predicates */
+
+static uint8_t compare_op(uint16_t keyword)
+{
+    switch (keyword) {
+    case GREMLIN_KW_EQ: return PLAN_CMP_EQ;
+    case GREMLIN_KW_NEQ: return PLAN_CMP_NE;
+    case GREMLIN_KW_LT: return PLAN_CMP_LT;
+    case GREMLIN_KW_LTE: return PLAN_CMP_LE;
+    case GREMLIN_KW_GT: return PLAN_CMP_GT;
+    case GREMLIN_KW_GTE: return PLAN_CMP_GE;
+    default: return 0;
+    }
+}
+
+/* within() and without(): one list or collection argument, or the arguments as the list. */
+static cn_status member_list(struct step_ctx *step, const struct lang_ast *call, struct lower_subs *subs, plan_ref *out)
+{
+    struct plan_arena *arena = step->ctx->arena;
+    uint64_t args = 0;
+    CN_TRY(gr_args(arena, call, &args));
+    if (args == 1) {
+        plan_ref arg = 0;
+        struct lang_ast ast;
+        CN_TRY(gr_arg(arena, call, 0, &arg));
+        CN_TRY(gremlin_ast_get(arena, arg, &ast));
+        bool list = ast.kind == GREMLIN_AST_LIST || ast.kind == GREMLIN_AST_SET ||
+                    (ast.kind == GREMLIN_AST_CALL && ast.op == 0 && (ast.flags & GREMLIN_CALL_PARENS) == 0);
+        if (list) return gr_value(step, arg, 0, subs, out);
+    }
+    CN_TRY(gr_expr(arena, PLAN_EXPR_LIST, 0, 0, 0, out));
+    for (uint64_t i = 0; i < args; i++) {
+        plan_ref arg = 0, item = 0;
+        CN_TRY(gr_arg(arena, call, i, &arg));
+        CN_TRY(gr_value(step, arg, 0, subs, &item));
+        CN_TRY(gr_expr_child(arena, *out, item));
+    }
+    return CN_OK;
+}
+
+static const char *text_predicate(uint16_t keyword)
+{
+    switch (keyword) {
+    case GREMLIN_KW_CONTAINING: return "containing";
+    case GREMLIN_KW_NOTCONTAINING: return "notContaining";
+    case GREMLIN_KW_STARTINGWITH: return "startingWith";
+    case GREMLIN_KW_NOTSTARTINGWITH: return "notStartingWith";
+    case GREMLIN_KW_ENDINGWITH: return "endingWith";
+    case GREMLIN_KW_NOTENDINGWITH: return "notEndingWith";
+    case GREMLIN_KW_REGEX: return "regex";
+    case GREMLIN_KW_NOTREGEX: return "notRegex";
+    case GREMLIN_KW_TYPEOF: return "typeOf";
+    default: return nullptr;
+    }
+}
+
+/* A pending predicate: the chain at node applied to value, appended to parent (or stored at the root). */
+struct pred_work {
+    plan_ref below;
+    plan_ref node;
+    plan_ref parent;
+};
+
+/* One base predicate name(args) over value. *nested is a predicate argument still to lower (not(p)). */
+static cn_status base_predicate(struct step_ctx *step, plan_ref value, const struct lang_ast *call,
+                                struct lower_subs *subs, plan_ref *out, plan_ref *nested)
+{
+    struct lower_ctx *ctx = step->ctx;
+    struct plan_arena *arena = ctx->arena;
+    uint64_t args = 0;
+    CN_TRY(gr_args(arena, call, &args));
+    *nested = 0;
+    uint8_t cmp = compare_op(call->op);
+    plan_ref first = 0, second = 0, low = 0, high = 0, left = 0, right = 0;
+    if (args > 0) CN_TRY(gr_arg(arena, call, 0, &first));
+    if (args > 1) CN_TRY(gr_arg(arena, call, 1, &second));
+    if (cmp != 0 && args == 1) {
+        CN_TRY(gr_value(step, first, 0, subs, &low));
+        return gr_expr2(arena, PLAN_EXPR_COMPARE, cmp, value, low, out);
+    }
+    switch (call->op) {
+    case GREMLIN_KW_WITHIN:
+    case GREMLIN_KW_WITHOUT: {
+        plan_ref list = 0, member = 0;
+        CN_TRY(member_list(step, call, subs, &list));
+        CN_TRY(gr_expr2(arena, PLAN_EXPR_IN, 0, value, list, &member));
+        if (call->op == GREMLIN_KW_WITHIN) {
+            *out = member;
+            return CN_OK;
+        }
+        return gr_expr2(arena, PLAN_EXPR_NOT, 0, member, 0, out);
+    }
+    case GREMLIN_KW_BETWEEN:
+    case GREMLIN_KW_INSIDE:
+    case GREMLIN_KW_OUTSIDE:
+        if (args != 2) break;
+        CN_TRY(gr_value(step, first, 0, subs, &low));
+        CN_TRY(gr_value(step, second, 0, subs, &high));
+        if (call->op == GREMLIN_KW_OUTSIDE) {
+            CN_TRY(gr_expr2(arena, PLAN_EXPR_COMPARE, PLAN_CMP_LT, value, low, &left));
+            CN_TRY(gr_expr2(arena, PLAN_EXPR_COMPARE, PLAN_CMP_GT, value, high, &right));
+            return gr_expr2(arena, PLAN_EXPR_OR, 0, left, right, out);
+        }
+        CN_TRY(gr_expr2(arena, PLAN_EXPR_COMPARE, call->op == GREMLIN_KW_BETWEEN ? PLAN_CMP_GE : PLAN_CMP_GT, value,
+                        low, &left));
+        CN_TRY(gr_expr2(arena, PLAN_EXPR_COMPARE, PLAN_CMP_LT, value, high, &right));
+        return gr_expr2(arena, PLAN_EXPR_AND, 0, left, right, out);
+    case GREMLIN_KW_NOT:
+        if (args != 1) break;
+        CN_TRY(gr_expr(arena, PLAN_EXPR_NOT, 0, 0, 0, out));
+        *nested = first;
+        return CN_OK;
+    default: {
+        const char *name = text_predicate(call->op);
+        if (name == nullptr || args != 1) break;
+        CN_TRY(gr_value(step, first, 0, subs, &low));
+        const plan_ref call_args[2] = {value, low};
+        return gr_call_expr(ctx, call, name, call_args, 2, out);
+    }
+    }
+    return gr_refuse(ctx, CN_ERR_UNSUPPORTED, call, "the Gremlin predicate %s() is not supported yet");
+}
+
+/* One predicate chain: [P. | TextP.] name(args), then .and(p), .or(p), .negate(); nested predicates are queued. */
+static cn_status predicate_chain(struct step_ctx *step, plan_ref value, plan_ref last, struct lower_subs *subs,
+                                 plan_ref *out, plan_ref *queue)
+{
+    struct plan_arena *arena = step->ctx->arena;
+    plan_ref list = 0;
+    uint64_t from = 0, end = 0;
+    CN_TRY(gr_chain(arena, last, &list, &from, &end));
+    uint64_t i = 0;
+    struct lang_ast call;
+    plan_ref ref = 0;
+    CN_TRY(plan_list_get(arena, list, 0, &ref));
+    CN_TRY(gremlin_ast_get(arena, ref, &call));
+    if (call.op == GREMLIN_KW_P || call.op == GREMLIN_KW_TEXTP) {
+        i = 1;
+        CN_TRY(plan_list_get(arena, list, 1, &ref));
+        CN_TRY(gremlin_ast_get(arena, ref, &call));
+    }
+    if ((call.flags & GREMLIN_CALL_PARENS) == 0) {
+        // A bare value is equality.
+        plan_ref constant = 0;
+        CN_TRY(gr_value(step, ref, 0, subs, &constant));
+        return gr_expr2(arena, PLAN_EXPR_COMPARE, PLAN_CMP_EQ, value, constant, out);
+    }
+    plan_ref nested = 0;
+    CN_TRY(base_predicate(step, value, &call, subs, out, &nested));
+    if (nested != 0) {
+        struct pred_work work = {.below = *queue, .node = nested, .parent = *out};
+        CN_TRY(gr_new(arena, &work, sizeof work, queue));
+    }
+    for (i++; i < end; i++) {
+        CN_TRY(plan_list_get(arena, list, i, &ref));
+        CN_TRY(gremlin_ast_get(arena, ref, &call));
+        if (call.op == GREMLIN_KW_NEGATE) {
+            CN_TRY(gr_expr2(arena, PLAN_EXPR_NOT, 0, *out, 0, out));
+            continue;
+        }
+        if (call.op != GREMLIN_KW_AND && call.op != GREMLIN_KW_OR)
+            return gr_refuse(step->ctx, CN_ERR_UNSUPPORTED, &call, "the Gremlin predicate %s() is not supported yet");
+        CN_TRY(gr_expr2(arena, call.op == GREMLIN_KW_AND ? PLAN_EXPR_AND : PLAN_EXPR_OR, 0, *out, 0, out));
+        struct pred_work work = {.below = *queue, .parent = *out};
+        CN_TRY(gr_arg(arena, &call, 0, &work.node));
+        CN_TRY(gr_new(arena, &work, sizeof work, queue));
+    }
+    return CN_OK;
+}
+
+cn_status gr_predicate(struct step_ctx *step, plan_ref value, plan_ref pred, struct lower_subs *subs, plan_ref *out)
+{
+    struct plan_arena *arena = step->ctx->arena;
+    plan_ref queue = 0;
+    CN_TRY(predicate_chain(step, value, pred, subs, out, &queue));
+    while (queue != 0) {
+        struct pred_work work;
+        CN_TRY(gr_read(arena, queue, &work, sizeof work));
+        queue = work.below;
+        plan_ref item = 0;
+        CN_TRY(predicate_chain(step, value, work.node, subs, &item, &queue));
+        CN_TRY(gr_expr_child(arena, work.parent, item));
+    }
+    return CN_OK;
+}
