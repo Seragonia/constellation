@@ -1,0 +1,329 @@
+#include "cn_test.h"
+#include "exec_test.h"
+
+#include <math.h>
+#include <stdlib.h>
+
+enum : uint32_t {
+    SMALL_ROWS = 400,
+    BIG_ROWS = 20000,
+    BIG_KEYS = 6000,
+    GROUP_KEYS_MAX = 17,
+    GROUP_COLS_MAX = 32,
+    ROWS_MAX = 16384,
+    TEXT_MAX = 1u << 20,
+    GRANT = 40,
+};
+enum : uint64_t { SEED = 0x9E3779B97F4A7C15ull };
+
+static struct exec_test fixture;
+static char want[TEXT_MAX];
+static char got[TEXT_MAX];
+static char again[TEXT_MAX];
+
+static uint64_t next_rand(uint64_t *state)
+{
+    uint64_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    return x;
+}
+
+/* A key cell from 21 kinds: integers -2..5, floats (1 and 1.0 meet as one group, as do 0.0 and -0.0, and NaN with
+ * itself), null, booleans and strings. */
+static plan_ref key_cell(uint32_t k)
+{
+    static const double floats[] = {1.0, 2.0, -0.0, 0.0, 2.5, NAN};
+    static const char *const strings[] = {"", "a", "b", "ab"};
+    if (k < 8) return exec_test_int(&fixture, (int64_t)k - 2);
+    if (k < 14) return exec_test_const(&fixture, &(val_ref){.tag = FMT_TAG_FLOAT, .u.f = floats[k - 8]});
+    if (k == 14) return exec_test_const(&fixture, &(val_ref){.tag = FMT_TAG_NULL});
+    if (k == 15) return exec_test_const(&fixture, &(val_ref){.tag = FMT_TAG_TRUE});
+    if (k == 16) return exec_test_const(&fixture, &(val_ref){.tag = FMT_TAG_FALSE});
+    return exec_test_str(&fixture, strings[k - 17]);
+}
+
+/* A value cell: integers, small floats and null, so that sum and avg never meet a string. */
+static plan_ref value_cell(uint32_t v)
+{
+    static const double floats[] = {1.0, 2.0, 2.5};
+    if (v < 8) return exec_test_int(&fixture, (int64_t)v - 2);
+    if (v < 11) return exec_test_const(&fixture, &(val_ref){.tag = FMT_TAG_FLOAT, .u.f = floats[v - 8]});
+    return exec_test_const(&fixture, &(val_ref){.tag = FMT_TAG_NULL});
+}
+
+/* SMALL_ROWS rows of n_cols key cells, the last one a value cell when value_last; the same rows on every call. */
+static plan_ref small_input(uint32_t n_cols, bool value_last)
+{
+    static plan_ref cells[SMALL_ROWS * 3];
+    static uint32_t tags[3];
+    uint64_t state = SEED;
+    for (uint32_t c = 0; c < n_cols; c++) tags[c] = PLAN_TYPE_ANY_TAGS;
+    for (uint32_t r = 0; r < SMALL_ROWS; r++)
+        for (uint32_t c = 0; c < n_cols; c++) {
+            const bool is_value = value_last && c + 1 == n_cols;
+            const uint32_t pick = (uint32_t)(next_rand(&state) % (is_value ? 12u : 21u));
+            cells[r * n_cols + c] = is_value ? value_cell(pick) : key_cell(pick);
+        }
+    return exec_test_values(&fixture, SMALL_ROWS, n_cols, cells, tags);
+}
+
+static uint32_t builtin(const char *name, uint32_t argc)
+{
+    const struct func_entry *found = nullptr;
+    const struct exec_funcs *funcs = fixture.ctx.funcs;
+    if (exec_func_find(funcs, 1, (cn_slice){(const uint8_t *)name, strlen(name)}, argc, &found) != CN_OK)
+        return UINT32_MAX;
+    return exec_func_id(funcs, found);
+}
+
+static const uint32_t *any_tags(void)
+{
+    static uint32_t tags[GROUP_COLS_MAX];
+    for (uint32_t i = 0; i < GROUP_COLS_MAX; i++) tags[i] = PLAN_TYPE_ANY_TAGS;
+    return tags;
+}
+
+static plan_ref item(uint32_t func, uint32_t n_args, const plan_ref *args)
+{
+    struct plan_agg_item spec = {.func = func, .args = exec_test_list(&fixture, n_args, args)};
+    return exec_test_object(&fixture, &spec, sizeof spec);
+}
+
+static plan_ref sort_key_of(plan_ref expr)
+{
+    struct plan_sort_key key = {.expr = expr};
+    return exec_test_object(&fixture, &key, sizeof key);
+}
+
+/* The grouping's output: an Aggregate over the n_keys group columns and the n_items items' states, then a Result. */
+static plan_ref group_top(plan_ref child, uint32_t n_keys, uint32_t n_items, const plan_ref *items)
+{
+    plan_ref cols[GROUP_KEYS_MAX];
+    for (uint32_t i = 0; i < n_keys; i++) cols[i] = exec_test_col(&fixture, i);
+    struct plan_aggregate params = {.keys = exec_test_list(&fixture, n_keys, cols),
+                                    .functions = exec_test_list(&fixture, n_items, items)};
+    const uint32_t n = n_keys + n_items;
+    plan_ref node = exec_test_node(&fixture, PLAN_OP_AGGREGATE, child, &params, sizeof params, n, any_tags());
+    return exec_test_result(&fixture, node, n, any_tags());
+}
+
+/* The sort-based grouping: AggFanout, a Sort that combines equal keys, then group_top. */
+static plan_ref sort_group(plan_ref child, uint32_t n_keys, const plan_ref *keys, uint32_t n_items,
+                           const plan_ref *items)
+{
+    static plan_ref sort_keys[GROUP_KEYS_MAX + PLAN_FANOUT_STATE];
+    for (uint32_t i = 0; i < n_keys + PLAN_FANOUT_STATE; i++) sort_keys[i] = sort_key_of(exec_test_col(&fixture, i));
+    struct plan_aggregate params = {.keys = exec_test_list(&fixture, n_keys, keys),
+                                    .functions = exec_test_list(&fixture, n_items, items)};
+    const uint32_t n_fan = n_keys + PLAN_FANOUT_COLUMNS;
+    plan_ref node = exec_test_node(&fixture, PLAN_OP_AGG_FANOUT, child, &params, sizeof params, n_fan, any_tags());
+    struct plan_sort sort = {.keys = exec_test_list(&fixture, n_keys + PLAN_FANOUT_STATE, sort_keys),
+                             .combine = exec_test_object(&fixture, &params, sizeof params)};
+    node = exec_test_node(&fixture, PLAN_OP_SORT, node, &sort, sizeof sort, n_fan, any_tags());
+    struct plan_node *pinned = nullptr;
+    if (plan_node_pin(&fixture.arena, node, &pinned) != CN_OK) return 0;
+    pinned->flags |= PLAN_NODE_SORT_COMBINE;
+    plan_node_unpin(&fixture.arena, node);
+    return group_top(node, n_keys, n_items, items);
+}
+
+/* The hash grouping: a HashAggregate with the same parameters as sort_group's AggFanout, then group_top. */
+static plan_ref hash_group(plan_ref child, uint32_t n_keys, const plan_ref *keys, uint32_t n_items,
+                           const plan_ref *items)
+{
+    struct plan_aggregate params = {.keys = exec_test_list(&fixture, n_keys, keys),
+                                    .functions = exec_test_list(&fixture, n_items, items)};
+    plan_ref node = exec_test_node(&fixture, PLAN_OP_HASH_AGG, child, &params, sizeof params,
+                                   n_keys + PLAN_FANOUT_COLUMNS, any_tags());
+    return group_top(node, n_keys, n_items, items);
+}
+
+/* A Distinct over the whole row of n columns, sorted or hashed, and its Result. */
+static plan_ref distinct_top(plan_ref child, uint32_t n, bool hashed)
+{
+    struct plan_distinct params = {0};
+    plan_ref node = hashed ? exec_test_node(&fixture, PLAN_OP_HASH_DISTINCT, child, nullptr, 0, n, any_tags())
+                           : exec_test_node(&fixture, PLAN_OP_DISTINCT, child, &params, sizeof params, n, any_tags());
+    return exec_test_result(&fixture, node, n, any_tags());
+}
+
+/* Two columns, one row per integer 0 to BIG_ROWS - 1 from range(): the key mod BIG_KEYS, and that key mod 4, so a
+ * whole row repeats as often as its key does. */
+static plan_ref big_input(void)
+{
+    const plan_ref zero = exec_test_int(&fixture, 0);
+    plan_ref root = exec_test_values(&fixture, 1, 1, &zero, any_tags());
+    const plan_ref list = exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, builtin("range", 2), 0, 2,
+                                         exec_test_int(&fixture, 0), exec_test_int(&fixture, BIG_ROWS - 1));
+    struct plan_unwind unwind = {.list = list, .out_col = 1};
+    root = exec_test_node(&fixture, PLAN_OP_UNWIND, root, &unwind, sizeof unwind, 2, any_tags());
+    const plan_ref key = exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_MOD, 0, 0, 2, exec_test_col(&fixture, 1),
+                                        exec_test_int(&fixture, BIG_KEYS));
+    const plan_ref half =
+        exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_MOD, 0, 0, 2, key, exec_test_int(&fixture, 4));
+    const plan_ref items[] = {key, half};
+    struct plan_project project = {.items = exec_test_list(&fixture, 2, items)};
+    return exec_test_node(&fixture, PLAN_OP_PROJECT, root, &project, sizeof project, 2, any_tags());
+}
+
+/* A row's text up to and including its ';'. */
+static size_t row_len(const char *row)
+{
+    return (size_t)(strchr(row, ';') - row) + 1;
+}
+
+static int row_order(const void *a, const void *b)
+{
+    const char *x = *(const char *const *)a;
+    const char *y = *(const char *const *)b;
+    const size_t nx = row_len(x);
+    const size_t ny = row_len(y);
+    const int c = memcmp(x, y, nx < ny ? nx : ny);
+    if (c != 0) return c;
+    return nx < ny ? -1 : (nx > ny);
+}
+
+/* The rows of text, each a pointer to its first byte; ROWS_MAX + 1 when they do not fit. */
+static size_t rows_split(const char *text, const char **rows)
+{
+    size_t n = 0;
+    for (const char *row = text; *row != 0;) {
+        const char *end = strchr(row, ';');
+        if (end == nullptr || n == ROWS_MAX) return ROWS_MAX + 1;
+        rows[n++] = row;
+        row = end + 1;
+    }
+    return n;
+}
+
+/* Whether two texts hold the same rows, in any order, each as many times as the other. */
+static bool bag_equal(const char *want_text, const char *got_text)
+{
+    static const char *want_rows[ROWS_MAX];
+    static const char *got_rows[ROWS_MAX];
+    const size_t n = rows_split(want_text, want_rows);
+    const size_t m = rows_split(got_text, got_rows);
+    if (n > ROWS_MAX || n != m) return false;
+    qsort(want_rows, n, sizeof want_rows[0], row_order);
+    qsort(got_rows, n, sizeof got_rows[0], row_order);
+    for (size_t i = 0; i < n; i++)
+        if (row_order(&want_rows[i], &got_rows[i]) != 0) return false;
+    return true;
+}
+
+static void equal_body(void *, uint32_t, int *failed)
+{
+    uint32_t batches = 0;
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    const uint32_t count_star = builtin("count", 0);
+    const uint32_t count = builtin("count", 1);
+    const uint32_t sum = builtin("sum", 1);
+    const uint32_t avg = builtin("avg", 1);
+    CN_CHECK(count_star != UINT32_MAX && count != UINT32_MAX && sum != UINT32_MAX && avg != UINT32_MAX);
+    const plan_ref value = exec_test_col(&fixture, 2);
+    const plan_ref items[] = {item(count_star, 0, nullptr), item(count, 1, &value), item(sum, 1, &value),
+                              item(avg, 1, &value)};
+    const plan_ref keys[] = {exec_test_col(&fixture, 0), exec_test_col(&fixture, 1)};
+    const plan_ref sorted = sort_group(small_input(3, true), 2, keys, 4, items);
+    const plan_ref hashed = hash_group(small_input(3, true), 2, keys, 4, items);
+    CN_CHECK(exec_test_rows(&fixture, sorted, GRANT, want, sizeof want, &batches) == CN_OK);
+    CN_CHECK(exec_test_rows(&fixture, hashed, GRANT, got, sizeof got, &batches) == CN_OK);
+    CN_CHECK(bag_equal(want, got));
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+static void spill_body(void *, uint32_t, int *failed)
+{
+    uint32_t batches = 0;
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    const uint32_t count_star = builtin("count", 0);
+    const uint32_t sum = builtin("sum", 1);
+    CN_CHECK(count_star != UINT32_MAX && sum != UINT32_MAX);
+    const plan_ref key = exec_test_col(&fixture, 0);
+    const plan_ref items[] = {item(count_star, 0, nullptr), item(sum, 1, &key)};
+    const plan_ref keys[] = {key};
+    const plan_ref sorted = sort_group(big_input(), 1, keys, 2, items);
+    CN_CHECK(exec_test_rows(&fixture, sorted, GRANT, want, sizeof want, &batches) == CN_OK);
+    exec_hg_test_fixed = true;
+    const cn_status fixed =
+        exec_test_rows(&fixture, hash_group(big_input(), 1, keys, 2, items), GRANT, got, sizeof got, &batches);
+    exec_hg_test_fixed = false;
+    CN_CHECK(fixed == CN_OK && bag_equal(want, got));
+    CN_CHECK(exec_test_rows(&fixture, hash_group(big_input(), 1, keys, 2, items), GRANT, again, sizeof again,
+                            &batches) == CN_OK);
+    CN_CHECK(bag_equal(want, again) && strcmp(got, again) == 0);
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+static void distinct_body(void *, uint32_t, int *failed)
+{
+    uint32_t batches = 0;
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    CN_CHECK(exec_test_rows(&fixture, distinct_top(small_input(3, false), 3, false), GRANT, want, sizeof want,
+                            &batches) == CN_OK);
+    CN_CHECK(exec_test_rows(&fixture, distinct_top(small_input(3, false), 3, true), GRANT, got, sizeof got, &batches) ==
+             CN_OK);
+    CN_CHECK(bag_equal(want, got));
+    CN_CHECK(exec_test_rows(&fixture, distinct_top(big_input(), 2, false), GRANT, want, sizeof want, &batches) ==
+             CN_OK);
+    exec_hg_test_fixed = true;
+    const cn_status fixed =
+        exec_test_rows(&fixture, distinct_top(big_input(), 2, true), GRANT, got, sizeof got, &batches);
+    exec_hg_test_fixed = false;
+    CN_CHECK(fixed == CN_OK && bag_equal(want, got));
+    CN_CHECK(exec_test_rows(&fixture, distinct_top(big_input(), 2, true), GRANT, again, sizeof again, &batches) ==
+             CN_OK);
+    CN_CHECK(bag_equal(want, again) && strcmp(got, again) == 0);
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+static void limits_body(void *, uint32_t, int *failed)
+{
+    uint32_t batches = 0;
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    plan_ref keys[GROUP_KEYS_MAX];
+    for (uint32_t i = 0; i < GROUP_KEYS_MAX; i++) keys[i] = exec_test_col(&fixture, 0);
+    const plan_ref count_star = item(builtin("count", 0), 0, nullptr);
+    const plan_ref zero = exec_test_int(&fixture, 0);
+    const plan_ref input = exec_test_values(&fixture, 1, 1, &zero, any_tags());
+    const plan_ref root = hash_group(input, GROUP_KEYS_MAX, keys, 1, &count_star);
+    CN_CHECK(exec_test_rows(&fixture, root, GRANT, got, sizeof got, &batches) == CN_ERR_INTERNAL);
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_exec_hagg_equal)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, equal_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
+CN_TEST(u_exec_hagg_spill)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, spill_body);
+    exec_test_stop(&fixture);
+    exec_hg_test_fixed = false;
+    CN_CHECK(ok);
+}
+
+CN_TEST(u_exec_hdistinct_equal)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, distinct_body);
+    exec_test_stop(&fixture);
+    exec_hg_test_fixed = false;
+    CN_CHECK(ok);
+}
+
+CN_TEST(u_exec_hagg_limits)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, limits_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}

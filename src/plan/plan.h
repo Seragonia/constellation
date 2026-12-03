@@ -63,6 +63,8 @@ enum plan_op : uint16_t {
     PLAN_OP_ANALYZE,
     PLAN_OP_ALGORITHM,
     PLAN_OP_AGG_FANOUT,
+    PLAN_OP_HASH_AGG,      /* an AggFanout and its combining Sort in one: a row per group, by hashing */
+    PLAN_OP_HASH_DISTINCT, /* a Distinct on the whole row, by hashing */
     /* Physical only, registered by io. */
     PLAN_OP_FILE_READ,
     PLAN_OP_FILE_WRITE,
@@ -337,7 +339,8 @@ struct plan_sort_key {
 #define PLAN_COL_NONE UINT32_MAX
 enum plan_element : uint8_t { PLAN_ELEMENT_NODE = 1, PLAN_ELEMENT_RELATIONSHIP, PLAN_ELEMENT_QUAD };
 enum plan_direction : uint8_t { PLAN_DIR_OUT = 1, PLAN_DIR_IN, PLAN_DIR_BOTH };
-enum : uint8_t { PLAN_PARAM_TO_BOUND = 1, PLAN_PARAM_OPTIONAL = 2 };
+/* FAR_CACHE: the statement writes nothing, so the far label may be answered from a bitmap built once. */
+enum : uint8_t { PLAN_PARAM_TO_BOUND = 1, PLAN_PARAM_OPTIONAL = 2, PLAN_PARAM_FAR_CACHE = 4 };
 
 /* A quad pattern or template: subject, predicate, object and graph expressions. */
 struct plan_quad {
@@ -403,7 +406,10 @@ struct plan_procedure_call {
 };
 
 /* Expand: from from_col along relationships of types (a type expression, 0 for any) to to_col, which is an input
- * column when PLAN_PARAM_TO_BOUND is set; the relationship goes to rel_col. */
+ * column when PLAN_PARAM_TO_BOUND is set; the relationship goes to rel_col. where, 0 for none, is a predicate over the
+ * output row that a relationship must pass to count as a match (the optimizer's form of an OPTIONAL MATCH's WHERE).
+ * A far_label under PLAN_PARAM_FAR_CACHE may be answered from a bitmap of the label's nodes, since a statement that
+ * writes nothing sees the same labels throughout. */
 struct plan_expand {
     uint32_t from_col;
     uint32_t to_col;
@@ -413,6 +419,9 @@ struct plan_expand {
     uint8_t pad[2];
     uint64_t graph;
     plan_ref types;
+    plan_ref where;
+    /* 0, or a PLAN_EXPR_LABEL the far node must have (the optimizer's form of a label Filter above). */
+    plan_ref far_label;
 };
 
 /* MultiwayExpand: ranges is a list of plan_expand whose to_col is this node's; an ExpandInto with TO_BOUND above binds

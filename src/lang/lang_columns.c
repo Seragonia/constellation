@@ -387,6 +387,8 @@ static cn_status node_cols(struct cols *row, const struct plan_node *node, plan_
     case PLAN_OP_MULTIWAY_EXPAND:
     case PLAN_OP_SPOOL:
     case PLAN_OP_AGG_FANOUT:
+    case PLAN_OP_HASH_AGG:
+    case PLAN_OP_HASH_DISTINCT:
     case PLAN_OP_FILE_READ:
     case PLAN_OP_FILE_WRITE:
     case PLAN_OP_PARQUET_TRANSPOSE:

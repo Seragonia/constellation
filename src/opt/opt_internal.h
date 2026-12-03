@@ -259,7 +259,11 @@ cn_status opt_catalog_step(struct opt_state *state, uint32_t *budget, bool *done
  * take as its key; with each set, also id(column) IN list, *each telling which. */
 cn_status opt_id_eq(struct opt_state *state, plan_ref ref, uint64_t *col, plan_ref *value, bool *each, bool *match);
 cn_status opt_copy_one(struct opt_state *state, uint64_t index);
-enum : uint8_t { OPT_RULE_PUSHDOWN, OPT_RULE_LIMIT, OPT_RULE_SEEK, OPT_RULES };
+/* What one HashAggregate or HashDistinct record holds: exec's HGROUP_KEYS_MAX and HGROUP_ITEM_ARGS_MAX. */
+enum : uint32_t { OPT_HASH_KEYS_MAX = 16, OPT_HASH_ARGS_MAX = 8 };
+/* Finishing pass (opt_rewrite.c): a label Filter on an Expand's far node moves into the Expand. */
+cn_status opt_far_label(struct opt_state *state, plan_ref ref, const struct plan_node *node);
+enum : uint8_t { OPT_RULE_PUSHDOWN, OPT_RULE_LIMIT, OPT_RULE_SEEK, OPT_RULE_OPTIONAL, OPT_RULES };
 cn_status opt_rewrite_one(struct opt_state *state, uint8_t rule, uint64_t index);
 
 /* Ordering (opt_order.c): whether entry index roots a segment worth ordering, then the ordering in turns. */

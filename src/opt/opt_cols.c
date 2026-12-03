@@ -91,10 +91,10 @@ static const struct oc_record oc_records[OCR_KINDS] = {
                   2,
                   {OC_F(OC_IN_EXPRS, plan_seek, keys, 0), OC_F(OC_OUT, plan_seek, out_col, 0)}},
     [OCR_EXPAND] = {sizeof(struct plan_expand),
-                    3,
+                    4,
                     {OC_F(OC_IN, plan_expand, from_col, 0),
                      OC_F(OC_TO, plan_expand, to_col, (uint8_t)offsetof(struct plan_expand, flags)),
-                     OC_F(OC_OUT, plan_expand, rel_col, 0)}},
+                     OC_F(OC_OUT, plan_expand, rel_col, 0), OC_F(OC_OUT_EXPR, plan_expand, where, 0)}},
     [OCR_MULTIWAY] = {sizeof(struct plan_multiway_expand),
                       2,
                       {OC_F(OC_OUT, plan_multiway_expand, to_col, 0),
@@ -150,9 +150,11 @@ static bool oc_kind(uint16_t oper, uint8_t *kind)
     case PLAN_OP_UNWIND: *kind = OCR_UNWIND; return true;
     case PLAN_OP_SORT:
     case PLAN_OP_TOP_K: *kind = OCR_SORT; return true;
-    case PLAN_OP_DISTINCT: *kind = OCR_DISTINCT; return true;
+    case PLAN_OP_DISTINCT:
+    case PLAN_OP_HASH_DISTINCT: *kind = OCR_DISTINCT; return true;
     case PLAN_OP_AGGREGATE:
-    case PLAN_OP_AGG_FANOUT: *kind = OCR_AGGREGATE; return true;
+    case PLAN_OP_AGG_FANOUT:
+    case PLAN_OP_HASH_AGG: *kind = OCR_AGGREGATE; return true;
     case PLAN_OP_SCAN: *kind = OCR_SCAN; return true;
     case PLAN_OP_SEEK: *kind = OCR_SEEK; return true;
     case PLAN_OP_EXPAND:
@@ -579,6 +581,7 @@ static cn_status oc_takes(struct opt_state *state, const struct plan_node *node,
     }
     case PLAN_OP_AGGREGATE:
     case PLAN_OP_AGG_FANOUT:
+    case PLAN_OP_HASH_AGG:
     case PLAN_OP_RESULT: *stop = true; return CN_OK;
     case PLAN_OP_SORT:
     case PLAN_OP_TOP_K: *takes = !(node->flags & PLAN_NODE_SORT_COMBINE); return CN_OK;
@@ -804,6 +807,7 @@ static cn_status oc_prop_reader(struct opt_state *state, const struct plan_node 
     }
     case PLAN_OP_AGGREGATE:
     case PLAN_OP_AGG_FANOUT:
+    case PLAN_OP_HASH_AGG:
     case PLAN_OP_RESULT: *stop = true; return CN_OK;
     default: *through = false; return CN_OK;
     }

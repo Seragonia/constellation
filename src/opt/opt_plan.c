@@ -241,6 +241,93 @@ static cn_status opt_early_stop(struct opt_state *state, const struct plan_node 
     return CN_OK;
 }
 
+/* Whether the entry lies in the inner side of an Apply, whose rows must come in outer-row order. */
+static cn_status opt_in_apply(struct opt_state *state, uint64_t index, bool *inside)
+{
+    *inside = false;
+    for (;;) {
+        plan_ref ref = 0;
+        struct opt_rec rec, parent;
+        struct plan_node node;
+        CN_TRY(opt_rec_get(state, index, &ref, &rec));
+        if (rec.parent == UINT64_MAX) return CN_OK;
+        CN_TRY(opt_rec_get(state, rec.parent, &ref, &parent));
+        CN_TRY(opt_node_read(state->arena, parent.node, &node));
+        if (node.op == PLAN_OP_APPLY && index != parent.first_child) {
+            *inside = true;
+            return CN_OK;
+        }
+        index = rec.parent;
+    }
+}
+
+/* Whether every item of the aggregate keeps a fixed state (exec_agg_fixed) and takes few arguments, and its keys are
+ * few: what a HashAggregate holds in one record. */
+static cn_status opt_hash_items(struct opt_state *state, plan_ref agg, bool *fits)
+{
+    struct plan_aggregate params;
+    uint64_t n_keys = 0, n_items = 0;
+    uint32_t fixed_len = 0;
+    CN_TRY(opt_read(state->arena, agg, &params, sizeof params));
+    CN_TRY(plan_list_count(state->arena, params.keys, &n_keys));
+    CN_TRY(plan_list_count(state->arena, params.functions, &n_items));
+    *fits = n_keys >= 1 && n_keys <= OPT_HASH_KEYS_MAX;
+    for (uint64_t at = 0; at < n_items && *fits; at++) {
+        plan_ref ref = 0;
+        struct plan_agg_item item;
+        uint64_t n_args = 0;
+        CN_TRY(plan_list_get(state->arena, params.functions, at, &ref));
+        CN_TRY(opt_read(state->arena, ref, &item, sizeof item));
+        CN_TRY(plan_list_count(state->arena, item.args, &n_args));
+        const struct func_entry *entry = exec_func_get(state->funcs, item.func);
+        *fits = entry != nullptr && entry->impl != nullptr &&
+                (entry->kind == FUNC_AGGREGATE || entry->kind == FUNC_AGGREGATE_COLLECTING) && item.distinct == 0 &&
+                item.order_by == 0 && n_args <= OPT_HASH_ARGS_MAX && exec_agg_fixed(entry->impl, &fixed_len);
+    }
+    return CN_OK;
+}
+
+/* Grouping by hashing where the group order is free: an Aggregate over a combining Sort over an AggFanout whose
+ * items all keep fixed states becomes the Aggregate over one HashAggregate, and a Distinct on its whole row a
+ * HashDistinct. Inside an Apply the sort-based operators stay: they lead with the outer-row id and keep its order. */
+static cn_status opt_hash_group(struct opt_state *state, uint64_t index, const struct plan_node *node, plan_ref ref)
+{
+    bool inside = false, fits = false;
+    plan_ref sort_ref = 0, fanout_ref = 0;
+    struct plan_node sort, fanout, *pinned = nullptr;
+    uint64_t width = 0;
+    if (state->funcs == nullptr || node->child_count != 1) return CN_OK;
+    if (node->op != PLAN_OP_DISTINCT && node->op != PLAN_OP_AGGREGATE) return CN_OK;
+    CN_TRY(opt_in_apply(state, index, &inside));
+    if (inside) return CN_OK;
+    if (node->op == PLAN_OP_DISTINCT) {
+        struct plan_distinct params = {0};
+        if (node->params != 0) CN_TRY(opt_read(state->arena, node->params, &params, sizeof params));
+        CN_TRY(plan_list_count(state->arena, node->columns, &width));
+        if (params.keys != 0 || width == 0 || width > OPT_HASH_KEYS_MAX) return CN_OK;
+        CN_TRY(plan_node_pin(state->arena, ref, &pinned));
+        pinned->op = PLAN_OP_HASH_DISTINCT;
+        plan_node_unpin(state->arena, ref);
+        return CN_OK;
+    }
+    CN_TRY(plan_list_get(state->arena, node->children, 0, &sort_ref));
+    CN_TRY(opt_node_read(state->arena, sort_ref, &sort));
+    if (sort.op != PLAN_OP_SORT || !(sort.flags & PLAN_NODE_SORT_COMBINE) || sort.child_count != 1) return CN_OK;
+    CN_TRY(plan_list_get(state->arena, sort.children, 0, &fanout_ref));
+    CN_TRY(opt_node_read(state->arena, fanout_ref, &fanout));
+    if (fanout.op != PLAN_OP_AGG_FANOUT || fanout.child_count != 1) return CN_OK;
+    CN_TRY(opt_hash_items(state, fanout.params, &fits));
+    if (!fits) return CN_OK;
+    // The AggFanout's own node becomes the operator, so the column remaps that reach it from its input still do.
+    CN_TRY(plan_node_pin(state->arena, fanout_ref, &pinned));
+    pinned->op = PLAN_OP_HASH_AGG;
+    plan_node_unpin(state->arena, fanout_ref);
+    CN_TRY(plan_node_pin(state->arena, ref, &pinned));
+    pinned->children = sort.children;
+    plan_node_unpin(state->arena, ref);
+    return CN_OK;
+}
+
 /* After the second Eager pass: records for the Eagers it inserted, and the early-stop hints. */
 static cn_status opt_finish_one(struct opt_state *state, uint64_t index)
 {
@@ -265,6 +352,8 @@ static cn_status opt_finish_one(struct opt_state *state, uint64_t index)
     if (node.op == PLAN_OP_LIMIT && node.child_count == 1) CN_TRY(opt_early_stop(state, &node));
     if (node.op == PLAN_OP_JOIN) CN_TRY(opt_join_sorts(state, index));
     if (state->flags & OPT_REWRITES_OFF) return CN_OK;
+    CN_TRY(opt_hash_group(state, index, &node, rec.node));
+    CN_TRY(opt_far_label(state, rec.node, &node));
     if (node.op == PLAN_OP_APPLY) CN_TRY(opt_outer_row_tag(state, rec.node));
     if (node.op == PLAN_OP_PROJECT) CN_TRY(opt_cols_order(state, index));
     if (node.op == PLAN_OP_SCAN) CN_TRY(opt_scan_props(state, index));
@@ -282,7 +371,6 @@ static cn_status opt_place(struct opt_state *state)
     // A physical read set the logical node did not declare (a Seek's index) gets its barrier here.
     return plan_place_eager(state->arena, state->root);
 }
-
 
 static cn_status opt_turn(struct opt_state *state)
 {

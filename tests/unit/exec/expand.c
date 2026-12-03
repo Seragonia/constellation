@@ -102,23 +102,100 @@ static void optional_and_into(int *failed)
                       "n1,n3,r501;n1,n3,r502;n1,n3,r503;n3,n1,r501;n3,n1,r502;n3,n1,r503;n1,n1,r504;"));
 }
 
-/* 300 starts of six matches each overflow several output batches: each resumes at its kept key. */
-static void resume(int *failed)
+/* 300 starts overflow several output batches: each resumes at its kept key, so every start gives the same text one. */
+static void resume(int *failed, struct plan_expand params, const char *one)
 {
     enum : uint32_t { STARTS = 300 };
     uint64_t starts[STARTS] = {0};
     for (uint32_t i = 0; i < STARTS; i++) starts[i] = 1;
-    struct plan_expand out_any = {.from_col = 0, .to_col = 2, .rel_col = 1, .direction = PLAN_DIR_OUT};
     static char text[STARTS * 6 * 16];
     uint32_t batches = 0;
-    CN_CHECK(exec_test_rows(&fixture, expand_plan(STARTS, 1, starts, out_any, PLAN_OP_EXPAND), 40, text, sizeof text,
+    CN_CHECK(exec_test_rows(&fixture, expand_plan(STARTS, 1, starts, params, PLAN_OP_EXPAND), 40, text, sizeof text,
                             &batches) == CN_OK);
     CN_CHECK(batches > 1 && store_dbl.open_iters == 0);
-    const char *one = "n1,r504,n1;n1,r500,n2;n1,r501,n3;n1,r502,n3;n1,r505,n4;n1,r503,n3;";
     size_t len = strlen(one);
     bool same = strlen(text) == len * STARTS;
     for (uint32_t i = 0; i < STARTS && same; i++) same = memcmp(text + i * len, one, len) == 0;
     CN_CHECK(same);
+}
+
+/* The where predicate sees the output row: column 2 is the neighbour. */
+static void optional_where(int *failed)
+{
+    const uint64_t starts[] = {1, 5, 0};
+    plan_ref to_n3 =
+        exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_EQ, 0, 0, 2, exec_test_col(&fixture, 2), node_const(3));
+    plan_ref to_n5 =
+        exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_EQ, 0, 0, 2, exec_test_col(&fixture, 2), node_const(5));
+    struct plan_expand optional = {.from_col = 0,
+                                   .to_col = 2,
+                                   .rel_col = 1,
+                                   .direction = PLAN_DIR_OUT,
+                                   .flags = PLAN_PARAM_OPTIONAL,
+                                   .where = to_n3};
+    CN_CHECK(rows_are(expand_plan(3, 1, starts, optional, PLAN_OP_EXPAND),
+                      "n1,r501,n3;n1,r502,n3;n1,r503,n3;n5,-,-;-,-,-;"));
+    const uint64_t one[] = {1};
+    optional.where = to_n5;
+    CN_CHECK(rows_are(expand_plan(1, 1, one, optional, PLAN_OP_EXPAND), "n1,-,-;"));
+    struct plan_expand strict = {.from_col = 0, .to_col = 2, .rel_col = 1, .direction = PLAN_DIR_OUT, .where = to_n5};
+    CN_CHECK(rows_are(expand_plan(1, 1, one, strict, PLAN_OP_EXPAND), ""));
+    strict.where = to_n3;
+    const uint64_t two[] = {1, 5};
+    CN_CHECK(rows_are(expand_plan(2, 1, two, strict, PLAN_OP_EXPAND), "n1,r501,n3;n1,r502,n3;n1,r503,n3;"));
+    optional.where = to_n3;
+    resume(failed, optional, "n1,r501,n3;n1,r502,n3;n1,r503,n3;");
+}
+
+/* 6,000 neighbours of node 1 over T1, the even ones labelled 77: the far label is one point read per neighbour until
+ * the bitmap is built after 4,096 of them, so both modes must give the same rows. Label sets are shared through
+ * store_node_set_labels, since the double holds only 64 sets. */
+enum : uint32_t { FAR_NEIGHBOURS = 6000, FAR_TEXT = FAR_NEIGHBOURS / 2 * 24 };
+
+static void far_graph(int *failed)
+{
+    const uint64_t label = 77;
+    sd_reset();
+    sd_node_add(GRAPH, 1);
+    for (uint64_t id = 10; id < 10 + FAR_NEIGHBOURS; id++) sd_node_add(GRAPH, id);
+    for (uint64_t id = 10; id < 10 + FAR_NEIGHBOURS; id++) sd_rel_add(GRAPH, 1, T1, id);
+    sd_node_labels(GRAPH, 10, &label, 1);
+    for (uint64_t id = 12; id < 10 + FAR_NEIGHBOURS; id += 2)
+        CN_CHECK(store_node_set_labels((struct txn *)(void *)&fake_txn, nullptr, nullptr, GRAPH, id, 1) == CN_OK);
+}
+
+static void far_label(int *failed)
+{
+    static char want[FAR_TEXT];
+    static char got[FAR_TEXT];
+    const uint64_t one[] = {1};
+    uint32_t batches = 0;
+    size_t len = 0;
+    far_graph(failed);
+    for (uint64_t id = 10; id < 10 + FAR_NEIGHBOURS; id += 2)
+        len += (size_t)snprintf(want + len, sizeof want - len, "n1,r%llu,n%llu;", (unsigned long long)(500 + id - 10),
+                                (unsigned long long)id);
+    struct plan_expand params = {.from_col = 0,
+                                 .to_col = 2,
+                                 .rel_col = 1,
+                                 .direction = PLAN_DIR_OUT,
+                                 .types = type_label(T1),
+                                 .far_label = type_label(77)};
+    CN_CHECK(exec_test_rows(&fixture, expand_plan(1, 1, one, params, PLAN_OP_EXPAND), 40, got, sizeof got, &batches) ==
+             CN_OK);
+    CN_CHECK(strcmp(got, want) == 0 && store_dbl.open_iters == 0);
+    params.flags = PLAN_PARAM_FAR_CACHE;
+    CN_CHECK(exec_test_rows(&fixture, expand_plan(1, 1, one, params, PLAN_OP_EXPAND), 40, got, sizeof got, &batches) ==
+             CN_OK);
+    CN_CHECK(strcmp(got, want) == 0 && store_dbl.open_iters == 0);
+    params.far_label = type_label(78);
+    CN_CHECK(exec_test_rows(&fixture, expand_plan(1, 1, one, params, PLAN_OP_EXPAND), 40, got, sizeof got, &batches) ==
+             CN_OK);
+    CN_CHECK(got[0] == 0 && store_dbl.open_iters == 0);
+    params.flags = 0;
+    CN_CHECK(exec_test_rows(&fixture, expand_plan(1, 1, one, params, PLAN_OP_EXPAND), 40, got, sizeof got, &batches) ==
+             CN_OK);
+    CN_CHECK(got[0] == 0 && store_dbl.open_iters == 0);
 }
 
 /* Neighbours x with a -T1-> x and x -T1-> b: for a = b = 1, x is 1 and 4. */
@@ -150,7 +227,11 @@ static void expand_body(void *, uint32_t, int *failed)
     fixture.ctx.txn = (struct txn *)(void *)&fake_txn;
     typed_and_untyped(failed);
     optional_and_into(failed);
-    resume(failed);
+    optional_where(failed);
+    far_label(failed);
+    graph();
+    struct plan_expand out_any = {.from_col = 0, .to_col = 2, .rel_col = 1, .direction = PLAN_DIR_OUT};
+    resume(failed, out_any, "n1,r504,n1;n1,r500,n2;n1,r501,n3;n1,r502,n3;n1,r505,n4;n1,r503,n3;");
     multiway(failed);
     CN_CHECK(exec_test_close(&fixture));
 }

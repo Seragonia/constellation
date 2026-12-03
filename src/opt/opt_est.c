@@ -265,6 +265,11 @@ cn_status opt_expand_est(struct opt_state *state, const struct plan_expand *para
         out->card = opt_card3(opt_mul(input.est, opt_min(mean, 1)), 0, opt_mul(input.upper, max_degree));
     else
         out->card = opt_card3(opt_mul(input.est, mean), 0, opt_mul(input.upper, max_degree));
+    if (params->where != 0) {
+        double share = 1;
+        CN_TRY(opt_selectivity(state, params->where, (double)state->nodes_all, PLAN_ELEMENT_NODE, &out->stats, &share));
+        out->card.est = opt_mul(out->card.est, share);
+    }
     if (params->flags & PLAN_PARAM_OPTIONAL)
         out->card = opt_card3(opt_max(out->card.est, input.est), input.lower, opt_max(out->card.upper, input.upper));
     return CN_OK;

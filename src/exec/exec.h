@@ -430,6 +430,9 @@ void exec_funcs_close(struct exec_funcs *funcs);
 /* The registry id the binder stores (plan_expr CALL arg, plan_agg_item func), and back; nullptr past the last. */
 uint32_t exec_func_id(const struct exec_funcs *funcs, const struct func_entry *entry);
 const struct func_entry *exec_func_get(const struct exec_funcs *funcs, uint32_t id);
+/* Whether an aggregate item without DISTINCT and ORDER BY keeps a fixed state in a fanout row that already holds
+ * *fixed_len bytes of states: it merges and still fits. Adds its state to *fixed_len when it does. */
+bool exec_agg_fixed(const struct exec_agg_vtab *vtab, uint32_t *fixed_len);
 /* api, for cn_register_*: CN_ERR_ARGUMENT for a name already registered. */
 cn_status exec_func_register(struct exec_funcs *funcs, const struct func_entry *entry);
 

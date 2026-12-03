@@ -54,6 +54,8 @@ static const char *const plan_op_names[PLAN_OP_COUNT] = {
     [PLAN_OP_ANALYZE] = "Analyze",
     [PLAN_OP_ALGORITHM] = "Algorithm",
     [PLAN_OP_AGG_FANOUT] = "AggFanout",
+    [PLAN_OP_HASH_AGG] = "HashAggregate",
+    [PLAN_OP_HASH_DISTINCT] = "HashDistinct",
     [PLAN_OP_FILE_READ] = "FileRead",
     [PLAN_OP_FILE_WRITE] = "FileWrite",
     [PLAN_OP_PARQUET_TRANSPOSE] = "ParquetTranspose",
@@ -107,7 +109,8 @@ static void plan_arity(uint16_t oper, uint32_t *min, uint32_t *max)
 
 static bool plan_is_barrier(uint16_t oper)
 {
-    return oper == PLAN_OP_EAGER || oper == PLAN_OP_SORT || oper == PLAN_OP_AGGREGATE || oper == PLAN_OP_TOP_K;
+    return oper == PLAN_OP_EAGER || oper == PLAN_OP_SORT || oper == PLAN_OP_AGGREGATE || oper == PLAN_OP_TOP_K ||
+           oper == PLAN_OP_HASH_AGG || oper == PLAN_OP_HASH_DISTINCT;
 }
 
 cn_status plan_node_pin(struct plan_arena *arena, plan_ref ref, struct plan_node **out)

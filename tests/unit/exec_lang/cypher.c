@@ -68,11 +68,8 @@ static cn_status query(const char *text, char *out, size_t cap)
     CN_TRY(status);
     static const struct opt_costs costs = {100, 3221.225472, 2147.483648, 0.05, 0.2};
     struct opt opt = {0};
-    struct opt_env env = {.txn = fixture.ctx.txn,
-                          .run = &fixture.ctx.run,
-                          .graph = GRAPH,
-                          .costs = &costs,
-                          .funcs = fixture.ctx.funcs};
+    struct opt_env env = {
+        .txn = fixture.ctx.txn, .run = &fixture.ctx.run, .graph = GRAPH, .costs = &costs, .funcs = fixture.ctx.funcs};
     status = opt_open(&opt, &fixture.arena, logical, &env);
     for (done = false; status == CN_OK && !done;) {
         status = opt_step(&opt, &done);
@@ -357,6 +354,11 @@ CN_TEST(u_exec_lang_with)
         S("OPTIONAL MATCH (n:Zzz) RETURN n", "-;"),
         S("MATCH (n:P) OPTIONAL MATCH (n)-[r:L]->(m) RETURN n.name, r IS NULL, count(m)", "Ann,f,1;Bob,t,0;Cid,t,0;"),
         S("MATCH (n:P) OPTIONAL MATCH (n)-[:K]->(m) WHERE m.age > 30 RETURN n.name, m.name", "Ann,-;Bob,Cid;Cid,-;"),
+        S("MATCH (n:P) OPTIONAL MATCH (n)-[:K]->(m:Q) WHERE m.age > 30 RETURN n.name, m.name", "Ann,-;Bob,Cid;Cid,-;"),
+        S("MATCH (n:P)-[:K]->(m:Q) RETURN n.name, m.name", "Bob,Cid;"),
+        S("MATCH (n)-[:K]->(m:P) RETURN n.name, m.name", "Ann,Bob;Bob,Cid;"),
+        S("MATCH (n:P), (m:Q) OPTIONAL MATCH (n)-[r:K]->(m) RETURN n.name, m.name, r IS NULL",
+          "Ann,Cid,t;Ann,Dan,t;Bob,Cid,f;Bob,Dan,t;Cid,Cid,t;Cid,Dan,t;"),
         S("MATCH (n:Q) OPTIONAL MATCH (n)<-[:K]-(m)<-[:K]-(o) RETURN n.name, m.name, o.name", "Cid,Bob,Ann;Dan,-,-;"),
         S("MATCH (n:P) WHERE n.age > $min RETURN n.name", "Ann;Cid;"),
         S("MATCH (n:P) WHERE n.age > $min AND n.name <> $who RETURN n.name", "Cid;"),

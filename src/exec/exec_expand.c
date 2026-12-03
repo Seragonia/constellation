@@ -1,4 +1,5 @@
 #include "exec_internal.h"
+#include "pc.h"
 #include <stdlib.h>
 
 /* Adjacency keys: (src, type, dst, rel_id) in KS_OUT and (dst, type, src, rel_id) in KS_IN. */
@@ -7,7 +8,8 @@ enum : uint32_t {
     KEY_BYTES = EXEC_KEY_HEAD + 32,
     TYPES_MAX = 256,
     LABEL_PROG_MAX = 1024,
-    RANGES_MAX = 4
+    RANGES_MAX = 4,
+    FAR_CACHE_AFTER = 4096 /* far label tests before the bitmap of the label's nodes is built */
 };
 
 static void be64_put(uint8_t *out, uint64_t value)
@@ -155,19 +157,25 @@ struct expand_area {
     struct exec_label_insn prog[LABEL_PROG_MAX];
     bool stack[LABEL_PROG_MAX];
     uint8_t resume[KEY_BYTES + 1];
+    struct store_iter far_iter;
+    struct pc_array far_bits; /* the far label's nodes, one bit each, once built */
 };
 static_assert(sizeof(struct expand_area) <= MEM_SLAB_BYTES);
 
 struct expand_state {
     mem_slab slab;
+    struct exec_expr where; /* a relationship is a match only when it holds on the output row */
     uint64_t graph;
+    uint64_t far_label; /* the label the far node must have, PLAN_ID_ANY when no node has it */
     uint32_t from_col, to_col, rel_col;
     uint32_t n_types; /* typed ranges; 0 with typed false is one untyped range */
     uint32_t n_prog;  /* the type test on an untyped range, 0 for none */
     uint32_t pos;
     uint32_t range; /* direction × type index of the row's next range */
+    uint32_t far_tests;
     uint8_t direction;
-    uint8_t to_bound, optional, typed, matched, resume_len, iter_open;
+    uint8_t to_bound, optional, typed, matched, resume_len, iter_open, has_where;
+    uint8_t has_far, far_none, far_cache, far_built;
     uint16_t iter_tag;
 };
 static_assert(sizeof(struct expand_state) <= sizeof(((exec_op *)nullptr)->priv));
@@ -215,6 +223,22 @@ static cn_status types_open(struct exec_ctx *ctx, struct expand_state *state, pl
     return CN_OK;
 }
 
+/* The far label, a LABEL expression; a name or id the dictionary lacks leaves PLAN_ID_ANY, which no node has. */
+static cn_status far_open(struct exec_ctx *ctx, struct expand_state *state, plan_ref ref, uint8_t flags)
+{
+    struct plan_expr label;
+    bool found = false;
+    CN_TRY(exec_object_get(ctx, ref, &label, sizeof label));
+    if (label.kind != PLAN_EXPR_LABEL) return CN_ERR_INTERNAL;
+    uint64_t id = label.arg;
+    if (id == PLAN_ID_ANY && label.aux != 0) CN_TRY(exec_name_find(ctx, label.aux, FMT_NAME_LABEL, &found, &id));
+    state->far_label = found ? id : label.arg;
+    state->far_none = state->far_label == PLAN_ID_ANY;
+    state->has_far = 1;
+    state->far_cache = (flags & PLAN_PARAM_FAR_CACHE) != 0;
+    return CN_OK;
+}
+
 static cn_status expand_open(exec_op *oper, struct exec_ctx *ctx)
 {
     struct expand_state *state = expand_of(oper);
@@ -233,6 +257,11 @@ static cn_status expand_open(exec_op *oper, struct exec_ctx *ctx)
                               .to_bound = (params.flags & PLAN_PARAM_TO_BOUND) != 0 || node.op == PLAN_OP_EXPAND_INTO,
                               .optional = (params.flags & PLAN_PARAM_OPTIONAL) != 0};
     CN_TRY(exec_op_slab(oper, &state->slab));
+    if (params.where != 0) {
+        CN_TRY(exec_expr_open(&state->where, ctx, params.where));
+        state->has_where = 1;
+    }
+    if (params.far_label != 0) CN_TRY(far_open(ctx, state, params.far_label, params.flags));
     return types_open(ctx, state, params.types);
 }
 
@@ -286,9 +315,10 @@ static cn_status range_open(struct exec_ctx *ctx, struct expand_state *state, ui
     return CN_OK;
 }
 
-/* Emits the row with the relationship and the neighbour; CN_PENDING when out was emitted first. */
-static cn_status emit_match(exec_op *oper, const struct expand_state *state, const struct exec_batch *batch,
-                            uint32_t row, const val_ref *rel, const val_ref *neighbour)
+/* Emits the row with the relationship and the neighbour, or for a row without a match (rel nullptr) with neither;
+ * CN_PENDING when out was emitted first. A relationship that fails the condition leaves no row and no match. */
+static cn_status emit_match(exec_op *oper, struct expand_state *state, const struct exec_batch *batch, uint32_t row,
+                            const val_ref *rel, const val_ref *neighbour)
 {
     struct exec_ctx *ctx = exec_op_ctx(oper);
     struct exec_batch *out = exec_out(oper);
@@ -299,7 +329,74 @@ static cn_status emit_match(exec_op *oper, const struct expand_state *state, con
     if (status == CN_OK && neighbour != nullptr && !state->to_bound && state->to_col != PLAN_COL_NONE)
         status = exec_batch_cell_set(ctx, out, state->to_col, neighbour);
     if (status != CN_OK) return exec_row_fail(oper, out, status);
-    return exec_row_end_or_emit(oper, out);
+    if (state->has_where && rel != nullptr && !exec_batch_row_overflow(out)) {
+        int8_t tri = 0;
+        status = exec_expr_test(&state->where, out, out->rows, &tri);
+        if (status != CN_OK || tri != 1) return exec_row_fail(oper, out, status);
+    }
+    CN_TRY(exec_row_end_or_emit(oper, out));
+    if (rel != nullptr) state->matched = 1;
+    return CN_OK;
+}
+
+static cn_status far_bits_add(struct expand_area *area, const struct store_rows *rows)
+{
+    for (uint32_t i = 0; i < rows->n; i++) {
+        cn_slice key = rows->row[i].key;
+        if (key.len != EXEC_KEY_HEAD + 16) return CN_ERR_CORRUPT_PAGE;
+        CN_TRY(pc_bitmap_set(&area->far_bits, exec_key_col(key.ptr, 1)));
+    }
+    return CN_OK;
+}
+
+/* One ordered scan of the far label's KS_LABEL entries (label, node), each node a bit. */
+static cn_status far_build(struct exec_ctx *ctx, struct expand_state *state)
+{
+    struct expand_area *area = area_of(state);
+    uint8_t low[KEY_BYTES];
+    uint8_t high[KEY_BYTES];
+    uint32_t len = exec_key_make(low, FMT_KS_LABEL, state->graph, &state->far_label, 1);
+    uint32_t high_len = exec_key_after_prefix(low, len, high);
+    CN_TRY(pc_array_open(&area->far_bits, &ctx->run, 8, PC_HINT_GROW));
+    cn_status status = store_iter_open(&area->far_iter, ctx->txn, &ctx->run, FMT_KS_LABEL, state->graph, 0,
+                                       (cn_slice){low, len}, (cn_slice){high, high_len}, nullptr);
+    if (status == CN_OK) {
+        for (;;) {
+            const struct store_rows *rows = nullptr;
+            status = store_iter_next_rows(&area->far_iter, &rows);
+            if (status == CN_EOF) {
+                status = CN_OK;
+                break;
+            }
+            if (status != CN_OK) break;
+            status = far_bits_add(area, rows);
+            if (status != CN_OK) break;
+        }
+        store_iter_close(&area->far_iter);
+    }
+    if (status != CN_OK) {
+        pc_array_close(&area->far_bits);
+        return status;
+    }
+    state->far_built = 1;
+    return CN_OK;
+}
+
+/* Whether the far node has the far label: a bit once the bitmap is built, else one point read, which counts toward
+ * building it under far_cache. */
+static cn_status far_has(struct exec_ctx *ctx, struct expand_state *state, uint64_t far, bool *has)
+{
+    struct expand_area *area = area_of(state);
+    *has = false;
+    if (state->far_none) return CN_OK;
+    if (state->far_built) return pc_bitmap_test(&area->far_bits, far, has);
+    cn_status status = store_node_has_label(ctx->txn, state->graph, far, state->far_label, has);
+    if (status == CN_ERR_ENTITY_NOT_FOUND)
+        return exec_error(ctx, CN_ERR_ENTITY_NOT_FOUND, EXEC_DETAIL_DELETED_ENTITY, nullptr, 0);
+    CN_TRY(status);
+    state->far_tests++;
+    if (state->far_cache && state->far_tests == FAR_CACHE_AFTER) return far_build(ctx, state);
+    return CN_OK;
 }
 
 /* The matches of one range for the row; keeps the key to resume from when out fills. */
@@ -323,6 +420,11 @@ static cn_status range_run(exec_op *oper, struct expand_state *state, const stru
             if (tag == FMT_KS_IN && state->direction == PLAN_DIR_BOTH && near == far) continue;
             if (state->to_bound && far != target) continue;
             if (state->n_prog != 0 && !exec_labels_match(area->prog, state->n_prog, &type, 1, area->stack)) continue;
+            if (state->has_far) {
+                bool has = false;
+                CN_TRY(far_has(exec_op_ctx(oper), state, far, &has));
+                if (!has) continue;
+            }
             uint64_t src = tag == FMT_KS_OUT ? near : far;
             uint64_t dst = tag == FMT_KS_OUT ? far : near;
             val_ref rel =
@@ -334,7 +436,6 @@ static cn_status range_run(exec_op *oper, struct expand_state *state, const stru
                 state->resume_len = KEY_BYTES;
             }
             CN_TRY(status);
-            state->matched = 1;
         }
     }
 }
@@ -383,6 +484,10 @@ static void expand_close(exec_op *oper)
     struct expand_state *state = expand_of(oper);
     if (state->slab.ptr == nullptr) return;
     iter_end(state);
+    if (state->far_built) pc_array_close(&area_of(state)->far_bits);
+    state->far_built = 0;
+    if (state->has_where) exec_expr_close(&state->where);
+    state->has_where = 0;
     exec_op_slab_put(oper, state->slab);
     state->slab = (mem_slab){0};
 }

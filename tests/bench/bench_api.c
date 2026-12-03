@@ -727,7 +727,8 @@ static void load_copy(cn_db database, const char *path, uint64_t n, const char *
     phase("load");
     snprintf(text, sizeof text,
              "COPY Person FROM '%s/persons.csv' {key: 'id', header: false, "
-             "columns: ['id', 'name', 'age', 'points', 'city', 'score', 'active', 'joined', 'bio']}, "
+             "columns: ['id', 'name', 'age', 'points', 'city', 'score', 'active', 'joined', 'bio'], "
+             "types: {joined: 'DATE'}}, "
              "Company FROM '%s/companies.csv' {key: 'id', header: false, columns: ['id', 'name']}, "
              "KNOWS FROM '%s/knows.csv' {from: 'src', to: 'dst', from_label: 'Person', to_label: 'Person', "
              "header: false, columns: ['src', 'dst']}, "

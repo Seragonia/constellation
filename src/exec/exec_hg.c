@@ -1,0 +1,859 @@
+#include "exec_internal.h"
+
+#include "pc.h"
+
+enum : uint32_t {
+    HG_SEG_SLOTS = MEM_SLAB_BYTES / 8, /* slots of a segment slab */
+    HG_DIR_SLOTS = MEM_SLAB_BYTES / 8, /* slab pointers of a directory slab */
+    HG_DIRS = 8,
+    HG_VEC_MAX = HG_DIRS * HG_DIR_SLOTS,
+    HG_TAIL = 64, /* the last slots of a table: an overflowing cluster ends there */
+    HG_FANOUT_MAX = 16,
+    HG_REF_SHIFT = 12,
+    HG_REF_UNIT = 16,
+};
+
+uint64_t exec_hg_test_mask = UINT64_MAX;
+bool exec_hg_test_fixed = false;
+
+/* A vector of slabs addressed by index through a directory of up to HG_DIRS directory slabs. */
+struct hg_vec {
+    void *top[HG_DIRS];
+    uint64_t count;
+};
+
+/* A temp stream of the operator: a writer, the rest, the park or the partition being loaded. */
+struct hg_part {
+    struct tmp_stream stream;
+    uint64_t hash; /* a writer's first hash */
+    bool seen;
+    bool same;     /* every record written so far has one hash */
+    bool buffered; /* the stream holds a slab */
+};
+
+struct hg_elem {
+    uint8_t saved[TMP_SAVED_BYTES];
+    uint8_t shift;
+    uint8_t same;
+};
+
+struct hg_rec_in {
+    uint64_t hash;
+    uint64_t seq;
+    const uint8_t *key;
+    const uint8_t *body;
+    uint32_t flags;
+    uint32_t key_len;
+    uint32_t body_len;
+};
+
+struct exec_hg {
+    struct run_ctx *run;
+    struct exec_hg_spec spec;
+    mem_slab control;
+    struct hg_vec segs;
+    struct hg_vec recs;
+    struct hg_vec spare; /* the grown table while it is built */
+    uint64_t held;
+    uint64_t allowed;
+    uint64_t n_records;
+    uint64_t next_seq;
+    uint64_t spills;
+    uint64_t scan_at;
+    uint32_t rec_used;
+    uint8_t w_shift;
+    uint8_t w_bits;
+    bool finished;
+    bool scanning;
+    bool parked;
+    bool writers_open;
+    bool rest_used;
+    bool reading;
+    bool stack_open;
+    bool grow_refused; /* until the table is emptied */
+    void *read_slab;
+    void *key_slab;
+    struct pc_stack stack;
+    struct tmp_reader reader;
+    struct hg_part writers[HG_FANOUT_MAX];
+    struct hg_part rest;
+    struct hg_part park;
+    struct hg_part load;
+    uint8_t key[EXEC_KEY_WINDOW]; /* rekey scratch for the table's own records */
+};
+static_assert(sizeof(struct exec_hg) <= MEM_SLAB_BYTES);
+
+static uint64_t hg_slots(const struct exec_hg *hg)
+{
+    return hg->segs.count * HG_SEG_SLOTS;
+}
+
+static void *hg_vec_get(const struct hg_vec *vec, uint64_t i)
+{
+    return ((void **)vec->top[i / HG_DIR_SLOTS])[i % HG_DIR_SLOTS];
+}
+
+static uint64_t *hg_slot(const struct hg_vec *segs, uint64_t i)
+{
+    return (uint64_t *)hg_vec_get(segs, i / HG_SEG_SLOTS) + i % HG_SEG_SLOTS;
+}
+
+static struct exec_hg_rec *hg_rec_at(const struct exec_hg *hg, uint32_t ref)
+{
+    uint8_t *slab = hg_vec_get(&hg->recs, (ref >> HG_REF_SHIFT) - 1);
+    return (struct exec_hg_rec *)(void *)(slab + (uint32_t)(ref & 0xFFFu) * HG_REF_UNIT);
+}
+
+/* Slabs beside the writers that a partition read back takes: the reader, its record slab, with rekey a key slab. */
+static uint64_t hg_read_slabs(const struct exec_hg *hg)
+{
+    return hg->spec.rekey != nullptr ? 3 : 2;
+}
+
+/* Slabs kept for the spill path: two writers and more as the grant grows, and what a read back takes. */
+static uint64_t hg_reserve(const struct exec_hg *hg)
+{
+    uint64_t extra = hg->allowed / 8;
+    return 2 + hg_read_slabs(hg) + (extra < 14 ? extra : 14);
+}
+
+/* Whether one more slab may be taken for the input: the grant grows by one when it can. */
+static bool hg_room(struct exec_hg *hg)
+{
+    // The reserve grows with the grant, so one more slab of grant is not always one more for the input.
+    while (hg->held + hg_reserve(hg) >= hg->allowed) {
+        if (exec_hg_test_fixed || !mem_grant_grow(hg->run->runtime, hg->run->account, 1)) return false;
+        hg->allowed++;
+    }
+    return true;
+}
+
+/* A slab of the account: *out is nullptr when there is no room and force is false. */
+static cn_status hg_take(struct exec_hg *hg, bool force, void **out)
+{
+    *out = nullptr;
+    if (!force && !hg_room(hg)) return CN_OK;
+    mem_slab slab;
+    CN_TRY(mem_slab_get(hg->run->runtime, hg->run->account, &slab));
+    hg->held++;
+    *out = slab.ptr;
+    return CN_OK;
+}
+
+static void hg_give(struct exec_hg *hg, void *ptr)
+{
+    mem_slab_put(hg->run->runtime, hg->run->account, (mem_slab){ptr});
+    hg->held--;
+}
+
+static void hg_give_scratch(struct exec_hg *hg, void **slot)
+{
+    if (*slot == nullptr) return;
+    hg_give(hg, *slot);
+    *slot = nullptr;
+}
+
+static cn_status hg_take_scratch(struct exec_hg *hg, void **slot)
+{
+    if (*slot != nullptr) return CN_OK;
+    return hg_take(hg, true, slot);
+}
+
+/* Appends one slab to vec, with a directory slab when the index needs one; *out is nullptr when there is no room. */
+static cn_status hg_vec_push(struct exec_hg *hg, struct hg_vec *vec, bool force, void **out)
+{
+    *out = nullptr;
+    uint64_t i = vec->count;
+    if (i >= HG_VEC_MAX) return CN_OK;
+    uint64_t dir = i / HG_DIR_SLOTS;
+    bool new_dir = i % HG_DIR_SLOTS == 0;
+    if (new_dir) {
+        CN_TRY(hg_take(hg, force, &vec->top[dir]));
+        if (vec->top[dir] == nullptr) return CN_OK;
+    }
+    void *slab = nullptr;
+    cn_status status = hg_take(hg, force, &slab);
+    if (status != CN_OK || slab == nullptr) {
+        if (new_dir) hg_give_scratch(hg, &vec->top[dir]);
+        return status;
+    }
+    ((void **)vec->top[dir])[i % HG_DIR_SLOTS] = slab;
+    vec->count++;
+    *out = slab;
+    return CN_OK;
+}
+
+/* Gives back the slabs from index n on. */
+static void hg_vec_truncate(struct exec_hg *hg, struct hg_vec *vec, uint64_t n)
+{
+    while (vec->count > n) {
+        vec->count--;
+        uint64_t i = vec->count;
+        hg_give(hg, ((void **)vec->top[i / HG_DIR_SLOTS])[i % HG_DIR_SLOTS]);
+        if (i % HG_DIR_SLOTS == 0) hg_give_scratch(hg, &vec->top[i / HG_DIR_SLOTS]);
+    }
+}
+
+static uint64_t hg_home(uint64_t hash, uint64_t n_slots)
+{
+    return (uint64_t)(((unsigned __int128)hash * (n_slots - HG_TAIL)) >> 64);
+}
+
+/* The record of a slot's reference, and how its hash orders against hash: -1, 0 or 1. */
+static int hg_cmp_hash(const struct exec_hg *hg, uint64_t slot, uint64_t hash)
+{
+    if ((slot >> 32) != (hash >> 32)) return (slot >> 32) < (hash >> 32) ? -1 : 1;
+    uint64_t have = hg_rec_at(hg, (uint32_t)slot)->hash;
+    return have < hash ? -1 : have > hash;
+}
+
+static int hg_cmp_order(const struct exec_hg *hg, uint64_t slot, uint64_t hash, uint64_t seq)
+{
+    int cmp = hg_cmp_hash(hg, slot, hash);
+    if (cmp != 0) return cmp;
+    uint64_t have = hg_rec_at(hg, (uint32_t)slot)->seq;
+    return have < seq ? -1 : have > seq;
+}
+
+/* Puts a slot in order: the slots after it in its cluster move right. false when the table has no room. */
+static bool hg_slot_put(struct exec_hg *hg, uint64_t hash, uint64_t seq, uint32_t ref)
+{
+    uint64_t n = hg_slots(hg);
+    uint64_t i = hg_home(hash, n);
+    while (i < n && *hg_slot(&hg->segs, i) != 0 && hg_cmp_order(hg, *hg_slot(&hg->segs, i), hash, seq) <= 0) i++;
+    if (i == n) return false;
+    uint64_t j = i;
+    while (j < n && *hg_slot(&hg->segs, j) != 0) j++;
+    if (j == n) return false;
+    for (; j > i; j--) *hg_slot(&hg->segs, j) = *hg_slot(&hg->segs, j - 1);
+    *hg_slot(&hg->segs, i) = (hash & 0xFFFFFFFF00000000ull) | ref;
+    return true;
+}
+
+static cn_status hg_rekey(struct exec_hg *hg, const struct exec_hg_rec *rec, uint8_t *buf, uint32_t *len)
+{
+    if (hg->spec.rekey == nullptr) return CN_ERR_INTERNAL;
+    return hg->spec.rekey(hg->spec.ctx, rec, buf, len);
+}
+
+static cn_status hg_key_eq(struct exec_hg *hg, struct exec_hg_rec *rec, const uint8_t *key, uint32_t len, bool *eq)
+{
+    const uint8_t *have = exec_hg_key(rec);
+    uint32_t have_len = rec->key_len;
+    if (rec->flags & EXEC_HG_NO_KEY) {
+        CN_TRY(hg_rekey(hg, rec, hg->key, &have_len));
+        have = hg->key;
+    }
+    *eq = have_len == len && (len == 0 || memcmp(have, key, len) == 0);
+    return CN_OK;
+}
+
+/* The record of the key among the cluster of hash, nullptr when it has none. */
+static cn_status hg_find(struct exec_hg *hg, uint64_t hash, const uint8_t *key, uint32_t len,
+                         struct exec_hg_rec **found)
+{
+    *found = nullptr;
+    uint64_t n = hg_slots(hg);
+    if (n == 0) return CN_OK;
+    uint64_t i = hg_home(hash, n);
+    while (i < n && *hg_slot(&hg->segs, i) != 0 && hg_cmp_hash(hg, *hg_slot(&hg->segs, i), hash) < 0) i++;
+    while (i < n && *hg_slot(&hg->segs, i) != 0 && hg_cmp_hash(hg, *hg_slot(&hg->segs, i), hash) == 0) {
+        struct exec_hg_rec *rec = hg_rec_at(hg, (uint32_t)*hg_slot(&hg->segs, i));
+        bool eq = false;
+        CN_TRY(hg_key_eq(hg, rec, key, len, &eq));
+        if (eq) {
+            *found = rec;
+            return CN_OK;
+        }
+        i++;
+    }
+    return CN_OK;
+}
+
+/* Doubles the table: the new segments come first, then the old slots go over in order, each at the first place at
+ * or after its home. grown is false when a segment has no room. */
+static cn_status hg_grow(struct exec_hg *hg, bool *grown)
+{
+    *grown = false;
+    uint64_t old_count = hg->segs.count;
+    if (old_count * 2 > HG_VEC_MAX) return CN_OK;
+    for (uint64_t k = 0; k < 2 * old_count; k++) {
+        void *slab = nullptr;
+        CN_TRY(hg_vec_push(hg, &hg->spare, false, &slab));
+        if (slab == nullptr) {
+            hg_vec_truncate(hg, &hg->spare, 0);
+            hg->grow_refused = true;
+            return CN_OK;
+        }
+    }
+    for (uint64_t k = 0; k < 2 * old_count; k++) memset(hg_vec_get(&hg->spare, k), 0, MEM_SLAB_BYTES);
+    uint64_t n_new = 2 * old_count * HG_SEG_SLOTS;
+    uint64_t next = 0;
+    for (uint64_t i = 0; i < old_count * HG_SEG_SLOTS; i++) {
+        uint64_t slot = *hg_slot(&hg->segs, i);
+        if (slot == 0) continue;
+        uint64_t pos = hg_home(hg_rec_at(hg, (uint32_t)slot)->hash, n_new);
+        if (pos < next) pos = next;
+        if (pos >= n_new) return CN_ERR_INTERNAL;
+        *hg_slot(&hg->spare, pos) = slot;
+        next = pos + 1;
+    }
+    hg_vec_truncate(hg, &hg->segs, 0);
+    hg->segs = hg->spare;
+    hg->spare = (struct hg_vec){0};
+    *grown = true;
+    return CN_OK;
+}
+
+/* Puts the slot of a new record: past 3/4 load the table grows first, and a full table grows when it can. */
+static cn_status hg_place(struct exec_hg *hg, uint64_t hash, uint64_t seq, uint32_t ref, bool *placed)
+{
+    bool grown = false;
+    uint64_t n = hg_slots(hg);
+    // A refused growth is not asked again for every record: the table fills, then its records are partitioned.
+    if (hg->n_records * 4 > (n - HG_TAIL) * 3 && !hg->grow_refused) CN_TRY(hg_grow(hg, &grown));
+    *placed = hg_slot_put(hg, hash, seq, ref);
+    if (*placed) return CN_OK;
+    if (!grown) {
+        CN_TRY(hg_grow(hg, &grown));
+        if (!grown) return CN_OK;
+    }
+    *placed = hg_slot_put(hg, hash, seq, ref);
+    return *placed ? CN_OK : CN_ERR_INTERNAL;
+}
+
+/* Bytes for a record of size in the current record slab, a new slab when it has no room; rec is nullptr when no slab
+ * can be taken. */
+static cn_status hg_rec_alloc(struct exec_hg *hg, uint32_t size, bool force, struct exec_hg_rec **rec, uint32_t *ref)
+{
+    *rec = nullptr;
+    if (hg->recs.count == 0 || hg->rec_used + size > MEM_SLAB_BYTES) {
+        void *slab = nullptr;
+        CN_TRY(hg_vec_push(hg, &hg->recs, force, &slab));
+        if (slab == nullptr) return CN_OK;
+        hg->rec_used = 0;
+    }
+    *ref = (uint32_t)(hg->recs.count << HG_REF_SHIFT) | hg->rec_used / HG_REF_UNIT;
+    uint8_t *slab = hg_vec_get(&hg->recs, hg->recs.count - 1);
+    *rec = (struct exec_hg_rec *)(void *)(slab + hg->rec_used);
+    hg->rec_used += size;
+    return CN_OK;
+}
+
+/* A new record with its slot: *out is nullptr when the record or its slot has no room. The table is then as it
+ * was, apart from the record bytes that the next flush gives back. */
+static cn_status hg_put(struct exec_hg *hg, const struct hg_rec_in *in, bool force, struct exec_hg_rec **out)
+{
+    *out = nullptr;
+    if (in->key_len > EXEC_HG_RECORD_MAX || in->body_len > EXEC_HG_RECORD_MAX) return CN_ERR_INTERNAL;
+    uint32_t size = exec_hg_record_bytes(in->key_len, in->body_len);
+    if (size > EXEC_HG_RECORD_MAX) return CN_ERR_INTERNAL;
+    struct exec_hg_rec *rec = nullptr;
+    uint32_t ref = 0;
+    CN_TRY(hg_rec_alloc(hg, size, force, &rec, &ref));
+    if (rec == nullptr) return CN_OK;
+    memset(rec, 0, size);
+    rec->hash = in->hash;
+    rec->seq = in->seq;
+    rec->key_len = in->key_len;
+    rec->body_len = in->body_len;
+    rec->flags = in->flags;
+    if (in->key_len > 0) memcpy(exec_hg_key(rec), in->key, in->key_len);
+    if (in->body_len > 0 && in->body != nullptr) memcpy(exec_hg_body(rec), in->body, in->body_len);
+    bool placed = false;
+    CN_TRY(hg_place(hg, in->hash, in->seq, ref, &placed));
+    if (!placed) return CN_OK;
+    hg->n_records++;
+    *out = rec;
+    return CN_OK;
+}
+
+static struct hg_rec_in hg_rec_in_of(struct exec_hg_rec *rec)
+{
+    bool no_key = (rec->flags & EXEC_HG_NO_KEY) != 0;
+    return (struct hg_rec_in){.hash = rec->hash,
+                              .seq = rec->seq,
+                              .key = no_key ? nullptr : exec_hg_key(rec),
+                              .body = exec_hg_body(rec),
+                              .flags = rec->flags,
+                              .key_len = rec->key_len,
+                              .body_len = rec->body_len};
+}
+
+static void drop_saved(struct exec_hg *hg, const uint8_t saved[TMP_SAVED_BYTES])
+{
+    struct tmp_stream stream;
+    if (tmp_stream_load(hg->run, saved, &stream) == CN_OK) tmp_stream_drop(&stream);
+}
+
+static cn_status hg_stack_push(struct exec_hg *hg, const struct hg_elem *elem)
+{
+    cn_status status = pc_stack_push(&hg->stack, elem);
+    if (status != CN_OK) drop_saved(hg, elem->saved);
+    return status;
+}
+
+static cn_status hg_part_append(struct exec_hg *hg, struct hg_part *part, const uint8_t *bytes, uint32_t n)
+{
+    CN_TRY(tmp_stream_append(&part->stream, (cn_slice){bytes, n}));
+    if (!part->buffered) {
+        part->buffered = true;
+        hg->held++;
+    }
+    return CN_OK;
+}
+
+static cn_status hg_part_seal(struct exec_hg *hg, struct hg_part *part)
+{
+    CN_TRY(tmp_stream_seal(&part->stream));
+    if (part->buffered) {
+        part->buffered = false;
+        hg->held--;
+    }
+    return CN_OK;
+}
+
+static void hg_part_drop(struct exec_hg *hg, struct hg_part *part)
+{
+    tmp_stream_drop(&part->stream);
+    if (part->buffered) hg->held--;
+    *part = (struct hg_part){0};
+}
+
+/* Saves a sealed part as a pending partition and pushes it; the part is zeroed. */
+static cn_status hg_part_push(struct exec_hg *hg, struct hg_part *part, uint8_t shift, uint8_t same)
+{
+    struct hg_elem elem = {.shift = shift, .same = same};
+    tmp_stream_save(&part->stream, elem.saved);
+    *part = (struct hg_part){0};
+    return hg_stack_push(hg, &elem);
+}
+
+static uint32_t hg_fanout_bits(const struct exec_hg *hg, uint8_t shift)
+{
+    uint64_t room = hg_reserve(hg) - hg_read_slabs(hg);
+    uint32_t bits = 1;
+    while (bits < 4 && (2ull << bits) <= room) bits++;
+    uint32_t left = 64u - shift;
+    return bits < left ? bits : left;
+}
+
+static uint32_t hg_part_index(uint64_t hash, uint8_t shift, uint32_t bits)
+{
+    return (uint32_t)((hash << shift) >> (64u - bits));
+}
+
+static cn_status hg_writers_open(struct exec_hg *hg, uint8_t shift)
+{
+    uint32_t bits = hg_fanout_bits(hg, shift);
+    uint32_t n = 1u << bits;
+    if (!hg->stack_open) {
+        CN_TRY(pc_stack_open(&hg->stack, hg->run, (uint32_t)sizeof(struct hg_elem)));
+        hg->stack_open = true;
+    }
+    for (uint32_t k = 0; k < n; k++) {
+        CN_TRY(tmp_stream_create(hg->run, TMP_FORWARD, &hg->writers[k].stream));
+        hg->writers[k].same = true;
+    }
+    hg->writers_open = true;
+    hg->w_shift = shift;
+    hg->w_bits = (uint8_t)bits;
+    hg->spills += n;
+    return CN_OK;
+}
+
+static void hg_clear_records(struct exec_hg *hg)
+{
+    hg_vec_truncate(hg, &hg->recs, 0);
+    hg->rec_used = 0;
+    hg->n_records = 0;
+}
+
+/* Empties the table: its first segment stays, zeroed. */
+static cn_status hg_clear(struct exec_hg *hg)
+{
+    hg_clear_records(hg);
+    if (hg->segs.count == 0) {
+        void *slab = nullptr;
+        CN_TRY(hg_vec_push(hg, &hg->segs, true, &slab));
+        if (slab == nullptr) return CN_ERR_INTERNAL;
+    }
+    hg_vec_truncate(hg, &hg->segs, 1);
+    memset(hg_vec_get(&hg->segs, 0), 0, MEM_SLAB_BYTES);
+    hg->grow_refused = false;
+    return CN_OK;
+}
+
+static cn_status hg_writer_add(struct exec_hg *hg, struct hg_part *part, const struct exec_hg_rec *rec)
+{
+    if (!part->seen) {
+        part->seen = true;
+        part->hash = rec->hash;
+    } else if (part->hash != rec->hash) {
+        part->same = false;
+    }
+    return hg_part_append(hg, part, (const uint8_t *)rec, exec_hg_record_bytes(rec->key_len, rec->body_len));
+}
+
+/* Every record of the table goes to its partition's writer, in table order, and the table is emptied. */
+static cn_status hg_flush(struct exec_hg *hg)
+{
+    uint64_t n = hg_slots(hg);
+    for (uint64_t i = 0; i < n; i++) {
+        uint64_t slot = *hg_slot(&hg->segs, i);
+        if (slot == 0) continue;
+        struct exec_hg_rec *rec = hg_rec_at(hg, (uint32_t)slot);
+        uint32_t index = hg_part_index(rec->hash, hg->w_shift, hg->w_bits);
+        CN_TRY(hg_writer_add(hg, &hg->writers[index], rec));
+    }
+    return hg_clear(hg);
+}
+
+/* Seals every writer, drops the empty ones and pushes the others, highest index first so the lowest pops first. */
+static cn_status hg_writers_end(struct exec_hg *hg)
+{
+    for (uint32_t k = 1u << hg->w_bits; k-- > 0;) {
+        struct hg_part *part = &hg->writers[k];
+        CN_TRY(hg_part_seal(hg, part));
+        if (part->stream.length == 0)
+            hg_part_drop(hg, part);
+        else
+            CN_TRY(hg_part_push(hg, part, (uint8_t)(hg->w_shift + hg->w_bits), (uint8_t)part->same));
+    }
+    hg->writers_open = false;
+    return CN_OK;
+}
+
+/* Makes room in the table: writers open at shift when none is open, then the table's records are partitioned. */
+static cn_status hg_spill(struct exec_hg *hg, uint8_t shift)
+{
+    if (!hg->writers_open) CN_TRY(hg_writers_open(hg, shift));
+    return hg_flush(hg);
+}
+
+static cn_status hg_rest_add(struct exec_hg *hg, const struct exec_hg_rec *rec)
+{
+    if (!hg->rest_used) {
+        CN_TRY(tmp_stream_create(hg->run, TMP_FORWARD, &hg->rest.stream));
+        hg->rest_used = true;
+    }
+    return hg_part_append(hg, &hg->rest, (const uint8_t *)rec, exec_hg_record_bytes(rec->key_len, rec->body_len));
+}
+
+/* A record of a partition the table does not hold: placed, else the partition splits, or the record waits in the
+ * rest. A partition of one hash splits no further, and the table always takes one record of a pass. */
+static cn_status hg_load_put(struct exec_hg *hg, struct exec_hg_rec *rec, uint8_t shift, bool same)
+{
+    struct hg_rec_in in = hg_rec_in_of(rec);
+    struct exec_hg_rec *out = nullptr;
+    CN_TRY(hg_put(hg, &in, false, &out));
+    if (out != nullptr) return CN_OK;
+    if (!same && shift < 64)
+        CN_TRY(hg_spill(hg, shift));
+    else if (hg->n_records > 0)
+        return hg_rest_add(hg, rec);
+    CN_TRY(hg_put(hg, &in, true, &out));
+    return out != nullptr ? CN_OK : CN_ERR_INTERNAL;
+}
+
+static cn_status hg_rekey_scratch(struct exec_hg *hg, struct exec_hg_rec *rec, const uint8_t **key, uint32_t *len)
+{
+    *key = exec_hg_key(rec);
+    *len = rec->key_len;
+    if (!(rec->flags & EXEC_HG_NO_KEY)) return CN_OK;
+    CN_TRY(hg_take_scratch(hg, &hg->key_slab));
+    CN_TRY(hg_rekey(hg, rec, hg->key_slab, len));
+    *key = hg->key_slab;
+    return CN_OK;
+}
+
+/* A record read from a partition: merged into the table's record of its key, else placed. */
+static cn_status hg_pass_record(struct exec_hg *hg, struct exec_hg_rec *rec, uint8_t shift, bool same)
+{
+    const uint8_t *key = nullptr;
+    uint32_t len = 0;
+    CN_TRY(hg_rekey_scratch(hg, rec, &key, &len));
+    struct exec_hg_rec *found = nullptr;
+    CN_TRY(hg_find(hg, rec->hash, key, len, &found));
+    if (found != nullptr) {
+        CN_ASSERT(found->seq <= rec->seq);
+        return hg->spec.merge(hg->spec.ctx, found, rec);
+    }
+    return hg_load_put(hg, rec, shift, same);
+}
+
+static cn_status hg_read_exact(struct exec_hg *hg, uint8_t *dst, uint32_t n)
+{
+    for (uint32_t done = 0; done < n;) {
+        uint32_t got = 0;
+        cn_status status = tmp_stream_read(&hg->reader, dst + done, n - done, &got);
+        if (status == CN_EOF)
+            return done == 0 ? CN_EOF : base_error_set(hg->run->error, CN_ERR_CORRUPT_TEMP, 0, "hash group record cut");
+        CN_TRY(status);
+        done += got;
+    }
+    return CN_OK;
+}
+
+static cn_status hg_corrupt(struct exec_hg *hg)
+{
+    return base_error_set(hg->run->error, CN_ERR_CORRUPT_TEMP, 0, "hash group record size");
+}
+
+/* The next record of the open reader, read into the read slab; *rec is nullptr at the end of the stream. */
+static cn_status hg_read_one(struct exec_hg *hg, struct exec_hg_rec **rec)
+{
+    uint8_t *slab = hg->read_slab;
+    *rec = nullptr;
+    cn_status status = hg_read_exact(hg, slab, EXEC_HG_REC_BYTES);
+    if (status == CN_EOF) return CN_OK;
+    CN_TRY(status);
+    struct exec_hg_rec *head = (struct exec_hg_rec *)(void *)slab;
+    if (head->key_len > EXEC_HG_RECORD_MAX || head->body_len > EXEC_HG_RECORD_MAX) return hg_corrupt(hg);
+    uint32_t size = exec_hg_record_bytes(head->key_len, head->body_len);
+    if (size > EXEC_HG_RECORD_MAX) return hg_corrupt(hg);
+    status = hg_read_exact(hg, slab + EXEC_HG_REC_BYTES, size - EXEC_HG_REC_BYTES);
+    if (status == CN_EOF) return hg_corrupt(hg);
+    CN_TRY(status);
+    *rec = head;
+    return CN_OK;
+}
+
+static cn_status hg_read_loop(struct exec_hg *hg, uint8_t shift, bool same)
+{
+    for (;;) {
+        struct exec_hg_rec *rec = nullptr;
+        CN_TRY(hg_read_one(hg, &rec));
+        if (rec == nullptr) return CN_OK;
+        CN_TRY(hg_pass_record(hg, rec, shift, same));
+    }
+}
+
+static cn_status hg_reader_open(struct exec_hg *hg, struct tmp_stream *stream)
+{
+    CN_TRY(tmp_reader_open(stream, &hg->reader));
+    hg->reading = true;
+    hg->held++;
+    return hg_take_scratch(hg, &hg->read_slab);
+}
+
+static void hg_reader_close(struct exec_hg *hg)
+{
+    if (hg->reading) {
+        tmp_reader_close(&hg->reader);
+        hg->reading = false;
+        hg->held--;
+    }
+    hg_give_scratch(hg, &hg->read_slab);
+}
+
+/* After a partition's records went in: a writer's partitions are pushed, else the rest is pushed, and the table is
+ * scanned from its first slot. */
+static cn_status hg_pass_end(struct exec_hg *hg, uint8_t shift)
+{
+    if (hg->writers_open) {
+        CN_TRY(hg_flush(hg));
+        return hg_writers_end(hg);
+    }
+    if (hg->rest_used) {
+        CN_TRY(hg_part_seal(hg, &hg->rest));
+        CN_TRY(hg_part_push(hg, &hg->rest, shift, 1));
+        hg->rest_used = false;
+    }
+    hg->scanning = true;
+    hg->scan_at = 0;
+    return CN_OK;
+}
+
+static cn_status hg_load(struct exec_hg *hg, const struct hg_elem *elem)
+{
+    CN_TRY(tmp_stream_load(hg->run, elem->saved, &hg->load.stream));
+    cn_status status = hg_reader_open(hg, &hg->load.stream);
+    if (status == CN_OK) status = hg_read_loop(hg, elem->shift, elem->same);
+    hg_reader_close(hg);
+    hg_part_drop(hg, &hg->load);
+    hg_give_scratch(hg, &hg->key_slab);
+    CN_TRY(status);
+    return hg_pass_end(hg, elem->shift);
+}
+
+/* Empties the table and loads the next pending partition; CN_EOF when none is left. */
+static cn_status hg_next_part(struct exec_hg *hg)
+{
+    CN_TRY(hg_clear(hg));
+    if (!hg->stack_open) return CN_EOF;
+    struct hg_elem elem = {0};
+    CN_TRY(pc_stack_pop(&hg->stack, &elem));
+    return hg_load(hg, &elem);
+}
+
+static bool hg_scan_next(struct exec_hg *hg, struct exec_hg_rec **rec)
+{
+    uint64_t n = hg_slots(hg);
+    while (hg->scan_at < n) {
+        uint64_t slot = *hg_slot(&hg->segs, hg->scan_at++);
+        if (slot != 0) {
+            *rec = hg_rec_at(hg, (uint32_t)slot);
+            return true;
+        }
+    }
+    hg->scanning = false;
+    return false;
+}
+
+/* The next record of the park stream, which is closed and dropped at its end. */
+static cn_status hg_next_park(struct exec_hg *hg, struct exec_hg_rec **rec)
+{
+    if (!hg->reading) CN_TRY(hg_reader_open(hg, &hg->park.stream));
+    CN_TRY(hg_read_one(hg, rec));
+    if (*rec != nullptr) return CN_OK;
+    hg_reader_close(hg);
+    hg_part_drop(hg, &hg->park);
+    hg->parked = false;
+    return CN_OK;
+}
+
+cn_status exec_hg_open(struct exec_hg **out, struct run_ctx *run, const struct exec_hg_spec *spec)
+{
+    *out = nullptr;
+    if (spec->min_slabs < EXEC_HG_MIN_SLABS + (spec->rekey != nullptr ? 1u : 0u) || spec->merge == nullptr)
+        return CN_ERR_INTERNAL;
+    mem_slab control;
+    CN_TRY(mem_slab_get(run->runtime, run->account, &control));
+    struct exec_hg *hg = control.ptr;
+    memset(hg, 0, sizeof *hg);
+    hg->control = control;
+    hg->run = run;
+    hg->spec = *spec;
+    hg->held = 1;
+    hg->allowed = spec->min_slabs;
+    cn_status status = hg_clear(hg);
+    if (status != CN_OK) {
+        exec_hg_close(hg);
+        return status;
+    }
+    *out = hg;
+    return CN_OK;
+}
+
+cn_status exec_hg_find(struct exec_hg *hg, uint64_t hash, const uint8_t *key, uint32_t key_len,
+                       struct exec_hg_rec **rec)
+{
+    CN_ASSERT(!hg->finished);
+    return hg_find(hg, hash & exec_hg_test_mask, key, key_len, rec);
+}
+
+cn_status exec_hg_insert(struct exec_hg *hg, uint64_t hash, const uint8_t *key, uint32_t key_len, bool keep_key,
+                         uint32_t body_len, struct exec_hg_rec **rec)
+{
+    CN_ASSERT(!hg->finished);
+    struct hg_rec_in in = {.hash = hash & exec_hg_test_mask,
+                           .seq = hg->next_seq,
+                           .key = keep_key ? key : nullptr,
+                           .flags = keep_key ? 0 : EXEC_HG_NO_KEY,
+                           .key_len = keep_key ? key_len : 0,
+                           .body_len = body_len};
+    CN_TRY(hg_put(hg, &in, false, rec));
+    if (*rec == nullptr) {
+        CN_TRY(hg_spill(hg, 0));
+        CN_TRY(hg_put(hg, &in, true, rec));
+        if (*rec == nullptr) return CN_ERR_INTERNAL;
+    }
+    hg->next_seq++;
+    return CN_OK;
+}
+
+cn_status exec_hg_finish(struct exec_hg *hg)
+{
+    CN_ASSERT(!hg->finished);
+    hg->finished = true;
+    if (hg->writers_open) {
+        CN_TRY(hg_flush(hg));
+        return hg_writers_end(hg);
+    }
+    hg->scanning = true;
+    hg->scan_at = 0;
+    return CN_OK;
+}
+
+cn_status exec_hg_next(struct exec_hg *hg, struct exec_hg_rec **rec)
+{
+    CN_ASSERT(hg->finished);
+    *rec = nullptr;
+    for (;;) {
+        if (hg->parked)
+            CN_TRY(hg_next_park(hg, rec));
+        else if (hg->scanning && hg_scan_next(hg, rec))
+            return CN_OK;
+        else if (!hg->scanning)
+            CN_TRY(hg_next_part(hg));
+        if (*rec != nullptr) return CN_OK;
+    }
+}
+
+cn_status exec_hg_park(struct exec_hg *hg)
+{
+    if (!hg->finished || !hg->scanning) return CN_OK;
+    CN_TRY(tmp_stream_create(hg->run, TMP_FORWARD, &hg->park.stream));
+    uint64_t n = hg_slots(hg);
+    for (uint64_t i = hg->scan_at; i < n; i++) {
+        uint64_t slot = *hg_slot(&hg->segs, i);
+        if (slot == 0) continue;
+        struct exec_hg_rec *rec = hg_rec_at(hg, (uint32_t)slot);
+        CN_TRY(hg_part_append(hg, &hg->park, (const uint8_t *)rec, exec_hg_record_bytes(rec->key_len, rec->body_len)));
+    }
+    CN_TRY(hg_part_seal(hg, &hg->park));
+    hg->scanning = false;
+    hg->parked = true;
+    hg_clear_records(hg);
+    hg_vec_truncate(hg, &hg->segs, 0);
+    return CN_OK;
+}
+
+void exec_hg_close(struct exec_hg *hg)
+{
+    if (hg == nullptr) return;
+    mem_slab control = hg->control;
+    hg_reader_close(hg);
+    for (uint32_t k = 0; k < HG_FANOUT_MAX; k++) hg_part_drop(hg, &hg->writers[k]);
+    hg_part_drop(hg, &hg->rest);
+    hg_part_drop(hg, &hg->park);
+    hg_part_drop(hg, &hg->load);
+    hg_give_scratch(hg, &hg->key_slab);
+    if (hg->stack_open) {
+        struct hg_elem elem;
+        while (pc_stack_pop(&hg->stack, &elem) == CN_OK) drop_saved(hg, elem.saved);
+        pc_stack_close(&hg->stack);
+    }
+    hg_vec_truncate(hg, &hg->spare, 0);
+    hg_vec_truncate(hg, &hg->recs, 0);
+    hg_vec_truncate(hg, &hg->segs, 0);
+    mem_slab_put(hg->run->runtime, hg->run->account, control);
+}
+
+uint64_t exec_hg_spills(const struct exec_hg *hg)
+{
+    return hg->spills;
+}
+
+static uint64_t hg_mix(uint64_t a, uint64_t b)
+{
+    unsigned __int128 r = (unsigned __int128)a * b;
+    return (uint64_t)r ^ (uint64_t)(r >> 64);
+}
+
+uint64_t exec_hg_hash(const uint8_t *key, uint32_t len)
+{
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ len;
+    while (len >= 8) {
+        uint64_t w;
+        memcpy(&w, key, 8);
+        h = hg_mix(h ^ w, 0xA0761D6478BD642Full);
+        key += 8;
+        len -= 8;
+    }
+    uint64_t tail = 0;
+    if (len > 0) memcpy(&tail, key, len);
+    h = hg_mix(h ^ tail, 0xE7037ED1A0B428DBull);
+    return hg_mix(h, 0x8EBC6AF09C88C6E3ull);
+}
