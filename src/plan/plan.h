@@ -65,6 +65,7 @@ enum plan_op : uint16_t {
     PLAN_OP_AGG_FANOUT,
     PLAN_OP_HASH_AGG,      /* an AggFanout and its combining Sort in one: a row per group, by hashing */
     PLAN_OP_HASH_DISTINCT, /* a Distinct on the whole row, by hashing */
+    PLAN_OP_HASH_JOIN,     /* an inner keyed Join by hashing: the left input streams, the right is the table */
     /* Physical only, registered by io. */
     PLAN_OP_FILE_READ,
     PLAN_OP_FILE_WRITE,

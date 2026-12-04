@@ -316,6 +316,11 @@ struct exec_rel *exec_col_rel(struct exec_batch *batch, uint32_t col)
     return (struct exec_rel *)(void *)at(batch, dir(batch)[col].offset);
 }
 
+uint8_t exec_col_kind_of(const struct exec_batch *batch, uint32_t col)
+{
+    return col < exec_batch_direct(batch) ? dir(batch)[col].kind : 0;
+}
+
 uint64_t *exec_col_valid(struct exec_batch *batch, uint32_t col)
 {
     CN_ASSERT(col < exec_batch_direct(batch));
@@ -802,6 +807,25 @@ cn_status exec_batch_cell_set(struct exec_ctx *ctx, struct exec_batch *batch, ui
     }
     bit_put(valid_words(batch, col), row, true);
     return CN_OK;
+}
+
+bool exec_cell_copy_fixed(const struct exec_batch *batch, uint32_t col, uint32_t row, struct exec_batch *out,
+                          uint32_t out_col)
+{
+    CN_ASSERT(row_state(out)->open && col < exec_batch_direct(batch) && row < batch->capacity);
+    if (out_col >= exec_batch_direct(out)) return false;
+    const struct exec_col *from = &dir(batch)[col];
+    const struct exec_col *to = &dir(out)[out_col];
+    if (from->kind == EXEC_COL_CELL || from->kind != to->kind || from->flags != to->flags) return false;
+    const uint32_t out_row = out->rows;
+    if (bit_get(valid_words(batch, col), row)) {
+        const uint32_t width = col_width(from->kind);
+        memcpy(at(out, to->offset + out_row * width), at(batch, from->offset + row * width), width);
+        bit_put(valid_words(out, out_col), out_row, true);
+    } else if (from->flags & EXEC_COL_BOUND_BITMAP) {
+        bit_put(bound_words(out, out_col), out_row, bit_get(bound_words(batch, col), row));
+    }
+    return true;
 }
 
 cn_status exec_cell_phys_set(struct exec_ctx *ctx, struct exec_batch *batch, uint32_t col, const val_ref *value)

@@ -56,6 +56,7 @@ static const char *const plan_op_names[PLAN_OP_COUNT] = {
     [PLAN_OP_AGG_FANOUT] = "AggFanout",
     [PLAN_OP_HASH_AGG] = "HashAggregate",
     [PLAN_OP_HASH_DISTINCT] = "HashDistinct",
+    [PLAN_OP_HASH_JOIN] = "HashJoin",
     [PLAN_OP_FILE_READ] = "FileRead",
     [PLAN_OP_FILE_WRITE] = "FileWrite",
     [PLAN_OP_PARQUET_TRANSPOSE] = "ParquetTranspose",
@@ -89,6 +90,7 @@ static void plan_arity(uint16_t oper, uint32_t *min, uint32_t *max)
     case PLAN_OP_COPY_FROM:
     case PLAN_OP_CATALOG: *min = 0; break;
     case PLAN_OP_JOIN:
+    case PLAN_OP_HASH_JOIN:
     case PLAN_OP_APPLY:
     case PLAN_OP_INTERSECT:
     case PLAN_OP_EXCEPT:

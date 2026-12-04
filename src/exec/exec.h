@@ -164,8 +164,8 @@ struct exec_ctx {
     cn_status (*param)(void *param_ctx, uint32_t index, val_ref *out); /* large ones as temp large values */
     void *param_ctx;
     struct io_fs *fs; /* the database's file-access setting and grants; nullptr: statements touch no file */
-    void *host;    /* the database's host object, which procedures such as alg's read their environment through */
-    uint64_t seed; /* read once at statement start */
+    void *host;       /* the database's host object, which procedures such as alg's read their environment through */
+    uint64_t seed;    /* read once at statement start */
     int64_t clock_utc_ns; /* read once at statement start */
     int32_t clock_offset_s;
     uint16_t clock_zone;
@@ -209,6 +209,8 @@ cn_status exec_cell_read(struct exec_ctx *ctx, const struct exec_batch *batch, u
                          val_ref *out);
 uint64_t *exec_col_fixed(struct exec_batch *batch, uint32_t col);
 struct exec_rel *exec_col_rel(struct exec_batch *batch, uint32_t col);
+/* The column's exec_col_kind; 0 for a column the batch keeps in its overflow column. */
+uint8_t exec_col_kind_of(const struct exec_batch *batch, uint32_t col);
 uint64_t *exec_col_valid(struct exec_batch *batch, uint32_t col);
 uint64_t *exec_col_bound(struct exec_batch *batch, uint32_t col);
 uint16_t *exec_batch_sel(struct exec_batch *batch);
@@ -223,7 +225,7 @@ void exec_batch_unref(struct exec_lobs *lobs, struct exec_batch *batch);
 cn_status exec_lobs_open(struct exec_lobs **out, struct run_ctx *ctx);
 cn_status exec_lob_ref(struct exec_lobs *lobs, const lob_loc *loc);
 void exec_lob_unref(struct exec_lobs *lobs, const lob_loc *loc); /* drops at zero; a failure keeps it until close */
-uint64_t exec_lobs_live(const struct exec_lobs *lobs); /* the temp large values the table counts */
+uint64_t exec_lobs_live(const struct exec_lobs *lobs);           /* the temp large values the table counts */
 void exec_lobs_close(struct exec_lobs *lobs);                    /* drops every value still counted */
 
 /* Spools: queues of sealed temp segments, readable again from the first in TMP_REWINDABLE mode. */
@@ -258,6 +260,8 @@ enum : uint32_t {
     EXEC_OP_PARK_INPUT = 1u << 4,  /* can park during its input */
     EXEC_OP_SUBPLANS = 1u << 5,    /* drives sub-plans with exec_subplan_call */
     EXEC_OP_PARALLEL = 1u << 6,    /* may run as several instances */
+    EXEC_OP_GROWS = 1u << 7,       /* takes a share of the grant above its stage's minimums: slabs_extra */
+    EXEC_OP_HOLDS = 1u << 8,       /* keeps its state while it gives output: the cut after its stage is whole */
 };
 
 struct exec_op_decl {
@@ -278,7 +282,8 @@ struct exec_op {
     uint16_t slabs_budget;
     uint8_t phase;
     uint8_t flags;
-    uint8_t pad[4];
+    uint16_t slabs_extra; /* an allowance: slabs of the admitted grant the operator may take beyond its minimum */
+    uint8_t pad[2];
     alignas(8) uint8_t priv[EXEC_CTRL_BYTES - 40];
 };
 static_assert(sizeof(struct exec_op) == EXEC_CTRL_BYTES);

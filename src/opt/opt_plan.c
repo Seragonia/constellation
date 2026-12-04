@@ -328,6 +328,42 @@ static cn_status opt_hash_group(struct opt_state *state, uint64_t index, const s
     return CN_OK;
 }
 
+/* An inner Join on keys becomes a HashJoin where its rows may come in any order and its sides can run right side
+ * first: outside an Apply, with keys that are never unbound, nothing written below it, and a row the batch holds
+ * without an overflow column. */
+static cn_status opt_hash_join(struct opt_state *state, uint64_t index, const struct plan_node *node, plan_ref ref,
+                               bool *hashed)
+{
+    struct plan_join params;
+    struct plan_node *pinned = nullptr;
+    bool inside = false, writes = false;
+    uint64_t width = 0;
+    *hashed = false;
+    if (node->child_count != 2 || node->join_kind != PLAN_JOIN_INNER) return CN_OK;
+    CN_TRY(opt_read(state->arena, node->params, &params, sizeof params));
+    if (params.left_keys == 0 || params.missing_rule == PLAN_UNBOUND_COMPATIBLE) return CN_OK;
+    CN_TRY(plan_list_count(state->arena, node->columns, &width));
+    if (width == 0 || width >= EXEC_COLS_MAX) return CN_OK;
+    for (uint32_t side = 0; side < 2; side++) {
+        plan_ref child = 0;
+        struct plan_node input;
+        uint64_t side_width = 0;
+        CN_TRY(plan_list_get(state->arena, node->children, side, &child));
+        CN_TRY(opt_node_read(state->arena, child, &input));
+        CN_TRY(plan_list_count(state->arena, input.columns, &side_width));
+        if (side_width == 0) return CN_OK;
+    }
+    CN_TRY(opt_in_apply(state, index, &inside));
+    if (inside) return CN_OK;
+    CN_TRY(opt_subtree_find(state->arena, ref, opt_writes, &writes));
+    if (writes) return CN_OK;
+    CN_TRY(plan_node_pin(state->arena, ref, &pinned));
+    pinned->op = PLAN_OP_HASH_JOIN;
+    plan_node_unpin(state->arena, ref);
+    *hashed = true;
+    return CN_OK;
+}
+
 /* After the second Eager pass: records for the Eagers it inserted, and the early-stop hints. */
 static cn_status opt_finish_one(struct opt_state *state, uint64_t index)
 {
@@ -350,7 +386,10 @@ static cn_status opt_finish_one(struct opt_state *state, uint64_t index)
         CN_TRY(opt_physical_set(state, rec.node, &est, width));
     }
     if (node.op == PLAN_OP_LIMIT && node.child_count == 1) CN_TRY(opt_early_stop(state, &node));
-    if (node.op == PLAN_OP_JOIN) CN_TRY(opt_join_sorts(state, index));
+    bool hashed = false;
+    if (node.op == PLAN_OP_JOIN && !(state->flags & OPT_REWRITES_OFF))
+        CN_TRY(opt_hash_join(state, index, &node, rec.node, &hashed));
+    if (node.op == PLAN_OP_JOIN && !hashed) CN_TRY(opt_join_sorts(state, index));
     if (state->flags & OPT_REWRITES_OFF) return CN_OK;
     CN_TRY(opt_hash_group(state, index, &node, rec.node));
     CN_TRY(opt_far_label(state, rec.node, &node));

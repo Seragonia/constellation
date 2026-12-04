@@ -1288,7 +1288,7 @@ static cn_status hgroup_insert(exec_op *oper, uint64_t hash, uint32_t key_len, u
     struct hgroup_priv *grp = hgroup_of(oper);
     struct exec_ctx *ctx = exec_op_ctx(oper);
     uint8_t *buf = grp->buf.ptr;
-    CN_TRY(exec_hg_insert(grp->hg, hash, buf + HGROUP_KEY, key_len, true, grp->states_len + vals_len, rec));
+    CN_TRY(exec_hg_insert(grp->hg, hash, buf + HGROUP_KEY, key_len, grp->states_len + vals_len, rec));
     uint8_t *body = exec_hg_body(*rec);
     uint32_t off = 0;
     for (uint32_t i = 0; i < grp->n_items; i++) {
@@ -1492,8 +1492,10 @@ static cn_status hgroup_open(exec_op *oper, struct exec_ctx *ctx)
             grp->cached = true;
         }
     }
-    return exec_hg_open(&grp->hg, &ctx->run,
-                        &(struct exec_hg_spec){.min_slabs = EXEC_HG_MIN_SLABS, .merge = hgroup_merge, .ctx = oper});
+    return exec_hg_open(
+        &grp->hg, &ctx->run,
+        &(struct exec_hg_spec){
+            .min_slabs = EXEC_HG_MIN_SLABS, .extra_slabs = oper->slabs_extra, .merge = hgroup_merge, .ctx = oper});
 }
 
 static void hgroup_close(exec_op *oper)

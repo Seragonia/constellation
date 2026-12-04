@@ -37,9 +37,11 @@ static cn_status scan_row(void *found, const struct plan_explain_row *row)
     return CN_OK;
 }
 
-/* Counts inner Joins up and every other Join down, so a plan that pairs rows only by keys counts above zero. */
+/* Counts inner Joins and HashJoins up and every other Join down, so a plan that pairs rows only by keys counts above
+ * zero. */
 static cn_status join_row(void *score, const struct plan_explain_row *row)
 {
+    if (row->op == PLAN_OP_HASH_JOIN) *(int *)score += 1;
     if (row->op == PLAN_OP_JOIN) *(int *)score += row->join_kind == PLAN_JOIN_INNER ? 1 : -100;
     return CN_OK;
 }

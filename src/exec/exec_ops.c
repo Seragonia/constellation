@@ -207,6 +207,7 @@ cn_status exec_copy_cells(struct exec_ctx *ctx, const struct exec_batch *batch, 
 {
     for (uint32_t col = 0; col < exec_batch_direct(batch); col++) {
         val_ref value;
+        if (exec_cell_copy_fixed(batch, col, row, out, first + col)) continue;
         exec_cell_get(batch, col, row, &value);
         CN_TRY(exec_batch_cell_set(ctx, out, first + col, &value));
     }
@@ -491,10 +492,12 @@ static const exec_vtab unwind_vtab = {unwind_open,  unwind_push,    nullptr,    
 
 /* UniqueRels: keeps a row whose columns hold no relationship twice; a column holds one, a list of them, or none. Each
  * pair is compared by walking the columns again, so a row of any size needs no memory. */
+enum : uint32_t { UNIQUE_DIRECT = 32 };
 struct unique_state {
     plan_ref columns;
     uint32_t n_cols;
     uint32_t pos;
+    uint16_t col[UNIQUE_DIRECT]; /* the columns, when they are few: read without the arena */
 };
 static_assert(sizeof(struct unique_state) <= sizeof(((exec_op *)nullptr)->priv));
 
@@ -519,7 +522,38 @@ static cn_status unique_open(exec_op *oper, struct exec_ctx *ctx)
     if (n > EXEC_SCHEMA_COLS_MAX) return CN_ERR_INTERNAL;
     state->columns = params.columns;
     state->n_cols = (uint32_t)n;
+    for (uint32_t i = 0; i < state->n_cols && state->n_cols <= UNIQUE_DIRECT; i++) {
+        uint64_t col = 0;
+        CN_TRY(plan_list_get(ctx->arena, params.columns, i, &col));
+        if (col >= EXEC_SCHEMA_COLS_MAX) return CN_ERR_INTERNAL;
+        state->col[i] = (uint16_t)col;
+    }
     return CN_OK;
+}
+
+/* Whether every column is a relationship column of the batch: each holds one relationship or null per row, so a row
+ * is tested by comparing ids in place. */
+static bool unique_direct(const struct unique_state *state, const struct exec_batch *batch)
+{
+    if (state->n_cols > UNIQUE_DIRECT) return false;
+    for (uint32_t i = 0; i < state->n_cols; i++)
+        if (exec_col_kind_of(batch, state->col[i]) != EXEC_COL_REL) return false;
+    return true;
+}
+
+static bool direct_repeat(const struct unique_state *state, struct exec_batch *batch, uint32_t row)
+{
+    for (uint32_t i = 0; i + 1 < state->n_cols; i++) {
+        if ((exec_col_valid(batch, state->col[i])[row / 64] >> (row % 64) & 1u) == 0) continue;
+        const struct exec_rel *one = exec_col_rel(batch, state->col[i]) + row;
+        for (uint32_t k = i + 1; k < state->n_cols; k++) {
+            const struct exec_rel *two = exec_col_rel(batch, state->col[k]) + row;
+            if (one->rel_id == two->rel_id && one->graph == two->graph &&
+                (exec_col_valid(batch, state->col[k])[row / 64] >> (row % 64) & 1u) != 0)
+                return true;
+        }
+    }
+    return false;
 }
 
 static cn_status rels_open(exec_op *oper, const struct exec_batch *batch, uint32_t row, uint32_t idx,
@@ -602,10 +636,14 @@ static cn_status unique_push(exec_op *oper, struct exec_batch *batch)
     struct unique_state *state = PRIV(struct unique_state, oper);
     struct exec_ctx *ctx = exec_op_ctx(oper);
     struct exec_batch *out = exec_out(oper);
+    const bool direct = unique_direct(state, batch);
     for (; state->pos < exec_live_count(batch); state->pos++) {
         uint32_t row = exec_live_row(batch, state->pos);
         bool repeat = false;
-        CN_TRY(rels_repeat(oper, batch, row, &repeat));
+        if (direct)
+            repeat = direct_repeat(state, batch, row);
+        else
+            CN_TRY(rels_repeat(oper, batch, row, &repeat));
         if (repeat) continue;
         CN_TRY(exec_row_begin_or_emit(oper, out));
         cn_status status = exec_copy_cells(ctx, batch, row, out, 0);
@@ -1383,6 +1421,7 @@ static const exec_vtab *vtabs[PLAN_OP_COUNT] = {
     [PLAN_OP_AGG_FANOUT] = &exec_fanout_vtab,
     [PLAN_OP_HASH_AGG] = &exec_hgroup_vtab,
     [PLAN_OP_HASH_DISTINCT] = &exec_hgroup_vtab,
+    [PLAN_OP_HASH_JOIN] = &exec_hjoin_vtab,
     [PLAN_OP_CREATE] = &exec_write_vtab,
     [PLAN_OP_SET_PROPERTY] = &exec_write_vtab,
     [PLAN_OP_SET_LABELS] = &exec_write_vtab,
@@ -1456,8 +1495,9 @@ static struct exec_op_decl decls[PLAN_OP_COUNT] = {
     [PLAN_OP_ANALYZE] = DECL(6, EXEC_OP_PARK_INPUT),
     [PLAN_OP_ALGORITHM] = DECL(6, EXEC_OP_PARK_INPUT),
     [PLAN_OP_AGG_FANOUT] = DECL(1, EXEC_OP_KEEPS_ORDER | EXEC_OP_PARK_INPUT), /* one IDENTITY sequence */
-    [PLAN_OP_HASH_AGG] = DECL(9, BLOCK),
-    [PLAN_OP_HASH_DISTINCT] = DECL(9, BLOCK),
+    [PLAN_OP_HASH_AGG] = DECL(9, BLOCK | EXEC_OP_GROWS),
+    [PLAN_OP_HASH_DISTINCT] = DECL(9, BLOCK | EXEC_OP_GROWS),
+    [PLAN_OP_HASH_JOIN] = DECL(9, EXEC_OP_SUBPLANS | EXEC_OP_GROWS | EXEC_OP_HOLDS),
     [PLAN_OP_FILE_READ] = DECL(2, EXEC_OP_PARK_INPUT),
     [PLAN_OP_FILE_WRITE] = DECL(2, EXEC_OP_PARK_INPUT),
     [PLAN_OP_PARQUET_TRANSPOSE] = DECL(4, BLOCK),

@@ -13,6 +13,8 @@ enum : uint32_t {
     ROWS_MAX = 16384,
     TEXT_MAX = 1u << 20,
     GRANT = 40,
+    GRANT_SMALL = 32,
+    GRANT_LARGE = 96,
 };
 enum : uint64_t { SEED = 0x9E3779B97F4A7C15ull };
 
@@ -258,6 +260,31 @@ static void spill_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_test_close(&fixture));
 }
 
+/* The grant above the stage's minimums reaches the table before the account is asked to grow: with growth switched
+ * off the input spills at a small grant and stays in memory at a large one, with the same groups. */
+static void grant_body(void *, uint32_t, int *failed)
+{
+    uint32_t batches = 0;
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    const uint32_t count_star = builtin("count", 0);
+    CN_CHECK(count_star != UINT32_MAX);
+    const plan_ref key = exec_test_col(&fixture, 0);
+    const plan_ref items[] = {item(count_star, 0, nullptr)};
+    const plan_ref keys[] = {key};
+    exec_hg_test_fixed = true;
+    uint64_t before = exec_hg_test_spilled;
+    CN_CHECK(exec_test_rows(&fixture, hash_group(big_input(), 1, keys, 1, items), GRANT_SMALL, want, sizeof want,
+                            &batches) == CN_OK);
+    CN_CHECK(exec_hg_test_spilled > before);
+    before = exec_hg_test_spilled;
+    CN_CHECK(exec_test_rows(&fixture, hash_group(big_input(), 1, keys, 1, items), GRANT_LARGE, got, sizeof got,
+                            &batches) == CN_OK);
+    CN_CHECK(exec_hg_test_spilled == before);
+    exec_hg_test_fixed = false;
+    CN_CHECK(bag_equal(want, got));
+    CN_CHECK(exec_test_close(&fixture));
+}
+
 static void distinct_body(void *, uint32_t, int *failed)
 {
     uint32_t batches = 0;
@@ -306,6 +333,15 @@ CN_TEST(u_exec_hagg_spill)
 {
     CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
     bool ok = exec_test_run(&fixture, spill_body);
+    exec_test_stop(&fixture);
+    exec_hg_test_fixed = false;
+    CN_CHECK(ok);
+}
+
+CN_TEST(u_exec_hagg_grant)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, grant_body);
     exec_test_stop(&fixture);
     exec_hg_test_fixed = false;
     CN_CHECK(ok);

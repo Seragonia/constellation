@@ -132,8 +132,8 @@ static plan_ref readonly_plan(struct plan_test *test, uint16_t oper, bool write,
 {
     uint32_t inputs = 1;
     if (oper == PLAN_OP_ARGUMENT || oper == PLAN_OP_VALUES) inputs = 0;
-    if (oper == PLAN_OP_JOIN || oper == PLAN_OP_APPLY || oper == PLAN_OP_INTERSECT || oper == PLAN_OP_EXCEPT ||
-        oper == PLAN_OP_MINUS || oper == PLAN_OP_UNION)
+    if (oper == PLAN_OP_JOIN || oper == PLAN_OP_HASH_JOIN || oper == PLAN_OP_APPLY || oper == PLAN_OP_INTERSECT ||
+        oper == PLAN_OP_EXCEPT || oper == PLAN_OP_MINUS || oper == PLAN_OP_UNION)
         inputs = 2;
     plan_ref node = 0;
     if (plan_node_new(&test->arena, oper, &node) != CN_OK) return 0;

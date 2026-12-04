@@ -192,7 +192,7 @@ static cn_status path_add(struct cols *row, const struct plan_node *node)
 static cn_status pair_cols(struct cols *row, const struct plan_node *node)
 {
     uint32_t mark = PLAN_COL_NONE;
-    if (node->op == PLAN_OP_JOIN) {
+    if (node->op == PLAN_OP_JOIN || node->op == PLAN_OP_HASH_JOIN) {
         struct plan_join params;
         CN_TRY(obj_get(row->arena, node->params, &params, sizeof params));
         mark = params.mark_col;
@@ -320,6 +320,7 @@ static cn_status node_cols(struct cols *row, const struct plan_node *node, plan_
     case PLAN_OP_EXCEPT: return set_op_cols(row, node, input);
     case PLAN_OP_RESULT: return result_cols(row, node, input);
     case PLAN_OP_JOIN:
+    case PLAN_OP_HASH_JOIN:
     case PLAN_OP_APPLY: CN_TRY(base_of(row, input)); return pair_cols(row, node);
     case PLAN_OP_SCAN: CN_TRY(base_of(row, input)); return scan_add(row, node);
     case PLAN_OP_SEEK: CN_TRY(base_of(row, input)); return seek_add(row, node);

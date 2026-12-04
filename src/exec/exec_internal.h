@@ -120,6 +120,11 @@ cn_status exec_compiled_load(struct exec_ctx *ctx, plan_ref ref, void *out, uint
 /* Operator helpers shared by exec_ops.c and exec_write.c. */
 uint32_t exec_live_count(const struct exec_batch *batch); /* the selection vector's rows when it has one */
 uint32_t exec_live_row(struct exec_batch *batch, uint32_t idx);
+/* Copies one cell into the open row when both columns are the same fixed kind (integers, floats or booleans of one
+ * tag, or relationships) with or without a bound bitmap alike: the bytes and the null bits, with no value in between.
+ * false: nothing was copied and the caller sets the cell from its value. */
+bool exec_cell_copy_fixed(const struct exec_batch *batch, uint32_t col, uint32_t row, struct exec_batch *out,
+                          uint32_t out_col);
 /* Copies row of in to out's columns from first. */
 cn_status exec_copy_cells(struct exec_ctx *ctx, const struct exec_batch *batch, uint32_t row, struct exec_batch *out,
                           uint32_t first);
@@ -168,35 +173,36 @@ static inline void exec_mode_value(uint8_t mode, val_ref *value)
 uint64_t exec_key_col(const uint8_t *key, uint32_t col);
 
 /* Hash grouping that spills (exec_hg.c): one record per key, in slabs of the statement's account. It uses min_slabs
- * without asking and one more for each slab mem_grant_grow gives; when none comes it writes every record to partition
- * streams by the next bits of the hash and goes on, and after the input it handles the partitions in order, splitting
- * one again when its records do not fit. Records come out in (hash, seq) order, the same sequence of keys at every
- * grant: seq grows with the arrival of a key's first row. */
+ * without asking, extra_slabs while the account has them, and one more for each slab mem_grant_grow gives; when none
+ * comes it writes every record to partition streams by the next bits of the hash and goes on, and after the input it
+ * handles the partitions in order, splitting one again when its records do not fit. Records come out in (hash, seq)
+ * order, the same sequence of keys at every grant: seq grows with the arrival of a key's first row. */
 enum : uint32_t {
     EXEC_HG_MIN_SLABS = 7, /* control, a slot segment, a record slab, two writers, a reader and its record */
     EXEC_HG_REC_BYTES = 32,
     EXEC_HG_RECORD_MAX = 65472, /* head, key, padding and body of one record */
-    EXEC_HG_NO_KEY = 1,         /* flags: the key is not kept; spec.rekey makes it again from the body */
+    EXEC_HG_PROBE = 2,          /* flags: a probe record of a multi table, written by exec_hg_defer */
 };
+enum : uint64_t { EXEC_HG_FIRST = UINT64_MAX };
 /* A record's head. The key follows, then the body at the next multiple of 16 from the record's start; records start
  * on 16 bytes, in memory and when read back. */
 struct exec_hg_rec {
     uint64_t hash;
     uint64_t seq;
-    uint32_t key_len; /* 0 with EXEC_HG_NO_KEY */
+    uint32_t key_len;
     uint32_t body_len;
     uint32_t flags;
     uint32_t pad;
 };
 static_assert(sizeof(struct exec_hg_rec) == EXEC_HG_REC_BYTES);
 struct exec_hg_spec {
-    uint32_t min_slabs; /* at least EXEC_HG_MIN_SLABS, and one more with rekey: the key of a record read back */
+    uint32_t min_slabs;   /* at least EXEC_HG_MIN_SLABS */
+    uint32_t extra_slabs; /* an allowance on top: taken while the account gives them, never counted on */
     /* A record read back from a partition meets the record of its key: next folds into acc, whose seq is already the
      * smaller of the two. Their body lengths are equal. */
     cn_status (*merge)(void *ctx, struct exec_hg_rec *acc, const struct exec_hg_rec *next);
-    /* The key of a record kept without it, into buf of EXEC_KEY_WINDOW bytes. */
-    cn_status (*rekey)(void *ctx, const struct exec_hg_rec *rec, uint8_t *buf, uint32_t *len);
     void *ctx;
+    bool multi; /* a join's build side: every insert is a record of its own, no find, no merge */
 };
 struct exec_hg;
 static inline uint8_t *exec_hg_key(struct exec_hg_rec *rec)
@@ -215,10 +221,10 @@ cn_status exec_hg_open(struct exec_hg **out, struct run_ctx *run, const struct e
 /* The record of the key, nullptr when it has none. A record pointer holds until the next exec_hg call. */
 cn_status exec_hg_find(struct exec_hg *hg, uint64_t hash, const uint8_t *key, uint32_t key_len,
                        struct exec_hg_rec **rec);
-/* A new record after a find that gave nullptr, its body zeroed, its seq the next arrival number; with keep_key false
- * the key is used to place it and not kept. A record of more than EXEC_HG_RECORD_MAX bytes is CN_ERR_INTERNAL. */
-cn_status exec_hg_insert(struct exec_hg *hg, uint64_t hash, const uint8_t *key, uint32_t key_len, bool keep_key,
-                         uint32_t body_len, struct exec_hg_rec **rec);
+/* A new record after a find that gave nullptr, its body zeroed, its seq the next arrival number. A record of more than
+ * EXEC_HG_RECORD_MAX bytes is CN_ERR_INTERNAL. */
+cn_status exec_hg_insert(struct exec_hg *hg, uint64_t hash, const uint8_t *key, uint32_t key_len, uint32_t body_len,
+                         struct exec_hg_rec **rec);
 /* After the last insert; then next gives each record once, CN_EOF after the last. */
 cn_status exec_hg_finish(struct exec_hg *hg);
 cn_status exec_hg_next(struct exec_hg *hg, struct exec_hg_rec **rec);
@@ -229,8 +235,24 @@ void exec_hg_close(struct exec_hg *hg); /* safe on nullptr; drops every stream a
 uint64_t exec_hg_hash(const uint8_t *key, uint32_t len);
 /* For tests: ANDed onto the hash of every find and insert (all ones otherwise), and the partition streams written. */
 extern uint64_t exec_hg_test_mask;
-extern bool exec_hg_test_fixed; /* for tests: mem_grant_grow is never asked, so min_slabs is all it uses */
+extern bool exec_hg_test_fixed;       /* for tests: mem_grant_grow is never asked: min_slabs and extra_slabs are all */
+extern uint64_t exec_hg_test_spilled; /* for tests: partition streams written by every table so far */
+extern uint64_t exec_hg_test_moved;   /* for tests: slots moved right by every placement so far */
 uint64_t exec_hg_spills(const struct exec_hg *hg);
+/* A multi table. Its build records go in with exec_hg_insert. exec_hg_built ends the build: *spilled
+ * says whether the records went to partitions. If not, exec_hg_match gives the records of a hash in arrival order
+ * (the caller compares their keys): *at starts as EXEC_HG_FIRST and *rec is nullptr after the last; the table must
+ * not change in between. If spilled, every probe goes in with exec_hg_defer as a record of its body without a key,
+ * into the partition of its hash behind that partition's build records; after exec_hg_finish, exec_hg_next_probe gives
+ * the probe records back one at a time, CN_EOF after the last, each while the table holds the build records it can
+ * match (exec_hg_match), and each exactly once with every build record of its hash: a partition that does not fit is
+ * split again with its probes, and one hash whose build records do not fit is handled in passes that each give the
+ * probes again. A probe record of a pass that holds no build record is not given. The record given holds until the next
+ * call. */
+cn_status exec_hg_built(struct exec_hg *hg, bool *spilled);
+cn_status exec_hg_match(struct exec_hg *hg, uint64_t hash, uint64_t *at, struct exec_hg_rec **rec);
+cn_status exec_hg_defer(struct exec_hg *hg, uint64_t hash, const uint8_t *body, uint32_t body_len);
+cn_status exec_hg_next_probe(struct exec_hg *hg, struct exec_hg_rec **rec);
 
 /* A label expression (LABEL, WILDCARD, AND, OR, NOT) as a postfix program, tested against one element's labels or its
  * one relationship type. */
@@ -341,6 +363,7 @@ cn_status exec_value_bytes(struct exec_ctx *ctx, const val_ref *value, uint8_t *
 extern const exec_vtab exec_fanout_vtab;
 /* HashAggregate and HashDistinct (exec_agg.c): one row per group, by hashing the keys. */
 extern const exec_vtab exec_hgroup_vtab;
+extern const exec_vtab exec_hjoin_vtab;
 cn_status exec_agg_layout(struct exec_ctx *ctx, plan_ref agg, plan_ref *items, uint32_t *n_items);
 cn_status exec_agg_merge(struct exec_ctx *ctx, plan_ref items, uint32_t n_items, uint8_t *acc, const uint8_t *next);
 

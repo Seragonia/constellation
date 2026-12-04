@@ -598,11 +598,11 @@ static plan_ref node_columns(struct plan_test *test, plan_ref node, uint32_t n, 
 {
     plan_ref columns = 0;
     for (uint32_t col = 0; col < n; col++) {
-        const struct plan_column column = {.type = {.tags = 1u << FMT_TAG_NODE}, .group = col < group ? 0 : group,
-                                           .kind = PLAN_COL_NODE};
+        const struct plan_column column = {
+            .type = {.tags = 1u << FMT_TAG_NODE}, .group = col < group ? 0 : group, .kind = PLAN_COL_NODE};
         plan_ref ref = 0;
-        if (plan_arena_alloc(&test->arena, sizeof column, &ref) != CN_OK || opt_write(&test->arena, ref, &column,
-                                                                                     sizeof column) != CN_OK ||
+        if (plan_arena_alloc(&test->arena, sizeof column, &ref) != CN_OK ||
+            opt_write(&test->arena, ref, &column, sizeof column) != CN_OK ||
             plan_list_append(&test->arena, &columns, ref) != CN_OK)
             return 0;
     }
@@ -631,8 +631,8 @@ static uint64_t key_column(struct plan_test *test, plan_ref keys, bool sort_key)
 }
 
 /* MATCH (a:1), (b:2) WHERE a.k = b.k AND a < b, as the front end lowers it (a Scan of b over a Scan of a): a keyed
- * inner Join, its right key over the pair row, the rest a Filter above it, and a Sort on the keys over each input,
- * the right one renumbered to its own row. With rewrites off the nested Scans stay, under no Join. */
+ * inner Join run as a HashJoin, its right key over the pair row, the rest a Filter above it, and no Sort under it.
+ * With rewrites off the nested Scans stay, under no Join. */
 static void equi_join_body(void *arg, uint32_t, int *failed)
 {
     struct plan_test *test = arg;
@@ -640,36 +640,30 @@ static void equi_join_body(void *arg, uint32_t, int *failed)
     for (uint32_t off = 0; off < 2; off++) {
         plan_ref inner = node_columns(test, ot_scan(test, ot_label(test, 1), 0), 1, 0);
         plan_ref outer = plan_test_node(test, PLAN_OP_SCAN, 1, 1, inner, PT_READ(NODE_EXISTENCE, PLAN_ID_ANY));
-        outer = ot_set(test, outer,
-                       OT_PARAMS(test, (struct plan_scan){.element = PLAN_ELEMENT_NODE,
-                                                          .labels = ot_label(test, 2),
-                                                          .out_col = 1}),
-                       0, 0);
+        outer = ot_set(
+            test, outer,
+            OT_PARAMS(test,
+                      (struct plan_scan){.element = PLAN_ELEMENT_NODE, .labels = ot_label(test, 2), .out_col = 1}),
+            0, 0);
         outer = node_columns(test, outer, 2, 1);
         plan_ref less = ot_expr(test, PLAN_EXPR_COMPARE, PLAN_CMP_LT, 0, 0, 2, column(test, 0, 0), column(test, 1, 0));
         plan_ref both = ot_expr(test, PLAN_EXPR_AND, 0, 0, 0, 2, equal(test, prop(test, 9, 0), prop(test, 9, 1)), less);
         plan_ref filter = node_columns(test, ot_filter(test, outer, both), 2, 1);
         static struct ot_rows rows;
         plan_ref out = 0;
-        struct plan_node join, sort;
+        struct plan_node join;
         struct plan_join params;
-        struct plan_sort sort_params;
         CN_CHECK(compile_rows(test, result(test, filter), off == 0 ? 0 : OPT_REWRITES_OFF, &rows, &out));
         if (off == 1) {
-            CN_CHECK(count_op(&rows, PLAN_OP_JOIN) == 0 && count_op(&rows, PLAN_OP_SCAN) == 2);
+            CN_CHECK(count_op(&rows, PLAN_OP_JOIN) == 0 && count_op(&rows, PLAN_OP_HASH_JOIN) == 0 &&
+                     count_op(&rows, PLAN_OP_SCAN) == 2);
             continue;
         }
-        CN_CHECK(first_op(test, out, PLAN_OP_JOIN, &join) != 0 && join.join_kind == PLAN_JOIN_INNER);
+        CN_CHECK(first_op(test, out, PLAN_OP_HASH_JOIN, &join) != 0 && join.join_kind == PLAN_JOIN_INNER);
         CN_CHECK(opt_read(&test->arena, join.params, &params, sizeof params) == CN_OK);
         CN_CHECK(key_column(test, params.left_keys, false) == 0 && key_column(test, params.right_keys, false) == 1);
-        CN_CHECK(count_op(&rows, PLAN_OP_SORT) == 2 && count_op(&rows, PLAN_OP_FILTER) >= 1);
-        for (uint32_t side = 0; side < 2; side++) {
-            plan_ref child = 0;
-            CN_CHECK(plan_list_get(&test->arena, join.children, side, &child) == CN_OK);
-            CN_CHECK(opt_node_read(&test->arena, child, &sort) == CN_OK && sort.op == PLAN_OP_SORT);
-            CN_CHECK(opt_read(&test->arena, sort.params, &sort_params, sizeof sort_params) == CN_OK);
-            CN_CHECK(key_column(test, sort_params.keys, true) == 0);
-        }
+        CN_CHECK(count_op(&rows, PLAN_OP_JOIN) == 0 && count_op(&rows, PLAN_OP_SORT) == 0 &&
+                 count_op(&rows, PLAN_OP_FILTER) >= 1);
     }
     plan_arena_unpin_all(&test->arena);
 }

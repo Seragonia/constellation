@@ -38,6 +38,7 @@ struct runner {
     uint8_t full[EXEC_CHAIN_MAX];
     uint8_t finished[EXEC_CHAIN_MAX];
     uint8_t opened[EXEC_CHAIN_MAX];
+    uint16_t extra[EXEC_CHAIN_MAX];         /* each operator's allowance, counted in the statement's extra_out */
     uint8_t upstream_done[EXEC_STAGES_MAX]; /* the stage above finished and sealed its spool */
     uint8_t spool_open[EXEC_STAGES_MAX];
     uint8_t input_eof[EXEC_STAGES_MAX];
@@ -57,6 +58,7 @@ struct stmt {
     struct runner *root;
     struct runner *top;
     uint32_t grant_slabs;
+    uint32_t extra_out;   /* slabs of the grant handed to operators as their allowance, until their frame closes */
     uint8_t writes;       /* a write runs: the end checks are due */
     uint8_t store_open;   /* store's statement state is open */
     uint8_t eval_waiting; /* eval_ws holds a call that returned CN_WAIT */
@@ -218,7 +220,7 @@ static bool chain_continues(const struct plan_node *node, const struct exec_op_d
 {
     if (node->child_count == 0) return false;
     if ((decl->flags & EXEC_OP_SUBPLANS) == 0) return node->child_count == 1 || holds_inline(node);
-    return node->op == PLAN_OP_APPLY || node->op == PLAN_OP_REPEAT;
+    return node->op == PLAN_OP_APPLY || node->op == PLAN_OP_REPEAT || node->op == PLAN_OP_HASH_JOIN;
 }
 
 /* A chain of operators, cut into stages greedily from the source: a stage holds operators while their minimums, one
@@ -229,6 +231,7 @@ cn_status exec_chain_plan(struct plan_arena *arena, plan_ref root, uint32_t gran
     plan_ref down[EXEC_CHAIN_MAX];
     uint32_t mins[EXEC_CHAIN_MAX];
     uint32_t parks[EXEC_CHAIN_MAX];
+    bool holds[EXEC_CHAIN_MAX];
     bool cut_below[EXEC_CHAIN_MAX] = {0};
     uint32_t n = 0;
     for (plan_ref ref = root; ref != 0;) {
@@ -251,6 +254,7 @@ cn_status exec_chain_plan(struct plan_arena *arena, plan_ref root, uint32_t gran
         down[n] = ref;
         mins[n] = op_min(arena, &copy);
         parks[n] = decl->flags & EXEC_OP_PARK_INPUT;
+        holds[n] = (decl->flags & EXEC_OP_HOLDS) != 0;
         n++;
         ref = 0;
         if (chain_continues(&copy, decl)) CN_TRY(plan_list_get(arena, copy.children, 0, &ref));
@@ -258,6 +262,7 @@ cn_status exec_chain_plan(struct plan_arena *arena, plan_ref root, uint32_t gran
     uint32_t budget = grant_slabs > GRANT_FIXED ? grant_slabs - GRANT_FIXED : 0;
     uint32_t stage = 0;
     uint32_t cost = EXEC_STAGE_OVERHEAD;
+    bool held = false; /* an operator of the current stage keeps its state while it gives output */
     for (uint32_t i = 0; i < n; i++) {
         uint32_t down_i = n - 1 - i;
         out->node[i] = down[down_i];
@@ -267,12 +272,14 @@ cn_status exec_chain_plan(struct plan_arena *arena, plan_ref root, uint32_t gran
             if (++stage == EXEC_STAGES_MAX) return CN_ERR_UNSUPPORTED;
             cost = EXEC_STAGE_OVERHEAD;
             add = mins[down_i];
-            out->whole[stage] = eager;
+            out->whole[stage] = eager || held;
             out->eager[stage] = eager;
+            held = false;
         }
         if (cost + add > budget) return CN_ERR_MEMORY_LIMIT;
         cost += add;
         out->stage[i] = (uint8_t)stage;
+        held = held || holds[down_i];
         if (!parks[down_i] && stage > 0) out->whole[stage] = 1;
     }
     out->n_ops = n;
@@ -334,8 +341,41 @@ static cn_status op_start(struct runner *self, uint32_t idx)
                       .id = idx,
                       .kind = node.op};
     oper->slabs_budget = (uint16_t)op_min(self->ctx->arena, &node);
+    oper->slabs_extra = self->extra[idx];
     self->opened[idx] = 1;
     return vtab->open(oper, self->ctx);
+}
+
+/* Rule 5: the grant above the fixed part, the frames' control slabs, this stage's minimums and the allowances already
+ * out is shared equally by the stage's operators that grow and are not open yet, the first ones taking the rest. An
+ * allowance is not a reservation: the grant can be asked back, so its holder spills when a slab is refused. */
+static cn_status stage_shares(struct runner *self, uint32_t first, uint32_t last)
+{
+    uint32_t cost = GRANT_FIXED + EXEC_STAGE_OVERHEAD + (last - first);
+    uint32_t n_grow = 0;
+    for (const struct runner *up = self->parent; up != nullptr; up = up->parent) cost++;
+    for (uint32_t i = first; i <= last; i++) {
+        struct plan_node node;
+        CN_TRY(exec_node_get(self->ctx, self->chain.node[i], &node));
+        const struct exec_op_decl *decl = exec_op_decl_get(node.op);
+        cost += op_min(self->ctx->arena, &node);
+        if (!self->opened[i] && decl != nullptr && (decl->flags & EXEC_OP_GROWS) != 0) n_grow++;
+    }
+    cost += self->owner->extra_out;
+    if (n_grow == 0 || self->owner->grant_slabs <= cost) return CN_OK;
+    const uint32_t spare = self->owner->grant_slabs - cost;
+    uint32_t nth = 0;
+    for (uint32_t i = first; i <= last; i++) {
+        struct plan_node node;
+        CN_TRY(exec_node_get(self->ctx, self->chain.node[i], &node));
+        const struct exec_op_decl *decl = exec_op_decl_get(node.op);
+        if (self->opened[i] || decl == nullptr || (decl->flags & EXEC_OP_GROWS) == 0) continue;
+        uint32_t share = spare / n_grow + (nth++ < spare % n_grow ? 1u : 0u);
+        if (share > UINT16_MAX) share = UINT16_MAX;
+        self->extra[i] = (uint16_t)share;
+        self->owner->extra_out += share;
+    }
+    return CN_OK;
 }
 
 static cn_status stage_start(struct runner *self)
@@ -345,6 +385,7 @@ static cn_status stage_start(struct runner *self)
     stage_bounds(self, self->stage, &first, &last);
     struct exec_ctx *ctx = self->ctx;
     self->active = 1;
+    CN_TRY(stage_shares(self, first, last));
     if (self->stage > 0 && self->in.ptr == nullptr) CN_TRY(mem_slab_get(ctx->run.runtime, ctx->run.account, &self->in));
     for (uint32_t i = first; i <= last; i++) {
         if (self->out[i].ptr == nullptr) CN_TRY(out_take(self, i));
@@ -753,6 +794,7 @@ static void runner_close(struct runner *self)
     struct exec_ctx *ctx = self->ctx;
     for (uint32_t i = 0; i < self->chain.n_ops; i++) {
         if (self->opened[i]) op_at(self, i)->vt->close(op_at(self, i));
+        self->owner->extra_out -= self->extra[i];
         out_put(self, i);
     }
     for (uint32_t k = 1; k < self->chain.n_stages; k++)

@@ -42,6 +42,23 @@ static void unique_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_test_rows(&fixture, exec_test_result(&fixture, root, 1, tags), 40, text, sizeof text, &batches) ==
              CN_OK);
     CN_CHECK(strcmp(text, "1;5;") == 0);
+    /* Three relationship columns, compared in place: row 2 repeats one, row 3 repeats across the first and the last,
+     * row 4 holds a null between two different ones, row 5 the same id in two graphs. */
+    const plan_ref typed[ROWS * COLS] = {
+        exec_test_int(&fixture, 1), rel(1, 1), rel(1, 2), rel(1, 3),
+        exec_test_int(&fixture, 2), rel(1, 1), rel(1, 1), rel(1, 3),
+        exec_test_int(&fixture, 3), rel(1, 4), rel(1, 2), rel(1, 4),
+        exec_test_int(&fixture, 4), rel(1, 1), none,      rel(1, 2),
+        exec_test_int(&fixture, 5), rel(1, 7), rel(2, 7), rel(3, 7),
+    };
+    const uint32_t rel_tag = 1u << FMT_TAG_RELATIONSHIP | 1u << FMT_TAG_NULL;
+    const uint32_t rel_tags[COLS] = {1u << FMT_TAG_INTEGER, rel_tag, rel_tag, rel_tag};
+    root = exec_test_values(&fixture, ROWS, COLS, typed, rel_tags);
+    root = exec_test_node(&fixture, PLAN_OP_UNIQUE_RELS, root, &unique, sizeof unique, COLS, rel_tags);
+    root = exec_test_node(&fixture, PLAN_OP_PROJECT, root, &number, sizeof number, 1, tags);
+    CN_CHECK(exec_test_rows(&fixture, exec_test_result(&fixture, root, 1, tags), 40, text, sizeof text, &batches) ==
+             CN_OK);
+    CN_CHECK(strcmp(text, "1;4;5;") == 0);
     CN_CHECK(exec_test_close(&fixture));
 }
 
