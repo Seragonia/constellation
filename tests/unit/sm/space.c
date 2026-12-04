@@ -79,6 +79,7 @@ static void boundary_body(void *arg, uint32_t, int *failed)
     const uint64_t pages = FMT_SM_LEAF_PAGES;
     // Pending frees split at a leaf boundary and merge inside one leaf only.
     memset(edit, 0, sizeof *edit);
+    edit->map = test->sm;
     sm_free(edit, pages - 1, 2, 5);
     CN_CHECK(edit->n_pending == 2 && edit->pending[0].start_page == pages - 1 && edit->pending[0].n_pages == 1 &&
              edit->pending[1].start_page == pages && edit->pending[1].n_pages == 1);
@@ -119,8 +120,8 @@ static void boundary_body(void *arg, uint32_t, int *failed)
         } else {
             sm_claim_drop(test->sm, edit);
         }
-        sm_unreserve_pages(test->sm, edit);
         sm_test_take_frees(test, edit);
+        sm_unreserve_pages(test->sm, edit);
         CN_CHECK(sm_test_check(test));
     }
 }
@@ -266,5 +267,47 @@ CN_TEST(u_sm_latch_order)
         if (round % 8 == 7) CN_CHECK(buf_test_run(&test->base, 1, latch_check_body, test));
     }
     CN_CHECK(buf_test_run(&test->base, 1, latch_check_body, test));
+    sm_test_stop(test);
+}
+
+static struct sm_test frees_test;
+static struct sm_edit frees_edit;
+
+static void frees_body(void *arg, uint32_t, int *failed)
+{
+    struct sm_test *test = arg;
+    struct sm_edit *edit = &frees_edit;
+    uint64_t pages[6];
+    const uint64_t epoch = buf_epoch(test->base.pool, test->file.slot);
+    struct fmt_freed_row row;
+    CN_CHECK(sm_frees_held(test->sm) == 0);
+    CN_CHECK(sm_test_alloc(test, 6, SM_ORDINARY, 0, pages) == CN_OK);
+    memset(edit, 0, sizeof *edit);
+    CN_CHECK(sm_reserve_pages(test->sm, edit, 1, SM_ORDINARY) == CN_OK);
+    for (uint32_t i = 0; i < 6; i += 2) sm_free(edit, pages[i], 1, epoch);
+    const uint32_t held = sm_pending_count(edit);
+    CN_CHECK(held > 0 && sm_frees_held(test->sm) == held);
+    CN_CHECK(sm_pending_take(edit, &row, 1) == 1);
+    CN_CHECK(sm_frees_held(test->sm) == held - 1);
+    sm_test_take_frees(test, edit);
+    CN_CHECK(sm_frees_held(test->sm) == 0);
+    sm_unreserve_pages(test->sm, edit);
+
+    // Frees stay counted until they are taken, also across the edit's reservation.
+    memset(edit, 0, sizeof *edit);
+    CN_CHECK(sm_reserve_pages(test->sm, edit, 1, SM_ORDINARY) == CN_OK);
+    sm_free(edit, pages[1], 1, epoch);
+    sm_free(edit, pages[3], 1, epoch);
+    CN_CHECK(sm_pending_count(edit) > 0 && sm_frees_held(test->sm) == sm_pending_count(edit));
+    sm_test_take_frees(test, edit);
+    CN_CHECK(sm_frees_held(test->sm) == 0);
+    sm_unreserve_pages(test->sm, edit);
+}
+
+CN_TEST(u_sm_frees_held)
+{
+    struct sm_test *test = &frees_test;
+    CN_CHECK(sm_test_start(test, 1, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test->base, 1, frees_body, test));
     sm_test_stop(test);
 }

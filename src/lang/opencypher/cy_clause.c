@@ -106,10 +106,10 @@ static cn_status procedure_id(struct cy_bind *bind, const struct lang_ast *name,
     return cy_miss(bind, CN_ERR_SEMANTIC, CY_DETAIL_PROCEDURE_NOT_FOUND, name->offset, message);
 }
 
-/* The yielded fields join the row as variables, under their alias when they have one; *fields and *cols list each
- * field's name and column. */
+/* The yielded fields join the row as variables, under their alias when they have one; *fields, *cols and *aliases
+ * list each field's name, column and variable name. */
 static cn_status yield_items(struct cy_bind *bind, const struct lang_ast *proc, uint64_t first, plan_ref *fields,
-                             plan_ref *cols, plan_ref *where)
+                             plan_ref *cols, plan_ref *aliases, plan_ref *where)
 {
     uint64_t count = 0;
     CN_TRY(cy_count(bind, proc, &count));
@@ -128,6 +128,13 @@ static cn_status yield_items(struct cy_bind *bind, const struct lang_ast *proc, 
         CN_TRY(cy_ast(bind, alias_ref != 0 ? alias_ref : field_ref, &alias_ast));
         CN_TRY(cy_name(bind, &field_ast, 0, &field));
         CN_TRY(cy_append(bind, fields, field));
+        if (alias_ref == 0) {
+            CN_TRY(cy_append(bind, aliases, field));
+        } else {
+            plan_ref alias = 0;
+            CN_TRY(cy_name(bind, &alias_ast, 0, &alias));
+            CN_TRY(cy_append(bind, aliases, alias));
+        }
         CN_TRY(cy_append(bind, cols, bind->ctx.n_cols));
         CN_TRY(cy_declare(bind, &alias_ast, BIND_KIND_VALUE, (struct cy_type){CY_ANY, 0}, bind->ctx.n_cols++, nullptr));
     }
@@ -172,7 +179,9 @@ static cn_status procedure_step(struct cy_bind *bind, struct cy_bind_frame *fram
     if (frame->state == 2) {
         CN_TRY(cy_check_predicate(bind, &bind->value, frame->node.offset));
         CN_TRY(cy_filter(bind, bind->value.expr));
-        return finish(bind);
+        if (frame->keep[1] == 0) return finish(bind);
+        bind->value = (struct cy_val){.aux = frame->keep[1]};
+        return cy_done(bind);
     }
     if (frame->state == 0) {
         frame->index = 1;
@@ -200,11 +209,11 @@ static cn_status procedure_step(struct cy_bind *bind, struct cy_bind_frame *fram
     CN_TRY(cy_ast(bind, name_ref, &name));
     struct plan_procedure_call call = {.args = frame->keep[0], .graph = bind->graph};
     const struct func_entry *entry = nullptr;
-    plan_ref fields = 0, cols = 0, names = 0;
+    plan_ref fields = 0, cols = 0, aliases = 0, names = 0;
     CN_TRY(procedure_id(bind, &name, (uint32_t)argc, &call.func, &entry));
     CN_TRY(cy_place(bind));
     CN_TRY(cy_source(bind, &source));
-    CN_TRY(yield_items(bind, &proc, frame->index, &fields, &cols, &where));
+    CN_TRY(yield_items(bind, &proc, frame->index, &fields, &cols, &aliases, &where));
     bool all = (frame->flags & CY_QF_ALONE) && (fields == 0 || (proc.flags & CY_FLAG_STAR));
     CN_TRY(procedure_yields(bind, entry, fields, cols, all, &call, &names));
     if (entry != nullptr && entry->kind == FUNC_PROCEDURE_OPERATOR) {
@@ -223,6 +232,12 @@ static cn_status procedure_step(struct cy_bind *bind, struct cy_bind_frame *fram
     }
     if (all) {
         bind->value = (struct cy_val){.aux = names, .col = bind->ctx.n_cols};
+        return cy_done(bind);
+    }
+    // A call that is the whole query returns what it yields, in YIELD order.
+    if (frame->flags & CY_QF_ALONE) frame->keep[1] = aliases;
+    if (where == 0 && frame->keep[1] != 0) {
+        bind->value = (struct cy_val){.aux = frame->keep[1]};
         return cy_done(bind);
     }
     if (where == 0) return finish(bind);

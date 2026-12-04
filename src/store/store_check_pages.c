@@ -20,16 +20,18 @@ enum cp_phase : uint8_t { CP_META, CP_DELTA, CP_TREEDIR, CP_FREED, CP_STAGED, CP
 enum cp_claim : uint8_t { CLAIM_TREE = 1, CLAIM_LOB, CLAIM_SM, CLAIM_HEADER, CLAIM_FREED, CLAIM_STAGED };
 enum cp_walk : uint8_t { WALK_TREE, WALK_LOB };
 
-/* The writers and publications the allocation comparison depends on: pages of a live writer, of a commit or of a
- * staging owner appear in the space map but not in the walked trees. */
+/* The writers, publications and maintenance the allocation comparison depends on: pages of a live writer, of a commit or
+ * of a staging owner appear in the space map but not in the walked trees, and a drain, trim, release or checkpoint
+ * moves pages between the map and the trees while the pass runs. */
 struct cp_stamp {
-    uint64_t bound, published, owner;
+    uint64_t bound, published, owner, epoch, fold, release;
 };
 
 struct cp_state {
     struct txn_mgr *mgr;
-    struct cp_stamp start;
-    struct bt_check walk;
+    struct cp_stamp start, walk;
+    _Atomic uint64_t *fold;
+    struct bt_check walk_bt;
     struct bt_cursor cur;
     struct sm_check_cursor sm_map, sm_run;
     struct sorter sst;
@@ -37,6 +39,7 @@ struct cp_state {
     struct bt_tree *meta, *delta;
     buf_pool *pool;
     struct sm *map;
+    const struct store *store;
     store_check_sink_fn *sink;
     void *sink_ctx;
     struct store_check_problem prob;
@@ -54,7 +57,7 @@ struct cp_state {
     uint16_t keyspace;
     uint8_t phase, mode, visit_kind;
     bool begun, walking, row_seen, parked, paused, bad, cl_valid, claims_done, run_valid, runs_done;
-    bool sorted, quiet, inexact;
+    bool sorted, quiet, inexact, volatile_walk;
 };
 static_assert(sizeof(struct cp_state) <= MEM_SLAB_BYTES);
 
@@ -93,9 +96,37 @@ static uint8_t store_kind(uint8_t bt_kind)
     }
 }
 
+/* Returns whether no writer held a transaction id, the state the comparison needs at the start. */
+static bool stamp_take(struct cp_state *st, struct cp_stamp *out)
+{
+    uint64_t oldest = 0;
+    txn_ckpt_capture(st->mgr, &out->bound, &oldest);
+    out->published = atomic_load_explicit(&st->mgr->published_csn, memory_order_acquire);
+    out->owner = atomic_load_explicit(&st->mgr->next_owner, memory_order_acquire);
+    out->epoch = buf_epoch(st->pool, sm_slot(st->map));
+    out->fold = atomic_load_explicit(st->fold, memory_order_acquire);
+    out->release = sm_release_gen(st->map);
+    return oldest == out->bound;
+}
+
+static bool stamp_same(const struct cp_stamp *a, const struct cp_stamp *b)
+{
+    return a->bound == b->bound && a->published == b->published && a->owner == b->owner && a->epoch == b->epoch &&
+           a->fold == b->fold && a->release == b->release;
+}
+
 static cn_status report(struct cp_state *st, uint8_t kind, uint64_t page, uint16_t keyspace, cn_status status,
                         int64_t expected, int64_t found, cn_slice key)
 {
+    // Pages of a volatile walk may be freed and reused while it reads them: a finding stands only if nothing moved.
+    if (st->volatile_walk) {
+        struct cp_stamp now;
+        stamp_take(st, &now);
+        if (!stamp_same(&now, &st->walk)) {
+            st->inexact = true;
+            return CN_OK;
+        }
+    }
     st->bad = st->bad || kind == STORE_CHECK_CORRUPT;
     st->prob = (struct store_check_problem){.kind = kind,
                                             .keyspace = keyspace,
@@ -188,20 +219,26 @@ static cn_status owner_published(struct cp_state *st, const uint8_t *owner, bool
 
 static void walk_start(struct cp_state *st, enum cp_walk mode, uint32_t tree_id, uint16_t keyspace)
 {
-    memset(&st->walk, 0, sizeof st->walk);
+    memset(&st->walk_bt, 0, sizeof st->walk_bt);
     st->mode = mode;
     st->tree_id = tree_id;
     st->keyspace = keyspace;
     st->visit_kind = mode == WALK_LOB ? CLAIM_LOB : CLAIM_TREE;
     st->walking = true;
+    if (mode == WALK_LOB) stamp_take(st, &st->walk);
 }
 
+/* A large value's pages come from a freed row, which a release may free while the walk reads them. */
 static cn_status walk_once(struct cp_state *st, bool *done)
 {
-    if (st->mode == WALK_LOB)
-        return bt_check_lob(st->pool, st->map, &st->lob, CP_STEP_PAGES, &st->walk, visit_page, bt_sink, st, done);
-    return bt_check_tree(st->pool, st->map, &st->ref, st->tree_id, st->keyspace, CP_STEP_PAGES, &st->walk, visit_page,
-                         bt_sink, st, done);
+    st->volatile_walk = st->mode == WALK_LOB;
+    cn_status status = st->mode == WALK_LOB
+                           ? bt_check_lob(st->pool, st->map, &st->lob, CP_STEP_PAGES, &st->walk_bt, visit_page, bt_sink,
+                                          st, done)
+                           : bt_check_tree(st->pool, st->map, &st->ref, st->tree_id, st->keyspace, CP_STEP_PAGES,
+                                           &st->walk_bt, visit_page, bt_sink, st, done);
+    st->volatile_walk = false;
+    return status;
 }
 
 static cn_status step_tree_phase(struct cp_state *st, struct bt_tree *tree, uint32_t tree_id, uint8_t next)
@@ -288,7 +325,16 @@ static cn_status step_staged(struct cp_state *st)
     return claim(st, be64_at(st->row_key + 18), le64_at(st->row_val), CLAIM_STAGED);
 }
 
-static cn_status step_sm(struct cp_state *st)
+/* Runs fn with the volatile flag set: its reports go through the movement check of report. */
+static cn_status volatile_call(struct cp_state *st, cn_status (*fn)(struct cp_state *))
+{
+    st->volatile_walk = true;
+    cn_status status = fn(st);
+    st->volatile_walk = false;
+    return status;
+}
+
+static cn_status sm_body(struct cp_state *st)
 {
     bool done = false;
     st->visit_kind = CLAIM_SM;
@@ -299,6 +345,12 @@ static cn_status step_sm(struct cp_state *st)
     CN_TRY(status);
     if (done) st->phase = CP_SORT;
     return CN_OK;
+}
+
+static cn_status step_sm(struct cp_state *st)
+{
+    if (!st->sm_map.started) stamp_take(st, &st->walk);
+    return volatile_call(st, sm_body);
 }
 
 static cn_status claim_next(struct cp_state *st)
@@ -317,7 +369,7 @@ static cn_status claim_next(struct cp_state *st)
     return CN_OK;
 }
 
-static cn_status run_next(struct cp_state *st)
+static cn_status runs_body(struct cp_state *st)
 {
     uint64_t first = 0, n = 0;
     bool found = false;
@@ -339,6 +391,11 @@ static cn_status run_next(struct cp_state *st)
     return CN_OK;
 }
 
+static cn_status run_next(struct cp_state *st)
+{
+    return volatile_call(st, runs_body);
+}
+
 static cn_status step_sort(struct cp_state *st)
 {
     bool ready = false;
@@ -346,29 +403,29 @@ static cn_status step_sort(struct cp_state *st)
     if (!ready) return CN_OK;
     st->p = st->cend = 0;
     st->cl_valid = st->claims_done = st->run_valid = st->runs_done = false;
+    stamp_take(st, &st->walk);
     st->phase = CP_MERGE;
     return CN_OK;
 }
 
-/* Returns whether no writer held a transaction id, the state the comparison needs at the start. */
-static bool stamp_take(struct txn_mgr *mgr, struct cp_stamp *out)
+/* The allocation comparison may report only while nothing changed since the first call: no commit, no writer began or
+ * took a staging owner, no drain, trim, release or checkpoint ran, no writer was live at the start, and no edit holds a
+ * pending free, since its pages are allocated yet named by no row. Checked before each report; once false it stays
+ * false. */
+/* A drain, trim or purge between two of its steps holds pages it freed that no row names yet. */
+static bool maintenance_held(const struct cp_state *st)
 {
-    uint64_t oldest = 0;
-    txn_ckpt_capture(mgr, &out->bound, &oldest);
-    out->published = atomic_load_explicit(&mgr->published_csn, memory_order_acquire);
-    out->owner = atomic_load_explicit(&mgr->next_owner, memory_order_acquire);
-    return oldest == out->bound;
+    for (uint32_t i = 0; i < st->store->n_claims; i++)
+        if (atomic_load(&st->store->claims[i].state) != 0) return true;
+    return sm_frees_held(st->map) != 0;
 }
 
-/* The allocation comparison may report only while nothing changed since the first call: no commit, no writer began or
- * took a staging owner, and no writer was live at the start. Checked before each report; once false it stays false. */
 static bool allocation_exact(struct cp_state *st)
 {
     if (!st->inexact) {
         struct cp_stamp now;
-        stamp_take(st->mgr, &now);
-        st->inexact = !st->quiet || now.bound != st->start.bound || now.published != st->start.published ||
-                      now.owner != st->start.owner;
+        stamp_take(st, &now);
+        st->inexact = !st->quiet || !stamp_same(&now, &st->start) || maintenance_held(st);
     }
     return !st->inexact;
 }
@@ -443,16 +500,38 @@ static cn_status park(struct cp_state *st)
     return CN_OK;
 }
 
+/* Under the exclusive gate, as drain's first step freezes its view: a current view freezes where it stands, so the pages
+ * the walk reaches are immutable and stay allocated while the transaction holds the view. A frozen view needs nothing. */
+/* false when the view was frozen before: it is older than the space map the pass compares it with. */
+static bool freeze_view(struct txn *txn)
+{
+    const struct txn_env *env = txn_env(txn);
+    sch_gate_freeze(env->gate);
+    const bool current = !txn_view(txn)->frozen;
+    if (current) {
+        const uint8_t slot = sm_slot(env->sm);
+        buf_epoch_advance(env->pool, slot);
+        txn_view_publish(txn->mgr, buf_epoch(env->pool, slot));
+    }
+    sch_gate_release(env->gate);
+    return current;
+}
+
 static cn_status pages_call(struct cp_state *st, struct txn *txn, uint32_t rows, bool *done)
 {
     if (!st->begun) {
+        const bool current = freeze_view(txn);
         const struct txn_env *env = txn_env(txn);
         struct view *view = txn_view(txn);
         st->begun = true;
         st->mgr = txn->mgr;
-        st->quiet = stamp_take(st->mgr, &st->start);
         st->pool = env->pool;
         st->map = env->sm;
+        st->store = env->store;
+        st->fold = env->fold_gen;
+        // Another referenced view, a reader or a maintenance step's pin, keeps pages allocated that this view does not reach.
+        uint64_t epochs[2];
+        st->quiet = current && stamp_take(st, &st->start) && txn_view_epochs(st->mgr, epochs, 2) <= 1 && !maintenance_held(st);
         st->meta = view->meta;
         st->delta = view->delta;
         st->phase = CP_META;

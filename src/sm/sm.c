@@ -989,6 +989,7 @@ cn_status sm_reserve_pages(struct sm *map, struct sm_edit *edit, uint32_t n, enu
 {
     CN_ASSERT(edit->slot == 0 && edit->alloc_leaf == nullptr && n >= 1 && n <= SM_RESERVE_MAX);
     edit->cls = cls;
+    edit->map = map;
     for (;;) {
         os_mutex_lock(&map->mutex);
         bool room = map->root.page_id != 0 && map->free_pages >= map->reserved + floor_of(map, cls) + n;
@@ -1084,8 +1085,9 @@ void sm_unalloc(struct sm *map, struct sm_edit *edit, uint64_t page)
 
 static void pending_add(struct sm_edit *edit, const struct fmt_freed_row *row)
 {
-    CN_ASSERT(edit->n_pending < SM_PENDING_MAX);
+    CN_ASSERT(edit->n_pending < SM_PENDING_MAX && edit->map != nullptr);
     edit->pending[edit->n_pending++] = *row;
+    atomic_fetch_add_explicit(&edit->map->frees_held, 1, memory_order_relaxed);
 }
 
 void sm_free(struct sm_edit *edit, uint64_t first_page, uint64_t n_pages, uint64_t write_gen)
@@ -1127,7 +1129,13 @@ uint32_t sm_pending_take(struct sm_edit *edit, struct fmt_freed_row *out, uint32
     memcpy(out, edit->pending, n * sizeof *out);
     memmove(edit->pending, edit->pending + n, (edit->n_pending - n) * sizeof *out);
     edit->n_pending -= n;
+    if (n != 0) atomic_fetch_sub_explicit(&edit->map->frees_held, n, memory_order_relaxed);
     return n;
+}
+
+uint64_t sm_frees_held(const struct sm *map)
+{
+    return atomic_load_explicit(&map->frees_held, memory_order_acquire);
 }
 
 cn_status sm_pin_leaf(struct sm *map, struct sm_edit *edit, uint64_t page)

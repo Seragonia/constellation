@@ -434,6 +434,16 @@ cn_status api_db_pages(cn_db handle, uint64_t *file_pages, uint64_t *free_pages)
     return CN_OK;
 }
 
+cn_status api_db_funcs(cn_db handle, struct exec_funcs **out)
+{
+    struct api_runtime *runtime = nullptr;
+    struct api_db *database = nullptr;
+    CN_TRY(api_db_begin(handle, &runtime, &database));
+    *out = database->engine->funcs;
+    api_db_end(runtime, handle);
+    return CN_OK;
+}
+
 cn_status api_db_maint_busy(cn_db handle, bool *busy)
 {
     struct api_runtime *runtime = nullptr;

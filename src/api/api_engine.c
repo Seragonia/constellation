@@ -175,6 +175,7 @@ static cn_status engine_registries(struct api_engine *engine)
     CN_TRY(alg_register(engine->funcs));
     CN_TRY(ld_register());
     CN_TRY(fts_register(engine->funcs));
+    CN_TRY(api_grammar_register(engine->funcs));
     return vec_register(engine->funcs);
 }
 

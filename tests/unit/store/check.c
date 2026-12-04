@@ -432,7 +432,7 @@ static void drained_body(void *arg, uint32_t, int *failed)
     CN_CHECK(build_drained(arg, FAULT_NODES));
 }
 
-static bool run_fault_shape(buf_test_body *corrupt, bool drained)
+static bool run_prepared(buf_test_body *prep, buf_test_body *corrupt)
 {
     struct txn_test *test = &check_test;
     if (txn_test_start_n(test, 2, 0) != CN_OK) return false;
@@ -444,12 +444,16 @@ static bool run_fault_shape(buf_test_body *corrupt, bool drained)
         test->env.commit = test_commit;
         test->env.stmt_clear = store_stmt_clear;
         check_store = store;
-        buf_test_body *prep = drained ? drained_body : fault_body;
         ok = buf_test_run(&test->b.s.base, 1, prep, test) && buf_test_run(&test->b.s.base, 1, corrupt, test);
     }
     if (store != nullptr) store_close(store);
     txn_test_stop(test);
     return ok;
+}
+
+static bool run_fault_shape(buf_test_body *corrupt, bool drained)
+{
+    return run_prepared(drained ? drained_body : fault_body, corrupt);
 }
 
 static bool run_fault(buf_test_body *corrupt)
@@ -1559,4 +1563,167 @@ static void rel_missing_body(void *arg, uint32_t, int *failed)
 CN_TEST(u_check_rel_entry_missing)
 {
     CN_CHECK(run_indexed(rel_missing_body));
+}
+
+/* ---- the checks beside maintenance: k calls, then a drain step and a checkpoint, then the rest ---- */
+
+enum : uint32_t { ILV_NODES = 24, ILV_FAULT_CALLS = 3 };
+enum : uint32_t { ILV_NONE = UINT32_MAX };
+static uint32_t ilv_k, ilv_total;
+static uint64_t ilv_root;
+
+static void ilv_prepare_body(void *arg, uint32_t, int *failed)
+{
+    memset(&check_maint, 0, sizeof check_maint);
+    CN_CHECK(build_drained(arg, ILV_NODES));
+}
+
+/* A drain step that may fail on a damaged page, then the publication a checkpoint makes. */
+static void maintain(struct txn_test *test)
+{
+    struct sch_wait_desc wait = {0};
+    cn_status status = CN_OK;
+    while ((status = store_drain_step(check_store, &test->b.ctx, &check_maint, &wait)) == CN_WAIT) spin(&wait);
+    sch_gate_freeze(test->env.gate);
+    buf_pool *pool = bt_test_pool(&test->b);
+    buf_epoch_advance(pool, test->b.s.file.slot);
+    txn_view_publish(test->mgr, buf_epoch(pool, test->b.s.file.slot));
+    sch_gate_release(test->env.gate);
+}
+
+static cn_status pages_walk(struct txn_test *test, struct txn *txn, uint32_t k, uint32_t *calls)
+{
+    struct run_ctx ctx = test->b.ctx;
+    ctx.cancel = &check_never;
+    n_seen = 0;
+    memset(&pages_state, 0, sizeof pages_state);
+    bool done = false, ran = false;
+    cn_status status = CN_OK;
+    *calls = 0;
+    while (!done && (status == CN_OK || status == CN_PENDING)) {
+        if (*calls == k && !ran) {
+            ran = true;
+            maintain(test);
+        }
+        status = store_check_pages(txn, &ctx, 1, &pages_state, collect, nullptr, &done);
+        (*calls)++;
+    }
+    return status;
+}
+
+static cn_status model_walk(struct txn_test *test, struct txn *txn, uint32_t k, uint32_t *calls)
+{
+    struct run_ctx ctx = test->b.ctx;
+    ctx.cancel = &check_never;
+    n_seen = 0;
+    memset(&check_state, 0, sizeof check_state);
+    bool done = false, ran = false;
+    cn_status status = CN_OK;
+    *calls = 0;
+    while (!done && (status == CN_OK || status == CN_PENDING)) {
+        if (*calls == k && !ran) {
+            ran = true;
+            maintain(test);
+        }
+        status = store_check_graph(txn, &ctx, G, 1, &check_state, check_iters, collect, nullptr, &done);
+        (*calls)++;
+    }
+    return status;
+}
+
+/* Only the inexact row: the allocation comparison is withheld while maintenance runs, and nothing else is reported. */
+static bool only_inexact(void)
+{
+    if (n_seen > SEEN_MAX) return false;
+    for (uint32_t i = 0; i < n_seen; i++)
+        if (seen[i].kind != STORE_CHECK_INEXACT) return false;
+    return true;
+}
+
+static void ilv_pages_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_ro(arg);
+    CN_CHECK(txn != nullptr);
+    uint32_t calls = 0;
+    CN_CHECK(pages_walk(arg, txn, ilv_k, &calls) == CN_OK && only_inexact());
+    if (ilv_k == ILV_NONE) ilv_total = calls;
+    txn_rollback(txn);
+}
+
+static void ilv_model_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_ro(arg);
+    CN_CHECK(txn != nullptr);
+    uint32_t calls = 0;
+    CN_CHECK(model_walk(arg, txn, ilv_k, &calls) == CN_OK && n_seen == 0);
+    if (ilv_k == ILV_NONE) ilv_total = calls;
+    txn_rollback(txn);
+}
+
+/* The page check after every call count, with a drain step and a checkpoint at that point: no finding but the
+ * inexact row, on a clean graph. */
+CN_TEST(u_check_pages_interleaved)
+{
+    ilv_k = ILV_NONE;
+    CN_CHECK(run_prepared(ilv_prepare_body, ilv_pages_body) && ilv_total > 0);
+    for (uint32_t k = 0; k < ilv_total; k++) {
+        ilv_k = k;
+        CN_CHECK(run_prepared(ilv_prepare_body, ilv_pages_body));
+    }
+}
+
+/* The model check after every call count, with a drain step and a checkpoint at that point: no finding. */
+CN_TEST(u_check_model_interleaved)
+{
+    ilv_k = ILV_NONE;
+    CN_CHECK(run_prepared(ilv_prepare_body, ilv_model_body) && ilv_total > 0);
+    for (uint32_t k = 0; k < ilv_total; k++) {
+        ilv_k = k;
+        CN_CHECK(run_prepared(ilv_prepare_body, ilv_model_body));
+    }
+}
+
+/* A page of the delta's root that no longer matches its checksum: the page check reports it while the drain and the
+ * checkpoint run beside it, and reports nothing else but the inexact row. */
+static bool page_damage(struct txn_test *test, uint64_t page)
+{
+    uint8_t *bytes = test->b.s.base.scratch;
+    buf_pool *pool = bt_test_pool(&test->b);
+    bt_test_publish(&test->b);
+    if (buf_flush_gen(pool, test->b.s.file.slot, buf_epoch(pool, test->b.s.file.slot) - 1) != CN_OK ||
+        !buf_test_evicts(pool, test->b.s.file.slot, page) ||
+        buf_test_io(&test->b.s.base, test->b.s.file.file, OS_IO_READ, page, bytes) != CN_OK)
+        return false;
+    bytes[100] ^= 0x5a;
+    return buf_test_io(&test->b.s.base, test->b.s.file.file, OS_IO_WRITE, page, bytes) == CN_OK;
+}
+
+static bool only_damage_and_inexact(void)
+{
+    if (n_seen > SEEN_MAX) return false;
+    for (uint32_t i = 0; i < n_seen; i++) {
+        const bool corrupt_root = seen[i].kind == STORE_CHECK_CORRUPT && seen[i].subject == ilv_root;
+        if (!corrupt_root && seen[i].kind != STORE_CHECK_INEXACT) return false;
+    }
+    return has_kind(STORE_CHECK_CORRUPT);
+}
+
+static void fault_maint_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    CN_CHECK(test->mgr->delta.ref.height >= 2);
+    ilv_root = test->mgr->delta.ref.root.page_id;
+    CN_CHECK(page_damage(test, ilv_root));
+    for (uint32_t k = 1; k <= ILV_FAULT_CALLS; k++) {
+        struct txn *txn = begin_ro(test);
+        CN_CHECK(txn != nullptr);
+        uint32_t calls = 0;
+        CN_CHECK(pages_walk(test, txn, k, &calls) == CN_OK && only_damage_and_inexact());
+        txn_rollback(txn);
+    }
+}
+
+CN_TEST(u_check_fault_under_maintenance)
+{
+    CN_CHECK(run_prepared(fault_body, fault_maint_body));
 }

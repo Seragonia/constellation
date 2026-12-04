@@ -1213,8 +1213,10 @@ static cn_status join_run(struct check *st, const struct ck_join_spec *spec, str
             status = step_stat(&s, sscan, spec, &jn->ssub, &jn->sval, jn->skey, &jn->skey_len);
             if (status != CN_OK && status != CN_EOF) return status;
             jn->sh = status == CN_OK;
-            CN_TRY(
-                report(st, STORE_CHECK_STAT, ck_kinfo[CK_STAT].tag, spec->stat, sub, (cn_slice){key, key_len}, 0, val));
+            // A statistic that fell back to zero keeps its row: nothing is counted for it and nothing is wrong.
+            if (val != 0)
+                CN_TRY(report(st, STORE_CHECK_STAT, ck_kinfo[CK_STAT].tag, spec->stat, sub, (cn_slice){key, key_len}, 0,
+                              val));
         } else {
             uint8_t key[FMT_KEY_MAX];
             const uint32_t key_len = jn->skey_len;

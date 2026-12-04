@@ -31,6 +31,7 @@ struct api_templates {
     os_mutex add;
     os_mutex lock;
     struct api_tmpl **pages[API_TMPL_PAGES];
+    struct api_tmpl *first, *last; /* in the order they were added */
     uint64_t count;
 };
 
@@ -63,6 +64,9 @@ struct api_engine {
     uint8_t db_id[16];
     char temp_name[72]; /* cn-<db_id hex>-<random hex> */
 };
+
+/* db.grammar(language), the procedure cn_grammar_export runs. */
+[[nodiscard]] cn_status api_grammar_register(struct exec_funcs *funcs);
 
 /* path null: in-memory. Runs recovery and fills *recovery; on failure nothing stays open and error names the cause
  * (an unreadable log block in its position, phase CN_PHASE_OPEN). Host thread. */

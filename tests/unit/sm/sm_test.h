@@ -100,8 +100,8 @@ static inline cn_status sm_test_alloc_in(struct sm_test *test, struct sm_edit *e
         LeaveCriticalSection(&test->model);
         if (pages != nullptr) pages[i] = page;
     }
-    sm_unreserve_pages(test->sm, edit);
     sm_test_take_frees(test, edit);
+    sm_unreserve_pages(test->sm, edit);
     return status;
 }
 
@@ -121,6 +121,7 @@ static inline void sm_test_free_in(struct sm_test *test, struct sm_edit *edit, u
     }
     LeaveCriticalSection(&test->model);
     memset(edit, 0, sizeof *edit);
+    edit->map = test->sm;
     sm_free(edit, first, n, buf_epoch(test->base.pool, test->file.slot));
     sm_test_take_frees(test, edit);
 }
@@ -139,8 +140,8 @@ static inline cn_status sm_test_release_run(struct sm_test *test, struct sm_edit
     sm_release_gen_advance(test->sm);
     cn_status status = sm_pin_leaf(test->sm, edit, run.start_page);
     if (status == CN_OK) sm_clear_run(test->sm, edit, run.start_page, run.n_pages);
-    sm_unreserve_pages(test->sm, edit);
     sm_test_take_frees(test, edit);
+    sm_unreserve_pages(test->sm, edit);
     return status;
 }
 

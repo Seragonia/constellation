@@ -76,18 +76,16 @@ static cn_status check_plan(struct alg_run *run, struct alg_estimate *out)
     CN_TRY(alg_opt_u64(core, "level", 0, &level));
     if (level != CHECK_LEVEL_PAGES && level != CHECK_LEVEL_FULL)
         return alg_fail(core, CN_ERR_ARGUMENT, "the check level must be CN_CHECK_PAGES or CN_CHECK_FULL");
+    // The run drops its options after the plan: the level is kept here.
+    ((struct check_op *)alg_self(run))->level = (uint32_t)level;
     out->state_bytes = sizeof(struct check_op);
     out->passes = 1;
     out->resumable_mid_run = true;
     return CN_OK;
 }
 
-static cn_status check_start(struct alg_run *run)
+static cn_status check_start(struct alg_run *)
 {
-    struct check_op *op = alg_self(run);
-    uint64_t level = 0;
-    CN_TRY(alg_opt_u64(alg_core_of(run), "level", 0, &level));
-    op->level = (uint32_t)level;
     return CN_OK;
 }
 

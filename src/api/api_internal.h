@@ -8,6 +8,8 @@
 cn_status api_db_delta(cn_db handle, uint64_t *bytes, uint64_t *cap, uint64_t *tasks);
 cn_status api_db_pages(cn_db handle, uint64_t *file_pages, uint64_t *free_pages);
 cn_status api_db_maint_busy(cn_db handle, bool *busy);
+/* Test hook: the function registry of an open database, where a test adds a procedure that statements then call. */
+cn_status api_db_funcs(cn_db handle, struct exec_funcs **out);
 #include "base.h"
 #include "constellation.h"
 #include "mem.h"

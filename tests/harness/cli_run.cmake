@@ -1,4 +1,4 @@
-# u_cli_run: the constellation program on a scratch database. Run as
+# CN_TEST(u_cli_run): the constellation program on a scratch database. Run as
 #   cmake -DCLI=<program> -DSCRATCH=<directory> [-DSANITIZE=asan] -P cli_run.cmake
 file(MAKE_DIRECTORY ${SCRATCH})
 string(RANDOM LENGTH 8 tag)
@@ -242,10 +242,7 @@ expect(".read runs a file" 0 "seven\r\n7\r\n")
 run(${common} --create ${other} "CREATE (:O)")
 expect("create another database" 0 "")
 run(${common} --format csv -f ${dots6} ${db})
-expect(".open is not in this build" 1 "")
-if(NOT run_err MATCHES "[.]open: not implemented in this build")
-  message(SEND_ERROR ".open: no message in [${run_err}]")
-endif()
+expect(".open switches to another database" 0 "c\r\n1\r\n")
 run(${common} --format csv -f ${dots7} ${db})
 expect(".timer on" 0 "one\r\n1\r\n")
 if(NOT run_err MATCHES "time: [0-9]+ us")
@@ -256,11 +253,8 @@ expect(".help" 0 "-")
 if(NOT run_out MATCHES "[.]run NAME")
   message(SEND_ERROR ".help: no .run line in [${run_out}]")
 endif()
-run(${common} -f ${dots9} ${db})
-expect(".templates is not implemented yet" 1 "")
-if(NOT run_err MATCHES "[.]templates: not implemented in this build")
-  message(SEND_ERROR ".templates: no message in [${run_err}]")
-endif()
+run(${common} --format csv -f ${dots9} ${db})
+expect(".templates with none registered" 0 "name,language,text\r\n")
 
 
 # Compares a written file with the expected text: by its length, then by its checksum.
@@ -375,6 +369,36 @@ run(--allow-read ${inside} --format csv -f ${outside} ${db})
 expect("-f outside an --allow-read directory" 1 "")
 run(--allow-read ${inside} --format csv --template adults=${outside} ${db} "RETURN 1")
 expect("--template outside an --allow-read directory" 1 "")
+
+# .templates lists the registered templates; .open switches to another database with the same options and
+# templates, and a failed .open keeps the current one.
+set(listed ${SCRATCH}/cli_${tag}_listed.cy)
+set(second ${SCRATCH}/cli_${tag}_second.cndb)
+set(open_script ${inside}/open.cy)
+file(WRITE ${inside}/count.cy "MATCH (n:P) RETURN count(n) AS c")
+file(WRITE ${open_script} ".templates\n.open ${second}\nMATCH (n) RETURN count(n) AS c;\nCREATE (:Q);\n.run count\n.open ${db}\n.run count\n.open ${SCRATCH}/cli_${tag}_no/dir.cndb\n")
+run(--allow-read ${inside} ${common} --format csv --template count=${inside}/count.cy -f ${open_script} ${db})
+expect(".templates and .open" 1 "name,language,text\r\ncount,opencypher,MATCH (n:P) RETURN count(n) AS c\r\nc\r\n0\r\nc\r\n0\r\nc\r\n2\r\n")
+run(${common} --format csv ${second} "MATCH (n:Q) RETURN count(n) AS c")
+expect(".open wrote to the second database" 0 "c\r\n1\r\n")
+file(REMOVE ${open_script} ${inside}/count.cy ${second} ${listed})
+
+# .schema prints the labels, types and property keys, or those of one name; .grammar prints the export of a language.
+set(schema_db ${SCRATCH}/cli_${tag}_schema.cndb)
+set(schema_script ${SCRATCH}/cli_${tag}_schema.cy)
+file(WRITE ${schema_script} "CREATE (:P {age: 1})-[:K]->(:Q);\n.schema\n.schema age\n.schema none\n")
+run(${common} --format csv -f ${schema_script} ${schema_db})
+expect(".schema" 0 "kind,name,text\r\nlabel,P,`P`\r\nlabel,Q,`Q`\r\ntype,K,`K`\r\nproperty,@id,`@id`\r\nproperty,age,`age`\r\nkind,name,text\r\nproperty,age,`age`\r\nkind,name,text\r\n")
+file(WRITE ${schema_script} ".grammar sparql\n")
+run(${common} --format csv -f ${schema_script} ${schema_db})
+expect(".grammar of another language" 0 "-")
+if(NOT run_out MATCHES "^kind,name,text\r?\nproduction,[A-Za-z]+,[A-Za-z]+ ::= " OR NOT run_out MATCHES "\nlabel,P,<P>\r?\n")
+  message(SEND_ERROR ".grammar sparql: stdout [${run_out}]")
+endif()
+file(WRITE ${schema_script} ".grammar klingon\n")
+run(${common} --format csv -f ${schema_script} ${schema_db})
+expect(".grammar of an unknown language" 1 "")
+file(REMOVE ${schema_db} ${schema_script})
 
 file(REMOVE ${outside} ${inside}/a.cy ${inside}/read_outside.cy ${inside}/read_inside.cy ${inside}/plain.cy)
 file(REMOVE_RECURSE ${inside})

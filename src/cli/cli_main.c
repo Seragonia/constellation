@@ -443,7 +443,10 @@ static void put_separator(uint32_t format, bool last)
         put(&cli.out, last ? "\n" : " | ");
 }
 
-static cn_status print_rows(cn_result result, uint32_t format)
+/* Whether print_rows prints a row; ctx is the caller's. */
+typedef bool row_filter(cn_batch batch, uint32_t row, const void *ctx);
+
+static cn_status print_rows(cn_result result, uint32_t format, row_filter *keep, const void *ctx)
 {
     cn_batch batch;
     cn_error error = {0};
@@ -466,6 +469,7 @@ static cn_status print_rows(cn_result result, uint32_t format)
         uint32_t rows = 0;
         status = cn_batch_rows(batch, &rows);
         for (uint32_t row = 0; status == CN_OK && row < rows; row++) {
+            if (keep != nullptr && !keep(batch, row, ctx)) continue;
             if (format == CLI_FORMAT_JSON) put(out, cli.json_first ? "" : ",\n");
             cli.json_first = false;
             if (json) put(out, "{");
@@ -984,7 +988,7 @@ static cn_status run_prepared(cn_stmt stmt)
     if (status != CN_OK) {
         if (!printed) err_report("statement", status, &error);
     } else {
-        status = print_rows(result, format);
+        status = print_rows(result, format, nullptr, nullptr);
         (void)cn_result_close(result);
     }
     (void)cn_stmt_close(stmt);
@@ -1029,12 +1033,79 @@ static cn_status run_template(const char *name)
     return status;
 }
 
+/* .templates: the templates registered on the database, as rows (name, language, text). */
+static cn_status dot_templates(void)
+{
+    uint32_t format = cli.opts.format != 0 ? cli.opts.format : cli.terminal ? CLI_FORMAT_TABLE : CLI_FORMAT_JSONL;
+    cn_error error;
+    cn_result result;
+    cn_status status = cn_template_list(cli.conn, &result, &error);
+    if (status != CN_OK) {
+        err_report("templates", status, &error);
+        return status;
+    }
+    status = print_rows(result, format, nullptr, nullptr);
+    (void)cn_result_close(result);
+    return status;
+}
+
+/* Whether the string cell (col, row) holds exactly the len bytes of text; a large one is read in pieces. */
+static bool cell_is(cn_batch batch, uint32_t col, uint32_t row, const char *text, uint64_t len)
+{
+    cn_value value;
+    if (cn_batch_value(batch, col, row, &value) != CN_OK || value.type != CN_TYPE_STRING || value.u.bytes.len != len)
+        return false;
+    if (!(value.flags & CN_VALUE_LARGE)) return len == 0 || memcmp(value.u.bytes.ptr, text, len) == 0;
+    cn_lob lob;
+    if (cn_lob_open(batch, col, row, &lob, nullptr) != CN_OK) return false;
+    char piece[2048];
+    bool same = true;
+    for (uint64_t at = 0; same && at < len;) {
+        uint32_t n = 0;
+        same = cn_lob_read(lob, at, piece, sizeof piece, &n, nullptr) == CN_OK && n > 0 && at + n <= len &&
+               memcmp(piece, text + at, n) == 0;
+        at += n;
+    }
+    return cn_lob_close(lob) == CN_OK && same;
+}
+
+/* .schema keeps the catalog rows, and only those of the name it was given. */
+static bool schema_row(cn_batch batch, uint32_t row, const void *ctx)
+{
+    const char *name = ctx;
+    return !cell_is(batch, 0, row, "production", 10) && (*name == '\0' || cell_is(batch, 1, row, name, strlen(name)));
+}
+
+/* .schema [NAME] and .grammar [LANGUAGE]: the grammar export of the statement language, or of LANGUAGE. */
+static cn_status dot_grammar(bool schema, const char *arg)
+{
+    uint32_t lang = cli.opts.lang;
+    if (!schema && *arg != '\0' && (lang = cli_lang_parse(arg)) == 0) {
+        err_text(".grammar takes opencypher, gql, sqlpgq, gremlin, sparql or graphql\n");
+        return CN_ERR_ARGUMENT;
+    }
+    uint32_t format = cli.opts.format != 0 ? cli.opts.format : cli.terminal ? CLI_FORMAT_TABLE : CLI_FORMAT_JSONL;
+    cn_error error;
+    cn_result result;
+    cn_status status = cn_grammar_export(cli.conn, lang, &result, &error);
+    if (status != CN_OK) {
+        err_report(schema ? "schema" : "grammar", status, &error);
+        return status;
+    }
+    status = print_rows(result, format, schema ? schema_row : nullptr, arg);
+    (void)cn_result_close(result);
+    return status;
+}
+
 static void dot_help(void)
 {
     put(&cli.out, ".help                       this list\n");
     put(&cli.out, ".param NAME=TYPE:VALUE      bind a parameter for .run and for statements\n");
     put(&cli.out, ".params                     the parameters bound\n");
     put(&cli.out, ".run NAME                   run a template with the parameters bound\n");
+    put(&cli.out, ".templates                  the templates of the database\n");
+    put(&cli.out, ".schema [NAME]              the labels, types and property keys, or those named NAME\n");
+    put(&cli.out, ".grammar [LANGUAGE]         the grammar export of the statement language or of LANGUAGE\n");
     put(&cli.out, ".format NAME                table, csv, tsv, json or jsonl\n");
     put(&cli.out, ".language NAME              the statement language\n");
     put(&cli.out, ".timer on|off               print the time of each statement on standard error\n");
@@ -1114,25 +1185,34 @@ static void dot_params(void)
 
 static cn_status open_database(const char *path, cn_db *database, cn_error *error);
 
-static cn_status dot_missing(const char *word, const char *reason)
-{
-    err_text(".");
-    err_text(word);
-    err_text(": not implemented in this build: ");
-    err_text(reason);
-    err_text("\n");
-    return CN_ERR_UNSUPPORTED;
-}
+static uint32_t attach(bool first);
 
-/* .open PATH: not in this build. The engine refuses a second database while one is open, and the last close ends the
- * runtime, which holds the CLI's memory, so the database cannot be replaced in place. */
+/* .open PATH: the new database is opened with the same options, grants and templates before the current one closes,
+ * so the runtime, which holds the CLI's memory, stays up; on any failure the current database stays in use. */
 static cn_status dot_open(const char *path)
 {
     if (*path == '\0') {
         err_text(".open takes a database path\n");
         return CN_ERR_ARGUMENT;
     }
-    return dot_missing("open", "the engine refuses a second database while one is open in the process");
+    cn_error error;
+    cn_db next;
+    cn_status status = open_database(path, &next, &error);
+    if (status != CN_OK) return status;
+    cn_db old_db = cli.database;
+    cn_conn old_conn = cli.conn;
+    cli.database = next;
+    cli.conn = (cn_conn){0};
+    if (attach(false) != CLI_EXIT_OK) {
+        if (cli.conn.v != 0) (void)cn_disconnect(cli.conn);
+        (void)cn_close(next);
+        cli.database = old_db;
+        cli.conn = old_conn;
+        return CN_ERR_ARGUMENT;
+    }
+    (void)cn_disconnect(old_conn);
+    (void)cn_close(old_db);
+    return CN_OK;
 }
 
 /* ---- Output files: -o and .output ---- */
@@ -1455,9 +1535,9 @@ static cn_status run_dot(const struct cli_dot *dot, struct feed *feed)
     case CLI_DOT_READ: return start_read(arg, feed);
     case CLI_DOT_OUTPUT: return dot_output(arg);
     case CLI_DOT_QUIT: cli.quit = true; return CN_OK;
-    case CLI_DOT_TEMPLATES: return dot_missing("templates", "the C API has no cn_template_list yet");
-    case CLI_DOT_SCHEMA: return dot_missing("schema", "the C API has no cn_grammar_export yet");
-    case CLI_DOT_GRAMMAR: return dot_missing("grammar", "the C API has no cn_grammar_export yet");
+    case CLI_DOT_TEMPLATES: return dot_templates();
+    case CLI_DOT_SCHEMA: return dot_grammar(true, arg);
+    case CLI_DOT_GRAMMAR: return dot_grammar(false, arg);
     default:
         err_text(".");
         err_text(dot->word);

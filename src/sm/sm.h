@@ -42,7 +42,8 @@ struct sm {
      */
     _Atomic uint32_t shape_latch;
     _Atomic uint64_t release_gen;
-    os_mutex mutex; /* rank 7, taken last: every field below */
+    _Atomic uint64_t frees_held; /* pending frees over all open edits, see sm_frees_held */
+    os_mutex mutex;              /* rank 7, taken last: every field below */
     fmt_pref root;
     uint8_t height;
     uint64_t first_page; /* pages below it are the root slots and the log run */
@@ -74,6 +75,7 @@ struct sm_edit {
     uint32_t n_pending;
     uint8_t cls;
     bool changed;
+    struct sm *map; /* set by sm_reserve_pages: the map whose frees_held counts this edit's pending frees */
     struct fmt_freed_row pending[SM_PENDING_MAX];
 };
 
@@ -118,6 +120,8 @@ void sm_free_lob(struct sm_edit *edit, const struct fmt_lob *lob);
 uint32_t sm_pending_count(const struct sm_edit *edit);
 /* Moves up to max pending frees to the caller, oldest first. */
 uint32_t sm_pending_take(struct sm_edit *edit, struct fmt_freed_row *out, uint32_t max);
+/* Pending frees held by open edits of the map: zero when no edit holds one. Any thread. */
+uint64_t sm_frees_held(const struct sm *map);
 /* After the reservation, holding nothing: the SM_LEAF of page, copied into this epoch if needed and pinned as the
  * edit's target in place of an earlier one, with the hints above it raised to the most a clear can give. Errors as
  * buf_fix. */
