@@ -1,4 +1,4 @@
-set(BT_SOURCES bt_page.c bt_write.c bt_cursor.c bt_meta.c bt_build.c bt_maint.c lob.c)
+set(BT_SOURCES bt_page.c bt_write.c bt_cursor.c bt_meta.c bt_build.c bt_maint.c lob.c bt_check.c)
 add_library(bt STATIC ${BT_SOURCES})
 target_include_directories(bt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(bt PUBLIC base os fmt mem sch buf sm tmp)

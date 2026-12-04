@@ -35,12 +35,15 @@ CN_TEST(u_api_check_clean)
     CN_CHECK(exec_text(conn, "CREATE (:P {name: 'a'})-[:K {w: 1}]->(:P {name: 'b'})") == CN_OK);
     CN_CHECK(exec_text(conn, "MATCH (p:P {name: 'a'}) SET p.age = 3") == CN_OK);
     CN_CHECK(exec_text(conn, "MATCH (p:P {name: 'b'}) DETACH DELETE p") == CN_OK);
+    CN_CHECK(exec_text(conn, "UNWIND range(1, 2000) AS i CREATE (:Q {id: i})-[:L]->(:Q {id: i + 1})") == CN_OK);
+    CN_CHECK(check_rows(conn, CN_CHECK_PAGES, &rows) == CN_OK && rows == 0);
     CN_CHECK(check_rows(conn, CN_CHECK_FULL, &rows) == CN_OK && rows == 0);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
 
     CN_CHECK(db_open_at(path, &database) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(check_rows(conn, CN_CHECK_PAGES, &rows) == CN_OK && rows == 0);
     CN_CHECK(check_rows(conn, CN_CHECK_FULL, &rows) == CN_OK && rows == 0);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
@@ -59,7 +62,8 @@ CN_TEST(u_api_check_misuse)
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     CN_CHECK(cn_check(conn, CN_CHECK_FULL, nullptr, nullptr) == CN_ERR_ARGUMENT);
     CN_CHECK(cn_check(conn, 3, &report, nullptr) == CN_ERR_ARGUMENT);
-    CN_CHECK(cn_check(conn, CN_CHECK_PAGES, &report, nullptr) == CN_ERR_UNSUPPORTED);
+    uint32_t rows = 1;
+    CN_CHECK(check_rows(conn, CN_CHECK_PAGES, &rows) == CN_OK && rows == 0);
     cn_conn none = {0};
     CN_CHECK(cn_check(none, CN_CHECK_FULL, &report, nullptr) != CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK);
@@ -88,4 +92,45 @@ CN_TEST(u_api_check_restricted)
     CN_CHECK(cn_disconnect(templates) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path));
+}
+
+/* Both levels after a COPY from a granted file: the loaded nodes and their checks are clean. */
+CN_TEST(u_api_check_after_copy)
+{
+    char dir[MAX_PATH], csv[MAX_PATH], db_file[MAX_PATH], text[256];
+    cn_db database;
+    cn_conn conn;
+    cn_error error;
+    uint32_t rows = 1;
+    CreateDirectoryA(CN_SCRATCH_DIR, nullptr);
+    snprintf(dir, sizeof dir, "%s/check_copy_%lu", CN_SCRATCH_DIR, GetCurrentProcessId());
+    CreateDirectoryA(dir, nullptr);
+    snprintf(csv, sizeof csv, "%s/persons.csv", dir);
+    FILE *file = fopen(csv, "wb");
+    CN_CHECK(file != nullptr);
+    CN_CHECK(fputs("id,name\n1,Ann\n2,Bob\n3,Cy\n", file) >= 0);
+    CN_CHECK(fclose(file) == 0);
+    scratch_path(db_file, sizeof db_file, "check_copy");
+    cn_open_options options = {
+        .struct_size = sizeof options, .memory_limit = 64ull << 20, .threads = 2, .file_access = CN_FS_GRANTED_ONLY};
+    CN_CHECK(cn_open(db_file, strlen(db_file), &options, &database, &error) == CN_OK);
+    CN_CHECK(cn_fs_grant(database, dir, strlen(dir), CN_FS_READ, &error) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    snprintf(text, sizeof text, "COPY Person FROM '%s' {key: 'id', header: true}", csv);
+    CN_CHECK(exec_text(conn, text) == CN_OK);
+    CN_CHECK(check_rows(conn, CN_CHECK_PAGES, &rows) == CN_OK && rows == 0);
+    CN_CHECK(check_rows(conn, CN_CHECK_FULL, &rows) == CN_OK && rows == 0);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    // After a reopen the loaded trees are base trees named by the tree directory: both levels walk them.
+    CN_CHECK(cn_open(db_file, strlen(db_file), &options, &database, &error) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    rows = 1;
+    CN_CHECK(check_rows(conn, CN_CHECK_PAGES, &rows) == CN_OK && rows == 0);
+    CN_CHECK(check_rows(conn, CN_CHECK_FULL, &rows) == CN_OK && rows == 0);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(csv));
+    CN_CHECK(DeleteFileA(db_file));
+    RemoveDirectoryA(dir);
 }

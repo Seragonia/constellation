@@ -4,12 +4,15 @@
 #include "sort.h"
 #include "store_internal.h"
 
-enum : uint32_t { CK_SORT_SLABS = SORT_SLABS_MIN, CK_SIDE_MAX = 1 + FMT_KEY_MAX, CK_CANON_MAX = 32 };
+enum : uint32_t {
+    CK_SORT_SLABS = SORT_SLABS_MIN,
+    CK_SIDE_MAX = 1 + FMT_KEY_MAX,
+    CK_CANON_MAX = 32,
+    CK_LABEL_CACHE = 64,
+};
 
 enum ck_ks { CK_NODE, CK_OUT, CK_IN, CK_LABEL, CK_RTYPE, CK_NPROP, CK_EPROP, CK_STAT, CK_COUNT };
 
-/* The steps of one walk, in order: a pass over each keyspace, the totals, the statistics joins, the twins, the
- * endpoints and the relationship ids. */
 enum ck_step {
     STEP_TOTALS = CK_COUNT,
     STEP_JOIN = STEP_TOTALS + 2,
@@ -34,8 +37,7 @@ static const struct ck_kinfo ck_kinfo[CK_COUNT] = {
     [CK_EPROP] = {FMT_KS_EPROP, 26}, [CK_STAT] = {FMT_KS_STATDELTA, 35},
 };
 
-/* A feed's rows expand into the keys of a set first: a node's label set (EXP_LABELS, KS_LABEL), a node's property set
- * (EXP_NPROPS, KS_NPROP) or a relationship's property set, read from its KS_OUT value (EXP_EPROPS, KS_EPROP). */
+/* Expanding feeds: a row stands for the keys of its set, not for its own key. */
 enum ck_expand : uint8_t { EXP_NONE, EXP_LABELS, EXP_NPROPS, EXP_EPROPS };
 
 struct ck_col {
@@ -47,7 +49,7 @@ struct ck_feed {
     enum ck_ks ks;
     uint8_t n;
     struct ck_col rec[2];
-    uint8_t expand; /* enum ck_expand: what a row of ks feeds in place of its own key */
+    uint8_t expand;
 };
 
 struct ck_join_spec {
@@ -57,8 +59,7 @@ struct ck_join_spec {
     bool keep_zero;
 };
 
-/* A streaming read's place: the last key it consumed. A reopen starts at the least key after it, the key with a zero
- * byte appended, since every key of a keyspace has one length. */
+/* A reopen starts at the key after the last read: the last key with a zero byte appended. */
 struct ck_scan {
     uint8_t low[FMT_KEY_MAX];
     uint32_t low_len;
@@ -73,7 +74,6 @@ struct ck_cursor {
     bool eof;
 };
 
-/* The statistics join's two lookahead rows: the group and the stat row read but not yet compared. */
 struct ck_join {
     uint64_t gsub, gcnt, ssub;
     int64_t sval;
@@ -82,8 +82,7 @@ struct ck_join {
     bool started, gh, sh;
 };
 
-/* The pair of a sorted step: the feeds, then the sorter's finish and drain. carry holds the record the drain took but
- * did not finish, so a report that returns CN_PENDING resumes without taking it again. */
+/* carry: a record taken from the sorter but not finished, so a paused report does not take it again. */
 struct ck_sorted {
     struct ck_scan scan;
     uint8_t ckey[CK_CANON_MAX];
@@ -93,7 +92,6 @@ struct ck_sorted {
     bool open, parked, eof, carry;
 };
 
-/* The drain's group: the key of the run of records with equal keys and the record count of each side. */
 struct ck_group {
     uint8_t group[CK_CANON_MAX];
     uint8_t side[2][CK_SIDE_MAX];
@@ -102,17 +100,16 @@ struct ck_group {
     bool group_open;
 };
 
-/* The state of the step in progress. Zeroed when a step is done. */
 struct ck_work {
     struct ck_scan scan[2];
     struct ck_join join;
     struct ck_sorted rs;
     struct ck_group grp;
-    bool finished; /* the step's last action: its status is final even when a sink call returned CN_PENDING */
+    bool finished; /* the step's status stands even when a sink returned CN_PENDING */
 };
 
 struct check {
-    struct store_iter *it; /* two, the caller's: a walk holds them only inside a call */
+    struct store_iter *it; /* borrowed for one call */
     struct sorter sst;
     struct run_ctx run;
     const struct run_ctx *ctx;
@@ -125,6 +122,9 @@ struct check {
     uint64_t arrival;
     uint32_t rows; /* records this call may still take */
     uint32_t bad, step;
+    uint64_t label_set, label_ids[CK_LABEL_CACHE];
+    uint32_t label_n;
+    bool label_cached;
     struct ck_work w;
 };
 static_assert(sizeof(struct check) <= STORE_CHECK_BYTES);
@@ -146,12 +146,12 @@ static const struct ck_feed rel_ids[] = {
     {CK_OUT, 1, {{0, 1, {34}}}, EXP_NONE},
     {CK_EPROP, 1, {{1, 1, {18}}}, EXP_NONE},
 };
-/* Invariant 8, the label half: every node's label set against KS_LABEL, both ways, each (label, node) exactly once. */
+/* Invariant 8, labels: each node's label set against KS_LABEL, both ways. */
 static const struct ck_feed label_sets[] = {
     {CK_NODE, 1, {{0, 2, {10, 18}}}, EXP_LABELS},
     {CK_LABEL, 1, {{1, 2, {10, 18}}}, EXP_NONE},
 };
-/* Invariant 2: every element's property keys against its KS_NPROP and KS_EPROP rows, both ways. */
+/* Invariant 2: each element's property keys against KS_NPROP and KS_EPROP, both ways. */
 static const struct ck_feed nprop_sets[] = {
     {CK_NODE, 1, {{0, 2, {10, 18}}}, EXP_NPROPS},
     {CK_NPROP, 1, {{1, 2, {10, 18}}}, EXP_NONE},
@@ -191,7 +191,6 @@ static bool gated(const struct check *st, uint32_t mask)
     return (st->bad & mask) != 0;
 }
 
-/* One record of the call's budget. A call with none left returns CN_WAIT before it takes the next record. */
 static bool take_budget(struct check *st)
 {
     if (st->rows == 0) return false;
@@ -233,8 +232,7 @@ static cn_status report_row(struct check *st, uint8_t kind, cn_slice key, int64_
     return report(st, kind, ks, 0, 0, key, expected, found);
 }
 
-/* A corrupt read ends its step: the step is marked finished before the report, so a CN_PENDING from the sink ends it.
- */
+/* A CN_PENDING from the sink ends the step, which is already marked finished. */
 static cn_status fail(struct check *st, uint32_t mask, uint16_t ks, cn_status status)
 {
     if (!corrupt(status)) return status;
@@ -286,8 +284,16 @@ static cn_status feed_one(struct check *st, const struct ck_col *col, cn_slice r
     return sort_put(st, canon, 8u * col->n, seq, payload, (uint32_t)(row.len + 1));
 }
 
-/* The keys (set element, subject) of a set, each fed as a row of the feed: a label, or a property of a node or of a
- * relationship. */
+static cn_status feed_member(struct check *st, const struct ck_feed *feed, uint16_t tag, uint64_t id, uint64_t subject)
+{
+    struct store_key key;
+    store_key_tag(&key, tag);
+    store_key_u64(&key, st->graph);
+    store_key_u64(&key, id);
+    store_key_u64(&key, subject);
+    return feed_one(st, &feed->rec[0], store_key_slice(&key));
+}
+
 static cn_status feed_set(struct check *st, const struct ck_feed *feed, uint8_t kind, uint64_t set_id, uint16_t tag,
                           uint64_t subject)
 {
@@ -296,18 +302,31 @@ static cn_status feed_set(struct check *st, const struct ck_feed *feed, uint8_t 
     for (uint64_t i = 0; i < set.n; i++) {
         uint64_t id = 0;
         CN_TRY(store_set_at(st->txn, &set, i, &id));
-        struct store_key key;
-        store_key_tag(&key, tag);
-        store_key_u64(&key, st->graph);
-        store_key_u64(&key, id);
-        store_key_u64(&key, subject);
-        CN_TRY(feed_one(st, &feed->rec[0], store_key_slice(&key)));
+        CN_TRY(feed_member(st, feed, tag, id, subject));
     }
     return CN_OK;
 }
 
-/* One row of an expanding feed: a node's label set or property set, or a relationship's property set, which is the
- * 8-byte little-endian value of its KS_OUT row. */
+/* A node's label set; the last set read stays cached while the next nodes share its id, a set past the cache is read
+ * each time. */
+static cn_status feed_labels(struct check *st, const struct ck_feed *feed, uint64_t set_id, uint64_t subject)
+{
+    if (!st->label_cached || st->label_set != set_id) {
+        struct store_set set;
+        CN_TRY(store_set_open(st->txn, FMT_NAME_LABEL_SET, set_id, &set));
+        if (set.n > CK_LABEL_CACHE) {
+            st->label_cached = false;
+            return feed_set(st, feed, FMT_NAME_LABEL_SET, set_id, FMT_KS_LABEL, subject);
+        }
+        for (uint64_t i = 0; i < set.n; i++) CN_TRY(store_set_at(st->txn, &set, i, &st->label_ids[i]));
+        st->label_n = (uint32_t)set.n;
+        st->label_set = set_id;
+        st->label_cached = true;
+    }
+    for (uint32_t i = 0; i < st->label_n; i++) CN_TRY(feed_member(st, feed, FMT_KS_LABEL, st->label_ids[i], subject));
+    return CN_OK;
+}
+
 static cn_status expand_row(struct check *st, const struct ck_feed *feed, const struct store_row *row)
 {
     if (row->value_is_lob) return CN_ERR_CORRUPT_PAGE;
@@ -319,12 +338,10 @@ static cn_status expand_row(struct check *st, const struct ck_feed *feed, const 
     base_cursor cur = {row->value.ptr, row->value.ptr + row->value.len};
     struct fmt_node_row node;
     if (!fmt_node_row_decode(&cur, &node) || cur.p != cur.end) return CN_ERR_CORRUPT_PAGE;
-    if (feed->expand == EXP_LABELS)
-        return feed_set(st, feed, FMT_NAME_LABEL_SET, node.label_set, FMT_KS_LABEL, subject);
+    if (feed->expand == EXP_LABELS) return feed_labels(st, feed, node.label_set, subject);
     return feed_set(st, feed, FMT_NAME_PROP_SET, node.prop_set, FMT_KS_NPROP, subject);
 }
 
-/* One feed: every row of its keyspace into the sorter, from the scan's place. CN_WAIT when the call's budget ends. */
 static cn_status feed_ks(struct check *st, const struct ck_feed *feed, struct ck_scan *scan)
 {
     struct store_iter *it = &st->it[0];
@@ -396,7 +413,6 @@ static cn_status group_exact_end(struct check *st)
     return report_side(st, STORE_CHECK_DUPLICATE, side, 1, (int64_t)g->side_n[side]);
 }
 
-/* Takes the next record of the sorter into the carry unless one is carried. */
 static cn_status drain_take(struct check *st, struct ck_sorted *rs)
 {
     if (rs->carry || rs->eof) return CN_OK;
@@ -416,7 +432,7 @@ static cn_status drain_take(struct check *st, struct ck_sorted *rs)
     return CN_OK;
 }
 
-/* The group closes before its report, so a CN_PENDING from the report leaves nothing to report again. */
+/* The group closes before its report, so a CN_PENDING from the report does not repeat it. */
 static cn_status drain_exact(struct check *st, struct ck_sorted *rs)
 {
     struct ck_group *g = &st->w.grp;
@@ -538,7 +554,6 @@ static cn_status pass_order(struct check *st, enum ck_ks ks)
     return fail(st, 1u << ks, ck_kinfo[ks].tag, status);
 }
 
-/* The next group of one subject: the rows of g with the same subject, consumed. CN_EOF after the last. */
 static cn_status step_group(struct ck_cursor *cur, struct ck_scan *scan, uint64_t *subject, uint64_t *count)
 {
     const struct store_row *row = nullptr;
@@ -557,7 +572,6 @@ static cn_status step_group(struct ck_cursor *cur, struct ck_scan *scan, uint64_
     }
 }
 
-/* The next stat row of the join's statistic and value; key takes its key. */
 static cn_status step_stat(struct ck_cursor *cur, struct ck_scan *scan, const struct ck_join_spec *want,
                            uint64_t *subject, int64_t *value, uint8_t *key, uint32_t *key_len)
 {
@@ -580,8 +594,7 @@ static cn_status step_stat(struct ck_cursor *cur, struct ck_scan *scan, const st
     }
 }
 
-/* The join's lookahead rows (the group and the stat row) are kept in the state; each side reopens after its last
- * consumed row, so a call that ends in CN_WAIT or CN_PENDING loses neither a row nor a report. */
+/* The lookahead rows survive CN_WAIT: each side reopens after its last consumed row. */
 static cn_status join_run(struct check *st, const struct ck_join_spec *spec, struct ck_scan *gscan,
                           struct ck_scan *sscan)
 {
@@ -637,7 +650,7 @@ static cn_status join_run(struct check *st, const struct ck_join_spec *spec, str
     return CN_OK;
 }
 
-/* keep_zero: subject 0 is a property; for counts it is the total, which totals checks. */
+/* Subject 0 of a count is the total, which the totals check. */
 static cn_status join_step(struct check *st, const struct ck_join_spec *spec)
 {
     const uint32_t mask = (1u << spec->gk) | (1u << CK_STAT);
@@ -686,7 +699,7 @@ static cn_status run_step(struct check *st, uint32_t step)
     }
 }
 
-/* A sorter that is open holds slabs; before a call returns it parks, and the next call unparks it. */
+/* A sorter that holds slabs parks between calls. */
 static cn_status park(struct check *st)
 {
     struct ck_sorted *rs = &st->w.rs;

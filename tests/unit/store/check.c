@@ -24,6 +24,7 @@ struct seen {
     int64_t expected, found;
     uint8_t key[FMT_KEY_MAX];
     uint32_t key_len;
+    uint64_t graph;
 };
 static struct seen seen[SEEN_MAX];
 static uint32_t n_seen;
@@ -166,6 +167,7 @@ static cn_status collect(void *, const struct store_check_problem *problem)
         out->expected = problem->expected;
         out->found = problem->found;
         out->key_len = (uint32_t)problem->key.len;
+        out->graph = problem->graph;
         memcpy(out->key, problem->key.ptr, problem->key.len);
     }
     n_seen++;
@@ -729,4 +731,196 @@ static void eprop_extra_body(void *arg, uint32_t, int *failed)
 CN_TEST(u_check_eprop_extra)
 {
     CN_CHECK(run_fault(eprop_extra_body));
+}
+
+static struct store_check_pages pages_state;
+
+static cn_status pages_resume(struct txn *txn, uint32_t rows)
+{
+    n_seen = 0;
+    struct run_ctx ctx = check_test.b.ctx;
+    ctx.cancel = &check_never;
+    memset(&pages_state, 0, sizeof pages_state);
+    bool done = false;
+    cn_status status = CN_OK;
+    while (!done && (status == CN_OK || status == CN_PENDING))
+        status = store_check_pages(txn, &ctx, rows, &pages_state, collect, nullptr, &done);
+    return status;
+}
+
+static bool seen_page(uint8_t kind, uint64_t page, int64_t expected)
+{
+    for (uint32_t i = 0; i < n_seen && i < SEEN_MAX; i++)
+        if (seen[i].kind == kind && seen[i].subject == page && seen[i].expected == expected) return true;
+    return false;
+}
+
+/* Sets or clears one bit of the space map's leaf page 0, on disk, between a flush and a read: a fault of the map. */
+static bool sm_bit_edit(struct txn_test *test, uint64_t page, bool set)
+{
+    uint8_t *bytes = test->b.s.base.scratch;
+    buf_pool *pool = bt_test_pool(&test->b);
+    const uint64_t leaf = test->b.s.sm->root.page_id;
+    bt_test_publish(&test->b);
+    if (buf_flush_gen(pool, test->b.s.file.slot, buf_epoch(pool, test->b.s.file.slot) - 1) != CN_OK ||
+        !buf_test_evicts(pool, test->b.s.file.slot, leaf) ||
+        buf_test_io(&test->b.s.base, test->b.s.file.file, OS_IO_READ, leaf, bytes) != CN_OK)
+        return false;
+    const uint32_t at = 64 + (uint32_t)(page / 8);
+    const uint8_t mask = (uint8_t)(1u << (page % 8));
+    bytes[at] = set ? (uint8_t)(bytes[at] | mask) : (uint8_t)(bytes[at] & ~mask);
+    fmt_page_seal(bytes, FMT_PAGE_SIZE, BUF_TEST_SEED);
+    return buf_test_io(&test->b.s.base, test->b.s.file.file, OS_IO_WRITE, leaf, bytes) == CN_OK;
+}
+
+static void pages_clean_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && pages_resume(txn, UINT32_MAX) == CN_OK && n_seen == 0);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_pages_clean)
+{
+    CN_CHECK(run_fault(pages_clean_body));
+}
+
+static void pages_writes_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    const struct store_owner owner = {.kind = FMT_TAG_NODE, .graph = G, .node = node_ids[10]};
+    CN_CHECK(store_node_set_labels(txn, &wst, &wait, G, node_ids[10], label_set_ab) == CN_OK);
+    memset(&wst, 0, sizeof wst);
+    CN_CHECK(store_node_delete(txn, &wst, &wait, G, node_ids[7], true) == CN_OK);
+    memset(&wst, 0, sizeof wst);
+    CN_CHECK(store_rel_delete(txn, &wst, &wait, G, node_ids[20], rtype, node_ids[21], rel_ids[20]) == CN_OK);
+    CN_CHECK(prop_set(txn, &owner, prop_p, 99) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && pages_resume(txn, 7) == CN_OK && n_seen == 0);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_pages_after_writes)
+{
+    CN_CHECK(run_fault(pages_writes_body));
+}
+
+static void pages_unallocated_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    const uint64_t page = txn_view(txn)->meta->ref.root.page_id;
+    txn_rollback(txn);
+    CN_CHECK(page != 0 && sm_bit_edit(arg, page, false));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && pages_resume(txn, UINT32_MAX) == CN_OK);
+    CN_CHECK(n_seen == 1 && seen_page(STORE_CHECK_UNALLOCATED, page, 1));
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_pages_unallocated)
+{
+    CN_CHECK(run_fault(pages_unallocated_body));
+}
+
+static void pages_unreached_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && pages_resume(txn, UINT32_MAX) == CN_OK && n_seen == 0);
+    txn_rollback(txn);
+    const uint64_t page = ((struct txn_test *)arg)->b.s.sm->file_pages - 2;
+    CN_CHECK(sm_bit_edit(arg, page, true));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && pages_resume(txn, UINT32_MAX) == CN_OK);
+    CN_CHECK(n_seen == 1 && seen_page(STORE_CHECK_UNREACHED, page, 1));
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_pages_unreached)
+{
+    CN_CHECK(run_fault(pages_unreached_body));
+}
+
+enum : uint64_t { SECOND_G = 777 };
+
+/* Every graph the catalog lists, in one pass; n_seen counts the problems of all of them. */
+static cn_status check_all_graphs(struct txn *txn)
+{
+    struct run_ctx ctx = check_test.b.ctx;
+    ctx.cancel = &check_never;
+    n_seen = 0;
+    for (uint64_t from = 0;;) {
+        uint64_t graph = 0;
+        bool found = false;
+        CN_TRY(store_check_next_graph(txn, from, &graph, &found));
+        if (!found) return CN_OK;
+        from = graph + 1;
+        CN_TRY(check_resume(txn, graph, UINT32_MAX, false));
+    }
+}
+
+static cn_status make_graph_id(struct txn_test *test, uint64_t graph)
+{
+    struct txn *txn = begin_stmt(test);
+    if (txn == nullptr) return CN_ERR_INTERNAL;
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    const cn_slice gname = {(const uint8_t *)"h", 1};
+    const struct base_src gsrc = base_src_slice(&gname);
+    cn_status status = CN_OK;
+    while ((status = store_graph_replace(txn, &wst, &wait, &gsrc, graph)) == CN_WAIT) spin(&wait);
+    return status == CN_OK && end_commit(test, txn) ? CN_OK : CN_ERR_INTERNAL;
+}
+
+/* Two graphs, the second with three nodes and one wrong node total: the walk of every listed graph reports that graph's
+ * stat and nothing of the first. */
+static void two_graphs_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    CN_CHECK(build(test, FAULT_NODES));
+    CN_CHECK(make_graph_id(test, SECOND_G) == CN_OK);
+    struct txn *txn = begin_stmt(test);
+    CN_CHECK(txn != nullptr);
+    for (uint32_t i = 0; i < 3; i++) {
+        struct store_wstate wst = {0};
+        struct sch_wait_desc wait = {0};
+        uint64_t node = 0;
+        CN_CHECK(store_node_create(txn, &wst, &wait, SECOND_G, label_set_a, &node) == CN_OK);
+    }
+    CN_CHECK(end_commit(test, txn));
+    txn = begin_stmt(test);
+    CN_CHECK(txn != nullptr);
+    struct store_key key;
+    store_key_tag(&key, FMT_KS_STATDELTA);
+    store_key_u64(&key, SECOND_G);
+    store_key_u8(&key, STAT_NODES);
+    store_key_u64(&key, 0);
+    store_key_u64(&key, 0);
+    store_key_u64(&key, 0);
+    CN_CHECK(add_stat(txn, store_key_slice(&key), 1) == CN_OK);
+    CN_CHECK(end_commit(test, txn));
+    txn = begin_stmt(test);
+    CN_CHECK(txn != nullptr && check_all_graphs(txn) == CN_OK);
+    CN_CHECK(n_seen == 1 && seen[0].kind == STORE_CHECK_STAT && seen[0].graph == SECOND_G);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_two_graphs)
+{
+    struct txn_test *test = &check_test;
+    CN_CHECK(txn_test_start_n(test, 2, 0) == CN_OK);
+    struct store *store = nullptr;
+    const uint8_t key[FMT_KEY_HASH_BYTES] = {1, 2, 3};
+    CN_CHECK(store_open(test->b.s.base.runtime, test->mgr, key, 4, 64, &store) == CN_OK);
+    CN_CHECK(store_start(store) == CN_OK);
+    test->env.store = store;
+    test->env.commit = test_commit;
+    test->env.stmt_clear = store_stmt_clear;
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, two_graphs_body, test));
+    store_close(store);
+    txn_test_stop(test);
 }

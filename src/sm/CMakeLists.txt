@@ -1,4 +1,4 @@
-set(SM_SOURCES sm.c)
+set(SM_SOURCES sm.c sm_check.c)
 add_library(sm STATIC ${SM_SOURCES})
 target_include_directories(sm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(sm PUBLIC base os fmt mem sch buf)

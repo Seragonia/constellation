@@ -1,5 +1,5 @@
-/* The check procedure: the store's model checks of the statement's graph, one row per problem (cn_check at
- * CN_CHECK_FULL). The walk is resumable: a sink that returns CN_PENDING ends the step, and the next step goes on. */
+/* The check procedure: level 1 walks the pages of the whole database, level 2 then the model of the statement's graph;
+ * one row per problem. */
 #include <stdio.h>
 #include <string.h>
 
@@ -8,15 +8,27 @@
 enum : uint32_t { CHECK_LEVEL_PAGES = 1, CHECK_LEVEL_FULL = 2, CHECK_DETAIL_BYTES = 1408 };
 
 struct check_op {
+    struct store_check_pages pages;
     struct store_check walk;
     struct alg_run *run;
     char detail[CHECK_DETAIL_BYTES];
-    bool done;
+    uint64_t graph, from;
+    uint32_t level;
+    bool pages_done, graph_on, own_done, done;
 };
 
 static const char *const check_kinds[] = {
-    [STORE_CHECK_ORDER] = "order", [STORE_CHECK_CORRUPT] = "corrupt",     [STORE_CHECK_STAT] = "stat",
-    [STORE_CHECK_TWIN] = "twin",   [STORE_CHECK_DUPLICATE] = "duplicate", [STORE_CHECK_MISSING] = "missing",
+    [STORE_CHECK_ORDER] = "order",
+    [STORE_CHECK_CORRUPT] = "corrupt",
+    [STORE_CHECK_STAT] = "stat",
+    [STORE_CHECK_TWIN] = "twin",
+    [STORE_CHECK_DUPLICATE] = "duplicate",
+    [STORE_CHECK_MISSING] = "missing",
+    [STORE_CHECK_BOUND] = "bound",
+    [STORE_CHECK_COUNT] = "count",
+    [STORE_CHECK_PAGE_COUNT] = "pages",
+    [STORE_CHECK_UNALLOCATED] = "unallocated",
+    [STORE_CHECK_UNREACHED] = "unreached",
 };
 static const char check_hex[] = "0123456789abcdef";
 
@@ -37,7 +49,7 @@ static cn_status check_row(void *ctx, const struct store_check_problem *problem)
         {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)"error", 5}},
         {.tag = FMT_TAG_STRING,
          .u.s = {(const uint8_t *)check_kinds[problem->kind], strlen(check_kinds[problem->kind])}},
-        alg_null_value(),
+        problem->page ? alg_int_value((int64_t)problem->subject) : alg_null_value(),
         alg_int_value((int64_t)problem->keyspace),
         {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)op->detail, len}},
     };
@@ -51,9 +63,7 @@ static cn_status check_plan(struct alg_run *run, struct alg_estimate *out)
     CN_TRY(alg_opts_check(core, names, 1));
     uint64_t level = 0;
     CN_TRY(alg_opt_u64(core, "level", 0, &level));
-    if (level == CHECK_LEVEL_PAGES)
-        return alg_fail(core, CN_ERR_UNSUPPORTED, "the structure check of CN_CHECK_PAGES is not implemented yet");
-    if (level != CHECK_LEVEL_FULL)
+    if (level != CHECK_LEVEL_PAGES && level != CHECK_LEVEL_FULL)
         return alg_fail(core, CN_ERR_ARGUMENT, "the check level must be CN_CHECK_PAGES or CN_CHECK_FULL");
     out->state_bytes = sizeof(struct check_op);
     out->passes = 1;
@@ -63,7 +73,10 @@ static cn_status check_plan(struct alg_run *run, struct alg_estimate *out)
 
 static cn_status check_start(struct alg_run *run)
 {
-    (void)run;
+    struct check_op *op = alg_self(run);
+    uint64_t level = 0;
+    CN_TRY(alg_opt_u64(alg_core_of(run), "level", 0, &level));
+    op->level = (uint32_t)level;
     return CN_OK;
 }
 
@@ -73,9 +86,39 @@ static cn_status check_step(struct alg_run *run, struct sch_wait_desc *wait, boo
     struct alg_core *core = alg_core_of(run);
     struct check_op *op = alg_self(run);
     op->run = run;
-    CN_TRY(store_check_graph(core->view, core->ctx, core->args.graph, ALG_TURN_WORK, &op->walk, core->homes, check_row,
-                             op, &op->done));
-    *done = op->done;
+    *done = false;
+    if (!op->pages_done) {
+        CN_TRY(store_check_pages(core->view, core->ctx, ALG_TURN_WORK, &op->pages, check_row, op, &op->pages_done));
+        return CN_OK;
+    }
+    if (op->level == CHECK_LEVEL_PAGES) {
+        *done = true;
+        return CN_OK;
+    }
+    if (!op->graph_on) {
+        if (!op->own_done) {
+            op->graph = core->args.graph;
+            op->own_done = true;
+        } else {
+            bool found = false;
+            CN_TRY(store_check_next_graph(core->view, op->from, &op->graph, &found));
+            if (!found) {
+                *done = true;
+                return CN_OK;
+            }
+            op->from = op->graph + 1;
+            if (op->graph == core->args.graph) return CN_OK;
+        }
+        memset(&op->walk, 0, sizeof op->walk);
+        op->graph_on = true;
+        return CN_OK;
+    }
+    CN_TRY(store_check_graph(core->view, core->ctx, op->graph, ALG_TURN_WORK, &op->walk, core->homes, check_row, op,
+                             &op->done));
+    if (op->done) {
+        op->done = false;
+        op->graph_on = false;
+    }
     return CN_OK;
 }
 

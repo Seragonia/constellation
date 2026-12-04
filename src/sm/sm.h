@@ -138,4 +138,29 @@ uint64_t sm_file_pages(struct sm *map);
 /* The pool slot of the database file, fixed at open. */
 uint8_t sm_slot(const struct sm *map);
 
+/* The page check's walks of the map (sm_check.c), each from a zeroed cursor of its own. */
+struct sm_check_node {
+    fmt_pref pref;
+    uint64_t first_leaf;
+    uint32_t depth, next, n;
+    bool entered, visited;
+};
+struct sm_check_cursor {
+    struct sm_check_node stack[FMT_SM_HEIGHT_MAX + 1];
+    fmt_pref leaf;
+    uint64_t leaf_base, run_first, run_n, corrupt_page;
+    uint32_t depth, pos;
+    bool started, leaf_open, run_open;
+};
+/* Each page of the map, index and leaf, before it is read; tree_id 0. CN_WAIT ends the call before the page's visit. */
+typedef cn_status sm_check_visit_fn(void *ctx, uint64_t page, uint32_t tree_id);
+/* One leaf of the map per call, its pages visited on the way: done once the map's last leaf was given. A corrupt page
+ * is named in corrupt_page and its subtree left out; CN_ERR_CORRUPT_PAGE, and the next call goes on. */
+[[nodiscard]] cn_status sm_check_pages(struct sm *map, struct sm_check_cursor *c, sm_check_visit_fn *visit, void *ctx,
+                                       bool *done);
+/* The next maximal run of allocated pages, in page order (*found), from the bits of each leaf: the pages below
+ * first_page are allocated too. A leaf that cannot be read ends the run before it, as sm_check_pages. */
+[[nodiscard]] cn_status sm_check_runs(struct sm *map, struct sm_check_cursor *c, uint64_t *first, uint64_t *n,
+                                      bool *found);
+
 #endif

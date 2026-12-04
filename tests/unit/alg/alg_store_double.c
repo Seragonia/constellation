@@ -302,3 +302,21 @@ cn_status store_element_prop(struct txn *txn, const struct store_owner *owner, u
     *found = false;
     return store_element_props(txn, owner, sd_one_prop_take, &one);
 }
+
+/* The checks have no double: the algorithm tests never call algo.check. */
+cn_status store_check_graph(struct txn *, const struct run_ctx *, uint64_t, uint32_t, struct store_check *,
+                            struct store_iter *, store_check_sink_fn *, void *, bool *)
+{
+    return CN_ERR_UNSUPPORTED;
+}
+
+cn_status store_check_pages(struct txn *, const struct run_ctx *, uint32_t, struct store_check_pages *,
+                            store_check_sink_fn *, void *, bool *)
+{
+    return CN_ERR_UNSUPPORTED;
+}
+
+cn_status store_check_next_graph(struct txn *, uint64_t, uint64_t *, bool *)
+{
+    return CN_ERR_UNSUPPORTED;
+}

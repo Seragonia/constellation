@@ -282,4 +282,34 @@ cn_status lob_read(buf_pool *pool, struct sm *map, const lob_loc *loc, uint64_t 
 /* Every page of a temp value back to its space. */
 void lob_drop_temp(const struct run_ctx *ctx, const lob_loc *loc);
 
+enum : uint8_t { BT_CHECK_CORRUPT = 1, BT_CHECK_ORDER, BT_CHECK_BOUND, BT_CHECK_COUNT, BT_CHECK_PAGES };
+struct bt_check_problem {
+    uint8_t kind;
+    uint8_t level;
+    uint32_t tree_id;
+    uint64_t page;
+    cn_status status;
+    uint64_t expected, found;
+    cn_slice key;
+};
+/* Called with each page before it is read (tree_id 0 for a large value's page); a CN_WAIT from it is retried. */
+typedef cn_status bt_check_visit_fn(void *ctx, uint64_t page, uint32_t tree_id);
+typedef cn_status bt_check_sink_fn(void *ctx, const struct bt_check_problem *problem);
+enum : uint32_t { BT_CHECK_BYTES = 53248 };
+struct bt_check {
+    alignas(8) uint8_t opaque[BT_CHECK_BYTES];
+};
+/* One structure walk of a tree (CN_CHECK_PAGES), resumable: the caller zeroes check before the first call and calls
+ * again with the same check until *done, each call taking at most budget pages. ref is read on the first call only.
+ * tree_id is the tree's page id (1 meta, 2 delta, the CRC32C of its KS_TREEDIR key otherwise); keyspace its packed
+ * keyspace, 0 for a slotted tree. A sink that returns CN_PENDING makes the call return CN_PENDING after its step. The
+ * entry and page counts of ref are compared at the end unless a page was reported corrupt and skipped. */
+[[nodiscard]] cn_status bt_check_tree(buf_pool *pool, struct sm *map, const struct fmt_tree_ref *ref, uint32_t tree_id,
+                                      uint16_t keyspace, uint32_t budget, struct bt_check *check,
+                                      bt_check_visit_fn *visit, bt_check_sink_fn *sink, void *ctx, bool *done);
+/* The same walk of one large value's pages (its index and data pages, visited with tree_id 0), from its locator. */
+[[nodiscard]] cn_status bt_check_lob(buf_pool *pool, struct sm *map, const struct fmt_lob *lob, uint32_t budget,
+                                     struct bt_check *check, bt_check_visit_fn *visit, bt_check_sink_fn *sink, void *ctx,
+                                     bool *done);
+
 #endif

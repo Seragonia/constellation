@@ -405,6 +405,11 @@ enum : uint8_t {
     STORE_CHECK_TWIN,
     STORE_CHECK_DUPLICATE,
     STORE_CHECK_MISSING,
+    STORE_CHECK_BOUND,
+    STORE_CHECK_COUNT,
+    STORE_CHECK_PAGE_COUNT,
+    STORE_CHECK_UNALLOCATED,
+    STORE_CHECK_UNREACHED,
 };
 struct store_check_problem {
     uint8_t kind;
@@ -415,6 +420,7 @@ struct store_check_problem {
     uint64_t subject;
     int64_t expected, found;
     cn_slice key;
+    bool page; /* a page check's problem: subject is the page */
 };
 typedef cn_status store_check_sink_fn(void *ctx, const struct store_check_problem *problem);
 enum : uint32_t { STORE_CHECK_BYTES = 8192 };
@@ -429,5 +435,18 @@ struct store_check {
 [[nodiscard]] cn_status store_check_graph(struct txn *txn, const struct run_ctx *ctx, uint64_t graph, uint32_t rows,
                                           struct store_check *check, struct store_iter *iters,
                                           store_check_sink_fn *sink, void *sink_ctx, bool *done);
+
+/* The page check of the whole database at txn's snapshot (store_check_pages.c, CN_CHECK_PAGES): the same contract as
+ * store_check_graph, except that the state is a slab of ctx's account, taken by the first call and given back when the
+ * walk ends or fails. A problem's subject is the page; keyspace is the tree's tag. Zeroed before the first call. */
+struct store_check_pages {
+    mem_slab slab;
+};
+[[nodiscard]] cn_status store_check_pages(struct txn *txn, const struct run_ctx *ctx, uint32_t rows,
+                                          struct store_check_pages *check, store_check_sink_fn *sink, void *sink_ctx,
+                                          bool *done);
+/* The smallest graph at or above from that the snapshot's catalog lists (a KS_GRAPHS row or tree), for the model checks
+ * of every graph; *found false past the last one. */
+[[nodiscard]] cn_status store_check_next_graph(struct txn *txn, uint64_t from, uint64_t *graph, bool *found);
 
 #endif
