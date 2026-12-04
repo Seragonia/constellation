@@ -2177,3 +2177,254 @@ CN_TEST(u_ld_duplicates_policy)
     run_fixture(failed, append_first_policy_body);
     run_fixture(failed, append_last_body);
 }
+
+/* Rejected rows and missing ends. The persons have a row with too few fields, the relationships one too and four ends
+ * that are missing or to a node no source has. Skip with a reject sink, the key map on and refused: the same counts and
+ * the same reject stream, and the graph equals the one of the same data without the bad rows. */
+struct collect_sink {
+    char bytes[4096];
+    size_t len;
+};
+static struct collect_sink collected;
+static char reject_on_bytes[4096];
+static size_t reject_on_len;
+static const char rej_persons_dirty[] = "id,name,age\n1,Ann,34\n2,Bob,41\n3,Cy\n4,Dee,29\n6,Fay,50\n";
+static const char rej_persons_clean[] = "id,name,age\n1,Ann,34\n2,Bob,41\n4,Dee,29\n6,Fay,50\n";
+static const char rej_rels_dirty[] = "src,dst,since\n1,2,2019\n1,9,2020\n8,2,2021\n4,6\n6,1,2023\n9,8,2024\n";
+static const char rej_rels_clean[] = "src,dst,since\n1,2,2019\n6,1,2023\n";
+
+static cn_status collect_write(void *ctx, const uint8_t *src, uint32_t n)
+{
+    struct collect_sink *sink = ctx;
+    if (sink->len + n > sizeof sink->bytes)
+        return CN_ERR_INTERNAL;
+    memcpy(sink->bytes + sink->len, src, n);
+    sink->len += n;
+    return CN_OK;
+}
+
+static cn_status collect_finish(void *, bool)
+{
+    return CN_OK;
+}
+
+static cn_status reject_load(const char *persons, size_t persons_len, const char *rels, size_t rels_len, const char *name,
+                             struct io_sink *reject, uint64_t limit, uint8_t missing, mem_account account,
+                             struct ld_result *result)
+{
+    static struct src_desc descs[2];
+    desc_init(&descs[0], persons, persons_len);
+    descs[0].kind = LD_NODES;
+    desc_labels(&descs[0], "Person", nullptr);
+    descs[0].key_label = text_of("Person");
+    desc_roles(&descs[0], dup_person_roles, 3);
+    desc_init(&descs[1], rels, rels_len);
+    descs[1].kind = LD_RELS;
+    descs[1].type = text_of("KNOWS");
+    descs[1].src_label = text_of("Person");
+    descs[1].dst_label = text_of("Person");
+    desc_roles(&descs[1], dup_knows_roles, 3);
+    static const uint32_t order[2] = {0, 1};
+    static struct list_load load;
+    load = (struct list_load){.descs = descs, .order = order, .n = 2};
+    struct ld_spec job_spec = {.graph = text_of(name),
+                               .n_sources = 2,
+                               .source = list_source,
+                               .ctx = &load,
+                               .reject = reject,
+                               .reject_limit = limit,
+                               .missing = missing,
+                               .on_error = IO_ON_ERROR_SKIP};
+    return run_load(&job_spec, 0, account, result);
+}
+
+static bool reject_graph_found(const char *name)
+{
+    struct txn *txn = nullptr;
+    bool found = false;
+    if (read_begin(&txn) != CN_OK)
+        return true;
+    graph_of(txn, name, &found);
+    txn_rollback(txn);
+    return found;
+}
+
+static void reject_body(void *, uint32_t, int *failed)
+{
+    struct io_sink sink = {.write = collect_write, .finish = collect_finish, .ctx = &collected};
+    struct ld_result on = {0}, clean = {0}, nulled = {0}, fail = {0};
+    collected.len = 0;
+    CN_CHECK(reject_load(rej_persons_dirty, sizeof rej_persons_dirty - 1, rej_rels_dirty, sizeof rej_rels_dirty - 1,
+                         "rej_on", &sink, UINT64_MAX, LD_MISSING_REJECT, ld_test.b.ctx.account, &on) == CN_OK);
+    CN_CHECK(keymap_last);
+    CN_CHECK(on.rows_read == 11 && on.rows_rejected == 5 && on.nodes_loaded == 4 && on.rels_loaded == 2);
+    CN_CHECK(on.duplicates_dropped == 0);
+    CN_CHECK(collected.len <= sizeof reject_on_bytes);
+    memcpy(reject_on_bytes, collected.bytes, collected.len);
+    reject_on_len = collected.len;
+    CN_CHECK(reject_on_len > 0);
+    const char *no_target = strstr(reject_on_bytes, "\"no target node\"");
+    const char *no_source = strstr(reject_on_bytes, "\"no source node\"");
+    CN_CHECK(no_target != nullptr && no_source != nullptr && no_target < no_source);
+    CN_CHECK(strstr(no_source + 1, "\"no source node\"") != nullptr);
+    // A record ends with its closing quote and a newline; a raw record may hold newlines of its own.
+    size_t records = 0;
+    for (size_t i = 0; i + 1 < reject_on_len; i++)
+        records += reject_on_bytes[i] == '"' && reject_on_bytes[i + 1] == '\n';
+    CN_CHECK(records == 5);
+
+    // The same data without the bad rows: no rejects, and the graph has the same rows in every keyspace.
+    CN_CHECK(reject_load(rej_persons_clean, sizeof rej_persons_clean - 1, rej_rels_clean, sizeof rej_rels_clean - 1,
+                         "rej_clean", nullptr, UINT64_MAX, LD_MISSING_ERROR, ld_test.b.ctx.account, &clean) == CN_OK);
+    CN_CHECK(clean.rows_rejected == 0 && clean.nodes_loaded == 4 && clean.rels_loaded == 2);
+    struct txn *txn = nullptr;
+    CN_CHECK(read_begin(&txn) == CN_OK);
+    bool found_on = false, found_clean = false;
+    const uint64_t graph_on = graph_of(txn, "rej_on", &found_on), graph_clean = graph_of(txn, "rej_clean", &found_clean);
+    CN_CHECK(found_on && found_clean);
+    static const uint16_t spaces[] = {FMT_KS_NODE,  FMT_KS_LABEL, FMT_KS_NPROP, FMT_KS_OUT,
+                                      FMT_KS_IN,    FMT_KS_RTYPE, FMT_KS_EPROP, FMT_KS_STATDELTA};
+    for (uint32_t i = 0; i < sizeof spaces / sizeof spaces[0]; i++) {
+        uint64_t hash_on = 0, rows_on = 0, hash_clean = 0, rows_clean = 0;
+        CN_CHECK(digest_rows(txn, spaces[i], graph_on, &hash_on, &rows_on) == CN_OK);
+        CN_CHECK(digest_rows(txn, spaces[i], graph_clean, &hash_clean, &rows_clean) == CN_OK);
+        CN_CHECK(rows_on > 0 && rows_on == rows_clean && hash_on == hash_clean);
+    }
+    txn_rollback(txn);
+
+    // Past the limit the load fails and publishes nothing; at the limit it succeeds, and without a sink the rows are counted.
+    collected.len = 0;
+    CN_CHECK(reject_load(rej_persons_dirty, sizeof rej_persons_dirty - 1, rej_rels_dirty, sizeof rej_rels_dirty - 1,
+                         "rej_fail", &sink, 4, LD_MISSING_REJECT, ld_test.b.ctx.account, &fail) == CN_ERR_IMPORT_LIMIT);
+    CN_CHECK(!reject_graph_found("rej_fail"));
+    CN_CHECK(reject_load(rej_persons_dirty, sizeof rej_persons_dirty - 1, rej_rels_dirty, sizeof rej_rels_dirty - 1,
+                         "rej_null", nullptr, 5, LD_MISSING_REJECT, ld_test.b.ctx.account, &nulled) == CN_OK);
+    CN_CHECK(nulled.rows_rejected == 5 && nulled.rows_read == 11 && reject_graph_found("rej_null"));
+}
+
+CN_TEST(u_ld_reject_rows)
+{
+    run_fixture(failed, reject_body);
+}
+
+/* The same policies at a size where the key map is refused: REJ_BIG persons, every 100th a row with too few fields, and
+ * relationships in a chain, with the rows of every 97th one too short and the ends at the bad persons missing. */
+enum : uint32_t { REJ_BIG = 1500, REJ_BIG_STEP = 100, REJ_BIG_ARITY = 97 };
+static char rej_big_persons[REJ_BIG * 40], rej_big_persons_clean[REJ_BIG * 40];
+static char rej_big_rels[REJ_BIG * 40], rej_big_rels_clean[REJ_BIG * 40];
+static size_t rej_big_persons_len, rej_big_persons_clean_len, rej_big_rels_len, rej_big_rels_clean_len;
+static uint64_t rej_big_nodes, rej_big_rels_ok, rej_big_rejected, rej_big_rows;
+
+/* Kind of relationship i (from i to i + 1): 0 loaded, 1 missing source, 2 missing target, 3 too few fields. */
+static uint32_t rej_big_kind(uint32_t i)
+{
+    if (i % REJ_BIG_ARITY == 0)
+        return 3;
+    if (i % REJ_BIG_STEP == 0)
+        return 1;
+    if ((i + 1) % REJ_BIG_STEP == 0)
+        return 2;
+    return 0;
+}
+
+static void rej_big_build(void)
+{
+    static const char persons_head[] = "id,name,age\n";
+    static const char rels_head[] = "src,dst,since\n";
+    memcpy(rej_big_persons, persons_head, sizeof persons_head - 1);
+    memcpy(rej_big_persons_clean, persons_head, sizeof persons_head - 1);
+    memcpy(rej_big_rels, rels_head, sizeof rels_head - 1);
+    memcpy(rej_big_rels_clean, rels_head, sizeof rels_head - 1);
+    rej_big_persons_len = rej_big_persons_clean_len = sizeof persons_head - 1;
+    rej_big_rels_len = rej_big_rels_clean_len = sizeof rels_head - 1;
+    rej_big_nodes = rej_big_rels_ok = rej_big_rejected = 0;
+    rej_big_rows = REJ_BIG + (REJ_BIG - 1);
+    for (uint32_t i = 1; i <= REJ_BIG; i++) {
+        if (i % REJ_BIG_STEP == 0) {
+            rej_big_persons_len += (size_t)snprintf(rej_big_persons + rej_big_persons_len,
+                                                    sizeof rej_big_persons - rej_big_persons_len, "%u,Cy\n", i);
+            rej_big_rejected++;
+            continue;
+        }
+        const size_t n = (size_t)snprintf(rej_big_persons + rej_big_persons_len,
+                                          sizeof rej_big_persons - rej_big_persons_len, "%u,p%u,%u\n", i, i, i % 90);
+        rej_big_persons_len += n;
+        rej_big_persons_clean_len += (size_t)snprintf(rej_big_persons_clean + rej_big_persons_clean_len,
+                                                      sizeof rej_big_persons_clean - rej_big_persons_clean_len,
+                                                      "%u,p%u,%u\n", i, i, i % 90);
+        rej_big_nodes++;
+    }
+    for (uint32_t i = 1; i < REJ_BIG; i++) {
+        const uint32_t kind = rej_big_kind(i);
+        if (kind == 3) {
+            rej_big_rels_len += (size_t)snprintf(rej_big_rels + rej_big_rels_len, sizeof rej_big_rels - rej_big_rels_len,
+                                                 "%u,%u\n", i, i + 1);
+            rej_big_rejected++;
+            continue;
+        }
+        rej_big_rels_len += (size_t)snprintf(rej_big_rels + rej_big_rels_len, sizeof rej_big_rels - rej_big_rels_len,
+                                             "%u,%u,2019\n", i, i + 1);
+        if (kind != 0) {
+            rej_big_rejected++;
+            continue;
+        }
+        rej_big_rels_ok++;
+        rej_big_rels_clean_len += (size_t)snprintf(rej_big_rels_clean + rej_big_rels_clean_len,
+                                                   sizeof rej_big_rels_clean - rej_big_rels_clean_len, "%u,%u,2019\n", i,
+                                                   i + 1);
+    }
+}
+
+static void reject_big_body(void *, uint32_t, int *failed)
+{
+    rej_big_build();
+    struct io_sink sink = {.write = collect_write, .finish = collect_finish, .ctx = &collected};
+    struct ld_result on = {0}, off = {0}, clean = {0}, fail = {0};
+    collected.len = 0;
+    CN_CHECK(reject_load(rej_big_persons, rej_big_persons_len, rej_big_rels, rej_big_rels_len, "rb_on", &sink, UINT64_MAX,
+                         LD_MISSING_REJECT, ld_test.b.ctx.account, &on) == CN_OK);
+    CN_CHECK(keymap_last);
+    CN_CHECK(on.rows_read == rej_big_rows && on.rows_rejected == rej_big_rejected);
+    CN_CHECK(on.nodes_loaded == rej_big_nodes && on.rels_loaded == rej_big_rels_ok);
+    CN_CHECK(collected.len <= sizeof reject_on_bytes);
+    memcpy(reject_on_bytes, collected.bytes, collected.len);
+    reject_on_len = collected.len;
+
+    // The key map refused: the same counts, and the same reject stream.
+    collected.len = 0;
+    mem_account hog = 0;
+    CN_CHECK(mem_account_open(ld_test.b.s.base.runtime, 0, UINT32_MAX, &hog) == CN_OK);
+    const cn_status status = reject_load(rej_big_persons, rej_big_persons_len, rej_big_rels, rej_big_rels_len, "rb_off",
+                                         &sink, UINT64_MAX, LD_MISSING_REJECT, ld_test.b.ctx.account, &off);
+    mem_account_close(ld_test.b.s.base.runtime, hog);
+    CN_CHECK(status == CN_OK && !keymap_last);
+    CN_CHECK(off.rows_read == on.rows_read && off.rows_rejected == on.rows_rejected && off.rels_loaded == on.rels_loaded);
+    CN_CHECK(collected.len == reject_on_len && memcmp(collected.bytes, reject_on_bytes, reject_on_len) == 0);
+
+    CN_CHECK(reject_load(rej_big_persons_clean, rej_big_persons_clean_len, rej_big_rels_clean, rej_big_rels_clean_len,
+                         "rb_clean", nullptr, UINT64_MAX, LD_MISSING_ERROR, ld_test.b.ctx.account, &clean) == CN_OK);
+    CN_CHECK(clean.rows_rejected == 0 && clean.nodes_loaded == rej_big_nodes && clean.rels_loaded == rej_big_rels_ok);
+    struct txn *txn = nullptr;
+    CN_CHECK(read_begin(&txn) == CN_OK);
+    bool found_on = false, found_clean = false;
+    const uint64_t graph_on = graph_of(txn, "rb_on", &found_on), graph_clean = graph_of(txn, "rb_clean", &found_clean);
+    CN_CHECK(found_on && found_clean);
+    static const uint16_t spaces[] = {FMT_KS_NODE,  FMT_KS_LABEL, FMT_KS_NPROP, FMT_KS_OUT,
+                                      FMT_KS_IN,    FMT_KS_RTYPE, FMT_KS_EPROP, FMT_KS_STATDELTA};
+    for (uint32_t i = 0; i < sizeof spaces / sizeof spaces[0]; i++) {
+        uint64_t hash_on = 0, rows_on = 0, hash_clean = 0, rows_clean = 0;
+        CN_CHECK(digest_rows(txn, spaces[i], graph_on, &hash_on, &rows_on) == CN_OK);
+        CN_CHECK(digest_rows(txn, spaces[i], graph_clean, &hash_clean, &rows_clean) == CN_OK);
+        CN_CHECK(rows_on > 0 && rows_on == rows_clean && hash_on == hash_clean);
+    }
+    txn_rollback(txn);
+
+    CN_CHECK(reject_load(rej_big_persons, rej_big_persons_len, rej_big_rels, rej_big_rels_len, "rb_fail", nullptr,
+                         rej_big_rejected - 1, LD_MISSING_REJECT, ld_test.b.ctx.account, &fail) == CN_ERR_IMPORT_LIMIT);
+    CN_CHECK(!reject_graph_found("rb_fail"));
+}
+
+CN_TEST(u_ld_reject_big)
+{
+    run_fixture(failed, reject_big_body);
+}

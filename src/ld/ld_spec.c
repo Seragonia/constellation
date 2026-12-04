@@ -172,6 +172,16 @@ cn_status ld_spec_check(struct ld_state *st)
     return CN_OK;
 }
 
+static cn_status discard_write(void *, const uint8_t *, uint32_t)
+{
+    return CN_OK;
+}
+
+static cn_status discard_finish(void *, bool)
+{
+    return CN_OK;
+}
+
 /* The input of src: its host source, or its path, and the reader over it. The reader's first batch is not read. */
 cn_status ld_open_input(struct ld_state *st, const struct ld_source *src)
 {
@@ -182,8 +192,16 @@ cn_status ld_open_input(struct ld_state *st, const struct ld_source *src)
         CN_TRY(io_source_open_path(st->exec, src->path, &st->file, &st->source));
         st->file_open = true;
     }
+    st->source.ordinal = st->src_index;
     st->source_open = true;
-    CN_TRY(io_reader_open(&st->reader, st->exec, src->format, src->options, &st->source, nullptr));
+    // The reader's rejects go to the reject sink, or are only counted; the reject limit is what is left of the load's.
+    st->discard = (struct io_sink){.write = discard_write, .finish = discard_finish};
+    st->ropts = *src->options;
+    const bool skip = src->options->on_error == IO_ON_ERROR_SKIP || st->spec.on_error == IO_ON_ERROR_SKIP;
+    st->ropts.on_error = skip ? IO_ON_ERROR_SKIP : IO_ON_ERROR_STOP;
+    st->ropts.reject = st->spec.reject != nullptr ? st->spec.reject : &st->discard;
+    st->ropts.reject_limit = st->reader_rejects < st->spec.reject_limit ? st->spec.reject_limit - st->reader_rejects : 0;
+    CN_TRY(io_reader_open(&st->reader, st->exec, src->format, &st->ropts, &st->source, nullptr));
     st->reader_open = true;
     return CN_OK;
 }
@@ -247,6 +265,9 @@ cn_status ld_next_source(struct ld_state *st, uint8_t kind, uint32_t *index)
 void ld_source_close(struct ld_state *st)
 {
     if (st->reader_open) {
+        struct io_counts counts = {0};
+        io_reader_counts(&st->reader, &counts);
+        st->reader_rejects += counts.rows_rejected;
         io_reader_close(&st->reader);
         st->reader_open = false;
     }

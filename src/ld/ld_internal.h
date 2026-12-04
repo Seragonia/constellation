@@ -57,6 +57,7 @@ enum ld_phase : uint8_t {
     LD_PH_REL_MERGE_SRC, /* source keys merged with KEYS: END1 */
     LD_PH_REL_SORT_DST,
     LD_PH_REL_MERGE_DST, /* target keys merged with KEYS: END2 */
+    LD_PH_REL_MISSING,   /* the rejected relationships with a missing end, to the reject sink in input order */
     LD_PH_REL_SORT_ORDER,/* END2 sorted by (source, type, target, sequence) */
     LD_PH_REL_BUILD_OUT, /* KS_OUT with the relationship ids, the properties, the counts */
     LD_PH_REL_SORT_EPROPS,
@@ -97,6 +98,8 @@ enum ld_stream_id : uint8_t {
     LD_S_STATS_SORTED,
     LD_S_NROWS,       /* node rows in input order: key, then the payload with its constant labels */
     LD_S_RROWS,       /* relationship rows in input order: source key, then the payload */
+    LD_S_MISS,        /* relationships with a missing end: keyed by their sequence, payload the end (LD_END_*) */
+    LD_S_MISS_SORTED,
     LD_S_NAMES,       /* the distinct data names of a kind, in byte order */
     LD_S_OCC,         /* the occurrences of data names, in name order: name, then (sequence, slot) */
     LD_S_IDS,         /* the occurrences with their ids: (sequence, slot) key, then the id */
@@ -227,6 +230,10 @@ struct ld_state {
     uint64_t ex_rank;     /* append mode: the key label whose existing nodes are being read */
     uint64_t ex_node;     /* the next node id of ex_rank to read */
     uint64_t rows_read;
+    uint64_t reader_rejects; /* rows the readers rejected under on_error skip */
+    uint64_t missed;         /* relationships with a missing end, rejected under missing reject */
+    struct io_options ropts; /* the current source's reader options: the reject sink and the reject budget left */
+    struct io_sink discard;  /* the reject sink of a skip with no destination: the rows are only counted */
     uint64_t n_rels;      /* relationships in END2, counted by the relationship ids */
     uint64_t rel_next;    /* the next relationship id */
     uint64_t rel_base;    /* the first relationship id, from the relationship sequence */
@@ -404,6 +411,12 @@ cn_status ld_append_nodes(struct ld_state *st);
 cn_status ld_append_props(struct ld_state *st);
 cn_status ld_append_rels(struct ld_state *st);
 cn_status ld_append_eprops(struct ld_state *st);
+
+/* A relationship with a missing end under LD_MISSING_REJECT: its sequence and the end, into LD_S_MISS; the records go to
+ * the reject sink, in input order, at LD_PH_REL_MISSING. */
+enum ld_end : uint8_t { LD_END_SOURCE = 1, LD_END_TARGET = 2 };
+cn_status ld_miss(struct ld_state *st, uint64_t seq, uint8_t end);
+cn_status ld_pass_rel_missing(struct ld_state *st);
 
 /* The key map (ld_keymap.c): built from KEYS; keymap_on stays false when a grant is refused. */
 cn_status ld_pass_keymap(struct ld_state *st);

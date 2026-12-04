@@ -7,7 +7,7 @@
 #include "io_internal.h"
 #include "os.h"
 
-enum : uint32_t { IO_PATH_CHUNK = 65536, IO_GRANT_NAME = 3000, IO_DETAIL_NOT_REGULAR = 1 };
+enum : uint32_t { IO_PATH_CHUNK = 65536, IO_GRANT_NAME = 3000, IO_DETAIL_NOT_REGULAR = 1, IO_STAGED_NAME_BYTES = 40 };
 
 struct io_path_file {
     os_file *file;
@@ -65,8 +65,8 @@ static cn_status denied(struct exec_ctx *ctx, uint32_t detail, const char *messa
     return base_error_set(ctx->run.error, CN_ERR_FILE_ACCESS_DENIED, detail, message);
 }
 
-/* Steps 2 and 3 of the read protocol, on the opened object. */
-static cn_status opened_allowed(struct exec_ctx *ctx, os_file *file)
+/* Steps 2 and 3 of the read or write protocol, on the opened object: right is IO_FS_READ or IO_FS_WRITE. */
+static cn_status opened_allowed(struct exec_ctx *ctx, os_file *file, uint32_t right)
 {
     struct io_fs *fs = ctx->fs;
     os_file_id id;
@@ -77,11 +77,13 @@ static cn_status opened_allowed(struct exec_ctx *ctx, os_file *file)
     cn_status status = CN_OK;
     os_mutex_lock(&fs->lock);
     for (uint32_t i = 0; i < fs->n_grants && status == CN_OK && !under; i++)
-        if ((fs->grants[i].rights & IO_FS_READ) != 0)
+        if ((fs->grants[i].rights & right) != 0)
             status = os_file_under(file, fs->grants[i].dir, fs->grants[i].len, &under);
     os_mutex_unlock(&fs->lock);
     CN_TRY(status);
-    return under ? CN_OK : denied(ctx, 0, "the file is not under a directory granted for reading");
+    if (under) return CN_OK;
+    return right == IO_FS_READ ? denied(ctx, 0, "the file is not under a directory granted for reading")
+                               : denied(ctx, 0, "the file is not under a directory granted for writing");
 }
 
 /* The path as the NUL-terminated name os_file_open takes, in a slab of the statement's account. */
@@ -140,7 +142,7 @@ cn_status io_source_open_path(struct exec_ctx *ctx, cn_slice path, struct io_fil
     CN_TRY(path_open(ctx, path, OS_READ | OS_REGULAR, &handle));
     struct io_path_file *opened = (struct io_path_file *)(void *)file->state;
     uint64_t size = 0;
-    cn_status status = opened_allowed(ctx, handle);
+    cn_status status = opened_allowed(ctx, handle, IO_FS_READ);
     if (status == CN_OK) status = os_file_size(handle, &size);
     if (status != CN_OK) {
         os_file_close(handle);
@@ -155,12 +157,133 @@ cn_status io_source_open_path(struct exec_ctx *ctx, cn_slice path, struct io_fil
     return CN_OK;
 }
 
+/* A sink's state: the granted directory, the staged file, the final name and the write position. Nothing is published
+ * before finish(true), and finish publishes with a rename that never replaces an existing name. */
+struct io_sink_file {
+    os_dir *dir;
+    os_file *file;
+    struct base_error *error;
+    uint64_t pos;
+    uint32_t name_len;
+    char name[OS_DIR_NAME_BYTES];
+    char staged[IO_STAGED_NAME_BYTES];
+};
+static_assert(sizeof(struct io_sink_file) <= IO_FILE_BYTES);
+
+/* A random name in the granted directory; the exclusive create below refuses a name that exists. */
+static cn_status staged_name(char *out)
+{
+    static const char prefix[] = ".cn-stage-";
+    static const char suffix[] = ".partial";
+    uint8_t random[8];
+    CN_TRY(os_random(random, sizeof random));
+    memcpy(out, prefix, sizeof prefix - 1);
+    for (uint32_t i = 0; i < sizeof random; i++) {
+        out[sizeof prefix - 1 + 2 * i] = "0123456789abcdef"[random[i] >> 4];
+        out[sizeof prefix - 1 + 2 * i + 1] = "0123456789abcdef"[random[i] & 15];
+    }
+    memcpy(out + sizeof prefix - 1 + 16, suffix, sizeof suffix);
+    return CN_OK;
+}
+
+/* Splits path at its last separator: the directory copied into a slab, the final name into the sink's state. */
+static cn_status split_path(struct exec_ctx *ctx, cn_slice path, struct io_sink_file *sink, mem_slab *dir_slab, bool *has_dir)
+{
+    uint64_t cut = path.len;
+    while (cut > 0 && path.ptr[cut - 1] != '/' && path.ptr[cut - 1] != '\\') cut--;
+    const uint64_t name_at = cut;
+    const uint64_t name_len = path.len - name_at;
+    if (name_len == 0 || name_len >= sizeof sink->name || (name_len == 1 && path.ptr[name_at] == '.') ||
+        (name_len == 2 && path.ptr[name_at] == '.' && path.ptr[name_at + 1] == '.'))
+        return base_error_set(ctx->run.error, CN_ERR_ARGUMENT, 0, "file name is not a path");
+    memcpy(sink->name, path.ptr + name_at, name_len);
+    sink->name[name_len] = '\0';
+    sink->name_len = (uint32_t)name_len;
+    *has_dir = cut > 0;
+    CN_TRY(mem_slab_get(ctx->run.runtime, ctx->run.account, dir_slab));
+    memcpy(dir_slab->ptr, path.ptr, cut);
+    ((char *)dir_slab->ptr)[cut] = '\0';
+    return CN_OK;
+}
+
+static cn_status sink_write(void *ctx, const uint8_t *src, uint32_t n)
+{
+    struct io_sink_file *sink = ctx;
+    while (n > 0) {
+        const uint32_t step = n < IO_PATH_CHUNK ? n : IO_PATH_CHUNK;
+        CN_TRY(os_file_write_at(sink->file, sink->pos, src, step));
+        sink->pos += step;
+        src += step;
+        n -= step;
+    }
+    return CN_OK;
+}
+
+static cn_status sink_finish(void *ctx, bool commit)
+{
+    struct io_sink_file *sink = ctx;
+    cn_status status = CN_OK;
+    bool published = false;
+    if (commit) {
+        status = os_file_sync(sink->file);
+        if (status == CN_OK) status = os_dir_publish(sink->dir, sink->file, sink->name, &published);
+        if (status == CN_ERR_FILE_EXISTS && !published)
+            status = base_error_set(sink->error, CN_ERR_FILE_ACCESS_DENIED, 0, "the file exists; it is not replaced");
+    }
+    if (!commit || (status != CN_OK && !published)) (void)os_dir_remove(sink->dir, sink->staged);
+    os_file_close(sink->file);
+    os_dir_close(sink->dir);
+    return status;
+}
+
+cn_status io_sink_open_path(struct exec_ctx *ctx, cn_slice path, struct io_file *file, struct io_sink *out)
+{
+    if (ctx->fs == nullptr || ctx->fs->file_access == IO_FS_NONE)
+        return denied(ctx, 0, "this database was opened without file access");
+    if (path.len == 0 || path.len >= IO_PATH_MAX || memchr(path.ptr, 0, path.len) != nullptr)
+        return base_error_set(ctx->run.error, CN_ERR_ARGUMENT, 0, "file name is not a path");
+    struct io_sink_file *sink = (struct io_sink_file *)(void *)file->state;
+    *sink = (struct io_sink_file){.error = ctx->run.error};
+    mem_slab dir_slab;
+    bool has_dir = false;
+    CN_TRY(split_path(ctx, path, sink, &dir_slab, &has_dir));
+    cn_status status = os_dir_open(has_dir ? dir_slab.ptr : ".", &sink->dir, ctx->run.error);
+    mem_slab_put(ctx->run.runtime, ctx->run.account, dir_slab);
+    CN_TRY(status);
+    os_file_id existing;
+    if (os_dir_entry_identity(sink->dir, sink->name, &existing) == CN_OK) {
+        os_dir_close(sink->dir);
+        return denied(ctx, 0, "the file exists; it is not replaced");
+    }
+    status = staged_name(sink->staged);
+    if (status == CN_OK)
+        status = os_dir_create_file(sink->dir, sink->staged, OS_WRITE | OS_CREATE_NEW, &sink->file, ctx->run.error);
+    if (status != CN_OK) {
+        os_dir_close(sink->dir);
+        return status;
+    }
+    status = opened_allowed(ctx, sink->file, IO_FS_WRITE);
+    if (status != CN_OK) {
+        os_file_close(sink->file);
+        (void)os_dir_remove(sink->dir, sink->staged);
+        os_dir_close(sink->dir);
+        return status;
+    }
+    *out = (struct io_sink){.write = sink_write, .finish = sink_finish, .ctx = sink};
+    return CN_OK;
+}
+
 cn_status io_path_check(struct exec_ctx *ctx, cn_slice path, bool write)
 {
-    if (write) return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0, "writing files is not available yet");
+    if (write) {
+        struct io_file file;
+        struct io_sink sink;
+        CN_TRY(io_sink_open_path(ctx, path, &file, &sink));
+        return sink.finish(sink.ctx, false);
+    }
     os_file *handle = nullptr;
     CN_TRY(path_open(ctx, path, OS_READ | OS_REGULAR, &handle));
-    cn_status status = opened_allowed(ctx, handle);
+    cn_status status = opened_allowed(ctx, handle, IO_FS_READ);
     os_file_close(handle);
     return status;
 }

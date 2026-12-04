@@ -24,7 +24,7 @@ enum : uint32_t {
     IO_PARQUET_GROUP_BYTES = 134217728,
     IO_HANDLE_BYTES = 1024,
     IO_HIST_BYTES = 256,
-    IO_FILE_BYTES = 256,
+    IO_FILE_BYTES = 1024,
 };
 
 enum io_format : uint8_t {

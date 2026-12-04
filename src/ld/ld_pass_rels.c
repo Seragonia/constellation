@@ -274,6 +274,13 @@ cn_status ld_pass_rel_parse(struct ld_state *st)
     }
 }
 
+/* A missing end: under LD_MISSING_REJECT the row is rejected here; otherwise the merges report it, so it is not resolved. */
+static cn_status km_miss(struct ld_state *st, uint64_t seq, uint8_t end, bool *resolved)
+{
+    *resolved = st->spec.missing == LD_MISSING_REJECT;
+    return *resolved ? ld_miss(st, seq, end) : CN_OK;
+}
+
 static cn_status km_row(struct ld_state *st, const uint8_t *src, uint32_t src_len, const uint8_t *pay, uint32_t plen,
                         uint64_t seq, bool *resolved)
 {
@@ -282,19 +289,20 @@ static cn_status km_row(struct ld_state *st, const uint8_t *src, uint32_t src_le
     bool found = false;
     uint64_t src_id = 0, dst_id = 0;
     CN_TRY(ld_keymap_find(st, src, src_len, &found, &src_id));
-    *resolved = found;
     if (!found)
-        return CN_OK;
+        return km_miss(st, seq, LD_END_SOURCE, resolved);
     CN_TRY(ld_keymap_find(st, pay + 12, dst_len, &found, &dst_id));
-    *resolved = found;
     if (!found)
-        return CN_OK;
+        return km_miss(st, seq, LD_END_TARGET, resolved);
+    *resolved = true;
     uint8_t key[32];
     put_u64be(key, src_id);
     put_u64be(key + 8, get_u64le(pay + 12 + dst_len));
     put_u64be(key + 16, dst_id);
     put_u64be(key + 24, seq);
-    return ld_put_var(st, LD_S_END2, key, sizeof key, pay + props_at, plen - props_at);
+    CN_TRY(ld_put_var(st, LD_S_END2, key, sizeof key, pay + props_at, plen - props_at));
+    st->n_rels++;
+    return CN_OK;
 }
 
 /* A missing end is named by the merges, so the rows are joined again into the sorter. */
@@ -316,6 +324,8 @@ cn_status ld_pass_rel_join(struct ld_state *st)
     if (st->sub == 0) {
         CN_TRY(ld_reader_open(st, 0, LD_S_RROWS));
         CN_TRY(ld_reader_open(st, 1, LD_S_IDS_SORTED));
+        if (st->spec.missing == LD_MISSING_REJECT)
+            CN_TRY(ld_stream_open(st, LD_S_MISS));
         if (st->keymap_on) {
             CN_TRY(ld_stream_open(st, LD_S_END2));
             st->n_rels = 0;
@@ -349,7 +359,6 @@ cn_status ld_pass_rel_join(struct ld_state *st)
         CN_TRY(km_row(st, work, klen, pay, plen, seq, &resolved));
         if (!resolved)
             return km_back(st);
-        st->n_rels++;
     }
     const bool via_map = st->keymap_on;
     ld_reader_close(st, 0);
@@ -405,8 +414,12 @@ cn_status ld_pass_rel_merge_src(struct ld_state *st)
         const uint8_t *payload = pay;
         const uint64_t seq = get_u64le(payload);
         const uint32_t dst_len = get_u32le(payload + 8);
-        if (!found)
-            return ld_end_missing(st, get_u64be(work + WORK_KEY_AT), seq, "source");
+        if (!found) {
+            if (st->spec.missing != LD_MISSING_REJECT)
+                return ld_end_missing(st, get_u64be(work + WORK_KEY_AT), seq, "source");
+            CN_TRY(ld_miss(st, seq, LD_END_SOURCE));
+            continue;
+        }
         // The record: the target key, then its payload (the sequence, the source id, the type, the properties).
         const uint32_t props_len = plen - (20 + dst_len);
         uint8_t head[24], len4[4];
@@ -457,8 +470,12 @@ cn_status ld_pass_rel_merge_dst(struct ld_state *st)
         CN_TRY(keys_find(st, work + WORK_KEY_AT, klen, &found, &dst_id));
         const uint8_t *payload = pay;
         const uint64_t seq = get_u64le(payload), src_id = get_u64le(payload + 8), type = get_u64le(payload + 16);
-        if (!found)
-            return ld_end_missing(st, get_u64be(work + WORK_KEY_AT), seq, "target");
+        if (!found) {
+            if (st->spec.missing != LD_MISSING_REJECT)
+                return ld_end_missing(st, get_u64be(work + WORK_KEY_AT), seq, "target");
+            CN_TRY(ld_miss(st, seq, LD_END_TARGET));
+            continue;
+        }
         uint8_t key[32];
         put_u64be(key, src_id);
         put_u64be(key + 8, type);
@@ -476,6 +493,47 @@ cn_status ld_pass_rel_merge_dst(struct ld_state *st)
 cn_status ld_pass_rel_sort_order(struct ld_state *st)
 {
     return ld_sort_stream(st, LD_S_END2, LD_S_END2_SORTED, 32, false);
+}
+
+/* A relationship with a missing end: one record, keyed by its sequence (big-endian, so input order), the end as payload. */
+cn_status ld_miss(struct ld_state *st, uint64_t seq, uint8_t end)
+{
+    uint8_t key[8];
+    put_u64be(key, seq);
+    st->missed++;
+    return ld_put_var(st, LD_S_MISS, key, sizeof key, &end, 1);
+}
+
+/* The rejected relationships in input order, each as the reader writes a rejected row: source ordinal, row, offset (empty:
+ * the reader's record of a row that parsed is not kept), reason, raw bytes (empty for the same reason). */
+cn_status ld_pass_rel_missing(struct ld_state *st)
+{
+    if (st->spec.missing != LD_MISSING_REJECT)
+        return CN_OK;
+    CN_TRY(ld_stream_seal(st, LD_S_MISS));
+    CN_TRY(ld_sort_stream(st, LD_S_MISS, LD_S_MISS_SORTED, 8, false));
+    CN_TRY(ld_reader_open(st, 0, LD_S_MISS_SORTED));
+    for (;;) {
+        uint8_t key[8], end = 0;
+        uint32_t klen = 0, plen = 0;
+        const cn_status status = ld_read_var(st, 0, key, &klen, &end, &plen, sizeof key, 1);
+        if (status == CN_EOF)
+            break;
+        CN_TRY(status);
+        const uint64_t seq = get_u64be(key);
+        if (st->spec.reject != nullptr) {
+            char line[128];
+            const int n = snprintf(line, sizeof line, "%u,%llu,,\"%s\",\"\"\n", (unsigned)(seq >> 48),
+                                   (unsigned long long)(seq & (LD_ROWS_PER_SOURCE_MAX - 1)),
+                                   end == LD_END_TARGET ? "no target node" : "no source node");
+            CN_TRY(st->spec.reject->write(st->spec.reject->ctx, (const uint8_t *)line, (uint32_t)n));
+        }
+    }
+    ld_reader_close(st, 0);
+    ld_stream_drop(st, LD_S_MISS_SORTED);
+    if (st->reader_rejects + st->missed > st->spec.reject_limit)
+        return ld_fail(st, CN_ERR_IMPORT_LIMIT, "more rejected rows than the limit");
+    return CN_OK;
 }
 
 /* KS_OUT from the relationship order: each relationship's id counts up from 0, its property set, and the property records. */

@@ -237,6 +237,7 @@ cn_status ld_bulk_step(struct ld_job *job, bool *done)
         case LD_PH_REL_MERGE_SRC: status = ld_pass_rel_merge_src(st); break;
         case LD_PH_REL_SORT_DST: status = ld_pass_rel_sort_dst(st); break;
         case LD_PH_REL_MERGE_DST: status = ld_pass_rel_merge_dst(st); break;
+        case LD_PH_REL_MISSING: status = ld_pass_rel_missing(st); break;
         case LD_PH_REL_SORT_ORDER: status = ld_pass_rel_sort_order(st); break;
         case LD_PH_REL_BUILD_OUT: status = st->append ? ld_append_rels(st) : ld_pass_rel_build_out(st); break;
         case LD_PH_REL_SORT_EPROPS: status = ld_pass_rel_sort_eprops(st); break;
@@ -263,7 +264,7 @@ cn_status ld_bulk_step(struct ld_job *job, bool *done)
             st->phase = LD_PH_REL_PARSE;
         // The relationship ends were resolved in the key map: the source and target sorts and merges are not needed.
         if (st->phase == LD_PH_REL_SORT_SRC && st->keymap_used)
-            st->phase = LD_PH_REL_SORT_ORDER;
+            st->phase = LD_PH_REL_MISSING;
         // No relationship source, or no relationship: the passes that only build relationship trees are skipped.
         if (st->phase == LD_PH_REL_PARSE && st->n_rel_sources == 0)
             st->phase = LD_PH_STATS;
@@ -285,7 +286,11 @@ struct sch_wait_desc *ld_job_wait(struct ld_job *job)
 
 void ld_job_result(const struct ld_job *job, struct ld_result *out)
 {
-    *out = ((const struct ld_state *)(const void *)job->state)->result;
+    const struct ld_state *st = (const struct ld_state *)(const void *)job->state;
+    *out = st->result;
+    // The rows the readers rejected were read but never emitted, and so are the relationships with a missing end.
+    out->rows_read = st->rows_read + st->reader_rejects;
+    out->rows_rejected = st->reader_rejects + st->missed;
 }
 
 void ld_job_close(struct ld_job *job)

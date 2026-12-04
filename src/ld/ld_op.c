@@ -142,6 +142,10 @@ struct copy_state {
     struct io_file file;
     struct io_source source;
     struct io_reader reader;
+    struct io_file reject_file;
+    struct io_sink reject_sink;
+    struct io_sink ignore;
+    struct io_options prepass;
     struct val_items maps[3]; /* 0: the map being read, 1: a value inside it, 2: a list of paths */
     struct pc_array sources, lists, names, cols;
     struct ld_spec spec;
@@ -155,7 +159,11 @@ struct copy_state {
     uint32_t n_sources, pre;
     uint8_t stage;
     uint8_t duplicates; /* LD_DUP_ERROR, or the policy the duplicates option named */
-    bool pcs_open, batch_held, file_open, reader_open, read_done, job_open;
+    uint8_t missing;    /* LD_MISSING_ERROR, or the policy the missing option named */
+    uint8_t on_error;   /* IO_ON_ERROR_STOP, or the policy the on_error option named */
+    cn_slice reject;    /* the reject path, empty when none was named */
+    uint64_t reject_limit;
+    bool pcs_open, batch_held, file_open, reader_open, read_done, job_open, reject_open;
 };
 static_assert(sizeof(struct copy_state) <= MEM_SLAB_BYTES);
 
@@ -366,8 +374,6 @@ static uint8_t copy_key_of(cn_slice key)
 static bool copy_refused(uint8_t id)
 {
     switch (id) {
-    case CK_REJECT:
-    case CK_REJECT_LIMIT:
     case CK_BATCH_ROWS: return true;
     default: return false;
     }
@@ -464,8 +470,10 @@ static cn_status item_key(struct copy_state *st, struct copy_item *it, cn_slice 
         CN_TRY(value_string(st, key, parent, v, &text));
         if (slice_is(text, "stop"))
             return CN_OK;
-        if (slice_is(text, "skip"))
-            return copy_unsupported(st, key, "key");
+        if (slice_is(text, "skip")) {
+            it->options.on_error = IO_ON_ERROR_SKIP;
+            return CN_OK;
+        }
         return key_error(st, key);
     case CK_COLUMNS:
         CN_TRY(names_copy(st, key, parent, v, &it->columns_at, &it->columns_n));
@@ -584,18 +592,36 @@ static cn_status option_key(struct copy_state *st, cn_slice key, uint8_t id, con
         CN_TRY(value_string(st, key, parent, v, &text));
         if (slice_is(text, "error"))
             return CN_OK;
-        if (slice_is(text, "reject") || slice_is(text, "create"))
+        if (slice_is(text, "reject")) {
+            st->missing = LD_MISSING_REJECT;
+            return CN_OK;
+        }
+        if (slice_is(text, "create"))
             return copy_unsupported(st, key, "key");
         return key_error(st, key);
     case CK_ON_ERROR:
         CN_TRY(value_string(st, key, parent, v, &text));
         if (slice_is(text, "stop"))
             return CN_OK;
-        if (slice_is(text, "skip"))
-            return copy_unsupported(st, key, "key");
+        if (slice_is(text, "skip")) {
+            st->on_error = IO_ON_ERROR_SKIP;
+            return CN_OK;
+        }
         return key_error(st, key);
     case CK_REJECT:
+        // A bound host sink is not available yet; a path is the file the rejected rows go to.
+        if (v->tag != FMT_TAG_STRING)
+            return copy_unsupported(st, key, "key");
+        CN_TRY(value_string(st, key, parent, v, &text));
+        if (text.len == 0)
+            return key_error(st, key);
+        st->reject = text;
+        return CN_OK;
     case CK_REJECT_LIMIT:
+        if (v->tag != FMT_TAG_INTEGER || v->u.i < 0)
+            return key_error(st, key);
+        st->reject_limit = (uint64_t)v->u.i;
+        return CN_OK;
     case CK_BATCH_ROWS: return copy_unsupported(st, key, "key");
     default: return key_error(st, key);
     }
@@ -969,6 +995,16 @@ static void copy_pre_close(struct copy_state *st)
     st->read_done = false;
 }
 
+static cn_status ignore_write(void *, const uint8_t *, uint32_t)
+{
+    return CN_OK;
+}
+
+static cn_status ignore_finish(void *, bool)
+{
+    return CN_OK;
+}
+
 /* The header of a file: its reader reads the first batch, which knows the names, and the names are kept. Waits pass up
  * and the same reader goes on. */
 static cn_status copy_prepass(struct copy_state *st, struct copy_source *src)
@@ -980,7 +1016,15 @@ static cn_status copy_prepass(struct copy_state *st, struct copy_source *src)
     if (!st->reader_open) {
         CN_TRY(io_source_open_path(st->ctx, src->path, &st->file, &st->source));
         st->file_open = true;
-        CN_TRY(io_reader_open(&st->reader, st->ctx, src->item->format, &src->item->options, &st->source, nullptr));
+        // The rows of the first batch are read again by the load, which counts and rejects them: here they are dropped.
+        st->prepass = src->item->options;
+        st->prepass.on_error = src->item->options.on_error == IO_ON_ERROR_SKIP || st->on_error == IO_ON_ERROR_SKIP
+                                   ? IO_ON_ERROR_SKIP
+                                   : IO_ON_ERROR_STOP;
+        st->ignore = (struct io_sink){.write = ignore_write, .finish = ignore_finish};
+        st->prepass.reject = &st->ignore;
+        st->prepass.reject_limit = UINT64_MAX;
+        CN_TRY(io_reader_open(&st->reader, st->ctx, src->item->format, &st->prepass, &st->source, nullptr));
         st->reader_open = true;
     }
     if (!st->read_done) {
@@ -1083,13 +1127,19 @@ static cn_status copy_job(struct copy_state *st)
 {
     // Entered again after each wait: the job opens once.
     if (!st->job_open) {
+        if (st->reject.len != 0) {
+            CN_TRY(io_sink_open_path(st->ctx, st->reject, &st->reject_file, &st->reject_sink));
+            st->reject_open = true;
+        }
         st->spec = (struct ld_spec){.graph = st->graph,
                                     .n_sources = st->n_sources,
                                     .source = copy_source_at,
                                     .ctx = st,
+                                    .reject = st->reject_open ? &st->reject_sink : nullptr,
+                                    .reject_limit = st->reject_limit,
                                     .duplicates = st->duplicates,
-                                    .missing = LD_MISSING_ERROR,
-                                    .on_error = IO_ON_ERROR_STOP};
+                                    .missing = st->missing,
+                                    .on_error = st->on_error};
         st->env = (struct ld_env){.exec = st->ctx};
         st->job_open = true;
         CN_TRY(ld_job_open(&st->job, &st->env, &st->spec, st->ctx->run.cancel, st->ctx->run.error));
@@ -1108,6 +1158,10 @@ static cn_status copy_job(struct copy_state *st)
     ld_job_result(&st->job, &st->result);
     ld_job_close(&st->job);
     st->job_open = false;
+    if (st->reject_open) {
+        st->reject_open = false;
+        CN_TRY(st->reject_sink.finish(st->reject_sink.ctx, true));
+    }
     return CN_OK;
 }
 
@@ -1159,6 +1213,10 @@ static void copy_abort(struct copy_state *st)
         ld_job_close(&st->job);
         st->job_open = false;
     }
+    if (st->reject_open) {
+        st->reject_open = false;
+        (void)st->reject_sink.finish(st->reject_sink.ctx, false);
+    }
     copy_pre_close(st);
 }
 
@@ -1173,6 +1231,7 @@ static cn_status copy_open(exec_op *oper, struct exec_ctx *ctx)
     memset(slab.ptr, 0, sizeof(struct copy_state));
     struct copy_state *st = slab.ptr;
     st->ctx = ctx;
+    st->reject_limit = UINT64_MAX;
     return CN_OK;
 }
 
