@@ -417,11 +417,17 @@ struct store_check_problem {
     cn_slice key;
 };
 typedef cn_status store_check_sink_fn(void *ctx, const struct store_check_problem *problem);
-enum : uint32_t { STORE_CHECK_BYTES = 24576 };
+enum : uint32_t { STORE_CHECK_BYTES = 8192 };
 struct store_check {
     alignas(8) uint8_t opaque[STORE_CHECK_BYTES];
 };
-[[nodiscard]] cn_status store_check_graph(struct txn *txn, const struct run_ctx *ctx, uint64_t graph,
-                                          struct store_check *check, store_check_sink_fn *sink, void *sink_ctx);
+/* One walk of the graph's model checks, resumable: the caller zeroes check before the first call and calls again with
+ * the same check until *done. A call takes at most rows records and then returns CN_OK with *done false; a sink that
+ * returns CN_PENDING (having taken the problem) makes the call return CN_PENDING with *done false. iters: two store
+ * iterators the caller provides, opened and closed inside each call only. The walk parks its sorter between calls, so
+ * it holds no slab while the caller waits. */
+[[nodiscard]] cn_status store_check_graph(struct txn *txn, const struct run_ctx *ctx, uint64_t graph, uint32_t rows,
+                                          struct store_check *check, struct store_iter *iters,
+                                          store_check_sink_fn *sink, void *sink_ctx, bool *done);
 
 #endif

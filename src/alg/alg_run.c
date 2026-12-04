@@ -30,6 +30,7 @@ static const struct alg_desc *const roster[] = {
     &alg_min_cut,
     &alg_matching_bipartite,
     &alg_matching_general,
+    &alg_check,
 };
 
 const struct alg_desc *alg_find(cn_slice name)

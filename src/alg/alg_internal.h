@@ -300,6 +300,7 @@ extern const struct alg_desc alg_coloring, alg_triangle_count, alg_local_cluster
 extern const struct alg_desc alg_pagerank, alg_label_propagation, alg_random_walk, alg_similarity;
 extern const struct alg_desc alg_betweenness, alg_louvain, alg_max_flow, alg_min_cut, alg_matching_bipartite;
 extern const struct alg_desc alg_matching_general, alg_leiden;
+extern const struct alg_desc alg_check;
 
 /* The KS_JOB row: what the job needs to run again, then its progress. A decoded row's name and lists borrow its bytes.
  */

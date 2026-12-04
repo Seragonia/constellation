@@ -700,6 +700,7 @@ static const char *const proc_names[] = {
     "algo.min_cut",
     "algo.matching_bipartite",
     "algo.matching_general",
+    "algo.check",
 };
 
 cn_status alg_register(struct exec_funcs *funcs)

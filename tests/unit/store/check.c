@@ -10,6 +10,7 @@ enum : uint64_t { G = 100, EMPTY_G = 555, CLEAN_NODES = 3000, FAULT_NODES = 600,
 
 static struct txn_test check_test;
 static struct store_check check_state;
+static struct store_iter check_iters[2];
 static uint64_t node_ids[CLEAN_NODES];
 static uint64_t rel_ids[CLEAN_NODES];
 static uint64_t label_a, label_b, label_set_a, label_set_ab, rtype, prop_p, prop_w;
@@ -107,6 +108,15 @@ static cn_status put_logical(struct txn *txn, cn_slice key, const val_ref *value
     return status;
 }
 
+static cn_status put_raw(struct txn *txn, cn_slice key, cn_slice bytes)
+{
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    cn_status status = CN_OK;
+    while ((status = store_put_raw(txn, &wst, &wait, key, bytes)) == CN_WAIT) spin(&wait);
+    return status;
+}
+
 static cn_status del_logical(struct txn *txn, cn_slice key)
 {
     struct store_wstate wst = {0};
@@ -164,12 +174,31 @@ static cn_status collect(void *, const struct store_check_problem *problem)
 
 static _Atomic uint32_t check_never;
 
-static cn_status check_graph(struct txn *txn, uint64_t graph)
+static cn_status collect_pending(void *ctx, const struct store_check_problem *problem)
+{
+    static uint32_t calls;
+    collect(ctx, problem);
+    return ++calls % 2 == 0 ? CN_PENDING : CN_OK;
+}
+
+/* One walk in calls of rows records; a sink that asks for a pause gets the calls it needs. */
+static cn_status check_resume(struct txn *txn, uint64_t graph, uint32_t rows, bool pending)
 {
     n_seen = 0;
     struct run_ctx ctx = check_test.b.ctx;
     ctx.cancel = &check_never;
-    return store_check_graph(txn, &ctx, graph, &check_state, collect, nullptr);
+    memset(&check_state, 0, sizeof check_state);
+    store_check_sink_fn *sink = pending ? collect_pending : collect;
+    bool done = false;
+    cn_status status = CN_OK;
+    while (!done && (status == CN_OK || status == CN_PENDING))
+        status = store_check_graph(txn, &ctx, graph, rows, &check_state, check_iters, sink, nullptr, &done);
+    return status;
+}
+
+static cn_status check_graph(struct txn *txn, uint64_t graph)
+{
+    return check_resume(txn, graph, UINT32_MAX, false);
 }
 
 static bool count_is(uint8_t kind, uint16_t keyspace, uint32_t want)
@@ -315,7 +344,10 @@ static void cancel_body(void *arg, uint32_t, int *failed)
     _Atomic uint32_t stop = 1;
     struct run_ctx ctx = test->b.ctx;
     ctx.cancel = &stop;
-    CN_CHECK(store_check_graph(txn, &ctx, G, &check_state, collect, nullptr) == CN_ERR_CANCELLED);
+    bool done = false;
+    memset(&check_state, 0, sizeof check_state);
+    CN_CHECK(store_check_graph(txn, &ctx, G, UINT32_MAX, &check_state, check_iters, collect, nullptr, &done) ==
+             CN_ERR_CANCELLED);
     txn_rollback(txn);
 }
 
@@ -434,7 +466,8 @@ static void missing_node_body(void *arg, uint32_t, int *failed)
     CN_CHECK(count_is(STORE_CHECK_MISSING, FMT_KS_LABEL, 2));
     CN_CHECK(count_is(STORE_CHECK_MISSING, FMT_KS_NPROP, 1));
     CN_CHECK(count_is(STORE_CHECK_STAT, FMT_KS_STATDELTA, 1));
-    CN_CHECK(n_seen == 7);
+    CN_CHECK(n_seen == 10 && count_is(STORE_CHECK_TWIN, FMT_KS_LABEL, 2) &&
+             count_is(STORE_CHECK_TWIN, FMT_KS_NPROP, 1));
     txn_rollback(txn);
 }
 
@@ -448,9 +481,11 @@ static void duplicate_rel_body(void *arg, uint32_t, int *failed)
     struct txn *txn = begin_stmt(arg);
     CN_CHECK(txn != nullptr);
     struct store_key key;
-    const val_ref zero = {.tag = FMT_TAG_INTEGER, .u.i = 0}, none = {.tag = FMT_TAG_NULL};
+    const val_ref none = {.tag = FMT_TAG_NULL};
+    const uint8_t zero_set[8] = {0};
     const uint64_t src = node_ids[10], dst = node_ids[11], rel = rel_ids[0];
-    CN_CHECK(put_logical(txn, key_ids(&key, FMT_KS_OUT, (const uint64_t[]){src, rtype, dst, rel}, 4), &zero) == CN_OK);
+    CN_CHECK(put_raw(txn, key_ids(&key, FMT_KS_OUT, (const uint64_t[]){src, rtype, dst, rel}, 4),
+                     (cn_slice){zero_set, 8}) == CN_OK);
     CN_CHECK(put_logical(txn, key_ids(&key, FMT_KS_IN, (const uint64_t[]){dst, rtype, src, rel}, 4), &none) == CN_OK);
     CN_CHECK(put_logical(txn, key_ids(&key, FMT_KS_RTYPE, (const uint64_t[]){rtype, src, rel}, 3), &none) == CN_OK);
     CN_CHECK(end_commit(arg, txn));
@@ -497,4 +532,201 @@ CN_TEST(u_check_cancel)
     CN_CHECK(buf_test_run(&test->b.s.base, 1, cancel_body, test));
     store_close(store);
     txn_test_stop(test);
+}
+
+/* Every call takes one record, or the sink asks for a pause after every second problem: the same seven problems. */
+static void resume_fault_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    struct store_key key;
+    CN_CHECK(del_logical(txn, key_ids(&key, FMT_KS_NODE, (const uint64_t[]){node_ids[3]}, 1)) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_resume(txn, G, 1, false) == CN_OK);
+    CN_CHECK(n_seen == 10 && count_is(STORE_CHECK_TWIN, FMT_KS_LABEL, 2) &&
+             count_is(STORE_CHECK_TWIN, FMT_KS_NPROP, 1) && count_is(STORE_CHECK_MISSING, FMT_KS_OUT, 2) &&
+             count_is(STORE_CHECK_STAT, FMT_KS_STATDELTA, 1));
+    txn_rollback(txn);
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_resume(txn, G, 1, true) == CN_OK);
+    CN_CHECK(n_seen == 10 && count_is(STORE_CHECK_TWIN, FMT_KS_LABEL, 2) &&
+             count_is(STORE_CHECK_TWIN, FMT_KS_NPROP, 1) && count_is(STORE_CHECK_MISSING, FMT_KS_OUT, 2) &&
+             count_is(STORE_CHECK_STAT, FMT_KS_STATDELTA, 1));
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_resume_fault)
+{
+    CN_CHECK(run_fault(resume_fault_body));
+}
+
+static void resume_clean_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    CN_CHECK(build(test, CLEAN_NODES));
+    struct txn *txn = begin_stmt(test);
+    CN_CHECK(txn != nullptr && check_resume(txn, G, 97, true) == CN_OK && n_seen == 0);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_resume_clean)
+{
+    struct txn_test *test = &check_test;
+    CN_CHECK(txn_test_start_n(test, 2, 0) == CN_OK);
+    struct store *store = nullptr;
+    const uint8_t key[FMT_KEY_HASH_BYTES] = {1, 2, 3};
+    CN_CHECK(store_open(test->b.s.base.runtime, test->mgr, key, 4, 64, &store) == CN_OK);
+    CN_CHECK(store_start(store) == CN_OK);
+    test->env.store = store;
+    test->env.commit = test_commit;
+    test->env.stmt_clear = store_stmt_clear;
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, resume_clean_body, test));
+    store_close(store);
+    txn_test_stop(test);
+}
+
+static const struct seen *find_seen(uint8_t kind, uint16_t keyspace)
+{
+    for (uint32_t i = 0; i < n_seen && i < SEEN_MAX; i++)
+        if (seen[i].kind == kind && seen[i].keyspace == keyspace) return &seen[i];
+    return nullptr;
+}
+
+/* A node's label without its KS_LABEL entry: one twin problem for the label, and the label count is one short. */
+static void label_missing_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    struct store_key key;
+    const uint64_t ids[2] = {label_a, node_ids[4]};
+    CN_CHECK(del_logical(txn, key_ids(&key, FMT_KS_LABEL, ids, 2)) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(n_seen == 2 && count_is(STORE_CHECK_STAT, FMT_KS_STATDELTA, 1));
+    const struct seen *twin = find_seen(STORE_CHECK_TWIN, FMT_KS_LABEL);
+    CN_CHECK(twin != nullptr && twin->expected == 0 && twin->found == 1 && twin->key_len == 26);
+    CN_CHECK(twin->subject == 0);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_label_missing)
+{
+    CN_CHECK(run_fault(label_missing_body));
+}
+
+/* A KS_LABEL entry for a label the node does not carry: one twin problem, and the label count is one over. */
+static void label_extra_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    struct store_key key;
+    const val_ref none = {.tag = FMT_TAG_NULL};
+    const uint64_t ids[2] = {label_b, node_ids[4]};
+    CN_CHECK(put_logical(txn, key_ids(&key, FMT_KS_LABEL, ids, 2), &none) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(n_seen == 2 && count_is(STORE_CHECK_STAT, FMT_KS_STATDELTA, 1));
+    const struct seen *twin = find_seen(STORE_CHECK_TWIN, FMT_KS_LABEL);
+    CN_CHECK(twin != nullptr && twin->expected == 0 && twin->found == 1 && twin->key_len == 26);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_label_extra)
+{
+    CN_CHECK(run_fault(label_extra_body));
+}
+
+/* Invariant 2: a property the node or the relationship carries without its row, and a row for a property it does not
+ * carry. Each moves the property's statistic too, so each walk reports two problems. */
+static void nprop_missing_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    struct store_key key;
+    const uint64_t ids[2] = {prop_p, node_ids[3]};
+    CN_CHECK(del_logical(txn, key_ids(&key, FMT_KS_NPROP, ids, 2)) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(n_seen == 2 && count_is(STORE_CHECK_TWIN, FMT_KS_NPROP, 1) &&
+             count_is(STORE_CHECK_STAT, FMT_KS_STATDELTA, 1));
+    const struct seen *twin = find_seen(STORE_CHECK_TWIN, FMT_KS_NPROP);
+    CN_CHECK(twin != nullptr && twin->expected == 0 && twin->found == 1 && twin->key_len == 26);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_nprop_missing)
+{
+    CN_CHECK(run_fault(nprop_missing_body));
+}
+
+static void nprop_extra_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    struct store_key key;
+    const val_ref none = {.tag = FMT_TAG_NULL};
+    const uint64_t ids[2] = {prop_w, node_ids[3]};
+    CN_CHECK(put_logical(txn, key_ids(&key, FMT_KS_NPROP, ids, 2), &none) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(n_seen == 2 && count_is(STORE_CHECK_TWIN, FMT_KS_NPROP, 1) &&
+             count_is(STORE_CHECK_STAT, FMT_KS_STATDELTA, 1));
+    const struct seen *twin = find_seen(STORE_CHECK_TWIN, FMT_KS_NPROP);
+    CN_CHECK(twin != nullptr && twin->expected == 0 && twin->found == 1);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_nprop_extra)
+{
+    CN_CHECK(run_fault(nprop_extra_body));
+}
+
+static void eprop_missing_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    struct store_key key;
+    const uint64_t ids[2] = {prop_w, rel_ids[4]};
+    CN_CHECK(del_logical(txn, key_ids(&key, FMT_KS_EPROP, ids, 2)) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(n_seen == 2 && count_is(STORE_CHECK_TWIN, FMT_KS_EPROP, 1) &&
+             count_is(STORE_CHECK_STAT, FMT_KS_STATDELTA, 1));
+    const struct seen *twin = find_seen(STORE_CHECK_TWIN, FMT_KS_EPROP);
+    CN_CHECK(twin != nullptr && twin->expected == 0 && twin->found == 1 && twin->key_len == 26);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_eprop_missing)
+{
+    CN_CHECK(run_fault(eprop_missing_body));
+}
+
+static void eprop_extra_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    struct store_key key;
+    const val_ref none = {.tag = FMT_TAG_NULL};
+    const uint64_t ids[2] = {prop_p, rel_ids[5]};
+    CN_CHECK(put_logical(txn, key_ids(&key, FMT_KS_EPROP, ids, 2), &none) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(n_seen == 2 && count_is(STORE_CHECK_TWIN, FMT_KS_EPROP, 1) &&
+             count_is(STORE_CHECK_STAT, FMT_KS_STATDELTA, 1));
+    const struct seen *twin = find_seen(STORE_CHECK_TWIN, FMT_KS_EPROP);
+    CN_CHECK(twin != nullptr && twin->expected == 0 && twin->found == 1);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_eprop_extra)
+{
+    CN_CHECK(run_fault(eprop_extra_body));
 }
