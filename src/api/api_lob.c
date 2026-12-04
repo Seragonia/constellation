@@ -83,9 +83,16 @@ static cn_status items_read_task(struct api_batch *batch, const struct val_items
     return status;
 }
 
+/* A scalar whose content is bytes, read through a lob; a large path is read by the reader's steps instead. */
+static bool lob_readable(uint8_t tag)
+{
+    return tag == FMT_TAG_STRING || tag == FMT_TAG_BYTES || tag == FMT_TAG_DECIMAL || tag == FMT_TAG_VECTOR ||
+           tag == FMT_TAG_RDF_LITERAL;
+}
+
 /* Sets lob from a cell: a small string or bytes reads its own bytes; a large one reads its content length from the
- * head at the start of its stored bytes, and its content follows the head. */
-static cn_status lob_fill(struct api_cell_lob *lob, const val_ref *cell)
+ * head at the start of its stored bytes, and its content follows the head. Only path takes a large path. */
+cn_status api_lob_fill(struct api_cell_lob *lob, const val_ref *cell, bool path)
 {
     lob->items = nullptr;
     if (cell->tag == FMT_TAG_STRING || cell->tag == FMT_TAG_BYTES) {
@@ -95,8 +102,19 @@ static cn_status lob_fill(struct api_cell_lob *lob, const val_ref *cell)
         lob->len = cell->u.s.len;
         return CN_OK;
     }
+    if (cell->tag != FMT_TAG_LOB_REF) return CN_ERR_TYPE;
     const lob_loc *loc = (const lob_loc *)(const void *)cell->u.raw;
-    if (loc->lob.inner_tag != FMT_TAG_STRING && loc->lob.inner_tag != FMT_TAG_BYTES) return CN_ERR_TYPE;
+    const uint8_t inner = loc->lob.inner_tag;
+    if (inner == FMT_TAG_PATH ? !path : !lob_readable(inner)) return CN_ERR_TYPE;
+    lob->large = true;
+    lob->loc = *loc;
+    lob->bytes = nullptr;
+    if (inner != FMT_TAG_STRING && inner != FMT_TAG_BYTES) {
+        // Any other large value is its whole encoding after the tag, with no length head.
+        lob->skip = 0;
+        lob->len = loc->lob.len;
+        return CN_OK;
+    }
     uint8_t head[LOB_HEAD_BYTES];
     uint32_t got = 0;
     cn_status status = lob_read_task(lob->batch, loc, 0, head, sizeof head, &got);
@@ -104,12 +122,16 @@ static cn_status lob_fill(struct api_cell_lob *lob, const val_ref *cell)
     base_cursor cur = {head, head + got};
     uint64_t len = 0;
     if (!base_rd_leb128(&cur, &len) || len != loc->lob.len - (uint64_t)(cur.p - head)) return CN_ERR_CORRUPT_PAGE;
-    lob->large = true;
-    lob->loc = *loc;
-    lob->bytes = nullptr;
     lob->skip = (uint64_t)(cur.p - head);
     lob->len = len;
     return CN_OK;
+}
+
+/* Up to cap bytes of a large lob from off: through the items of a long level, or the stored bytes. */
+cn_status api_lob_piece(struct api_cell_lob *lob, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    if (lob->items != nullptr) return items_read_task(lob->batch, lob->items, lob->key, off, dst, cap, n);
+    return lob_read_task(lob->batch, &lob->loc, lob->skip + off, dst, cap, n);
 }
 
 /* Starts lob on a cell of batch, its flag claimed; the flag is cleared again when the fill fails. */
@@ -118,7 +140,7 @@ static cn_status lob_begin(struct api_batch *batch, bool *flag, struct api_cell_
     if (!lob_claim(batch, flag)) return CN_ERR_RESULT_CREDIT;
     lob->batch = batch;
     lob->in_use = flag;
-    cn_status status = lob_fill(lob, cell);
+    cn_status status = api_lob_fill(lob, cell, false);
     if (status != CN_OK) lob_flag_set(batch, flag, false);
     return status;
 }
@@ -203,12 +225,7 @@ cn_status cn_lob_read(cn_lob handle, uint64_t offset, void *buf, uint32_t cap, u
         uint64_t left = lob->len - offset;
         uint32_t want = left < cap ? (uint32_t)left : cap;
         if (lob->large) {
-            if (want == 0)
-                status = CN_OK;
-            else if (lob->items != nullptr)
-                status = items_read_task(lob->batch, lob->items, lob->key, offset, buf, want, n);
-            else
-                status = lob_read_task(lob->batch, &lob->loc, lob->skip + offset, buf, want, n);
+            status = want == 0 ? CN_OK : api_lob_piece(lob, offset, buf, want, n);
             if (status == CN_EOF) status = CN_OK;
         } else {
             memcpy(buf, lob->bytes + offset, want);
@@ -237,7 +254,7 @@ static cn_status item_lob_begin(struct api_reader *reader)
     const bool key = reader->item_part == 1;
     const val_ref *item = key ? &reader->key : &reader->item;
     struct api_cell_lob *lob = &reader->lob;
-    if (item->tag != FMT_TAG_STRING && item->tag != FMT_TAG_BYTES) return CN_ERR_TYPE;
+    if (!lob_readable(item->tag)) return CN_ERR_TYPE;
     if (!lob_claim(reader->batch, &reader->lob_open)) return CN_ERR_RESULT_CREDIT;
     lob->batch = reader->batch;
     lob->in_use = &reader->lob_open;

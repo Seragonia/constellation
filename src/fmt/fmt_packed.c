@@ -35,6 +35,23 @@ static uint64_t bits_get(const uint8_t *packed, uint32_t index, uint32_t width)
     return width == WIDTH_MAX ? value : value & (((uint64_t)1 << width) - 1);
 }
 
+static uint64_t read_u64le_at(const uint8_t *bytes)
+{
+    base_cursor cur = {bytes, bytes + sizeof(uint64_t)};
+    uint64_t value = 0;
+    bool ok = base_rd_u64le(&cur, &value);
+    CN_ASSERT(ok);
+    return value;
+}
+
+/* bits_get for a packed array of size bytes: one 8-byte load wherever the array holds the 8 bytes. */
+static uint64_t bits_at(const uint8_t *packed, uint64_t size, uint32_t index, uint32_t width)
+{
+    const uint64_t bit = (uint64_t)index * width;
+    if (width > 57 || bit / 8 + 8 > size) return bits_get(packed, index, width);
+    return read_u64le_at(packed + bit / 8) >> (bit % 8) & (((uint64_t)1 << width) - 1);
+}
+
 static void bits_put(uint8_t *packed, uint32_t index, uint32_t width, uint64_t value)
 {
     uint64_t bit = (uint64_t)index * width;
@@ -92,9 +109,9 @@ static bool column_read(base_cursor *cur, uint64_t *column, uint32_t n_rows)
             !packed_read(cur, rest, width, &packed))
             return false;
         for (uint32_t i = 1; i < n_rows; i++) {
-            uint64_t start = enc == FMT_ENC_FOR ? base : column[i - 1];
-            uint64_t step = enc == FMT_ENC_FOR ? 0 : base;
-            if (ckd_add(&column[i], start, step) || ckd_add(&column[i], column[i], bits_get(packed, i - 1, width)))
+            const uint64_t add = bits_at(packed, packed_bytes(rest, width), i - 1, width);
+            if (enc == FMT_ENC_FOR ? ckd_add(&column[i], base, add)
+                                   : ckd_add(&column[i], column[i - 1], base) || ckd_add(&column[i], column[i], add))
                 return false;
         }
         return true;
@@ -276,15 +293,6 @@ static struct fmt_value_ref entry_at(const struct vector_view *view, uint32_t in
     uint16_t start = offset_at(view->offsets, index);
     uint16_t end = offset_at(view->offsets, index + 1);
     return (struct fmt_value_ref){{view->data + start + 1, (uint64_t)end - start - 1}, 0, view->data[start]};
-}
-
-static uint64_t read_u64le_at(const uint8_t *bytes)
-{
-    base_cursor cur = {bytes, bytes + sizeof(uint64_t)};
-    uint64_t value = 0;
-    bool ok = base_rd_u64le(&cur, &value);
-    CN_ASSERT(ok);
-    return value;
 }
 
 static struct fmt_value_ref vector_get(const struct vector_view *view, uint32_t row)

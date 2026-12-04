@@ -10,15 +10,15 @@ enum : uint32_t {
     CTRL_OPS = CTRL_RUNNER_BYTES,
     CTRL_SPOOLS = CTRL_OPS + EXEC_CHAIN_MAX * EXEC_CTRL_BYTES,
     CTRL_STATS = CTRL_SPOOLS + (EXEC_STAGES_MAX - 1) * EXEC_SPOOL_BYTES,
-    CTRL_FLUSH = CTRL_STATS + EXEC_CHAIN_MAX * 24,
+    CTRL_FLUSH = CTRL_STATS + EXEC_CHAIN_MAX * 32,
     STEPS_PER_TURN = 64,
     GRANT_FIXED = 5, /* control 1, compile window 2, result credit 2 */
 };
 
 struct op_stats {
-    uint64_t rows_in, rows_out, turns;
+    uint64_t rows_in, rows_out, turns, cpu_ns;
 };
-static_assert(sizeof(struct op_stats) == 24);
+static_assert(sizeof(struct op_stats) == 32);
 static_assert(CTRL_FLUSH + sizeof(struct store_wstate) <= MEM_SLAB_BYTES);
 
 enum switch_dir : uint8_t { SWITCH_NONE, SWITCH_DOWN, SWITCH_UP };
@@ -73,6 +73,7 @@ struct stmt {
     mem_slab check_iter;
     bool yield;               /* an operator asked to be called again later: the turn ends */
     struct pc_array compiled; /* ctx->compiled while the statement is open */
+    mem_slab adj;             /* the adjacency sets, exec_adj.c */
     struct store_wstate eval_ws;
 };
 static_assert(sizeof(struct stmt) <= EXEC_STMT_BYTES);
@@ -135,6 +136,11 @@ struct exec_ctx *exec_op_ctx(exec_op *oper)
 struct run_ctx *exec_ctx_run(struct exec_ctx *ctx)
 {
     return &ctx->run;
+}
+
+mem_slab *exec_stmt_adj(struct exec_ctx *ctx)
+{
+    return &state(ctx->stmt)->adj;
 }
 
 struct exec_batch *exec_out(exec_op *oper)
@@ -480,9 +486,11 @@ static cn_status run_op(struct runner *self, uint32_t first, uint32_t jdx, bool 
     exec_op *oper = op_at(self, jdx);
     struct exec_batch *batch = push ? batch_of(jdx == first ? self->in : self->out[jdx - 1]) : nullptr;
     stats_at(self, jdx)->turns++;
+    uint64_t began = os_now_monotonic_ns();
     cn_status status = push                          ? oper->vt->push(oper, batch)
                        : oper->vt->finish != nullptr ? oper->vt->finish(oper)
                                                      : CN_EOF;
+    stats_at(self, jdx)->cpu_ns += os_now_monotonic_ns() - began;
     plan_arena_unpin_all(self->ctx->arena);
     switch (status) {
     case CN_OK:
@@ -975,6 +983,7 @@ void exec_stmt_close(struct exec_stmt *stmt)
     }
     if (self->held.ptr != nullptr) mem_slab_put(self->ctx->run.runtime, self->ctx->run.account, self->held);
     check_end(self);
+    exec_adj_close(self->ctx);
     pc_array_close(&self->compiled);
     self->ctx->compiled = nullptr;
     self->ctx->stmt = nullptr;
@@ -991,7 +1000,8 @@ cn_status exec_stmt_profile(struct exec_stmt *stmt, cn_status (*emit)(void *ctx,
                                     .stage = self->chain.stage[i],
                                     .rows_in = counts->rows_in,
                                     .rows_out = counts->rows_out,
-                                    .turns = counts->turns};
+                                    .turns = counts->turns,
+                                    .cpu_ns = counts->cpu_ns};
         CN_TRY(emit(emit_ctx, &row));
     }
     return CN_OK;

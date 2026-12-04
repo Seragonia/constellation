@@ -476,3 +476,50 @@ CN_TEST(u_lob_element_args)
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path));
 }
+
+cn_status api_stmt_temp_extents(cn_stmt handle, uint64_t *out); /* api's test hook */
+enum : uint32_t { LOB_REBIND = 100000 };
+
+/* A parameter rebound again and again keeps one temp value at most: its old value goes at the rebind, and a small
+ * value after a large one gives the large one back. */
+CN_TEST(u_api_engine_rebind_large)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    cn_stmt stmt, probe;
+    cn_value value = {0};
+    static const char text[] = "RETURN $p AS v";
+    static const uint8_t abc[] = "abc";
+    uint8_t *big = malloc(LOB_REBIND);
+    uint64_t base = 0, steady = 0, extents = 0;
+    CN_CHECK(big != nullptr);
+    fill_hex(big, LOB_REBIND);
+    scratch_path(path, sizeof path, "rebind_large");
+    CN_CHECK(db_open_at(path, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(prepare(conn, text, sizeof text - 1, &probe) == CN_OK);
+    CN_CHECK(api_stmt_temp_extents(probe, &base) == CN_OK);
+    CN_CHECK(prepare(conn, text, sizeof text - 1, &stmt) == CN_OK);
+    for (uint32_t i = 0; i < 50; i++) {
+        CN_CHECK(bind_bytes(stmt, "p", CN_TYPE_STRING, big, LOB_REBIND) == CN_OK);
+        CN_CHECK(api_stmt_temp_extents(stmt, &extents) == CN_OK);
+        if (i == 1) steady = extents;
+        CN_CHECK(i < 1 || extents == steady);
+        if (i % 10 == 0) CN_CHECK(run_expect(stmt, CN_TYPE_STRING, big, LOB_REBIND));
+    }
+    value.type = CN_TYPE_STRING;
+    value.u.bytes.ptr = abc;
+    value.u.bytes.len = sizeof abc - 1;
+    CN_CHECK(cn_bind_value(stmt, "p", 1, &value) == CN_OK);
+    CN_CHECK(api_stmt_temp_extents(stmt, &extents) == CN_OK && extents < steady);
+    CN_CHECK(run_expect(stmt, CN_TYPE_STRING, abc, sizeof abc - 1));
+    CN_CHECK(bind_bytes(stmt, "p", CN_TYPE_STRING, big, LOB_REBIND) == CN_OK);
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK);
+    CN_CHECK(api_stmt_temp_extents(probe, &extents) == CN_OK && extents == base);
+    CN_CHECK(cn_stmt_close(probe) == CN_OK);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path));
+    free(big);
+}

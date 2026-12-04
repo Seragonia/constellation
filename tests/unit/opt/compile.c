@@ -1090,8 +1090,8 @@ static uint32_t counted_expands(struct plan_test *test, plan_ref ref)
     struct plan_expand params;
     uint32_t n = 0;
     if (opt_node_read(&test->arena, ref, &node) != CN_OK) return 0;
-    if (node.op == PLAN_OP_EXPAND && opt_read(&test->arena, node.params, &params, sizeof params) == CN_OK &&
-        (params.flags & PLAN_PARAM_COUNT) != 0)
+    if ((node.op == PLAN_OP_EXPAND || node.op == PLAN_OP_EXPAND_INTO) &&
+        opt_read(&test->arena, node.params, &params, sizeof params) == CN_OK && (params.flags & PLAN_PARAM_COUNT) != 0)
         n = 1;
     for (uint32_t i = 0; i < node.child_count; i++) {
         plan_ref child = 0;
@@ -1364,10 +1364,55 @@ CN_TEST(u_opt_count_join)
     CN_CHECK(ot_run(count_join_body));
 }
 
-enum adj_shape { ADJ_ONE_HOP, ADJ_TWO_HOPS, ADJ_TO_BOUND, ADJ_INTO };
+/* The same keyed join with the right side on a smaller label: the ordering starts there and swaps the sides back
+ * under a Project, which the count must see through. */
+static plan_ref count_join_swapped_input(struct plan_test *test)
+{
+    plan_ref left = count_var(test, ot_scan(test, ot_label(test, 1), 0), 0);
+    plan_ref right = count_var(test, ot_scan(test, ot_label(test, 2), 0), 1);
+    return join_columns(test, ot_join(test, PLAN_JOIN_INNER, left, right, true), 2, 1);
+}
+
+static void count_join_swap_checks(struct plan_test *test, const struct exec_funcs *funcs, int *failed)
+{
+    const uint32_t count_id = hash_func(funcs, "count", 0), row_id = exec_func_id(funcs, exec_agg_row_sum());
+    CN_CHECK(count_id != UINT32_MAX);
+    const uint32_t count_star[] = {count_id};
+    static struct ot_rows rows;
+    plan_ref out = 0;
+    struct plan_node join;
+    struct plan_join params;
+    struct plan_agg_item item;
+
+    CN_CHECK(count_compile(test, funcs, count_agg(test, count_join_swapped_input(test), 1, count_star, 0, false), 0,
+                           &out, &rows));
+    CN_CHECK(join_find(test, out, PLAN_OP_HASH_JOIN, &join) != 0 &&
+             opt_read(&test->arena, join.params, &params, sizeof params) == CN_OK);
+    CN_CHECK(params.count == 1 && list_len(test, join.columns) == 3 && count_int_column(test, join.columns, 2));
+    CN_CHECK(count_rows_op(&rows, PLAN_OP_PROJECT) == 0);
+    CN_CHECK(agg_item(test, out, 0, &item) && item.func == row_id && count_item_column(test, &item, 2));
+}
+
+static void count_join_swap_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    base_counts();
+    struct exec_funcs *funcs = nullptr;
+    CN_CHECK(exec_funcs_open(&funcs, test->base.ctx.runtime, test->base.ctx.account) == CN_OK);
+    count_join_swap_checks(test, funcs, failed);
+    if (funcs != nullptr) exec_funcs_close(funcs);
+    plan_arena_unpin_all(&test->arena);
+}
+
+CN_TEST(u_opt_count_join_swapped)
+{
+    CN_CHECK(ot_run(count_join_swap_body));
+}
+
+enum adj_shape { ADJ_ONE_HOP, ADJ_TWO_HOPS, ADJ_TO_BOUND, ADJ_INTO, ADJ_INTO_ANY };
 
 /* Scan of labels (0: every node) -> one Expand of type 4; or two, the second a new node, closed back to the first
- * (TO_BOUND, or ExpandInto); with a SET on top when write. */
+ * (TO_BOUND, or ExpandInto, of type 4 or for INTO_ANY of any type); with a SET on top when write. */
 static plan_ref adj_plan(struct plan_test *test, plan_ref labels, uint32_t shape, bool write)
 {
     plan_ref node = with_columns(test, ot_scan(test, labels, 0), 1);
@@ -1383,8 +1428,11 @@ static plan_ref adj_plan(struct plan_test *test, plan_ref labels, uint32_t shape
         } else if (shape == ADJ_TO_BOUND) {
             node = ot_expand_at(test, node, 2, 3, 0, 4, PLAN_DIR_OUT, PLAN_PARAM_TO_BOUND);
         } else {
-            struct plan_expand params = {
-                .from_col = 2, .rel_col = 3, .to_col = 0, .direction = PLAN_DIR_OUT, .types = ot_label(test, 4)};
+            struct plan_expand params = {.from_col = 2,
+                                         .rel_col = 3,
+                                         .to_col = 0,
+                                         .direction = PLAN_DIR_OUT,
+                                         .types = shape == ADJ_INTO ? ot_label(test, 4) : 0};
             node = plan_test_node(test, PLAN_OP_EXPAND_INTO, 1, 1, node, PT_READ(REL_EXISTENCE, PLAN_ID_ANY));
             node = ot_set(test, node, OT_PARAMS(test, params), 0, 0);
         }
@@ -1401,14 +1449,15 @@ static plan_ref adj_plan(struct plan_test *test, plan_ref labels, uint32_t shape
     return with_columns(test, ot_set(test, root, OT_PARAMS(test, result), 0, 0), width);
 }
 
-/* How many Expands under ref read their rows from adjacency arrays. */
+/* How many Expands and ExpandIntos under ref read their rows from adjacency arrays. */
 static uint32_t adj_expands(struct plan_test *test, plan_ref ref)
 {
     struct plan_node node;
     struct plan_expand params;
     uint32_t n = 0;
     if (opt_node_read(&test->arena, ref, &node) != CN_OK) return 0;
-    if (node.op == PLAN_OP_EXPAND && opt_read(&test->arena, node.params, &params, sizeof params) == CN_OK &&
+    if ((node.op == PLAN_OP_EXPAND || node.op == PLAN_OP_EXPAND_INTO) &&
+        opt_read(&test->arena, node.params, &params, sizeof params) == CN_OK &&
         (params.flags & PLAN_PARAM_ADJACENCY) != 0)
         n = 1;
     for (uint32_t i = 0; i < node.child_count; i++) {
@@ -1436,6 +1485,10 @@ static void adjacency_body(void *arg, uint32_t, int *failed)
     CN_CHECK(ot_compile(test, adj_plan(test, 0, ADJ_TO_BOUND, false), 0, &out, nullptr) == CN_OK);
     CN_CHECK(adj_expands(test, out) == 0);
     CN_CHECK(ot_compile(test, adj_plan(test, 0, ADJ_INTO, false), 0, &out, nullptr) == CN_OK);
+    CN_CHECK(adj_expands(test, out) == 0);
+    CN_CHECK(ot_compile(test, adj_plan(test, 0, ADJ_INTO_ANY, false), 0, &out, nullptr) == CN_OK);
+    CN_CHECK(adj_expands(test, out) == 2);
+    CN_CHECK(ot_compile(test, adj_plan(test, 0, ADJ_INTO_ANY, true), 0, &out, nullptr) == CN_OK);
     CN_CHECK(adj_expands(test, out) == 0);
     plan_arena_unpin_all(&test->arena);
 }

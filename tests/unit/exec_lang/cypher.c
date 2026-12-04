@@ -401,6 +401,9 @@ CN_TEST(u_exec_lang_count_join)
         S("MATCH (a), (b) WHERE a.name = b.name AND id(a) <> id(b) RETURN count(*)", "0;"),
         S("MATCH (a:P), (b:Q) WHERE a.age = b.age AND a.name < b.name RETURN sum(1)", "0;"),
         S("MATCH (a:P), (b:Q) WHERE a.age = b.age AND a.name < b.name RETURN count(*)", "0;"),
+        S("MATCH (a:P), (b:Q) WHERE a.age = b.age RETURN sum(1)", "1;"),
+        S("MATCH (a:P), (b:Q) WHERE a.age = b.age RETURN count(*)", "1;"),
+        S("MATCH (a:Q), (b:P) WHERE a.age = b.age RETURN count(*)", "1;"),
         S("MATCH (a), (b) WHERE a.age = b.age AND a.age > 26 RETURN sum(1)", "2;"),
         S("MATCH (a), (b) WHERE a.age = b.age AND a.age > 26 RETURN count(*)", "2;"),
     };

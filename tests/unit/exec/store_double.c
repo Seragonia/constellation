@@ -468,6 +468,7 @@ cn_status store_iter_open(struct store_iter *iter, struct txn *, const struct ru
     state->open = state->inclusive = true;
     store_dbl.open_iters++;
     store_dbl.nprop_opens += keyspace == FMT_KS_NPROP;
+    store_dbl.side_scans += (keyspace == FMT_KS_OUT || keyspace == FMT_KS_IN) && low.len == 10;
     if (keyspace == FMT_KS_NPROP && pred != nullptr) {
         store_dbl.nprop_preds++;
         store_dbl.pred_low_len = (uint32_t)pred->low.len;
@@ -546,24 +547,27 @@ cn_status store_iter_next_rows(struct store_iter *iter, const struct store_rows 
     return CN_OK;
 }
 
-/* A block of what store_iter_next_rows gives, so a block holds at most SD_ITER_ROWS rows. */
+/* A block of what store_iter_next_rows gives, so a block holds at most SD_ITER_ROWS rows; payload columns are 0. */
 cn_status store_iter_next_block(struct store_iter *iter, struct fmt_block *out)
 {
     struct sd_iter *state = (struct sd_iter *)iter->opaque;
-    if (state->tag != FMT_KS_NPROP) return CN_ERR_ARGUMENT;
+    const struct fmt_keyspace_info *info = fmt_keyspace(state->tag);
+    if (info == nullptr || info->leaf_kind != FMT_PAGE_LEAF_PACKED) return CN_ERR_ARGUMENT;
     const struct store_rows *rows = nullptr;
     CN_TRY(store_iter_next_rows(iter, &rows));
     memset(out, 0, sizeof *out);
     out->n_rows = rows->n;
-    out->keyspace = FMT_KS_NPROP;
-    out->arity = out->key_cols = 2;
-    out->has_value = true;
+    out->keyspace = state->tag;
+    out->arity = info->arity;
+    out->key_cols = info->key_cols;
+    out->has_value = info->has_value;
     for (uint32_t i = 0; i < rows->n; i++) {
         const uint8_t *key = rows->row[i].key.ptr;
-        for (uint32_t col = 0; col < 2; col++)
+        for (uint32_t col = 0; col < info->key_cols; col++)
             for (uint32_t b = 0; b < 8; b++) out->columns[col][i] = out->columns[col][i] << 8 | key[10 + 8 * col + b];
         const cn_slice value = rows->row[i].value;
-        out->values[i] = (struct fmt_value_ref){.body = {value.ptr + 1, value.len - 1}, .tag = value.ptr[0]};
+        if (info->has_value)
+            out->values[i] = (struct fmt_value_ref){.body = {value.ptr + 1, value.len - 1}, .tag = value.ptr[0]};
     }
     return CN_OK;
 }

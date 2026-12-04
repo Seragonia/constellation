@@ -1004,6 +1004,301 @@ CN_TEST(u_store_block_rest)
     stop(test);
 }
 
+/* ---- u_store_block_keyspaces ---- */
+
+enum : uint32_t { KB_NODES = 600, KB_RELS = 3000, KB_CHUNK = 500, KB_ROWS_MAX = 8192 };
+
+struct kb_rel {
+    uint64_t src, type, dst, rel;
+};
+
+/* One row of a relationship or label keyspace: its key columns, then its payload column of KS_OUT. */
+struct kb_row {
+    uint64_t c[5];
+};
+
+static uint64_t kb_node[KB_NODES + 1], kb_label[3], kb_type[2], kb_set[5];
+static struct kb_rel kb_rels[KB_RELS];
+static struct kb_row kb_rows[KB_ROWS_MAX];
+static struct store_iter kb_row_iter, kb_block_iter;
+static struct fmt_block kb_block;
+
+static uint64_t rd64le(const uint8_t *src)
+{
+    uint64_t val = 0;
+    for (uint32_t i = 0; i < 8; i++) val |= (uint64_t)src[i] << (8 * i);
+    return val;
+}
+
+/* Columns of a keyspace: arity, and the key columns among them. */
+static void kb_shape(uint16_t keyspace, uint32_t *arity, uint32_t *key_cols)
+{
+    *arity = keyspace == FMT_KS_OUT ? 5 : keyspace == FMT_KS_IN ? 4 : 2;
+    *key_cols = keyspace == FMT_KS_OUT ? 4 : *arity;
+}
+
+static val_ref kb_text(const char *text)
+{
+    return (val_ref){.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)text, (uint32_t)strlen(text)}};
+}
+
+static cn_status kb_intern(struct txn *txn, uint8_t kind, const val_ref *names, uint32_t n, uint64_t *ids)
+{
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    cn_status status = CN_OK;
+    while ((status = store_intern_n(txn, &wst, &wait, FMT_KS_NAMES, kind, 0, 0, names, n, ids)) == CN_WAIT) spin(&wait);
+    return status;
+}
+
+static uint64_t kb_set_of(struct txn *txn, const uint64_t *ids, uint32_t n)
+{
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    uint64_t id = 0;
+    cn_status status = CN_OK;
+    while ((status = store_intern_set(txn, &wst, &wait, FMT_NAME_LABEL_SET, ids, n, &id)) == CN_WAIT) spin(&wait);
+    return status == CN_OK ? id : 0;
+}
+
+static cn_status kb_node_create(struct txn *txn, uint64_t label_set, uint64_t *node)
+{
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    cn_status status = CN_OK;
+    while ((status = store_node_create(txn, &wst, &wait, G, label_set, node)) == CN_WAIT) spin(&wait);
+    return status;
+}
+
+static cn_status kb_set_labels(struct txn *txn, uint64_t node, uint64_t label_set)
+{
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    cn_status status = CN_OK;
+    while ((status = store_node_set_labels(txn, &wst, &wait, G, node, label_set)) == CN_WAIT) spin(&wait);
+    return status;
+}
+
+static cn_status kb_relate(struct txn *txn, uint64_t src, uint64_t type, uint64_t dst, uint64_t *rel)
+{
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    cn_status status = CN_OK;
+    while ((status = store_rel_create(txn, &wst, &wait, G, src, type, dst, rel)) == CN_WAIT) spin(&wait);
+    return status;
+}
+
+static cn_status kb_unrelate(struct txn *txn, const struct kb_rel *rel)
+{
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    cn_status status = CN_OK;
+    while ((status = store_rel_delete(txn, &wst, &wait, G, rel->src, rel->type, rel->dst, rel->rel)) == CN_WAIT)
+        spin(&wait);
+    return status;
+}
+
+/* Commits the statement when done has filled a chunk, and opens the next one. */
+static bool kb_chunk(struct txn_test *test, struct txn **txn, uint32_t done)
+{
+    if (done % KB_CHUNK != 0) return true;
+    if (!end_commit(test, *txn)) return false;
+    *txn = begin_stmt(test);
+    return *txn != nullptr;
+}
+
+/* Three names, two types, five label sets (one label each, then L0 with L1, then L0 with L2), 600 labelled nodes
+ * (node i carries label i % 3), and 3,000 relationships of two types, several from each source node. */
+static bool kb_build(struct txn_test *test)
+{
+    static const char *const label_text[3] = {"L0", "L1", "L2"};
+    static const char *const type_text[2] = {"T0", "T1"};
+    val_ref names[3];
+    struct txn *txn = begin_stmt(test);
+    if (txn == nullptr) return false;
+    for (uint32_t i = 0; i < 3; i++) names[i] = kb_text(label_text[i]);
+    if (kb_intern(txn, FMT_NAME_LABEL, names, 3, kb_label) != CN_OK) return false;
+    for (uint32_t i = 0; i < 2; i++) names[i] = kb_text(type_text[i]);
+    if (kb_intern(txn, FMT_NAME_RTYPE, names, 2, kb_type) != CN_OK) return false;
+    for (uint32_t i = 0; i < 3; i++) kb_set[i] = kb_set_of(txn, (const uint64_t[]){kb_label[i]}, 1);
+    kb_set[3] = kb_set_of(txn, (const uint64_t[]){kb_label[0], kb_label[1]}, 2);
+    kb_set[4] = kb_set_of(txn, (const uint64_t[]){kb_label[0], kb_label[2]}, 2);
+    if (!end_commit(test, txn)) return false;
+    for (uint32_t i = 0; i < 5; i++)
+        if (kb_set[i] == 0) return false;
+
+    txn = begin_stmt(test);
+    if (txn == nullptr) return false;
+    for (uint32_t i = 1; i <= KB_NODES; i++) {
+        if (kb_node_create(txn, kb_set[i % 3], &kb_node[i]) != CN_OK || !kb_chunk(test, &txn, i)) return false;
+    }
+    if (!end_commit(test, txn)) return false;
+
+    txn = begin_stmt(test);
+    if (txn == nullptr) return false;
+    for (uint32_t k = 0; k < KB_RELS; k++) {
+        struct kb_rel *rel = &kb_rels[k];
+        *rel = (struct kb_rel){
+            .src = kb_node[1 + k % KB_NODES], .type = kb_type[k % 2], .dst = kb_node[1 + (k * 131 + 17) % KB_NODES]};
+        if (kb_relate(txn, rel->src, rel->type, rel->dst, &rel->rel) != CN_OK || !kb_chunk(test, &txn, k + 1))
+            return false;
+    }
+    return end_commit(test, txn);
+}
+
+static bool kb_has_rel(uint64_t n, uint64_t rel)
+{
+    for (uint64_t i = 0; i < n; i++)
+        if (kb_rows[i].c[3] == rel) return true;
+    return false;
+}
+
+static bool kb_has_pair(uint64_t n, uint64_t label, uint64_t node)
+{
+    for (uint64_t i = 0; i < n; i++)
+        if (kb_rows[i].c[0] == label && kb_rows[i].c[1] == node) return true;
+    return false;
+}
+
+/* The rows of one keyspace over [low, high) read row at a time and as blocks: rows is the row count, whole the rows
+ * the block read took without the per-row merge. Both reads must give the same rows in the same order, the rows of
+ * the row read are left in kb_rows. */
+static bool blocks_equal_rows(struct txn_test *test, uint16_t keyspace, cn_slice low, cn_slice high, uint64_t *rows,
+                              uint64_t *whole)
+{
+    uint32_t arity = 0, key_cols = 0;
+    kb_shape(keyspace, &arity, &key_cols);
+    struct txn *txn = begin_ro(test);
+    if (txn == nullptr) return false;
+    *rows = 0;
+    *whole = 0;
+    bool ok = store_iter_open(&kb_row_iter, txn, &test->b.ctx, keyspace, G, 0, low, high, nullptr) == CN_OK &&
+              store_iter_open(&kb_block_iter, txn, &test->b.ctx, keyspace, G, 0, low, high, nullptr) == CN_OK;
+    uint64_t n = 0;
+    cn_status status = CN_OK;
+    const struct store_rows *page = nullptr;
+    while (ok && (status = store_iter_next_rows(&kb_row_iter, &page)) == CN_OK)
+        for (uint32_t i = 0; ok && i < page->n; i++) {
+            const struct store_row *in = &page->row[i];
+            ok = n < KB_ROWS_MAX && !in->value_is_lob && in->key.len == 10 + 8 * key_cols &&
+                 (arity == key_cols || in->value.len == 8 * (arity - key_cols));
+            if (!ok) break;
+            struct kb_row *out = &kb_rows[n++];
+            for (uint32_t col = 0; col < key_cols; col++) out->c[col] = rd64(in->key.ptr + 10 + 8 * col);
+            for (uint32_t col = key_cols; col < arity; col++)
+                out->c[col] = rd64le(in->value.ptr + 8 * (col - key_cols));
+        }
+    ok = ok && status == CN_EOF;
+    *rows = n;
+
+    uint64_t pos = 0;
+    status = CN_OK;
+    while (ok && (status = store_iter_next_block(&kb_block_iter, &kb_block)) == CN_OK) {
+        ok = kb_block.n_rows >= 1 && kb_block.n_rows <= FMT_BLOCK_ROWS_MAX && kb_block.arity == arity &&
+             kb_block.key_cols == key_cols && !kb_block.has_value;
+        for (uint32_t row = 0; ok && row < kb_block.n_rows; row++, pos++)
+            for (uint32_t col = 0; ok && col < arity; col++)
+                ok = pos < n && kb_block.columns[col][row] == kb_rows[pos].c[col];
+    }
+    *whole = store_iter_block_rows(&kb_block_iter);
+    ok = ok && status == CN_EOF && pos == n;
+    store_iter_close(&kb_row_iter);
+    store_iter_close(&kb_block_iter);
+    txn_rollback(txn);
+    return ok;
+}
+
+/* The rows of a keyspace under the lead ids (the graph first), as blocks_equal_rows reads them: a prefix's range ends
+ * at the next value of its last id, and the whole keyspace has no end. */
+static bool kb_prefix(struct txn_test *test, uint16_t keyspace, const uint64_t *lead, uint32_t n, uint64_t *rows,
+                      uint64_t *whole)
+{
+    struct store_key low, high;
+    uint64_t next[2];
+    memcpy(next, lead, n * sizeof next[0]);
+    next[n - 1]++;
+    store_key_ids(&low, keyspace, lead, n);
+    store_key_ids(&high, keyspace, next, n);
+    const cn_slice end = n == 1 ? (cn_slice){nullptr, 0} : store_key_slice(&high);
+    return blocks_equal_rows(test, keyspace, store_key_slice(&low), end, rows, whole);
+}
+
+/* Rows go one at a time only from the base blocks a delta key touches: at most 2 * FMT_BLOCK_ROWS_MAX per delta key. */
+static bool kb_mostly_whole(uint64_t rows, uint64_t whole, uint64_t delta_keys)
+{
+    return whole < rows && whole + delta_keys * 2 * FMT_BLOCK_ROWS_MAX >= rows;
+}
+
+static void keyspaces_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    uint64_t rows = 0, whole = 0;
+    CN_CHECK(make_graph(test, G, "g") && kb_build(test) && drain_all() == CN_EOF);
+
+    // The whole keyspaces of the drained graph, every row a block at a time.
+    CN_CHECK(kb_prefix(test, FMT_KS_OUT, (const uint64_t[]){G}, 1, &rows, &whole) && rows == KB_RELS && whole == rows);
+    CN_CHECK(kb_prefix(test, FMT_KS_IN, (const uint64_t[]){G}, 1, &rows, &whole) && rows == KB_RELS && whole == rows);
+    CN_CHECK(kb_prefix(test, FMT_KS_LABEL, (const uint64_t[]){G}, 1, &rows, &whole) && rows == KB_NODES &&
+             whole == rows);
+
+    // One node's relationships and one label's nodes: node 300 has five from it (k % 600 == 299).
+    CN_CHECK(kb_prefix(test, FMT_KS_OUT, (const uint64_t[]){G, kb_node[300]}, 2, &rows, &whole) && rows == 5);
+    CN_CHECK(kb_prefix(test, FMT_KS_IN, (const uint64_t[]){G, kb_node[300]}, 2, &rows, &whole) && rows > 0);
+    CN_CHECK(kb_prefix(test, FMT_KS_LABEL, (const uint64_t[]){G, kb_label[1]}, 2, &rows, &whole) &&
+             rows == KB_NODES / 3);
+
+    // Committed and not drained: three relationships deleted, five created (two from node 5, two from node 9, one from
+    // a new node). KS_LABEL nets +1: node 30 gains L1, the new node has L1, node 20 loses L2.
+    uint32_t gone[3] = {0, 1000, 2000};
+    uint64_t fresh[5] = {0}, newbie = 0;
+    struct txn *txn = begin_stmt(test);
+    CN_CHECK(txn != nullptr);
+    for (uint32_t i = 0; i < 3; i++) CN_CHECK(kb_unrelate(txn, &kb_rels[gone[i]]) == CN_OK);
+    CN_CHECK(kb_relate(txn, kb_node[5], kb_type[0], kb_node[10], &fresh[0]) == CN_OK);
+    CN_CHECK(kb_relate(txn, kb_node[5], kb_type[1], kb_node[11], &fresh[1]) == CN_OK);
+    CN_CHECK(kb_relate(txn, kb_node[9], kb_type[0], kb_node[12], &fresh[2]) == CN_OK);
+    CN_CHECK(kb_relate(txn, kb_node[9], kb_type[1], kb_node[13], &fresh[3]) == CN_OK);
+    CN_CHECK(kb_node_create(txn, kb_set[1], &newbie) == CN_OK);
+    CN_CHECK(kb_relate(txn, newbie, kb_type[0], kb_node[14], &fresh[4]) == CN_OK);
+    CN_CHECK(kb_set_labels(txn, kb_node[30], kb_set[3]) == CN_OK && kb_set_labels(txn, kb_node[20], 0) == CN_OK);
+    CN_CHECK(end_commit(test, txn));
+
+    CN_CHECK(kb_prefix(test, FMT_KS_OUT, (const uint64_t[]){G}, 1, &rows, &whole) && rows == KB_RELS + 5 - 3 &&
+             kb_mostly_whole(rows, whole, 8));
+    for (uint32_t i = 0; i < 3; i++) CN_CHECK(!kb_has_rel(rows, kb_rels[gone[i]].rel));
+    for (uint32_t i = 0; i < 5; i++) CN_CHECK(kb_has_rel(rows, fresh[i]));
+    CN_CHECK(kb_prefix(test, FMT_KS_IN, (const uint64_t[]){G}, 1, &rows, &whole) && rows == KB_RELS + 5 - 3 &&
+             kb_mostly_whole(rows, whole, 8));
+    CN_CHECK(kb_prefix(test, FMT_KS_LABEL, (const uint64_t[]){G}, 1, &rows, &whole) && rows == KB_NODES + 1 &&
+             kb_mostly_whole(rows, whole, 3));
+    CN_CHECK(!kb_has_pair(rows, kb_label[2], kb_node[20]) && kb_has_pair(rows, kb_label[1], kb_node[30]) &&
+             kb_has_pair(rows, kb_label[1], newbie));
+
+    // A transaction left open: its relationship and label are not visible to the reader beside it.
+    struct txn *open = begin_stmt(test);
+    uint64_t late = 0;
+    CN_CHECK(open != nullptr && kb_relate(open, kb_node[40], kb_type[1], kb_node[41], &late) == CN_OK);
+    CN_CHECK(kb_set_labels(open, kb_node[47], kb_set[4]) == CN_OK);
+    CN_CHECK(kb_prefix(test, FMT_KS_OUT, (const uint64_t[]){G}, 1, &rows, &whole) && rows == KB_RELS + 5 - 3 &&
+             !kb_has_rel(rows, late) && kb_mostly_whole(rows, whole, 8));
+    CN_CHECK(kb_prefix(test, FMT_KS_IN, (const uint64_t[]){G}, 1, &rows, &whole) && rows == KB_RELS + 5 - 3 &&
+             kb_mostly_whole(rows, whole, 8));
+    CN_CHECK(kb_prefix(test, FMT_KS_LABEL, (const uint64_t[]){G}, 1, &rows, &whole) && rows == KB_NODES + 1 &&
+             !kb_has_pair(rows, kb_label[0], kb_node[47]) && kb_mostly_whole(rows, whole, 3));
+    txn_rollback(open);
+    CN_CHECK(kb_prefix(test, FMT_KS_OUT, (const uint64_t[]){G}, 1, &rows, &whole) && rows == KB_RELS + 5 - 3);
+}
+
+/* The block reads of KS_OUT, KS_IN and KS_LABEL equal their row reads: the whole drained keyspaces, a node's range,
+ * then with a delta on top, committed and open, the deleted rows gone and the new ones present. */
+CN_TEST(u_store_block_keyspaces)
+{
+    struct txn_test *test = &drain_test;
+    CN_CHECK(start(test, 2));
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, keyspaces_body, test));
+    stop(test);
+}
+
 static uint64_t range_hits[2];
 
 static uint64_t pool_hits(struct txn_test *test)

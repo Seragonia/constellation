@@ -444,6 +444,19 @@ cn_status pc_array_read_run(struct pc_array *arr, uint64_t first, uint64_t n, vo
     return CN_OK;
 }
 
+/* Grant slabs are zeroed when taken, so an unwritten element inside the grant peeks as zero bytes. */
+cn_status pc_array_peek_run(struct pc_array *arr, uint64_t first, uint64_t n, const void **ptr, uint64_t *got)
+{
+    struct pc_arr *state = (struct pc_arr *)arr->state;
+    CN_ASSERT(n <= UINT64_MAX - first);
+    *ptr = nullptr;
+    *got = 0;
+    if (!state->in_grant || n == 0 || !pc_fits_in_grant(state, first)) return CN_OK;
+    *ptr = pc_in_grant_elem(state, first);
+    *got = pc_slab_take_n(state, first, n);
+    return CN_OK;
+}
+
 cn_status pc_array_write_run(struct pc_array *arr, uint64_t first, uint64_t n, const void *src)
 {
     struct pc_arr *state = (struct pc_arr *)arr->state;

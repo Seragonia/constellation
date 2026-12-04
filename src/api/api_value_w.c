@@ -1,8 +1,9 @@
 /* Value writers and statement options: a parameter value streamed in pieces is built in temp storage through
  * val_builder (a container's items, a streamed string, a key), the open containers sit on a paged stack, and the bound
  * value is kept as its inline encoding or, above 1,000 bytes, as a temp large value that the statement gives back when
- * it is destroyed. Builder work runs as worker tasks, one per call. */
+ * its parameter is bound again or it is destroyed. Builder work runs as worker tasks, one per call. */
 #include "api_stmt.h"
+#include "fmt_cursor.h"
 #include "pc.h"
 #include "tmp.h"
 #include "val.h"
@@ -16,6 +17,7 @@ enum : uint32_t {
 struct api_lob {
     struct api_lob *next;
     lob_loc loc;
+    uint32_t param;
 };
 
 /* One open container: its items so far, and for a map whether the next item is a key. */
@@ -123,13 +125,14 @@ static cn_status key_bytes(struct val_builder *dst, struct run_ctx *ctx, const v
     return CN_OK;
 }
 
-/* The value, or the whole of it when the writer has no open container: staged for the bind. */
+/* The value, or the whole of it when the writer has no open container: staged for the bind. A temp value's root may be
+ * temp page 0, which the database place refuses, so it is checked as a value head. */
 static cn_status root_stage(struct api_writer *w, const val_ref *value)
 {
     if (value->tag == FMT_TAG_LOB_REF) {
         const lob_loc *loc = (const lob_loc *)(const void *)value->u.raw;
         base_wcursor cur = {w->staged + 1, w->staged + sizeof w->staged};
-        if (!fmt_lob_encode(&loc->lob, &cur)) return CN_ERR_ARGUMENT;
+        if (!fmt_lob_write(&loc->lob, FMT_LOB_HEAD, &cur)) return CN_ERR_ARGUMENT;
         w->staged[0] = FMT_TAG_LOB_REF;
         w->staged_len = (uint32_t)(cur.p - w->staged);
         w->staged_lob = *loc;
@@ -416,8 +419,10 @@ static cn_status writer_bind(struct writer_call *call)
         if (mem_chunk_alloc(&stmt->chunk, API_PARAM_BYTES, 1, &room) != CN_OK) return CN_ERR_MEMORY_LIMIT;
         param->value = room;
     }
+    api_lobs_rebind(call->runtime, stmt, w->param);
     if (node != nullptr) {
         node->loc = w->staged_lob;
+        node->param = w->param;
         node->next = stmt->lobs;
         stmt->lobs = node;
         w->staged_is_lob = false;
@@ -559,10 +564,8 @@ static enum sch_turn_result drop_turn(void *state, struct sch_wait_desc *wait, c
     return SCH_DONE;
 }
 
-/* The temp large values of the statement's writers, given back before the statement's account is closed. */
-void api_writer_stmt_destroy(struct api_runtime *runtime, struct api_stmt *stmt)
+static void lobs_drop(struct api_runtime *runtime, struct api_stmt *stmt, struct api_lob *lobs)
 {
-    if (stmt->lobs == nullptr) return;
     _Atomic uint32_t cancel = 0;
     struct base_error error;
     base_error_set(&error, CN_OK, 0, nullptr);
@@ -572,9 +575,35 @@ void api_writer_stmt_destroy(struct api_runtime *runtime, struct api_stmt *stmt)
                           .pool = stmt->engine->pool,
                           .cancel = &cancel,
                           .error = &error};
-    struct drop_job job = {.lobs = stmt->lobs, .ctx = &ctx};
+    struct drop_job job = {.lobs = lobs, .ctx = &ctx};
     (void)api_task_run(runtime->sch, drop_turn, &job);
+}
+
+/* The temp large values of the statement's writers, given back before the statement's account is closed. */
+void api_writer_stmt_destroy(struct api_runtime *runtime, struct api_stmt *stmt)
+{
+    if (stmt->lobs == nullptr) return;
+    lobs_drop(runtime, stmt, stmt->lobs);
     stmt->lobs = nullptr;
+}
+
+/* A parameter takes a new value: its old temp large values are given back now. An open result may still read them, so
+ * they wait for the statement's destroy or for the next rebind after the result closes. */
+void api_lobs_rebind(struct api_runtime *runtime, struct api_stmt *stmt, uint32_t param)
+{
+    if (atomic_load_explicit(&stmt->result_open, memory_order_acquire) != 0) return;
+    struct api_lob *drop = nullptr;
+    for (struct api_lob **link = &stmt->lobs; *link != nullptr;) {
+        if ((*link)->param != param) {
+            link = &(*link)->next;
+            continue;
+        }
+        struct api_lob *node = *link;
+        *link = node->next;
+        node->next = drop;
+        drop = node;
+    }
+    if (drop != nullptr) lobs_drop(runtime, stmt, drop);
 }
 
 cn_status cn_stmt_set_u64(cn_stmt handle, uint32_t option, uint64_t value)

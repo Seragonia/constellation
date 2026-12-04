@@ -284,6 +284,18 @@ CN_TEST(u_fmt_packed_columns)
         block.columns[1][i] = (uint64_t)1 << (i % 64);
     }
     CN_CHECK(round_trip() != 0);
+    // Every packed width at every row count: entries read by one 8-byte load and the last ones byte by byte.
+    for (uint32_t width = 1; width <= 64; width++) {
+        const uint64_t top = width == 64 ? UINT64_MAX - 1 : ((uint64_t)1 << width) - 1;
+        for (uint32_t rows = 3; rows <= 128; rows += rows < 20 ? 1 : 27) {
+            block_shape(rows, FMT_KS_NODE);
+            for (uint32_t i = 0; i < rows; i++) {
+                block.columns[0][i] = i;
+                block.columns[1][i] = i == 1 ? top : i == 0 ? 0 : (i * 0x9E3779B97F4A7C15u) & top;
+            }
+            CN_CHECK(round_trip() != 0);
+        }
+    }
     block_shape(3, FMT_KS_IN);
     block.columns[0][0] = 0;
     block.columns[0][1] = UINT64_MAX - 1;

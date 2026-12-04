@@ -91,7 +91,7 @@ struct api_reader_frame {
     uint8_t phase;
 };
 
-enum reader_state : uint8_t { READER_START = 0, READER_RUN, READER_TOP_DONE, READER_ENDED, READER_LONG };
+enum reader_state : uint8_t { READER_START = 0, READER_RUN, READER_TOP_DONE, READER_ENDED, READER_LONG, READER_PATH };
 
 struct api_batch;
 /* A cn_lob: a string or bytes cell of its batch, read from its bytes when small, else through its locator. The batch
@@ -136,11 +136,17 @@ struct api_reader {
     struct base_error error;
     struct pc_stack saved; /* the long levels below the two resident ones, 512-byte pieces */
     struct api_cell_lob lob;
+    struct api_cell_lob path;     /* a large path being walked in READER_PATH */
+    uint64_t path_off, path_left; /* the next step's offset in the path's content, and the items left */
+    bool path_counted;            /* the path's count is read, at its first step */
     struct api_reader_frame frames[API_READER_DEPTH];
 };
 
 /* api_value.c: long level d of the reader, in its resident slot. */
 struct val_items *api_reader_items(struct api_reader *reader, uint64_t level);
+/* api_lob.c: the lob of a cell (a large path only with path), and the pieces of its content read through its batch. */
+cn_status api_lob_fill(struct api_cell_lob *lob, const val_ref *cell, bool path);
+cn_status api_lob_piece(struct api_cell_lob *lob, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n);
 
 struct api_batch {
     struct api_run *run;
@@ -217,6 +223,7 @@ struct api_run {
     bool own_txn, read_only, streaming, finished, retry_writes, txn_unknown;
     bool plan_read_only; /* the plan writes nothing */
     bool fresh_checked;  /* this execution read the kept plan's counts again */
+    bool profiled;       /* PROFILE: the first run ended, and this run returns its rows */
     struct val_ctx vals;
 };
 
@@ -238,9 +245,13 @@ cn_status api_text_copy(void *ctx, uint64_t offset, uint8_t *dst, uint32_t n);
 cn_status api_stmt_compiles(cn_stmt handle, uint64_t *out);
 /* Test hook: whether the plan the statement last compiled holds an operator of kind op. */
 cn_status api_stmt_plan_has(cn_stmt handle, uint16_t op, bool *out);
+/* Test hook: the temp extents in use by the database's temp space. */
+cn_status api_stmt_temp_extents(cn_stmt handle, uint64_t *out);
 
-/* api_value_w.c: the temp large values of writers given back at destroy, and the statement's run defaults. */
+/* api_value_w.c: the temp large values of writers given back at destroy or at the rebind of their parameter, and the
+ * statement's run defaults. */
 void api_writer_stmt_destroy(struct api_runtime *runtime, struct api_stmt *stmt);
+void api_lobs_rebind(struct api_runtime *runtime, struct api_stmt *stmt, uint32_t param);
 uint32_t api_stmt_credit(const struct api_stmt *stmt);
 uint32_t api_stmt_tickets(const struct api_stmt *stmt);
 /* The temp large value a parameter's encoding names, as the statement's own loc: a run's table keeps it out of its

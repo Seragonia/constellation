@@ -3,6 +3,7 @@
 #define CN_EXEC_INTERNAL_H
 
 #include "exec.h"
+#include "pc.h"
 
 /* Whether a value of tag keeps its body in u.s (bytes in the batch heap), in u.raw, or in neither. */
 enum exec_body : uint8_t { EXEC_BODY_NONE, EXEC_BODY_SCALAR, EXEC_BODY_RAW, EXEC_BODY_BYTES };
@@ -242,6 +243,40 @@ static inline void exec_mode_value(uint8_t mode, val_ref *value)
         value->tag = FMT_TAG_UNBOUND;
 }
 uint64_t exec_key_col(const uint8_t *key, uint32_t col);
+
+/* Adjacency sets (exec_adj.c): one side's relationships of a graph, of up to EXEC_ADJ_TYPES types or of every type, as
+ * (type, far, rel_id) in key order with each node's span by its id, in pc_arrays opened with PC_HINT_GROW. A statement
+ * that writes nothing builds a set once, by one ordered scan, and every operator that asks for the same side and types
+ * reads it until the statement closes. */
+enum : uint32_t { EXEC_ADJ_TYPES = 4 };
+struct exec_adj_entry {
+    uint64_t type, far_node, rel_id;
+};
+struct exec_adj_span {
+    uint64_t start, count;
+};
+struct exec_adj {
+    struct pc_array spans;
+    struct pc_array entries;
+    uint64_t graph;
+    uint64_t last; /* the highest node with a span */
+    uint64_t types[EXEC_ADJ_TYPES];
+    uint32_t n_types; /* 0: every type */
+    uint8_t side;     /* 0 KS_OUT, 1 KS_IN */
+    uint8_t built, any;
+};
+/* types sorted and distinct; more than EXEC_ADJ_TYPES gives the set of every type, which the caller filters. iter and
+ * block are the caller's scratch for the scan; with a null iter nothing is built. *out is nullptr when the set is not
+ * built and iter is null, or when the statement has no room for another set: the caller reads its ranges. */
+cn_status exec_adj_get(struct exec_ctx *ctx, uint64_t graph, uint32_t side, const uint64_t *types, uint32_t n_types,
+                       struct store_iter *iter, struct fmt_block *block, struct exec_adj **out);
+cn_status exec_adj_span_of(struct exec_adj *adj, uint64_t node, struct exec_adj_span *span);
+/* The position in span of its first entry at or after (type, far). */
+cn_status exec_adj_seek(struct exec_adj *adj, const struct exec_adj_span *span, uint64_t type, uint64_t far_node,
+                        uint64_t *pos);
+void exec_adj_close(struct exec_ctx *ctx);
+/* The slab of the open statement's sets, zeroed while it has none (exec_stmt.c). */
+mem_slab *exec_stmt_adj(struct exec_ctx *ctx);
 
 /* Hash grouping that spills (exec_hg.c): one record per key, in slabs of the statement's account. It uses min_slabs
  * without asking, extra_slabs while the account has them, and one more for each slab mem_grant_grow gives; when none

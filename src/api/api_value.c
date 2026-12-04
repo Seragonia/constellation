@@ -122,21 +122,24 @@ void api_value_from_val(const val_ref *value, cn_value *out)
         memcpy(out->u.uuid, raw, sizeof out->u.uuid);
         break;
     default:
-        // Decimals, vectors, RDF literals and large values have no reader yet: the caller sees the type only.
+        // A small decimal, vector or RDF literal gives its type only; a large one keeps its type too.
         out->type = value->tag == FMT_TAG_DECIMAL       ? CN_TYPE_DECIMAL
                     : value->tag == FMT_TAG_VECTOR      ? CN_TYPE_VECTOR
                     : value->tag == FMT_TAG_RDF_LITERAL ? CN_TYPE_RDF_TERM
                                                         : CN_TYPE_ANY;
         if (value->tag == FMT_TAG_LOB_REF) {
-            // A large value keeps its type: a string or bytes is read through a lob, a container through a reader.
+            // A large value keeps its type: a scalar is read through a lob, a container or path through a reader.
             const uint8_t inner = ((const lob_loc *)(const void *)value->u.raw)->lob.inner_tag;
-            out->type = inner == FMT_TAG_BYTES    ? CN_TYPE_BYTES
-                        : inner == FMT_TAG_STRING ? CN_TYPE_STRING
-                        : inner == FMT_TAG_LIST   ? CN_TYPE_LIST
-                        : inner == FMT_TAG_SET    ? CN_TYPE_SET
-                        : inner == FMT_TAG_MAP    ? CN_TYPE_MAP
-                        : inner == FMT_TAG_PATH   ? CN_TYPE_PATH
-                                                  : CN_TYPE_ANY;
+            out->type = inner == FMT_TAG_BYTES         ? CN_TYPE_BYTES
+                        : inner == FMT_TAG_STRING      ? CN_TYPE_STRING
+                        : inner == FMT_TAG_DECIMAL     ? CN_TYPE_DECIMAL
+                        : inner == FMT_TAG_VECTOR      ? CN_TYPE_VECTOR
+                        : inner == FMT_TAG_RDF_LITERAL ? CN_TYPE_RDF_TERM
+                        : inner == FMT_TAG_LIST        ? CN_TYPE_LIST
+                        : inner == FMT_TAG_SET         ? CN_TYPE_SET
+                        : inner == FMT_TAG_MAP         ? CN_TYPE_MAP
+                        : inner == FMT_TAG_PATH        ? CN_TYPE_PATH
+                                                       : CN_TYPE_ANY;
             out->flags = CN_VALUE_LARGE;
         }
     }
@@ -494,6 +497,72 @@ static cn_status long_open(struct api_reader *reader, cn_value_event *event, cn_
     return CN_OK;
 }
 
+static bool top_is_path(const struct api_reader *reader)
+{
+    if (reader->top.tag != FMT_TAG_LOB_REF) return false;
+    return ((const lob_loc *)(const void *)reader->top.u.raw)->lob.inner_tag == FMT_TAG_PATH;
+}
+
+/* Exactly n bytes of the path's content at off: a short read is damage. */
+static cn_status path_bytes(struct api_cell_lob *lob, uint64_t off, uint8_t *dst, uint32_t n)
+{
+    for (uint32_t done = 0; done < n;) {
+        uint32_t got = 0;
+        cn_status status = api_lob_piece(lob, off + done, dst + done, n - done, &got);
+        if (status == CN_EOF) status = CN_ERR_CORRUPT_PAGE;
+        if (status != CN_OK) return status;
+        if (got == 0) return CN_ERR_CORRUPT_PAGE;
+        done += got;
+    }
+    return CN_OK;
+}
+
+/* Starts the walk of the large path in reader->path, whose lob is set; its count is read at the first step. */
+static void path_begin(struct api_reader *reader, const val_ref *path, cn_value_event *event, cn_value *scalar)
+{
+    reader->path_counted = false;
+    reader->path_left = 0;
+    reader->state = READER_PATH;
+    *event = CN_VE_PATH_BEGIN;
+    api_value_from_val(path, scalar);
+    scalar->flags = CN_VALUE_LARGE;
+}
+
+/* The next event of a large path: a node, then per step a relationship and the node it reaches, read a step at a time
+ * as the short walk reads them. Its items are 2 count + 1, the nodes at odd counts left. */
+static cn_status path_step(struct api_reader *reader, cn_value_event *event, cn_value *scalar)
+{
+    struct api_cell_lob *lob = &reader->path;
+    if (!reader->path_counted) {
+        uint8_t head[10];
+        uint32_t n = lob->len < sizeof head ? (uint32_t)lob->len : (uint32_t)sizeof head;
+        CN_TRY(path_bytes(lob, 0, head, n));
+        base_cursor cur = {head, head + n};
+        uint64_t count = 0;
+        if (!base_rd_leb128(&cur, &count) || count > lob->len) return CN_ERR_CORRUPT_PAGE;
+        reader->path_left = 2 * count + 1;
+        reader->path_off = (uint64_t)(cur.p - head);
+        reader->path_counted = true;
+    }
+    if (reader->path_left == 0) {
+        *event = CN_VE_PATH_END;
+        reader->state = reader->long_depth != 0 ? READER_LONG : READER_TOP_DONE;
+        return CN_OK;
+    }
+    const bool node = reader->path_left % 2 == 1;
+    const uint32_t size = node ? 16 : 41, keep = node ? 16 : 40;
+    uint8_t buf[41];
+    CN_TRY(path_bytes(lob, reader->path_off, buf, size));
+    val_ref item = {0};
+    item.tag = node ? FMT_TAG_NODE : FMT_TAG_RELATIONSHIP;
+    memcpy(item.u.raw, buf, keep);
+    reader->path_off += size;
+    reader->path_left--;
+    *event = node ? CN_VE_PATH_NODE : CN_VE_PATH_REL;
+    api_value_from_val(&item, scalar);
+    return CN_OK;
+}
+
 /* The next event of the innermost long level: its end, a map key, or an item, which a long child opens as a level and
  * a short container is walked by the frames. */
 static cn_status long_step(struct api_reader *reader, cn_value_event *event, cn_value *scalar)
@@ -541,13 +610,20 @@ static cn_status long_step(struct api_reader *reader, cn_value_event *event, cn_
         *event = v->tag == FMT_TAG_MAP ? CN_VE_MAP_BEGIN : CN_VE_LIST_BEGIN;
         return CN_OK;
     }
+    if (v->tag == FMT_TAG_PATH && v->u.s.ptr == nullptr) {
+        reader->path = (struct api_cell_lob){.batch = reader->batch, .large = true, .items = cur, .len = v->u.s.len};
+        path_begin(reader, v, event, scalar);
+        return CN_OK;
+    }
     if (tag_is_container(v->tag) && v->u.s.ptr != nullptr) {
         api_value_from_val(v, scalar);
         reader->base = v->u.s.ptr;
         reader->state = READER_RUN;
         return reader_push(reader, v, event);
     }
-    if (v->tag == FMT_TAG_STRING || v->tag == FMT_TAG_BYTES) reader->item_part = 2;
+    if (v->tag == FMT_TAG_STRING || v->tag == FMT_TAG_BYTES || v->tag == FMT_TAG_DECIMAL || v->tag == FMT_TAG_VECTOR ||
+        v->tag == FMT_TAG_RDF_LITERAL)
+        reader->item_part = 2;
     api_value_from_val(v, scalar);
     *event = tag_has_bytes(v->tag) && v->u.s.ptr == nullptr ? CN_VE_LARGE_SCALAR : CN_VE_SCALAR;
     if (*event == CN_VE_LARGE_SCALAR) scalar->flags = CN_VALUE_LARGE;
@@ -596,6 +672,13 @@ static cn_status reader_next(struct api_reader *reader, cn_value_event *event, c
         return CN_OK;
     }
     if (reader->long_depth != 0 && reader->lob_open) return CN_ERR_MISUSE;
+    if (reader->state == READER_PATH) return path_step(reader, event, scalar);
+    if (reader->state == READER_START && top_is_path(reader)) {
+        reader->path = (struct api_cell_lob){.batch = reader->batch};
+        CN_TRY(api_lob_fill(&reader->path, &reader->top, true));
+        path_begin(reader, &reader->top, event, scalar);
+        return CN_OK;
+    }
     if (reader->state == READER_LONG || (reader->state == READER_START && top_is_long(reader)))
         return reader_long(reader, event, scalar);
     if (reader->state == READER_START) {
@@ -763,7 +846,10 @@ cn_status cn_value_reader_skip(cn_value_reader handle)
         // Leaves the container just begun: its end event comes next.
         if (reader->state == READER_LONG)
             reader->meta[(reader->long_depth - 1) % 2].done = 1;
-        else if (reader->state == READER_RUN && reader->depth > 0)
+        else if (reader->state == READER_PATH) {
+            reader->path_counted = true;
+            reader->path_left = 0;
+        } else if (reader->state == READER_RUN && reader->depth > 0)
             reader->frames[reader->depth - 1].left = 0;
         else
             status = CN_ERR_MISUSE;

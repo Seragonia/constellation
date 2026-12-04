@@ -415,11 +415,17 @@ static cn_status hj_count_run(exec_op *oper, struct exec_batch *batch, uint32_t 
     bool same = false;
     while (state->at < state->run_end) {
         const uint64_t left = state->run_end - state->at;
-        const uint32_t held = left < chunk ? (uint32_t)left : chunk;
-        CN_TRY(pc_array_read_run(&state->dense, state->at, held, raw));
-        for (uint32_t i = 0; i < held; i++, state->at++) {
+        const void *src = nullptr;
+        uint64_t held = 0;
+        CN_TRY(pc_array_peek_run(&state->dense, state->at, left, &src, &held));
+        if (src == nullptr) {
+            held = left < chunk ? left : chunk;
+            CN_TRY(pc_array_read_run(&state->dense, state->at, held, raw));
+            src = raw;
+        }
+        for (uint64_t i = 0; i < held; i++, state->at++) {
             const struct hj_dense *entry =
-                (const struct hj_dense *)(const void *)(raw + (size_t)i * state->dense_bytes);
+                (const struct hj_dense *)(const void *)((const uint8_t *)src + (size_t)i * state->dense_bytes);
             if (!direct || entry->group == UINT64_MAX) {
                 CN_TRY(hj_pair(oper, batch, row, exec_hg_slot(state->hg, state->at)));
                 continue;

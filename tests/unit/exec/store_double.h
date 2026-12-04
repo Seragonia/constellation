@@ -98,13 +98,14 @@ struct store_double {
     uint32_t name_finds, prop_reads; /* store_name_find and store_element_props calls */
     uint32_t open_iters, iter_calls, stmt_opens;
     uint32_t nprop_opens; /* store_iter_open calls on KS_NPROP: a property cursor's descents */
+    uint32_t side_scans;  /* store_iter_open calls on all of a graph's KS_OUT or KS_IN */
     uint32_t iter_ranges; /* store_iter_range calls: ranges read from an open iterator's place */
     uint32_t nprop_preds; /* those with a zone-map predicate, the last one's bounds below */
     uint8_t pred_low[8], pred_high[8];
     uint32_t pred_low_len, pred_high_len;
     uint32_t stmt_checks;
-    bool orphan;                  /* store_stmt_check finds a child without its parent */
-    bool read_only; /* txn_can_write answers false */
+    bool orphan;     /* store_stmt_check finds a child without its parent */
+    bool read_only;  /* txn_can_write answers false */
     struct sch *sch; /* exec_test_open's: every call store makes in the decode scratch overwrites it, as store does */
     uint64_t seq_next, seq_graph; /* txn_seq_take: the last id taken, and the graph and sequence of the last call */
     uint16_t seq_last;

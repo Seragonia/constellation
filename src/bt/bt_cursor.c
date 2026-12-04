@@ -303,9 +303,10 @@ static cn_status cur_step(struct bt_cur *cur, bool forward)
                 buf_try_fix_resident(cur->pool, cur->sm->slot, cur->leaf, BUF_SHARED, &frame);
     if (same) {
         const uint8_t *leaf = buf_data(frame);
-        int64_t pos = 0;
+        // A packed leaf never changes in place: the neighbouring block is the next position.
+        int64_t pos = (int64_t)cur->pos + (forward ? 1 : -1);
         bool ok = frame_valid(frame, page_type_at(cur->tree, 0), cur->tree->tree_id, 0) &&
-                  leaf_position(cur, leaf, last, forward ? BT_GT : BT_LT, &pos);
+                  (packed(cur) || leaf_position(cur, leaf, last, forward ? BT_GT : BT_LT, &pos));
         bool inside = ok && pos >= 0 && pos < (int64_t)pg_n(leaf);
         if (inside) ok = cur_take(cur, leaf, (uint32_t)pos);
         buf_unfix(cur->pool, frame, BUF_SHARED);

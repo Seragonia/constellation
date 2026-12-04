@@ -408,6 +408,12 @@ static cn_status phase_open(struct api_run *run)
     return CN_OK;
 }
 
+/* PROFILE's first run: it runs to its end with its rows dropped, and the next run returns the profile rows. */
+static bool run_profiling(const struct api_run *run)
+{
+    return (run->stmt->flags & CN_PROFILE) != 0 && !run->profiled;
+}
+
 /* Whether the transaction takes the plan: a write under a read-only autocommit transaction is run again in a
  * read-write one. */
 static cn_status run_access(struct api_run *run, bool read_only)
@@ -419,7 +425,7 @@ static cn_status run_access(struct api_run *run, bool read_only)
         run->retry_writes = true;
         return CN_ERR_NOT_ALLOWED;
     }
-    run->streaming = run->own_txn && read_only;
+    run->streaming = run->own_txn && read_only && !run_profiling(run);
     run->plan_read_only = read_only;
     return CN_OK;
 }
@@ -454,13 +460,17 @@ static cn_status phase_lang(struct api_run *run, bool *done)
     return CN_OK;
 }
 
-/* EXPLAIN: the rows of plan_explain over the plan the statement would run, under a Result over Values. */
-enum : uint32_t { EXPLAIN_COLS = 8 };
+/* EXPLAIN: the rows of plan_explain over the plan the statement would run, under a Result over Values. PROFILE adds
+ * the actual figures of each operator of the root frame after the EXPLAIN columns. */
+enum : uint32_t { EXPLAIN_COLS = 8, EXPLAIN_ACTUAL_COLS = 8, EXPLAIN_CELLS = EXPLAIN_COLS + EXPLAIN_ACTUAL_COLS };
 
 struct explain_build {
     struct api_run *run;
     plan_ref rows;
     uint32_t n_rows;
+    const struct exec_op_stats *stats; /* by operator id; nullptr for EXPLAIN */
+    uint32_t n_stats;
+    uint32_t leftmost; /* the root's leftmost operators met so far */
 };
 
 struct const_sink {
@@ -488,11 +498,29 @@ static cn_status run_object(struct api_run *run, const void *bytes, uint32_t n, 
     return CN_OK;
 }
 
+/* The runner's chain is the root's leftmost path without its Eager cuts, and the operator ids of the stats count from
+ * the root along that path; a row off the path, or past the chain, has no actual figures. */
+static const struct exec_op_stats *explain_actual(struct explain_build *build, const struct plan_explain_row *row)
+{
+    if (build->stats == nullptr || row->op == PLAN_OP_EAGER || row->depth != row->id) return nullptr;
+    uint32_t k = build->leftmost++;
+    return k < build->n_stats ? &build->stats[k] : nullptr;
+}
+
+static val_ref actual_cell(const struct exec_op_stats *actual, uint64_t value)
+{
+    return actual == nullptr ? (val_ref){.tag = FMT_TAG_NULL}
+                             : (val_ref){.tag = FMT_TAG_INTEGER, .u.i = (int64_t)value};
+}
+
 static cn_status explain_row(void *ctx, const struct plan_explain_row *row)
 {
     struct explain_build *build = ctx;
     const val_ref none = {.tag = FMT_TAG_NULL};
-    const val_ref cells[EXPLAIN_COLS] = {
+    const struct exec_op_stats *actual = explain_actual(build, row);
+    const struct exec_op_stats idle = {0};
+    const struct exec_op_stats *a = actual != nullptr ? actual : &idle;
+    const val_ref cells[EXPLAIN_CELLS] = {
         {.tag = FMT_TAG_INTEGER, .u.i = (int64_t)row->id},
         row->parent == UINT64_MAX ? none : (val_ref){.tag = FMT_TAG_INTEGER, .u.i = (int64_t)row->parent},
         {.tag = FMT_TAG_STRING, .u.s = row->op_name},
@@ -501,9 +529,18 @@ static cn_status explain_row(void *ctx, const struct plan_explain_row *row)
         {.tag = FMT_TAG_FLOAT, .u.f = row->temp_bytes},
         {.tag = FMT_TAG_INTEGER, .u.i = row->min_slabs},
         row->eager_text.len == 0 ? none : (val_ref){.tag = FMT_TAG_STRING, .u.s = row->eager_text},
+        actual_cell(actual, a->rows_in),
+        actual_cell(actual, a->rows_out),
+        actual_cell(actual, a->turns),
+        actual_cell(actual, a->cpu_ns),
+        none, // I/O wait and temp bytes have no per-operator counter yet
+        none,
+        none,
+        actual_cell(actual, a->stage),
     };
+    const uint32_t n_cols = build->stats == nullptr ? EXPLAIN_COLS : EXPLAIN_CELLS;
     plan_ref list = 0;
-    for (uint32_t i = 0; i < EXPLAIN_COLS; i++) {
+    for (uint32_t i = 0; i < n_cols; i++) {
         struct const_sink sink = {{const_write}, {0}, 0};
         struct plan_expr expr = {.kind = PLAN_EXPR_CONST};
         plan_ref cell = 0;
@@ -534,18 +571,22 @@ static cn_status explain_node(struct api_run *run, uint16_t op, plan_ref child, 
 }
 
 /* The kept plan stays the statement's own; only this execution runs the rows. */
-static cn_status run_explain(struct api_run *run)
+static cn_status run_explain(struct api_run *run, const struct exec_op_stats *stats, uint32_t n_stats)
 {
-    static const char *const names[EXPLAIN_COLS] = {"id",    "parent",     "operator",  "rows",
-                                                    "pages", "temp_bytes", "min_slabs", "eager"};
-    static const uint8_t tags[EXPLAIN_COLS] = {FMT_TAG_INTEGER, FMT_TAG_INTEGER, FMT_TAG_STRING,  FMT_TAG_FLOAT,
-                                               FMT_TAG_FLOAT,   FMT_TAG_FLOAT,   FMT_TAG_INTEGER, FMT_TAG_STRING};
-    struct explain_build build = {.run = run};
+    static const char *const names[EXPLAIN_CELLS] = {
+        "id",      "parent",   "operator", "rows",   "pages",      "temp_bytes",   "min_slabs", "eager",
+        "rows_in", "rows_out", "turns",    "cpu_ns", "io_wait_ns", "temp_written", "temp_read", "stage"};
+    static const uint8_t tags[EXPLAIN_CELLS] = {FMT_TAG_INTEGER, FMT_TAG_INTEGER, FMT_TAG_STRING,  FMT_TAG_FLOAT,
+                                                FMT_TAG_FLOAT,   FMT_TAG_FLOAT,   FMT_TAG_INTEGER, FMT_TAG_STRING,
+                                                FMT_TAG_INTEGER, FMT_TAG_INTEGER, FMT_TAG_INTEGER, FMT_TAG_INTEGER,
+                                                FMT_TAG_INTEGER, FMT_TAG_INTEGER, FMT_TAG_INTEGER, FMT_TAG_INTEGER};
+    struct explain_build build = {.run = run, .stats = stats, .n_stats = n_stats};
     CN_TRY(plan_explain(&run->arena, run->physical, 0, explain_row, &build));
-    struct plan_values values = {.n_rows = build.n_rows, .n_cols = EXPLAIN_COLS, .rows = build.rows};
+    const uint32_t n_cols = stats == nullptr ? EXPLAIN_COLS : EXPLAIN_CELLS;
+    struct plan_values values = {.n_rows = build.n_rows, .n_cols = n_cols, .rows = build.rows};
     struct plan_result result = {0};
     plan_ref cols = 0, node = 0;
-    for (uint32_t i = 0; i < EXPLAIN_COLS; i++) {
+    for (uint32_t i = 0; i < n_cols; i++) {
         struct plan_column col = {.type = {.tags = 1u << tags[i] | 1u << FMT_TAG_NULL, .flags = PLAN_TYPE_NULLABLE},
                                   .kind = PLAN_COL_VALUE};
         struct plan_name name = {.len = strlen(names[i])};
@@ -563,10 +604,46 @@ static cn_status run_explain(struct api_run *run)
     return CN_OK;
 }
 
+struct profile_stats {
+    struct exec_op_stats *ops; /* by operator id */
+    uint32_t n;
+};
+
+static cn_status profile_collect(void *ctx, const struct exec_op_stats *row)
+{
+    struct profile_stats *stats = ctx;
+    if (row->op_id >= EXEC_STAGE_OPS_MAX) return CN_ERR_INTERNAL;
+    stats->ops[row->op_id] = *row;
+    stats->n++;
+    return CN_OK;
+}
+
+/* The first run went to its end: its counts are read before its runner closes, and the plan the next run executes
+ * becomes the EXPLAIN rows with those counts. */
+static cn_status run_profile(struct api_run *run)
+{
+    void *object = nullptr;
+    const uint32_t stats_bytes = EXEC_STAGE_OPS_MAX * (uint32_t)sizeof(struct exec_op_stats);
+    CN_TRY(mem_chunk_alloc(&run->chunk, stats_bytes, alignof(struct exec_op_stats), &object));
+    memset(object, 0, stats_bytes);
+    struct profile_stats stats = {.ops = object};
+    CN_TRY(exec_stmt_profile(&run->exec, profile_collect, &stats));
+    exec_stmt_close(&run->exec);
+    run->exec_open = false;
+    run->stmt_begun = false;
+    CN_TRY(txn_stmt_end(run->txn, CN_OK));
+    run->summary.execute_us = phase_us(run);
+    run->profiled = true;
+    CN_TRY(run_explain(run, stats.ops, stats.n));
+    CN_TRY(run_columns(run));
+    run->phase = PH_START;
+    return CN_OK;
+}
+
 /* The plan is in the arena: the result's columns, then the execution. */
 static cn_status run_planned(struct api_run *run)
 {
-    if (run->stmt->flags & CN_EXPLAIN) CN_TRY(run_explain(run));
+    if (run->stmt->flags & CN_EXPLAIN) CN_TRY(run_explain(run, nullptr, 0));
     CN_TRY(run_columns(run));
     plan_arena_unpin_all(&run->arena);
     run->summary.compile_us = phase_us(run);
@@ -663,6 +740,7 @@ static cn_status run_hold(struct api_run *run, mem_slab slab)
 /* The statement ran to its end: it leaves its transaction's statement, and an autocommit one commits or ends. */
 static cn_status run_end(struct api_run *run, bool *done)
 {
+    if (run_profiling(run)) return run_profile(run);
     exec_stmt_close(&run->exec);
     run->exec_open = false;
     run->stmt_begun = false;
@@ -690,6 +768,10 @@ static cn_status phase_exec(struct api_run *run, bool *done)
     if (status != CN_PENDING) return status;
     mem_slab slab = {0};
     CN_TRY(exec_result_take(&run->exec, &slab));
+    if (run_profiling(run)) {
+        slab_drop(run, &slab);
+        return CN_OK;
+    }
     const struct exec_batch *batch = slab.ptr;
     run->summary.rows += batch->rows;
     if (batch->rows == 0) {
@@ -1097,8 +1179,6 @@ cn_status api_stmt_compile(struct api_runtime *runtime, struct api_conn *conn, u
         if (status != CN_OK)
             status = base_error_set(error, status == CN_ERR_NO_GRANT ? CN_ERR_MEMORY_LIMIT : status, 0,
                                     "no memory for the statement");
-        else if (stmt->flags & CN_PROFILE)
-            status = base_error_set(error, CN_ERR_UNSUPPORTED, 0, "PROFILE is not supported yet");
     }
     if (status == CN_OK) {
         stmt->chunk = chunk;
@@ -1216,6 +1296,22 @@ cn_status api_stmt_compiles(cn_stmt handle, uint64_t *out)
     return status;
 }
 
+cn_status api_stmt_temp_extents(cn_stmt handle, uint64_t *out)
+{
+    struct api_runtime *runtime = nullptr;
+    void *object = nullptr;
+    CN_TRY(api_enter(&runtime));
+    cn_status status = api_acquire(runtime, handle.v, CN_KIND_STMT, &object);
+    if (status == CN_OK) {
+        struct tmp_stats stats;
+        tmp_space_stats(((struct api_stmt *)object)->engine->temp, &stats);
+        *out = stats.extents_used;
+        api_release(runtime, api_slot_of(handle.v));
+    }
+    api_leave();
+    return status;
+}
+
 cn_status cn_stmt_param_count(cn_stmt handle, uint32_t *n)
 {
     struct api_runtime *runtime = nullptr;
@@ -1298,6 +1394,7 @@ static cn_status stmt_bind(cn_stmt handle, const char *name, uint64_t name_len, 
             }
             param->value = room;
         }
+        api_lobs_rebind(call.runtime, stmt, i);
         memcpy(param->value, staged, sink.len);
         param->value_len = sink.len;
         break;

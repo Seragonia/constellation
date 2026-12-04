@@ -853,9 +853,9 @@ cn_status opt_adjacency(struct opt_state *state, plan_ref ref)
     struct plan_physical below;
     bool writes = false;
     CN_TRY(opt_node_read(state->arena, ref, &node));
-    if (node.op != PLAN_OP_EXPAND || node.child_count != 1) return CN_OK;
+    if ((node.op != PLAN_OP_EXPAND && node.op != PLAN_OP_EXPAND_INTO) || node.child_count != 1) return CN_OK;
     CN_TRY(opt_read(state->arena, node.params, &params, sizeof params));
-    if (params.flags & (PLAN_PARAM_TO_BOUND | PLAN_PARAM_ADJACENCY)) return CN_OK;
+    if (params.flags & PLAN_PARAM_ADJACENCY) return CN_OK;
     CN_TRY(opt_child_node(state, &node, 0, &child_ref, &child));
     if (child.physical == 0) return CN_OK;
     CN_TRY(opt_read(state->arena, child.physical, &below, sizeof below));
@@ -1066,6 +1066,27 @@ static cn_status opt_count_join(struct opt_state *state, plan_ref ref, const str
     return opt_count_install(state, ref, *agg, items, join, params_ref, columns);
 }
 
+/* A Project whose items all read a column only reorders or selects its child's columns, so it keeps the child's rows:
+ * below becomes the child when that is the case. */
+static cn_status opt_pure_project(struct opt_state *state, struct plan_node *below, plan_ref *below_ref)
+{
+    struct plan_project params;
+    uint64_t n_items = 0;
+    bool pure = true;
+    if (below->op != PLAN_OP_PROJECT || below->child_count != 1) return CN_OK;
+    CN_TRY(opt_read(state->arena, below->params, &params, sizeof params));
+    CN_TRY(plan_list_count(state->arena, params.items, &n_items));
+    for (uint64_t at = 0; pure && at < n_items; at++) {
+        plan_ref item = 0;
+        struct plan_expr expr;
+        CN_TRY(plan_list_get(state->arena, params.items, at, &item));
+        CN_TRY(opt_read(state->arena, item, &expr, sizeof expr));
+        pure = expr.kind == PLAN_EXPR_COLUMN;
+    }
+    if (pure) CN_TRY(opt_child_node(state, below, 0, below_ref, below));
+    return CN_OK;
+}
+
 /* After the finishing pass (10-operators.md, Expand, Scan and HashJoin): an Aggregate without keys whose items all
  * count the rows of the operator right below it takes the count in place of the rows. Over an Expand, or over a
  * UniqueRels of relationship columns above one, the Expand under PLAN_PARAM_COUNT gives one integer column, the items
@@ -1085,8 +1106,13 @@ cn_status opt_count_rows(struct opt_state *state, plan_ref ref)
     CN_TRY(plan_list_count(state->arena, agg.keys, &n_keys));
     if (n_keys != 0) return CN_OK;
     CN_TRY(opt_child_node(state, &node, 0, &below_ref, &below));
-    if (below.op == PLAN_OP_SCAN) return opt_count_scan(state, ref, &agg, &below);
-    if (below.op == PLAN_OP_HASH_JOIN) return opt_count_join(state, ref, &agg, &below);
+    // A Scan's or a join's count reads no column, so a Project of columns alone between it and the Aggregate changes
+    // nothing; an Expand's items may name its columns, which such a Project renumbers.
+    struct plan_node under = below;
+    plan_ref under_ref = below_ref;
+    CN_TRY(opt_pure_project(state, &under, &under_ref));
+    if (under.op == PLAN_OP_SCAN) return opt_count_scan(state, ref, &agg, &under);
+    if (under.op == PLAN_OP_HASH_JOIN) return opt_count_join(state, ref, &agg, &under);
     expand = below;
     expand_ref = below_ref;
     if (below.op == PLAN_OP_UNIQUE_RELS) {

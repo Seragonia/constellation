@@ -328,12 +328,17 @@ static void adjacency(int *failed)
     struct plan_expand no_rel = {
         .from_col = 0, .to_col = 2, .rel_col = PLAN_COL_NONE, .direction = PLAN_DIR_OUT, .types = type_label(T1)};
     adj_same(failed, ADJ_ROWS, 1, PLAN_OP_EXPAND, nodes, no_rel, &batches);
-    /* ExpandInto and TO_BOUND have their target bound: they ignore the flag and give the plain rows. */
+    /* ExpandInto and TO_BOUND read the set too: a typed one by bisection to the target, the others by their span. */
     static const uint64_t pairs[] = {1, 3, 3, 1, 1, 1, 1, 2, 2,  1,  2,  5,  4,  2,  5, 6,
                                      6, 1, 7, 1, 8, 9, 9, 8, 14, 14, 15, 15, 10, 11, 0, 1};
     struct plan_expand into_t1 = {
         .from_col = 0, .to_col = 1, .rel_col = 2, .direction = PLAN_DIR_OUT, .types = type_label(T1)};
     adj_same(failed, ADJ_ROWS, 2, PLAN_OP_EXPAND_INTO, pairs, into_t1, &batches);
+    struct plan_expand into_both = {
+        .from_col = 0, .to_col = 1, .rel_col = 2, .direction = PLAN_DIR_BOTH, .types = listed.types};
+    adj_same(failed, ADJ_ROWS, 2, PLAN_OP_EXPAND_INTO, pairs, into_both, &batches);
+    struct plan_expand into_any = {.from_col = 0, .to_col = 1, .rel_col = 2, .direction = PLAN_DIR_BOTH};
+    adj_same(failed, ADJ_ROWS, 2, PLAN_OP_EXPAND_INTO, pairs, into_any, &batches);
     struct plan_expand to_bound = {.from_col = 0,
                                    .to_col = 0,
                                    .rel_col = 1,
@@ -454,6 +459,51 @@ static void count_hops(int *failed, struct plan_expand first, struct plan_expand
     }
 }
 
+/* Two Expands of one side and one type list read one set, built by one scan; another type list has its own. */
+static void adj_shared(int *failed)
+{
+    static char plain[ADJ_TEXT];
+    static char got[ADJ_TEXT];
+    const uint32_t saved = exec_expand_test_adj_after;
+    uint32_t batches = 0;
+    adj_graph();
+    struct plan_expand first = {
+        .from_col = 0, .to_col = 2, .rel_col = 1, .direction = PLAN_DIR_OUT, .types = type_label(T1)};
+    struct plan_expand second = {
+        .from_col = 2, .to_col = 4, .rel_col = 3, .direction = PLAN_DIR_OUT, .types = type_label(T1)};
+    CN_CHECK(exec_test_rows(&fixture, hops_plan(first, second, false), 40, plain, sizeof plain, &batches) == CN_OK);
+    exec_expand_test_adj_after = 1;
+    first.flags = second.flags = PLAN_PARAM_ADJACENCY;
+    uint32_t scans = store_dbl.side_scans;
+    CN_CHECK(exec_test_rows(&fixture, hops_plan(first, second, false), 40, got, sizeof got, &batches) == CN_OK);
+    CN_CHECK(store_dbl.side_scans == scans + 1 && store_dbl.open_iters == 0 && strcmp(got, plain) == 0);
+    second.types = type_label(T2);
+    scans = store_dbl.side_scans;
+    CN_CHECK(exec_test_rows(&fixture, hops_plan(first, second, false), 40, got, sizeof got, &batches) == CN_OK);
+    CN_CHECK(store_dbl.side_scans == scans + 2 && store_dbl.open_iters == 0);
+    // An operator that finds its set built reads it from its first row: the second Expand, which sees the rows of the
+    // first only after that one scanned, adds no read of the store.
+    static const uint64_t nodes[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0};
+    const uint32_t tags[] = {NODE_TAGS, REL_TAGS, NODE_TAGS, REL_TAGS, NODE_TAGS};
+    exec_expand_test_adj_after = 3;
+    first.graph = second.graph = GRAPH;
+    second.types = first.types;
+    uint32_t calls[2] = {0};
+    for (uint32_t hops = 1; hops <= 2; hops++) {
+        plan_ref cells[ADJ_ROWS] = {0};
+        for (uint32_t i = 0; i < ADJ_ROWS; i++) cells[i] = node_const(nodes[i]);
+        plan_ref root = exec_test_values(&fixture, ADJ_ROWS, 1, cells, tags);
+        root = exec_test_node(&fixture, PLAN_OP_EXPAND, root, &first, sizeof first, 3, tags);
+        if (hops == 2) root = exec_test_node(&fixture, PLAN_OP_EXPAND, root, &second, sizeof second, 5, tags);
+        const uint32_t before = store_dbl.iter_calls;
+        CN_CHECK(exec_test_rows(&fixture, exec_test_result(&fixture, root, 1 + 2 * hops, tags), 40, got, sizeof got,
+                                &batches) == CN_OK);
+        calls[hops - 1] = store_dbl.iter_calls - before;
+    }
+    CN_CHECK(calls[0] > 0 && calls[1] == calls[0] && store_dbl.open_iters == 0);
+    exec_expand_test_adj_after = saved;
+}
+
 static void count_unique(int *failed)
 {
     adj_graph();
@@ -515,6 +565,7 @@ static void expand_body(void *, uint32_t, int *failed)
     optional_where(failed);
     far_label(failed);
     adjacency(failed);
+    adj_shared(failed);
     count_mode(failed);
     graph();
     struct plan_expand out_any = {.from_col = 0, .to_col = 2, .rel_col = 1, .direction = PLAN_DIR_OUT};

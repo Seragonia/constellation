@@ -371,6 +371,169 @@ CN_TEST(u_api_engine_large_deep)
     CN_CHECK(close_big(path, database, conn));
 }
 
+enum : uint32_t {
+    CHAIN_STEPS = 100,
+    VEC_DIM = 200,
+    VEC_BODY = 5 + 8 * VEC_DIM,
+};
+
+static const char CREATE_CHAIN[] = "UNWIND range(1, 101) AS i CREATE (:N {i: i})";
+static const char LINK_CHAIN[] = "MATCH (a:N), (b:N) WHERE b.i = a.i + 1 CREATE (a)-[:NEXT]->(b)";
+static const char PATH_Q[] = "MATCH p = (a:N {i: 1})-[:NEXT*100]->(b:N) "
+                             "RETURN p, [n IN nodes(p) | id(n)] AS ns, [r IN relationships(p) | id(r)] AS rs";
+static const char PATH_LIST_Q[] = "MATCH p = (a:N {i: 1})-[:NEXT*100]->(b:N) "
+                                  "RETURN [p, 'tail'] AS l, [n IN nodes(p) | id(n)] AS ns, "
+                                  "[r IN relationships(p) | id(r)] AS rs";
+static const char VECTOR_Q[] = "RETURN vector([x IN range(1, 200) | toFloat(x) * 1.5]) AS v";
+static const char VECTOR_LIST_Q[] = "RETURN [vector([x IN range(1, 200) | toFloat(x) * 1.5]), 'tail'] AS l";
+static const char VECTOR_MAP_Q[] = "RETURN {n: 1, v: vector([x IN range(1, 200) | toFloat(x) * 1.5])} AS m";
+static bool open_chain(const char *name, char *path, size_t cap, cn_db *database, cn_conn *conn)
+{
+    return open_big(name, path, cap, database, conn) && exec_text(*conn, CREATE_CHAIN) == CN_OK &&
+           exec_text(*conn, LINK_CHAIN) == CN_OK;
+}
+
+/* The first n bytes of the lob, read in pieces. */
+static bool lob_read_all(cn_lob lob, uint8_t *buf, uint64_t n)
+{
+    uint64_t off = 0;
+    while (off < n) {
+        uint32_t got = 0;
+        uint64_t left = n - off;
+        uint32_t want = left < PIECE ? (uint32_t)left : PIECE;
+        if (cn_lob_read(lob, off, buf + off, want, &got, nullptr) != CN_OK || got == 0) return false;
+        off += got;
+    }
+    return true;
+}
+
+/* A vector of VEC_DIM float64 elements, element i (from 1) being 1.5 i: the element byte, the dimension, the data. */
+static bool lob_vector_ok(cn_lob lob)
+{
+    uint8_t body[VEC_BODY];
+    uint32_t dim = 0;
+    uint64_t size = 0;
+    if (cn_lob_size(lob, &size) != CN_OK || size != VEC_BODY || !lob_read_all(lob, body, size)) return false;
+    memcpy(&dim, body + 1, sizeof dim);
+    if (body[0] != CN_VEC_F64 || dim != VEC_DIM) return false;
+    for (uint32_t i = 0; i < VEC_DIM; i++) {
+        double value = 0;
+        memcpy(&value, body + 5 + 8 * i, sizeof value);
+        if (value != (double)(i + 1) * 1.5) return false;
+    }
+    return true;
+}
+
+/* The value of a large scalar of type, its lob opened into lob; the caller closes it. */
+static bool expect_lob(cn_value_reader reader, uint32_t type, cn_lob *lob)
+{
+    cn_value scalar = {0};
+    return expect(reader, CN_VE_LARGE_SCALAR, &scalar) && scalar.type == type && (scalar.flags & CN_VALUE_LARGE) != 0 &&
+           cn_value_reader_lob(reader, lob) == CN_OK;
+}
+
+/* The ints of the list in column col of the batch's row 0, n of them, into ids. */
+static bool read_ids(cn_batch batch, uint32_t col, uint64_t *ids, uint32_t n)
+{
+    cn_value_reader reader;
+    cn_value scalar = {0};
+    if (cn_value_reader_open(batch, col, 0, &reader, nullptr) != CN_OK) return false;
+    bool ok = expect(reader, CN_VE_LIST_BEGIN, &scalar);
+    for (uint32_t i = 0; ok && i < n; i++) {
+        ok = expect(reader, CN_VE_SCALAR, &scalar) && scalar.type == CN_TYPE_INT64;
+        if (ok) ids[i] = (uint64_t)scalar.u.i64;
+    }
+    ok = ok && expect(reader, CN_VE_LIST_END, &scalar);
+    return cn_value_reader_close(reader) == CN_OK && ok;
+}
+
+/* The path of the chain from its first node: a node, then per step a relationship and the node it reaches. */
+static bool expect_chain(cn_value_reader reader, const uint64_t *nodes, const uint64_t *rels)
+{
+    cn_value scalar = {0};
+    if (!expect(reader, CN_VE_PATH_BEGIN, &scalar) || scalar.type != CN_TYPE_PATH ||
+        (scalar.flags & CN_VALUE_LARGE) == 0)
+        return false;
+    for (uint32_t k = 0; k <= CHAIN_STEPS; k++) {
+        if (!expect(reader, CN_VE_PATH_NODE, &scalar) || scalar.type != CN_TYPE_NODE || scalar.u.node.id != nodes[k])
+            return false;
+        if (k < CHAIN_STEPS && (!expect(reader, CN_VE_PATH_REL, &scalar) || scalar.type != CN_TYPE_RELATIONSHIP ||
+                                scalar.u.relationship.id != rels[k]))
+            return false;
+    }
+    return expect(reader, CN_VE_PATH_END, &scalar);
+}
+
+CN_TEST(u_api_engine_large_path)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    struct query q;
+    cn_value scalar = {0};
+    cn_value_reader reader;
+    uint64_t nodes[CHAIN_STEPS + 1];
+    uint64_t rels[CHAIN_STEPS];
+    CN_CHECK(open_chain("large_path", path, sizeof path, &database, &conn));
+    CN_CHECK(query_open(conn, PATH_Q, &q));
+    CN_CHECK(read_ids(q.batch, 1, nodes, CHAIN_STEPS + 1) && read_ids(q.batch, 2, rels, CHAIN_STEPS));
+    CN_CHECK(cn_value_reader_open(q.batch, 0, 0, &reader, nullptr) == CN_OK);
+    CN_CHECK(expect_chain(reader, nodes, rels));
+    CN_CHECK(expect(reader, CN_VE_END, &scalar));
+    CN_CHECK(cn_value_reader_close(reader) == CN_OK);
+    CN_CHECK(query_close(&q));
+    CN_CHECK(query_open(conn, PATH_LIST_Q, &q));
+    CN_CHECK(read_ids(q.batch, 1, nodes, CHAIN_STEPS + 1) && read_ids(q.batch, 2, rels, CHAIN_STEPS));
+    CN_CHECK(cn_value_reader_open(q.batch, 0, 0, &reader, nullptr) == CN_OK);
+    CN_CHECK(expect(reader, CN_VE_LIST_BEGIN, &scalar));
+    CN_CHECK(expect_chain(reader, nodes, rels));
+    CN_CHECK(expect_str(reader, CN_VE_SCALAR, "tail"));
+    CN_CHECK(expect(reader, CN_VE_LIST_END, &scalar));
+    CN_CHECK(expect(reader, CN_VE_END, &scalar));
+    CN_CHECK(cn_value_reader_close(reader) == CN_OK);
+    CN_CHECK(query_close(&q));
+    CN_CHECK(close_big(path, database, conn));
+}
+
+CN_TEST(u_api_engine_large_items)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    struct query q;
+    cn_value scalar = {0};
+    cn_value_reader reader;
+    cn_lob lob = {0};
+    CN_CHECK(open_big("large_items", path, sizeof path, &database, &conn));
+    CN_CHECK(query_open(conn, VECTOR_Q, &q));
+    CN_CHECK(cn_value_reader_open(q.batch, 0, 0, &reader, nullptr) == CN_OK);
+    CN_CHECK(expect_lob(reader, CN_TYPE_VECTOR, &lob) && lob_vector_ok(lob) && cn_lob_close(lob) == CN_OK);
+    CN_CHECK(expect(reader, CN_VE_END, &scalar));
+    CN_CHECK(cn_value_reader_close(reader) == CN_OK);
+    CN_CHECK(query_close(&q));
+    CN_CHECK(query_open(conn, VECTOR_LIST_Q, &q));
+    CN_CHECK(cn_value_reader_open(q.batch, 0, 0, &reader, nullptr) == CN_OK);
+    CN_CHECK(expect(reader, CN_VE_LIST_BEGIN, &scalar));
+    CN_CHECK(expect_lob(reader, CN_TYPE_VECTOR, &lob) && lob_vector_ok(lob) && cn_lob_close(lob) == CN_OK);
+    CN_CHECK(expect_str(reader, CN_VE_SCALAR, "tail"));
+    CN_CHECK(expect(reader, CN_VE_LIST_END, &scalar));
+    CN_CHECK(expect(reader, CN_VE_END, &scalar));
+    CN_CHECK(cn_value_reader_close(reader) == CN_OK);
+    CN_CHECK(query_close(&q));
+    CN_CHECK(query_open(conn, VECTOR_MAP_Q, &q));
+    CN_CHECK(cn_value_reader_open(q.batch, 0, 0, &reader, nullptr) == CN_OK);
+    CN_CHECK(expect(reader, CN_VE_MAP_BEGIN, &scalar));
+    CN_CHECK(expect_str(reader, CN_VE_MAP_KEY, "n"));
+    CN_CHECK(expect_int(reader, 1));
+    CN_CHECK(expect_str(reader, CN_VE_MAP_KEY, "v"));
+    CN_CHECK(expect_lob(reader, CN_TYPE_VECTOR, &lob) && lob_vector_ok(lob) && cn_lob_close(lob) == CN_OK);
+    CN_CHECK(expect(reader, CN_VE_MAP_END, &scalar));
+    CN_CHECK(expect(reader, CN_VE_END, &scalar));
+    CN_CHECK(cn_value_reader_close(reader) == CN_OK);
+    CN_CHECK(query_close(&q));
+    CN_CHECK(close_big(path, database, conn));
+}
+
 CN_TEST(u_api_engine_large_skip)
 {
     char path[MAX_PATH];

@@ -1102,7 +1102,226 @@ CN_TEST(u_api_engine_explain)
     S(conn, text, "Bob;");
     CN_CHECK(run(conn, "EXPLAIN CREATE (:Z)") == CN_OK && strstr(got.bytes, ",Create,") != nullptr);
     S(conn, "MATCH (z:Z) RETURN count(*)", "0;");
-    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, "PROFILE RETURN 1", 16, 0, &stmt, &last_error) == CN_ERR_UNSUPPORTED);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(db_path));
+}
+
+/* The rows of a statement prepared with flags, as text, and its column count. */
+static cn_status flagged_text(cn_conn conn, const char *text, uint32_t flags, struct text *out, uint32_t *n_cols)
+{
+    cn_stmt stmt;
+    cn_result result;
+    cn_status status = cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), flags, &stmt, &last_error);
+    if (status != CN_OK) return status;
+    status = cn_execute(stmt, &result, &last_error);
+    if (status == CN_OK) {
+        status = cn_result_column_count(result, n_cols);
+        if (status == CN_OK) status = result_text(result, out);
+        if (cn_result_close(result) != CN_OK && status == CN_OK) status = CN_ERR_INTERNAL;
+    }
+    if (cn_stmt_close(stmt) != CN_OK && status == CN_OK) status = CN_ERR_INTERNAL;
+    return status;
+}
+
+/* The first failure of a statement run to its end, or CN_OK. */
+static cn_status failure_of(cn_conn conn, const char *text, uint32_t flags, cn_error *err)
+{
+    cn_stmt stmt;
+    cn_result result;
+    cn_batch batch;
+    cn_status status = cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), flags, &stmt, nullptr);
+    if (status != CN_OK) return status;
+    status = cn_execute(stmt, &result, err);
+    if (status == CN_OK) {
+        while ((status = cn_result_next(result, &batch, err)) == CN_OK) cn_batch_release(batch);
+        if (status == CN_EOF) status = CN_OK;
+        if (cn_result_close(result) != CN_OK && status == CN_OK) status = CN_ERR_INTERNAL;
+    }
+    if (cn_stmt_close(stmt) != CN_OK && status == CN_OK) status = CN_ERR_INTERNAL;
+    return status;
+}
+
+static uint32_t rows_of(const char *rows)
+{
+    uint32_t n = 0;
+    for (const char *at = rows; (at = strchr(at, ';')) != nullptr; at++) n++;
+    return n;
+}
+
+/* Whether two row texts agree on the first three cells, id, parent and operator, of every row. */
+static bool same_heads(const char *one, const char *two)
+{
+    while (*one != '\0' && *two != '\0') {
+        for (uint32_t cell = 0; cell < 3; cell++) {
+            size_t n = strcspn(one, ",;"), m = strcspn(two, ",;");
+            if (n != m || strncmp(one, two, n) != 0) return false;
+            one += n;
+            two += m;
+            if (*one == ',') one++;
+            if (*two == ',') two++;
+        }
+        one += strcspn(one, ";");
+        two += strcspn(two, ";");
+        if (*one == ';') one++;
+        if (*two == ';') two++;
+    }
+    return *one == *two;
+}
+
+/* Cell cell of row row of rows, and its length. */
+static const char *cell_at(const char *rows, uint32_t row, uint32_t cell, size_t *len)
+{
+    for (uint32_t r = 0; r < row && rows != nullptr; r++) {
+        rows = strchr(rows, ';');
+        if (rows != nullptr) rows++;
+    }
+    for (uint32_t c = 0; c < cell && rows != nullptr; c++) {
+        rows += strcspn(rows, ",;");
+        if (*rows == ',') rows++;
+    }
+    *len = rows == nullptr ? 0 : strcspn(rows, ",;");
+    return rows;
+}
+
+static bool cell_is(const char *rows, uint32_t row, uint32_t cell, const char *want)
+{
+    size_t len = 0;
+    const char *at = cell_at(rows, row, cell, &len);
+    return at != nullptr && strlen(want) == len && strncmp(at, want, len) == 0;
+}
+
+static bool cell_int(const char *rows, uint32_t row, uint32_t cell, uint64_t *out)
+{
+    size_t len = 0;
+    const char *at = cell_at(rows, row, cell, &len);
+    *out = 0;
+    if (at == nullptr || len == 0) return false;
+    for (size_t i = 0; i < len; i++) {
+        if (!isdigit((unsigned char)at[i])) return false;
+        *out = *out * 10 + (uint64_t)(at[i] - '0');
+    }
+    return true;
+}
+
+/* The first row whose operator is op, or UINT32_MAX. */
+static uint32_t find_row(const char *rows, const char *op)
+{
+    uint32_t n = rows_of(rows);
+    for (uint32_t r = 0; r < n; r++)
+        if (cell_is(rows, r, 2, op)) return r;
+    return UINT32_MAX;
+}
+
+/* Rows without counts are null in all eight added cells; a row with counts has them, and the rows_in of a row with one
+ * child that carries counts is that child's rows_out. */
+static bool counts_consistent(const char *rows)
+{
+    uint32_t n = rows_of(rows);
+    for (uint32_t r = 0; r < n; r++) {
+        uint64_t value = 0, rows_in = 0, parent_of = 0;
+        uint32_t kids = 0, kid = 0;
+        if (!cell_int(rows, r, 8, &rows_in)) {
+            for (uint32_t c = 8; c < 16; c++)
+                if (!cell_is(rows, r, c, "-")) return false;
+            continue;
+        }
+        for (uint32_t c = 8; c < 16; c++) {
+            if (c == 12 || c == 13 || c == 14) {
+                if (!cell_is(rows, r, c, "-")) return false;
+            } else if (!cell_int(rows, r, c, &value)) {
+                return false;
+            }
+        }
+        for (uint32_t k = 0; k < n; k++)
+            if (cell_int(rows, k, 1, &parent_of) && parent_of == r) {
+                kids++;
+                kid = k;
+            }
+        if (kids == 1 && cell_int(rows, kid, 9, &value) && value != rows_in) return false;
+    }
+    return true;
+}
+
+/* PROFILE runs the statement to its end, by the cn_prepare flag and by the leading word: its rows are the EXPLAIN rows
+ * with the actual figures of each operator, its writes apply, and a runtime error is the error without it
+ * (u_api_engine_profile). */
+CN_TEST(u_api_engine_profile)
+{
+    cn_db database;
+    cn_conn conn;
+    static struct text explained, profiled, worded, wrote;
+    static const char text[] = "MATCH (n:P) RETURN n.name";
+    static const char keyword[] = "PROFILE MATCH (n:P) RETURN n.name";
+    static const char failing[] = "MATCH (n:P) RETURN 1 / (n.age - n.age)";
+    cn_error plain_error, flagged_error;
+    cn_status plain, flagged;
+    uint32_t n_cols = 0;
+    size_t len = 0;
+    CN_CHECK(db_open(scratch_path("profile"), 0, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(run(conn, people) == CN_OK);
+    CN_CHECK(flagged_text(conn, text, CN_EXPLAIN, &explained, &n_cols) == CN_OK && n_cols == 8);
+    CN_CHECK(flagged_text(conn, text, CN_PROFILE, &profiled, &n_cols) == CN_OK && n_cols == 16);
+    CN_CHECK(same_heads(explained.bytes, profiled.bytes) && rows_of(profiled.bytes) == rows_of(explained.bytes));
+    CN_CHECK(cell_is(profiled.bytes, 0, 2, "Result") && cell_is(profiled.bytes, 0, 9, "3"));
+    CN_CHECK(cell_is(profiled.bytes, rows_of(profiled.bytes) - 1, 9, "3"));
+    const char *cpu = cell_at(profiled.bytes, 0, 11, &len);
+    CN_CHECK(cpu != nullptr && len > 0 && isdigit((unsigned char)cpu[0]));
+    CN_CHECK(strstr(profiled.bytes, "Ann") == nullptr && strstr(profiled.bytes, "Bob") == nullptr);
+    CN_CHECK(flagged_text(conn, keyword, 0, &worded, &n_cols) == CN_OK && n_cols == 16);
+    CN_CHECK(same_heads(profiled.bytes, worded.bytes) && rows_of(worded.bytes) == rows_of(profiled.bytes));
+    CN_CHECK(flagged_text(conn, "CREATE (:Z)", CN_PROFILE, &wrote, &n_cols) == CN_OK && n_cols == 16);
+    CN_CHECK(strstr(wrote.bytes, ",Create,") != nullptr);
+    CN_CHECK(run(conn, "MATCH (z:Z) RETURN count(*)") == CN_OK && strcmp(got.bytes, "1;") == 0);
+    CN_CHECK(run(conn, "PROFILE CREATE (:Z)") == CN_OK && strstr(got.bytes, ",Create,") != nullptr);
+    CN_CHECK(run(conn, "MATCH (z:Z) RETURN count(*)") == CN_OK && strcmp(got.bytes, "2;") == 0);
+    plain = failure_of(conn, failing, 0, &plain_error);
+    flagged = failure_of(conn, failing, CN_PROFILE, &flagged_error);
+    CN_CHECK(plain != CN_OK && plain == flagged && cn_error_detail(&plain_error) == cn_error_detail(&flagged_error));
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(db_path));
+}
+
+/* PROFILE of a join and of a union: the counts sit on the rows of the chain the runner holds, consistent across the
+ * plan, and the join's and the union's own rows carry the rows they produced (u_api_engine_profile_join). */
+CN_TEST(u_api_engine_profile_join)
+{
+    cn_db database;
+    cn_conn conn;
+    static struct text joined, merged;
+    static const char join[] = "MATCH (a:A), (b:B) WHERE a.k = b.k RETURN a.k, b.k";
+    static const char union_all[] = "MATCH (a:A) RETURN a.k AS k UNION ALL MATCH (b:B) RETURN b.k AS k";
+    uint32_t n_cols = 0, row = 0;
+    uint64_t value = 0;
+    CN_CHECK(db_open(scratch_path("profile_join"), 0, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(
+        run(conn, "CREATE (:A {k: 1}), (:A {k: 1}), (:A {k: 2}), (:A {k: 3}), (:B {k: 1}), (:B {k: 2}), (:B {k: 2})") ==
+        CN_OK);
+    CN_CHECK(flagged_text(conn, join, CN_PROFILE, &joined, &n_cols) == CN_OK && n_cols == 16);
+    CN_CHECK(counts_consistent(joined.bytes));
+    row = find_row(joined.bytes, "HashJoin");
+    CN_CHECK(row != UINT32_MAX && cell_int(joined.bytes, row, 9, &value) && value == 4);
+    uint32_t scans = 0, counted = 0;
+    for (uint32_t r = 0; r < rows_of(joined.bytes); r++)
+        if (cell_is(joined.bytes, r, 2, "Scan")) {
+            scans++;
+            if (cell_int(joined.bytes, r, 9, &value)) {
+                counted++;
+                CN_CHECK(value == 3 || value == 4);
+            }
+        }
+    CN_CHECK(scans == 2 && counted == 1);
+    row = find_row(joined.bytes, "Result");
+    CN_CHECK(row != UINT32_MAX && cell_int(joined.bytes, row, 9, &value) && value == 4);
+    CN_CHECK(flagged_text(conn, union_all, CN_PROFILE, &merged, &n_cols) == CN_OK && n_cols == 16);
+    CN_CHECK(counts_consistent(merged.bytes));
+    row = find_row(merged.bytes, "Union");
+    CN_CHECK(row != UINT32_MAX && cell_int(merged.bytes, row, 9, &value) && value == 7);
+    row = find_row(merged.bytes, "Result");
+    CN_CHECK(row != UINT32_MAX && cell_int(merged.bytes, row, 9, &value) && value == 7);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(db_path));
