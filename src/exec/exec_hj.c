@@ -1,4 +1,5 @@
 #include "exec_internal.h"
+#include "pc.h"
 
 /* HashJoin: an inner Join on keys that are never unbound. The left input is the operator's own input and streams
  * through; the right input runs once as a sub-plan into a spool, and its rows become the records of a multi table
@@ -12,7 +13,20 @@
 enum : uint32_t {
     HJ_KEYS_CACHED = 16,
     HJ_CHUNK = 4096,
-    HJ_LONG = 1u << 8, /* a record's flag: its key is longer than the bytes kept */
+    HJ_LONG = 1u << 8,  /* a record's flag: its key is longer than the bytes kept */
+    HJ_NOFIX = 1u << 9, /* a record's flag: its fixed values do not stand for its row's cells */
+    HJ_FIX_VALUES = 2 * EXEC_VEC_TERMS,
+    HJ_DENSE_BYTES = 2816, /* of dense entries read at once */
+    HJ_LEADERS = 8,        /* distinct keys of one hash that get a group; more are tested as records */
+};
+
+/* Count mode over a table in memory: per slot, what a pair's test needs without its record. The array holds the first
+ * 24 bytes and the values the predicate reads. */
+struct hj_dense {
+    uint64_t valid; /* the fixed values' validity bits */
+    uint64_t group; /* the first slot of the hash's run with this record's key; UINT64_MAX: the record is tested */
+    uint64_t run;   /* in the first slot of a run: its slots */
+    int64_t values[HJ_FIX_VALUES];
 };
 enum : uint8_t { HJ_CALL, HJ_BUILD, HJ_PROBE, HJ_PARTS, HJ_DONE };
 enum : uint8_t { HJ_BOUND, HJ_NEVER };
@@ -21,7 +35,8 @@ struct hjoin_state {
     struct exec_spool build;
     struct exec_hg *hg;
     struct exec_expr predicate;
-    struct exec_vec vec; /* the predicate as vector tests, when it has that shape */
+    struct exec_vec vec;      /* the predicate as vector tests, when it has that shape */
+    struct exec_vec_row vrow; /* and laid out for the left row in hand, under left_fix */
     struct exec_expr left_prog[HJ_KEYS_CACHED];
     struct exec_expr right_prog[HJ_KEYS_CACHED];
     uint32_t right_col[HJ_KEYS_CACHED]; /* a right key that is one column: its column in the right input */
@@ -33,9 +48,17 @@ struct hjoin_state {
     uint64_t hash;
     uint64_t key_total;
     uint32_t key_len;
+    struct pc_array dense; /* struct hj_dense per slot, once built */
+    uint64_t run_end;      /* the slot after the row's run */
+    uint32_t dense_bytes;
+    bool dense_on;
+    uint64_t total; /* count mode: the pairs not yet given as a row */
+    uint32_t
+        fix_bytes; /* at the start of a build record's body: the validity bits, then the predicate's right values */
+    uint32_t count_col;
     uint32_t n_keys, n_left, n_right, pos;
     uint8_t phase, rule, mode;
-    bool has_predicate, cached, plain, spilled, build_open, in_row, loose;
+    bool has_predicate, cached, plain, spilled, build_open, in_row, loose, count, left_fix;
     alignas(16) uint8_t key[EXEC_KEY_WINDOW];
     uint8_t chunk[2][HJ_CHUNK];
 };
@@ -172,7 +195,7 @@ static cn_status hj_build_row(exec_op *oper, const struct exec_batch *batch, uin
         CN_TRY(hj_row_key(oper, true, false, pair, 0, &cls));
     }
     if (cls != HJ_BOUND) return CN_OK;
-    uint32_t body = 0;
+    uint32_t body = state->fix_bytes;
     for (uint32_t col = 0; col < state->n_right; col++) {
         val_ref value;
         exec_cell_phys_get(batch, col, row, &value);
@@ -185,10 +208,18 @@ static cn_status hj_build_row(exec_op *oper, const struct exec_batch *batch, uin
     struct exec_hg_rec *rec = nullptr;
     CN_TRY(exec_hg_insert(state->hg, state->hash, state->key, kept, body, &rec));
     if (kept < state->key_total) rec->flags |= HJ_LONG;
+    uint8_t *cells = exec_hg_body(rec) + state->fix_bytes;
     uint32_t len = 0;
-    CN_TRY(exec_row_encode(batch, row, exec_hg_body(rec), body, &len));
-    if (len != body) return CN_ERR_INTERNAL;
-    return hj_refs(ctx, exec_hg_body(rec), body);
+    if (state->fix_bytes != 0) {
+        int64_t values[HJ_FIX_VALUES];
+        uint64_t valid = 0;
+        if (!exec_vec_right(&state->vec, state->n_left, batch, row, values, &valid)) rec->flags |= HJ_NOFIX;
+        memcpy(exec_hg_body(rec), &valid, sizeof valid);
+        memcpy(exec_hg_body(rec) + sizeof valid, values, state->fix_bytes - sizeof valid);
+    }
+    CN_TRY(exec_row_encode(batch, row, cells, body - state->fix_bytes, &len));
+    if (len != body - state->fix_bytes) return CN_ERR_INTERNAL;
+    return hj_refs(ctx, cells, len);
 }
 
 /* Whether the two sides' keys over the open output row are the same bytes, compared a chunk at a time. */
@@ -238,8 +269,10 @@ static cn_status hj_values_equal(exec_op *oper, const struct exec_batch *out, bo
     return CN_OK;
 }
 
-/* The pair of a left row and a record of its hash: kept when the keys are equal and the predicate holds.
- * CN_PENDING: the output was handed on and the pair is made again. */
+/* The pair of a left row and a record of its hash: kept when the keys are equal and the predicate holds; a kept pair
+ * is an output row, or in count mode one more pair. Where the predicate has the vector shape it is tested first on the
+ * left row and the record's fixed values, and only a pair that passes, and that the bytes do not decide, is made as a
+ * row. CN_PENDING: the output was handed on and the pair is made again. */
 static cn_status hj_pair(exec_op *oper, const struct exec_batch *batch, uint32_t row, struct exec_hg_rec *rec)
 {
     struct hjoin_state *state = hjoin_of(oper);
@@ -248,10 +281,24 @@ static cn_status hj_pair(exec_op *oper, const struct exec_batch *batch, uint32_t
     const uint32_t common = rec->key_len < state->key_len ? rec->key_len : state->key_len;
     if (!is_long && rec->key_len != state->key_len) return CN_OK;
     if (memcmp(exec_hg_key(rec), state->key, common) != 0) return CN_OK;
+    const bool by_bytes = !is_long && !(state->loose && state->rule != PLAN_SQL_NOT_DISTINCT);
+    bool tested = !state->has_predicate;
+    if (state->left_fix && !(rec->flags & HJ_NOFIX)) {
+        uint64_t valid = 0;
+        memcpy(&valid, exec_hg_body(rec), sizeof valid);
+        if (state->vrow.never ||
+            !exec_vec_row_test(&state->vrow, (const int64_t *)(const void *)(exec_hg_body(rec) + sizeof valid), valid))
+            return CN_OK;
+        tested = true;
+    }
+    if (state->count && by_bytes && tested) {
+        state->total++;
+        return CN_OK;
+    }
     struct exec_batch *out = exec_out(oper);
     CN_TRY(exec_row_begin_or_emit(oper, out));
     cn_status status = exec_copy_cells(ctx, batch, row, out, 0);
-    base_cursor cur = {exec_hg_body(rec), exec_hg_body(rec) + rec->body_len};
+    base_cursor cur = {exec_hg_body(rec) + state->fix_bytes, exec_hg_body(rec) + rec->body_len};
     for (uint32_t col = 0; col < state->n_right && status == CN_OK; col++) {
         val_ref value;
         status = exec_value_read(&cur, &value) ? exec_batch_cell_set(ctx, out, state->n_left + col, &value)
@@ -263,7 +310,7 @@ static cn_status hj_pair(exec_op *oper, const struct exec_batch *batch, uint32_t
         if (is_long) status = hj_long_equal(oper, out, &keep);
         if (status == CN_OK && keep && state->loose && state->rule != PLAN_SQL_NOT_DISTINCT)
             status = hj_values_equal(oper, out, &keep);
-        if (status == CN_OK && keep && state->has_predicate) {
+        if (status == CN_OK && keep && !tested) {
             int8_t tri = 0;
             if (state->vec.n != 0 && exec_vec_fits(&state->vec, out))
                 tri = exec_vec_test(&state->vec, out, out->rows);
@@ -273,7 +320,24 @@ static cn_status hj_pair(exec_op *oper, const struct exec_batch *batch, uint32_t
         }
         if (status != CN_OK || !keep) return exec_row_fail(oper, out, status);
     }
-    return exec_row_end_or_emit(oper, out);
+    if (!state->count) return exec_row_end_or_emit(oper, out);
+    state->total++;
+    return exec_row_fail(oper, out, CN_OK);
+}
+
+/* Count mode: the pairs counted so far as one row, its pair columns null. */
+static cn_status hj_count_row(exec_op *oper)
+{
+    struct hjoin_state *state = hjoin_of(oper);
+    struct exec_batch *out = exec_out(oper);
+    if (state->total == 0) return CN_OK;
+    const val_ref total = {.tag = FMT_TAG_INTEGER, .u.i = (int64_t)state->total};
+    CN_TRY(exec_row_begin_or_emit(oper, out));
+    cn_status status = exec_batch_cell_set(exec_op_ctx(oper), out, state->count_col, &total);
+    if (status != CN_OK) return exec_row_fail(oper, out, status);
+    CN_TRY(exec_row_end_or_emit(oper, out));
+    state->total = 0;
+    return CN_OK;
 }
 
 /* The pairs of a left row whose key is in the state, from the record after state->at. */
@@ -288,6 +352,89 @@ static cn_status hj_pairs(exec_op *oper, const struct exec_batch *batch, uint32_
         CN_TRY(hj_pair(oper, batch, row, rec));
         state->at = at;
     }
+}
+
+/* The dense entries of a table that did not spill, run by run: the records of one key share a group, so a left row
+ * compares its key with one record of each group and its predicate with the entries alone. */
+static cn_status hj_dense_build(exec_op *oper)
+{
+    struct hjoin_state *state = hjoin_of(oper);
+    const uint64_t n_slots = exec_hg_slots(state->hg);
+    const uint32_t values = state->fix_bytes != 0 ? state->fix_bytes - (uint32_t)sizeof(uint64_t) : 0;
+    state->dense_bytes = 3 * (uint32_t)sizeof(uint64_t) + values;
+    CN_TRY(pc_array_open(&state->dense, &exec_op_ctx(oper)->run, state->dense_bytes, PC_HINT_GROW));
+    state->dense_on = true;
+    for (uint64_t first = 0; first < n_slots;) {
+        uint64_t leader[HJ_LEADERS];
+        uint32_t n_leaders = 0;
+        if (exec_hg_slot(state->hg, first) == nullptr) {
+            first++;
+            continue;
+        }
+        const uint64_t run = exec_hg_run(state->hg, first);
+        for (uint64_t slot = first; slot < first + run; slot++) {
+            struct exec_hg_rec *rec = exec_hg_slot(state->hg, slot);
+            struct hj_dense entry = {.group = UINT64_MAX, .run = slot == first ? run : 0};
+            if (!(rec->flags & (HJ_LONG | HJ_NOFIX))) {
+                uint32_t idx = 0;
+                if (values != 0) {
+                    memcpy(&entry.valid, exec_hg_body(rec), sizeof entry.valid);
+                    memcpy(entry.values, exec_hg_body(rec) + sizeof entry.valid, values);
+                }
+                for (; idx < n_leaders; idx++) {
+                    struct exec_hg_rec *lead = exec_hg_slot(state->hg, leader[idx]);
+                    if (lead->key_len == rec->key_len && memcmp(exec_hg_key(lead), exec_hg_key(rec), rec->key_len) == 0)
+                        break;
+                }
+                if (idx < n_leaders) {
+                    entry.group = leader[idx];
+                } else if (n_leaders < HJ_LEADERS) {
+                    leader[n_leaders++] = slot;
+                    entry.group = slot;
+                }
+            }
+            CN_TRY(pc_array_set(&state->dense, slot, &entry));
+        }
+        first += run;
+    }
+    return CN_OK;
+}
+
+/* Count mode over the dense entries: the row's pairs in the run of its hash, from state->at on. An entry without a
+ * group, and every entry when the row's key or the batch does not allow the test from fixed values, goes the record's
+ * way. */
+static cn_status hj_count_run(exec_op *oper, struct exec_batch *batch, uint32_t row)
+{
+    struct hjoin_state *state = hjoin_of(oper);
+    alignas(8) uint8_t raw[HJ_DENSE_BYTES];
+    const uint32_t chunk = HJ_DENSE_BYTES / state->dense_bytes;
+    const bool direct = (state->left_fix || !state->has_predicate) && state->key_len == state->key_total &&
+                        !(state->loose && state->rule != PLAN_SQL_NOT_DISTINCT);
+    const bool passes = !state->has_predicate;
+    uint64_t group = UINT64_MAX;
+    bool same = false;
+    while (state->at < state->run_end) {
+        const uint64_t left = state->run_end - state->at;
+        const uint32_t held = left < chunk ? (uint32_t)left : chunk;
+        CN_TRY(pc_array_read_run(&state->dense, state->at, held, raw));
+        for (uint32_t i = 0; i < held; i++, state->at++) {
+            const struct hj_dense *entry =
+                (const struct hj_dense *)(const void *)(raw + (size_t)i * state->dense_bytes);
+            if (!direct || entry->group == UINT64_MAX) {
+                CN_TRY(hj_pair(oper, batch, row, exec_hg_slot(state->hg, state->at)));
+                continue;
+            }
+            if (entry->group != group) {
+                struct exec_hg_rec *lead = exec_hg_slot(state->hg, entry->group);
+                group = entry->group;
+                same = lead->key_len == state->key_len && memcmp(exec_hg_key(lead), state->key, state->key_len) == 0;
+            }
+            if (same &&
+                (passes || (!state->vrow.never && exec_vec_row_test(&state->vrow, entry->values, entry->valid))))
+                state->total++;
+        }
+    }
+    return CN_OK;
 }
 
 static cn_status hj_side_init(exec_op *oper, uint32_t child)
@@ -345,6 +492,8 @@ static cn_status hj_build_step(exec_op *oper)
         state->pair = (mem_slab){0};
     }
     CN_TRY(exec_hg_built(state->hg, &state->spilled));
+    if (!state->spilled && state->count && (state->fix_bytes != 0 || !state->has_predicate))
+        CN_TRY(hj_dense_build(oper));
     state->phase = HJ_PROBE;
     return CN_EOF;
 }
@@ -369,6 +518,7 @@ static cn_status hjoin_push(exec_op *oper, struct exec_batch *batch)
     struct hjoin_state *state = hjoin_of(oper);
     struct exec_ctx *ctx = exec_op_ctx(oper);
     CN_TRY(hj_built(oper));
+    state->left_fix = state->fix_bytes != 0 && exec_vec_left_fits(&state->vec, batch, state->n_left);
     for (; state->pos < exec_live_count(batch); state->pos++) {
         const uint32_t row = exec_live_row(batch, state->pos);
         if (!state->in_row) {
@@ -384,10 +534,24 @@ static cn_status hjoin_push(exec_op *oper, struct exec_batch *batch)
             }
             state->in_row = true;
             state->at = EXEC_HG_FIRST;
+            if (state->left_fix) exec_vec_row(&state->vec, batch, row, state->n_left, &state->vrow);
+            if (state->dense_on) {
+                struct exec_hg_rec *rec = nullptr;
+                struct hj_dense head;
+                CN_TRY(exec_hg_match(state->hg, state->hash, &state->at, &rec));
+                if (rec != nullptr) CN_TRY(pc_array_get(&state->dense, state->at, &head));
+                state->run_end = rec != nullptr ? state->at + head.run : 0;
+                if (rec == nullptr) state->at = 0;
+            }
         }
-        CN_TRY(hj_pairs(oper, batch, row));
+        if (state->dense_on)
+            CN_TRY(hj_count_run(oper, batch, row));
+        else
+            CN_TRY(hj_pairs(oper, batch, row));
         state->in_row = false;
     }
+    // The count's row is written with pos at the end, so a push called again for room makes no pair twice.
+    CN_TRY(hj_count_row(oper));
     state->pos = 0;
     return CN_OK;
 }
@@ -423,10 +587,13 @@ static cn_status hjoin_finish(exec_op *oper)
             if (cls != HJ_BOUND) return CN_ERR_CORRUPT_TEMP;
             state->in_row = true;
             state->at = EXEC_HG_FIRST;
+            state->left_fix = state->fix_bytes != 0 && exec_vec_left_fits(&state->vec, side, state->n_left);
+            if (state->left_fix) exec_vec_row(&state->vec, side, 0, state->n_left, &state->vrow);
         }
         CN_TRY(hj_pairs(oper, side, 0));
         state->in_row = false;
     }
+    CN_TRY(hj_count_row(oper));
     return CN_EOF;
 }
 
@@ -452,7 +619,10 @@ static cn_status hjoin_open(exec_op *oper, struct exec_ctx *ctx)
     CN_TRY(plan_list_get(ctx->arena, node.children, 0, &left));
     CN_TRY(exec_out_defs(ctx, left, defs, &state->n_left));
     CN_TRY(exec_out_defs(ctx, oper->node, defs, &n_out));
-    if (n_out < state->n_left || n_out >= EXEC_COLS_MAX) return CN_ERR_INTERNAL;
+    state->count = params.count != 0;
+    if (n_out < state->n_left + state->count || n_out >= EXEC_COLS_MAX) return CN_ERR_INTERNAL;
+    n_out -= state->count;
+    state->count_col = n_out;
     state->n_right = n_out - state->n_left;
     CN_TRY(exec_exprs_open(ctx, params.left_keys, &state->left_keys, &state->n_keys));
     CN_TRY(exec_exprs_open(ctx, params.right_keys, &state->right_keys, &n_right_keys));
@@ -474,6 +644,7 @@ static cn_status hjoin_open(exec_op *oper, struct exec_ctx *ctx)
         CN_TRY(exec_expr_open(&state->predicate, ctx, params.predicate));
         state->has_predicate = true;
         CN_TRY(exec_expr_vec(&state->predicate, &state->vec));
+        if (state->vec.n != 0) state->fix_bytes = (uint32_t)sizeof(uint64_t) * (1 + 2 * state->vec.n);
     }
     return CN_OK;
 }
@@ -485,6 +656,7 @@ static void hjoin_close(exec_op *oper)
     if (state == nullptr) return;
     struct exec_ctx *ctx = exec_op_ctx(oper);
     exec_hg_close(state->hg);
+    if (state->dense_on) pc_array_close(&state->dense);
     if (state->build_open) exec_spool_close(&state->build);
     if (state->has_predicate) exec_expr_close(&state->predicate);
     if (state->pair.ptr != nullptr) {

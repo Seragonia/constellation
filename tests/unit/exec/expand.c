@@ -347,6 +347,164 @@ static void adjacency(int *failed)
     exec_expand_test_adj_after = saved;
 }
 
+static uint8_t set_adjacency(uint32_t mode)
+{
+    exec_expand_test_adj_after = mode == 2 ? 1 : 3;
+    return mode == 0 ? (uint8_t)0 : (uint8_t)PLAN_PARAM_ADJACENCY;
+}
+
+static plan_ref count_plan(uint32_t n_rows, const uint64_t *nodes, struct plan_expand params)
+{
+    const uint32_t tags[] = {NODE_TAGS, NODE_TAGS, REL_TAGS, NODE_TAGS};
+    const uint32_t int_tags[] = {1u << FMT_TAG_INTEGER};
+    plan_ref cells[400] = {0};
+    for (uint32_t i = 0; i < n_rows; i++) cells[i] = node_const(nodes[i]);
+    plan_ref root = exec_test_values(&fixture, n_rows, 1, cells, tags);
+    params.graph = GRAPH;
+    params.flags |= PLAN_PARAM_COUNT;
+    params.to_col = 0;
+    params.rel_col = PLAN_COL_NONE;
+    root = exec_test_node(&fixture, PLAN_OP_EXPAND, root, &params, sizeof params, 1, int_tags);
+    return exec_test_result(&fixture, root, 1, int_tags);
+}
+
+static uint64_t row_sum(const char *text)
+{
+    uint64_t sum = 0, value = 0;
+    for (const char *p = text; *p != 0; p++) {
+        if (*p == ';') {
+            sum += value;
+            value = 0;
+        } else if (*p >= '0' && *p <= '9') {
+            value = value * 10 + (uint64_t)(*p - '0');
+        } else {
+            return UINT64_MAX;
+        }
+    }
+    return sum;
+}
+
+static uint64_t row_count(const char *text)
+{
+    uint64_t n = 0;
+    for (const char *p = text; *p != 0; p++) n += *p == ';';
+    return n;
+}
+
+static bool same_count(const char *got, uint64_t want)
+{
+    const bool same = row_sum(got) == want;
+    if (!same) printf("  counted %s want %llu\n", got, (unsigned long long)want);
+    return same;
+}
+
+static void count_one(int *failed, uint32_t n_rows, const uint64_t *nodes, struct plan_expand params)
+{
+    static char plain[ADJ_TEXT];
+    static char got[ADJ_TEXT];
+    uint32_t batches = 0;
+    CN_CHECK(exec_test_rows(&fixture, expand_plan(n_rows, 1, nodes, params, PLAN_OP_EXPAND), 40, plain, sizeof plain,
+                            &batches) == CN_OK);
+    const uint64_t want = row_count(plain);
+    CN_CHECK(store_dbl.open_iters == 0 && want > 0);
+    for (uint32_t mode = 0; mode < 3; mode++) {
+        struct plan_expand counted = params;
+        counted.flags = (uint8_t)(params.flags | set_adjacency(mode));
+        CN_CHECK(exec_test_rows(&fixture, count_plan(n_rows, nodes, counted), 40, got, sizeof got, &batches) == CN_OK);
+        CN_CHECK(store_dbl.open_iters == 0 && same_count(got, want));
+    }
+}
+
+static plan_ref hops_plan(struct plan_expand first, struct plan_expand second, bool counted)
+{
+    const uint32_t tags[] = {NODE_TAGS, REL_TAGS, NODE_TAGS, REL_TAGS, NODE_TAGS};
+    const uint32_t int_tags[] = {1u << FMT_TAG_INTEGER};
+    const plan_ref start[] = {node_const(1)};
+    plan_ref root = exec_test_values(&fixture, 1, 1, start, tags);
+    first.graph = GRAPH;
+    root = exec_test_node(&fixture, PLAN_OP_EXPAND, root, &first, sizeof first, 3, tags);
+    second.graph = GRAPH;
+    if (!counted) {
+        root = exec_test_node(&fixture, PLAN_OP_EXPAND, root, &second, sizeof second, 5, tags);
+        struct plan_unique_rels unique = {.columns = exec_test_list(&fixture, 2, (const plan_ref[]){1, 3})};
+        root = exec_test_node(&fixture, PLAN_OP_UNIQUE_RELS, root, &unique, sizeof unique, 5, tags);
+        return exec_test_result(&fixture, root, 5, tags);
+    }
+    second.to_col = 0;
+    second.rel_col = PLAN_COL_NONE;
+    second.flags |= PLAN_PARAM_COUNT;
+    second.unique = 0;
+    if (plan_list_append(&fixture.arena, &second.unique, 1) != CN_OK) return 0;
+    root = exec_test_node(&fixture, PLAN_OP_EXPAND, root, &second, sizeof second, 1, int_tags);
+    return exec_test_result(&fixture, root, 1, int_tags);
+}
+
+static void count_hops(int *failed, struct plan_expand first, struct plan_expand second)
+{
+    static char plain[ADJ_TEXT];
+    static char got[ADJ_TEXT];
+    uint32_t batches = 0;
+    CN_CHECK(exec_test_rows(&fixture, hops_plan(first, second, false), 40, plain, sizeof plain, &batches) == CN_OK);
+    const uint64_t want = row_count(plain);
+    CN_CHECK(store_dbl.open_iters == 0 && want > 0);
+    for (uint32_t mode = 0; mode < 3; mode++) {
+        second.flags = set_adjacency(mode);
+        CN_CHECK(exec_test_rows(&fixture, hops_plan(first, second, true), 40, got, sizeof got, &batches) == CN_OK);
+        CN_CHECK(store_dbl.open_iters == 0 && same_count(got, want));
+    }
+}
+
+static void count_unique(int *failed)
+{
+    adj_graph();
+    struct plan_expand first = {.from_col = 0, .to_col = 2, .rel_col = 1, .direction = PLAN_DIR_BOTH};
+    struct plan_expand second = {.from_col = 2, .to_col = 4, .rel_col = 3, .direction = PLAN_DIR_BOTH};
+    count_hops(failed, first, second);
+    first.direction = PLAN_DIR_OUT;
+    second.direction = PLAN_DIR_OUT;
+    count_hops(failed, first, second);
+    second.direction = PLAN_DIR_IN;
+    count_hops(failed, first, second);
+}
+
+static void count_mode(int *failed)
+{
+    static const uint64_t nodes[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0};
+    static uint64_t starts[ADJ_BIG];
+    const uint32_t saved = exec_expand_test_adj_after;
+    adj_graph();
+    struct plan_expand out_t1 = {
+        .from_col = 0, .to_col = 2, .rel_col = 1, .direction = PLAN_DIR_OUT, .types = type_label(T1)};
+    count_one(failed, ADJ_ROWS, nodes, out_t1);
+    struct plan_expand both_t1 = {
+        .from_col = 0, .to_col = 2, .rel_col = 1, .direction = PLAN_DIR_BOTH, .types = type_label(T1)};
+    count_one(failed, ADJ_ROWS, nodes, both_t1);
+    struct plan_expand listed = {
+        .from_col = 0,
+        .to_col = 2,
+        .rel_col = 1,
+        .direction = PLAN_DIR_OUT,
+        .types = exec_test_expr(&fixture, PLAN_EXPR_OR, 0, 0, 0, 2, type_label(T1), type_label(T2))};
+    count_one(failed, ADJ_ROWS, nodes, listed);
+    struct plan_expand out_any = {.from_col = 0, .to_col = 2, .rel_col = 1, .direction = PLAN_DIR_OUT};
+    count_one(failed, ADJ_ROWS, nodes, out_any);
+    struct plan_expand both_any = {.from_col = 0, .to_col = 2, .rel_col = 1, .direction = PLAN_DIR_BOTH};
+    count_one(failed, ADJ_ROWS, nodes, both_any);
+    struct plan_expand far_case = {.from_col = 0,
+                                   .to_col = 2,
+                                   .rel_col = 1,
+                                   .direction = PLAN_DIR_OUT,
+                                   .types = type_label(T1),
+                                   .far_label = type_label(FAR_ID)};
+    count_one(failed, ADJ_ROWS, nodes, far_case);
+    far_case.flags = PLAN_PARAM_FAR_CACHE;
+    count_one(failed, ADJ_ROWS, nodes, far_case);
+    for (uint32_t i = 0; i < ADJ_BIG; i++) starts[i] = 1;
+    count_one(failed, ADJ_BIG, starts, out_t1);
+    count_unique(failed);
+    exec_expand_test_adj_after = saved;
+}
+
 static void expand_body(void *, uint32_t, int *failed)
 {
     graph();
@@ -357,6 +515,7 @@ static void expand_body(void *, uint32_t, int *failed)
     optional_where(failed);
     far_label(failed);
     adjacency(failed);
+    count_mode(failed);
     graph();
     struct plan_expand out_any = {.from_col = 0, .to_col = 2, .rel_col = 1, .direction = PLAN_DIR_OUT};
     resume(failed, out_any, "n1,r504,n1;n1,r500,n2;n1,r501,n3;n1,r502,n3;n1,r505,n4;n1,r503,n3;");

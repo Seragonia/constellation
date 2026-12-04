@@ -10,6 +10,8 @@ struct lob_count {
 };
 static_assert(sizeof(struct lob_count) == 48);
 
+enum : uint32_t { LOB_FOREIGN = UINT32_MAX };
+
 /* In one slab of the statement's account; list names every page ever counted, so close finds what failed updates
  * left behind. */
 struct exec_lobs {
@@ -50,7 +52,8 @@ cn_status exec_lob_ref(struct exec_lobs *lobs, const lob_loc *loc)
 {
     struct lob_count entry;
     CN_TRY(pc_array_get(&lobs->counts, key_of(loc), &entry));
-    if (entry.count == UINT32_MAX) return CN_ERR_INTERNAL;
+    if (entry.count == LOB_FOREIGN) return CN_OK;
+    if (entry.count >= LOB_FOREIGN - 1) return CN_ERR_INTERNAL;
     if (entry.count == 0) {
         CN_TRY(pc_array_set(&lobs->list, lobs->listed, &(uint64_t){key_of(loc)}));
         lobs->listed++;
@@ -65,7 +68,8 @@ cn_status exec_lob_ref(struct exec_lobs *lobs, const lob_loc *loc)
 void exec_lob_unref(struct exec_lobs *lobs, const lob_loc *loc)
 {
     struct lob_count entry;
-    if (pc_array_get(&lobs->counts, key_of(loc), &entry) != CN_OK || entry.count == 0) return;
+    if (pc_array_get(&lobs->counts, key_of(loc), &entry) != CN_OK || entry.count == 0 || entry.count == LOB_FOREIGN)
+        return;
     if (--entry.count > 0) {
         (void)pc_array_set(&lobs->counts, key_of(loc), &entry); /* on failure the value waits for close */
         return;
@@ -74,6 +78,16 @@ void exec_lob_unref(struct exec_lobs *lobs, const lob_loc *loc)
     lobs->live--;
     if (entry.body) exec_ov_body_drop(lobs, &lobs->run, &entry.loc);
     lob_drop_temp(&lobs->run, &entry.loc);
+}
+
+cn_status exec_lob_foreign(struct exec_lobs *lobs, const lob_loc *loc)
+{
+    struct lob_count entry;
+    CN_TRY(pc_array_get(&lobs->counts, key_of(loc), &entry));
+    if (entry.count == LOB_FOREIGN) return CN_OK;
+    if (entry.count != 0) return CN_ERR_INTERNAL;
+    entry = (struct lob_count){.count = LOB_FOREIGN, .loc = *loc};
+    return pc_array_set(&lobs->counts, key_of(loc), &entry);
 }
 
 cn_status exec_lob_mark_body(struct exec_lobs *lobs, const lob_loc *loc)
@@ -102,7 +116,7 @@ void exec_lobs_close(struct exec_lobs *lobs)
         uint64_t key = 0;
         struct lob_count entry = {0};
         if (pc_array_get(&lobs->list, i, &key) != CN_OK || pc_array_get(&lobs->counts, key, &entry) != CN_OK) continue;
-        if (entry.count == 0) continue;
+        if (entry.count == 0 || entry.count == LOB_FOREIGN) continue;
         lob_drop_temp(&lobs->run, &entry.loc);
         (void)pc_array_set(&lobs->counts, key, &(struct lob_count){0});
     }

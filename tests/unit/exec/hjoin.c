@@ -119,12 +119,14 @@ static plan_ref sorted_on(plan_ref child, uint32_t n_cols, uint32_t n_keys, cons
     return exec_test_node(&fixture, PLAN_OP_SORT, child, &sort, sizeof sort, n_cols, any_tags());
 }
 
+static const uint32_t one_int[] = {INT_TAGS};
+
 /* A Result over a join of op (PLAN_OP_HASH_JOIN, or PLAN_OP_JOIN with a Sort on each side). The keys of the Join are
  * over the pair's columns (the right ones from n_left on); right_own are the same keys over the right input's own
- * columns, for its Sort. */
-static plan_ref join_of(uint16_t op, plan_ref left, plan_ref right, uint32_t n_left, uint32_t n_right, uint32_t n_keys,
-                        const plan_ref *left_keys, const plan_ref *right_keys, const plan_ref *right_own,
-                        plan_ref predicate, uint8_t rule)
+ * columns, for its Sort. With count, the HashJoin counts its pairs (params.count) and the Result passes that column. */
+static plan_ref join_variant(bool count, uint16_t op, plan_ref left, plan_ref right, uint32_t n_left, uint32_t n_right,
+                             uint32_t n_keys, const plan_ref *left_keys, const plan_ref *right_keys,
+                             const plan_ref *right_own, plan_ref predicate, uint8_t rule)
 {
     if (op == PLAN_OP_JOIN) {
         left = sorted_on(left, n_left, n_keys, left_keys);
@@ -133,15 +135,27 @@ static plan_ref join_of(uint16_t op, plan_ref left, plan_ref right, uint32_t n_l
     struct plan_join params = {.left_keys = exec_test_list(&fixture, n_keys, left_keys),
                                .right_keys = exec_test_list(&fixture, n_keys, right_keys),
                                .predicate = predicate,
-                               .missing_rule = rule};
+                               .missing_rule = rule,
+                               .count = count ? 1 : 0};
     const uint32_t n_out = n_left + n_right;
-    plan_ref node = exec_test_node(&fixture, op, left, &params, sizeof params, n_out, any_tags());
+    plan_ref node = exec_test_node(&fixture, op, left, &params, sizeof params, count ? n_out + 1 : n_out, any_tags());
     struct plan_node *pinned = nullptr;
     CN_ASSERT(plan_node_child_add(&fixture.arena, node, right) == CN_OK);
     CN_ASSERT(plan_node_pin(&fixture.arena, node, &pinned) == CN_OK);
     pinned->join_kind = PLAN_JOIN_INNER;
     plan_node_unpin(&fixture.arena, node);
-    return exec_test_result(&fixture, node, n_out, any_tags());
+    if (!count) return exec_test_result(&fixture, node, n_out, any_tags());
+    struct plan_result result = {0};
+    CN_ASSERT(plan_list_append(&fixture.arena, &result.columns, n_out) == CN_OK);
+    return exec_test_node(&fixture, PLAN_OP_RESULT, node, &result, sizeof result, 1, one_int);
+}
+
+static plan_ref join_of(uint16_t op, plan_ref left, plan_ref right, uint32_t n_left, uint32_t n_right, uint32_t n_keys,
+                        const plan_ref *left_keys, const plan_ref *right_keys, const plan_ref *right_own,
+                        plan_ref predicate, uint8_t rule)
+{
+    return join_variant(false, op, left, right, n_left, n_right, n_keys, left_keys, right_keys, right_own, predicate,
+                        rule);
 }
 
 /* The pair's left id (column 2) less than its right id (column 5), or no predicate. */
@@ -492,6 +506,227 @@ static void multi_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_test_close(&fixture));
 }
 
+enum count_case {
+    CASE_KEYS,
+    CASE_INT_PRED,
+    CASE_CONST_PRED,
+    CASE_NOT_VECTOR,
+    CASE_LOOSE,
+    CASE_STRINGS,
+    CASE_COLLIDE,
+    CASE_SPILL,
+    CASE_EMPTY_RIGHT,
+    CASE_EMPTY_LEFT,
+    CASE_BATCHES,
+    CASE_COUNT
+};
+enum : uint32_t {
+    COUNT_ROWS = 1100,
+    COUNT_KEYS = 7,
+    TEXT_KINDS = 4,
+    COUNT_SMALL = 120,
+    COUNT_MEDIUM = 200,
+    COUNT_TEXT = 60
+};
+
+static const uint32_t three_ints[] = {INT_TAGS, INT_TAGS, INT_TAGS};
+static plan_ref case_cells[COUNT_ROWS * 3];
+
+/* n rows of (key, x, id): key is the row number mod key_mod, null in every 11th row; x is 0 to 19, null at 19; id is
+ * the row number, null in every 13th row. The same rows on every call for one seed. */
+static plan_ref count_int_side(uint32_t n, uint64_t seed, uint32_t key_mod)
+{
+    uint64_t state = seed;
+    for (uint32_t r = 0; r < n; r++) {
+        const uint64_t x = next_rand(&state) % 20;
+        case_cells[r * 3] = r % 11 == 0 ? null_cell() : exec_test_int(&fixture, r % key_mod);
+        case_cells[r * 3 + 1] = x == 19 ? null_cell() : exec_test_int(&fixture, (int64_t)x);
+        case_cells[r * 3 + 2] = r % 13 == 5 ? null_cell() : exec_test_int(&fixture, r);
+    }
+    return exec_test_values(&fixture, n, 3, case_cells, three_ints);
+}
+
+/* n rows of (float key, list key, id): the float is 1.0, NaN, 0.0, -0.0 or 2.5 by row, the list range(0, row mod 3). */
+static plan_ref count_loose_side(uint32_t n)
+{
+    static const double floats[] = {1.0, NAN, 0.0, -0.0, 2.5};
+    static const uint32_t tags[] = {1u << FMT_TAG_FLOAT, 1u << FMT_TAG_LIST, INT_TAGS};
+    for (uint32_t r = 0; r < n; r++) {
+        const plan_ref list = exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, builtin("range", 2), 0, 2,
+                                             exec_test_int(&fixture, 0), exec_test_int(&fixture, r % 3));
+        case_cells[r * 3] = exec_test_const(&fixture, &(val_ref){.tag = FMT_TAG_FLOAT, .u.f = floats[r % 5]});
+        case_cells[r * 3 + 1] = list;
+        case_cells[r * 3 + 2] = exec_test_int(&fixture, r);
+    }
+    return exec_test_values(&fixture, n, 3, case_cells, tags);
+}
+
+/* n rows of (id, text, tag): the text is "a", "bb", "ccc" or 990 bytes of 'a' by row, so a key of 101 copies of it is
+ * 33 KB or more for the long one. */
+static plan_ref count_text_side(uint32_t n)
+{
+    static char long_text[LONG_TEXT + 1];
+    static const char *const texts[] = {"a", "bb", "ccc", long_text};
+    static const uint32_t tags[] = {INT_TAGS, 1u << FMT_TAG_STRING, INT_TAGS};
+    plan_ref refs[TEXT_KINDS];
+    memset(long_text, 'a', LONG_TEXT);
+    for (uint32_t k = 0; k < TEXT_KINDS; k++) refs[k] = exec_test_str(&fixture, texts[k]);
+    for (uint32_t r = 0; r < n; r++) {
+        case_cells[r * 3] = exec_test_int(&fixture, r);
+        case_cells[r * 3 + 1] = refs[r % TEXT_KINDS];
+        case_cells[r * 3 + 2] = exec_test_int(&fixture, r % 3);
+    }
+    return exec_test_values(&fixture, n, 3, case_cells, tags);
+}
+
+static plan_ref cmp(uint8_t op, plan_ref a, plan_ref b)
+{
+    return exec_test_expr(&fixture, PLAN_EXPR_COMPARE, op, 0, 0, 2, a, b);
+}
+
+static plan_ref plus_one(uint32_t col)
+{
+    return exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_ADD, 0, 0, 2, exec_test_col(&fixture, col),
+                          exec_test_int(&fixture, 1));
+}
+
+/* The plain or the counted HashJoin of one case over its inputs: keys column 0 of the left against column 3 of the
+ * right unless the case says otherwise, and the case's predicate. */
+static plan_ref count_join(enum count_case c, bool count)
+{
+    plan_ref lk[LONG_REPEAT], rk[LONG_REPEAT];
+    plan_ref left = 0, right = 0, predicate = 0;
+    uint32_t n_left = 3, n_right = 3, n_keys = 1;
+    lk[0] = exec_test_col(&fixture, 0);
+    rk[0] = exec_test_col(&fixture, 3);
+    switch (c) {
+    case CASE_KEYS:
+        left = count_int_side(COUNT_SMALL, LEFT_SEED, COUNT_KEYS);
+        right = count_int_side(COUNT_MEDIUM, RIGHT_SEED, COUNT_KEYS);
+        break;
+    case CASE_INT_PRED:
+        left = count_int_side(COUNT_SMALL, LEFT_SEED, COUNT_KEYS);
+        right = count_int_side(COUNT_MEDIUM, RIGHT_SEED, COUNT_KEYS);
+        predicate = cmp(PLAN_CMP_LT, exec_test_col(&fixture, 2), exec_test_col(&fixture, 5));
+        break;
+    case CASE_CONST_PRED:
+        left = count_int_side(COUNT_SMALL, LEFT_SEED, COUNT_KEYS);
+        right = count_int_side(COUNT_MEDIUM, RIGHT_SEED, COUNT_KEYS);
+        predicate = exec_test_expr(&fixture, PLAN_EXPR_AND, 0, 0, 0, 2,
+                                   cmp(PLAN_CMP_GE, exec_test_col(&fixture, 4), exec_test_int(&fixture, 10)),
+                                   cmp(PLAN_CMP_NE, exec_test_col(&fixture, 1), exec_test_col(&fixture, 4)));
+        break;
+    case CASE_NOT_VECTOR:
+        left = count_int_side(COUNT_SMALL, LEFT_SEED, COUNT_KEYS);
+        right = count_int_side(COUNT_MEDIUM, RIGHT_SEED, COUNT_KEYS);
+        predicate = cmp(PLAN_CMP_LT, plus_one(1), exec_test_col(&fixture, 4));
+        break;
+    case CASE_LOOSE:
+        left = count_loose_side(COUNT_TEXT);
+        right = count_loose_side(COUNT_TEXT);
+        n_keys = 2;
+        lk[1] = exec_test_col(&fixture, 1);
+        rk[1] = exec_test_col(&fixture, 4);
+        break;
+    case CASE_STRINGS:
+        left = count_text_side(COUNT_TEXT);
+        right = count_text_side(COUNT_TEXT);
+        n_keys = LONG_REPEAT;
+        for (uint32_t i = 0; i < LONG_REPEAT; i++) {
+            lk[i] = exec_test_col(&fixture, 1);
+            rk[i] = exec_test_col(&fixture, 4);
+        }
+        break;
+    case CASE_COLLIDE:
+        left = count_int_side(COUNT_SMALL, LEFT_SEED, 20);
+        right = count_int_side(COUNT_MEDIUM, RIGHT_SEED, 20);
+        predicate = cmp(PLAN_CMP_LT, exec_test_col(&fixture, 2), exec_test_col(&fixture, 5));
+        break;
+    case CASE_SPILL:
+        left = big_side(BIG_LEFT, BIG_KEYS, 0);
+        right = big_side(BIG_RIGHT, BIG_KEYS, 0);
+        n_left = 2;
+        n_right = 2;
+        rk[0] = exec_test_col(&fixture, 2);
+        predicate = cmp(PLAN_CMP_LT, exec_test_col(&fixture, 1), exec_test_col(&fixture, 3));
+        break;
+    case CASE_EMPTY_RIGHT:
+        left = count_int_side(COUNT_SMALL, LEFT_SEED, COUNT_KEYS);
+        right = exec_test_values(&fixture, 0, 3, case_cells, three_ints);
+        break;
+    case CASE_EMPTY_LEFT:
+        left = exec_test_values(&fixture, 0, 3, case_cells, three_ints);
+        right = count_int_side(COUNT_MEDIUM, RIGHT_SEED, COUNT_KEYS);
+        break;
+    case CASE_BATCHES:
+        left = count_int_side(COUNT_ROWS, LEFT_SEED, 5);
+        right = count_int_side(6, RIGHT_SEED, 5);
+        break;
+    case CASE_COUNT: break;
+    }
+    return join_variant(count, PLAN_OP_HASH_JOIN, left, right, n_left, n_right, n_keys, lk, rk, nullptr, predicate,
+                        PLAN_NULL_NEVER_EQUAL);
+}
+
+/* The rows of a result's text: one ';' each. */
+static uint64_t row_count(const char *text)
+{
+    uint64_t n = 0;
+    for (const char *p = text; *p != 0; p++)
+        if (*p == ';') n++;
+    return n;
+}
+
+/* The sum of a count result's integers: one integer per row, each followed by ';'. */
+static int64_t int_sum(const char *text)
+{
+    int64_t sum = 0;
+    const char *row = text;
+    while (*row != 0) {
+        char *end = nullptr;
+        sum += strtoll(row, &end, 10);
+        row = end + 1;
+    }
+    return sum;
+}
+
+/* Whether the counted join's sum is the plain join's row count, both run with grant slabs. */
+static bool counts_agree(enum count_case c, plan_ref plain, plan_ref counted, uint32_t grant)
+{
+    uint32_t batches = 0;
+    const cn_status plain_status = exec_test_rows(&fixture, plain, grant, want, sizeof want, &batches);
+    const cn_status counted_status = exec_test_rows(&fixture, counted, grant, got, sizeof got, &batches);
+    const uint64_t rows = row_count(want);
+    const int64_t sum = int_sum(got);
+    const bool same = plain_status == CN_OK && counted_status == CN_OK && sum >= 0 && (uint64_t)sum == rows;
+    if (!same)
+        printf("  case %u: plain rows %llu, counted sum %lld, status %d and %d\n", (unsigned)c,
+               (unsigned long long)rows, (long long)sum, (int)plain_status, (int)counted_status);
+    return same;
+}
+
+static bool run_case(enum count_case c)
+{
+    const uint64_t before = exec_hg_test_spilled;
+    const uint32_t grant = c == CASE_SPILL ? GRANT_SMALL : GRANT;
+    exec_hg_test_fixed = c == CASE_SPILL;
+    exec_hg_test_mask = c == CASE_COLLIDE ? 0 : UINT64_MAX;
+    const plan_ref plain = count_join(c, false);
+    const plan_ref counted = count_join(c, true);
+    bool ok = counts_agree(c, plain, counted, grant);
+    if (c == CASE_SPILL) ok = ok && exec_hg_test_spilled > before;
+    exec_hg_test_fixed = false;
+    exec_hg_test_mask = UINT64_MAX;
+    return ok;
+}
+
+static void count_body(void *, uint32_t, int *failed)
+{
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    for (uint32_t c = 0; c < CASE_COUNT; c++) CN_CHECK(run_case((enum count_case)c));
+    CN_CHECK(exec_test_close(&fixture));
+}
+
 CN_TEST(u_exec_hjoin_equal)
 {
     CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
@@ -539,6 +774,17 @@ CN_TEST(u_exec_hjoin_long_key)
     CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
     bool ok = exec_test_run(&fixture, long_key_body);
     exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
+/* The counted HashJoin over each case's inputs counts as many pairs as the plain HashJoin returns rows. */
+CN_TEST(u_exec_hjoin_count)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, count_body);
+    exec_test_stop(&fixture);
+    exec_hg_test_fixed = false;
+    exec_hg_test_mask = UINT64_MAX;
     CN_CHECK(ok);
 }
 

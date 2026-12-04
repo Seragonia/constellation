@@ -332,6 +332,84 @@ CN_TEST(u_exec_lang_aggregate)
     RUN(list, GRAPH_PEOPLE);
 }
 
+CN_TEST(u_exec_lang_count_rows)
+{
+    static const struct statement list[] = {
+        S("MATCH (a)-[]->(b) RETURN sum(1)", "3;"),
+        S("MATCH (a)-[]->(b) RETURN count(*)", "3;"),
+        S("MATCH (a)-[:K]->(b) RETURN sum(1)", "2;"),
+        S("MATCH (a)-[:K]->(b) RETURN count(*)", "2;"),
+        S("MATCH (a)<-[:K]-(b) RETURN sum(1)", "2;"),
+        S("MATCH (a)<-[:K]-(b) RETURN count(*)", "2;"),
+        S("MATCH (a)-[:K]-(b) RETURN sum(1)", "4;"),
+        S("MATCH (a)-[:K]-(b) RETURN count(*)", "4;"),
+        S("MATCH (a:P)-[:K]->(b:Q) RETURN sum(1)", "1;"),
+        S("MATCH (a:P)-[:K]->(b:Q) RETURN count(*)", "1;"),
+        S("MATCH (a)-[]->(b:Q) RETURN sum(1)", "2;"),
+        S("MATCH (a)-[]->(b:Q) RETURN count(*)", "2;"),
+        S("MATCH (a)-[:K|L]->(b) RETURN sum(1)", "3;"),
+        S("MATCH (a)-[:K|L]->(b) RETURN count(*)", "3;"),
+        S("MATCH (a)-[]->()-[]->(b) RETURN sum(1)", "1;"),
+        S("MATCH (a)-[]->()-[]->(b) RETURN count(*)", "1;"),
+        S("MATCH (a)-[]-()-[]-(b) RETURN sum(1)", "6;"),
+        S("MATCH (a)-[]-()-[]-(b) RETURN count(*)", "6;"),
+        S("MATCH (a:P)-[:K]->()-[:K]->(b:P) RETURN sum(1)", "1;"),
+        S("MATCH (a:P)-[:K]->()-[:K]->(b:P) RETURN count(*)", "1;"),
+        S("MATCH (a)-[]->()<-[]-(b) RETURN sum(1)", "2;"),
+        S("MATCH (a)-[]->()<-[]-(b) RETURN count(*)", "2;"),
+        S("MATCH (a)-[r]-()-[s]-(b:Q) RETURN sum(1)", "2;"),
+        S("MATCH (a)-[r]-()-[s]-(b:Q) RETURN count(*)", "2;"),
+        S("MATCH (a)-[]-()-[]-()-[]-(b) RETURN sum(1)", "6;"),
+        S("MATCH (a)-[]-()-[]-()-[]-(b) RETURN count(*)", "6;"),
+        S("MATCH (a)-[r]->(b) RETURN sum(1)", "3;"),
+        S("MATCH (a)-[r]->(b) RETURN count(b)", "3;"),
+        S("MATCH (a)-[r]->(b) RETURN count(r)", "3;"),
+        S("MATCH (a)-[r]->(b) RETURN count(*), count(b)", "3,3;"),
+        S("MATCH (a:Zzz)-[]->(b) RETURN sum(1)", "0;"),
+        S("MATCH (a:Zzz)-[]->(b) RETURN count(*)", "0;"),
+    };
+    RUN(list, GRAPH_PEOPLE);
+}
+
+/* Counted Scan: a count of a node Scan gives the same number as a sum over the scan's rows. */
+CN_TEST(u_exec_lang_count_scan)
+{
+    static const struct statement list[] = {
+        S("MATCH (n) RETURN sum(1)", "4;"),
+        S("MATCH (n) RETURN count(*)", "4;"),
+        S("MATCH (n:P) RETURN sum(1)", "3;"),
+        S("MATCH (n:P) RETURN count(*)", "3;"),
+        S("MATCH (n:P) RETURN count(n)", "3;"),
+        S("MATCH (n:Q) RETURN sum(1)", "2;"),
+        S("MATCH (n:Q) RETURN count(*)", "2;"),
+        S("MATCH (n:Zzz) RETURN count(*)", "0;"),
+        S("MATCH (n:P) RETURN count(*), count(n)", "3,3;"),
+    };
+    RUN(list, GRAPH_PEOPLE);
+}
+
+/* Counted HashJoin: a keyed join's pairs counted by sum(1) or count(*) give the number of its rows, in the people graph
+ * (ages 30, 25, 35 and none; names all distinct). */
+CN_TEST(u_exec_lang_count_join)
+{
+    static const struct statement list[] = {
+        S("MATCH (a:P), (b:P) WHERE a.age = b.age RETURN sum(1)", "3;"),
+        S("MATCH (a:P), (b:P) WHERE a.age = b.age RETURN count(*)", "3;"),
+        S("MATCH (a), (b) WHERE a.age = b.age AND id(a) < id(b) RETURN sum(1)", "0;"),
+        S("MATCH (a), (b) WHERE a.age = b.age AND id(a) < id(b) RETURN count(*)", "0;"),
+        S("MATCH (a), (b) WHERE a.name = b.name AND id(a) <> id(b) RETURN sum(1)", "0;"),
+        S("MATCH (a), (b) WHERE a.name = b.name AND id(a) <> id(b) RETURN count(*)", "0;"),
+        S("MATCH (a:P), (b:Q) WHERE a.age = b.age AND a.name < b.name RETURN sum(1)", "0;"),
+        S("MATCH (a:P), (b:Q) WHERE a.age = b.age AND a.name < b.name RETURN count(*)", "0;"),
+        S("MATCH (a), (b) WHERE a.age = b.age AND a.age > 26 RETURN sum(1)", "2;"),
+        S("MATCH (a), (b) WHERE a.age = b.age AND a.age > 26 RETURN count(*)", "2;"),
+    };
+    keyed_joins = true;
+    bool ran = statements_run(list, sizeof list / sizeof list[0], GRAPH_PEOPLE);
+    keyed_joins = false;
+    CN_CHECK(ran);
+}
+
 /* WITH chaining, UNWIND, OPTIONAL MATCH and parameters. */
 CN_TEST(u_exec_lang_with)
 {

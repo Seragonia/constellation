@@ -6,6 +6,7 @@
 #include "exec.h"
 #include "lang.h"
 #include "opt.h"
+#include "pc.h"
 
 enum : uint32_t {
     API_TEXT_PIECE = 32768,
@@ -69,10 +70,10 @@ struct api_stmt {
     bool read_only; /* what the last compile proved */
     _Atomic uint32_t result_open;
     struct api_plan plan;
-    uint64_t compiles; /* executions that compiled their plan */
-    uint64_t ops[2];   /* the operators of the last compiled plan, one bit per plan_op */
-    uint32_t credit;   /* result batches a run may hold, 0 for the default */
-    uint32_t tickets;  /* scheduler tickets of a run, 0 for the default */
+    uint64_t compiles;    /* executions that compiled their plan */
+    uint64_t ops[2];      /* the operators of the last compiled plan, one bit per plan_op */
+    uint32_t credit;      /* result batches a run may hold, 0 for the default */
+    uint32_t tickets;     /* scheduler tickets of a run, 0 for the default */
     struct api_lob *lobs; /* temp large values of the parameters bound by writers, given back at destroy */
 };
 
@@ -90,11 +91,12 @@ struct api_reader_frame {
     uint8_t phase;
 };
 
-enum reader_state : uint8_t { READER_START = 0, READER_RUN, READER_TOP_DONE, READER_ENDED };
+enum reader_state : uint8_t { READER_START = 0, READER_RUN, READER_TOP_DONE, READER_ENDED, READER_LONG };
 
 struct api_batch;
 /* A cn_lob: a string or bytes cell of its batch, read from its bytes when small, else through its locator. The batch
- * holds it alive; in_use is the flag of the batch or the reader it lives in, cleared when the handle is destroyed. */
+ * holds it alive; in_use is the flag of the batch or the reader it lives in, cleared when the handle is destroyed.
+ * items: a long key or value of a long container, read through its val_items (key true for a key). */
 struct api_cell_lob {
     struct api_batch *batch;
     bool *in_use;
@@ -103,19 +105,42 @@ struct api_cell_lob {
     uint64_t skip;        /* large: the stored bytes before the content, its length head */
     uint64_t len;
     bool large;
+    const struct val_items *items;
+    bool key;
+};
+
+/* One long container the reader is inside: its tag, for a map whether the value of its last key is still to come
+ * (phase 1), and done once the reader skipped it. */
+struct api_long_level {
+    uint8_t tag;
+    uint8_t phase;
+    uint8_t done;
 };
 
 struct api_reader {
     struct api_batch *batch;
     val_ref top;
     base_cursor cur;
+    const uint8_t *base; /* the bytes the short-walk frames index */
     uint32_t depth;
+    uint64_t long_depth; /* open long containers: 0 for a value that is not large */
     uint8_t state;
+    uint8_t item_part; /* what cn_value_reader_lob may open: 0 nothing, 1 the last map key, 2 the last value */
     uint8_t key_buf[8];
     bool lob_open;
+    bool stack_open;
+    struct val_items items[2]; /* long level d lives in items[d % 2]; the levels below those two in saved */
+    struct api_long_level meta[2];
+    val_ref key, item; /* the last key and value of the innermost long level, borrowed to its next item */
+    struct run_ctx ctx;
+    struct base_error error;
+    struct pc_stack saved; /* the long levels below the two resident ones, 512-byte pieces */
     struct api_cell_lob lob;
     struct api_reader_frame frames[API_READER_DEPTH];
 };
+
+/* api_value.c: long level d of the reader, in its resident slot. */
+struct val_items *api_reader_items(struct api_reader *reader, uint64_t level);
 
 struct api_batch {
     struct api_run *run;
@@ -136,7 +161,14 @@ struct api_batch {
     struct api_reader reader;
 };
 
-enum api_run_op : uint8_t { API_OP_PREPARE = 1, API_OP_EXECUTE, API_OP_NEXT, API_OP_CLOSE, API_OP_DRAIN, API_OP_DESTROY };
+enum api_run_op : uint8_t {
+    API_OP_PREPARE = 1,
+    API_OP_EXECUTE,
+    API_OP_NEXT,
+    API_OP_CLOSE,
+    API_OP_DRAIN,
+    API_OP_DESTROY
+};
 
 /* One execution, and the compile of a prepare: its account, its plan, its transaction's statement and its rows. The
  * result handle owns it; batches keep it alive until the last is released. Only the holder of busy touches it. */
@@ -211,11 +243,15 @@ cn_status api_stmt_plan_has(cn_stmt handle, uint16_t op, bool *out);
 void api_writer_stmt_destroy(struct api_runtime *runtime, struct api_stmt *stmt);
 uint32_t api_stmt_credit(const struct api_stmt *stmt);
 uint32_t api_stmt_tickets(const struct api_stmt *stmt);
+/* The temp large value a parameter's encoding names, as the statement's own loc: a run's table keeps it out of its
+ * counts. */
+cn_status api_lob_foreign(const struct api_stmt *stmt, struct exec_lobs *lobs, const struct fmt_lob *lob);
 /* Test hook: the content of a string or bytes parameter from off, its length and the bytes copied. */
 cn_status api_stmt_param_read(cn_stmt handle, const char *name, uint64_t name_len, uint64_t off, uint8_t *dst,
                               uint32_t cap, uint32_t *n, uint64_t *len);
 
-/* api_value.c: the cell of a batch as val reads it, and the batch's short lock (its aux area and reader and lob slots). */
+/* api_value.c: the cell of a batch as val reads it, and the batch's short lock (its aux area and reader and lob slots).
+ */
 cn_status batch_cell(const struct api_batch *batch, uint32_t col, uint32_t row, val_ref *out);
 void batch_lock(struct api_batch *batch);
 void batch_unlock(struct api_batch *batch);

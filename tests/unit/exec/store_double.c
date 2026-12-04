@@ -846,6 +846,15 @@ cn_status store_stat_read(struct txn *, uint64_t graph, uint8_t stat, const uint
     scratch_overwrite();
     *value = 0;
     if (stat == STAT_QUADS && subject[0] == 0 && subject[1] != 0) *value = named_quads(graph, subject[1]);
+    // The live nodes of the graph, or those with the label subject[0], as the store counts them.
+    for (uint32_t i = 0; stat == STAT_NODES && i < store_dbl.n_nodes; i++) {
+        const struct sd_node *node = &store_dbl.node[i];
+        bool counts = node->live && node->graph == graph && subject[0] == 0;
+        for (uint32_t k = 0; node->live && node->graph == graph && node->set != 0 && k < store_dbl.set[node->set - 1].n;
+             k++)
+            counts = counts || store_dbl.set[node->set - 1].ids[k] == subject[0];
+        *value += counts;
+    }
     return CN_OK;
 }
 

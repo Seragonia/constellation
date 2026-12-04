@@ -52,6 +52,41 @@ cn_status exec_expr_vec(struct exec_expr *compiled, struct exec_vec *vec);
  * rows exec_expr_test gives 1 for, and the program raises no error on any row. */
 bool exec_vec_fits(const struct exec_vec *vec, const struct exec_batch *batch);
 bool exec_vec_test(const struct exec_vec *vec, struct exec_batch *batch, uint32_t row);
+/* The same test over a pair that is not a row yet. A side whose column is below n_left reads the left batch's row,
+ * and exec_vec_row lays those out once per left row (never: one of them is null, so no pair passes); the others read
+ * values and valid, by side (term * 2 + side), which exec_vec_right took from the right row once (false when a cell
+ * there is not what its side reads, and the pair is then tested as a row). left_fits: whether the left batch holds the
+ * left sides as the vectors expected. */
+struct exec_vec_row {
+    uint32_t n;
+    uint8_t op[EXEC_VEC_TERMS];
+    uint8_t right[EXEC_VEC_TERMS][2];
+    bool never;
+    int64_t value[EXEC_VEC_TERMS][2];
+};
+bool exec_vec_left_fits(const struct exec_vec *vec, const struct exec_batch *left, uint32_t n_left);
+bool exec_vec_right(const struct exec_vec *vec, uint32_t n_left, const struct exec_batch *right, uint32_t row,
+                    int64_t *values, uint64_t *valid);
+void exec_vec_row(const struct exec_vec *vec, struct exec_batch *left, uint32_t row, uint32_t n_left,
+                  struct exec_vec_row *out);
+static inline bool exec_vec_row_test(const struct exec_vec_row *test, const int64_t *values, uint64_t valid)
+{
+    for (uint32_t i = 0; i < test->n; i++) {
+        const uint64_t need = (uint64_t)test->right[i][0] << (2 * i) | (uint64_t)test->right[i][1] << (2 * i + 1);
+        const int64_t lhs = test->right[i][0] ? values[2 * i] : test->value[i][0];
+        const int64_t rhs = test->right[i][1] ? values[2 * i + 1] : test->value[i][1];
+        const uint8_t oper = test->op[i];
+        if ((valid & need) != need) return false;
+        if (!(oper == PLAN_CMP_EQ   ? lhs == rhs
+              : oper == PLAN_CMP_NE ? lhs != rhs
+              : oper == PLAN_CMP_LT ? lhs < rhs
+              : oper == PLAN_CMP_LE ? lhs <= rhs
+              : oper == PLAN_CMP_GT ? lhs > rhs
+                                    : lhs >= rhs))
+            return false;
+    }
+    return true;
+}
 /* A direct column's flags (exec_col_def.flags). */
 uint8_t exec_col_flags_of(const struct exec_batch *batch, uint32_t col);
 /* The input column the program reads when it is exactly one column reference (*col), else UINT32_MAX. */
@@ -287,6 +322,12 @@ uint64_t exec_hg_spills(const struct exec_hg *hg);
  * call. */
 cn_status exec_hg_built(struct exec_hg *hg, bool *spilled);
 cn_status exec_hg_match(struct exec_hg *hg, uint64_t hash, uint64_t *at, struct exec_hg_rec **rec);
+/* A built multi table that did not spill, by slot: the records of one hash stand in consecutive slots, in arrival
+ * order, which is the order exec_hg_match gives them in and the slot it leaves in *at. nullptr for an empty slot. */
+uint64_t exec_hg_slots(const struct exec_hg *hg);
+struct exec_hg_rec *exec_hg_slot(struct exec_hg *hg, uint64_t slot);
+/* The slots from a filled one on that exec_hg_match gives for its record's hash. */
+uint64_t exec_hg_run(const struct exec_hg *hg, uint64_t slot);
 cn_status exec_hg_defer(struct exec_hg *hg, uint64_t hash, const uint8_t *body, uint32_t body_len);
 cn_status exec_hg_next_probe(struct exec_hg *hg, struct exec_hg_rec **rec);
 

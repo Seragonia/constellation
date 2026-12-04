@@ -67,12 +67,15 @@ struct mem_admission {
 };
 
 /* What the caller sizes for the minimum limit: fixed_bytes returns the bytes of every fixed table but mem's own at an
- * arena of arena_slabs with statements_max open statements, never less for a larger arena or count; cli_slabs is the
- * CLI's account, 0 for a library; db_slabs are the accounts that one database's open and its first prepared
- * statement open, 0 below the api. commit_all commits the whole arena at init, so no later slab get can fail on its
- * commit; without it only the arena's address range is reserved and each slab is committed when first taken. */
+ * arena of arena_slabs with statements_max open statements, never less for a larger arena or count, and db_fixed_bytes
+ * the part of it that one open database takes; cli_slabs is the CLI's account, 0 for a library; db_slabs are the
+ * accounts that one database's open and its first prepared statement open, 0 below the api. commit_all commits the
+ * whole arena at init, so no later slab get can fail on its commit; without it only the arena's address range is
+ * reserved and each slab is committed when first taken. */
 struct mem_terms {
     uint64_t (*fixed_bytes)(uint32_t arena_slabs, uint32_t n_workers, uint32_t statements_max, void *ctx);
+    /* the part of fixed_bytes that one open database takes; nullptr for none */
+    uint64_t (*db_fixed_bytes)(uint32_t arena_slabs, uint32_t n_workers, uint32_t statements_max, void *ctx);
     void *ctx;
     uint32_t cli_slabs;
     uint32_t db_slabs;
@@ -101,12 +104,13 @@ struct mem_stats {
 void mem_runtime_deinit(mem_runtime *runtime);
 
 /* One open database's share of MEM_ACC_RES_COMMIT and MEM_ACC_RES_CKPT, taken at its open: the first is granted at
- * init with the floors, and each later one grows both accounts, all or nothing and never waiting: CN_ERR_NO_GRANT
- * while an admission waits, CN_ERR_MEMORY_LIMIT when the free slabs above the admission and background floors cannot
- * hold it. */
+ * init with the floors, and each later one grows both accounts and MEM_ACC_FIXED by its share of db_fixed_bytes, all
+ * or nothing and never waiting: CN_ERR_NO_GRANT while an admission waits, CN_ERR_MEMORY_LIMIT when the free slabs
+ * above the admission and background floors cannot hold it. */
 enum : uint32_t { MEM_DB_RES_COMMIT_SLABS = 3, MEM_DB_RES_CKPT_SLABS = 2 };
 [[nodiscard]] cn_status mem_reserve_db_add(mem_runtime *runtime);
-/* Gives one database's share back at its close; traps when slabs of it are still in use. */
+/* Gives one database's share back at its close, MEM_ACC_FIXED's part included; traps when slabs of it are still in
+ * use. */
 void mem_reserve_db_remove(mem_runtime *runtime);
 
 /* Never waits: CN_ERR_NO_GRANT while an admission waits, CN_ERR_MEMORY_LIMIT below min, CN_ERR_BUSY when the

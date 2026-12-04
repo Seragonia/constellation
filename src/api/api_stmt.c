@@ -369,12 +369,27 @@ static void run_plan_keep(struct api_run *run, bool read_only)
                               .read_only = read_only};
 }
 
+/* The temp large values of the parameters belong to the statement: the run's table never counts them. */
+static cn_status run_params_foreign(struct api_run *run)
+{
+    for (uint32_t i = 0; i < run->n_params; i++) {
+        if (run->params[i].value == nullptr) continue;
+        base_cursor cur = {run->params[i].value, run->params[i].value + run->params[i].value_len};
+        val_ref value = {0};
+        if (!val_decode(&cur, &value)) return CN_ERR_INTERNAL;
+        if (value.tag == FMT_TAG_LOB_REF)
+            CN_TRY(api_lob_foreign(run->stmt, run->ctx.lobs, (const struct fmt_lob *)(const void *)value.u.raw));
+    }
+    return CN_OK;
+}
+
 static cn_status phase_open(struct api_run *run)
 {
     bool kept = false;
     CN_TRY(plan_arena_open(&run->arena, &run->ctx.run));
     run->arena_open = true;
     if (run->ctx.lobs == nullptr) CN_TRY(exec_lobs_open(&run->ctx.lobs, &run->ctx.run));
+    CN_TRY(run_params_foreign(run));
     CN_TRY(run_plan_load(run, &kept));
     if (kept) {
         run->phase = PH_FRESH;
@@ -747,7 +762,7 @@ static cn_status run_batch_out(struct api_run *run)
         run->free_batches = batch->next;
     } else {
         void *object = nullptr;
-        CN_TRY(mem_chunk_alloc(&run->chunk, sizeof *batch, 8, &object));
+        CN_TRY(mem_chunk_alloc(&run->chunk, sizeof *batch, alignof(struct api_batch), &object));
         batch = object;
     }
     memset(batch, 0, offsetof(struct api_batch, reader));
@@ -806,8 +821,9 @@ static enum sch_turn_result run_turn(void *state, struct sch_wait_desc *wait, cn
     if (status == CN_WAIT) return SCH_WAIT;
     if (status == CN_OK && !done) return SCH_AGAIN;
     if (status != CN_OK && status != CN_EOF && !(run->op == API_OP_NEXT && status == CN_ERR_RESULT_CREDIT)) {
-        uint32_t phase = run->phase < PH_START ? CN_PHASE_COMPILE : run->phase == PH_COMMIT ? CN_PHASE_COMMIT
-                                                                                           : CN_PHASE_RUNTIME;
+        uint32_t phase = run->phase < PH_START     ? CN_PHASE_COMPILE
+                         : run->phase == PH_COMMIT ? CN_PHASE_COMMIT
+                                                   : CN_PHASE_RUNTIME;
         (void)run_error(run, status, phase);
         if (phase == CN_PHASE_RUNTIME) run_error_map(run);
         status = run->error.code;
@@ -983,8 +999,8 @@ static cn_status run_params_snapshot(struct api_run *run)
         memcpy(copy, stmt->params[i].value, stmt->params[i].value_len);
         run->params[i].value = copy;
         uint8_t tag = stmt->params[i].value[0];
-        uint32_t tags = tag == FMT_TAG_TRUE || tag == FMT_TAG_FALSE ? 1u << FMT_TAG_TRUE | 1u << FMT_TAG_FALSE
-                                                                    : 1u << tag;
+        uint32_t tags =
+            tag == FMT_TAG_TRUE || tag == FMT_TAG_FALSE ? 1u << FMT_TAG_TRUE | 1u << FMT_TAG_FALSE : 1u << tag;
         run->param_types[run->types.n++] =
             (struct lang_param){.name = stmt->params[i].name, .name_len = stmt->params[i].name_len, .types = tags};
     }
@@ -1036,8 +1052,8 @@ cn_status api_text_copy(void *ctx, uint64_t offset, uint8_t *dst, uint32_t n)
 }
 
 cn_status api_stmt_compile(struct api_runtime *runtime, struct api_conn *conn, uint32_t conn_slot, uint32_t lang,
-                           uint32_t flags, uint64_t len, api_text_fill_fn *fill, void *fill_ctx,
-                           struct api_stmt **out, struct base_error *error)
+                           uint32_t flags, uint64_t len, api_text_fill_fn *fill, void *fill_ctx, struct api_stmt **out,
+                           struct base_error *error)
 {
     *out = nullptr;
     uint64_t pieces = (len + API_TEXT_PIECE - 1) / API_TEXT_PIECE;
@@ -1049,8 +1065,7 @@ cn_status api_stmt_compile(struct api_runtime *runtime, struct api_conn *conn, u
     void *object = nullptr;
     uint32_t want = pieces / 2 + 4 > UINT16_MAX ? UINT16_MAX : (uint32_t)(pieces / 2 + 4);
     cn_status status = pieces > MEM_CHUNK_ALLOC_MAX / sizeof(uint8_t *) ? CN_ERR_MEMORY_LIMIT : CN_OK;
-    if (status != CN_OK)
-        base_error_set(error, status, 0, "the statement text is larger than the memory limit allows");
+    if (status != CN_OK) base_error_set(error, status, 0, "the statement text is larger than the memory limit allows");
     if (status == CN_OK) {
         status = buf_account_open(runtime->pool, 1, want, &account);
         if (status == CN_OK) status = mem_chunk_init(runtime->mem, account, &chunk);
@@ -1125,7 +1140,8 @@ cn_status cn_prepare(cn_conn handle, uint32_t lang, const char *text, uint64_t l
     struct call call;
     base_error_set(&error, CN_OK, 0, nullptr);
     if (out == nullptr || (text == nullptr && len != 0) || (flags & ~(CN_EXPLAIN | CN_PROFILE)) != 0) {
-        base_error_set(&error, CN_ERR_ARGUMENT, 0, "out is null, text is null with a length, or flags holds an unknown bit");
+        base_error_set(&error, CN_ERR_ARGUMENT, 0,
+                       "out is null, text is null with a length, or flags holds an unknown bit");
         return api_error_out(err, &error);
     }
     out->v = 0;
@@ -1135,8 +1151,8 @@ cn_status cn_prepare(cn_conn handle, uint32_t lang, const char *text, uint64_t l
     atomic_store_explicit(&conn->state, CN_PROGRESS_COMPILING, memory_order_relaxed);
     cn_status status = conn->dead ? CN_ERR_MISUSE
                        : (atomic_load_explicit(&conn->restrict_mode, memory_order_acquire) & CN_CONN_TEMPLATES_ONLY)
-                             ? CN_ERR_NOT_ALLOWED
-                             : CN_OK;
+                           ? CN_ERR_NOT_ALLOWED
+                           : CN_OK;
     if (status != CN_OK)
         base_error_set(&error, status, 0,
                        status == CN_ERR_MISUSE ? "the connection's commit outcome is unknown: disconnect"
@@ -1290,10 +1306,34 @@ static cn_status stmt_bind(cn_stmt handle, const char *name, uint64_t name_len, 
     return status;
 }
 
+enum : uint32_t { BIND_PIECE = 65536 };
+
+/* A string or bytes above the inline limit: its encoding would not fit the staged bind, so the statement's value writer
+ * takes it in pieces. */
+static cn_status bind_streamed(cn_stmt handle, const char *name, uint64_t name_len, const cn_value *value)
+{
+    cn_value_writer writer;
+    cn_value whole = *value;
+    whole.flags |= CN_VALUE_LARGE;
+    CN_TRY(cn_bind_value_begin(handle, name, name_len, &writer));
+    cn_status status = cn_value_writer_scalar(writer, &whole);
+    for (uint64_t off = 0; status == CN_OK && off < value->u.bytes.len; off += BIND_PIECE) {
+        uint64_t left = value->u.bytes.len - off;
+        status =
+            cn_value_writer_bytes(writer, value->u.bytes.ptr + off, left < BIND_PIECE ? (uint32_t)left : BIND_PIECE);
+    }
+    if (status == CN_OK) status = cn_value_writer_end(writer);
+    if (status != CN_OK) (void)cn_value_writer_close(writer);
+    return status;
+}
+
 cn_status cn_bind_value(cn_stmt handle, const char *name, uint64_t name_len, const cn_value *value)
 {
     val_ref bound;
     if (value == nullptr) return CN_ERR_ARGUMENT;
+    bool text = value->type == CN_TYPE_STRING || value->type == CN_TYPE_BYTES;
+    if (text && !(value->flags & CN_VALUE_LARGE) && value->u.bytes.len > FMT_INLINE_VALUE_MAX)
+        return bind_streamed(handle, name, name_len, value);
     CN_TRY(api_value_to_val(value, &bound));
     return stmt_bind(handle, name, name_len, &bound, nullptr, nullptr);
 }
@@ -1356,12 +1396,14 @@ cn_status cn_bind_text(cn_stmt handle, const char *name, uint64_t name_len, uint
 {
     struct base_error error;
     struct bind_text bind = {.type = type, .text = {(const uint8_t *)text, len}};
-    cn_status status = text == nullptr && len != 0 ? CN_ERR_ARGUMENT
-                                                   : stmt_bind(handle, name, name_len, nullptr, bind_text_encode, &bind);
+    cn_status status = text == nullptr && len != 0
+                           ? CN_ERR_ARGUMENT
+                           : stmt_bind(handle, name, name_len, nullptr, bind_text_encode, &bind);
     base_error_set(&error, status, 0,
-                   status == CN_OK            ? nullptr
-                   : status == CN_ERR_UNSUPPORTED ? "this type or a value this long cannot be bound yet"
-                                                  : "the text is not a value of that type, or no parameter has the name");
+                   status == CN_OK ? nullptr
+                   : status == CN_ERR_UNSUPPORTED
+                       ? "this type or a value this long cannot be bound yet"
+                       : "the text is not a value of that type, or no parameter has the name");
     return api_error_out(err, &error);
 }
 
@@ -1559,8 +1601,7 @@ cn_status cn_result_column(cn_result handle, uint32_t index, uint64_t *name_len,
     return status;
 }
 
-cn_status cn_result_column_name(cn_result handle, uint32_t index, uint64_t offset, char *buf, uint32_t cap,
-                                uint32_t *n)
+cn_status cn_result_column_name(cn_result handle, uint32_t index, uint64_t offset, char *buf, uint32_t cap, uint32_t *n)
 {
     struct api_runtime *runtime = nullptr;
     struct api_run *run = nullptr;
@@ -1626,7 +1667,8 @@ static enum sch_turn_result txn_end_turn(void *state, struct sch_wait_desc *wait
 static cn_status conn_txn_end(struct api_runtime *runtime, struct api_conn *conn, bool commit,
                               struct cn_commit_info *info)
 {
-    struct txn_end end = {.engine = conn_engine(runtime, conn), .txn = conn->txn, .commit = commit && !conn->txn_read_only};
+    struct txn_end end = {
+        .engine = conn_engine(runtime, conn), .txn = conn->txn, .commit = commit && !conn->txn_read_only};
     struct sch_request request = {.turn = txn_end_turn, .state = &end};
     conn->txn = nullptr;
     CN_TRY(sch_owner_open(runtime->sch, SCH_TICKETS_DEFAULT, commit ? &conn->cancel : nullptr, &request.owner));
@@ -1656,9 +1698,10 @@ cn_status cn_begin(cn_conn handle, uint32_t flags, cn_error *err)
         base_error_set(&error, CN_ERR_NOT_ALLOWED, 0, "this connection begins read-only transactions only");
     } else {
         const struct api_engine *engine = conn_engine(call.runtime, conn);
-        uint32_t txn_flags = (flags & CN_TXN_READ_ONLY ? TXN_READ_ONLY : 0) |
-                             (flags & CN_TXN_SERIALIZABLE ? TXN_SERIALIZABLE : 0);
-        cn_status status = txn_begin(ckpt_txn_mgr(engine->ckpt), txn_flags, nullptr, engine->busy_timeout_ms, &conn->txn);
+        uint32_t txn_flags =
+            (flags & CN_TXN_READ_ONLY ? TXN_READ_ONLY : 0) | (flags & CN_TXN_SERIALIZABLE ? TXN_SERIALIZABLE : 0);
+        cn_status status =
+            txn_begin(ckpt_txn_mgr(engine->ckpt), txn_flags, nullptr, engine->busy_timeout_ms, &conn->txn);
         if (status != CN_OK) base_error_set(&error, status, 0, "the transaction could not begin");
         conn->txn_read_only = (flags & CN_TXN_READ_ONLY) != 0;
     }
@@ -1688,12 +1731,14 @@ cn_status cn_commit(cn_conn handle, cn_commit_info *info, cn_error *err)
         cn_status status = conn_txn_end(call.runtime, conn, true, &filled);
         if (status != CN_OK) {
             base_error_set(&error, status, 0,
-                           status == CN_ERR_TXN_ABORTED ? "a statement failed after it wrote: the transaction rolled back"
-                                                        : "the commit failed and the transaction rolled back");
+                           status == CN_ERR_TXN_ABORTED
+                               ? "a statement failed after it wrote: the transaction rolled back"
+                               : "the commit failed and the transaction rolled back");
             error.phase = CN_PHASE_COMMIT;
         }
         if (status == CN_COMMIT_UNKNOWN) {
-            base_error_set(&error, status, 0, "the engine halted during the commit: ask cn_commit_outcome after reopening");
+            base_error_set(&error, status, 0,
+                           "the engine halted during the commit: ask cn_commit_outcome after reopening");
             error.phase = CN_PHASE_COMMIT;
             memcpy(error.token, filled.token, sizeof error.token);
             conn->dead = true;

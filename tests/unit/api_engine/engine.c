@@ -116,7 +116,8 @@ static void rows_sort(struct text *text)
     uint32_t n = 0;
     sorted.len = 0;
     sorted.bytes[0] = 0;
-    for (char *start = text->bytes, *end = strchr(start, ';'); end != nullptr && n < ROWS_MAX; end = strchr(start, ';')) {
+    for (char *start = text->bytes, *end = strchr(start, ';'); end != nullptr && n < ROWS_MAX;
+         end = strchr(start, ';')) {
         *end = 0;
         row[n++] = start;
         start = end + 1;
@@ -716,15 +717,16 @@ CN_TEST(u_api_engine_open_small)
     CN_CHECK(cn_close(database) == CN_OK);
 
     // The smallest limit the API accepts is in the refusal of a smaller one.
-    cn_open_options options = {.struct_size = sizeof options, .flags = CN_OPEN_MUST_EXIST, .memory_limit = 1u << 20,
-                               .threads = 1};
+    cn_open_options options = {
+        .struct_size = sizeof options, .flags = CN_OPEN_MUST_EXIST, .memory_limit = 1u << 20, .threads = 1};
     CN_CHECK(cn_open(db_path, strlen(db_path), &options, &database, &last_error) == CN_ERR_LIMIT_TOO_SMALL);
     const char *digits = strpbrk(cn_error_message(&last_error), "0123456789");
     options.memory_limit = digits == nullptr ? 0 : strtoull(digits, nullptr, 10);
     CN_CHECK(options.memory_limit != 0 && (file_pages - free_pages) * 4096 > options.memory_limit);
     cn_status opened = cn_open(db_path, strlen(db_path), &options, &database, &last_error);
-    if (opened != CN_OK) printf("  open at %llu: %u %s\n", (unsigned long long)options.memory_limit, opened,
-                                cn_error_message(&last_error));
+    if (opened != CN_OK)
+        printf("  open at %llu: %u %s\n", (unsigned long long)options.memory_limit, opened,
+               cn_error_message(&last_error));
     CN_CHECK(opened == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     snprintf(want, sizeof want, "%u,%llu;", SMALL_NODES, (unsigned long long)SMALL_NODES * (SMALL_NODES + 1) / 2);
@@ -1107,8 +1109,8 @@ CN_TEST(u_api_engine_explain)
 }
 
 /* Uniqueness holds between two writes of one statement and of one transaction, the failed one leaving its transaction
- * abort-only, and between two transactions that each wrote the value before either committed: the second conflicts, and its retry
- * after the commit fails on the constraint (u_api_engine_unique_writers). */
+ * abort-only, and between two transactions that each wrote the value before either committed: the second conflicts, and
+ * its retry after the commit fails on the constraint (u_api_engine_unique_writers). */
 CN_TEST(u_api_engine_unique_writers)
 {
     cn_db database;
@@ -1293,8 +1295,7 @@ CN_TEST(u_api_copy_from)
     CN_CHECK(run(conn, copy_text) != CN_OK);
     snprintf(copy_text, sizeof copy_text,
              "COPY Person FROM '%s/persons.csv' {key: 'id', header: true, label_column: 'nope'}", granted_dir);
-    CN_CHECK(run(conn, copy_text) == CN_ERR_SEMANTIC &&
-             strstr(cn_error_message(&last_error), "nope") != nullptr);
+    CN_CHECK(run(conn, copy_text) == CN_ERR_SEMANTIC && strstr(cn_error_message(&last_error), "nope") != nullptr);
     S(conn, "MATCH (n) RETURN count(*)", "0;");
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
@@ -1305,7 +1306,8 @@ CN_TEST(u_api_copy_from)
 static const char dated_csv[] = "id,name,born\n1,Ann,1990-05-17\n2,Bob,1992-03-01\n3,Cid,1988-11-30\n";
 
 /* COPY with types through the C API (u_api_copy_types): a DATE column loads as dates, which a comparison with date()
- * counts; an unknown type name is CN_ERR_SEMANTIC and an unknown column fails as for properties, each loading nothing. */
+ * counts; an unknown type name is CN_ERR_SEMANTIC and an unknown column fails as for properties, each loading nothing.
+ */
 CN_TEST(u_api_copy_types)
 {
     cn_db database;
@@ -1324,8 +1326,8 @@ CN_TEST(u_api_copy_types)
     snprintf(copy_text, sizeof copy_text, "COPY Person FROM '%s' {key: 'id', header: true, types: {born: 'NOPE'}}",
              path);
     CN_CHECK(run(conn, copy_text) == CN_ERR_SEMANTIC);
-    snprintf(copy_text, sizeof copy_text,
-             "COPY Person FROM '%s' {key: 'id', header: true, properties: {missing: 'x'}}", path);
+    snprintf(copy_text, sizeof copy_text, "COPY Person FROM '%s' {key: 'id', header: true, properties: {missing: 'x'}}",
+             path);
     cn_status unknown = run(conn, copy_text);
     snprintf(copy_text, sizeof copy_text, "COPY Person FROM '%s' {key: 'id', header: true, types: {missing: 'DATE'}}",
              path);
@@ -1340,8 +1342,8 @@ CN_TEST(u_api_copy_types)
 
 static const char dup_csv[] = "id,name,age\n1,Ann,30\n2,Bob,40\n1,Ann2,31\n3,Cid,50\n1,Ann3,32\n";
 
-/* COPY with duplicates through the C API (u_api_copy_duplicates): first keeps the first row of a repeated key and last the
- * last one; the result row counts the dropped rows, and the kept properties read back by MATCH. */
+/* COPY with duplicates through the C API (u_api_copy_duplicates): first keeps the first row of a repeated key and last
+ * the last one; the result row counts the dropped rows, and the kept properties read back by MATCH. */
 CN_TEST(u_api_copy_duplicates)
 {
     cn_db database;
@@ -1356,8 +1358,8 @@ CN_TEST(u_api_copy_duplicates)
     snprintf(copy_text, sizeof copy_text,
              "COPY Person FROM '%s' {key: 'id', header: true} OPTIONS {duplicates: 'first'}", path);
     S(conn, copy_text, "5,3,0,0,0,2,0;");
-    snprintf(copy_text, sizeof copy_text,
-             "COPY Pal FROM '%s' {key: 'id', header: true} OPTIONS {duplicates: 'last'}", path);
+    snprintf(copy_text, sizeof copy_text, "COPY Pal FROM '%s' {key: 'id', header: true} OPTIONS {duplicates: 'last'}",
+             path);
     S(conn, copy_text, "5,3,0,0,0,2,0;");
     S(conn, "MATCH (p:Person {id: 1}) RETURN p.name, p.age", "Ann,30;");
     S(conn, "MATCH (p:Pal {id: 1}) RETURN p.name, p.age", "Ann3,32;");
@@ -1369,7 +1371,7 @@ CN_TEST(u_api_copy_duplicates)
     copy_files_remove();
 }
 
-static const char kinds_csv[] ="id,name,kind\n1,Ann,A\n2,Bob,B\n3,Cid,A\n4,Dan,B\n5,Eve,A\n";
+static const char kinds_csv[] = "id,name,kind\n1,Ann,A\n2,Bob,B\n3,Cid,A\n4,Dan,B\n5,Eve,A\n";
 static const char typed_csv[] = "src,dst,t\n1,2,X\n2,3,Y\n1,3,X\n";
 
 /* The run of text fails as CN_ERR_SEMANTIC and its message names word. */
@@ -1408,20 +1410,18 @@ CN_TEST(u_api_copy_name_columns)
     S(conn, "MATCH ()-[r:Y]->() RETURN count(*)", "1;");
     S(conn, "MATCH (a)-[r:Y]->(b) RETURN a.id, b.id", "2,3;");
 
-    snprintf(copy_text, sizeof copy_text,
-             "COPY Person FROM '%s' {key: 'id', header: true, label_column: 'nope'}", kinds);
+    snprintf(copy_text, sizeof copy_text, "COPY Person FROM '%s' {key: 'id', header: true, label_column: 'nope'}",
+             kinds);
     CN_CHECK(semantic_names(conn, copy_text, "'nope'"));
-    snprintf(copy_text, sizeof copy_text,
-             "COPY Person FROM '%s' {key: 'id', header: true, label_column: 'id'}", kinds);
+    snprintf(copy_text, sizeof copy_text, "COPY Person FROM '%s' {key: 'id', header: true, label_column: 'id'}", kinds);
     CN_CHECK(semantic_names(conn, copy_text, "'id'"));
     snprintf(copy_text, sizeof copy_text,
              "COPY Person FROM '%s' {key: 'id', header: true, label_column: 'kind', properties: {kind: 'k'}}", kinds);
     CN_CHECK(semantic_names(conn, copy_text, "'kind'"));
-    snprintf(copy_text, sizeof copy_text,
-             "COPY Person FROM '%s' {key: 'id', header: true, label_column: 5}", kinds);
+    snprintf(copy_text, sizeof copy_text, "COPY Person FROM '%s' {key: 'id', header: true, label_column: 5}", kinds);
     CN_CHECK(semantic_names(conn, copy_text, "label_column"));
-    snprintf(copy_text, sizeof copy_text,
-             "COPY Person FROM '%s' {key: 'id', header: true, type_column: 'kind'}", kinds);
+    snprintf(copy_text, sizeof copy_text, "COPY Person FROM '%s' {key: 'id', header: true, type_column: 'kind'}",
+             kinds);
     CN_CHECK(semantic_names(conn, copy_text, "type_column"));
     snprintf(copy_text, sizeof copy_text,
              "COPY X FROM '%s' {from: 'src', to: 'dst', from_label: 'Person', to_label: 'Person', header: true, "
@@ -1429,7 +1429,8 @@ CN_TEST(u_api_copy_name_columns)
              typed);
     CN_CHECK(semantic_names(conn, copy_text, "type_column"));
     snprintf(copy_text, sizeof copy_text,
-             "COPY _ FROM '%s' {from: 'src', to: 'dst', from_label: 'Person', to_label: 'Person', header: true}", typed);
+             "COPY _ FROM '%s' {from: 'src', to: 'dst', from_label: 'Person', to_label: 'Person', header: true}",
+             typed);
     CN_CHECK(semantic_names(conn, copy_text, "type_column"));
     snprintf(copy_text, sizeof copy_text,
              "COPY _ FROM '%s' {from: 'src', to: 'dst', from_label: 'Person', to_label: 'Person', header: true, "
@@ -1444,4 +1445,54 @@ CN_TEST(u_api_copy_name_columns)
     DeleteFileA(kinds);
     DeleteFileA(typed);
     copy_files_remove();
+}
+
+static cn_status open_1gib(const char *path, cn_db *out)
+{
+    cn_open_options options = {.struct_size = sizeof options, .memory_limit = 1ull << 30, .threads = 2};
+    return cn_open(path, strlen(path), &options, out, &last_error);
+}
+
+/* Two databases open in one process at once, each with its own statements, reopened in either order, and a third
+ * opened while the second stays open. */
+CN_TEST(u_api_engine_two_databases)
+{
+    char path_a[MAX_PATH], path_b[MAX_PATH], path_c[MAX_PATH];
+    cn_db a, b, c;
+    cn_conn conn_a, conn_b, conn_c;
+    snprintf(path_a, sizeof path_a, "%s", scratch_path("two_a"));
+    snprintf(path_b, sizeof path_b, "%s", scratch_path("two_b"));
+    snprintf(path_c, sizeof path_c, "%s", scratch_path("two_c"));
+    CN_CHECK(open_1gib(path_a, &a) == CN_OK);
+    CN_CHECK(open_1gib(path_b, &b) == CN_OK);
+    CN_CHECK(cn_connect(a, &conn_a, nullptr) == CN_OK && cn_connect(b, &conn_b, nullptr) == CN_OK);
+    S(conn_a, "CREATE (:A {v: 1})", "");
+    S(conn_b, "CREATE (:B {v: 1}), (:B {v: 2})", "");
+    S(conn_a, "MATCH (n) RETURN count(*)", "1;");
+    S(conn_b, "MATCH (n) RETURN count(*)", "2;");
+    CN_CHECK(cn_disconnect(conn_a) == CN_OK && cn_disconnect(conn_b) == CN_OK);
+    CN_CHECK(cn_close(a) == CN_OK && cn_close(b) == CN_OK);
+
+    CN_CHECK(open_1gib(path_a, &a) == CN_OK);
+    CN_CHECK(open_1gib(path_b, &b) == CN_OK);
+    CN_CHECK(cn_connect(a, &conn_a, nullptr) == CN_OK && cn_connect(b, &conn_b, nullptr) == CN_OK);
+    S(conn_a, "MATCH (n) RETURN count(*)", "1;");
+    S(conn_b, "MATCH (n) RETURN count(*)", "2;");
+    CN_CHECK(cn_disconnect(conn_b) == CN_OK && cn_close(b) == CN_OK);
+    CN_CHECK(cn_disconnect(conn_a) == CN_OK && cn_close(a) == CN_OK);
+
+    CN_CHECK(open_1gib(path_a, &a) == CN_OK);
+    CN_CHECK(open_1gib(path_b, &b) == CN_OK);
+    CN_CHECK(cn_connect(a, &conn_a, nullptr) == CN_OK && cn_connect(b, &conn_b, nullptr) == CN_OK);
+    CN_CHECK(cn_disconnect(conn_a) == CN_OK && cn_close(a) == CN_OK);
+    CN_CHECK(open_1gib(path_c, &c) == CN_OK);
+    CN_CHECK(cn_connect(c, &conn_c, nullptr) == CN_OK);
+    S(conn_c, "CREATE (:C {v: 3})", "");
+    S(conn_c, "MATCH (n) RETURN count(*)", "1;");
+    S(conn_b, "MATCH (n) RETURN count(*)", "2;");
+    CN_CHECK(cn_disconnect(conn_c) == CN_OK && cn_close(c) == CN_OK);
+    CN_CHECK(cn_disconnect(conn_b) == CN_OK && cn_close(b) == CN_OK);
+    CN_CHECK(DeleteFileA(path_a));
+    CN_CHECK(DeleteFileA(path_b));
+    CN_CHECK(DeleteFileA(path_c));
 }

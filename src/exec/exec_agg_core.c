@@ -814,6 +814,16 @@ static cn_status gremlin_count_step(struct exec_ctx *, uint8_t *state, const val
     return CN_OK;
 }
 
+/* The sum of the row counts an operator below gives in place of its rows: what a count over those rows would be. */
+static cn_status row_sum_step(struct exec_ctx *, uint8_t *state, const val_ref *args, uint32_t n)
+{
+    uint64_t count = 0;
+    memcpy(&count, state, sizeof count);
+    if (n == 1 && args[0].tag == FMT_TAG_INTEGER) count += (uint64_t)args[0].u.i;
+    memcpy(state, &count, sizeof count);
+    return CN_OK;
+}
+
 static cn_status fold_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *args, uint32_t)
 {
     struct fn_out *list = (struct fn_out *)(void *)state;
@@ -823,6 +833,8 @@ static cn_status fold_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *
 
 static const struct exec_agg_vtab gremlin_count_vt = {
     sizeof(uint64_t), count_init, gremlin_count_step, count_merge, count_finalize, zero_int, nullptr, nullptr, nullptr};
+static const struct exec_agg_vtab row_sum_vt = {sizeof(uint64_t), count_init, row_sum_step, count_merge, count_finalize,
+                                                zero_int,         nullptr,    nullptr,      nullptr};
 static const struct exec_agg_vtab fold_vt = {
     sizeof(struct fn_out), collect_init, fold_step, nullptr, collect_finalize, empty_list,
     collect_close,         nullptr,      nullptr};
@@ -1037,7 +1049,20 @@ static const struct func_entry rows[] = {
     LAGG(GR, "fold", fold_vt, 1, 1, FUNC_AGGREGATE_COLLECTING, T_ANY, 1u << FMT_TAG_LIST),
     LAGG(GR, "tail", tail_vt, 2, 2, FUNC_AGGREGATE_COLLECTING, T_ANY, 1u << FMT_TAG_LIST),
     LAGG(GR, "group", group_vt, 2, 2, FUNC_AGGREGATE_COLLECTING, T_ANY, 1u << FMT_TAG_MAP),
+    /* No language names it: the optimizer puts it over an operator that gives row counts. */
+    LAGG(0, "row count sum", row_sum_vt, 1, 1, FUNC_AGGREGATE, 1u << FMT_TAG_INTEGER, 1u << FMT_TAG_INTEGER),
 };
+
+uint8_t exec_agg_counts(const struct func_entry *entry)
+{
+    if (entry->impl == &gremlin_count_vt) return EXEC_COUNTS_ROWS;
+    return entry->impl == &count_vt ? EXEC_COUNTS_VALUES : 0;
+}
+
+const struct func_entry *exec_agg_row_sum(void)
+{
+    return &rows[sizeof rows / sizeof rows[0] - 1];
+}
 
 const struct func_entry *exec_agg_core_rows(uint32_t *n)
 {

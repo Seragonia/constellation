@@ -140,6 +140,52 @@ CN_TEST(u_exec_lobs_table)
     CN_CHECK(ok);
 }
 
+/* A value the statement keeps (foreign) survives its references and the table's close; a counted one drops at its
+ * unref. */
+static void lobs_foreign_body(void *, uint32_t, int *failed)
+{
+    static uint8_t text[FMT_INLINE_VALUE_MAX];
+    memset(text, 'r', sizeof text);
+    const val_ref big = {.tag = FMT_TAG_STRING, .u.s = {text, sizeof text}};
+    val_ref counted;
+    lob_loc kept;
+    struct lob_writer writer;
+    struct lob_target target;
+    uint8_t got[4];
+    uint32_t n = 0;
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    target = (struct lob_target){.ctx = &fixture.ctx.run};
+    CN_CHECK(lob_write_begin(&writer, &target, FMT_TAG_BYTES) == CN_OK);
+    CN_CHECK(lob_write(&writer, (cn_slice){text, sizeof text}) == CN_OK);
+    CN_CHECK(lob_write_end(&writer, &kept) == CN_OK);
+    CN_CHECK(exec_lob_foreign(fixture.ctx.lobs, &kept) == CN_OK && exec_lob_foreign(fixture.ctx.lobs, &kept) == CN_OK);
+    CN_CHECK(exec_lob_spill(&fixture.ctx, &big, &counted) == CN_OK);
+    const lob_loc *loc_c = (const lob_loc *)(const void *)counted.u.raw;
+    CN_CHECK(exec_lob_foreign(fixture.ctx.lobs, loc_c) == CN_ERR_INTERNAL);
+    CN_CHECK(exec_lob_ref(fixture.ctx.lobs, &kept) == CN_OK);
+    exec_lob_unref(fixture.ctx.lobs, &kept);
+    exec_lob_unref(fixture.ctx.lobs, &kept);
+    CN_CHECK(exec_lobs_live(fixture.ctx.lobs) == 1);
+    exec_lob_unref(fixture.ctx.lobs, loc_c);
+    CN_CHECK(exec_lobs_live(fixture.ctx.lobs) == 0);
+    CN_CHECK(lob_read(fixture.ctx.run.pool, nullptr, &kept, 0, got, sizeof got, &n) == CN_OK && n == sizeof got);
+    CN_CHECK(got[0] == 'r' && got[3] == 'r');
+    exec_lobs_close(fixture.ctx.lobs);
+    fixture.ctx.lobs = nullptr;
+    CN_CHECK(lob_read(fixture.ctx.run.pool, nullptr, &kept, 0, got, sizeof got, &n) == CN_OK && n == sizeof got);
+    CN_CHECK(got[0] == 'r' && got[3] == 'r');
+    lob_drop_temp(&fixture.ctx.run, &kept);
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_exec_lobs_foreign)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, lobs_foreign_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
 /* A rewindable spool keeps the references of its rows, read any number of times, and gives them back when it is
  * closed: a statement that drops spool after spool holds no more large values than one spool's. */
 static void spool_lobs_body(void *, uint32_t, int *failed)

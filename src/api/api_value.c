@@ -30,7 +30,7 @@ static void seconds_split(int64_t seconds, uint32_t nanos, int64_t *days, int64_
 void api_value_from_val(const val_ref *value, cn_value *out)
 {
     const uint8_t *raw = value->u.raw;
-    base_cursor body = {value->u.s.ptr, value->u.s.ptr + value->u.s.len};
+    base_cursor body = {value->u.s.ptr, value->u.s.ptr == nullptr ? nullptr : value->u.s.ptr + value->u.s.len};
     *out = (cn_value){.type = CN_TYPE_NULL};
     switch (value->tag) {
     case FMT_TAG_NULL: break;
@@ -128,9 +128,15 @@ void api_value_from_val(const val_ref *value, cn_value *out)
                     : value->tag == FMT_TAG_RDF_LITERAL ? CN_TYPE_RDF_TERM
                                                         : CN_TYPE_ANY;
         if (value->tag == FMT_TAG_LOB_REF) {
-            // A large string or bytes value keeps its type; its content is read through a lob handle.
+            // A large value keeps its type: a string or bytes is read through a lob, a container through a reader.
             const uint8_t inner = ((const lob_loc *)(const void *)value->u.raw)->lob.inner_tag;
-            out->type = inner == FMT_TAG_BYTES ? CN_TYPE_BYTES : inner == FMT_TAG_STRING ? CN_TYPE_STRING : CN_TYPE_ANY;
+            out->type = inner == FMT_TAG_BYTES    ? CN_TYPE_BYTES
+                        : inner == FMT_TAG_STRING ? CN_TYPE_STRING
+                        : inner == FMT_TAG_LIST   ? CN_TYPE_LIST
+                        : inner == FMT_TAG_SET    ? CN_TYPE_SET
+                        : inner == FMT_TAG_MAP    ? CN_TYPE_MAP
+                        : inner == FMT_TAG_PATH   ? CN_TYPE_PATH
+                                                  : CN_TYPE_ANY;
             out->flags = CN_VALUE_LARGE;
         }
     }
@@ -414,24 +420,184 @@ static cn_status reader_push(struct api_reader *reader, const val_ref *value, cn
     if (!base_rd_leb128(&body, &count) || (!path && !base_rd_leb128(&body, &bytes)) || count > FMT_INLINE_VALUE_MAX ||
         reader->depth == API_READER_DEPTH)
         return CN_ERR_INTERNAL;
-    reader->frames[reader->depth++] =
-        (struct api_reader_frame){.end = (uint16_t)(body.end - reader->top.u.s.ptr),
-                                  .left = (uint16_t)(path ? 2 * count + 1 : map ? 2 * count : count),
-                                  .tag = value->tag};
+    reader->frames[reader->depth++] = (struct api_reader_frame){.end = (uint16_t)(body.end - reader->base),
+                                                                .left = (uint16_t)(path  ? 2 * count + 1
+                                                                                   : map ? 2 * count
+                                                                                         : count),
+                                                                .tag = value->tag};
     reader->cur.p = body.p;
     *event = path ? CN_VE_PATH_BEGIN : map ? CN_VE_MAP_BEGIN : CN_VE_LIST_BEGIN;
     return CN_OK;
 }
 
+static bool tag_has_bytes(uint8_t tag)
+{
+    return tag == FMT_TAG_STRING || tag == FMT_TAG_BYTES || tag == FMT_TAG_IRI || tag == FMT_TAG_DECIMAL ||
+           tag == FMT_TAG_VECTOR || tag == FMT_TAG_RDF_LITERAL || tag_is_container(tag);
+}
+
+static bool top_is_long(const struct api_reader *reader)
+{
+    if (reader->top.tag != FMT_TAG_LOB_REF) return false;
+    const uint8_t inner = ((const lob_loc *)(const void *)reader->top.u.raw)->lob.inner_tag;
+    return inner == FMT_TAG_LIST || inner == FMT_TAG_SET || inner == FMT_TAG_MAP;
+}
+
+/* A long level's items are saved as 512-byte pieces: the 6,144 bytes of its val_items, then its meta. */
+enum : uint32_t { READER_PIECE = 512, READER_PIECES = 12 };
+static_assert(sizeof(struct val_items) == READER_PIECE * READER_PIECES);
+static_assert(sizeof(struct api_long_level) <= READER_PIECE);
+
+struct val_items *api_reader_items(struct api_reader *reader, uint64_t level)
+{
+    return &reader->items[level % 2];
+}
+
+static cn_status reader_stack_open(struct api_reader *reader)
+{
+    if (reader->stack_open) return CN_OK;
+    CN_TRY(pc_stack_open(&reader->saved, &reader->ctx, READER_PIECE));
+    reader->stack_open = true;
+    return CN_OK;
+}
+
+static cn_status level_push(struct api_reader *reader, uint64_t level)
+{
+    const struct val_items *items = api_reader_items(reader, level);
+    uint8_t piece[READER_PIECE] = {0};
+    CN_TRY(reader_stack_open(reader));
+    for (uint32_t i = 0; i < READER_PIECES; i++) CN_TRY(pc_stack_push(&reader->saved, items->state + i * READER_PIECE));
+    memcpy(piece, &reader->meta[level % 2], sizeof reader->meta[0]);
+    return pc_stack_push(&reader->saved, piece);
+}
+
+static cn_status level_pop(struct api_reader *reader, uint64_t level)
+{
+    uint8_t piece[READER_PIECE];
+    CN_TRY(pc_stack_pop(&reader->saved, piece));
+    memcpy(&reader->meta[level % 2], piece, sizeof reader->meta[0]);
+    for (uint32_t i = READER_PIECES; i-- > 0;)
+        CN_TRY(pc_stack_pop(&reader->saved, api_reader_items(reader, level)->state + i * READER_PIECE));
+    return CN_OK;
+}
+
+/* Opens the top, a long list, set or map: its first level. */
+static cn_status long_open(struct api_reader *reader, cn_value_event *event, cn_value *scalar)
+{
+    const uint8_t tag = ((const lob_loc *)(const void *)reader->top.u.raw)->lob.inner_tag;
+    CN_TRY(val_items_open(api_reader_items(reader, 0), &reader->top, reader->ctx.pool));
+    reader->meta[0] = (struct api_long_level){.tag = tag};
+    reader->long_depth = 1;
+    reader->state = READER_LONG;
+    *event = tag == FMT_TAG_MAP ? CN_VE_MAP_BEGIN : CN_VE_LIST_BEGIN;
+    api_value_from_val(&reader->top, scalar);
+    return CN_OK;
+}
+
+/* The next event of the innermost long level: its end, a map key, or an item, which a long child opens as a level and
+ * a short container is walked by the frames. */
+static cn_status long_step(struct api_reader *reader, cn_value_event *event, cn_value *scalar)
+{
+    const uint64_t d = reader->long_depth - 1;
+    struct val_items *cur = api_reader_items(reader, d);
+    struct api_long_level *m = &reader->meta[d % 2];
+    const bool map = m->tag == FMT_TAG_MAP;
+    if (!m->done && !(map && m->phase == 1)) {
+        cn_status status = val_items_next(cur, &reader->key, &reader->item);
+        if (status == CN_EOF) {
+            m->done = 1;
+        } else if (status != CN_OK) {
+            return status;
+        }
+    }
+    if (m->done) {
+        *event = map ? CN_VE_MAP_END : CN_VE_LIST_END;
+        if (--reader->long_depth == 0) {
+            reader->state = READER_TOP_DONE;
+            return CN_OK;
+        }
+        return reader->long_depth >= 2 ? level_pop(reader, reader->long_depth - 2) : CN_OK;
+    }
+    if (map && m->phase == 0) {
+        m->phase = 1;
+        reader->item_part = 1;
+        *event = CN_VE_MAP_KEY;
+        scalar->type = CN_TYPE_STRING;
+        scalar->u.bytes.ptr = reader->key.u.s.ptr;
+        scalar->u.bytes.len = reader->key.u.s.len;
+        if (reader->key.u.s.ptr == nullptr) scalar->flags = CN_VALUE_LARGE;
+        return CN_OK;
+    }
+    if (map) m->phase = 0;
+    const val_ref *v = &reader->item;
+    if ((v->tag == FMT_TAG_LIST || v->tag == FMT_TAG_SET || v->tag == FMT_TAG_MAP) && v->u.s.ptr == nullptr) {
+        const uint64_t n = reader->long_depth;
+        if (n >= 2) CN_TRY(level_push(reader, n - 2));
+        CN_TRY(val_items_open_item(api_reader_items(reader, n), cur));
+        reader->meta[n % 2] = (struct api_long_level){.tag = v->tag};
+        reader->long_depth++;
+        api_value_from_val(v, scalar);
+        scalar->flags = CN_VALUE_LARGE;
+        *event = v->tag == FMT_TAG_MAP ? CN_VE_MAP_BEGIN : CN_VE_LIST_BEGIN;
+        return CN_OK;
+    }
+    if (tag_is_container(v->tag) && v->u.s.ptr != nullptr) {
+        api_value_from_val(v, scalar);
+        reader->base = v->u.s.ptr;
+        reader->state = READER_RUN;
+        return reader_push(reader, v, event);
+    }
+    if (v->tag == FMT_TAG_STRING || v->tag == FMT_TAG_BYTES) reader->item_part = 2;
+    api_value_from_val(v, scalar);
+    *event = tag_has_bytes(v->tag) && v->u.s.ptr == nullptr ? CN_VE_LARGE_SCALAR : CN_VE_SCALAR;
+    if (*event == CN_VE_LARGE_SCALAR) scalar->flags = CN_VALUE_LARGE;
+    return CN_OK;
+}
+
+struct reader_job {
+    struct api_reader *reader;
+    cn_value_event *event;
+    cn_value *scalar;
+};
+
+static enum sch_turn_result reader_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
+{
+    (void)wait;
+    struct reader_job *job = state;
+    struct api_reader *reader = job->reader;
+    *status = reader->state == READER_START ? long_open(reader, job->event, job->scalar)
+                                            : long_step(reader, job->event, job->scalar);
+    return SCH_DONE;
+}
+
+/* The long part of the walk: its pages are read and its stack moved by a worker. */
+static cn_status reader_long(struct api_reader *reader, cn_value_event *event, cn_value *scalar)
+{
+    struct reader_job job = {.reader = reader, .event = event, .scalar = scalar};
+    return api_task_run(reader->batch->run->runtime->sch, reader_turn, &job);
+}
+
+static enum sch_turn_result reader_close_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
+{
+    (void)wait;
+    pc_stack_close(&((struct api_reader *)state)->saved);
+    *status = CN_OK;
+    return SCH_DONE;
+}
+
 static cn_status reader_next(struct api_reader *reader, cn_value_event *event, cn_value *scalar)
 {
     *scalar = (cn_value){0};
+    reader->item_part = 0;
     if (reader->state == READER_ENDED) return CN_EOF;
     if (reader->state == READER_TOP_DONE) {
         reader->state = READER_ENDED;
         *event = CN_VE_END;
         return CN_OK;
     }
+    if (reader->long_depth != 0 && reader->lob_open) return CN_ERR_MISUSE;
+    if (reader->state == READER_LONG || (reader->state == READER_START && top_is_long(reader)))
+        return reader_long(reader, event, scalar);
     if (reader->state == READER_START) {
         if (tag_is_container(reader->top.tag)) {
             reader->state = READER_RUN;
@@ -443,11 +609,13 @@ static cn_status reader_next(struct api_reader *reader, cn_value_event *event, c
         return CN_OK;
     }
     struct api_reader_frame *frame = &reader->frames[reader->depth - 1];
-    const uint8_t *base = reader->top.u.s.ptr;
+    const uint8_t *base = reader->base;
     if (frame->left == 0) {
-        *event = frame->tag == FMT_TAG_PATH ? CN_VE_PATH_END : frame->tag == FMT_TAG_MAP ? CN_VE_MAP_END : CN_VE_LIST_END;
+        *event = frame->tag == FMT_TAG_PATH  ? CN_VE_PATH_END
+                 : frame->tag == FMT_TAG_MAP ? CN_VE_MAP_END
+                                             : CN_VE_LIST_END;
         reader->cur.p = base + frame->end;
-        if (--reader->depth == 0) reader->state = READER_TOP_DONE;
+        if (--reader->depth == 0) reader->state = reader->long_depth != 0 ? READER_LONG : READER_TOP_DONE;
         return CN_OK;
     }
     base_cursor cur = {reader->cur.p, base + frame->end};
@@ -517,7 +685,17 @@ cn_status cn_value_reader_open(cn_batch handle, uint32_t col, uint32_t row, cn_v
             reader->batch = batch;
             reader->top = cell;
             reader->cur = (base_cursor){cell.u.s.ptr, cell.u.s.ptr};
+            reader->base = cell.u.s.ptr;
             reader->depth = 0;
+            reader->long_depth = 0;
+            reader->item_part = 0;
+            reader->stack_open = false;
+            reader->ctx = (struct run_ctx){.runtime = runtime->mem,
+                                           .account = batch->run->account,
+                                           .temp = batch->run->engine->temp,
+                                           .pool = batch->run->engine->pool,
+                                           .cancel = &batch->run->cancelled,
+                                           .error = &reader->error};
             reader->state = READER_START;
             status = api_handle_new(runtime, CN_KIND_VALUE_READER, reader, api_slot_of(handle.v), &out->v);
             if (status != CN_OK) {
@@ -530,9 +708,13 @@ cn_status cn_value_reader_open(cn_batch handle, uint32_t col, uint32_t row, cn_v
     return api_error_out(err, &error);
 }
 
-void api_reader_destroy(struct api_runtime *, void *object)
+void api_reader_destroy(struct api_runtime *runtime, void *object)
 {
     struct api_reader *reader = object;
+    if (reader->stack_open) {
+        (void)api_task_run(runtime->sch, reader_close_turn, reader);
+        reader->stack_open = false;
+    }
     batch_lock(reader->batch);
     reader->batch->reader_open = false;
     batch_unlock(reader->batch);
@@ -565,7 +747,8 @@ cn_status cn_value_reader_next(cn_value_reader handle, cn_value_event *event, cn
         api_leave();
     }
     if (status != CN_OK)
-        base_error_set(&error, status, 0, status == CN_EOF ? nullptr : "the value reader is closed or its value is damaged");
+        base_error_set(&error, status, 0,
+                       status == CN_EOF ? nullptr : "the value reader is closed or its value is damaged");
     return api_error_out(err, &error);
 }
 
@@ -578,7 +761,9 @@ cn_status cn_value_reader_skip(cn_value_reader handle)
     if (status == CN_OK) {
         struct api_reader *reader = object;
         // Leaves the container just begun: its end event comes next.
-        if (reader->state == READER_RUN && reader->depth > 0)
+        if (reader->state == READER_LONG)
+            reader->meta[(reader->long_depth - 1) % 2].done = 1;
+        else if (reader->state == READER_RUN && reader->depth > 0)
             reader->frames[reader->depth - 1].left = 0;
         else
             status = CN_ERR_MISUSE;

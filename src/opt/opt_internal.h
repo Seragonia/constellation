@@ -204,6 +204,7 @@ struct opt_state {
     plan_ref seg;    /* the ordering in progress */
     plan_ref commit; /* column remap writes not applied yet (opt_cols.c) */
     uint64_t n_commit, committed;
+    uint64_t counted; /* next entry of the pass after the finishing one */
     struct store_cat_cursor cat;
     plan_ref result;
     const struct exec_funcs *funcs;
@@ -265,6 +266,7 @@ enum : uint32_t { OPT_HASH_KEYS_MAX = 16, OPT_HASH_ARGS_MAX = 8 };
 cn_status opt_far_label(struct opt_state *state, plan_ref ref, const struct plan_node *node);
 cn_status opt_adjacency(struct opt_state *state, plan_ref ref);
 cn_status opt_join_filter(struct opt_state *state, uint64_t parent, plan_ref join_ref);
+cn_status opt_count_rows(struct opt_state *state, plan_ref ref);
 enum : uint8_t { OPT_RULE_PUSHDOWN, OPT_RULE_LIMIT, OPT_RULE_SEEK, OPT_RULE_OPTIONAL, OPT_RULES };
 cn_status opt_rewrite_one(struct opt_state *state, uint8_t rule, uint64_t index);
 

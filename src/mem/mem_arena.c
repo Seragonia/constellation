@@ -326,6 +326,9 @@ cn_status mem_runtime_init(uint64_t limit, uint32_t n_workers, uint32_t scope, c
     runtime->scope = scope;
     runtime->commit = os_mem_commit;
     runtime->statements_max = statements_max;
+    if (terms->db_fixed_bytes != nullptr)
+        runtime->db_fixed_slabs =
+            (uint32_t)mem_slabs_for(terms->db_fixed_bytes(slab_count, n_workers, statements_max, terms->ctx));
     runtime->cache_floor = mem_cache_floor(n_workers);
     runtime->plancache_max = slab_count / 64;
     for (uint32_t i = 0; i < header_slabs; i++) runtime->slab_state[i] = MEM_SLAB_OWNED;

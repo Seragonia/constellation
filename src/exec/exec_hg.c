@@ -842,6 +842,27 @@ cn_status exec_hg_match(struct exec_hg *hg, uint64_t hash, uint64_t *at, struct 
     return CN_OK;
 }
 
+uint64_t exec_hg_slots(const struct exec_hg *hg)
+{
+    CN_ASSERT(hg->spec.multi && hg->built);
+    return hg_slots(hg);
+}
+
+uint64_t exec_hg_run(const struct exec_hg *hg, uint64_t slot)
+{
+    const uint64_t n = hg_slots(hg);
+    const uint64_t placed = hg_placed(hg, hg_rec_at(hg, (uint32_t)*hg_slot(&hg->segs, slot))->hash);
+    uint64_t end = slot + 1;
+    while (end < n && *hg_slot(&hg->segs, end) != 0 && hg_cmp_hash(hg, *hg_slot(&hg->segs, end), placed) == 0) end++;
+    return end - slot;
+}
+
+struct exec_hg_rec *exec_hg_slot(struct exec_hg *hg, uint64_t slot)
+{
+    const uint64_t held = *hg_slot(&hg->segs, slot);
+    return held == 0 ? nullptr : hg_rec_at(hg, (uint32_t)held);
+}
+
 cn_status exec_hg_defer(struct exec_hg *hg, uint64_t hash, const uint8_t *body, uint32_t body_len)
 {
     static const uint8_t zeros[16] = {0};

@@ -52,6 +52,7 @@ struct scan_state {
     uint8_t kind, element, n_props, has_pred, has_child, iter_open, range_ready, emitted_once;
     uint8_t bound, graph_mode, merge, none; /* quads: s, p, o bits; none when a constant term is absent */
     uint8_t each;                           /* PLAN_NODE_SEEK_EACH: range is the position in the key's list */
+    uint8_t count;                          /* plan_scan.count */
     uint16_t n_props_read;                  /* plan_scan.props: a slab each, listed in prop_slab */
     mem_slab prop_slab;
 };
@@ -280,8 +281,7 @@ static cn_status bound_add(struct exec_ctx *ctx, struct scan_state *state, plan_
     CN_TRY(status);
     if (!keyed) return CN_OK;
     struct scan_prop *prop = prop_of(state, bound.prop);
-    if (bound.op != PLAN_CMP_LT && bound.op != PLAN_CMP_LE &&
-        (!prop->has_low || memcmp(sink.head, prop->low, 8) > 0)) {
+    if (bound.op != PLAN_CMP_LT && bound.op != PLAN_CMP_LE && (!prop->has_low || memcmp(sink.head, prop->low, 8) > 0)) {
         memcpy(prop->low, sink.head, 8);
         prop->has_low = 1;
     }
@@ -290,9 +290,8 @@ static cn_status bound_add(struct exec_ctx *ctx, struct scan_state *state, plan_
         memcpy(prop->high, sink.head, 8);
         prop->has_high = 1;
     }
-    prop->pred = (struct bt_pred){.column = 2,
-                                  .low = {prop->low, prop->has_low ? 8u : 0u},
-                                  .high = {prop->high, prop->has_high ? 8u : 0u}};
+    prop->pred = (struct bt_pred){
+        .column = 2, .low = {prop->low, prop->has_low ? 8u : 0u}, .high = {prop->high, prop->has_high ? 8u : 0u}};
     return CN_OK;
 }
 
@@ -341,6 +340,14 @@ static cn_status scan_open(exec_op *oper, struct exec_ctx *ctx)
     if (params.props != 0 && params.element != PLAN_ELEMENT_NODE) return CN_ERR_INTERNAL;
     if (params.props != 0) CN_TRY(props_open(oper, ctx, state, params.props, params.prop_bounds));
     if (params.element == PLAN_ELEMENT_QUAD) return quad_open(ctx, state, &params);
+    if (params.count != 0) {
+        if (params.element != PLAN_ELEMENT_NODE || state->has_child || state->has_pred || params.props != 0)
+            return CN_ERR_INTERNAL;
+        CN_TRY(node_labels_open(ctx, state, params.labels));
+        if (state->n_prog != 0) return CN_ERR_INTERNAL;
+        state->count = 1;
+        return CN_OK;
+    }
     if (params.element == PLAN_ELEMENT_NODE) return node_labels_open(ctx, state, params.labels);
     if (params.element == PLAN_ELEMENT_RELATIONSHIP) return rel_types_open(ctx, state, params.labels);
     return CN_ERR_INTERNAL;
@@ -503,8 +510,8 @@ static cn_status probe_values(struct exec_ctx *ctx, struct scan_state *state, co
 
 /* SEEK_EACH: from position state->range on, the first non-null item of the row's list that no later position repeats,
  * copied into the probe, so each distinct item is sought once; have false past the end. */
-static cn_status each_item(struct exec_ctx *ctx, struct scan_state *state, const struct exec_batch *batch,
-                           uint32_t row, bool *have)
+static cn_status each_item(struct exec_ctx *ctx, struct scan_state *state, const struct exec_batch *batch, uint32_t row,
+                           bool *have)
 {
     struct scan_area *area = area_of(state);
     val_ref list, key, item;
@@ -1034,10 +1041,32 @@ static cn_status scan_push(exec_op *oper, struct exec_batch *batch)
     return CN_OK;
 }
 
+/* Count mode: the number of the Scan's nodes at the statement's view, from the statistic the store keeps per label
+ * and per graph, as one row. A label the dictionary lacks has no node. */
+static cn_status count_row(exec_op *oper, struct scan_state *state)
+{
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    struct exec_batch *out = exec_out(oper);
+    const uint64_t subject[3] = {state->kind == SRC_LABEL ? state->label : 0, 0, 0};
+    int64_t nodes = 0;
+    if (state->kind == SRC_LABEL && state->label == PLAN_ID_ANY) return CN_OK;
+    CN_TRY(store_stat_read(ctx->txn, state->graph, STAT_NODES, subject, &nodes));
+    if (nodes <= 0) return CN_OK;
+    const val_ref total = {.tag = FMT_TAG_INTEGER, .u.i = nodes};
+    CN_TRY(exec_row_begin_or_emit(oper, out));
+    cn_status status = exec_batch_cell_set(ctx, out, state->out_col, &total);
+    if (status != CN_OK) return exec_row_fail(oper, out, status);
+    return exec_row_end_or_emit(oper, out);
+}
+
 /* Without a child the ranges run once, from finish. */
 static cn_status scan_finish(exec_op *oper)
 {
     struct scan_state *state = scan_of(oper);
+    if (state->count && !state->emitted_once) {
+        CN_TRY(count_row(oper, state));
+        state->emitted_once = 1;
+    }
     if (!state->has_child && !state->emitted_once) {
         CN_TRY(scan_row(oper, state, nullptr, 0));
         state->emitted_once = 1;

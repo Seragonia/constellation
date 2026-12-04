@@ -1,5 +1,5 @@
-#include "api_internal.h"
 #include "api_cli.h"
+#include "api_internal.h"
 #include "store.h"
 
 /* One runtime per process. g_open_lock serializes opens and the runtime's end; g_live is the runtime calls may use;
@@ -191,14 +191,20 @@ static cn_status api_options_resolve(const cn_open_options *input, bool in_memor
 /* The pool object, its slot table, the frame-table directory and the last partial slab of its two tables. */
 enum : uint64_t { API_BUF_FIXED_BYTES = 5ull * MEM_SLAB_BYTES, API_DB_FIXED_BYTES = 2ull * MEM_SLAB_BYTES };
 
-/* The runtime's tables and those of one open database: the space map's state and one slab of recovery that no
+/* The tables one open database takes from MEM_ACC_FIXED: the space map's state and one slab of recovery that no
  * sizing call counts, then recovery, transactions and the store. */
-static uint64_t api_fixed_bytes(uint32_t arena_slabs, uint32_t n_workers, uint32_t statements_max, void *)
+static uint64_t api_db_fixed_bytes(uint32_t arena_slabs, uint32_t, uint32_t statements_max, void *)
 {
     uint64_t arena_bytes = (uint64_t)arena_slabs * MEM_SLAB_BYTES;
-    return api_table_bytes(arena_slabs, statements_max) + sch_fixed_bytes(n_workers, statements_max) +
-           API_BUF_FIXED_BYTES + API_DB_FIXED_BYTES + ckpt_fixed_bytes(arena_bytes) + txn_fixed_bytes(arena_bytes, statements_max) +
+    return API_DB_FIXED_BYTES + ckpt_fixed_bytes(arena_bytes) + txn_fixed_bytes(arena_bytes, statements_max) +
            store_fixed_bytes(API_CLAIM_SLOTS, api_cat_entries(arena_slabs));
+}
+
+/* The runtime's tables and the pool object, plus one open database's tables. */
+static uint64_t api_fixed_bytes(uint32_t arena_slabs, uint32_t n_workers, uint32_t statements_max, void *)
+{
+    return api_table_bytes(arena_slabs, statements_max) + sch_fixed_bytes(n_workers, statements_max) +
+           API_BUF_FIXED_BYTES + api_db_fixed_bytes(arena_slabs, n_workers, statements_max, nullptr);
 }
 
 cn_status api_task_run(struct sch *sch, sch_turn_fn *turn, void *state)
@@ -218,6 +224,7 @@ static cn_status api_runtime_start(const cn_open_options *options, struct base_e
     cn_status status = os_runtime_claim();
     if (status != CN_OK) return base_error_set(error, status, 0, "another copy of the engine runs in this process");
     const struct mem_terms terms = {.fixed_bytes = api_fixed_bytes,
+                                    .db_fixed_bytes = api_db_fixed_bytes,
                                     .cli_slabs = g_cli_mode ? API_CLI_SLABS : 0,
                                     .db_slabs = API_DB_ACCOUNT_SLABS,
                                     .commit_all = (options->flags & CN_OPEN_COMMIT_ARENA) != 0};
@@ -285,8 +292,8 @@ static cn_status api_open_locked(const char *path, uint64_t path_len, const cn_o
     if (status == CN_OK) {
         *database = (struct api_db){.busy_timeout_ms = options->busy_timeout_ms, .file_access = options->file_access};
         database->recovery.struct_size = sizeof database->recovery;
-        status = api_engine_open(runtime->mem, runtime->sch, runtime->pool, path, path_len, options,
-                                 &database->engine, &database->recovery, error);
+        status = api_engine_open(runtime->mem, runtime->sch, runtime->pool, path, path_len, options, &database->engine,
+                                 &database->recovery, error);
         if (status == CN_OK) {
             status = api_handle_new(runtime, CN_KIND_DB, database, UINT32_MAX, &out->v);
             if (status != CN_OK) {

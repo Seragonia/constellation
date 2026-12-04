@@ -626,6 +626,14 @@ uint32_t api_stmt_tickets(const struct api_stmt *stmt)
     return stmt->tickets != 0 ? stmt->tickets : SCH_TICKETS_DEFAULT;
 }
 
+/* The statement's temp large value that a parameter's encoding names: the run's table keeps it out of its counts. */
+cn_status api_lob_foreign(const struct api_stmt *stmt, struct exec_lobs *lobs, const struct fmt_lob *lob)
+{
+    for (const struct api_lob *node = stmt->lobs; node != nullptr; node = node->next)
+        if (node->loc.lob.root.page_id == lob->root.page_id) return exec_lob_foreign(lobs, &node->loc);
+    return CN_ERR_INTERNAL;
+}
+
 /* Test hook: the content of a bound string or bytes parameter from off, inline or temp large, and its length. */
 struct read_job {
     const struct api_stmt *stmt;

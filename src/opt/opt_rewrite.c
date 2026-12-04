@@ -898,6 +898,219 @@ cn_status opt_join_filter(struct opt_state *state, uint64_t parent, plan_ref joi
     return CN_OK;
 }
 
+/* Whether the item counts the rows of an Expand that binds the columns to and rel: a count of every row, or of one of
+ * those columns, which a mandatory Expand always fills. */
+static cn_status opt_item_counts(struct opt_state *state, const struct plan_agg_item *item, uint32_t to, uint32_t rel,
+                                 bool *counts)
+{
+    uint64_t n_args = 0;
+    const struct func_entry *entry = exec_func_get(state->funcs, item->func);
+    *counts = false;
+    if (entry == nullptr || item->distinct != 0 || item->order_by != 0 || item->filter != 0) return CN_OK;
+    const uint8_t kind = exec_agg_counts(entry);
+    CN_TRY(plan_list_count(state->arena, item->args, &n_args));
+    if (kind == 0 || n_args > 1) return CN_OK;
+    if (n_args == 1) {
+        plan_ref arg = 0;
+        struct plan_expr expr;
+        CN_TRY(plan_list_get(state->arena, item->args, 0, &arg));
+        CN_TRY(opt_read(state->arena, arg, &expr, sizeof expr));
+        if (expr.kind != PLAN_EXPR_COLUMN) return CN_OK;
+        if (kind == EXEC_COUNTS_VALUES && expr.arg != to && expr.arg != rel) return CN_OK;
+    }
+    *counts = true;
+    return CN_OK;
+}
+
+/* The other columns of a UniqueRels above an Expand, as the Expand's unique list: *fits when the UniqueRels lists the
+ * Expand's relationship and, besides it, at most PLAN_EXPAND_UNIQUE_MAX input columns that each hold one relationship
+ * or null. */
+static cn_status opt_unique_list(struct opt_state *state, const struct plan_node *unique,
+                                 const struct plan_node *expand, uint32_t rel_col, plan_ref *list, bool *fits)
+{
+    plan_ref input_ref = 0;
+    struct plan_node input;
+    struct plan_unique_rels params;
+    uint64_t width = 0, n_cols = 0, kept = 0;
+    bool has_rel = false;
+    *fits = false;
+    CN_TRY(opt_read(state->arena, unique->params, &params, sizeof params));
+    CN_TRY(opt_child_node(state, expand, 0, &input_ref, &input));
+    CN_TRY(plan_list_count(state->arena, input.columns, &width));
+    CN_TRY(plan_list_count(state->arena, params.columns, &n_cols));
+    for (uint64_t at = 0; at < n_cols; at++) {
+        uint64_t col = 0;
+        plan_ref column_ref = 0;
+        struct plan_column column;
+        CN_TRY(plan_list_get(state->arena, params.columns, at, &col));
+        if (col == rel_col) {
+            has_rel = true;
+            continue;
+        }
+        if (col >= width || ++kept > PLAN_EXPAND_UNIQUE_MAX) return CN_OK;
+        CN_TRY(plan_list_get(state->arena, input.columns, col, &column_ref));
+        CN_TRY(opt_read(state->arena, column_ref, &column, sizeof column));
+        if (column.kind != PLAN_COL_RELATIONSHIP || column.type.tags != 1u << FMT_TAG_RELATIONSHIP) return CN_OK;
+        CN_TRY(plan_list_append(state->arena, list, col));
+    }
+    *fits = has_rel;
+    return CN_OK;
+}
+
+/* The Aggregate's items as sums of column col, when each counts the rows of a source that binds the columns to and
+ * rel and never leaves them null; *fits false otherwise. */
+static cn_status opt_count_items(struct opt_state *state, plan_ref functions, uint32_t to, uint32_t rel, uint64_t col,
+                                 plan_ref *items, bool *fits)
+{
+    plan_ref arg = 0;
+    uint64_t n_items = 0;
+    const struct func_entry *sum = exec_agg_row_sum();
+    *fits = false;
+    CN_TRY(plan_list_count(state->arena, functions, &n_items));
+    CN_TRY(opt_expr_make(state->arena, PLAN_EXPR_COLUMN, 0, col, nullptr, 0, &arg));
+    for (uint64_t at = 0; at < n_items; at++) {
+        plan_ref item_ref = 0;
+        struct plan_agg_item item;
+        bool counts = false;
+        CN_TRY(plan_list_get(state->arena, functions, at, &item_ref));
+        CN_TRY(opt_read(state->arena, item_ref, &item, sizeof item));
+        CN_TRY(opt_item_counts(state, &item, to, rel, &counts));
+        if (!counts) return CN_OK;
+        item.func = exec_func_id(state->funcs, sum);
+        item.args = 0;
+        CN_TRY(plan_list_append(state->arena, &item.args, arg));
+        CN_TRY(opt_new(state->arena, &item, sizeof item, &item_ref));
+        CN_TRY(plan_list_append(state->arena, items, item_ref));
+    }
+    *fits = n_items != 0;
+    return CN_OK;
+}
+
+/* Puts a copy of source with params under the Aggregate at ref, whose items become items; the copy's columns are
+ * columns and then one integer column, the count. The copy is a node of its own and the Aggregate changes in one
+ * write, so a pass cut short leaves the plan as it was. */
+static cn_status opt_count_install(struct opt_state *state, plan_ref ref, struct plan_aggregate agg, plan_ref items,
+                                   const struct plan_node *source, plan_ref params, plan_ref columns)
+{
+    plan_ref made = 0, column_ref = 0, children = 0, agg_ref = 0;
+    struct plan_node *pinned = nullptr;
+    const struct plan_column column = {.type = {.tags = 1u << FMT_TAG_INTEGER}, .kind = PLAN_COL_VALUE};
+    CN_TRY(opt_new(state->arena, &column, sizeof column, &column_ref));
+    CN_TRY(plan_list_append(state->arena, &columns, column_ref));
+    agg.functions = items;
+    CN_TRY(opt_new(state->arena, &agg, sizeof agg, &agg_ref));
+    CN_TRY(plan_node_new(state->arena, source->op, &made));
+    CN_TRY(plan_node_pin(state->arena, made, &pinned));
+    *pinned = *source;
+    pinned->params = params;
+    pinned->columns = columns;
+    plan_node_unpin(state->arena, made);
+    CN_TRY(plan_list_append(state->arena, &children, made));
+    CN_TRY(plan_node_pin(state->arena, ref, &pinned));
+    pinned->params = agg_ref;
+    pinned->children = children;
+    plan_node_unpin(state->arena, ref);
+    return CN_OK;
+}
+
+/* A count over a node Scan of every node or of one label, in a statement that writes nothing: the Scan gives the
+ * number the store keeps for it (plan_scan.count). */
+static cn_status opt_count_scan(struct opt_state *state, plan_ref ref, const struct plan_aggregate *agg,
+                                const struct plan_node *scan)
+{
+    struct plan_scan params;
+    plan_ref items = 0, params_ref = 0;
+    bool fits = false, writes = false;
+    if (scan->child_count != 0 || opt_writes(scan)) return CN_OK;
+    CN_TRY(opt_read(state->arena, scan->params, &params, sizeof params));
+    if (params.element != PLAN_ELEMENT_NODE || params.count != 0 || params.predicate != 0 || params.props != 0 ||
+        params.quad != 0 || params.dataset != 0)
+        return CN_OK;
+    if (params.labels != 0) {
+        struct plan_expr label;
+        CN_TRY(opt_read(state->arena, params.labels, &label, sizeof label));
+        if (label.kind != PLAN_EXPR_LABEL) return CN_OK;
+    }
+    CN_TRY(opt_subtree_find(state->arena, state->root, opt_writes, &writes));
+    if (writes) return CN_OK;
+    CN_TRY(opt_count_items(state, agg->functions, params.out_col, PLAN_COL_NONE, 0, &items, &fits));
+    if (!fits) return CN_OK;
+    params.count = 1;
+    params.out_col = 0;
+    CN_TRY(opt_new(state->arena, &params, sizeof params, &params_ref));
+    return opt_count_install(state, ref, *agg, items, scan, params_ref, 0);
+}
+
+/* A count of every row over an inner HashJoin: the join counts its pairs (plan_join.count) in a column after the
+ * pair's, and still makes the pairs that its key bytes and the predicate's fixed values cannot decide. */
+static cn_status opt_count_join(struct opt_state *state, plan_ref ref, const struct plan_aggregate *agg,
+                                const struct plan_node *join)
+{
+    struct plan_join params;
+    plan_ref items = 0, params_ref = 0, columns = 0;
+    uint64_t width = 0;
+    bool fits = false;
+    if (join->join_kind != PLAN_JOIN_INNER || join->child_count != 2 || opt_writes(join)) return CN_OK;
+    CN_TRY(opt_read(state->arena, join->params, &params, sizeof params));
+    CN_TRY(plan_list_count(state->arena, join->columns, &width));
+    if (params.count != 0 || width + 1 >= EXEC_COLS_MAX) return CN_OK;
+    CN_TRY(opt_count_items(state, agg->functions, PLAN_COL_NONE, PLAN_COL_NONE, width, &items, &fits));
+    if (!fits) return CN_OK;
+    for (uint64_t at = 0; at < width; at++) {
+        plan_ref column = 0;
+        CN_TRY(plan_list_get(state->arena, join->columns, at, &column));
+        CN_TRY(plan_list_append(state->arena, &columns, column));
+    }
+    params.count = 1;
+    CN_TRY(opt_new(state->arena, &params, sizeof params, &params_ref));
+    return opt_count_install(state, ref, *agg, items, join, params_ref, columns);
+}
+
+/* After the finishing pass (10-operators.md, Expand, Scan and HashJoin): an Aggregate without keys whose items all
+ * count the rows of the operator right below it takes the count in place of the rows. Over an Expand, or over a
+ * UniqueRels of relationship columns above one, the Expand under PLAN_PARAM_COUNT gives one integer column, the items
+ * become sums of it, and the UniqueRels becomes the Expand's unique list. */
+cn_status opt_count_rows(struct opt_state *state, plan_ref ref)
+{
+    struct plan_node node, below, expand;
+    struct plan_aggregate agg;
+    struct plan_expand params;
+    plan_ref below_ref = 0, expand_ref = 0, items = 0, params_ref = 0;
+    uint64_t n_keys = 0;
+    bool fits = false;
+    CN_TRY(opt_node_read(state->arena, ref, &node));
+    if (state->funcs == nullptr || node.op != PLAN_OP_AGGREGATE || node.child_count != 1 || opt_writes(&node))
+        return CN_OK;
+    CN_TRY(opt_read(state->arena, node.params, &agg, sizeof agg));
+    CN_TRY(plan_list_count(state->arena, agg.keys, &n_keys));
+    if (n_keys != 0) return CN_OK;
+    CN_TRY(opt_child_node(state, &node, 0, &below_ref, &below));
+    if (below.op == PLAN_OP_SCAN) return opt_count_scan(state, ref, &agg, &below);
+    if (below.op == PLAN_OP_HASH_JOIN) return opt_count_join(state, ref, &agg, &below);
+    expand = below;
+    expand_ref = below_ref;
+    if (below.op == PLAN_OP_UNIQUE_RELS) {
+        if (below.child_count != 1 || opt_writes(&below)) return CN_OK;
+        CN_TRY(opt_child_node(state, &below, 0, &expand_ref, &expand));
+    }
+    if (expand.op != PLAN_OP_EXPAND || expand.child_count != 1 || opt_writes(&expand)) return CN_OK;
+    CN_TRY(opt_read(state->arena, expand.params, &params, sizeof params));
+    if ((params.flags & (PLAN_PARAM_TO_BOUND | PLAN_PARAM_OPTIONAL | PLAN_PARAM_COUNT)) || params.where != 0)
+        return CN_OK;
+    params.unique = 0;
+    if (below.op == PLAN_OP_UNIQUE_RELS) {
+        CN_TRY(opt_unique_list(state, &below, &expand, params.rel_col, &params.unique, &fits));
+        if (!fits) return CN_OK;
+    }
+    CN_TRY(opt_count_items(state, agg.functions, params.to_col, params.rel_col, 0, &items, &fits));
+    if (!fits) return CN_OK;
+    params.flags |= PLAN_PARAM_COUNT;
+    params.to_col = 0;
+    params.rel_col = PLAN_COL_NONE;
+    CN_TRY(opt_new(state->arena, &params, sizeof params, &params_ref));
+    return opt_count_install(state, ref, agg, items, &expand, params_ref, 0);
+}
+
 cn_status opt_rewrite_one(struct opt_state *state, uint8_t rule, uint64_t index)
 {
     plan_ref rec_ref = 0;

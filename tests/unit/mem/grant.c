@@ -682,6 +682,66 @@ CN_TEST(u_mem_reserve_db)
     mem_runtime_deinit(runtime);
 }
 
+static uint64_t mem_test_share_db_bytes(uint32_t, uint32_t, uint32_t, void *)
+{
+    return 3ull * MEM_SLAB_BYTES;
+}
+
+static uint64_t mem_test_share_fixed_bytes(uint32_t arena_slabs, uint32_t n_workers, uint32_t statements_max, void *ctx)
+{
+    return mem_test_fixed_bytes(arena_slabs, n_workers, statements_max, ctx) +
+           mem_test_share_db_bytes(arena_slabs, n_workers, statements_max, ctx);
+}
+
+static const struct mem_terms mem_test_share_terms = {.fixed_bytes = mem_test_share_fixed_bytes,
+                                                      .db_fixed_bytes = mem_test_share_db_bytes};
+
+static mem_runtime *mem_test_share_runtime(uint32_t extra_slabs)
+{
+    mem_runtime *runtime = nullptr;
+    struct base_error err;
+    uint64_t limit = mem_test_min_limit(&mem_test_share_terms, 1) + (uint64_t)extra_slabs * MEM_SLAB_BYTES;
+    if (mem_runtime_init(limit, 1, MEM_SCOPE_ENGINE, &mem_test_share_terms, &runtime, &err) != CN_OK) return nullptr;
+    return runtime;
+}
+
+/* Each database after the first takes its share of MEM_ACC_FIXED with its reserves, and gives it all back. */
+CN_TEST(u_mem_db_fixed_share)
+{
+    enum : uint32_t { SHARE = MEM_DB_RES_COMMIT_SLABS + MEM_DB_RES_CKPT_SLABS + 3 };
+    mem_runtime *runtime = mem_test_share_runtime(20);
+    CN_CHECK(runtime != nullptr);
+    if (runtime == nullptr) return;
+    uint32_t free_slabs = mem_test_free(runtime);
+    uint32_t fixed = mem_test_granted(runtime, MEM_ACC_FIXED);
+    CN_CHECK(mem_reserve_db_add(runtime) == CN_OK && mem_test_free(runtime) == free_slabs);
+    CN_CHECK(mem_reserve_db_add(runtime) == CN_OK && mem_test_free(runtime) == free_slabs - SHARE);
+    CN_CHECK(mem_test_granted(runtime, MEM_ACC_FIXED) == fixed + 3);
+    mem_reserve_db_remove(runtime);
+    CN_CHECK(mem_test_free(runtime) == free_slabs && mem_test_granted(runtime, MEM_ACC_FIXED) == fixed);
+    CN_CHECK(mem_test_invariants(runtime));
+    mem_runtime_deinit(runtime);
+
+    // Fewer free slabs than the share: the second database is refused and nothing it would take changes.
+    runtime = mem_test_share_runtime(20);
+    CN_CHECK(runtime != nullptr);
+    if (runtime == nullptr) return;
+    free_slabs = mem_test_free(runtime);
+    mem_account filler = 0;
+    CN_CHECK(mem_account_open(runtime, 1, UINT32_MAX, &filler) == CN_OK);
+    CN_CHECK(mem_reserve_db_add(runtime) == CN_OK);
+    uint32_t left = mem_test_free(runtime);
+    fixed = mem_test_granted(runtime, MEM_ACC_FIXED);
+    CN_CHECK(mem_reserve_db_add(runtime) == CN_ERR_MEMORY_LIMIT);
+    CN_CHECK(mem_test_free(runtime) == left && mem_test_granted(runtime, MEM_ACC_FIXED) == fixed);
+    mem_account_close(runtime, filler);
+    CN_CHECK(mem_reserve_db_add(runtime) == CN_OK && mem_test_free(runtime) == free_slabs - SHARE);
+    mem_reserve_db_remove(runtime);
+    mem_reserve_db_remove(runtime);
+    CN_CHECK(mem_test_free(runtime) == free_slabs && mem_test_invariants(runtime));
+    mem_runtime_deinit(runtime);
+}
+
 /* With every slab a statement may take admitted and a statement queued, a transaction account still comes at once
  * from the transaction floor; a second waits like a statement and takes the floor once the first gives it back. */
 CN_TEST(u_mem_txn_floor)

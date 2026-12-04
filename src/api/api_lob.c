@@ -51,10 +51,43 @@ static cn_status lob_read_task(struct api_batch *batch, const lob_loc *loc, uint
     return status;
 }
 
+struct items_job {
+    const struct val_items *items;
+    bool key;
+    uint64_t off;
+    uint8_t *dst;
+    uint32_t cap;
+    uint32_t n;
+};
+
+static enum sch_turn_result items_read_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
+{
+    (void)wait;
+    struct items_job *job = state;
+    *status = CN_OK;
+    while (job->n < job->cap) {
+        uint32_t got = 0;
+        *status = val_items_read(job->items, job->key, job->off + job->n, job->dst + job->n, job->cap - job->n, &got);
+        if (*status != CN_OK || got == 0) break;
+        job->n += got;
+    }
+    return SCH_DONE;
+}
+
+static cn_status items_read_task(struct api_batch *batch, const struct val_items *items, bool key, uint64_t off,
+                                 uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    struct items_job job = {.items = items, .key = key, .off = off, .dst = dst, .cap = cap};
+    cn_status status = api_task_run(batch->run->runtime->sch, items_read_turn, &job);
+    *n = job.n;
+    return status;
+}
+
 /* Sets lob from a cell: a small string or bytes reads its own bytes; a large one reads its content length from the
  * head at the start of its stored bytes, and its content follows the head. */
 static cn_status lob_fill(struct api_cell_lob *lob, const val_ref *cell)
 {
+    lob->items = nullptr;
     if (cell->tag == FMT_TAG_STRING || cell->tag == FMT_TAG_BYTES) {
         lob->large = false;
         lob->bytes = cell->u.s.ptr;
@@ -170,7 +203,12 @@ cn_status cn_lob_read(cn_lob handle, uint64_t offset, void *buf, uint32_t cap, u
         uint64_t left = lob->len - offset;
         uint32_t want = left < cap ? (uint32_t)left : cap;
         if (lob->large) {
-            status = want == 0 ? CN_OK : lob_read_task(lob->batch, &lob->loc, lob->skip + offset, buf, want, n);
+            if (want == 0)
+                status = CN_OK;
+            else if (lob->items != nullptr)
+                status = items_read_task(lob->batch, lob->items, lob->key, offset, buf, want, n);
+            else
+                status = lob_read_task(lob->batch, &lob->loc, lob->skip + offset, buf, want, n);
             if (status == CN_EOF) status = CN_OK;
         } else {
             memcpy(buf, lob->bytes + offset, want);
@@ -193,6 +231,25 @@ void api_lob_destroy(struct api_runtime *, void *object)
     lob_flag_set(lob->batch, lob->in_use, false);
 }
 
+/* A lob on the last key or value of the long container the reader is in: read through that container's items. */
+static cn_status item_lob_begin(struct api_reader *reader)
+{
+    const bool key = reader->item_part == 1;
+    const val_ref *item = key ? &reader->key : &reader->item;
+    struct api_cell_lob *lob = &reader->lob;
+    if (item->tag != FMT_TAG_STRING && item->tag != FMT_TAG_BYTES) return CN_ERR_TYPE;
+    if (!lob_claim(reader->batch, &reader->lob_open)) return CN_ERR_RESULT_CREDIT;
+    lob->batch = reader->batch;
+    lob->in_use = &reader->lob_open;
+    lob->large = item->u.s.ptr == nullptr;
+    lob->bytes = item->u.s.ptr;
+    lob->skip = 0;
+    lob->len = item->u.s.len;
+    lob->items = lob->large ? api_reader_items(reader, reader->long_depth - 1) : nullptr;
+    lob->key = key;
+    return CN_OK;
+}
+
 cn_status cn_value_reader_lob(cn_value_reader handle, cn_lob *out)
 {
     struct api_runtime *runtime = nullptr;
@@ -203,7 +260,13 @@ cn_status cn_value_reader_lob(cn_value_reader handle, cn_lob *out)
     cn_status status = api_acquire(runtime, handle.v, CN_KIND_VALUE_READER, &object);
     if (status == CN_OK) {
         struct api_reader *reader = object;
-        if (reader->state != READER_TOP_DONE || reader->top.tag != FMT_TAG_LOB_REF) {
+        if (reader->long_depth != 0 && reader->item_part != 0) {
+            status = item_lob_begin(reader);
+            if (status == CN_OK) {
+                status = api_handle_new(runtime, CN_KIND_LOB, &reader->lob, api_slot_of(handle.v), &out->v);
+                if (status != CN_OK) lob_flag_set(reader->batch, &reader->lob_open, false);
+            }
+        } else if (reader->state != READER_TOP_DONE || reader->top.tag != FMT_TAG_LOB_REF) {
             status = CN_ERR_MISUSE;
         } else {
             status = lob_begin(reader->batch, &reader->lob_open, &reader->lob, &reader->top);

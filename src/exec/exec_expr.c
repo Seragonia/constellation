@@ -1121,6 +1121,51 @@ bool exec_vec_test(const struct exec_vec *vec, struct exec_batch *batch, uint32_
     return true;
 }
 
+bool exec_vec_left_fits(const struct exec_vec *vec, const struct exec_batch *left, uint32_t n_left)
+{
+    const uint8_t int_flags = (uint8_t)(FMT_TAG_INTEGER << EXEC_COL_TAG_SHIFT);
+    for (uint32_t i = 0; i < 2 * vec->n; i++) {
+        const struct exec_vec_side *side = &vec->side[i / 2][i % 2];
+        if (side->kind == VEC_CONST || side->col >= n_left) continue;
+        const uint8_t kind = exec_col_kind_of(left, side->col);
+        if (kind != (side->kind == VEC_INT ? EXEC_COL_FIXED8 : EXEC_COL_NODE)) return false;
+        if (exec_col_flags_of(left, side->col) != (kind == EXEC_COL_FIXED8 ? int_flags : 0)) return false;
+    }
+    return true;
+}
+
+bool exec_vec_right(const struct exec_vec *vec, uint32_t n_left, const struct exec_batch *right, uint32_t row,
+                    int64_t *values, uint64_t *valid)
+{
+    *valid = 0;
+    for (uint32_t i = 0; i < 2 * vec->n; i++) {
+        const struct exec_vec_side *side = &vec->side[i / 2][i % 2];
+        val_ref cell;
+        values[i] = 0;
+        if (side->kind == VEC_CONST || side->col < n_left) continue;
+        exec_cell_phys_get(right, side->col - n_left, row, &cell);
+        if (cell.tag == FMT_TAG_NULL) continue;
+        if (cell.tag != (side->kind == VEC_INT ? FMT_TAG_INTEGER : FMT_TAG_NODE)) return false;
+        values[i] = side->kind == VEC_INT ? cell.u.i : (int64_t)exec_u64_at(cell.u.raw, 1);
+        *valid |= 1ull << i;
+    }
+    return true;
+}
+
+void exec_vec_row(const struct exec_vec *vec, struct exec_batch *left, uint32_t row, uint32_t n_left,
+                  struct exec_vec_row *out)
+{
+    *out = (struct exec_vec_row){.n = vec->n};
+    for (uint32_t i = 0; i < vec->n; i++) {
+        out->op[i] = vec->op[i];
+        for (uint32_t k = 0; k < 2; k++) {
+            const struct exec_vec_side *side = &vec->side[i][k];
+            out->right[i][k] = side->kind != VEC_CONST && side->col >= n_left;
+            if (!out->right[i][k] && !vec_value(side, left, row, &out->value[i][k])) out->never = true;
+        }
+    }
+}
+
 cn_status exec_expr_column(struct exec_expr *compiled, uint32_t *col)
 {
     struct expr *prog = state(compiled);

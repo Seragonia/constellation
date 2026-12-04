@@ -401,6 +401,23 @@ static cn_status opt_finish_one(struct opt_state *state, uint64_t index)
     return CN_OK;
 }
 
+/* After every entry is finished, so a label test or a join's Filter has reached its operator: the rewrites that read
+ * the finished shape below an entry. */
+static cn_status opt_count_one(struct opt_state *state, uint64_t index)
+{
+    plan_ref rec_ref = 0;
+    struct opt_rec rec;
+    struct plan_node node;
+    bool inside = false;
+    if (state->flags & OPT_REWRITES_OFF) return CN_OK;
+    CN_TRY(opt_rec_get(state, index, &rec_ref, &rec));
+    CN_TRY(opt_node_read(state->arena, rec.node, &node));
+    if (node.op != PLAN_OP_AGGREGATE) return CN_OK;
+    // Inside an Apply every row carries its outer row's id, which a count in place of rows would drop.
+    CN_TRY(opt_in_apply(state, index, &inside));
+    return inside ? CN_OK : opt_count_rows(state, rec.node);
+}
+
 static cn_status opt_place(struct opt_state *state)
 {
     struct plan_node root;
@@ -454,6 +471,7 @@ static cn_status opt_turn(struct opt_state *state)
             state->phase++;
             state->cursor = state->phase == OPT_PHASE_PASS || state->phase == OPT_PHASE_EAGER ? 0 : state->n_entries;
             state->rule = 0;
+            state->counted = 0;
             break;
         case OPT_PHASE_COPY: {
             if (state->cursor > 0) {
@@ -517,6 +535,12 @@ static cn_status opt_turn(struct opt_state *state)
             if (state->cursor < state->n_entries) {
                 CN_TRY(opt_finish_one(state, state->cursor));
                 state->cursor++;
+                budget--;
+                break;
+            }
+            if (state->counted < state->n_entries) {
+                CN_TRY(opt_count_one(state, state->counted));
+                state->counted++;
                 budget--;
                 break;
             }

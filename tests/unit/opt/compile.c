@@ -1011,6 +1011,359 @@ CN_TEST(u_opt_far_label)
     CN_CHECK(ot_run(far_label_body));
 }
 
+static plan_ref count_columns(struct plan_test *test, plan_ref node, uint32_t n)
+{
+    plan_ref columns = 0;
+    for (uint32_t col = 0; col < n; col++) {
+        const bool rel = col % 2 == 1;
+        const struct plan_column column = {.type = {.tags = rel ? 1u << FMT_TAG_RELATIONSHIP : 1u << FMT_TAG_NODE},
+                                           .kind = rel ? PLAN_COL_RELATIONSHIP : PLAN_COL_NODE};
+        if (plan_list_append(&test->arena, &columns, OT_PARAMS(test, column)) != CN_OK) return 0;
+    }
+    struct plan_node *pinned = nullptr;
+    if (node == 0 || plan_node_pin(&test->arena, node, &pinned) != CN_OK) return 0;
+    pinned->columns = columns;
+    plan_node_unpin(&test->arena, node);
+    return node;
+}
+
+static plan_ref count_input(struct plan_test *test)
+{
+    plan_ref scan = count_columns(test, ot_scan(test, ot_label(test, 1), 0), 1);
+    return count_columns(test, ot_expand_at(test, scan, 0, 1, 2, 4, PLAN_DIR_OUT, 0), 3);
+}
+
+static plan_ref count_unique_input(struct plan_test *test)
+{
+    plan_ref scan = count_columns(test, ot_scan(test, ot_label(test, 1), 0), 1);
+    plan_ref first = count_columns(test, ot_expand_at(test, scan, 0, 1, 2, 0, PLAN_DIR_BOTH, 0), 3);
+    plan_ref second = count_columns(test, ot_expand_at(test, first, 2, 3, 4, 0, PLAN_DIR_BOTH, 0), 5);
+    struct plan_unique_rels params = {0};
+    if (plan_list_append(&test->arena, &params.columns, 1) != CN_OK ||
+        plan_list_append(&test->arena, &params.columns, 3) != CN_OK)
+        return 0;
+    plan_ref unique = plan_test_node(test, PLAN_OP_UNIQUE_RELS, 1, 0, second);
+    return count_columns(test, ot_set(test, unique, OT_PARAMS(test, params), 0, 0), 5);
+}
+
+static plan_ref count_agg(struct plan_test *test, plan_ref below, uint32_t n, const uint32_t *funcs, plan_ref arg,
+                          bool keyed)
+{
+    struct plan_aggregate params = {0};
+    const uint32_t width = n + (keyed ? 1u : 0u);
+    for (uint32_t i = 0; i < n; i++) {
+        struct plan_agg_item item = {.func = funcs[i]};
+        if ((arg != 0 && plan_list_append(&test->arena, &item.args, arg) != CN_OK) ||
+            plan_list_append(&test->arena, &params.functions, OT_PARAMS(test, item)) != CN_OK)
+            return 0;
+    }
+    if (keyed && plan_list_append(&test->arena, &params.keys, col(test, 0)) != CN_OK) return 0;
+    plan_ref agg = plan_test_node(test, PLAN_OP_AGGREGATE, 1, 0, below);
+    agg = with_columns(test, ot_set(test, agg, OT_PARAMS(test, params), 0, 0), width);
+    struct plan_result result = {0};
+    for (uint32_t i = 0; i < width; i++)
+        if (plan_list_append(&test->arena, &result.columns, i) != CN_OK) return 0;
+    plan_ref root = plan_test_node(test, PLAN_OP_RESULT, 1, 0, agg);
+    return with_columns(test, ot_set(test, root, OT_PARAMS(test, result), 0, 0), width);
+}
+
+static uint64_t list_len(struct plan_test *test, plan_ref list)
+{
+    uint64_t n = 0;
+    return plan_list_count(&test->arena, list, &n) == CN_OK ? n : UINT64_MAX;
+}
+
+static bool agg_item(struct plan_test *test, plan_ref ref, uint64_t index, struct plan_agg_item *item)
+{
+    struct plan_node node;
+    struct plan_aggregate agg;
+    plan_ref item_ref = 0;
+    if (join_find(test, ref, PLAN_OP_AGGREGATE, &node) == 0) return false;
+    return opt_read(&test->arena, node.params, &agg, sizeof agg) == CN_OK &&
+           plan_list_get(&test->arena, agg.functions, index, &item_ref) == CN_OK &&
+           opt_read(&test->arena, item_ref, item, sizeof *item) == CN_OK;
+}
+
+static uint32_t counted_expands(struct plan_test *test, plan_ref ref)
+{
+    struct plan_node node;
+    struct plan_expand params;
+    uint32_t n = 0;
+    if (opt_node_read(&test->arena, ref, &node) != CN_OK) return 0;
+    if (node.op == PLAN_OP_EXPAND && opt_read(&test->arena, node.params, &params, sizeof params) == CN_OK &&
+        (params.flags & PLAN_PARAM_COUNT) != 0)
+        n = 1;
+    for (uint32_t i = 0; i < node.child_count; i++) {
+        plan_ref child = 0;
+        if (plan_list_get(&test->arena, node.children, i, &child) == CN_OK) n += counted_expands(test, child);
+    }
+    return n;
+}
+
+static bool count_compile(struct plan_test *test, const struct exec_funcs *funcs, plan_ref root, uint32_t flags,
+                          plan_ref *out, struct ot_rows *rows)
+{
+    return hash_compile(test, funcs, root, flags, out) == CN_OK && ot_explain(test, *out, rows);
+}
+
+static void count_rows_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    base_counts();
+    struct exec_funcs *funcs = nullptr;
+    CN_CHECK(exec_funcs_open(&funcs, test->base.ctx.runtime, test->base.ctx.account) == CN_OK);
+    const uint32_t count_id = hash_func(funcs, "count", 0), min_id = hash_func(funcs, "min", 1),
+                   sum_id = hash_func(funcs, "sum", 1), row_id = exec_func_id(funcs, exec_agg_row_sum());
+    CN_CHECK(count_id != UINT32_MAX && min_id != UINT32_MAX && sum_id != UINT32_MAX);
+    const uint32_t count_star[] = {count_id}, min_of[] = {min_id}, sum_of[] = {sum_id},
+                   two_stars[] = {count_id, count_id};
+    static struct ot_rows rows;
+    plan_ref out = 0;
+    struct plan_node expand;
+    struct plan_expand params;
+    struct plan_agg_item item;
+
+    CN_CHECK(count_compile(test, funcs, count_agg(test, count_input(test), 1, count_star, 0, false), 0, &out, &rows));
+    CN_CHECK(join_find(test, out, PLAN_OP_EXPAND, &expand) != 0 &&
+             opt_read(&test->arena, expand.params, &params, sizeof params) == CN_OK);
+    CN_CHECK((params.flags & PLAN_PARAM_COUNT) != 0 && params.to_col == 0 && params.rel_col == PLAN_COL_NONE);
+    CN_CHECK(list_len(test, expand.columns) == 1);
+    CN_CHECK(agg_item(test, out, 0, &item) && item.func == row_id && list_len(test, item.args) == 1);
+    CN_CHECK(count_compile(test, funcs, count_agg(test, count_input(test), 1, count_star, 0, false), OPT_REWRITES_OFF,
+                           &out, &rows));
+    CN_CHECK(counted_expands(test, out) == 0 && agg_item(test, out, 0, &item) && item.func == count_id);
+
+    CN_CHECK(count_compile(test, funcs, count_agg(test, count_input(test), 1, count_star, col(test, 2), false), 0, &out,
+                           &rows));
+    CN_CHECK(counted_expands(test, out) == 1 && agg_item(test, out, 0, &item) && item.func == row_id);
+    CN_CHECK(count_compile(test, funcs, count_agg(test, count_input(test), 1, count_star, col(test, 0), false), 0, &out,
+                           &rows));
+    CN_CHECK(counted_expands(test, out) == 0);
+
+    CN_CHECK(
+        count_compile(test, funcs, count_agg(test, count_input(test), 1, min_of, col(test, 2), false), 0, &out, &rows));
+    CN_CHECK(counted_expands(test, out) == 0 && agg_item(test, out, 0, &item) && item.func == min_id);
+    CN_CHECK(
+        count_compile(test, funcs, count_agg(test, count_input(test), 1, sum_of, col(test, 2), false), 0, &out, &rows));
+    CN_CHECK(counted_expands(test, out) == 0 && agg_item(test, out, 0, &item) && item.func == sum_id);
+
+    CN_CHECK(count_compile(test, funcs, count_agg(test, count_input(test), 2, two_stars, 0, false), 0, &out, &rows));
+    CN_CHECK(counted_expands(test, out) == 1 && agg_item(test, out, 0, &item) && item.func == row_id &&
+             agg_item(test, out, 1, &item) && item.func == row_id);
+
+    CN_CHECK(
+        count_compile(test, funcs, count_agg(test, count_unique_input(test), 1, count_star, 0, false), 0, &out, &rows));
+    CN_CHECK(count_rows_op(&rows, PLAN_OP_UNIQUE_RELS) == 0 && counted_expands(test, out) == 1);
+    CN_CHECK(join_find(test, out, PLAN_OP_EXPAND, &expand) != 0 &&
+             opt_read(&test->arena, expand.params, &params, sizeof params) == CN_OK);
+    CN_CHECK((params.flags & PLAN_PARAM_COUNT) != 0 && list_len(test, params.unique) == 1);
+    plan_ref unique_col = 0;
+    CN_CHECK(plan_list_get(&test->arena, params.unique, 0, &unique_col) == CN_OK && unique_col == 1);
+
+    CN_CHECK(count_compile(test, funcs, count_agg(test, count_input(test), 1, count_star, 0, true), 0, &out, &rows));
+    CN_CHECK(counted_expands(test, out) == 0);
+
+    if (funcs != nullptr) exec_funcs_close(funcs);
+    plan_arena_unpin_all(&test->arena);
+}
+
+CN_TEST(u_opt_count_rows)
+{
+    CN_CHECK(ot_run(count_rows_body));
+}
+
+static bool scan_of(struct plan_test *test, plan_ref ref, struct plan_node *node, struct plan_scan *params)
+{
+    return join_find(test, ref, PLAN_OP_SCAN, node) != 0 &&
+           opt_read(&test->arena, node->params, params, sizeof *params) == CN_OK;
+}
+
+static plan_ref labelled_scan(struct plan_test *test)
+{
+    return count_columns(test, ot_scan(test, ot_label(test, 1), 0), 1);
+}
+
+static void count_scan_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    base_counts();
+    struct exec_funcs *funcs = nullptr;
+    CN_CHECK(exec_funcs_open(&funcs, test->base.ctx.runtime, test->base.ctx.account) == CN_OK);
+    const uint32_t count_id = hash_func(funcs, "count", 0), min_id = hash_func(funcs, "min", 1),
+                   row_id = exec_func_id(funcs, exec_agg_row_sum());
+    CN_CHECK(count_id != UINT32_MAX && min_id != UINT32_MAX);
+    const uint32_t count_star[] = {count_id}, min_of[] = {min_id};
+    static struct ot_rows rows;
+    plan_ref out = 0;
+    struct plan_node scan;
+    struct plan_scan params;
+    struct plan_agg_item item;
+
+    CN_CHECK(count_compile(test, funcs, count_agg(test, labelled_scan(test), 1, count_star, 0, false), 0, &out, &rows));
+    CN_CHECK(scan_of(test, out, &scan, &params) && params.count == 1 && params.out_col == 0);
+    CN_CHECK(list_len(test, scan.columns) == 1);
+    CN_CHECK(agg_item(test, out, 0, &item) && item.func == row_id && list_len(test, item.args) == 1);
+    CN_CHECK(count_compile(test, funcs, count_agg(test, labelled_scan(test), 1, count_star, 0, false), OPT_REWRITES_OFF,
+                           &out, &rows));
+    CN_CHECK(scan_of(test, out, &scan, &params) && params.count == 0);
+    CN_CHECK(agg_item(test, out, 0, &item) && item.func == count_id);
+
+    CN_CHECK(count_compile(test, funcs, count_agg(test, labelled_scan(test), 1, count_star, col(test, 0), false), 0,
+                           &out, &rows));
+    CN_CHECK(scan_of(test, out, &scan, &params) && params.count == 1 && agg_item(test, out, 0, &item) &&
+             item.func == row_id);
+
+    plan_ref every = count_columns(test, ot_scan(test, 0, 0), 1);
+    CN_CHECK(count_compile(test, funcs, count_agg(test, every, 1, count_star, 0, false), 0, &out, &rows));
+    CN_CHECK(scan_of(test, out, &scan, &params) && params.count == 1 && agg_item(test, out, 0, &item) &&
+             item.func == row_id);
+
+    CN_CHECK(count_compile(test, funcs, count_agg(test, labelled_scan(test), 1, min_of, col(test, 0), false), 0, &out,
+                           &rows));
+    CN_CHECK(scan_of(test, out, &scan, &params) && params.count == 0 && agg_item(test, out, 0, &item) &&
+             item.func == min_id);
+
+    CN_CHECK(count_compile(test, funcs, count_agg(test, labelled_scan(test), 1, count_star, 0, true), 0, &out, &rows));
+    CN_CHECK(scan_of(test, out, &scan, &params) && params.count == 0);
+
+    plan_ref compare =
+        ot_expr(test, PLAN_EXPR_COMPARE, PLAN_CMP_EQ, 0, 0, 2, ot_expr(test, PLAN_EXPR_PROP, 0, 9, 0, 1, col(test, 0)),
+                ot_expr(test, PLAN_EXPR_PARAM, 0, 0, 0, 0));
+    plan_ref filtered = count_columns(test, ot_scan(test, ot_label(test, 1), compare), 1);
+    CN_CHECK(count_compile(test, funcs, count_agg(test, filtered, 1, count_star, 0, false), 0, &out, &rows));
+    CN_CHECK(scan_of(test, out, &scan, &params) && params.count == 0 && params.predicate != 0);
+
+    plan_ref both = ot_expr(test, PLAN_EXPR_AND, 0, 0, 0, 2, ot_label(test, 1), ot_label(test, 2));
+    plan_ref two_labels = count_columns(test, ot_scan(test, both, 0), 1);
+    CN_CHECK(count_compile(test, funcs, count_agg(test, two_labels, 1, count_star, 0, false), 0, &out, &rows));
+    CN_CHECK(scan_of(test, out, &scan, &params) && params.count == 0);
+
+    struct plan_create_item created = {.element = PLAN_ELEMENT_NODE, .out_col = 1};
+    struct plan_writes creates = {0};
+    CN_CHECK(plan_list_append(&test->arena, &creates.items, OT_PARAMS(test, created)) == CN_OK);
+    plan_ref create = plan_test_node(test, PLAN_OP_CREATE, 1, 1,
+                                     count_agg(test, labelled_scan(test), 1, count_star, 0, false), PT_WRITE(LABEL, 3));
+    plan_ref writing = with_columns(test, ot_set(test, create, OT_PARAMS(test, creates), 0, 0), 2);
+    CN_CHECK(count_compile(test, funcs, writing, 0, &out, &rows));
+    CN_CHECK(scan_of(test, out, &scan, &params) && params.count == 0);
+
+    if (funcs != nullptr) exec_funcs_close(funcs);
+    plan_arena_unpin_all(&test->arena);
+}
+
+CN_TEST(u_opt_count_scan)
+{
+    CN_CHECK(ot_run(count_scan_body));
+}
+
+/* A Scan whose one column is the node variable of group, as the lowering gives a MATCH's node. */
+static plan_ref count_var(struct plan_test *test, plan_ref node, uint32_t group)
+{
+    const struct plan_column column = {.type = {.tags = 1u << FMT_TAG_NODE}, .group = group, .kind = PLAN_COL_NODE};
+    plan_ref columns = 0;
+    struct plan_node *pinned = nullptr;
+    if (node == 0 || plan_list_append(&test->arena, &columns, OT_PARAMS(test, column)) != CN_OK ||
+        plan_node_pin(&test->arena, node, &pinned) != CN_OK)
+        return 0;
+    pinned->columns = columns;
+    plan_node_unpin(&test->arena, node);
+    return node;
+}
+
+/* Keyed inner join of two one-column scans, a and b; filtered puts a Filter above it, whose predicate the join takes.
+ */
+static plan_ref count_join_input(struct plan_test *test, bool filtered)
+{
+    plan_ref left = count_var(test, ot_scan(test, ot_label(test, 1), 0), 0);
+    plan_ref right = count_var(test, ot_scan(test, ot_label(test, 1), 0), 1);
+    plan_ref join = join_columns(test, ot_join(test, PLAN_JOIN_INNER, left, right, true), 2, 1);
+    if (!filtered) return join;
+    plan_ref less = ot_expr(test, PLAN_EXPR_COMPARE, PLAN_CMP_LT, 0, 0, 2, col(test, 0), col(test, 1));
+    return join_columns(test, ot_filter(test, join, less), 2, 1);
+}
+
+/* Whether the column at index of columns has the integer tag only. */
+static bool count_int_column(struct plan_test *test, plan_ref columns, uint64_t index)
+{
+    plan_ref ref = 0;
+    struct plan_column column;
+    return plan_list_get(&test->arena, columns, index, &ref) == CN_OK &&
+           opt_read(&test->arena, ref, &column, sizeof column) == CN_OK && column.type.tags == 1u << FMT_TAG_INTEGER;
+}
+
+/* Whether the item's one argument is the column index. */
+static bool count_item_column(struct plan_test *test, const struct plan_agg_item *item, uint64_t index)
+{
+    plan_ref arg = 0;
+    struct plan_expr expr;
+    return plan_list_get(&test->arena, item->args, 0, &arg) == CN_OK &&
+           opt_read(&test->arena, arg, &expr, sizeof expr) == CN_OK && expr.kind == PLAN_EXPR_COLUMN &&
+           expr.arg == index;
+}
+
+/* Whether the first HashJoin under ref, if there is one, counts no pairs. */
+static bool count_no_counted_join(struct plan_test *test, plan_ref ref)
+{
+    struct plan_node join;
+    struct plan_join params;
+    return join_find(test, ref, PLAN_OP_HASH_JOIN, &join) == 0 ||
+           (opt_read(&test->arena, join.params, &params, sizeof params) == CN_OK && params.count == 0);
+}
+
+static void count_join_checks(struct plan_test *test, const struct exec_funcs *funcs, int *failed)
+{
+    const uint32_t count_id = hash_func(funcs, "count", 0), min_id = hash_func(funcs, "min", 1),
+                   row_id = exec_func_id(funcs, exec_agg_row_sum());
+    CN_CHECK(count_id != UINT32_MAX && min_id != UINT32_MAX);
+    const uint32_t count_star[] = {count_id}, min_of[] = {min_id};
+    static struct ot_rows rows;
+    plan_ref out = 0;
+    struct plan_node join;
+    struct plan_join params;
+    struct plan_agg_item item;
+
+    for (uint32_t i = 0; i < 2; i++) {
+        const bool filtered = i == 1;
+        CN_CHECK(count_compile(test, funcs, count_agg(test, count_join_input(test, filtered), 1, count_star, 0, false),
+                               0, &out, &rows));
+        CN_CHECK(join_find(test, out, PLAN_OP_HASH_JOIN, &join) != 0 &&
+                 opt_read(&test->arena, join.params, &params, sizeof params) == CN_OK);
+        CN_CHECK(params.count == 1 && list_len(test, join.columns) == 3 && count_int_column(test, join.columns, 2));
+        CN_CHECK(agg_item(test, out, 0, &item) && item.func == row_id && list_len(test, item.args) == 1 &&
+                 count_item_column(test, &item, 2));
+        CN_CHECK(count_compile(test, funcs, count_agg(test, count_join_input(test, filtered), 1, count_star, 0, false),
+                               OPT_REWRITES_OFF, &out, &rows));
+        CN_CHECK(count_no_counted_join(test, out) && agg_item(test, out, 0, &item) && item.func == count_id);
+    }
+
+    CN_CHECK(count_compile(test, funcs,
+                           count_agg(test, count_join_input(test, false), 1, count_star, col(test, 0), false), 0, &out,
+                           &rows));
+    CN_CHECK(count_no_counted_join(test, out) && agg_item(test, out, 0, &item) && item.func == count_id);
+    CN_CHECK(count_compile(test, funcs, count_agg(test, count_join_input(test, true), 1, min_of, col(test, 0), false),
+                           0, &out, &rows));
+    CN_CHECK(count_no_counted_join(test, out) && agg_item(test, out, 0, &item) && item.func == min_id);
+    CN_CHECK(count_compile(test, funcs, count_agg(test, count_join_input(test, true), 1, count_star, 0, true), 0, &out,
+                           &rows));
+    CN_CHECK(count_no_counted_join(test, out));
+}
+
+static void count_join_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    base_counts();
+    struct exec_funcs *funcs = nullptr;
+    CN_CHECK(exec_funcs_open(&funcs, test->base.ctx.runtime, test->base.ctx.account) == CN_OK);
+    count_join_checks(test, funcs, failed);
+    if (funcs != nullptr) exec_funcs_close(funcs);
+    plan_arena_unpin_all(&test->arena);
+}
+
+CN_TEST(u_opt_count_join)
+{
+    CN_CHECK(ot_run(count_join_body));
+}
+
 enum adj_shape { ADJ_ONE_HOP, ADJ_TWO_HOPS, ADJ_TO_BOUND, ADJ_INTO };
 
 /* Scan of labels (0: every node) -> one Expand of type 4; or two, the second a new node, closed back to the first

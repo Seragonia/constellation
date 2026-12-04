@@ -231,6 +231,9 @@ void exec_batch_unref(struct exec_lobs *lobs, struct exec_batch *batch);
 /* Temp large values: counts per statement, indexed by first temp page. */
 cn_status exec_lobs_open(struct exec_lobs **out, struct run_ctx *ctx);
 cn_status exec_lob_ref(struct exec_lobs *lobs, const lob_loc *loc);
+/* A large value the statement's owner keeps beyond this execution (a parameter): ref and unref leave it alone and close
+ * does not drop it. */
+cn_status exec_lob_foreign(struct exec_lobs *lobs, const lob_loc *loc);
 void exec_lob_unref(struct exec_lobs *lobs, const lob_loc *loc); /* drops at zero; a failure keeps it until close */
 uint64_t exec_lobs_live(const struct exec_lobs *lobs);           /* the temp large values the table counts */
 void exec_lobs_close(struct exec_lobs *lobs);                    /* drops every value still counted */
@@ -445,6 +448,13 @@ const struct func_entry *exec_func_get(const struct exec_funcs *funcs, uint32_t 
 /* Whether an aggregate item without DISTINCT and ORDER BY keeps a fixed state in a fanout row that already holds
  * *fixed_len bytes of states: it merges and still fits. Adds its state to *fixed_len when it does. */
 bool exec_agg_fixed(const struct exec_agg_vtab *vtab, uint32_t *fixed_len);
+/* Whether the aggregate is a count: of its rows whatever its argument, or of the rows whose one argument is not null
+ * (every row without an argument). 0 for any other function. */
+enum : uint8_t { EXEC_COUNTS_ROWS = 1, EXEC_COUNTS_VALUES };
+uint8_t exec_agg_counts(const struct func_entry *entry);
+/* The aggregate that stands for such a count over an operator that gives row counts in place of rows
+ * (PLAN_PARAM_COUNT): the sum of its one integer argument, 0 over no row. */
+const struct func_entry *exec_agg_row_sum(void);
 /* api, for cn_register_*: CN_ERR_ARGUMENT for a name already registered. */
 cn_status exec_func_register(struct exec_funcs *funcs, const struct func_entry *entry);
 

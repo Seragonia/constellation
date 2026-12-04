@@ -357,6 +357,96 @@ CN_TEST(u_lob_value_reader)
     free(text);
 }
 
+enum : uint32_t { LOB_PARAM = 2u << 20 };
+
+/* Byte i is the (i % 16)-th hex digit, so an offset error shows as a content error. */
+static void fill_hex(uint8_t *dst, uint64_t n)
+{
+    for (uint64_t i = 0; i < n; i++) dst[i] = (uint8_t)"0123456789abcdef"[i % 16];
+}
+
+/* Executes the statement, then checks its one value: a string or bytes of size bytes equal to want, read in pieces. */
+static bool run_expect(cn_stmt stmt, uint8_t type, const uint8_t *want, uint64_t size)
+{
+    cn_result result = {0};
+    cn_batch batch = {0};
+    cn_value value = {0};
+    cn_lob lob = {0};
+    uint64_t len = 0;
+    bool ok = cn_execute(stmt, &result, nullptr) == CN_OK && cn_result_next(result, &batch, nullptr) == CN_OK;
+    if (ok) ok = cn_batch_value(batch, 0, 0, &value) == CN_OK && value.type == type;
+    if (ok) ok = cn_lob_open(batch, 0, 0, &lob, nullptr) == CN_OK && cn_lob_size(lob, &len) == CN_OK && len == size;
+    if (ok) ok = read_pieces(lob, want, size);
+    if (lob.v != 0) ok = cn_lob_close(lob) == CN_OK && ok;
+    if (ok) ok = cn_batch_release(batch) == CN_OK;
+    if (ok) ok = cn_result_next(result, &batch, nullptr) == CN_EOF;
+    if (result.v != 0) ok = cn_result_close(result) == CN_OK && ok;
+    return ok;
+}
+
+CN_TEST(u_api_engine_param_large_value)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    cn_stmt stmt;
+    cn_value value = {0};
+    static const char text[] = "RETURN $p AS v";
+    static const uint8_t abc[] = "abc";
+    uint8_t *big = malloc(LOB_PARAM);
+    CN_CHECK(big != nullptr);
+    fill_hex(big, LOB_PARAM);
+    scratch_path(path, sizeof path, "param_large_value");
+    CN_CHECK(db_open_at(path, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(prepare(conn, text, sizeof text - 1, &stmt) == CN_OK);
+    value.type = CN_TYPE_STRING;
+    value.u.bytes.ptr = big;
+    value.u.bytes.len = LOB_PARAM;
+    CN_CHECK(cn_bind_value(stmt, "p", 1, &value) == CN_OK);
+    CN_CHECK(run_expect(stmt, CN_TYPE_STRING, big, LOB_PARAM));
+    CN_CHECK(run_expect(stmt, CN_TYPE_STRING, big, LOB_PARAM));
+    value.u.bytes.ptr = abc;
+    value.u.bytes.len = sizeof abc - 1;
+    CN_CHECK(cn_bind_value(stmt, "p", 1, &value) == CN_OK);
+    CN_CHECK(run_expect(stmt, CN_TYPE_STRING, abc, sizeof abc - 1));
+    value.type = CN_TYPE_BYTES;
+    value.u.bytes.ptr = big;
+    value.u.bytes.len = LOB_PARAM;
+    CN_CHECK(cn_bind_value(stmt, "p", 1, &value) == CN_OK);
+    CN_CHECK(run_expect(stmt, CN_TYPE_BYTES, big, LOB_PARAM));
+    CN_CHECK(run_expect(stmt, CN_TYPE_BYTES, big, LOB_PARAM));
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path));
+    free(big);
+}
+
+CN_TEST(u_api_engine_param_large_writer)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    cn_stmt stmt;
+    static const char text[] = "RETURN $p AS v";
+    uint8_t *big = malloc(LOB_PARAM);
+    CN_CHECK(big != nullptr);
+    fill_hex(big, LOB_PARAM);
+    scratch_path(path, sizeof path, "param_large_writer");
+    CN_CHECK(db_open_at(path, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(prepare(conn, text, sizeof text - 1, &stmt) == CN_OK);
+    CN_CHECK(bind_bytes(stmt, "p", CN_TYPE_STRING, big, LOB_PARAM) == CN_OK);
+    CN_CHECK(run_expect(stmt, CN_TYPE_STRING, big, LOB_PARAM));
+    CN_CHECK(run_expect(stmt, CN_TYPE_STRING, big, LOB_PARAM));
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path));
+    free(big);
+}
+
 CN_TEST(u_lob_element_args)
 {
     char path[MAX_PATH];

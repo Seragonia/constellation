@@ -340,8 +340,16 @@ struct plan_sort_key {
 #define PLAN_COL_NONE UINT32_MAX
 enum plan_element : uint8_t { PLAN_ELEMENT_NODE = 1, PLAN_ELEMENT_RELATIONSHIP, PLAN_ELEMENT_QUAD };
 enum plan_direction : uint8_t { PLAN_DIR_OUT = 1, PLAN_DIR_IN, PLAN_DIR_BOTH };
-/* FAR_CACHE: the statement writes nothing, so the far label may be answered from a bitmap built once. */
-enum : uint8_t { PLAN_PARAM_TO_BOUND = 1, PLAN_PARAM_OPTIONAL = 2, PLAN_PARAM_FAR_CACHE = 4, PLAN_PARAM_ADJACENCY = 8 };
+/* FAR_CACHE: the statement writes nothing, so the far label may be answered from a bitmap built once. COUNT: the
+ * Expand's matches are only counted (plan_expand). */
+enum : uint8_t {
+    PLAN_PARAM_TO_BOUND = 1,
+    PLAN_PARAM_OPTIONAL = 2,
+    PLAN_PARAM_FAR_CACHE = 4,
+    PLAN_PARAM_ADJACENCY = 8,
+    PLAN_PARAM_COUNT = 16
+};
+enum : uint32_t { PLAN_EXPAND_UNIQUE_MAX = 16 };
 
 /* A quad pattern or template: subject, predicate, object and graph expressions. */
 struct plan_quad {
@@ -359,9 +367,13 @@ struct plan_scan_bound {
     uint8_t pad[3];
     plan_ref value; /* a CONST or PARAM expression */
 };
+/* With count set, by opt alone, a node Scan of every node or of one label, without child, predicate or props, gives
+ * one row whose one column out_col holds the number of its nodes, read from the graph's statistics (no row when there
+ * is none). */
 struct plan_scan {
     uint8_t element;
-    uint8_t pad[3];
+    uint8_t count;
+    uint8_t pad[2];
     uint32_t out_col;
     uint64_t graph;
     plan_ref labels;
@@ -410,7 +422,11 @@ struct plan_procedure_call {
  * column when PLAN_PARAM_TO_BOUND is set; the relationship goes to rel_col. where, 0 for none, is a predicate over the
  * output row that a relationship must pass to count as a match (the optimizer's form of an OPTIONAL MATCH's WHERE).
  * A far_label under PLAN_PARAM_FAR_CACHE may be answered from a bitmap of the label's nodes, since a statement that
- * writes nothing sees the same labels throughout. */
+ * writes nothing sees the same labels throughout. Under PLAN_PARAM_COUNT the Expand gives no row per match: its output
+ * is the one column to_col, an integer, and its rows together sum to the number of matches of its whole input, which
+ * the Aggregate above adds up; rel_col is PLAN_COL_NONE. unique, then, lists at most PLAN_EXPAND_UNIQUE_MAX input
+ * columns (integers) that each hold one relationship or null, the UniqueRels the Expand stands for: a match equal to
+ * one of them does not count, and a row that holds one relationship in two of them counts nothing. */
 struct plan_expand {
     uint32_t from_col;
     uint32_t to_col;
@@ -423,6 +439,7 @@ struct plan_expand {
     plan_ref where;
     /* 0, or a PLAN_EXPR_LABEL the far node must have (the optimizer's form of a label Filter above). */
     plan_ref far_label;
+    plan_ref unique;
 };
 
 /* MultiwayExpand: ranges is a list of plan_expand whose to_col is this node's; an ExpandInto with TO_BOUND above binds
@@ -584,14 +601,17 @@ struct plan_window {
 enum plan_missing_rule : uint8_t { PLAN_NULL_NEVER_EQUAL = 1, PLAN_SQL_NOT_DISTINCT, PLAN_UNBOUND_COMPATIBLE };
 
 /* Join (kind in plan_node.join_kind): equal left_keys and right_keys (expression lists of one length), then
- * predicate; mark_col takes the MARK or COUNT output. */
+ * predicate; mark_col takes the MARK or COUNT output. With count set, by opt alone on an inner HashJoin, the pairs are
+ * only counted: the node has one more column after the pair's, an integer, and its rows hold null pair columns and sum
+ * in that column to the number of pairs, which the Aggregate above adds up. */
 struct plan_join {
     plan_ref left_keys;
     plan_ref right_keys;
     plan_ref predicate;
     uint32_t mark_col;
     uint8_t missing_rule;
-    uint8_t pad[3];
+    uint8_t count;
+    uint8_t pad[2];
 };
 
 /* Apply (kind in plan_node.join_kind; OPTIONAL is LEFT): arguments a list of integers, the outer columns the inner
