@@ -1,0 +1,500 @@
+#include <stdio.h>
+#include <string.h>
+
+#include "store_internal.h"
+#include "txn_test.h"
+
+#include "cn_test.h"
+
+enum : uint64_t { G = 100, EMPTY_G = 555, CLEAN_NODES = 3000, FAULT_NODES = 600, BATCH = 500 };
+
+static struct txn_test check_test;
+static struct store_check check_state;
+static uint64_t node_ids[CLEAN_NODES];
+static uint64_t rel_ids[CLEAN_NODES];
+static uint64_t label_a, label_b, label_set_a, label_set_ab, rtype, prop_p, prop_w;
+
+enum : uint32_t { SEEN_MAX = 16 };
+struct seen {
+    uint8_t kind, stat;
+    uint16_t keyspace;
+    cn_status status;
+    uint64_t subject;
+    int64_t expected, found;
+    uint8_t key[FMT_KEY_MAX];
+    uint32_t key_len;
+};
+static struct seen seen[SEEN_MAX];
+static uint32_t n_seen;
+
+static cn_status test_commit(struct ckpt *ckpt, struct txn *txn, struct sch_wait_desc *)
+{
+    return txn_test_publish((struct txn_test *)(void *)ckpt, txn);
+}
+
+static void spin(const struct sch_wait_desc *wait)
+{
+    while (atomic_load_explicit(wait->word, memory_order_acquire) == wait->value) SwitchToThread();
+}
+
+static struct txn *begin_stmt(struct txn_test *test)
+{
+    struct txn *txn = nullptr;
+    uint32_t stmt_no = 0;
+    if (txn_begin(test->mgr, 0, nullptr, 1, &txn) != CN_OK) return nullptr;
+    if (txn_stmt_begin(txn, true, &stmt_no) != CN_OK || store_stmt_open(txn, &test->b.ctx) != CN_OK) return nullptr;
+    return txn;
+}
+
+static bool end_commit(struct txn_test *test, struct txn *txn)
+{
+    return txn_stmt_end(txn, CN_OK) == CN_OK && txn_test_commit(test, txn) == CN_OK;
+}
+
+static uint64_t name_id(struct txn *txn, uint8_t kind, const char *name, uint32_t len)
+{
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    const val_ref val = {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)name, len}};
+    uint64_t id = 0;
+    cn_status status = CN_OK;
+    while ((status = store_intern_n(txn, &wst, &wait, FMT_KS_NAMES, kind, 0, 0, &val, 1, &id)) == CN_WAIT) spin(&wait);
+    return status == CN_OK ? id : 0;
+}
+
+static uint64_t set_id(struct txn *txn, uint8_t kind, const uint64_t *ids, uint32_t n)
+{
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    uint64_t id = 0;
+    cn_status status = CN_OK;
+    while ((status = store_intern_set(txn, &wst, &wait, kind, ids, n, &id)) == CN_WAIT) spin(&wait);
+    return status == CN_OK ? id : 0;
+}
+
+static cn_status node_create(struct txn *txn, uint64_t label_set, uint64_t *node)
+{
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    return store_node_create(txn, &wst, &wait, G, label_set, node);
+}
+
+static cn_status prop_set(struct txn *txn, const struct store_owner *owner, uint64_t prop, int64_t value)
+{
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    const val_ref val = {.tag = FMT_TAG_INTEGER, .u.i = value};
+    cn_status status = CN_OK;
+    while ((status = store_prop_set(txn, &wst, &wait, owner, prop, &val)) == CN_WAIT) spin(&wait);
+    return status;
+}
+
+static cn_status rel_create(struct txn *txn, uint64_t src, uint64_t dst, uint64_t *rel)
+{
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    cn_status status = CN_OK;
+    while ((status = store_rel_create(txn, &wst, &wait, G, src, rtype, dst, rel)) == CN_WAIT) spin(&wait);
+    return status;
+}
+
+static cn_status put_logical(struct txn *txn, cn_slice key, const val_ref *value)
+{
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    cn_status status = CN_OK;
+    while ((status = store_put(txn, &wst, &wait, key, value)) == CN_WAIT) spin(&wait);
+    return status;
+}
+
+static cn_status del_logical(struct txn *txn, cn_slice key)
+{
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    cn_status status = CN_OK;
+    while ((status = store_del(txn, &wst, &wait, key)) == CN_WAIT) spin(&wait);
+    return status;
+}
+
+static cn_status add_stat(struct txn *txn, cn_slice key, int64_t delta)
+{
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    cn_status status = CN_OK;
+    while ((status = store_add(txn, &wst, &wait, key, delta)) == CN_WAIT) spin(&wait);
+    return status;
+}
+
+static cn_slice key_ids(struct store_key *key, uint16_t tag, const uint64_t *ids, uint32_t n)
+{
+    store_key_tag(key, tag);
+    store_key_u64(key, G);
+    for (uint32_t i = 0; i < n; i++) store_key_u64(key, ids[i]);
+    return store_key_slice(key);
+}
+
+static cn_slice key_stat(struct store_key *key, uint8_t stat, uint64_t a, uint64_t b)
+{
+    store_key_tag(key, FMT_KS_STATDELTA);
+    store_key_u64(key, G);
+    store_key_u8(key, stat);
+    store_key_u64(key, a);
+    store_key_u64(key, b);
+    store_key_u64(key, 0);
+    return store_key_slice(key);
+}
+
+static cn_status collect(void *, const struct store_check_problem *problem)
+{
+    if (n_seen < SEEN_MAX) {
+        struct seen *out = &seen[n_seen];
+        out->kind = problem->kind;
+        out->stat = problem->stat;
+        out->keyspace = problem->keyspace;
+        out->status = problem->status;
+        out->subject = problem->subject;
+        out->expected = problem->expected;
+        out->found = problem->found;
+        out->key_len = (uint32_t)problem->key.len;
+        memcpy(out->key, problem->key.ptr, problem->key.len);
+    }
+    n_seen++;
+    return CN_OK;
+}
+
+static _Atomic uint32_t check_never;
+
+static cn_status check_graph(struct txn *txn, uint64_t graph)
+{
+    n_seen = 0;
+    struct run_ctx ctx = check_test.b.ctx;
+    ctx.cancel = &check_never;
+    return store_check_graph(txn, &ctx, graph, &check_state, collect, nullptr);
+}
+
+static bool count_is(uint8_t kind, uint16_t keyspace, uint32_t want)
+{
+    uint32_t got = 0;
+    for (uint32_t i = 0; i < n_seen && i < SEEN_MAX; i++)
+        if (seen[i].kind == kind && seen[i].keyspace == keyspace) got++;
+    return got == want;
+}
+
+static bool make_graph(struct txn_test *test)
+{
+    struct txn *txn = begin_stmt(test);
+    if (txn == nullptr) return false;
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    const cn_slice gname = {(const uint8_t *)"g", 1};
+    const struct base_src gsrc = base_src_slice(&gname);
+    cn_status status = CN_OK;
+    while ((status = store_graph_replace(txn, &wst, &wait, &gsrc, G)) == CN_WAIT) spin(&wait);
+    return status == CN_OK && end_commit(test, txn);
+}
+
+static bool build(struct txn_test *test, uint32_t n)
+{
+    if (!make_graph(test)) return false;
+    struct txn *txn = begin_stmt(test);
+    if (txn == nullptr) return false;
+    label_a = name_id(txn, FMT_NAME_LABEL, "A", 1);
+    label_b = name_id(txn, FMT_NAME_LABEL, "B", 1);
+    rtype = name_id(txn, FMT_NAME_RTYPE, "T", 1);
+    prop_p = name_id(txn, FMT_NAME_PROPERTY, "p", 1);
+    prop_w = name_id(txn, FMT_NAME_PROPERTY, "w", 1);
+    const uint64_t a = label_a, ab[2] = {label_a < label_b ? label_a : label_b, label_a < label_b ? label_b : label_a};
+    label_set_a = set_id(txn, FMT_NAME_LABEL_SET, &a, 1);
+    label_set_ab = set_id(txn, FMT_NAME_LABEL_SET, ab, 2);
+    if (!end_commit(test, txn)) return false;
+    for (uint32_t base = 0; base < n; base += BATCH) {
+        txn = begin_stmt(test);
+        if (txn == nullptr) return false;
+        for (uint32_t i = base; i < n && i < base + BATCH; i++) {
+            const uint64_t set = i % 2 != 0 ? label_set_ab : label_set_a;
+            if (node_create(txn, set, &node_ids[i]) != CN_OK) return false;
+            const struct store_owner owner = {.kind = FMT_TAG_NODE, .graph = G, .node = node_ids[i]};
+            if (i % 3 == 0 && prop_set(txn, &owner, prop_p, (int64_t)i) != CN_OK) return false;
+        }
+        if (!end_commit(test, txn)) return false;
+    }
+    for (uint32_t base = 0; base < n; base += BATCH) {
+        txn = begin_stmt(test);
+        if (txn == nullptr) return false;
+        for (uint32_t i = base; i < n && i < base + BATCH; i++) {
+            const uint32_t next = (i + 1) % n;
+            if (rel_create(txn, node_ids[i], node_ids[next], &rel_ids[i]) != CN_OK) return false;
+            const struct store_owner owner = {.kind = FMT_TAG_RELATIONSHIP,
+                                              .graph = G,
+                                              .node = node_ids[i],
+                                              .type = rtype,
+                                              .dst = node_ids[next],
+                                              .rel_id = rel_ids[i]};
+            if (i % 4 == 0 && prop_set(txn, &owner, prop_w, (int64_t)i) != CN_OK) return false;
+        }
+        if (!end_commit(test, txn)) return false;
+    }
+    return true;
+}
+
+static void build_clean_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    CN_CHECK(build(test, CLEAN_NODES));
+    struct txn *txn = begin_stmt(test);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK && n_seen == 0);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_clean)
+{
+    struct txn_test *test = &check_test;
+    CN_CHECK(txn_test_start_n(test, 2, 0) == CN_OK);
+    struct store *store = nullptr;
+    const uint8_t key[FMT_KEY_HASH_BYTES] = {1, 2, 3};
+    CN_CHECK(store_open(test->b.s.base.runtime, test->mgr, key, 4, 64, &store) == CN_OK);
+    CN_CHECK(store_start(store) == CN_OK);
+    test->env.store = store;
+    test->env.commit = test_commit;
+    test->env.stmt_clear = store_stmt_clear;
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, build_clean_body, test));
+    store_close(store);
+    txn_test_stop(test);
+}
+
+static void after_writes_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    CN_CHECK(build(test, CLEAN_NODES));
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    struct txn *txn = begin_stmt(test);
+    CN_CHECK(txn != nullptr);
+    const struct store_owner owner = {.kind = FMT_TAG_NODE, .graph = G, .node = node_ids[10]};
+    CN_CHECK(store_node_set_labels(txn, &wst, &wait, G, node_ids[10], label_set_ab) == CN_OK);
+    memset(&wst, 0, sizeof wst);
+    CN_CHECK(store_node_delete(txn, &wst, &wait, G, node_ids[7], true) == CN_OK);
+    memset(&wst, 0, sizeof wst);
+    CN_CHECK(store_rel_delete(txn, &wst, &wait, G, node_ids[20], rtype, node_ids[21], rel_ids[20]) == CN_OK);
+    CN_CHECK(prop_set(txn, &owner, prop_p, 99) == CN_OK);
+    CN_CHECK(end_commit(test, txn));
+    txn = begin_stmt(test);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK && n_seen == 0);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_clean_after_writes)
+{
+    struct txn_test *test = &check_test;
+    CN_CHECK(txn_test_start_n(test, 2, 0) == CN_OK);
+    struct store *store = nullptr;
+    const uint8_t key[FMT_KEY_HASH_BYTES] = {1, 2, 3};
+    CN_CHECK(store_open(test->b.s.base.runtime, test->mgr, key, 4, 64, &store) == CN_OK);
+    CN_CHECK(store_start(store) == CN_OK);
+    test->env.store = store;
+    test->env.commit = test_commit;
+    test->env.stmt_clear = store_stmt_clear;
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, after_writes_body, test));
+    store_close(store);
+    txn_test_stop(test);
+}
+
+static void empty_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, EMPTY_G) == CN_OK && n_seen == 0);
+    txn_rollback(txn);
+}
+
+static void cancel_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    CN_CHECK(build(test, FAULT_NODES));
+    struct txn *txn = begin_stmt(test);
+    CN_CHECK(txn != nullptr);
+    _Atomic uint32_t stop = 1;
+    struct run_ctx ctx = test->b.ctx;
+    ctx.cancel = &stop;
+    CN_CHECK(store_check_graph(txn, &ctx, G, &check_state, collect, nullptr) == CN_ERR_CANCELLED);
+    txn_rollback(txn);
+}
+
+static void fault_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    CN_CHECK(build(test, FAULT_NODES));
+}
+
+static bool run_fault(buf_test_body *corrupt)
+{
+    struct txn_test *test = &check_test;
+    if (txn_test_start_n(test, 2, 0) != CN_OK) return false;
+    struct store *store = nullptr;
+    const uint8_t key[FMT_KEY_HASH_BYTES] = {1, 2, 3};
+    bool ok = store_open(test->b.s.base.runtime, test->mgr, key, 4, 64, &store) == CN_OK && store_start(store) == CN_OK;
+    if (ok) {
+        test->env.store = store;
+        test->env.commit = test_commit;
+        test->env.stmt_clear = store_stmt_clear;
+        ok = buf_test_run(&test->b.s.base, 1, fault_body, test) && buf_test_run(&test->b.s.base, 1, corrupt, test);
+    }
+    if (store != nullptr) store_close(store);
+    txn_test_stop(test);
+    return ok;
+}
+
+static void stat_total_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    struct store_key key;
+    CN_CHECK(add_stat(txn, key_stat(&key, STAT_NODES, 0, 0), 1) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(n_seen == 1 && seen[0].kind == STORE_CHECK_STAT && seen[0].stat == STAT_NODES && seen[0].subject == 0);
+    CN_CHECK(seen[0].expected == (int64_t)FAULT_NODES && seen[0].found == (int64_t)FAULT_NODES + 1);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_stat_total)
+{
+    CN_CHECK(run_fault(stat_total_body));
+}
+
+static void stat_label_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    struct store_key key;
+    CN_CHECK(add_stat(txn, key_stat(&key, STAT_NODES, label_b, 0), 1) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(n_seen == 1 && seen[0].kind == STORE_CHECK_STAT && seen[0].stat == STAT_NODES);
+    CN_CHECK(seen[0].subject == label_b && seen[0].found == seen[0].expected + 1);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_stat_label)
+{
+    CN_CHECK(run_fault(stat_label_body));
+}
+
+static void stat_prop_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    struct store_key key;
+    CN_CHECK(add_stat(txn, key_stat(&key, STAT_PROP_VALUES, prop_p, 1), 2) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(n_seen == 1 && seen[0].kind == STORE_CHECK_STAT && seen[0].stat == STAT_PROP_VALUES);
+    CN_CHECK(seen[0].subject == prop_p && seen[0].found == seen[0].expected + 2);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_stat_prop)
+{
+    CN_CHECK(run_fault(stat_prop_body));
+}
+
+static void missing_twin_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    struct store_key key;
+    const uint64_t in_key[4] = {node_ids[6], rtype, node_ids[5], rel_ids[5]};
+    CN_CHECK(del_logical(txn, key_ids(&key, FMT_KS_IN, in_key, 4)) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(n_seen == 1 && seen[0].kind == STORE_CHECK_TWIN && seen[0].keyspace == FMT_KS_OUT);
+    CN_CHECK(seen[0].expected == 0 && seen[0].found == 1 && seen[0].key_len == 42);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_missing_twin)
+{
+    CN_CHECK(run_fault(missing_twin_body));
+}
+
+static void missing_node_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    struct store_key key;
+    CN_CHECK(del_logical(txn, key_ids(&key, FMT_KS_NODE, (const uint64_t[]){node_ids[3]}, 1)) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(count_is(STORE_CHECK_MISSING, FMT_KS_OUT, 2));
+    CN_CHECK(count_is(STORE_CHECK_MISSING, FMT_KS_RTYPE, 1));
+    CN_CHECK(count_is(STORE_CHECK_MISSING, FMT_KS_LABEL, 2));
+    CN_CHECK(count_is(STORE_CHECK_MISSING, FMT_KS_NPROP, 1));
+    CN_CHECK(count_is(STORE_CHECK_STAT, FMT_KS_STATDELTA, 1));
+    CN_CHECK(n_seen == 7);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_missing_node)
+{
+    CN_CHECK(run_fault(missing_node_body));
+}
+
+static void duplicate_rel_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    struct store_key key;
+    const val_ref zero = {.tag = FMT_TAG_INTEGER, .u.i = 0}, none = {.tag = FMT_TAG_NULL};
+    const uint64_t src = node_ids[10], dst = node_ids[11], rel = rel_ids[0];
+    CN_CHECK(put_logical(txn, key_ids(&key, FMT_KS_OUT, (const uint64_t[]){src, rtype, dst, rel}, 4), &zero) == CN_OK);
+    CN_CHECK(put_logical(txn, key_ids(&key, FMT_KS_IN, (const uint64_t[]){dst, rtype, src, rel}, 4), &none) == CN_OK);
+    CN_CHECK(put_logical(txn, key_ids(&key, FMT_KS_RTYPE, (const uint64_t[]){rtype, src, rel}, 3), &none) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(count_is(STORE_CHECK_DUPLICATE, FMT_KS_OUT, 1));
+    CN_CHECK(count_is(STORE_CHECK_TWIN, FMT_KS_OUT, 0));
+    CN_CHECK(n_seen == 3);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_duplicate_rel)
+{
+    CN_CHECK(run_fault(duplicate_rel_body));
+}
+
+CN_TEST(u_check_empty_graph)
+{
+    struct txn_test *test = &check_test;
+    CN_CHECK(txn_test_start_n(test, 2, 0) == CN_OK);
+    struct store *store = nullptr;
+    const uint8_t key[FMT_KEY_HASH_BYTES] = {1, 2, 3};
+    CN_CHECK(store_open(test->b.s.base.runtime, test->mgr, key, 4, 64, &store) == CN_OK);
+    CN_CHECK(store_start(store) == CN_OK);
+    test->env.store = store;
+    test->env.commit = test_commit;
+    test->env.stmt_clear = store_stmt_clear;
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, empty_body, test));
+    store_close(store);
+    txn_test_stop(test);
+}
+
+CN_TEST(u_check_cancel)
+{
+    struct txn_test *test = &check_test;
+    CN_CHECK(txn_test_start_n(test, 2, 0) == CN_OK);
+    struct store *store = nullptr;
+    const uint8_t key[FMT_KEY_HASH_BYTES] = {1, 2, 3};
+    CN_CHECK(store_open(test->b.s.base.runtime, test->mgr, key, 4, 64, &store) == CN_OK);
+    CN_CHECK(store_start(store) == CN_OK);
+    test->env.store = store;
+    test->env.commit = test_commit;
+    test->env.stmt_clear = store_stmt_clear;
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, cancel_body, test));
+    store_close(store);
+    txn_test_stop(test);
+}

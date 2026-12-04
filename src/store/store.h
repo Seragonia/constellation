@@ -398,4 +398,30 @@ void store_delta_size(struct store *store, uint64_t *bytes, uint64_t *cap);
  * their unpublished owner for the next open's reclaim. Safe on any task. */
 void store_maint_drop(struct store_maint *maint);
 
+enum : uint8_t {
+    STORE_CHECK_ORDER = 1,
+    STORE_CHECK_CORRUPT,
+    STORE_CHECK_STAT,
+    STORE_CHECK_TWIN,
+    STORE_CHECK_DUPLICATE,
+    STORE_CHECK_MISSING,
+};
+struct store_check_problem {
+    uint8_t kind;
+    uint8_t stat;
+    uint16_t keyspace;
+    cn_status status;
+    uint64_t graph;
+    uint64_t subject;
+    int64_t expected, found;
+    cn_slice key;
+};
+typedef cn_status store_check_sink_fn(void *ctx, const struct store_check_problem *problem);
+enum : uint32_t { STORE_CHECK_BYTES = 24576 };
+struct store_check {
+    alignas(8) uint8_t opaque[STORE_CHECK_BYTES];
+};
+[[nodiscard]] cn_status store_check_graph(struct txn *txn, const struct run_ctx *ctx, uint64_t graph,
+                                          struct store_check *check, store_check_sink_fn *sink, void *sink_ctx);
+
 #endif

@@ -1,8 +1,8 @@
 set(STORE_SOURCES store.c store_write.c store_intern.c store_index.c store_name.c store_term.c store_key.c store_merge.c store_claim.c
-                  store_cat.c store_build.c store_drain.c)
+                  store_cat.c store_build.c store_drain.c store_check.c)
 add_library(store STATIC ${STORE_SOURCES})
 target_include_directories(store PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(store PUBLIC base os fmt mem sch buf sm bt tmp val)
+target_link_libraries(store PUBLIC base os fmt mem sch buf sm bt tmp sort val)
 # Until txn's code lands the header is all store needs; its tests link a double of the calls they reach.
 if(TARGET txn)
   target_link_libraries(store PUBLIC txn)
