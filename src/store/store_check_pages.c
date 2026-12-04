@@ -1,8 +1,10 @@
 /* CN_CHECK_PAGES of the whole database: tree walks and space-map claims, swept against the allocated runs. */
+#include <stdatomic.h>
 #include <string.h>
 
 #include "sort.h"
 #include "store_internal.h"
+#include "txn_internal.h"
 
 enum : uint32_t {
     CP_SORT_SLABS = SORT_SLABS_MIN,
@@ -18,7 +20,15 @@ enum cp_phase : uint8_t { CP_META, CP_DELTA, CP_TREEDIR, CP_FREED, CP_STAGED, CP
 enum cp_claim : uint8_t { CLAIM_TREE = 1, CLAIM_LOB, CLAIM_SM, CLAIM_HEADER, CLAIM_FREED, CLAIM_STAGED };
 enum cp_walk : uint8_t { WALK_TREE, WALK_LOB };
 
+/* The writers and publications the allocation comparison depends on: pages of a live writer, of a commit or of a
+ * staging owner appear in the space map but not in the walked trees. */
+struct cp_stamp {
+    uint64_t bound, published, owner;
+};
+
 struct cp_state {
+    struct txn_mgr *mgr;
+    struct cp_stamp start;
     struct bt_check walk;
     struct bt_cursor cur;
     struct sm_check_cursor sm_map, sm_run;
@@ -44,7 +54,7 @@ struct cp_state {
     uint16_t keyspace;
     uint8_t phase, mode, visit_kind;
     bool begun, walking, row_seen, parked, paused, bad, cl_valid, claims_done, run_valid, runs_done;
-    bool sorted;
+    bool sorted, quiet, inexact;
 };
 static_assert(sizeof(struct cp_state) <= MEM_SLAB_BYTES);
 
@@ -135,8 +145,9 @@ static cn_status row_next(struct cp_state *st, uint16_t tag, bool *found)
 {
     const uint8_t prefix[2] = {(uint8_t)(tag >> 8), (uint8_t)tag};
     *found = false;
-    cn_status status = st->row_seen ? bt_seek(&st->cur, st->pool, st->map, st->meta, (cn_slice){st->after, st->after_len}, BT_GT)
-                                    : bt_seek(&st->cur, st->pool, st->map, st->meta, (cn_slice){prefix, 2}, BT_GE);
+    cn_status status = st->row_seen
+                           ? bt_seek(&st->cur, st->pool, st->map, st->meta, (cn_slice){st->after, st->after_len}, BT_GT)
+                           : bt_seek(&st->cur, st->pool, st->map, st->meta, (cn_slice){prefix, 2}, BT_GE);
     if (status == CN_EOF) return CN_OK;
     CN_TRY(status);
     cn_slice key, val;
@@ -229,7 +240,8 @@ static cn_status step_treedir(struct cp_state *st)
     if (st->row_key_len != CP_TREEDIR_KEY || !fmt_tree_ref_decode(&cur, &ref) || cur.p != cur.end)
         return report(st, STORE_CHECK_CORRUPT, 0, FMT_KS_TREEDIR, CN_ERR_CORRUPT_PAGE, 0, 0, key);
     st->ref = ref;
-    walk_start(st, WALK_TREE, base_crc32c(0, st->row_key, CP_TREEDIR_KEY), (uint16_t)((st->row_key[2] << 8) | st->row_key[3]));
+    walk_start(st, WALK_TREE, base_crc32c(0, st->row_key, CP_TREEDIR_KEY),
+               (uint16_t)((st->row_key[2] << 8) | st->row_key[3]));
     return CN_OK;
 }
 
@@ -338,11 +350,43 @@ static cn_status step_sort(struct cp_state *st)
     return CN_OK;
 }
 
+/* Returns whether no writer held a transaction id, the state the comparison needs at the start. */
+static bool stamp_take(struct txn_mgr *mgr, struct cp_stamp *out)
+{
+    uint64_t oldest = 0;
+    txn_ckpt_capture(mgr, &out->bound, &oldest);
+    out->published = atomic_load_explicit(&mgr->published_csn, memory_order_acquire);
+    out->owner = atomic_load_explicit(&mgr->next_owner, memory_order_acquire);
+    return oldest == out->bound;
+}
+
+/* The allocation comparison may report only while nothing changed since the first call: no commit, no writer began or
+ * took a staging owner, and no writer was live at the start. Checked before each report; once false it stays false. */
+static bool allocation_exact(struct cp_state *st)
+{
+    if (!st->inexact) {
+        struct cp_stamp now;
+        stamp_take(st->mgr, &now);
+        st->inexact = !st->quiet || now.bound != st->start.bound || now.published != st->start.published ||
+                      now.owner != st->start.owner;
+    }
+    return !st->inexact;
+}
+
+static cn_status inexact_row(struct cp_state *st)
+{
+    st->prob = (struct store_check_problem){.kind = STORE_CHECK_INEXACT};
+    cn_status out = st->sink(st->sink_ctx, &st->prob);
+    if (out != CN_PENDING) return out;
+    st->paused = true;
+    return CN_OK;
+}
+
 static cn_status step_merge(struct cp_state *st)
 {
     if (!st->cl_valid && !st->claims_done) CN_TRY(claim_next(st));
     while (st->cl_valid && st->cl_start <= st->p) {
-        if (st->cl_start < st->cend)
+        if (st->cl_start < st->cend && allocation_exact(st))
             CN_TRY(report(st, STORE_CHECK_DUPLICATE, st->cl_start, 0, CN_OK, 1, 2, (cn_slice){nullptr, 0}));
         if (st->cl_end > st->cend) st->cend = st->cl_end;
         CN_TRY(claim_next(st));
@@ -361,11 +405,15 @@ static cn_status step_merge(struct cp_state *st)
     }
     if (q == UINT64_MAX) {
         st->phase = CP_DONE;
+        if (st->inexact) CN_TRY(inexact_row(st));
         return CN_OK;
     }
-    if (q > st->p && !st->bad) {
-        if (in_run && !in_claim) CN_TRY(report(st, STORE_CHECK_UNREACHED, st->p, 0, CN_OK, (int64_t)(q - st->p), 0, (cn_slice){nullptr, 0}));
-        if (in_claim && !in_run) CN_TRY(report(st, STORE_CHECK_UNALLOCATED, st->p, 0, CN_OK, (int64_t)(q - st->p), 0, (cn_slice){nullptr, 0}));
+    if (q > st->p && !st->bad && (in_run != in_claim) && allocation_exact(st)) {
+        if (in_run)
+            CN_TRY(report(st, STORE_CHECK_UNREACHED, st->p, 0, CN_OK, (int64_t)(q - st->p), 0, (cn_slice){nullptr, 0}));
+        else
+            CN_TRY(
+                report(st, STORE_CHECK_UNALLOCATED, st->p, 0, CN_OK, (int64_t)(q - st->p), 0, (cn_slice){nullptr, 0}));
     }
     if (q > st->p) st->p = q;
     return CN_OK;
@@ -401,6 +449,8 @@ static cn_status pages_call(struct cp_state *st, struct txn *txn, uint32_t rows,
         const struct txn_env *env = txn_env(txn);
         struct view *view = txn_view(txn);
         st->begun = true;
+        st->mgr = txn->mgr;
+        st->quiet = stamp_take(st->mgr, &st->start);
         st->pool = env->pool;
         st->map = env->sm;
         st->meta = view->meta;

@@ -410,6 +410,7 @@ enum : uint8_t {
     STORE_CHECK_PAGE_COUNT,
     STORE_CHECK_UNALLOCATED,
     STORE_CHECK_UNREACHED,
+    STORE_CHECK_INEXACT,
 };
 struct store_check_problem {
     uint8_t kind;

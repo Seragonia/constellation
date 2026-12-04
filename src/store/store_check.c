@@ -124,7 +124,7 @@ struct check {
     uint32_t bad, step;
     uint64_t label_set, label_ids[CK_LABEL_CACHE];
     uint32_t label_n;
-    bool label_cached;
+    bool label_cached, dead_known, dead;
     struct ck_work w;
 };
 static_assert(sizeof(struct check) <= STORE_CHECK_BYTES);
@@ -717,6 +717,33 @@ static void step_done(struct check *st)
     st->step++;
 }
 
+/* Whether the instance's KS_GRAPHS row reads DROPPED at the snapshot: its model is gone for the check, purge removes
+ * it. */
+static cn_status instance_dead(struct txn *txn, const struct run_ctx *ctx, struct store_iter *it, uint64_t graph,
+                               bool *dead)
+{
+    struct store_key low, high;
+    store_key_ids(&low, FMT_KS_GRAPHS, (const uint64_t[]){graph, 0}, 2);
+    store_key_ids(&high, FMT_KS_GRAPHS, (const uint64_t[]){graph, 1}, 2);
+    *dead = false;
+    cn_status status =
+        store_iter_open(it, txn, ctx, FMT_KS_GRAPHS, graph, 0, store_key_slice(&low), store_key_slice(&high), nullptr);
+    if (status != CN_OK) return status;
+    const struct store_rows *rows = nullptr;
+    status = store_iter_next_rows(it, &rows);
+    if (status == CN_OK && rows->n > 0) {
+        const struct store_row *row = &rows->row[0];
+        struct fmt_graphs_row grow;
+        base_cursor cur = {row->value.ptr, row->value.ptr + row->value.len};
+        if (row->value_is_lob || !fmt_graphs_row_decode(&cur, &grow) || cur.p != cur.end)
+            status = CN_ERR_CORRUPT_PAGE;
+        else
+            *dead = (grow.flags & FMT_GRAPHS_DROPPED) != 0;
+    }
+    store_iter_close(it);
+    return status == CN_EOF ? CN_OK : status;
+}
+
 cn_status store_check_graph(struct txn *txn, const struct run_ctx *ctx, uint64_t graph, uint32_t rows,
                             struct store_check *check, struct store_iter *iters, store_check_sink_fn *sink,
                             void *sink_ctx, bool *done)
@@ -732,6 +759,14 @@ cn_status store_check_graph(struct txn *txn, const struct run_ctx *ctx, uint64_t
     st->sink = sink;
     st->sink_ctx = sink_ctx;
     st->rows = rows;
+    if (!st->dead_known) {
+        CN_TRY(instance_dead(txn, ctx, iters, graph, &st->dead));
+        st->dead_known = true;
+    }
+    if (st->dead) {
+        *done = true;
+        return CN_OK;
+    }
     while (st->step < STEP_COUNT) {
         cn_status status = run_step(st, st->step);
         if (status == CN_OK || (status == CN_PENDING && st->w.finished)) {

@@ -53,6 +53,15 @@ static bool end_commit(struct txn_test *test, struct txn *txn)
     return txn_stmt_end(txn, CN_OK) == CN_OK && txn_test_commit(test, txn) == CN_OK;
 }
 
+/* Read-only, as the check procedure runs: a transaction with no id, so the page check sees no writer of its own. */
+static struct txn *begin_ro(struct txn_test *test)
+{
+    struct txn *txn = nullptr;
+    uint32_t stmt_no = 0;
+    if (txn_begin(test->mgr, TXN_READ_ONLY, nullptr, 1, &txn) != CN_OK) return nullptr;
+    return txn_stmt_begin(txn, false, &stmt_no) == CN_OK ? txn : nullptr;
+}
+
 static uint64_t name_id(struct txn *txn, uint8_t kind, const char *name, uint32_t len)
 {
     struct store_wstate wst = {0};
@@ -353,13 +362,48 @@ static void cancel_body(void *arg, uint32_t, int *failed)
     txn_rollback(txn);
 }
 
+enum : uint32_t { DRAIN_STEPS = 100000 };
+static struct store *check_store;
+static struct store_maint check_maint;
+
+/* Drain steps until the delta holds nothing to fold: the graphs' trees then have base trees. */
+static cn_status drain_all(void)
+{
+    cn_status status = CN_OK;
+    for (uint32_t i = 0; i < DRAIN_STEPS; i++) {
+        struct sch_wait_desc wait = {0};
+        while ((status = store_drain_step(check_store, &check_test.b.ctx, &check_maint, &wait)) == CN_WAIT) spin(&wait);
+        if (status != CN_OK) return status;
+    }
+    return CN_ERR_BUSY;
+}
+
+/* The graph drained into base trees, then property writes over the base: the delta holds the newest value of every
+ * ninth node's property, so every check reads base rows and delta rows at once. */
+static bool build_drained(struct txn_test *test, uint32_t n)
+{
+    if (!build(test, n) || drain_all() != CN_EOF) return false;
+    struct txn *txn = begin_stmt(test);
+    if (txn == nullptr) return false;
+    for (uint32_t i = 0; i < n; i += 9) {
+        const struct store_owner owner = {.kind = FMT_TAG_NODE, .graph = G, .node = node_ids[i]};
+        if (prop_set(txn, &owner, prop_p, (int64_t)i + 1000) != CN_OK) return false;
+    }
+    return end_commit(test, txn);
+}
+
 static void fault_body(void *arg, uint32_t, int *failed)
 {
     struct txn_test *test = arg;
     CN_CHECK(build(test, FAULT_NODES));
 }
 
-static bool run_fault(buf_test_body *corrupt)
+static void drained_body(void *arg, uint32_t, int *failed)
+{
+    CN_CHECK(build_drained(arg, FAULT_NODES));
+}
+
+static bool run_fault_shape(buf_test_body *corrupt, bool drained)
 {
     struct txn_test *test = &check_test;
     if (txn_test_start_n(test, 2, 0) != CN_OK) return false;
@@ -370,11 +414,18 @@ static bool run_fault(buf_test_body *corrupt)
         test->env.store = store;
         test->env.commit = test_commit;
         test->env.stmt_clear = store_stmt_clear;
-        ok = buf_test_run(&test->b.s.base, 1, fault_body, test) && buf_test_run(&test->b.s.base, 1, corrupt, test);
+        check_store = store;
+        buf_test_body *prep = drained ? drained_body : fault_body;
+        ok = buf_test_run(&test->b.s.base, 1, prep, test) && buf_test_run(&test->b.s.base, 1, corrupt, test);
     }
     if (store != nullptr) store_close(store);
     txn_test_stop(test);
     return ok;
+}
+
+static bool run_fault(buf_test_body *corrupt)
+{
+    return run_fault_shape(corrupt, false);
 }
 
 static void stat_total_body(void *arg, uint32_t, int *failed)
@@ -775,7 +826,7 @@ static bool sm_bit_edit(struct txn_test *test, uint64_t page, bool set)
 
 static void pages_clean_body(void *arg, uint32_t, int *failed)
 {
-    struct txn *txn = begin_stmt(arg);
+    struct txn *txn = begin_ro(arg);
     CN_CHECK(txn != nullptr && pages_resume(txn, UINT32_MAX) == CN_OK && n_seen == 0);
     txn_rollback(txn);
 }
@@ -799,7 +850,7 @@ static void pages_writes_body(void *arg, uint32_t, int *failed)
     CN_CHECK(store_rel_delete(txn, &wst, &wait, G, node_ids[20], rtype, node_ids[21], rel_ids[20]) == CN_OK);
     CN_CHECK(prop_set(txn, &owner, prop_p, 99) == CN_OK);
     CN_CHECK(end_commit(arg, txn));
-    txn = begin_stmt(arg);
+    txn = begin_ro(arg);
     CN_CHECK(txn != nullptr && pages_resume(txn, 7) == CN_OK && n_seen == 0);
     txn_rollback(txn);
 }
@@ -811,12 +862,12 @@ CN_TEST(u_check_pages_after_writes)
 
 static void pages_unallocated_body(void *arg, uint32_t, int *failed)
 {
-    struct txn *txn = begin_stmt(arg);
+    struct txn *txn = begin_ro(arg);
     CN_CHECK(txn != nullptr);
     const uint64_t page = txn_view(txn)->meta->ref.root.page_id;
     txn_rollback(txn);
     CN_CHECK(page != 0 && sm_bit_edit(arg, page, false));
-    txn = begin_stmt(arg);
+    txn = begin_ro(arg);
     CN_CHECK(txn != nullptr && pages_resume(txn, UINT32_MAX) == CN_OK);
     CN_CHECK(n_seen == 1 && seen_page(STORE_CHECK_UNALLOCATED, page, 1));
     txn_rollback(txn);
@@ -829,12 +880,12 @@ CN_TEST(u_check_pages_unallocated)
 
 static void pages_unreached_body(void *arg, uint32_t, int *failed)
 {
-    struct txn *txn = begin_stmt(arg);
+    struct txn *txn = begin_ro(arg);
     CN_CHECK(txn != nullptr && pages_resume(txn, UINT32_MAX) == CN_OK && n_seen == 0);
     txn_rollback(txn);
     const uint64_t page = ((struct txn_test *)arg)->b.s.sm->file_pages - 2;
     CN_CHECK(sm_bit_edit(arg, page, true));
-    txn = begin_stmt(arg);
+    txn = begin_ro(arg);
     CN_CHECK(txn != nullptr && pages_resume(txn, UINT32_MAX) == CN_OK);
     CN_CHECK(n_seen == 1 && seen_page(STORE_CHECK_UNREACHED, page, 1));
     txn_rollback(txn);
@@ -923,4 +974,175 @@ CN_TEST(u_check_two_graphs)
     CN_CHECK(buf_test_run(&test->b.s.base, 1, two_graphs_body, test));
     store_close(store);
     txn_test_stop(test);
+}
+
+/* Writes page out, drops its frame, and edits its bytes, resealed: the page as the next read sees it. */
+static bool page_edit(struct txn_test *test, uint64_t page, void (*change)(uint8_t *bytes))
+{
+    uint8_t *bytes = test->b.s.base.scratch;
+    buf_pool *pool = bt_test_pool(&test->b);
+    bt_test_publish(&test->b);
+    if (buf_flush_gen(pool, test->b.s.file.slot, buf_epoch(pool, test->b.s.file.slot) - 1) != CN_OK ||
+        !buf_test_evicts(pool, test->b.s.file.slot, page) ||
+        buf_test_io(&test->b.s.base, test->b.s.file.file, OS_IO_READ, page, bytes) != CN_OK)
+        return false;
+    change(bytes);
+    fmt_page_seal(bytes, FMT_PAGE_SIZE, BUF_TEST_SEED);
+    return buf_test_io(&test->b.s.base, test->b.s.file.file, OS_IO_WRITE, page, bytes) == CN_OK;
+}
+
+/* An inner page's cells: the slot offsets from byte 32, each cell's child preference (page id, then write generation)
+ * from byte 4 of the cell. */
+enum : uint32_t { PAGE_SLOTS_AT = 32, PAGE_CHILD_AT = 4, PAGE_PREF_BYTES = 16 };
+static uint64_t dup_child;
+
+static uint32_t page_u16(const uint8_t *bytes, uint32_t at)
+{
+    return (uint32_t)bytes[at] | (uint32_t)bytes[at + 1] << 8;
+}
+
+static uint64_t le64_at(const uint8_t *p)
+{
+    uint64_t val = 0;
+    for (uint32_t i = 0; i < 8; i++) val |= (uint64_t)p[i] << (8 * i);
+    return val;
+}
+
+/* The second child of the root links the first child's page: that page has two parents. */
+static void dup_first_child(uint8_t *bytes)
+{
+    const uint32_t first = page_u16(bytes, PAGE_SLOTS_AT), second = page_u16(bytes, PAGE_SLOTS_AT + 2);
+    dup_child = le64_at(bytes + first + PAGE_CHILD_AT);
+    memcpy(bytes + second + PAGE_CHILD_AT, bytes + first + PAGE_CHILD_AT, PAGE_PREF_BYTES);
+}
+
+static uint32_t dup_rows;
+
+static cn_status count_dup(void *ctx, const struct store_check_problem *problem)
+{
+    (void)ctx;
+    if (problem->kind == STORE_CHECK_DUPLICATE && problem->subject == dup_child && problem->expected == 1) dup_rows++;
+    return CN_OK;
+}
+
+static void dup_child_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    CN_CHECK(test->mgr->delta.ref.height >= 2);
+    CN_CHECK(page_edit(test, test->mgr->delta.ref.root.page_id, dup_first_child));
+    struct txn *txn = begin_ro(test);
+    CN_CHECK(txn != nullptr);
+    struct run_ctx ctx = test->b.ctx;
+    ctx.cancel = &check_never;
+    memset(&pages_state, 0, sizeof pages_state);
+    dup_rows = 0;
+    bool done = false;
+    cn_status status = CN_OK;
+    while (!done && (status == CN_OK || status == CN_PENDING))
+        status = store_check_pages(txn, &ctx, UINT32_MAX, &pages_state, count_dup, nullptr, &done);
+    CN_CHECK(status == CN_OK && dup_rows == 1);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_pages_duplicate_child)
+{
+    CN_CHECK(run_fault(dup_child_body));
+}
+
+static bool has_kind(uint8_t kind)
+{
+    for (uint32_t i = 0; i < n_seen && i < SEEN_MAX; i++)
+        if (seen[i].kind == kind) return true;
+    return false;
+}
+
+/* A page marked allocated but unreached is found when nothing changes; here a writer commits between the first call
+ * and the rest. The allocation comparison may not report, so the only row is inexact. */
+static void pages_writer_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    struct txn *txn = begin_ro(test);
+    CN_CHECK(txn != nullptr);
+    struct run_ctx ctx = test->b.ctx;
+    ctx.cancel = &check_never;
+    n_seen = 0;
+    memset(&pages_state, 0, sizeof pages_state);
+    bool done = false;
+    CN_CHECK(store_check_pages(txn, &ctx, 1, &pages_state, collect, nullptr, &done) == CN_OK && !done);
+    struct txn *writer = begin_stmt(test);
+    CN_CHECK(writer != nullptr);
+    const struct store_owner owner = {.kind = FMT_TAG_NODE, .graph = G, .node = node_ids[10]};
+    CN_CHECK(prop_set(writer, &owner, prop_p, 99) == CN_OK && end_commit(test, writer));
+    CN_CHECK(sm_bit_edit(test, test->b.s.sm->file_pages - 2, true));
+    cn_status status = CN_OK;
+    while (!done && (status == CN_OK || status == CN_PENDING))
+        status = store_check_pages(txn, &ctx, 1, &pages_state, collect, nullptr, &done);
+    CN_CHECK(status == CN_OK && done);
+    CN_CHECK(!has_kind(STORE_CHECK_UNREACHED) && !has_kind(STORE_CHECK_UNALLOCATED) &&
+             !has_kind(STORE_CHECK_DUPLICATE));
+    CN_CHECK(n_seen == 1 && has_kind(STORE_CHECK_INEXACT));
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_pages_inexact_writer)
+{
+    CN_CHECK(run_fault(pages_writer_body));
+}
+
+/* Level 1 and level 2 on a graph with base trees and a delta: no problem, in one call and in small resumed calls. */
+static void drained_clean_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_ro(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK && n_seen == 0);
+    CN_CHECK(pages_resume(txn, UINT32_MAX) == CN_OK && n_seen == 0);
+    txn_rollback(txn);
+    txn = begin_ro(arg);
+    CN_CHECK(txn != nullptr && check_resume(txn, G, 97, true) == CN_OK && n_seen == 0);
+    CN_CHECK(pages_resume(txn, 7) == CN_OK && n_seen == 0);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_drained_clean)
+{
+    CN_CHECK(run_fault_shape(drained_clean_body, true));
+}
+
+static buf_test_body *const fault_cases[] = {
+    stat_total_body,        stat_label_body,      stat_prop_body,    missing_twin_body,  missing_node_body,
+    duplicate_rel_body,     label_missing_body,   label_extra_body,  nprop_missing_body, nprop_extra_body,
+    eprop_missing_body,     eprop_extra_body,     resume_fault_body, pages_clean_body,   pages_writes_body,
+    pages_unallocated_body, pages_unreached_body,
+};
+
+/* Every injected fault of the cases above, on the drained shape. */
+CN_TEST(u_check_faults_drained)
+{
+    for (size_t i = 0; i < sizeof fault_cases / sizeof fault_cases[0]; i++)
+        CN_CHECK(run_fault_shape(fault_cases[i], true));
+}
+
+/* The graph is dropped at the snapshot: its stat fault is not walked, and no listed graph reports it. */
+static void dropped_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    struct txn *txn = begin_stmt(test);
+    CN_CHECK(txn != nullptr);
+    struct store_key key;
+    CN_CHECK(add_stat(txn, key_stat(&key, STAT_NODES, 0, 0), 1) == CN_OK);
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    const cn_slice gname = {(const uint8_t *)"g", 1};
+    const struct base_src gsrc = base_src_slice(&gname);
+    cn_status status = CN_OK;
+    while ((status = store_graph_replace(txn, &wst, &wait, &gsrc, 0)) == CN_WAIT) spin(&wait);
+    CN_CHECK(status == CN_OK && end_commit(test, txn));
+    txn = begin_stmt(test);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK && n_seen == 0);
+    CN_CHECK(check_all_graphs(txn) == CN_OK && n_seen == 0);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_dropped_graph)
+{
+    CN_CHECK(run_fault(dropped_body));
 }

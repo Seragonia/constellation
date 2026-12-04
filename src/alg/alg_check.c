@@ -18,23 +18,31 @@ struct check_op {
 };
 
 static const char *const check_kinds[] = {
-    [STORE_CHECK_ORDER] = "order",
-    [STORE_CHECK_CORRUPT] = "corrupt",
-    [STORE_CHECK_STAT] = "stat",
-    [STORE_CHECK_TWIN] = "twin",
-    [STORE_CHECK_DUPLICATE] = "duplicate",
-    [STORE_CHECK_MISSING] = "missing",
-    [STORE_CHECK_BOUND] = "bound",
-    [STORE_CHECK_COUNT] = "count",
-    [STORE_CHECK_PAGE_COUNT] = "pages",
-    [STORE_CHECK_UNALLOCATED] = "unallocated",
-    [STORE_CHECK_UNREACHED] = "unreached",
+    [STORE_CHECK_ORDER] = "order",         [STORE_CHECK_CORRUPT] = "corrupt",
+    [STORE_CHECK_STAT] = "stat",           [STORE_CHECK_TWIN] = "twin",
+    [STORE_CHECK_DUPLICATE] = "duplicate", [STORE_CHECK_MISSING] = "missing",
+    [STORE_CHECK_BOUND] = "bound",         [STORE_CHECK_COUNT] = "count",
+    [STORE_CHECK_PAGE_COUNT] = "pages",    [STORE_CHECK_UNALLOCATED] = "unallocated",
+    [STORE_CHECK_UNREACHED] = "unreached", [STORE_CHECK_INEXACT] = "inexact",
 };
 static const char check_hex[] = "0123456789abcdef";
+static const char check_inexact[] =
+    "the allocation comparison was skipped because the database changed during the check";
 
 static cn_status check_row(void *ctx, const struct store_check_problem *problem)
 {
     struct check_op *op = ctx;
+    if (problem->kind == STORE_CHECK_INEXACT) {
+        const val_ref row[] = {
+            {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)"information", 11}},
+            {.tag = FMT_TAG_STRING,
+             .u.s = {(const uint8_t *)check_kinds[STORE_CHECK_INEXACT], strlen(check_kinds[STORE_CHECK_INEXACT])}},
+            alg_null_value(),
+            alg_int_value(0),
+            {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)check_inexact, sizeof check_inexact - 1}},
+        };
+        return alg_emit(op->run, row, 5);
+    }
     const int prefix = snprintf(
         op->detail, sizeof op->detail, "graph %llu subject %llu stat %u expected %lld found %lld status %d key ",
         (unsigned long long)problem->graph, (unsigned long long)problem->subject, (unsigned)problem->stat,
