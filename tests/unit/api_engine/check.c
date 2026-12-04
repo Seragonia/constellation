@@ -50,6 +50,29 @@ CN_TEST(u_api_check_clean)
     CN_CHECK(DeleteFileA(path));
 }
 
+/* Declared indexes over nodes with updates, removals and a delete: the full check finds every index entry and the
+ * statistics agree with the data. */
+CN_TEST(u_api_check_indexes)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    uint32_t rows = 1;
+    scratch_path(path, sizeof path, "check_indexes");
+    CN_CHECK(db_open_at(path, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(exec_text(conn, "CREATE INDEX p_name FOR (n:P) ON (n.name)") == CN_OK);
+    CN_CHECK(exec_text(conn, "CREATE INDEX p_pair FOR (n:P) ON (n.name, n.age)") == CN_OK);
+    CN_CHECK(exec_text(conn, "UNWIND range(1, 300) AS i CREATE (:P {name: 'n' + toString(i), age: i % 7})") == CN_OK);
+    CN_CHECK(exec_text(conn, "MATCH (p:P {name: 'n5'}) SET p.age = 99") == CN_OK);
+    CN_CHECK(exec_text(conn, "MATCH (p:P {name: 'n6'}) REMOVE p.age") == CN_OK);
+    CN_CHECK(exec_text(conn, "MATCH (p:P {name: 'n7'}) DETACH DELETE p") == CN_OK);
+    CN_CHECK(check_rows(conn, CN_CHECK_FULL, &rows) == CN_OK && rows == 0);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path));
+}
+
 /* Null handles and out, an unknown level, the structure level that is not built yet, and a closed connection. */
 CN_TEST(u_api_check_misuse)
 {

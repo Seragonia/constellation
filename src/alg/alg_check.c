@@ -24,6 +24,9 @@ static const char *const check_kinds[] = {
     [STORE_CHECK_BOUND] = "bound",         [STORE_CHECK_COUNT] = "count",
     [STORE_CHECK_PAGE_COUNT] = "pages",    [STORE_CHECK_UNALLOCATED] = "unallocated",
     [STORE_CHECK_UNREACHED] = "unreached", [STORE_CHECK_INEXACT] = "inexact",
+    [STORE_CHECK_ENTRY_MISSING] = "entry_missing", [STORE_CHECK_ENTRY_EXTRA] = "entry_extra",
+    [STORE_CHECK_UNIQUE] = "unique",           [STORE_CHECK_QUAD] = "quad",
+    [STORE_CHECK_TERM] = "term",               [STORE_CHECK_NAME] = "name",
 };
 static const char check_hex[] = "0123456789abcdef";
 static const char check_inexact[] =

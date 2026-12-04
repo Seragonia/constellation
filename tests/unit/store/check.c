@@ -233,6 +233,34 @@ static bool make_graph(struct txn_test *test)
     return status == CN_OK && end_commit(test, txn);
 }
 
+/* The indexes of the indexed fixture: a unique index of label A on prop p, an index of label B on p, and an index of
+ * type T on w. */
+enum : uint64_t { ID_U = 8001, ID_X = 8002, ID_R = 8003, KEYI_U = 7101, KEYI_X = 7102, KEYI_R = 7103 };
+static bool with_indexes;
+
+static bool put_index(struct txn *txn, uint64_t id, uint64_t label, uint64_t key_index, uint64_t prop, bool unique,
+                      uint8_t element)
+{
+    const uint8_t kind = unique ? CAT_CONSTRAINT_UNIQUE : CAT_INDEX_VALUE;
+    uint8_t body[1 + 8 * 3 + 1 + 1 + 1 + 1 + 8 + 2], key[11] = {FMT_KS_CATALOG >> 8, FMT_KS_CATALOG & 0xFF,
+                                                                unique ? CAT_CONSTRAINT : CAT_INDEX};
+    base_wcursor out = {body, body + sizeof body};
+    const bool ok = base_wr_u8(&out, 0) && base_wr_u64le(&out, G) && base_wr_u64le(&out, label) &&
+                    base_wr_u64le(&out, key_index) && base_wr_u8(&out, kind) && base_wr_u8(&out, element) &&
+                    base_wr_u8(&out, unique ? 1 : 0) && base_wr_u8(&out, 1) && base_wr_u64le(&out, prop) &&
+                    base_wr_u16le(&out, 0);
+    for (uint32_t i = 0; i < 8; i++) key[3 + i] = (uint8_t)(id >> (56 - 8 * i));
+    const val_ref val = {.tag = FMT_TAG_BYTES, .u.s = {body, (uint32_t)(out.p - body)}};
+    return ok && put_logical(txn, (cn_slice){key, sizeof key}, &val) == CN_OK;
+}
+
+static bool make_indexes(struct txn *txn)
+{
+    return put_index(txn, ID_U, label_a, KEYI_U, prop_p, true, CAT_ELEM_NODE) &&
+           put_index(txn, ID_X, label_b, KEYI_X, prop_p, false, CAT_ELEM_NODE) &&
+           put_index(txn, ID_R, rtype, KEYI_R, prop_w, false, CAT_ELEM_REL);
+}
+
 static bool build(struct txn_test *test, uint32_t n)
 {
     if (!make_graph(test)) return false;
@@ -246,6 +274,7 @@ static bool build(struct txn_test *test, uint32_t n)
     const uint64_t a = label_a, ab[2] = {label_a < label_b ? label_a : label_b, label_a < label_b ? label_b : label_a};
     label_set_a = set_id(txn, FMT_NAME_LABEL_SET, &a, 1);
     label_set_ab = set_id(txn, FMT_NAME_LABEL_SET, ab, 2);
+    if (with_indexes && !make_indexes(txn)) return false;
     if (!end_commit(test, txn)) return false;
     for (uint32_t base = 0; base < n; base += BATCH) {
         txn = begin_stmt(test);
@@ -1145,4 +1174,255 @@ static void dropped_body(void *arg, uint32_t, int *failed)
 CN_TEST(u_check_dropped_graph)
 {
     CN_CHECK(run_fault(dropped_body));
+}
+
+/* The indexed fixture: the drained shape with the three indexes declared before the nodes are written. */
+static bool run_indexed(buf_test_body *body)
+{
+    with_indexes = true;
+    const bool ok = run_fault_shape(body, true);
+    with_indexes = false;
+    return ok;
+}
+
+static cn_status put_quad(struct txn *txn, const uint64_t spog[4], bool *was_new)
+{
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    cn_status status = CN_OK;
+    while ((status = store_quad_put(txn, &wst, &wait, G, spog, was_new)) == CN_WAIT) spin(&wait);
+    return status;
+}
+
+/* Inline xsd:integer term ids: the value plus 2^60 under the top bit, so no dictionary entry is needed. */
+static uint64_t inl(uint64_t v)
+{
+    return (1ULL << 63) | ((1ULL << 60) + v);
+}
+
+static bool entry_of(struct txn *txn, uint64_t key_index, uint64_t prop, uint64_t node, uint8_t *key, uint32_t *len)
+{
+    const struct store_owner owner = {.kind = FMT_TAG_NODE, .graph = G, .node = node};
+    bool present = false, cut = false;
+    return store_key_entry(txn, key_index, &prop, 1, &owner, key, len, &present, &cut) == CN_OK && present;
+}
+
+/* Quads of the clean quad fixture: three in the default graph, one in named graph 77. */
+static cn_status put_quads(struct txn *txn)
+{
+    const uint64_t q[4][4] = {{inl(1), inl(2), inl(3), 0}, {inl(1), inl(2), inl(4), 0}, {inl(5), inl(2), inl(3), 0},
+                              {inl(1), inl(6), inl(3), 77}};
+    for (uint32_t i = 0; i < 4; i++) {
+        bool was_new = false;
+        CN_TRY(put_quad(txn, q[i], &was_new));
+    }
+    return CN_OK;
+}
+
+static void index_clean_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(n_seen == 0);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_index_clean)
+{
+    CN_CHECK(run_indexed(index_clean_body));
+}
+
+static void index_missing_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    uint8_t key[FMT_KEY_MAX];
+    uint32_t len = 0;
+    CN_CHECK(entry_of(txn, KEYI_U, prop_p, node_ids[0], key, &len));
+    CN_CHECK(del_logical(txn, (cn_slice){key, len}) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(n_seen == 1 && count_is(STORE_CHECK_ENTRY_MISSING, FMT_KS_KEY, 1));
+    CN_CHECK(seen[0].subject == ID_U && seen[0].key_len == len);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_entry_missing)
+{
+    CN_CHECK(run_indexed(index_missing_body));
+}
+
+/* The entry of node 0 moved to node 2, which has no p: an entry with no covered row. */
+static void index_extra_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    uint8_t key[FMT_KEY_MAX];
+    uint32_t len = 0;
+    CN_CHECK(entry_of(txn, KEYI_U, prop_p, node_ids[0], key, &len));
+    for (uint32_t i = 0; i < 8; i++) key[len - 8 + i] = (uint8_t)(node_ids[2] >> (56 - 8 * i));
+    const val_ref none = {.tag = FMT_TAG_NULL};
+    CN_CHECK(put_logical(txn, (cn_slice){key, len}, &none) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(n_seen == 1 && count_is(STORE_CHECK_ENTRY_EXTRA, FMT_KS_KEY, 1));
+    CN_CHECK(seen[0].subject == ID_U);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_entry_extra)
+{
+    CN_CHECK(run_indexed(index_extra_body));
+}
+
+/* Node 6 of label A takes the value of node 0 in the unique index: both owners hold it. */
+static void index_unique_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    uint8_t old_key[FMT_KEY_MAX], dup_key[FMT_KEY_MAX];
+    uint32_t old_len = 0, dup_len = 0;
+    CN_CHECK(entry_of(txn, KEYI_U, prop_p, node_ids[6], old_key, &old_len));
+    CN_CHECK(entry_of(txn, KEYI_U, prop_p, node_ids[0], dup_key, &dup_len));
+    for (uint32_t i = 0; i < 8; i++) dup_key[dup_len - 8 + i] = (uint8_t)(node_ids[6] >> (56 - 8 * i));
+    CN_CHECK(del_logical(txn, (cn_slice){old_key, old_len}) == CN_OK);
+    struct store_key nprop;
+    const val_ref value = {.tag = FMT_TAG_INTEGER, .u.i = 1000};
+    CN_CHECK(put_logical(txn, key_ids(&nprop, FMT_KS_NPROP, (const uint64_t[]){prop_p, node_ids[6]}, 2), &value) ==
+             CN_OK);
+    CN_CHECK(put_logical(txn, (cn_slice){dup_key, dup_len}, &value) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(n_seen == 1 && count_is(STORE_CHECK_UNIQUE, FMT_KS_KEY, 1));
+    CN_CHECK(seen[0].subject == ID_U);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_unique)
+{
+    CN_CHECK(run_indexed(index_unique_body));
+}
+
+static void index_stat_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    struct store_key key;
+    CN_CHECK(add_stat(txn, key_stat(&key, STAT_INDEX_KEYS, KEYI_X, 0), 1) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(n_seen == 1 && seen[0].kind == STORE_CHECK_STAT && seen[0].stat == STAT_INDEX_KEYS);
+    CN_CHECK(seen[0].subject == ID_X && seen[0].found == seen[0].expected + 1);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_index_stat)
+{
+    CN_CHECK(run_indexed(index_stat_body));
+}
+
+static void quad_clean_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && put_quads(txn) == CN_OK && end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    int64_t total = -1;
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(n_seen == 0);
+    CN_CHECK(store_stat_read(txn, G, STAT_QUADS, (const uint64_t[]){0, 0, 0}, &total) == CN_OK && total == 4);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_quad_clean)
+{
+    CN_CHECK(run_indexed(quad_clean_body));
+}
+
+/* The quad (1, 2, 3) of the default graph leaves POSG only. */
+static void quad_order_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && put_quads(txn) == CN_OK && end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    struct store_key key;
+    CN_CHECK(del_logical(txn, key_ids(&key, FMT_KS_POSG, (const uint64_t[]){inl(2), inl(3), inl(1), 0}, 4)) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(count_is(STORE_CHECK_QUAD, FMT_KS_SPOG, 1));
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_quad_order)
+{
+    CN_CHECK(run_indexed(quad_order_body));
+}
+
+/* A quad whose subject is an id that is neither inline nor in the dictionary. */
+static void term_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    const uint64_t spog[4] = {4242, inl(2), inl(3), 0};
+    bool was_new = false;
+    CN_CHECK(put_quad(txn, spog, &was_new) == CN_OK && end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(count_is(STORE_CHECK_TERM, FMT_KS_ID2TERM, 1));
+    const struct seen *term = find_seen(STORE_CHECK_TERM, FMT_KS_ID2TERM);
+    CN_CHECK(term != nullptr && term->subject == 4242);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_term)
+{
+    CN_CHECK(run_indexed(term_body));
+}
+
+/* A KS_LABEL row of node 0 for a label id that no name has. */
+static void name_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    const val_ref none = {.tag = FMT_TAG_NULL};
+    struct store_key key;
+    CN_CHECK(put_logical(txn, key_ids(&key, FMT_KS_LABEL, (const uint64_t[]){999999, node_ids[0]}, 2), &none) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(count_is(STORE_CHECK_NAME, FMT_KS_NAMES, 1));
+    const struct seen *name = find_seen(STORE_CHECK_NAME, FMT_KS_NAMES);
+    CN_CHECK(name != nullptr && name->subject == 999999);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_name)
+{
+    CN_CHECK(run_indexed(name_body));
+}
+
+static void quad_stat_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && put_quads(txn) == CN_OK && end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    struct store_key key;
+    CN_CHECK(add_stat(txn, key_stat(&key, STAT_QUADS, inl(2), 0), 1) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(count_is(STORE_CHECK_STAT, FMT_KS_STATDELTA, 1));
+    CN_CHECK(seen[0].stat == STAT_QUADS && seen[0].subject == inl(2));
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_quad_stat)
+{
+    CN_CHECK(run_indexed(quad_stat_body));
 }

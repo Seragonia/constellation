@@ -449,5 +449,14 @@ struct store_check_pages {
 /* The smallest graph at or above from that the snapshot's catalog lists (a KS_GRAPHS row or tree), for the model checks
  * of every graph; *found false past the last one. */
 [[nodiscard]] cn_status store_check_next_graph(struct txn *txn, uint64_t from, uint64_t *graph, bool *found);
+/* Finding kinds of the model checks added after the page checks (store_check.c). */
+enum : uint8_t {
+    STORE_CHECK_ENTRY_MISSING = STORE_CHECK_INEXACT + 1,
+    STORE_CHECK_ENTRY_EXTRA,
+    STORE_CHECK_UNIQUE,
+    STORE_CHECK_QUAD,
+    STORE_CHECK_TERM,
+    STORE_CHECK_NAME,
+};
 
 #endif
