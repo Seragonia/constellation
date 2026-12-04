@@ -146,6 +146,11 @@ CN_TEST(u_api_copy_reject)
     CN_CHECK(rej_read(path, text, sizeof text));
     CN_CHECK(strstr(text, "\"no target node\"") != nullptr && strstr(text, "\"no source node\"") != nullptr);
     CN_CHECK(strstr(text, "fewer fields than columns") != nullptr && rej_records(text) == 4);
+    // One numbering: data rows count from 1 under the header, and the records come in source order, then row order.
+    const char *first = strstr(text, "0,3,"), *second = strstr(text, "\n1,2,,\"no target node\""),
+               *third = strstr(text, "\n1,3,,\"no source node\""), *fourth = strstr(text, "\n1,4,");
+    CN_CHECK(first == text && second != nullptr && third != nullptr && fourth != nullptr);
+    CN_CHECK(first < second && second < third && third < fourth);
     CN_CHECK(rej_count(conn, "MATCH (n:Person) RETURN count(*)", "3,"));
     CN_CHECK(rej_count(conn, "MATCH ()-[r:KNOWS]->() RETURN count(*)", "2,"));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));

@@ -57,7 +57,6 @@ enum ld_phase : uint8_t {
     LD_PH_REL_MERGE_SRC, /* source keys merged with KEYS: END1 */
     LD_PH_REL_SORT_DST,
     LD_PH_REL_MERGE_DST, /* target keys merged with KEYS: END2 */
-    LD_PH_REL_MISSING,   /* the rejected relationships with a missing end, to the reject sink in input order */
     LD_PH_REL_SORT_ORDER,/* END2 sorted by (source, type, target, sequence) */
     LD_PH_REL_BUILD_OUT, /* KS_OUT with the relationship ids, the properties, the counts */
     LD_PH_REL_SORT_EPROPS,
@@ -68,6 +67,7 @@ enum ld_phase : uint8_t {
     LD_PH_REL_SORT_RTYPE,
     LD_PH_REL_BUILD_RTYPE,
     LD_PH_STATS,         /* KS_STATDELTA from the counts */
+    LD_PH_REJECTS,       /* every rejected row, in input order, to the reject sink; the reject limit is checked here */
     LD_PH_PUBLISH,       /* the graph's descriptor, then the tree references for the commit */
     LD_PH_DONE,
 };
@@ -98,8 +98,8 @@ enum ld_stream_id : uint8_t {
     LD_S_STATS_SORTED,
     LD_S_NROWS,       /* node rows in input order: key, then the payload with its constant labels */
     LD_S_RROWS,       /* relationship rows in input order: source key, then the payload */
-    LD_S_MISS,        /* relationships with a missing end: keyed by their sequence, payload the end (LD_END_*) */
-    LD_S_MISS_SORTED,
+    LD_S_REJ_TEXT,    /* the text of every rejected row, in the order the rejects were made: the reader's and the missing ends' */
+    LD_S_REJ,         /* one record per rejected row: its sequence (big-endian), then its place in REJ_TEXT (offset, length) */
     LD_S_NAMES,       /* the distinct data names of a kind, in byte order */
     LD_S_OCC,         /* the occurrences of data names, in name order: name, then (sequence, slot) */
     LD_S_IDS,         /* the occurrences with their ids: (sequence, slot) key, then the id */
@@ -233,7 +233,13 @@ struct ld_state {
     uint64_t reader_rejects; /* rows the readers rejected under on_error skip */
     uint64_t missed;         /* relationships with a missing end, rejected under missing reject */
     struct io_options ropts; /* the current source's reader options: the reject sink and the reject budget left */
-    struct io_sink discard;  /* the reject sink of a skip with no destination: the rows are only counted */
+    struct io_sink rej_sink; /* the readers' reject sink: each record goes to REJ_TEXT and REJ, see ld_publish.c */
+    uint64_t rej_text_len;   /* bytes of REJ_TEXT written */
+    uint64_t rej_start;      /* where the record being parsed starts in REJ_TEXT */
+    uint64_t rej_num[2];     /* its source and row */
+    uint8_t rej_state;       /* the parser's place in a record, see ld_publish.c */
+    uint8_t rej_field;       /* the comma-separated field of the record's head */
+    bool rej_open;           /* a record is being parsed */
     uint64_t n_rels;      /* relationships in END2, counted by the relationship ids */
     uint64_t rel_next;    /* the next relationship id */
     uint64_t rel_base;    /* the first relationship id, from the relationship sequence */
@@ -412,11 +418,15 @@ cn_status ld_append_props(struct ld_state *st);
 cn_status ld_append_rels(struct ld_state *st);
 cn_status ld_append_eprops(struct ld_state *st);
 
-/* A relationship with a missing end under LD_MISSING_REJECT: its sequence and the end, into LD_S_MISS; the records go to
- * the reject sink, in input order, at LD_PH_REL_MISSING. */
+/* A relationship with a missing end under LD_MISSING_REJECT: its record goes to the reject stream (ld_pass_rels.c). */
 enum ld_end : uint8_t { LD_END_SOURCE = 1, LD_END_TARGET = 2 };
 cn_status ld_miss(struct ld_state *st, uint64_t seq, uint8_t end);
-cn_status ld_pass_rel_missing(struct ld_state *st);
+
+/* The reject records (ld_publish.c): the bytes of a record as a reader writes one, source, row, offset, reason and raw
+ * bytes, are kept with their sequence, and ld_pass_rejects writes them all to the reject sink in input order. */
+cn_status ld_reject_text(struct ld_state *st, const uint8_t *bytes, uint32_t n);
+struct io_sink ld_reject_sink(struct ld_state *st);
+cn_status ld_pass_rejects(struct ld_state *st);
 
 /* The key map (ld_keymap.c): built from KEYS; keymap_on stays false when a grant is refused. */
 cn_status ld_pass_keymap(struct ld_state *st);

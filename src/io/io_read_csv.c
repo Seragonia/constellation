@@ -43,6 +43,13 @@ static uint8_t *window_at(struct io_reader_state *reader, uint32_t offset)
     return (uint8_t *)reader->window.ptr + offset;
 }
 
+/* The row number of the record at ordinal record, the same in the messages, the reject records and the batch's sequence:
+ * the first data row is 1; a header record, when there is one, is row 0 and counts in no data row. */
+static uint64_t row_of(const struct io_reader_state *reader, uint64_t record)
+{
+    return reader->options->header ? record : record + 1;
+}
+
 static struct io_codec *codec_of(struct io_reader_state *reader)
 {
     return (struct io_codec *)window_at(reader, WIN_CODEC);
@@ -298,11 +305,11 @@ static cn_status transcode(struct io_reader_state *reader, uint8_t *dst, uint32_
         const uint8_t *unit = encoded + csv->enc_off;
         uint64_t offset = csv->dec_pos - csv->enc_len;
         if (!next_char(reader->options->encoding, unit, csv->enc_len, &code_point, &len))
-            return io_row_error(reader, CN_ERR_IMPORT_CORRUPT, csv->record + 1, 0, offset, "unpaired UTF-16 surrogate",
+            return io_row_error(reader, CN_ERR_IMPORT_CORRUPT, row_of(reader, csv->record), 0, offset, "unpaired UTF-16 surrogate",
                                 (cn_slice){unit, csv->enc_len < 4 ? csv->enc_len : 4});
         if (len == 0) {
             if (!csv->dec_eof) break;
-            return io_row_error(reader, CN_ERR_IMPORT_CORRUPT, csv->record + 1, 0, offset,
+            return io_row_error(reader, CN_ERR_IMPORT_CORRUPT, row_of(reader, csv->record), 0, offset,
                                 "source ends inside a UTF-16 character", (cn_slice){unit, csv->enc_len});
         }
         *got += utf8_put(code_point, dst + *got);
@@ -706,7 +713,7 @@ static cn_status sample_record(struct io_reader_state *reader, const uint8_t *by
         if (reader->options->schema != nullptr) return CN_OK;
         cn_status status = io_csv_fields(&csv->dialect, bytes, len, name_field, &walk);
         if (status != CN_OK)
-            return io_row_error(reader, status, csv->record + 1, walk.col + 1, csv->in_base + csv->rec_off, walk.reason,
+            return io_row_error(reader, status, row_of(reader, csv->record), walk.col + 1, csv->in_base + csv->rec_off, walk.reason,
                                 (cn_slice){bytes, len});
         csv->has_names = true;
         csv->n_cols = walk.col;
@@ -715,7 +722,7 @@ static cn_status sample_record(struct io_reader_state *reader, const uint8_t *by
     if (csv->n_cols == 0 && !csv->has_names) {
         CN_TRY(io_csv_fields(&csv->dialect, bytes, len, count_field, &walk));
         if (walk.col > CSV_COLS_MAX)
-            return io_row_error(reader, CN_ERR_IMPORT_LIMIT, csv->record + 1, 0, csv->in_base + csv->rec_off,
+            return io_row_error(reader, CN_ERR_IMPORT_LIMIT, row_of(reader, csv->record), 0, csv->in_base + csv->rec_off,
                                 "more than 65,534 columns", (cn_slice){bytes, len});
         csv->n_cols = walk.col;
         CN_TRY(tags_fill(reader, csv->n_cols, reader->options->all_text ? FMT_TAG_STRING : TAG_SAMPLED));
@@ -804,11 +811,11 @@ static cn_status long_stage(struct io_reader_state *reader, struct long_record *
         csv->rec_off += used;
         CN_TRY(kept);
         if (status == CN_ERR_IMPORT_LIMIT)
-            return io_row_error(reader, status, csv->record + 1, rec->n_fields + 1, start, "field of 2 GiB or more",
+            return io_row_error(reader, status, row_of(reader, csv->record), rec->n_fields + 1, start, "field of 2 GiB or more",
                                 (cn_slice){nullptr, 0});
         CN_TRY(status);
         if (*found == IO_CSV_BAD)
-            return io_row_error(reader, CN_ERR_IMPORT_CORRUPT, csv->record + 1, 0, csv->in_base + csv->rec_off, reason,
+            return io_row_error(reader, CN_ERR_IMPORT_CORRUPT, row_of(reader, csv->record), 0, csv->in_base + csv->rec_off, reason,
                                 (cn_slice){nullptr, 0});
         if (*found != IO_CSV_MORE) break;
         csv->window_full = false;
@@ -843,7 +850,7 @@ static cn_status long_header(struct io_reader_state *reader, struct long_record 
 {
     struct io_read_csv *csv = csv_of(reader);
     if (rec->n_fields > CSV_COLS_MAX)
-        return io_row_error(reader, CN_ERR_IMPORT_LIMIT, csv->record + 1, 0, csv->in_base, "more than 65,534 columns",
+        return io_row_error(reader, CN_ERR_IMPORT_LIMIT, row_of(reader, csv->record), 0, csv->in_base, "more than 65,534 columns",
                             (cn_slice){nullptr, 0});
     if (!csv->names_open) CN_TRY(names_page(reader));
     uint8_t *dst = window_at(reader, WIN_NAMES);
@@ -853,7 +860,7 @@ static cn_status long_header(struct io_reader_state *reader, struct long_record 
         CN_TRY(long_len_get(rec, i, &stored));
         uint32_t len = stored & ~LONG_QUOTED;
         if (len > NAMES_BYTES)
-            return io_row_error(reader, CN_ERR_IMPORT_LIMIT, csv->record + 1, i + 1, csv->in_base,
+            return io_row_error(reader, CN_ERR_IMPORT_LIMIT, row_of(reader, csv->record), i + 1, csv->in_base,
                                 "column name longer than 8192 bytes", (cn_slice){nullptr, 0});
         for (uint32_t done = 0, got = 0; done < len; done += got) {
             CN_TRY(tmp_stream_read_at(&rec->fields, off + done, dst + done, len - done, &got));
@@ -878,7 +885,7 @@ static cn_status long_sample(struct io_reader_state *reader, struct long_record 
     if (csv->header_left) return reader->options->schema != nullptr ? CN_OK : long_header(reader, rec);
     if (csv->n_cols == 0 && !csv->has_names) {
         if (rec->n_fields > CSV_COLS_MAX)
-            return io_row_error(reader, CN_ERR_IMPORT_LIMIT, csv->record + 1, 0, csv->in_base,
+            return io_row_error(reader, CN_ERR_IMPORT_LIMIT, row_of(reader, csv->record), 0, csv->in_base,
                                 "more than 65,534 columns", (cn_slice){nullptr, 0});
         csv->n_cols = rec->n_fields;
         CN_TRY(tags_fill(reader, csv->n_cols, reader->options->all_text ? FMT_TAG_STRING : TAG_SAMPLED));
@@ -939,7 +946,7 @@ static cn_status long_reject(struct long_record *rec, cn_status code, uint32_t c
     uint32_t got = 0;
     CN_TRY(tmp_stream_read_at(&rec->raw, 0, sample, sizeof(sample), &got));
     struct raw_walk walk = {reader, &rec->raw};
-    return io_row_reject_pieces(reader, code, csv->record + 1, column, rec->start, reason, raw_pieces, &walk,
+    return io_row_reject_pieces(reader, code, row_of(reader, csv->record), column, rec->start, reason, raw_pieces, &walk,
                                 (cn_slice){sample, got});
 }
 
@@ -967,7 +974,7 @@ static cn_status long_row(struct io_reader_state *reader, struct long_record *re
     cn_status status = exec_batch_row_begin(out);
     if (status == CN_PENDING) return CN_ERR_INTERNAL; /* the batch was emptied first */
     CN_TRY(status);
-    val_ref sequence = {.tag = FMT_TAG_INTEGER, .u.i = (int64_t)csv->record};
+    val_ref sequence = {.tag = FMT_TAG_INTEGER, .u.i = (int64_t)row_of(reader, csv->record)};
     CN_TRY(exec_batch_cell_set(reader->ctx, out, 0, &sequence));
     off = 0;
     for (uint32_t i = 0; i < rec->n_fields; i++) {
@@ -979,7 +986,7 @@ static cn_status long_row(struct io_reader_state *reader, struct long_record *re
     }
     status = exec_batch_row_end(reader->ctx, out);
     if (status == CN_PENDING)
-        return io_row_error(reader, CN_ERR_IMPORT_LIMIT, csv->record + 1, 0, rec->start, "row larger than a batch",
+        return io_row_error(reader, CN_ERR_IMPORT_LIMIT, row_of(reader, csv->record), 0, rec->start, "row larger than a batch",
                             (cn_slice){nullptr, 0});
     CN_TRY(status);
     reader->counts.rows_read++;
@@ -1024,7 +1031,7 @@ static cn_status sample(struct io_reader_state *reader)
         }
         const uint8_t *bytes = window_at(reader, WIN_INPUT) + csv->rec_off;
         if (found == IO_CSV_BAD)
-            return io_row_error(reader, CN_ERR_IMPORT_CORRUPT, csv->record + 1, 0, csv->in_base + csv->rec_off + len,
+            return io_row_error(reader, CN_ERR_IMPORT_CORRUPT, row_of(reader, csv->record), 0, csv->in_base + csv->rec_off + len,
                                 reason, (cn_slice){bytes, len});
         if (found == IO_CSV_RECORD && (csv->header_left || !is_blank(bytes, len)))
             CN_TRY(sample_record(reader, bytes, len));
@@ -1086,19 +1093,19 @@ static cn_status add_row(struct io_reader_state *reader, struct exec_batch *out,
     }
     if (status != CN_OK) {
         if (walk.reason == nullptr) return status;
-        CN_TRY(io_row_reject(reader, walk.code, csv->record + 1, walk.col + 1, csv->in_base + csv->rec_off, walk.reason,
+        CN_TRY(io_row_reject(reader, walk.code, row_of(reader, csv->record), walk.col + 1, csv->in_base + csv->rec_off, walk.reason,
                              (cn_slice){bytes, len}));
         reader->counts.rows_read++;
         return CN_OK;
     }
     CN_TRY(exec_batch_row_begin(out));
-    val_ref sequence = {.tag = FMT_TAG_INTEGER, .u.i = (int64_t)csv->record};
+    val_ref sequence = {.tag = FMT_TAG_INTEGER, .u.i = (int64_t)row_of(reader, csv->record)};
     CN_TRY(exec_batch_cell_set(reader->ctx, out, 0, &sequence));
     walk.col = 0;
     CN_TRY(io_csv_fields(&csv->dialect, bytes, len, set_field, &walk));
     status = exec_batch_row_end(reader->ctx, out);
     if (status == CN_PENDING && out->rows == 0)
-        return io_row_error(reader, CN_ERR_IMPORT_LIMIT, csv->record + 1, 0, csv->in_base + csv->rec_off,
+        return io_row_error(reader, CN_ERR_IMPORT_LIMIT, row_of(reader, csv->record), 0, csv->in_base + csv->rec_off,
                             "row larger than a batch", (cn_slice){bytes, len});
     CN_TRY(status);
     reader->counts.rows_read++;
@@ -1230,7 +1237,7 @@ cn_status io_csv_next(struct io_reader_state *reader, struct exec_batch *out)
         }
         const uint8_t *bytes = window_at(reader, WIN_INPUT) + csv->rec_off;
         if (found == IO_CSV_BAD)
-            return io_row_error(reader, CN_ERR_IMPORT_CORRUPT, csv->record + 1, 0, csv->in_base + csv->rec_off + len,
+            return io_row_error(reader, CN_ERR_IMPORT_CORRUPT, row_of(reader, csv->record), 0, csv->in_base + csv->rec_off + len,
                                 reason, (cn_slice){bytes, len});
         if (found == IO_CSV_RECORD && !csv->header_left && !is_blank(bytes, len)) {
             status = add_row(reader, out, bytes, len);

@@ -2375,6 +2375,82 @@ static void rej_big_build(void)
     }
 }
 
+/* One record of a reject stream: its source, its row and its reason. */
+struct rej_rec {
+    uint32_t source;
+    uint64_t row;
+    char reason[32];
+};
+static struct rej_rec rej_got[REJ_BIG];
+static const char rej_reason_fields[] = "fewer fields than columns";
+static const char rej_reason_source[] = "no source node";
+static const char rej_reason_target[] = "no target node";
+
+/* The records of a reject stream, in order: "source,row,offset,\"reason\",\"raw\"\n" with the offset empty for a missing
+ * end. Returns the count, or SIZE_MAX when a record does not parse. */
+static size_t rej_parse(const char *bytes, size_t len, struct rej_rec *out, size_t cap)
+{
+    size_t n = 0, i = 0;
+    while (i < len) {
+        unsigned src = 0;
+        unsigned long long row = 0;
+        int used = 0;
+        if (n == cap || sscanf(bytes + i, "%u,%llu,%n", &src, &row, &used) != 2 || used <= 0)
+            return SIZE_MAX;
+        i += (size_t)used;
+        while (i < len && bytes[i] != '"')
+            i++;
+        i++;
+        struct rej_rec *rec = &out[n++];
+        rec->source = src;
+        rec->row = row;
+        size_t r = 0;
+        for (; i < len && bytes[i] != '"'; i++)
+            if (r + 1 < sizeof rec->reason)
+                rec->reason[r++] = bytes[i];
+        rec->reason[r] = '\0';
+        // The closing quote of the reason, the comma and the opening quote of the raw bytes, which end at a quote and a
+        // newline; a doubled quote inside them is one of their own.
+        i += 3;
+        while (i < len) {
+            if (bytes[i] == '"' && i + 1 < len && bytes[i + 1] == '"') {
+                i += 2;
+                continue;
+            }
+            i++;
+            if (bytes[i - 1] == '"')
+                break;
+        }
+        i++;
+    }
+    return n;
+}
+
+/* The rejects of rej_big in input order: the persons first (source 0), then the relationships (source 1), each row once,
+ * the reader's and the missing ends' in the order of their rows. REJ_ROW_BASE is the row of data row 1. */
+enum : uint32_t { REJ_ROW_BASE = 1 };
+static bool rej_big_expect(const struct rej_rec *got, size_t n)
+{
+    size_t k = 0;
+    for (uint32_t i = 1; i <= REJ_BIG; i++) {
+        if (i % REJ_BIG_STEP != 0)
+            continue;
+        if (k >= n || got[k].source != 0 || got[k].row != i - 1 + REJ_ROW_BASE || strcmp(got[k].reason, rej_reason_fields) != 0)
+            return false;
+        k++;
+    }
+    for (uint32_t i = 1; i < REJ_BIG; i++) {
+        const uint32_t kind = rej_big_kind(i);
+        if (kind == 0)
+            continue;
+        const char *reason = kind == 1 ? rej_reason_source : kind == 2 ? rej_reason_target : rej_reason_fields;
+        if (k >= n || got[k].source != 1 || got[k].row != i - 1 + REJ_ROW_BASE || strcmp(got[k].reason, reason) != 0)
+            return false;
+        k++;
+    }
+    return k == n;
+}
+
 static void reject_big_body(void *, uint32_t, int *failed)
 {
     rej_big_build();
@@ -2389,6 +2465,10 @@ static void reject_big_body(void *, uint32_t, int *failed)
     CN_CHECK(collected.len <= sizeof reject_on_bytes);
     memcpy(reject_on_bytes, collected.bytes, collected.len);
     reject_on_len = collected.len;
+    // The reader's rejects (too few fields) and the missing ends interleave in one relationship source: the stream is in
+    // input order, sources in list order, rows in their order.
+    CN_CHECK(rej_parse(reject_on_bytes, reject_on_len, rej_got, REJ_BIG) == rej_big_rejected);
+    CN_CHECK(rej_big_expect(rej_got, rej_big_rejected));
 
     // The key map refused: the same counts, and the same reject stream.
     collected.len = 0;

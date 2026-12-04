@@ -324,8 +324,6 @@ cn_status ld_pass_rel_join(struct ld_state *st)
     if (st->sub == 0) {
         CN_TRY(ld_reader_open(st, 0, LD_S_RROWS));
         CN_TRY(ld_reader_open(st, 1, LD_S_IDS_SORTED));
-        if (st->spec.missing == LD_MISSING_REJECT)
-            CN_TRY(ld_stream_open(st, LD_S_MISS));
         if (st->keymap_on) {
             CN_TRY(ld_stream_open(st, LD_S_END2));
             st->n_rels = 0;
@@ -495,45 +493,17 @@ cn_status ld_pass_rel_sort_order(struct ld_state *st)
     return ld_sort_stream(st, LD_S_END2, LD_S_END2_SORTED, 32, false);
 }
 
-/* A relationship with a missing end: one record, keyed by its sequence (big-endian, so input order), the end as payload. */
+/* A relationship with a missing end, rejected: its record goes to the reject stream now, as the reader writes a rejected row
+ * (ld_reject_text): source ordinal, row, offset (empty: the batch holds no offset per row), reason, raw bytes (empty: the
+ * row's text is not kept). */
 cn_status ld_miss(struct ld_state *st, uint64_t seq, uint8_t end)
 {
-    uint8_t key[8];
-    put_u64be(key, seq);
+    char line[128];
+    const int n = snprintf(line, sizeof line, "%u,%llu,,\"%s\",\"\"\n", (unsigned)(seq >> 48),
+                           (unsigned long long)(seq & (LD_ROWS_PER_SOURCE_MAX - 1)),
+                           end == LD_END_TARGET ? "no target node" : "no source node");
     st->missed++;
-    return ld_put_var(st, LD_S_MISS, key, sizeof key, &end, 1);
-}
-
-/* The rejected relationships in input order, each as the reader writes a rejected row: source ordinal, row, offset (empty:
- * the reader's record of a row that parsed is not kept), reason, raw bytes (empty for the same reason). */
-cn_status ld_pass_rel_missing(struct ld_state *st)
-{
-    if (st->spec.missing != LD_MISSING_REJECT)
-        return CN_OK;
-    CN_TRY(ld_stream_seal(st, LD_S_MISS));
-    CN_TRY(ld_sort_stream(st, LD_S_MISS, LD_S_MISS_SORTED, 8, false));
-    CN_TRY(ld_reader_open(st, 0, LD_S_MISS_SORTED));
-    for (;;) {
-        uint8_t key[8], end = 0;
-        uint32_t klen = 0, plen = 0;
-        const cn_status status = ld_read_var(st, 0, key, &klen, &end, &plen, sizeof key, 1);
-        if (status == CN_EOF)
-            break;
-        CN_TRY(status);
-        const uint64_t seq = get_u64be(key);
-        if (st->spec.reject != nullptr) {
-            char line[128];
-            const int n = snprintf(line, sizeof line, "%u,%llu,,\"%s\",\"\"\n", (unsigned)(seq >> 48),
-                                   (unsigned long long)(seq & (LD_ROWS_PER_SOURCE_MAX - 1)),
-                                   end == LD_END_TARGET ? "no target node" : "no source node");
-            CN_TRY(st->spec.reject->write(st->spec.reject->ctx, (const uint8_t *)line, (uint32_t)n));
-        }
-    }
-    ld_reader_close(st, 0);
-    ld_stream_drop(st, LD_S_MISS_SORTED);
-    if (st->reader_rejects + st->missed > st->spec.reject_limit)
-        return ld_fail(st, CN_ERR_IMPORT_LIMIT, "more rejected rows than the limit");
-    return CN_OK;
+    return ld_reject_text(st, (const uint8_t *)line, (uint32_t)n);
 }
 
 /* KS_OUT from the relationship order: each relationship's id counts up from 0, its property set, and the property records. */

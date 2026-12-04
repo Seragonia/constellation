@@ -3,7 +3,8 @@
 
 cn_status ld_stream_open(struct ld_state *st, uint32_t which)
 {
-    const enum tmp_mode mode = which == LD_S_NODES || which == LD_S_KEYS || which == LD_S_END2_SORTED || which == LD_S_NAMES
+    const enum tmp_mode mode = which == LD_S_NODES || which == LD_S_KEYS || which == LD_S_END2_SORTED || which == LD_S_NAMES ||
+                                       which == LD_S_REJ_TEXT
                                    ? TMP_REWINDABLE
                                    : TMP_FORWARD;
     CN_TRY(tmp_stream_create(&st->exec->run, mode, &st->streams[which]));

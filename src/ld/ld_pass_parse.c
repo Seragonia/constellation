@@ -219,6 +219,8 @@ cn_status ld_pass_parse(struct ld_state *st)
     struct exec_batch *batch = (struct exec_batch *)st->batch.ptr;
     if (st->sub == 0) {
         CN_TRY(ld_stream_open(st, LD_S_NROWS));
+        CN_TRY(ld_stream_open(st, LD_S_REJ_TEXT));
+        CN_TRY(ld_stream_open(st, LD_S_REJ));
         CN_TRY(ld_sort_open(st, SORT_RECORD_MAX));
         st->cur_source = 0;
         st->sub = 1;

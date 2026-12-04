@@ -454,19 +454,19 @@ static void errors_body(void *arg, uint32_t, int *failed)
     // A short row stops the read, naming its row and column.
     options = (struct io_options){.header = true};
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "a,b\n1,2\n3\n", true) == CN_ERR_IMPORT_CORRUPT);
-    CN_CHECK(message_is(test, "source #3:3:2: fewer fields than columns at byte 8: \"3\\x0A\"", 8));
+    CN_CHECK(message_is(test, "source #3:2:2: fewer fields than columns at byte 8: \"3\\x0A\"", 8));
     // A value after the sample that does not fit its sampled type.
     uint32_t pos = (uint32_t)snprintf(big, sizeof(big), "v\n");
     for (uint32_t i = 0; i < 1100; i++) pos += (uint32_t)snprintf(big + pos, sizeof(big) - pos, "%u\n", i);
     snprintf(big + pos, sizeof(big) - pos, "x\n");
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, big, true) == CN_ERR_IMPORT_CORRUPT);
-    CN_CHECK(message_is(test, "source #3:1102:1: not an integer at byte 4392: \"x\\x0A\"", 4392));
+    CN_CHECK(message_is(test, "source #3:1101:1: not an integer at byte 4392: \"x\\x0A\"", 4392));
     // Skipped rows go to the reject sink, up to the limit.
     static struct memory_sink rejects;
     struct io_sink sink = {.write = memory_write, .ctx = &rejects};
     options = (struct io_options){.header = true, .on_error = IO_ON_ERROR_SKIP, .reject = &sink, .reject_limit = 1};
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "a,b\n1,2\n3\n4,5\n", true) == CN_OK && text_is("1,2;4,5;"));
-    CN_CHECK(strcmp(rejects.text, "3,3,8,\"fewer fields than columns\",\"3\n\"\n") == 0);
+    CN_CHECK(strcmp(rejects.text, "3,2,8,\"fewer fields than columns\",\"3\n\"\n") == 0);
     options.reject_limit = 0;
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "a,b\n1,2\n3\n4,5\n", true) == CN_ERR_IMPORT_LIMIT);
     // A quote left open.
@@ -508,7 +508,7 @@ static void errors_body(void *arg, uint32_t, int *failed)
     memset(&rejects, 0, sizeof(rejects));
     options = (struct io_options){.header = true, .on_error = IO_ON_ERROR_SKIP, .reject = &sink, .reject_limit = 1};
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, big, true) == CN_OK && text_is("1,a;3,b;"));
-    static const char head[] = "3,3,8,\"more fields than columns\",\"";
+    static const char head[] = "3,2,8,\"more fields than columns\",\"";
     CN_CHECK(rejects.len == sizeof(head) - 1 + 59005 + 2 && memcmp(rejects.text, head, sizeof(head) - 1) == 0 &&
              memcmp(rejects.text + sizeof(head) - 1, big + 8, 59005) == 0 &&
              memcmp(rejects.text + rejects.len - 2, "\"\n", 2) == 0);
@@ -534,7 +534,7 @@ static void errors_body(void *arg, uint32_t, int *failed)
     CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_CSV, &options, &stream, nullptr) == CN_OK &&
              io_reader_next(&reader, fix.batch.ptr) == CN_OK);
     exec_cell_get(fix.batch.ptr, 0, 1, &second);
-    CN_CHECK(second.u.i == 1);
+    CN_CHECK(second.u.i == 2);
     exec_batch_unref(fix.ctx.lobs, fix.batch.ptr);
     io_reader_close(&reader);
     // UTF-16 both ways with a BOM and a surrogate pair, ISO-8859-1; an unpaired surrogate and a cut unit fail.

@@ -1,6 +1,7 @@
 /* The publish side: the sorted streams and their trees, the statistics, and the graph's descriptor with the tree references
  * for the commit. A sort reads a stream of (key, payload) records and writes them in key order; a build turns a sorted
  * stream into one tree. */
+#include <stdio.h>
 #include <string.h>
 
 #include "ld_internal.h"
@@ -238,5 +239,177 @@ cn_status ld_pass_publish(struct ld_state *st)
     st->result.rels_loaded = st->n_rels;
     st->result.rows_read = st->rows_read;
     st->result.path = LD_PATH_FAST;
+    return CN_OK;
+}
+
+static uint64_t get_u64be(const uint8_t *at)
+{
+    uint64_t value = 0;
+    for (uint32_t i = 0; i < 8; i++)
+        value = value << 8 | at[i];
+    return value;
+}
+
+/* The reject records. A record is the reader's: "%u,%llu,%llu,\"", the reason, "\",\"", the raw bytes with each quote
+ * doubled, "\"" and a newline. The bytes go to REJ_TEXT as they come, and a record's place in REJ_TEXT is kept under its
+ * sequence when its newline comes, so ld_pass_rejects can sort the places and copy the text out in input order. */
+enum : uint8_t { REJ_HEAD = 0, REJ_REASON, REJ_REASON_QUOTE, REJ_SEP, REJ_RAW, REJ_RAW_QUOTE };
+enum : uint8_t { REJ_HEAD_FIELDS = 3 };
+
+static cn_status rej_byte(struct ld_state *st, uint8_t c, uint64_t at)
+{
+    if (!st->rej_open) {
+        st->rej_open = true;
+        st->rej_start = at;
+        st->rej_num[0] = 0;
+        st->rej_num[1] = 0;
+        st->rej_field = 0;
+        st->rej_state = REJ_HEAD;
+    }
+    switch (st->rej_state) {
+    case REJ_HEAD:
+        if (c >= '0' && c <= '9') {
+            if (st->rej_field < 2)
+                st->rej_num[st->rej_field] = st->rej_num[st->rej_field] * 10 + (uint64_t)(c - '0');
+            return CN_OK;
+        }
+        if (c == ',' && st->rej_field < REJ_HEAD_FIELDS) {
+            st->rej_field++;
+            return CN_OK;
+        }
+        if (c == '"' && st->rej_field == REJ_HEAD_FIELDS) {
+            st->rej_state = REJ_REASON;
+            return CN_OK;
+        }
+        break;
+    case REJ_REASON:
+        if (c == '"')
+            st->rej_state = REJ_REASON_QUOTE;
+        return CN_OK;
+    case REJ_REASON_QUOTE:
+        if (c == '"') {
+            st->rej_state = REJ_REASON;
+            return CN_OK;
+        }
+        if (c == ',') {
+            st->rej_state = REJ_SEP;
+            return CN_OK;
+        }
+        break;
+    case REJ_SEP:
+        if (c == '"') {
+            st->rej_state = REJ_RAW;
+            return CN_OK;
+        }
+        break;
+    case REJ_RAW:
+        if (c == '"')
+            st->rej_state = REJ_RAW_QUOTE;
+        return CN_OK;
+    case REJ_RAW_QUOTE:
+        if (c == '"') {
+            st->rej_state = REJ_RAW;
+            return CN_OK;
+        }
+        if (c == '\n') {
+            uint8_t key[8], place[16];
+            put_u64be(key, ld_seq((uint32_t)st->rej_num[0], st->rej_num[1]));
+            put_u64le(place, st->rej_start);
+            put_u64le(place + 8, at + 1 - st->rej_start);
+            st->rej_open = false;
+            return ld_put_var(st, LD_S_REJ, key, sizeof key, place, sizeof place);
+        }
+        break;
+    }
+    return CN_ERR_CORRUPT_TEMP;
+}
+
+cn_status ld_reject_text(struct ld_state *st, const uint8_t *bytes, uint32_t n)
+{
+    CN_TRY(ld_stream_put(st, LD_S_REJ_TEXT, bytes, n));
+    for (uint32_t i = 0; i < n; i++)
+        CN_TRY(rej_byte(st, bytes[i], st->rej_text_len + i));
+    st->rej_text_len += n;
+    return CN_OK;
+}
+
+static cn_status rej_write(void *ctx, const uint8_t *bytes, uint32_t n)
+{
+    return ld_reject_text(ctx, bytes, n);
+}
+
+static cn_status rej_finish(void *, bool)
+{
+    return CN_OK;
+}
+
+struct io_sink ld_reject_sink(struct ld_state *st)
+{
+    return (struct io_sink){.write = rej_write, .finish = rej_finish, .ctx = st};
+}
+
+/* The place of one record in REJ_TEXT, copied to the reject sink in chunks of a slab. */
+static cn_status rej_copy(struct ld_state *st, uint64_t at, uint64_t len, struct io_sink *sink)
+{
+    uint8_t *buf = st->pay.ptr;
+    while (len > 0) {
+        uint32_t got = 0;
+        const uint32_t want = len < WORK_BYTES ? (uint32_t)len : WORK_BYTES;
+        cn_status status = tmp_stream_read_at(&st->streams[LD_S_REJ_TEXT], at, buf, want, &got);
+        if (status == CN_EOF)
+            status = CN_ERR_CORRUPT_TEMP;
+        CN_TRY(status);
+        if (got == 0)
+            return CN_ERR_CORRUPT_TEMP;
+        CN_TRY(sink->write(sink->ctx, buf, got));
+        at += got;
+        len -= got;
+    }
+    return CN_OK;
+}
+
+/* Every rejected row of the load, the readers' and the missing ends', in input order: the places sorted by sequence, each
+ * copied to the reject sink. The reject limit is passed at the first record past it, which is named. Nothing is written
+ * through a sink without a reject destination; the rows are only counted. */
+cn_status ld_pass_rejects(struct ld_state *st)
+{
+    if (st->rej_text_len == 0)
+        return CN_OK;
+    CN_TRY(ld_stream_seal(st, LD_S_REJ_TEXT));
+    CN_TRY(ld_stream_seal(st, LD_S_REJ));
+    CN_TRY(ld_reader_open(st, 0, LD_S_REJ));
+    CN_TRY(ld_sort_open(st, 8));
+    for (;;) {
+        uint8_t key[8], place[16];
+        uint32_t klen = 0, plen = 0;
+        const cn_status status = ld_read_var(st, 0, key, &klen, place, &plen, sizeof key, sizeof place);
+        if (status == CN_EOF)
+            break;
+        CN_TRY(status);
+        CN_TRY(ld_sort_add(st, key, sizeof key, 0, place, sizeof place));
+    }
+    ld_reader_close(st, 0);
+    ld_stream_drop(st, LD_S_REJ);
+    CN_TRY(ld_sort_finish(st));
+    uint64_t count = 0;
+    for (;;) {
+        cn_slice key = {nullptr, 0}, place = {nullptr, 0};
+        bool eof = false;
+        CN_TRY(ld_sort_next(st, &key, &place, &eof));
+        if (eof)
+            break;
+        count++;
+        if (count > st->spec.reject_limit) {
+            const uint64_t seq = get_u64be(key.ptr);
+            char message[160];
+            snprintf(message, sizeof message, "more rejected rows than the limit, first past it: source %llu row %llu",
+                     (unsigned long long)(seq >> 48), (unsigned long long)(seq & (LD_ROWS_PER_SOURCE_MAX - 1)));
+            return ld_fail(st, CN_ERR_IMPORT_LIMIT, message);
+        }
+        if (st->spec.reject != nullptr)
+            CN_TRY(rej_copy(st, get_u64le(place.ptr), get_u64le(place.ptr + 8), st->spec.reject));
+    }
+    ld_sort_close(st);
+    ld_stream_drop(st, LD_S_REJ_TEXT);
     return CN_OK;
 }

@@ -148,6 +148,7 @@ cn_status ld_job_open(struct ld_job *job, const struct ld_env *env, const struct
     memset(st, 0, sizeof *st);
     st->spec = *spec;
     st->exec = env->exec;
+    st->rej_sink = ld_reject_sink(st);
     CN_TRY(ld_vec_open(st, &st->keylabels, sizeof(struct ld_keylabel)));
     CN_TRY(ld_vec_open(st, &st->labels, sizeof(struct ld_count)));
     CN_TRY(ld_vec_open(st, &st->props, sizeof(struct ld_prop)));
@@ -237,7 +238,6 @@ cn_status ld_bulk_step(struct ld_job *job, bool *done)
         case LD_PH_REL_MERGE_SRC: status = ld_pass_rel_merge_src(st); break;
         case LD_PH_REL_SORT_DST: status = ld_pass_rel_sort_dst(st); break;
         case LD_PH_REL_MERGE_DST: status = ld_pass_rel_merge_dst(st); break;
-        case LD_PH_REL_MISSING: status = ld_pass_rel_missing(st); break;
         case LD_PH_REL_SORT_ORDER: status = ld_pass_rel_sort_order(st); break;
         case LD_PH_REL_BUILD_OUT: status = st->append ? ld_append_rels(st) : ld_pass_rel_build_out(st); break;
         case LD_PH_REL_SORT_EPROPS: status = ld_pass_rel_sort_eprops(st); break;
@@ -248,6 +248,7 @@ cn_status ld_bulk_step(struct ld_job *job, bool *done)
         case LD_PH_REL_SORT_RTYPE: status = ld_pass_rel_sort_rtype(st); break;
         case LD_PH_REL_BUILD_RTYPE: status = ld_pass_rel_build_rtype(st); break;
         case LD_PH_STATS: status = ld_pass_stats(st); break;
+        case LD_PH_REJECTS: status = ld_pass_rejects(st); break;
         case LD_PH_PUBLISH: status = ld_pass_publish(st); break;
         case LD_PH_DONE:
             *done = true;
@@ -264,18 +265,21 @@ cn_status ld_bulk_step(struct ld_job *job, bool *done)
             st->phase = LD_PH_REL_PARSE;
         // The relationship ends were resolved in the key map: the source and target sorts and merges are not needed.
         if (st->phase == LD_PH_REL_SORT_SRC && st->keymap_used)
-            st->phase = LD_PH_REL_MISSING;
+            st->phase = LD_PH_REL_SORT_ORDER;
         // No relationship source, or no relationship: the passes that only build relationship trees are skipped.
         if (st->phase == LD_PH_REL_PARSE && st->n_rel_sources == 0)
             st->phase = LD_PH_STATS;
         if (st->phase == LD_PH_REL_BUILD_OUT && st->n_rels == 0)
             st->phase = LD_PH_STATS;
-        // Append mode ends after the relationship properties: the commit of the statement publishes the load.
-        if (st->append && st->phase >= LD_PH_REL_STREAMS) {
+        // Append mode ends after the relationship properties, and after the rejects: the commit of the statement publishes
+        // the load.
+        if (st->append && st->phase >= LD_PH_REL_STREAMS && st->phase < LD_PH_REJECTS) {
             st->result.rows_read = st->rows_read;
             st->result.rels_loaded = st->n_rels;
-            st->phase = LD_PH_DONE;
+            st->phase = LD_PH_REJECTS;
         }
+        if (st->append && st->phase == LD_PH_PUBLISH)
+            st->phase = LD_PH_DONE;
     }
 }
 
