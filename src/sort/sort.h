@@ -26,6 +26,7 @@ typedef cn_status (*sort_combine_fn)(void *combine_ctx, uint8_t *acc, uint32_t *
 struct sort_spec {
     uint32_t slabs;          /* g: at least SORT_SLABS_MIN, or SORT_SLABS_LONG_MIN when long_keys */
     uint32_t prefix_len;     /* 1 to SORT_PREFIX_MAX */
+    uint32_t share;          /* slabs of the grant beyond g the run area may take without asking for growth */
     bool long_keys;          /* keys may be longer than prefix_len; their tails go to the sorter's key stream */
     uint64_t limit;          /* records kept after collapse; UINT64_MAX keeps all */
     bool unique;             /* never with combine */

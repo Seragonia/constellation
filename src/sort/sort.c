@@ -393,7 +393,7 @@ cn_status sort_slab_take(struct sort_state *sst, mem_slab *out)
  * stream's tail and its cache. */
 uint32_t sort_area_budget(const struct sort_state *sst)
 {
-    return sst->spec.slabs - 2 - (sst->spec.long_keys ? 2u : 0u) + sst->grown;
+    return sst->spec.slabs - 2 - (sst->spec.long_keys ? 2u : 0u);
 }
 
 /* Places a record in the area: stored, or not when the area is full. A long key goes whole to the key stream first,
@@ -412,26 +412,38 @@ cn_status sort_area_add(struct sort_state *sst, const uint8_t *key, uint32_t key
     uint32_t slabs_needed = sst->rec_slabs + sst->ent_slabs + (need_rec ? 1u : 0u) + (need_ent ? 1u : 0u);
     bool caps =
         (need_rec && sst->rec_slabs == SORT_RUN_SLABS_MAX) || (need_ent && sst->ent_slabs == SORT_RUN_SLABS_MAX);
-    // Past g the area grows while the account's grant does (10-operators.md rule 2); a refusal means: write the run.
-    if (!caps && slabs_needed > sort_area_budget(sst)) {
-        const uint32_t extra = slabs_needed - sort_area_budget(sst);
-        if (mem_grant_grow(sst->ctx->runtime, sst->ctx->account, extra)) sst->grown += extra;
-    }
-    if (caps || slabs_needed > sort_area_budget(sst)) {
+    if (caps) {
         if (sst->ent_n == 0) return sort_fail(sst, CN_ERR_INTERNAL);
         return CN_OK;
     }
+    // Inside g a slab is owed. Past g the area takes a slab of its share of the grant, then asks for a larger grant
+    // (10-operators.md rule 2); when neither comes the area is full and the run is written.
+    mem_slab got[2] = {{nullptr}, {nullptr}};
+    uint32_t n_got = 0;
+    for (uint32_t k = 0; k < (need_rec ? 1u : 0u) + (need_ent ? 1u : 0u); k++) {
+        if (slabs_needed - ((need_rec ? 1u : 0u) + (need_ent ? 1u : 0u)) + k < sort_area_budget(sst)) {
+            CN_TRY(sort_slab_take(sst, &got[n_got++]));
+            continue;
+        }
+        const uint32_t past = slabs_needed - ((need_rec ? 1u : 0u) + (need_ent ? 1u : 0u)) + k - sort_area_budget(sst);
+        cn_status status = CN_ERR_NO_GRANT;
+        if (past < sst->spec.share) status = mem_slab_get(sst->ctx->runtime, sst->ctx->account, &got[n_got]);
+        if (status == CN_ERR_NO_GRANT && mem_grant_grow(sst->ctx->runtime, sst->ctx->account, 1))
+            status = mem_slab_get(sst->ctx->runtime, sst->ctx->account, &got[n_got]);
+        if (status == CN_ERR_NO_GRANT) {
+            while (n_got > 0) mem_slab_put(sst->ctx->runtime, sst->ctx->account, got[--n_got]);
+            if (sst->ent_n == 0) return sort_fail(sst, CN_ERR_INTERNAL);
+            return CN_OK;
+        }
+        if (status != CN_OK) return sort_fail(sst, status);
+        n_got++;
+    }
+    n_got = 0;
     if (need_rec) {
-        mem_slab slab = {nullptr};
-        CN_TRY(sort_slab_take(sst, &slab));
-        work->rec[sst->rec_slabs++] = slab;
+        work->rec[sst->rec_slabs++] = got[n_got++];
         sst->rec_off = 0;
     }
-    if (need_ent) {
-        mem_slab slab = {nullptr};
-        CN_TRY(sort_slab_take(sst, &slab));
-        work->ent[sst->ent_slabs++] = slab;
-    }
+    if (need_ent) work->ent[sst->ent_slabs++] = got[n_got];
     uint8_t stored_key[SORT_KEY_MAX];
     memcpy(stored_key, key, long_key ? sst->spec.prefix_len : key_len);
     if (long_key) {
