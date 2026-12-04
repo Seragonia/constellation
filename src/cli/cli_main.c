@@ -14,7 +14,7 @@ enum : uint32_t {
     CLI_EXIT_OPEN = 3,
     CLI_EXIT_INTERRUPT = 130,
     CLI_OUT_BYTES = 65536,
-    CLI_FIELD_BYTES = 65536,
+    CLI_PIECE_BYTES = 65536,
     CLI_STRING_BIND_MIN = 1000, /* a string above this is bound through the value writer, in pieces */
 };
 
@@ -65,8 +65,7 @@ struct output {
 
 struct cli {
     struct cli_options opts;
-    struct cli_out out;   /* standard output, or the output file */
-    struct cli_out field; /* one CSV or table cell */
+    struct cli_out out; /* standard output, or the output file */
     struct slab_list params;
     struct slab_list inputs;
     uint32_t n_params;
@@ -75,6 +74,7 @@ struct cli {
     const char *const *argv;
     struct output output;
     bool bad_param;
+    bool reported; /* a failed cell has been reported on standard error */
     bool terminal;
     bool json_first; /* no result row printed yet in the json array */
     bool timer, quit, cap_set, argv_params_done;
@@ -85,17 +85,11 @@ struct cli {
 };
 
 static struct cli cli;
-static uint8_t out_buf[CLI_OUT_BYTES], field_buf[CLI_FIELD_BYTES];
+static uint8_t out_buf[CLI_OUT_BYTES], piece_buf[CLI_PIECE_BYTES];
 
 static cn_status out_flush(void *, const uint8_t *bytes, uint32_t n)
 {
     return os_std_write(1, bytes, n);
-}
-
-/* A cell longer than the field buffer is cut there. */
-static cn_status field_flush(void *, const uint8_t *, uint32_t)
-{
-    return CN_ERR_UNSUPPORTED;
 }
 
 static void err_text(const char *text)
@@ -152,31 +146,151 @@ static void put_u64(struct cli_out *out, uint64_t value)
     cli_out_bytes(out, digits + at, sizeof digits - at);
 }
 
-/* A scalar's text from the engine, in pieces. */
-static void put_text(struct cli_out *out, const cn_value *value, uint32_t style)
+/* A failed cell or column: its code, and the engine's message when it gave one. Sets the flag that keeps print_rows
+ * from reporting the same failure again. */
+static void err_cell(cn_status status, const char *message)
 {
-    char piece[256];
-    uint64_t offset = 0;
-    uint32_t n = 0;
-    uint8_t done = 0;
-    while (!done && cn_value_text(value, style, offset, piece, sizeof piece, &n, &done) == CN_OK) {
-        cli_out_bytes(out, piece, n);
-        offset += n;
-        if (n == 0 && !done) break;
+    cli.reported = true;
+    err_text("statement: error ");
+    err_number(status);
+    if (message != nullptr && message[0] != '\0') {
+        err_text(": ");
+        err_text(message);
     }
-    if (!done) put(out, style == CN_TEXT_JSON ? "null" : "?");
+    err_text("\n");
 }
 
-/* A value that is no list, map or path, as JSON. */
-static void put_json_scalar(struct cli_out *out, const cn_value *value)
+/* A cell or a column name is written in pieces: each piece is read from its source at an offset, so a value of any size
+ * streams through piece_buf. */
+struct bytes_src {
+    const uint8_t *ptr;
+    uint64_t len;
+};
+
+static cn_status read_bytes(void *ctx, uint64_t offset, uint8_t *dst, uint32_t cap, uint32_t *n)
 {
-    if (value->type == CN_TYPE_STRING) {
-        cli_out_json_string(out, value->u.bytes.ptr, value->u.bytes.len);
-    } else if (value->type == CN_TYPE_NODE) {
+    const struct bytes_src *src = ctx;
+    uint64_t left = src->len - offset;
+    *n = left < cap ? (uint32_t)left : cap;
+    if (*n > 0) memcpy(dst, src->ptr + offset, *n);
+    return CN_OK;
+}
+
+struct text_src {
+    const cn_value *value;
+    uint32_t style;
+};
+
+static cn_status read_text(void *ctx, uint64_t offset, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    const struct text_src *src = ctx;
+    uint8_t done = 0;
+    cn_status status = cn_value_text(src->value, src->style, offset, (char *)dst, cap, n, &done);
+    if (status != CN_OK) err_cell(status, nullptr);
+    return status;
+}
+
+static cn_status read_chain(void *ctx, uint64_t offset, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    const struct cli_chain *chain = ctx;
+    uint64_t left = chain->len - offset;
+    uint32_t want = left < cap ? (uint32_t)left : cap;
+    *n = 0;
+    while (*n < want) {
+        const uint8_t *piece = nullptr;
+        uint32_t k = cli_chain_at(chain, offset + *n, &piece);
+        if (k > want - *n) k = want - *n;
+        memcpy(dst + *n, piece, k);
+        *n += k;
+    }
+    return CN_OK;
+}
+
+struct lob_src {
+    cn_lob lob;
+    cn_error error;
+};
+
+static cn_status read_lob(void *ctx, uint64_t offset, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    struct lob_src *src = ctx;
+    cn_status status = cn_lob_read(src->lob, offset, dst, cap, n, &src->error);
+    if (status != CN_OK) err_cell(status, cn_error_message(&src->error));
+    return status;
+}
+
+struct column_src {
+    cn_result result;
+    uint32_t col;
+    uint64_t len;
+};
+
+static cn_status read_column(void *ctx, uint64_t offset, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    const struct column_src *src = ctx;
+    *n = 0;
+    if (offset >= src->len) return CN_OK;
+    return cn_result_column_name(src->result, src->col, offset, (char *)dst, cap, n);
+}
+
+/* The mode of a text in the format: JSON for the JSON formats, the field of csv and tsv, and for a table the text as
+ * the terminal shows it, or as it is when the output is not a terminal. */
+static uint32_t text_mode(uint32_t format)
+{
+    if (format == CLI_FORMAT_CSV) return CLI_OUT_CSV;
+    if (format == CLI_FORMAT_TSV) return CLI_OUT_TSV;
+    if (format == CLI_FORMAT_JSON || format == CLI_FORMAT_JSONL) return CLI_OUT_JSON;
+    return cli.terminal || cli.opts.escape_controls ? CLI_OUT_TERMINAL : CLI_OUT_RAW;
+}
+
+/* A table shows the first characters of a cell and says how long the cell is. */
+enum : uint32_t { CLI_TABLE_CHARS = 256 };
+
+static uint32_t cell_cut(uint32_t format)
+{
+    return format == CLI_FORMAT_TABLE ? CLI_TABLE_CHARS : 0;
+}
+
+static cn_status put_piece(struct cli_out *out, uint32_t mode, uint32_t cut, bool hex, cli_read_fn read, void *ctx)
+{
+    struct cli_piece piece = {.read = read, .ctx = ctx, .hex = hex, .mode = mode, .cut = cut};
+    cn_status status = cli_out_piece(out, &piece, piece_buf, sizeof piece_buf);
+    if (status != CN_OK) return status;
+    if (piece.cut_made) {
+        put(out, " ... (");
+        put_u64(out, piece.total);
+        put(out, " bytes)");
+    }
+    return CN_OK;
+}
+
+/* A large string or bytes value, read through its lob. The engine gives the type of a large value only through the
+ * scalar's type, so a large value of another type cannot be written yet. */
+static cn_status put_large(struct cli_out *out, uint32_t format, uint32_t type, cn_lob lob)
+{
+    if (type != CN_TYPE_STRING && type != CN_TYPE_BYTES) {
+        err_cell(CN_ERR_UNSUPPORTED, "a large value of this type cannot be printed yet");
+        return CN_ERR_UNSUPPORTED;
+    }
+    struct lob_src src = {.lob = lob};
+    return put_piece(out, text_mode(format), cell_cut(format), type == CN_TYPE_BYTES, read_lob, &src);
+}
+
+/* A value that is no list, map or path, as JSON: a string, bytes (as hex), a node, a relationship or a scalar's text.
+ */
+static cn_status put_json_scalar(struct cli_out *out, const cn_value *value)
+{
+    if (value->type == CN_TYPE_STRING || value->type == CN_TYPE_BYTES) {
+        struct bytes_src src = {.ptr = value->u.bytes.ptr, .len = value->u.bytes.len};
+        return put_piece(out, CLI_OUT_JSON, 0, value->type == CN_TYPE_BYTES, read_bytes, &src);
+    }
+    if (value->type == CN_TYPE_NODE) {
         put(out, "{\"id\":");
         put_u64(out, value->u.node.id);
         put(out, "}");
-    } else if (value->type == CN_TYPE_RELATIONSHIP) {
+        return CN_OK;
+    }
+    if (value->type == CN_TYPE_RELATIONSHIP) {
         put(out, "{\"id\":");
         put_u64(out, value->u.relationship.id);
         put(out, ",\"start\":");
@@ -184,9 +298,10 @@ static void put_json_scalar(struct cli_out *out, const cn_value *value)
         put(out, ",\"end\":");
         put_u64(out, value->u.relationship.end);
         put(out, "}");
-    } else {
-        put_text(out, value, CN_TEXT_JSON);
+        return CN_OK;
     }
+    struct text_src src = {.value = value, .style = CN_TEXT_JSON};
+    return put_piece(out, CLI_OUT_RAW, 0, false, read_text, &src);
 }
 
 static bool is_container(const cn_value *value)
@@ -195,19 +310,24 @@ static bool is_container(const cn_value *value)
            value->type == CN_TYPE_PATH;
 }
 
-/* A list, map or path as JSON, a path as the array of its nodes and relationships. One bit per open container says
- * whether it has an item yet. */
-static bool put_json_container(struct cli_out *out, cn_batch batch, uint32_t col, uint32_t row)
+/* A list, map or path as JSON, a path as the array of its nodes and relationships, read through its reader. One bit per
+ * open container says whether it has an item yet. */
+static cn_status put_json_container(struct cli_out *out, cn_batch batch, uint32_t col, uint32_t row)
 {
     static uint8_t has_item[512];
-    cn_value_reader reader;
+    cn_value_reader reader = {0};
     cn_value_event event = 0;
     cn_value scalar;
+    cn_error error = {0};
     uint32_t depth = 0;
     bool after_key = false;
-    if (cn_value_reader_open(batch, col, row, &reader, nullptr) != CN_OK) return false;
+    cn_status status = cn_value_reader_open(batch, col, row, &reader, &error);
+    if (status != CN_OK) {
+        err_cell(status, cn_error_message(&error));
+        return status;
+    }
     has_item[0] = 0;
-    while (cn_value_reader_next(reader, &event, &scalar, nullptr) == CN_OK && event != CN_VE_END) {
+    while ((status = cn_value_reader_next(reader, &event, &scalar, &error)) == CN_OK && event != CN_VE_END) {
         if (event == CN_VE_LIST_END || event == CN_VE_PATH_END || event == CN_VE_MAP_END) {
             put(out, event == CN_VE_MAP_END ? "}" : "]");
             depth--;
@@ -218,85 +338,131 @@ static bool put_json_container(struct cli_out *out, cn_batch batch, uint32_t col
         after_key = event == CN_VE_MAP_KEY;
         if (event == CN_VE_LIST_BEGIN || event == CN_VE_PATH_BEGIN || event == CN_VE_MAP_BEGIN) {
             put(out, event == CN_VE_MAP_BEGIN ? "{" : "[");
-            if (++depth == sizeof has_item) break;
+            if (++depth == sizeof has_item) {
+                err_cell(CN_ERR_UNSUPPORTED, "a value nested deeper than 512 levels cannot be printed yet");
+                status = CN_ERR_UNSUPPORTED;
+                break;
+            }
             has_item[depth] = 0;
         } else if (event == CN_VE_MAP_KEY) {
-            cli_out_json_string(out, scalar.u.bytes.ptr, scalar.u.bytes.len);
+            struct bytes_src key = {.ptr = scalar.u.bytes.ptr, .len = scalar.u.bytes.len};
+            status = put_piece(out, CLI_OUT_JSON, 0, false, read_bytes, &key);
             put(out, ":");
+        } else if (event == CN_VE_LARGE_SCALAR) {
+            cn_lob lob = {0};
+            status = cn_value_reader_lob(reader, &lob);
+            if (status == CN_OK) {
+                status = put_large(out, CLI_FORMAT_JSONL, scalar.type, lob);
+                (void)cn_lob_close(lob);
+            }
         } else {
-            put_json_scalar(out, &scalar);
+            status = put_json_scalar(out, &scalar);
         }
+        if (status != CN_OK) break;
     }
-    return cn_value_reader_close(reader) == CN_OK && event == CN_VE_END;
+    cn_status closed = cn_value_reader_close(reader);
+    if (status == CN_OK) status = closed;
+    if (status != CN_OK && !cli.reported) err_cell(status, cn_error_message(&error));
+    return status;
 }
 
-static bool put_json_cell(struct cli_out *out, cn_batch batch, uint32_t col, uint32_t row, const cn_value *value)
+static cn_status chain_flush(void *ctx, const uint8_t *bytes, uint32_t n)
 {
-    if (is_container(value)) return put_json_container(out, batch, col, row);
-    put_json_scalar(out, value);
-    return true;
+    return cli_chain_append(ctx, bytes, n);
 }
 
-/* A cell of the csv, tsv and table formats: plain text for scalars, JSON for the rest. */
-static bool put_plain_cell(struct cli_out *out, cn_batch batch, uint32_t col, uint32_t row, const cn_value *value)
+/* A node, relationship, list, map or path in a plain format: its JSON is collected first, then it is written as a field
+ * of the format, since the field's quotes depend on its text. */
+static cn_status put_collected(struct cli_out *out, uint32_t format, cn_batch batch, uint32_t col, uint32_t row,
+                               const cn_value *value)
 {
-    if (value->type == CN_TYPE_NULL || value->type == CN_TYPE_UNBOUND) return true;
-    if (value->type == CN_TYPE_STRING) {
-        cli_out_bytes(out, value->u.bytes.ptr, value->u.bytes.len);
-        return true;
+    struct cli_chain text = {0};
+    uint8_t stage[1024];
+    struct cli_out collect = {.buf = stage, .cap = sizeof stage, .flush = chain_flush, .ctx = &text};
+    cn_status status =
+        is_container(value) ? put_json_container(&collect, batch, col, row) : put_json_scalar(&collect, value);
+    if (status == CN_OK) status = cli_out_flush(&collect);
+    if (status == CN_OK) status = put_piece(out, text_mode(format), cell_cut(format), false, read_chain, &text);
+    cli_chain_free(&text);
+    return status;
+}
+
+/* A large cell: its lob is opened on the batch, read in pieces, and closed. */
+static cn_status put_large_cell(struct cli_out *out, uint32_t format, cn_batch batch, uint32_t col, uint32_t row,
+                                const cn_value *value)
+{
+    cn_lob lob = {0};
+    cn_error error = {0};
+    cn_status status = cn_lob_open(batch, col, row, &lob, &error);
+    if (status != CN_OK) {
+        err_cell(status, cn_error_message(&error));
+        return status;
     }
+    status = put_large(out, format, value->type, lob);
+    (void)cn_lob_close(lob);
+    return status;
+}
+
+/* One cell of a row, as its format writes it: the JSON value of a JSON format, otherwise the field of csv, tsv or
+ * table, where a null is an empty field. */
+static cn_status put_cell(struct cli_out *out, uint32_t format, cn_batch batch, uint32_t col, uint32_t row,
+                          const cn_value *value)
+{
+    bool json = format == CLI_FORMAT_JSON || format == CLI_FORMAT_JSONL;
+    if (value->flags & CN_VALUE_LARGE) return put_large_cell(out, format, batch, col, row, value);
+    if (json) {
+        if (is_container(value)) return put_json_container(out, batch, col, row);
+        return put_json_scalar(out, value);
+    }
+    if (value->type == CN_TYPE_NULL || value->type == CN_TYPE_UNBOUND) return CN_OK;
     if (is_container(value) || value->type == CN_TYPE_NODE || value->type == CN_TYPE_RELATIONSHIP)
-        return put_json_cell(out, batch, col, row, value);
-    put_text(out, value, CN_TEXT_PLAIN);
-    return true;
+        return put_collected(out, format, batch, col, row, value);
+    if (value->type == CN_TYPE_STRING || value->type == CN_TYPE_BYTES) {
+        struct bytes_src src = {.ptr = value->u.bytes.ptr, .len = value->u.bytes.len};
+        return put_piece(out, text_mode(format), cell_cut(format), value->type == CN_TYPE_BYTES, read_bytes, &src);
+    }
+    struct text_src src = {.value = value, .style = CN_TEXT_PLAIN};
+    return put_piece(out, text_mode(format), cell_cut(format), false, read_text, &src);
 }
 
-/* One finished cell or column name on standard output, quoted or escaped as the format and the terminal ask. */
-static void field_out(uint32_t format, bool null, bool last)
+/* A column's name, written as a cell of the format. */
+static cn_status put_column(struct cli_out *out, cn_result result, uint32_t col, uint32_t format)
 {
-    struct cli_out *out = &cli.out;
-    if (format == CLI_FORMAT_CSV || format == CLI_FORMAT_TSV) {
-        cli_out_csv(out, cli.field.buf, cli.field.len, format == CLI_FORMAT_CSV ? ',' : '\t', null);
-        put(out, last ? "\r\n" : format == CLI_FORMAT_CSV ? "," : "\t");
-    } else {
-        if (cli.terminal || cli.opts.escape_controls)
-            cli_out_terminal(out, cli.field.buf, cli.field.len);
-        else
-            cli_out_bytes(out, cli.field.buf, cli.field.len);
-        put(out, last ? "\n" : " | ");
-    }
-    cli.field.len = 0;
-    cli.field.status = CN_OK;
+    struct column_src src = {.result = result, .col = col};
+    uint32_t type = 0;
+    cn_status status = cn_result_column(result, col, &src.len, &type);
+    if (status != CN_OK) return status;
+    return put_piece(out, text_mode(format), 0, false, read_column, &src);
 }
 
-static cn_status column_name(cn_result result, uint32_t col, struct cli_out *out)
+static void put_separator(uint32_t format, bool last)
 {
-    char piece[256];
-    uint64_t len = 0, offset = 0;
-    uint32_t n = 0, type = 0;
-    CN_TRY(cn_result_column(result, col, &len, &type));
-    while (offset < len) {
-        CN_TRY(cn_result_column_name(result, col, offset, piece, sizeof piece, &n));
-        cli_out_bytes(out, piece, n);
-        offset += n;
-    }
-    return CN_OK;
+    if (format == CLI_FORMAT_CSV || format == CLI_FORMAT_TSV)
+        put(&cli.out, last ? "\r\n" : format == CLI_FORMAT_CSV ? "," : "\t");
+    else
+        put(&cli.out, last ? "\n" : " | ");
 }
 
 static cn_status print_rows(cn_result result, uint32_t format)
 {
     cn_batch batch;
-    cn_error error;
+    cn_error error = {0};
     uint32_t n_cols = 0;
     struct cli_out *out = &cli.out;
     bool json = format == CLI_FORMAT_JSON || format == CLI_FORMAT_JSONL;
-    CN_TRY(cn_result_column_count(result, &n_cols));
-    for (uint32_t col = 0; !json && col < n_cols; col++) {
-        CN_TRY(column_name(result, col, &cli.field));
-        field_out(format, false, col + 1 == n_cols);
+    bool next_failed = false;
+    cli.reported = false;
+    cn_status status = cn_result_column_count(result, &n_cols);
+    for (uint32_t col = 0; status == CN_OK && !json && col < n_cols; col++) {
+        status = put_column(out, result, col, format);
+        if (status == CN_OK) put_separator(format, col + 1 == n_cols);
     }
-    cn_status status = CN_OK;
-    while ((status = cn_result_next(result, &batch, &error)) == CN_OK) {
+    while (status == CN_OK) {
+        status = cn_result_next(result, &batch, &error);
+        if (status != CN_OK) {
+            next_failed = true;
+            break;
+        }
         uint32_t rows = 0;
         status = cn_batch_rows(batch, &rows);
         for (uint32_t row = 0; status == CN_OK && row < rows; row++) {
@@ -307,32 +473,29 @@ static cn_status print_rows(cn_result result, uint32_t format)
                 cn_value value;
                 status = cn_batch_value(batch, col, row, &value);
                 if (status != CN_OK) break;
-                bool whole = true;
                 if (json) {
-                    CN_TRY(column_name(result, col, &cli.field));
-                    cli_out_json_string(out, cli.field.buf, cli.field.len);
-                    cli.field.len = 0;
+                    status = put_column(out, result, col, format);
                     put(out, ":");
-                    whole = put_json_cell(out, batch, col, row, &value);
+                    if (status == CN_OK) status = put_cell(out, format, batch, col, row, &value);
                     put(out, col + 1 == n_cols ? "" : ",");
                 } else {
-                    whole = put_plain_cell(&cli.field, batch, col, row, &value);
-                    field_out(format, value.type == CN_TYPE_NULL || value.type == CN_TYPE_UNBOUND, col + 1 == n_cols);
+                    status = put_cell(out, format, batch, col, row, &value);
+                    if (status == CN_OK) put_separator(format, col + 1 == n_cols);
                 }
-                if (!whole) status = CN_ERR_UNSUPPORTED;
             }
             if (json) put(out, format == CLI_FORMAT_JSONL ? "}\n" : "}");
         }
         (void)cn_batch_release(batch);
         // Rows leave as they arrive, one batch at a time.
         if (status == CN_OK) status = cli_out_flush(out);
-        if (status != CN_OK) break;
     }
     if (status == CN_EOF) return CN_OK;
-    if (status == CN_ERR_UNSUPPORTED)
-        err_text("a value of this result cannot be printed yet\n");
-    else
-        err_report("statement", status, &error);
+    if (!cli.reported) {
+        if (next_failed)
+            err_report("statement", status, &error);
+        else
+            err_cell(status, nullptr);
+    }
     return status;
 }
 
@@ -592,6 +755,51 @@ static void grant_keep(void *ctx, uint32_t kind, const char *value)
     if (pass->status != CN_OK) err_report(value, pass->status, pass->error);
 }
 
+/* A file the user named, opened for reading. Under --no-file-access none is read; under --allow-read directories, only
+ * a file that lies under one of them. The check is on the opened file, so a link cannot lead out of a directory. */
+struct read_pass {
+    os_file *file;
+    bool allowed;
+};
+
+/* An --allow-read directory that holds the file, by its canonical path. */
+static void read_keep(void *ctx, uint32_t kind, const char *value)
+{
+    struct read_pass *pass = ctx;
+    if (kind != CLI_REPEAT_ALLOW_READ || pass->allowed) return;
+    os_dir *dir = nullptr;
+    char canonical[512];
+    if (os_dir_open(value, &dir, nullptr) != CN_OK) return;
+    if (os_dir_canonical(dir, canonical, sizeof canonical) == CN_OK) {
+        bool under = false;
+        if (os_file_under(pass->file, canonical, (uint32_t)strlen(canonical), &under) == CN_OK) pass->allowed = under;
+    }
+    os_dir_close(dir);
+}
+
+static cn_status file_read_open(const char *path, os_file **out)
+{
+    if (cli.opts.file_access == CN_FS_NONE) {
+        err_text("--no-file-access: no file can be read\n");
+        return CN_ERR_NOT_ALLOWED;
+    }
+    cn_status status = os_file_open(path, OS_READ, out, nullptr);
+    if (status != CN_OK) {
+        err_text("the file could not be opened for reading\n");
+        return status;
+    }
+    if (cli.opts.file_access == CN_FS_ALL) return CN_OK;
+    struct read_pass pass = {.file = *out};
+    struct cli_options again;
+    const char *message = nullptr, *bad = nullptr;
+    (void)cli_args_parse(cli.argc, cli.argv, &again, read_keep, &pass, &message, &bad);
+    if (pass.allowed) return CN_OK;
+    os_file_close(*out);
+    *out = nullptr;
+    err_text("the file is not under an --allow-read directory\n");
+    return CN_ERR_FILE_ACCESS_DENIED;
+}
+
 /* Calls take with each block of the file, read into a slab, until take returns false: the status of the open or read.
  */
 static cn_status file_blocks(const char *path, bool (*take)(void *ctx, const uint8_t *bytes, uint32_t n), void *ctx)
@@ -599,7 +807,7 @@ static cn_status file_blocks(const char *path, bool (*take)(void *ctx, const uin
     uint8_t *block = nullptr;
     CN_TRY(cn_cli_slab_get(&block));
     os_file *file = nullptr;
-    cn_status status = os_file_open(path, OS_READ, &file, nullptr);
+    cn_status status = file_read_open(path, &file);
     if (status != CN_OK) {
         cn_cli_slab_put(block);
         return status;
@@ -735,20 +943,30 @@ static cn_status bind_entry(cn_stmt stmt, const char *name, uint32_t n, const st
     return cn_bind_text(stmt, name, n, param->type, text, value_len, error);
 }
 
-/* Binds each parameter the statement names. */
+/* Binds each parameter the statement names. The name is read whole: its length is asked first, then the name is copied
+ * into one object of the CLI's account, since the bind calls take the name contiguous. */
 static cn_status bind_params(cn_stmt stmt, cn_error *error, bool *printed)
 {
     uint32_t count = 0;
     CN_TRY(cn_stmt_param_count(stmt, &count));
     for (uint32_t index = 0; index < count; index++) {
-        char name[256];
         uint32_t n = 0;
         uint64_t len = 0;
-        CN_TRY(cn_stmt_param_name(stmt, index, 0, name, sizeof name, &n, &len));
+        CN_TRY(cn_stmt_param_name(stmt, index, 0, nullptr, 0, &n, &len));
+        if (len >= CLI_SLAB_PAYLOAD) {
+            err_text("a parameter name of this length cannot be bound by this build\n");
+            *printed = true;
+            return CN_ERR_UNSUPPORTED;
+        }
+        void *copy = nullptr;
+        CN_TRY(cn_cli_alloc((uint32_t)len + 1, &copy));
+        char *name = copy;
+        CN_TRY(cn_stmt_param_name(stmt, index, 0, name, (uint32_t)len, &n, &len));
+        name[len] = '\0';
         for (uint32_t i = 0; i < cli.n_params; i++) {
             const struct cli_param *param = param_at(i);
-            if (param->name_len != len || len != n || !chain_equals(&param->text, (const uint8_t *)name, n)) continue;
-            CN_TRY(bind_entry(stmt, name, n, param, error, printed));
+            if (param->name_len != len || !chain_equals(&param->text, (const uint8_t *)name, len)) continue;
+            CN_TRY(bind_entry(stmt, name, (uint32_t)len, param, error, printed));
         }
     }
     return CN_OK;
@@ -1187,11 +1405,8 @@ static cn_status start_read(const char *path, struct feed *feed)
         return CN_ERR_ARGUMENT;
     }
     os_file *file = nullptr;
-    cn_status status = os_file_open(path, OS_READ, &file, nullptr);
-    if (status != CN_OK) {
-        err_text("the statement file could not be read\n");
-        return status;
-    }
+    cn_status status = file_read_open(path, &file);
+    if (status != CN_OK) return status;
     status = push_input(file);
     if (status != CN_OK) {
         err_text(".read: the file could not be opened: error ");
@@ -1426,11 +1641,8 @@ static cn_status run_input(void)
     }
     if (cli.opts.file != nullptr) {
         os_file *file = nullptr;
-        cn_status status = os_file_open(cli.opts.file, OS_READ, &file, nullptr);
-        if (status != CN_OK) {
-            err_text("the statement file could not be read\n");
-            return status;
-        }
+        cn_status status = file_read_open(cli.opts.file, &file);
+        if (status != CN_OK) return status;
         status = push_input(file);
         if (status != CN_OK) {
             os_file_close(file);
@@ -1539,7 +1751,6 @@ int main(int argc, char **argv)
     cn_error error;
     (void)os_cli_init(&cli.interrupts);
     cli.out = (struct cli_out){.buf = out_buf, .cap = sizeof out_buf, .flush = out_flush};
-    cli.field = (struct cli_out){.buf = field_buf, .cap = sizeof field_buf, .flush = field_flush};
     cli.json_first = true;
     cn_status status =
         cli_args_parse((uint32_t)argc, (const char *const *)argv, &cli.opts, param_keep, nullptr, &message, &bad);

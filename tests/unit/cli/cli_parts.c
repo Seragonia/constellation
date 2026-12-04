@@ -204,61 +204,109 @@ static cn_status cli_test_flush(void *ctx, const uint8_t *bytes, uint32_t n)
     return CN_OK;
 }
 
-static bool cli_test_text_is(void (*write)(struct cli_out *, const uint8_t *, uint64_t), const char *text, uint64_t n,
-                             const char *expected)
+/* A value's bytes read through cli_out_piece in reads of at most step bytes. */
+struct cli_test_src {
+    const uint8_t *text;
+    uint64_t n;
+    uint32_t step;
+};
+
+static cn_status cli_test_read(void *ctx, uint64_t offset, uint8_t *dst, uint32_t cap, uint32_t *n)
 {
-    uint8_t buf[3]; // tiny, so every escape crosses a flush
-    struct cli_out out = {.buf = buf, .cap = sizeof buf, .flush = cli_test_flush};
-    cli_test_sink_len = 0;
-    write(&out, (const uint8_t *)text, n);
-    cli_out_flush(&out);
-    cli_test_sink[cli_test_sink_len] = 0;
-    if (strcmp((const char *)cli_test_sink, expected) == 0) return true;
-    printf("  got [%s] expected [%s]\n", cli_test_sink, expected);
-    return false;
+    const struct cli_test_src *src = ctx;
+    uint64_t left = src->n - offset;
+    uint32_t take = left < src->step ? (uint32_t)left : src->step;
+    if (take > cap) take = cap;
+    memcpy(dst, src->text + offset, take);
+    *n = take;
+    return CN_OK;
 }
 
-static void cli_test_csv(struct cli_out *out, const uint8_t *text, uint64_t n)
+/* The piece written in mode, with cut and hex, read in reads of every size and written 3 bytes at a flush: every split
+ * gives the same text. */
+static bool cli_test_piece_is(uint32_t mode, bool hex, uint32_t cut, const char *text, uint64_t n, const char *expected)
 {
-    cli_out_csv(out, text, n, ',', false);
+    for (uint32_t step = 1; step <= n + 1; step++) {
+        uint8_t buf[64];
+        uint8_t stage[3];
+        struct cli_out out = {.buf = stage, .cap = sizeof stage, .flush = cli_test_flush};
+        struct cli_test_src src = {.text = (const uint8_t *)text, .n = n, .step = step};
+        struct cli_piece piece = {.read = cli_test_read, .ctx = &src, .hex = hex, .mode = mode, .cut = cut};
+        cli_test_sink_len = 0;
+        cn_status status = cli_out_piece(&out, &piece, buf, sizeof buf);
+        cli_out_flush(&out);
+        cli_test_sink[cli_test_sink_len] = 0;
+        if (status != CN_OK || strcmp((const char *)cli_test_sink, expected) != 0) {
+            printf("  step %u: [%s] expected [%s]\n", step, cli_test_sink, expected);
+            return false;
+        }
+    }
+    return true;
 }
 
 CN_TEST(u_cli_output_text)
 {
-    CN_CHECK(cli_test_text_is(cli_out_terminal, "a\x1b]52;c;x\x07z", 11, "a\\u{1B}]52;c;x\\u{07}z"));
-    CN_CHECK(cli_test_text_is(cli_out_terminal,
-                              "\xc2\x9b"
-                              "1m\x7f\n",
-                              6, "\\u{9B}1m\\u{7F}\\u{0A}"));
     // NOLINTBEGIN(misc-misleading-bidirectional): the inputs hold the controls the escapes must show
-    CN_CHECK(cli_test_text_is(cli_out_terminal,
-                              "\xe2\x80\xae"
-                              "abc\xe2\x81\xa6\xef\xbb\xbf",
-                              12, "\\u{202E}abc\\u{2066}\\u{FEFF}"));
-    CN_CHECK(cli_test_text_is(cli_out_terminal,
-                              "\xff\xc0\x80\xed\xa0\x80"
-                              "caf\xc3\xa9",
-                              11, "\\x{FF}\\x{C0}\\x{80}\\x{ED}\\x{A0}\\x{80}caf\xc3\xa9"));
-    CN_CHECK(cli_test_text_is(cli_out_terminal, "nul\0x", 5, "nul\\u{00}x"));
-    CN_CHECK(cli_test_text_is(cli_test_csv, "plain", 5, "plain"));
-    CN_CHECK(cli_test_text_is(cli_test_csv, "a,\"b\"\n", 6, "\"a,\"\"b\"\"\n\""));
-    CN_CHECK(cli_test_text_is(cli_test_csv, "", 0, "\"\""));
-    CN_CHECK(cli_test_text_is(cli_out_json_string, "q\"\\\n\x01\xe2\x80\xae\xff", 9,
-                              "\"q\\\"\\\\\\n\\u0001\xe2\x80\xae\\uFFFD\""));
+    CN_CHECK(cli_test_piece_is(CLI_OUT_TERMINAL, false, 0, "a\x1b]52;c;x\x07z", 11, "a\\u{1B}]52;c;x\\u{07}z"));
+    CN_CHECK(cli_test_piece_is(CLI_OUT_TERMINAL, false, 0,
+                               "\xc2\x9b"
+                               "1m\x7f\n",
+                               6, "\\u{9B}1m\\u{7F}\\u{0A}"));
+    CN_CHECK(cli_test_piece_is(CLI_OUT_TERMINAL, false, 0,
+                               "\xe2\x80\xae"
+                               "abc\xe2\x81\xa6\xef\xbb\xbf",
+                               12, "\\u{202E}abc\\u{2066}\\u{FEFF}"));
+    CN_CHECK(cli_test_piece_is(CLI_OUT_TERMINAL, false, 0,
+                               "\xff\xc0\x80\xed\xa0\x80"
+                               "caf\xc3\xa9",
+                               11, "\\x{FF}\\x{C0}\\x{80}\\x{ED}\\x{A0}\\x{80}caf\xc3\xa9"));
+    CN_CHECK(cli_test_piece_is(CLI_OUT_TERMINAL, false, 0, "nul\0x", 5, "nul\\u{00}x"));
     // NOLINTEND(misc-misleading-bidirectional)
+    CN_CHECK(cli_test_piece_is(CLI_OUT_RAW, false, 0, "a\x1b\xe2\x80\xae", 5, "a\x1b\xe2\x80\xae"));
+    CN_CHECK(cli_test_piece_is(CLI_OUT_CSV, false, 0, "plain", 5, "plain"));
+    CN_CHECK(cli_test_piece_is(CLI_OUT_CSV, false, 0, "a,\"b\"\n", 6, "\"a,\"\"b\"\"\n\""));
+    CN_CHECK(cli_test_piece_is(CLI_OUT_CSV, false, 0, "", 0, "\"\""));
+    CN_CHECK(cli_test_piece_is(CLI_OUT_CSV, false, 0, "a,b", 3, "\"a,b\""));
+    CN_CHECK(cli_test_piece_is(CLI_OUT_TSV, false, 0, "a,b\tc", 5, "\"a,b\tc\""));
+    CN_CHECK(cli_test_piece_is(CLI_OUT_TSV, false, 0, "a,b", 3, "a,b"));
+    CN_CHECK(cli_test_piece_is(CLI_OUT_JSON, false, 0, "q\"\\\n\x01\xe2\x80\xae\xff", 9,
+                               "\"q\\\"\\\\\\n\\u0001\xe2\x80\xae\\uFFFD\""));
+    CN_CHECK(cli_test_piece_is(CLI_OUT_JSON, false, 0, "", 0, "\"\""));
+    // Bytes are written as hex digits; the quotes and the CSV rule apply to the digits.
+    const uint8_t bytes[] = {0x00, 0xff, 0x41};
+    CN_CHECK(cli_test_piece_is(CLI_OUT_RAW, true, 0, (const char *)bytes, 3, "00ff41"));
+    CN_CHECK(cli_test_piece_is(CLI_OUT_JSON, true, 0, (const char *)bytes, 3, "\"00ff41\""));
+    CN_CHECK(cli_test_piece_is(CLI_OUT_CSV, true, 0, "", 0, "\"\""));
+    // A table cell shows its first characters: a character is a UTF-8 sequence or one ill-formed byte.
+    CN_CHECK(cli_test_piece_is(CLI_OUT_RAW, false, 3, "abcdef", 6, "abc"));
+    CN_CHECK(cli_test_piece_is(CLI_OUT_TERMINAL, false, 2,
+                               "\xc3\xa9\xff"
+                               "z",
+                               5, "\xc3\xa9\\x{FF}"));
+    CN_CHECK(cli_test_piece_is(CLI_OUT_RAW, true, 4, (const char *)bytes, 3, "00ff"));
 
-    uint8_t buf[4];
-    struct cli_out out = {.buf = buf, .cap = sizeof buf, .flush = cli_test_flush};
+    uint8_t buf[64];
+    struct cli_test_src six = {.text = (const uint8_t *)"abcdef", .n = 6, .step = 2};
+    struct cli_piece cut = {.read = cli_test_read, .ctx = &six, .mode = CLI_OUT_RAW, .cut = 3};
+    uint8_t stage[64];
+    struct cli_out out = {.buf = stage, .cap = sizeof stage, .flush = cli_test_flush};
     cli_test_sink_len = 0;
-    cli_out_csv(&out, nullptr, 0, '\t', true);
-    CN_CHECK(cli_out_flush(&out) == CN_OK && cli_test_sink_len == 0);
+    CN_CHECK(cli_out_piece(&out, &cut, buf, sizeof buf) == CN_OK && cut.cut_made && cut.total == 6);
+    struct cli_test_src short_src = {.text = (const uint8_t *)"abc", .n = 3, .step = 3};
+    struct cli_piece whole = {.read = cli_test_read, .ctx = &short_src, .mode = CLI_OUT_RAW, .cut = 3};
+    CN_CHECK(cli_out_piece(&out, &whole, buf, sizeof buf) == CN_OK && !whole.cut_made && whole.total == 3);
+    CN_CHECK(cli_out_piece(&out, &whole, buf, 16) == CN_ERR_ARGUMENT);
+
     // A failed flush is sticky: nothing reaches the sink afterwards.
-    out.ctx = &out;
-    cli_out_bytes(&out, "abcdef", 6);
-    CN_CHECK(out.status == CN_ERR_IO);
-    out.ctx = nullptr;
-    cli_out_bytes(&out, "abcdef", 6);
-    CN_CHECK(cli_out_flush(&out) == CN_ERR_IO && cli_test_sink_len == 0);
+    uint8_t small[4];
+    struct cli_out failing = {.buf = small, .cap = sizeof small, .flush = cli_test_flush};
+    cli_test_sink_len = 0;
+    failing.ctx = &failing;
+    cli_out_bytes(&failing, "abcdef", 6);
+    CN_CHECK(failing.status == CN_ERR_IO);
+    failing.ctx = nullptr;
+    cli_out_bytes(&failing, "abcdef", 6);
+    CN_CHECK(cli_out_flush(&failing) == CN_ERR_IO && cli_test_sink_len == 0);
 }
 
 static bool cli_test_dot(const char *text, uint32_t kind, const char *word, const char *arg)

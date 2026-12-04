@@ -20,10 +20,28 @@ cn_status cli_out_flush(struct cli_out *out);
 /* UTF-8 text with every C0 and C1 control, DEL, bidirectional and zero-width control shown as \u{XX}, and a byte that
  * is not well-formed UTF-8 as \x{XX}: for a terminal. */
 void cli_out_terminal(struct cli_out *out, const uint8_t *text, uint64_t n);
-/* One CSV or TSV field (RFC 4180 quoting); null is an empty unquoted field, an empty string "". */
-void cli_out_csv(struct cli_out *out, const uint8_t *text, uint64_t n, uint8_t delimiter, bool null);
-/* A JSON string with its quotes; ill-formed UTF-8 becomes U+FFFD. */
-void cli_out_json_string(struct cli_out *out, const uint8_t *text, uint64_t n);
+/* The body of a JSON string: its escapes, without the quotes around it. */
+void cli_out_json_body(struct cli_out *out, const uint8_t *text, uint64_t n);
+/* The body of a CSV or TSV field: each quote doubled, without the quotes around the field. */
+void cli_out_csv_body(struct cli_out *out, const uint8_t *text, uint64_t n);
+
+/* The text of a value, read in pieces. The modes: the bytes as they are, terminal-safe, a JSON string with its quotes,
+ * or a CSV or TSV field (quoted when its text needs it, found by reading the piece twice). */
+enum : uint32_t { CLI_OUT_RAW = 1, CLI_OUT_TERMINAL, CLI_OUT_JSON, CLI_OUT_CSV, CLI_OUT_TSV };
+/* Copies the bytes from offset into dst, at most cap, and sets *n to the count: 0 at the end. */
+typedef cn_status (*cli_read_fn)(void *ctx, uint64_t offset, uint8_t *dst, uint32_t cap, uint32_t *n);
+struct cli_piece {
+    cli_read_fn read;
+    void *ctx;
+    bool hex;       /* the bytes are written as hex digits */
+    uint32_t mode;  /* CLI_OUT_* */
+    uint32_t cut;   /* 0: all; else only the first cut characters are written, the rest is counted */
+    uint64_t total; /* out: the bytes read */
+    bool cut_made;  /* out: characters were left out */
+};
+/* Writes one piece through buf (cap bytes). A UTF-8 sequence cut between two reads is held until it is whole, so the
+ * output is the same whatever the read sizes. */
+cn_status cli_out_piece(struct cli_out *out, struct cli_piece *piece, uint8_t *buf, uint32_t cap);
 
 /* Statement ends. ';' outside strings, names and comments for openCypher, GQL and SQL/PGQ; a blank line outside a
  * triple-quoted string for Gremlin, GraphQL and SPARQL, where ';' is inside one request. */

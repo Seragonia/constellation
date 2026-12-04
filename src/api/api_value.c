@@ -127,7 +127,12 @@ void api_value_from_val(const val_ref *value, cn_value *out)
                     : value->tag == FMT_TAG_VECTOR      ? CN_TYPE_VECTOR
                     : value->tag == FMT_TAG_RDF_LITERAL ? CN_TYPE_RDF_TERM
                                                         : CN_TYPE_ANY;
-        out->flags = value->tag == FMT_TAG_LOB_REF ? CN_VALUE_LARGE : 0;
+        if (value->tag == FMT_TAG_LOB_REF) {
+            // A large string or bytes value keeps its type; its content is read through a lob handle.
+            const uint8_t inner = ((const lob_loc *)(const void *)value->u.raw)->lob.inner_tag;
+            out->type = inner == FMT_TAG_BYTES ? CN_TYPE_BYTES : inner == FMT_TAG_STRING ? CN_TYPE_STRING : CN_TYPE_ANY;
+            out->flags = CN_VALUE_LARGE;
+        }
     }
 }
 

@@ -1,5 +1,6 @@
-/* Host sources and sinks bound to a statement's parameters over the real engine: the bind rules, the statement's lifetime
- * with a bound source or sink and no run, and the refusals. The callbacks are not called until COPY reads them. */
+/* Host sources and sinks bound to a statement's parameters over the real engine: the bind rules, the statement's
+ * lifetime with a bound source or sink and no run, and the refusals. The callbacks are not called until COPY reads
+ * them. */
 #include "engine_test.h"
 
 static const char source_text[] = "COPY P FROM $people {key: 'id', header: true}";
@@ -84,8 +85,8 @@ CN_TEST(u_api_bind_sink_lifetime)
     CN_CHECK(DeleteFileA(path));
 }
 
-/* The refusals of both binds: a null or closed handle, a null source, sink or callback, a null or empty name, a name the
- * statement does not have, and a closed statement. A later value bind on a host-bound name is accepted. */
+/* The refusals of both binds: a null or closed handle, a null source, sink or callback, a null or empty name, a name
+ * the statement does not have, and a closed statement. A later value bind on a host-bound name is accepted. */
 CN_TEST(u_api_bind_misuse)
 {
     char path[MAX_PATH];
@@ -120,6 +121,58 @@ CN_TEST(u_api_bind_misuse)
     CN_CHECK(cn_bind_source(stmt, "people", 6, &source) == CN_OK);
     CN_CHECK(cn_bind_value(stmt, "people", 6, &value) == CN_OK);
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path));
+}
+
+/* The struct_size of the callbacks is checked as cn_open checks its options: below 4 is an argument error, a nonzero
+ * byte past the fields this build knows is a misuse, and a shorter struct leaves the fields it lacks unset. */
+CN_TEST(u_api_bind_struct_size)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    cn_stmt stmt, sink_stmt;
+    struct {
+        cn_source source;
+        uint64_t tail;
+    } longer = {.source = {.struct_size = sizeof(cn_source) + 8, .read = source_read}, .tail = 1};
+    cn_source tiny = {.struct_size = 3, .read = source_read};
+    cn_source no_ctx = {.struct_size = 16, .read = source_read};
+    cn_source no_read = {.struct_size = 8, .read = source_read};
+    struct {
+        cn_sink sink;
+        uint64_t tail;
+    } sink_longer = {.sink = {.struct_size = sizeof(cn_sink) + 8, .write = sink_write, .finish = sink_finish},
+                     .tail = 1};
+    cn_sink sink_tiny = {.struct_size = 3, .write = sink_write, .finish = sink_finish};
+    cn_sink sink_cut = {.struct_size = 16, .write = sink_write, .finish = sink_finish};
+    cn_sink sink_ok = {.struct_size = 24, .write = sink_write, .finish = sink_finish};
+    cn_sink sink_short = {.struct_size = 16, .write = sink_write};
+    scratch_path(path, sizeof path, "src_bind_struct");
+    CN_CHECK(db_open_at(path, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, source_text, strlen(source_text), 0, &stmt, nullptr) == CN_OK);
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, sink_text, strlen(sink_text), 0, &sink_stmt, nullptr) == CN_OK);
+
+    CN_CHECK(cn_bind_source(stmt, "people", 6, &tiny) == CN_ERR_ARGUMENT);
+    CN_CHECK(cn_bind_source(stmt, "people", 6, &no_read) == CN_ERR_ARGUMENT);
+    CN_CHECK(cn_bind_source(stmt, "people", 6, &longer.source) == CN_ERR_MISUSE);
+    longer.tail = 0;
+    CN_CHECK(cn_bind_source(stmt, "people", 6, &longer.source) == CN_OK);
+    CN_CHECK(cn_bind_source(stmt, "people", 6, &no_ctx) == CN_OK);
+
+    CN_CHECK(cn_bind_sink(sink_stmt, "out", 3, &sink_tiny) == CN_ERR_ARGUMENT);
+    CN_CHECK(cn_bind_sink(sink_stmt, "out", 3, &sink_short) == CN_ERR_ARGUMENT);
+    CN_CHECK(cn_bind_sink(sink_stmt, "out", 3, &sink_cut) == CN_ERR_ARGUMENT);
+    CN_CHECK(cn_bind_sink(sink_stmt, "out", 3, &sink_ok) == CN_OK);
+    CN_CHECK(cn_bind_sink(sink_stmt, "out", 3, &sink_longer.sink) == CN_ERR_MISUSE);
+    sink_longer.tail = 0;
+    CN_CHECK(cn_bind_sink(sink_stmt, "out", 3, &sink_longer.sink) == CN_OK);
+
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK && cn_stmt_close(sink_stmt) == CN_OK);
+    CN_CHECK(reads == 0);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path));
