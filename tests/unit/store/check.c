@@ -1426,3 +1426,137 @@ CN_TEST(u_check_quad_stat)
 {
     CN_CHECK(run_indexed(quad_stat_body));
 }
+
+enum : uint32_t { CUT_LEN = 600, CUT_TAIL = 500 };
+
+static cn_status prop_bytes(struct txn *txn, const struct store_owner *owner, uint64_t prop, const uint8_t *bytes,
+                            uint32_t len)
+{
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    const val_ref val = {.tag = FMT_TAG_STRING, .u.s = {bytes, len}};
+    cn_status status = CN_OK;
+    while ((status = store_prop_set(txn, &wst, &wait, owner, prop, &val)) == CN_WAIT) spin(&wait);
+    return status;
+}
+
+/* Two 600-byte values equal in their first 400 bytes: a cut key of each, with the same prefix and other hashes. */
+static void cut_value(uint8_t *out, uint8_t tail)
+{
+    memset(out, 'a', CUT_LEN);
+    out[CUT_TAIL] = tail;
+}
+
+static void cut_distinct_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    uint8_t x[CUT_LEN], y[CUT_LEN];
+    cut_value(x, 'x');
+    cut_value(y, 'y');
+    const struct store_owner a = {.kind = FMT_TAG_NODE, .graph = G, .node = node_ids[0]};
+    const struct store_owner b = {.kind = FMT_TAG_NODE, .graph = G, .node = node_ids[6]};
+    CN_CHECK(prop_bytes(txn, &a, prop_p, x, CUT_LEN) == CN_OK);
+    CN_CHECK(prop_bytes(txn, &b, prop_p, y, CUT_LEN) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(n_seen == 0);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_cut_distinct)
+{
+    CN_CHECK(run_indexed(cut_distinct_body));
+}
+
+/* Two cut entries counted in STAT_INDEX_KEYS, one more counted: the count is the statistic's finding. */
+static void cut_stat_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    uint8_t x[CUT_LEN], y[CUT_LEN];
+    cut_value(x, 'x');
+    cut_value(y, 'y');
+    const struct store_owner a = {.kind = FMT_TAG_NODE, .graph = G, .node = node_ids[0]};
+    const struct store_owner b = {.kind = FMT_TAG_NODE, .graph = G, .node = node_ids[6]};
+    CN_CHECK(prop_bytes(txn, &a, prop_p, x, CUT_LEN) == CN_OK);
+    CN_CHECK(prop_bytes(txn, &b, prop_p, y, CUT_LEN) == CN_OK);
+    struct store_key key;
+    CN_CHECK(add_stat(txn, key_stat(&key, STAT_INDEX_KEYS, KEYI_U, 0), 1) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(n_seen == 1 && seen[0].kind == STORE_CHECK_STAT && seen[0].stat == STAT_INDEX_KEYS);
+    CN_CHECK(seen[0].subject == ID_U && seen[0].expected == 2 && seen[0].found == 3);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_cut_stat)
+{
+    CN_CHECK(run_indexed(cut_stat_body));
+}
+
+/* Node 6 of label A takes the cut value of node 0 in the unique index: both owners hold equal full values. */
+static void cut_duplicate_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    uint8_t x[CUT_LEN];
+    cut_value(x, 'x');
+    const struct store_owner a = {.kind = FMT_TAG_NODE, .graph = G, .node = node_ids[0]};
+    CN_CHECK(prop_bytes(txn, &a, prop_p, x, CUT_LEN) == CN_OK);
+    uint8_t old_key[FMT_KEY_MAX], dup_key[FMT_KEY_MAX];
+    uint32_t old_len = 0, dup_len = 0;
+    CN_CHECK(entry_of(txn, KEYI_U, prop_p, node_ids[6], old_key, &old_len));
+    CN_CHECK(entry_of(txn, KEYI_U, prop_p, node_ids[0], dup_key, &dup_len));
+    for (uint32_t i = 0; i < 8; i++) dup_key[dup_len - 8 + i] = (uint8_t)(node_ids[6] >> (56 - 8 * i));
+    CN_CHECK(del_logical(txn, (cn_slice){old_key, old_len}) == CN_OK);
+    const val_ref value = {.tag = FMT_TAG_STRING, .u.s = {x, CUT_LEN}};
+    const val_ref none = {.tag = FMT_TAG_NULL};
+    struct store_key nprop, stat;
+    CN_CHECK(put_logical(txn, key_ids(&nprop, FMT_KS_NPROP, (const uint64_t[]){prop_p, node_ids[6]}, 2), &value) ==
+             CN_OK);
+    CN_CHECK(put_logical(txn, (cn_slice){dup_key, dup_len}, &none) == CN_OK);
+    CN_CHECK(add_stat(txn, key_stat(&stat, STAT_INDEX_KEYS, KEYI_U, 0), 1) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(n_seen == 1 && count_is(STORE_CHECK_UNIQUE, FMT_KS_KEY, 1));
+    CN_CHECK(seen[0].subject == ID_U);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_cut_duplicate)
+{
+    CN_CHECK(run_indexed(cut_duplicate_body));
+}
+
+/* The entry of relationship 0 of the relationship index is gone. */
+static void rel_missing_body(void *arg, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr);
+    const struct store_owner owner = {.kind = FMT_TAG_RELATIONSHIP,
+                                      .graph = G,
+                                      .node = node_ids[0],
+                                      .type = rtype,
+                                      .dst = node_ids[1],
+                                      .rel_id = rel_ids[0]};
+    uint8_t key[FMT_KEY_MAX];
+    uint32_t len = 0;
+    bool present = false, cut = false;
+    CN_CHECK(store_key_entry(txn, KEYI_R, &prop_w, 1, &owner, key, &len, &present, &cut) == CN_OK && present);
+    CN_CHECK(del_logical(txn, (cn_slice){key, len}) == CN_OK);
+    CN_CHECK(end_commit(arg, txn));
+    txn = begin_stmt(arg);
+    CN_CHECK(txn != nullptr && check_graph(txn, G) == CN_OK);
+    CN_CHECK(n_seen == 1 && count_is(STORE_CHECK_ENTRY_MISSING, FMT_KS_KEY, 1));
+    CN_CHECK(seen[0].subject == ID_R && seen[0].key_len == len);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_check_rel_entry_missing)
+{
+    CN_CHECK(run_indexed(rel_missing_body));
+}
