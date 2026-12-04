@@ -1005,6 +1005,122 @@ cn_status exec_expr_test(struct exec_expr *expr, const struct exec_batch *input,
     return as_tri(state(expr)->ctx, &value, tri);
 }
 
+enum : uint8_t { VEC_CONST = 1, VEC_INT, VEC_NODE_ID };
+
+static bool vec_is_id(const struct exec_ctx *ctx, uint64_t func)
+{
+    const struct func_entry *entry = func <= UINT32_MAX ? exec_func_get(ctx->funcs, (uint32_t)func) : nullptr;
+    return entry != nullptr && entry->kind == FUNC_SCALAR && entry->name_len == 2 && memcmp(entry->name, "id", 2) == 0;
+}
+
+static cn_status vec_const(struct exec_ctx *ctx, const struct insn *insn, struct exec_vec_side *side, bool *ok)
+{
+    const uint8_t *pinned = nullptr;
+    val_ref value;
+    *ok = (insn->flags & PLAN_EXPR_CONST_LOB) == 0 && insn->aux <= PLAN_OBJECT_MAX;
+    if (!*ok) return CN_OK;
+    CN_TRY(plan_arena_pin(ctx->arena, insn->arg, (void **)&pinned));
+    base_cursor cur = {pinned, pinned + insn->aux};
+    *ok = val_decode(&cur, &value) && cur.p == cur.end && value.tag == FMT_TAG_INTEGER;
+    if (*ok) *side = (struct exec_vec_side){.value = value.u.i, .kind = VEC_CONST};
+    plan_arena_unpin(ctx->arena, insn->arg);
+    return CN_OK;
+}
+
+cn_status exec_expr_vec(struct exec_expr *compiled, struct exec_vec *vec)
+{
+    struct expr *prog = state(compiled);
+    struct exec_ctx *ctx = prog->ctx;
+    struct exec_vec made = {0};
+    struct exec_vec_side pending[2];
+    uint32_t n_pending = 0;
+    bool ok = prog->mode == VAL_CMP_CYPHER && prog->n_insn <= BLOCK_INSNS, joined = false;
+    struct insn *block = nullptr;
+    CN_ASSERT(prog->open);
+    *vec = (struct exec_vec){0};
+    if (!ok) return CN_OK;
+    CN_TRY(plan_arena_pin(ctx->arena, prog->first, (void **)&block));
+    cn_status status = CN_OK;
+    for (uint32_t pc = 0; pc < prog->n_insn && ok && status == CN_OK; pc++) {
+        const struct insn *insn = &block[pc];
+        switch (insn->kind) {
+        case PLAN_EXPR_COLUMN:
+            ok = insn->argc == 0 && n_pending < 2 && insn->arg < UINT32_MAX;
+            if (ok) pending[n_pending++] = (struct exec_vec_side){.col = (uint32_t)insn->arg, .kind = VEC_INT};
+            break;
+        case PLAN_EXPR_CONST:
+            ok = n_pending < 2;
+            if (ok) status = vec_const(ctx, insn, &pending[n_pending], &ok);
+            n_pending += ok;
+            break;
+        case PLAN_EXPR_CALL:
+            ok =
+                insn->argc == 1 && n_pending > 0 && pending[n_pending - 1].kind == VEC_INT && vec_is_id(ctx, insn->arg);
+            if (ok) pending[n_pending - 1].kind = VEC_NODE_ID;
+            break;
+        case PLAN_EXPR_COMPARE:
+            ok = insn->argc == 2 && n_pending == 2 && made.n < EXEC_VEC_TERMS && !joined;
+            if (ok) {
+                made.op[made.n] = insn->op;
+                made.side[made.n][0] = pending[0];
+                made.side[made.n++][1] = pending[1];
+                n_pending = 0;
+            }
+            break;
+        case PLAN_EXPR_AND:
+            ok = n_pending == 0 && insn->argc == made.n && pc + 1 == prog->n_insn;
+            joined = true;
+            break;
+        default: ok = false;
+        }
+    }
+    plan_arena_unpin(ctx->arena, prog->first);
+    CN_TRY(status);
+    if (ok && n_pending == 0 && (made.n == 1 || (made.n > 1 && joined))) *vec = made;
+    return CN_OK;
+}
+
+bool exec_vec_fits(const struct exec_vec *vec, const struct exec_batch *batch)
+{
+    const uint8_t int_flags = (uint8_t)(FMT_TAG_INTEGER << EXEC_COL_TAG_SHIFT);
+    for (uint32_t i = 0; i < 2 * vec->n; i++) {
+        const struct exec_vec_side *side = &vec->side[i / 2][i % 2];
+        if (side->kind == VEC_CONST) continue;
+        const uint8_t kind = exec_col_kind_of(batch, side->col);
+        if (kind != (side->kind == VEC_INT ? EXEC_COL_FIXED8 : EXEC_COL_NODE)) return false;
+        if (exec_col_flags_of(batch, side->col) != (kind == EXEC_COL_FIXED8 ? int_flags : 0)) return false;
+    }
+    return true;
+}
+
+static bool vec_value(const struct exec_vec_side *side, struct exec_batch *batch, uint32_t row, int64_t *value)
+{
+    *value = side->value;
+    if (side->kind == VEC_CONST) return true;
+    if ((exec_col_valid(batch, side->col)[row / 64] >> (row % 64) & 1u) == 0) return false;
+    *value = (int64_t)(side->kind == VEC_INT ? exec_col_fixed(batch, side->col)[row]
+                                             : exec_col_node(batch, side->col)[row].id);
+    return true;
+}
+
+bool exec_vec_test(const struct exec_vec *vec, struct exec_batch *batch, uint32_t row)
+{
+    for (uint32_t i = 0; i < vec->n; i++) {
+        int64_t lhs = 0, rhs = 0;
+        if (!vec_value(&vec->side[i][0], batch, row, &lhs) || !vec_value(&vec->side[i][1], batch, row, &rhs))
+            return false;
+        const uint8_t oper = vec->op[i];
+        if (!(oper == PLAN_CMP_EQ   ? lhs == rhs
+              : oper == PLAN_CMP_NE ? lhs != rhs
+              : oper == PLAN_CMP_LT ? lhs < rhs
+              : oper == PLAN_CMP_LE ? lhs <= rhs
+              : oper == PLAN_CMP_GT ? lhs > rhs
+                                    : lhs >= rhs))
+            return false;
+    }
+    return true;
+}
+
 cn_status exec_expr_column(struct exec_expr *compiled, uint32_t *col)
 {
     struct expr *prog = state(compiled);

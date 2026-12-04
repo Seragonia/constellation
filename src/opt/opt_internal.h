@@ -263,6 +263,8 @@ cn_status opt_copy_one(struct opt_state *state, uint64_t index);
 enum : uint32_t { OPT_HASH_KEYS_MAX = 16, OPT_HASH_ARGS_MAX = 8 };
 /* Finishing pass (opt_rewrite.c): a label Filter on an Expand's far node moves into the Expand. */
 cn_status opt_far_label(struct opt_state *state, plan_ref ref, const struct plan_node *node);
+cn_status opt_adjacency(struct opt_state *state, plan_ref ref);
+cn_status opt_join_filter(struct opt_state *state, uint64_t parent, plan_ref join_ref);
 enum : uint8_t { OPT_RULE_PUSHDOWN, OPT_RULE_LIMIT, OPT_RULE_SEEK, OPT_RULE_OPTIONAL, OPT_RULES };
 cn_status opt_rewrite_one(struct opt_state *state, uint8_t rule, uint64_t index);
 

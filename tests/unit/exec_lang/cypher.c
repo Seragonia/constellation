@@ -649,6 +649,7 @@ CN_TEST(u_exec_lang_equi_join)
           "(:A {k: 5}), (:A {k: 6}), (:A {k: 7, age: 40})",
           ""),
         S("MATCH (a:A), (b:A) WHERE a.age = b.age AND id(a) < id(b) RETURN a.k, b.k", "1,2;3,4;"),
+        S("MATCH (a:A), (b:A) WHERE a.age = b.age AND id(a) < id(b) RETURN count(*)", "2;"),
         S("MATCH (a:A), (b:A) WHERE a.age = b.age RETURN count(*)", "9;"),
         S("MATCH (a:A), (b:A) WHERE b.age = a.age + 5 RETURN a.k, b.k", "3,1;3,2;4,1;4,2;"),
         S("MATCH (a:A), (b:A) WHERE a.age = b.age AND a.k <> b.k RETURN count(*)", "4;"),

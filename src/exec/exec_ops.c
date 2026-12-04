@@ -49,6 +49,8 @@ cn_status exec_out_defs(struct exec_ctx *ctx, plan_ref node, struct exec_col_def
             kind = EXEC_COL_FIXED8, tag = FMT_TAG_TRUE;
         else if (only(tags, 1u << FMT_TAG_RELATIONSHIP))
             kind = EXEC_COL_REL;
+        else if (only(tags, 1u << FMT_TAG_NODE))
+            kind = EXEC_COL_NODE;
         defs[i] = (struct exec_col_def){kind, (uint8_t)(flags | tag << EXEC_COL_TAG_SHIFT), (uint16_t)col.group};
     }
     *n = (uint32_t)count;
@@ -331,11 +333,52 @@ static cn_status values_finish(exec_op *oper)
 static const exec_vtab values_vtab = {values_open,  push_none,      values_finish, exec_no_park,
                                       exec_no_park, exec_no_shrink, exec_no_close};
 
+/* The rows a row-dropping operator keeps of one input batch: the batch's selection vector when the batch goes on as
+ * it is, else copies in the output batch. A selection is written behind the rows read, so a call made again after
+ * CN_CALL or CN_WAIT goes on from pos. */
+struct keep_state {
+    uint32_t pos;
+    uint16_t kept;
+    uint8_t passing;
+};
+
+static void keep_begin(exec_op *oper, const struct exec_batch *batch, struct keep_state *keep)
+{
+    if (keep->pos != 0) return;
+    keep->kept = 0;
+    keep->passing = exec_pass_ok(oper, batch);
+}
+
+static cn_status keep_row(exec_op *oper, struct exec_batch *batch, struct keep_state *keep, uint32_t row)
+{
+    struct exec_batch *out = exec_out(oper);
+    if (keep->passing) {
+        exec_batch_sel(batch)[keep->kept++] = (uint16_t)row;
+        return CN_OK;
+    }
+    CN_TRY(exec_row_begin_or_emit(oper, out));
+    cn_status status = exec_copy_cells(exec_op_ctx(oper), batch, row, out, 0);
+    if (status != CN_OK) return exec_row_fail(oper, out, status);
+    return exec_row_end_or_emit(oper, out);
+}
+
+static void keep_end(exec_op *oper, struct exec_batch *batch, struct keep_state *keep)
+{
+    if (keep->passing && keep->kept > 0) {
+        batch->n_sel = keep->kept;
+        batch->has_sel = 1;
+        exec_pass(oper);
+    }
+    keep->pos = 0;
+}
+
 /* Filter: rows whose predicate is true. */
 struct filter_state {
     struct exec_expr pred;
-    uint32_t pos;
+    struct keep_state keep;
+    struct exec_vec vec;
 };
+static_assert(sizeof(struct filter_state) <= sizeof(((exec_op *)nullptr)->priv));
 
 static cn_status filter_open(exec_op *oper, struct exec_ctx *ctx)
 {
@@ -343,25 +386,25 @@ static cn_status filter_open(exec_op *oper, struct exec_ctx *ctx)
     struct plan_filter params;
     CN_TRY(exec_node_get(ctx, oper->node, &node));
     CN_TRY(exec_object_get(ctx, node.params, &params, sizeof params));
-    return exec_expr_open(&PRIV(struct filter_state, oper)->pred, ctx, params.predicate);
+    CN_TRY(exec_expr_open(&PRIV(struct filter_state, oper)->pred, ctx, params.predicate));
+    return exec_expr_vec(&PRIV(struct filter_state, oper)->pred, &PRIV(struct filter_state, oper)->vec);
 }
 
 static cn_status filter_push(exec_op *oper, struct exec_batch *batch)
 {
     struct filter_state *state = PRIV(struct filter_state, oper);
-    struct exec_ctx *ctx = exec_op_ctx(oper);
-    struct exec_batch *out = exec_out(oper);
-    for (; state->pos < exec_live_count(batch); state->pos++) {
-        uint32_t row = exec_live_row(batch, state->pos);
+    const bool vec = state->vec.n != 0 && exec_vec_fits(&state->vec, batch);
+    keep_begin(oper, batch, &state->keep);
+    for (; state->keep.pos < exec_live_count(batch); state->keep.pos++) {
+        uint32_t row = exec_live_row(batch, state->keep.pos);
         int8_t tri = 0;
-        CN_TRY(exec_expr_test(&state->pred, batch, row, &tri));
-        if (tri != 1) continue;
-        CN_TRY(exec_row_begin_or_emit(oper, out));
-        cn_status status = exec_copy_cells(ctx, batch, row, out, 0);
-        if (status != CN_OK) return exec_row_fail(oper, out, status);
-        CN_TRY(exec_row_end_or_emit(oper, out));
+        if (vec)
+            tri = exec_vec_test(&state->vec, batch, row);
+        else
+            CN_TRY(exec_expr_test(&state->pred, batch, row, &tri));
+        if (tri == 1) CN_TRY(keep_row(oper, batch, &state->keep, row));
     }
-    state->pos = 0;
+    keep_end(oper, batch, &state->keep);
     return CN_OK;
 }
 
@@ -496,7 +539,7 @@ enum : uint32_t { UNIQUE_DIRECT = 32 };
 struct unique_state {
     plan_ref columns;
     uint32_t n_cols;
-    uint32_t pos;
+    struct keep_state keep;
     uint16_t col[UNIQUE_DIRECT]; /* the columns, when they are few: read without the arena */
 };
 static_assert(sizeof(struct unique_state) <= sizeof(((exec_op *)nullptr)->priv));
@@ -634,23 +677,18 @@ static cn_status rels_repeat(exec_op *oper, const struct exec_batch *batch, uint
 static cn_status unique_push(exec_op *oper, struct exec_batch *batch)
 {
     struct unique_state *state = PRIV(struct unique_state, oper);
-    struct exec_ctx *ctx = exec_op_ctx(oper);
-    struct exec_batch *out = exec_out(oper);
     const bool direct = unique_direct(state, batch);
-    for (; state->pos < exec_live_count(batch); state->pos++) {
-        uint32_t row = exec_live_row(batch, state->pos);
+    keep_begin(oper, batch, &state->keep);
+    for (; state->keep.pos < exec_live_count(batch); state->keep.pos++) {
+        uint32_t row = exec_live_row(batch, state->keep.pos);
         bool repeat = false;
         if (direct)
             repeat = direct_repeat(state, batch, row);
         else
             CN_TRY(rels_repeat(oper, batch, row, &repeat));
-        if (repeat) continue;
-        CN_TRY(exec_row_begin_or_emit(oper, out));
-        cn_status status = exec_copy_cells(ctx, batch, row, out, 0);
-        if (status != CN_OK) return exec_row_fail(oper, out, status);
-        CN_TRY(exec_row_end_or_emit(oper, out));
+        if (!repeat) CN_TRY(keep_row(oper, batch, &state->keep, row));
     }
-    state->pos = 0;
+    keep_end(oper, batch, &state->keep);
     return CN_OK;
 }
 
@@ -964,6 +1002,7 @@ static cn_status sort_open_op(exec_op *oper, struct exec_ctx *ctx)
     state->drops = unique || limit != UINT64_MAX;
     struct sort_spec spec = {.slabs = SORT_SLABS_LONG_MIN,
                              .prefix_len = SORT_PREFIX_MAX,
+                             .share = oper->slabs_extra,
                              .long_keys = true,
                              .limit = limit,
                              .unique = unique,
@@ -1458,9 +1497,9 @@ static struct exec_op_decl decls[PLAN_OP_COUNT] = {
     [PLAN_OP_PROJECT] = DECL(1, STREAM),
     [PLAN_OP_UNWIND] = DECL(1, STREAM),
     [PLAN_OP_LIMIT] = DECL(1, EXEC_OP_KEEPS_ORDER | EXEC_OP_PARK_INPUT),
-    [PLAN_OP_DISTINCT] = DECL(6, BLOCK),
-    [PLAN_OP_SORT] = DECL(6, BLOCK),
-    [PLAN_OP_TOP_K] = DECL(6, BLOCK),
+    [PLAN_OP_DISTINCT] = DECL(6, BLOCK | EXEC_OP_GROWS),
+    [PLAN_OP_SORT] = DECL(6, BLOCK | EXEC_OP_GROWS),
+    [PLAN_OP_TOP_K] = DECL(6, BLOCK | EXEC_OP_GROWS),
     [PLAN_OP_JOIN] = DECL(6, SUB),
     [PLAN_OP_APPLY] = DECL(4, SUB_ORDERED),
     [PLAN_OP_UNION] = DECL(2, SUB),

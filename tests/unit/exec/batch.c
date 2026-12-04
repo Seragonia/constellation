@@ -160,18 +160,163 @@ static void no_columns(struct exec_batch *dest, int *failed)
     CN_CHECK(dest->rows == 0 && exec_row_append(&fixture.ctx, dest, nullptr, 0) == CN_OK && dest->rows == 1);
 }
 
+static val_ref node_value(const struct exec_node *node)
+{
+    val_ref value = {.tag = FMT_TAG_NODE};
+    memcpy(value.u.raw, node, sizeof *node);
+    return value;
+}
+
+static val_ref rel_value(const struct exec_rel *rel)
+{
+    val_ref value = {.tag = FMT_TAG_RELATIONSHIP};
+    memcpy(value.u.raw, rel, sizeof *rel);
+    return value;
+}
+
+/* Node cells come back as their graph and id; a null and an unbound one are a bit each, as in the other kinds. */
+static void node_column(struct exec_batch *dest, int *failed)
+{
+    const struct exec_col_def defs[] = {
+        {EXEC_COL_FIXED8, FMT_TAG_INTEGER << EXEC_COL_TAG_SHIFT, 0},
+        {EXEC_COL_NODE, 0, 1},
+        {EXEC_COL_REL, 0, 2},
+        {EXEC_COL_NODE, EXEC_COL_BOUND_BITMAP, 3},
+    };
+    const struct exec_node node_a = {3, 11}, node_b = {4, 5}, node_c = {5, 6};
+    const struct exec_rel rel = {1, 2, 3, 4, 5};
+    const val_ref none = {.tag = FMT_TAG_NULL};
+    const val_ref rows[3][4] = {
+        {{.tag = FMT_TAG_INTEGER, .u.i = 7}, node_value(&node_a), rel_value(&rel), node_value(&node_b)},
+        {{.tag = FMT_TAG_INTEGER, .u.i = 8}, none, none, none},
+        {{.tag = FMT_TAG_INTEGER, .u.i = 9}, node_value(&node_c), none, {.tag = FMT_TAG_UNBOUND}},
+    };
+    CN_CHECK(exec_batch_init(dest, defs, 4, 0, 0) == CN_OK);
+    for (uint32_t row_i = 0; row_i < 3; row_i++) CN_CHECK(exec_row_append(&fixture.ctx, dest, rows[row_i], 4) == CN_OK);
+    CN_CHECK(dest->rows == 3);
+    for (uint32_t row_i = 0; row_i < 3; row_i++)
+        for (uint32_t col_i = 0; col_i < 4; col_i++) {
+            val_ref value = {.tag = FMT_TAG_NULL};
+            exec_cell_get(dest, col_i, row_i, &value);
+            CN_CHECK(same(&value, &rows[row_i][col_i]));
+        }
+    const struct exec_node *nodes = exec_col_node(dest, 1);
+    CN_CHECK(nodes[0].graph == 3 && nodes[0].id == 11 && nodes[2].graph == 5 && nodes[2].id == 6);
+    CN_CHECK(exec_col_node(dest, 3)[0].graph == 4 && exec_col_node(dest, 3)[0].id == 5);
+    CN_CHECK(exec_batch_check(dest, exec_batch_bytes(dest), fixture.ctx.run.error) == CN_OK);
+    /* An integer in a node column is the plan's fault, and leaves the batch as it was. */
+    const val_ref bad[4] = {{.tag = FMT_TAG_INTEGER, .u.i = 1}, {.tag = FMT_TAG_INTEGER, .u.i = 5}, none, none};
+    CN_CHECK(exec_row_append(&fixture.ctx, dest, bad, 4) == CN_ERR_INTERNAL && dest->rows == 3);
+    CN_CHECK(exec_batch_check(dest, exec_batch_bytes(dest), fixture.ctx.run.error) == CN_OK);
+}
+
+static struct exec_rel fill_rel(uint64_t row, uint64_t k)
+{
+    return (struct exec_rel){row, k, row + 1, k + 2, row + k};
+}
+
+static struct exec_node fill_node(uint64_t row, uint64_t k)
+{
+    return (struct exec_node){row, k + 100};
+}
+
+/* Whether out's rows from first hold n copies of input row row in its first three columns, and the filled pair in the
+ * last two when filled, nulls otherwise. */
+static bool repeat_match(struct exec_batch *in, uint32_t row, struct exec_batch *out, uint32_t first, uint32_t n,
+                         bool filled)
+{
+    for (uint32_t k = 0; k < n; k++)
+        for (uint32_t col = 0; col < 5; col++) {
+            val_ref want = {.tag = FMT_TAG_NULL};
+            val_ref got = {.tag = FMT_TAG_NULL};
+            if (col < 3) {
+                exec_cell_get(in, col, row, &want);
+            } else if (filled && col == 3) {
+                const struct exec_rel rel = fill_rel(row, k);
+                want = rel_value(&rel);
+            } else if (filled) {
+                const struct exec_node node = fill_node(row, k);
+                want = node_value(&node);
+            }
+            exec_cell_get(out, col, first + k, &got);
+            if (!same(&got, &want)) return false;
+        }
+    return true;
+}
+
+/* Layouts and the prefix test, then copies of rows: one, five and seventy each (across a bitmap word), the five-row
+ * ones filling the last two columns. */
+static void rows_repeat(struct exec_batch *in, struct exec_batch *out, int *failed)
+{
+    const struct exec_col_def in_defs[] = {
+        {EXEC_COL_FIXED8, FMT_TAG_INTEGER << EXEC_COL_TAG_SHIFT | EXEC_COL_BOUND_BITMAP, 0},
+        {EXEC_COL_NODE, 0, 1},
+        {EXEC_COL_REL, 0, 2},
+    };
+    const struct exec_col_def out_defs[] = {
+        in_defs[0], in_defs[1], in_defs[2], {EXEC_COL_REL, 0, 3}, {EXEC_COL_NODE, 0, 4}};
+    const struct exec_col_def cell_defs[] = {
+        in_defs[0], in_defs[1], in_defs[2], {EXEC_COL_CELL, 0, 3}, {EXEC_COL_NODE, 0, 4}};
+    const struct exec_col_def kind_defs[] = {in_defs[0], {EXEC_COL_REL, 0, 1}, in_defs[2]};
+    const struct exec_node node_a = {1, 2}, node_b = {3, 4};
+    const struct exec_rel rel_a = {1, 2, 3, 4, 5}, rel_b = {6, 7, 8, 9, 10}, rel_c = {11, 12, 13, 14, 15};
+    const val_ref none = {.tag = FMT_TAG_NULL};
+    const val_ref in_rows[3][3] = {
+        {none, node_value(&node_a), rel_value(&rel_a)},
+        {{.tag = FMT_TAG_UNBOUND}, node_value(&node_b), rel_value(&rel_b)},
+        {{.tag = FMT_TAG_INTEGER, .u.i = 10}, none, rel_value(&rel_c)},
+    };
+    static const uint32_t counts[] = {1, 5, 70};
+    CN_CHECK(exec_batch_init(in, in_defs, 3, 0, 0) == CN_OK);
+    for (uint32_t row = 0; row < 3; row++) CN_CHECK(exec_row_append(&fixture.ctx, in, in_rows[row], 3) == CN_OK);
+    CN_CHECK(exec_batch_init(out, in_defs, 3, 0, 0) == CN_OK && exec_batch_same_layout(in, out));
+    CN_CHECK(exec_batch_init(out, kind_defs, 3, 0, 0) == CN_OK && !exec_batch_same_layout(in, out));
+    CN_CHECK(exec_batch_init(out, out_defs, 5, 0, 0) == CN_OK && exec_batch_fixed_prefix(in, out));
+    CN_CHECK(exec_batch_init(out, cell_defs, 5, 0, 0) == CN_OK && !exec_batch_fixed_prefix(in, out));
+    CN_CHECK(exec_batch_init(out, kind_defs, 3, 0, 0) == CN_OK && !exec_batch_fixed_prefix(in, out));
+    CN_CHECK(exec_batch_init(out, in_defs, 2, 0, 0) == CN_OK && !exec_batch_fixed_prefix(in, out));
+    CN_CHECK(exec_batch_init(out, out_defs, 5, 0, 0) == CN_OK);
+    uint32_t total = 0;
+    for (uint32_t row = 0; row < 3; row++)
+        for (uint32_t c = 0; c < 3; c++) {
+            const uint32_t n = counts[c];
+            const bool filled = n == 5;
+            const uint32_t first = exec_rows_repeat(in, row, out, n);
+            CN_CHECK(first == total && out->rows == total + n);
+            if (filled) {
+                struct exec_rel *rels = exec_col_rel(out, 3) + first;
+                struct exec_node *nodes = exec_col_node(out, 4) + first;
+                for (uint32_t k = 0; k < n; k++) {
+                    rels[k] = fill_rel(row, k);
+                    nodes[k] = fill_node(row, k);
+                }
+                exec_rows_valid(out, 3, first, n);
+                exec_rows_valid(out, 4, first, n);
+            }
+            CN_CHECK(repeat_match(in, row, out, first, n, filled));
+            total += n;
+        }
+    CN_CHECK(out->rows == 228 && total == 228);
+    CN_CHECK(exec_batch_check(out, exec_batch_bytes(out), fixture.ctx.run.error) == CN_OK);
+}
+
 static void batch_body(void *, uint32_t, int *failed)
 {
     mem_slab slab = {0};
+    mem_slab extra = {0};
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
     CN_CHECK(mem_slab_get(fixture.ctx.run.runtime, fixture.ctx.run.account, &slab) == CN_OK);
+    CN_CHECK(mem_slab_get(fixture.ctx.run.runtime, fixture.ctx.run.account, &extra) == CN_OK);
     struct exec_batch *batch = slab.ptr;
     round_trip(batch, failed);
     if (!*failed) refusals(batch, failed);
     if (!*failed) spill(batch, failed);
     if (!*failed) full(batch, failed);
     if (!*failed) no_columns(batch, failed);
+    if (!*failed) node_column(batch, failed);
+    if (!*failed) rows_repeat(batch, extra.ptr, failed);
     mem_slab_put(fixture.ctx.run.runtime, fixture.ctx.run.account, slab);
+    mem_slab_put(fixture.ctx.run.runtime, fixture.ctx.run.account, extra);
     CN_CHECK(exec_test_close(&fixture));
 }
 

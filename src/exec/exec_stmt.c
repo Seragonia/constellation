@@ -47,6 +47,7 @@ struct runner {
     uint8_t indexes; /* the statement registered indexes, flushed before it ends */
     uint8_t flushed;
     uint8_t calling; /* a sub-plan call is pending: call_plan, call_arg, call_out */
+    uint8_t passing; /* the running push hands its input batch on: exec_pass */
     plan_ref call_plan;
     struct exec_spool *call_arg;
     struct exec_spool *call_out;
@@ -437,13 +438,39 @@ static bool input_ended(const struct runner *self, uint32_t first, uint32_t jdx)
 
 static void consume(struct runner *self, uint32_t first, uint32_t jdx, struct exec_batch *batch)
 {
-    stats_at(self, jdx)->rows_in += batch->rows;
-    exec_batch_unref(self->ctx->lobs, batch);
-    exec_batch_clear(batch);
+    stats_at(self, jdx)->rows_in += exec_live_count(batch);
+    if (self->passing) {
+        /* the input's slab becomes the operator's full output, and its empty output the input slot */
+        mem_slab *input = jdx == first ? &self->in : &self->out[jdx - 1];
+        const mem_slab empty = self->out[jdx];
+        stats_at(self, jdx)->rows_out += exec_live_count(batch);
+        self->out[jdx] = *input;
+        *input = empty;
+        self->full[jdx] = 1;
+        self->passing = 0;
+    } else {
+        exec_batch_unref(self->ctx->lobs, batch);
+        exec_batch_clear(batch);
+    }
     if (jdx == first)
         self->in_full = 0;
     else
         self->full[jdx - 1] = 0;
+}
+
+bool exec_pass_ok(exec_op *oper, const struct exec_batch *input)
+{
+    const struct runner *self = runner_of(oper);
+    uint32_t first = 0;
+    uint32_t last = 0;
+    stage_bounds(self, self->stage, &first, &last);
+    const struct exec_batch *out = batch_of(self->out[oper->id]);
+    return oper->id != last && !self->full[oper->id] && out->rows == 0 && exec_batch_same_layout(input, out);
+}
+
+void exec_pass(exec_op *oper)
+{
+    runner_of(oper)->passing = 1;
 }
 
 /* One call of operator j: push when its input is full, else finish. CN_CALL passes up with nothing consumed: the

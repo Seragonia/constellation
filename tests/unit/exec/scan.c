@@ -196,10 +196,10 @@ static void quad_scans(int *failed)
     CN_CHECK(rows_are(quads("zzz", nullptr, nullptr, nullptr, 0, nullptr), ""));
 }
 
-/* 300 input rows of three matches each fill several output batches; each resumes at its kept key. */
+/* 400 input rows of three matches each fill several output batches; each resumes at its kept key. */
 static void resume(int *failed)
 {
-    enum : uint32_t { ROWS = 300 };
+    enum : uint32_t { ROWS = 400 };
     const int64_t values[ROWS] = {0};
     static char text[ROWS * 3 * 12];
     uint32_t batches = 0;

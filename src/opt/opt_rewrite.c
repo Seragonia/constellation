@@ -841,6 +841,63 @@ cn_status opt_far_label(struct opt_state *state, plan_ref ref, const struct plan
     return CN_OK;
 }
 
+/* An Expand of a statement that writes nothing, whose input is estimated at one row for every OPT_ADJ_SEEKS
+ * relationships of the graph or more, may read from adjacency arrays built by one ordered scan (10-operators.md): a
+ * range open costs about as much as that many relationships read in order. */
+enum : uint32_t { OPT_ADJ_SEEKS = 16 };
+cn_status opt_adjacency(struct opt_state *state, plan_ref ref)
+{
+    plan_ref child_ref = 0, params_ref = 0;
+    struct plan_node node, child, *pinned = nullptr;
+    struct plan_expand params;
+    struct plan_physical below;
+    bool writes = false;
+    CN_TRY(opt_node_read(state->arena, ref, &node));
+    if (node.op != PLAN_OP_EXPAND || node.child_count != 1) return CN_OK;
+    CN_TRY(opt_read(state->arena, node.params, &params, sizeof params));
+    if (params.flags & (PLAN_PARAM_TO_BOUND | PLAN_PARAM_ADJACENCY)) return CN_OK;
+    CN_TRY(opt_child_node(state, &node, 0, &child_ref, &child));
+    if (child.physical == 0) return CN_OK;
+    CN_TRY(opt_read(state->arena, child.physical, &below, sizeof below));
+    if (below.card.est * (double)OPT_ADJ_SEEKS < (double)state->rels_all) return CN_OK;
+    CN_TRY(opt_subtree_find(state->arena, state->root, opt_writes, &writes));
+    if (writes) return CN_OK;
+    params.flags |= PLAN_PARAM_ADJACENCY;
+    CN_TRY(opt_new(state->arena, &params, sizeof params, &params_ref));
+    CN_TRY(plan_node_pin(state->arena, ref, &pinned));
+    pinned->params = params_ref;
+    plan_node_unpin(state->arena, ref);
+    return CN_OK;
+}
+
+/* A Filter right above a HashJoin without a predicate becomes the join's predicate: the same test on the same pairs,
+ * made on the open row before it is kept instead of on a row already copied out. parent is the join's parent entry;
+ * the join takes the Filter's place in the plan. */
+cn_status opt_join_filter(struct opt_state *state, uint64_t parent, plan_ref join_ref)
+{
+    plan_ref rec_ref = 0, params_ref = 0;
+    struct opt_rec rec;
+    struct plan_node node, join, *pinned = nullptr;
+    struct plan_filter filter;
+    struct plan_join params;
+    if (parent == UINT64_MAX) return CN_OK;
+    CN_TRY(opt_rec_get(state, parent, &rec_ref, &rec));
+    CN_TRY(opt_node_read(state->arena, rec.node, &node));
+    CN_TRY(opt_node_read(state->arena, join_ref, &join));
+    if (node.op != PLAN_OP_FILTER || node.child_count != 1 || opt_writes(&node) || opt_writes(&join)) return CN_OK;
+    if (join.op != PLAN_OP_HASH_JOIN || join.join_kind != PLAN_JOIN_INNER) return CN_OK;
+    CN_TRY(opt_read(state->arena, node.params, &filter, sizeof filter));
+    CN_TRY(opt_read(state->arena, join.params, &params, sizeof params));
+    if (filter.predicate == 0 || params.predicate != 0) return CN_OK;
+    params.predicate = filter.predicate;
+    CN_TRY(opt_new(state->arena, &params, sizeof params, &params_ref));
+    join.params = params_ref;
+    CN_TRY(plan_node_pin(state->arena, rec.node, &pinned));
+    *pinned = join;
+    plan_node_unpin(state->arena, rec.node);
+    return CN_OK;
+}
+
 cn_status opt_rewrite_one(struct opt_state *state, uint8_t rule, uint64_t index)
 {
     plan_ref rec_ref = 0;

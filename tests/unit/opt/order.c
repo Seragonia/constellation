@@ -631,7 +631,7 @@ static uint64_t key_column(struct plan_test *test, plan_ref keys, bool sort_key)
 }
 
 /* MATCH (a:1), (b:2) WHERE a.k = b.k AND a < b, as the front end lowers it (a Scan of b over a Scan of a): a keyed
- * inner Join run as a HashJoin, its right key over the pair row, the rest a Filter above it, and no Sort under it.
+ * inner Join run as a HashJoin, its right key over the pair row, the rest its predicate, and no Sort under it.
  * With rewrites off the nested Scans stay, under no Join. */
 static void equi_join_body(void *arg, uint32_t, int *failed)
 {
@@ -663,7 +663,7 @@ static void equi_join_body(void *arg, uint32_t, int *failed)
         CN_CHECK(opt_read(&test->arena, join.params, &params, sizeof params) == CN_OK);
         CN_CHECK(key_column(test, params.left_keys, false) == 0 && key_column(test, params.right_keys, false) == 1);
         CN_CHECK(count_op(&rows, PLAN_OP_JOIN) == 0 && count_op(&rows, PLAN_OP_SORT) == 0 &&
-                 count_op(&rows, PLAN_OP_FILTER) >= 1);
+                 count_op(&rows, PLAN_OP_FILTER) == 0 && params.predicate != 0);
     }
     plan_arena_unpin_all(&test->arena);
 }

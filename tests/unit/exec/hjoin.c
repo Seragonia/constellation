@@ -327,6 +327,50 @@ static void one_key_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_test_close(&fixture));
 }
 
+static plan_ref null_cell(void)
+{
+    return exec_test_const(&fixture, &(val_ref){.tag = FMT_TAG_NULL});
+}
+
+/* JOIN_ROWS rows of (key, value, id) over integer columns only, keys 0 to 3 and values -2 to 2, a null in about one
+ * row of five in each; id is the row number. The same rows on every call. */
+static plan_ref int_input(uint64_t seed)
+{
+    static const uint32_t tags[] = {INT_TAGS, INT_TAGS, INT_TAGS};
+    static plan_ref cells[JOIN_ROWS * 3];
+    uint64_t state = seed;
+    for (uint32_t r = 0; r < JOIN_ROWS; r++) {
+        const uint64_t key = next_rand(&state) % 5, value = next_rand(&state) % 6;
+        cells[r * 3] = key == 4 ? null_cell() : exec_test_int(&fixture, (int64_t)key);
+        cells[r * 3 + 1] = value == 5 ? null_cell() : exec_test_int(&fixture, (int64_t)value - 2);
+        cells[r * 3 + 2] = exec_test_int(&fixture, r);
+    }
+    return exec_test_values(&fixture, JOIN_ROWS, 3, cells, tags);
+}
+
+/* An equi-join on key, with the predicate left value < right value over integer columns (tested from the vectors),
+ * and the same predicate with an arithmetic operand (not vector-shaped); each HashJoin equals the sort-based Join. */
+static void int_predicate_body(void *, uint32_t, int *failed)
+{
+    uint32_t batches = 0;
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    const plan_ref lk[] = {exec_test_col(&fixture, 0)};
+    const plan_ref rk[] = {exec_test_col(&fixture, 3)};
+    const plan_ref own[] = {exec_test_col(&fixture, 0)};
+    const plan_ref preds[] = {less(exec_test_col(&fixture, 1), exec_test_col(&fixture, 4)),
+                              less(plus_zero(1), exec_test_col(&fixture, 4))};
+    for (uint32_t p = 0; p < sizeof preds / sizeof preds[0]; p++) {
+        const plan_ref sorted = join_of(PLAN_OP_JOIN, int_input(LEFT_SEED), int_input(RIGHT_SEED), 3, 3, 1, lk, rk, own,
+                                        preds[p], PLAN_NULL_NEVER_EQUAL);
+        const plan_ref hashed = join_of(PLAN_OP_HASH_JOIN, int_input(LEFT_SEED), int_input(RIGHT_SEED), 3, 3, 1, lk, rk,
+                                        own, preds[p], PLAN_NULL_NEVER_EQUAL);
+        CN_CHECK(exec_test_rows(&fixture, sorted, GRANT, want, sizeof want, &batches) == CN_OK);
+        CN_CHECK(exec_test_rows(&fixture, hashed, GRANT, got, sizeof got, &batches) == CN_OK);
+        CN_CHECK(want[0] != '\0' && same_rows(want, got));
+    }
+    CN_CHECK(exec_test_close(&fixture));
+}
+
 /* A key of about 100 KB on both sides: the same 990-byte string 101 times, then a small tag, so rows differ only
  * past the key window. Cells above 1,000 bytes are large values, which val_key does not key yet; repeating a column
  * makes the long key from short values. */
@@ -479,6 +523,14 @@ CN_TEST(u_exec_hjoin_one_key)
     bool ok = exec_test_run(&fixture, one_key_body);
     exec_test_stop(&fixture);
     exec_hg_test_fixed = false;
+    CN_CHECK(ok);
+}
+
+CN_TEST(u_exec_hjoin_int_predicate)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, int_predicate_body);
+    exec_test_stop(&fixture);
     CN_CHECK(ok);
 }
 

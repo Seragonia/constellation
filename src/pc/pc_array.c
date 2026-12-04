@@ -449,6 +449,7 @@ cn_status pc_array_write_run(struct pc_array *arr, uint64_t first, uint64_t n, c
     struct pc_arr *state = (struct pc_arr *)arr->state;
     CN_ASSERT(n <= UINT64_MAX - first);
     if (n == 0) return CN_OK;
+    if (state->grows && !pc_fits_in_grant(state, first + n - 1)) (void)pc_grow_to(state, first + n - 1);
     if (state->in_grant && !pc_fits_in_grant(state, first + n - 1)) CN_TRY(pc_array_move_to_pages(state));
     if (!state->in_grant) return pc_paged_write_run(state, first, n, src);
     if (first + n > state->size) state->size = first + n;

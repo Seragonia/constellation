@@ -21,6 +21,7 @@ struct hjoin_state {
     struct exec_spool build;
     struct exec_hg *hg;
     struct exec_expr predicate;
+    struct exec_vec vec; /* the predicate as vector tests, when it has that shape */
     struct exec_expr left_prog[HJ_KEYS_CACHED];
     struct exec_expr right_prog[HJ_KEYS_CACHED];
     uint32_t right_col[HJ_KEYS_CACHED]; /* a right key that is one column: its column in the right input */
@@ -264,7 +265,10 @@ static cn_status hj_pair(exec_op *oper, const struct exec_batch *batch, uint32_t
             status = hj_values_equal(oper, out, &keep);
         if (status == CN_OK && keep && state->has_predicate) {
             int8_t tri = 0;
-            status = exec_expr_test(&state->predicate, out, out->rows, &tri);
+            if (state->vec.n != 0 && exec_vec_fits(&state->vec, out))
+                tri = exec_vec_test(&state->vec, out, out->rows);
+            else
+                status = exec_expr_test(&state->predicate, out, out->rows, &tri);
             keep = tri == 1;
         }
         if (status != CN_OK || !keep) return exec_row_fail(oper, out, status);
@@ -469,6 +473,7 @@ static cn_status hjoin_open(exec_op *oper, struct exec_ctx *ctx)
     if (params.predicate != 0) {
         CN_TRY(exec_expr_open(&state->predicate, ctx, params.predicate));
         state->has_predicate = true;
+        CN_TRY(exec_expr_vec(&state->predicate, &state->vec));
     }
     return CN_OK;
 }

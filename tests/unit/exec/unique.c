@@ -17,6 +17,39 @@ static plan_ref rels(uint32_t n, const plan_ref *items)
     return exec_test_object(&fixture, &list, sizeof list);
 }
 
+enum : uint32_t { CHAIN_ROWS = 2500, CHAIN_TEXT = 1 << 16 };
+
+/* UniqueRels and a Filter, neither the last operator of its stage: 2,500 rows (more than one batch) of an integer and
+ * two relationships, the second the first in every third row, which UniqueRels drops; the Filter keeps the even ones.
+ */
+static void unique_chain(int *failed)
+{
+    static plan_ref cells[CHAIN_ROWS * 3];
+    static char want[CHAIN_TEXT];
+    static char got[CHAIN_TEXT];
+    const uint32_t tags[3] = {1u << FMT_TAG_INTEGER, 1u << FMT_TAG_RELATIONSHIP, 1u << FMT_TAG_RELATIONSHIP};
+    for (uint32_t i = 0; i < CHAIN_ROWS; i++) {
+        cells[3 * i] = exec_test_int(&fixture, i);
+        cells[3 * i + 1] = rel(1, 1);
+        cells[3 * i + 2] = rel(1, i % 3 == 0 ? 1u : 2u);
+    }
+    plan_ref root = exec_test_values(&fixture, CHAIN_ROWS, 3, cells, tags);
+    struct plan_unique_rels unique = {.columns = exec_test_list(&fixture, 2, (const plan_ref[]){1, 2})};
+    root = exec_test_node(&fixture, PLAN_OP_UNIQUE_RELS, root, &unique, sizeof unique, 3, tags);
+    plan_ref parity = exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_MOD, 0, 0, 2, exec_test_col(&fixture, 0),
+                                     exec_test_int(&fixture, 2));
+    struct plan_filter filter = {.predicate = exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_EQ, 0, 0, 2, parity,
+                                                             exec_test_int(&fixture, 0))};
+    root = exec_test_node(&fixture, PLAN_OP_FILTER, root, &filter, sizeof filter, 3, tags);
+    uint32_t batches = 0;
+    CN_CHECK(exec_test_rows(&fixture, exec_test_result(&fixture, root, 3, tags), 40, got, sizeof got, &batches) ==
+             CN_OK);
+    size_t len = 0;
+    for (uint32_t i = 0; i < CHAIN_ROWS; i++)
+        if (i % 3 != 0 && i % 2 == 0) len += (size_t)snprintf(want + len, sizeof want - len, "%u,r1,r2;", i);
+    CN_CHECK(strcmp(got, want) == 0 && len > 0);
+}
+
 static void unique_body(void *, uint32_t, int *failed)
 {
     char text[64];
@@ -59,6 +92,7 @@ static void unique_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_test_rows(&fixture, exec_test_result(&fixture, root, 1, tags), 40, text, sizeof text, &batches) ==
              CN_OK);
     CN_CHECK(strcmp(text, "1;4;5;") == 0);
+    unique_chain(failed);
     CN_CHECK(exec_test_close(&fixture));
 }
 

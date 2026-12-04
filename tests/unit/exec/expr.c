@@ -140,6 +140,185 @@ static void const_lob(int *failed)
     exec_lob_unref(fixture.ctx.lobs, (const lob_loc *)(const void *)stored.u.raw);
 }
 
+enum : uint32_t { VEC_ROWS = 200, VEC_COLS = 5, VEC_PAIRINGS = 6, VEC_OPS = 6 };
+static const uint8_t vec_ops[VEC_OPS] = {PLAN_CMP_EQ, PLAN_CMP_NE, PLAN_CMP_LT, PLAN_CMP_LE, PLAN_CMP_GT, PLAN_CMP_GE};
+static uint64_t vec_id_func;
+
+static uint64_t vec_func(const char *name, uint32_t argc)
+{
+    const struct func_entry *entry = nullptr;
+    if (exec_func_find(fixture.ctx.funcs, 1, (cn_slice){(const uint8_t *)name, strlen(name)}, argc, &entry) != CN_OK)
+        return UINT64_MAX;
+    return exec_func_id(fixture.ctx.funcs, entry);
+}
+
+static plan_ref vec_id_of(plan_ref arg)
+{
+    return exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, vec_id_func, 0, 1, arg);
+}
+
+/* The comparison of operand pairing p over the batch's columns: int0 with int1, int0 with 1, -1 with int1, id(node2)
+ * with id(node3), id(node2) with 2, and id(node2) with int1. */
+static plan_ref vec_pairing(uint32_t p, uint8_t oper)
+{
+    const plan_ref int0 = exec_test_col(&fixture, 0), int1 = exec_test_col(&fixture, 1);
+    const plan_ref node2 = exec_test_col(&fixture, 2), node3 = exec_test_col(&fixture, 3);
+    switch (p) {
+    case 0: return two(PLAN_EXPR_COMPARE, oper, int0, int1);
+    case 1: return two(PLAN_EXPR_COMPARE, oper, int0, exec_test_int(&fixture, 1));
+    case 2: return two(PLAN_EXPR_COMPARE, oper, exec_test_int(&fixture, -1), int1);
+    case 3: return two(PLAN_EXPR_COMPARE, oper, vec_id_of(node2), vec_id_of(node3));
+    case 4: return two(PLAN_EXPR_COMPARE, oper, vec_id_of(node2), exec_test_int(&fixture, 2));
+    default: return two(PLAN_EXPR_COMPARE, oper, vec_id_of(node2), int1);
+    }
+}
+
+static plan_ref vec_and(uint32_t n, const plan_ref *t)
+{
+    switch (n) {
+    case 2: return exec_test_expr(&fixture, PLAN_EXPR_AND, 0, 0, 0, 2, t[0], t[1]);
+    case 3: return exec_test_expr(&fixture, PLAN_EXPR_AND, 0, 0, 0, 3, t[0], t[1], t[2]);
+    case 4: return exec_test_expr(&fixture, PLAN_EXPR_AND, 0, 0, 0, 4, t[0], t[1], t[2], t[3]);
+    case 5: return exec_test_expr(&fixture, PLAN_EXPR_AND, 0, 0, 0, 5, t[0], t[1], t[2], t[3], t[4]);
+    default: return 0;
+    }
+}
+
+static val_ref vec_node(uint64_t id)
+{
+    const struct exec_node node = {.graph = 1, .id = id};
+    val_ref value = {.tag = FMT_TAG_NODE};
+    memcpy(value.u.raw, &node, sizeof node);
+    return value;
+}
+
+/* VEC_ROWS rows: integers from -2 to 2, node ids from 0 to 4 in graph 1, a string in the CELL column, and a null in
+ * about one cell of eight. */
+static void vec_fill(struct exec_batch *batch, const struct exec_col_def *cols, int *failed)
+{
+    uint32_t state = 12345;
+    for (uint32_t row_i = 0; row_i < VEC_ROWS; row_i++) {
+        val_ref row[VEC_COLS];
+        for (uint32_t c = 0; c < VEC_COLS; c++) {
+            state = state * 1664525u + 1013904223u;
+            const uint32_t pick = state >> 16;
+            if (pick % 8 == 0)
+                row[c] = (val_ref){.tag = FMT_TAG_NULL};
+            else if (cols[c].kind == EXEC_COL_FIXED8)
+                row[c] = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = (int64_t)(pick % 5) - 2};
+            else if (cols[c].kind == EXEC_COL_NODE)
+                row[c] = vec_node(pick % 5);
+            else
+                row[c] = (val_ref){.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)"x", 1}};
+        }
+        CN_CHECK(exec_row_append(&fixture.ctx, batch, row, VEC_COLS) == CN_OK);
+    }
+}
+
+/* The term count of expr_ref's vector, and whether batch holds the columns it reads; UINT32_MAX when it does not
+ * compile. */
+static uint32_t vec_shape(plan_ref expr_ref, const struct exec_batch *batch, bool *fits)
+{
+    struct exec_expr compiled;
+    struct exec_vec vec;
+    *fits = false;
+    if (exec_expr_open(&compiled, &fixture.ctx, expr_ref) != CN_OK) return UINT32_MAX;
+    const cn_status status = exec_expr_vec(&compiled, &vec);
+    exec_expr_close(&compiled);
+    if (status != CN_OK) return UINT32_MAX;
+    *fits = exec_vec_fits(&vec, batch);
+    return vec.n;
+}
+
+/* expr_ref is a vector of n terms that fits batch, and exec_vec_test is true on exactly the rows exec_expr_test gives
+ * 1 for. */
+static void vec_check(plan_ref expr_ref, struct exec_batch *batch, uint32_t n, uint32_t *hits, int *failed)
+{
+    struct exec_expr compiled;
+    struct exec_vec vec;
+    bool fits = false;
+    CN_CHECK(vec_shape(expr_ref, batch, &fits) == n && fits);
+    CN_CHECK(exec_expr_open(&compiled, &fixture.ctx, expr_ref) == CN_OK);
+    CN_CHECK(exec_expr_vec(&compiled, &vec) == CN_OK && vec.n == n);
+    uint32_t bad = batch->rows;
+    for (uint32_t row_i = 0; row_i < batch->rows && bad == batch->rows; row_i++) {
+        int8_t tri = 0;
+        CN_CHECK(exec_expr_test(&compiled, batch, row_i, &tri) == CN_OK);
+        const bool vector = exec_vec_test(&vec, batch, row_i);
+        if (vector) (*hits)++;
+        if (vector != (tri == 1)) {
+            printf("  row %u: exec_vec_test %d, exec_expr_test tri %d\n", row_i, vector, tri);
+            bad = row_i;
+        }
+    }
+    exec_expr_close(&compiled);
+    CN_CHECK(bad == batch->rows);
+}
+
+/* Predicates the batch's vectors test: every comparison and AND of 2 to 4 of them over integer columns, id() of node
+ * columns and integer constants, with nulls; then shapes that give no vector, and layouts the vector cannot read. */
+static void vector_tests(struct exec_batch *batch, int *failed)
+{
+    static const struct exec_col_def cols[VEC_COLS] = {
+        {EXEC_COL_FIXED8, FMT_TAG_INTEGER << EXEC_COL_TAG_SHIFT, 0},
+        {EXEC_COL_FIXED8, FMT_TAG_INTEGER << EXEC_COL_TAG_SHIFT, 1},
+        {EXEC_COL_NODE, 0, 2},
+        {EXEC_COL_NODE, 0, 3},
+        {EXEC_COL_CELL, 0, 4},
+    };
+    vec_id_func = vec_func("id", 1);
+    CN_CHECK(vec_id_func != UINT64_MAX);
+    CN_CHECK(exec_batch_init(batch, cols, VEC_COLS, 0, 0) == CN_OK);
+    vec_fill(batch, cols, failed);
+    CN_CHECK(batch->rows == VEC_ROWS);
+    uint32_t hits = 0;
+    for (uint32_t p = 0; p < VEC_PAIRINGS; p++)
+        for (uint32_t o = 0; o < VEC_OPS; o++) vec_check(vec_pairing(p, vec_ops[o]), batch, 1, &hits, failed);
+    for (uint32_t k = 2; k <= 4; k++)
+        for (uint32_t p = 0; p < VEC_PAIRINGS; p++)
+            for (uint32_t o = 0; o < VEC_OPS; o++) {
+                plan_ref terms[4];
+                for (uint32_t j = 0; j < k; j++)
+                    terms[j] = vec_pairing((p + j) % VEC_PAIRINGS, vec_ops[(o + j) % VEC_OPS]);
+                vec_check(vec_and(k, terms), batch, k, &hits, failed);
+            }
+    CN_CHECK(hits > 0);
+
+    const plan_ref int0 = exec_test_col(&fixture, 0), int1 = exec_test_col(&fixture, 1);
+    const plan_ref lt = vec_pairing(0, PLAN_CMP_LT), eq = vec_pairing(1, PLAN_CMP_EQ);
+    const plan_ref five[] = {lt, eq, lt, eq, lt};
+    const plan_ref float_cmp = two(PLAN_EXPR_COMPARE, PLAN_CMP_LT, int0,
+                                   exec_test_const(&fixture, &(val_ref){.tag = FMT_TAG_FLOAT, .u.f = 1.5}));
+    const plan_ref string_cmp = two(PLAN_EXPR_COMPARE, PLAN_CMP_EQ, int0, exec_test_str(&fixture, "a"));
+    const plan_ref arith_cmp = two(PLAN_EXPR_COMPARE, PLAN_CMP_LT,
+                                   two(PLAN_EXPR_ARITH, PLAN_ARITH_ADD, int0, exec_test_int(&fixture, 1)), int1);
+    const plan_ref abs_cmp = two(PLAN_EXPR_COMPARE, PLAN_CMP_LT,
+                                 exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, vec_func("abs", 1), 0, 1, int0), int1);
+    const plan_ref nested = exec_test_expr(&fixture, PLAN_EXPR_AND, 0, 0, 0, 2, vec_and(2, five), lt);
+    bool fits = false;
+    CN_CHECK(vec_shape(float_cmp, batch, &fits) == 0);
+    CN_CHECK(vec_shape(string_cmp, batch, &fits) == 0);
+    CN_CHECK(vec_shape(arith_cmp, batch, &fits) == 0);
+    CN_CHECK(vec_shape(two(PLAN_EXPR_OR, 0, lt, eq), batch, &fits) == 0);
+    CN_CHECK(vec_shape(exec_test_expr(&fixture, PLAN_EXPR_NOT, 0, 0, 0, 1, lt), batch, &fits) == 0);
+    CN_CHECK(vec_shape(vec_and(5, five), batch, &fits) == 0);
+    CN_CHECK(vec_shape(nested, batch, &fits) == 0);
+    CN_CHECK(vec_shape(abs_cmp, batch, &fits) == 0);
+
+    const plan_ref cell_cmp =
+        two(PLAN_EXPR_COMPARE, PLAN_CMP_LT, exec_test_col(&fixture, 4), exec_test_int(&fixture, 1));
+    const plan_ref id_int = two(PLAN_EXPR_COMPARE, PLAN_CMP_EQ, vec_id_of(int0), exec_test_int(&fixture, 1));
+    CN_CHECK(vec_shape(cell_cmp, batch, &fits) == 1 && !fits);
+    CN_CHECK(vec_shape(id_int, batch, &fits) == 1 && !fits);
+
+    static const struct exec_col_def bitmap[2] = {
+        {EXEC_COL_FIXED8, FMT_TAG_INTEGER << EXEC_COL_TAG_SHIFT | EXEC_COL_BOUND_BITMAP, 0},
+        {EXEC_COL_FIXED8, FMT_TAG_INTEGER << EXEC_COL_TAG_SHIFT, 1},
+    };
+    CN_CHECK(exec_batch_init(batch, bitmap, 2, 0, 0) == CN_OK);
+    CN_CHECK(vec_shape(two(PLAN_EXPR_COMPARE, PLAN_CMP_LT, int0, int1), batch, &fits) == 1 && !fits);
+}
+
 static void expr_body(void *, uint32_t, int *failed)
 {
     mem_slab slab = {0};
@@ -149,6 +328,7 @@ static void expr_body(void *, uint32_t, int *failed)
     compare(failed);
     arith(failed);
     columns_and_shape(slab.ptr, failed);
+    vector_tests(slab.ptr, failed);
     const_lob(failed);
     mem_slab_put(fixture.ctx.run.runtime, fixture.ctx.run.account, slab);
     CN_CHECK(exec_test_close(&fixture));

@@ -341,7 +341,7 @@ struct plan_sort_key {
 enum plan_element : uint8_t { PLAN_ELEMENT_NODE = 1, PLAN_ELEMENT_RELATIONSHIP, PLAN_ELEMENT_QUAD };
 enum plan_direction : uint8_t { PLAN_DIR_OUT = 1, PLAN_DIR_IN, PLAN_DIR_BOTH };
 /* FAR_CACHE: the statement writes nothing, so the far label may be answered from a bitmap built once. */
-enum : uint8_t { PLAN_PARAM_TO_BOUND = 1, PLAN_PARAM_OPTIONAL = 2, PLAN_PARAM_FAR_CACHE = 4 };
+enum : uint8_t { PLAN_PARAM_TO_BOUND = 1, PLAN_PARAM_OPTIONAL = 2, PLAN_PARAM_FAR_CACHE = 4, PLAN_PARAM_ADJACENCY = 8 };
 
 /* A quad pattern or template: subject, predicate, object and graph expressions. */
 struct plan_quad {

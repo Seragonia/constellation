@@ -111,6 +111,93 @@ CN_TEST(u_exec_stage_plan)
     CN_CHECK(ok);
 }
 
+static plan_ref lob_const(val_ref *stored)
+{
+    static uint8_t text[1500];
+    memset(text, 'x', sizeof text);
+    val_ref whole = {.tag = FMT_TAG_STRING, .u.s = {text, sizeof text}};
+    if (exec_lob_spill(&fixture.ctx, &whole, stored) != CN_OK) return 0;
+    plan_ref loc = exec_test_object(&fixture, stored->u.raw, sizeof(lob_loc));
+    plan_ref expr = exec_test_expr(&fixture, PLAN_EXPR_CONST, 0, loc, sizeof text, 0);
+    struct plan_expr *pinned = nullptr;
+    if (plan_arena_pin(&fixture.arena, expr, (void **)&pinned) != CN_OK) return 0;
+    pinned->flags = PLAN_EXPR_CONST_LOB;
+    plan_arena_unpin(&fixture.arena, expr);
+    return expr;
+}
+
+/* Keeps the rows outside 1,024 to 2,047 (the middle batch of 2,500 integers goes whole) that the predicate allows. */
+static plan_ref band(void)
+{
+    plan_ref below = two(PLAN_EXPR_COMPARE, PLAN_CMP_LT, exec_test_col(&fixture, 0), exec_test_int(&fixture, 1024));
+    plan_ref above = two(PLAN_EXPR_COMPARE, PLAN_CMP_GE, exec_test_col(&fixture, 0), exec_test_int(&fixture, 2048));
+    return exec_test_expr(&fixture, PLAN_EXPR_OR, 0, 0, 0, 2, below, above);
+}
+
+static plan_ref even(void)
+{
+    plan_ref mod = two(PLAN_EXPR_ARITH, PLAN_ARITH_MOD, exec_test_col(&fixture, 0), exec_test_int(&fixture, 2));
+    return two(PLAN_EXPR_COMPARE, PLAN_CMP_EQ, mod, exec_test_int(&fixture, 0));
+}
+
+static bool band_drops(uint32_t i)
+{
+    return i >= 1024 && i < 2048;
+}
+
+/* Filters that are not the last operator of their stage pass their batches on as selections: a Filter of the band
+ * and one of the even numbers, then a band Filter under a Project. Every 500th row holds a large string (a temp
+ * large value), dropped in some rows and kept in others. */
+static void filter_chain(int *failed)
+{
+    enum : uint32_t { FILTER_ROWS = 2500, LOB_EVERY = 500 };
+    static plan_ref cells[2 * FILTER_ROWS];
+    static char want[1 << 16];
+    static char got[1 << 16];
+    const uint32_t tags[2] = {1u << FMT_TAG_INTEGER, PLAN_TYPE_ANY_TAGS};
+    val_ref stored = {0};
+    plan_ref lob = lob_const(&stored);
+    CN_CHECK(lob != 0);
+    if (*failed) return;
+    plan_ref small = exec_test_str(&fixture, "s");
+    for (uint32_t i = 0; i < FILTER_ROWS; i++) {
+        cells[2 * i] = exec_test_int(&fixture, i);
+        cells[2 * i + 1] = i % LOB_EVERY == 0 ? lob : small;
+    }
+    uint32_t batches = 0;
+    size_t len = 0;
+    plan_ref root = exec_test_values(&fixture, FILTER_ROWS, 2, cells, tags);
+    struct plan_filter drop = {.predicate = band()};
+    root = exec_test_node(&fixture, PLAN_OP_FILTER, root, &drop, sizeof drop, 2, tags);
+    struct plan_filter keep = {.predicate = even()};
+    root = exec_test_node(&fixture, PLAN_OP_FILTER, root, &keep, sizeof keep, 2, tags);
+    CN_CHECK(exec_test_rows(&fixture, exec_test_result(&fixture, root, 2, tags), 40, got, sizeof got, &batches) ==
+             CN_OK);
+    for (uint32_t i = 0; i < FILTER_ROWS; i++) {
+        if (band_drops(i) || i % 2 != 0) continue;
+        if (i % LOB_EVERY == 0)
+            len += (size_t)snprintf(want + len, sizeof want - len, "%u,?%u;", i, FMT_TAG_LOB_REF);
+        else
+            len += (size_t)snprintf(want + len, sizeof want - len, "%u,s;", i);
+    }
+    CN_CHECK(strcmp(got, want) == 0 && len > 0);
+    const uint32_t one[1] = {1u << FMT_TAG_INTEGER};
+    root = exec_test_values(&fixture, FILTER_ROWS, 2, cells, tags);
+    struct plan_filter drop_again = {.predicate = band()};
+    root = exec_test_node(&fixture, PLAN_OP_FILTER, root, &drop_again, sizeof drop_again, 2, tags);
+    plan_ref plus = two(PLAN_EXPR_ARITH, PLAN_ARITH_ADD, exec_test_col(&fixture, 0), exec_test_int(&fixture, 1));
+    struct plan_project project = {.items = exec_test_list(&fixture, 1, &plus)};
+    root = exec_test_node(&fixture, PLAN_OP_PROJECT, root, &project, sizeof project, 1, one);
+    CN_CHECK(exec_test_rows(&fixture, exec_test_result(&fixture, root, 1, one), 40, got, sizeof got, &batches) ==
+             CN_OK);
+    len = 0;
+    for (uint32_t i = 0; i < FILTER_ROWS; i++)
+        if (!band_drops(i)) len += (size_t)snprintf(want + len, sizeof want - len, "%u;", i + 1);
+    CN_CHECK(strcmp(got, want) == 0);
+    exec_lob_unref(fixture.ctx.lobs, (const lob_loc *)(const void *)stored.u.raw);
+    CN_CHECK(exec_lobs_live(fixture.ctx.lobs) == 0);
+}
+
 /* The same rows at the minimum grant, where every cut spools, as in one stage; every slab and extent comes back. */
 static void stage_min_body(void *, uint32_t, int *failed)
 {
@@ -125,6 +212,7 @@ static void stage_min_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_test_rows(&fixture, root, 40, large, sizeof large, &large_batches) == CN_OK);
     CN_CHECK(strcmp(small, want) == 0 && strcmp(large, want) == 0);
     CN_CHECK(small_batches == large_batches && small_batches > 0);
+    filter_chain(failed);
     CN_CHECK(exec_test_close(&fixture));
     CN_CHECK(tmp_test_slabs(&fixture.base) == slabs);
 }

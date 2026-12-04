@@ -33,6 +33,27 @@ uint32_t exec_batch_phys(const struct exec_batch *batch);
 void exec_cell_phys_get(const struct exec_batch *batch, uint32_t col, uint32_t row, val_ref *out);
 cn_status exec_cell_phys_set(struct exec_ctx *ctx, struct exec_batch *batch, uint32_t col, const val_ref *value);
 cn_status exec_cell_refs(struct exec_ctx *ctx, const struct exec_batch *batch, uint32_t col, uint32_t row, bool add);
+/* A predicate that is one comparison, or an AND of comparisons, between integer columns, the ids of node columns
+ * (id(n)) and integer constants, in Cypher's mode: tested from the batch's vectors with no value in between. */
+enum : uint32_t { EXEC_VEC_TERMS = 4 };
+struct exec_vec_side {
+    int64_t value; /* a constant's */
+    uint32_t col;
+    uint8_t kind;
+    uint8_t pad[3];
+};
+struct exec_vec {
+    uint32_t n; /* terms; 0 for a program of another shape */
+    uint8_t op[EXEC_VEC_TERMS];
+    struct exec_vec_side side[EXEC_VEC_TERMS][2];
+};
+cn_status exec_expr_vec(struct exec_expr *compiled, struct exec_vec *vec);
+/* Whether batch holds every column the test reads as the vector it expects. Then exec_vec_test is true for exactly the
+ * rows exec_expr_test gives 1 for, and the program raises no error on any row. */
+bool exec_vec_fits(const struct exec_vec *vec, const struct exec_batch *batch);
+bool exec_vec_test(const struct exec_vec *vec, struct exec_batch *batch, uint32_t row);
+/* A direct column's flags (exec_col_def.flags). */
+uint8_t exec_col_flags_of(const struct exec_batch *batch, uint32_t col);
 /* The input column the program reads when it is exactly one column reference (*col), else UINT32_MAX. */
 cn_status exec_expr_column(struct exec_expr *compiled, uint32_t *col);
 /* A row's overflow columns in order, null ones left out; out borrows the batch or buf until the next call. */
@@ -125,6 +146,21 @@ uint32_t exec_live_row(struct exec_batch *batch, uint32_t idx);
  * false: nothing was copied and the caller sets the cell from its value. */
 bool exec_cell_copy_fixed(const struct exec_batch *batch, uint32_t col, uint32_t row, struct exec_batch *out,
                           uint32_t out_col);
+/* Whether rows of batch go to out by exec_rows_repeat: neither is wide, out's first columns are batch's with the same
+ * fixed kind and flags, and no column of either is a cell column. */
+bool exec_batch_fixed_prefix(const struct exec_batch *batch, const struct exec_batch *out);
+/* Appends n copies of batch's row to out, which has room for them; out's columns past batch's are null. Returns the
+ * first new row: the caller stores the other columns' values there and marks them with exec_rows_valid. */
+uint32_t exec_rows_repeat(const struct exec_batch *batch, uint32_t row, struct exec_batch *out, uint32_t n);
+void exec_rows_valid(struct exec_batch *out, uint32_t col, uint32_t first, uint32_t n);
+/* Whether the two batches have the same columns at the same offsets, so one can stand for the other. */
+bool exec_batch_same_layout(const struct exec_batch *left, const struct exec_batch *right);
+/* A row-dropping operator hands its input batch on as its output, the rows it keeps as the batch's selection vector,
+ * in place of copying them. exec_pass_ok: whether it may for this input (it is not the last operator of its stage, its
+ * output batch is empty and has the input's layout); then it writes the selection and calls exec_pass before it
+ * returns CN_OK. */
+bool exec_pass_ok(exec_op *oper, const struct exec_batch *input);
+void exec_pass(exec_op *oper);
 /* Copies row of in to out's columns from first. */
 cn_status exec_copy_cells(struct exec_ctx *ctx, const struct exec_batch *batch, uint32_t row, struct exec_batch *out,
                           uint32_t first);
@@ -315,6 +351,7 @@ bool exec_labels_match(const struct exec_label_insn *prog, uint32_t n, const uin
 
 /* Expand and ExpandInto, MultiwayExpand. */
 extern const exec_vtab exec_expand_vtab;
+extern uint32_t exec_expand_test_adj_after; /* for tests: input rows before the adjacency arrays are built */
 extern const exec_vtab exec_multiway_vtab;
 
 /* Scan and Seek. */

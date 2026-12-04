@@ -220,6 +220,133 @@ static void multiway(int *failed)
     CN_CHECK(rows_are(exec_test_result(&fixture, root, 3, tags), "n1,n1,n1;n1,n1,n4;"));
 }
 
+/* Node 1 has T1 and T2 relationships out, one of them a self-loop; 8 has a parallel pair, 14 a T2 self-loop, 15 none.
+ * Nodes 2, 5, 9 and 14 have label 77. */
+enum : uint64_t { ADJ_NODES = 15, FAR_ID = 77 };
+enum : uint32_t { ADJ_TEXT = 1 << 16, ADJ_ROWS = 16, ADJ_BIG = 400 };
+
+static void adj_graph(void)
+{
+    const uint64_t label = FAR_ID;
+    sd_reset();
+    for (uint64_t id = 1; id <= ADJ_NODES; id++) sd_node_add(GRAPH, id);
+    sd_rel_add(GRAPH, 1, T1, 2);
+    sd_rel_add(GRAPH, 1, T1, 3);
+    sd_rel_add(GRAPH, 1, T2, 3);
+    sd_rel_add(GRAPH, 1, T1, 1);
+    sd_rel_add(GRAPH, 1, T2, 4);
+    sd_rel_add(GRAPH, 2, T1, 5);
+    sd_rel_add(GRAPH, 2, T1, 1);
+    sd_rel_add(GRAPH, 3, T1, 1);
+    sd_rel_add(GRAPH, 4, T2, 2);
+    sd_rel_add(GRAPH, 5, T1, 6);
+    sd_rel_add(GRAPH, 6, T1, 7);
+    sd_rel_add(GRAPH, 6, T2, 1);
+    sd_rel_add(GRAPH, 7, T1, 1);
+    sd_rel_add(GRAPH, 8, T1, 9);
+    sd_rel_add(GRAPH, 8, T1, 9);
+    sd_rel_add(GRAPH, 9, T2, 8);
+    sd_rel_add(GRAPH, 10, T1, 11);
+    sd_rel_add(GRAPH, 11, T1, 12);
+    sd_rel_add(GRAPH, 12, T1, 13);
+    sd_rel_add(GRAPH, 13, T1, 14);
+    sd_rel_add(GRAPH, 14, T2, 14);
+    sd_node_labels(GRAPH, 2, &label, 1);
+    sd_node_labels(GRAPH, 5, &label, 1);
+    sd_node_labels(GRAPH, 9, &label, 1);
+    sd_node_labels(GRAPH, 14, &label, 1);
+}
+
+/* The same Expand plan without and with PLAN_PARAM_ADJACENCY: the same text, from one run to the next, with no
+ * iterator left open. */
+static void adj_same(int *failed, uint32_t n_rows, uint32_t n_cols, uint16_t kind, const uint64_t *nodes,
+                     struct plan_expand params, uint32_t *batches)
+{
+    static char plain[ADJ_TEXT];
+    static char adjacent[ADJ_TEXT];
+    uint32_t plain_batches = 0;
+    const uint8_t flags = params.flags;
+    params.flags = flags & (uint8_t)~PLAN_PARAM_ADJACENCY;
+    CN_CHECK(exec_test_rows(&fixture, expand_plan(n_rows, n_cols, nodes, params, kind), 40, plain, sizeof plain,
+                            &plain_batches) == CN_OK);
+    CN_CHECK(store_dbl.open_iters == 0 && plain[0] != 0);
+    params.flags = flags | PLAN_PARAM_ADJACENCY;
+    CN_CHECK(exec_test_rows(&fixture, expand_plan(n_rows, n_cols, nodes, params, kind), 40, adjacent, sizeof adjacent,
+                            batches) == CN_OK);
+    CN_CHECK(store_dbl.open_iters == 0 && strcmp(adjacent, plain) == 0 && *batches == plain_batches);
+}
+
+/* From the third input row on, the Expand reads its rows from adjacency arrays; every shape of it gives the rows of the
+ * plain run. The 400 starts give 1,200 rows, more than one output batch, resumed from the kept entry. */
+static void adjacency(int *failed)
+{
+    static uint64_t starts[ADJ_BIG];
+    static const uint64_t nodes[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0};
+    const uint32_t saved = exec_expand_test_adj_after;
+    uint32_t batches = 0;
+    exec_expand_test_adj_after = 3;
+    adj_graph();
+    struct plan_expand out_t1 = {
+        .from_col = 0, .to_col = 2, .rel_col = 1, .direction = PLAN_DIR_OUT, .types = type_label(T1)};
+    adj_same(failed, ADJ_ROWS, 1, PLAN_OP_EXPAND, nodes, out_t1, &batches);
+    struct plan_expand in_t1 = {
+        .from_col = 0, .to_col = 2, .rel_col = 1, .direction = PLAN_DIR_IN, .types = type_label(T1)};
+    adj_same(failed, ADJ_ROWS, 1, PLAN_OP_EXPAND, nodes, in_t1, &batches);
+    struct plan_expand both_t1 = {
+        .from_col = 0, .to_col = 2, .rel_col = 1, .direction = PLAN_DIR_BOTH, .types = type_label(T1)};
+    adj_same(failed, ADJ_ROWS, 1, PLAN_OP_EXPAND, nodes, both_t1, &batches);
+    struct plan_expand listed = {
+        .from_col = 0,
+        .to_col = 2,
+        .rel_col = 1,
+        .direction = PLAN_DIR_OUT,
+        .types = exec_test_expr(&fixture, PLAN_EXPR_OR, 0, 0, 0, 2, type_label(T1), type_label(T2))};
+    adj_same(failed, ADJ_ROWS, 1, PLAN_OP_EXPAND, nodes, listed, &batches);
+    struct plan_expand out_any = {.from_col = 0, .to_col = 2, .rel_col = 1, .direction = PLAN_DIR_OUT};
+    adj_same(failed, ADJ_ROWS, 1, PLAN_OP_EXPAND, nodes, out_any, &batches);
+    struct plan_expand both_any = {.from_col = 0, .to_col = 2, .rel_col = 1, .direction = PLAN_DIR_BOTH};
+    adj_same(failed, ADJ_ROWS, 1, PLAN_OP_EXPAND, nodes, both_any, &batches);
+    struct plan_expand optional = {.from_col = 0,
+                                   .to_col = 2,
+                                   .rel_col = 1,
+                                   .direction = PLAN_DIR_OUT,
+                                   .flags = PLAN_PARAM_OPTIONAL,
+                                   .types = type_label(T1)};
+    adj_same(failed, ADJ_ROWS, 1, PLAN_OP_EXPAND, nodes, optional, &batches);
+    struct plan_expand far_case = {.from_col = 0,
+                                   .to_col = 2,
+                                   .rel_col = 1,
+                                   .direction = PLAN_DIR_OUT,
+                                   .types = type_label(T1),
+                                   .far_label = type_label(FAR_ID)};
+    adj_same(failed, ADJ_ROWS, 1, PLAN_OP_EXPAND, nodes, far_case, &batches);
+    plan_ref to_n5 =
+        exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_EQ, 0, 0, 2, exec_test_col(&fixture, 2), node_const(5));
+    struct plan_expand where = {
+        .from_col = 0, .to_col = 2, .rel_col = 1, .direction = PLAN_DIR_OUT, .types = type_label(T1), .where = to_n5};
+    adj_same(failed, ADJ_ROWS, 1, PLAN_OP_EXPAND, nodes, where, &batches);
+    struct plan_expand no_rel = {
+        .from_col = 0, .to_col = 2, .rel_col = PLAN_COL_NONE, .direction = PLAN_DIR_OUT, .types = type_label(T1)};
+    adj_same(failed, ADJ_ROWS, 1, PLAN_OP_EXPAND, nodes, no_rel, &batches);
+    /* ExpandInto and TO_BOUND have their target bound: they ignore the flag and give the plain rows. */
+    static const uint64_t pairs[] = {1, 3, 3, 1, 1, 1, 1, 2, 2,  1,  2,  5,  4,  2,  5, 6,
+                                     6, 1, 7, 1, 8, 9, 9, 8, 14, 14, 15, 15, 10, 11, 0, 1};
+    struct plan_expand into_t1 = {
+        .from_col = 0, .to_col = 1, .rel_col = 2, .direction = PLAN_DIR_OUT, .types = type_label(T1)};
+    adj_same(failed, ADJ_ROWS, 2, PLAN_OP_EXPAND_INTO, pairs, into_t1, &batches);
+    struct plan_expand to_bound = {.from_col = 0,
+                                   .to_col = 0,
+                                   .rel_col = 1,
+                                   .direction = PLAN_DIR_OUT,
+                                   .types = type_label(T1),
+                                   .flags = PLAN_PARAM_TO_BOUND};
+    adj_same(failed, ADJ_ROWS, 1, PLAN_OP_EXPAND, nodes, to_bound, &batches);
+    for (uint32_t i = 0; i < ADJ_BIG; i++) starts[i] = 1;
+    adj_same(failed, ADJ_BIG, 1, PLAN_OP_EXPAND, starts, out_t1, &batches);
+    CN_CHECK(batches > 1);
+    exec_expand_test_adj_after = saved;
+}
+
 static void expand_body(void *, uint32_t, int *failed)
 {
     graph();
@@ -229,6 +356,7 @@ static void expand_body(void *, uint32_t, int *failed)
     optional_and_into(failed);
     optional_where(failed);
     far_label(failed);
+    adjacency(failed);
     graph();
     struct plan_expand out_any = {.from_col = 0, .to_col = 2, .rel_col = 1, .direction = PLAN_DIR_OUT};
     resume(failed, out_any, "n1,r504,n1;n1,r500,n2;n1,r501,n3;n1,r502,n3;n1,r505,n4;n1,r503,n3;");

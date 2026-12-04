@@ -461,6 +461,36 @@ static void pc_grows_body(void *arg, uint32_t, int *failed)
     CN_CHECK(tmp_test_balanced(&test->base, 0));
 }
 
+/* A growing array filled by runs grows like one filled by single elements. */
+static void pc_grows_run_body(void *arg, uint32_t, int *failed)
+{
+    struct pc_test *test = arg;
+    enum : uint64_t { N = 200000, RUN = 100 };
+    uint32_t grant = pc_grant_probe(test);
+    struct pc_array arr = {0};
+    uint64_t run[RUN];
+    CN_CHECK(pc_array_open(&arr, &test->base.ctx, 8, PC_HINT_GROW) == CN_OK);
+    for (uint64_t first = 0; first < N; first += RUN) {
+        for (uint64_t i = 0; i < RUN; i++) run[i] = (first + i) * 7 + 1;
+        CN_CHECK(pc_array_write_run(&arr, first, RUN, run) == CN_OK);
+    }
+    CN_CHECK(pc_array_size(&arr) == N && tmp_test_balanced(&test->base, 0));
+    for (uint64_t first = 0; first < N; first += RUN) {
+        CN_CHECK(pc_array_read_run(&arr, first, RUN, run) == CN_OK);
+        for (uint64_t i = 0; i < RUN; i++) CN_CHECK(run[i] == (first + i) * 7 + 1);
+    }
+    pc_array_close(&arr);
+    CN_CHECK(pc_grant_probe(test) == grant && tmp_test_balanced(&test->base, 0));
+}
+
+CN_TEST(u_pc_array_grows_run)
+{
+    static struct pc_test test;
+    CN_CHECK(pc_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, pc_grows_run_body, &test));
+    pc_test_stop(&test);
+}
+
 CN_TEST(u_pc_array_grows)
 {
     static struct pc_test test;

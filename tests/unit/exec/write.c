@@ -159,7 +159,7 @@ static void refusals(int *failed)
 {
     char text[64];
     uint32_t batches = 0;
-    const uint32_t tags[] = {NODE_TAGS};
+    const uint32_t tags[] = {NODE_TAGS | 1u << FMT_TAG_INTEGER};
     sd_reset();
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
     fixture.ctx.txn = (struct txn *)(void *)&fake_txn;

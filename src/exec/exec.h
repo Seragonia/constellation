@@ -34,7 +34,7 @@ enum : uint32_t {
 };
 
 /* Column vectors. */
-enum exec_col_kind : uint8_t { EXEC_COL_FIXED8 = 1, EXEC_COL_CELL, EXEC_COL_REL };
+enum exec_col_kind : uint8_t { EXEC_COL_FIXED8 = 1, EXEC_COL_CELL, EXEC_COL_REL, EXEC_COL_NODE };
 /* flags: the bound bitmap of SPARQL columns; a FIXED8 column's value tag in bits 3-7 (booleans as FMT_TAG_TRUE). */
 enum : uint8_t { EXEC_COL_BOUND_BITMAP = 1, EXEC_COL_TAG_SHIFT = 3 };
 
@@ -71,6 +71,12 @@ struct exec_rel {
     uint64_t graph, src, type, dst, rel_id;
 };
 static_assert(sizeof(struct exec_rel) == 40);
+
+/* The 16 bytes of val's node body, in its order. */
+struct exec_node {
+    uint64_t graph, id;
+};
+static_assert(sizeof(struct exec_node) == 16);
 
 /* The first bytes of a batch slab. Every offset is relative to the slab, so a batch moves by copying
  * [0, heap_start + heap_used). */
@@ -209,6 +215,7 @@ cn_status exec_cell_read(struct exec_ctx *ctx, const struct exec_batch *batch, u
                          val_ref *out);
 uint64_t *exec_col_fixed(struct exec_batch *batch, uint32_t col);
 struct exec_rel *exec_col_rel(struct exec_batch *batch, uint32_t col);
+struct exec_node *exec_col_node(struct exec_batch *batch, uint32_t col);
 /* The column's exec_col_kind; 0 for a column the batch keeps in its overflow column. */
 uint8_t exec_col_kind_of(const struct exec_batch *batch, uint32_t col);
 uint64_t *exec_col_valid(struct exec_batch *batch, uint32_t col);

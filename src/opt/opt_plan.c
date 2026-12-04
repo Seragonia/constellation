@@ -390,9 +390,11 @@ static cn_status opt_finish_one(struct opt_state *state, uint64_t index)
     if (node.op == PLAN_OP_JOIN && !(state->flags & OPT_REWRITES_OFF))
         CN_TRY(opt_hash_join(state, index, &node, rec.node, &hashed));
     if (node.op == PLAN_OP_JOIN && !hashed) CN_TRY(opt_join_sorts(state, index));
+    if (hashed) CN_TRY(opt_join_filter(state, rec.parent, rec.node));
     if (state->flags & OPT_REWRITES_OFF) return CN_OK;
     CN_TRY(opt_hash_group(state, index, &node, rec.node));
     CN_TRY(opt_far_label(state, rec.node, &node));
+    CN_TRY(opt_adjacency(state, rec.node));
     if (node.op == PLAN_OP_APPLY) CN_TRY(opt_outer_row_tag(state, rec.node));
     if (node.op == PLAN_OP_PROJECT) CN_TRY(opt_cols_order(state, index));
     if (node.op == PLAN_OP_SCAN) CN_TRY(opt_scan_props(state, index));

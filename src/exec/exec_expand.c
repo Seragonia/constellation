@@ -9,8 +9,12 @@ enum : uint32_t {
     TYPES_MAX = 256,
     LABEL_PROG_MAX = 1024,
     RANGES_MAX = 4,
-    FAR_CACHE_AFTER = 4096 /* far label tests before the bitmap of the label's nodes is built */
+    FAR_CACHE_AFTER = 4096, /* far label tests before the bitmap of the label's nodes is built */
+    ADJ_AFTER = 4096,       /* input rows before the adjacency arrays are built */
+    ADJ_CHUNK = 64          /* entries read from an array at once */
 };
+
+uint32_t exec_expand_test_adj_after = ADJ_AFTER;
 
 static void be64_put(uint8_t *out, uint64_t value)
 {
@@ -157,9 +161,21 @@ struct expand_area {
     struct exec_label_insn prog[LABEL_PROG_MAX];
     bool stack[LABEL_PROG_MAX];
     uint8_t resume[KEY_BYTES + 1];
-    struct store_iter far_iter;
+    struct store_iter build_iter;
     struct pc_array far_bits; /* the far label's nodes, one bit each, once built */
+    /* Per direction (KS_OUT, KS_IN), once built: a node's span by its id, and every relationship of the operator's
+     * types in key order. */
+    struct pc_array adj_spans[2];
+    struct pc_array adj_entries[2];
 };
+
+struct adj_entry {
+    uint64_t type, far, rel_id;
+};
+struct adj_span {
+    uint64_t start, count;
+};
+enum : uint8_t { ADJ_NONE, ADJ_WANTED, ADJ_BUILT };
 static_assert(sizeof(struct expand_area) <= MEM_SLAB_BYTES);
 
 struct expand_state {
@@ -173,6 +189,9 @@ struct expand_state {
     uint32_t pos;
     uint32_t range; /* direction × type index of the row's next range */
     uint32_t far_tests;
+    uint32_t rows_seen;
+    uint64_t adj_pos; /* entries of the row's span already handled */
+    uint8_t adj, in_row, fast;
     uint8_t direction;
     uint8_t to_bound, optional, typed, matched, resume_len, iter_open, has_where;
     uint8_t has_far, far_none, far_cache, far_built;
@@ -256,6 +275,7 @@ static cn_status expand_open(exec_op *oper, struct exec_ctx *ctx)
                               .direction = params.direction,
                               .to_bound = (params.flags & PLAN_PARAM_TO_BOUND) != 0 || node.op == PLAN_OP_EXPAND_INTO,
                               .optional = (params.flags & PLAN_PARAM_OPTIONAL) != 0};
+    if ((params.flags & PLAN_PARAM_ADJACENCY) != 0 && !state->to_bound) state->adj = ADJ_WANTED;
     CN_TRY(exec_op_slab(oper, &state->slab));
     if (params.where != 0) {
         CN_TRY(exec_expr_open(&state->where, ctx, params.where));
@@ -339,6 +359,17 @@ static cn_status emit_match(exec_op *oper, struct expand_state *state, const str
     return CN_OK;
 }
 
+static cn_status entry_emit(exec_op *oper, struct expand_state *state, const struct exec_batch *batch, uint32_t row,
+                            uint16_t tag, uint64_t near, const struct adj_entry *entry)
+{
+    const uint64_t src = tag == FMT_KS_OUT ? near : entry->far;
+    const uint64_t dst = tag == FMT_KS_OUT ? entry->far : near;
+    val_ref rel =
+        exec_element(FMT_TAG_RELATIONSHIP, (const uint64_t[]){state->graph, src, entry->type, dst, entry->rel_id}, 5);
+    val_ref neighbour = exec_element(FMT_TAG_NODE, (const uint64_t[]){state->graph, entry->far}, 2);
+    return emit_match(oper, state, batch, row, &rel, &neighbour);
+}
+
 static cn_status far_bits_add(struct expand_area *area, const struct store_rows *rows)
 {
     for (uint32_t i = 0; i < rows->n; i++) {
@@ -358,12 +389,12 @@ static cn_status far_build(struct exec_ctx *ctx, struct expand_state *state)
     uint32_t len = exec_key_make(low, FMT_KS_LABEL, state->graph, &state->far_label, 1);
     uint32_t high_len = exec_key_after_prefix(low, len, high);
     CN_TRY(pc_array_open(&area->far_bits, &ctx->run, 8, PC_HINT_GROW));
-    cn_status status = store_iter_open(&area->far_iter, ctx->txn, &ctx->run, FMT_KS_LABEL, state->graph, 0,
+    cn_status status = store_iter_open(&area->build_iter, ctx->txn, &ctx->run, FMT_KS_LABEL, state->graph, 0,
                                        (cn_slice){low, len}, (cn_slice){high, high_len}, nullptr);
     if (status == CN_OK) {
         for (;;) {
             const struct store_rows *rows = nullptr;
-            status = store_iter_next_rows(&area->far_iter, &rows);
+            status = store_iter_next_rows(&area->build_iter, &rows);
             if (status == CN_EOF) {
                 status = CN_OK;
                 break;
@@ -372,7 +403,7 @@ static cn_status far_build(struct exec_ctx *ctx, struct expand_state *state)
             status = far_bits_add(area, rows);
             if (status != CN_OK) break;
         }
-        store_iter_close(&area->far_iter);
+        store_iter_close(&area->build_iter);
     }
     if (status != CN_OK) {
         pc_array_close(&area->far_bits);
@@ -399,6 +430,22 @@ static cn_status far_has(struct exec_ctx *ctx, struct expand_state *state, uint6
     return CN_OK;
 }
 
+/* Whether the relationship read from tag's side at near is one of the row's matches, before any condition on the
+ * output row. */
+static cn_status entry_fits(exec_op *oper, struct expand_state *state, uint16_t tag, uint64_t near, uint64_t target,
+                            const struct adj_entry *entry, bool *fits)
+{
+    *fits = false;
+    // An undirected self-loop is found in both directions; it is matched once, from KS_OUT.
+    if (tag == FMT_KS_IN && state->direction == PLAN_DIR_BOTH && near == entry->far) return CN_OK;
+    if (state->to_bound && entry->far != target) return CN_OK;
+    if (state->n_prog != 0 &&
+        !exec_labels_match(area_of(state)->prog, state->n_prog, &entry->type, 1, area_of(state)->stack))
+        return CN_OK;
+    *fits = true;
+    return state->has_far ? far_has(exec_op_ctx(oper), state, entry->far, fits) : CN_OK;
+}
+
 /* The matches of one range for the row; keeps the key to resume from when out fills. */
 static cn_status range_run(exec_op *oper, struct expand_state *state, const struct exec_batch *batch, uint32_t row,
                            uint16_t tag, uint64_t target)
@@ -412,25 +459,13 @@ static cn_status range_run(exec_op *oper, struct expand_state *state, const stru
         for (uint32_t i = 0; i < rows->n; i++) {
             cn_slice key = rows->row[i].key;
             if (key.len != KEY_BYTES) return CN_ERR_CORRUPT_PAGE;
-            uint64_t near = exec_key_col(key.ptr, 0);
-            uint64_t type = exec_key_col(key.ptr, 1);
-            uint64_t far = exec_key_col(key.ptr, 2);
-            uint64_t rel_id = exec_key_col(key.ptr, 3);
-            // An undirected self-loop is found in both directions; it is matched once, from KS_OUT.
-            if (tag == FMT_KS_IN && state->direction == PLAN_DIR_BOTH && near == far) continue;
-            if (state->to_bound && far != target) continue;
-            if (state->n_prog != 0 && !exec_labels_match(area->prog, state->n_prog, &type, 1, area->stack)) continue;
-            if (state->has_far) {
-                bool has = false;
-                CN_TRY(far_has(exec_op_ctx(oper), state, far, &has));
-                if (!has) continue;
-            }
-            uint64_t src = tag == FMT_KS_OUT ? near : far;
-            uint64_t dst = tag == FMT_KS_OUT ? far : near;
-            val_ref rel =
-                exec_element(FMT_TAG_RELATIONSHIP, (const uint64_t[]){state->graph, src, type, dst, rel_id}, 5);
-            val_ref neighbour = exec_element(FMT_TAG_NODE, (const uint64_t[]){state->graph, far}, 2);
-            status = emit_match(oper, state, batch, row, &rel, &neighbour);
+            const uint64_t near = exec_key_col(key.ptr, 0);
+            const struct adj_entry entry = {exec_key_col(key.ptr, 1), exec_key_col(key.ptr, 2),
+                                            exec_key_col(key.ptr, 3)};
+            bool fits = false;
+            CN_TRY(entry_fits(oper, state, tag, near, target, &entry, &fits));
+            if (!fits) continue;
+            status = entry_emit(oper, state, batch, row, tag, near, &entry);
             if (status == CN_PENDING) {
                 memcpy(area->resume, key.ptr, KEY_BYTES);
                 state->resume_len = KEY_BYTES;
@@ -438,6 +473,149 @@ static cn_status range_run(exec_op *oper, struct expand_state *state, const stru
             CN_TRY(status);
         }
     }
+}
+
+static bool type_listed(const struct expand_state *state, uint64_t type)
+{
+    const struct expand_area *area = area_of(state);
+    for (uint32_t i = 0; i < state->n_types; i++)
+        if (area->types[i] == type) return true;
+    return !state->typed;
+}
+
+static void adj_close(struct expand_area *area, uint32_t side)
+{
+    pc_array_close(&area->adj_spans[side]);
+    pc_array_close(&area->adj_entries[side]);
+}
+
+/* One ordered scan of a side's keyspace: the relationships of the operator's types go to the entry array as they
+ * come, and each node's span is stored when its last one is in. */
+static cn_status adj_fill(struct expand_state *state, uint32_t side)
+{
+    struct expand_area *area = area_of(state);
+    struct adj_entry chunk[ADJ_CHUNK];
+    struct adj_span span = {0};
+    uint64_t node = 0;
+    uint32_t held = 0;
+    for (;;) {
+        const struct store_rows *rows = nullptr;
+        cn_status status = store_iter_next_rows(&area->build_iter, &rows);
+        if (status != CN_OK && status != CN_EOF) return status;
+        for (uint32_t i = 0; status == CN_OK && i < rows->n; i++) {
+            cn_slice key = rows->row[i].key;
+            if (key.len != KEY_BYTES) return CN_ERR_CORRUPT_PAGE;
+            const uint64_t type = exec_key_col(key.ptr, 1);
+            if (!type_listed(state, type)) continue;
+            if (span.count != 0 && exec_key_col(key.ptr, 0) != node) {
+                CN_TRY(pc_array_set(&area->adj_spans[side], node, &span));
+                span = (struct adj_span){span.start + span.count, 0};
+            }
+            node = exec_key_col(key.ptr, 0);
+            chunk[held++] = (struct adj_entry){type, exec_key_col(key.ptr, 2), exec_key_col(key.ptr, 3)};
+            span.count++;
+            if (held < ADJ_CHUNK) continue;
+            CN_TRY(pc_array_write_run(&area->adj_entries[side], span.start + span.count - held, held, chunk));
+            held = 0;
+        }
+        if (status == CN_OK) continue;
+        if (held != 0)
+            CN_TRY(pc_array_write_run(&area->adj_entries[side], span.start + span.count - held, held, chunk));
+        return span.count != 0 ? pc_array_set(&area->adj_spans[side], node, &span) : CN_OK;
+    }
+}
+
+/* The arrays of every side the operator reads. The statement writes nothing (the plan's flag), so they hold what its
+ * snapshot's ranges would give until it ends. */
+static cn_status adj_build(struct exec_ctx *ctx, struct expand_state *state)
+{
+    struct expand_area *area = area_of(state);
+    memset(area->adj_spans, 0, sizeof area->adj_spans);
+    memset(area->adj_entries, 0, sizeof area->adj_entries);
+    for (uint32_t side = 0; side < 2; side++) {
+        if (state->direction == (side == 0 ? PLAN_DIR_IN : PLAN_DIR_OUT)) continue;
+        const uint16_t tag = side == 0 ? FMT_KS_OUT : FMT_KS_IN;
+        uint8_t low[KEY_BYTES];
+        const uint32_t len = exec_key_make(low, tag, state->graph, nullptr, 0);
+        cn_status status = pc_array_open(&area->adj_spans[side], &ctx->run, sizeof(struct adj_span), PC_HINT_GROW);
+        if (status == CN_OK)
+            status = pc_array_open(&area->adj_entries[side], &ctx->run, sizeof(struct adj_entry), PC_HINT_GROW);
+        if (status == CN_OK)
+            status = store_iter_open(&area->build_iter, ctx->txn, &ctx->run, tag, state->graph, 0, (cn_slice){low, len},
+                                     (cn_slice){low, 0}, nullptr);
+        if (status == CN_OK) {
+            status = adj_fill(state, side);
+            store_iter_close(&area->build_iter);
+        }
+        if (status != CN_OK) {
+            for (uint32_t made = 0; made < 2; made++) adj_close(area, made);
+            return status;
+        }
+    }
+    state->adj = ADJ_BUILT;
+    return CN_OK;
+}
+
+/* The fitting entries of a chunk as output rows written column by column, as many as out has room for; adj_pos moves
+ * past the entries handled. CN_PENDING when out was full and is emitted. */
+static cn_status adj_rows(exec_op *oper, struct expand_state *state, const struct exec_batch *batch, uint32_t row,
+                          uint32_t side, uint64_t near, const struct adj_entry *chunk, uint32_t n)
+{
+    struct exec_batch *out = exec_out(oper);
+    const uint32_t room = (uint32_t)out->capacity - out->rows;
+    uint8_t kept[ADJ_CHUNK];
+    uint32_t n_kept = 0, used = 0;
+    if (room == 0) return exec_emit(oper);
+    for (; used < n && n_kept < room; used++) {
+        bool fits = false;
+        CN_TRY(entry_fits(oper, state, side == 0 ? FMT_KS_OUT : FMT_KS_IN, near, 0, &chunk[used], &fits));
+        if (fits) kept[n_kept++] = (uint8_t)used;
+    }
+    state->adj_pos += used;
+    if (n_kept == 0) return CN_OK;
+    const uint32_t first = exec_rows_repeat(batch, row, out, n_kept);
+    if (state->rel_col != PLAN_COL_NONE) {
+        struct exec_rel *rels = exec_col_rel(out, state->rel_col) + first;
+        for (uint32_t i = 0; i < n_kept; i++) {
+            const struct adj_entry *entry = &chunk[kept[i]];
+            rels[i] = (struct exec_rel){state->graph, side == 0 ? near : entry->far, entry->type,
+                                        side == 0 ? entry->far : near, entry->rel_id};
+        }
+        exec_rows_valid(out, state->rel_col, first, n_kept);
+    }
+    if (state->to_col != PLAN_COL_NONE) {
+        struct exec_node *nodes = exec_col_node(out, state->to_col) + first;
+        for (uint32_t i = 0; i < n_kept; i++) nodes[i] = (struct exec_node){state->graph, chunk[kept[i]].far};
+        exec_rows_valid(out, state->to_col, first, n_kept);
+    }
+    state->matched = 1;
+    return CN_OK;
+}
+
+/* The matches of the row's span on one side, from adj_pos on. */
+static cn_status adj_run(exec_op *oper, struct expand_state *state, const struct exec_batch *batch, uint32_t row,
+                         uint32_t side, uint64_t near)
+{
+    struct expand_area *area = area_of(state);
+    struct adj_span span;
+    struct adj_entry chunk[ADJ_CHUNK];
+    CN_TRY(pc_array_get(&area->adj_spans[side], near, &span));
+    while (state->adj_pos < span.count) {
+        const uint64_t left = span.count - state->adj_pos;
+        const uint32_t n = left < ADJ_CHUNK ? (uint32_t)left : ADJ_CHUNK;
+        CN_TRY(pc_array_read_run(&area->adj_entries[side], span.start + state->adj_pos, n, chunk));
+        if (state->fast) {
+            CN_TRY(adj_rows(oper, state, batch, row, side, near, chunk, n));
+            continue;
+        }
+        for (uint32_t i = 0; i < n; i++, state->adj_pos++) {
+            bool fits = false;
+            CN_TRY(entry_fits(oper, state, side == 0 ? FMT_KS_OUT : FMT_KS_IN, near, 0, &chunk[i], &fits));
+            if (fits) CN_TRY(entry_emit(oper, state, batch, row, side == 0 ? FMT_KS_OUT : FMT_KS_IN, near, &chunk[i]));
+        }
+    }
+    state->adj_pos = 0;
+    return CN_OK;
 }
 
 static cn_status expand_row(exec_op *oper, struct expand_state *state, const struct exec_batch *batch, uint32_t row)
@@ -448,12 +626,19 @@ static cn_status expand_row(exec_op *oper, struct expand_state *state, const str
     bool live = true;
     CN_TRY(node_in(ctx, state, batch, state->from_col, row, &node, &live));
     if (live && state->to_bound) CN_TRY(node_in(ctx, state, batch, state->to_col, row, &target, &live));
-    uint32_t per_dir = ranges_per_direction(state);
+    if (!state->in_row && state->adj == ADJ_WANTED && ++state->rows_seen >= exec_expand_test_adj_after)
+        CN_TRY(adj_build(ctx, state));
+    state->in_row = 1;
+    uint32_t per_dir = state->adj == ADJ_BUILT ? 1 : ranges_per_direction(state);
     uint32_t n_ranges = live ? per_dir * (state->direction == PLAN_DIR_BOTH ? 2 : 1) : 0;
     for (; state->range < n_ranges; state->range++) {
         bool inbound =
             state->direction == PLAN_DIR_IN || (state->direction == PLAN_DIR_BOTH && state->range >= per_dir);
         uint16_t tag = inbound ? FMT_KS_IN : FMT_KS_OUT;
+        if (state->adj == ADJ_BUILT) {
+            CN_TRY(adj_run(oper, state, batch, row, inbound, node));
+            continue;
+        }
         CN_TRY(range_open(ctx, state, tag, node, target));
         CN_TRY(range_run(oper, state, batch, row, tag, target));
         state->resume_len = 0;
@@ -461,13 +646,19 @@ static cn_status expand_row(exec_op *oper, struct expand_state *state, const str
     if (state->optional && !state->matched) CN_TRY(emit_match(oper, state, batch, row, nullptr, nullptr));
     state->range = 0;
     state->matched = 0;
+    state->in_row = 0;
     return CN_OK;
 }
 
 static cn_status expand_push(exec_op *oper, struct exec_batch *batch)
 {
     struct expand_state *state = expand_of(oper);
+    struct exec_batch *out = exec_out(oper);
     cn_status status = CN_OK;
+    // Rows of fixed columns alone, with no condition to test on the open row, are written column by column.
+    state->fast = !state->has_where && exec_batch_fixed_prefix(batch, out) &&
+                  (state->rel_col == PLAN_COL_NONE || exec_col_kind_of(out, state->rel_col) == EXEC_COL_REL) &&
+                  (state->to_col == PLAN_COL_NONE || exec_col_kind_of(out, state->to_col) == EXEC_COL_NODE);
     while (status == CN_OK && state->pos < exec_live_count(batch)) {
         status = expand_row(oper, state, batch, exec_live_row(batch, state->pos));
         if (status == CN_OK) state->pos++;
@@ -486,6 +677,9 @@ static void expand_close(exec_op *oper)
     iter_end(state);
     if (state->far_built) pc_array_close(&area_of(state)->far_bits);
     state->far_built = 0;
+    if (state->adj == ADJ_BUILT)
+        for (uint32_t side = 0; side < 2; side++) adj_close(area_of(state), side);
+    state->adj = ADJ_NONE;
     if (state->has_where) exec_expr_close(&state->where);
     state->has_where = 0;
     exec_op_slab_put(oper, state->slab);
