@@ -157,6 +157,15 @@ static cn_status parse_row(struct ld_state *st, const struct exec_batch *batch, 
                 snprintf(message, sizeof message, "row %llu of the node source has no key", (unsigned long long)ordinal.u.i);
                 return ld_fail(st, CN_ERR_CONSTRAINT, message);
             }
+            // The first node key of each column gives the type relationship ends are cast to.
+            uint64_t at = 0;
+            uint8_t tag = 0;
+            CN_TRY(ld_key_tag_at(st, st->key_rank, k, &at));
+            CN_TRY(ld_vec_get(&st->keytags, at, &tag));
+            if (tag == 0) {
+                tag = key.tag == FMT_TAG_FALSE ? FMT_TAG_TRUE : key.tag;
+                CN_TRY(ld_vec_put(&st->keytags, at, &tag));
+            }
             uint32_t len = 0;
             CN_TRY(ld_encode_key(st, &key, work + key_len, SORT_RECORD_MAX - key_len, &len));
             key_len += len;

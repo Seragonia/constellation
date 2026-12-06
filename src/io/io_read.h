@@ -121,6 +121,47 @@ void io_csv_close(struct io_reader_state *reader);
 cn_status io_csv_park(struct io_reader_state *reader);
 cn_status io_csv_unpark(struct io_reader_state *reader);
 
+/* code_point as UTF-8 into dst, 1 to 4 bytes; their count. */
+uint32_t io_utf8_put(uint32_t code_point, uint8_t *dst);
+
+/* N-Triples and N-Quads go through the CSV reader, each line a record of one field. A statement's columns after the
+ * sequence are s, p, o, the object's datatype IRI and language tag (lower-cased), and g: an IRI is an IRI value, a
+ * blank node its label as bytes, a literal its lexical form as a string, null where there is no such term. */
+enum : uint32_t { IO_NT_COLS = 6, IO_NT_SCRATCH = FMT_INLINE_VALUE_MAX + 8 };
+enum io_nt_kind : uint8_t { IO_NT_NONE, IO_NT_IRI, IO_NT_BLANK, IO_NT_LITERAL, IO_NT_LANG };
+
+/* A line without its end, in memory or at off in a temp stream. */
+struct io_nt_line {
+    const uint8_t *mem;
+    struct tmp_stream *stream;
+    uint64_t off;
+    uint64_t len;
+    uint64_t buf_pos;
+    uint32_t buf_len;
+    cn_status status;
+    uint8_t buf[256];
+};
+
+struct io_nt_term {
+    uint64_t begin; /* the raw content: inside <> or quotes, after _: or @ */
+    uint64_t end;
+    uint64_t decoded; /* its length once unescaped */
+    uint8_t kind;
+};
+
+struct io_nt_statement {
+    struct io_nt_term terms[IO_NT_COLS];
+    bool empty; /* a blank or comment line */
+};
+
+/* The statement on line. A line that is not one is CN_ERR_IMPORT_CORRUPT, RDF 1.2 syntax CN_ERR_UNSUPPORTED, both
+ * with *column (1 to IO_NT_COLS, 0 for the line) and *reason; read errors pass through. */
+cn_status io_nt_parse(struct io_nt_line *line, bool quads, struct io_nt_statement *out, uint32_t *column,
+                      const char **reason);
+/* The statement's terms into columns 1 to IO_NT_COLS of the row being built; scratch holds IO_NT_SCRATCH bytes. */
+cn_status io_nt_set(struct io_reader_state *reader, struct exec_batch *batch, struct io_nt_line *line,
+                    const struct io_nt_statement *statement, uint8_t *scratch);
+
 cn_status io_parquet_open(struct io_reader_state *reader);
 cn_status io_parquet_next(struct io_reader_state *reader, struct exec_batch *out);
 cn_status io_parquet_schema(struct io_reader_state *reader, struct io_schema *out);

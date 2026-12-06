@@ -170,6 +170,15 @@ static cn_status engine_attach(struct api_engine *engine, uint32_t seed, struct 
 
 static cn_status engine_registries(struct api_engine *engine)
 {
+    static_assert(sizeof(struct base_events) <= MEM_SLAB_BYTES);
+    cn_status status = mem_slab_get(engine->mem, engine->account, &engine->events_slab);
+    if (status == CN_ERR_NO_GRANT)
+        status = mem_grant_grow(engine->mem, engine->account, 1)
+                     ? mem_slab_get(engine->mem, engine->account, &engine->events_slab)
+                     : CN_ERR_MEMORY_LIMIT;
+    CN_TRY(status);
+    engine->events = engine->events_slab.ptr;
+    base_events_init(engine->events);
     CN_TRY(exec_funcs_open(&engine->funcs, engine->mem, engine->account));
     CN_TRY(opt_register());
     CN_TRY(alg_register(engine->funcs));
@@ -505,6 +514,7 @@ void api_engine_close(struct api_engine *engine)
         ckpt_close(engine->ckpt);
     }
     if (engine->funcs != nullptr) exec_funcs_close(engine->funcs);
+    if (engine->events != nullptr) mem_slab_put(engine->mem, engine->account, engine->events_slab);
     if (engine->attached) (void)engine_run(engine, &step, ENGINE_DISCARD);
     if (engine->file != nullptr) os_file_close(engine->file);
     io_fs_deinit(&engine->fs);

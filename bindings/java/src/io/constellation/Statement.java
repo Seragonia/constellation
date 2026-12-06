@@ -38,7 +38,7 @@ public final class Statement extends Handle {
         byte[] record = Values.encode(value);
         if (record == null) {
             try (ValueWriter w = bindWriter(name)) {
-                w.value(value).end();
+                w.value(value);
             }
             return;
         }

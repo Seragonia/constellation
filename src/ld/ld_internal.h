@@ -116,6 +116,7 @@ struct ld_keylabel {
     cn_slice name;
     uint64_t arity;
     uint64_t props_at, props_n;
+    uint64_t tags_at; /* its key columns' tags in keytags: 0 until a node key is read */
     bool node_source, key_only;
 };
 
@@ -182,6 +183,7 @@ struct ld_state {
     struct store_tree_ref refs[8]; /* KS_NODE, KS_NPROP, KS_LABEL, KS_STATDELTA, KS_OUT, KS_IN, KS_RTYPE, KS_EPROP */
     struct store_wstate wst;
     struct ld_vec keylabels;  /* the key labels of the load, sorted by name */
+    struct ld_vec keytags;    /* the tag of each key column of each key label, as its node sources read it */
     struct ld_vec labels;     /* the labels of the load: id and node count */
     struct ld_vec props;      /* the node properties of the load */
     struct ld_vec cols;       /* the current node source's stored columns */
@@ -212,6 +214,7 @@ struct ld_state {
     uint64_t rel_set_id;
     uint64_t n_nodes;
     uint64_t n_keylabels; /* key labels in keylabels */
+    uint64_t n_keytags;   /* entries in keytags */
     uint64_t n_glabels;   /* labels in labels */
     uint64_t n_props;     /* properties in props */
     uint64_t key_rank;    /* the rank of the current node source's key label */
@@ -283,6 +286,8 @@ static_assert(sizeof(struct ld_state) <= LD_JOB_BYTES);
 
 /* Paged vectors (ld_job.c). */
 cn_status ld_vec_open(struct ld_state *st, struct ld_vec *v, uint32_t elem);
+/* The keytags entry of key column k of the key label at rank. */
+cn_status ld_key_tag_at(struct ld_state *st, uint64_t rank, uint32_t k, uint64_t *at);
 cn_status ld_vec_get(struct ld_vec *v, uint64_t i, void *out);
 cn_status ld_vec_put(struct ld_vec *v, uint64_t i, const void *in);
 cn_status ld_vec_read(struct ld_vec *v, uint64_t first, uint64_t n, void *dst);

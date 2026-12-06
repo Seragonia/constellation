@@ -220,6 +220,11 @@ cn_status io_split_open(struct io_splitter *splitter, struct run_ctx *ctx, const
 cn_status io_split_next(struct io_splitter *splitter, struct io_range *out);
 void io_split_close(struct io_splitter *splitter);
 
+/* text as a value of tag, read as a declared text column reads it (FMT_TAG_TRUE for booleans); out may borrow text.
+ * CN_ERR_IMPORT_CORRUPT when it does not fit the type. */
+struct val_ref;
+cn_status io_text_cast(uint8_t tag, cn_slice text, struct val_ref *out);
+
 /* range null: the whole source. next fills out and returns CN_EOF after the last row, CN_WAIT with the exec_ctx's
  * descriptor armed (host source), or an error with position; a rejected row under IO_ON_ERROR_SKIP goes to the reject
  * sink and is counted. Every row carries its input sequence in the batch. schema is valid after open for

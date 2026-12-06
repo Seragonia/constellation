@@ -317,7 +317,7 @@ class Statement(_c.Statement, _Closing):
             return
         if isinstance(value, list | tuple | dict) and not hasattr(value, "_fields"):
             with self.bind_writer(name) as writer:
-                writer.value(value).end()
+                writer.value(value)
         else:
             self._bind_record(name, encode(value))
 
@@ -482,11 +482,11 @@ class Batch(_c.Batch, _Closing):
         if type(cell) is not tuple:
             return cell
         kind, flags = head(cell[0])
-        if flags & LARGE:
-            return _large(self._lob(col, row), kind, max_bytes)
         if kind in CONTAINERS:
             with self._reader(col, row) as reader:
                 return reader.build(max_bytes)
+        if flags & LARGE:
+            return _large(self._lob(col, row), kind, max_bytes)
         return decode(cell[0])
 
     def fetch(self):
@@ -540,7 +540,8 @@ class ValueReader(_c.ValueReader, _Closing):
         event, value = item
         if type(value) is tuple:
             kind, flags = head(value[0])
-            value = LargeValue(self, kind) if flags & LARGE else decode(value[0])
+            # A container's begin event carries its type and count, which the events that follow give anyway.
+            value = None if kind in CONTAINERS else LargeValue(self, kind) if flags & LARGE else decode(value[0])
         return event, value
 
     def build(self, max_bytes=1 << 20):
@@ -573,7 +574,8 @@ class ValueReader(_c.ValueReader, _Closing):
 
 
 class ValueWriter(_c.ValueWriter, _Closing):
-    """Writes one parameter value; the end() with nothing open binds it and closes the writer."""
+    """Writes one parameter value; the end() of the outermost container, or after a scalar, binds it and closes the
+    writer."""
 
     def scalar(self, value):
         fast = value is None or isinstance(value, bool | float | str | bytes)
@@ -607,10 +609,11 @@ class ValueWriter(_c.ValueWriter, _Closing):
     def value(self, value):
         """A scalar, a list or tuple, or a dict with str keys."""
         if isinstance(value, dict):
+            if not all(isinstance(key, str) for key in value):
+                raise TypeError("map keys must be str")
             self.begin_map()
-            for key, item in value.items():
-                if not isinstance(key, str):
-                    raise TypeError("map keys must be str")
+            # The engine stores a map's entries in key byte order and takes them in that order.
+            for key, item in sorted(value.items(), key=lambda entry: entry[0].encode()):
                 self.key(key).value(item)
             return self.end()
         if isinstance(value, list | tuple) and not hasattr(value, "_fields"):

@@ -3,8 +3,10 @@ package io.constellation;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.ref.Reference;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Map;
+import java.util.TreeMap;
 
 /** Writes one parameter value of any size and depth (cn_value_writer); the final end() binds it. */
 public final class ValueWriter extends Handle {
@@ -57,7 +59,8 @@ public final class ValueWriter extends Handle {
     /** A map key of any length, from a stream of UTF-8 bytes. */
     public ValueWriter keyStream(InputStream in) throws IOException { return begin(ValueReader.MAP_KEY).copy(in).end(); }
 
-    /** Ends the open key or container; with none open, binds the value and closes the writer. */
+    /** Ends the open key or container; the end of the outermost container, or after a scalar, binds the value and
+     * closes the writer. */
     public ValueWriter end() {
         try {
             Native.writerEnd(handle);
@@ -70,11 +73,15 @@ public final class ValueWriter extends Handle {
     /** Writes a scalar, a Collection as a list or a Map with string keys. */
     public ValueWriter value(Object v) {
         if (v instanceof Map) {
-            beginMap();
+            TreeMap<byte[], Object> sorted = new TreeMap<>(Arrays::compareUnsigned);
             for (Map.Entry<?, ?> e : ((Map<?, ?>) v).entrySet()) {
                 if (!(e.getKey() instanceof String)) throw new IllegalArgumentException("map keys must be strings");
-                key((String) e.getKey()).value(e.getValue());
+                sorted.put(Values.utf8((String) e.getKey()), e.getValue());
             }
+            // The engine stores a map's entries in key byte order and takes them in that order.
+            beginMap();
+            for (Map.Entry<byte[], Object> e : sorted.entrySet())
+                begin(ValueReader.MAP_KEY).bytes(e.getKey(), 0, e.getKey().length).end().value(e.getValue());
             return end();
         }
         if (v instanceof Collection) {

@@ -44,14 +44,10 @@ static cn_status child_read(struct sparql_check *check, plan_ref children, uint6
 static cn_status leaf_sym(struct sparql_check *check, const struct lang_ast *leaf, uint8_t space, uint32_t skip,
                           bool prefix_only, plan_ref *out)
 {
-    uint64_t len = leaf->len - skip;
-    uint32_t n = 0, cap = len < sizeof check->name ? (uint32_t)len : (uint32_t)sizeof check->name;
-    CN_TRY(lang_scan_read(check->parse->scanner, leaf->offset + skip, check->name, cap, &n));
-    if (prefix_only) {
-        const uint8_t *colon = memchr(check->name, ':', n);
-        len = colon != nullptr ? (uint64_t)(colon - check->name) : len;
-    }
-    return sparql_sym_get(check->syms, space, check->name, len > UINT32_MAX ? UINT32_MAX : (uint32_t)len, out);
+    struct sparql_text text = {check->parse->scanner, leaf->offset + skip};
+    struct base_src name = sparql_text_src(&text, leaf->len - skip);
+    if (prefix_only) CN_TRY(sparql_trim_prefix(&name));
+    return sparql_sym_get_src(check->syms, space, &name, out);
 }
 
 /* An error at the node; message is a format with one %.*s for the node's text. */

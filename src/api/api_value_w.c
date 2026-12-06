@@ -2,6 +2,7 @@
  * val_builder (a container's items, a streamed string, a key), the open containers sit on a paged stack, and the bound
  * value is kept as its inline encoding or, above 1,000 bytes, as a temp large value that the statement gives back when
  * its parameter is bound again or it is destroyed. Builder work runs as worker tasks, one per call. */
+#include "api_cli.h"
 #include "api_stmt.h"
 #include "fmt_cursor.h"
 #include "pc.h"
@@ -206,14 +207,34 @@ static cn_status key_finish(struct api_writer *w)
     return status;
 }
 
+struct room {
+    struct val_sink base;
+    uint8_t *bytes;
+    uint32_t len;
+};
+
+static cn_status room_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
+{
+    struct room *out = (struct room *)sink;
+    if (n > API_PARAM_BYTES - out->len) return CN_ERR_UNSUPPORTED;
+    memcpy(out->bytes + out->len, bytes, n);
+    out->len += n;
+    return CN_OK;
+}
+
 static cn_status writer_scalar(struct api_writer *w, const cn_value *value)
 {
     bool text = value->type == CN_TYPE_STRING || value->type == CN_TYPE_BYTES ||
                 (value->type == CN_TYPE_RDF_TERM && value->u.term.kind == CN_RDF_IRI);
     CN_TRY(item_gate(w, false));
     if (!text) {
+        // Encoded, then read back as the value the items take.
+        uint8_t encoded[API_PARAM_BYTES];
+        struct room room = {.base.write = room_write, .bytes = encoded};
         val_ref scalar = {0};
-        CN_TRY(api_value_to_val(value, &scalar));
+        CN_TRY(api_value_encode(value, &room.base));
+        base_cursor cur = {encoded, encoded + room.len};
+        if (!val_decode(&cur, &scalar)) return CN_ERR_INTERNAL;
         return emit_item(w, &scalar);
     }
     const uint8_t *ptr = value->type == CN_TYPE_RDF_TERM ? value->u.term.lexical : value->u.bytes.ptr;
@@ -445,11 +466,12 @@ static bool name_is(const struct api_param *param, const char *name, uint64_t le
 }
 
 static cn_status writer_open(struct api_runtime *runtime, struct api_stmt *stmt, cn_stmt handle, const char *name,
-                             uint64_t name_len, cn_value_writer *out)
+                             uint64_t name_len, uint32_t index, cn_value_writer *out)
 {
-    uint32_t i = 0;
-    while (i < stmt->n_params && !name_is(&stmt->params[i], name, name_len)) i++;
-    if (i == stmt->n_params) return CN_ERR_ARGUMENT;
+    uint32_t i = index;
+    if (index == API_PARAM_BY_NAME)
+        for (i = 0; i < stmt->n_params && !name_is(&stmt->params[i], name, name_len);) i++;
+    if (i >= stmt->n_params) return CN_ERR_ARGUMENT;
     struct api_param *param = &stmt->params[i];
     if (param->writer != nullptr && param->writer->open) return CN_ERR_MISUSE;
     if (param->writer == nullptr) {
@@ -476,7 +498,8 @@ static cn_status writer_open(struct api_runtime *runtime, struct api_stmt *stmt,
     return status;
 }
 
-cn_status cn_bind_value_begin(cn_stmt handle, const char *name, uint64_t name_len, cn_value_writer *out)
+static cn_status value_begin(cn_stmt handle, const char *name, uint64_t name_len, uint32_t index,
+                             cn_value_writer *out)
 {
     struct api_runtime *runtime = nullptr;
     void *object = nullptr;
@@ -491,12 +514,22 @@ cn_status cn_bind_value_begin(cn_stmt handle, const char *name, uint64_t name_le
     struct api_stmt *stmt = object;
     status = api_call_begin(stmt->conn);
     if (status == CN_OK) {
-        status = writer_open(runtime, stmt, handle, name, name_len, out);
+        status = writer_open(runtime, stmt, handle, name, name_len, index, out);
         api_call_end(stmt->conn);
     }
     api_release(runtime, api_slot_of(handle.v));
     api_leave();
     return status;
+}
+
+cn_status cn_bind_value_begin(cn_stmt handle, const char *name, uint64_t name_len, cn_value_writer *out)
+{
+    return value_begin(handle, name, name_len, API_PARAM_BY_NAME, out);
+}
+
+cn_status cn_cli_bind_value_begin_at(cn_stmt handle, uint32_t index, cn_value_writer *out)
+{
+    return index == API_PARAM_BY_NAME ? CN_ERR_ARGUMENT : value_begin(handle, nullptr, 0, index, out);
 }
 
 cn_status cn_value_writer_scalar(cn_value_writer handle, const cn_value *value)
@@ -633,8 +666,15 @@ cn_status cn_stmt_set_u64(cn_stmt handle, uint32_t option, uint64_t value)
             else
                 stmt->tickets = (uint32_t)value;
             break;
-        case CN_STMT_TIMEOUT_MS:
-        case CN_STMT_EXPLAIN_GRANT_BYTES: status = CN_ERR_UNSUPPORTED; break;
+        case CN_STMT_TIMEOUT_MS: stmt->timeout_ms = value; break;
+        case CN_STMT_EXPLAIN_GRANT_BYTES:
+            // 0 restores the admission preview; else whole slabs, at least the statement minimum.
+            if (value != 0 && (value % MEM_SLAB_BYTES != 0 || value < (uint64_t)MEM_STATEMENT_MIN_SLABS * MEM_SLAB_BYTES ||
+                               value / MEM_SLAB_BYTES > UINT32_MAX))
+                status = CN_ERR_ARGUMENT;
+            else
+                stmt->explain_grant_slabs = (uint32_t)(value / MEM_SLAB_BYTES);
+            break;
         default: status = CN_ERR_ARGUMENT; break;
         }
         api_call_end(stmt->conn);

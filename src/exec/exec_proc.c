@@ -110,11 +110,14 @@ static cn_status proc_push(exec_op *oper, struct exec_batch *batch)
         }
         if (state->phase == PH_CALL) {
             const cn_slice outer = ctx->func;
+            const struct func_entry *outer_entry = ctx->entry;
             ctx->func = (cn_slice){(const uint8_t *)state->entry->name, state->entry->name_len};
+            ctx->entry = state->entry;
             // NOLINTNEXTLINE(performance-no-int-to-ptr): impl holds the procedure's function pointer
             exec_proc_fn *call = (exec_proc_fn *)(uintptr_t)state->entry->impl;
             cn_status status = call(ctx, arg_values(state), state->n_args, &state->sink);
             ctx->func = outer;
+            ctx->entry = outer_entry;
             CN_TRY(status);
             state->sink.cleanup = nullptr;
             state->phase = state->n_yields == 0 ? PH_PASS : PH_ARGS;

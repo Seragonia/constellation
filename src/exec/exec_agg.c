@@ -1244,9 +1244,10 @@ struct hgroup_priv {
     mem_slab cache; /* struct exec_expr per key, then struct agg_cached per item, when they fit */
     plan_ref keys;
     plan_ref items;
+    uint32_t key_col[HGROUP_KEYS_MAX]; /* the input column each key reads, UINT32_MAX for an expression */
     uint32_t n_keys, n_items, fixed_len, states_len, pos;
     uint8_t mode;
-    bool distinct, cached, finishing;
+    bool distinct, cached, finishing, keys_plain;
 };
 static_assert(sizeof(struct hgroup_priv) <= sizeof(((exec_op *)nullptr)->priv));
 
@@ -1278,12 +1279,14 @@ static cn_status hgroup_item(struct exec_ctx *ctx, const struct hgroup_priv *grp
     return exec_object_get(ctx, ref, out, sizeof *out);
 }
 
-/* Key i of the row: its cached program, the compiled expression, or for DISTINCT the input cell. */
+/* Key i of the row: its input cell when it is a plain column, its cached program, the compiled expression, or for
+ * DISTINCT the input cell. */
 static cn_status hgroup_key(struct exec_ctx *ctx, const struct hgroup_priv *grp, uint32_t i,
                             const struct exec_batch *batch, uint32_t row, uint8_t *small, val_ref *out)
 {
     if (grp->distinct) return exec_cell_read(ctx, batch, i, row, small, out);
     if (!grp->cached) return exec_exprs_eval(ctx, grp->keys, i, batch, row, out);
+    if (grp->key_col[i] < exec_batch_direct(batch)) return exec_cell_read(ctx, batch, grp->key_col[i], row, small, out);
     struct exec_expr program = ((const struct exec_expr *)(const void *)grp->cache.ptr)[i];
     return exec_expr_eval(&program, batch, row, out);
 }
@@ -1344,8 +1347,28 @@ static cn_status hgroup_insert(exec_op *oper, uint64_t hash, uint32_t key_len, u
     return hgroup_refs(ctx, grp, *rec, true);
 }
 
-/* The row steps each fixed item's state in the record: the filter, the arguments, then step. */
-static cn_status hgroup_step(exec_op *oper, const struct exec_batch *batch, uint32_t row, struct exec_hg_rec *rec)
+/* Whether item i steps the row from its argument column through step_fixed; false when the function cannot say, and the
+ * row then goes through args_copy and step. The item has no argument or one fixed-width column of this batch. */
+static bool hgroup_step_fixed(const struct hgroup_priv *grp, uint32_t i, const struct agg_item *item,
+                              struct exec_batch *batch, uint32_t row, uint8_t *state)
+{
+    const uint64_t *values = nullptr;
+    const uint64_t *valid = nullptr;
+    uint8_t tag = 0;
+    if (item->n_args == 1) {
+        const uint32_t col = hgroup_cached(grp, i)->arg_col[0];
+        values = exec_col_fixed(batch, col);
+        valid = exec_col_valid(batch, col);
+        tag = (uint8_t)(exec_col_flags_of(batch, col) >> EXEC_COL_TAG_SHIFT);
+    }
+    const uint16_t one = (uint16_t)row;
+    return item->vt->step_fixed(state, values, valid, &one, 1, tag);
+}
+
+/* The row steps each fixed item's state in the record: the filter, the arguments, then step. An item of fixed_items
+ * steps the row from its column first. */
+static cn_status hgroup_step(exec_op *oper, struct exec_batch *batch, uint32_t row, struct exec_hg_rec *rec,
+                             uint64_t fixed_items)
 {
     struct hgroup_priv *grp = hgroup_of(oper);
     struct exec_ctx *ctx = exec_op_ctx(oper);
@@ -1357,6 +1380,8 @@ static cn_status hgroup_step(exec_op *oper, const struct exec_batch *batch, uint
         CN_TRY(hgroup_item(ctx, grp, i, &item));
         uint8_t *state = body + off;
         off = state_next(off, item.vt->state_bytes);
+        if (i < FIXED_ITEMS && ((fixed_items >> i) & 1) != 0 && hgroup_step_fixed(grp, i, &item, batch, row, state))
+            continue;
         int8_t tri = 1;
         if (item.has_filter) CN_TRY(exec_expr_test(&item.filter, batch, row, &tri));
         if (tri != 1) continue;
@@ -1370,8 +1395,10 @@ static cn_status hgroup_step(exec_op *oper, const struct exec_batch *batch, uint
     return CN_OK;
 }
 
-/* One input row: its key bytes and values, its record found or made, then stepped. */
-static cn_status hgroup_put(exec_op *oper, const struct exec_batch *batch, uint32_t row)
+/* The key bytes of the row, built when build_key, and its values written to the values area when write_vals. A value
+ * is written as it is read: an expression's value borrows the scratch until its next evaluation. */
+static cn_status hgroup_keys(exec_op *oper, const struct exec_batch *batch, uint32_t row, bool build_key,
+                             bool write_vals, uint32_t *key_len, uint32_t *vals_len)
 {
     struct hgroup_priv *grp = hgroup_of(oper);
     struct exec_ctx *ctx = exec_op_ctx(oper);
@@ -1386,7 +1413,8 @@ static cn_status hgroup_put(exec_op *oper, const struct exec_batch *batch, uint3
         uint8_t small[FMT_INLINE_VALUE_MAX];
         val_ref value;
         CN_TRY(hgroup_key(ctx, grp, i, batch, row, small, &value));
-        if (!exec_value_write(&vals, &value)) return CN_ERR_INTERNAL;
+        if (write_vals && !exec_value_write(&vals, &value)) return CN_ERR_INTERNAL;
+        if (!build_key) continue;
         val_ref keyed = value;
         exec_mode_value(grp->mode, &keyed);
         cn_status status = val_key(&keyed, grp->mode, ctx->run.pool, &sink.base);
@@ -1394,20 +1422,61 @@ static cn_status hgroup_put(exec_op *oper, const struct exec_batch *batch, uint3
             return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0, "sort key longer than 32,000 bytes");
         CN_TRY(status);
     }
-    const uint32_t key_len = sink.len;
-    const uint32_t vals_len = (uint32_t)(vals.p - (buf + HGROUP_VALS));
+    if (build_key) *key_len = sink.len;
+    *vals_len = (uint32_t)(vals.p - (buf + HGROUP_VALS));
+    return CN_OK;
+}
+
+/* One input row: its key bytes, its record found or made, then stepped. With plain keys the values are written only
+ * for a new record, the keys being read again then. */
+static cn_status hgroup_put(exec_op *oper, struct exec_batch *batch, uint32_t row, uint64_t fixed_items)
+{
+    struct hgroup_priv *grp = hgroup_of(oper);
+    uint8_t *buf = grp->buf.ptr;
+    uint32_t key_len = 0;
+    uint32_t vals_len = 0;
+    CN_TRY(hgroup_keys(oper, batch, row, true, !grp->keys_plain, &key_len, &vals_len));
     const uint64_t hash = exec_hg_hash(buf + HGROUP_KEY, key_len);
     struct exec_hg_rec *rec = nullptr;
     CN_TRY(exec_hg_find(grp->hg, hash, buf + HGROUP_KEY, key_len, &rec));
-    if (rec == nullptr) CN_TRY(hgroup_insert(oper, hash, key_len, vals_len, &rec));
-    return hgroup_step(oper, batch, row, rec);
+    if (rec == nullptr) {
+        if (grp->keys_plain) CN_TRY(hgroup_keys(oper, batch, row, false, true, &key_len, &vals_len));
+        CN_TRY(hgroup_insert(oper, hash, key_len, vals_len, &rec));
+    }
+    return hgroup_step(oper, batch, row, rec, fixed_items);
+}
+
+/* The items hgroup_step takes from the batch's columns: no filter, a step_fixed, and no argument or one argument that
+ * is a plain fixed-width column of this batch. */
+static uint64_t hgroup_fixed_items(const struct hgroup_priv *grp, const struct exec_batch *batch)
+{
+    uint64_t bits = 0;
+    if (!grp->cached) return bits;
+    for (uint32_t i = 0; i < grp->n_items && i < FIXED_ITEMS; i++) {
+        const struct agg_cached *cached = hgroup_cached(grp, i);
+        const struct agg_item *item = &cached->item;
+        if (item->vt->step_fixed == nullptr || item->distinct || item->has_filter || item->n_order != 0 ||
+            item->n_args > 1)
+            continue;
+        if (item->n_args == 1) {
+            const uint32_t col = cached->arg_col[0];
+            if (col >= exec_batch_direct(batch) || exec_col_kind_of(batch, col) != EXEC_COL_FIXED8) continue;
+            const uint8_t flags = exec_col_flags_of(batch, col);
+            if (flags != (uint8_t)(FMT_TAG_INTEGER << EXEC_COL_TAG_SHIFT) &&
+                flags != (uint8_t)(FMT_TAG_FLOAT << EXEC_COL_TAG_SHIFT))
+                continue;
+        }
+        bits |= UINT64_C(1) << i;
+    }
+    return bits;
 }
 
 static cn_status hgroup_push(exec_op *oper, struct exec_batch *batch)
 {
     struct hgroup_priv *grp = hgroup_of(oper);
+    const uint64_t fixed_items = hgroup_fixed_items(grp, batch);
     for (; grp->pos < exec_live_count(batch); grp->pos++)
-        CN_TRY(hgroup_put(oper, batch, exec_live_row(batch, grp->pos)));
+        CN_TRY(hgroup_put(oper, batch, exec_live_row(batch, grp->pos), fixed_items));
     grp->pos = 0;
     return CN_OK;
 }
@@ -1502,6 +1571,7 @@ static cn_status hgroup_open(exec_op *oper, struct exec_ctx *ctx)
     CN_TRY(exec_node_get(ctx, oper->node, &node));
     grp->distinct = node.op == PLAN_OP_HASH_DISTINCT;
     grp->cached = false;
+    grp->keys_plain = false;
     grp->finishing = false;
     grp->pos = 0;
     grp->keys = 0;
@@ -1533,6 +1603,12 @@ static cn_status hgroup_open(exec_op *oper, struct exec_ctx *ctx)
         if (cache_fits(0, grp->n_keys, grp->n_items)) {
             CN_TRY(cache_fill(ctx, grp->keys, grp->n_keys, grp->items, grp->n_items, grp->cache.ptr));
             grp->cached = true;
+            struct exec_expr *progs = (struct exec_expr *)(void *)grp->cache.ptr;
+            grp->keys_plain = true;
+            for (uint32_t i = 0; i < grp->n_keys; i++) {
+                CN_TRY(exec_expr_column(&progs[i], &grp->key_col[i]));
+                grp->keys_plain = grp->keys_plain && grp->key_col[i] != UINT32_MAX;
+            }
         }
     }
     return exec_hg_open(

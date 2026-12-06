@@ -301,8 +301,8 @@ cn_status gql_const_expr(struct plan_arena *arena, const val_ref *value, plan_re
 
 cn_status gql_string_const(struct gql_names *names, const struct gql_source *src, plan_ref *out)
 {
-    if (src->len <= FMT_INLINE_VALUE_MAX) {
-        uint8_t text[FMT_INLINE_VALUE_MAX];
+    if (src->len <= LANG_TEXT_INLINE_MAX) {
+        uint8_t text[LANG_TEXT_INLINE_MAX];
         uint32_t n = 0;
         CN_TRY(gql_source_read(names, src, 0, text, sizeof text, &n));
         val_ref string = {.tag = FMT_TAG_STRING, .u.s = {text, n}};

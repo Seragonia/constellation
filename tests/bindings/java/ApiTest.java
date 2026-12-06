@@ -124,7 +124,7 @@ public final class ApiTest {
         try (Statement st = conn.prepare("RETURN $m")) {
             try (ValueWriter w = st.bindWriter("m")) {
                 w.beginMap().keyStream(new ByteArrayInputStream("clé".getBytes(StandardCharsets.UTF_8)))
-                        .scalar(new BigDecimal("1.5")).key("n").beginList().end().end().end();
+                        .scalar(new BigDecimal("1.5")).key("n").beginList().end().end();
             }
             Map<String, Object> expected = new LinkedHashMap<>();
             expected.put("clé", new BigDecimal("1.5"));

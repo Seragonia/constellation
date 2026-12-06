@@ -16,9 +16,11 @@ static const char *format_name(uint8_t format)
     return format < sizeof(names) / sizeof(names[0]) ? names[format] : "unknown";
 }
 
+/* The line formats the CSV reader frames: N-Triples and N-Quads as one field per line. */
 static bool is_csv(uint8_t format)
 {
-    return format == IO_FMT_CSV || format == IO_FMT_TSV || format == IO_FMT_EDGES;
+    return format == IO_FMT_CSV || format == IO_FMT_TSV || format == IO_FMT_EDGES || format == IO_FMT_NTRIPLES ||
+           format == IO_FMT_NQUADS;
 }
 
 cn_status io_reader_open(struct io_reader *reader, struct exec_ctx *ctx, uint8_t format,

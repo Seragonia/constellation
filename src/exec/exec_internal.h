@@ -111,6 +111,9 @@ bool exec_vprog_select(const struct exec_vprog *prog, struct exec_batch *batch, 
 /* The rows' values (nullptr: 0 to n - 1), with valid bit i set for a non-null one. */
 bool exec_vprog_values(const struct exec_vprog *prog, struct exec_batch *batch, const uint16_t *rows, uint32_t n,
                        uint64_t *values, uint64_t *valid, uint8_t *tag);
+/* The tag exec_vprog_values would give for this batch (FMT_TAG_INTEGER, FMT_TAG_FLOAT or FMT_TAG_TRUE), 0 when the
+ * batch's columns do not resolve to a number or a boolean. */
+uint8_t exec_vprog_tag(const struct exec_vprog *prog, const struct exec_batch *batch);
 /* A direct column's flags (exec_col_def.flags). */
 uint8_t exec_col_flags_of(const struct exec_batch *batch, uint32_t col);
 /* The input column the program reads when it is exactly one column reference (*col), else UINT32_MAX. */
@@ -580,17 +583,6 @@ cn_status fn_element_labels(struct exec_ctx *ctx, const val_ref *element, cn_sta
 cn_status fn_element_entries(struct exec_ctx *ctx, const val_ref *element, uint8_t mode, uint32_t *n, val_ref **pairs);
 cn_status fn_item_value(struct exec_ctx *ctx, const val_ref *item, val_ref *out);
 cn_status fn_element_props(struct exec_ctx *ctx, const val_ref *element, bool values, val_ref *out);
-bool fn_number_of(const val_ref *value, double *out); /* a decimal through its text */
-
-/* The value encoding of a decimal or integer result, in a fixed buffer; fn_enc_write fails with CN_ERR_UNSUPPORTED past
- * it, and fn_dec_status names that limit in the statement's error. */
-struct fn_enc_sink {
-    struct val_sink base;
-    uint32_t len;
-    uint8_t bytes[FMT_INLINE_VALUE_MAX + 16];
-};
-cn_status fn_enc_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n);
-cn_status fn_dec_status(struct exec_ctx *ctx, cn_status status);
 
 /* A string, list, map or path result: content appended in order (list items, map keys then values, in key order; a
  * path's step count, then its body), inline when it fits and otherwise a temp large value the statement counts once,

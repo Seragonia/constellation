@@ -54,9 +54,11 @@ static inline bool cn_rec_is_count(uint32_t type)
 static inline bool cn_record_valid(const cn_value *v)
 {
     if (v->type < CN_TYPE_NULL || v->type > CN_TYPE_UNBOUND || (v->flags & ~CN_VALUE_LARGE)) return false;
+    // A large value has its type only: a string, bytes, decimal, vector or RDF term is read through a lob, a list,
+    // set, map, path or triple through a reader.
     if (v->flags)
         return v->type == CN_TYPE_STRING || v->type == CN_TYPE_BYTES || v->type == CN_TYPE_DECIMAL ||
-               v->type == CN_TYPE_VECTOR;
+               v->type == CN_TYPE_VECTOR || v->type == CN_TYPE_RDF_TERM || cn_rec_is_count(v->type);
     switch (v->type) {
     case CN_TYPE_BOOL: return v->u.boolean <= 1;
     case CN_TYPE_DECIMAL: {

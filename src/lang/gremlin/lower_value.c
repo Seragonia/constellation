@@ -9,8 +9,6 @@
 #include <stdio.h>
 #include <string.h>
 
-enum : uint32_t { CONST_BYTES_MAX = 4000 };
-
 /* Counts, then copies, the bytes of one encoded constant. */
 struct copy_sink {
     struct val_sink sink;
@@ -81,8 +79,40 @@ static cn_status refuse_at(struct lower_ctx *ctx, uint64_t pos, const char *mess
                          message);
 }
 
+/* A string literal's decoded text, read in pieces. */
+struct token_text {
+    struct lang_scanner *scanner;
+    struct lang_token token;
+};
+
+static cn_status token_text_read(const struct base_src *src, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    const struct token_text *text = src->ctx;
+    return lang_token_text_at(text->scanner, &text->token, off, dst, cap, n);
+}
+
+/* A string literal above LANG_TEXT_INLINE_MAX: a temp large value the statement holds, read by the constant. */
+static cn_status large_string(struct lower_ctx *ctx, uint64_t pos, const struct lang_token *token, uint64_t len,
+                              plan_ref *out)
+{
+    if (ctx->binder == nullptr || ctx->binder->lobs == nullptr)
+        return refuse_at(ctx, pos, "a string literal of this length needs a statement to hold it");
+    struct token_text text = {.scanner = ctx->parser->scanner, .token = *token};
+    const struct base_src src = {.len = len, .read_at = token_text_read, .ctx = &text};
+    lob_loc loc;
+    CN_TRY(lang_name_lob(ctx->binder->lobs, ctx->binder->ctx, &src, &loc));
+    plan_ref held = 0;
+    struct plan_expr expr;
+    CN_TRY(plan_arena_alloc(ctx->arena, sizeof loc, &held));
+    CN_TRY(gr_write(ctx->arena, held, &loc, sizeof loc));
+    CN_TRY(gr_expr(ctx->arena, PLAN_EXPR_CONST, 0, held, len, out));
+    CN_TRY(gr_read(ctx->arena, *out, &expr, sizeof expr));
+    expr.flags = PLAN_EXPR_CONST_LOB;
+    return gr_write(ctx->arena, *out, &expr, sizeof expr);
+}
+
 /* A number or string literal. */
-static cn_status literal_expr(struct lower_ctx *ctx, const struct lang_ast *ast, plan_ref *out)
+cn_status gr_literal(struct lower_ctx *ctx, const struct lang_ast *ast, plan_ref *out)
 {
     struct plan_arena *arena = ctx->arena;
     bool negative = (ast->flags & GREMLIN_LITERAL_NEGATIVE) != 0;
@@ -95,8 +125,7 @@ static cn_status literal_expr(struct lower_ctx *ctx, const struct lang_ast *ast,
     if (token.kind == LANG_TOK_STRING) {
         uint64_t len = 0;
         CN_TRY(lang_token_text(ctx->parser->scanner, &token, nullptr, 0, &len));
-        if (len > CONST_BYTES_MAX)
-            return refuse_at(ctx, ast->offset, "string literals above 4,000 bytes are not supported yet");
+        if (len > LANG_TEXT_INLINE_MAX) return large_string(ctx, ast->offset, &token, len, out);
         plan_ref text = 0;
         uint8_t *bytes = nullptr;
         CN_TRY(plan_arena_alloc(arena, len == 0 ? 1 : (uint32_t)len, &text));
@@ -147,20 +176,15 @@ static cn_status word_expr(struct lower_ctx *ctx, const struct lang_ast *ast, pl
 /* A parameter: its index in order of first use. */
 static cn_status param_expr(struct lower_ctx *ctx, const struct lang_ast *ast, plan_ref *out)
 {
-    uint8_t text[1000];
-    uint32_t n = 0;
-    if (ast->len > sizeof text)
-        return refuse_at(ctx, ast->offset, "parameter names above 1,000 bytes are not supported");
-    CN_TRY(lang_scan_read(ctx->parser->scanner, ast->offset, text, (uint32_t)ast->len, &n));
     plan_ref name = 0;
-    CN_TRY(gr_name(ctx, text, n, 0, &name));
+    CN_TRY(gr_raw_name(ctx, ast->offset, ast->len, 0, &name));
     uint64_t count = 0;
     CN_TRY(plan_list_count(ctx->arena, ctx->state->params, &count));
     uint64_t index = count;
     for (uint64_t i = 0; i < count; i++) {
         plan_ref known = 0;
         CN_TRY(plan_list_get(ctx->arena, ctx->state->params, i, &known));
-        if (gr_name_equal(ctx->arena, known, name)) {
+        if (gr_name_equal(ctx, known, name)) {
             index = i;
             break;
         }
@@ -179,20 +203,14 @@ static cn_status map_key(struct lower_ctx *ctx, plan_ref key, plan_ref *name)
         CN_TRY(plan_list_get(ctx->arena, ast.children, 0, &key));
         CN_TRY(gremlin_ast_get(ctx->arena, key, &ast));
     }
-    uint8_t text[1000];
-    uint32_t len = 0;
     bool is_string = false;
-    CN_TRY(gr_string(ctx, key, text, sizeof text, &len, &is_string));
-    if (is_string) return gr_name(ctx, text, len, FMT_NAME_PROPERTY, name);
+    CN_TRY(gr_string_name(ctx, key, FMT_NAME_PROPERTY, &is_string, name));
+    if (is_string) return CN_OK;
     plan_ref receiver = 0;
     if (ast.kind == GREMLIN_AST_CALL) CN_TRY(plan_list_get(ctx->arena, ast.children, 0, &receiver));
     /* Groovy reads [name: 1] as the string "name"; only (id) in parentheses is the T token. */
     bool naked = !paren && ast.kind == GREMLIN_AST_CALL && (ast.flags & GREMLIN_CALL_PARENS) == 0 && receiver == 0;
-    if (naked) {
-        if (ast.len > sizeof text) return refuse_at(ctx, ast.offset, "map keys above 1,000 bytes are not supported");
-        CN_TRY(lang_scan_read(ctx->parser->scanner, ast.offset, text, (uint32_t)ast.len, &len));
-        return gr_name(ctx, text, len, FMT_NAME_PROPERTY, name);
-    }
+    if (naked) return gr_raw_name(ctx, ast.offset, ast.len, FMT_NAME_PROPERTY, name);
     uint16_t member = 0;
     CN_TRY(gr_enum(ctx->arena, key, GREMLIN_ENUM_T, &member));
     if (member == 0) CN_TRY(gr_enum(ctx->arena, key, GREMLIN_ENUM_DIRECTION, &member));
@@ -230,7 +248,7 @@ static cn_status value_one(struct step_ctx *step, plan_ref ref, uint32_t role, s
     }
     *out = 0;
     switch (ast.kind) {
-    case LANG_AST_LITERAL: return literal_expr(ctx, &ast, out);
+    case LANG_AST_LITERAL: return gr_literal(ctx, &ast, out);
     case GREMLIN_AST_MAP_EMPTY: return gr_expr(arena, PLAN_EXPR_MAP, 0, 0, 0, out);
     case GREMLIN_AST_LIST:
     case GREMLIN_AST_SET: {
@@ -305,7 +323,7 @@ static cn_status value_one(struct step_ctx *step, plan_ref ref, uint32_t role, s
                 CN_TRY(gr_arg(arena, &ast, 0, &arg));
                 CN_TRY(gremlin_ast_get(arena, arg, &text_ast));
                 if (text_ast.kind != LANG_AST_LITERAL) return gr_unsupported(ctx, &ast);
-                CN_TRY(literal_expr(ctx, &text_ast, &text));
+                CN_TRY(gr_literal(ctx, &text_ast, &text));
             } else {
                 val_ref null_value = {.tag = FMT_TAG_NULL};
                 CN_TRY(gr_const(ctx, ast.offset, &null_value, &text));

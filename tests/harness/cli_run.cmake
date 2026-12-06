@@ -33,6 +33,31 @@ expect("jsonl" 0 "{\"name\":\"Ann\",\"l\":[30,null],\"m\":{\"k\":1.5}}\n{\"name\
 run(${common} --format table ${db} "MATCH (n:P) RETURN count(*) AS c, 'x' AS s")
 expect("table" 0 "c | s\n2 | x\n")
 
+# Decimals, RDF literals and blank nodes print; decimals, NaN and signed years take a typed wrapper only with
+# --json-typed, and NaN without it is an error.
+run(${common} -l sparql ${db} "INSERT DATA { <http://a> <http://p1> \"12.50\"^^<http://www.w3.org/2001/XMLSchema#decimal> . <http://a> <http://p2> \"x\"^^<http://t/y> . <http://a> <http://p3> _:b }")
+expect("sparql insert" 0 "")
+run(${common} -l sparql --format csv ${db} "SELECT ?o WHERE { <http://a> ?p ?o } ORDER BY ?p")
+expect("sparql terms" 0 "-")
+if(NOT run_out MATCHES "^o\n12.50\nx\n_:b[0-9]+\n$")
+  message(SEND_ERROR "sparql terms: [${run_out}]")
+endif()
+run(${common} -l sparql --format jsonl ${db} "SELECT ?o WHERE { <http://a> <http://p1> ?o }")
+expect("decimal json" 0 "{\"o\":\"12.50\"}\n")
+run(${common} -l sparql --format jsonl --json-typed ${db} "SELECT ?o WHERE { <http://a> <http://p1> ?o }")
+expect("decimal typed" 0 "{\"o\":{\"$type\":\"decimal\",\"value\":\"12.50\"}}\n")
+run(${common} --format jsonl --json-typed ${db} "RETURN 0.0 / 0.0 AS n, date('-0005-01-01') AS d, 1.5 AS f")
+expect("typed" 0 "{\"n\":{\"$type\":\"float\",\"value\":\"NaN\"},\"d\":{\"$type\":\"date\",\"value\":\"-0005-01-01\"},\"f\":1.5}\n")
+run(${common} --format jsonl ${db} "RETURN 0.0 / 0.0 AS n")
+expect("NaN untyped" 1 "-")
+
+# A runtime error the language maps without a sentence still says what failed.
+run(${common} ${db} "RETURN $nope AS x")
+expect("unbound parameter" 1 "")
+if(NOT run_err MATCHES "error 402: a parameter of the statement has no bound value")
+  message(SEND_ERROR "unbound parameter: [${run_err}]")
+endif()
+
 # A typed parameter, parsed by the engine.
 run(${common} --format csv --param min=int:26 ${db} "MATCH (n:P) WHERE n.age > $min RETURN n.name")
 expect("param" 0 "n.name\r\nAnn\r\n")
@@ -40,7 +65,7 @@ expect("param" 0 "n.name\r\nAnn\r\n")
 # --explain prints the plan the statement would run, as rows, and runs nothing.
 run(${common} --format csv --explain ${db} "MATCH (n) WHERE id(n) = 1 RETURN n.name")
 expect("explain" 0 "-")
-if(NOT run_out MATCHES "^id,parent,operator,rows,pages,temp_bytes,min_slabs,eager\n0,[^\n]*,Result," OR
+if(NOT run_out MATCHES "^id,parent,operator,rows,pages,temp_bytes,min_slabs,eager,stage,grant_bytes\n0,[^\n]*,Result," OR
    NOT run_out MATCHES ",Seek,")
   message(SEND_ERROR "explain: no plan rows in [${run_out}]")
 endif()
@@ -399,6 +424,17 @@ file(WRITE ${schema_script} ".grammar klingon\n")
 run(${common} --format csv -f ${schema_script} ${schema_db})
 expect(".grammar of an unknown language" 1 "")
 file(REMOVE ${schema_db} ${schema_script})
+
+# Names of 100,000 bytes: a parameter bound by .param, a label, a property key and a map key printed as JSON.
+string(REPEAT "p" 100000 long_p)
+string(REPEAT "k" 100000 long_k)
+set(long_db ${SCRATCH}/cli_${tag}_long.cndb)
+set(long_script ${SCRATCH}/cli_${tag}_long.cypher)
+file(WRITE ${long_script} ".param ${long_p}=int:5\nCREATE (:${long_k} {${long_k}: $${long_p}});\n"
+     "MATCH (n:${long_k}) RETURN $${long_p} AS c, {${long_k}: 1} AS m;\n")
+run(${common} --create --format jsonl -f ${long_script} ${long_db})
+expect("names of 100,000 bytes" 0 "{\"c\":5,\"m\":{\"${long_k}\":1}}\n")
+file(REMOVE ${long_db} ${long_script})
 
 file(REMOVE ${outside} ${inside}/a.cy ${inside}/read_outside.cy ${inside}/read_inside.cy ${inside}/plain.cy)
 file(REMOVE_RECURSE ${inside})

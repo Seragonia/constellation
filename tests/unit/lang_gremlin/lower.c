@@ -4,7 +4,8 @@
  * u_gremlin_frontend_compile: the core driver finds the front end and compiles through it over several turns.
  * u_gremlin_bound_graph: every scan, expand and write of a lowered traversal carries the statement's graph.
  * u_gremlin_has_semantics: has(key, P), has(T.label, P) and choose(test, a, b) lower to the plan shapes they need.
- * u_gremlin_math_long: a math() expression of 3,000 bytes lowers to a plan that validates.
+ * u_gremlin_math_long: a math() expression of 100,000 bytes naming a 100,000-byte step label, and one of 20 variables,
+ * lower to plans that validate.
  * u_gremlin_repeat_times: times() before repeat() sets the Repeat's flag to test the bound before each pass.
  * u_gremlin_branch_columns: branches of and, or, coalesce, optional and option() place their Expands past the columns
  * the Apply passes, and a Join's right Scan numbers its own row from 0. */
@@ -457,18 +458,37 @@ static void math_long_body(void *arg, uint32_t, int *failed)
     struct plan_test *test = arg;
     struct exec_funcs *funcs = nullptr;
     CN_CHECK(exec_funcs_open(&funcs, test->base.ctx.runtime, test->base.ctx.account) == CN_OK);
-    /* a math() expression of 3,000 bytes lowers as the constant it is */
-    static char text[4096];
-    size_t n = (size_t)snprintf(text, sizeof text, "g.V().values('age').math('");
-    for (uint32_t i = 0; i < 1000; i++, n += 3) memcpy(text + n, "+1 ", 3);
-    memcpy(text + n, "')", 3);
-    struct gremlin_state state;
-    uint32_t stubs = 0;
-    CN_CHECK(gremlin_test_lower_stubbed(test, funcs, text, &state, &stubs) == CN_OK);
-    struct base_error error;
-    CN_CHECK(plan_place_eager(&test->arena, state.plan) == CN_OK);
-    CN_CHECK(lang_columns(&test->arena, &test->base.ctx, state.plan) == CN_OK);
-    CN_CHECK(plan_validate(&test->arena, state.plan, &error) == CN_OK);
+    enum : size_t { LABEL = 100000 };
+    static char text[2 * LABEL + 1024];
+    for (uint32_t round = 0; round < 2; round++) {
+        size_t n = 0;
+        if (round == 0) {
+            // The expression is a temp large value; its one variable is the long label.
+            n = (size_t)snprintf(text, sizeof text, "g.V().as('");
+            memset(text + n, 'k', LABEL);
+            n += LABEL;
+            n += (size_t)snprintf(text + n, sizeof text - n, "').values('age').math('");
+            memset(text + n, 'k', LABEL);
+            n += LABEL;
+            (void)snprintf(text + n, sizeof text - n, " * _').by('age')");
+        } else {
+            n = (size_t)snprintf(text, sizeof text, "g.V()");
+            for (uint32_t i = 0; i < 20; i++) n += (size_t)snprintf(text + n, sizeof text - n, ".as('v%u')", i);
+            n += (size_t)snprintf(text + n, sizeof text - n, ".values('age').math('v0");
+            for (uint32_t i = 1; i < 20; i++) n += (size_t)snprintf(text + n, sizeof text - n, " + v%u", i);
+            (void)snprintf(text + n, sizeof text - n, "').by('age')");
+        }
+        struct gremlin_state state;
+        uint32_t stubs = 0;
+        struct base_error error;
+        CN_CHECK(exec_lobs_open(&gremlin_test_lobs, &test->base.ctx) == CN_OK);
+        CN_CHECK(gremlin_test_lower_stubbed(test, funcs, text, &state, &stubs) == CN_OK);
+        CN_CHECK(plan_place_eager(&test->arena, state.plan) == CN_OK);
+        CN_CHECK(lang_columns(&test->arena, &test->base.ctx, state.plan) == CN_OK);
+        CN_CHECK(plan_validate(&test->arena, state.plan, &error) == CN_OK);
+        exec_lobs_close(gremlin_test_lobs);
+        gremlin_test_lobs = nullptr;
+    }
     exec_funcs_close(funcs);
 }
 

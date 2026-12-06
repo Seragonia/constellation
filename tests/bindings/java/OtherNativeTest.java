@@ -8,7 +8,8 @@ public final class OtherNativeTest {
     // CN_TEST(u_java_other_native)
     public static void main(String[] args) {
         System.load(System.getProperty("other.native"));
-        Check.equal("constellation-stub 0.1", Database.version());
+        // The other library answers "other native": the binding called its own engine.
+        Check.that(Database.version().startsWith("constellation"), Database.version());
         try (Database db = Database.open(null); Connection conn = db.connect();
                 Result r = conn.execute("RETURN $a", Collections.singletonMap("a", 1L))) {
             Check.equal(1L, r.next().getObject(0, 0));

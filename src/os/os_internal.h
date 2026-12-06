@@ -111,6 +111,7 @@ struct os_state {
     os_io *refused;         /* requests the port could not take, for the next os_io_collect; under refused_lock */
     _Atomic bool cap_taken; /* os_process_cap_set ran or runs */
     _Atomic bool claimed;   /* os_runtime_claim holds the process's mark */
+    HANDLE mark;            /* the named mutex that is the mark, while claimed */
     _Atomic DWORD collectors[OS_COLLECTORS]; /* ids of threads waiting in os_io_collect, 0 when free */
     _Atomic bool wake_pending;               /* a wake token the port could not take */
     _Atomic uint32_t faults;                 /* armed os_fault bits */

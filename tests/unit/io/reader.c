@@ -1,5 +1,6 @@
 /* The CSV reader: header, sampled types, quotes, nulls and a BOM, plain, through gzip and zstd and in split ranges;
- * declared types over a stream; row errors, rejects and limits; the slab peak of each zstd phase. */
+ * declared types over a stream; row errors, rejects and limits; the slab peak of each zstd phase. N-Triples and N-Quads
+ * through it: every term form, rejects, long terms and lines, RDF 1.2 refused. */
 #include "io_read.h"
 #include "io_test.h"
 #include "wide_check.h"
@@ -289,7 +290,7 @@ CN_TEST(u_io_zstd_phases)
     io_test_stop(&test);
 }
 
-/* Rows of text as "cell,cell;": integers, floats, strings, t and f, - for null. */
+/* Rows of text as "cell,cell;": integers, floats, strings, t and f, <iri>, _:label for bytes, - for null. */
 static void row_text(struct exec_batch *batch, char *out, size_t cap, size_t *len)
 {
     for (uint32_t row = 0; row < batch->rows; row++)
@@ -303,6 +304,10 @@ static void row_text(struct exec_batch *batch, char *out, size_t cap, size_t *le
                                                              (const char *)value.u.s.ptr, sep)
                     : value.tag == FMT_TAG_TRUE   ? snprintf(out + *len, cap - *len, "t%s", sep)
                     : value.tag == FMT_TAG_FALSE  ? snprintf(out + *len, cap - *len, "f%s", sep)
+                    : value.tag == FMT_TAG_IRI    ? snprintf(out + *len, cap - *len, "<%.*s>%s", (int)value.u.s.len,
+                                                             (const char *)value.u.s.ptr, sep)
+                    : value.tag == FMT_TAG_BYTES  ? snprintf(out + *len, cap - *len, "_:%.*s%s", (int)value.u.s.len,
+                                                             (const char *)value.u.s.ptr, sep)
                                                   : snprintf(out + *len, cap - *len, "-%s", sep);
             if (n > 0 && (size_t)n < cap - *len) *len += (size_t)n;
         }
@@ -750,5 +755,302 @@ CN_TEST(u_io_csv_wide)
     static struct io_test test;
     CN_CHECK(io_test_start(&test, 0) == CN_OK);
     CN_CHECK(buf_test_run(&test.base.base, 1, wide_body, &test));
+    io_test_stop(&test);
+}
+
+static void nt_run(void *arg, void (*body)(struct io_test *, struct fixture *, int *), int *failed)
+{
+    struct io_test *test = arg;
+    static struct fixture fix;
+    fixture_open(&fix, test);
+    body(test, &fix, failed);
+    fixture_close(&fix);
+    CN_CHECK(tmp_test_balanced(&test->base, 0));
+}
+
+static bool nt_schema_is(struct io_reader *reader)
+{
+    static const char *const names[] = {"s", "p", "o", "datatype", "lang", "g"};
+    struct io_schema schema;
+    if (io_reader_schema(reader, &schema) != CN_OK || schema.n_columns != 6) return false;
+    for (uint32_t i = 0; i < 6; i++) {
+        struct io_column column;
+        if (schema.column(schema.ctx, i, &column) != CN_OK || column.name.len != strlen(names[i]) ||
+            memcmp(column.name.ptr, names[i], column.name.len) != 0)
+            return false;
+    }
+    return true;
+}
+
+static void nt_terms(struct io_test *test, struct fixture *fix, int *failed)
+{
+    struct io_options options = {.header = true}; /* a CSV option N-Triples ignores */
+    static const char text[] = "# comment\n"
+                               "<http://a/s> <http://a/p> <http://a/o> .\n"
+                               "_:b1 <http://a/p> \"x\\ty\\u00E9\\U0001F600\\\"\" .\n"
+                               "  <http://a/s>\t<http://a/p> \"chat\"@FR-be .  # tail\n"
+                               "<http://a/s> <http://a/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
+                               "<http://a/\\u0073> <http://a/p> _:b.2.\n"
+                               "\n"
+                               "<http://a/s><http://a/p>\"\" .\r\n";
+    CN_CHECK(read_text(fix, IO_FMT_NTRIPLES, &options, text, true) == CN_OK);
+    CN_CHECK(text_is("<http://a/s>,<http://a/p>,<http://a/o>,-,-,-;"
+                     "_:b1,<http://a/p>,x\ty\xC3\xA9\xF0\x9F\x98\x80\",-,-,-;"
+                     "<http://a/s>,<http://a/p>,chat,-,fr-be,-;"
+                     "<http://a/s>,<http://a/p>,1,<http://www.w3.org/2001/XMLSchema#integer>,-,-;"
+                     "<http://a/s>,<http://a/p>,_:b.2,-,-,-;"
+                     "<http://a/s>,<http://a/p>,,-,-,-;"));
+    // Each row's sequence is its line; the columns are named, over a stream too.
+    struct memory_source memory = {.bytes = (const uint8_t *)text, .len = sizeof(text) - 1, .test = test};
+    struct io_source stream = source_of(&memory, false);
+    struct io_reader reader;
+    val_ref first = {0};
+    val_ref last = {0};
+    CN_CHECK(io_reader_open(&reader, &fix->ctx, IO_FMT_NTRIPLES, &options, &stream, nullptr) == CN_OK &&
+             io_reader_next(&reader, fix->batch.ptr) == CN_OK && nt_schema_is(&reader));
+    struct exec_batch *batch = fix->batch.ptr;
+    exec_cell_get(batch, 0, 0, &first);
+    exec_cell_get(batch, 0, batch->rows - 1, &last);
+    CN_CHECK(batch->rows == 6 && first.u.i == 2 && last.u.i == 8);
+    exec_batch_unref(fix->ctx.lobs, batch);
+    io_reader_close(&reader);
+    // N-Quads: a graph label is an IRI or a blank node, and may be left out.
+    CN_CHECK(read_text(fix, IO_FMT_NQUADS, &options,
+                       "<http://a/s> <http://a/p> <http://a/o> <http://a/g> .\n"
+                       "_:x <http://a/p> \"v\"@en _:g .\n"
+                       "<http://a/s> <http://a/p> <http://a/o> .\n",
+                       true) == CN_OK);
+    CN_CHECK(text_is("<http://a/s>,<http://a/p>,<http://a/o>,-,-,<http://a/g>;"
+                     "_:x,<http://a/p>,v,-,en,_:g;"
+                     "<http://a/s>,<http://a/p>,<http://a/o>,-,-,-;"));
+    // A graph label in N-Triples, and column types, are refused.
+    CN_CHECK(read_text(fix, IO_FMT_NTRIPLES, &options, "<http://a/s> <http://a/p> <http://a/o> <http://a/g> .\n",
+                       true) == CN_ERR_IMPORT_CORRUPT);
+    CN_CHECK(strstr(test->base.error.message, "source #3:1:6: graph label in N-Triples at byte 0") != nullptr);
+    struct declared declared = {{FMT_TAG_INTEGER, FMT_TAG_NULL}};
+    struct io_schema schema = {.n_columns = 2, .column = declared_column, .ctx = &declared};
+    options = (struct io_options){.schema = &schema};
+    CN_CHECK(read_text(fix, IO_FMT_NTRIPLES, &options, "", true) == CN_ERR_ARGUMENT);
+}
+
+static void nt_terms_body(void *arg, uint32_t, int *failed)
+{
+    nt_run(arg, nt_terms, failed);
+}
+
+CN_TEST(u_io_nt_terms)
+{
+    static struct io_test test;
+    CN_CHECK(io_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, nt_terms_body, &test));
+    io_test_stop(&test);
+}
+
+static void nt_reject(struct io_test *test, struct fixture *fix, int *failed)
+{
+    static const char *const reasons[] = {
+        "relative IRI",       "literal not closed",      "predicate is not an IRI",
+        "no '.' at the end of the statement", "bad language tag", "bad escape in a literal",
+        "text after the statement's '.'",     "bad blank node label", "character not allowed in an IRI",
+        "invalid UTF-8",      "character not allowed in an IRI", "bad escape in an IRI",
+        "subject is not an IRI or a blank node"};
+    static const char text[] = "<http://a/s> <http://a/p> <http://a/o> .\n"
+                               "<rel> <http://a/p> <http://a/o> .\n"
+                               "<http://a/s> <http://a/p> \"open .\n"
+                               "<http://a/s> \"p\" <http://a/o> .\n"
+                               "<http://a/s> <http://a/p> <http://a/o>\n"
+                               "<http://a/s> <http://a/p> \"x\"@1a .\n"
+                               "<http://a/s> <http://a/p> \"\\q\" .\n"
+                               "<http://a/s> <http://a/p> <http://a/o> . x\n"
+                               "_:-a <http://a/p> <http://a/o> .\n"
+                               "<http://a/b c> <http://a/p> <http://a/o> .\n"
+                               "<http://a/s> <http://a/p> \"\xC3\x28\" .\n"
+                               "<http://a/\\u0020> <http://a/p> <http://a/o> .\n"
+                               "<http://a/s> <http://a/p> <http://a/\\uD800> .\n"
+                               "\"s\" <http://a/p> <http://a/o> .\n"
+                               "<http://a/s> <http://a/p> <http://a/o> .\n";
+    static struct memory_sink rejects;
+    memset(&rejects, 0, sizeof(rejects));
+    struct io_sink sink = {.write = memory_write, .ctx = &rejects};
+    struct io_options options = {.on_error = IO_ON_ERROR_SKIP, .reject = &sink, .reject_limit = 13};
+    CN_CHECK(read_text(fix, IO_FMT_NTRIPLES, &options, text, true) == CN_OK);
+    CN_CHECK(text_is("<http://a/s>,<http://a/p>,<http://a/o>,-,-,-;<http://a/s>,<http://a/p>,<http://a/o>,-,-,-;"));
+    static const char first[] = "3,2,41,\"relative IRI\",\"<rel> <http://a/p> <http://a/o> .\n\"\n";
+    CN_CHECK(strncmp(rejects.text, first, sizeof(first) - 1) == 0);
+    // One reject record per bad line, in line order.
+    const char *at = rejects.text;
+    for (uint32_t i = 0; i < sizeof(reasons) / sizeof(reasons[0]); i++) {
+        char want[96];
+        snprintf(want, sizeof(want), "3,%u,", i + 2);
+        bool found = strncmp(at, want, strlen(want)) == 0 && strstr(at, reasons[i]) != nullptr;
+        if (!found) printf("  reject %u: %.60s\n", i, at);
+        CN_CHECK(found);
+        const char *next = strstr(at, "\"\n3,");
+        at = next != nullptr ? next + 2 : at + strlen(at);
+    }
+    options.reject_limit = 12;
+    CN_CHECK(read_text(fix, IO_FMT_NTRIPLES, &options, text, true) == CN_ERR_IMPORT_LIMIT);
+    // Without skip the first bad line stops the load, naming its line, term and byte.
+    options = (struct io_options){0};
+    CN_CHECK(read_text(fix, IO_FMT_NTRIPLES, &options, text, true) == CN_ERR_IMPORT_CORRUPT);
+    CN_CHECK(message_is(test, "source #3:2:1: relative IRI at byte 41: \"<rel> <http://a/p> <http://a/o> .\\x0A\"", 41));
+}
+
+static void nt_reject_body(void *arg, uint32_t, int *failed)
+{
+    nt_run(arg, nt_reject, failed);
+}
+
+CN_TEST(u_io_nt_reject)
+{
+    static struct io_test test;
+    CN_CHECK(io_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, nt_reject_body, &test));
+    io_test_stop(&test);
+}
+
+/* The content of a cell, inline or a temp large value of tag inner, into out; its length, UINT32_MAX on a mismatch. */
+static uint32_t cell_content(struct fixture *fix, uint32_t col, uint32_t row, uint8_t inner, uint8_t *out,
+                             uint32_t cap)
+{
+    val_ref cell;
+    exec_cell_get(fix->batch.ptr, col, row, &cell);
+    lob_loc loc;
+    memcpy(&loc, cell.u.raw, sizeof(loc));
+    if (cell.tag != FMT_TAG_LOB_REF || loc.lob.inner_tag != inner) return UINT32_MAX;
+    struct val_reader content;
+    if (val_reader_open(&content, &cell, &fix->ctx.run) != CN_OK) return UINT32_MAX;
+    uint32_t got = 0;
+    uint32_t piece = 0;
+    cn_status status = CN_OK;
+    while ((status = val_reader_read(&content, out + got, cap - got, &piece)) == CN_OK && piece > 0) got += piece;
+    return status == CN_EOF ? got : UINT32_MAX;
+}
+
+static void nt_long(struct io_test *test, struct fixture *fix, int *failed)
+{
+    static char text[200000];
+    static uint8_t value[140000];
+    // A 2,000-byte IRI and a literal of 5,000 escapes in a short line; a 120,000-byte literal in a line past the
+    // input area, after and before short lines.
+    uint32_t pos = (uint32_t)snprintf(text, sizeof(text), "<http://a/");
+    memset(text + pos, 'i', 2000);
+    pos += 2000;
+    pos += (uint32_t)snprintf(text + pos, sizeof(text) - pos, "> <http://a/p> \"");
+    for (uint32_t i = 0; i < 5000; i++) pos += (uint32_t)snprintf(text + pos, sizeof(text) - pos, "\\u0041");
+    pos += (uint32_t)snprintf(text + pos, sizeof(text) - pos, "\" .\n<http://a/s> <http://a/p> \"");
+    for (uint32_t i = 0; i < 120000; i++) text[pos++] = i % 1000 == 500 ? '\\' : (char)('a' + i % 26);
+    pos += (uint32_t)snprintf(text + pos, sizeof(text) - pos, "\" .\n<http://a/s> <http://a/p> \"end\" .\n");
+    // The letter after each lone backslash becomes 't', so the escape is a tab.
+    for (uint32_t i = 0; i < pos; i++)
+        if (text[i] == '\\' && text[i + 1] != 'u') text[i + 1] = 't';
+    struct memory_source memory = {.bytes = (const uint8_t *)text, .len = pos, .test = test};
+    struct io_source src = source_of(&memory, true);
+    struct io_reader reader;
+    struct io_options options = {0};
+    CN_CHECK(io_reader_open(&reader, &fix->ctx, IO_FMT_NTRIPLES, &options, &src, nullptr) == CN_OK);
+    uint32_t rows = 0;
+    bool iri = false;
+    bool escaped = false;
+    bool long_line = false;
+    for (cn_status status; (status = io_reader_next(&reader, fix->batch.ptr)) != CN_EOF;) {
+        CN_CHECK(status == CN_OK);
+        if (status != CN_OK) break;
+        struct exec_batch *batch = fix->batch.ptr;
+        for (uint32_t row = 0; row < batch->rows; row++, rows++) {
+            val_ref seq;
+            exec_cell_get(batch, 0, row, &seq);
+            if (seq.u.i == 1) {
+                uint32_t len = cell_content(fix, 1, row, FMT_TAG_IRI, value, sizeof(value));
+                iri = len == 2009 && memcmp(value, "http://a/iii", 12) == 0 && value[len - 1] == 'i';
+                len = cell_content(fix, 3, row, FMT_TAG_STRING, value, sizeof(value));
+                escaped = len == 5000 && value[0] == 'A' && value[4999] == 'A';
+            } else if (seq.u.i == 2) {
+                uint32_t len = cell_content(fix, 3, row, FMT_TAG_STRING, value, sizeof(value));
+                long_line = len == 120000 - 120 && value[0] == 'a' && value[500] == '\t' && value[501] == 'i';
+            }
+        }
+        exec_batch_unref(fix->ctx.lobs, batch);
+    }
+    io_reader_close(&reader);
+    CN_CHECK(rows == 3 && iri && escaped && long_line);
+    // A long line that is not a statement reaches the reject sink whole.
+    static struct memory_sink rejects;
+    memset(&rejects, 0, sizeof(rejects));
+    struct io_sink sink = {.write = memory_write, .ctx = &rejects};
+    options = (struct io_options){.on_error = IO_ON_ERROR_SKIP, .reject = &sink, .reject_limit = 1};
+    memcpy(text, "<rel> <http://a/p> \"", 20);
+    memset(text + 20, 'z', 60000);
+    memcpy(text + 60020, "\" .\n<http://a/s> <http://a/p> \"ok\" .\n", 38);
+    CN_CHECK(read_text(fix, IO_FMT_NTRIPLES, &options, text, true) == CN_OK && text_is("<http://a/s>,<http://a/p>,ok,-,-,-;"));
+    CN_CHECK(strncmp(rejects.text, "3,1,0,\"relative IRI\",\"<rel>", 27) == 0 && rejects.len > 60020);
+    // Many short lines across batches, the reader parked and unparked between them.
+    pos = 0;
+    for (uint32_t i = 0; i < 4000; i++)
+        pos += (uint32_t)snprintf(text + pos, sizeof(text) - pos, "<http://a/s%u> <http://a/p> \"%u\" .\n", i, i);
+    memory = (struct memory_source){.bytes = (const uint8_t *)text, .len = pos, .test = test};
+    src = source_of(&memory, true);
+    options = (struct io_options){0};
+    uint64_t seq_sum = 0;
+    uint32_t batches = 0;
+    rows = 0;
+    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_NTRIPLES, &options, &src, nullptr);
+    while (status == CN_OK) {
+        status = io_reader_park(&reader);
+        if (status == CN_OK) status = io_reader_unpark(&reader);
+        if (status == CN_OK) status = io_reader_next(&reader, fix->batch.ptr);
+        if (status != CN_OK) break;
+        struct exec_batch *batch = fix->batch.ptr;
+        for (uint32_t row = 0; row < batch->rows; row++, rows++) {
+            val_ref seq;
+            exec_cell_get(batch, 0, row, &seq);
+            seq_sum += (uint64_t)seq.u.i;
+        }
+        batches++;
+        exec_batch_unref(fix->ctx.lobs, batch);
+    }
+    io_reader_close(&reader);
+    CN_CHECK(status == CN_EOF && rows == 4000 && seq_sum == 4000ull * 4001 / 2 && batches > 1);
+}
+
+static void nt_long_body(void *arg, uint32_t, int *failed)
+{
+    nt_run(arg, nt_long, failed);
+}
+
+CN_TEST(u_io_nt_long)
+{
+    static struct io_test test;
+    CN_CHECK(io_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, nt_long_body, &test));
+    io_test_stop(&test);
+}
+
+static void nt_rdf12(struct io_test *test, struct fixture *fix, int *failed)
+{
+    // Refused by name even when bad lines are skipped.
+    static struct memory_sink rejects;
+    struct io_sink sink = {.write = memory_write, .ctx = &rejects};
+    struct io_options options = {.on_error = IO_ON_ERROR_SKIP, .reject = &sink, .reject_limit = 10};
+    CN_CHECK(read_text(fix, IO_FMT_NTRIPLES, &options,
+                       "<http://a/s> <http://a/p> <<( <http://a/s> <http://a/p> <http://a/o> )>> .\n",
+                       true) == CN_ERR_UNSUPPORTED);
+    CN_CHECK(strstr(test->base.error.message, "source #3:1:3: RDF 1.2 triple terms are not available") != nullptr);
+    CN_CHECK(read_text(fix, IO_FMT_NTRIPLES, &options, "<http://a/s> <http://a/p> \"x\"@en--ltr .\n", true) ==
+             CN_ERR_UNSUPPORTED);
+    CN_CHECK(strstr(test->base.error.message, "RDF 1.2 base directions are not available") != nullptr);
+    CN_CHECK(rejects.len == 0);
+}
+
+static void nt_rdf12_body(void *arg, uint32_t, int *failed)
+{
+    nt_run(arg, nt_rdf12, failed);
+}
+
+CN_TEST(u_io_nt_rdf12_refused)
+{
+    static struct io_test test;
+    CN_CHECK(io_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, nt_rdf12_body, &test));
     io_test_stop(&test);
 }

@@ -91,11 +91,11 @@ static void store_keys_body(void *, uint32_t, int *failed)
     for (uint64_t id = 1; id <= 4; id++) {
         sd_node_add(GRAPH, id);
         for (uint64_t key = 1; key <= 2; key++)
-            store_dbl.prop[store_dbl.n_props++] = (struct sd_prop){
-                .owner = {.kind = FMT_TAG_NODE, .graph = GRAPH, .node = id},
-                .key = key,
-                .v = {.tag = FMT_TAG_INTEGER, .u.i = key == 1 ? first[id - 1] : (int64_t)id},
-                .live = true};
+            store_dbl.prop[store_dbl.n_props++] =
+                (struct sd_prop){.owner = {.kind = FMT_TAG_NODE, .graph = GRAPH, .node = id},
+                                 .key = key,
+                                 .v = {.tag = FMT_TAG_INTEGER, .u.i = key == 1 ? first[id - 1] : (int64_t)id},
+                                 .live = true};
     }
     struct plan_scan scan = {.element = PLAN_ELEMENT_NODE, .graph = GRAPH};
     plan_ref input = exec_test_node(&fixture, PLAN_OP_SCAN, 0, &scan, sizeof scan, 1, tags);
@@ -255,6 +255,210 @@ CN_TEST(u_exec_topk_heap)
 {
     CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
     bool ok = exec_test_run(&fixture, topk_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
+/* A TopK over integer vectors keeps the same rows, in the same order, as over the same data in cell columns.
+ * VEC_HEAP_SLOTS is HEAP_SLOTS of exec_ops.c: the largest limit a sort keeps in its heap. */
+enum : uint32_t {
+    VEC_ROWS = 5000,
+    VEC_COLS = 4,
+    VEC_TEXT = 1 << 19,
+    VEC_HEAP_SLOTS = (EXEC_KEY_WINDOW + 8 - EXEC_KEY_WINDOW / 2) / (192 + 1),
+    VEC_CELL_LAYOUT = EXEC_COL_CELL,
+    VEC_INT_LAYOUT = EXEC_COL_FIXED8 | (FMT_TAG_INTEGER << EXEC_COL_TAG_SHIFT) << 8
+};
+enum : uint8_t { VEC_TIES, VEC_FEW, VEC_EDGE, VEC_EQUAL, VEC_ASC, VEC_DESC, VEC_NULLS };
+struct vec_case {
+    uint8_t gen;
+    uint8_t n_keys;
+    uint8_t desc; /* bit i: key i descending */
+    bool filtered;
+};
+static const struct vec_case vec_cases[] = {
+    {VEC_TIES, 1, 0, false}, {VEC_TIES, 1, 1, false},  {VEC_FEW, 2, 1, false},   {VEC_FEW, 3, 2, false},
+    {VEC_EDGE, 2, 1, false}, {VEC_NULLS, 2, 2, false}, {VEC_EQUAL, 2, 1, false}, {VEC_ASC, 1, 0, false},
+    {VEC_DESC, 1, 0, false}, {VEC_TIES, 2, 2, true},
+};
+static plan_ref vec_cells[VEC_ROWS * VEC_COLS];
+
+/* The integer of row in column col for gen; the last column is the row number. */
+static int64_t vec_value(uint8_t gen, uint32_t col, uint32_t row, bool *null)
+{
+    static const uint32_t ties[3] = {37, 41, 13}, few[3] = {5, 97, 7};
+    static const int64_t edges[5] = {INT64_MIN, INT64_MAX, -1, 0, 1};
+    *null = false;
+    if (col == VEC_COLS - 1) return row;
+    switch (gen) {
+    case VEC_TIES: return (int64_t)(row * (7919u + 1000u * col) % ties[col]);
+    case VEC_FEW: return (int64_t)(row * (7919u + 1000u * col) % few[col]);
+    case VEC_EDGE: return edges[(row * 7u + col) % 5];
+    case VEC_ASC: return col == 0 ? (int64_t)row : (int64_t)(row * 31u % 41u);
+    case VEC_DESC: return col == 0 ? (int64_t)(VEC_ROWS - row) : (int64_t)(row * 31u % 41u);
+    case VEC_NULLS: *null = col == 0 && row % 3 == 0; return (int64_t)(row * 7919u % 37u);
+    default: return 0;
+    }
+}
+
+static void vec_fill(uint8_t gen)
+{
+    for (uint32_t row = 0; row < VEC_ROWS; row++)
+        for (uint32_t col = 0; col < VEC_COLS; col++) {
+            bool null = false;
+            const int64_t value = vec_value(gen, col, row, &null);
+            const val_ref cell =
+                null ? (val_ref){.tag = FMT_TAG_NULL} : (val_ref){.tag = FMT_TAG_INTEGER, .u.i = value};
+            vec_cells[(size_t)row * VEC_COLS + col] = exec_test_const(&fixture, &cell);
+        }
+}
+
+/* The cells as a Values: integer vectors, or cell columns when cells. Filtered, a Filter keeps every third row. */
+static plan_ref vec_input(bool cells, bool filtered)
+{
+    uint32_t tags[VEC_COLS];
+    for (uint32_t col = 0; col < VEC_COLS; col++)
+        tags[col] = 1u << FMT_TAG_INTEGER | (cells ? 1u << FMT_TAG_STRING : 0);
+    plan_ref root = exec_test_values(&fixture, VEC_ROWS, VEC_COLS, vec_cells, tags);
+    if (!filtered) return root;
+    plan_ref mod = exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_MOD, 0, 0, 2,
+                                  exec_test_col(&fixture, VEC_COLS - 1), exec_test_int(&fixture, 3));
+    struct plan_filter params = {
+        exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_EQ, 0, 0, 2, mod, exec_test_int(&fixture, 0))};
+    return exec_test_node(&fixture, PLAN_OP_FILTER, root, &params, sizeof params, VEC_COLS, tags);
+}
+
+/* A Sort (TopK when top) of input on n_keys columns from first_col, descending where desc has the bit. */
+static plan_ref vec_sort(plan_ref input, uint32_t first_col, uint32_t n_keys, uint8_t desc, uint64_t limit, bool top,
+                         uint32_t n_cols, const uint32_t *tags)
+{
+    plan_ref refs[3] = {0, 0, 0};
+    for (uint32_t i = 0; i < n_keys; i++) {
+        struct plan_sort_key key = {.expr = exec_test_col(&fixture, first_col + i),
+                                    .descending = (uint8_t)((desc >> i) & 1u)};
+        refs[i] = exec_test_object(&fixture, &key, sizeof key);
+    }
+    struct plan_sort sort = {.keys = exec_test_list(&fixture, n_keys, refs),
+                             .limit = top ? exec_test_int(&fixture, (int64_t)limit) : 0};
+    plan_ref node =
+        exec_test_node(&fixture, top ? PLAN_OP_TOP_K : PLAN_OP_SORT, input, &sort, sizeof sort, n_cols, tags);
+    return exec_test_result(&fixture, node, n_cols, tags);
+}
+
+/* The layouts (kind, then flags above 8 bits) of column col in the first n result batches of root; their number. */
+static uint32_t vec_batch_layouts(plan_ref root, uint32_t col, uint32_t *layouts, uint32_t n)
+{
+    struct exec_stmt stmt;
+    uint32_t got = 0;
+    cn_status status = exec_stmt_open(&stmt, &fixture.ctx, root, 64);
+    while (got < n && (status == CN_OK || status == CN_PENDING || status == CN_WAIT)) {
+        status = exec_stmt_turn(&stmt);
+        if (status != CN_PENDING) continue;
+        mem_slab slab;
+        status = exec_result_take(&stmt, &slab);
+        if (status != CN_OK) break;
+        layouts[got++] = (uint32_t)exec_col_kind_of(slab.ptr, col) | (uint32_t)exec_col_flags_of(slab.ptr, col) << 8;
+        exec_batch_unref(fixture.ctx.lobs, slab.ptr);
+        mem_slab_put(fixture.ctx.run.runtime, fixture.ctx.run.account, slab);
+    }
+    exec_stmt_close(&stmt);
+    return got;
+}
+
+/* The cell reference is the full Sort of the cells: a TopK is its first rows (u_exec_topk_heap). */
+static void vec_case_check(const struct vec_case *c, int *failed)
+{
+    static char got[VEC_TEXT], want[VEC_TEXT];
+    static const uint32_t tags[VEC_COLS] = {PLAN_TYPE_ANY_TAGS, PLAN_TYPE_ANY_TAGS, PLAN_TYPE_ANY_TAGS,
+                                            PLAN_TYPE_ANY_TAGS};
+    static const uint64_t limits[] = {1, 10, VEC_HEAP_SLOTS, 300};
+    const uint64_t rows = c->filtered ? (VEC_ROWS + 2) / 3 : VEC_ROWS;
+    uint32_t layouts[1] = {0};
+    uint32_t batches = 0;
+    vec_fill(c->gen);
+    plan_ref vectors = vec_input(false, c->filtered), cells = vec_input(true, c->filtered);
+    CN_CHECK(vec_batch_layouts(vectors, 0, layouts, 1) == 1 && layouts[0] == VEC_INT_LAYOUT);
+    CN_CHECK(vec_batch_layouts(cells, 0, layouts, 1) == 1 && layouts[0] == VEC_CELL_LAYOUT);
+    CN_CHECK(exec_test_rows(&fixture, vec_sort(cells, 0, c->n_keys, c->desc, 0, false, VEC_COLS, tags), 64, want,
+                            sizeof want, &batches) == CN_OK);
+    for (uint32_t i = 0; i < sizeof limits / sizeof limits[0]; i++) {
+        CN_CHECK(exec_test_rows(&fixture, vec_sort(vectors, 0, c->n_keys, c->desc, limits[i], true, VEC_COLS, tags), 64,
+                                got, sizeof got, &batches) == CN_OK);
+        CN_CHECK(strncmp(want, got, strlen(got)) == 0);
+        CN_CHECK(topk_count(got) == (limits[i] < rows ? limits[i] : rows));
+    }
+}
+
+static void vec_body(void *, uint32_t, int *failed)
+{
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    for (uint32_t i = 0; i < sizeof vec_cases / sizeof vec_cases[0]; i++) vec_case_check(&vec_cases[i], failed);
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+/* Nodes 1 to VEC_NODES with an integer property 2 * id, except node VEC_FLOAT_NODE, whose property is the float 100.5:
+ * the Scan gives that property as integer vectors in its first two batches and as cell columns from the third on, and
+ * the float, below the heap's largest integer, enters the heap without integer values. The TopK on it is the first
+ * rows of a full Sort. */
+enum : uint64_t { VEC_GRAPH = 7, VEC_NUM = 61, VEC_EVERY = 63, VEC_NODES = 3000, VEC_FLOAT_NODE = 1500 };
+static uint8_t vec_txn;
+
+static void vec_prop(uint64_t id, uint64_t key, val_ref v)
+{
+    store_dbl.prop[store_dbl.n_props++] = (struct sd_prop){
+        .owner = {.kind = FMT_TAG_NODE, .graph = VEC_GRAPH, .node = id}, .key = key, .v = v, .live = true};
+}
+
+static plan_ref vec_scan(const uint32_t *tags)
+{
+    const uint64_t keys[] = {VEC_NUM, VEC_EVERY};
+    struct plan_scan params = {.element = PLAN_ELEMENT_NODE, .graph = VEC_GRAPH};
+    for (uint32_t i = 0; i < 2; i++) CN_ASSERT(plan_list_append(&fixture.arena, &params.props, keys[i]) == CN_OK);
+    plan_ref root = exec_test_node(&fixture, PLAN_OP_SCAN, 0, &params, sizeof params, 3, tags);
+    struct plan_physical physical = {.min_slabs = (uint16_t)(2 + 1 + 2 * 2)};
+    struct plan_node *pinned = nullptr;
+    CN_ASSERT(plan_node_pin(&fixture.arena, root, &pinned) == CN_OK);
+    pinned->physical = exec_test_object(&fixture, &physical, sizeof physical);
+    plan_node_unpin(&fixture.arena, root);
+    return root;
+}
+
+static void vec_scan_body(void *, uint32_t, int *failed)
+{
+    static char got[VEC_TEXT], want[VEC_TEXT];
+    static const uint32_t tags[3] = {1u << FMT_TAG_NODE, PLAN_TYPE_ANY_TAGS, PLAN_TYPE_ANY_TAGS};
+    static const uint64_t limits[] = {1, 10, VEC_HEAP_SLOTS, 300};
+    uint32_t layouts[3] = {0, 0, 0};
+    uint32_t batches = 0;
+    sd_reset();
+    for (uint64_t id = 1; id <= VEC_NODES; id++) {
+        sd_node_add(VEC_GRAPH, id);
+        vec_prop(id, VEC_EVERY, (val_ref){.tag = FMT_TAG_INTEGER, .u.i = (int64_t)(7 * id)});
+        vec_prop(id, VEC_NUM,
+                 id == VEC_FLOAT_NODE ? (val_ref){.tag = FMT_TAG_FLOAT, .u.f = 100.5}
+                                      : (val_ref){.tag = FMT_TAG_INTEGER, .u.i = (int64_t)(2 * id)});
+    }
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    fixture.ctx.txn = (struct txn *)(void *)&vec_txn;
+    CN_CHECK(vec_batch_layouts(vec_scan(tags), 1, layouts, 3) == 3);
+    CN_CHECK(layouts[0] == VEC_INT_LAYOUT && layouts[1] == VEC_INT_LAYOUT && layouts[2] == VEC_CELL_LAYOUT);
+    CN_CHECK(exec_test_rows(&fixture, vec_sort(vec_scan(tags), 1, 1, 0, 0, false, 3, tags), 64, want, sizeof want,
+                            &batches) == CN_OK);
+    for (uint32_t i = 0; i < sizeof limits / sizeof limits[0]; i++) {
+        CN_CHECK(exec_test_rows(&fixture, vec_sort(vec_scan(tags), 1, 1, 0, limits[i], true, 3, tags), 64, got,
+                                sizeof got, &batches) == CN_OK);
+        CN_CHECK(strncmp(want, got, strlen(got)) == 0);
+        CN_CHECK(topk_count(got) == (limits[i] < VEC_NODES ? limits[i] : VEC_NODES));
+    }
+    CN_CHECK(exec_test_close(&fixture));
+    sd_reset();
+}
+
+CN_TEST(u_exec_topk_vectors_equal)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, vec_body);
+    ok = ok && exec_test_run(&fixture, vec_scan_body);
     exec_test_stop(&fixture);
     CN_CHECK(ok);
 }

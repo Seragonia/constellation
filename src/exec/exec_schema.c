@@ -59,7 +59,9 @@ static cn_status named_error(struct exec_ctx *ctx, cn_status code, uint32_t deta
                              const val_ref *name)
 {
     base_error_set(ctx->run.error, code, detail, message);
-    base_error_set_diag(ctx->run.error, CN_DIAG_OTHER, (cn_slice){name->u.s.ptr, name->u.s.len});
+    // The diagnostic carries a name held inline; one stored as a large value is named by the statement.
+    if (name->tag == FMT_TAG_STRING)
+        base_error_set_diag(ctx->run.error, CN_DIAG_OTHER, (cn_slice){name->u.s.ptr, name->u.s.len});
     return code;
 }
 
@@ -67,8 +69,10 @@ static bool entry_exists(struct exec_ctx *ctx, uint8_t kind, uint64_t id, cn_sta
 {
     struct cat_entry entry;
     *status = store_catalog_get(ctx->txn, kind, id, &entry);
-    if (*status == CN_ERR_ENTITY_NOT_FOUND) *status = CN_OK;
-    else if (*status == CN_OK) return true;
+    if (*status == CN_ERR_ENTITY_NOT_FOUND)
+        *status = CN_OK;
+    else if (*status == CN_OK)
+        return true;
     return false;
 }
 
@@ -76,10 +80,11 @@ static bool entry_exists(struct exec_ctx *ctx, uint8_t kind, uint64_t id, cn_sta
 static cn_status name_taken(struct exec_ctx *ctx, struct exec_schema *st, const val_ref *name, uint8_t only,
                             bool *taken)
 {
-    const cn_slice text = {name->u.s.ptr, name->u.s.len};
-    const struct base_src src = base_src_slice(&text);
+    struct val_reader reader;
+    struct base_src src;
     bool found = false;
     *taken = false;
+    CN_TRY(val_src_open(&src, &reader, name, &ctx->run));
     CN_TRY(store_name_find(ctx->txn, FMT_NAME_SCHEMA, &src, &found, &st->id));
     static const uint8_t kinds[] = {CAT_INDEX, CAT_CONSTRAINT, CAT_FT_INDEX, CAT_VEC_INDEX};
     for (uint32_t i = 0; found && !*taken && i < sizeof kinds; i++) {
@@ -97,11 +102,11 @@ static cn_status drop_step(struct exec_ctx *ctx, struct exec_schema *st, const v
         bool taken = false;
         CN_TRY(name_taken(ctx, st, &args[0], st->cat, &taken));
         if (!taken)
-            return args[1].tag == FMT_TAG_TRUE ? CN_OK
-                                                : named_error(ctx, CN_ERR_ENTITY_NOT_FOUND, 0,
-                                                              st->cat == CAT_INDEX ? "no index of this name"
-                                                                                   : "no constraint of this name",
-                                                              &args[0]);
+            return args[1].tag == FMT_TAG_TRUE
+                       ? CN_OK
+                       : named_error(ctx, CN_ERR_ENTITY_NOT_FOUND, 0,
+                                     st->cat == CAT_INDEX ? "no index of this name" : "no constraint of this name",
+                                     &args[0]);
         st->step = ST_PUT;
     }
     uint8_t key[KEY_CATALOG];
@@ -243,8 +248,8 @@ static cn_status build(struct exec_ctx *ctx, struct exec_schema *st, const val_r
             st->row_len = (uint32_t)key.len + KEY_HEAD;
             CN_TRY(unique_check(ctx, st, name));
         }
-        CN_TRY(store_tree_build_add(&st->build, ctx->wait, (cn_slice){st->row, st->row_len},
-                                    (cn_slice){&null_value, 1}, false));
+        CN_TRY(store_tree_build_add(&st->build, ctx->wait, (cn_slice){st->row, st->row_len}, (cn_slice){&null_value, 1},
+                                    false));
         memcpy(st->prev, st->row, st->row_len);
         st->prev_len = st->row_len;
         st->row_len = 0;
@@ -307,8 +312,8 @@ static cn_status create_step(struct exec_ctx *ctx, struct exec_schema *st, const
             break;
         }
         case ST_NAME:
-            status = store_intern_n(ctx->txn, &st->ws, ctx->wait, FMT_KS_NAMES, FMT_NAME_SCHEMA, 0, 0, &args[0], 1,
-                                    &st->id);
+            status =
+                store_intern_n(ctx->txn, &st->ws, ctx->wait, FMT_KS_NAMES, FMT_NAME_SCHEMA, 0, 0, &args[0], 1, &st->id);
             break;
         case ST_LABEL:
             status = store_intern_n(ctx->txn, &st->ws, ctx->wait, FMT_KS_NAMES,
@@ -321,16 +326,12 @@ static cn_status create_step(struct exec_ctx *ctx, struct exec_schema *st, const
             break;
         case ST_GRAPH: status = graph_touch(ctx, st); break;
         case ST_SETTLE: status = txn_build_settle(ctx->txn, &st->mark, ctx->wait); break;
-        case ST_KEY_INDEX:
-            status = txn_seq_take(ctx->txn, FMT_SEQ_CATALOG, 0, 1, ctx->wait, &st->key_index);
-            break;
+        case ST_KEY_INDEX: status = txn_seq_take(ctx->txn, FMT_SEQ_CATALOG, 0, 1, ctx->wait, &st->key_index); break;
         case ST_SCAN: status = scan(ctx, st); break;
         case ST_SORTED:
             for (bool ready = false; status == CN_OK && !ready;) status = sort_finish_step(&st->sorter, &ready);
             break;
-        case ST_BUILD:
-            status = build(ctx, st, &args[0]);
-            break;
+        case ST_BUILD: status = build(ctx, st, &args[0]); break;
         case ST_END:
             // No rows: no tree to publish; the first write makes the keyspace's entries.
             if (st->prev_len == 0) {

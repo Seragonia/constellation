@@ -213,9 +213,17 @@ static cn_status bnode_call(struct sparql_lower *lower, uint64_t pos, plan_ref a
     if (argc != 1 || node.kind != PLAN_EXPR_CONST)
         return sparql_unsupported(lower, pos,
                                   "the SPARQL function BNODE with a non-constant argument is not supported yet");
+    // The key is the constant's encoding, or a large one's content: its length head tells the two apart.
+    plan_ref key = 0;
+    if (node.flags & PLAN_EXPR_CONST_LOB) {
+        struct sparql_lob_text text = {.ctx = lower->parse->ctx};
+        CN_TRY(sparql_rec_read(lower, node.arg, &text.loc, sizeof text.loc));
+        const struct base_src src = sparql_lob_src(&text, 0, text.loc.lob.len);
+        CN_TRY(sparql_sym_get_src(lower->syms, SPARQL_SYM_BNODE, &src, &key));
+        return sparql_bnode_expr(lower, key, out);
+    }
     uint8_t *bytes = nullptr;
     CN_TRY(plan_arena_pin(lower->arena, node.arg, (void **)&bytes));
-    plan_ref key = 0;
     cn_status status = sparql_sym_get(lower->syms, SPARQL_SYM_BNODE, bytes, (uint32_t)node.aux, &key);
     plan_arena_unpin(lower->arena, node.arg);
     CN_TRY(status);
@@ -273,14 +281,16 @@ static cn_status iri_call(struct sparql_lower *lower, uint64_t base, struct spar
     if (args.flags & ITEM_DISTINCT)
         return sparql_unsupported(lower, args.offset, "DISTINCT in a custom aggregate is not supported");
     CN_TRY(sparql_rec_read(lower, iri.a, &term, sizeof term));
-    if (term.len > SPARQL_NAME_MAX) return sparql_unsupported(lower, iri.offset, "function IRIs above 1,000 bytes");
-    char name[SPARQL_NAME_MAX];
-    uint8_t *bytes = nullptr;
-    CN_TRY(plan_arena_pin(lower->arena, term.bytes, (void **)&bytes));
-    memcpy(name, bytes, term.len);
-    plan_arena_unpin(lower->arena, term.bytes);
     out->what = ITEM_EXPR;
-    return sparql_call(lower, iri.offset, name, term.len, args.a, &out->a);
+    if (!term.is_lob) return sparql_call_ref(lower, iri.offset, term.bytes, (uint32_t)term.len, args.a, &out->a);
+    // No function has a name above one arena object, as bind_func_lookup finds none for a large name.
+    struct sparql_term_text text;
+    struct base_src src;
+    uint8_t head[100];
+    uint32_t n = 0;
+    CN_TRY(sparql_term_src(lower, &term, &text, &src));
+    CN_TRY(src.read_at(&src, 0, head, sizeof head, &n));
+    return sparql_call(lower, iri.offset, (const char *)head, n, args.a, &out->a);
 }
 
 /* EXISTS GroupGraphPattern: a pending subquery over the pattern, kept as a record of its item. */

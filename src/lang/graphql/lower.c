@@ -2261,8 +2261,16 @@ static cn_status finish_frame(struct gql_lower *lower, struct gql_frame *frame)
         CN_TRY(gql_rec_put(arena, frame->tree_field, &field, sizeof field));
     }
     if (frame->below == 0) {
+        // The response is the one column of the result, named response.
         struct plan_construct_tree tree = {.fields = frame->tree_fields};
-        return node_new(arena, PLAN_OP_CONSTRUCT_TREE, plan, &tree, sizeof tree, &lower->root);
+        struct plan_result result = {0};
+        struct gql_source text = {.len = 8, .text = "response"};
+        plan_ref response = 0, name = 0;
+        CN_TRY(node_new(arena, PLAN_OP_CONSTRUCT_TREE, plan, &tree, sizeof tree, &response));
+        CN_TRY(gql_name_from(&lower->names, &text, 0, &name));
+        CN_TRY(plan_list_append(arena, &result.columns, 0));
+        CN_TRY(plan_list_append(arena, &result.names, name));
+        return node_new(arena, PLAN_OP_RESULT, response, &result, sizeof result, &lower->root);
     }
     struct gql_frame parent;
     CN_TRY(gql_rec_get(arena, frame->below, &parent, sizeof parent));

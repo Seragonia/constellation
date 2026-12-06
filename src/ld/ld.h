@@ -12,7 +12,7 @@ struct sch_wait_desc;
 
 enum : uint32_t {
     LD_SOURCES_MAX = 65535,
-    LD_JOB_BYTES = 16384,
+    LD_JOB_BYTES = 17408,
 };
 enum : uint64_t { LD_ROWS_PER_SOURCE_MAX = 1ull << 48 };
 
@@ -75,7 +75,8 @@ struct ld_spec {
     uint8_t duplicates;
     uint8_t missing;
     uint8_t on_error;
-    uint8_t pad[5];
+    bool rowwise; /* bulk: false: the rows are written as ordinary versions (the append path) on any graph */
+    uint8_t pad[4];
 };
 
 /* The issuing statement's execution context: its run_ctx (account, temp, pool), its transaction and its lob cache.

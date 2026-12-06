@@ -150,6 +150,7 @@ cn_status ld_job_open(struct ld_job *job, const struct ld_env *env, const struct
     st->exec = env->exec;
     st->rej_sink = ld_reject_sink(st);
     CN_TRY(ld_vec_open(st, &st->keylabels, sizeof(struct ld_keylabel)));
+    CN_TRY(ld_vec_open(st, &st->keytags, sizeof(uint8_t)));
     CN_TRY(ld_vec_open(st, &st->labels, sizeof(struct ld_count)));
     CN_TRY(ld_vec_open(st, &st->props, sizeof(struct ld_prop)));
     CN_TRY(ld_vec_open(st, &st->cols, sizeof(struct ld_col)));
@@ -185,7 +186,7 @@ static cn_status open_phase(struct ld_state *st)
             const uint64_t zero[3] = {0, 0, 0};
             int64_t nodes = 0;
             CN_TRY(store_stat_read(txn, old, STAT_NODES, zero, &nodes));
-            if (nodes != 0) {
+            if (nodes != 0 || st->spec.rowwise) {
                 st->append = true;
                 st->instance = old;
                 st->result.path = LD_PATH_APPEND;
@@ -329,6 +330,7 @@ void ld_job_close(struct ld_job *job)
     if (st->batch.ptr != nullptr)
         mem_slab_put(run->runtime, run->account, st->batch);
     ld_vec_close(&st->keylabels);
+    ld_vec_close(&st->keytags);
     ld_vec_close(&st->labels);
     ld_vec_close(&st->props);
     ld_vec_close(&st->cols);

@@ -8,7 +8,6 @@
 #include "val.h"
 
 enum : uint32_t {
-    SPARQL_TEXT_MAX = 4000, /* IRIs, strings and names in one arena object */
     SPARQL_COLS_NONE = UINT32_MAX,
 };
 
@@ -50,12 +49,14 @@ struct sparql_item {
 };
 
 /* A term: a variable or blank node (sym), or a constant expression (an IRI with its bytes, a literal). extra lists
- * the triples a blank node property list or collection brings. */
+ * the triples a blank node property list or collection brings. The text of an IRI or string is an arena object up to
+ * LANG_TEXT_INLINE_MAX bytes, else (is_lob) a temp large value whose lob_loc the object holds. */
 enum : uint8_t { TERM_VAR = 1, TERM_LABEL, TERM_CONST, TERM_IRI };
 struct sparql_term {
     uint8_t kind;
-    uint8_t pad[3];
-    uint32_t len; /* IRI and string bytes */
+    uint8_t is_lob;
+    uint8_t pad[6];
+    uint64_t len; /* IRI and string bytes */
     plan_ref sym;
     plan_ref expr;
     plan_ref bytes; /* IRI and string content */
@@ -188,7 +189,11 @@ cn_status sparql_unsupported(struct sparql_lower *lower, uint64_t pos, const cha
 /* Terms and constants (term.c). */
 [[nodiscard]] cn_status sparql_const(struct sparql_lower *lower, const val_ref *value, plan_ref *out);
 [[nodiscard]] cn_status sparql_iri_term(struct sparql_lower *lower, const uint8_t *iri, uint32_t len, plan_ref *out);
+[[nodiscard]] cn_status sparql_call_ref(struct sparql_lower *lower, uint64_t pos, plan_ref name, uint32_t len,
+                                        plan_ref args, plan_ref *out);
 [[nodiscard]] cn_status sparql_name(struct sparql_lower *lower, const uint8_t *bytes, uint32_t len, plan_ref *out);
+/* The same for the bytes a source reads, of any length. */
+[[nodiscard]] cn_status sparql_name_src(struct sparql_lower *lower, const struct base_src *src, plan_ref *out);
 [[nodiscard]] cn_status sparql_call(struct sparql_lower *lower, uint64_t pos, const char *name, uint32_t len,
                                     plan_ref args, plan_ref *out);
 [[nodiscard]] cn_status sparql_hidden_term(struct sparql_lower *lower, plan_ref *out);
@@ -204,6 +209,61 @@ cn_status sparql_unsupported(struct sparql_lower *lower, uint64_t pos, const cha
 [[nodiscard]] cn_status sparql_term_exit(struct sparql_lower *lower, uint16_t kind, uint64_t base,
                                          struct sparql_item *out);
 extern const char sparql_rdf_type[], sparql_rdf_first[], sparql_rdf_rest[], sparql_rdf_nil[];
+
+/* The text of terms, of any length (text.c). Each source points at its descriptor, which must outlive it. */
+struct sparql_lob_text {
+    struct run_ctx *ctx;
+    lob_loc loc;
+    uint64_t skip;
+};
+/* len bytes of a temp large value from skip. */
+struct base_src sparql_lob_src(struct sparql_lob_text *text, uint64_t skip, uint64_t len);
+struct sparql_term_text {
+    struct sparql_lower *lower;
+    plan_ref bytes;
+    struct sparql_lob_text lob;
+};
+/* The text of an IRI or string term. */
+[[nodiscard]] cn_status sparql_term_src(struct sparql_lower *lower, const struct sparql_term *term,
+                                        struct sparql_term_text *text, struct base_src *out);
+struct sparql_token_text {
+    struct lang_scanner *scanner;
+    struct lang_token token;
+};
+/* The content of an IRI or string token, escapes resolved. */
+[[nodiscard]] cn_status sparql_token_src(struct sparql_lower *lower, const struct sparql_item *token,
+                                         struct sparql_token_text *text, struct base_src *out);
+struct sparql_range {
+    const struct base_src *src;
+    uint64_t from, len;
+};
+struct sparql_cat {
+    struct sparql_range parts[2];
+    uint32_t n;
+};
+/* The parts one after the other. */
+struct base_src sparql_cat_src(struct sparql_cat *cat);
+struct sparql_local {
+    struct lang_scanner *scanner;
+    uint64_t pos, len; /* the local part in the text */
+    uint64_t raw, out; /* where reading in order stopped */
+    bool escaped;
+    uint8_t pad[7];
+};
+/* A prefixed name's local part, its '\' escapes removed. */
+[[nodiscard]] cn_status sparql_local_src(struct sparql_local *local, struct base_src *out);
+/* The bytes of inner, ASCII letters lower-cased. */
+struct base_src sparql_case_src(const struct base_src *inner);
+/* A CONST expression of the temp large value whose lob_loc held holds; len is the value's length. */
+[[nodiscard]] cn_status sparql_lob_const(struct sparql_lower *lower, plan_ref held, uint64_t len, plan_ref *out);
+/* A TERM_IRI or TERM_CONST (a string) term of the bytes src reads, with its constant. */
+[[nodiscard]] cn_status sparql_text_term(struct sparql_lower *lower, uint8_t kind, uint64_t pos,
+                                         const struct base_src *src, plan_ref *out);
+[[nodiscard]] cn_status sparql_text_equal(struct sparql_lower *lower, const struct sparql_term *lhs,
+                                          const struct sparql_term *rhs, bool *equal);
+/* The IRI term of ref resolved against base (RFC 3986 5.2.2). */
+[[nodiscard]] cn_status sparql_iri_resolve(struct sparql_lower *lower, uint64_t pos, const struct base_src *base,
+                                           const struct base_src *ref, plan_ref *out);
 
 /* Expressions (expr.c). */
 [[nodiscard]] cn_status sparql_expr_exit(struct sparql_lower *lower, uint16_t kind, uint64_t base,

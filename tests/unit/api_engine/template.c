@@ -441,3 +441,78 @@ CN_TEST(u_api_template_misuse)
     CN_CHECK(cn_template_add(database, "x", 1, CN_LANG_OPENCYPHER, "RETURN 1", 8, nullptr) == CN_ERR_HANDLE_CLOSED);
     CN_CHECK(DeleteFileA(path));
 }
+
+/* fmt with every %s replaced by a name of LONG_NAME bytes of fill; freed by the caller. */
+static char *with_long_name(const char *fmt, char fill)
+{
+    enum : size_t { LONG_NAME = 100000 };
+    size_t holes = 0;
+    for (const char *at = strstr(fmt, "%s"); at != nullptr; at = strstr(at + 2, "%s")) holes++;
+    char *name = malloc(LONG_NAME + 1), *out = malloc(strlen(fmt) + holes * LONG_NAME + 1);
+    if (name != nullptr && out != nullptr) {
+        memset(name, fill, LONG_NAME);
+        name[LONG_NAME] = '\0';
+        char *w = out;
+        for (const char *r = fmt; *r != '\0';) {
+            if (r[0] == '%' && r[1] == 's') {
+                memcpy(w, name, LONG_NAME);
+                w += LONG_NAME;
+                r += 2;
+            } else {
+                *w++ = *r++;
+            }
+        }
+        *w = '\0';
+    }
+    free(name);
+    return out;
+}
+
+/* A GraphQL template over nodes written before and after a reopen, its schema a large value with a field and a property
+ * key of 100,000 bytes: one row and one column named response, the JSON text. */
+CN_TEST(u_api_template_graphql_response)
+{
+    static const char want[] = "{\"data\":{\"p\":[{\"name\":\"Ann\"},{\"name\":\"Bo\"}]}}";
+    char path[MAX_PATH], got[256], name[16];
+    cn_db database;
+    cn_conn conn;
+    cn_stmt stmt;
+    cn_result result;
+    uint32_t columns = 0, n = 0;
+    uint64_t rows = 0;
+    char *sdl = with_long_name("type P @node(label: \"P\") { id: ID! @id name: String f%s: String @property(name: "
+                               "\"%s\") }",
+                               'k');
+    char *first = with_long_name("CREATE (:P {name: 'Ann', `%s`: 'x'}), (:P {name: 'Cy', `%s`: 'y'})", 'k');
+    char *second = with_long_name("CREATE (:P {name: 'Bo', `%s`: 'x'})", 'k');
+    char *people = with_long_name("{ p(where: {f%s: {eq: \"x\"}}, orderBy: {name: ASC}) { name } }", 'k');
+    CN_CHECK(sdl != nullptr && first != nullptr && second != nullptr && people != nullptr);
+    scratch_path(path, sizeof path, "template_graphql");
+    CN_CHECK(db_open_at(path, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(cn_prepare(conn, CN_LANG_GRAPHQL, sdl, strlen(sdl), 0, &stmt, nullptr) == CN_OK);
+    CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK && cn_result_close(result) == CN_OK);
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK);
+    CN_CHECK(exec_text(conn, first) == CN_OK);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && cn_close(database) == CN_OK);
+    CN_CHECK(db_open_at(path, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(exec_text(conn, second) == CN_OK);
+    CN_CHECK(add_template(database, "people", CN_LANG_GRAPHQL, people, nullptr) == CN_OK);
+    CN_CHECK(prepare_template(conn, "people", &stmt) == CN_OK);
+    CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK);
+    CN_CHECK(cn_result_column_count(result, &columns) == CN_OK && columns == 1);
+    CN_CHECK(cn_result_column_name(result, 0, 0, name, sizeof name, &n) == CN_OK && n == 8 &&
+             memcmp(name, "response", 8) == 0);
+    CN_CHECK(cn_result_close(result) == CN_OK);
+    CN_CHECK(run_first(stmt, got, sizeof got, &rows) == CN_OK && rows == 1 && strcmp(got, want) == 0);
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path));
+    free(sdl);
+    free(first);
+    free(second);
+    free(people);
+}
+

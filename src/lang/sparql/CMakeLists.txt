@@ -1,4 +1,4 @@
-add_library(lang_sparql STATIC scan.c parse.c check.c symbols.c term.c expr.c pattern.c query.c frontend.c grammar.c)
+add_library(lang_sparql STATIC scan.c parse.c check.c symbols.c term.c text.c expr.c pattern.c query.c frontend.c grammar.c)
 target_include_directories(lang_sparql PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src/exec
                                               ${CMAKE_SOURCE_DIR}/src/store ${CMAKE_SOURCE_DIR}/src/txn)
 target_link_libraries(lang_sparql PUBLIC lang val exec)

@@ -95,6 +95,7 @@ enum : uint64_t { TEST_GRAPH = 7 };
 
 /* The last lowering, whose introspection tables a test reads. */
 static struct gql_lower lower;
+static plan_ref tree_root; /* the ConstructTree under the Result root */
 
 /* The variables' values as literals, by parameter index; null past the last. */
 static const char *const *values;
@@ -139,11 +140,15 @@ static cn_status lower_text(struct plan_test *test, const struct gql_model *mode
     }
     if (status == CN_OK && lower.deferred) status = CN_PENDING;
     if (status == CN_OK) {
+        // The root is a Result whose one column is the ConstructTree below it; the shapes start at the tree.
         struct explain_text explain = {shape, 0, cap};
         struct plan_node node;
         shape[0] = 0;
-        status = plan_explain(&test->arena, lower.root, 0, explain_row, &explain);
-        if (status == CN_OK) status = gql_rec_get(&test->arena, lower.root, &node, sizeof node);
+        status = gql_rec_get(&test->arena, lower.root, &node, sizeof node);
+        if (status == CN_OK && (node.op != PLAN_OP_RESULT || node.child_count != 1)) status = CN_ERR_INTERNAL;
+        if (status == CN_OK) status = plan_list_get(&test->arena, node.children, 0, &tree_root);
+        if (status == CN_OK) status = plan_explain(&test->arena, tree_root, 0, explain_row, &explain);
+        if (status == CN_OK) status = gql_rec_get(&test->arena, tree_root, &node, sizeof node);
         struct plan_construct_tree params;
         if (status == CN_OK) status = gql_rec_get(&test->arena, node.params, &params, sizeof params);
         if (status == CN_OK && !tree_text(&test->arena, params.fields, tree, cap)) status = CN_ERR_INTERNAL;
@@ -808,7 +813,7 @@ static void intro_body(void *arg, uint32_t, int *failed)
     static char kind_text[64];
     CN_CHECK(lower_text(test, &model, intro_cases[2].text, shape, tree, sizeof shape) == CN_OK);
     for (size_t i = 0; i < sizeof kinds / sizeof kinds[0]; i++) {
-        if (!guard_kinds(&test->arena, lower.root, i, kind_text, sizeof kind_text) ||
+        if (!guard_kinds(&test->arena, tree_root, i, kind_text, sizeof kind_text) ||
             strcmp(kind_text, kinds[i]) != 0) {
             printf("  list %zu applies to %s\n", i, kind_text);
             *failed = 1;

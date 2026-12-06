@@ -176,9 +176,12 @@ cn_status os_process_cap_get(uint64_t *bytes);
 /* The machine's installed memory and physical cores, for the defaults of memory_limit and threads. */
 cn_status os_machine(uint64_t *physical_bytes, uint32_t *physical_cores);
 uint32_t os_thread_count(void); /* threads of this process; 0 when the OS cannot list them */
-/* Marks the process as running this copy of the engine, held until the process ends; CN_ERR_RUNTIME_MISMATCH when
+/* Marks the process as running this copy of the engine, held until os_runtime_release; CN_ERR_RUNTIME_MISMATCH when
  * another copy holds the mark. This copy may claim again. */
 cn_status os_runtime_claim(void);
+/* Gives the mark back once this copy's runtime has ended, so a copy loaded later (a library unloaded and loaded again)
+ * can claim it. */
+void os_runtime_release(void);
 
 /* Standard streams and the terminal: used by the CLI only. */
 cn_status os_std_write(uint8_t stream /* 1 out, 2 err */, const void *buf, uint32_t len);

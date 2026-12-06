@@ -728,7 +728,7 @@ struct oc_props {
     struct opt_state *state;
     uint64_t element; /* the Scan's element column */
     uint64_t width;   /* the Scan's columns before the property columns */
-    plan_ref keys; /* list of property key ids */
+    plan_ref keys;    /* list of property key ids */
     uint32_t n;
     bool collect; /* the first walk notes the keys; the second turns their reads into columns */
     uint8_t pad[3];
@@ -749,8 +749,8 @@ static cn_status oc_prop_key(const struct oc_props *props, const struct plan_exp
     *key = prop->arg;
     if (*key == PLAN_ID_ANY && prop->aux != 0)
         CN_TRY(opt_name_resolves(arena, props->state->txn, prop->aux, element, key));
-    else
-        *element = *key != PLAN_ID_ANY;
+    // A name stored as a large value resolves with no id: its read stays at run time too.
+    *element = *key != PLAN_ID_ANY;
     return CN_OK;
 }
 
@@ -814,8 +814,8 @@ static cn_status oc_prop_reader(struct opt_state *state, const struct plan_node 
 }
 
 /* The node's columns with n property columns inserted at width. */
-static cn_status oc_prop_columns(struct opt_state *state, plan_ref columns, uint64_t width, plan_ref added,
-                                 uint32_t n, plan_ref *out)
+static cn_status oc_prop_columns(struct opt_state *state, plan_ref columns, uint64_t width, plan_ref added, uint32_t n,
+                                 plan_ref *out)
 {
     uint64_t count = 0;
     *out = 0;
@@ -876,8 +876,10 @@ static cn_status oc_prop_bounds(struct opt_state *state, plan_ref predicate, con
             (value->kind != PLAN_EXPR_CONST && value->kind != PLAN_EXPR_PARAM))
             continue;
         // x > v read from the right is v < x.
-        static const uint8_t flipped[] = {[PLAN_CMP_EQ] = PLAN_CMP_EQ, [PLAN_CMP_LT] = PLAN_CMP_GT,
-                                          [PLAN_CMP_LE] = PLAN_CMP_GE, [PLAN_CMP_GT] = PLAN_CMP_LT,
+        static const uint8_t flipped[] = {[PLAN_CMP_EQ] = PLAN_CMP_EQ,
+                                          [PLAN_CMP_LT] = PLAN_CMP_GT,
+                                          [PLAN_CMP_LE] = PLAN_CMP_GE,
+                                          [PLAN_CMP_GT] = PLAN_CMP_LT,
                                           [PLAN_CMP_GE] = PLAN_CMP_LE};
         if (cmp.op > PLAN_CMP_GE) continue;
         const struct plan_scan_bound bound = {
@@ -943,10 +945,9 @@ cn_status opt_scan_props(struct opt_state *state, uint64_t index)
                 struct plan_column element;
                 CN_TRY(plan_list_get(state->arena, node.columns, params.out_col, &first));
                 CN_TRY(opt_read(state->arena, first, &element, sizeof element));
-                const struct plan_column column = {
-                    .type = {.tags = PLAN_TYPE_ANY_TAGS, .flags = PLAN_TYPE_NULLABLE},
-                    .group = element.group,
-                    .kind = PLAN_COL_VALUE};
+                const struct plan_column column = {.type = {.tags = PLAN_TYPE_ANY_TAGS, .flags = PLAN_TYPE_NULLABLE},
+                                                   .group = element.group,
+                                                   .kind = PLAN_COL_VALUE};
                 CN_TRY(opt_new(state->arena, &column, sizeof column, &added));
                 CN_TRY(oc_prop_columns(state, node.columns, width, added, props.n, &columns));
             }

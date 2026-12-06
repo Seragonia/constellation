@@ -2,6 +2,8 @@
 #include "api_internal.h"
 #include "store.h"
 
+#include <stddef.h>
+
 /* One runtime per process. g_open_lock serializes opens and the runtime's end; g_live is the runtime calls may use;
  * g_calls counts calls inside it, so its end waits for them. */
 static struct api_runtime g_runtime;
@@ -74,6 +76,7 @@ static void api_runtime_end(struct api_runtime *runtime)
     os_mutex_deinit(&runtime->lock);
     memset(runtime, 0, sizeof *runtime);
     g_cli_mode = false;
+    os_runtime_release();
 }
 
 void api_leave(void)
@@ -231,6 +234,7 @@ static cn_status api_runtime_start(const cn_open_options *options, struct base_e
     status =
         mem_runtime_init(options->memory_limit, options->threads, options->limit_scope, &terms, &runtime->mem, error);
     if (status != CN_OK) {
+        os_runtime_release();
         return status;
     }
     if (g_cli_mode) {
@@ -238,6 +242,7 @@ static cn_status api_runtime_start(const cn_open_options *options, struct base_e
         if (status != CN_OK) {
             mem_runtime_deinit(runtime->mem);
             memset(runtime, 0, sizeof *runtime);
+            os_runtime_release();
             return base_error_set(error, status == CN_ERR_NO_GRANT ? CN_ERR_MEMORY_LIMIT : status, 0,
                                   "the CLI's memory account could not open");
         }
@@ -258,6 +263,7 @@ static cn_status api_runtime_start(const cn_open_options *options, struct base_e
         os_mutex_deinit(&runtime->lock);
         mem_runtime_deinit(runtime->mem);
         memset(runtime, 0, sizeof *runtime);
+        os_runtime_release();
         return base_error_set(error, status == CN_ERR_NO_GRANT ? CN_ERR_MEMORY_LIMIT : status, 0,
                               "the engine runtime could not start");
     }
@@ -412,6 +418,21 @@ cn_status cn_db_health(cn_db handle, struct cn_db_health *out)
     cn_status status = api_out_copy(out, &health, sizeof health);
     api_db_end(runtime, handle);
     return status;
+}
+
+static_assert(sizeof(cn_event) == sizeof(struct base_event) && offsetof(cn_event, counters) == offsetof(struct base_event, counters));
+
+cn_status cn_events_read(cn_db handle, cn_event *out, uint32_t cap, uint32_t *n, uint64_t *lost)
+{
+    struct api_runtime *runtime = nullptr;
+    struct api_db *database = nullptr;
+    if (n == nullptr || lost == nullptr || (out == nullptr && cap != 0)) return CN_ERR_ARGUMENT;
+    *n = 0;
+    *lost = 0;
+    CN_TRY(api_db_begin(handle, &runtime, &database));
+    base_events_read(database->engine->events, (struct base_event *)(void *)out, cap, n, lost);
+    api_db_end(runtime, handle);
+    return CN_OK;
 }
 
 cn_status api_db_delta(cn_db handle, uint64_t *bytes, uint64_t *cap, uint64_t *tasks)

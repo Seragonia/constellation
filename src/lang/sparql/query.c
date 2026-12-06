@@ -464,11 +464,9 @@ static cn_status result(struct sparql_lower *lower, struct sparql_item *pattern,
         } else {
             struct sparql_sym sym;
             CN_TRY(sparql_rec_read(lower, sym_ref, &sym, sizeof sym));
-            uint8_t *bytes = nullptr;
-            CN_TRY(plan_arena_pin(lower->arena, sym_ref, (void **)&bytes));
-            cn_status status = sparql_name(lower, bytes + sizeof sym, sym.len, &name);
-            plan_arena_unpin(lower->arena, sym_ref);
-            CN_TRY(status);
+            struct sparql_sym_text text = {lower->syms, sym_ref};
+            struct base_src src = sparql_sym_src(&text, sym.len);
+            CN_TRY(sparql_name_src(lower, &src, &name));
         }
         CN_TRY(plan_list_append(lower->arena, &record.columns, i));
         CN_TRY(plan_list_append(lower->arena, &record.names, name));
@@ -651,17 +649,7 @@ static cn_status graph_transfer(struct sparql_lower *lower, uint16_t kind, uint6
         struct sparql_term src_term, dst_term;
         CN_TRY(sparql_rec_read(lower, src, &src_term, sizeof src_term));
         CN_TRY(sparql_rec_read(lower, dst, &dst_term, sizeof dst_term));
-        if (src_term.len == dst_term.len) {
-            uint8_t *src_bytes = nullptr, *dst_bytes = nullptr;
-            CN_TRY(plan_arena_pin(lower->arena, src_term.bytes, (void **)&src_bytes));
-            cn_status status = plan_arena_pin(lower->arena, dst_term.bytes, (void **)&dst_bytes);
-            if (status == CN_OK) {
-                same = memcmp(src_bytes, dst_bytes, src_term.len) == 0;
-                plan_arena_unpin(lower->arena, dst_term.bytes);
-            }
-            plan_arena_unpin(lower->arena, src_term.bytes);
-            CN_TRY(status);
-        }
+        CN_TRY(sparql_text_equal(lower, &src_term, &dst_term, &same));
     }
     if (same) {
         struct sparql_item unit;

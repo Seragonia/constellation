@@ -33,7 +33,7 @@ static DWORD api_test_child(void)
     return code;
 }
 
-/* The mark is held until the process ends, so the second copy runs in a child whose mark dies with it. */
+/* The other copy's mark is held until its process ends, so the second copy runs in a child whose mark dies with it. */
 CN_TEST(u_api_two_copies)
 {
     char mode[4] = "";
@@ -54,4 +54,19 @@ CN_TEST(u_api_two_copies)
     CN_CHECK(cn_open(nullptr, 0, &options, &database, nullptr) == CN_ERR_RUNTIME_MISMATCH);
     CN_CHECK(api_test_runtime() == nullptr);
     CloseHandle(mark);
+}
+
+/* The end of the runtime gives the mark back: a copy loaded after this one's last close opens like a first copy. */
+CN_TEST(u_api_mark_released)
+{
+    cn_open_options options = api_test_options();
+    cn_db database = {0};
+    CN_CHECK(cn_open(nullptr, 0, &options, &database, nullptr) == CN_OK);
+    HANDLE held = api_test_foreign_mark();
+    CN_CHECK(held != nullptr && GetLastError() == ERROR_ALREADY_EXISTS);
+    CloseHandle(held);
+    CN_CHECK(cn_close(database) == CN_OK && api_test_runtime() == nullptr);
+    HANDLE gone = api_test_foreign_mark();
+    CN_CHECK(gone != nullptr && GetLastError() != ERROR_ALREADY_EXISTS);
+    CloseHandle(gone);
 }

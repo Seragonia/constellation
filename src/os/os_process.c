@@ -84,9 +84,17 @@ cn_status os_runtime_claim(void)
         CloseHandle(mark);
         return CN_ERR_RUNTIME_MISMATCH;
     }
-    // The handle stays open until the process ends, which removes the mark.
+    // The handle stays open until os_runtime_release or the end of the process, either of which removes the mark.
+    os_state.mark = mark;
     atomic_store_explicit(&os_state.claimed, true, memory_order_release);
     return CN_OK;
+}
+
+void os_runtime_release(void)
+{
+    if (!atomic_exchange_explicit(&os_state.claimed, false, memory_order_acq_rel)) return;
+    CloseHandle(os_state.mark);
+    os_state.mark = nullptr;
 }
 
 uint32_t os_thread_count(void)

@@ -6,10 +6,12 @@
  * u_sparql_big_integer_token: an integer beyond int64, and one of 10,000 digits, compile to an xsd:integer literal.
  * u_sparql_escape_prepass: \u escapes in names and IRIs, and error offsets in the original bytes.
  * u_sparql_lang_case: "a"@en and "a"@EN compile to one plan.
- * u_sparql_iri_base: IRI() and URI() take the BASE IRI as a second argument when the query declares one.
+ * u_sparql_iri_base: IRI() and URI() take the BASE IRI as a second argument when the query declares one; a BASE
+ * resolves against the one before it as RFC 3986 5.4's examples show.
  * u_sparql_bound_graph: the Scan, PathSearch and UpdateQuads of a statement carry its bound graph.
  * u_sparql_bnode_template: a template's blank node labels and BNODE strings read one column each, placed below their
- * operator; a BNODE of a value that is not constant and a blank node in a DELETE template are refused. */
+ * operator; a BNODE of a value that is not constant and a blank node in a DELETE template are refused.
+ * u_sparql_long_names: variables, prefixes and blank node labels above 1,000 bytes compile as short ones do. */
 #include "sparql_test.h"
 
 struct lower_case_row {
@@ -459,6 +461,64 @@ static void iri_base_body(void *arg, uint32_t, int *failed)
         if (!ok) printf("  %s: status %u %s\n", cases[i].text, status, test->base.error.message);
         CN_CHECK(ok);
     }
+    // RFC 3986 5.4: a second BASE resolves against the first, and IRI() reads the result.
+    static const char *const resolved[][2] = {
+        {"g:h", "g:h"},
+        {"g", "http://a/b/c/g"},
+        {"./g", "http://a/b/c/g"},
+        {"g/", "http://a/b/c/g/"},
+        {"/g", "http://a/g"},
+        {"//g", "http://g"},
+        {"?y", "http://a/b/c/d;p?y"},
+        {"g?y", "http://a/b/c/g?y"},
+        {"#s", "http://a/b/c/d;p?q#s"},
+        {"g#s", "http://a/b/c/g#s"},
+        {"g?y#s", "http://a/b/c/g?y#s"},
+        {";x", "http://a/b/c/;x"},
+        {"g;x", "http://a/b/c/g;x"},
+        {"g;x?y#s", "http://a/b/c/g;x?y#s"},
+        {"", "http://a/b/c/d;p?q"},
+        {".", "http://a/b/c/"},
+        {"./", "http://a/b/c/"},
+        {"..", "http://a/b/"},
+        {"../", "http://a/b/"},
+        {"../g", "http://a/b/g"},
+        {"../..", "http://a/"},
+        {"../../", "http://a/"},
+        {"../../g", "http://a/g"},
+        {"../../../g", "http://a/g"},
+        {"../../../../g", "http://a/g"},
+        {"/./g", "http://a/g"},
+        {"/../g", "http://a/g"},
+        {"g.", "http://a/b/c/g."},
+        {".g", "http://a/b/c/.g"},
+        {"g..", "http://a/b/c/g.."},
+        {"..g", "http://a/b/c/..g"},
+        {"./../g", "http://a/b/g"},
+        {"./g/.", "http://a/b/c/g/"},
+        {"g/./h", "http://a/b/c/g/h"},
+        {"g/../h", "http://a/b/c/h"},
+        {"g;x=1/./y", "http://a/b/c/g;x=1/y"},
+        {"g;x=1/../y", "http://a/b/c/y"},
+        {"g?y/./x", "http://a/b/c/g?y/./x"},
+        {"g?y/../x", "http://a/b/c/g?y/../x"},
+        {"g#s/./x", "http://a/b/c/g#s/./x"},
+        {"g#s/../x", "http://a/b/c/g#s/../x"},
+        {"http:g", "http:g"},
+    };
+    for (size_t i = 0; i < sizeof resolved / sizeof resolved[0]; i++) {
+        char text[160];
+        int n = snprintf(text, sizeof text, "BASE <http://a/b/c/d;p?q> BASE <%s> SELECT (IRI(\"x\") AS ?v) WHERE {}",
+                         resolved[i][0]);
+        plan_ref root = 0;
+        uint32_t stubs = 0;
+        struct plan_expr call;
+        cn_status status = sparql_test_compile_stubbed(test, funcs, text, (size_t)n, &root, &stubs);
+        bool ok = status == CN_OK && call_under(test, root, &call, 16) && call.child_count == 2 &&
+                  second_arg_iri(test, &call, resolved[i][1]);
+        if (!ok) printf("  %s: status %u %s\n", text, status, test->base.error.message);
+        CN_CHECK(ok);
+    }
     exec_funcs_close(funcs);
 }
 
@@ -561,6 +621,131 @@ CN_TEST(u_sparql_bound_graph)
 CN_TEST(u_sparql_bnode_template)
 {
     run(bnode_body, failed);
+}
+
+struct name_bytes {
+    const char *ptr;
+    size_t len;
+};
+
+/* The pattern with each '#' replaced by a's bytes and each '@' by b's, in a malloc'd text of *len bytes. */
+static char *expand(const char *pattern, struct name_bytes a, struct name_bytes b, size_t *len)
+{
+    size_t slots = 0;
+    for (const char *p = pattern; *p != 0; p++) slots += *p == '#' || *p == '@';
+    const size_t most = a.len > b.len ? a.len : b.len;
+    char *text = malloc(strlen(pattern) + slots * most + 1);
+    if (text == nullptr) return nullptr;
+    size_t n = 0;
+    for (const char *p = pattern; *p != 0; p++) {
+        const struct name_bytes *name = *p == '#' ? &a : *p == '@' ? &b : nullptr;
+        if (name == nullptr) {
+            text[n++] = *p;
+            continue;
+        }
+        memcpy(text + n, name->ptr, name->len);
+        n += name->len;
+    }
+    text[n] = 0;
+    *len = n;
+    return text;
+}
+
+/* The Result's column count and the length of its longest name; false when the plan has no Result. */
+static bool result_names(struct plan_test *test, plan_ref root, uint64_t *count, uint64_t *longest)
+{
+    struct plan_node node;
+    struct plan_result result;
+    if (find_node(test, root, PLAN_OP_RESULT, &node) == 0 || !read_params(test, &node, &result, sizeof result))
+        return false;
+    *longest = 0;
+    if (plan_list_count(&test->arena, result.names, count) != CN_OK) return false;
+    for (uint64_t i = 0; i < *count; i++) {
+        plan_ref ref = 0;
+        void *bytes = nullptr;
+        struct plan_name name;
+        if (plan_list_get(&test->arena, result.names, i, &ref) != CN_OK) return false;
+        if (plan_arena_pin(&test->arena, ref, &bytes) != CN_OK) return false;
+        memcpy(&name, bytes, sizeof name);
+        plan_arena_unpin(&test->arena, ref);
+        if (name.len > *longest) *longest = name.len;
+    }
+    return true;
+}
+
+static bool compiles_with_names(struct plan_test *test, const char *text, size_t len, uint64_t count, uint64_t longest)
+{
+    plan_ref root = 0;
+    uint64_t got_count = 0, got_longest = 0;
+    cn_status status = sparql_test_compile(test, nullptr, text, len, &root, nullptr);
+    return status == CN_OK && result_names(test, root, &got_count, &got_longest) && got_count == count &&
+           got_longest == longest;
+}
+
+static bool refused_by_label_scope(struct plan_test *test, const char *text, size_t len)
+{
+    plan_ref root = 0;
+    cn_status status = sparql_test_compile(test, nullptr, text, len, &root, nullptr);
+    return status == CN_ERR_SEMANTIC && strstr(test->base.error.message, "already used") != nullptr;
+}
+
+struct long_case {
+    const char *pattern; /* '#' stands for a and '@' for b */
+    struct name_bytes a, b;
+    uint64_t count, longest; /* the Result's column count and its longest name, for a request that compiles */
+    bool refused;            /* a blank node label shared by two graph patterns, refused */
+};
+
+/* Names above 1,000 bytes are variables, prefixes and labels: two uses of one name share its column, names that
+ * differ only in their last byte stay apart, a prefixed name reads its long prefix, and a label shared by two graph
+ * patterns is refused as a short one is. */
+static void long_names_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    enum : size_t { LONG = 100000 };
+    char *v = malloc(LONG), *w = malloc(LONG), *z = malloc(LONG), *p = malloc(LONG), *b = malloc(LONG);
+    bool ok = v != nullptr && w != nullptr && z != nullptr && p != nullptr && b != nullptr;
+    if (ok) {
+        memset(v, 'v', LONG);
+        memset(p, 'p', LONG);
+        memset(b, 'b', LONG);
+        memset(w, 'a', LONG - 1);
+        memset(z, 'a', LONG - 1);
+        w[LONG - 1] = 'x';
+        z[LONG - 1] = 'y';
+    }
+    const struct name_bytes var = {v, LONG}, last_x = {w, LONG}, last_y = {z, LONG}, prefix = {p, LONG},
+                            label = {b, LONG}, short_label = {"bb", 2};
+    const struct long_case cases[] = {
+        {"SELECT * { ?# <p> ?o . ?# <q> ?x }", var, var, 3, LONG, false},
+        {"SELECT * { ?# <p> ?o . ?@ <q> ?o }", last_x, last_y, 3, LONG, false},
+        {"PREFIX #: <http://e/> SELECT * { #:x <p> ?o }", prefix, prefix, 1, 1, false},
+        {"SELECT * { _:# <p> ?o . _:# <q> ?x }", label, label, 2, 1, false},
+        {"SELECT * { { _:# <p> ?o } UNION { _:# <q> ?x } }", label, label, 0, 0, true},
+        {"SELECT * { { _:# <p> ?o } UNION { _:# <q> ?x } }", short_label, short_label, 0, 0, true},
+    };
+    for (size_t i = 0; ok && i < sizeof cases / sizeof cases[0]; i++) {
+        size_t len = 0;
+        char *text = expand(cases[i].pattern, cases[i].a, cases[i].b, &len);
+        ok = text != nullptr;
+        if (ok && cases[i].refused)
+            ok = refused_by_label_scope(test, text, len);
+        else if (ok)
+            ok = compiles_with_names(test, text, len, cases[i].count, cases[i].longest);
+        if (!ok) printf("  %s\n", cases[i].pattern);
+        free(text);
+    }
+    free(v);
+    free(w);
+    free(z);
+    free(p);
+    free(b);
+    CN_CHECK(ok);
+}
+
+CN_TEST(u_sparql_long_names)
+{
+    run(long_names_body, failed);
 }
 
 static uint32_t linear_n;

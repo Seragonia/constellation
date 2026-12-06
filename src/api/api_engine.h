@@ -51,6 +51,8 @@ struct api_engine {
     struct tmp_space *temp;
     struct ckpt *ckpt;
     struct exec_funcs *funcs;
+    struct base_events *events; /* the observation ring, one slab of the database's account */
+    mem_slab events_slab;
     struct alg_env alg; /* exec_ctx.host of every statement */
     struct io_fs fs;    /* exec_ctx.fs of every statement; its grants change under its own lock */
     struct api_templates templates;

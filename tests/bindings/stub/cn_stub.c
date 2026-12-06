@@ -868,7 +868,7 @@ cn_status cn_value_writer_end(cn_value_writer h)
     if (obj->depth) {
         uint32_t open = obj->stack[--obj->depth];
         (void)vlist_push(&obj->l, open == CN_VE_MAP_BEGIN ? CN_VE_MAP_END : CN_VE_LIST_END, nullptr);
-        return CN_OK;
+        if (obj->depth) return CN_OK;
     }
     if (obj->l.n == 0) return CN_ERR_MISUSE;
     struct param *p = &obj->st->p[obj->param];

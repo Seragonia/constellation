@@ -1,0 +1,128 @@
+"""The binding against the engine itself: statements the engine runs, not the test stub's."""
+
+import datetime as dt
+import decimal
+import threading
+import uuid
+
+import constellation as cn
+import pytest
+
+pytestmark = pytest.mark.skipif(cn.version().startswith("constellation-stub"), reason="needs the engine")
+
+
+@pytest.fixture
+def db(tmp_path):
+    with cn.open(str(tmp_path / "engine.cndb"), create=True) as d:
+        yield d
+
+
+@pytest.fixture
+def conn(db):
+    with db.connect() as c:
+        yield c
+
+
+def echo(conn, value):
+    with conn.execute("RETURN $a", {"a": value}) as result:
+        return result.fetchall()[0][0]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        True,
+        -(1 << 63),
+        (1 << 63) - 1,
+        1.5,
+        "",
+        "été",
+        b"\x00\xff",
+        decimal.Decimal("-12.340"),
+        10**30,
+        dt.date(2024, 2, 29),
+        dt.time(23, 59, 59, 999_999),
+        dt.datetime(2024, 3, 31, 2, 30),
+        dt.datetime(2024, 3, 31, 2, 30, tzinfo=dt.timezone(dt.timedelta(hours=2))),
+        uuid.UUID(int=0x0123456789ABCDEF0123456789ABCDEF),
+        cn.Duration(14, -3, 7, 500),
+        cn.Vector.of([1.0, -2.5]),
+        cn.RdfTerm(1, "http://example.org/a", "", ""),
+        [1, "two", [3.0, None], {"k": b"v"}],
+        {"z": 1, "a": {"inner": [True]}, "": 0},
+    ],
+)
+def test_parameters_round_trip(conn, value):
+    # CN_TEST(u_py_engine)
+    assert echo(conn, value) == value
+
+
+def test_large_values(conn):
+    text = "x" * 70_000 + "é"
+    assert echo(conn, text) == text
+    assert echo(conn, ["a", text]) == ["a", text]
+    assert echo(conn, {"k": text}) == {"k": text}
+    with conn.execute("RETURN $a", {"a": text}) as result, next(result) as batch:
+        with pytest.raises(cn.ValueTooLargeError):
+            batch.value(0, 0, max_bytes=10)
+        with batch.open(0, 0) as f:
+            assert f.read().decode() == text
+
+
+def test_elements_and_paths(conn):
+    conn.execute("CREATE (:Person {name: 'a'})-[:KNOWS {since: 2020}]->(:Person {name: 'b'})").close()
+    with conn.execute("MATCH p = (x:Person)-[r:KNOWS]->(y) RETURN x, r, y, p, x.name, r.since") as result:
+        x, r, y, p, name, since = result.fetchall()[0]
+    assert isinstance(x, cn.Node) and isinstance(r, cn.Relationship) and isinstance(y, cn.Node)
+    assert (r.start, r.end) == (x.id, y.id)
+    assert list(p) == [x, r, y]
+    assert (name, since) == ("a", 2020)
+
+
+def test_transactions(db, conn):
+    conn.begin()
+    assert conn.commit() == 0
+    conn.begin()
+    conn.execute("CREATE (:T {v: 1})").close()
+    conn.rollback()
+    conn.begin()
+    conn.execute("CREATE (:T {v: 2})").close()
+    with db.connect() as other, other.execute("MATCH (t:T) RETURN count(t)") as result:
+        assert result.fetchall() == [(0,)]
+    assert conn.commit() > 0
+    with conn.execute("MATCH (t:T) RETURN t.v") as result:
+        assert result.fetchall() == [(2,)]
+
+
+def test_reopen(tmp_path):
+    path = str(tmp_path / "reopen.cndb")
+    with cn.open(path, create=True) as d, d.connect() as c:
+        c.execute("CREATE (:K {v: 'kept'})").close()
+    with cn.open(path, must_exist=True) as d, d.connect() as c, c.execute("MATCH (k:K) RETURN k.v") as result:
+        assert result.fetchall() == [("kept",)]
+
+
+def test_errors_carry_messages(conn):
+    with pytest.raises(cn.Error) as raised:
+        conn.prepare("RETRUN 1")
+    assert raised.value.code == cn.ERR_SYNTAX
+    assert str(raised.value).startswith("CN_ERR_SYNTAX: ")
+    with pytest.raises(cn.Error) as raised:
+        conn.execute("RETURN 1 / $z", {"z": 0}).close()
+    assert raised.value.code != cn.ERR_SYNTAX
+    assert str(raised.value).split(": ", 1)[1]
+    with pytest.raises(cn.Error) as raised, conn.prepare("RETURN $missing") as stmt:
+        stmt.execute()
+    assert raised.value.code == cn.ERR_SEMANTIC
+
+
+def test_cancel_from_another_thread(conn):
+    endless = "UNWIND range(1, 5000) AS a UNWIND range(1, 5000) AS b UNWIND range(1, 5000) AS c RETURN count(*)"
+    timer = threading.Timer(0.3, conn.cancel)
+    timer.start()
+    with pytest.raises(cn.Error) as raised:
+        conn.execute(endless).close()
+    timer.join()
+    assert raised.value.code == cn.ERR_CANCELLED
+    assert echo(conn, 1) == 1

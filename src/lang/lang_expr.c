@@ -68,7 +68,13 @@ cn_status lang_parser_error(struct lang_parser *parser, const char *message)
     if (error != nullptr) {
         error->position = raw;
         error->phase = CN_PHASE_COMPILE;
-        base_error_set_diag(error, CN_DIAG_SYNTAX, (cn_slice){nullptr, 0});
+        // The token is the offending name: its first 65 bytes are what the diagnostics keep.
+        uint8_t text[BASE_DIAG_NAME_BYTES + 1];
+        uint32_t n = 0;
+        if (token->kind == LANG_TOK_END || lang_token_text_at(parser->scanner, token, 0, text, sizeof text, &n) != CN_OK)
+            n = 0;
+        base_error_set_diag(error, CN_DIAG_SYNTAX, (cn_slice){text, n});
+        if (n <= BASE_DIAG_NAME_BYTES) lang_suggest_keywords(error, parser->scanner->table, text, n);
     }
     return CN_ERR_SYNTAX;
 }

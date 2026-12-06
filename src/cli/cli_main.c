@@ -1,6 +1,7 @@
 /* The constellation program: opens a database, runs the statements of its argument, a file or standard input, and
  * prints their rows. A client of constellation.h; from os it uses the standard streams, the set-up and its own files.
  * Its memory is the CLI's own account (api_cli.h): values, the parameter table, dot lines and read blocks are slabs. */
+#include <math.h>
 #include <string.h>
 
 #include "api_cli.h"
@@ -120,6 +121,21 @@ static void err_report(const char *what, cn_status status, const cn_error *error
         err_text(")");
     }
     err_text("\n");
+    // The offending name and the suggestions; a name is at most 64 bytes.
+    char name[72];
+    uint32_t n = 0;
+    if (cn_error_name(error, name, sizeof name - 1, &n) == CN_OK && n != 0) {
+        name[n] = 0;
+        err_text("  near: ");
+        err_text(name);
+        err_text("\n");
+    }
+    for (uint32_t i = 0; cn_error_suggestion(error, i, name, sizeof name - 1, &n) == CN_OK; i++) {
+        name[n] = 0;
+        err_text(i == 0 ? "  did you mean: " : ", ");
+        err_text(name);
+        if (cn_error_suggestion(error, i + 1, name, sizeof name - 1, &n) != CN_OK) err_text("\n");
+    }
 }
 
 /* A failure of the input: recorded for the exit code, and the input stops unless --continue-on-error. */
@@ -276,6 +292,23 @@ static cn_status put_large(struct cli_out *out, uint32_t format, uint32_t type, 
     return put_piece(out, text_mode(format), cell_cut(format), type == CN_TYPE_BYTES, read_lob, &src);
 }
 
+/* The $type of a value JSON gives as a string, typed under --json-typed: a decimal, NaN or an infinity, and a date or
+ * datetime whose year is outside 0 to 9999, which its text signs. nullptr for the others. */
+static const char *json_wrapper(const cn_value *value)
+{
+    if (value->flags != 0) return nullptr;
+    if (value->type == CN_TYPE_DECIMAL) return "decimal";
+    if (value->type == CN_TYPE_FLOAT64) return isfinite(value->u.f64) ? nullptr : "float";
+    if (value->type != CN_TYPE_DATE && value->type != CN_TYPE_LOCAL_DATETIME && value->type != CN_TYPE_DATETIME)
+        return nullptr;
+    char first = 0;
+    uint32_t n = 0;
+    uint8_t done = 0;
+    if (cn_value_text(value, CN_TEXT_PLAIN, 0, &first, 1, &n, &done) != CN_OK || (first != '-' && first != '+'))
+        return nullptr;
+    return value->type == CN_TYPE_DATE ? "date" : value->type == CN_TYPE_DATETIME ? "datetime" : "localdatetime";
+}
+
 /* A value that is no list, map or path, as JSON: a string, bytes (as hex), a node, a relationship or a scalar's text.
  */
 static cn_status put_json_scalar(struct cli_out *out, const cn_value *value)
@@ -299,6 +332,22 @@ static cn_status put_json_scalar(struct cli_out *out, const cn_value *value)
         put_u64(out, value->u.relationship.end);
         put(out, "}");
         return CN_OK;
+    }
+    const char *wrap = json_wrapper(value);
+    if (wrap != nullptr) {
+        if (value->type == CN_TYPE_FLOAT64 && !cli.opts.json_typed) {
+            err_cell(CN_ERR_TYPE_UNREPRESENTABLE, "NaN and the infinities need --json-typed in JSON");
+            return CN_ERR_TYPE_UNREPRESENTABLE;
+        }
+        if (cli.opts.json_typed) {
+            put(out, "{\"$type\":\"");
+            put(out, wrap);
+            put(out, "\",\"value\":");
+        }
+        struct text_src src = {.value = value, .style = CN_TEXT_PLAIN};
+        cn_status status = put_piece(out, CLI_OUT_JSON, 0, false, read_text, &src);
+        if (cli.opts.json_typed) put(out, "}");
+        return status;
     }
     struct text_src src = {.value = value, .style = CN_TEXT_JSON};
     return put_piece(out, CLI_OUT_RAW, 0, false, read_text, &src);
@@ -344,17 +393,18 @@ static cn_status put_json_container(struct cli_out *out, cn_batch batch, uint32_
                 break;
             }
             has_item[depth] = 0;
-        } else if (event == CN_VE_MAP_KEY) {
+        } else if (event == CN_VE_MAP_KEY && !(scalar.flags & CN_VALUE_LARGE)) {
             struct bytes_src key = {.ptr = scalar.u.bytes.ptr, .len = scalar.u.bytes.len};
             status = put_piece(out, CLI_OUT_JSON, 0, false, read_bytes, &key);
             put(out, ":");
-        } else if (event == CN_VE_LARGE_SCALAR) {
+        } else if (event == CN_VE_LARGE_SCALAR || event == CN_VE_MAP_KEY) {
             cn_lob lob = {0};
             status = cn_value_reader_lob(reader, &lob);
             if (status == CN_OK) {
                 status = put_large(out, CLI_FORMAT_JSONL, scalar.type, lob);
                 (void)cn_lob_close(lob);
             }
+            if (event == CN_VE_MAP_KEY) put(out, ":");
         } else {
             status = put_json_scalar(out, &scalar);
         }
@@ -409,7 +459,8 @@ static cn_status put_cell(struct cli_out *out, uint32_t format, cn_batch batch, 
                           const cn_value *value)
 {
     bool json = format == CLI_FORMAT_JSON || format == CLI_FORMAT_JSONL;
-    if (value->flags & CN_VALUE_LARGE) return put_large_cell(out, format, batch, col, row, value);
+    if ((value->flags & CN_VALUE_LARGE) && !is_container(value))
+        return put_large_cell(out, format, batch, col, row, value);
     if (json) {
         if (is_container(value)) return put_json_container(out, batch, col, row);
         return put_json_scalar(out, value);
@@ -554,19 +605,6 @@ static struct cli_param *param_at(uint32_t index)
     void *out = nullptr;
     (void)list_at(&cli.params, index, sizeof(struct cli_param), &out);
     return out;
-}
-
-/* Whether the chain's first n bytes are the bytes given. */
-static bool chain_equals(const struct cli_chain *chain, const uint8_t *bytes, uint64_t n)
-{
-    for (uint64_t at = 0; at < n;) {
-        const uint8_t *piece = nullptr;
-        uint32_t k = cli_chain_at(chain, at, &piece);
-        if (k > n - at) k = (uint32_t)(n - at);
-        if (memcmp(piece, bytes + at, k) != 0) return false;
-        at += k;
-    }
-    return true;
 }
 
 /* Stores a parameter whose text is built: the same name is replaced, the old text freed only after the new is built,
@@ -896,17 +934,30 @@ static void timer_report(uint64_t start)
     err_text(" us\n");
 }
 
-/* Binds one parameter to the statement's name. A string above CLI_STRING_BIND_MIN goes through the value writer in the
- * pieces of its chain; the other values are bound from one contiguous copy, which a slab holds. *printed is set when
- * the failure has been reported. */
-static cn_status bind_entry(cn_stmt stmt, const char *name, uint32_t n, const struct cli_param *param, cn_error *error,
+/* The parameter's name on standard error, from its chain. */
+static void err_param(const struct cli_param *param)
+{
+    err_text("parameter ");
+    for (uint64_t at = 0; at < param->name_len;) {
+        const uint8_t *piece = nullptr;
+        uint32_t k = cli_chain_at(&param->text, at, &piece);
+        if (k > param->name_len - at) k = (uint32_t)(param->name_len - at);
+        (void)os_std_write(2, piece, k);
+        at += k;
+    }
+}
+
+/* Binds one parameter to the statement's parameter at index. A string above CLI_STRING_BIND_MIN goes through the value
+ * writer in the pieces of its chain; the other values are bound from one contiguous copy, which a slab holds. *printed
+ * is set when the failure has been reported. */
+static cn_status bind_entry(cn_stmt stmt, uint32_t index, const struct cli_param *param, cn_error *error,
                             bool *printed)
 {
     uint64_t value_at = param->name_len;
     uint64_t value_len = param->text.len - param->name_len;
     if (param->type == CN_TYPE_STRING && value_len > CLI_STRING_BIND_MIN) {
         cn_value_writer writer = {0};
-        cn_status status = cn_bind_value_begin(stmt, name, n, &writer);
+        cn_status status = cn_cli_bind_value_begin_at(stmt, index, &writer);
         if (status == CN_OK)
             status = cn_value_writer_scalar(
                 writer, &(cn_value){.type = CN_TYPE_STRING, .flags = CN_VALUE_LARGE, .u.bytes.len = value_len});
@@ -922,8 +973,7 @@ static cn_status bind_entry(cn_stmt stmt, const char *name, uint32_t n, const st
         else
             (void)cn_value_writer_close(writer);
         if (status != CN_OK) {
-            err_text("parameter ");
-            err_text(name);
+            err_param(param);
             err_text(": error ");
             err_number(status);
             err_text("\n");
@@ -934,8 +984,7 @@ static cn_status bind_entry(cn_stmt stmt, const char *name, uint32_t n, const st
     void *copy = nullptr;
     cn_status status = value_len >= CLI_SLAB_PAYLOAD ? CN_ERR_ARGUMENT : cn_cli_alloc((uint32_t)value_len + 1, &copy);
     if (status != CN_OK) {
-        err_text("parameter ");
-        err_text(name);
+        err_param(param);
         err_text(": its value is too large for this build's contiguous binding\n");
         *printed = true;
         return status;
@@ -944,11 +993,32 @@ static cn_status bind_entry(cn_stmt stmt, const char *name, uint32_t n, const st
     status = chain_copy_to(text, &param->text, value_at, value_len);
     text[value_len] = '\0';
     if (status != CN_OK) return status;
-    return cn_bind_text(stmt, name, n, param->type, text, value_len, error);
+    return cn_cli_bind_text_at(stmt, index, param->type, text, value_len, error);
 }
 
-/* Binds each parameter the statement names. The name is read whole: its length is asked first, then the name is copied
- * into one object of the CLI's account, since the bind calls take the name contiguous. */
+/* Whether the statement's parameter at index, of len bytes, is the parameter's name, read in pieces. */
+static cn_status param_name_is(cn_stmt stmt, uint32_t index, uint64_t len, const struct cli_param *param, bool *same)
+{
+    char piece[2048];
+    *same = param->name_len == len;
+    for (uint64_t off = 0; *same && off < len;) {
+        uint32_t n = 0;
+        uint64_t total = 0;
+        CN_TRY(cn_stmt_param_name(stmt, index, off, piece, sizeof piece, &n, &total));
+        if (n == 0) return CN_ERR_INTERNAL;
+        for (uint32_t at = 0; *same && at < n;) {
+            const uint8_t *held = nullptr;
+            uint32_t k = cli_chain_at(&param->text, off + at, &held);
+            if (k > n - at) k = n - at;
+            *same = memcmp(held, piece + at, k) == 0;
+            at += k;
+        }
+        off += n;
+    }
+    return CN_OK;
+}
+
+/* Binds each parameter the statement names, matching names of any length in pieces. */
 static cn_status bind_params(cn_stmt stmt, cn_error *error, bool *printed)
 {
     uint32_t count = 0;
@@ -957,20 +1027,11 @@ static cn_status bind_params(cn_stmt stmt, cn_error *error, bool *printed)
         uint32_t n = 0;
         uint64_t len = 0;
         CN_TRY(cn_stmt_param_name(stmt, index, 0, nullptr, 0, &n, &len));
-        if (len >= CLI_SLAB_PAYLOAD) {
-            err_text("a parameter name of this length cannot be bound by this build\n");
-            *printed = true;
-            return CN_ERR_UNSUPPORTED;
-        }
-        void *copy = nullptr;
-        CN_TRY(cn_cli_alloc((uint32_t)len + 1, &copy));
-        char *name = copy;
-        CN_TRY(cn_stmt_param_name(stmt, index, 0, name, (uint32_t)len, &n, &len));
-        name[len] = '\0';
         for (uint32_t i = 0; i < cli.n_params; i++) {
             const struct cli_param *param = param_at(i);
-            if (param->name_len != len || !chain_equals(&param->text, (const uint8_t *)name, len)) continue;
-            CN_TRY(bind_entry(stmt, name, (uint32_t)len, param, error, printed));
+            bool same = false;
+            CN_TRY(param_name_is(stmt, index, len, param, &same));
+            if (same) CN_TRY(bind_entry(stmt, index, param, error, printed));
         }
     }
     return CN_OK;

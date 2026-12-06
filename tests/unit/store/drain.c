@@ -1609,11 +1609,14 @@ static void claim_body(void *arg, uint32_t, int *failed)
     CN_CHECK(write_ids(test, G, 0, 300, 1, 0, 2) && make_graph(test, G3, "s") && write_ids(test, G3, 0, 300, 1, 0, 2));
 }
 
-/* Two tasks drain on two workers at once, each step on a tree the other does not hold. */
+/* Two tasks drain on two workers at once, each step on a tree the other does not hold. A step that claimed a tree from
+ * a scan older than the other task's trim of it finds no delta left and answers CN_ERR_BUSY: try later (store.h). */
 static void parallel_body(void *arg, uint32_t index, int *failed)
 {
     (void)arg;
-    CN_CHECK(run_out(store_drain_step, index) == CN_EOF);
+    cn_status status = CN_ERR_BUSY;
+    for (uint32_t tries = 0; status == CN_ERR_BUSY && tries < 100; tries++) status = run_out(store_drain_step, index);
+    CN_CHECK(status == CN_EOF);
 }
 
 static void parallel_check_body(void *arg, uint32_t, int *failed)

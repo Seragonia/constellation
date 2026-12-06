@@ -18,7 +18,7 @@ enum : uint32_t {
 
 #define COPY_COUNT(table) (sizeof(table) / sizeof((table)[0]))
 
-enum copy_stage : uint8_t { CS_EVAL, CS_NAMES, CS_JOB, CS_EMIT, CS_DONE };
+enum copy_stage : uint8_t { CS_EVAL, CS_STAGE, CS_NAMES, CS_JOB, CS_EMIT, CS_DONE };
 
 enum copy_key : uint8_t {
     CK_UNKNOWN,
@@ -134,6 +134,14 @@ struct copy_source {
     uint64_t cols_at, n_cols;
     struct io_options options;
     struct io_schema schema;
+    /* A host source (cn_bind_source): parameter param, copied into temp first, then read from there by the prepass
+     * and the job, each from its start through input. */
+    struct io_seekable seek;
+    struct io_source copied;
+    struct io_source input;
+    uint64_t pos;
+    uint32_t param;
+    bool host, seek_open, staged;
 };
 
 struct copy_state {
@@ -156,13 +164,14 @@ struct copy_state {
     struct sch_wait_desc *stmt_wait;
     cn_slice graph;
     uint64_t n_lists, n_cols;
-    uint32_t n_sources, pre;
+    uint32_t n_sources, pre, staging;
     uint8_t stage;
     uint8_t duplicates; /* LD_DUP_ERROR, or the policy the duplicates option named */
     uint8_t missing;    /* LD_MISSING_ERROR, or the policy the missing option named */
     uint8_t on_error;   /* IO_ON_ERROR_STOP, or the policy the on_error option named */
     cn_slice reject;    /* the reject path, empty when none was named */
     uint64_t reject_limit;
+    bool rowwise; /* bulk: false */
     bool pcs_open, batch_held, file_open, reader_open, read_done, job_open, reject_open;
 };
 static_assert(sizeof(struct copy_state) <= MEM_SLAB_BYTES);
@@ -571,8 +580,7 @@ static cn_status option_key(struct copy_state *st, cn_slice key, uint8_t id, con
     case CK_BULK: {
         bool bulk = false;
         CN_TRY(value_bool(st, key, v, &bulk));
-        if (!bulk)
-            return copy_fail(st, CN_ERR_UNSUPPORTED, "row-wise COPY is not available yet");
+        st->rowwise = !bulk;
         return CN_OK;
     }
     case CK_DUPLICATES:
@@ -694,6 +702,30 @@ static cn_status source_new(struct copy_state *st, struct copy_item *it, cn_slic
     return CN_OK;
 }
 
+static cn_status host_source_new(struct copy_state *st, struct copy_item *it, uint32_t param)
+{
+    CN_TRY(source_new(st, it, (cn_slice){nullptr, 0}));
+    struct copy_source *src = nullptr;
+    CN_TRY(pc_array_get(&st->sources, st->n_sources - 1, &src));
+    src->host = true;
+    src->param = param;
+    return CN_OK;
+}
+
+/* Whether expr is a parameter bound to a host source; then the source is added. */
+static cn_status host_expr(struct copy_state *st, struct copy_item *it, plan_ref expr, bool *added)
+{
+    struct plan_expr node;
+    struct io_source probe;
+    *added = false;
+    CN_TRY(exec_object_get(st->ctx, expr, &node, sizeof node));
+    if (node.kind != PLAN_EXPR_PARAM || st->ctx->host_source == nullptr ||
+        st->ctx->host_source(st->ctx->param_ctx, (uint32_t)node.arg, &probe) != CN_OK)
+        return CN_OK;
+    *added = true;
+    return host_source_new(st, it, (uint32_t)node.arg);
+}
+
 /* The paths of an item's source: a string, or a list of strings. */
 static cn_status source_paths(struct copy_state *st, struct copy_item *it, const val_ref *value)
 {
@@ -812,12 +844,76 @@ static cn_status item_build(struct copy_state *st, plan_ref ref)
         return key_missing(st, "columns");
     }
 
-    struct exec_expr program;
-    val_ref source = {.tag = FMT_TAG_NULL};
-    CN_TRY(expr_eval(st, rec.source, &program, &source));
-    cn_status status = source_paths(st, it, &source);
-    exec_expr_close(&program);
+    // A host source is a parameter, alone or as an item of a list literal; the other items are paths.
+    bool host = false;
+    CN_TRY(host_expr(st, it, rec.source, &host));
+    if (host)
+        return CN_OK;
+    struct plan_expr node;
+    CN_TRY(exec_object_get(st->ctx, rec.source, &node, sizeof node));
+    const uint64_t n_items = node.kind == PLAN_EXPR_LIST ? node.child_count : 1;
+    for (uint64_t i = 0; i < n_items; i++) {
+        plan_ref expr = rec.source;
+        if (node.kind == PLAN_EXPR_LIST) {
+            CN_TRY(plan_list_get(st->ctx->arena, node.children, i, &expr));
+            CN_TRY(host_expr(st, it, expr, &host));
+            if (host)
+                continue;
+        }
+        struct exec_expr program;
+        val_ref source = {.tag = FMT_TAG_NULL};
+        CN_TRY(expr_eval(st, expr, &program, &source));
+        cn_status status = source_paths(st, it, &source);
+        exec_expr_close(&program);
+        CN_TRY(status);
+    }
+    return CN_OK;
+}
+
+static cn_status host_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    struct copy_source *src = ctx;
+    cn_status status = src->copied.read_at(src->copied.ctx, src->pos, dst, cap, n);
+    src->pos += *n;
     return status;
+}
+
+static cn_status host_read_at(void *ctx, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    const struct copy_source *src = ctx;
+    return src->copied.read_at(src->copied.ctx, off, dst, cap, n);
+}
+
+static cn_status host_size(void *ctx, uint64_t *bytes)
+{
+    const struct copy_source *src = ctx;
+    return src->copied.size(src->copied.ctx, bytes);
+}
+
+/* Each host source copied into temp in list order, a slab per step; the host fills each slab on its own thread, so
+ * the steps wait in between. Its prepass and the job then read the copy. */
+static cn_status copy_stage(struct copy_state *st)
+{
+    for (; st->staging < st->n_sources; st->staging++) {
+        struct copy_source *src = nullptr;
+        CN_TRY(pc_array_get(&st->sources, st->staging, &src));
+        if (!src->host || src->staged)
+            continue;
+        if (!src->seek_open) {
+            struct io_source in;
+            CN_TRY(st->ctx->host_source(st->ctx->param_ctx, src->param, &in));
+            in.ordinal = st->staging;
+            CN_TRY(io_seekable_open(&src->seek, &st->ctx->run, &in));
+            src->seek_open = true;
+        }
+        for (bool done = false; !done;)
+            CN_TRY(io_seekable_step(&src->seek, &done));
+        io_seekable_source(&src->seek, &src->copied);
+        src->input = (struct io_source){
+            .read = host_read, .read_at = host_read_at, .size = host_size, .ctx = src, .ordinal = st->staging};
+        src->staged = true;
+    }
+    return CN_OK;
 }
 
 static cn_status copy_pcs_open(struct copy_state *st)
@@ -1014,8 +1110,13 @@ static cn_status copy_prepass(struct copy_state *st, struct copy_source *src)
         st->batch_held = true;
     }
     if (!st->reader_open) {
-        CN_TRY(io_source_open_path(st->ctx, src->path, &st->file, &st->source));
-        st->file_open = true;
+        if (src->host) {
+            src->pos = 0;
+            st->source = src->input;
+        } else {
+            CN_TRY(io_source_open_path(st->ctx, src->path, &st->file, &st->source));
+            st->file_open = true;
+        }
         // The rows of the first batch are read again by the load, which counts and rejects them: here they are dropped.
         st->prepass = src->item->options;
         st->prepass.on_error = src->item->options.on_error == IO_ON_ERROR_SKIP || st->on_error == IO_ON_ERROR_SKIP
@@ -1105,6 +1206,10 @@ static cn_status copy_source_at(void *ctx, uint32_t index, struct ld_source *out
     out->kind = it->kind;
     out->format = it->format;
     out->path = src->path;
+    if (src->host) {
+        src->pos = 0;
+        out->input = &src->input;
+    }
     out->options = &it->options;
     if (it->has_types) {
         src->options = it->options;
@@ -1139,7 +1244,8 @@ static cn_status copy_job(struct copy_state *st)
                                     .reject_limit = st->reject_limit,
                                     .duplicates = st->duplicates,
                                     .missing = st->missing,
-                                    .on_error = st->on_error};
+                                    .on_error = st->on_error,
+                                    .rowwise = st->rowwise};
         st->env = (struct ld_env){.exec = st->ctx};
         st->job_open = true;
         CN_TRY(ld_job_open(&st->job, &st->env, &st->spec, st->ctx->run.cancel, st->ctx->run.error));
@@ -1191,6 +1297,10 @@ static cn_status copy_run(exec_op *oper, struct copy_state *st)
         case CS_EVAL:
             CN_TRY(copy_pcs_open(st));
             CN_TRY(copy_eval(oper, st));
+            st->stage = CS_STAGE;
+            break;
+        case CS_STAGE:
+            CN_TRY(copy_stage(st));
             st->stage = CS_NAMES;
             break;
         case CS_NAMES:
@@ -1266,6 +1376,11 @@ static void copy_close(exec_op *oper)
         struct copy_chunk *next = chunk->next;
         mem_slab_put(run->runtime, run->account, (mem_slab){.ptr = chunk});
         chunk = next;
+    }
+    for (uint32_t i = 0; st->pcs_open && i < st->n_sources; i++) {
+        struct copy_source *src = nullptr;
+        if (pc_array_get(&st->sources, i, &src) == CN_OK && src->seek_open)
+            io_seekable_close(&src->seek);
     }
     if (st->pcs_open) {
         pc_array_close(&st->sources);

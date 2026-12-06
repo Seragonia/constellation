@@ -177,3 +177,157 @@ CN_TEST(u_api_bind_struct_size)
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path));
 }
+
+/* Bytes served in pieces of at most piece bytes per call; *n = 0 at the end, or a failure at fail_at. */
+struct text_source {
+    const char *text;
+    uint32_t len, pos, piece, calls, fail_at;
+};
+
+static cn_status text_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    struct text_source *src = ctx;
+    src->calls++;
+    if (src->fail_at != 0 && src->pos >= src->fail_at) return CN_ERR_IO;
+    uint32_t left = src->len - src->pos, take = left < src->piece ? left : src->piece;
+    if (take > cap) take = cap;
+    memcpy(dst, src->text + src->pos, take);
+    src->pos += take;
+    *n = take;
+    return CN_OK;
+}
+
+/* The one integer of a statement's one row in column col. */
+static bool row_int(cn_conn conn, const char *text, uint32_t col, int64_t *out)
+{
+    cn_stmt stmt;
+    cn_result result;
+    cn_batch batch;
+    cn_value value;
+    bool ok = cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, &stmt, nullptr) == CN_OK;
+    ok = ok && cn_execute(stmt, &result, nullptr) == CN_OK;
+    ok = ok && cn_result_next(result, &batch, nullptr) == CN_OK;
+    ok = ok && cn_batch_value(batch, col, 0, &value) == CN_OK && value.type == CN_TYPE_INT64;
+    if (ok) *out = value.u.i64;
+    if (ok) cn_batch_release(batch);
+    if (ok) cn_result_close(result);
+    cn_stmt_close(stmt);
+    return ok;
+}
+
+/* COPY from host sources (u_api_copy_host_source): nodes from one bound source and relationships from a list holding a
+ * bound source, served 7 bytes per call, load as from files; a source bound to no COPY item is never read; a source
+ * that fails midway fails the COPY with nothing loaded. */
+CN_TEST(u_api_copy_host_source)
+{
+    static const char people[] = "id,name\n1,Ann\n2,Bob\n3,Cid\n";
+    static const char knows[] = "src,dst,since\n1,2,2020\n2,3,2021\n";
+    static const char text[] = "COPY Person FROM $people {key: 'id', header: true}, "
+                               "KNOWS FROM [$knows] {from: 'src', to: 'dst', from_label: 'Person', "
+                               "to_label: 'Person', header: true}";
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    cn_stmt stmt;
+    cn_result result;
+    cn_batch batch;
+    cn_value value;
+    struct text_source nodes = {.text = people, .len = sizeof people - 1, .piece = 7};
+    struct text_source rels = {.text = knows, .len = sizeof knows - 1, .piece = 7};
+    cn_source node_source = {.struct_size = sizeof node_source, .read = text_read, .ctx = &nodes};
+    cn_source rel_source = {.struct_size = sizeof rel_source, .read = text_read, .ctx = &rels};
+    int64_t count = 0;
+    scratch_path(path, sizeof path, "src_copy_host");
+    CN_CHECK(db_open_at(path, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, &stmt, nullptr) == CN_OK);
+    CN_CHECK(cn_bind_source(stmt, "people", 6, &node_source) == CN_OK);
+    CN_CHECK(cn_bind_source(stmt, "knows", 5, &rel_source) == CN_OK);
+    CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK);
+    CN_CHECK(cn_result_next(result, &batch, nullptr) == CN_OK);
+    CN_CHECK(cn_batch_value(batch, 0, 0, &value) == CN_OK && value.type == CN_TYPE_INT64 && value.u.i64 == 5);
+    CN_CHECK(cn_batch_value(batch, 1, 0, &value) == CN_OK && value.u.i64 == 3);
+    CN_CHECK(cn_batch_value(batch, 2, 0, &value) == CN_OK && value.u.i64 == 2);
+    cn_batch_release(batch);
+    CN_CHECK(cn_result_next(result, &batch, nullptr) == CN_EOF);
+    CN_CHECK(cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
+    CN_CHECK(nodes.pos == nodes.len && nodes.calls > nodes.len / 7 && rels.pos == rels.len);
+    CN_CHECK(row_int(conn, "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE a.name = 'Ann' RETURN r.since", 0, &count));
+    CN_CHECK(count == 2020);
+    CN_CHECK(row_int(conn, "MATCH (n:Person) RETURN count(*)", 0, &count) && count == 3);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path));
+
+    // A source that fails after its first 10 bytes fails the COPY; the graph stays empty.
+    scratch_path(path, sizeof path, "src_copy_host_fail");
+    CN_CHECK(db_open_at(path, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    nodes = (struct text_source){.text = people, .len = sizeof people - 1, .piece = 5, .fail_at = 10};
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, source_text, strlen(source_text), 0, &stmt, nullptr) == CN_OK);
+    CN_CHECK(cn_bind_source(stmt, "people", 6, &node_source) == CN_OK);
+    cn_status status = cn_execute(stmt, &result, nullptr);
+    if (status == CN_OK) {
+        status = cn_result_next(result, &batch, nullptr);
+        if (status == CN_OK) cn_batch_release(batch);
+        cn_result_close(result);
+    }
+    CN_CHECK(status == CN_ERR_IO);
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK);
+    CN_CHECK(row_int(conn, "MATCH (n) RETURN count(*)", 0, &count) && count == 0);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path));
+}
+
+/* Row-wise COPY (u_api_copy_rowwise): bulk: false writes the rows as ordinary versions into the empty graph, from a
+ * host source; the nodes and relationships read back, and a second row-wise COPY appends and resolves ends against the
+ * nodes already in the graph. */
+CN_TEST(u_api_copy_rowwise)
+{
+    static const char people[] = "id,name\n1,Ann\n2,Bob\n3,Cid\n";
+    static const char more[] = "id,name\n4,Dee\n";
+    static const char knows[] = "src,dst,since\n1,2,2020\n3,4,2022\n";
+    static const char nodes_text[] = "COPY Person FROM $people {key: 'id', header: true} OPTIONS {bulk: false}";
+    static const char both_text[] = "COPY Person FROM $people {key: 'id', header: true}, "
+                                    "KNOWS FROM $knows {from: 'src', to: 'dst', from_label: 'Person', "
+                                    "to_label: 'Person', header: true} OPTIONS {bulk: false}";
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    cn_stmt stmt;
+    cn_result result;
+    cn_batch batch;
+    cn_value value;
+    struct text_source nodes = {.text = people, .len = sizeof people - 1, .piece = 64};
+    struct text_source rels = {.text = knows, .len = sizeof knows - 1, .piece = 64};
+    cn_source node_source = {.struct_size = sizeof node_source, .read = text_read, .ctx = &nodes};
+    cn_source rel_source = {.struct_size = sizeof rel_source, .read = text_read, .ctx = &rels};
+    int64_t count = 0;
+    scratch_path(path, sizeof path, "src_copy_rowwise");
+    CN_CHECK(db_open_at(path, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, nodes_text, strlen(nodes_text), 0, &stmt, nullptr) == CN_OK);
+    CN_CHECK(cn_bind_source(stmt, "people", 6, &node_source) == CN_OK);
+    CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK && cn_result_next(result, &batch, nullptr) == CN_OK);
+    CN_CHECK(cn_batch_value(batch, 1, 0, &value) == CN_OK && value.type == CN_TYPE_INT64 && value.u.i64 == 3);
+    cn_batch_release(batch);
+    CN_CHECK(cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
+    CN_CHECK(row_int(conn, "MATCH (n:Person) RETURN count(*)", 0, &count) && count == 3);
+
+    nodes = (struct text_source){.text = more, .len = sizeof more - 1, .piece = 64};
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, both_text, strlen(both_text), 0, &stmt, nullptr) == CN_OK);
+    CN_CHECK(cn_bind_source(stmt, "people", 6, &node_source) == CN_OK);
+    CN_CHECK(cn_bind_source(stmt, "knows", 5, &rel_source) == CN_OK);
+    CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK && cn_result_next(result, &batch, nullptr) == CN_OK);
+    CN_CHECK(cn_batch_value(batch, 2, 0, &value) == CN_OK && value.type == CN_TYPE_INT64 && value.u.i64 == 2);
+    cn_batch_release(batch);
+    CN_CHECK(cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
+    CN_CHECK(row_int(conn, "MATCH (n:Person) RETURN count(*)", 0, &count) && count == 4);
+    CN_CHECK(row_int(conn, "MATCH (:Person {name: 'Cid'})-[r:KNOWS]->(:Person {name: 'Dee'}) RETURN r.since", 0,
+                     &count) &&
+             count == 2022);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path));
+}

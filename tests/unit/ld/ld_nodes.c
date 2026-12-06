@@ -2520,7 +2520,8 @@ CN_TEST(u_ld_reject_big)
 }
 
 /* Key labels: a node labelled {A} and one labelled {A, B}, both of key label A, share A's ID space, so the same key in
- * both is a duplicate; with distinct keys an end (A, 1) matches the one node of key 1. */
+ * both is a duplicate; with distinct keys an end (A, 1) matches the one node of key 1. Ends read as text cast to A's
+ * integer keys: '1' and '2' match, and an end 'x' that does not cast fails the load. */
 static void key_label_body(void *, uint32_t, int *failed)
 {
     static const char one_a[] = "id,name\n1,Ann\n";
@@ -2528,8 +2529,9 @@ static void key_label_body(void *, uint32_t, int *failed)
     static const char two_ab[] = "id,name\n2,Bob\n";
     static const char rels[] = "src,dst\n1,2\n";
     static const uint8_t node_roles[2] = {LD_COL_KEY, LD_COL_PROPERTY};
+    static const char bad_rels[] = "src,dst\nx,2\n";
     static const uint8_t rel_roles[2] = {LD_COL_SRC_KEY, LD_COL_DST_KEY};
-    static struct src_desc descs[4];
+    static struct src_desc descs[5];
     const char *texts[3] = {one_a, one_ab, two_ab};
     const size_t lens[3] = {sizeof one_a - 1, sizeof one_ab - 1, sizeof two_ab - 1};
     for (uint32_t i = 0; i < 3; i++) {
@@ -2544,7 +2546,15 @@ static void key_label_body(void *, uint32_t, int *failed)
     descs[3].type = text_of("R");
     descs[3].src_label = text_of("A");
     descs[3].dst_label = text_of("A");
+    descs[3].options.all_text = true;
     desc_roles(&descs[3], rel_roles, 2);
+    desc_init(&descs[4], bad_rels, sizeof bad_rels - 1);
+    descs[4].kind = LD_RELS;
+    descs[4].type = text_of("R");
+    descs[4].src_label = text_of("A");
+    descs[4].dst_label = text_of("A");
+    descs[4].options.all_text = true;
+    desc_roles(&descs[4], rel_roles, 2);
     struct ld_result result = {0};
     static const uint32_t same_key[2] = {0, 1};
     CN_CHECK(load_list(descs, same_key, 2, "kl_dup", ld_test.b.ctx.account, &result) == CN_ERR_CONSTRAINT);
@@ -2558,6 +2568,8 @@ static void key_label_body(void *, uint32_t, int *failed)
     CN_CHECK(found && stat_of(txn, graph, STAT_NODES, 0, 0) == 2);
     CN_CHECK(!(graph_of(txn, "kl_dup", &found), found));
     txn_rollback(txn);
+    static const uint32_t bad_rel[3] = {0, 2, 4};
+    CN_CHECK(load_list(descs, bad_rel, 3, "kl_bad", ld_test.b.ctx.account, &result) == CN_ERR_CONSTRAINT);
 }
 
 CN_TEST(u_ld_key_label)

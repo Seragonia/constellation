@@ -30,7 +30,6 @@ static void seconds_split(int64_t seconds, uint32_t nanos, int64_t *days, int64_
 void api_value_from_val(const val_ref *value, cn_value *out)
 {
     const uint8_t *raw = value->u.raw;
-    base_cursor body = {value->u.s.ptr, value->u.s.ptr == nullptr ? nullptr : value->u.s.ptr + value->u.s.len};
     *out = (cn_value){.type = CN_TYPE_NULL};
     switch (value->tag) {
     case FMT_TAG_NULL: break;
@@ -60,6 +59,10 @@ void api_value_from_val(const val_ref *value, cn_value *out)
         out->u.term.lexical = value->u.s.ptr;
         out->u.term.lexical_len = (uint32_t)value->u.s.len;
         break;
+    case FMT_TAG_BLANK_NODE:
+        out->type = CN_TYPE_RDF_TERM;
+        out->u.term.kind = CN_RDF_BLANK;
+        break;
     case FMT_TAG_NODE:
         out->type = CN_TYPE_NODE;
         out->u.node.graph = (uint64_t)raw_i64(raw, 0);
@@ -75,13 +78,16 @@ void api_value_from_val(const val_ref *value, cn_value *out)
     case FMT_TAG_LIST:
     case FMT_TAG_SET:
     case FMT_TAG_MAP:
-    case FMT_TAG_PATH:
+    case FMT_TAG_PATH: {
         out->type = value->tag == FMT_TAG_LIST  ? CN_TYPE_LIST
                     : value->tag == FMT_TAG_SET ? CN_TYPE_SET
                     : value->tag == FMT_TAG_MAP ? CN_TYPE_MAP
                                                 : CN_TYPE_PATH;
+        // Only a container's union member is a slice: other tags hold raw bytes there.
+        base_cursor body = {value->u.s.ptr, value->u.s.ptr == nullptr ? nullptr : value->u.s.ptr + value->u.s.len};
         (void)base_rd_leb128(&body, &out->u.container.count);
         break;
+    }
     case FMT_TAG_DATE:
         out->type = CN_TYPE_DATE;
         out->u.temporal.days = raw_i64(raw, 0);
@@ -121,8 +127,17 @@ void api_value_from_val(const val_ref *value, cn_value *out)
         out->type = CN_TYPE_UUID;
         memcpy(out->u.uuid, raw, sizeof out->u.uuid);
         break;
+    case FMT_TAG_VECTOR:
+        // The body: the element kind, the dimension as u32 little-endian, then the elements.
+        // A reader's long item has no body here: its type only, read through a lob.
+        out->type = CN_TYPE_VECTOR;
+        if (value->u.s.ptr == nullptr || value->u.s.len < 5) break;
+        out->u.vector.element = value->u.s.ptr[0];
+        out->u.vector.dim = (uint32_t)raw_i32(value->u.s.ptr, 1);
+        out->u.vector.data = value->u.s.ptr + 5;
+        break;
     default:
-        // A small decimal, vector or RDF literal gives its type only; a large one keeps its type too.
+        // A small decimal or RDF literal gives its type here and its text from api_value_lend; a large one its type.
         out->type = value->tag == FMT_TAG_DECIMAL       ? CN_TYPE_DECIMAL
                     : value->tag == FMT_TAG_VECTOR      ? CN_TYPE_VECTOR
                     : value->tag == FMT_TAG_RDF_LITERAL ? CN_TYPE_RDF_TERM
@@ -260,11 +275,16 @@ cn_status cn_value_text(const cn_value *value, uint32_t style, uint64_t offset, 
         return CN_ERR_ARGUMENT;
     val_ref scalar;
     struct text_sink sink = {.base.write = text_write, .buf = buf, .skip = offset, .cap = cap};
-    if (value->type == CN_TYPE_UNBOUND)
-        scalar = (val_ref){.tag = FMT_TAG_UNBOUND};
-    else
-        CN_TRY(api_value_to_val(value, &scalar));
-    CN_TRY(val_text(&scalar, style == CN_TEXT_JSON ? VAL_TEXT_JSON : VAL_TEXT_PLAIN, &sink.base));
+    if (value->flags == 0 && (value->type == CN_TYPE_DECIMAL ||
+                              (value->type == CN_TYPE_RDF_TERM && value->u.term.kind != CN_RDF_IRI))) {
+        CN_TRY(api_term_text(value, style == CN_TEXT_JSON, &sink.base));
+    } else {
+        if (value->type == CN_TYPE_UNBOUND)
+            scalar = (val_ref){.tag = FMT_TAG_UNBOUND};
+        else
+            CN_TRY(api_value_to_val(value, &scalar));
+        CN_TRY(val_text(&scalar, style == CN_TEXT_JSON ? VAL_TEXT_JSON : VAL_TEXT_PLAIN, &sink.base));
+    }
     if (offset > sink.total) return CN_ERR_ARGUMENT;
     *n = sink.len;
     *done = offset + sink.len == sink.total;
@@ -292,9 +312,9 @@ static void batch_end(struct api_runtime *runtime, cn_batch handle)
 cn_status batch_cell(const struct api_batch *batch, uint32_t col, uint32_t row, val_ref *out)
 {
     const struct exec_batch *rows = batch->slab.ptr;
-    if (col >= rows->n_cols || row >= rows->rows) return CN_ERR_ARGUMENT;
+    if (col >= rows->n_cols || row >= rows->rows - batch->first) return CN_ERR_ARGUMENT;
     if (rows->n_cols > EXEC_COLS_MAX && col >= EXEC_COLS_MAX - 1) return CN_ERR_UNSUPPORTED;
-    exec_cell_get(rows, col, row, out);
+    exec_cell_get(rows, col, batch->first + row, out);
     return CN_OK;
 }
 
@@ -305,7 +325,7 @@ cn_status cn_batch_rows(cn_batch handle, uint32_t *n)
     if (n == nullptr) return CN_ERR_ARGUMENT;
     *n = 0;
     CN_TRY(batch_begin(handle, &runtime, &batch));
-    *n = ((const struct exec_batch *)batch->slab.ptr)->rows;
+    *n = ((const struct exec_batch *)batch->slab.ptr)->rows - batch->first;
     batch_end(runtime, handle);
     return CN_OK;
 }
@@ -320,6 +340,12 @@ cn_status cn_batch_value(cn_batch handle, uint32_t col, uint32_t row, cn_value *
     CN_TRY(batch_begin(handle, &runtime, &batch));
     cn_status status = batch_cell(batch, col, row, &cell);
     if (status == CN_OK) api_value_from_val(&cell, out);
+    if (status == CN_OK && api_value_lent(&cell)) {
+        batch_lock(batch);
+        status = api_value_lend(batch, &batch->texts, &cell, out);
+        batch_unlock(batch);
+        if (status != CN_OK) *out = (cn_value){0};
+    }
     batch_end(runtime, handle);
     return status;
 }
@@ -353,7 +379,7 @@ static cn_status batch_column(cn_batch handle, uint32_t col, uint32_t kind, cons
     *valid = nullptr;
     CN_TRY(batch_begin(handle, &runtime, &batch));
     struct api_run *run = batch->run;
-    uint32_t rows = ((const struct exec_batch *)batch->slab.ptr)->rows;
+    uint32_t rows = ((const struct exec_batch *)batch->slab.ptr)->rows - batch->first;
     uint32_t width = kind == COLUMN_BOOL ? 1 : 8;
     uint32_t need = (rows * width + rows + 7) & ~7u;
     cn_status status = CN_OK;
@@ -496,6 +522,14 @@ static cn_status level_pop(struct api_reader *reader, uint64_t level)
     return CN_OK;
 }
 
+/* A scalar event's value; a decimal, blank node or RDF literal is lent its text after the walk, by the host. */
+static void reader_scalar(struct api_reader *reader, const val_ref *value, cn_value *scalar)
+{
+    api_value_from_val(value, scalar);
+    reader->lend = api_value_lent(value);
+    reader->lent = *value;
+}
+
 /* Opens the top, a long list, set or map: its first level. */
 static cn_status long_open(struct api_reader *reader, cn_value_event *event, cn_value *scalar)
 {
@@ -636,7 +670,7 @@ static cn_status long_step(struct api_reader *reader, cn_value_event *event, cn_
     if (v->tag == FMT_TAG_STRING || v->tag == FMT_TAG_BYTES || v->tag == FMT_TAG_DECIMAL || v->tag == FMT_TAG_VECTOR ||
         v->tag == FMT_TAG_RDF_LITERAL)
         reader->item_part = 2;
-    api_value_from_val(v, scalar);
+    reader_scalar(reader, v, scalar);
     *event = tag_has_bytes(v->tag) && v->u.s.ptr == nullptr ? CN_VE_LARGE_SCALAR : CN_VE_SCALAR;
     if (*event == CN_VE_LARGE_SCALAR) scalar->flags = CN_VALUE_LARGE;
     return CN_OK;
@@ -677,6 +711,8 @@ static cn_status reader_next(struct api_reader *reader, cn_value_event *event, c
 {
     *scalar = (cn_value){0};
     reader->item_part = 0;
+    reader->lend = false;
+    api_texts_free(&reader->texts, false);
     if (reader->state == READER_ENDED) return CN_EOF;
     if (reader->state == READER_TOP_DONE) {
         reader->state = READER_ENDED;
@@ -700,7 +736,7 @@ static cn_status reader_next(struct api_reader *reader, cn_value_event *event, c
         }
         reader->state = READER_TOP_DONE;
         *event = reader->top.tag == FMT_TAG_LOB_REF ? CN_VE_LARGE_SCALAR : CN_VE_SCALAR;
-        api_value_from_val(&reader->top, scalar);
+        reader_scalar(reader, &reader->top, scalar);
         return CN_OK;
     }
     struct api_reader_frame *frame = &reader->frames[reader->depth - 1];
@@ -742,7 +778,7 @@ static cn_status reader_next(struct api_reader *reader, cn_value_event *event, c
     frame->phase = 0;
     if (!val_decode(&cur, &item)) return CN_ERR_INTERNAL;
     reader->cur.p = cur.p;
-    api_value_from_val(&item, scalar);
+    reader_scalar(reader, &item, scalar);
     if (tag_is_container(item.tag)) return reader_push(reader, &item, event);
     *event = item.tag == FMT_TAG_LOB_REF ? CN_VE_LARGE_SCALAR : CN_VE_SCALAR;
     return CN_OK;
@@ -784,7 +820,10 @@ cn_status cn_value_reader_open(cn_batch handle, uint32_t col, uint32_t row, cn_v
             reader->depth = 0;
             reader->long_depth = 0;
             reader->item_part = 0;
+            reader->lob_open = false;
             reader->stack_open = false;
+            reader->lend = false;
+            reader->texts = (struct api_texts){0};
             reader->ctx = (struct run_ctx){.runtime = runtime->mem,
                                            .account = batch->run->account,
                                            .temp = batch->run->engine->temp,
@@ -810,6 +849,7 @@ void api_reader_destroy(struct api_runtime *runtime, void *object)
         (void)api_task_run(runtime->sch, reader_close_turn, reader);
         reader->stack_open = false;
     }
+    api_texts_free(&reader->texts, true);
     batch_lock(reader->batch);
     reader->batch->reader_open = false;
     batch_unlock(reader->batch);
@@ -836,12 +876,18 @@ cn_status cn_value_reader_next(cn_value_reader handle, cn_value_event *event, cn
     if (status == CN_OK) {
         status = api_acquire(runtime, handle.v, CN_KIND_VALUE_READER, &object);
         if (status == CN_OK) {
-            status = reader_next(object, event, scalar != nullptr ? scalar : &unused);
+            struct api_reader *reader = object;
+            cn_value *out = scalar != nullptr ? scalar : &unused;
+            status = reader_next(reader, event, out);
+            if (status == CN_OK && reader->lend) {
+                status = api_value_lend(reader->batch, &reader->texts, &reader->lent, out);
+                if (status != CN_OK) base_error_set(&error, status, 0, "the text of this value could not be read");
+            }
             api_release(runtime, api_slot_of(handle.v));
         }
         api_leave();
     }
-    if (status != CN_OK)
+    if (status != CN_OK && error.code == CN_OK)
         base_error_set(&error, status, 0,
                        status == CN_EOF ? nullptr : "the value reader is closed or its value is damaged");
     return api_error_out(err, &error);

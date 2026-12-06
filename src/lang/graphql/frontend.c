@@ -76,16 +76,15 @@ static cn_status read_schema(struct lang_compile *compile, struct gql_state *sta
     CN_TRY(status);
     base_cursor input = {state->encoded, state->encoded + len};
     val_ref sdl;
-    if (!lang_graphql_schema_decode(&input, &sdl) || is_lob != (sdl.tag == FMT_TAG_LOB_REF))
-        return gql_error(run, CN_ERR_SEMANTIC, CN_DIAG_OTHER, 0, "the stored GraphQL schema cannot be read");
     if (is_lob) {
-        // A large schema is read in place from the database file.
+        // A large schema is a large row, its value the reference: read in place from the database file.
         const struct txn_env *env = txn_env(compile->ctx->txn);
         state->lob = (struct gql_lob_src){.pool = env->pool, .map = env->sm};
-        memcpy(&state->lob.loc.lob, sdl.u.raw, sizeof state->lob.loc.lob);
-        state->lob.loc.file = env->sm->slot;
-        state->lob.loc.lease = buf_file_lease(env->pool, env->sm->slot);
-        CN_TRY(gql_lob_source(&state->lob, &state->sdl_src));
+        if (store_row_lob(compile->ctx->txn, (cn_slice){state->encoded, len}, &state->lob.loc) != CN_OK ||
+            state->lob.loc.lob.inner_tag != FMT_TAG_BYTES || gql_lob_source(&state->lob, &state->sdl_src) != CN_OK)
+            return gql_error(run, CN_ERR_SEMANTIC, CN_DIAG_OTHER, 0, "the stored GraphQL schema cannot be read");
+    } else if (!lang_graphql_schema_decode(&input, &sdl) || sdl.tag != FMT_TAG_BYTES) {
+        return gql_error(run, CN_ERR_SEMANTIC, CN_DIAG_OTHER, 0, "the stored GraphQL schema cannot be read");
     } else {
         state->sdl_src = base_src_slice(&sdl.u.s);
     }

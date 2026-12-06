@@ -90,6 +90,37 @@ static cn_status find_or_add(struct ld_vec *v, uint32_t *count, uint64_t id, uin
     return CN_OK;
 }
 
+/* An end's key value cast to the type its key label's node keys have (stage 3): through its text, as a declared text
+ * column reads it. A value that does not cast fails the row. The value may borrow buf, 32 bytes. */
+static cn_status end_cast(struct ld_state *st, uint64_t rank, uint32_t k, uint64_t ordinal, val_ref *value, char *buf)
+{
+    uint64_t at = 0;
+    uint8_t want = 0;
+    CN_TRY(ld_key_tag_at(st, rank, k, &at));
+    CN_TRY(ld_vec_get(&st->keytags, at, &want));
+    const uint8_t have = value->tag == FMT_TAG_FALSE ? FMT_TAG_TRUE : value->tag;
+    if (want == 0 || have == want)
+        return CN_OK;
+    cn_slice text = {nullptr, 0};
+    int n = -1;
+    switch (value->tag) {
+    case FMT_TAG_STRING: text = value->u.s; break;
+    case FMT_TAG_INTEGER: n = snprintf(buf, 32, "%lld", (long long)value->u.i); break;
+    case FMT_TAG_FLOAT: n = snprintf(buf, 32, "%.17g", value->u.f); break;
+    case FMT_TAG_TRUE: n = snprintf(buf, 32, "true"); break;
+    case FMT_TAG_FALSE: n = snprintf(buf, 32, "false"); break;
+    default: break;
+    }
+    if (n > 0)
+        text = (cn_slice){(const uint8_t *)buf, (uint64_t)n};
+    if (text.ptr != nullptr && io_text_cast(want, text, value) == CN_OK)
+        return CN_OK;
+    char message[128];
+    snprintf(message, sizeof message, "relationship row %llu has an end key that does not cast to its key label's type",
+             (unsigned long long)ordinal);
+    return ld_fail(st, CN_ERR_CONSTRAINT, message);
+}
+
 /* One key of a relationship end into dst: the rank of its label, then the encodings of its columns in column order, read
  * from the batch row. second reads the target's cells. Returns its length. */
 static cn_status end_key(struct ld_state *st, const struct exec_batch *batch, uint32_t row, uint64_t ordinal,
@@ -107,6 +138,8 @@ static cn_status end_key(struct ld_state *st, const struct exec_batch *batch, ui
             snprintf(message, sizeof message, "relationship row %llu has no key at an end", (unsigned long long)ordinal);
             return ld_fail(st, CN_ERR_CONSTRAINT, message);
         }
+        char buf[32];
+        CN_TRY(end_cast(st, rank, k, ordinal, &value, buf));
         uint32_t part = 0;
         CN_TRY(ld_encode_key(st, &value, dst + n, SORT_RECORD_MAX - n, &part));
         n += part;

@@ -102,9 +102,20 @@ CN_TEST(u_os_runtime_claim)
         if (os_runtime_claim() != CN_ERR_RUNTIME_MISMATCH) ExitProcess(12);
         ExitProcess(0);
     }
-    // This copy claims the mark and may claim it again.
+    // This copy claims the mark and may claim it again; once released, the mark is gone until the next claim.
     CN_CHECK(os_runtime_claim() == CN_OK && os_runtime_claim() == CN_OK);
     CN_CHECK(os_test_child("u_os_runtime_claim", "claimed", "") == 0);
+    wchar_t name[64];
+    swprintf(name, 64, L"Local\\constellation-runtime-%lu", GetCurrentProcessId());
+    os_runtime_release();
+    os_runtime_release();
+    HANDLE probe = CreateMutexW(nullptr, false, name);
+    CN_CHECK(probe != nullptr && GetLastError() != ERROR_ALREADY_EXISTS);
+    CloseHandle(probe);
+    CN_CHECK(os_runtime_claim() == CN_OK);
+    probe = CreateMutexW(nullptr, false, name);
+    CN_CHECK(probe != nullptr && GetLastError() == ERROR_ALREADY_EXISTS);
+    CloseHandle(probe);
 }
 
 CN_TEST(u_os_cli_init)

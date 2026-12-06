@@ -94,7 +94,9 @@ static cn_status lob_copy(struct fn_out *out, const val_ref *value)
 
 cn_status fn_out_item(struct fn_out *out, const val_ref *value)
 {
-    out->count++;
+    // A value built item by item may be of any size (range): the build ends when the statement is cancelled.
+    const struct run_ctx *run = &out->ctx->run;
+    if (++out->count % 4096 == 0 && run->cancel != nullptr && atomic_load(run->cancel) != 0) return CN_ERR_CANCELLED;
     if (value->tag == FMT_TAG_LOB_REF) return lob_copy(out, value);
     struct {
         struct val_sink sink;
@@ -589,8 +591,7 @@ bool fn_parse_float(cn_slice text, double *out)
     return text.len > 0 && val_float_parse(&src, out) == CN_OK;
 }
 
-cn_status fn_text_piece(struct exec_ctx *ctx, const struct fn_text *text, uint64_t from, uint64_t upto,
-                            val_ref *out)
+cn_status fn_text_piece(struct exec_ctx *ctx, const struct fn_text *text, uint64_t from, uint64_t upto, val_ref *out)
 {
     struct fn_out result;
     fn_out_init(&result, ctx, FMT_TAG_STRING);

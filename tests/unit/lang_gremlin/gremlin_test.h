@@ -12,6 +12,8 @@
 /* Runs the statement through parse and check, and lowering over the registry funcs when lower is set, each phase in
  * turns of 256 units; *state keeps the tree and plan. */
 enum : uint64_t { GREMLIN_TEST_GRAPH = 7 }; /* non-zero, so a record left on graph 0 shows */
+/* The table counting the temp large values of long names and literals; a test that lowers them opens it. */
+static struct exec_lobs *gremlin_test_lobs;
 
 static inline cn_status gremlin_test_run_funcs(struct plan_test *test, const struct exec_funcs *funcs, const char *text,
                                                bool lower, struct gremlin_state *state)
@@ -27,6 +29,7 @@ static inline cn_status gremlin_test_run_funcs(struct plan_test *test, const str
     lang_parser_open(&parser, &scanner, &test->arena);
     cn_status status = bind_open(&binder, &test->arena, &test->base.ctx, key);
     binder.funcs = funcs;
+    binder.lobs = gremlin_test_lobs;
     *state = (struct gremlin_state){.graph = GREMLIN_TEST_GRAPH};
     uint8_t last = lower ? GREMLIN_PHASE_DONE : GREMLIN_PHASE_LOWER;
     while (status == CN_OK && state->phase != last) {

@@ -7,7 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 
-enum : uint32_t { NAME_BYTES_MAX = 1000, CONST_BYTES_MAX = 4000 };
+enum : uint32_t { NAME_INLINE_BYTES = 1000, CONST_BYTES_MAX = 4000 };
 
 /* Errors */
 
@@ -204,19 +204,30 @@ cn_status cy_name_src(struct cy_bind *bind, uint64_t offset, uint64_t len, uint8
     return cy_write(bind, *out, &name, sizeof name);
 }
 
+/* A leaf's text as a source read in pieces: a token's decoded content, or the source text of another node. */
+static cn_status cy_leaf_src(struct cy_bind *bind, const struct lang_ast *node, struct cy_src *text,
+                             struct base_src *src)
+{
+    struct lang_token token = leaf_token(node);
+    const bool decoded = token.kind == LANG_TOK_NAME || token.kind == LANG_TOK_QUOTED_NAME ||
+                         token.kind == LANG_TOK_STRING || token.kind == LANG_TOK_PARAMETER;
+    uint64_t len = node->len;
+    if (decoded) CN_TRY(lang_token_text(bind->parser->scanner, &token, nullptr, 0, &len));
+    *text = (struct cy_src){.scanner = bind->parser->scanner, .token = token, .raw = !decoded};
+    *src = (struct base_src){.len = len, .read_at = cy_src_read, .ctx = text};
+    return CN_OK;
+}
+
 cn_status cy_name(struct cy_bind *bind, const struct lang_ast *node, uint8_t kind, plan_ref *out)
 {
-    uint8_t text[NAME_BYTES_MAX];
+    uint8_t text[NAME_INLINE_BYTES];
     uint64_t len = 0;
     CN_TRY(cy_text(bind, node, text, sizeof text, &len));
     if (len <= sizeof text) return cy_name_bytes(bind, text, len, kind, out);
     // A longer name is read again in pieces into a temp large value.
-    struct lang_token token = leaf_token(node);
-    const bool decoded = token.kind == LANG_TOK_NAME || token.kind == LANG_TOK_QUOTED_NAME ||
-                         token.kind == LANG_TOK_STRING || token.kind == LANG_TOK_PARAMETER;
-    if (!decoded) return cy_name_src(bind, node->offset, len, kind, out);
-    struct cy_src source = {.scanner = bind->parser->scanner, .token = token};
-    const struct base_src src = {.len = len, .read_at = cy_src_read, .ctx = &source};
+    struct cy_src source;
+    struct base_src src;
+    CN_TRY(cy_leaf_src(bind, node, &source, &src));
     CN_TRY(bind_name_src(bind->binder, &src, out));
     struct plan_name name;
     CN_TRY(cy_read(bind, *out, &name, sizeof name));
@@ -693,6 +704,33 @@ cn_status cy_const(struct cy_bind *bind, uint64_t pos, const val_ref *value, pla
     return cy_expr_new(bind, PLAN_EXPR_CONST, 0, ref, sink.len, out);
 }
 
+cn_status cy_const_built(struct cy_bind *bind, uint64_t pos, struct val_builder *builder, uint64_t len, plan_ref *out)
+{
+    val_ref value;
+    lob_loc loc;
+    cn_status status = val_builder_finish(builder, &value);
+    // Near the inline limit the encoded head can be short enough for the value to stay inline.
+    bool inline_value = status == CN_OK && value.tag != FMT_TAG_LOB_REF;
+    if (inline_value) status = cy_const(bind, pos, &value, out);
+    val_builder_close(builder);
+    if (status != CN_OK || inline_value) return status;
+    memcpy(&loc, value.u.raw, sizeof loc);
+    status = bind->lobs == nullptr ? CN_ERR_UNSUPPORTED : exec_lob_ref(bind->lobs, &loc);
+    if (status != CN_OK) {
+        lob_drop_temp(bind->run, &loc);
+        return status == CN_ERR_UNSUPPORTED ? cy_fail(bind, status, CY_DETAIL_NOT_SUPPORTED, pos,
+                                                      "a value of this length needs a statement to hold it")
+                                            : status;
+    }
+    plan_ref held = 0;
+    struct plan_expr expr;
+    CN_TRY(cy_new(bind, &loc, sizeof loc, &held));
+    CN_TRY(cy_expr_new(bind, PLAN_EXPR_CONST, 0, held, len, out));
+    CN_TRY(cy_read(bind, *out, &expr, sizeof expr));
+    expr.flags = PLAN_EXPR_CONST_LOB;
+    return cy_write(bind, *out, &expr, sizeof expr);
+}
+
 cn_status cy_int(struct cy_bind *bind, int64_t number, plan_ref *out)
 {
     val_ref value = {.tag = FMT_TAG_INTEGER, .u.i = number};
@@ -818,27 +856,44 @@ static cn_status schema_arg(struct cy_bind *bind, plan_ref *args, const val_ref 
     return cy_append(bind, args, expr);
 }
 
-static cn_status schema_text(struct cy_bind *bind, plan_ref *args, const uint8_t *text, uint64_t len)
+/* A string constant appended to args: prefix (or nothing), then the text of each child of node at the indexes given,
+ * joined by '_' and read in pieces, so a name of any length is held as a temp large value. */
+static cn_status schema_name_arg(struct cy_bind *bind, const struct lang_ast *node, plan_ref *args, const char *prefix,
+                                 const uint64_t *children, uint32_t n)
 {
-    const val_ref value = {.tag = FMT_TAG_STRING, .u.s = {text, (uint32_t)len}};
-    return schema_arg(bind, args, &value);
-}
-
-/* A child's text appended to buf at *len, after sep when *len is not 0; fails past NAME_BYTES_MAX. */
-static cn_status schema_name_part(struct cy_bind *bind, const struct lang_ast *node, uint64_t index, uint8_t *buf,
-                                  uint64_t *len, bool with_sep)
-{
-    plan_ref ref = 0;
-    struct lang_ast part;
-    uint64_t n = 0;
-    CN_TRY(cy_child(bind, node, index, &ref));
-    CN_TRY(cy_ast(bind, ref, &part));
-    if (with_sep && *len < NAME_BYTES_MAX) buf[(*len)++] = '_';
-    if (*len < NAME_BYTES_MAX) CN_TRY(cy_text(bind, &part, buf + *len, NAME_BYTES_MAX - (uint32_t)*len, &n));
-    *len += n;
-    if (*len <= NAME_BYTES_MAX) return CN_OK;
-    return cy_fail(bind, CN_ERR_UNSUPPORTED, CY_DETAIL_NOT_SUPPORTED, part.offset,
-                   "names longer than 1,000 bytes are not supported");
+    struct val_builder builder = {0};
+    uint64_t len = prefix != nullptr ? strlen(prefix) : 0;
+    cn_status status = val_builder_init(&builder, bind->run, FMT_TAG_STRING);
+    if (status == CN_OK && len != 0) status = val_builder_append(&builder, (cn_slice){(const uint8_t *)prefix, len});
+    for (uint32_t i = 0; status == CN_OK && i < n; i++) {
+        plan_ref ref = 0;
+        struct lang_ast part;
+        struct cy_src text;
+        struct base_src src;
+        status = cy_child(bind, node, children[i], &ref);
+        if (status == CN_OK) status = cy_ast(bind, ref, &part);
+        if (status == CN_OK) status = cy_leaf_src(bind, &part, &text, &src);
+        if (status == CN_OK && len != 0) {
+            status = val_builder_append(&builder, (cn_slice){(const uint8_t *)"_", 1});
+            len++;
+        }
+        uint8_t piece[512];
+        for (uint64_t off = 0; status == CN_OK && off < src.len;) {
+            uint32_t got = 0;
+            status = src.read_at(&src, off, piece, sizeof piece, &got);
+            if (status == CN_OK && got == 0) status = CN_ERR_IO;
+            if (status == CN_OK) status = val_builder_append(&builder, (cn_slice){piece, got});
+            off += got;
+        }
+        len += src.len;
+    }
+    plan_ref expr = 0;
+    if (status != CN_OK) {
+        val_builder_close(&builder);
+        return status;
+    }
+    CN_TRY(cy_const_built(bind, node->offset, &builder, len, &expr));
+    return cy_append(bind, args, expr);
 }
 
 /* CREATE or DROP of an index or constraint: one Catalog node whose arguments are constants (plan.h). An unnamed
@@ -848,14 +903,12 @@ static cn_status schema_plan(struct cy_bind *bind, const struct lang_ast *node, 
     const bool create = node->op == PLAN_CATALOG_CREATE_INDEX || node->op == PLAN_CATALOG_CREATE_CONSTRAINT;
     const bool index = node->op == PLAN_CATALOG_CREATE_INDEX || node->op == PLAN_CATALOG_DROP_INDEX;
     const val_ref flag = {.tag = (node->flags & CY_SCHEMA_IF) ? FMT_TAG_TRUE : FMT_TAG_FALSE};
-    uint8_t name[NAME_BYTES_MAX];
-    uint64_t count = 0, len = 0;
+    uint64_t count = 0, parts[CAT_PROPS_MAX + 1] = {0};
     plan_ref args = 0, first = 0;
     CN_TRY(cy_count(bind, node, &count));
     CN_TRY(cy_child(bind, node, 0, &first));
-    if (first != 0) CN_TRY(schema_name_part(bind, node, 0, name, &len, false));
     if (!create) {
-        CN_TRY(schema_text(bind, &args, name, len));
+        CN_TRY(schema_name_arg(bind, node, &args, nullptr, parts, first != 0 ? 1 : 0));
         CN_TRY(schema_arg(bind, &args, &flag));
     } else {
         const uint64_t n_props = (count - 3) / 2;
@@ -876,18 +929,15 @@ static cn_status schema_plan(struct cy_bind *bind, const struct lang_ast *node, 
                 return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_UNEXPECTED_SYNTAX, node->offset,
                                "each property must be of the variable FOR declares");
         }
-        if (first == 0) {
-            static const char index_word[] = "index", constraint_word[] = "constraint";
-            len = index ? sizeof index_word - 1 : sizeof constraint_word - 1;
-            memcpy(name, index ? index_word : constraint_word, len);
-            CN_TRY(schema_name_part(bind, node, 2, name, &len, true));
-            for (uint64_t i = 0; i < n_props; i++) CN_TRY(schema_name_part(bind, node, 4 + 2 * i, name, &len, true));
+        if (first != 0) {
+            CN_TRY(schema_name_arg(bind, node, &args, nullptr, parts, 1));
+        } else {
+            parts[0] = 2;
+            for (uint64_t i = 0; i < n_props; i++) parts[1 + i] = 4 + 2 * i;
+            CN_TRY(schema_name_arg(bind, node, &args, index ? "index" : "constraint", parts, (uint32_t)n_props + 1));
         }
-        CN_TRY(schema_text(bind, &args, name, len));
-        uint8_t label[NAME_BYTES_MAX];
-        uint64_t label_len = 0;
-        CN_TRY(schema_name_part(bind, node, 2, label, &label_len, false));
-        CN_TRY(schema_text(bind, &args, label, label_len));
+        parts[0] = 2;
+        CN_TRY(schema_name_arg(bind, node, &args, nullptr, parts, 1));
         const int64_t kind = index                                  ? PLAN_SCHEMA_VALUE
                              : (node->flags & CY_SCHEMA_UNIQUE)     ? PLAN_SCHEMA_UNIQUE
                              : (node->flags & CY_SCHEMA_NOT_NULL) ? PLAN_SCHEMA_NOT_NULL
@@ -899,9 +949,8 @@ static cn_status schema_plan(struct cy_bind *bind, const struct lang_ast *node, 
         CN_TRY(schema_arg(bind, &args, &element));
         CN_TRY(schema_arg(bind, &args, &flag));
         for (uint64_t i = 0; i < n_props; i++) {
-            uint64_t key_len = 0;
-            CN_TRY(schema_name_part(bind, node, 4 + 2 * i, label, &key_len, false));
-            CN_TRY(schema_text(bind, &args, label, key_len));
+            parts[0] = 4 + 2 * i;
+            CN_TRY(schema_name_arg(bind, node, &args, nullptr, parts, 1));
         }
     }
     const struct plan_catalog params = {.args = args, .op = node->op};

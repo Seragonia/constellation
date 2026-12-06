@@ -27,6 +27,10 @@ void cn_cli_slab_put(uint8_t *slab);
 cn_status cn_cli_alloc(uint32_t bytes, void **out);
 /* Frees every cn_cli_alloc object and its slabs. */
 void cn_cli_reset(void);
+/* cn_bind_text and cn_bind_value_begin for the parameter at index (cn_stmt_param_name's order), so the CLI matches a
+ * name of any length in pieces and never holds it whole. */
+cn_status cn_cli_bind_text_at(cn_stmt, uint32_t index, uint32_t type, const char *text, uint64_t len, cn_error *err);
+cn_status cn_cli_bind_value_begin_at(cn_stmt, uint32_t index, cn_value_writer *out);
 
 /* A chain of slabs holding bytes: each slab's first 8 bytes link to the next and the payload follows. len counts the
  * bytes held; every slab but the last is full. */

@@ -42,6 +42,7 @@ static cn_status stage_step(struct lang_compile *compile, struct sparql_state *s
         CN_TRY(sparql_parse_step(&state->parse));
         CN_TRY(sparql_syms_open(&state->syms, lang_compile_arena(compile), binder->ctx, binder->key));
         state->syms_open = true;
+        state->syms.lobs = compile->ctx->lobs;
         sparql_check_open(&state->u.check, &state->parse, &state->syms);
         state->stage = STAGE_CHECK;
         return LANG_YIELD;
@@ -53,6 +54,7 @@ static cn_status stage_step(struct lang_compile *compile, struct sparql_state *s
         state->syms_open = false;
         CN_TRY(sparql_syms_open(&state->syms, lang_compile_arena(compile), binder->ctx, binder->key));
         state->syms_open = true;
+        state->syms.lobs = compile->ctx->lobs;
         uint64_t graph = 0;
         CN_TRY(lang_bound_graph(compile, &graph));
         sparql_lower_open(&state->u.lower, &state->parse, &state->syms, binder, compile->ctx->lobs, graph);

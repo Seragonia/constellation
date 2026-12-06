@@ -15,7 +15,8 @@ enum : uint32_t {
     API_RUN_OVERHEAD = 5,  /* control, the large-value table, the compile window or two held batches */
     API_RUN_WANT = 64,     /* slabs asked for one execution */
     API_AUX_COLS = 6,      /* typed column copies one batch can hold */
-    API_READER_DEPTH = 336 /* a 1,000-byte value nests no deeper */
+    API_READER_DEPTH = 336, /* a 1,000-byte value nests no deeper */
+    API_PARAM_BY_NAME = UINT32_MAX /* a bind that finds its parameter by name, not by index */
 };
 
 struct api_lob;
@@ -33,8 +34,10 @@ struct api_pieces {
     uint64_t len;
 };
 
-/* Adds a piece of n bytes, at most API_TEXT_PIECE, at the end of list, allocated in chunk; *room is its bytes. */
-[[nodiscard]] cn_status api_pieces_add(mem_chunk *chunk, struct api_pieces *list, uint32_t n, uint8_t **room);
+/* Adds a piece of n bytes, at most API_TEXT_PIECE, at the end of list, allocated in chunk, whose account's grant grows
+ * as far as the runtime allows; *room is its bytes. CN_ERR_MEMORY_LIMIT when it cannot grow. */
+[[nodiscard]] cn_status api_pieces_add(mem_runtime *runtime, mem_chunk *chunk, struct api_pieces *list, uint32_t n,
+                                       uint8_t **room);
 /* Whether list holds exactly the len bytes at bytes. */
 bool api_pieces_equal(const struct api_pieces *list, const uint8_t *bytes, uint64_t len);
 /* Copies at most cap bytes of list from offset, at most its length, to dst; the bytes copied. */
@@ -92,11 +95,14 @@ struct api_stmt {
     uint64_t ops[2];      /* the operators of the last compiled plan, one bit per plan_op */
     uint32_t credit;      /* result batches a run may hold, 0 for the default */
     uint32_t tickets;     /* scheduler tickets of a run, 0 for the default */
+    uint64_t timeout_ms;  /* CN_STMT_TIMEOUT_MS, 0 for none */
+    uint32_t explain_grant_slabs; /* CN_STMT_EXPLAIN_GRANT_BYTES in slabs, 0 for the admission preview */
     struct api_lob *lobs; /* temp large values of the parameters bound by writers, given back at destroy */
 };
 
 struct api_column {
     struct api_pieces name;
+    uint32_t tags, element_tags; /* the plan's type of the column and of a list's items, PLAN_TYPE_ANY_TAGS for any */
 };
 
 /* A container the reader is inside: where it ends in the value, the items left, and for a map or path which part
@@ -134,6 +140,18 @@ struct api_long_level {
     uint8_t done;
 };
 
+/* The text a cn_value borrows that its cell does not hold: decimal digits, blank node labels and the IRIs of RDF
+ * literal datatypes. A batch's texts keep each by its cell or id in slots, so a cell read twice costs nothing more; a
+ * reader's are dropped at its next call and keep no slots. */
+struct api_lent;
+struct api_big;
+struct api_texts {
+    mem_chunk chunk;
+    struct api_lent **slots;
+    struct api_big *big; /* allocations above MEM_CHUNK_ALLOC_MAX, each a slab of its own */
+    bool open;
+};
+
 struct api_reader {
     struct api_batch *batch;
     val_ref top;
@@ -156,6 +174,9 @@ struct api_reader {
     struct api_cell_lob path;     /* a large path being walked in READER_PATH */
     uint64_t path_off, path_left; /* the next step's offset in the path's content, and the items left */
     bool path_counted;            /* the path's count is read, at its first step */
+    bool lend;                    /* the last scalar is lent, a decimal, blank node or RDF literal */
+    val_ref lent;                 /* that scalar, borrowed to the next call */
+    struct api_texts texts;
     struct api_reader_frame frames[API_READER_DEPTH];
 };
 
@@ -177,7 +198,10 @@ struct api_batch {
         uint32_t kind;
         uint32_t offset;
     } aux_col[API_AUX_COLS];
-    _Atomic uint32_t lock; /* the aux area and the reader slot */
+    struct api_texts texts; /* under lock */
+    uint32_t first;         /* the rows before it were read by an Arrow stream that stopped at it */
+    bool resume;            /* its release gives it back to its run, which hands it out again from first */
+    _Atomic uint32_t lock;  /* the aux area, the texts and the reader slot */
     bool reader_open;
     bool lob_open;
     struct api_cell_lob lob;
@@ -193,6 +217,15 @@ enum api_run_op : uint8_t {
     API_OP_DESTROY
 };
 
+/* The host source a statement reads now through the run's handoff slot, one at a time: the slab's bytes not yet taken,
+ * asked while the host fills it. */
+struct api_host_read {
+    uint32_t index;
+    uint32_t pos, len;
+    cn_status failed; /* the host's read error, which the statement fails with */
+    bool asked, ended;
+};
+
 /* One execution, and the compile of a prepare: its account, its plan, its transaction's statement and its rows. The
  * result handle owns it; batches keep it alive until the last is released. Only the holder of busy touches it. */
 struct api_run {
@@ -206,10 +239,16 @@ struct api_run {
     mem_chunk chunk;
     _Atomic uint32_t busy;
     _Atomic uint32_t cancelled; /* run_ctx.cancel: nonzero is cancelled */
+    bool timed_out;             /* the deadline cancelled the run */
+    bool end_emitted;           /* its STMT_END event is in the ring */
+    uint64_t start_ns;          /* when the run began, for its STMT_END event */
+    uint64_t deadline_ns;       /* cn_execute's start plus the statement's timeout, 0 for none */
+    uint64_t host_poll_ns;      /* when the host's poll is next due */
     _Atomic uint32_t released_lock;
     struct api_batch *released; /* batches the host released, until a task gives their slabs back */
     struct api_batch *free_batches;
     struct api_batch *out_batch;
+    struct api_batch *resumed; /* under released_lock: the next batch cn_result_next hands out, from its first row */
     uint32_t outstanding;
     uint32_t credit;
     struct base_error error;
@@ -226,6 +265,8 @@ struct api_run {
     plan_ref logical, physical;
     struct api_param *params;
     struct api_column *cols;
+    struct sch_handoff handoff; /* holds a slab only while a parameter is a host source */
+    struct api_host_read host;
     uint32_t n_params;
     uint32_t n_cols;
     mem_slab ready; /* the next batch to hand out */
@@ -278,6 +319,10 @@ cn_status api_lob_foreign(const struct api_stmt *stmt, struct exec_lobs *lobs, c
 cn_status api_stmt_param_read(cn_stmt handle, const char *name, uint64_t name_len, uint64_t off, uint8_t *dst,
                               uint32_t cap, uint32_t *n, uint64_t *len);
 
+/* An Arrow stream stopped at row of batch; the batch's release gives it back to its run, and the next
+ * cn_result_next of the result hands it out again from that row. */
+void api_batch_resume(cn_batch handle, uint32_t row);
+
 /* api_value.c: the cell of a batch as val reads it, and the batch's short lock (its aux area and reader and lob slots).
  */
 cn_status batch_cell(const struct api_batch *batch, uint32_t col, uint32_t row, val_ref *out);
@@ -286,6 +331,23 @@ void batch_unlock(struct api_batch *batch);
 
 /* api_value.c */
 void api_value_from_val(const val_ref *value, cn_value *out);
+/* api_value_text.c: fills what api_value_from_val leaves to a lender, a decimal's digits, a blank node's label and an
+ * RDF literal's datatype IRI, read at the latest committed state of graph 0's dictionary. The digits and label live in
+ * texts, the IRI in the batch's texts; the caller holds the batch lock when texts are the batch's, and never when they
+ * are a reader's. CN_ERR_RESULT_CREDIT when the result's memory cannot grow, CN_ERR_TYPE_UNREPRESENTABLE for a
+ * datatype IRI longer than datatype_len holds. */
+[[nodiscard]] cn_status api_value_lend(struct api_batch *batch, struct api_texts *texts, const val_ref *value,
+                                       cn_value *out);
+/* Gives back the memory of texts; with drop false it keeps its first slab for reuse, as a reader does between calls. */
+void api_texts_free(struct api_texts *texts, bool drop);
+/* Whether value is one api_value_lend fills. */
+bool api_value_lent(const val_ref *value);
+/* The value encoding of a scalar cn_value a bind takes: what api_value_to_val takes, and decimals, vectors and blank
+ * nodes. CN_ERR_ARGUMENT for a value no bind takes (flags, a decimal digit string with a leading zero or a non-digit);
+ * CN_ERR_UNSUPPORTED for an RDF literal and a vector past an inline value. */
+[[nodiscard]] cn_status api_value_encode(const cn_value *value, struct val_sink *sink);
+/* A decimal, blank node or RDF literal cn_value as text, in the forms val_text gives. */
+[[nodiscard]] cn_status api_term_text(const cn_value *value, bool json, struct val_sink *sink);
 /* The val_ref of a scalar cn_value, its fixed body built in out->u.raw; CN_ERR_ARGUMENT for a value no bind takes. */
 [[nodiscard]] cn_status api_value_to_val(const cn_value *value, val_ref *out);
 

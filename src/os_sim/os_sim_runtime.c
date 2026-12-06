@@ -275,6 +275,11 @@ cn_status os_runtime_claim(void)
     return CN_OK;
 }
 
+void os_runtime_release(void)
+{
+    os_sim.claimed = false;
+}
+
 void os_sim_runtime_claimed_elsewhere(void)
 {
     os_sim.claimed_elsewhere = true;

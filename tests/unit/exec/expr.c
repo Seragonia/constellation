@@ -348,6 +348,13 @@ static cn_status fn_twice(struct exec_ctx *, const val_ref *args, uint32_t, val_
     return CN_OK;
 }
 
+/* One adapter for many registrations: the entry its call runs for, as its registry id. */
+static cn_status fn_which(struct exec_ctx *ctx, const val_ref *, uint32_t, val_ref *out)
+{
+    *out = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = (int64_t)exec_func_id(ctx->funcs, ctx->entry)};
+    return CN_OK;
+}
+
 static void funcs_body(void *, uint32_t, int *failed)
 {
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
@@ -383,6 +390,25 @@ static void funcs_body(void *, uint32_t, int *failed)
     uint32_t id = exec_func_id(funcs, entry);
     CN_CHECK(exec_func_get(funcs, id) == entry && exec_func_get(funcs, id + 1) == nullptr);
 
+    /* Registrations past one slab: every entry keeps its id and its place. */
+    enum : uint32_t { MANY = 1500 };
+    static char many_names[MANY][8];
+    for (uint32_t i = 0; i < MANY; i++) {
+        struct func_entry host = twice;
+        (void)snprintf(many_names[i], sizeof many_names[i], "h%05u", i);
+        host.name = many_names[i];
+        host.name_len = 6;
+        // NOLINTNEXTLINE(performance-no-int-to-ptr): a function pointer by contract
+        host.impl = (const void *)(uintptr_t)fn_which;
+        CN_CHECK(exec_func_register(funcs, &host) == CN_OK);
+    }
+    CN_CHECK(exec_func_get(funcs, id) == entry && exec_func_get(funcs, id + MANY + 1) == nullptr);
+    for (uint32_t i = 0; i < MANY; i += 7) {
+        const struct func_entry *host = nullptr;
+        CN_CHECK(exec_func_find(funcs, 1, (cn_slice){(const uint8_t *)many_names[i], 6}, 1, &host) == CN_OK);
+        CN_CHECK(exec_func_id(funcs, host) == id + 1 + i && exec_func_get(funcs, id + 1 + i) == host);
+    }
+
     /* A failing call names its function for the error tables. */
     CN_CHECK(exec_func_find(funcs, 1, (cn_slice){(const uint8_t *)"abs", 3}, 1, &entry) == CN_OK);
     plan_ref abs_min = exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, exec_func_id(funcs, entry), 0, 1,
@@ -399,6 +425,13 @@ static void funcs_body(void *, uint32_t, int *failed)
     plan_ref call = exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, id, 0, 1, exec_test_int(&fixture, 21));
     CN_CHECK(exec_expr_open(&compiled, &fixture.ctx, call) == CN_OK);
     CN_CHECK(exec_expr_eval(&compiled, nullptr, 0, &value) == CN_OK && value.tag == FMT_TAG_INTEGER && value.u.i == 42);
+    exec_expr_close(&compiled);
+
+    /* A call runs with its own entry in the context, and leaves none behind. */
+    call = exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, id + 1 + 1000, 0, 1, exec_test_int(&fixture, 0));
+    CN_CHECK(exec_expr_open(&compiled, &fixture.ctx, call) == CN_OK);
+    CN_CHECK(exec_expr_eval(&compiled, nullptr, 0, &value) == CN_OK && value.tag == FMT_TAG_INTEGER &&
+             value.u.i == (int64_t)id + 1 + 1000 && fixture.ctx.entry == nullptr);
     exec_expr_close(&compiled);
     CN_CHECK(exec_test_close(&fixture));
 }

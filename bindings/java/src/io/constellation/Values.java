@@ -71,7 +71,9 @@ final class Values {
     static Object decode(byte[] rec) {
         ByteBuffer b = ByteBuffer.wrap(rec, 4, rec.length - 4).order(ByteOrder.LITTLE_ENDIAN);
         int type = b.getInt();
-        if (b.getInt() != 0) return LARGE;
+        boolean container = type == CnType.LIST || type == CnType.SET || type == CnType.MAP || type == CnType.PATH
+                || type == CnType.RDF_TRIPLE;
+        if (b.getInt() != 0) return container ? CONTAINER : LARGE;
         try {
             switch (type) {
                 case CnType.NULL:

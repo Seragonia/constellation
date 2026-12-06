@@ -154,6 +154,7 @@ MODULE_OF = {m: m for m in MODULES.split()} | {
     "recover": "ckpt",
     "recovery": "ckpt",
     "model": "store",
+    "check": "store",
     "op": "exec",
     "fn": "exec",
     "path": "exec",

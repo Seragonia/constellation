@@ -224,27 +224,47 @@ cn_status sparql_name(struct sparql_lower *lower, const uint8_t *bytes, uint32_t
     return sparql_rec_new(lower, &name, sizeof name, out);
 }
 
-/* A term of the given kind whose bytes are copied; IRIs and strings also get their constant. */
-static cn_status text_term(struct sparql_lower *lower, uint8_t kind, const uint8_t *bytes, uint32_t len, plan_ref *out)
+/* A plan name of the bytes a source reads, of any length: above SPARQL_NAME_MAX they are a temp large value. */
+cn_status sparql_name_src(struct sparql_lower *lower, const struct base_src *src, plan_ref *out)
 {
-    struct sparql_term term = {.kind = kind, .len = len};
-    CN_TRY(bytes_new(lower, bytes, len, &term.bytes));
-    uint8_t *pinned = nullptr;
-    CN_TRY(plan_arena_pin(lower->arena, term.bytes, (void **)&pinned));
-    val_ref value = {.tag = kind == TERM_IRI ? FMT_TAG_IRI : FMT_TAG_STRING, .u.s = {pinned, len}};
-    cn_status status = sparql_const(lower, &value, &term.expr);
-    plan_arena_unpin(lower->arena, term.bytes);
-    CN_TRY(status);
-    return sparql_rec_new(lower, &term, sizeof term, out);
+    if (src->len > SPARQL_NAME_MAX) {
+        lob_loc loc;
+        CN_TRY(lang_name_lob(lower->lobs, lower->parse->ctx, src, &loc));
+        plan_ref stored = 0;
+        void *ptr = nullptr;
+        CN_TRY(plan_arena_alloc(lower->arena, sizeof loc, &stored));
+        CN_TRY(plan_arena_pin(lower->arena, stored, &ptr));
+        memcpy(ptr, &loc, sizeof loc);
+        plan_arena_unpin(lower->arena, stored);
+        struct plan_name name = {.len = src->len, .is_lob = 1, .bytes = stored};
+        return sparql_rec_new(lower, &name, sizeof name, out);
+    }
+    for (uint64_t off = 0; off < src->len;) {
+        uint32_t n = 0;
+        CN_TRY(src->read_at(src, off, lower->text + off, (uint32_t)(src->len - off), &n));
+        if (n == 0) return CN_ERR_INTERNAL;
+        off += n;
+    }
+    return sparql_name(lower, lower->text, (uint32_t)src->len, out);
 }
 
 cn_status sparql_iri_term(struct sparql_lower *lower, const uint8_t *iri, uint32_t len, plan_ref *out)
 {
-    return text_term(lower, TERM_IRI, iri, len, out);
+    const cn_slice bytes = {iri, len};
+    const struct base_src src = base_src_slice(&bytes);
+    return sparql_text_term(lower, TERM_IRI, 0, &src, out);
 }
 
 cn_status sparql_call(struct sparql_lower *lower, uint64_t pos, const char *name, uint32_t len, plan_ref args,
                       plan_ref *out)
+{
+    plan_ref stored = 0;
+    CN_TRY(bytes_new(lower, (const uint8_t *)name, len, &stored));
+    return sparql_call_ref(lower, pos, stored, len, args, out);
+}
+
+cn_status sparql_call_ref(struct sparql_lower *lower, uint64_t pos, plan_ref name, uint32_t len, plan_ref args,
+                          plan_ref *out)
 {
     uint64_t argc = 0;
     CN_TRY(sparql_list_count(lower, args, &argc));
@@ -252,15 +272,16 @@ cn_status sparql_call(struct sparql_lower *lower, uint64_t pos, const char *name
     uint32_t id = 0;
     cn_status status = CN_ERR_NOT_FOUND;
     if (lower->binder != nullptr && lower->binder->funcs != nullptr) {
-        plan_ref stored = 0;
-        CN_TRY(bytes_new(lower, (const uint8_t *)name, len, &stored));
-        struct lang_name lookup = {.len = len, .u.inline_bytes = stored};
+        struct lang_name lookup = {.len = len, .u.inline_bytes = name};
         status = bind_func_lookup(lower->binder, CN_LANG_SPARQL, &lookup, (uint32_t)argc, &entry, &id);
     }
     if (status == CN_ERR_NOT_FOUND) {
         char message[160];
+        const char *bytes = nullptr;
+        CN_TRY(plan_arena_pin(lower->arena, name, (void **)&bytes));
         (void)snprintf(message, sizeof message, "the SPARQL function %.*s with %u arguments is not supported yet",
-                       (int)(len < 100 ? len : 100), name, (unsigned)argc);
+                       (int)(len < 100 ? len : 100), bytes, (unsigned)argc);
+        plan_arena_unpin(lower->arena, name);
         return sparql_unsupported(lower, pos, message);
     }
     CN_TRY(status);
@@ -304,11 +325,9 @@ cn_status sparql_template_key(struct sparql_lower *lower, plan_ref label, plan_r
 {
     struct sparql_sym sym;
     CN_TRY(sparql_rec_read(lower, label, &sym, sizeof sym));
-    uint8_t *name = nullptr;
-    CN_TRY(plan_arena_pin(lower->arena, label, (void **)&name));
-    cn_status status = sparql_sym_get(lower->syms, SPARQL_SYM_TEMPLATE_LABEL, name + sizeof sym, sym.len, key);
-    plan_arena_unpin(lower->arena, label);
-    return status;
+    struct sparql_sym_text text = {lower->syms, label};
+    struct base_src name = sparql_sym_src(&text, sym.len);
+    return sparql_sym_get_src(lower->syms, SPARQL_SYM_TEMPLATE_LABEL, &name, key);
 }
 
 cn_status sparql_term_expr(struct sparql_lower *lower, plan_ref ref, bool templ, plan_ref *out)
@@ -323,226 +342,52 @@ cn_status sparql_term_expr(struct sparql_lower *lower, plan_ref ref, bool templ,
     return sparql_bnode_expr(lower, key, out);
 }
 
-/* Reads [pos, pos + len) of the text into l->text; CN_ERR_UNSUPPORTED above SPARQL_NAME_MAX bytes. */
-static cn_status text_read(struct sparql_lower *lower, uint64_t pos, uint64_t len, const char *what)
-{
-    if (len > SPARQL_NAME_MAX) {
-        char message[96];
-        (void)snprintf(message, sizeof message, "%s above 1,000 bytes are not supported yet", what);
-        return sparql_unsupported(lower, pos, message);
-    }
-    uint32_t n = 0;
-    return lang_scan_read(lower->parse->scanner, pos, lower->text, (uint32_t)len, &n);
-}
-
-/* The content of an IRI or string token, escapes resolved, into an arena object of at most SPARQL_TEXT_MAX bytes. */
-static cn_status token_content(struct sparql_lower *lower, const struct sparql_item *token, plan_ref *bytes,
-                               uint32_t *len)
-{
-    struct lang_token term = {
-        .kind = token->kind, .flags = (uint16_t)token->n, .offset = token->offset, .len = token->c};
-    uint64_t whole = 0;
-    CN_TRY(lang_token_text(lower->parse->scanner, &term, nullptr, 0, &whole));
-    if (whole > SPARQL_TEXT_MAX)
-        return sparql_unsupported(lower, token->offset, "IRIs and strings above 4,000 bytes are not supported yet");
-    CN_TRY(plan_arena_alloc(lower->arena, whole == 0 ? 1 : (uint32_t)whole, bytes));
-    uint8_t *dst = nullptr;
-    CN_TRY(plan_arena_pin(lower->arena, *bytes, (void **)&dst));
-    cn_status status = lang_token_text(lower->parse->scanner, &term, dst, (uint32_t)whole, &whole);
-    plan_arena_unpin(lower->arena, *bytes);
-    *len = (uint32_t)whole;
-    return status;
-}
-
-/* RFC 3986 5.2.4: removes "." and ".." segments of path[0, len) in place. */
-static uint32_t remove_dots(uint8_t *path, uint32_t len)
-{
-    uint32_t read_at = 0, out = 0;
-    while (read_at < len) {
-        uint32_t rest = len - read_at;
-        const uint8_t *segment = path + read_at;
-        if (rest >= 3 && memcmp(segment, "../", 3) == 0) {
-            read_at += 3;
-        } else if ((rest >= 2 && memcmp(segment, "./", 2) == 0) || (rest >= 3 && memcmp(segment, "/./", 3) == 0)) {
-            read_at += 2;
-        } else if (rest == 2 && memcmp(segment, "/.", 2) == 0) {
-            read_at += 1;
-            path[read_at] = '/';
-        } else if ((rest >= 4 && memcmp(segment, "/../", 4) == 0) || (rest == 3 && memcmp(segment, "/..", 3) == 0)) {
-            read_at += rest == 3 ? 2 : 3;
-            if (rest == 3) path[read_at] = '/';
-            while (out > 0) {
-                out--;
-                if (path[out] == '/') break;
-            }
-        } else if ((rest == 1 && segment[0] == '.') || (rest == 2 && memcmp(segment, "..", 2) == 0)) {
-            read_at = len;
-        } else {
-            do {
-                path[out++] = path[read_at++];
-            } while (read_at < len && path[read_at] != '/');
-        }
-    }
-    return out;
-}
-
-/* The parts of a reference: scheme ends before scheme_end (0 when none), authority in [auth, path), the path up to
- * query, the query up to fragment (each 'len' when absent). */
-struct iri_parts {
-    uint32_t scheme_end, auth, path, query, fragment;
-    bool has_auth;
-};
-
-static struct iri_parts iri_split(const uint8_t *iri, uint32_t len)
-{
-    struct iri_parts parts = {.query = len, .fragment = len};
-    uint32_t i = 0;
-    while (i < len && iri[i] != ':' && iri[i] != '/' && iri[i] != '?' && iri[i] != '#') i++;
-    if (i > 0 && i < len && iri[i] == ':')
-        parts.scheme_end = ++i;
-    else
-        i = 0;
-    parts.auth = parts.path = i;
-    if (len - i >= 2 && iri[i] == '/' && iri[i + 1] == '/') {
-        parts.has_auth = true;
-        parts.auth = i + 2;
-        for (i += 2; i < len && iri[i] != '/' && iri[i] != '?' && iri[i] != '#';) i++;
-        parts.path = i;
-    }
-    for (; i < len && iri[i] != '?' && iri[i] != '#';) i++;
-    parts.query = i;
-    for (; i < len && iri[i] != '#';) i++;
-    parts.fragment = i;
-    if (parts.query < len && iri[parts.query] != '?') parts.query = parts.fragment;
-    return parts;
-}
-
-/* RFC 3986 5.2.2 into out (SPARQL_TEXT_MAX bytes); false when the result is longer. */
-static bool iri_resolve(const uint8_t *base, uint32_t base_len, const uint8_t *ref, uint32_t ref_len, uint8_t *out,
-                        uint32_t *out_len)
-{
-    struct iri_parts ref_parts = iri_split(ref, ref_len), base_parts = iri_split(base, base_len);
-    uint32_t n = 0;
-#define PUT(src, from, to)                                                                                             \
-    do {                                                                                                               \
-        if ((to) - (from) > SPARQL_TEXT_MAX - n) return false;                                                         \
-        memcpy(out + n, (src) + (from), (to) - (from));                                                                \
-        n += (to) - (from);                                                                                            \
-    } while (0)
-    uint32_t path_start;
-    if (ref_parts.scheme_end != 0) {
-        PUT(ref, 0, ref_parts.path);
-        path_start = n;
-        PUT(ref, ref_parts.path, ref_parts.query);
-        n = path_start + remove_dots(out + path_start, n - path_start);
-        PUT(ref, ref_parts.query, ref_len);
-    } else {
-        PUT(base, 0, base_parts.scheme_end);
-        if (ref_parts.has_auth) {
-            PUT(ref, 0, ref_parts.path);
-            path_start = n;
-            PUT(ref, ref_parts.path, ref_parts.query);
-            n = path_start + remove_dots(out + path_start, n - path_start);
-        } else {
-            PUT(base, base_parts.scheme_end, base_parts.path);
-            path_start = n;
-            if (ref_parts.path == ref_parts.query) {
-                PUT(base, base_parts.path, base_parts.query);
-                if (ref_parts.query == ref_parts.fragment) PUT(base, base_parts.query, base_parts.fragment);
-            } else if (ref[ref_parts.path] == '/') {
-                PUT(ref, ref_parts.path, ref_parts.query);
-                n = path_start + remove_dots(out + path_start, n - path_start);
-            } else {
-                // Merge: the base path up to its last '/', or "/" when the base has an authority and no path.
-                uint32_t slash = base_parts.query;
-                while (slash > base_parts.path && base[slash - 1] != '/') slash--;
-                if (base_parts.has_auth && base_parts.path == base_parts.query)
-                    PUT((const uint8_t *)"/", 0, 1);
-                else
-                    PUT(base, base_parts.path, slash);
-                PUT(ref, ref_parts.path, ref_parts.query);
-                n = path_start + remove_dots(out + path_start, n - path_start);
-            }
-        }
-        PUT(ref, ref_parts.query, ref_len);
-    }
-#undef PUT
-    *out_len = n;
-    return true;
-}
-
 /* An IRI token's IRI, resolved against BASE when one is declared. */
 static cn_status iriref_term(struct sparql_lower *lower, const struct sparql_item *token, plan_ref *out)
 {
-    plan_ref bytes = 0;
-    uint32_t len = 0;
-    CN_TRY(token_content(lower, token, &bytes, &len));
-    struct sparql_term base = {0};
-    if (lower->base != 0) CN_TRY(sparql_rec_read(lower, lower->base, &base, sizeof base));
-    plan_ref joined = 0;
-    CN_TRY(plan_arena_alloc(lower->arena, SPARQL_TEXT_MAX, &joined));
-    uint8_t *ref = nullptr, *dst = nullptr, *base_bytes = nullptr;
-    uint32_t n = len;
-    CN_TRY(plan_arena_pin(lower->arena, bytes, (void **)&ref));
-    cn_status status = plan_arena_pin(lower->arena, joined, (void **)&dst);
-    if (status == CN_OK && base.bytes != 0) status = plan_arena_pin(lower->arena, base.bytes, (void **)&base_bytes);
-    bool fits = true;
-    if (status == CN_OK) {
-        if (base_bytes != nullptr)
-            fits = iri_resolve(base_bytes, base.len, ref, len, dst, &n);
-        else
-            memcpy(dst, ref, len);
-        if (fits) status = sparql_iri_term(lower, dst, n, out);
-    }
-    if (base_bytes != nullptr) plan_arena_unpin(lower->arena, base.bytes);
-    if (dst != nullptr) plan_arena_unpin(lower->arena, joined);
-    plan_arena_unpin(lower->arena, bytes);
-    if (status == CN_OK && !fits)
-        return sparql_unsupported(lower, token->offset, "IRIs above 4,000 bytes are not supported yet");
-    return status;
+    struct sparql_token_text token_text;
+    struct base_src ref;
+    CN_TRY(sparql_token_src(lower, token, &token_text, &ref));
+    if (lower->base == 0) return sparql_text_term(lower, TERM_IRI, token->offset, &ref, out);
+    struct sparql_term base;
+    struct sparql_term_text base_text;
+    struct base_src base_src;
+    CN_TRY(sparql_rec_read(lower, lower->base, &base, sizeof base));
+    CN_TRY(sparql_term_src(lower, &base, &base_text, &base_src));
+    return sparql_iri_resolve(lower, token->offset, &base_src, &ref, out);
 }
 
 /* A prefixed name: the prefix's IRI and the local part with its '\' escapes removed. */
 static cn_status pname_term(struct sparql_lower *lower, const struct sparql_item *token, plan_ref *out)
 {
-    CN_TRY(text_read(lower, token->offset, token->c, "prefixed names"));
-    uint32_t len = (uint32_t)token->c, colon = 0;
-    while (lower->text[colon] != ':') colon++;
+    struct sparql_text text = {lower->parse->scanner, token->offset};
+    struct base_src prefix_name = sparql_text_src(&text, token->c);
+    CN_TRY(sparql_trim_prefix(&prefix_name));
+    const uint64_t colon = prefix_name.len;
     plan_ref sym_ref = 0;
-    CN_TRY(sparql_sym_get(lower->syms, SPARQL_SYM_PREFIX, lower->text, colon, &sym_ref));
-    CN_TRY(text_read(lower, token->offset, token->c, "prefixed names"));
+    CN_TRY(sparql_sym_get_src(lower->syms, SPARQL_SYM_PREFIX, &prefix_name, &sym_ref));
     struct sparql_sym sym;
     struct sparql_term prefix;
     CN_TRY(sparql_rec_read(lower, sym_ref, &sym, sizeof sym));
     CN_TRY(sparql_rec_read(lower, sym.value, &prefix, sizeof prefix));
-    uint32_t local = 0;
-    for (uint32_t i = colon + 1; i < len; i++) {
-        if (lower->text[i] == '\\') i++;
-        lower->text[local++] = lower->text[i];
-    }
-    if (prefix.len + local > SPARQL_TEXT_MAX)
-        return sparql_unsupported(lower, token->offset, "IRIs above 4,000 bytes are not supported yet");
-    plan_ref joined = 0;
-    uint8_t *dst = nullptr, *head = nullptr;
-    CN_TRY(plan_arena_alloc(lower->arena, prefix.len + local == 0 ? 1 : prefix.len + local, &joined));
-    CN_TRY(plan_arena_pin(lower->arena, joined, (void **)&dst));
-    cn_status status = plan_arena_pin(lower->arena, prefix.bytes, (void **)&head);
-    if (status == CN_OK) {
-        memcpy(dst, head, prefix.len);
-        memcpy(dst + prefix.len, lower->text, local);
-        plan_arena_unpin(lower->arena, prefix.bytes);
-        status = sparql_iri_term(lower, dst, prefix.len + local, out);
-    }
-    plan_arena_unpin(lower->arena, joined);
-    return status;
+    struct sparql_term_text prefix_text;
+    struct sparql_local local = {
+        .scanner = lower->parse->scanner, .pos = token->offset + colon + 1, .len = token->c - colon - 1};
+    struct base_src head, tail;
+    CN_TRY(sparql_term_src(lower, &prefix, &prefix_text, &head));
+    CN_TRY(sparql_local_src(&local, &tail));
+    struct sparql_cat cat = {.parts = {{&head, 0, head.len}, {&tail, 0, tail.len}}, .n = 2};
+    const struct base_src iri = sparql_cat_src(&cat);
+    return sparql_text_term(lower, TERM_IRI, token->offset, &iri, out);
 }
 
 static cn_status sym_term(struct sparql_lower *lower, uint8_t kind, uint8_t space, const struct sparql_item *token,
                           uint32_t skip, plan_ref *out)
 {
-    CN_TRY(text_read(lower, token->offset + skip, token->c - skip, "names"));
+    struct sparql_text text = {lower->parse->scanner, token->offset + skip};
+    struct base_src name = sparql_text_src(&text, token->c - skip);
     struct sparql_term term = {.kind = kind};
-    CN_TRY(sparql_sym_get(lower->syms, space, lower->text, (uint32_t)(token->c - skip), &term.sym));
+    CN_TRY(sparql_sym_get_src(lower->syms, space, &name, &term.sym));
     return sparql_rec_new(lower, &term, sizeof term, out);
 }
 
@@ -564,10 +409,21 @@ static cn_status literal_call(struct sparql_lower *lower, uint64_t pos, const ch
 }
 
 /* A string constant of len bytes of l->text. */
+static cn_status string_expr(struct sparql_lower *lower, uint64_t pos, const struct base_src *src, plan_ref *out)
+{
+    plan_ref ref = 0;
+    struct sparql_term term;
+    CN_TRY(sparql_text_term(lower, TERM_CONST, pos, src, &ref));
+    CN_TRY(sparql_rec_read(lower, ref, &term, sizeof term));
+    *out = term.expr;
+    return CN_OK;
+}
+
 static cn_status text_const(struct sparql_lower *lower, uint32_t len, plan_ref *out)
 {
-    val_ref value = {.tag = FMT_TAG_STRING, .u.s = {lower->text, len}};
-    return sparql_const(lower, &value, out);
+    const cn_slice bytes = {lower->text, len};
+    const struct base_src src = base_src_slice(&bytes);
+    return string_expr(lower, 0, &src, out);
 }
 
 /* The integer text in l->text[0, len) (an optional sign, then digits): int64 when it fits, else an xsd:integer
@@ -600,56 +456,20 @@ static cn_status integer_term(struct sparql_lower *lower, uint64_t pos, uint32_t
     return literal_call(lower, pos, "STRDT", lexical, datatype_term.expr, out);
 }
 
-/* Writes [pos, pos + len) of the text into a lob writer, in pieces through l->text. */
-static cn_status lob_copy(struct sparql_lower *lower, struct lob_writer *writer, uint64_t pos, uint64_t len)
+/* A string constant of the digits [pos, pos + len) of the text, after a '-' when negative. */
+static cn_status digits_const(struct sparql_lower *lower, uint64_t pos, uint64_t len, bool negative, plan_ref *out)
 {
-    for (uint64_t off = 0; off < len;) {
-        uint32_t want = len - off < SPARQL_NAME_MAX ? (uint32_t)(len - off) : SPARQL_NAME_MAX, got = 0;
-        CN_TRY(lang_scan_read(lower->parse->scanner, pos + off, lower->text, want, &got));
-        if (got == 0) return CN_ERR_IO;
-        CN_TRY(lob_write(writer, (cn_slice){lower->text, got}));
-        off += got;
-    }
-    return CN_OK;
-}
-
-/* A string constant of the digits [pos, pos + len), after a '-' when negative, as a temp large value the statement
- * counts in its exec_lobs, so it is freed with the statement. */
-static cn_status large_digits(struct sparql_lower *lower, uint64_t pos, uint64_t len, bool negative, plan_ref *out)
-{
-    if (lower->lobs == nullptr)
-        return sparql_unsupported(lower, pos, "an integer of this length needs a statement to hold it");
-    struct lob_writer writer;
-    struct lob_target target = {.ctx = lower->binder->ctx};
-    lob_loc loc;
-    uint8_t head[10];
-    base_wcursor cur = {head, head + sizeof head};
-    bool head_ok = base_wr_leb128(&cur, len + (negative ? 1 : 0)); /* 04: a string's content starts with its length */
-    cn_status status = head_ok ? lob_write_begin(&writer, &target, FMT_TAG_STRING) : CN_ERR_INTERNAL;
-    if (status == CN_OK) status = lob_write(&writer, (cn_slice){head, (uint64_t)(cur.p - head)});
-    if (status == CN_OK && negative) status = lob_write(&writer, (cn_slice){(const uint8_t *)"-", 1});
-    if (status == CN_OK) status = lob_copy(lower, &writer, pos, len);
-    if (status == CN_OK) status = lob_write_end(&writer, &loc);
-    if (status != CN_OK) {
-        lob_write_abort(&writer);
-        return status;
-    }
-    status = exec_lob_ref(lower->lobs, &loc);
-    if (status != CN_OK) {
-        lob_drop_temp(lower->binder->ctx, &loc);
-        return status;
-    }
-    plan_ref held = 0;
-    CN_TRY(sparql_rec_new(lower, &loc, sizeof loc, &held));
-    CN_TRY(sparql_expr(lower, PLAN_EXPR_CONST, 0, held, len + (negative ? 1 : 0), out));
-    struct plan_expr node;
-    CN_TRY(sparql_expr_read(lower, *out, &node));
-    node.flags = PLAN_EXPR_CONST_LOB;
-    return sparql_expr_write(lower, *out, &node);
+    static const cn_slice minus_bytes = {(const uint8_t *)"-", 1};
+    const struct base_src minus = base_src_slice(&minus_bytes);
+    struct sparql_text text = {lower->parse->scanner, pos};
+    const struct base_src digits = sparql_text_src(&text, len);
+    struct sparql_cat cat = {.parts = {{&minus, 0, negative ? 1 : 0}, {&digits, 0, len}}, .n = 2};
+    const struct base_src src = sparql_cat_src(&cat);
+    return string_expr(lower, pos, &src, out);
 }
 
 /* An integer token longer than l->text: its sign and leading zeros are dropped as integer_term does; the digits that
- * remain go to integer_term when they fit l->text, else to an xsd:integer literal held as a large value. */
+ * remain go to integer_term when they fit l->text, else to an xsd:integer literal. */
 static cn_status long_integer(struct sparql_lower *lower, const struct sparql_item *token, plan_ref *out)
 {
     uint64_t start = 0, len = token->c;
@@ -677,7 +497,7 @@ static cn_status long_integer(struct sparql_lower *lower, const struct sparql_it
     }
     plan_ref lexical = 0, datatype = 0;
     struct sparql_term datatype_term;
-    CN_TRY(large_digits(lower, token->offset + start, digits, negative, &lexical));
+    CN_TRY(digits_const(lower, token->offset + start, digits, negative, &lexical));
     CN_TRY(sparql_iri_term(lower, (const uint8_t *)xsd_integer, sizeof xsd_integer - 1, &datatype));
     CN_TRY(sparql_rec_read(lower, datatype, &datatype_term, sizeof datatype_term));
     return literal_call(lower, token->offset, "STRDT", lexical, datatype_term.expr, out);
@@ -689,11 +509,13 @@ static cn_status number_term(struct sparql_lower *lower, const struct sparql_ite
     bool integer = token_kind == LANG_TOK_INTEGER || token_kind == SPARQL_T_INTEGER_POSITIVE ||
                    token_kind == SPARQL_T_INTEGER_NEGATIVE;
     if (integer && token->c > SPARQL_NAME_MAX) return long_integer(lower, token, out);
-    CN_TRY(text_read(lower, token->offset, token->c, "number literals"));
-    uint32_t len = (uint32_t)token->c;
-    if (integer) return integer_term(lower, token->offset, len, out);
-    cn_slice text = {lower->text, len};
-    struct base_src src = base_src_slice(&text);
+    struct sparql_text text = {lower->parse->scanner, token->offset};
+    const struct base_src src = sparql_text_src(&text, token->c);
+    if (integer) {
+        uint32_t got = 0;
+        CN_TRY(lang_scan_read(lower->parse->scanner, token->offset, lower->text, (uint32_t)token->c, &got));
+        return integer_term(lower, token->offset, got, out);
+    }
     plan_ref expr = 0;
     if (token_kind == SPARQL_T_DOUBLE || token_kind == SPARQL_T_DOUBLE_POSITIVE ||
         token_kind == SPARQL_T_DOUBLE_NEGATIVE) {
@@ -708,18 +530,11 @@ static cn_status number_term(struct sparql_lower *lower, const struct sparql_ite
     return const_term(lower, expr, out);
 }
 
-/* Lower-cases a language tag (N23: tags are one term whatever their case). */
-static void sparql_case(uint8_t *bytes, uint32_t n)
-{
-    for (uint32_t i = 0; i < n; i++)
-        if (bytes[i] >= 'A' && bytes[i] <= 'Z') bytes[i] = (uint8_t)(bytes[i] + 32);
-}
-
 static cn_status term_is(struct sparql_lower *lower, const struct sparql_term *term, const char *iri, bool *out)
 {
     size_t len = strlen(iri);
     *out = false;
-    if (term->kind != TERM_IRI || term->len != len) return CN_OK;
+    if (term->kind != TERM_IRI || term->is_lob || term->len != len) return CN_OK;
     uint8_t *bytes = nullptr;
     CN_TRY(plan_arena_pin(lower->arena, term->bytes, (void **)&bytes));
     *out = memcmp(bytes, iri, len) == 0;
@@ -750,10 +565,11 @@ static cn_status rdf_literal(struct sparql_lower *lower, uint64_t base, plan_ref
     }
     CN_TRY(sparql_item_get(lower, base + 1, &suffix));
     if (suffix.kind == SPARQL_T_LANGTAG) {
-        CN_TRY(text_read(lower, suffix.offset + 1, suffix.c - 1, "language tags"));
-        sparql_case(lower->text, (uint32_t)suffix.c - 1);
+        // Lower-cased (N23: tags are one term whatever their case).
+        struct sparql_text tag_text = {lower->parse->scanner, suffix.offset + 1};
+        const struct base_src tag_src = sparql_text_src(&tag_text, suffix.c - 1), lower_src = sparql_case_src(&tag_src);
         plan_ref tag = 0;
-        CN_TRY(text_const(lower, (uint32_t)suffix.c - 1, &tag));
+        CN_TRY(string_expr(lower, suffix.offset, &lower_src, &tag));
         return literal_call(lower, suffix.offset, "STRLANG", text.expr, tag, out);
     }
     CN_TRY(sparql_item_get(lower, base + 2, &datatype));
@@ -780,9 +596,9 @@ static cn_status rdf_literal(struct sparql_lower *lower, uint64_t base, plan_ref
             CN_TRY(sparql_const(lower, &value, &expr));
             return const_term(lower, expr, out);
         }
-        if (is_integer && canonical_integer(lower->text, text.len)) {
+        if (is_integer && canonical_integer(lower->text, (uint32_t)text.len)) {
             plan_ref fitted = 0;
-            CN_TRY(integer_term(lower, string.offset, text.len, &fitted));
+            CN_TRY(integer_term(lower, string.offset, (uint32_t)text.len, &fitted));
             struct sparql_term term;
             struct plan_expr node;
             CN_TRY(sparql_rec_read(lower, fitted, &term, sizeof term));
@@ -806,15 +622,10 @@ cn_status sparql_term_exit(struct sparql_lower *lower, uint16_t kind, uint64_t b
         if (first.kind == LANG_TOK_IRI) return iriref_term(lower, &first, &out->a);
         return pname_term(lower, &first, &out->a);
     case SPARQL_P_STRING: {
-        struct sparql_term term = {.kind = TERM_CONST};
-        CN_TRY(token_content(lower, &first, &term.bytes, &term.len));
-        uint8_t *bytes = nullptr;
-        CN_TRY(plan_arena_pin(lower->arena, term.bytes, (void **)&bytes));
-        val_ref value = {.tag = FMT_TAG_STRING, .u.s = {bytes, term.len}};
-        cn_status status = sparql_const(lower, &value, &term.expr);
-        plan_arena_unpin(lower->arena, term.bytes);
-        CN_TRY(status);
-        return sparql_rec_new(lower, &term, sizeof term, &out->a);
+        struct sparql_token_text token_text;
+        struct base_src src;
+        CN_TRY(sparql_token_src(lower, &first, &token_text, &src));
+        return sparql_text_term(lower, TERM_CONST, first.offset, &src, &out->a);
     }
     case SPARQL_P_RDFLITERAL: return rdf_literal(lower, base, &out->a);
     case SPARQL_P_NUMERICLITERAL:
@@ -847,8 +658,9 @@ cn_status sparql_term_exit(struct sparql_lower *lower, uint16_t kind, uint64_t b
         CN_TRY(sparql_item_get(lower, base + 2, &iri));
         plan_ref value = 0, sym_ref = 0;
         CN_TRY(iriref_term(lower, &iri, &value));
-        CN_TRY(text_read(lower, name.offset, name.c - 1, "prefixes"));
-        CN_TRY(sparql_sym_get(lower->syms, SPARQL_SYM_PREFIX, lower->text, (uint32_t)name.c - 1, &sym_ref));
+        struct sparql_text text = {lower->parse->scanner, name.offset};
+        struct base_src prefix = sparql_text_src(&text, name.c - 1);
+        CN_TRY(sparql_sym_get_src(lower->syms, SPARQL_SYM_PREFIX, &prefix, &sym_ref));
         struct sparql_sym *sym = nullptr;
         CN_TRY(plan_arena_pin(lower->arena, sym_ref, (void **)&sym));
         sym->value = value;

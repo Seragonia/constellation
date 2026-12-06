@@ -1,5 +1,6 @@
 #include "cn_test.h"
 #include "exec_test.h"
+#include "store_double.h"
 
 #include <math.h>
 
@@ -572,6 +573,376 @@ CN_TEST(u_exec_vprog_chunks)
 {
     CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
     bool ok = exec_test_run(&fixture, vprog_chunks_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
+/* Project: the batch path against the row path. Each plan runs over the same data twice: as FIXED8 vectors (a Values
+ * node of integer, float and boolean tags) and as cell columns (the same Values with a string tag added, which the
+ * row path reads), plain and under a Filter that leaves every third row. */
+enum : uint32_t {
+    PROJ_ROWS = 3000,
+    PROJ_CASES = 10,
+    PROJ_ERROR_ROW = 2055,
+    PROJ_OVERFLOW_ROW = 1500,
+    PROJ_TEXT = 1 << 18,
+    PROJ_INT = 1u << FMT_TAG_INTEGER,
+    PROJ_FLOAT = 1u << FMT_TAG_FLOAT,
+    PROJ_BOOL = 1u << FMT_TAG_TRUE | 1u << FMT_TAG_FALSE,
+    PROJ_STR = 1u << FMT_TAG_STRING,
+    PROJ_NODE = 1u << FMT_TAG_NODE,
+};
+
+/* Cells by row, four to a row (a, b, c, d); edge 1 adds a zero divisor and an overflowing sum. */
+static plan_ref proj_cell[2][PROJ_ROWS * 4];
+static char proj_got[PROJ_TEXT], proj_want[PROJ_TEXT];
+static uint8_t proj_want_flags[2];
+
+static void proj_data(uint32_t edge)
+{
+    for (uint32_t i = 0; i < PROJ_ROWS; i++) {
+        const int64_t a = (int64_t)((i * 7) % 11) - 5, b = 1 + (int64_t)((i * 5) % 7);
+        const double c = ((double)((i * 3) % 9) - 4.0) * 0.5;
+        const bool d = i % 2 == 0;
+        val_ref cell[4] = {
+            i % 13 == 4 ? (val_ref){.tag = FMT_TAG_NULL} : (val_ref){.tag = FMT_TAG_INTEGER, .u.i = a},
+            i % 17 == 3 ? (val_ref){.tag = FMT_TAG_NULL} : (val_ref){.tag = FMT_TAG_INTEGER, .u.i = b},
+            i % 11 == 6 ? (val_ref){.tag = FMT_TAG_NULL} : (val_ref){.tag = FMT_TAG_FLOAT, .u.f = c},
+            i % 19 == 5 ? (val_ref){.tag = FMT_TAG_NULL} : (val_ref){.tag = d ? FMT_TAG_TRUE : FMT_TAG_FALSE},
+        };
+        if (edge != 0 && i == PROJ_OVERFLOW_ROW) {
+            cell[0] = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = INT64_MAX - 1};
+            cell[1] = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = 2};
+        }
+        if (edge != 0 && i == PROJ_ERROR_ROW) cell[1] = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = 0};
+        for (uint32_t col = 0; col < 4; col++) proj_cell[edge][i * 4 + col] = exec_test_const(&fixture, &cell[col]);
+    }
+}
+
+static void proj_tags(bool cells, uint32_t *tags)
+{
+    const uint32_t kinds[4] = {PROJ_INT, PROJ_INT, PROJ_FLOAT, PROJ_BOOL};
+    for (uint32_t col = 0; col < 4; col++) tags[col] = kinds[col] | (cells ? PROJ_STR : 0);
+}
+
+/* The Values of the data, plain or under a Filter of a % 3 = 0. */
+static plan_ref proj_input(uint32_t edge, bool cells, bool filter)
+{
+    uint32_t tags[4];
+    proj_tags(cells, tags);
+    plan_ref root = exec_test_values(&fixture, PROJ_ROWS, 4, proj_cell[edge], tags);
+    if (!filter) return root;
+    plan_ref mod = vprog_bin(PLAN_EXPR_ARITH, PLAN_ARITH_MOD, vprog_col(0), vprog_int(3));
+    struct plan_filter params = {vprog_bin(PLAN_EXPR_COMPARE, PLAN_CMP_EQ, mod, vprog_int(0))};
+    return exec_test_node(&fixture, PLAN_OP_FILTER, root, &params, sizeof params, 4, tags);
+}
+
+static plan_ref proj_over(plan_ref child, bool keep, const plan_ref *items, uint32_t n_items, const uint32_t *tags,
+                          uint32_t n_cols)
+{
+    struct plan_project params = {.items = exec_test_list(&fixture, n_items, items), .keep_input = keep};
+    return exec_test_node(&fixture, PLAN_OP_PROJECT, child, &params, sizeof params, n_cols, tags);
+}
+
+/* The Project of case over child. 0 swaps the columns; 1 is a and a + b; 2 a * 2 > b; 3 -a; 4 a / b (a zero divisor
+ * on edge data); 5 a + b (an overflow on edge data); 6 keeps the input and adds a * b; 7 c + 1.5 and c > a; 8 d and
+ * NOT d; 9 a and a string function, which the batch evaluator refuses. */
+static plan_ref proj_case(uint32_t which, plan_ref child)
+{
+    const plan_ref a = vprog_col(0), b = vprog_col(1), c = vprog_col(2), d = vprog_col(3);
+    plan_ref items[2] = {0, 0};
+    uint32_t tags[5] = {0, 0, 0, 0, 0};
+    uint32_t n_items = 1, n_cols = 1;
+    bool keep = false;
+    switch (which) {
+    case 0:
+        items[0] = b, items[1] = a, n_items = 2, n_cols = 2;
+        tags[0] = tags[1] = PROJ_INT;
+        break;
+    case 1:
+        items[0] = a, items[1] = vprog_bin(PLAN_EXPR_ARITH, PLAN_ARITH_ADD, a, b), n_items = 2, n_cols = 2;
+        tags[0] = tags[1] = PROJ_INT;
+        break;
+    case 2:
+        items[0] =
+            vprog_bin(PLAN_EXPR_COMPARE, PLAN_CMP_GT, vprog_bin(PLAN_EXPR_ARITH, PLAN_ARITH_MUL, a, vprog_int(2)), b);
+        tags[0] = PROJ_BOOL;
+        break;
+    case 3:
+        items[0] = vprog_unary(PLAN_EXPR_ARITH, PLAN_ARITH_NEG, a);
+        tags[0] = PROJ_INT;
+        break;
+    case 4:
+        items[0] = vprog_bin(PLAN_EXPR_ARITH, PLAN_ARITH_DIV, a, b);
+        tags[0] = PROJ_INT;
+        break;
+    case 5:
+        items[0] = vprog_bin(PLAN_EXPR_ARITH, PLAN_ARITH_ADD, a, b);
+        tags[0] = PROJ_INT;
+        break;
+    case 6:
+        keep = true;
+        items[0] = vprog_bin(PLAN_EXPR_ARITH, PLAN_ARITH_MUL, a, b), n_cols = 5;
+        tags[0] = tags[1] = tags[4] = PROJ_INT, tags[2] = PROJ_FLOAT, tags[3] = PROJ_BOOL;
+        break;
+    case 7:
+        items[0] = vprog_bin(PLAN_EXPR_ARITH, PLAN_ARITH_ADD, c, vprog_real(1.5));
+        items[1] = vprog_bin(PLAN_EXPR_COMPARE, PLAN_CMP_GT, c, a), n_items = 2, n_cols = 2;
+        tags[0] = PROJ_FLOAT, tags[1] = PROJ_BOOL;
+        break;
+    case 8:
+        items[0] = d, items[1] = vprog_unary(PLAN_EXPR_NOT, 0, d), n_items = 2, n_cols = 2;
+        tags[0] = tags[1] = PROJ_BOOL;
+        break;
+    default:
+        items[0] = a;
+        items[1] = exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, vprog_func("substring", 3), 0, 3,
+                                  exec_test_str(&fixture, "abcdef"), vprog_int(2), vprog_int(3));
+        n_items = 2, n_cols = 2;
+        tags[0] = PROJ_INT, tags[1] = PROJ_STR;
+        break;
+    }
+    return proj_over(child, keep, items, n_items, tags, n_cols);
+}
+
+/* Whether a case raises an error on the edge data, which both runs must raise in the same way. */
+static bool proj_fails(uint32_t which)
+{
+    return which == 4 || which == 5;
+}
+
+static uint32_t proj_edge(uint32_t which)
+{
+    return proj_fails(which) ? 1 : 0;
+}
+
+/* root's rows as text, its status, and the error it raised (code, detail, position). */
+static cn_status proj_run(plan_ref root, char *text, struct base_error *error)
+{
+    uint32_t batches = 0;
+    *fixture.ctx.run.error = (struct base_error){0};
+    cn_status status = exec_test_rows(&fixture, root, 40, text, PROJ_TEXT, &batches);
+    *error = *fixture.ctx.run.error;
+    return status;
+}
+
+/* The two plans give the same status, error and rows; status is the first one's. A failed statement has delivered
+ * only the rows before its error, and how many depends on the batches, so its rows must be a prefix of the other's. */
+static bool proj_same(plan_ref batch_root, plan_ref row_root, cn_status *status)
+{
+    struct base_error batch_error = {0}, row_error = {0};
+    const cn_status batch_status = proj_run(batch_root, proj_got, &batch_error);
+    const cn_status row_status = proj_run(row_root, proj_want, &row_error);
+    const size_t got = strlen(proj_got), want = strlen(proj_want);
+    *status = batch_status;
+    const bool rows = batch_status == CN_OK ? got == want && memcmp(proj_got, proj_want, got) == 0
+                                            : memcmp(proj_got, proj_want, got < want ? got : want) == 0;
+    return batch_status == row_status && rows && batch_error.code == row_error.code &&
+           batch_error.detail == row_error.detail && batch_error.position == row_error.position;
+}
+
+/* Runs root as exec_test_rows does, handing each output batch to check. */
+static cn_status proj_batches(plan_ref root, void (*check)(struct exec_batch *, int *), int *failed, uint32_t *batches)
+{
+    struct exec_stmt stmt;
+    cn_status status = exec_stmt_open(&stmt, &fixture.ctx, root, 40);
+    while (status == CN_OK || status == CN_PENDING || status == CN_WAIT) {
+        status = exec_stmt_turn(&stmt);
+        if (status != CN_PENDING) continue;
+        mem_slab slab;
+        status = exec_result_take(&stmt, &slab);
+        if (status != CN_OK) break;
+        check(slab.ptr, failed);
+        exec_batch_unref(fixture.ctx.lobs, slab.ptr);
+        mem_slab_put(fixture.ctx.run.runtime, fixture.ctx.run.account, slab);
+        (*batches)++;
+    }
+    exec_stmt_close(&stmt);
+    return status == CN_EOF ? CN_OK : status;
+}
+
+static void proj_columns_check(struct exec_batch *b, int *failed)
+{
+    CN_CHECK(b->rows > 0);
+    for (uint32_t col = 0; col < 2; col++)
+        CN_CHECK(exec_col_kind_of(b, col) == EXEC_COL_FIXED8 && exec_col_flags_of(b, col) == proj_want_flags[col]);
+}
+
+static void proj_refused_check(struct exec_batch *b, int *failed)
+{
+    CN_CHECK(b->rows > 0);
+    CN_CHECK(exec_col_kind_of(b, 0) == EXEC_COL_FIXED8 && exec_col_kind_of(b, 1) == EXEC_COL_CELL);
+}
+
+static void proj_columns_body(void *, uint32_t, int *failed)
+{
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    proj_data(0);
+    proj_data(1);
+    for (uint32_t which = 0; which < PROJ_CASES; which++) {
+        const uint32_t edge = proj_edge(which);
+        for (uint32_t filter = 0; filter < 2; filter++) {
+            cn_status status = CN_OK;
+            const plan_ref batch = proj_case(which, proj_input(edge, false, filter));
+            const plan_ref row = proj_case(which, proj_input(edge, true, filter));
+            CN_CHECK(proj_same(batch, row, &status));
+            CN_CHECK((status != CN_OK) == proj_fails(which));
+        }
+    }
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+enum : uint64_t {
+    PROJ_GRAPH = 3,
+    PROJ_LABEL = 5,
+    PROJ_NUM = 61,
+    PROJ_EVERY = 63,
+    PROJ_NODES = 1100,
+    PROJ_MIXED = 1001
+};
+static uint8_t proj_txn;
+
+static void proj_prop(uint64_t id, uint64_t key, const char *text, int64_t num)
+{
+    CN_ASSERT(store_dbl.n_props < SD_PROPS);
+    struct sd_prop *prop = &store_dbl.prop[store_dbl.n_props++];
+    *prop = (struct sd_prop){
+        .owner = {.kind = FMT_TAG_NODE, .graph = PROJ_GRAPH, .node = id, .rel_id = id}, .key = key, .live = true};
+    prop->v = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = num};
+    if (text == nullptr) return;
+    memcpy(prop->text, text, strlen(text));
+    prop->v = (val_ref){.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)prop->text, strlen(text)}};
+}
+
+/* Nodes 1 to 1100, all {A}, with an integer 7 * id and an integer 2 * id, except node 1001 whose 2 * id is the string
+ * q: the integer column is FIXED8 in the first batch and a cell column from the second on. */
+static void proj_mixed_graph(void)
+{
+    sd_reset();
+    for (uint64_t id = 1; id <= PROJ_NODES; id++) {
+        sd_node_add(PROJ_GRAPH, id);
+        sd_node_labels(PROJ_GRAPH, id, (const uint64_t[]){PROJ_LABEL}, 1);
+        proj_prop(id, PROJ_EVERY, nullptr, (int64_t)(7 * id));
+        if (id == PROJ_MIXED)
+            proj_prop(id, PROJ_NUM, "q", 0);
+        else
+            proj_prop(id, PROJ_NUM, nullptr, (int64_t)(2 * id));
+    }
+}
+
+/* A node Scan of labels with the two integer properties as columns 1 and 2. */
+static plan_ref proj_scan(plan_ref labels)
+{
+    const uint32_t tags[] = {PROJ_NODE, PLAN_TYPE_ANY_TAGS, PLAN_TYPE_ANY_TAGS};
+    const uint64_t keys[] = {PROJ_NUM, PROJ_EVERY};
+    struct plan_scan params = {.element = PLAN_ELEMENT_NODE, .graph = PROJ_GRAPH, .labels = labels};
+    for (uint32_t i = 0; i < 2; i++) CN_ASSERT(plan_list_append(&fixture.arena, &params.props, keys[i]) == CN_OK);
+    plan_ref root = exec_test_node(&fixture, PLAN_OP_SCAN, 0, &params, sizeof params, 3, tags);
+    struct plan_physical physical = {.min_slabs = (uint16_t)(2 + 1 + 2 * 2)};
+    struct plan_node *pinned = nullptr;
+    CN_ASSERT(plan_node_pin(&fixture.arena, root, &pinned) == CN_OK);
+    pinned->physical = exec_test_object(&fixture, &physical, sizeof physical);
+    plan_node_unpin(&fixture.arena, root);
+    return root;
+}
+
+/* A Limit that passes every row over child: the Project under it keeps its output batch from one input batch to the
+ * next, as an operator in the middle of a stage does. */
+static plan_ref proj_limit(plan_ref child, uint32_t n_cols, const uint32_t *tags)
+{
+    struct plan_limit params = {.skip = exec_test_int(&fixture, 0), .limit = exec_test_int(&fixture, PROJ_ROWS)};
+    return exec_test_node(&fixture, PLAN_OP_LIMIT, child, &params, sizeof params, n_cols, tags);
+}
+
+/* Projects over the mixed Scan (batch path, then the row path from the second batch) and over the same Scan read as
+ * cells (the row path): an integer column that narrows, a column that is a cell from the second batch, and the ids of
+ * the node column. */
+static void proj_scan_body(void *, uint32_t, int *failed)
+{
+    proj_mixed_graph();
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    fixture.ctx.txn = (struct txn *)(void *)&proj_txn;
+    vprog_id_func = vprog_func("id", 1);
+    const plan_ref label = exec_test_expr(&fixture, PLAN_EXPR_LABEL, 0, PROJ_LABEL, 0, 0);
+    const plan_ref any = exec_test_expr(&fixture, PLAN_EXPR_OR, 0, 0, 0, 2, label,
+                                        exec_test_expr(&fixture, PLAN_EXPR_NOT, 0, 0, 0, 1, label));
+    const plan_ref narrow[2] = {exec_test_col(&fixture, 1),
+                                vprog_bin(PLAN_EXPR_ARITH, PLAN_ARITH_ADD, exec_test_col(&fixture, 2), vprog_int(1))};
+    const uint32_t narrow_tags[2] = {PROJ_INT | PROJ_STR, PROJ_INT};
+    const plan_ref ids[1] = {
+        vprog_bin(PLAN_EXPR_ARITH, PLAN_ARITH_MOD, vprog_id(exec_test_col(&fixture, 0)), vprog_int(7))};
+    const uint32_t id_tags[4] = {PROJ_NODE, PLAN_TYPE_ANY_TAGS, PLAN_TYPE_ANY_TAGS, PROJ_INT};
+    cn_status status = CN_OK;
+    CN_CHECK(proj_same(proj_limit(proj_over(proj_scan(label), false, narrow, 2, narrow_tags, 2), 2, narrow_tags),
+                       proj_limit(proj_over(proj_scan(any), false, narrow, 2, narrow_tags, 2), 2, narrow_tags),
+                       &status));
+    CN_CHECK(status == CN_OK && store_dbl.open_iters == 0);
+    CN_CHECK(proj_same(proj_limit(proj_over(proj_scan(label), true, ids, 1, id_tags, 4), 4, id_tags),
+                       proj_limit(proj_over(proj_scan(any), true, ids, 1, id_tags, 4), 4, id_tags), &status));
+    CN_CHECK(status == CN_OK && store_dbl.open_iters == 0);
+    /* An output row much wider than the input's: one input batch goes out by columns in several parts. */
+    plan_ref wide[8];
+    uint32_t wide_tags[11] = {PROJ_NODE, PLAN_TYPE_ANY_TAGS, PLAN_TYPE_ANY_TAGS};
+    for (uint32_t i = 0; i < 8; i++) {
+        wide[i] = vprog_bin(PLAN_EXPR_ARITH, PLAN_ARITH_ADD, exec_test_col(&fixture, 2), vprog_int(i));
+        wide_tags[3 + i] = PROJ_INT;
+    }
+    CN_CHECK(proj_same(proj_limit(proj_over(proj_scan(label), true, wide, 8, wide_tags, 11), 11, wide_tags),
+                       proj_limit(proj_over(proj_scan(any), true, wide, 8, wide_tags, 11), 11, wide_tags), &status));
+    CN_CHECK(status == CN_OK && store_dbl.open_iters == 0);
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_exec_project_columns_equal)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, proj_columns_body);
+    ok = ok && exec_test_run(&fixture, proj_scan_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
+static void proj_layout_body(void *, uint32_t, int *failed)
+{
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    proj_data(0);
+    uint32_t batches = 0;
+    proj_want_flags[0] = proj_want_flags[1] = FMT_TAG_INTEGER << EXEC_COL_TAG_SHIFT;
+    CN_CHECK(proj_batches(proj_case(1, proj_input(0, false, false)), proj_columns_check, failed, &batches) == CN_OK);
+    CN_CHECK(batches > 1);
+    proj_want_flags[0] = FMT_TAG_FLOAT << EXEC_COL_TAG_SHIFT;
+    proj_want_flags[1] = FMT_TAG_TRUE << EXEC_COL_TAG_SHIFT;
+    batches = 0;
+    CN_CHECK(proj_batches(proj_case(7, proj_input(0, false, false)), proj_columns_check, failed, &batches) == CN_OK);
+    CN_CHECK(batches > 1);
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_exec_project_columns_layout)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, proj_layout_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
+static void proj_refused_body(void *, uint32_t, int *failed)
+{
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    proj_data(0);
+    uint32_t batches = 0;
+    CN_CHECK(proj_batches(proj_case(9, proj_input(0, false, false)), proj_refused_check, failed, &batches) == CN_OK);
+    CN_CHECK(batches > 1);
+    cn_status status = CN_OK;
+    CN_CHECK(proj_same(proj_case(9, proj_input(0, false, false)), proj_case(9, proj_input(0, true, false)), &status));
+    CN_CHECK(status == CN_OK);
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_exec_project_columns_refused)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, proj_refused_body);
     exec_test_stop(&fixture);
     CN_CHECK(ok);
 }

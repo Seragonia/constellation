@@ -611,10 +611,13 @@ static cn_status do_call(struct exec_ctx *ctx, uint64_t id, const val_ref *args,
                 return CN_OK;
             }
     const cn_slice outer = ctx->func;
+    const struct func_entry *outer_entry = ctx->entry;
     ctx->func = (cn_slice){(const uint8_t *)entry->name, entry->name_len};
+    ctx->entry = entry;
     // NOLINTNEXTLINE(performance-no-int-to-ptr): impl holds the function pointer, as func_entry states
     cn_status status = ((exec_func_fn *)(uintptr_t)entry->impl)(ctx, args, argc, out);
     ctx->func = outer;
+    ctx->entry = outer_entry;
     return status;
 }
 

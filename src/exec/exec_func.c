@@ -65,9 +65,31 @@ struct exec_funcs {
     mem_account account;
     _Atomic uint32_t published; /* host entries readers may use */
     uint32_t pad;
+    _Atomic(struct host_block *) more; /* the entries past this slab's, a chain of slabs */
     alignas(16) struct func_entry host[];
 };
-enum : uint32_t { HOST_MAX = (MEM_SLAB_BYTES - sizeof(struct exec_funcs)) / sizeof(struct func_entry) };
+/* One more slab of host entries, linked before any of its entries is published and never unlinked. */
+struct host_block {
+    _Atomic(struct host_block *) next;
+    mem_slab slab;
+    alignas(16) struct func_entry rows[];
+};
+enum : uint32_t {
+    HOST_FIRST = (MEM_SLAB_BYTES - sizeof(struct exec_funcs)) / sizeof(struct func_entry),
+    HOST_BLOCK = (MEM_SLAB_BYTES - sizeof(struct host_block)) / sizeof(struct func_entry)
+};
+
+/* Host entry i, which the caller knows to be linked. */
+static struct func_entry *host_at(const struct exec_funcs *funcs, uint32_t i)
+{
+    // NOLINTNEXTLINE(performance-no-int-to-ptr): drops const for the atomic loads and the entry a writer fills
+    struct exec_funcs *own = (struct exec_funcs *)(uintptr_t)funcs;
+    if (i < HOST_FIRST) return &own->host[i];
+    struct host_block *block = atomic_load_explicit(&own->more, memory_order_acquire);
+    for (i -= HOST_FIRST; i >= HOST_BLOCK; i -= HOST_BLOCK)
+        block = atomic_load_explicit(&block->next, memory_order_acquire);
+    return &block->rows[i];
+}
 
 cn_status exec_funcs_open(struct exec_funcs **out, mem_runtime *runtime, mem_account account)
 {
@@ -82,13 +104,19 @@ cn_status exec_funcs_open(struct exec_funcs **out, mem_runtime *runtime, mem_acc
 
 void exec_funcs_close(struct exec_funcs *funcs)
 {
-    if (funcs != nullptr) mem_slab_put(funcs->runtime, funcs->account, funcs->slab);
+    if (funcs == nullptr) return;
+    for (struct host_block *block = atomic_load_explicit(&funcs->more, memory_order_relaxed); block != nullptr;) {
+        struct host_block *next = atomic_load_explicit(&block->next, memory_order_relaxed);
+        mem_slab_put(funcs->runtime, funcs->account, block->slab);
+        block = next;
+    }
+    mem_slab_put(funcs->runtime, funcs->account, funcs->slab);
 }
 
 /* The built-in tables in id order: this file's rows, then the builtin library's. */
 static const struct func_entry *(*const tables[])(uint32_t *n) = {
-    exec_fn_core_rows, exec_fn_time_rows, exec_fn_graphql_rows, exec_fn_sparql_rows, exec_agg_core_rows,
-    exec_fn_gremlin_rows, exec_fn_element_rows};
+    exec_fn_core_rows,  exec_fn_time_rows,    exec_fn_graphql_rows, exec_fn_sparql_rows,
+    exec_agg_core_rows, exec_fn_gremlin_rows, exec_fn_element_rows};
 
 const struct func_entry *exec_func_get(const struct exec_funcs *funcs, uint32_t id)
 {
@@ -103,7 +131,7 @@ const struct func_entry *exec_func_get(const struct exec_funcs *funcs, uint32_t 
     if (funcs == nullptr) return nullptr;
     // NOLINTNEXTLINE(performance-no-int-to-ptr): drops const for the atomic load only
     uint32_t n = atomic_load_explicit(&((struct exec_funcs *)(uintptr_t)funcs)->published, memory_order_acquire);
-    return id < n ? &funcs->host[id] : nullptr;
+    return id < n ? host_at(funcs, id) : nullptr;
 }
 
 uint32_t exec_func_id(const struct exec_funcs *funcs, const struct func_entry *entry)
@@ -116,7 +144,14 @@ uint32_t exec_func_id(const struct exec_funcs *funcs, const struct func_entry *e
         if (entry >= rows && entry < rows + n) return base + (uint32_t)(entry - rows);
         base += n;
     }
-    return base + (uint32_t)(entry - funcs->host);
+    if (entry >= funcs->host && entry < funcs->host + HOST_FIRST) return base + (uint32_t)(entry - funcs->host);
+    base += HOST_FIRST;
+    // NOLINTNEXTLINE(performance-no-int-to-ptr): drops const for the atomic loads only
+    struct host_block *block =
+        atomic_load_explicit(&((struct exec_funcs *)(uintptr_t)funcs)->more, memory_order_acquire);
+    for (; block != nullptr; block = atomic_load_explicit(&block->next, memory_order_acquire), base += HOST_BLOCK)
+        if (entry >= block->rows && entry < block->rows + HOST_BLOCK) return base + (uint32_t)(entry - block->rows);
+    return UINT32_MAX;
 }
 
 static uint8_t fold(uint8_t chr)
@@ -160,8 +195,19 @@ cn_status exec_func_register(struct exec_funcs *funcs, const struct func_entry *
             return CN_ERR_ARGUMENT;
     }
     uint32_t n = atomic_load_explicit(&funcs->published, memory_order_relaxed);
-    if (n == HOST_MAX) return CN_ERR_CATALOG_FULL;
-    funcs->host[n] = *entry;
+    if (n >= HOST_FIRST && (n - HOST_FIRST) % HOST_BLOCK == 0) {
+        // The entry starts a slab: it is linked after the last one before the entry is counted.
+        mem_slab slab;
+        CN_TRY(mem_slab_get(funcs->runtime, funcs->account, &slab));
+        struct host_block *block = slab.ptr;
+        atomic_init(&block->next, nullptr);
+        block->slab = slab;
+        _Atomic(struct host_block *) *link = &funcs->more;
+        for (struct host_block *at = nullptr; (at = atomic_load_explicit(link, memory_order_relaxed)) != nullptr;)
+            link = &at->next;
+        atomic_store_explicit(link, block, memory_order_release);
+    }
+    *host_at(funcs, n) = *entry;
     atomic_store_explicit(&funcs->published, n + 1, memory_order_release);
     return CN_OK;
 }

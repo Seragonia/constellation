@@ -43,11 +43,17 @@ static uint8_t *window_at(struct io_reader_state *reader, uint32_t offset)
     return (uint8_t *)reader->window.ptr + offset;
 }
 
+static bool is_rdf(const struct io_reader_state *reader)
+{
+    return reader->format == IO_FMT_NTRIPLES || reader->format == IO_FMT_NQUADS;
+}
+
 /* The row number of the record at ordinal record, the same in the messages, the reject records and the batch's sequence:
- * the first data row is 1; a header record, when there is one, is row 0 and counts in no data row. */
+ * the first data row is 1; a header record, when there is one, is row 0 and counts in no data row. An N-Triples row is
+ * its line. */
 static uint64_t row_of(const struct io_reader_state *reader, uint64_t record)
 {
-    return reader->options->header ? record : record + 1;
+    return reader->options->header && !is_rdf(reader) ? record : record + 1;
 }
 
 static struct io_codec *codec_of(struct io_reader_state *reader)
@@ -172,7 +178,7 @@ static cn_status start_pass(struct io_reader_state *reader, uint64_t begin, uint
     csv->in_len = csv->rec_off = csv->packed_off = csv->packed_len = csv->enc_off = csv->enc_len = 0;
     csv->raw_eof = csv->dec_eof = csv->in_eof = csv->window_full = false;
     csv->bom_checked = begin != 0;
-    csv->header_left = begin == 0 && reader->options->header;
+    csv->header_left = begin == 0 && reader->options->header && !is_rdf(reader);
     if (csv->codec != IO_CODEC_GZIP) return CN_OK;
     if (csv->codec_open) io_codec_close(codec_of(reader));
     csv->codec_open = false;
@@ -233,7 +239,7 @@ static cn_status produce(struct io_reader_state *reader, uint8_t *dst, uint32_t 
     return CN_OK;
 }
 
-static uint32_t utf8_put(uint32_t code_point, uint8_t *dst)
+uint32_t io_utf8_put(uint32_t code_point, uint8_t *dst)
 {
     if (code_point < 0x80) {
         dst[0] = (uint8_t)code_point;
@@ -312,7 +318,7 @@ static cn_status transcode(struct io_reader_state *reader, uint8_t *dst, uint32_
             return io_row_error(reader, CN_ERR_IMPORT_CORRUPT, row_of(reader, csv->record), 0, offset,
                                 "source ends inside a UTF-16 character", (cn_slice){unit, csv->enc_len});
         }
-        *got += utf8_put(code_point, dst + *got);
+        *got += io_utf8_put(code_point, dst + *got);
         csv->enc_off += len;
         csv->enc_len -= len;
     }
@@ -577,6 +583,33 @@ static cn_status temporal_field(uint8_t tag, cn_slice text, val_ref *out, const 
     base_cursor cur = {encoded, encoded + sink.len};
     CN_ASSERT(val_decode(&cur, out));
     return CN_OK;
+}
+
+cn_status io_text_cast(uint8_t tag, cn_slice text, val_ref *out)
+{
+    const char *reason = nullptr;
+    bool flag = false;
+    switch (tag) {
+    case FMT_TAG_STRING: *out = (val_ref){.tag = FMT_TAG_STRING, .u.s = text}; return CN_OK;
+    case FMT_TAG_INTEGER:
+        *out = (val_ref){.tag = FMT_TAG_INTEGER};
+        return parse_int(text, &out->u.i) ? CN_OK : CN_ERR_IMPORT_CORRUPT;
+    case FMT_TAG_FLOAT:
+        *out = (val_ref){.tag = FMT_TAG_FLOAT};
+        return parse_float(text, &out->u.f) ? CN_OK : CN_ERR_IMPORT_CORRUPT;
+    case FMT_TAG_TRUE:
+    case FMT_TAG_FALSE:
+        if (!parse_bool(text, &flag)) return CN_ERR_IMPORT_CORRUPT;
+        *out = (val_ref){.tag = flag ? FMT_TAG_TRUE : FMT_TAG_FALSE};
+        return CN_OK;
+    case FMT_TAG_DATE:
+    case FMT_TAG_LOCAL_TIME:
+    case FMT_TAG_TIME:
+    case FMT_TAG_LOCAL_DATETIME:
+    case FMT_TAG_DATETIME:
+    case FMT_TAG_DURATION: return temporal_field(tag, text, out, &reason);
+    default: return CN_ERR_IMPORT_CORRUPT;
+    }
 }
 
 /* The value of a field in a column of type tag; reason set when it does not fit. A string above
@@ -950,9 +983,60 @@ static cn_status long_reject(struct long_record *rec, cn_status code, uint32_t c
                                 (cn_slice){sample, got});
 }
 
+/* An N-Triples or N-Quads line: its statement into out, a blank or comment line skipped. raw is the record in the
+ * window, or rec the one staged in temp; CN_PENDING when the batch is full, as for a CSV row. */
+static cn_status nt_row(struct io_reader_state *reader, struct exec_batch *out, struct io_nt_line *line, cn_slice raw,
+                        struct long_record *rec)
+{
+    struct io_read_csv *csv = csv_of(reader);
+    uint64_t row = row_of(reader, csv->record);
+    uint64_t start = rec != nullptr ? rec->start : csv->in_base + csv->rec_off;
+    struct io_nt_statement statement;
+    uint32_t column = 0;
+    const char *reason = nullptr;
+    cn_status status = io_nt_parse(line, reader->format == IO_FMT_NQUADS, &statement, &column, &reason);
+    if (status == CN_ERR_UNSUPPORTED) return io_row_error(reader, status, row, column, start, reason, raw);
+    if (status != CN_OK) {
+        if (reason == nullptr) return status;
+        CN_TRY(rec != nullptr ? long_reject(rec, status, column, reason)
+                              : io_row_reject(reader, status, row, column, start, reason, raw));
+        reader->counts.rows_read++;
+        return CN_OK;
+    }
+    if (statement.empty) return CN_OK;
+    status = exec_batch_row_begin(out);
+    if (status == CN_PENDING && rec != nullptr) return CN_ERR_INTERNAL; /* the batch was emptied first */
+    CN_TRY(status);
+    val_ref sequence = {.tag = FMT_TAG_INTEGER, .u.i = (int64_t)row};
+    CN_TRY(exec_batch_cell_set(reader->ctx, out, 0, &sequence));
+    CN_TRY(io_nt_set(reader, out, line, &statement, window_at(reader, WIN_SCRATCH)));
+    status = exec_batch_row_end(reader->ctx, out);
+    if (status == CN_PENDING && out->rows == 0)
+        return io_row_error(reader, CN_ERR_IMPORT_LIMIT, row, 0, start, "row larger than a batch", raw);
+    CN_TRY(status);
+    reader->counts.rows_read++;
+    reader->counts.rows_emitted++;
+    return CN_OK;
+}
+
+/* A line past the input area: one field in temp, or more when a 0xFF byte, never in UTF-8, split it. */
+static cn_status nt_long(struct io_reader_state *reader, struct long_record *rec, struct exec_batch *out)
+{
+    if (rec->n_fields != 1) {
+        CN_TRY(long_reject(rec, CN_ERR_IMPORT_CORRUPT, 0, "invalid UTF-8"));
+        reader->counts.rows_read++;
+        return CN_OK;
+    }
+    uint32_t stored = 0;
+    CN_TRY(long_len_get(rec, 0, &stored));
+    struct io_nt_line line = {.stream = &rec->fields, .len = stored & ~LONG_QUOTED};
+    return nt_row(reader, out, &line, (cn_slice){nullptr, 0}, rec);
+}
+
 static cn_status long_row(struct io_reader_state *reader, struct long_record *rec, struct exec_batch *out)
 {
     struct io_read_csv *csv = csv_of(reader);
+    if (is_rdf(reader)) return nt_long(reader, rec, out);
     const char *reason = rec->n_fields > csv->n_cols   ? "more fields than columns"
                          : rec->n_fields < csv->n_cols ? "fewer fields than columns"
                                                        : nullptr;
@@ -1085,6 +1169,12 @@ static cn_status set_field(void *ctx, cn_slice raw, uint32_t decoded_len, bool q
 static cn_status add_row(struct io_reader_state *reader, struct exec_batch *out, const uint8_t *bytes, uint32_t len)
 {
     struct io_read_csv *csv = csv_of(reader);
+    if (is_rdf(reader)) {
+        uint32_t text = len;
+        while (text > 0 && (bytes[text - 1] == '\n' || bytes[text - 1] == '\r')) text--;
+        struct io_nt_line line = {.mem = bytes, .len = text};
+        return nt_row(reader, out, &line, (cn_slice){bytes, len}, nullptr);
+    }
     struct field_walk walk = {.reader = reader, .batch = out};
     cn_status status = io_csv_fields(&csv->dialect, bytes, len, check_field, &walk);
     if (status == CN_OK && walk.col < csv->n_cols) {
@@ -1154,8 +1244,8 @@ static cn_status declared_types(struct io_reader_state *reader)
 static cn_status needs_sample(struct io_reader_state *reader, bool *out)
 {
     const struct io_read_csv *csv = &reader->u.csv;
-    *out = true;
-    if (reader->options->schema == nullptr) return CN_OK;
+    *out = !is_rdf(reader);
+    if (reader->options->schema == nullptr || is_rdf(reader)) return CN_OK;
     for (uint32_t i = 0; i < csv->n_cols; i++) {
         uint8_t tag = 0;
         CN_TRY(tag_get(reader, i, &tag));
@@ -1172,7 +1262,16 @@ cn_status io_csv_open(struct io_reader_state *reader)
     struct base_error *error = reader->ctx->run.error;
     struct io_options dialect_options = *options;
     if (reader->format == IO_FMT_EDGES && options->comment == 0) dialect_options.comment = '#';
-    CN_TRY(io_csv_dialect_from(&dialect_options, reader->format != IO_FMT_CSV, &csv->dialect, error));
+    if (is_rdf(reader)) {
+        if (options->schema != nullptr)
+            return base_error_set(error, CN_ERR_ARGUMENT, 0, "N-Triples and N-Quads take no column types");
+        // One field per line: no quotes, and a delimiter that UTF-8 never holds.
+        csv->dialect = (struct io_csv_dialect){.delimiter = 0xFF};
+        csv->n_cols = IO_NT_COLS;
+        CN_TRY(tags_fill(reader, IO_NT_COLS, FMT_TAG_NULL));
+    } else {
+        CN_TRY(io_csv_dialect_from(&dialect_options, reader->format != IO_FMT_CSV, &csv->dialect, error));
+    }
     if (options->encoding > IO_ENC_LATIN1) return base_error_set(error, CN_ERR_ARGUMENT, 0, "unknown text encoding");
     csv->codec = options->outer_codec;
     if (csv->codec != IO_CODEC_NONE && csv->codec != IO_CODEC_GZIP && csv->codec != IO_CODEC_ZSTD)
@@ -1261,7 +1360,10 @@ static cn_status csv_column(void *ctx, uint64_t index, struct io_column *out)
     struct io_read_csv *csv = csv_of(reader);
     if (index >= csv->n_cols) return CN_ERR_ARGUMENT;
     const struct io_schema *declared = reader->options->schema;
-    if (declared != nullptr) {
+    if (is_rdf(reader)) {
+        static const char *const names[] = {"s", "p", "o", "datatype", "lang", "g"};
+        *out = (struct io_column){.name = {(const uint8_t *)names[index], strlen(names[index])}};
+    } else if (declared != nullptr) {
         CN_TRY(declared->column(declared->ctx, index, out));
     } else if (csv->has_names) {
         struct csv_col entry = {0};

@@ -68,6 +68,28 @@ static void put_scalar(struct text *out, const cn_value *value)
     }
 }
 
+/* A large string's content through its lob: the cell's or, with reader, the item's the reader stands on. */
+static bool lob_text(struct text *out, cn_lob lob)
+{
+    char buf[512];
+    uint32_t n = 0;
+    bool ok = true;
+    for (uint64_t at = 0; (ok = cn_lob_read(lob, at, buf, sizeof buf, &n, nullptr) == CN_OK) && n != 0; at += n)
+        put(out, buf, n);
+    return cn_lob_close(lob) == CN_OK && ok;
+}
+
+/* A scalar or map key the reader stands on; a large one is read through its lob. */
+static bool put_item(struct text *out, cn_value_reader reader, const cn_value *scalar)
+{
+    cn_lob lob;
+    if ((scalar->flags & CN_VALUE_LARGE) == 0) {
+        put_scalar(out, scalar);
+        return true;
+    }
+    return cn_value_reader_lob(reader, &lob) == CN_OK && lob_text(out, lob);
+}
+
 /* A list as [a,b], a map as {k:a}, a path as <(node),[rel],(node)>. */
 static bool put_container(struct text *out, cn_batch batch, uint32_t col, uint32_t row)
 {
@@ -94,10 +116,10 @@ static bool put_container(struct text *out, cn_batch batch, uint32_t col, uint32
             if (++depth == 64) return false;
             first[depth] = true;
         } else if (event == CN_VE_MAP_KEY) {
-            put_scalar(out, &scalar);
+            if (!put_item(out, reader, &scalar)) return false;
             put(out, ":", 1);
-        } else {
-            put_scalar(out, &scalar);
+        } else if (!put_item(out, reader, &scalar)) {
+            return false;
         }
     }
     return cn_value_reader_close(reader) == CN_OK && event == CN_VE_END;
@@ -130,6 +152,13 @@ static void rows_sort(struct text *text)
     *text = sorted;
 }
 
+/* A large string's content, which the batch gives through cn_lob only. */
+static bool put_large(struct text *out, cn_batch batch, uint32_t col, uint32_t row)
+{
+    cn_lob lob;
+    return cn_lob_open(batch, col, row, &lob, nullptr) == CN_OK && lob_text(out, lob);
+}
+
 /* Every row of an open result as text: cells joined by ',', rows ended by ';'. */
 static cn_status result_text(cn_result result, struct text *out)
 {
@@ -147,8 +176,10 @@ static cn_status result_text(cn_result result, struct text *out)
                 cn_value value;
                 if (cn_batch_value(batch, col, row, &value) != CN_OK) return CN_ERR_INTERNAL;
                 bool container = value.type == CN_TYPE_LIST || value.type == CN_TYPE_MAP || value.type == CN_TYPE_PATH;
+                bool large = value.type == CN_TYPE_STRING && (value.flags & CN_VALUE_LARGE) != 0;
                 if (container && !put_container(out, batch, col, row)) return CN_ERR_INTERNAL;
-                if (!container) put_scalar(out, &value);
+                if (large && !put_large(out, batch, col, row)) return CN_ERR_INTERNAL;
+                if (!container && !large) put_scalar(out, &value);
                 put(out, col + 1 == n_cols ? ";" : ",", 1);
             }
         if (cn_batch_release(batch) != CN_OK) return CN_ERR_INTERNAL;
@@ -1073,6 +1104,10 @@ static cn_status run_twice(cn_stmt stmt, struct text *one, struct text *two)
     return status;
 }
 
+static uint32_t rows_of(const char *rows);
+static const char *cell_at(const char *rows, uint32_t row, uint32_t cell, size_t *len);
+static bool cell_is(const char *rows, uint32_t row, uint32_t cell, const char *want);
+
 /* EXPLAIN by the cn_prepare flag and by the openCypher keyword gives the same rows, the plan the statement runs: an id
  * equality reads by a Seek, a kept plan explains as the first run did, and an explained write changes nothing
  * (u_api_engine_explain). */
@@ -1097,8 +1132,21 @@ CN_TEST(u_api_engine_explain)
     CN_CHECK(run_twice(stmt, &worded, &again) == CN_OK && strcmp(flagged.bytes, worded.bytes) == 0);
     cn_result result;
     CN_CHECK(cn_execute(stmt, &result, &last_error) == CN_OK);
-    CN_CHECK(cn_result_column_count(result, &n_cols) == CN_OK && n_cols == 8);
+    CN_CHECK(cn_result_column_count(result, &n_cols) == CN_OK && n_cols == 10);
     CN_CHECK(cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
+    // A stated grant is the dry run's: printed in the first row, and every operator has a stage.
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, text, sizeof text - 1, CN_EXPLAIN, &stmt, &last_error) == CN_OK);
+    CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_EXPLAIN_GRANT_BYTES, 19 * 65536 + 1) == CN_ERR_ARGUMENT);
+    CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_EXPLAIN_GRANT_BYTES, 18 * 65536) == CN_ERR_ARGUMENT);
+    CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_EXPLAIN_GRANT_BYTES, 19 * 65536) == CN_OK);
+    CN_CHECK(run_twice(stmt, &flagged, &again) == CN_OK && cell_is(flagged.bytes, 0, 9, "1245184"));
+    for (uint32_t row = 0; row < rows_of(flagged.bytes); row++) {
+        size_t len = 0;
+        const char *stage = cell_at(flagged.bytes, row, 8, &len);
+        CN_CHECK(stage != nullptr && len > 0 && isdigit((unsigned char)stage[0]));
+        CN_CHECK(row == 0 || cell_is(flagged.bytes, row, 9, "-"));
+    }
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     S(conn, text, "Bob;");
     CN_CHECK(run(conn, "EXPLAIN CREATE (:Z)") == CN_OK && strstr(got.bytes, ",Create,") != nullptr);
     S(conn, "MATCH (z:Z) RETURN count(*)", "0;");
@@ -1261,7 +1309,7 @@ CN_TEST(u_api_engine_profile)
     CN_CHECK(db_open(scratch_path("profile"), 0, &database) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     CN_CHECK(run(conn, people) == CN_OK);
-    CN_CHECK(flagged_text(conn, text, CN_EXPLAIN, &explained, &n_cols) == CN_OK && n_cols == 8);
+    CN_CHECK(flagged_text(conn, text, CN_EXPLAIN, &explained, &n_cols) == CN_OK && n_cols == 10);
     CN_CHECK(flagged_text(conn, text, CN_PROFILE, &profiled, &n_cols) == CN_OK && n_cols == 16);
     CN_CHECK(same_heads(explained.bytes, profiled.bytes) && rows_of(profiled.bytes) == rows_of(explained.bytes));
     CN_CHECK(cell_is(profiled.bytes, 0, 2, "Result") && cell_is(profiled.bytes, 0, 9, "3"));

@@ -1,5 +1,6 @@
 #include "cn_test.h"
 #include "exec_test.h"
+#include "store_double.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -153,15 +154,17 @@ static plan_ref distinct_top(plan_ref child, uint32_t n, bool hashed)
 }
 
 /* Two columns, one row per integer 0 to BIG_ROWS - 1 from range(): the key mod BIG_KEYS, and that key mod 4, so a
- * whole row repeats as often as its key does. */
-static plan_ref big_input(void)
+ * whole row repeats as often as its key does. With ints, the range column is planned as integers, so its batches
+ * are FIXED8. */
+static plan_ref big_input(bool ints)
 {
     const plan_ref zero = exec_test_int(&fixture, 0);
     plan_ref root = exec_test_values(&fixture, 1, 1, &zero, any_tags());
     const plan_ref list = exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, builtin("range", 2), 0, 2,
                                          exec_test_int(&fixture, 0), exec_test_int(&fixture, BIG_ROWS - 1));
     struct plan_unwind unwind = {.list = list, .out_col = 1};
-    root = exec_test_node(&fixture, PLAN_OP_UNWIND, root, &unwind, sizeof unwind, 2, any_tags());
+    const uint32_t int_tags[2] = {PLAN_TYPE_ANY_TAGS, 1u << FMT_TAG_INTEGER};
+    root = exec_test_node(&fixture, PLAN_OP_UNWIND, root, &unwind, sizeof unwind, 2, ints ? int_tags : any_tags());
     const plan_ref key = exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_MOD, 0, 0, 2, exec_test_col(&fixture, 1),
                                         exec_test_int(&fixture, BIG_KEYS));
     const plan_ref half =
@@ -247,14 +250,14 @@ static void spill_body(void *, uint32_t, int *failed)
     const plan_ref key = exec_test_col(&fixture, 0);
     const plan_ref items[] = {item(count_star, 0, nullptr), item(sum, 1, &key)};
     const plan_ref keys[] = {key};
-    const plan_ref sorted = sort_group(big_input(), 1, keys, 2, items);
+    const plan_ref sorted = sort_group(big_input(false), 1, keys, 2, items);
     CN_CHECK(exec_test_rows(&fixture, sorted, GRANT, want, sizeof want, &batches) == CN_OK);
     exec_hg_test_fixed = true;
     const cn_status fixed =
-        exec_test_rows(&fixture, hash_group(big_input(), 1, keys, 2, items), GRANT, got, sizeof got, &batches);
+        exec_test_rows(&fixture, hash_group(big_input(false), 1, keys, 2, items), GRANT, got, sizeof got, &batches);
     exec_hg_test_fixed = false;
     CN_CHECK(fixed == CN_OK && bag_equal(want, got));
-    CN_CHECK(exec_test_rows(&fixture, hash_group(big_input(), 1, keys, 2, items), GRANT, again, sizeof again,
+    CN_CHECK(exec_test_rows(&fixture, hash_group(big_input(false), 1, keys, 2, items), GRANT, again, sizeof again,
                             &batches) == CN_OK);
     CN_CHECK(bag_equal(want, again) && strcmp(got, again) == 0);
     CN_CHECK(exec_test_close(&fixture));
@@ -273,11 +276,11 @@ static void grant_body(void *, uint32_t, int *failed)
     const plan_ref keys[] = {key};
     exec_hg_test_fixed = true;
     uint64_t before = exec_hg_test_spilled;
-    CN_CHECK(exec_test_rows(&fixture, hash_group(big_input(), 1, keys, 1, items), GRANT_SMALL, want, sizeof want,
+    CN_CHECK(exec_test_rows(&fixture, hash_group(big_input(false), 1, keys, 1, items), GRANT_SMALL, want, sizeof want,
                             &batches) == CN_OK);
     CN_CHECK(exec_hg_test_spilled > before);
     before = exec_hg_test_spilled;
-    CN_CHECK(exec_test_rows(&fixture, hash_group(big_input(), 1, keys, 1, items), GRANT_LARGE, got, sizeof got,
+    CN_CHECK(exec_test_rows(&fixture, hash_group(big_input(false), 1, keys, 1, items), GRANT_LARGE, got, sizeof got,
                             &batches) == CN_OK);
     CN_CHECK(exec_hg_test_spilled == before);
     exec_hg_test_fixed = false;
@@ -294,14 +297,14 @@ static void distinct_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_test_rows(&fixture, distinct_top(small_input(3, false), 3, true), GRANT, got, sizeof got, &batches) ==
              CN_OK);
     CN_CHECK(bag_equal(want, got));
-    CN_CHECK(exec_test_rows(&fixture, distinct_top(big_input(), 2, false), GRANT, want, sizeof want, &batches) ==
+    CN_CHECK(exec_test_rows(&fixture, distinct_top(big_input(false), 2, false), GRANT, want, sizeof want, &batches) ==
              CN_OK);
     exec_hg_test_fixed = true;
     const cn_status fixed =
-        exec_test_rows(&fixture, distinct_top(big_input(), 2, true), GRANT, got, sizeof got, &batches);
+        exec_test_rows(&fixture, distinct_top(big_input(false), 2, true), GRANT, got, sizeof got, &batches);
     exec_hg_test_fixed = false;
     CN_CHECK(fixed == CN_OK && bag_equal(want, got));
-    CN_CHECK(exec_test_rows(&fixture, distinct_top(big_input(), 2, true), GRANT, again, sizeof again, &batches) ==
+    CN_CHECK(exec_test_rows(&fixture, distinct_top(big_input(false), 2, true), GRANT, again, sizeof again, &batches) ==
              CN_OK);
     CN_CHECK(bag_equal(want, again) && strcmp(got, again) == 0);
     CN_CHECK(exec_test_close(&fixture));
@@ -319,6 +322,359 @@ static void limits_body(void *, uint32_t, int *failed)
     const plan_ref root = hash_group(input, GROUP_KEYS_MAX, keys, 1, &count_star);
     CN_CHECK(exec_test_rows(&fixture, root, GRANT, got, sizeof got, &batches) == CN_ERR_INTERNAL);
     CN_CHECK(exec_test_close(&fixture));
+}
+
+/* Groupings over FIXED8 and cell columns: the hash plan gives the sort plan's rows, group for group. */
+enum : uint32_t {
+    VEC_ROWS = 5000,
+    VEC_GROUPS = 37,
+    VEC_SCAN_NODES = 3000,
+    VEC_SCAN_PLAIN = 2000,
+    INT_ONLY = 1u << FMT_TAG_INTEGER,
+    FLOAT_ONLY = 1u << FMT_TAG_FLOAT,
+    BOOL_ONLY = 1u << FMT_TAG_TRUE | 1u << FMT_TAG_FALSE,
+};
+enum : uint64_t { VEC_GRAPH = 3, VEC_LABEL = 5, VEC_NUM = 61, VEC_EVERY = 63 };
+
+static plan_ref vec_cell[VEC_ROWS * 4];
+static uint32_t vec_width;
+static uint8_t vec_txn;
+
+static void vec_set(uint32_t row, uint32_t col, plan_ref cell)
+{
+    vec_cell[row * vec_width + col] = cell;
+}
+
+static plan_ref vec_int(int64_t v)
+{
+    return exec_test_int(&fixture, v);
+}
+
+static plan_ref vec_float(double v)
+{
+    return exec_test_const(&fixture, &(val_ref){.tag = FMT_TAG_FLOAT, .u.f = v});
+}
+
+static plan_ref vec_null(void)
+{
+    return exec_test_const(&fixture, &(val_ref){.tag = FMT_TAG_NULL});
+}
+
+/* The rows of vec_cell as a Values, under a Filter of the last column > 0 when filtered, so that its batches carry a
+ * selection vector; the last column is a number in every case. */
+static plan_ref vec_input(const uint32_t *tags, bool filtered)
+{
+    plan_ref root = exec_test_values(&fixture, VEC_ROWS, vec_width, vec_cell, tags);
+    if (!filtered) return root;
+    const plan_ref keep = exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_GT, 0, 0, 2,
+                                         exec_test_col(&fixture, vec_width - 1), exec_test_int(&fixture, 0));
+    struct plan_filter filter = {.predicate = keep};
+    return exec_test_node(&fixture, PLAN_OP_FILTER, root, &filter, sizeof filter, vec_width, tags);
+}
+
+/* The sort plan and the hash plan of one grouping over the rows give the same rows, and there are some. */
+static cn_status vec_group(const uint32_t *tags, bool filtered, uint32_t n_keys, const plan_ref *keys, uint32_t n_items,
+                           const plan_ref *items)
+{
+    const plan_ref sorted = sort_group(vec_input(tags, filtered), n_keys, keys, n_items, items);
+    const plan_ref hashed = hash_group(vec_input(tags, filtered), n_keys, keys, n_items, items);
+    uint32_t batches = 0;
+    const cn_status a = exec_test_rows(&fixture, sorted, GRANT, want, sizeof want, &batches);
+    const cn_status b = exec_test_rows(&fixture, hashed, GRANT, got, sizeof got, &batches);
+    return a == CN_OK && b == CN_OK && want[0] != 0 && bag_equal(want, got) ? CN_OK : CN_ERR_INTERNAL;
+}
+
+static plan_ref filtered_item(uint32_t func, uint32_t n_args, const plan_ref *args, plan_ref filter)
+{
+    struct plan_agg_item spec = {.func = func, .args = exec_test_list(&fixture, n_args, args), .filter = filter};
+    return exec_test_object(&fixture, &spec, sizeof spec);
+}
+
+/* Integer keys with nulls, count(*), count(x), sum(x) and avg(x) over an integer argument with nulls. */
+static cn_status vec_int_keys(bool filtered)
+{
+    vec_width = 2;
+    for (uint32_t i = 0; i < VEC_ROWS; i++) {
+        vec_set(i, 0, i % 53 == 0 ? vec_null() : vec_int((int64_t)(i % VEC_GROUPS)));
+        vec_set(i, 1, i % 11 == 0 ? vec_null() : vec_int((int64_t)(i * 7 % 1000) - 300));
+    }
+    const uint32_t tags[] = {INT_ONLY, INT_ONLY};
+    const plan_ref key = exec_test_col(&fixture, 0);
+    const plan_ref x = exec_test_col(&fixture, 1);
+    const plan_ref keys[] = {key};
+    const plan_ref items[] = {item(builtin("count", 0), 0, nullptr), item(builtin("count", 1), 1, &x),
+                              item(builtin("sum", 1), 1, &x), item(builtin("avg", 1), 1, &x)};
+    return vec_group(tags, filtered, 1, keys, 4, items);
+}
+
+/* Float keys, with 0.0 and -0.0, NaN and null, and an integer argument. */
+static cn_status vec_float_keys(bool filtered)
+{
+    static const double key_values[] = {0.0, -0.0, 1.5, NAN, 2.0, 0.0};
+    vec_width = 2;
+    for (uint32_t i = 0; i < VEC_ROWS; i++) {
+        const uint32_t pick = i % 7;
+        vec_set(i, 0, pick == 6 ? vec_null() : vec_float(key_values[pick]));
+        vec_set(i, 1, i % 13 == 0 ? vec_null() : vec_int((int64_t)(i % 100)));
+    }
+    const uint32_t tags[] = {FLOAT_ONLY, INT_ONLY};
+    const plan_ref x = exec_test_col(&fixture, 1);
+    const plan_ref keys[] = {exec_test_col(&fixture, 0)};
+    const plan_ref items[] = {item(builtin("count", 0), 0, nullptr), item(builtin("sum", 1), 1, &x)};
+    return vec_group(tags, filtered, 1, keys, 2, items);
+}
+
+/* A boolean key, with null, and an integer argument. */
+static cn_status vec_bool_keys(bool filtered)
+{
+    vec_width = 2;
+    for (uint32_t i = 0; i < VEC_ROWS; i++) {
+        const val_ref flag = {.tag = i % 2 == 0 ? FMT_TAG_TRUE : FMT_TAG_FALSE};
+        vec_set(i, 0, i % 9 == 0 ? vec_null() : exec_test_const(&fixture, &flag));
+        vec_set(i, 1, vec_int((int64_t)(i % 50)));
+    }
+    const uint32_t tags[] = {BOOL_ONLY, INT_ONLY};
+    const plan_ref x = exec_test_col(&fixture, 1);
+    const plan_ref keys[] = {exec_test_col(&fixture, 0)};
+    const plan_ref items[] = {item(builtin("count", 0), 0, nullptr), item(builtin("sum", 1), 1, &x)};
+    return vec_group(tags, filtered, 1, keys, 2, items);
+}
+
+/* An integer key beside a cell string key, and an integer argument. */
+static cn_status vec_text_key(bool filtered)
+{
+    static const char *const texts[] = {"", "a", "b", "ab"};
+    vec_width = 3;
+    for (uint32_t i = 0; i < VEC_ROWS; i++) {
+        vec_set(i, 0, i % 17 == 0 ? vec_null() : vec_int((int64_t)(i % 5)));
+        vec_set(i, 1, i % 19 == 0 ? vec_null() : exec_test_str(&fixture, texts[i % 4]));
+        vec_set(i, 2, vec_int((int64_t)(i % 97) - 40));
+    }
+    const uint32_t tags[] = {INT_ONLY, PLAN_TYPE_ANY_TAGS, INT_ONLY};
+    const plan_ref x = exec_test_col(&fixture, 2);
+    const plan_ref keys[] = {exec_test_col(&fixture, 0), exec_test_col(&fixture, 1)};
+    const plan_ref items[] = {item(builtin("count", 0), 0, nullptr), item(builtin("sum", 1), 1, &x)};
+    return vec_group(tags, filtered, 2, keys, 2, items);
+}
+
+/* A key that is an expression, k % 5, beside a plain key: the key values are written in the old order. */
+static cn_status vec_expr_key(bool filtered)
+{
+    vec_width = 3;
+    for (uint32_t i = 0; i < VEC_ROWS; i++) {
+        vec_set(i, 0, i % 41 == 0 ? vec_null() : vec_int((int64_t)(i % 23) - 11));
+        vec_set(i, 1, i % 3 == 0 ? vec_null() : vec_int((int64_t)(i % 4)));
+        vec_set(i, 2, vec_int((int64_t)(i % 1000)));
+    }
+    const uint32_t tags[] = {INT_ONLY, INT_ONLY, INT_ONLY};
+    const plan_ref mod = exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_MOD, 0, 0, 2, exec_test_col(&fixture, 0),
+                                        exec_test_int(&fixture, 5));
+    const plan_ref x = exec_test_col(&fixture, 2);
+    const plan_ref keys[] = {mod, exec_test_col(&fixture, 1)};
+    const plan_ref items[] = {item(builtin("count", 0), 0, nullptr), item(builtin("sum", 1), 1, &x)};
+    return vec_group(tags, filtered, 2, keys, 2, items);
+}
+
+/* count(*) with a filter beside sum without one. */
+static cn_status vec_filter_item(bool filtered)
+{
+    vec_width = 3;
+    for (uint32_t i = 0; i < VEC_ROWS; i++) {
+        vec_set(i, 0, vec_int((int64_t)(i % VEC_GROUPS)));
+        vec_set(i, 1, i % 5 == 0 ? vec_null() : vec_int((int64_t)(i % 7) - 3));
+        vec_set(i, 2, vec_int((int64_t)(i % 1000)));
+    }
+    const uint32_t tags[] = {INT_ONLY, INT_ONLY, INT_ONLY};
+    const plan_ref positive = exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_GT, 0, 0, 2,
+                                             exec_test_col(&fixture, 1), exec_test_int(&fixture, 0));
+    const plan_ref x = exec_test_col(&fixture, 2);
+    const plan_ref keys[] = {exec_test_col(&fixture, 0)};
+    const plan_ref items[] = {filtered_item(builtin("count", 0), 0, nullptr, positive), item(builtin("sum", 1), 1, &x)};
+    return vec_group(tags, filtered, 1, keys, 2, items);
+}
+
+/* Sum and avg of floats that are multiples of one half, so that every sum is exact in any order. */
+static cn_status vec_float_sum(bool filtered)
+{
+    vec_width = 2;
+    for (uint32_t i = 0; i < VEC_ROWS; i++) {
+        vec_set(i, 0, vec_int((int64_t)(i % VEC_GROUPS)));
+        vec_set(i, 1, i % 6 == 0 ? vec_null() : vec_float((double)((int64_t)(i % 9) - 4) * 0.5));
+    }
+    const uint32_t tags[] = {INT_ONLY, FLOAT_ONLY};
+    const plan_ref x = exec_test_col(&fixture, 1);
+    const plan_ref keys[] = {exec_test_col(&fixture, 0)};
+    const plan_ref items[] = {item(builtin("sum", 1), 1, &x), item(builtin("avg", 1), 1, &x),
+                              item(builtin("count", 1), 1, &x)};
+    return vec_group(tags, filtered, 1, keys, 3, items);
+}
+
+/* Integers whose running group sum passes INT64_MAX and comes back into range: each group's rows alternate +X and -X,
+ * with X near INT64_MAX, so the sum is X or 0. Unfiltered, since a filter would keep the +X rows alone. */
+static cn_status vec_big_sum(void)
+{
+    vec_width = 2;
+    for (uint32_t i = 0; i < VEC_ROWS; i++) {
+        vec_set(i, 0, vec_int((int64_t)(i % 7)));
+        const int64_t big = INT64_MAX - 3;
+        vec_set(i, 1, vec_int(i / 7 % 2 == 0 ? big : -big));
+    }
+    const uint32_t tags[] = {INT_ONLY, INT_ONLY};
+    const plan_ref x = exec_test_col(&fixture, 1);
+    const plan_ref keys[] = {exec_test_col(&fixture, 0)};
+    const plan_ref items[] = {item(builtin("sum", 1), 1, &x), item(builtin("avg", 1), 1, &x)};
+    return vec_group(tags, false, 1, keys, 2, items);
+}
+
+/* Integers whose group sum leaves the int64 range: both plans raise the same error. */
+static cn_status vec_overflow(void)
+{
+    vec_width = 2;
+    for (uint32_t i = 0; i < VEC_ROWS; i++) {
+        vec_set(i, 0, vec_int((int64_t)(i % 7)));
+        vec_set(i, 1, vec_int(INT64_MAX - (int64_t)(i % 5)));
+    }
+    const uint32_t tags[] = {INT_ONLY, INT_ONLY};
+    const plan_ref x = exec_test_col(&fixture, 1);
+    const plan_ref keys[] = {exec_test_col(&fixture, 0)};
+    const plan_ref items[] = {item(builtin("sum", 1), 1, &x)};
+    const plan_ref sorted = sort_group(vec_input(tags, false), 1, keys, 1, items);
+    const plan_ref hashed = hash_group(vec_input(tags, false), 1, keys, 1, items);
+    uint32_t batches = 0;
+    const cn_status a = exec_test_rows(&fixture, sorted, GRANT, want, sizeof want, &batches);
+    const cn_status b = exec_test_rows(&fixture, hashed, GRANT, got, sizeof got, &batches);
+    return a != CN_OK && a == b ? CN_OK : CN_ERR_INTERNAL;
+}
+
+/* Three integer keys where many groups share their first two, and an integer argument: the new record's three key
+ * values must all be right. */
+static cn_status vec_three_keys(bool filtered)
+{
+    vec_width = 4;
+    for (uint32_t i = 0; i < VEC_ROWS; i++) {
+        vec_set(i, 0, vec_int((int64_t)(i % 3)));
+        vec_set(i, 1, vec_int((int64_t)(i % 4)));
+        vec_set(i, 2, i % 11 == 0 ? vec_null() : vec_int((int64_t)(i * 5 % 50)));
+        vec_set(i, 3, vec_int((int64_t)(i % 9)));
+    }
+    const uint32_t tags[] = {INT_ONLY, INT_ONLY, INT_ONLY, INT_ONLY};
+    const plan_ref x = exec_test_col(&fixture, 3);
+    const plan_ref keys[] = {exec_test_col(&fixture, 0), exec_test_col(&fixture, 1), exec_test_col(&fixture, 2)};
+    const plan_ref items[] = {item(builtin("count", 0), 0, nullptr), item(builtin("sum", 1), 1, &x)};
+    return vec_group(tags, filtered, 3, keys, 2, items);
+}
+
+/* VEC_NUM of a node: integers up to VEC_SCAN_PLAIN, then integers and floats alternate, so the later batches of the
+ * scan hold a cell column of both. */
+static val_ref vec_num_value(uint64_t id)
+{
+    if (id <= VEC_SCAN_PLAIN || id % 2 == 1) return (val_ref){.tag = FMT_TAG_INTEGER, .u.i = (int64_t)id};
+    return (val_ref){.tag = FMT_TAG_FLOAT, .u.f = (double)id + 0.5};
+}
+
+static void vec_scan_prop(uint64_t id, uint64_t key, val_ref value)
+{
+    CN_ASSERT(store_dbl.n_props < SD_PROPS);
+    store_dbl.prop[store_dbl.n_props++] =
+        (struct sd_prop){.owner = {.kind = FMT_TAG_NODE, .graph = VEC_GRAPH, .node = id, .rel_id = id},
+                         .key = key,
+                         .v = value,
+                         .live = true};
+}
+
+static void vec_scan_graph(void)
+{
+    sd_reset();
+    for (uint64_t id = 1; id <= VEC_SCAN_NODES; id++) {
+        sd_node_add(VEC_GRAPH, id);
+        sd_node_labels(VEC_GRAPH, id, (const uint64_t[]){VEC_LABEL}, 1);
+        vec_scan_prop(id, VEC_NUM, vec_num_value(id));
+        vec_scan_prop(id, VEC_EVERY, (val_ref){.tag = FMT_TAG_INTEGER, .u.i = (int64_t)(id % 7)});
+    }
+}
+
+/* A node Scan: the node, VEC_NUM (a FIXED8 integer column in the first batches, a cell column later) and VEC_EVERY. */
+static plan_ref vec_scan(void)
+{
+    const uint32_t tags[] = {1u << FMT_TAG_NODE, PLAN_TYPE_ANY_TAGS, INT_ONLY};
+    const uint64_t keys[] = {VEC_NUM, VEC_EVERY};
+    const plan_ref labels = exec_test_expr(&fixture, PLAN_EXPR_LABEL, 0, VEC_LABEL, 0, 0);
+    struct plan_scan params = {.element = PLAN_ELEMENT_NODE, .graph = VEC_GRAPH, .labels = labels};
+    for (uint32_t i = 0; i < 2; i++) CN_ASSERT(plan_list_append(&fixture.arena, &params.props, keys[i]) == CN_OK);
+    plan_ref root = exec_test_node(&fixture, PLAN_OP_SCAN, 0, &params, sizeof params, 3, tags);
+    struct plan_physical physical = {.min_slabs = (uint16_t)(2 + 1 + 2 * 2)};
+    struct plan_node *pinned = nullptr;
+    CN_ASSERT(plan_node_pin(&fixture.arena, root, &pinned) == CN_OK);
+    pinned->physical = exec_test_object(&fixture, &physical, sizeof physical);
+    plan_node_unpin(&fixture.arena, root);
+    return root;
+}
+
+/* The scan's batches, once FIXED8 and once cells, through count, count, sum and avg of VEC_NUM, by VEC_EVERY. */
+static void mixed_body(void *, uint32_t, int *failed)
+{
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    vec_scan_graph();
+    fixture.ctx.txn = (struct txn *)(void *)&vec_txn;
+    const plan_ref num = exec_test_col(&fixture, 1);
+    const plan_ref keys[] = {exec_test_col(&fixture, 2)};
+    const plan_ref items[] = {item(builtin("count", 0), 0, nullptr), item(builtin("count", 1), 1, &num),
+                              item(builtin("sum", 1), 1, &num), item(builtin("avg", 1), 1, &num)};
+    const plan_ref sorted = sort_group(vec_scan(), 1, keys, 4, items);
+    const plan_ref hashed = hash_group(vec_scan(), 1, keys, 4, items);
+    uint32_t batches = 0;
+    const cn_status a = exec_test_rows(&fixture, sorted, GRANT, want, sizeof want, &batches);
+    const cn_status b = exec_test_rows(&fixture, hashed, GRANT, got, sizeof got, &batches);
+    CN_CHECK(a == CN_OK && b == CN_OK && want[0] != 0 && bag_equal(want, got));
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+/* At the small grant the table spills; the input is FIXED8, and the groups are the sort plan's. */
+static cn_status vec_spill(void)
+{
+    const plan_ref key = exec_test_col(&fixture, 0);
+    const plan_ref items[] = {item(builtin("count", 0), 0, nullptr), item(builtin("sum", 1), 1, &key)};
+    const plan_ref keys[] = {key};
+    const plan_ref sorted = sort_group(big_input(true), 1, keys, 2, items);
+    const plan_ref hashed = hash_group(big_input(true), 1, keys, 2, items);
+    uint32_t batches = 0;
+    const cn_status a = exec_test_rows(&fixture, sorted, GRANT, want, sizeof want, &batches);
+    exec_hg_test_fixed = true;
+    const uint64_t before = exec_hg_test_spilled;
+    const cn_status b = exec_test_rows(&fixture, hashed, GRANT_SMALL, got, sizeof got, &batches);
+    const bool spilled = exec_hg_test_spilled > before;
+    exec_hg_test_fixed = false;
+    return a == CN_OK && b == CN_OK && spilled && bag_equal(want, got) ? CN_OK : CN_ERR_INTERNAL;
+}
+
+static void vectors_body(void *, uint32_t, int *failed)
+{
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    for (uint32_t f = 0; f < 2; f++) {
+        const bool filtered = f != 0;
+        CN_CHECK(vec_int_keys(filtered) == CN_OK);
+        CN_CHECK(vec_float_keys(filtered) == CN_OK);
+        CN_CHECK(vec_bool_keys(filtered) == CN_OK);
+        CN_CHECK(vec_text_key(filtered) == CN_OK);
+        CN_CHECK(vec_expr_key(filtered) == CN_OK);
+        CN_CHECK(vec_filter_item(filtered) == CN_OK);
+        CN_CHECK(vec_float_sum(filtered) == CN_OK);
+        CN_CHECK(vec_three_keys(filtered) == CN_OK);
+    }
+    CN_CHECK(vec_big_sum() == CN_OK);
+    CN_CHECK(vec_overflow() == CN_OK);
+    CN_CHECK(vec_spill() == CN_OK);
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_exec_hagg_vectors_equal)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, vectors_body);
+    ok = ok && exec_test_run(&fixture, mixed_body);
+    exec_test_stop(&fixture);
+    exec_hg_test_fixed = false;
+    CN_CHECK(ok);
 }
 
 CN_TEST(u_exec_hagg_equal)

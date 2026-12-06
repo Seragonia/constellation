@@ -106,7 +106,7 @@ def test_writer_keys_and_streams(conn):
     stmt = conn.prepare("RETURN $m")
     with stmt, stmt.bind_writer("m") as w:
         w.begin_map().key_stream(io.BytesIO("clé".encode()), chunk=1).scalar(decimal.Decimal("1.5"))
-        w.key("n").begin_list().end().end().end()
+        w.key("n").begin_list().end().end()
         with stmt.execute() as result:
             assert result.fetchall() == [({"clé": decimal.Decimal("1.5"), "n": []},)]
 

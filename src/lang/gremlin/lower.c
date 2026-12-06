@@ -320,22 +320,67 @@ cn_status gr_enum(struct plan_arena *arena, plan_ref ref, uint8_t group, uint16_
     return CN_OK;
 }
 
-cn_status gr_string(struct lower_ctx *ctx, plan_ref ref, uint8_t *dst, uint32_t cap, uint32_t *len, bool *is_string)
+enum : uint32_t { GR_NAME_INLINE_MAX = 1000 };
+
+/* A name's text read from a token or from the source, in pieces. */
+struct gr_text {
+    struct lang_scanner *scanner;
+    struct lang_token token;
+    bool raw;
+};
+
+static cn_status gr_text_read(const struct base_src *src, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    const struct gr_text *text = src->ctx;
+    if (!text->raw) return lang_token_text_at(text->scanner, &text->token, off, dst, cap, n);
+    const uint32_t want = src->len - off < cap ? (uint32_t)(src->len - off) : cap;
+    return lang_scan_read(text->scanner, text->token.offset + off, dst, want, n);
+}
+
+/* A name record of the source's bytes: inline up to GR_NAME_INLINE_MAX, else a temp large value counted by the binder.
+ */
+cn_status gr_name_src(struct lower_ctx *ctx, const struct base_src *src, uint8_t kind, uint64_t pos, plan_ref *out)
+{
+    if (src->len <= GR_NAME_INLINE_MAX) {
+        uint8_t text[GR_NAME_INLINE_MAX];
+        for (uint64_t off = 0; off < src->len;) {
+            uint32_t n = 0;
+            CN_TRY(src->read_at(src, off, text + off, (uint32_t)(src->len - off), &n));
+            if (n == 0) return CN_ERR_INTERNAL;
+            off += n;
+        }
+        return gr_name(ctx, text, (uint32_t)src->len, kind, out);
+    }
+    if (ctx->binder == nullptr)
+        return gremlin_error(ctx->parser, CN_ERR_UNSUPPORTED, GREMLIN_DETAIL_NOT_SUPPORTED, CN_DIAG_UNSUPPORTED, pos,
+                             "names above 1,000 bytes are not supported yet");
+    CN_TRY(bind_name_src(ctx->binder, src, out));
+    struct plan_name name;
+    CN_TRY(gr_read(ctx->arena, *out, &name, sizeof name));
+    name.kind = kind;
+    return gr_write(ctx->arena, *out, &name, sizeof name);
+}
+
+cn_status gr_raw_name(struct lower_ctx *ctx, uint64_t offset, uint64_t len, uint8_t kind, plan_ref *out)
+{
+    struct gr_text text = {.scanner = ctx->parser->scanner, .token = {.offset = offset, .len = len}, .raw = true};
+    const struct base_src src = {.len = len, .read_at = gr_text_read, .ctx = &text};
+    return gr_name_src(ctx, &src, kind, offset, out);
+}
+
+cn_status gr_string_name(struct lower_ctx *ctx, plan_ref ref, uint8_t kind, bool *is_string, plan_ref *out)
 {
     struct lang_ast ast;
     CN_TRY(gremlin_ast_get(ctx->arena, ref, &ast));
     *is_string = ast.kind == LANG_AST_LITERAL && (uint16_t)(ast.token >> 16) == LANG_TOK_STRING;
-    *len = 0;
     if (!*is_string) return CN_OK;
-    struct lang_token token = {
-        .kind = LANG_TOK_STRING, .flags = (uint16_t)ast.token, .offset = ast.offset, .len = ast.len};
-    uint64_t whole = 0;
-    CN_TRY(lang_token_text(ctx->parser->scanner, &token, dst, cap, &whole));
-    if (whole > cap)
-        return gremlin_error(ctx->parser, CN_ERR_UNSUPPORTED, GREMLIN_DETAIL_NOT_SUPPORTED, CN_DIAG_UNSUPPORTED,
-                             ast.offset, "names above 1,000 bytes are not supported yet");
-    *len = (uint32_t)whole;
-    return CN_OK;
+    struct gr_text text = {
+        .scanner = ctx->parser->scanner,
+        .token = {.kind = LANG_TOK_STRING, .flags = (uint16_t)ast.token, .offset = ast.offset, .len = ast.len}};
+    uint64_t len = 0;
+    CN_TRY(lang_token_text(text.scanner, &text.token, nullptr, 0, &len));
+    const struct base_src src = {.len = len, .read_at = gr_text_read, .ctx = &text};
+    return gr_name_src(ctx, &src, kind, ast.offset, out);
 }
 
 cn_status gr_integer(struct lower_ctx *ctx, plan_ref ref, int64_t *out, bool *is_integer)
@@ -365,21 +410,22 @@ cn_status gr_name(struct lower_ctx *ctx, const uint8_t *bytes, uint32_t len, uin
 /* The name record of a string literal argument. */
 cn_status gr_name_of(struct lower_ctx *ctx, plan_ref ref, uint8_t kind, plan_ref *out)
 {
-    uint8_t text[1000];
-    uint32_t len = 0;
     bool is_string = false;
-    CN_TRY(gr_string(ctx, ref, text, sizeof text, &len, &is_string));
-    if (!is_string) {
-        struct lang_ast ast;
-        CN_TRY(gremlin_ast_get(ctx->arena, ref, &ast));
-        return gremlin_error(ctx->parser, CN_ERR_UNSUPPORTED, GREMLIN_DETAIL_NOT_SUPPORTED, CN_DIAG_UNSUPPORTED,
-                             ast.offset, "a name given as a parameter or expression is not supported here yet");
-    }
-    return gr_name(ctx, text, len, kind, out);
+    CN_TRY(gr_string_name(ctx, ref, kind, &is_string, out));
+    if (is_string) return CN_OK;
+    struct lang_ast ast;
+    CN_TRY(gremlin_ast_get(ctx->arena, ref, &ast));
+    return gremlin_error(ctx->parser, CN_ERR_UNSUPPORTED, GREMLIN_DETAIL_NOT_SUPPORTED, CN_DIAG_UNSUPPORTED, ast.offset,
+                         "a name given as a parameter or expression is not supported here yet");
 }
 
-bool gr_name_equal(struct plan_arena *arena, plan_ref a_name, plan_ref b_name)
+bool gr_name_equal(struct lower_ctx *ctx, plan_ref a_name, plan_ref b_name)
 {
+    if (ctx->binder != nullptr) {
+        bool equal = false;
+        return bind_name_equal(ctx->binder, a_name, b_name, &equal) == CN_OK && equal;
+    }
+    struct plan_arena *arena = ctx->arena;
     struct plan_name lhs, rhs;
     if (gr_read(arena, a_name, &lhs, sizeof lhs) != CN_OK || gr_read(arena, b_name, &rhs, sizeof rhs) != CN_OK)
         return false;
@@ -476,7 +522,7 @@ cn_status gr_tag_find(struct lower_ctx *ctx, const struct lower_row *row, plan_r
     for (plan_ref ref = row->tags; ref != 0;) {
         struct lower_tag tag;
         CN_TRY(gr_read(ctx->arena, ref, &tag, sizeof tag));
-        if (gr_name_equal(ctx->arena, tag.name, name)) {
+        if (gr_name_equal(ctx, tag.name, name)) {
             *col = tag.col;
             return CN_OK;
         }

@@ -148,9 +148,14 @@ cn_status gr_const(struct lower_ctx *ctx, uint64_t pos, const val_ref *value, pl
 cn_status gr_int(struct lower_ctx *ctx, int64_t number, plan_ref *out);
 cn_status gr_bool(struct lower_ctx *ctx, bool yes, plan_ref *out);
 cn_status gr_cstring(struct lower_ctx *ctx, const char *text, plan_ref *out);
+/* A number or string literal node as a constant, of any length. */
+cn_status gr_literal(struct lower_ctx *ctx, const struct lang_ast *ast, plan_ref *out);
 cn_status gr_name(struct lower_ctx *ctx, const uint8_t *bytes, uint32_t len, uint8_t kind, plan_ref *out);
 cn_status gr_name_of(struct lower_ctx *ctx, plan_ref ref, uint8_t kind, plan_ref *out);
-bool gr_name_equal(struct plan_arena *arena, plan_ref a_name, plan_ref b_name);
+cn_status gr_raw_name(struct lower_ctx *ctx, uint64_t offset, uint64_t len, uint8_t kind, plan_ref *out);
+/* A name record of the bytes a source reads, of any length; pos places an error. */
+cn_status gr_name_src(struct lower_ctx *ctx, const struct base_src *src, uint8_t kind, uint64_t pos, plan_ref *out);
+bool gr_name_equal(struct lower_ctx *ctx, plan_ref a_name, plan_ref b_name);
 cn_status gr_sub(struct plan_arena *arena, struct lower_subs *subs, plan_ref plan, uint8_t oper, plan_ref *out);
 cn_status gr_call_expr(struct lower_ctx *ctx, const struct lang_ast *site, const char *name, const plan_ref *args,
                        uint32_t argc, plan_ref *out);
@@ -162,7 +167,8 @@ cn_status gr_args(struct plan_arena *arena, const struct lang_ast *call, uint64_
 uint8_t gr_slot(const struct lang_ast *call, uint64_t index);
 bool gr_is_traversal(struct plan_arena *arena, plan_ref ref);
 cn_status gr_enum(struct plan_arena *arena, plan_ref ref, uint8_t group, uint16_t *member);
-cn_status gr_string(struct lower_ctx *ctx, plan_ref ref, uint8_t *dst, uint32_t cap, uint32_t *len, bool *is_string);
+/* A string literal as a name record of kind; is_string false, and no record, for any other node. */
+cn_status gr_string_name(struct lower_ctx *ctx, plan_ref ref, uint8_t kind, bool *is_string, plan_ref *out);
 cn_status gr_integer(struct lower_ctx *ctx, plan_ref ref, int64_t *out, bool *is_integer);
 cn_status gr_chain(struct plan_arena *arena, plan_ref last, plan_ref *list, uint64_t *from, uint64_t *end);
 

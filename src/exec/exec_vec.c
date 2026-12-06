@@ -438,14 +438,23 @@ bool exec_vprog_select(const struct exec_vprog *prog, struct exec_batch *batch, 
     return true;
 }
 
+/* The tag of a number or boolean result; 0 for any other type. */
+static uint8_t result_tag(uint8_t type)
+{
+    if (type == VPROG_INT) return FMT_TAG_INTEGER;
+    if (type == VPROG_FLOAT) return FMT_TAG_FLOAT;
+    return type == VPROG_BOOL ? FMT_TAG_TRUE : 0;
+}
+
 bool exec_vprog_values(const struct exec_vprog *prog, struct exec_batch *batch, const uint16_t *rows, uint32_t n,
                        uint64_t *values, uint64_t *valid, uint8_t *tag)
 {
     uint8_t res[EXEC_VPROG_STEPS];
     struct vreg reg[EXEC_VPROG_DEPTH];
     const uint8_t type = resolve(prog, batch, res);
-    if (!is_number(type) && type != VPROG_BOOL) return false;
-    *tag = type == VPROG_INT ? FMT_TAG_INTEGER : type == VPROG_FLOAT ? FMT_TAG_FLOAT : FMT_TAG_TRUE;
+    const uint8_t result_kind = result_tag(type);
+    if (result_kind == 0) return false;
+    *tag = result_kind;
     for (uint32_t first = 0; first < n; first += EXEC_VPROG_CHUNK) {
         const uint32_t m = n - first < EXEC_VPROG_CHUNK ? n - first : EXEC_VPROG_CHUNK;
         if (!run_chunk(prog, res, batch, rows, first, m, reg)) return false;
@@ -459,4 +468,10 @@ bool exec_vprog_values(const struct exec_vprog *prog, struct exec_batch *batch, 
         valid[first / EXEC_VPROG_CHUNK] = result->valid;
     }
     return true;
+}
+
+uint8_t exec_vprog_tag(const struct exec_vprog *prog, const struct exec_batch *batch)
+{
+    uint8_t res[EXEC_VPROG_STEPS];
+    return result_tag(resolve(prog, batch, res));
 }

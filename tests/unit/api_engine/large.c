@@ -505,6 +505,18 @@ CN_TEST(u_api_engine_large_items)
     cn_value_reader reader;
     cn_lob lob = {0};
     CN_CHECK(open_big("large_items", path, sizeof path, &database, &conn));
+    // A small vector is a cell with its element kind, dimension and little-endian elements.
+    double small[3] = {0};
+    bool opened = query_open(conn, "RETURN vector([x IN range(1, 3) | toFloat(x) * 1.5]) AS v", &q);
+    CN_CHECK(opened);
+    if (opened) {
+        CN_CHECK(cn_batch_value(q.batch, 0, 0, &scalar) == CN_OK && scalar.type == CN_TYPE_VECTOR &&
+                 scalar.flags == 0);
+        CN_CHECK(scalar.u.vector.element == CN_VEC_F64 && scalar.u.vector.dim == 3 && scalar.u.vector.data != nullptr);
+        if (scalar.u.vector.data != nullptr && scalar.u.vector.dim == 3) memcpy(small, scalar.u.vector.data, sizeof small);
+        CN_CHECK(small[0] == 1.5 && small[1] == 3.0 && small[2] == 4.5);
+        CN_CHECK(query_close(&q));
+    }
     CN_CHECK(query_open(conn, VECTOR_Q, &q));
     CN_CHECK(cn_value_reader_open(q.batch, 0, 0, &reader, nullptr) == CN_OK);
     CN_CHECK(expect_lob(reader, CN_TYPE_VECTOR, &lob) && lob_vector_ok(lob) && cn_lob_close(lob) == CN_OK);
@@ -552,4 +564,300 @@ CN_TEST(u_api_engine_large_skip)
     CN_CHECK(cn_value_reader_close(reader) == CN_OK);
     CN_CHECK(query_close(&q));
     CN_CHECK(close_big(path, database, conn));
+}
+
+/* text with each %s replaced by NAME 'k' bytes, NAME being 100,000. */
+static char *with_k(const char *format)
+{
+    enum : size_t { NAME = 100000 };
+    char *text = malloc(strlen(format) + 4 * NAME);
+    if (text == nullptr) return nullptr;
+    size_t n = 0;
+    for (const char *at = format; *at != 0; at++) {
+        if (at[0] == '%' && at[1] == 's') {
+            memset(text + n, 'k', NAME);
+            n += NAME;
+            at++;
+        } else {
+            text[n++] = *at;
+        }
+    }
+    text[n] = 0;
+    return text;
+}
+
+/* The one value of a one-row Gremlin statement, a double; format's %s are 100,000 'k' bytes. */
+static bool gremlin_float(cn_conn conn, const char *format, double want)
+{
+    struct query q;
+    cn_value value = {0};
+    uint32_t rows = 0;
+    char *text = with_k(format);
+    bool ok = text != nullptr && cn_prepare(conn, CN_LANG_GREMLIN, text, strlen(text), 0, &q.stmt, nullptr) == CN_OK;
+    free(text);
+    ok = ok && cn_execute(q.stmt, &q.result, nullptr) == CN_OK &&
+         cn_result_next(q.result, &q.batch, nullptr) == CN_OK && cn_batch_rows(q.batch, &rows) == CN_OK && rows == 1 &&
+         cn_batch_value(q.batch, 0, 0, &value) == CN_OK && value.type == CN_TYPE_FLOAT64 && value.u.f64 == want;
+    return query_close(&q) && ok;
+}
+
+/* A 100,000-byte map key and list item written as literals (the CLI prints such values through the reader); Gremlin
+ * literals of 100,000 and 2,000 bytes; math() over a 100,000-byte expression and label, and over 20 variables. */
+CN_TEST(u_api_engine_large_literals)
+{
+    enum : size_t { NAME = 100000 };
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    struct query q;
+    cn_value scalar = {0};
+    cn_value_reader reader;
+    cn_lob lob = {0};
+    uint64_t size = 0;
+    char *text = malloc(NAME + 64);
+    CN_CHECK(text != nullptr);
+    memcpy(text, "RETURN {", 8);
+    memset(text + 8, 'k', NAME);
+    memcpy(text + 8 + NAME, ": 3} AS m", 10);
+    CN_CHECK(open_big("large_literals", path, sizeof path, &database, &conn));
+    CN_CHECK(query_open(conn, text, &q));
+    CN_CHECK(cn_value_reader_open(q.batch, 0, 0, &reader, nullptr) == CN_OK);
+    CN_CHECK(expect(reader, CN_VE_MAP_BEGIN, &scalar));
+    CN_CHECK(expect(reader, CN_VE_MAP_KEY, &scalar) && (scalar.flags & CN_VALUE_LARGE) != 0);
+    CN_CHECK(cn_value_reader_lob(reader, &lob) == CN_OK && cn_lob_size(lob, &size) == CN_OK && size == NAME);
+    CN_CHECK(cn_lob_close(lob) == CN_OK);
+    CN_CHECK(expect_int(reader, 3));
+    CN_CHECK(expect(reader, CN_VE_MAP_END, &scalar));
+    CN_CHECK(expect(reader, CN_VE_END, &scalar));
+    CN_CHECK(cn_value_reader_close(reader) == CN_OK);
+    CN_CHECK(query_close(&q));
+    memcpy(text, "RETURN ['", 9);
+    memset(text + 9, 'k', NAME);
+    memcpy(text + 9 + NAME, "', 1] AS l", 11);
+    cn_stmt_builder builder;
+    uint32_t rows = 0;
+    CN_CHECK(cn_prepare_begin(conn, CN_LANG_OPENCYPHER, 0, &builder, nullptr) == CN_OK);
+    for (size_t off = 0, len = strlen(text); off < len; off += 4096)
+        CN_CHECK(cn_prepare_append(builder, text + off, len - off < 4096 ? len - off : 4096, nullptr) == CN_OK);
+    CN_CHECK(cn_prepare_end(builder, &q.stmt, nullptr) == CN_OK);
+    CN_CHECK(cn_execute(q.stmt, &q.result, nullptr) == CN_OK && cn_result_next(q.result, &q.batch, nullptr) == CN_OK);
+    CN_CHECK(cn_batch_rows(q.batch, &rows) == CN_OK && rows == 1);
+    CN_CHECK(cn_value_reader_open(q.batch, 0, 0, &reader, nullptr) == CN_OK);
+    CN_CHECK(expect(reader, CN_VE_LIST_BEGIN, &scalar));
+    CN_CHECK(expect(reader, CN_VE_LARGE_SCALAR, &scalar) && scalar.type == CN_TYPE_STRING);
+    CN_CHECK(cn_value_reader_lob(reader, &lob) == CN_OK && cn_lob_size(lob, &size) == CN_OK && size == NAME);
+    for (uint64_t off = 0; off < NAME;) {
+        uint32_t n = 0;
+        CN_CHECK(cn_lob_read(lob, off, text, 4096, &n, nullptr) == CN_OK && n > 0 && text[0] == 'k');
+        off += n;
+    }
+    CN_CHECK(cn_lob_close(lob) == CN_OK);
+    CN_CHECK(expect_int(reader, 1));
+    CN_CHECK(expect(reader, CN_VE_LIST_END, &scalar));
+    CN_CHECK(expect(reader, CN_VE_END, &scalar));
+    CN_CHECK(cn_value_reader_close(reader) == CN_OK);
+    CN_CHECK(query_close(&q));
+    // A Gremlin string literal of the same length, written as a property and read back.
+    memcpy(text, "g.addV('G').property('p', '", 27);
+    memset(text + 27, 'g', NAME);
+    memcpy(text + 27 + NAME, "')", 3);
+    for (uint32_t round = 0; round < 2; round++) {
+        if (round == 1) strcpy(text, "g.V().hasLabel('G').values('p')");
+        CN_CHECK(cn_prepare(conn, CN_LANG_GREMLIN, text, strlen(text), 0, &q.stmt, nullptr) == CN_OK);
+        CN_CHECK(cn_execute(q.stmt, &q.result, nullptr) == CN_OK);
+        CN_CHECK(cn_result_next(q.result, &q.batch, nullptr) == CN_OK);
+        CN_CHECK(cn_batch_rows(q.batch, &rows) == CN_OK && rows == 1);
+        if (round == 1) {
+            CN_CHECK(cn_batch_value(q.batch, 0, 0, &scalar) == CN_OK && scalar.type == CN_TYPE_STRING &&
+                     scalar.u.bytes.len == NAME && (scalar.flags & CN_VALUE_LARGE) != 0);
+            CN_CHECK(cn_lob_open(q.batch, 0, 0, &lob, nullptr) == CN_OK);
+            for (uint64_t off = 0; off < NAME;) {
+                uint32_t n = 0;
+                CN_CHECK(cn_lob_read(lob, off, text, 4096, &n, nullptr) == CN_OK && n > 0 && text[0] == 'g' &&
+                         text[n - 1] == 'g');
+                off += n;
+            }
+            CN_CHECK(cn_lob_close(lob) == CN_OK);
+        }
+        CN_CHECK(query_close(&q));
+    }
+    // A 2,000-byte literal: past the inline limit, below the size the arena holds.
+    memcpy(text, "g.inject('", 10);
+    memset(text + 10, 'i', 2000);
+    memcpy(text + 2010, "')", 3);
+    CN_CHECK(cn_prepare(conn, CN_LANG_GREMLIN, text, strlen(text), 0, &q.stmt, nullptr) == CN_OK);
+    CN_CHECK(cn_execute(q.stmt, &q.result, nullptr) == CN_OK && cn_result_next(q.result, &q.batch, nullptr) == CN_OK);
+    CN_CHECK(cn_batch_value(q.batch, 0, 0, &scalar) == CN_OK && scalar.type == CN_TYPE_STRING &&
+             scalar.u.bytes.len == 2000);
+    CN_CHECK(query_close(&q));
+    // math() over a 100,000-byte expression naming a 100,000-byte step label, and over 20 variables.
+    CN_CHECK(exec_text(conn, "CREATE (:M {age: 3})") == CN_OK);
+    CN_CHECK(gremlin_float(conn, "g.V().hasLabel('M').as('%s').values('age').math('%s * 2').by('age')", 6.0));
+    char *labels = malloc(1024);
+    CN_CHECK(labels != nullptr);
+    size_t n = (size_t)snprintf(labels, 1024, "g.V().hasLabel('M')");
+    for (uint32_t i = 0; i < 20; i++) n += (size_t)snprintf(labels + n, 1024 - n, ".as('v%u')", i);
+    n += (size_t)snprintf(labels + n, 1024 - n, ".values('age').math('v0");
+    for (uint32_t i = 1; i < 20; i++) n += (size_t)snprintf(labels + n, 1024 - n, " + v%u", i);
+    (void)snprintf(labels + n, 1024 - n, "').by('age')");
+    CN_CHECK(gremlin_float(conn, labels, 60.0));
+    free(labels);
+    free(text);
+    CN_CHECK(close_big(path, database, conn));
+}
+
+/* The one row of a SPARQL statement; format's %s are 100,000 'k' bytes. */
+static bool sparql_open(cn_conn conn, const char *format, struct query *q)
+{
+    uint32_t rows = 0;
+    char *text = with_k(format);
+    bool ok = text != nullptr && cn_prepare(conn, CN_LANG_SPARQL, text, strlen(text), 0, &q->stmt, nullptr) == CN_OK;
+    free(text);
+    return ok && cn_execute(q->stmt, &q->result, nullptr) == CN_OK &&
+           cn_result_next(q->result, &q->batch, nullptr) == CN_OK && cn_batch_rows(q->batch, &rows) == CN_OK &&
+           rows == 1;
+}
+
+static bool sparql_int(cn_conn conn, const char *format, int64_t want)
+{
+    struct query q;
+    cn_value value = {0};
+    bool ok = sparql_open(conn, format, &q) && cn_batch_value(q.batch, 0, 0, &value) == CN_OK &&
+              value.type == CN_TYPE_INT64 && value.u.i64 == want;
+    return query_close(&q) && ok;
+}
+
+static bool sparql_write(cn_conn conn, const char *text)
+{
+    cn_stmt stmt;
+    cn_result result;
+    bool ok = cn_prepare(conn, CN_LANG_SPARQL, text, strlen(text), 0, &stmt, nullptr) == CN_OK;
+    ok = ok && cn_execute(stmt, &result, nullptr) == CN_OK && cn_result_close(result) == CN_OK;
+    return cn_stmt_close(stmt) == CN_OK && ok;
+}
+
+/* 100,000-byte IRIs written in full, as a prefixed name and relative to BASE, read over quads written before and
+ * after a reopen. */
+CN_TEST(u_api_engine_sparql_long_iris)
+{
+    enum : size_t { NAME = 100000, IRI = NAME + 9 };
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    struct query q;
+    cn_value value = {0};
+    cn_lob lob = {0};
+    uint64_t size = 0;
+    char piece[1024];
+    CN_CHECK(open_big("sparql_long_iris", path, sizeof path, &database, &conn));
+    CN_CHECK(sparql_write(conn, "INSERT DATA { <http://e/a> <http://p/q> \"x\" }"));
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(sparql_write(conn, "INSERT DATA { <http://e/b> <http://p/q> \"y\" }"));
+    CN_CHECK(sparql_int(conn, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o FILTER(?p != <http://p/%s>) }", 2));
+    CN_CHECK(sparql_int(conn, "SELECT (COUNT(*) AS ?n) WHERE { ?s <http://p/%s> ?o }", 0));
+    // A 2,000-byte string: past the inline limit, below the size the arena holds.
+    char *mid = malloc(2100);
+    CN_CHECK(mid != nullptr);
+    size_t at = (size_t)snprintf(mid, 2100, "SELECT (STRLEN(\"");
+    memset(mid + at, 'm', 2000);
+    (void)snprintf(mid + at + 2000, 2100 - at - 2000, "\") AS ?n) WHERE {}");
+    CN_CHECK(sparql_int(conn, mid, 2000));
+    free(mid);
+    CN_CHECK(sparql_open(conn,
+                         "PREFIX p: <http://p/> BASE <http://p/a/b> SELECT (STR(p:%s) AS ?i) (STRLEN(STR(<../%s>)) AS ?n) "
+                         "(STR(<../%s/../q>) AS ?q) (STRLEN(\"%s\") AS ?s) WHERE {}",
+                         &q));
+    CN_CHECK(cn_batch_value(q.batch, 0, 0, &value) == CN_OK && value.type == CN_TYPE_STRING &&
+             (value.flags & CN_VALUE_LARGE) != 0);
+    CN_CHECK(cn_lob_open(q.batch, 0, 0, &lob, nullptr) == CN_OK && cn_lob_size(lob, &size) == CN_OK && size == IRI);
+    for (uint64_t off = 0; off < size;) {
+        uint32_t n = 0;
+        CN_CHECK(cn_lob_read(lob, off, piece, sizeof piece, &n, nullptr) == CN_OK && n > 0);
+        for (uint32_t i = 0; i < n; i++) CN_CHECK(piece[i] == (off + i < 9 ? "http://p/"[off + i] : 'k'));
+        off += n;
+    }
+    CN_CHECK(cn_lob_close(lob) == CN_OK);
+    CN_CHECK(cn_batch_value(q.batch, 1, 0, &value) == CN_OK && value.type == CN_TYPE_INT64 && value.u.i64 == IRI);
+    CN_CHECK(cn_batch_value(q.batch, 2, 0, &value) == CN_OK && value.type == CN_TYPE_STRING &&
+             value.u.bytes.len == 10 && memcmp(value.u.bytes.ptr, "http://p/q", 10) == 0);
+    CN_CHECK(cn_batch_value(q.batch, 3, 0, &value) == CN_OK && value.type == CN_TYPE_INT64 && value.u.i64 == NAME);
+    CN_CHECK(query_close(&q));
+    CN_CHECK(close_big(path, database, conn));
+}
+
+/* A write naming a 100,000-byte property key and a 100,000-byte parameter, bound by name. */
+CN_TEST(u_api_engine_long_names_write)
+{
+    enum : size_t { NAME = 100000 };
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    cn_stmt stmt;
+    cn_error error;
+    struct query q;
+    cn_value count = {0};
+    char *text = malloc(2 * NAME + 64), *param = malloc(NAME);
+    CN_CHECK(text != nullptr && param != nullptr);
+    memset(param, 'p', NAME);
+    int at = snprintf(text, 64, "CREATE (:X {");
+    memset(text + at, 'k', NAME);
+    at += (int)NAME;
+    text[at++] = ':';
+    text[at++] = ' ';
+    text[at++] = '$';
+    memset(text + at, 'p', NAME);
+    at += (int)NAME;
+    memcpy(text + at, "})", 3);
+    CN_CHECK(open_big("long_names_write", path, sizeof path, &database, &conn));
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, &stmt, &error) == CN_OK);
+    CN_CHECK(cn_bind_value(stmt, param, NAME, &(cn_value){.type = CN_TYPE_INT64, .u.i64 = 5}) == CN_OK);
+    cn_result result;
+    CN_CHECK(cn_execute(stmt, &result, &error) == CN_OK && cn_result_close(result) == CN_OK);
+    CN_CHECK(query_open(conn, "MATCH (n:X) RETURN count(*) AS c", &q) && cn_batch_value(q.batch, 0, 0, &count) == CN_OK);
+    CN_CHECK(count.type == CN_TYPE_INT64 && count.u.i64 == 1 && query_close(&q));
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK);
+    // A later statement reads the property by its long key, as a column and in a filter.
+    at = snprintf(text, 64, "MATCH (n:X) RETURN n.");
+    memset(text + at, 'k', NAME);
+    memcpy(text + at + NAME, " AS x", 6);
+    CN_CHECK(query_open(conn, text, &q) && cn_batch_value(q.batch, 0, 0, &count) == CN_OK);
+    CN_CHECK(count.type == CN_TYPE_INT64 && count.u.i64 == 5 && query_close(&q));
+    at = snprintf(text, 64, "MATCH (n:X) WHERE n.");
+    memset(text + at, 'k', NAME);
+    memcpy(text + at + NAME, " = 5 RETURN count(*) AS c", 26);
+    CN_CHECK(query_open(conn, text, &q) && cn_batch_value(q.batch, 0, 0, &count) == CN_OK);
+    CN_CHECK(count.type == CN_TYPE_INT64 && count.u.i64 == 1 && query_close(&q));
+    free(text);
+    free(param);
+    CN_CHECK(close_big(path, database, conn));
+}
+
+/* An index and a constraint named with 100,000 bytes: created, refused again under the same name after a reopen, and
+ * dropped by that name. */
+CN_TEST(u_api_engine_long_schema_names)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    scratch_path(path, sizeof path, "long_schema_names");
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    char *index = with_k("CREATE INDEX i%s FOR (n:P) ON (n.a)"), *again = with_k("CREATE INDEX i%s FOR (n:P) ON (n.b)");
+    char *unique = with_k("CREATE CONSTRAINT c%s FOR (n:P) REQUIRE n.u IS UNIQUE");
+    char *drop_index = with_k("DROP INDEX i%s"), *drop_unique = with_k("DROP CONSTRAINT c%s");
+    CN_CHECK(index != nullptr && again != nullptr && unique != nullptr && drop_index != nullptr && drop_unique != nullptr);
+    CN_CHECK(exec_text(conn, index) == CN_OK && exec_text(conn, unique) == CN_OK);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(exec_text(conn, again) == CN_ERR_SEMANTIC);
+    CN_CHECK(exec_text(conn, "CREATE (:P {u: 1})") == CN_OK && exec_text(conn, "CREATE (:P {u: 1})") == CN_ERR_CONSTRAINT);
+    CN_CHECK(exec_text(conn, drop_unique) == CN_OK && exec_text(conn, "CREATE (:P {u: 1})") == CN_OK);
+    CN_CHECK(exec_text(conn, drop_index) == CN_OK && exec_text(conn, drop_index) != CN_OK);
+    free(index);
+    free(again);
+    free(unique);
+    free(drop_index);
+    free(drop_unique);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path) != 0);
 }

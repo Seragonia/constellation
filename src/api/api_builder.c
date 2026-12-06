@@ -65,10 +65,15 @@ cn_status api_builder_append(struct api_builder *b, struct api_pieces *list, con
     return CN_OK;
 }
 
-cn_status api_pieces_add(mem_chunk *chunk, struct api_pieces *list, uint32_t n, uint8_t **room)
+cn_status api_pieces_add(mem_runtime *runtime, mem_chunk *chunk, struct api_pieces *list, uint32_t n, uint8_t **room)
 {
     void *object = nullptr;
-    CN_TRY(mem_chunk_alloc(chunk, (uint32_t)sizeof(struct api_piece) + n, 8, &object));
+    const uint32_t size = (uint32_t)sizeof(struct api_piece) + n;
+    cn_status status = mem_chunk_alloc(chunk, size, 8, &object);
+    while (status == CN_ERR_NO_GRANT && mem_grant_grow(runtime, chunk->account, 1))
+        status = mem_chunk_alloc(chunk, size, 8, &object);
+    if (status == CN_ERR_NO_GRANT) status = CN_ERR_MEMORY_LIMIT;
+    CN_TRY(status);
     struct api_piece *piece = object;
     *piece = (struct api_piece){.len = n};
     if (list->last == nullptr)

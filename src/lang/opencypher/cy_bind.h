@@ -314,6 +314,9 @@ cn_status cy_expr_add(struct cy_bind *bind, plan_ref expr, plan_ref child);
 cn_status cy_expr2(struct cy_bind *bind, uint8_t kind, uint8_t oper, plan_ref lhs, plan_ref rhs, plan_ref *out);
 cn_status cy_column(struct cy_bind *bind, uint32_t col, plan_ref *out);
 cn_status cy_const(struct cy_bind *bind, uint64_t pos, const val_ref *value, plan_ref *out);
+/* The string or bytes the builder holds as a constant: inline, or a temp large value the statement counts; the builder
+ * is closed in every case. len is the value's byte length. */
+cn_status cy_const_built(struct cy_bind *bind, uint64_t pos, struct val_builder *builder, uint64_t len, plan_ref *out);
 cn_status cy_int(struct cy_bind *bind, int64_t number, plan_ref *out);
 cn_status cy_and(struct cy_bind *bind, plan_ref lhs, plan_ref rhs, plan_ref *out); /* either may be 0 */
 cn_status cy_prop(struct cy_bind *bind, plan_ref subject, plan_ref key_name, plan_ref *out);

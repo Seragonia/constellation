@@ -188,15 +188,21 @@ void bind_close(struct binder *binder)
 
 /* A temp large value of the source's bytes, counted with the statement's other temp values, so a plan holding it is
  * not kept past its execution. */
-static cn_status name_lob(struct binder *binder, const struct base_src *src, lob_loc *loc)
+cn_status lang_name_lob(struct exec_lobs *lobs, struct run_ctx *ctx, const struct base_src *src, lob_loc *loc)
 {
-    if (binder->lobs == nullptr) return CN_ERR_INTERNAL;
+    return lang_text_lob(lobs, ctx, FMT_TAG_STRING, src, loc);
+}
+
+cn_status lang_text_lob(struct exec_lobs *lobs, struct run_ctx *ctx, uint8_t tag, const struct base_src *src,
+                        lob_loc *loc)
+{
+    if (lobs == nullptr) return CN_ERR_INTERNAL;
     struct lob_writer writer;
-    const struct lob_target target = {.ctx = binder->ctx};
+    const struct lob_target target = {.ctx = ctx};
     uint8_t piece[256];
     base_wcursor head = {piece, piece + sizeof piece};
     cn_status status = base_wr_leb128(&head, src->len) ? CN_OK : CN_ERR_INTERNAL;
-    if (status == CN_OK) status = lob_write_begin(&writer, &target, FMT_TAG_STRING);
+    if (status == CN_OK) status = lob_write_begin(&writer, &target, tag);
     if (status == CN_OK) status = lob_write(&writer, (cn_slice){piece, (uint64_t)(head.p - piece)});
     for (uint64_t off = 0; status == CN_OK && off < src->len;) {
         uint32_t n = 0;
@@ -210,8 +216,8 @@ static cn_status name_lob(struct binder *binder, const struct base_src *src, lob
         lob_write_abort(&writer);
         return status;
     }
-    status = exec_lob_ref(binder->lobs, loc);
-    if (status != CN_OK) lob_drop_temp(binder->ctx, loc);
+    status = exec_lob_ref(lobs, loc);
+    if (status != CN_OK) lob_drop_temp(ctx, loc);
     return status;
 }
 
@@ -229,7 +235,7 @@ cn_status bind_name_src(struct binder *binder, const struct base_src *src, plan_
     void *ptr = nullptr;
     if (len > NAME_INLINE_MAX) {
         lob_loc loc;
-        CN_TRY(name_lob(binder, src, &loc));
+        CN_TRY(lang_name_lob(binder->lobs, binder->ctx, src, &loc));
         name.is_lob = 1;
         CN_TRY(plan_arena_alloc(binder->arena, sizeof loc, &name.bytes));
         CN_TRY(plan_arena_pin(binder->arena, name.bytes, &ptr));
@@ -531,6 +537,24 @@ static void suggestion_offer(struct suggestion *best, uint32_t *count, uint32_t 
     for (uint32_t i = last; i > pos; i--) best[i] = best[i - 1];
     best[pos] = cand;
     if (*count < BASE_DIAG_SUGGESTIONS) (*count)++;
+}
+
+void lang_suggest_keywords(struct base_error *error, const struct lang_scan_table *table, const uint8_t *wrong,
+                           uint64_t len)
+{
+    uint32_t wrong_cps[SUGGEST_MAX_CPS], cand_cps[SUGGEST_MAX_CPS], n = 0, cand_len = 0, count = 0;
+    if (error == nullptr || len == 0 || !fold_cps(wrong, len, wrong_cps, &n)) return;
+    const uint32_t limit = n <= 3 ? 1 : n <= 6 ? 2 : 3;
+    struct suggestion best[BASE_DIAG_SUGGESTIONS];
+    for (uint32_t i = 0; i < table->keyword_count; i++) {
+        const char *text = table->keywords[i].text;
+        const size_t text_len = strlen(text);
+        if (text_len > BASE_DIAG_NAME_BYTES || !fold_cps((const uint8_t *)text, text_len, cand_cps, &cand_len)) continue;
+        const uint32_t dist = osa_distance(wrong_cps, n, cand_cps, cand_len, limit);
+        if (dist <= limit && !(text_len == len && memcmp(text, wrong, len) == 0))
+            suggestion_offer(best, &count, dist, (const uint8_t *)text, (uint32_t)text_len);
+    }
+    for (uint32_t i = 0; i < count; i++) base_error_suggest(error, (cn_slice){best[i].bytes, best[i].len});
 }
 
 /* Names in scope within an edit distance of the misspelled one: 1 up to 3 code points, 2 up to 6, else 3. */

@@ -55,8 +55,19 @@ static cn_status keylabel_add(struct ld_state *st, cn_slice name, uint64_t arity
         CN_TRY(ld_vec_get(&st->keylabels, i - 1, &entry));
         CN_TRY(ld_vec_put(&st->keylabels, i, &entry));
     }
-    CN_TRY(ld_vec_put(&st->keylabels, at, &(struct ld_keylabel){.name = name, .arity = arity}));
+    CN_TRY(ld_vec_put(&st->keylabels, at, &(struct ld_keylabel){.name = name, .arity = arity, .tags_at = st->n_keytags}));
     st->n_keylabels++;
+    const uint8_t none = 0;
+    for (uint64_t k = 0; k < arity; k++)
+        CN_TRY(ld_vec_put(&st->keytags, st->n_keytags++, &none));
+    return CN_OK;
+}
+
+cn_status ld_key_tag_at(struct ld_state *st, uint64_t rank, uint32_t k, uint64_t *at)
+{
+    struct ld_keylabel entry = {0};
+    CN_TRY(ld_vec_get(&st->keylabels, rank, &entry));
+    *at = entry.tags_at + k;
     return CN_OK;
 }
 

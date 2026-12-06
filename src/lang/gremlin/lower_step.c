@@ -187,13 +187,10 @@ static cn_status by_value(struct step_ctx *step, const struct lang_ast *by_mod, 
             if (!step->planning) CN_TRY(gr_sub(arena, subs, plan, PLAN_SUBQUERY_VALUE, out));
             continue;
         }
-        uint8_t text[1000];
-        uint32_t len = 0;
         bool is_string = false;
-        CN_TRY(gr_string(ctx, arg, text, sizeof text, &len, &is_string));
+        plan_ref name = 0;
+        CN_TRY(gr_string_name(ctx, arg, FMT_NAME_PROPERTY, &is_string, &name));
         if (is_string) {
-            plan_ref name = 0;
-            CN_TRY(gr_name(ctx, text, len, FMT_NAME_PROPERTY, &name));
             CN_TRY(prop_of(ctx, subject, name, out));
             continue;
         }
@@ -1163,7 +1160,7 @@ static cn_status select_key(struct step_ctx *step, plan_ref arg, struct lower_su
     for (plan_ref ref = step->frame->effects; ref != 0;) {
         struct lower_effect effect;
         CN_TRY(gr_read(ctx->arena, ref, &effect, sizeof effect));
-        if (gr_name_equal(ctx->arena, effect.name, name)) {
+        if (gr_name_equal(ctx, effect.name, name)) {
             plan_ref args[2] = {0, 0};
             CN_TRY(gr_value(step, arg, ROLE_EXISTS, subs, &args[0]));
             CN_TRY(gr_cstring(ctx, effect.kind, &args[1]));
@@ -1328,34 +1325,36 @@ static cn_status math_byte_at(struct math_bytes *text, uint64_t at, int *out)
     return CN_OK;
 }
 
-/* The expression as a plan value: string constants of at most 900 bytes, cut before a UTF-8 continuation byte, joined
- * by concat, so an expression of any length reaches the function. */
-static cn_status math_text_plan(struct step_ctx *step, struct math_bytes *source, plan_ref *out)
+/* A word of the expression, read through its window. */
+struct math_word {
+    struct math_bytes *text;
+    uint64_t from;
+};
+
+static cn_status math_word_read(const struct base_src *src, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
 {
-    struct lower_ctx *ctx = step->ctx;
-    uint8_t chunk[1000];
-    uint32_t len = 0;
-    plan_ref acc = 0;
-    for (uint64_t at = 0;; at++) {
+    const struct math_word *word = src->ctx;
+    for (*n = 0; *n < cap && off + *n < src->len; (*n)++) {
         int byte = -1;
-        CN_TRY(math_byte_at(source, at, &byte));
-        bool end = byte < 0;
-        if (end || (len >= 900 && (byte & 0xC0) != 0x80)) {
-            val_ref value = {.tag = FMT_TAG_STRING, .u.s = {chunk, len}};
-            plan_ref piece = 0;
-            CN_TRY(gr_const(ctx, step->call.offset, &value, &piece));
-            if (acc == 0) {
-                acc = piece;
-            } else {
-                const plan_ref args[2] = {acc, piece};
-                CN_TRY(gr_call_expr(ctx, &step->call, "concat", args, 2, &acc));
-            }
-            len = 0;
-        }
-        if (end) break;
-        chunk[len++] = (uint8_t)byte;
+        CN_TRY(math_byte_at(word->text, word->from + off + *n, &byte));
+        if (byte < 0) return CN_ERR_INTERNAL;
+        dst[*n] = (uint8_t)byte;
     }
-    *out = acc;
+    return CN_OK;
+}
+
+/* Whether name is already a variable of the map. */
+static cn_status math_var_known(struct lower_ctx *ctx, plan_ref vars, plan_ref name, bool *known)
+{
+    struct plan_expr map, entry;
+    CN_TRY(gr_read(ctx->arena, vars, &map, sizeof map));
+    *known = false;
+    for (uint32_t i = 0; i < map.child_count && !*known; i++) {
+        plan_ref child = 0;
+        CN_TRY(plan_list_get(ctx->arena, map.children, i, &child));
+        CN_TRY(gr_read(ctx->arena, child, &entry, sizeof entry));
+        *known = gr_name_equal(ctx, entry.aux, name);
+    }
     return CN_OK;
 }
 
@@ -1377,12 +1376,9 @@ static cn_status lower_math(struct step_ctx *step)
     struct math_bytes source = {
         .scan = ctx->parser->scanner,
         .token = {.kind = LANG_TOK_STRING, .flags = (uint16_t)ast.token, .offset = ast.offset, .len = ast.len}};
-    CN_TRY(math_text_plan(step, &source, &text));
+    CN_TRY(gr_literal(ctx, &ast, &text));
     CN_TRY(gr_expr(arena, PLAN_EXPR_MAP, 0, 0, 0, &vars));
-    source.win_at = 0;
-    source.win_len = 0;
     uint32_t used = 0;
-    char seen[16][64];
     uint64_t at = 0;
     int prev = -1;
     for (;;) {
@@ -1396,33 +1392,34 @@ static cn_status lower_math(struct step_ctx *step)
             at++;
             continue;
         }
-        char word[64];
-        uint32_t word_len = 0;
-        for (;;) {
+        // Function names are short: only a word's first bytes are kept to tell them.
+        char head[8];
+        const uint64_t word_at = at;
+        uint64_t word_len = 0;
+        for (;; at++, word_len++) {
             int letter = -1;
             CN_TRY(math_byte_at(&source, at, &letter));
             bool name = letter >= 0 && ((letter >= 'a' && letter <= 'z') || (letter >= 'A' && letter <= 'Z') ||
                                         (letter >= '0' && letter <= '9') || letter == '_');
             if (!name) break;
-            if (word_len < sizeof word) word[word_len] = (char)letter;
-            word_len++;
-            at++;
+            if (word_len < sizeof head) head[word_len] = (char)letter;
         }
-        if (number_suffix || is_math_function(word, word_len) || word_len >= 64) continue;
-        bool known = false;
-        for (uint32_t i = 0; i < used; i++)
-            if (strlen(seen[i]) == word_len && memcmp(seen[i], word, word_len) == 0) known = true;
-        if (known || used == 16) continue;
-        memcpy(seen[used], word, word_len);
-        seen[used][word_len] = '\0';
+        if (number_suffix || (word_len <= sizeof head && is_math_function(head, (size_t)word_len))) continue;
+        struct math_word word = {&source, word_at};
+        const struct base_src word_src = {.len = word_len, .read_at = math_word_read, .ctx = &word};
         uint32_t col = frame->row.cur_col;
         plan_ref name = 0, value = 0, entry = 0;
-        CN_TRY(gr_name(ctx, (const uint8_t *)word, word_len, FMT_NAME_PROPERTY, &name));
-        if (!(word_len == 1 && word[0] == '_')) {
+        bool known = false;
+        CN_TRY(gr_name_src(ctx, &word_src, FMT_NAME_PROPERTY, step->call.offset, &name));
+        CN_TRY(math_var_known(ctx, vars, name, &known));
+        if (known) continue;
+        if (!(word_len == 1 && head[0] == '_')) {
             CN_TRY(gr_tag_find(ctx, &frame->row, name, &col));
             if (col == PLAN_COL_NONE) {
-                char message[128];
-                (void)snprintf(message, sizeof message, "the math() variable %s is not a step label", seen[used]);
+                char shown[64], message[128];
+                uint32_t n = 0;
+                CN_TRY(word_src.read_at(&word_src, 0, (uint8_t *)shown, sizeof shown, &n));
+                (void)snprintf(message, sizeof message, "the math() variable %.*s is not a step label", (int)n, shown);
                 return gremlin_error(ctx->parser, CN_ERR_SEMANTIC, GREMLIN_DETAIL_NOT_SUPPORTED, CN_DIAG_OTHER,
                                      step->call.offset, message);
             }
@@ -1997,7 +1994,7 @@ static cn_status lower_cap(struct step_ctx *step)
         for (plan_ref ref = frame->effects; ref != 0;) {
             struct lower_effect effect;
             CN_TRY(gr_read(arena, ref, &effect, sizeof effect));
-            if (gr_name_equal(arena, effect.name, name)) {
+            if (gr_name_equal(ctx, effect.name, name)) {
                 kind = effect.kind[0] == 'l'   ? "list"
                        : effect.kind[0] == 't' ? "tree"
                        : effect.kind[0] == 's' ? "subgraph"

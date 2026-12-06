@@ -8,8 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 
-/* INLINE_HEADER_MAX bounds the tag and length bytes an inline string encoding adds. */
-enum : uint32_t { CALLEE_MAX = 256, INLINE_HEADER_MAX = 16 };
+enum : uint32_t { CALLEE_MAX = 256 };
 
 /* Expression frame states. */
 enum : uint8_t { X_ENTER = 0, X_CHILD, X_NEXT, X_SUBPLAN };
@@ -133,8 +132,6 @@ static cn_status large_string(struct cy_bind *bind, const struct lang_ast *node,
         return cy_fail(bind, CN_ERR_UNSUPPORTED, CY_DETAIL_NOT_SUPPORTED, node->offset,
                        "a string of this length needs a statement to hold it");
     struct val_builder builder = {0};
-    val_ref value;
-    lob_loc loc;
     uint8_t piece[1024];
     cn_status status = val_builder_init(&builder, bind->run, FMT_TAG_STRING);
     for (uint64_t off = 0; status == CN_OK && off < len;) {
@@ -144,25 +141,11 @@ static cn_status large_string(struct cy_bind *bind, const struct lang_ast *node,
         if (status == CN_OK) status = val_builder_append(&builder, (cn_slice){piece, got});
         off += got;
     }
-    if (status == CN_OK) status = val_builder_finish(&builder, &value);
-    // Near the inline limit the encoded head can be short enough for the value to stay inline.
-    bool inline_value = status == CN_OK && value.tag != FMT_TAG_LOB_REF;
-    if (inline_value) status = cy_const(bind, node->offset, &value, out);
-    val_builder_close(&builder);
-    if (status != CN_OK || inline_value) return status;
-    memcpy(&loc, value.u.raw, sizeof loc);
-    status = exec_lob_ref(bind->lobs, &loc);
     if (status != CN_OK) {
-        lob_drop_temp(bind->run, &loc);
+        val_builder_close(&builder);
         return status;
     }
-    plan_ref held = 0;
-    struct plan_expr expr;
-    CN_TRY(cy_new(bind, &loc, sizeof loc, &held));
-    CN_TRY(cy_expr_new(bind, PLAN_EXPR_CONST, 0, held, len, out));
-    CN_TRY(cy_read(bind, *out, &expr, sizeof expr));
-    expr.flags = PLAN_EXPR_CONST_LOB;
-    return cy_write(bind, *out, &expr, sizeof expr);
+    return cy_const_built(bind, node->offset, &builder, len, out);
 }
 
 static cn_status string_const(struct cy_bind *bind, const struct lang_ast *node, plan_ref *out)
@@ -170,7 +153,7 @@ static cn_status string_const(struct cy_bind *bind, const struct lang_ast *node,
     struct lang_token token = literal_token(node);
     uint64_t len = 0;
     CN_TRY(lang_token_text(bind->parser->scanner, &token, nullptr, 0, &len));
-    if (len + INLINE_HEADER_MAX > FMT_INLINE_VALUE_MAX) return large_string(bind, node, len, out);
+    if (len > LANG_TEXT_INLINE_MAX) return large_string(bind, node, len, out);
     plan_ref text = 0;
     uint8_t *bytes = nullptr;
     CN_TRY(plan_arena_alloc(bind->arena, len == 0 ? 1 : (uint32_t)len, &text));

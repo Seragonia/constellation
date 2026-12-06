@@ -147,6 +147,7 @@ cn_status exec_error(struct exec_ctx *ctx, cn_status code, uint32_t detail, cons
 struct exec_lobs;   /* the statement's temp large-value table, owned by the api statement object */
 struct exec_funcs;  /* the static registry and one database's host table */
 struct exec_inline; /* an operator's inline sub-plans (exec_internal.h) */
+struct io_source;   /* io.h */
 struct exec_stmt {
     alignas(8) uint8_t state[EXEC_STMT_BYTES]; /* in the statement's control slab; zeroed is closed */
 };
@@ -168,6 +169,9 @@ struct exec_ctx {
     struct pc_array *compiled; /* the statement's compile cache by plan ref (exec_stmt_open sets it), or nullptr */
     const struct exec_funcs *funcs;
     cn_status (*param)(void *param_ctx, uint32_t index, val_ref *out); /* large ones as temp large values */
+    /* The host source bound to parameter index (cn_bind_source), read on the worker through handoff; CN_ERR_ARGUMENT
+     * when the parameter holds none. nullptr when the caller binds no host source. */
+    cn_status (*host_source)(void *param_ctx, uint32_t index, struct io_source *out);
     void *param_ctx;
     struct io_fs *fs; /* the database's file-access setting and grants; nullptr: statements touch no file */
     void *host;       /* the database's host object, which procedures such as alg's read their environment through */
@@ -185,6 +189,9 @@ struct exec_ctx {
     void *fnlib;                    /* the builtin library's statement state, freed by fn_stmt_end */
     /* The function or step running, as the error tables key it ("trim", "trim:local"); set around each call. */
     cn_slice func;
+    /* The registry entry of the scalar function or table procedure running, set around its call: a host adapter that
+     * serves several registrations finds its own definition by exec_func_id of this entry. */
+    const struct func_entry *entry;
     /* The key of the last exec_error, NUL-terminated, "" outside a function: lang_error_find's func. */
     char error_func[EXEC_FUNC_KEY_BYTES];
 };
@@ -445,8 +452,9 @@ static_assert(sizeof(struct func_entry) == 96);
 /* CN_ERR_NOT_FOUND when no entry has the name for lang and argc. */
 cn_status exec_func_find(const struct exec_funcs *funcs, uint32_t lang, cn_slice name, uint32_t argc,
                          const struct func_entry **out);
-/* The built-ins and one database's host table, in one slab of account; host entries are appended, never removed,
- * so an id stays valid for every statement prepared before a later registration. */
+/* The built-ins and one database's host table, in one slab of account and one more per MEM_SLAB_BYTES / 96 host
+ * entries; host entries are appended, never removed, so an id stays valid for every statement prepared before a later
+ * registration. */
 cn_status exec_funcs_open(struct exec_funcs **out, mem_runtime *runtime, mem_account account);
 void exec_funcs_close(struct exec_funcs *funcs);
 /* The registry id the binder stores (plan_expr CALL arg, plan_agg_item func), and back; nullptr past the last. */
@@ -462,7 +470,8 @@ uint8_t exec_agg_counts(const struct func_entry *entry);
 /* The aggregate that stands for such a count over an operator that gives row counts in place of rows
  * (PLAN_PARAM_COUNT): the sum of its one integer argument, 0 over no row. */
 const struct func_entry *exec_agg_row_sum(void);
-/* api, for cn_register_*: CN_ERR_ARGUMENT for a name already registered. */
+/* api, for cn_register_*: CN_ERR_ARGUMENT for a name already registered; mem_slab_get's status when the entry needs
+ * one more slab that the account's grant does not cover. */
 cn_status exec_func_register(struct exec_funcs *funcs, const struct func_entry *entry);
 
 #endif

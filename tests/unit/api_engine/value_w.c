@@ -426,13 +426,77 @@ CN_TEST(u_api_stmt_set_u64)
     CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_PRIORITY, 1001) == CN_ERR_ARGUMENT);
     CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_PRIORITY, 10) == CN_OK);
     CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_PRIORITY, 1000) == CN_OK);
-    CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_TIMEOUT_MS, 5000) == CN_ERR_UNSUPPORTED);
-    CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_EXPLAIN_GRANT_BYTES, 1 << 20) == CN_ERR_UNSUPPORTED);
+    CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_TIMEOUT_MS, UINT64_MAX) == CN_OK);
+    CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_TIMEOUT_MS, 60000) == CN_OK);
+    CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_EXPLAIN_GRANT_BYTES, 1 << 20) == CN_ERR_ARGUMENT);
+    CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_EXPLAIN_GRANT_BYTES, (2 << 20) + 1) == CN_ERR_ARGUMENT);
+    CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_EXPLAIN_GRANT_BYTES, 2 << 20) == CN_OK);
+    CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_EXPLAIN_GRANT_BYTES, 0) == CN_OK);
     CN_CHECK(cn_stmt_set_u64(stmt, 99, 1) == CN_ERR_ARGUMENT);
     CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_PRIORITY, 1000) == CN_OK);
     CN_CHECK(rows_of(stmt) == 5);
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_PRIORITY, 10) == CN_ERR_HANDLE_CLOSED);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path));
+}
+
+static uint32_t never_cancel(void *)
+{
+    return 0;
+}
+
+/* A run past CN_STMT_TIMEOUT_MS is cancelled, with or without a host poll; a bound that is not reached, and 0, change
+ * nothing. */
+CN_TEST(u_api_stmt_timeout)
+{
+    static const char endless[] = "UNWIND range(1, 5000) AS a UNWIND range(1, 5000) AS b UNWIND range(1, 5000) AS c "
+                                  "WITH a WHERE a < 0 RETURN count(*) AS n";
+    cn_db database;
+    cn_conn conn;
+    cn_stmt stmt;
+    cn_result result;
+    cn_batch batch;
+    static cn_error error;
+    scratch_path(path, sizeof path, "w_timeout");
+    CN_CHECK(db_open_at(path, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, endless, sizeof endless - 1, 0, &stmt, nullptr) == CN_OK);
+    CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_TIMEOUT_MS, 50) == CN_OK);
+    for (uint32_t round = 0; round < 2; round++) {
+        const uint64_t start = GetTickCount64();
+        cn_status status = cn_execute(stmt, &result, &error);
+        if (status == CN_OK) {
+            status = cn_result_next(result, &batch, &error);
+            if (status == CN_OK) cn_batch_release(batch);
+            CN_CHECK(cn_result_close(result) == CN_OK);
+        }
+        CN_CHECK(status == CN_ERR_CANCELLED && strstr(cn_error_message(&error), "CN_STMT_TIMEOUT_MS") != nullptr);
+        CN_CHECK(GetTickCount64() - start < 30000);
+        // The second round has a host poll that never cancels.
+        CN_CHECK(cn_conn_set_interrupt(conn, 1000, never_cancel, nullptr) == CN_OK);
+    }
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK);
+    // One function call that builds a list without end is cancelled inside the build.
+    static const char huge[] = "UNWIND range(1, 1000000000000) AS x WITH x WHERE x < 0 RETURN count(*) AS n";
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, huge, sizeof huge - 1, 0, &stmt, nullptr) == CN_OK);
+    CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_TIMEOUT_MS, 50) == CN_OK);
+    const uint64_t huge_start = GetTickCount64();
+    cn_status huge_status = cn_execute(stmt, &result, &error);
+    if (huge_status == CN_OK) {
+        huge_status = cn_result_next(result, &batch, &error);
+        if (huge_status == CN_OK) cn_batch_release(batch);
+        CN_CHECK(cn_result_close(result) == CN_OK);
+    }
+    CN_CHECK(huge_status == CN_ERR_CANCELLED && GetTickCount64() - huge_start < 30000);
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK);
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, "UNWIND range(1, 5) AS x RETURN x", 32, 0, &stmt, nullptr) == CN_OK);
+    CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_TIMEOUT_MS, 60000) == CN_OK);
+    CN_CHECK(rows_of(stmt) == 5);
+    CN_CHECK(cn_stmt_set_u64(stmt, CN_STMT_TIMEOUT_MS, 0) == CN_OK);
+    CN_CHECK(rows_of(stmt) == 5);
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path));

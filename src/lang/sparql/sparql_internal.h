@@ -5,6 +5,8 @@
 
 #include "grammar.h"
 
+struct exec_lobs;
+
 enum : uint32_t { SPARQL_TURN_TOKENS = 256, SPARQL_TURN_NODES = 1024, SPARQL_READ_BYTES = 64 };
 
 /* Reads code points of the scanner's view of the text (escapes already replaced) through a small window. */
@@ -59,14 +61,16 @@ cn_status sparql_error(struct lang_scanner *scanner, cn_status code, uint32_t de
 /* A syntax error at pos: sparql_error with CN_ERR_SYNTAX and CN_DIAG_SYNTAX. */
 cn_status sparql_syntax_error(struct lang_scanner *scanner, uint32_t detail, uint64_t pos, const char *message);
 
-/* A symbol: a variable, blank node label or prefix, with its name bytes after the record. */
+/* A symbol: a variable, blank node label or prefix, with its name bytes after the record; a name above SPARQL_NAME_MAX
+ * is a temp large value instead, and the record holds its lob_loc after it. */
 enum : uint8_t { SPARQL_SYM_VAR = 1, SPARQL_SYM_LABEL, SPARQL_SYM_PREFIX, SPARQL_SYM_BNODE, SPARQL_SYM_TEMPLATE_LABEL };
 enum : uint32_t { SPARQL_NAME_MAX = 1000 };
 struct sparql_sym {
     uint64_t hash;
-    uint32_t len;
+    uint64_t len;
     uint8_t space;
-    uint8_t pad[3];
+    uint8_t is_lob;
+    uint8_t pad[6];
     uint64_t last;  /* variable: see the scope log */
     uint64_t scope; /* label: the pattern that owns it; prefix: 1 once declared */
     uint64_t group; /* variable: serial of the last SELECT that groups by it */
@@ -84,7 +88,8 @@ struct sparql_log_entry {
 struct sparql_syms {
     struct plan_arena *arena;
     struct run_ctx *ctx;
-    struct pc_array slots; /* symbol references by hash, open addressing */
+    struct exec_lobs *lobs; /* counts the temp large values of names above SPARQL_NAME_MAX; set after open */
+    struct pc_array slots;  /* symbol references by hash, open addressing */
     struct pc_array log;
     uint64_t capacity;
     uint64_t used;
@@ -97,11 +102,32 @@ struct sparql_syms {
 [[nodiscard]] cn_status sparql_syms_open(struct sparql_syms *syms, struct plan_arena *arena, struct run_ctx *ctx,
                                          const uint8_t key[16]);
 void sparql_syms_close(struct sparql_syms *syms);
-/* The symbol of (space, name), created on first use; CN_ERR_UNSUPPORTED above SPARQL_NAME_MAX bytes. */
+/* The symbol of (space, name), created on first use. */
 [[nodiscard]] cn_status sparql_sym_get(struct sparql_syms *syms, uint8_t space, const uint8_t *name, uint32_t len,
                                        plan_ref *out);
+/* The same for a name read in pieces, of any length; a name above SPARQL_NAME_MAX needs syms->lobs. */
+[[nodiscard]] cn_status sparql_sym_get_src(struct sparql_syms *syms, uint8_t space, const struct base_src *name,
+                                           plan_ref *out);
+/* min(cap, len - off) bytes of a symbol's name from off; CN_ERR_ARGUMENT past its end. */
+[[nodiscard]] cn_status sparql_sym_read(struct sparql_syms *syms, plan_ref sym, uint64_t off, uint8_t *dst,
+                                        uint32_t cap, uint32_t *n);
 [[nodiscard]] cn_status sparql_var_add(struct sparql_syms *syms, plan_ref var);
 [[nodiscard]] cn_status sparql_var_truncate(struct sparql_syms *syms, uint64_t mark);
+
+/* A name's bytes read in pieces: the first len bytes of a token's text in the scanner, or the len bytes of a symbol's
+ * name. Each returned source points at its descriptor, which must outlive it. */
+struct sparql_text {
+    struct lang_scanner *scanner;
+    uint64_t offset;
+};
+struct sparql_sym_text {
+    struct sparql_syms *syms;
+    plan_ref sym;
+};
+struct base_src sparql_text_src(struct sparql_text *text, uint64_t len);
+struct base_src sparql_sym_src(struct sparql_sym_text *text, uint64_t len);
+/* Shortens name to the bytes before its first ':', the prefix of a prefixed name; a name without one is kept whole. */
+[[nodiscard]] cn_status sparql_trim_prefix(struct base_src *name);
 
 /* Compile errors of the static checks, CN_ERR_SEMANTIC unless noted. */
 enum : uint32_t {
