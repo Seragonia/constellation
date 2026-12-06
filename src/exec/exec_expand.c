@@ -10,13 +10,16 @@ enum : uint32_t {
     LABEL_PROG_MAX = 1024,
     RANGES_MAX = 4,
     FAR_CACHE_AFTER = 4096, /* far label tests before the bitmap of the label's nodes is built */
-    ADJ_AFTER = 4096,       /* input rows before the adjacency arrays are built */
-    ADJ_CHUNK = 64,         /* entries read from an array at once */
-    SPAN_RUN = 64,          /* spans read at once when the matches per node are counted */
+    /* What a row's ranges and a page the turn waited for cost, in relationships read in order (plan_expand.adj_after):
+     * a range open is the optimizer's 16, a page read about 100 microseconds against 25 nanoseconds a relationship. */
+    ADJ_SEEK_COST = 16,
+    ADJ_READ_COST = 4096,
+    ADJ_CHUNK = 64, /* entries read from an array at once */
+    SPAN_RUN = 64,  /* spans read at once when the matches per node are counted */
     UNIQUE_MAX = PLAN_EXPAND_UNIQUE_MAX
 };
 
-uint32_t exec_expand_test_adj_after = ADJ_AFTER;
+uint32_t exec_expand_test_adj_after;
 
 static void be64_put(uint8_t *out, uint64_t value)
 {
@@ -189,10 +192,12 @@ struct expand_state {
     uint32_t pos;
     uint32_t range; /* direction × type index of the row's next range */
     uint32_t far_tests;
-    uint32_t rows_seen;
-    uint64_t adj_pos;  /* entries of the row's span already handled */
-    uint64_t total;    /* count mode: the matches of the batch's rows so far */
-    uint64_t in_range; /* and those of the range being read */
+    uint64_t adj_after;         /* the cost of ranges after which the adjacency sets are built */
+    uint64_t rows_seen;         /* input rows read through ranges while the sets are wanted */
+    uint32_t reads, reads_seen; /* page reads the turns waited for since the first such row; the turn's count then */
+    uint64_t adj_pos;           /* entries of the row's span already handled */
+    uint64_t total;             /* count mode: the matches of the batch's rows so far */
+    uint64_t in_range;          /* and those of the range being read */
     uint32_t n_unique, n_bound;
     uint8_t count, pass;
     uint8_t adj, in_row, fast;
@@ -282,6 +287,8 @@ static cn_status expand_open(exec_op *oper, struct exec_ctx *ctx)
                               .to_bound = (params.flags & PLAN_PARAM_TO_BOUND) != 0 || node.op == PLAN_OP_EXPAND_INTO,
                               .optional = (params.flags & PLAN_PARAM_OPTIONAL) != 0};
     if (params.flags & PLAN_PARAM_ADJACENCY) state->adj = ADJ_WANTED;
+    state->adj_after =
+        exec_expand_test_adj_after != 0 ? (uint64_t)(exec_expand_test_adj_after - 1) * ADJ_SEEK_COST : params.adj_after;
     CN_TRY(exec_op_slab(oper, &state->slab));
     if (params.where != 0) {
         CN_TRY(exec_expr_open(&state->where, ctx, params.where));
@@ -711,6 +718,18 @@ static cn_status adj_run(exec_op *oper, struct expand_state *state, const struct
     return CN_OK;
 }
 
+/* Whether the ranges read so far have cost what the plan allows before the sets are built: 16 relationships a row,
+ * and 4,096 for each page the statement's turns waited for since the first row, which is what a cold range costs. */
+static bool adj_due(struct exec_ctx *ctx, struct expand_state *state)
+{
+    uint64_t parked_ns = 0;
+    uint32_t reads = 0;
+    sch_turn_waits(ctx->sch, &parked_ns, &reads);
+    if (state->rows_seen != 0) state->reads += reads < state->reads_seen ? reads : reads - state->reads_seen;
+    state->reads_seen = reads;
+    return state->rows_seen * ADJ_SEEK_COST + (uint64_t)state->reads * ADJ_READ_COST >= state->adj_after;
+}
+
 static cn_status expand_row(exec_op *oper, struct expand_state *state, const struct exec_batch *batch, uint32_t row)
 {
     struct exec_ctx *ctx = exec_op_ctx(oper);
@@ -719,10 +738,11 @@ static cn_status expand_row(exec_op *oper, struct expand_state *state, const str
     bool live = true;
     CN_TRY(node_in(ctx, state, batch, state->from_col, row, &node, &live));
     if (live && state->to_bound) CN_TRY(node_in(ctx, state, batch, state->to_col, row, &target, &live));
-    // The first row takes sets another operator built; a scan of its own waits for the row count that pays for it.
+    // The first row takes sets another operator built; a scan of its own waits until the ranges have cost its share.
     if (!state->in_row && state->adj == ADJ_WANTED) {
-        const bool due = ++state->rows_seen >= exec_expand_test_adj_after;
-        if (due || state->rows_seen == 1) CN_TRY(adj_build(ctx, state, !due));
+        const bool due = adj_due(ctx, state);
+        if (due || state->rows_seen == 0) CN_TRY(adj_build(ctx, state, !due));
+        state->rows_seen++;
     }
     if (state->count && !state->in_row) {
         bool repeat = false;

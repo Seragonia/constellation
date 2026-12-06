@@ -141,6 +141,18 @@ void api_value_from_val(const val_ref *value, cn_value *out)
                         : inner == FMT_TAG_PATH        ? CN_TYPE_PATH
                                                        : CN_TYPE_ANY;
             out->flags = CN_VALUE_LARGE;
+            // A large string or bytes value is stored as its LEB128 length, then its content: the content length is
+            // the one L with L + leb128_size(L) equal to the stored length.
+            const uint64_t stored = ((const lob_loc *)(const void *)value->u.raw)->lob.len;
+            for (uint64_t head = 1; head <= 10 && (inner == FMT_TAG_STRING || inner == FMT_TAG_BYTES); head++) {
+                if (stored < head) break;
+                uint64_t len = stored - head, size = 1;
+                for (uint64_t rest = len >> 7; rest != 0; rest >>= 7) size++;
+                if (size == head) {
+                    out->u.bytes.len = len;
+                    break;
+                }
+            }
         }
     }
 }

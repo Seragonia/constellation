@@ -3,6 +3,11 @@
 #include "bt_internal.h"
 
 enum cur_state : uint8_t { CUR_NONE, CUR_ON, CUR_EOF };
+/* A forward walk that leaves AHEAD_AFTER leaves in a row has the next AHEAD_PAGES children of the leaf's parent read
+ * ahead, at that leaf and then at every AHEAD_STEP-th child it enters, so the reads of a window's second half are under
+ * way while the walk is in its first. */
+enum : uint32_t { AHEAD_AFTER = 2, AHEAD_PAGES = BUF_PREFETCH_MAX, AHEAD_STEP = AHEAD_PAGES / 2 };
+enum : uint8_t { AHEAD_NONE, AHEAD_STEPS, AHEAD_NOW };
 
 struct bt_cur {
     buf_pool *pool;
@@ -25,6 +30,8 @@ struct bt_cur {
     bool guard;
     bool resume_bound; /* bt_skip_child left the leaf: the next step starts at the bound */
     bool last_child;   /* the leaf is its level-1 parent's last child, or the root */
+    uint8_t ahead;     /* the descent under way is a walk's: AHEAD_NOW at its first read-ahead, AHEAD_STEPS after */
+    uint8_t walked;    /* leaves a forward walk left in a row, up to AHEAD_AFTER */
     uint8_t sum_len;
     uint8_t summary[FMT_INNER_SUMMARY_MAX];
     uint8_t key[KEY_BUF];
@@ -128,6 +135,20 @@ static bool cur_take(struct bt_cur *cur, const uint8_t *leaf, uint32_t pos)
     return true;
 }
 
+/* The children after entry in a level-1 page, at most AHEAD_PAGES, sorted by page id as buf_prefetch takes them. */
+static uint32_t ahead_collect(const uint8_t *page, uint32_t entry, fmt_pref *out)
+{
+    uint32_t n = 0;
+    for (uint32_t i = entry + 1; i < pg_n(page) && n < AHEAD_PAGES; i++) {
+        struct fmt_inner_cell cell;
+        if (!inner_cell(page, i, &cell)) break;
+        uint32_t slot = n++;
+        for (; slot > 0 && out[slot - 1].page_id > cell.child.page_id; slot--) out[slot] = out[slot - 1];
+        out[slot] = cell.child;
+    }
+    return n;
+}
+
 /* One descent for key in mode, then the moves past empty or exhausted leaves through their bounds. */
 static cn_status cur_seek(struct bt_cur *cur, cn_slice key, uint8_t mode)
 {
@@ -147,7 +168,8 @@ static cn_status cur_seek(struct bt_cur *cur, cn_slice key, uint8_t mode)
         cur->last_child = true;
         cur->sum_len = 0;
         fmt_pref pref;
-        uint32_t height = 0;
+        fmt_pref ahead[AHEAD_PAGES];
+        uint32_t height = 0, n_ahead = 0;
         _Atomic uint32_t *latch = (_Atomic uint32_t *)&cur->tree->root_latch;
         sch_latch_shared(latch, OS_RANK_TREE_LATCH);
         pref = cur->tree->ref.root;
@@ -181,6 +203,8 @@ static cn_status cur_seek(struct bt_cur *cur, cn_slice key, uint8_t mode)
                 cur->last_child = entry + 1 == pg_n(page);
                 memcpy(cur->summary, cell.summary.ptr, cell.summary.len);
                 cur->sum_len = (uint8_t)cell.summary.len;
+                if (cur->ahead == AHEAD_NOW || (cur->ahead == AHEAD_STEPS && entry % AHEAD_STEP == 0))
+                    n_ahead = ahead_collect(page, entry, ahead);
             }
             buf_frame *child = nullptr;
             status = fix_resident(&fix, cell.child, level - 1, BUF_SHARED, &child, &resident);
@@ -198,7 +222,11 @@ static cn_status cur_seek(struct bt_cur *cur, cn_slice key, uint8_t mode)
             else
                 sm_corruption_seen(cur->sm, here.page_id);
         }
-        if (status == CN_OK && !resident) status = fix_missing(&fix, pref, level);
+        if (status == CN_OK && !resident) {
+            // With the missing page's own read, so the walk waits once for all of them.
+            if (n_ahead != 0) buf_prefetch(cur->pool, cur->sm->slot, ahead, n_ahead);
+            status = fix_missing(&fix, pref, level);
+        }
         if (status == BT_RESTART) continue;
         if (status != CN_OK) return status;
         const uint8_t *leaf = buf_data(node);
@@ -213,7 +241,10 @@ static cn_status cur_seek(struct bt_cur *cur, cn_slice key, uint8_t mode)
             sm_corruption_seen(cur->sm, here.page_id);
             return CN_ERR_CORRUPT_PAGE;
         }
-        if (inside) return CN_OK;
+        if (inside) {
+            if (n_ahead != 0) buf_prefetch(cur->pool, cur->sm->slot, ahead, n_ahead);
+            return CN_OK;
+        }
         if (!cur->has_bound) {
             cur->state = CUR_EOF;
             return CN_EOF;
@@ -279,6 +310,7 @@ cn_status bt_seek_from(bt_cursor *cursor, cn_slice key, uint8_t mode, bool *same
     *same_block = false;
     if (cur_seek_leaf(cur, key, mode, same_block)) return CN_OK;
     cur_release(cur);
+    cur->walked = 0;
     return cur_seek(cur, key, mode);
 }
 
@@ -312,7 +344,14 @@ static cn_status cur_step(struct bt_cur *cur, bool forward)
         buf_unfix(cur->pool, frame, BUF_SHARED);
         if (inside && ok) return CN_OK;
     }
-    return cur_seek(cur, last, forward ? BT_GT : BT_LT);
+    // The cursor leaves its leaf: a forward walk reads ahead from the second leaf it leaves in a row.
+    cur->ahead = !forward || cur->walked + 1 < AHEAD_AFTER ? AHEAD_NONE
+                 : cur->walked < AHEAD_AFTER               ? AHEAD_NOW
+                                                           : AHEAD_STEPS;
+    cur->walked = forward ? (uint8_t)(cur->walked + (cur->walked < AHEAD_AFTER)) : 0;
+    cn_status status = cur_seek(cur, last, forward ? BT_GT : BT_LT);
+    cur->ahead = AHEAD_NONE;
+    return status;
 }
 
 cn_status bt_next(bt_cursor *cursor)

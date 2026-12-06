@@ -440,6 +440,9 @@ struct plan_expand {
     /* 0, or a PLAN_EXPR_LABEL the far node must have (the optimizer's form of a label Filter above). */
     plan_ref far_label;
     plan_ref unique;
+    /* Under PLAN_PARAM_ADJACENCY: what the operator's ranges may cost, in relationships read in order, before it has
+     * the adjacency sets built. */
+    uint64_t adj_after;
 };
 
 /* MultiwayExpand: ranges is a list of plan_expand whose to_col is this node's; an ExpandInto with TO_BOUND above binds

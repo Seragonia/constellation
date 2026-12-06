@@ -65,6 +65,47 @@ cn_status api_builder_append(struct api_builder *b, struct api_pieces *list, con
     return CN_OK;
 }
 
+cn_status api_pieces_add(mem_chunk *chunk, struct api_pieces *list, uint32_t n, uint8_t **room)
+{
+    void *object = nullptr;
+    CN_TRY(mem_chunk_alloc(chunk, (uint32_t)sizeof(struct api_piece) + n, 8, &object));
+    struct api_piece *piece = object;
+    *piece = (struct api_piece){.len = n};
+    if (list->last == nullptr)
+        list->first = piece;
+    else
+        list->last->next = piece;
+    list->last = piece;
+    list->len += n;
+    *room = (uint8_t *)(piece + 1);
+    return CN_OK;
+}
+
+bool api_pieces_equal(const struct api_pieces *list, const uint8_t *bytes, uint64_t len)
+{
+    if (list->len != len) return false;
+    for (const struct api_piece *piece = list->first; piece != nullptr; piece = piece->next) {
+        if (memcmp(piece + 1, bytes, piece->len) != 0) return false;
+        bytes += piece->len;
+    }
+    return true;
+}
+
+uint32_t api_pieces_copy(const struct api_pieces *list, uint64_t offset, uint8_t *dst, uint32_t cap)
+{
+    uint32_t done = 0;
+    uint64_t start = 0;
+    for (const struct api_piece *piece = list->first; piece != nullptr && done < cap; piece = piece->next) {
+        if (offset + done < start + piece->len) {
+            const uint64_t at = offset + done - start, take = piece->len - at < cap - done ? piece->len - at : cap - done;
+            memcpy(dst + done, (const uint8_t *)(piece + 1) + at, (size_t)take);
+            done += (uint32_t)take;
+        }
+        start += piece->len;
+    }
+    return done;
+}
+
 void api_pieces_cursor_init(struct api_pieces_cursor *cur, const struct api_pieces *list)
 {
     *cur = (struct api_pieces_cursor){.first = list->first, .piece = list->first, .start = 0};

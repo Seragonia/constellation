@@ -575,8 +575,10 @@ cn_status buf_frame_take(buf_pool *pool, bool may_clean, uint32_t reserve, buf_f
             // No checkpoint writes temp pages: once the cache is full, the temp pages the hand passed are written now,
             // and while half the cache holds dirty temp pages, also those it has yet to reach. Else a working set
             // cycles through the few clean frames while the dirty ones stay. A cache that still grows writes none.
+            // A hand that went all the way round for its victim found clean frames that scarce: a descent that reads
+            // two pages in turn would evict each for the other for ever, so the dirty pages of any file are written.
             uint64_t temp_dirty = atomic_load_explicit(&pool->temp_dirty, memory_order_relaxed);
-            bool behind = sweep.temp_dirty || temp_dirty > used / 2;
+            bool behind = sweep.temp_dirty || temp_dirty > used / 2 || 2 * used - sweep.budget >= used;
             if (may_clean && evicted && behind && os_rank_held() == 0) buf_clean_ask(pool);
             *out = frame;
             return CN_OK;

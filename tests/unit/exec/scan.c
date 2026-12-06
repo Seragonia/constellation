@@ -215,13 +215,14 @@ static void resume(int *failed)
 
 /* The property columns of a node Scan. */
 
-enum : uint64_t { K_NUM = 61, K_TEXT = 62, DISTANT = 400 };
+enum : uint64_t { K_NUM = 61, K_TEXT = 62, K_EVERY = 63, DISTANT = 400 };
 
 static void prop_add(uint8_t kind, uint64_t id, uint64_t key, const char *text, int64_t num)
 {
     CN_ASSERT(store_dbl.n_props < SD_PROPS);
     struct sd_prop *prop = &store_dbl.prop[store_dbl.n_props++];
-    *prop = (struct sd_prop){.owner = {.kind = kind, .graph = GRAPH, .node = id, .rel_id = id}, .key = key, .live = true};
+    *prop =
+        (struct sd_prop){.owner = {.kind = kind, .graph = GRAPH, .node = id, .rel_id = id}, .key = key, .live = true};
     prop->v = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = num};
     if (text == nullptr) return;
     memcpy(prop->text, text, strlen(text));
@@ -232,8 +233,7 @@ static void prop_add(uint8_t kind, uint64_t id, uint64_t key, const char *text, 
 static plan_ref prop_scan(plan_ref labels, plan_ref predicate, uint32_t n, const uint64_t *keys)
 {
     const uint32_t tags[] = {NODE_TAGS, PLAN_TYPE_ANY_TAGS, PLAN_TYPE_ANY_TAGS};
-    struct plan_scan params = {
-        .element = PLAN_ELEMENT_NODE, .graph = GRAPH, .labels = labels, .predicate = predicate};
+    struct plan_scan params = {.element = PLAN_ELEMENT_NODE, .graph = GRAPH, .labels = labels, .predicate = predicate};
     for (uint32_t i = 0; i < n; i++) CN_ASSERT(plan_list_append(&fixture.arena, &params.props, keys[i]) == CN_OK);
     plan_ref root = exec_test_node(&fixture, PLAN_OP_SCAN, 0, &params, sizeof params, n + 1, tags);
     // The slabs opt gives such a Scan: its own two, the list of cursors, and per cursor its state and its iterator.
@@ -283,7 +283,8 @@ static void prop_scans(int *failed)
     uint32_t opens = store_dbl.nprop_opens;
     CN_CHECK(rows_are(prop_scan(0, 0, 1, text_key), want) && store_dbl.nprop_opens == opens + 2);
     opens = store_dbl.nprop_opens;
-    CN_CHECK(rows_are(prop_scan(0, 0, 1, num), "n1,10;n2,20;n3,-;n5,50;n400,40;") && store_dbl.nprop_opens == opens + 2);
+    CN_CHECK(rows_are(prop_scan(0, 0, 1, num), "n1,10;n2,20;n3,-;n5,50;n400,40;") &&
+             store_dbl.nprop_opens == opens + 2);
     CN_CHECK(store_dbl.prop_reads == 0);
 }
 
@@ -340,8 +341,8 @@ static void prop_resume(int *failed)
         exec_test_put(want, sizeof want, &len, id % EVERY == 0 ? "n%llu,%llu;" : "n%llu,-;", (unsigned long long)id,
                       (unsigned long long)id);
     }
-    CN_CHECK(exec_test_rows(&fixture, prop_scan(0, 0, 1, (const uint64_t[]){K_NUM}), 40, text, sizeof text,
-                            &batches) == CN_OK);
+    CN_CHECK(exec_test_rows(&fixture, prop_scan(0, 0, 1, (const uint64_t[]){K_NUM}), 40, text, sizeof text, &batches) ==
+             CN_OK);
     CN_CHECK(batches > 1 && store_dbl.open_iters == 0 && store_dbl.prop_reads == 0 && strcmp(text, want) == 0);
     // A cursor closes when its range stops, at each full output batch, and opens again once there: not per node.
     CN_CHECK(store_dbl.nprop_opens <= batches + 1);
@@ -384,6 +385,293 @@ CN_TEST(u_exec_scan_ops)
 {
     CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
     bool ok = exec_test_run(&fixture, scan_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
+/* Column Scans: a label of every node, the same scan with a label program that holds for every node (so the row path
+ * runs it), and the three property columns integer, float and string. */
+
+enum : uint64_t { K_FLT = 63, BIG = 3100 };
+enum : uint32_t { TEXT_MAX = 1 << 18 };
+
+static void prop_float(uint64_t id, uint64_t key, double value)
+{
+    CN_ASSERT(store_dbl.n_props < SD_PROPS);
+    struct sd_prop *prop = &store_dbl.prop[store_dbl.n_props++];
+    *prop = (struct sd_prop){
+        .owner = {.kind = FMT_TAG_NODE, .graph = GRAPH, .node = id, .rel_id = id}, .key = key, .live = true};
+    prop->v = (val_ref){.tag = FMT_TAG_FLOAT, .u.f = value};
+}
+
+/* Nodes 1 to n, all {A}: an integer 2 * id on each; a float id / 2 on those not divisible by 3; a string s<id> on those
+ * divisible by 5. */
+static void column_graph(uint64_t n)
+{
+    sd_reset();
+    for (uint64_t id = 1; id <= n; id++) {
+        sd_node_add(GRAPH, id);
+        sd_node_labels(GRAPH, id, (const uint64_t[]){L_A}, 1);
+        prop_add(FMT_TAG_NODE, id, K_NUM, nullptr, (int64_t)(2 * id));
+        if (id % 3 != 0) prop_float(id, K_FLT, (double)id / 2);
+        char text[24];
+        snprintf(text, sizeof text, "s%llu", (unsigned long long)id);
+        if (id % 5 == 0) prop_add(FMT_TAG_NODE, id, K_TEXT, text, 0);
+    }
+}
+
+/* 1100 nodes {A} with integer 2 * id, except node 1001 whose value is the string q: an integer, then a string, then
+ * integers again. */
+static uint64_t mixed_turn = 1001; /* the node whose K_NUM is a string */
+
+static void mixed_graph(void)
+{
+    sd_reset();
+    for (uint64_t id = 1; id <= 1100; id++) {
+        sd_node_add(GRAPH, id);
+        sd_node_labels(GRAPH, id, (const uint64_t[]){L_A}, 1);
+        prop_add(FMT_TAG_NODE, id, K_EVERY, nullptr, (int64_t)(7 * id));
+        if (id == mixed_turn)
+            prop_add(FMT_TAG_NODE, id, K_NUM, "q", 0);
+        else
+            prop_add(FMT_TAG_NODE, id, K_NUM, nullptr, (int64_t)(2 * id));
+    }
+}
+
+static plan_ref any_label(void)
+{
+    return exec_test_expr(&fixture, PLAN_EXPR_OR, 0, 0, 0, 2, label(L_A),
+                          exec_test_expr(&fixture, PLAN_EXPR_NOT, 0, 0, 0, 1, label(L_A)));
+}
+
+/* A node Scan of labels and predicate with the keys as property columns, as the root (result false) or under a Result.
+ */
+static plan_ref column_scan(plan_ref labels, plan_ref predicate, uint32_t n, const uint64_t *keys, bool result)
+{
+    const uint32_t tags[] = {NODE_TAGS, PLAN_TYPE_ANY_TAGS, PLAN_TYPE_ANY_TAGS, PLAN_TYPE_ANY_TAGS};
+    struct plan_scan params = {.element = PLAN_ELEMENT_NODE, .graph = GRAPH, .labels = labels, .predicate = predicate};
+    for (uint32_t i = 0; i < n; i++) CN_ASSERT(plan_list_append(&fixture.arena, &params.props, keys[i]) == CN_OK);
+    plan_ref root = exec_test_node(&fixture, PLAN_OP_SCAN, 0, &params, sizeof params, n + 1, tags);
+    struct plan_physical physical = {.min_slabs = (uint16_t)(2 + 1 + 2 * n)};
+    struct plan_node *pinned = nullptr;
+    CN_ASSERT(plan_node_pin(&fixture.arena, root, &pinned) == CN_OK);
+    pinned->physical = exec_test_object(&fixture, &physical, sizeof physical);
+    plan_node_unpin(&fixture.arena, root);
+    return result ? exec_test_result(&fixture, root, n + 1, tags) : root;
+}
+
+/* The column path's rows and the row path's rows of the same scan, equal in order and status. */
+static bool same_rows(plan_ref column, plan_ref row, uint32_t *batches)
+{
+    static char got[TEXT_MAX], want[TEXT_MAX];
+    uint32_t want_batches = 0;
+    cn_status status = exec_test_rows(&fixture, column, 40, got, sizeof got, batches);
+    cn_status want_status = exec_test_rows(&fixture, row, 40, want, sizeof want, &want_batches);
+    bool same = status == want_status && strcmp(got, want) == 0 && store_dbl.open_iters == 0;
+    if (!same)
+        printf("  status %d/%d got %zu bytes, want %zu bytes\n", (int)status, (int)want_status, strlen(got),
+               strlen(want));
+    return same;
+}
+
+/* Runs a plan as exec_test_rows does, handing each output batch to check. */
+static cn_status batches_each(plan_ref root, void (*check)(struct exec_batch *, int *), int *failed, uint32_t *batches)
+{
+    struct exec_stmt stmt;
+    cn_status status = exec_stmt_open(&stmt, &fixture.ctx, root, 40);
+    while (status == CN_OK || status == CN_PENDING || status == CN_WAIT) {
+        status = exec_stmt_turn(&stmt);
+        if (status != CN_PENDING) continue;
+        mem_slab slab;
+        status = exec_result_take(&stmt, &slab);
+        if (status != CN_OK) break;
+        check(slab.ptr, failed);
+        exec_batch_unref(fixture.ctx.lobs, slab.ptr);
+        mem_slab_put(fixture.ctx.run.runtime, fixture.ctx.run.account, slab);
+        (*batches)++;
+    }
+    exec_stmt_close(&stmt);
+    return status == CN_EOF ? CN_OK : status;
+}
+
+static uint64_t kind_rows;
+
+/* The column kinds of a label Scan over column_graph: node, integer, float and string columns, with the float null on
+ * the nodes divisible by 3 and the string null off the nodes divisible by 5. */
+static void kinds_check(struct exec_batch *b, int *failed)
+{
+    CN_CHECK(exec_col_kind_of(b, 0) == EXEC_COL_NODE);
+    CN_CHECK(exec_col_kind_of(b, 1) == EXEC_COL_FIXED8 &&
+             exec_col_flags_of(b, 1) >> EXEC_COL_TAG_SHIFT == FMT_TAG_INTEGER);
+    CN_CHECK(exec_col_kind_of(b, 2) == EXEC_COL_FIXED8 &&
+             exec_col_flags_of(b, 2) >> EXEC_COL_TAG_SHIFT == FMT_TAG_FLOAT);
+    CN_CHECK(exec_col_kind_of(b, 3) == EXEC_COL_CELL);
+    for (uint32_t row = 0; row < b->rows; row++) {
+        const uint64_t id = exec_col_node(b, 0)[row].id;
+        val_ref num, flt, text;
+        exec_cell_get(b, 1, row, &num);
+        exec_cell_get(b, 2, row, &flt);
+        exec_cell_get(b, 3, row, &text);
+        CN_CHECK(num.tag == FMT_TAG_INTEGER && num.u.i == (int64_t)(2 * id));
+        CN_CHECK((flt.tag == FMT_TAG_NULL) == (id % 3 == 0));
+        CN_CHECK((text.tag == FMT_TAG_NULL) == (id % 5 != 0));
+    }
+    kind_rows += b->rows;
+}
+
+static uint32_t mixed_fixed, mixed_cell;
+
+/* The integer column stays FIXED8 until the string, and is a cell column from that batch on. */
+static void mixed_check(struct exec_batch *b, int *failed)
+{
+    const uint8_t kind = exec_col_kind_of(b, 1);
+    CN_CHECK(kind == EXEC_COL_FIXED8 || kind == EXEC_COL_CELL);
+    if (kind == EXEC_COL_FIXED8) {
+        CN_CHECK(mixed_cell == 0);
+        mixed_fixed++;
+    } else {
+        mixed_cell++;
+    }
+}
+
+static void columns_plain(int *failed)
+{
+    enum : uint32_t { SETS = 3 };
+    const uint64_t all[] = {K_NUM, K_FLT, K_TEXT}, two[] = {K_NUM, K_FLT}, one[] = {K_NUM};
+    const uint64_t *sets[SETS] = {all, two, one};
+    const uint32_t counts[SETS] = {3, 2, 1};
+    for (uint32_t i = 0; i < SETS; i++) {
+        uint32_t batches = 0;
+        CN_CHECK(same_rows(column_scan(label(L_A), 0, counts[i], sets[i], true),
+                           column_scan(any_label(), 0, counts[i], sets[i], true), &batches));
+        CN_CHECK(batches > 1);
+    }
+}
+
+static void columns_kinds(int *failed)
+{
+    const uint64_t all[] = {K_NUM, K_FLT, K_TEXT};
+    uint32_t batches = 0;
+    kind_rows = 0;
+    CN_CHECK(batches_each(column_scan(label(L_A), 0, 3, all, false), kinds_check, failed, &batches) == CN_OK);
+    CN_CHECK(batches > 1 && kind_rows == BIG);
+}
+
+static void columns_mixed(int *failed)
+{
+    const uint64_t num[] = {K_NUM};
+    uint32_t batches = 0;
+    mixed_fixed = mixed_cell = 0;
+    CN_CHECK(batches_each(column_scan(label(L_A), 0, 1, num, false), mixed_check, failed, &batches) == CN_OK);
+    CN_CHECK(mixed_fixed > 0 && mixed_cell > 0);
+    CN_CHECK(same_rows(column_scan(label(L_A), 0, 1, num, true), column_scan(any_label(), 0, 1, num, true), &batches));
+    // A column read before the one that turns: its cursor stood past the rows left out of the short batch.
+    const uint64_t both[] = {K_EVERY, K_NUM};
+    CN_CHECK(
+        same_rows(column_scan(label(L_A), 0, 2, both, true), column_scan(any_label(), 0, 2, both, true), &batches));
+}
+
+/* Predicates over the columns: the batch evaluator's (integer comparison), the row interpreter's (a string), one that
+ * overflows on a row, and a Scan that ends its stage, which runs the row path. */
+static void columns_pred(int *failed)
+{
+    const uint64_t all[] = {K_NUM, K_FLT, K_TEXT};
+    uint32_t batches = 0;
+    plan_ref below = exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_LT, 0, 0, 2, exec_test_col(&fixture, 1),
+                                    exec_test_int(&fixture, 1000));
+    CN_CHECK(same_rows(column_scan(label(L_A), below, 3, all, true), column_scan(any_label(), below, 3, all, true),
+                       &batches));
+    plan_ref text_is = exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_EQ, 0, 0, 2, exec_test_col(&fixture, 3),
+                                      exec_test_str(&fixture, "s10"));
+    CN_CHECK(same_rows(column_scan(label(L_A), text_is, 3, all, true), column_scan(any_label(), text_is, 3, all, true),
+                       &batches));
+    plan_ref sum = exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_ADD, 0, 0, 2, exec_test_col(&fixture, 1),
+                                  exec_test_int(&fixture, INT64_MAX));
+    plan_ref overflow =
+        exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_GT, 0, 0, 2, sum, exec_test_int(&fixture, 0));
+    CN_CHECK(same_rows(column_scan(label(L_A), overflow, 3, all, true),
+                       column_scan(any_label(), overflow, 3, all, true), &batches));
+    CN_CHECK(same_rows(column_scan(label(L_A), below, 3, all, false), column_scan(any_label(), below, 3, all, false),
+                       &batches));
+}
+
+/* Output batches that fill up and are handed on, a predicate filling some and emptying others: each row once. */
+static void columns_resume_rows(int *failed)
+{
+    const uint64_t num[] = {K_NUM};
+    plan_ref below = exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_LT, 0, 0, 2, exec_test_col(&fixture, 1),
+                                    exec_test_int(&fixture, 6000));
+    uint32_t batches = 0;
+    CN_CHECK(same_rows(column_scan(label(L_A), below, 1, num, true), column_scan(any_label(), below, 1, num, true),
+                       &batches));
+    CN_CHECK(batches > 1);
+}
+
+static void (*column_case)(int *failed);
+
+static void column_body(void *, uint32_t, int *failed)
+{
+    column_graph(BIG);
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    fixture.ctx.txn = (struct txn *)(void *)&fake_txn;
+    column_case(failed);
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_exec_scan_columns)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    column_case = columns_plain;
+    bool ok = exec_test_run(&fixture, column_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
+static void mixed_body(void *, uint32_t, int *failed)
+{
+    mixed_graph();
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    fixture.ctx.txn = (struct txn *)(void *)&fake_txn;
+    columns_mixed(failed);
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_exec_scan_columns_mixed)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, mixed_body);
+    // The string at every place around the end of the first batch (929 rows of a node and two FIXED8 columns), the
+    // first row of the second among them: there the batch that ends before it is empty, and the cursors of the columns
+    // read before it must go back.
+    for (mixed_turn = 920; ok && mixed_turn <= 940; mixed_turn++) ok = exec_test_run(&fixture, mixed_body);
+    mixed_turn = 1001;
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
+CN_TEST(u_exec_scan_columns_kinds)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    column_case = columns_kinds;
+    bool ok = exec_test_run(&fixture, column_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
+CN_TEST(u_exec_scan_columns_pred)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    column_case = columns_pred;
+    bool ok = exec_test_run(&fixture, column_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
+CN_TEST(u_exec_scan_columns_resume)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    column_case = columns_resume_rows;
+    bool ok = exec_test_run(&fixture, column_body);
     exec_test_stop(&fixture);
     CN_CHECK(ok);
 }

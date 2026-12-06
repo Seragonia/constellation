@@ -206,15 +206,23 @@ static bool column_encode(base_wcursor *cur, const uint64_t *column, uint32_t n_
     }
 }
 
-/* The largest column body the writer produces: FOR at width 64 with a 10-byte base never loses to another encoding. */
-enum : uint32_t { COLUMN_BODY_MAX = 2 + 10 + 8 * (ROWS_MAX - 1) };
-
-/* One block has one byte form: a column body must be the one column_encode writes for the decoded column. */
+/* One block has one byte form: a column body must be the one column_encode writes for the decoded column. The body
+ * decoded to the column, so its packed entries and runs are the column's: it is the writer's when its encoding and
+ * size are the ones the writer picks, with the writer's base and width for FOR and DFOR. A run cut in two, or a base
+ * or count in more bytes than it needs, makes the body longer. */
 static bool column_canonical(const uint8_t *body, size_t len, const uint64_t *column, uint32_t n_rows)
 {
-    uint8_t expect[COLUMN_BODY_MAX];
-    base_wcursor cur = {expect, expect + sizeof expect};
-    return column_encode(&cur, column, n_rows) && (size_t)(cur.p - expect) == len && memcmp(expect, body, len) == 0;
+    struct column_plan plan;
+    column_plan_make(column, n_rows, &plan);
+    const uint32_t enc = smallest(plan.sizes, FMT_ENC_RLE + 1);
+    if (body[0] != enc || plan.sizes[enc] != len) return false;
+    if (enc != FMT_ENC_FOR && enc != FMT_ENC_DFOR) return true;
+    base_cursor cur = {body + 1, body + len};
+    uint64_t base = 0;
+    uint8_t width = 0;
+    return base_rd_leb128(&cur, &base) && base_rd_u8(&cur, &width) &&
+           base == (enc == FMT_ENC_FOR ? plan.min : plan.min_delta) &&
+           width == (enc == FMT_ENC_FOR ? plan.for_width : plan.dfor_width);
 }
 
 static bool fixed_vector_tag(uint8_t tag)

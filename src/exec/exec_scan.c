@@ -15,7 +15,10 @@ struct scan_area {
     struct store_iter iter;
     struct store_iter side;
     uint64_t types[TYPES_MAX];
-    struct exec_label_insn prog[PROG_MAX];
+    union {
+        struct exec_label_insn prog[PROG_MAX]; /* a label program: a Scan with one has no column batches */
+        struct fmt_block block;                /* a column Scan's element block: no label program is compiled */
+    };
     bool stack[PROG_MAX];
     uint64_t labels[LABELS_MAX];
     uint64_t props[CAT_PROPS_MAX];
@@ -27,6 +30,7 @@ struct scan_area {
     uint64_t quad[3]; /* the bound s, p, o term ids */
     uint64_t graphs[GRAPHS_MAX];
     uint8_t terms[4][TERM_BYTES];
+    struct exec_vprog vprog; /* the predicate as batch steps, for a column Scan's finished batch */
 };
 static_assert(sizeof(struct scan_area) <= MEM_SLAB_BYTES);
 
@@ -53,6 +57,8 @@ struct scan_state {
     uint8_t bound, graph_mode, merge, none; /* quads: s, p, o bits; none when a constant term is absent */
     uint8_t each;                           /* PLAN_NODE_SEEK_EACH: range is the position in the key's list */
     uint8_t count;                          /* plan_scan.count */
+    uint8_t columns;                        /* 0 undecided, 1 the column path, 2 the row path */
+    uint8_t kinds_set, row_mode;            /* the properties' kinds are decided; the batches go row by row */
     uint16_t n_props_read;                  /* plan_scan.props: a slab each, listed in prop_slab */
     mem_slab prop_slab;
 };
@@ -67,6 +73,7 @@ struct scan_prop {
     uint64_t key;
     uint32_t at;
     uint8_t open, done, has_low, has_high;
+    uint8_t fixed;           /* the FIXED8 tag its column has in the batches, 0 for a cell column */
     struct bt_pred pred;     /* from plan_scan.prop_bounds: the first 8 bytes of the bounds' openCypher keys */
     uint8_t low[8], high[8]; /* the pred's bounds, inclusive */
     uint8_t enc[1 + FMT_INLINE_VALUE_MAX]; /* a value's tag and body together, for val_decode */
@@ -893,13 +900,15 @@ static cn_status key_element(struct exec_ctx *ctx, struct scan_state *state, cn_
     }
 }
 
-/* The value of property i of node, borrowed from the cursor until its next call: the cursor moves forward to node, or
- * opens at node when it starts or its block ended far below. Nodes come in increasing order. */
-static cn_status prop_value(struct exec_ctx *ctx, struct scan_state *state, uint32_t i, uint64_t node, val_ref *out)
+/* The stored value of property i of node, borrowed from the cursor's block until its next call, or nullptr: the cursor
+ * moves forward to node, or opens at node when it starts or its block ended far below. Nodes come in increasing order.
+ */
+static cn_status prop_seek(struct exec_ctx *ctx, struct scan_state *state, uint32_t i, uint64_t node,
+                           const struct fmt_value_ref **out)
 {
     struct scan_prop *prop = prop_of(state, i);
     struct fmt_block *block = &prop->block;
-    *out = (val_ref){.tag = FMT_TAG_NULL};
+    *out = nullptr;
     for (;;) {
         if (!prop->open) {
             uint8_t low[FMT_KEY_MAX];
@@ -935,21 +944,75 @@ static cn_status prop_value(struct exec_ctx *ctx, struct scan_state *state, uint
             prop->at++;
             continue;
         }
-        const struct fmt_value_ref *val = &block->values[prop->at];
-        if (val->tag == FMT_TAG_LOB_REF) {
-            lob_loc loc;
-            CN_TRY(store_row_lob(ctx->txn, val->body, &loc));
-            *out = (val_ref){.tag = FMT_TAG_LOB_REF};
-            memcpy(out->u.raw, &loc, sizeof loc);
-            return CN_OK;
-        }
-        if (val->body.len > FMT_INLINE_VALUE_MAX) return CN_ERR_CORRUPT_PAGE;
-        prop->enc[0] = val->tag;
-        if (val->body.len != 0) memcpy(prop->enc + 1, val->body.ptr, val->body.len);
-        base_cursor cursor = {prop->enc, prop->enc + 1 + val->body.len};
-        if (!val_decode(&cursor, out) || cursor.p != cursor.end) return CN_ERR_CORRUPT_PAGE;
+        *out = &block->values[prop->at];
         return CN_OK;
     }
+}
+
+/* The value a stored value decodes to. */
+static cn_status prop_cell(struct exec_ctx *ctx, struct scan_state *state, uint32_t i, const struct fmt_value_ref *val,
+                           val_ref *out)
+{
+    struct scan_prop *prop = prop_of(state, i);
+    if (val->tag == FMT_TAG_LOB_REF) {
+        lob_loc loc;
+        CN_TRY(store_row_lob(ctx->txn, val->body, &loc));
+        *out = (val_ref){.tag = FMT_TAG_LOB_REF};
+        memcpy(out->u.raw, &loc, sizeof loc);
+        return CN_OK;
+    }
+    if (val->body.len > FMT_INLINE_VALUE_MAX) return CN_ERR_CORRUPT_PAGE;
+    prop->enc[0] = val->tag;
+    if (val->body.len != 0) memcpy(prop->enc + 1, val->body.ptr, val->body.len);
+    base_cursor cursor = {prop->enc, prop->enc + 1 + val->body.len};
+    if (!val_decode(&cursor, out) || cursor.p != cursor.end) return CN_ERR_CORRUPT_PAGE;
+    return CN_OK;
+}
+
+/* The value of property i of node, as a value; null when it has none there. */
+static cn_status prop_value(struct exec_ctx *ctx, struct scan_state *state, uint32_t i, uint64_t node, val_ref *out)
+{
+    const struct fmt_value_ref *val = nullptr;
+    *out = (val_ref){.tag = FMT_TAG_NULL};
+    CN_TRY(prop_seek(ctx, state, i, node, &val));
+    return val == nullptr ? CN_OK : prop_cell(ctx, state, i, val, out);
+}
+
+/* The stored value of node at the cursor's place, without a call: nullptr when the cursor has to move first. */
+static inline const struct fmt_value_ref *prop_here(const struct scan_prop *prop, uint64_t node)
+{
+    const struct fmt_block *block = &prop->block;
+    if (!prop->open || prop->at >= block->n_rows || block->columns[1][prop->at] != node) return nullptr;
+    return &block->values[prop->at];
+}
+
+/* The FIXED8 tag a column of values of this stored tag has, 0 for a value that is not a number or boolean. */
+static uint8_t fixed_tag(uint8_t tag)
+{
+    if (tag == FMT_TAG_INTEGER || tag == FMT_TAG_FLOAT) return tag;
+    return tag == FMT_TAG_TRUE || tag == FMT_TAG_FALSE ? FMT_TAG_TRUE : 0;
+}
+
+/* The 8 bytes of a stored value of the FIXED8 tag, as val_decode reads them; false when val_decode would give another
+ * value (a body of another length, another tag), and the column then becomes a cell column. */
+static bool fixed_bits(const struct fmt_value_ref *val, uint8_t tag, uint64_t *bits)
+{
+    if (tag == FMT_TAG_TRUE) {
+        if (val->body.len != 0 || (val->tag != FMT_TAG_TRUE && val->tag != FMT_TAG_FALSE)) return false;
+        *bits = val->tag == FMT_TAG_TRUE;
+        return true;
+    }
+    if (val->tag != tag || (val->body.len != 0 && val->body.len != 8)) return false;
+    if (val->body.len == 0)
+        *bits = val->scalar;
+    else
+        memcpy(bits, val->body.ptr, 8);
+    return true;
+}
+
+static void bit_set(uint64_t *words, uint32_t idx)
+{
+    words[idx / 64] |= 1ull << (idx % 64);
 }
 
 /* Running. */
@@ -1059,6 +1122,298 @@ static cn_status count_row(exec_op *oper, struct scan_state *state)
     return exec_row_end_or_emit(oper, out);
 }
 
+/* Columns: a label or node Scan with no label program and no child fills its output batch a column at a time from the
+ * decoded blocks of its element range and of its property cursors, when each property's values fit the kind its
+ * column has. A value that does not fit turns that column into a cell column for the rest of the scan. */
+
+static bool columns_wanted(exec_op *oper, const struct scan_state *state)
+{
+    const struct exec_batch *out = exec_out(oper);
+    const uint32_t first = state->out_col;
+    if ((state->kind != SRC_NODES && state->kind != SRC_LABEL) || state->n_prog != 0 || state->count ||
+        state->has_child)
+        return false;
+    if (out->n_cols > EXEC_COLS_MAX || out->n_cols <= first + state->n_props_read) return false;
+    if (state->has_pred && exec_op_ends_stage(oper)) return false;
+    struct exec_col_def defs[EXEC_COLS_MAX];
+    exec_batch_defs(out, defs);
+    if (defs[first].kind != EXEC_COL_NODE || defs[first].flags != 0) return false;
+    for (uint32_t i = 0; i < state->n_props_read; i++)
+        if (defs[first + 1 + i].kind != EXEC_COL_CELL || defs[first + 1 + i].flags != 0) return false;
+    return true;
+}
+
+/* Decided once, at the first run of the range. */
+static cn_status columns_mode(exec_op *oper, struct scan_state *state)
+{
+    if (state->columns != 0) return CN_OK;
+    state->columns = columns_wanted(oper, state) ? 1 : 2;
+    if (state->columns == 1 && state->has_pred) CN_TRY(exec_vprog_open(&state->pred, &area_of(state)->vprog));
+    return CN_OK;
+}
+
+/* The tag a property's first value at or after node gives its column: a value not yet read stays in the cursor. */
+static cn_status prop_peek(struct exec_ctx *ctx, struct scan_state *state, uint32_t i, uint64_t node, uint8_t *tag)
+{
+    const struct scan_prop *prop = prop_of(state, i);
+    const struct fmt_value_ref *val = nullptr;
+    CN_TRY(prop_seek(ctx, state, i, node, &val));
+    if (val == nullptr && prop->open && prop->at < prop->block.n_rows) val = &prop->block.values[prop->at];
+    *tag = val == nullptr ? 0 : fixed_tag(val->tag);
+    return CN_OK;
+}
+
+/* Lays the empty batch out for the properties' kinds. The first layout decides the kinds from the values at node. */
+static cn_status columns_layout(exec_op *oper, struct scan_state *state, uint64_t node)
+{
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    struct exec_batch *out = exec_out(oper);
+    if (!state->kinds_set) {
+        for (uint32_t i = 0; i < state->n_props_read; i++) {
+            uint8_t tag = 0;
+            CN_TRY(prop_peek(ctx, state, i, node, &tag));
+            prop_of(state, i)->fixed = tag;
+        }
+        state->kinds_set = 1;
+    }
+    struct exec_col_def defs[EXEC_COLS_MAX];
+    exec_batch_defs(out, defs);
+    bool changed = false;
+    state->row_mode = 0;
+    for (uint32_t i = 0; i < state->n_props_read; i++) {
+        const uint8_t tag = prop_of(state, i)->fixed;
+        struct exec_col_def *def = &defs[state->out_col + 1 + i];
+        const uint8_t kind = tag == 0 ? EXEC_COL_CELL : EXEC_COL_FIXED8;
+        const uint8_t flags = tag == 0 ? 0 : (uint8_t)(tag << EXEC_COL_TAG_SHIFT);
+        if (def->kind != kind || def->flags != flags) {
+            def->kind = kind;
+            def->flags = flags;
+            changed = true;
+        }
+        if (tag == 0) state->row_mode = 1;
+    }
+    if (changed) CN_TRY(exec_batch_init(out, defs, out->n_cols, out->morsel, out->batch));
+    return CN_OK;
+}
+
+/* The resume key: the element at block's position at, or past its last one the element after that. */
+static void columns_resume(struct scan_state *state, const struct fmt_block *block, uint32_t at)
+{
+    struct scan_area *area = area_of(state);
+    const bool by_node = state->tag == FMT_KS_NODE;
+    const uint64_t node = block->columns[by_node ? 0 : 1][at < block->n_rows ? at : block->n_rows - 1];
+    const uint64_t cols[2] = {state->label, node};
+    uint8_t next[FMT_KEY_MAX];
+    uint32_t len = exec_key_make(area->resume, state->tag, state->graph, by_node ? cols + 1 : cols, by_node ? 1 : 2);
+    if (at >= block->n_rows) {
+        len = exec_key_after_prefix(area->resume, len, next);
+        memcpy(area->resume, next, len);
+    }
+    state->resume_len = (uint16_t)len;
+}
+
+/* The batch's predicate as a selection: the rows it holds, the batch evaluator's when it can, else the row
+ * interpreter's. A batch that keeps no row is cleared. Row-mode batches are filtered as their rows are made. */
+static cn_status columns_select(exec_op *oper, struct scan_state *state)
+{
+    struct scan_area *area = area_of(state);
+    struct exec_batch *out = exec_out(oper);
+    if (!state->has_pred || state->row_mode || out->rows == 0) return CN_OK;
+    uint16_t *sel = exec_batch_sel(out);
+    uint32_t kept = 0;
+    if (area->vprog.n == 0 || !exec_vprog_select(&area->vprog, out, nullptr, out->rows, sel, &kept)) {
+        kept = 0;
+        for (uint32_t row = 0; row < out->rows; row++) {
+            int8_t tri = 0;
+            CN_TRY(exec_expr_test(&state->pred, out, row, &tri));
+            if (tri == 1) sel[kept++] = (uint16_t)row;
+        }
+    }
+    if (kept == 0) {
+        exec_batch_clear(out);
+    } else if (kept < out->rows) {
+        out->n_sel = (uint16_t)kept;
+        out->has_sel = 1;
+    }
+    return CN_OK;
+}
+
+/* The bulk fill, for a batch whose property columns are all FIXED8: the nodes of block from *at on, as many as the
+ * batch has room for, each property's values written from its cursor. end: the batch goes on after the rows placed,
+ * because a value did not fit its column, which then becomes a cell column. */
+static cn_status columns_bulk(struct exec_ctx *ctx, struct scan_state *state, struct exec_batch *out,
+                              const struct fmt_block *block, uint32_t *at, bool *end)
+{
+    const uint32_t col = state->tag == FMT_KS_NODE ? 0 : 1;
+    const uint64_t *ids = block->columns[col] + *at;
+    const uint32_t base = out->rows;
+    uint32_t n = block->n_rows - *at;
+    if (n > out->capacity - base) n = out->capacity - base;
+    struct exec_node *nodes = exec_col_node(out, state->out_col);
+    uint64_t *node_valid = exec_col_valid(out, state->out_col);
+    for (uint32_t k = 0; k < n; k++) {
+        nodes[base + k] = (struct exec_node){.graph = state->graph, .id = ids[k]};
+        bit_set(node_valid, base + k);
+    }
+    for (uint32_t i = 0; i < state->n_props_read && n > 0; i++) {
+        struct scan_prop *prop = prop_of(state, i);
+        const uint32_t prop_col = state->out_col + 1 + i;
+        uint64_t *cells = exec_col_fixed(out, prop_col);
+        uint64_t *valid = exec_col_valid(out, prop_col);
+        for (uint32_t k = 0; k < n; k++) {
+            const struct fmt_value_ref *val = prop_here(prop, ids[k]);
+            if (val == nullptr) CN_TRY(prop_seek(ctx, state, i, ids[k], &val));
+            if (val == nullptr) continue;
+            uint64_t bits = 0;
+            if (!fixed_bits(val, prop->fixed, &bits)) {
+                prop->fixed = 0;
+                n = k;
+                *end = true;
+                break;
+            }
+            cells[base + k] = bits;
+            bit_set(valid, base + k);
+        }
+    }
+    // The cursors walked before the value that did not fit stand past the rows left out: they open again at the next
+    // node asked for.
+    for (uint32_t i = 0; *end && i < state->n_props_read; i++) prop_close(prop_of(state, i));
+    out->rows = (uint16_t)(base + n);
+    *at += n;
+    return CN_OK;
+}
+
+/* One node's cells in the open row: the node, then each property's value, a FIXED8 one written in its vector. */
+static cn_status row_cells(struct exec_ctx *ctx, struct scan_state *state, struct exec_batch *out, uint64_t node,
+                           bool *end)
+{
+    const val_ref id = exec_element(FMT_TAG_NODE, (const uint64_t[]){state->graph, node}, 2);
+    CN_TRY(exec_batch_cell_set(ctx, out, state->out_col, &id));
+    for (uint32_t i = 0; i < state->n_props_read; i++) {
+        struct scan_prop *prop = prop_of(state, i);
+        const struct fmt_value_ref *val = nullptr;
+        CN_TRY(prop_seek(ctx, state, i, node, &val));
+        if (val == nullptr) continue;
+        const uint32_t col = state->out_col + 1 + i;
+        uint64_t bits = 0;
+        if (prop->fixed == 0) {
+            val_ref value;
+            CN_TRY(prop_cell(ctx, state, i, val, &value));
+            CN_TRY(exec_batch_cell_set(ctx, out, col, &value));
+        } else if (!fixed_bits(val, prop->fixed, &bits)) {
+            prop->fixed = 0;
+            *end = true;
+            return CN_OK;
+        } else {
+            exec_col_fixed(out, col)[out->rows] = bits;
+            bit_set(exec_col_valid(out, col), out->rows);
+        }
+    }
+    return CN_OK;
+}
+
+/* The row fill, for a batch with a cell column: row by row through the row API, the predicate tested on each open row
+ * as the row interpreter tests it. end: as for columns_bulk, with the row not placed. */
+static cn_status columns_rows(struct exec_ctx *ctx, struct scan_state *state, struct exec_batch *out,
+                              const struct fmt_block *block, uint32_t *at, bool *end)
+{
+    const uint32_t col = state->tag == FMT_KS_NODE ? 0 : 1;
+    while (*at < block->n_rows && !*end && out->rows < out->capacity) {
+        CN_TRY(exec_batch_row_begin(out));
+        bool keep = true;
+        cn_status status = row_cells(ctx, state, out, block->columns[col][*at], end);
+        if (status == CN_OK && !*end && state->has_pred && !exec_batch_row_overflow(out)) {
+            int8_t tri = 0;
+            status = exec_expr_test(&state->pred, out, out->rows, &tri);
+            keep = tri == 1;
+        }
+        if (status != CN_OK) {
+            exec_batch_row_abort(ctx, out);
+            return status;
+        }
+        if (*end) {
+            exec_batch_row_abort(ctx, out);
+            break;
+        }
+        if (!keep) {
+            exec_batch_row_abort(ctx, out);
+            (*at)++;
+            continue;
+        }
+        status = exec_batch_row_end(ctx, out);
+        if (status == CN_PENDING) {
+            *end = true;
+            break;
+        }
+        CN_TRY(status);
+        (*at)++;
+    }
+    return CN_OK;
+}
+
+/* One range's element blocks, filled into batches. Each batch is handed on when full or when a value does not fit;
+ * the element iterator and the cursors are closed by the caller. */
+static cn_status columns_run(exec_op *oper, struct scan_state *state)
+{
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    struct scan_area *area = area_of(state);
+    struct exec_batch *out = exec_out(oper);
+    const uint32_t col = state->tag == FMT_KS_NODE ? 0 : 1;
+    cn_slice from =
+        state->resume_len != 0 ? (cn_slice){area->resume, state->resume_len} : (cn_slice){area->low, state->low_len};
+    CN_TRY(store_iter_open(&area->iter, ctx->txn, &ctx->run, state->tag, state->graph, 0, from,
+                           (cn_slice){area->high, state->high_len}, nullptr));
+    state->iter_open = 1;
+    const struct fmt_block *block = &area->block;
+    bool have_block = false;
+    for (;;) {
+        if (have_block) columns_resume(state, block, block->n_rows);
+        cn_status status = store_iter_next_block(&area->iter, &area->block);
+        if (status == CN_EOF) return CN_OK;
+        CN_TRY(status);
+        have_block = true;
+        if (block->key_cols != col + 1 || block->has_value) return CN_ERR_CORRUPT_PAGE;
+        for (uint32_t at = 0; at < block->n_rows;) {
+            bool end = false;
+            status = out->rows == 0 ? columns_layout(oper, state, block->columns[col][at]) : CN_OK;
+            if (status == CN_OK && state->row_mode)
+                status = columns_rows(ctx, state, out, block, &at, &end);
+            else if (status == CN_OK)
+                status = columns_bulk(ctx, state, out, block, &at, &end);
+            if (status == CN_OK && (end || out->rows == out->capacity)) {
+                status = columns_select(oper, state);
+                if (status == CN_OK && out->rows > 0) {
+                    columns_resume(state, block, at);
+                    return exec_emit(oper);
+                }
+            }
+            if (status != CN_OK) {
+                columns_resume(state, block, at);
+                return status;
+            }
+        }
+    }
+}
+
+static cn_status scan_columns(exec_op *oper, struct scan_state *state)
+{
+    for (;;) {
+        if (!state->range_ready) {
+            bool more = false;
+            CN_TRY(range_next(oper, state, nullptr, 0, &more));
+            if (!more) break;
+            state->range_ready = 1;
+        }
+        cn_status status = columns_run(oper, state);
+        iter_end(state);
+        CN_TRY(status);
+        range_done(state);
+    }
+    state->range = 0;
+    state->next_src = 0;
+    return columns_select(oper, state);
+}
+
 /* Without a child the ranges run once, from finish. */
 static cn_status scan_finish(exec_op *oper)
 {
@@ -1068,7 +1423,8 @@ static cn_status scan_finish(exec_op *oper)
         state->emitted_once = 1;
     }
     if (!state->has_child && !state->emitted_once) {
-        CN_TRY(scan_row(oper, state, nullptr, 0));
+        CN_TRY(columns_mode(oper, state));
+        CN_TRY(state->columns == 1 ? scan_columns(oper, state) : scan_row(oper, state, nullptr, 0));
         state->emitted_once = 1;
     }
     return CN_EOF;

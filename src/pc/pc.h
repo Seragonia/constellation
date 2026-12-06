@@ -37,11 +37,6 @@ cn_status pc_array_set(struct pc_array *arr, uint64_t index, const void *src);
 /* Elements [first, first + n) to or from a buffer of n elements, each leaf page fixed once; holes read as zero.
  * A failed write may leave a prefix of the run written. */
 cn_status pc_array_read_run(struct pc_array *arr, uint64_t first, uint64_t n, void *dst);
-/* The elements from first on that stand contiguous in memory, at most n, without a copy: *ptr and *got. *ptr is nullptr
- * (and *got 0) when the array is on pages or first lies past the grant; the caller then uses pc_array_read_run. Inside
- * the grant an element never written reads as zero bytes at *ptr. The pointer is valid until the next call on the array
- * that is not pc_array_peek_run, pc_array_get or pc_array_read_run. Never allocates, never waits. */
-cn_status pc_array_peek_run(struct pc_array *arr, uint64_t first, uint64_t n, const void **ptr, uint64_t *got);
 cn_status pc_array_write_run(struct pc_array *arr, uint64_t first, uint64_t n, const void *src);
 /* Moves in-grant contents to pages and gives the slabs back; idempotent. */
 cn_status pc_array_park(struct pc_array *arr);

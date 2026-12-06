@@ -501,6 +501,19 @@ static void adj_shared(int *failed)
         calls[hops - 1] = store_dbl.iter_calls - before;
     }
     CN_CHECK(calls[0] > 0 && calls[1] == calls[0] && store_dbl.open_iters == 0);
+    // Without the test's row, the plan decides: ranges at 16 relationships a row until they have cost adj_after.
+    exec_expand_test_adj_after = 0;
+    for (uint32_t late = 0; late < 2; late++) {
+        plan_ref cells[ADJ_ROWS] = {0};
+        for (uint32_t i = 0; i < ADJ_ROWS; i++) cells[i] = node_const(nodes[i]);
+        first.adj_after = late ? UINT64_MAX : 32;
+        plan_ref root = exec_test_values(&fixture, ADJ_ROWS, 1, cells, tags);
+        root = exec_test_node(&fixture, PLAN_OP_EXPAND, root, &first, sizeof first, 3, tags);
+        scans = store_dbl.side_scans;
+        CN_CHECK(exec_test_rows(&fixture, exec_test_result(&fixture, root, 3, tags), 40, got, sizeof got, &batches) ==
+                 CN_OK);
+        CN_CHECK(store_dbl.side_scans == scans + (late ? 0u : 1u));
+    }
     exec_expand_test_adj_after = saved;
 }
 

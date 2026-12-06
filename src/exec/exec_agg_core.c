@@ -12,6 +12,33 @@ enum : uint32_t {
     BEST_BYTES = 1 + 2 + FMT_INLINE_VALUE_MAX + 40,
 };
 
+/* The row a step_fixed call takes at position i: rows lists them, nullptr for the first ones. */
+static uint32_t fixed_row(const uint16_t *rows, uint32_t i)
+{
+    return rows != nullptr ? rows[i] : i;
+}
+
+static uint64_t fixed_bit(const uint64_t *valid, uint32_t row)
+{
+    return (valid[row / 64] >> (row % 64)) & 1;
+}
+
+static val_ref fixed_value(uint8_t tag, uint64_t bits)
+{
+    val_ref value = {.tag = tag};
+    memcpy(&value.u.raw, &bits, sizeof bits);
+    return value;
+}
+
+/* The order best_step applies to two values of one tag: by value, then +0.0 before -0.0 (encoding_order); identical
+ * values compare equal, so the first of them is the one kept. */
+static int fixed_rank(const val_ref *left, const val_ref *right)
+{
+    if (left->tag == FMT_TAG_INTEGER) return (left->u.i > right->u.i) - (left->u.i < right->u.i);
+    const int numeric = (left->u.f > right->u.f) - (left->u.f < right->u.f);
+    return numeric != 0 ? numeric : (signbit(left->u.f) != 0) - (signbit(right->u.f) != 0);
+}
+
 static void count_init(uint8_t *state)
 {
     memset(state, 0, sizeof(uint64_t));
@@ -24,6 +51,20 @@ static cn_status count_step(struct exec_ctx *, uint8_t *state, const val_ref *ar
     count += n == 0 || !fn_is_null(&args[0]);
     memcpy(state, &count, sizeof count);
     return CN_OK;
+}
+
+static bool count_step_fixed(uint8_t *state, const uint64_t *, const uint64_t *valid, const uint16_t *rows, uint32_t n,
+                             uint8_t)
+{
+    uint64_t count = 0;
+    memcpy(&count, state, sizeof count);
+    if (valid == nullptr) {
+        count += n;
+    } else {
+        for (uint32_t i = 0; i < n; i++) count += fixed_bit(valid, fixed_row(rows, i));
+    }
+    memcpy(state, &count, sizeof count);
+    return true;
 }
 
 static cn_status count_merge(uint8_t *state, const uint8_t *other)
@@ -85,6 +126,26 @@ static cn_status sum_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *a
     }
     sum->count++;
     return CN_OK;
+}
+
+static bool sum_step_fixed(uint8_t *state, const uint64_t *values, const uint64_t *valid, const uint16_t *rows,
+                           uint32_t n, uint8_t tag)
+{
+    struct sum_state *sum = (struct sum_state *)(void *)state;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t row = fixed_row(rows, i);
+        if (fixed_bit(valid, row) == 0) continue;
+        if (tag == FMT_TAG_INTEGER) {
+            sum_add_int(sum, (int64_t)values[row]);
+        } else {
+            double value = 0;
+            memcpy(&value, &values[row], sizeof value);
+            val_xacc_add(&sum->acc, value);
+            sum->floats = 1;
+        }
+        sum->count++;
+    }
+    return true;
 }
 
 static cn_status sum_merge(uint8_t *state, const uint8_t *other_bytes)
@@ -383,6 +444,40 @@ static cn_status min_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *a
 static cn_status max_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *args, uint32_t)
 {
     return best_step(ctx, state, &args[0], 1, VAL_CMP_CYPHER);
+}
+
+/* One tag per batch and no NaN, so the batch's best is the row path's best of these rows: one fold into the state. */
+static bool best_fixed(uint8_t *state, const uint64_t *values, const uint64_t *valid, const uint16_t *rows, uint32_t n,
+                       uint8_t tag, int want)
+{
+    val_ref old = {.tag = FMT_TAG_NULL};
+    const bool held = state[0] != 0;
+    if (held && (!best_get(state, &old) || old.tag != tag || (tag == FMT_TAG_FLOAT && isnan(old.u.f)))) return false;
+    val_ref best = {.tag = FMT_TAG_NULL};
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t row = fixed_row(rows, i);
+        if (fixed_bit(valid, row) == 0) continue;
+        const val_ref value = fixed_value(tag, values[row]);
+        if (tag == FMT_TAG_FLOAT && isnan(value.u.f)) return false;
+        if (best.tag == FMT_TAG_NULL || fixed_rank(&value, &best) * want > 0) best = value;
+    }
+    if (best.tag == FMT_TAG_NULL || (held && fixed_rank(&best, &old) * want <= 0)) return true;
+    base_wcursor cur = {state + 1, state + BEST_BYTES};
+    if (!exec_value_write(&cur, &best)) return false;
+    state[0] = 1;
+    return true;
+}
+
+static bool min_step_fixed(uint8_t *state, const uint64_t *values, const uint64_t *valid, const uint16_t *rows,
+                           uint32_t n, uint8_t tag)
+{
+    return best_fixed(state, values, valid, rows, n, tag, -1);
+}
+
+static bool max_step_fixed(uint8_t *state, const uint64_t *values, const uint64_t *valid, const uint16_t *rows,
+                           uint32_t n, uint8_t tag)
+{
+    return best_fixed(state, values, valid, rows, n, tag, 1);
 }
 
 static cn_status sparql_min_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *args, uint32_t)
@@ -764,28 +859,76 @@ static void pct_close(struct exec_ctx *, uint8_t *state)
 }
 
 static const struct exec_agg_vtab count_vt = {sizeof(uint64_t), count_init, count_step, count_merge, count_finalize,
-                                              zero_int,         nullptr,    nullptr,    nullptr};
-static const struct exec_agg_vtab sum_vt = {
-    sizeof(struct sum_state), sum_init, sum_step, sum_merge, sum_finalize, zero_int, nullptr, nullptr, nullptr};
-static const struct exec_agg_vtab avg_vt = {
-    sizeof(struct sum_state), sum_init, sum_step, sum_merge, avg_finalize, null_empty, nullptr, nullptr, nullptr};
+                                              zero_int,         nullptr,    nullptr,    nullptr,     count_step_fixed};
+static const struct exec_agg_vtab sum_vt = {sizeof(struct sum_state),
+                                            sum_init,
+                                            sum_step,
+                                            sum_merge,
+                                            sum_finalize,
+                                            zero_int,
+                                            nullptr,
+                                            nullptr,
+                                            nullptr,
+                                            sum_step_fixed};
+static const struct exec_agg_vtab avg_vt = {sizeof(struct sum_state),
+                                            sum_init,
+                                            sum_step,
+                                            sum_merge,
+                                            avg_finalize,
+                                            null_empty,
+                                            nullptr,
+                                            nullptr,
+                                            nullptr,
+                                            sum_step_fixed};
 static const struct exec_agg_vtab min_vt = {BEST_BYTES, best_init,  min_step, nullptr, best_finalize,
-                                            null_empty, best_close, nullptr,  nullptr};
+                                            null_empty, best_close, nullptr,  nullptr, min_step_fixed};
 static const struct exec_agg_vtab max_vt = {BEST_BYTES, best_init,  max_step, nullptr, best_finalize,
-                                            null_empty, best_close, nullptr,  nullptr};
+                                            null_empty, best_close, nullptr,  nullptr, max_step_fixed};
 static const struct exec_agg_vtab collect_vt = {
     sizeof(struct fn_out), collect_init, collect_step, nullptr, collect_finalize, empty_list,
-    collect_close,         nullptr,      nullptr};
-static const struct exec_agg_vtab stdev_vt = {
-    sizeof(struct dev_state), dev_init, dev_step, dev_merge, stdev_finalize, zero_float, nullptr, nullptr, nullptr};
-static const struct exec_agg_vtab stdevp_vt = {
-    sizeof(struct dev_state), dev_init, dev_step, dev_merge, stdevp_finalize, zero_float, nullptr, nullptr, nullptr};
-static const struct exec_agg_vtab disc_vt = {
-    sizeof(struct pct_state), pct_init, pct_step, nullptr, disc_finalize, null_empty, pct_close, nullptr, nullptr};
-static const struct exec_agg_vtab cont_vt = {
-    sizeof(struct pct_state), pct_init, pct_step, nullptr, cont_finalize, null_empty, pct_close, nullptr, nullptr};
+    collect_close,         nullptr,      nullptr,      nullptr};
+static const struct exec_agg_vtab stdev_vt = {sizeof(struct dev_state),
+                                              dev_init,
+                                              dev_step,
+                                              dev_merge,
+                                              stdev_finalize,
+                                              zero_float,
+                                              nullptr,
+                                              nullptr,
+                                              nullptr,
+                                              nullptr};
+static const struct exec_agg_vtab stdevp_vt = {sizeof(struct dev_state),
+                                               dev_init,
+                                               dev_step,
+                                               dev_merge,
+                                               stdevp_finalize,
+                                               zero_float,
+                                               nullptr,
+                                               nullptr,
+                                               nullptr,
+                                               nullptr};
+static const struct exec_agg_vtab disc_vt = {sizeof(struct pct_state),
+                                             pct_init,
+                                             pct_step,
+                                             nullptr,
+                                             disc_finalize,
+                                             null_empty,
+                                             pct_close,
+                                             nullptr,
+                                             nullptr,
+                                             nullptr};
+static const struct exec_agg_vtab cont_vt = {sizeof(struct pct_state),
+                                             pct_init,
+                                             pct_step,
+                                             nullptr,
+                                             cont_finalize,
+                                             null_empty,
+                                             pct_close,
+                                             nullptr,
+                                             nullptr,
+                                             nullptr};
 static const struct exec_agg_vtab sample_vt = {BEST_BYTES,    best_init,  sample_step, nullptr, best_or_unbound,
-                                               unbound_empty, best_close, nullptr,     nullptr};
+                                               unbound_empty, best_close, nullptr,     nullptr, nullptr};
 static const struct exec_agg_vtab concat_vt = {sizeof(struct concat_state),
                                                concat_init,
                                                concat_step,
@@ -794,16 +937,17 @@ static const struct exec_agg_vtab concat_vt = {sizeof(struct concat_state),
                                                empty_string,
                                                concat_close,
                                                nullptr,
+                                               nullptr,
                                                nullptr};
 
 static const struct exec_agg_vtab sp_sum_vt = {
-    sizeof(struct sp_sum), sp_init, sp_step, sp_merge, sp_finalize, zero_int, nullptr, nullptr, nullptr};
+    sizeof(struct sp_sum), sp_init, sp_step, sp_merge, sp_finalize, zero_int, nullptr, nullptr, nullptr, nullptr};
 static const struct exec_agg_vtab sp_avg_vt = {
-    sizeof(struct sp_sum), sp_init, sp_step, sp_merge, sp_avg_finalize, zero_int, nullptr, nullptr, nullptr};
+    sizeof(struct sp_sum), sp_init, sp_step, sp_merge, sp_avg_finalize, zero_int, nullptr, nullptr, nullptr, nullptr};
 static const struct exec_agg_vtab sp_min_vt = {BEST_BYTES,    best_init,  sparql_min_step, nullptr, best_or_unbound,
-                                               unbound_empty, best_close, nullptr,         nullptr};
+                                               unbound_empty, best_close, nullptr,         nullptr, nullptr};
 static const struct exec_agg_vtab sp_max_vt = {BEST_BYTES,    best_init,  sparql_max_step, nullptr, best_or_unbound,
-                                               unbound_empty, best_close, nullptr,         nullptr};
+                                               unbound_empty, best_close, nullptr,         nullptr, nullptr};
 
 static cn_status gremlin_count_step(struct exec_ctx *, uint8_t *state, const val_ref *, uint32_t)
 {
@@ -832,12 +976,13 @@ static cn_status fold_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *
 }
 
 static const struct exec_agg_vtab gremlin_count_vt = {
-    sizeof(uint64_t), count_init, gremlin_count_step, count_merge, count_finalize, zero_int, nullptr, nullptr, nullptr};
+    sizeof(uint64_t), count_init, gremlin_count_step, count_merge, count_finalize, zero_int, nullptr, nullptr,
+    nullptr,          nullptr};
 static const struct exec_agg_vtab row_sum_vt = {sizeof(uint64_t), count_init, row_sum_step, count_merge, count_finalize,
-                                                zero_int,         nullptr,    nullptr,      nullptr};
+                                                zero_int,         nullptr,    nullptr,      nullptr,     nullptr};
 static const struct exec_agg_vtab fold_vt = {
     sizeof(struct fn_out), collect_init, fold_step, nullptr, collect_finalize, empty_list,
-    collect_close,         nullptr,      nullptr};
+    collect_close,         nullptr,      nullptr,   nullptr};
 
 /* tail(value, n): every value is kept in order, and finalize copies the last n into result. */
 struct tail_state {
@@ -994,8 +1139,16 @@ static void group_close(struct exec_ctx *, uint8_t *state)
     fn_out_close(&group->map);
 }
 
-static const struct exec_agg_vtab tail_vt = {
-    sizeof(struct tail_state), tail_init, tail_step, nullptr, tail_finalize, empty_list, tail_close, nullptr, nullptr};
+static const struct exec_agg_vtab tail_vt = {sizeof(struct tail_state),
+                                             tail_init,
+                                             tail_step,
+                                             nullptr,
+                                             tail_finalize,
+                                             empty_list,
+                                             tail_close,
+                                             nullptr,
+                                             nullptr,
+                                             nullptr};
 static const struct exec_agg_vtab group_vt = {sizeof(struct group_state),
                                               group_init,
                                               group_step,
@@ -1003,6 +1156,7 @@ static const struct exec_agg_vtab group_vt = {sizeof(struct group_state),
                                               group_finalize,
                                               group_empty,
                                               group_close,
+                                              nullptr,
                                               nullptr,
                                               nullptr};
 

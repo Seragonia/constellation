@@ -412,9 +412,12 @@ static cn_status entry_of(const struct txn_env *env, uint8_t kind, const val_ref
         struct fmt_value_head vhead;
         if (!fmt_value_head_decode(&cur, &vhead)) return CN_ERR_ARGUMENT;
         body->skip = (uint64_t)(cur.p - head) - 1;
-        if (body->skip + vhead.byte_len != body->loc.lob.len) return CN_ERR_ARGUMENT;
-        out->name.count = vhead.count;
-        out->name.body = (struct base_src){vhead.byte_len, lob_body_read, body};
+        // A string's head holds its length as the count; a name keeps a count only for a set.
+        const bool set = tag == FMT_TAG_LIST;
+        const uint64_t body_len = set ? vhead.byte_len : vhead.count;
+        if (body->skip + body_len != body->loc.lob.len) return CN_ERR_ARGUMENT;
+        out->name.count = set ? vhead.count : 0;
+        out->name.body = (struct base_src){body_len, lob_body_read, body};
         return CN_OK;
     }
     if (val->tag != tag) return CN_ERR_TYPE;

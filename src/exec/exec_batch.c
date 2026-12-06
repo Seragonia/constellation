@@ -908,10 +908,27 @@ void exec_rows_valid(struct exec_batch *out, uint32_t col, uint32_t first, uint3
     bits_fill(valid_words(out, col), first, n);
 }
 
+void exec_batch_defs(const struct exec_batch *batch, struct exec_col_def *defs)
+{
+    CN_ASSERT(!is_wide(batch));
+    for (uint32_t col = 0; col < batch->n_cols; col++) {
+        const struct exec_col *column = &dir(batch)[col];
+        defs[col] = (struct exec_col_def){.kind = column->kind, .flags = column->flags, .group = column->group};
+    }
+}
+
 bool exec_batch_same_layout(const struct exec_batch *left, const struct exec_batch *right)
 {
-    return left->n_cols == right->n_cols && left->capacity == right->capacity &&
-           memcmp(dir(left), dir(right), sizeof(struct exec_col) * n_phys(left)) == 0;
+    if (left->n_cols != right->n_cols || is_wide(left)) return false;
+    for (uint32_t col = 0; col < left->n_cols; col++) {
+        const struct exec_col *given = &dir(left)[col], *planned = &dir(right)[col];
+        const bool same = given->kind == planned->kind && given->flags == planned->flags;
+        // A cell column of the plan may arrive as a fixed-width vector for one batch (a Scan's property column).
+        const bool narrowed = planned->kind == EXEC_COL_CELL && planned->flags == 0 && given->kind == EXEC_COL_FIXED8 &&
+                              (given->flags & EXEC_COL_BOUND_BITMAP) == 0;
+        if (given->group != planned->group || (!same && !narrowed)) return false;
+    }
+    return true;
 }
 
 cn_status exec_cell_phys_set(struct exec_ctx *ctx, struct exec_batch *batch, uint32_t col, const val_ref *value)

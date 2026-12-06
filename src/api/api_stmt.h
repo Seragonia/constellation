@@ -21,14 +21,32 @@ enum : uint32_t {
 struct api_lob;
 struct api_writer;
 
+/* One piece of a list: its bytes follow the header in the chunk that holds it. */
+struct api_piece {
+    struct api_piece *next;
+    uint32_t len;
+};
+
+/* A list of pieces in order; len is the sum of their lengths. A name is kept so, as it may be of any length. */
+struct api_pieces {
+    struct api_piece *first, *last;
+    uint64_t len;
+};
+
+/* Adds a piece of n bytes, at most API_TEXT_PIECE, at the end of list, allocated in chunk; *room is its bytes. */
+[[nodiscard]] cn_status api_pieces_add(mem_chunk *chunk, struct api_pieces *list, uint32_t n, uint8_t **room);
+/* Whether list holds exactly the len bytes at bytes. */
+bool api_pieces_equal(const struct api_pieces *list, const uint8_t *bytes, uint64_t len);
+/* Copies at most cap bytes of list from offset, at most its length, to dst; the bytes copied. */
+uint32_t api_pieces_copy(const struct api_pieces *list, uint64_t offset, uint8_t *dst, uint32_t cap);
+
 /* A parameter: its name from the compile, and the encoding of the value bound last, value null while unbound. A host
  * source or sink bound by cn_bind_source or cn_bind_sink is kept in host, copied with the parameter, while value is
  * null. */
 enum : uint8_t { API_HOST_NONE, API_HOST_SOURCE, API_HOST_SINK };
 struct api_param {
-    const uint8_t *name;
+    struct api_pieces name;
     uint8_t *value;
-    uint32_t name_len;
     uint32_t value_len;
     struct api_writer *writer; /* the writer of this parameter, open or last used; null until one is made */
     uint8_t host_kind;
@@ -78,8 +96,7 @@ struct api_stmt {
 };
 
 struct api_column {
-    const uint8_t *name;
-    uint64_t name_len;
+    struct api_pieces name;
 };
 
 /* A container the reader is inside: where it ends in the value, the items left, and for a map or path which part

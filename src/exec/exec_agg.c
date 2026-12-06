@@ -36,6 +36,7 @@ struct agg_priv {
     plan_ref keys;
     plan_ref items;
     uint64_t rows;
+    uint64_t fixed_done; /* bit i: item i was stepped over the whole batch by step_fixed */
     uint32_t n_keys, n_items, n_prev, states_bytes, pos, item;
     uint32_t cache_off; /* the cache's offset in the states slab, when cached */
     uint8_t mode, at, same, is_paged, paged_open, parked, has_image, args_slab, opened, live, fanout, cached;
@@ -668,9 +669,48 @@ static cn_status remember(exec_op *oper, const struct exec_batch *batch, uint32_
     return exec_batch_row_end(ctx, prev) == CN_OK ? CN_OK : CN_ERR_INTERNAL;
 }
 
+enum : uint32_t { FIXED_ITEMS = 64 };
+
+/* A keyless aggregate steps each item whose step_fixed takes the batch's plain fixed-width argument over the whole
+ * batch at once and marks it done; the row loop then skips it. Items with DISTINCT, FILTER or ORDER BY never take it.
+ */
+static cn_status fixed_batch(exec_op *oper, struct exec_batch *batch)
+{
+    struct agg_priv *agg = priv_of(oper);
+    agg->fixed_done = 0;
+    if (!agg->cached || agg->fanout || agg->n_keys != 0) return CN_OK;
+    for (uint32_t i = 0; i < agg->n_items && i < FIXED_ITEMS; i++) {
+        const struct agg_cached *cached = cached_item(agg, i);
+        const struct agg_item *item = &cached->item;
+        if (item->vt->step_fixed == nullptr || item->distinct || item->has_filter || item->n_order != 0 ||
+            item->n_args > 1)
+            continue;
+        const uint64_t *values = nullptr;
+        const uint64_t *valid = nullptr;
+        uint8_t tag = 0;
+        if (item->n_args == 1) {
+            const uint32_t col = cached->arg_col[0];
+            if (col >= exec_batch_direct(batch) || exec_col_kind_of(batch, col) != EXEC_COL_FIXED8) continue;
+            tag = (uint8_t)(exec_col_flags_of(batch, col) >> EXEC_COL_TAG_SHIFT);
+            if (tag != FMT_TAG_INTEGER && tag != FMT_TAG_FLOAT) continue;
+            if (exec_col_flags_of(batch, col) != (uint8_t)(tag << EXEC_COL_TAG_SHIFT)) continue;
+            values = exec_col_fixed(batch, col);
+            valid = exec_col_valid(batch, col);
+        }
+        uint8_t *state = nullptr;
+        CN_TRY(state_load(agg, item, &state));
+        const uint16_t *rows = batch->has_sel ? exec_batch_sel(batch) : nullptr;
+        if (!item->vt->step_fixed(state, values, valid, rows, exec_live_count(batch), tag)) continue;
+        CN_TRY(state_store(agg, item, state));
+        agg->fixed_done |= UINT64_C(1) << i;
+    }
+    return CN_OK;
+}
+
 static cn_status agg_push(exec_op *oper, struct exec_batch *batch)
 {
     struct agg_priv *agg = priv_of(oper);
+    if (agg->pos == 0 && agg->at == AT_KEYS) CN_TRY(fixed_batch(oper, batch));
     for (; agg->pos < exec_live_count(batch); agg->pos++) {
         uint32_t row = exec_live_row(batch, agg->pos);
         if (agg->at == AT_KEYS) {
@@ -686,14 +726,17 @@ static cn_status agg_push(exec_op *oper, struct exec_batch *batch)
             agg->item = 0;
         }
         if (agg->fanout && agg->at == AT_STEP) CN_TRY(step_fanout(oper, batch, row));
-        for (; !agg->fanout && agg->at == AT_STEP && agg->item < agg->n_items; agg->item++)
+        for (; !agg->fanout && agg->at == AT_STEP && agg->item < agg->n_items; agg->item++) {
+            if (agg->item < FIXED_ITEMS && ((agg->fixed_done >> agg->item) & 1)) continue;
             CN_TRY(step_item(oper, batch, row));
+        }
         agg->at = AT_REMEMBER;
         CN_TRY(remember(oper, batch, row));
         agg->rows++;
         agg->at = AT_KEYS;
     }
     agg->pos = 0;
+    agg->fixed_done = 0;
     return CN_OK;
 }
 

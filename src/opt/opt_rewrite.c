@@ -843,8 +843,9 @@ cn_status opt_far_label(struct opt_state *state, plan_ref ref, const struct plan
 
 /* An Expand of a statement that writes nothing, whose input is estimated at one row for every OPT_ADJ_SEEKS
  * relationships of the graph or more, may read from adjacency arrays built by one ordered scan (10-operators.md): a
- * range open costs about as much as that many relationships read in order. */
-enum : uint32_t { OPT_ADJ_SEEKS = 16 };
+ * range open costs about as much as that many relationships read in order. The estimate may be too high, so the
+ * operator scans only once its ranges have cost one part in OPT_ADJ_SHARE of the scan. */
+enum : uint32_t { OPT_ADJ_SEEKS = 16, OPT_ADJ_SHARE = 16 };
 cn_status opt_adjacency(struct opt_state *state, plan_ref ref)
 {
     plan_ref child_ref = 0, params_ref = 0;
@@ -863,6 +864,7 @@ cn_status opt_adjacency(struct opt_state *state, plan_ref ref)
     CN_TRY(opt_subtree_find(state->arena, state->root, opt_writes, &writes));
     if (writes) return CN_OK;
     params.flags |= PLAN_PARAM_ADJACENCY;
+    params.adj_after = (uint64_t)state->rels_all / OPT_ADJ_SHARE;
     CN_TRY(opt_new(state->arena, &params, sizeof params, &params_ref));
     CN_TRY(plan_node_pin(state->arena, ref, &pinned));
     pinned->params = params_ref;

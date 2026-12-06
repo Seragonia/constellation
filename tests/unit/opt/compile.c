@@ -1459,7 +1459,7 @@ static uint32_t adj_expands(struct plan_test *test, plan_ref ref)
     if ((node.op == PLAN_OP_EXPAND || node.op == PLAN_OP_EXPAND_INTO) &&
         opt_read(&test->arena, node.params, &params, sizeof params) == CN_OK &&
         (params.flags & PLAN_PARAM_ADJACENCY) != 0)
-        n = 1;
+        n = params.adj_after == 50000 / 16 ? 1 : 100; /* a sixteenth of the relationships base_counts gives */
     for (uint32_t i = 0; i < node.child_count; i++) {
         plan_ref child = 0;
         if (plan_list_get(&test->arena, node.children, i, &child) == CN_OK) n += adj_expands(test, child);

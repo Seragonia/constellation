@@ -99,6 +99,8 @@ uint64_t sch_fixed_bytes(uint32_t n_workers, uint32_t statements_max);
 void sch_runtime_stop(struct sch *sch);
 /* Worker only: one of the calling worker's two scratch slabs, valid within a turn. */
 mem_slab sch_worker_scratch(struct sch *sch, uint32_t which);
+/* Worker only, inside a turn: the time the turn has spent waiting for I/O so far and the requests it waited for. */
+void sch_turn_waits(struct sch *sch, uint64_t *parked_ns, uint32_t *io_requests);
 /* Turns of task_class that ran longer than 50 ms since start. */
 uint32_t sch_turn_overruns(struct sch *sch, uint8_t task_class);
 

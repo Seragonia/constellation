@@ -176,7 +176,7 @@ struct exec_ctx {
     int32_t clock_offset_s;
     uint16_t clock_zone;
     uint8_t autocommit; /* the statement runs in its own transaction: a procedure may refuse otherwise */
-    uint8_t pad;
+    uint8_t profile;    /* PROFILE: each operator call is timed; without it the statement reads no clock for them */
     uint32_t n_workers;
     void *eval;                     /* the running expression evaluation, nullptr outside one */
     uint64_t names_added;           /* names this statement interned: a name an expression missed is looked up again */
@@ -371,6 +371,13 @@ struct exec_agg_vtab {
     void (*close)(struct exec_ctx *, uint8_t *state);
     cn_status (*park)(struct exec_ctx *, uint8_t *state, struct tmp_stream *image);
     cn_status (*unpark)(struct exec_ctx *, uint8_t *state, struct tmp_reader *image);
+    /* Optional: step for n rows at once when the one argument is a fixed-width vector. values[r] is the argument of
+     * row r, valid's bit r is 0 where it is null; rows lists the n rows to take in order (nullptr: rows 0 to n - 1);
+     * tag is FMT_TAG_INTEGER (int64 bits) or FMT_TAG_FLOAT (double bits). For a function called without an argument
+     * (count(*)), values and valid are nullptr. The state afterwards is exactly the state n calls of step in that
+     * order leave. false, with the state unchanged, when it cannot say that for these rows. */
+    bool (*step_fixed)(uint8_t *state, const uint64_t *values, const uint64_t *valid, const uint16_t *rows, uint32_t n,
+                       uint8_t tag);
 };
 /* Procedures (FUNC_PROCEDURE_TABLE): impl is an exec_proc_fn, called once per input row with its argument values and
  * again with the same values while it returns CN_PENDING or CN_WAIT; CN_OK ends the row. Each output row goes through

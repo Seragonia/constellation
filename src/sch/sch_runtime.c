@@ -660,6 +660,13 @@ mem_slab sch_worker_scratch(struct sch *sch, uint32_t which)
     return sch_this_worker(sch)->scratch[which];
 }
 
+void sch_turn_waits(struct sch *sch, uint64_t *parked_ns, uint32_t *io_requests)
+{
+    const struct sch_worker *worker = sch_this_worker(sch);
+    *parked_ns = worker->turn_parked_ns;
+    *io_requests = worker->turn_io_requests;
+}
+
 uint32_t sch_turn_overruns(struct sch *sch, uint8_t task_class)
 {
     CN_ASSERT(task_class < SCH_CLASSES);

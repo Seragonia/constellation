@@ -678,3 +678,242 @@ CN_TEST(u_exec_agg_column_args)
     exec_test_stop(&fixture);
     CN_CHECK(ok);
 }
+
+/* Keyless count(*), count(x), sum(x), avg(x), min(x) and max(x) over input, whose column 1 is x and column 0 a flag;
+ * filtered keeps the rows whose flag is 1, so the batches carry a selection vector. */
+static plan_ref fixed_plan(plan_ref input, const uint32_t *in_tags, bool filtered)
+{
+    plan_ref flag = exec_test_col(&fixture, 0);
+    plan_ref x_col = exec_test_col(&fixture, 1);
+    const plan_ref items[] = {
+        item(builtin("count", 0), 0, nullptr, false, 0), item(builtin("count", 1), 1, &x_col, false, 0),
+        item(builtin("sum", 1), 1, &x_col, false, 0),    item(builtin("avg", 1), 1, &x_col, false, 0),
+        item(builtin("min", 1), 1, &x_col, false, 0),    item(builtin("max", 1), 1, &x_col, false, 0)};
+    if (filtered) {
+        plan_ref keep =
+            exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_GT, 0, 0, 2, flag, exec_test_int(&fixture, 0));
+        struct plan_filter filter = {.predicate = keep};
+        input = exec_test_node(&fixture, PLAN_OP_FILTER, input, &filter, sizeof filter, 2, in_tags);
+    }
+    struct plan_aggregate params = {.functions = exec_test_list(&fixture, 6, items)};
+    uint32_t tags[6];
+    for (uint32_t i = 0; i < 6; i++) tags[i] = UINT32_MAX;
+    plan_ref node = exec_test_node(&fixture, PLAN_OP_AGGREGATE, input, &params, sizeof params, 6, tags);
+    return exec_test_result(&fixture, node, 6, tags);
+}
+
+enum : uint32_t { FIX_ROWS = 2000, FIX_SETS = 8 };
+enum : uint32_t { FIX_NULL, FIX_ONE, FIX_MANY, FIX_WRAP, FIX_EXTREMES, FIX_ZERO_UP, FIX_ZERO_DOWN, FIX_NAN };
+static const uint32_t fixed_rows[FIX_SETS] = {5, 1, FIX_ROWS, 3, 4, 4, 4, 3};
+
+/* The argument x of row i in data set: integers (wrapping sums, extremes, nulls) or floats (signed zeros, a NaN). */
+static plan_ref fixed_cell(uint32_t set, uint32_t i)
+{
+    static const int64_t wrap[] = {INT64_MAX, 10, -20};
+    static const int64_t extremes[] = {INT64_MIN, INT64_MAX, 0, -1};
+    static const double zero_up[] = {0.0, -0.0, 2.5, -0.0};
+    static const double zero_down[] = {-0.0, 0.0, -2.5, 0.0};
+    static const double with_nan[] = {1.0, NAN, -3.0};
+    switch (set) {
+    case FIX_NULL: return cell_null();
+    case FIX_ONE: return exec_test_int(&fixture, 42);
+    case FIX_MANY: return i % 5 == 0 ? cell_null() : exec_test_int(&fixture, (int64_t)i * 37 - 1000);
+    case FIX_WRAP: return exec_test_int(&fixture, wrap[i]);
+    case FIX_EXTREMES: return exec_test_int(&fixture, extremes[i]);
+    case FIX_ZERO_UP: return cell_float(zero_up[i]);
+    case FIX_ZERO_DOWN: return cell_float(zero_down[i]);
+    default: return cell_float(with_nan[i]);
+    }
+}
+
+static void fixed_equal_body(void *, uint32_t, int *failed)
+{
+    static plan_ref cells[2 * FIX_ROWS];
+    static char fixed[COL_TEXT], cell[COL_TEXT];
+    uint32_t batches = 0;
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    for (uint32_t set = 0; set < FIX_SETS; set++) {
+        const bool is_float = set == FIX_ZERO_UP || set == FIX_ZERO_DOWN || set == FIX_NAN;
+        const uint32_t n = fixed_rows[set];
+        for (uint32_t i = 0; i < n; i++) {
+            cells[2 * i] = exec_test_int(&fixture, i % 3 == 0);
+            cells[2 * i + 1] = fixed_cell(set, i);
+        }
+        const uint32_t fixed_tags[] = {1u << FMT_TAG_INTEGER, 1u << (is_float ? FMT_TAG_FLOAT : FMT_TAG_INTEGER)};
+        const uint32_t cell_tags[] = {1u << FMT_TAG_INTEGER, PLAN_TYPE_ANY_TAGS};
+        plan_ref fixed_in = exec_test_values(&fixture, n, 2, cells, fixed_tags);
+        plan_ref cell_in = exec_test_values(&fixture, n, 2, cells, cell_tags);
+        for (uint32_t filtered = 0; filtered < 2; filtered++) {
+            if (filtered != 0 && set != FIX_MANY) continue;
+            cn_status a = exec_test_rows(&fixture, fixed_plan(fixed_in, fixed_tags, filtered != 0), 40, fixed, COL_TEXT,
+                                         &batches);
+            cn_status b =
+                exec_test_rows(&fixture, fixed_plan(cell_in, cell_tags, filtered != 0), 40, cell, COL_TEXT, &batches);
+            CN_CHECK(a == CN_OK && b == CN_OK && strcmp(fixed, cell) == 0);
+        }
+    }
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_exec_agg_fixed_equal)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, fixed_equal_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
+/* wait_once steps: CN_WAIT at its first call with the row unchanged, then the row is added to the sum. */
+static uint32_t wait_calls;
+
+static void wait_init(uint8_t *state)
+{
+    memset(state, 0, 8);
+}
+
+static cn_status wait_step(struct exec_ctx *, uint8_t *state, const val_ref *args, uint32_t)
+{
+    if (wait_calls++ == 0) return CN_WAIT;
+    (*(int64_t *)(void *)state) += args[0].u.i;
+    return CN_OK;
+}
+
+static cn_status wait_finalize(struct exec_ctx *, const uint8_t *state, val_ref *out)
+{
+    *out = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = *(const int64_t *)(const void *)state};
+    return CN_OK;
+}
+
+static const struct exec_agg_vtab wait_vt = {
+    .state_bytes = 8, .init = wait_init, .step = wait_step, .finalize = wait_finalize, .empty = cnt_empty};
+
+/* count(*), which steps the batch as a whole, and wait_once(x) in one keyless aggregate: the push returns CN_WAIT in
+ * the middle of the batch, and the resume must not step count(*) again. */
+static void fixed_resume_body(void *, uint32_t, int *failed)
+{
+    static char got[COL_TEXT];
+    uint32_t batches = 0;
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    const uint32_t wait = agg_register("waity", &wait_vt, 1);
+    CN_CHECK(wait != UINT32_MAX);
+    wait_calls = 0;
+    const plan_ref cells[] = {exec_test_int(&fixture, 4), exec_test_int(&fixture, 7), exec_test_int(&fixture, 9)};
+    const uint32_t in_tags[] = {1u << FMT_TAG_INTEGER};
+    plan_ref input = exec_test_values(&fixture, 3, 1, cells, in_tags);
+    plan_ref x_col = exec_test_col(&fixture, 0);
+    const plan_ref items[] = {item(builtin("count", 0), 0, nullptr, false, 0), item(wait, 1, &x_col, false, 0)};
+    struct plan_aggregate params = {.functions = exec_test_list(&fixture, 2, items)};
+    const uint32_t tags[] = {UINT32_MAX, UINT32_MAX};
+    plan_ref node = exec_test_node(&fixture, PLAN_OP_AGGREGATE, input, &params, sizeof params, 2, tags);
+    plan_ref root = exec_test_result(&fixture, node, 2, tags);
+    CN_CHECK(exec_test_rows(&fixture, root, 40, got, sizeof got, &batches) == CN_OK);
+    CN_CHECK(strcmp(got, "3,20;") == 0);
+    CN_CHECK(wait_calls == 4);
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_exec_agg_fixed_resume)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, fixed_resume_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
+/* The step_fixed of each function against its step over the same rows, from one init: the bytes of both states are
+ * compared. took is what step_fixed must answer; when it declines, its state must still be the initial one. */
+enum : uint32_t { STATE_CAP = 4096 };
+static uint8_t state_row[STATE_CAP], state_fixed[STATE_CAP], state_init[STATE_CAP];
+
+static uint64_t bits_of(double value)
+{
+    uint64_t bits = 0;
+    memcpy(&bits, &value, sizeof bits);
+    return bits;
+}
+
+static const struct exec_agg_vtab *vtab_of(const char *name, uint32_t argc)
+{
+    const struct func_entry *found = nullptr;
+    if (exec_func_find(fixture.ctx.funcs, 1, (cn_slice){(const uint8_t *)name, strlen(name)}, argc, &found) != CN_OK)
+        return nullptr;
+    return found->impl;
+}
+
+static bool fixed_match(const struct exec_agg_vtab *vt, uint32_t argc, const uint64_t *values, const uint64_t *valid,
+                        const uint16_t *rows, uint32_t n, uint8_t tag, bool expect)
+{
+    memset(state_row, 0, vt->state_bytes);
+    vt->init(state_row);
+    memcpy(state_fixed, state_row, vt->state_bytes);
+    memcpy(state_init, state_row, vt->state_bytes);
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t row = rows != nullptr ? rows[i] : i;
+        val_ref arg = {.tag = FMT_TAG_NULL};
+        if (values != nullptr && ((valid[row / 64] >> (row % 64)) & 1) != 0) {
+            arg.tag = tag;
+            if (tag == FMT_TAG_FLOAT)
+                memcpy(&arg.u.f, &values[row], sizeof arg.u.f);
+            else
+                arg.u.i = (int64_t)values[row];
+        }
+        if (vt->step(&fixture.ctx, state_row, &arg, argc) != CN_OK) return false;
+    }
+    const bool took = vt->step_fixed(state_fixed, values, valid, rows, n, tag);
+    if (took != expect) return false;
+    return memcmp(state_fixed, took ? state_row : state_init, vt->state_bytes) == 0;
+}
+
+static void fixed_step_body(void *, uint32_t, int *failed)
+{
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    const struct exec_agg_vtab *vts[] = {vtab_of("count", 0), vtab_of("count", 1), vtab_of("sum", 1),
+                                         vtab_of("avg", 1),   vtab_of("min", 1),   vtab_of("max", 1)};
+    const uint32_t argcs[] = {0, 1, 1, 1, 1, 1};
+    const uint64_t ints[] = {5, 0, (uint64_t)-3, (uint64_t)INT64_MAX, 7};
+    const uint64_t ints_valid[] = {0x1D};
+    const uint64_t extremes[] = {(uint64_t)INT64_MIN, (uint64_t)INT64_MAX, 0, (uint64_t)-1};
+    const uint64_t extremes_valid[] = {0xF};
+    const uint64_t zeros[] = {bits_of(0.0), bits_of(-0.0), bits_of(2.5), bits_of(-0.0), bits_of(0.0)};
+    const uint64_t zeros_valid[] = {0x1F};
+    const uint64_t with_nan[] = {bits_of(1.0), bits_of(NAN), bits_of(2.0)};
+    const uint64_t nan_valid[] = {0x7};
+    const uint64_t nulls_valid[] = {0};
+    const uint16_t picked[] = {0, 2, 4};
+    for (uint32_t v = 0; v < 6; v++) {
+        CN_CHECK(vts[v] != nullptr);
+        const bool star = argcs[v] == 0;
+        const bool best = v >= 4;
+        const uint64_t *none = nullptr;
+        CN_CHECK(fixed_match(vts[v], argcs[v], star ? none : ints, star ? none : ints_valid, nullptr, 5,
+                             FMT_TAG_INTEGER, true));
+        CN_CHECK(fixed_match(vts[v], argcs[v], star ? none : ints, star ? none : ints_valid, picked, 3, FMT_TAG_INTEGER,
+                             true));
+        CN_CHECK(fixed_match(vts[v], argcs[v], star ? none : ints, star ? none : nulls_valid, nullptr, 5,
+                             FMT_TAG_INTEGER, true));
+        CN_CHECK(fixed_match(vts[v], argcs[v], star ? none : extremes, star ? none : extremes_valid, nullptr, 4,
+                             FMT_TAG_INTEGER, true));
+        CN_CHECK(fixed_match(vts[v], argcs[v], star ? none : zeros, star ? none : zeros_valid, nullptr, 5,
+                             FMT_TAG_FLOAT, true));
+        CN_CHECK(fixed_match(vts[v], argcs[v], star ? none : with_nan, star ? none : nan_valid, nullptr, 3,
+                             FMT_TAG_FLOAT, !best));
+    }
+    for (uint32_t v = 4; v < 6; v++) {
+        const val_ref text = {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)"a", 1}};
+        memset(state_row, 0, vts[v]->state_bytes);
+        vts[v]->init(state_row);
+        CN_CHECK(vts[v]->step(&fixture.ctx, state_row, &text, 1) == CN_OK);
+        memcpy(state_init, state_row, vts[v]->state_bytes);
+        CN_CHECK(!vts[v]->step_fixed(state_row, ints, ints_valid, nullptr, 5, FMT_TAG_INTEGER));
+        CN_CHECK(memcmp(state_row, state_init, vts[v]->state_bytes) == 0);
+    }
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_exec_agg_fixed_step)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, fixed_step_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}

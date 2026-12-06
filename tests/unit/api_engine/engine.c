@@ -1213,8 +1213,8 @@ static uint32_t find_row(const char *rows, const char *op)
     return UINT32_MAX;
 }
 
-/* Rows without counts are null in all eight added cells; a row with counts has them, and the rows_in of a row with one
- * child that carries counts is that child's rows_out. */
+/* Rows without counts are null in all eight added cells; a row with counts has them, the two temp byte cells apart,
+ * and the rows_in of a row with one child that carries counts is that child's rows_out. */
 static bool counts_consistent(const char *rows)
 {
     uint32_t n = rows_of(rows);
@@ -1227,7 +1227,7 @@ static bool counts_consistent(const char *rows)
             continue;
         }
         for (uint32_t c = 8; c < 16; c++) {
-            if (c == 12 || c == 13 || c == 14) {
+            if (c == 13 || c == 14) {
                 if (!cell_is(rows, r, c, "-")) return false;
             } else if (!cell_int(rows, r, c, &value)) {
                 return false;

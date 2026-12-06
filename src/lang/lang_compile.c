@@ -25,6 +25,7 @@ cn_status lang_compile_open(struct lang_compile *comp, struct exec_ctx *ctx, cn_
         return status;
     }
     comp->binder.funcs = ctx->funcs;
+    comp->binder.lobs = ctx->lobs;
     lang_scan_open(&comp->scanner, &ctx->run, ctx->arena, &comp->text, &frontend->scan);
     lang_parser_open(&comp->parser, &comp->scanner, ctx->arena);
     status = plan_sem_set(ctx->arena, &frontend->sem);

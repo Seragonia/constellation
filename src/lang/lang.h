@@ -25,8 +25,6 @@ struct exec_ctx;
  * is ANY and none is known to be present. A procedure called without parentheses takes the parameters named after its
  * arguments. */
 struct lang_param {
-    const uint8_t *name;
-    uint32_t name_len;
     uint32_t types;
 };
 struct lang_param_types {
@@ -438,12 +436,21 @@ struct binder {
     plan_ref top;                   /* the newest entry */
     uint64_t clause;                /* the declared-at clause of new entries */
     const struct exec_funcs *funcs; /* set by lang_compile_open, or by the caller of bind_open */
+    struct exec_lobs *lobs;         /* counts the temp large values of long names; set by lang_compile_open */
 };
 
 cn_status bind_open(struct binder *binder, struct plan_arena *arena, struct run_ctx *ctx, const uint8_t key[16]);
 void bind_close(struct binder *binder);
-/* A name record of len bytes in the arena; CN_ERR_UNSUPPORTED above 1,000 bytes until temp large values land. */
+/* A name record of len bytes: in the arena up to 1,000 bytes, else a temp large value counted in binder->lobs. */
 cn_status bind_name_new(struct binder *binder, const uint8_t *bytes, uint64_t len, plan_ref *out);
+/* The same for the bytes a source reads, of any length. */
+cn_status bind_name_src(struct binder *binder, const struct base_src *src, plan_ref *out);
+/* Name records compared by their bytes, whatever their length. */
+cn_status bind_name_equal(struct binder *binder, plan_ref lhs, plan_ref rhs, bool *equal);
+cn_status bind_name_compare(struct binder *binder, plan_ref lhs, plan_ref rhs, int *order);
+/* min(cap, len - off) bytes of a name record from off; CN_ERR_ARGUMENT past its end. */
+cn_status bind_name_read(struct binder *binder, plan_ref record, uint64_t off, uint8_t *dst, uint32_t cap,
+                         uint32_t *n);
 
 cn_status bind_scope_push(struct binder *), bind_scope_pop(struct binder *);
 /* The innermost entry of name; bound false when none. CN_ERR_SEMANTIC with LANG_DETAIL_VARIABLE_TYPE_CONFLICT when

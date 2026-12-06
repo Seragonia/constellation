@@ -10,6 +10,7 @@ static const uint8_t tmpl_key[16] = {'c', 'n', '-', 't', 'e', 'm', 'p', 'l', 'a'
 
 struct api_tmpl {
     struct api_tmpl *next;
+    struct api_tmpl *added; /* the next template added */
     uint8_t saved[TMP_SAVED_BYTES];
     uint64_t hash;
     uint64_t name_len;
@@ -297,6 +298,9 @@ static cn_status tmpl_insert(struct api_engine *engine, const uint8_t saved[TMP_
     rec->next = slots[slot];
     slots[slot] = rec;
     table->pages[page] = slots;
+    if (table->last != nullptr) table->last->added = rec;
+    else table->first = rec;
+    table->last = rec;
     table->count++;
     os_mutex_unlock(&table->lock);
     return CN_OK;
@@ -639,6 +643,146 @@ static cn_status tmpl_prepare_on(struct api_runtime *runtime, struct api_conn *c
         return base_error_set(error, status, 0, "the handle table is full");
     }
     return CN_OK;
+}
+
+/* cn_template_list: the templates as one list parameter of [name, language, text] items, bound through a value writer
+ * and returned by an internal statement of the connection, in the order they were added. */
+static const char tmpl_list_text[] = "UNWIND $t AS r RETURN r[0] AS name, r[1] AS language, r[2] AS text";
+
+static const char *tmpl_lang_name(uint32_t lang)
+{
+    static const char *const names[] = {"", "opencypher", "gql", "sqlpgq", "gremlin", "sparql", "graphql"};
+    return lang < sizeof names / sizeof names[0] ? names[lang] : "";
+}
+
+static cn_status tmpl_list_string(cn_value_writer w, const uint8_t *bytes, uint64_t len)
+{
+    return cn_value_writer_scalar(w, &(cn_value){.type = CN_TYPE_STRING, .u.bytes = {.ptr = bytes, .len = len}});
+}
+
+/* len bytes of the record's stream from offset, as one string item. */
+static cn_status tmpl_list_part(struct tmpl_text *text, uint64_t offset, uint64_t len, cn_value_writer w)
+{
+    cn_status status = cn_value_writer_scalar(
+        w, &(cn_value){.type = CN_TYPE_STRING, .flags = CN_VALUE_LARGE, .u.bytes.len = len});
+    uint8_t piece[3072];
+    for (uint64_t at = 0; status == CN_OK && at < len;) {
+        uint32_t n = len - at < sizeof piece ? (uint32_t)(len - at) : (uint32_t)sizeof piece;
+        struct tmpl_job job = {.op = TMPL_READ,
+                               .engine = text->engine,
+                               .error = text->error,
+                               .stream = &text->stream,
+                               .offset = offset + at,
+                               .dst = piece,
+                               .n = n};
+        status = tmpl_run(&job);
+        if (status == CN_OK) status = cn_value_writer_bytes(w, piece, n);
+        at += n;
+    }
+    return status;
+}
+
+static cn_status tmpl_list_item(struct api_engine *engine, struct api_tmpl *rec, cn_value_writer w,
+                                struct base_error *error)
+{
+    struct tmpl_text text = {.engine = engine, .error = error, .name_len = rec->name_len};
+    struct tmpl_job load = {
+        .op = TMPL_LOAD, .engine = engine, .error = error, .stream = &text.stream, .saved = rec->saved};
+    CN_TRY(tmpl_run(&load));
+    const char *lang = tmpl_lang_name(rec->lang);
+    cn_status status = cn_value_writer_begin(w, CN_VE_LIST_BEGIN);
+    if (status == CN_OK) status = tmpl_list_part(&text, 0, rec->name_len, w);
+    if (status == CN_OK) status = tmpl_list_string(w, (const uint8_t *)lang, strlen(lang));
+    if (status == CN_OK) status = tmpl_list_part(&text, rec->name_len, rec->text_len, w);
+    if (status == CN_OK) status = cn_value_writer_end(w);
+    tmpl_fill_release(&text, error);
+    return status;
+}
+
+/* Records are linked at the end of the added list and freed only at close, so the list read from its head stays
+ * valid; a template added during the walk may be listed or not. */
+static cn_status tmpl_list_bind(struct api_engine *engine, cn_stmt stmt, struct base_error *error)
+{
+    struct api_templates *table = &engine->templates;
+    cn_value_writer w = {0};
+    cn_status status = cn_bind_value_begin(stmt, "t", 1, &w);
+    if (status == CN_OK) status = cn_value_writer_begin(w, CN_VE_LIST_BEGIN);
+    os_mutex_lock(&table->lock);
+    struct api_tmpl *rec = table->first;
+    os_mutex_unlock(&table->lock);
+    while (status == CN_OK && rec != nullptr) {
+        status = tmpl_list_item(engine, rec, w, error);
+        os_mutex_lock(&table->lock);
+        rec = rec->added;
+        os_mutex_unlock(&table->lock);
+    }
+    if (status == CN_OK) status = cn_value_writer_end(w);
+    if (status != CN_OK) (void)cn_value_writer_close(w);
+    if (status != CN_OK && error->code != status)
+        base_error_set(error, status, 0, "the template list could not be built");
+    return status;
+}
+
+/* The internal statement, compiled on the connection whatever its restriction: listing runs no free text. */
+static cn_status tmpl_list_prepare(cn_conn handle, cn_stmt *stmt, struct api_engine **engine, struct base_error *error)
+{
+    struct api_runtime *runtime = nullptr;
+    cn_status status = api_enter(&runtime);
+    if (status != CN_OK)
+        return base_error_set(error, status, 0, "no open database runs in this process, or a wrong thread called");
+    void *object = nullptr;
+    status = api_acquire(runtime, handle.v, CN_KIND_CONN, &object);
+    if (status != CN_OK) {
+        api_leave();
+        return base_error_set(error, status, 0, "the handle is closed");
+    }
+    struct api_conn *conn = object;
+    status = api_call_begin(conn);
+    if (status != CN_OK) {
+        base_error_set(error, status, 0, "another call runs on this connection");
+    } else if (conn->dead) {
+        status = base_error_set(error, CN_ERR_MISUSE, 0, "the connection's commit outcome is unknown: disconnect");
+    } else {
+        *engine = ((struct api_db *)api_slot_at(runtime, conn->db_slot)->object)->engine;
+        struct api_text source = {.bytes = tmpl_list_text};
+        struct api_stmt *object_stmt = nullptr;
+        status = api_stmt_compile(runtime, conn, api_slot_of(handle.v), CN_LANG_OPENCYPHER, 0,
+                                  sizeof tmpl_list_text - 1, api_text_copy, &source, &object_stmt, error);
+        if (status == CN_OK) {
+            status = api_handle_new(runtime, CN_KIND_STMT, object_stmt, api_slot_of(handle.v), &stmt->v);
+            if (status != CN_OK) {
+                api_stmt_destroy(runtime, object_stmt);
+                base_error_set(error, status, 0, "the handle table is full");
+            }
+        }
+    }
+    if (status != CN_ERR_BUSY_CONNECTION) api_call_end(conn);
+    api_release(runtime, api_slot_of(handle.v));
+    api_leave();
+    return status;
+}
+
+cn_status cn_template_list(cn_conn handle, cn_result *out, cn_error *err)
+{
+    struct base_error error;
+    base_error_set(&error, CN_OK, 0, nullptr);
+    if (out == nullptr) {
+        base_error_set(&error, CN_ERR_ARGUMENT, 0, "out is null");
+        return api_error_out(err, &error);
+    }
+    out->v = 0;
+    cn_stmt stmt = {0};
+    struct api_engine *engine = nullptr;
+    cn_status status = tmpl_list_prepare(handle, &stmt, &engine, &error);
+    if (status != CN_OK) return api_error_out(err, &error);
+    status = tmpl_list_bind(engine, stmt, &error);
+    if (status == CN_OK) {
+        status = cn_execute(stmt, out, err);
+        (void)cn_stmt_close(stmt);
+        return status;
+    }
+    (void)cn_stmt_close(stmt);
+    return api_error_out(err, &error);
 }
 
 cn_status cn_template_prepare(cn_conn handle, const char *name, uint64_t name_len, cn_stmt *out, cn_error *err)

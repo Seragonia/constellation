@@ -87,6 +87,8 @@ static bool leaves_of(struct bt_test *test, const bt_tree *tree, struct leaves *
 
 static struct leaves leaves_scratch;
 
+enum : uint32_t { AHEAD_TEST_PAGES = 16 };
+
 static uint32_t entry_len(uint64_t id)
 {
     return (uint32_t)(id * 37 % 700);
@@ -433,6 +435,76 @@ static void build_reclaim_body(void *arg, uint32_t, int *failed)
     }
     bt_cursor_close(&cur);
     CN_CHECK(bt_test_publish_owner(test, owner) == CN_OK);
+}
+
+/* A forward walk reads ahead from the second leaf it leaves: at each leaf it enters after that, the next leaf of the
+ * same parent is in the pool or being read before the cursor reaches it. One leaf left, or a seek, reads nothing
+ * ahead. */
+static void ahead_body(void *arg, uint32_t, int *failed)
+{
+    enum : uint32_t { LEAVES_MAX = 1024 };
+    struct bt_test *test = arg;
+    static struct bt_builder bld;
+    static bt_cursor cur;
+    static uint8_t kbuf[KEY_BYTES], vbuf[1024];
+    static uint64_t leaf[LEAVES_MAX];
+    static bool last[LEAVES_MAX];
+    const uint32_t n = 8000;
+    buf_pool *pool = bt_test_pool(test);
+    const uint8_t slot = test->s.file.slot;
+    uint64_t owner = bt_test_owner(test);
+    CN_CHECK(bt_build_begin(&bld, &test->ctx, &test->meta, test->s.sm, owner, 0, FMT_PAGE_LEAF_SLOTTED, 0, 0, TREE_ID,
+                            false) == CN_OK);
+    for (uint64_t id = 0; id < n; id++)
+        CN_CHECK(bt_build_add(&bld, bt_test_key(kbuf, id, 0, 0), bt_test_val(vbuf, id, 0, 300), false) == CN_OK);
+    bt_tree tree;
+    CN_CHECK(bt_build_end(&bld, &tree) == CN_OK && tree.ref.height >= 3);
+    CN_CHECK(bt_test_publish_owner(test, owner) == CN_OK);
+    bt_test_publish(test);
+    CN_CHECK(buf_flush_gen(pool, slot, buf_epoch(pool, slot) - 1) == CN_OK);
+    uint32_t n_leaves = 0;
+    cn_status status = bt_seek(&cur, pool, test->s.sm, &tree, (cn_slice){kbuf, 0}, BT_GE);
+    for (; status == CN_OK; status = bt_next(&cur)) {
+        const uint64_t here = bt_cursor_leaf(&cur);
+        if (n_leaves != 0 && leaf[n_leaves - 1] == here) continue;
+        fmt_pref pref;
+        cn_slice upper;
+        CN_CHECK(n_leaves < LEAVES_MAX && bt_cursor_leaf_span(&cur, &pref, &upper, &last[n_leaves]) == CN_OK);
+        leaf[n_leaves++] = here;
+    }
+    bt_cursor_close(&cur);
+    CN_CHECK(status == CN_EOF && n_leaves > 3 * AHEAD_TEST_PAGES && !last[1] && !last[2]);
+    for (uint32_t i = 0; i < n_leaves; i++) CN_CHECK(buf_test_evicts(pool, slot, leaf[i]));
+    uint32_t at = 0, ahead_seen = 0;
+    uint64_t rows = 0;
+    status = bt_seek(&cur, pool, test->s.sm, &tree, (cn_slice){kbuf, 0}, BT_GE);
+    for (; status == CN_OK; status = bt_next(&cur), rows++) {
+        if (bt_cursor_leaf(&cur) == leaf[at]) continue;
+        at++;
+        CN_CHECK(at < n_leaves && bt_cursor_leaf(&cur) == leaf[at]);
+        if (at + 1 == n_leaves) continue;
+        const bool present = buf_test_lookup(pool, slot, leaf[at + 1]) != nullptr;
+        if (at == 1) CN_CHECK(!present);
+        if (at >= 2 && !last[at]) CN_CHECK(present);
+        ahead_seen += at >= 2 && present;
+    }
+    bt_cursor_close(&cur);
+    CN_CHECK(status == CN_EOF && rows == n + 0u && ahead_seen > n_leaves / 2);
+    // A seek into the middle reads its own leaf alone.
+    for (uint32_t i = 0; i < n_leaves; i++) CN_CHECK(buf_test_evicts(pool, slot, leaf[i]));
+    CN_CHECK(bt_seek(&cur, pool, test->s.sm, &tree, bt_test_key(kbuf, n / 2, 0, 0), BT_GE) == CN_OK);
+    uint32_t resident = 0;
+    for (uint32_t i = 0; i < n_leaves; i++) resident += buf_test_lookup(pool, slot, leaf[i]) != nullptr;
+    CN_CHECK(resident == 1);
+    bt_cursor_close(&cur);
+}
+
+CN_TEST(u_bt_walk_reads_ahead)
+{
+    struct bt_test *test = &build_test;
+    CN_CHECK(bt_test_start(test, 1, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test->s.base, 1, ahead_body, test));
+    bt_test_stop(test);
 }
 
 CN_TEST(u_bt_build_reclaim_one)

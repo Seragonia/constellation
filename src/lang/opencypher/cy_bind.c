@@ -178,33 +178,56 @@ cn_status cy_name_bytes(struct cy_bind *bind, const uint8_t *bytes, uint64_t len
     return cy_write(bind, *out, &name, sizeof name);
 }
 
+/* The text of a leaf read in pieces: a token's content, or the source text of another node. */
+struct cy_src {
+    struct lang_scanner *scanner;
+    struct lang_token token;
+    bool raw;
+};
+
+static cn_status cy_src_read(const struct base_src *src, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    const struct cy_src *text = src->ctx;
+    if (!text->raw) return lang_token_text_at(text->scanner, &text->token, off, dst, cap, n);
+    const uint32_t want = src->len - off < cap ? (uint32_t)(src->len - off) : cap;
+    return lang_scan_read(text->scanner, text->token.offset + off, dst, want, n);
+}
+
+cn_status cy_name_src(struct cy_bind *bind, uint64_t offset, uint64_t len, uint8_t kind, plan_ref *out)
+{
+    struct cy_src text = {.scanner = bind->parser->scanner, .token = {.offset = offset, .len = len}, .raw = true};
+    const struct base_src src = {.len = len, .read_at = cy_src_read, .ctx = &text};
+    CN_TRY(bind_name_src(bind->binder, &src, out));
+    struct plan_name name;
+    CN_TRY(cy_read(bind, *out, &name, sizeof name));
+    name.kind = kind;
+    return cy_write(bind, *out, &name, sizeof name);
+}
+
 cn_status cy_name(struct cy_bind *bind, const struct lang_ast *node, uint8_t kind, plan_ref *out)
 {
     uint8_t text[NAME_BYTES_MAX];
     uint64_t len = 0;
     CN_TRY(cy_text(bind, node, text, sizeof text, &len));
-    if (len > sizeof text)
-        return cy_fail(bind, CN_ERR_UNSUPPORTED, CY_DETAIL_NOT_SUPPORTED, node->offset,
-                       "names longer than 1,000 bytes are not supported yet");
-    return cy_name_bytes(bind, text, len, kind, out);
+    if (len <= sizeof text) return cy_name_bytes(bind, text, len, kind, out);
+    // A longer name is read again in pieces into a temp large value.
+    struct lang_token token = leaf_token(node);
+    const bool decoded = token.kind == LANG_TOK_NAME || token.kind == LANG_TOK_QUOTED_NAME ||
+                         token.kind == LANG_TOK_STRING || token.kind == LANG_TOK_PARAMETER;
+    if (!decoded) return cy_name_src(bind, node->offset, len, kind, out);
+    struct cy_src source = {.scanner = bind->parser->scanner, .token = token};
+    const struct base_src src = {.len = len, .read_at = cy_src_read, .ctx = &source};
+    CN_TRY(bind_name_src(bind->binder, &src, out));
+    struct plan_name name;
+    CN_TRY(cy_read(bind, *out, &name, sizeof name));
+    name.kind = kind;
+    return cy_write(bind, *out, &name, sizeof name);
 }
 
 bool cy_name_equal(struct cy_bind *bind, plan_ref lhs, plan_ref rhs)
 {
-    struct plan_name left, right;
-    if (cy_read(bind, lhs, &left, sizeof left) != CN_OK || cy_read(bind, rhs, &right, sizeof right) != CN_OK)
-        return false;
-    if (left.len != right.len) return false;
-    if (left.len == 0) return true;
-    void *lhs_bytes = nullptr, *rhs_bytes = nullptr;
-    if (plan_arena_pin(bind->arena, left.bytes, &lhs_bytes) != CN_OK) return false;
     bool equal = false;
-    if (plan_arena_pin(bind->arena, right.bytes, &rhs_bytes) == CN_OK) {
-        equal = memcmp(lhs_bytes, rhs_bytes, left.len) == 0;
-        plan_arena_unpin(bind->arena, right.bytes);
-    }
-    plan_arena_unpin(bind->arena, left.bytes);
-    return equal;
+    return bind_name_equal(bind->binder, lhs, rhs, &equal) == CN_OK && equal;
 }
 
 /* Whether a node's source text is word, ignoring ASCII case. */
@@ -285,7 +308,8 @@ static cn_status lang_name_of(struct cy_bind *bind, plan_ref record, struct lang
 {
     struct plan_name name;
     CN_TRY(cy_read(bind, record, &name, sizeof name));
-    *out = (struct lang_name){.len = name.len, .u.inline_bytes = name.bytes};
+    *out = (struct lang_name){.len = name.len, .is_lob = name.is_lob, .u.inline_bytes = name.bytes};
+    if (name.is_lob) CN_TRY(cy_read(bind, name.bytes, &out->u.lob, sizeof out->u.lob));
     return CN_OK;
 }
 

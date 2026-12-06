@@ -8,8 +8,8 @@
 enum : uint32_t {
     SD_NODES = 8192,
     SD_RELS = 8192,
-    SD_PROPS = 128,
-    SD_SETS = 64,
+    SD_PROPS = 8192,
+    SD_SETS = 4096,
     SD_SET_IDS = 8,
     SD_KEYS = 16,
     SD_TERMS = 128,

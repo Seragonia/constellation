@@ -163,35 +163,41 @@ static uint64_t phase_us(struct api_run *run)
     return us;
 }
 
-/* Copies len bytes of an arena object into the run's chunk. */
-static cn_status run_copy(struct api_run *run, plan_ref bytes, uint64_t len, const uint8_t **out)
-{
-    void *copy = nullptr, *pinned = nullptr;
-    if (len > MEM_CHUNK_ALLOC_MAX)
-        return base_error_set(&run->error, CN_ERR_UNSUPPORTED, 0, "a parameter or column name above 65,472 bytes");
-    CN_TRY(mem_chunk_alloc(&run->chunk, (uint32_t)len, 1, &copy));
-    if (len != 0) {
-        CN_TRY(plan_arena_pin(&run->arena, bytes, &pinned));
-        memcpy(copy, pinned, len);
-        plan_arena_unpin(&run->arena, bytes);
-    }
-    *out = copy;
-    return CN_OK;
-}
-
-static cn_status run_name(struct api_run *run, plan_ref ref, const uint8_t **out, uint64_t *len)
+/* A parameter or column name of any length, copied in pieces into chunk: a long name is the compile's temp large
+ * value, which this execution gives back. */
+static cn_status run_name(struct api_run *run, plan_ref ref, mem_chunk *chunk, struct api_pieces *out)
 {
     void *pinned = nullptr;
-    *out = nullptr;
-    *len = 0;
+    *out = (struct api_pieces){0};
     if (ref == 0) return CN_OK;
     CN_TRY(plan_arena_pin(&run->arena, ref, &pinned));
-    struct plan_name name = *(const struct plan_name *)pinned;
+    const struct plan_name name = *(const struct plan_name *)pinned;
     plan_arena_unpin(&run->arena, ref);
-    if (name.is_lob)
-        return base_error_set(&run->error, CN_ERR_UNSUPPORTED, 0, "a parameter or column name above 1,000 bytes");
-    *len = name.len;
-    return run_copy(run, name.bytes, name.len, out);
+    val_ref value = {.tag = FMT_TAG_LOB_REF};
+    struct val_reader reader;
+    struct base_src src;
+    if (name.is_lob) {
+        CN_TRY(plan_arena_pin(&run->arena, name.bytes, &pinned));
+        memcpy(value.u.raw, pinned, sizeof(lob_loc));
+        plan_arena_unpin(&run->arena, name.bytes);
+        CN_TRY(val_src_open(&src, &reader, &value, &run->ctx.run));
+    }
+    for (uint64_t off = 0; off < name.len;) {
+        const uint32_t want = name.len - off < API_TEXT_PIECE ? (uint32_t)(name.len - off) : API_TEXT_PIECE;
+        uint8_t *room = nullptr;
+        CN_TRY(api_pieces_add(chunk, out, want, &room));
+        if (!name.is_lob) {
+            CN_TRY(plan_arena_pin(&run->arena, name.bytes, &pinned));
+            memcpy(room, pinned, want);
+            plan_arena_unpin(&run->arena, name.bytes);
+        }
+        for (uint32_t got = 0, part = 0; name.is_lob && got < want; got += part) {
+            CN_TRY(src.read_at(&src, off + got, room + got, want - got, &part));
+            if (part == 0) return CN_ERR_INTERNAL;
+        }
+        off += want;
+    }
+    return CN_OK;
 }
 
 /* After a prepare's compile: the parameter names, into the statement's own memory. */
@@ -208,14 +214,9 @@ static cn_status run_params_learn(struct api_run *run)
     stmt->params = table;
     for (uint64_t i = 0; i < count; i++) {
         plan_ref ref = 0;
-        const uint8_t *name = nullptr;
-        uint64_t len = 0;
-        void *copy = nullptr;
         CN_TRY(plan_list_get(&run->arena, list, i, &ref));
-        CN_TRY(run_name(run, ref, &name, &len));
-        CN_TRY(mem_chunk_alloc(&stmt->chunk, (uint32_t)len, 1, &copy));
-        memcpy(copy, name, len);
-        stmt->params[i] = (struct api_param){.name = copy, .name_len = (uint32_t)len};
+        stmt->params[i] = (struct api_param){0};
+        CN_TRY(run_name(run, ref, &stmt->chunk, &stmt->params[i].name));
     }
     stmt->n_params = (uint32_t)count;
     return CN_OK;
@@ -245,7 +246,7 @@ static cn_status run_columns(struct api_run *run)
     for (uint64_t i = 0; i < count; i++) {
         plan_ref ref = 0;
         if (i < names) CN_TRY(plan_list_get(&run->arena, result.names, i, &ref));
-        CN_TRY(run_name(run, ref, &run->cols[i].name, &run->cols[i].name_len));
+        CN_TRY(run_name(run, ref, &run->chunk, &run->cols[i].name));
     }
     run->n_cols = (uint32_t)count;
     return CN_OK;
@@ -533,8 +534,8 @@ static cn_status explain_row(void *ctx, const struct plan_explain_row *row)
         actual_cell(actual, a->rows_out),
         actual_cell(actual, a->turns),
         actual_cell(actual, a->cpu_ns),
-        none, // I/O wait and temp bytes have no per-operator counter yet
-        none,
+        actual_cell(actual, a->io_wait_ns),
+        none, // temp bytes have no per-operator counter yet
         none,
         actual_cell(actual, a->stage),
     };
@@ -1084,7 +1085,7 @@ static cn_status run_params_snapshot(struct api_run *run)
         uint32_t tags =
             tag == FMT_TAG_TRUE || tag == FMT_TAG_FALSE ? 1u << FMT_TAG_TRUE | 1u << FMT_TAG_FALSE : 1u << tag;
         run->param_types[run->types.n++] =
-            (struct lang_param){.name = stmt->params[i].name, .name_len = stmt->params[i].name_len, .types = tags};
+            (struct lang_param){.types = tags};
     }
     run->types.params = run->param_types;
     return CN_OK;
@@ -1340,13 +1341,11 @@ cn_status cn_stmt_param_name(cn_stmt handle, uint32_t index, uint64_t offset, ch
     cn_status status = api_acquire(runtime, handle.v, CN_KIND_STMT, &object);
     if (status == CN_OK) {
         const struct api_stmt *stmt = object;
-        if (index >= stmt->n_params || offset > stmt->params[index].name_len) {
+        if (index >= stmt->n_params || offset > stmt->params[index].name.len) {
             status = CN_ERR_ARGUMENT;
         } else {
-            uint64_t left = stmt->params[index].name_len - offset;
-            *n = left < cap ? (uint32_t)left : cap;
-            memcpy(buf, stmt->params[index].name + offset, *n);
-            if (len != nullptr) *len = stmt->params[index].name_len;
+            *n = api_pieces_copy(&stmt->params[index].name, offset, (uint8_t *)buf, cap);
+            if (len != nullptr) *len = stmt->params[index].name.len;
         }
         api_release(runtime, api_slot_of(handle.v));
     }
@@ -1380,7 +1379,7 @@ static cn_status stmt_bind(cn_stmt handle, const char *name, uint64_t name_len, 
     cn_status status = CN_ERR_ARGUMENT;
     for (uint32_t i = 0; i < stmt->n_params; i++) {
         struct api_param *param = &stmt->params[i];
-        if (param->name_len != name_len || memcmp(param->name, name, name_len) != 0) continue;
+        if (!api_pieces_equal(&param->name, (const uint8_t *)name, name_len)) continue;
         uint8_t staged[API_PARAM_BYTES];
         struct bind_sink sink = {.base.write = bind_write, .bytes = staged};
         status = encode != nullptr ? encode(encode_ctx, &sink.base) : val_encode(value, &sink.base);
@@ -1522,6 +1521,7 @@ static cn_status execute_txn(struct api_run *run, struct api_stmt *stmt, struct 
     }
     run->ctx.txn = run->txn;
     run->ctx.autocommit = run->own_txn;
+    run->ctx.profile = run_profiling(run);
     return CN_OK;
 }
 
@@ -1693,7 +1693,7 @@ cn_status cn_result_column(cn_result handle, uint32_t index, uint64_t *name_len,
     if (declared_type != nullptr) *declared_type = CN_TYPE_ANY;
     CN_TRY(result_begin(handle, &runtime, &run));
     cn_status status = index < run->n_cols ? CN_OK : CN_ERR_ARGUMENT;
-    if (status == CN_OK && name_len != nullptr) *name_len = run->cols[index].name_len;
+    if (status == CN_OK && name_len != nullptr) *name_len = run->cols[index].name.len;
     result_end(runtime, handle);
     return status;
 }
@@ -1705,12 +1705,8 @@ cn_status cn_result_column_name(cn_result handle, uint32_t index, uint64_t offse
     if (n == nullptr || (buf == nullptr && cap != 0)) return CN_ERR_ARGUMENT;
     *n = 0;
     CN_TRY(result_begin(handle, &runtime, &run));
-    cn_status status = index < run->n_cols && offset <= run->cols[index].name_len ? CN_OK : CN_ERR_ARGUMENT;
-    if (status == CN_OK) {
-        uint64_t left = run->cols[index].name_len - offset;
-        *n = left < cap ? (uint32_t)left : cap;
-        memcpy(buf, run->cols[index].name + offset, *n);
-    }
+    cn_status status = index < run->n_cols && offset <= run->cols[index].name.len ? CN_OK : CN_ERR_ARGUMENT;
+    if (status == CN_OK) *n = api_pieces_copy(&run->cols[index].name, offset, (uint8_t *)buf, cap);
     result_end(runtime, handle);
     return status;
 }

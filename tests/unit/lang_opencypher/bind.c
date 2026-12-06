@@ -1625,7 +1625,7 @@ static void copy_errors_body(void *arg, uint32_t, int *failed)
         *failed = 1;
     }
     exec_funcs_close(funcs);
-    /* A label of 1,001 bytes: COPY refuses it as CREATE refuses a label of that length. */
+    /* A label of 1,001 bytes: names have any length, so COPY and CREATE both compile. */
     static char label[1002];
     static char copy_text[1100], create_text[1100];
     memset(label, 'a', sizeof label - 1);
@@ -1634,7 +1634,7 @@ static void copy_errors_body(void *arg, uint32_t, int *failed)
     plan_ref long_root = 0;
     cn_status copy_status = compile_n(test, funcs, copy_text, strlen(copy_text), &long_root);
     cn_status create_status = compile_n(test, funcs, create_text, strlen(create_text), &long_root);
-    if (copy_status != CN_ERR_UNSUPPORTED || create_status != CN_ERR_UNSUPPORTED) {
+    if (copy_status != CN_OK || create_status != CN_OK) {
         printf("  long label: COPY %u, CREATE %u\n", copy_status, create_status);
         *failed = 1;
     }

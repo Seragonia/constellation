@@ -10,15 +10,15 @@ enum : uint32_t {
     CTRL_OPS = CTRL_RUNNER_BYTES,
     CTRL_SPOOLS = CTRL_OPS + EXEC_CHAIN_MAX * EXEC_CTRL_BYTES,
     CTRL_STATS = CTRL_SPOOLS + (EXEC_STAGES_MAX - 1) * EXEC_SPOOL_BYTES,
-    CTRL_FLUSH = CTRL_STATS + EXEC_CHAIN_MAX * 32,
+    CTRL_FLUSH = CTRL_STATS + EXEC_CHAIN_MAX * 40, /* struct op_stats */
     STEPS_PER_TURN = 64,
     GRANT_FIXED = 5, /* control 1, compile window 2, result credit 2 */
 };
 
 struct op_stats {
-    uint64_t rows_in, rows_out, turns, cpu_ns;
+    uint64_t rows_in, rows_out, turns, cpu_ns, io_wait_ns;
 };
-static_assert(sizeof(struct op_stats) == 32);
+static_assert(sizeof(struct op_stats) == 40);
 static_assert(CTRL_FLUSH + sizeof(struct store_wstate) <= MEM_SLAB_BYTES);
 
 enum switch_dir : uint8_t { SWITCH_NONE, SWITCH_DOWN, SWITCH_UP };
@@ -479,6 +479,15 @@ void exec_pass(exec_op *oper)
     runner_of(oper)->passing = 1;
 }
 
+bool exec_op_ends_stage(exec_op *oper)
+{
+    const struct runner *self = runner_of(oper);
+    uint32_t first = 0;
+    uint32_t last = 0;
+    stage_bounds(self, self->stage, &first, &last);
+    return oper->id == last;
+}
+
 /* One call of operator j: push when its input is full, else finish. CN_CALL passes up with nothing consumed: the
  * call is made again, the same way, once the sub-plan has run. */
 static cn_status run_op(struct runner *self, uint32_t first, uint32_t jdx, bool push)
@@ -486,11 +495,22 @@ static cn_status run_op(struct runner *self, uint32_t first, uint32_t jdx, bool 
     exec_op *oper = op_at(self, jdx);
     struct exec_batch *batch = push ? batch_of(jdx == first ? self->in : self->out[jdx - 1]) : nullptr;
     stats_at(self, jdx)->turns++;
-    uint64_t began = os_now_monotonic_ns();
+    // Timed only under PROFILE: the call's time, and of it the time its turn waited for I/O.
+    const bool timed = self->ctx->profile != 0;
+    uint64_t began = 0, parked = 0, parked_after = 0;
+    uint32_t requests = 0;
+    if (timed) {
+        sch_turn_waits(self->ctx->sch, &parked, &requests);
+        began = os_now_monotonic_ns();
+    }
     cn_status status = push                          ? oper->vt->push(oper, batch)
                        : oper->vt->finish != nullptr ? oper->vt->finish(oper)
                                                      : CN_EOF;
-    stats_at(self, jdx)->cpu_ns += os_now_monotonic_ns() - began;
+    if (timed) {
+        stats_at(self, jdx)->cpu_ns += os_now_monotonic_ns() - began;
+        sch_turn_waits(self->ctx->sch, &parked_after, &requests);
+        stats_at(self, jdx)->io_wait_ns += parked_after - parked;
+    }
     plan_arena_unpin_all(self->ctx->arena);
     switch (status) {
     case CN_OK:
@@ -1001,7 +1021,8 @@ cn_status exec_stmt_profile(struct exec_stmt *stmt, cn_status (*emit)(void *ctx,
                                     .rows_in = counts->rows_in,
                                     .rows_out = counts->rows_out,
                                     .turns = counts->turns,
-                                    .cpu_ns = counts->cpu_ns};
+                                    .cpu_ns = counts->cpu_ns,
+                                    .io_wait_ns = counts->io_wait_ns};
         CN_TRY(emit(emit_ctx, &row));
     }
     return CN_OK;

@@ -88,6 +88,29 @@ static inline bool exec_vec_row_test(const struct exec_vec_row *test, const int6
     }
     return true;
 }
+/* A program as postfix steps over a batch's column vectors; n is 0 for a program the batch evaluator does not run. */
+enum : uint32_t { EXEC_VPROG_STEPS = 16, EXEC_VPROG_DEPTH = 5, EXEC_VPROG_CHUNK = 64 };
+struct exec_vstep {
+    uint8_t kind;
+    uint8_t op;
+    uint8_t tag;
+    uint8_t argc;
+    uint32_t col;
+    uint64_t bits;
+};
+struct exec_vprog {
+    uint32_t n;
+    uint8_t int_overflow, div_zero;
+    uint8_t pad[2];
+    struct exec_vstep step[EXEC_VPROG_STEPS];
+};
+cn_status exec_vprog_open(struct exec_expr *compiled, struct exec_vprog *out);
+/* The rows (nullptr: 0 to n - 1) whose predicate holds, in order; false when the row interpreter must run them. */
+bool exec_vprog_select(const struct exec_vprog *prog, struct exec_batch *batch, const uint16_t *rows, uint32_t n,
+                       uint16_t *out, uint32_t *n_out);
+/* The rows' values (nullptr: 0 to n - 1), with valid bit i set for a non-null one. */
+bool exec_vprog_values(const struct exec_vprog *prog, struct exec_batch *batch, const uint16_t *rows, uint32_t n,
+                       uint64_t *values, uint64_t *valid, uint8_t *tag);
 /* A direct column's flags (exec_col_def.flags). */
 uint8_t exec_col_flags_of(const struct exec_batch *batch, uint32_t col);
 /* The input column the program reads when it is exactly one column reference (*col), else UINT32_MAX. */
@@ -189,7 +212,8 @@ bool exec_batch_fixed_prefix(const struct exec_batch *batch, const struct exec_b
  * first new row: the caller stores the other columns' values there and marks them with exec_rows_valid. */
 uint32_t exec_rows_repeat(const struct exec_batch *batch, uint32_t row, struct exec_batch *out, uint32_t n);
 void exec_rows_valid(struct exec_batch *out, uint32_t col, uint32_t first, uint32_t n);
-/* Whether the two batches have the same columns at the same offsets, so one can stand for the other. */
+/* Whether left can stand for right, the batch an operator's plan lays out: neither is wide and each column has the
+ * same kind and flags, or is a cell column in right that left holds as a fixed-width vector for this batch. */
 bool exec_batch_same_layout(const struct exec_batch *left, const struct exec_batch *right);
 /* A row-dropping operator hands its input batch on as its output, the rows it keeps as the batch's selection vector,
  * in place of copying them. exec_pass_ok: whether it may for this input (it is not the last operator of its stage, its
@@ -197,6 +221,12 @@ bool exec_batch_same_layout(const struct exec_batch *left, const struct exec_bat
  * returns CN_OK. */
 bool exec_pass_ok(exec_op *oper, const struct exec_batch *input);
 void exec_pass(exec_op *oper);
+/* Whether the operator is the last of its stage: the driver then reads every row of its output batch, so the batch
+ * must carry no selection vector. */
+bool exec_op_ends_stage(exec_op *oper);
+/* The definitions of a batch's columns as laid out, for a batch that is not wide: an operator that gives a column
+ * another kind for one batch changes its entry and lays the empty batch out again with exec_batch_init. */
+void exec_batch_defs(const struct exec_batch *batch, struct exec_col_def *defs);
 /* Copies row of in to out's columns from first. */
 cn_status exec_copy_cells(struct exec_ctx *ctx, const struct exec_batch *batch, uint32_t row, struct exec_batch *out,
                           uint32_t first);
@@ -427,7 +457,8 @@ bool exec_labels_match(const struct exec_label_insn *prog, uint32_t n, const uin
 
 /* Expand and ExpandInto, MultiwayExpand. */
 extern const exec_vtab exec_expand_vtab;
-extern uint32_t exec_expand_test_adj_after; /* for tests: input rows before the adjacency arrays are built */
+extern uint32_t
+    exec_expand_test_adj_after; /* for tests: when not 0, the input row at which the adjacency sets are built */
 extern const exec_vtab exec_multiway_vtab;
 
 /* Scan and Seek. */

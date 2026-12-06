@@ -441,7 +441,7 @@ static void writer_on_close(struct api_runtime *runtime, void *object)
 
 static bool name_is(const struct api_param *param, const char *name, uint64_t len)
 {
-    return param->name_len == len && (len == 0 || memcmp(param->name, name, len) == 0);
+    return api_pieces_equal(&param->name, (const uint8_t *)name, len);
 }
 
 static cn_status writer_open(struct api_runtime *runtime, struct api_stmt *stmt, cn_stmt handle, const char *name,

@@ -1080,6 +1080,106 @@ cn_status exec_expr_vec(struct exec_expr *compiled, struct exec_vec *vec)
     return CN_OK;
 }
 
+/* A constant the batch evaluator takes: an integer, a float, a boolean or null, with its bits. */
+static cn_status vprog_const(struct exec_ctx *ctx, const struct insn *insn, struct exec_vstep *step, bool *ok)
+{
+    const uint8_t *pinned = nullptr;
+    val_ref value;
+    *ok = (insn->flags & PLAN_EXPR_CONST_LOB) == 0 && insn->aux <= PLAN_OBJECT_MAX;
+    if (!*ok) return CN_OK;
+    CN_TRY(plan_arena_pin(ctx->arena, insn->arg, (void **)&pinned));
+    base_cursor cur = {pinned, pinned + insn->aux};
+    *ok = val_decode(&cur, &value) && cur.p == cur.end &&
+          (value.tag == FMT_TAG_INTEGER || value.tag == FMT_TAG_FLOAT || value.tag == FMT_TAG_TRUE ||
+           value.tag == FMT_TAG_FALSE || value.tag == FMT_TAG_NULL);
+    if (*ok) {
+        step->tag = value.tag;
+        if (value.tag == FMT_TAG_FLOAT) memcpy(&step->bits, &value.u.f, sizeof step->bits);
+        if (value.tag == FMT_TAG_INTEGER) memcpy(&step->bits, &value.u.i, sizeof step->bits);
+    }
+    plan_arena_unpin(ctx->arena, insn->arg);
+    return CN_OK;
+}
+
+/* The program as batch steps in postfix order, for the kinds exec_vec.c runs; n stays 0 for any other program. */
+cn_status exec_vprog_open(struct exec_expr *compiled, struct exec_vprog *out)
+{
+    struct expr *prog = state(compiled);
+    struct exec_ctx *ctx = prog->ctx;
+    CN_ASSERT(prog->open);
+    *out = (struct exec_vprog){.int_overflow = prog->int_overflow, .div_zero = prog->div_zero};
+    if (prog->mode != VAL_CMP_CYPHER || prog->n_insn == 0 || prog->n_insn > BLOCK_INSNS) return CN_OK;
+    if (prog->n_insn > EXEC_VPROG_STEPS) return CN_OK;
+    struct insn *block = nullptr;
+    CN_TRY(plan_arena_pin(ctx->arena, prog->first, (void **)&block));
+    uint32_t n = 0, depth = 0;
+    bool ok = true;
+    cn_status status = CN_OK;
+    for (uint32_t pc = 0; pc < prog->n_insn && ok && status == CN_OK; pc++) {
+        const struct insn *insn = &block[pc];
+        struct exec_vstep step = {0};
+        uint32_t pops = 0;
+        bool emit = true;
+        switch (insn->kind) {
+        case PLAN_EXPR_COLUMN:
+            ok = insn->argc == 0 && insn->arg < UINT32_MAX;
+            step.kind = PLAN_EXPR_COLUMN;
+            step.col = (uint32_t)insn->arg;
+            break;
+        case PLAN_EXPR_CALL:
+            // The id of a column: the column's own step becomes the node's id, so no step of its own.
+            ok = insn->argc == 1 && n > 0 && out->step[n - 1].kind == PLAN_EXPR_COLUMN && vec_is_id(ctx, insn->arg);
+            if (ok) out->step[n - 1].kind = PLAN_EXPR_CALL;
+            emit = false;
+            break;
+        case PLAN_EXPR_CONST:
+            step.kind = PLAN_EXPR_CONST;
+            status = vprog_const(ctx, insn, &step, &ok);
+            break;
+        case PLAN_EXPR_COMPARE:
+            ok = insn->argc == 2;
+            step.kind = PLAN_EXPR_COMPARE;
+            step.op = insn->op;
+            pops = 2;
+            break;
+        case PLAN_EXPR_ARITH:
+            ok = insn->op != PLAN_ARITH_POW && insn->argc == (insn->op == PLAN_ARITH_NEG ? 1u : 2u);
+            step.kind = PLAN_EXPR_ARITH;
+            step.op = insn->op;
+            pops = insn->argc;
+            break;
+        case PLAN_EXPR_AND:
+        case PLAN_EXPR_OR:
+            ok = insn->argc >= 2 && insn->argc <= EXEC_VPROG_DEPTH;
+            step.kind = insn->kind;
+            step.argc = (uint8_t)insn->argc;
+            pops = insn->argc;
+            break;
+        case PLAN_EXPR_NOT:
+            ok = insn->argc == 1;
+            step.kind = PLAN_EXPR_NOT;
+            pops = 1;
+            break;
+        case PLAN_EXPR_IS_NULL:
+            ok = insn->argc == 1;
+            step.kind = PLAN_EXPR_IS_NULL;
+            step.op = insn->op;
+            pops = 1;
+            break;
+        default: ok = false; break;
+        }
+        ok = ok && pops <= depth;
+        if (!ok) break;
+        depth = depth - pops + (emit ? 1u : 0u);
+        ok = depth <= EXEC_VPROG_DEPTH;
+        if (ok && emit) out->step[n++] = step;
+    }
+    plan_arena_unpin(ctx->arena, prog->first);
+    CN_TRY(status);
+    if (ok && depth == 1) out->n = n;
+    return CN_OK;
+}
+
 bool exec_vec_fits(const struct exec_vec *vec, const struct exec_batch *batch)
 {
     const uint8_t int_flags = (uint8_t)(FMT_TAG_INTEGER << EXEC_COL_TAG_SHIFT);

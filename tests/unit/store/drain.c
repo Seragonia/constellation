@@ -1867,3 +1867,161 @@ CN_TEST(u_store_stat_read_long_txn)
     CN_CHECK(buf_test_run(&test->b.s.base, 1, stat_stmts_body, test));
     stop(test);
 }
+
+/* ---- u_store_drain_block_rows ---- */
+
+enum : uint32_t { BLOCK_NODES = 300, BLOCK_RELS = 11 };
+
+static bool key_after(const uint64_t *a, const uint64_t *b)
+{
+    for (uint32_t col = 0; col < 4; col++)
+        if (a[col] != b[col]) return a[col] > b[col];
+    return false;
+}
+
+/* The blocks store_iter_next_block hands out for graph's KS_OUT, their rows, and whether those rows are in key order.
+ */
+static bool out_blocks(struct txn_test *test, uint64_t graph, uint64_t *blocks, uint64_t *rows, bool *ordered)
+{
+    static struct store_iter iter;
+    static struct fmt_block block;
+    struct store_key low;
+    const uint8_t none = 0;
+    struct txn *txn = begin_ro(test);
+    if (txn == nullptr) return false;
+    store_key_ids(&low, FMT_KS_OUT, (const uint64_t[]){graph}, 1);
+    bool ok = store_iter_open(&iter, txn, &test->b.ctx, FMT_KS_OUT, graph, 0, store_key_slice(&low),
+                              (cn_slice){&none, 0}, nullptr) == CN_OK;
+    uint64_t prev[4] = {0};
+    cn_status status = CN_OK;
+    *blocks = 0;
+    *rows = 0;
+    *ordered = true;
+    while (ok && (status = store_iter_next_block(&iter, &block)) == CN_OK) {
+        *blocks += 1;
+        for (uint32_t i = 0; i < block.n_rows; i++, (*rows)++) {
+            uint64_t cur[4];
+            for (uint32_t col = 0; col < 4; col++) cur[col] = block.columns[col][i];
+            if (*rows != 0 && !key_after(cur, prev)) *ordered = false;
+            memcpy(prev, cur, sizeof prev);
+        }
+    }
+    ok = ok && status == CN_EOF;
+    store_iter_close(&iter);
+    txn_rollback(txn);
+    return ok;
+}
+
+/* Nodes in one commit, then each node's relationships in a commit of their own, drained after every commit when each
+ * is set, else once after the last. */
+static void block_rows(struct txn_test *test, bool each, int *failed)
+{
+    uint64_t type = 0, blocks = 0, rows = 0;
+    bool ordered = false;
+    val_ref name = kb_text("T0");
+    CN_CHECK(make_graph(test, G, "g"));
+    struct txn *txn = begin_stmt(test);
+    CN_CHECK(txn != nullptr && kb_intern(txn, FMT_NAME_RTYPE, &name, 1, &type) == CN_OK);
+    for (uint32_t i = 1; i <= BLOCK_NODES; i++) CN_CHECK(kb_node_create(txn, 0, &kb_node[i]) == CN_OK);
+    CN_CHECK(end_commit(test, txn) && drain_all() == CN_EOF);
+    for (uint32_t i = 1; i <= BLOCK_NODES; i++) {
+        txn = begin_stmt(test);
+        CN_CHECK(txn != nullptr);
+        for (uint32_t j = 1; j <= BLOCK_RELS; j++) {
+            uint64_t rel = 0;
+            CN_CHECK(kb_relate(txn, kb_node[i], type, kb_node[1 + (i + j) % BLOCK_NODES], &rel) == CN_OK);
+        }
+        CN_CHECK(end_commit(test, txn) && (!each || drain_all() == CN_EOF));
+    }
+    CN_CHECK(each || drain_all() == CN_EOF);
+    CN_CHECK(out_blocks(test, G, &blocks, &rows, &ordered));
+    CN_CHECK(rows == BLOCK_NODES * BLOCK_RELS && ordered && blocks <= rows / 64 + 8);
+}
+
+static void block_rows_body(void *arg, uint32_t, int *failed)
+{
+    block_rows(arg, false, failed);
+}
+
+static void block_rows_each_body(void *arg, uint32_t, int *failed)
+{
+    block_rows(arg, true, failed);
+}
+
+/* 300 nodes, then 11 relationships from each in a commit of its own, all drained at the end: the steps fold many rows
+ * each, and the drained KS_OUT comes back in key order, in blocks averaging more than 64 rows. */
+CN_TEST(u_store_drain_block_rows)
+{
+    struct txn_test *test = &drain_test;
+    CN_CHECK(start(test, 2));
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, block_rows_body, test));
+    stop(test);
+}
+
+/* The same with every commit drained before the next, in a pool nothing cleans: the cache fills with dirty pages, and
+ * a read that needs two missing pages in turn still ends. */
+CN_TEST(u_store_drain_dirty_pool)
+{
+    struct txn_test *test = &drain_test;
+    CN_CHECK(start(test, 2));
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, block_rows_each_body, test));
+    stop(test);
+}
+
+/* ---- u_store_drain_wide_values ---- */
+
+enum : uint32_t { WIDE_N = 200, WIDE_LEN = 990 };
+static uint8_t wide_vals[WIDE_N][WIDE_LEN];
+
+/* Fills the value of node's property with letters, each derived from the node and its position: a string must be UTF-8.
+ */
+static void wide_fill(uint64_t node)
+{
+    uint8_t *val = wide_vals[node - 1];
+    for (uint32_t i = 0; i < WIDE_LEN; i++) val[i] = (uint8_t)('a' + (node * 2654435761u + i * 40503u) / 65536 % 26);
+}
+
+/* The property of node reads back inline, as the string it was written with. */
+static bool wide_at(struct txn *txn, uint64_t node)
+{
+    const struct store_key key = prop_key(node);
+    uint8_t val[STORE_DVAL_MAX];
+    uint32_t len = 0;
+    bool lob = false, found = false;
+    if (store_point_read(txn, FMT_KS_NPROP, G, 0, store_key_slice(&key), val, &len, &lob, &found) != CN_OK || !found ||
+        lob)
+        return false;
+    val_ref got;
+    base_cursor cur = {val, val + len};
+    return val_decode(&cur, &got) && got.tag == FMT_TAG_STRING && got.u.s.len == WIDE_LEN &&
+           memcmp(got.u.s.ptr, wide_vals[node - 1], WIDE_LEN) == 0;
+}
+
+static void wide_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    CN_CHECK(make_graph(test, G, "g"));
+    struct txn *txn = begin_stmt(test);
+    CN_CHECK(txn != nullptr);
+    for (uint64_t node = 1; node <= WIDE_N; node++) {
+        wide_fill(node);
+        const val_ref value = {.tag = FMT_TAG_STRING, .u.s = {wide_vals[node - 1], WIDE_LEN}};
+        const struct store_key key = prop_key(node);
+        CN_CHECK(put_at(txn, store_key_slice(&key), &value) == CN_OK);
+    }
+    CN_CHECK(end_commit(test, txn) && drain_all() == CN_EOF);
+    struct txn *ro = begin_ro(test);
+    CN_CHECK(ro != nullptr);
+    for (uint64_t node = 1; node <= WIDE_N; node++) CN_CHECK(wide_at(ro, node));
+    txn_rollback(ro);
+}
+
+/* 200 nodes, each with a 990-byte string property, written in one commit: the drain returns no error and every value
+ * reads back byte for byte. */
+CN_TEST(u_store_drain_wide_values)
+{
+    struct txn_test *test = &drain_test;
+    CN_CHECK(start(test, 2));
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, wide_body, test));
+    stop(test);
+}

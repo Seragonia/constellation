@@ -316,6 +316,48 @@ CN_TEST(u_fmt_packed_columns)
     CN_CHECK(round_trip() == 3 + 3 + 1 + 1 && encoded[3] == FMT_ENC_DFOR && encoded[6] == FMT_ENC_CONST);
 }
 
+/* A block of one of four column mixes, which between them take every column encoding at several widths. */
+static void mixed_block(uint32_t rows, uint32_t mix)
+{
+    block_shape(rows, FMT_KS_NODE);
+    for (uint32_t i = 0; i < rows; i++) {
+        const uint64_t noise = (i + 1) * 0x9E3779B97F4A7C15u >> (mix * 11 % 60);
+        block.columns[0][i] = mix % 2 ? (uint64_t)i * 3 + (i > rows / 2) : 1000 + (uint64_t)i * 8 + (noise & 7);
+        block.columns[1][i] = mix == 0 ? 7 : mix == 1 ? noise : mix == 2 ? (i < rows / 2 ? 5 : 1u << 20) : i / 3;
+        block.columns[2][i] = mix == 3 ? UINT64_MAX - noise % 5 : noise & 0xFFFF;
+    }
+}
+
+/* Whatever bytes decode are the writer's bytes for the rows they decode to: every single-byte change of an encoded
+ * block is refused or changes the rows, never a second form of the same rows. */
+CN_TEST(u_fmt_packed_one_form)
+{
+    static const uint8_t flips[] = {0x01, 0x02, 0x04, 0x80, 0xFF};
+    uint32_t accepted = 0, refused = 0;
+    for (uint32_t mix = 0; mix < 4; mix++) {
+        for (uint32_t rows = 1; rows <= 128; rows += rows < 6 ? 1 : 61) {
+            mixed_block(rows, mix);
+            const uint32_t len = round_trip();
+            CN_CHECK(len != 0);
+            for (uint32_t at = 0; at < len; at++) {
+                for (uint32_t f = 0; f < sizeof flips; f++) {
+                    uint32_t len_again = 0;
+                    encoded[at] ^= flips[f];
+                    const bool decoded = fmt_packed_block_decode((base_cursor){encoded, encoded + len}, FMT_KS_NODE,
+                                                                 rows, 3, 1, false, &back, nullptr) == CN_OK;
+                    if (decoded)
+                        CN_CHECK(fmt_packed_block_encode(&back, again, BLOCK_BYTES, &len_again) == CN_OK &&
+                                 len_again == len && memcmp(encoded, again, len) == 0);
+                    accepted += decoded;
+                    refused += !decoded;
+                    encoded[at] ^= flips[f];
+                }
+            }
+        }
+    }
+    CN_CHECK(accepted > 100 && refused > 1000);
+}
+
 CN_TEST(u_fmt_bit_exact_choice)
 {
     // -0.0 and 0.0, NaNs with different payloads and signs: a dictionary keeps every bit pattern apart.

@@ -262,6 +262,8 @@ cn_status cy_append(struct cy_bind *bind, plan_ref *list, uint64_t item);
 cn_status cy_text(struct cy_bind *bind, const struct lang_ast *node, uint8_t *dst, uint32_t cap, uint64_t *len);
 cn_status cy_name(struct cy_bind *bind, const struct lang_ast *node, uint8_t kind, plan_ref *out);
 cn_status cy_name_bytes(struct cy_bind *bind, const uint8_t *bytes, uint64_t len, uint8_t kind, plan_ref *out);
+/* A name record of the source text at offset, len bytes of any length. */
+cn_status cy_name_src(struct cy_bind *bind, uint64_t offset, uint64_t len, uint8_t kind, plan_ref *out);
 bool cy_name_equal(struct cy_bind *bind, plan_ref lhs, plan_ref rhs);
 bool cy_word_is(struct cy_bind *bind, const struct lang_ast *node, const char *word);
 cn_status cy_ast_equal(struct cy_bind *bind, plan_ref lhs, plan_ref rhs, bool *equal);

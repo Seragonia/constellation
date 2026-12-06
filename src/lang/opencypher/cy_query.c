@@ -37,20 +37,8 @@ static uint8_t clause_frame(uint16_t keyword)
 
 static int name_compare(struct cy_bind *bind, plan_ref lhs, plan_ref rhs)
 {
-    struct plan_name left = {0}, right = {0};
-    void *lhs_bytes = nullptr, *rhs_bytes = nullptr;
-    if (cy_read(bind, lhs, &left, sizeof left) != CN_OK || cy_read(bind, rhs, &right, sizeof right) != CN_OK) return 0;
-    uint64_t len = left.len < right.len ? left.len : right.len;
     int order = 0;
-    if (len > 0 && plan_arena_pin(bind->arena, left.bytes, &lhs_bytes) == CN_OK) {
-        if (plan_arena_pin(bind->arena, right.bytes, &rhs_bytes) == CN_OK) {
-            order = memcmp(lhs_bytes, rhs_bytes, len);
-            plan_arena_unpin(bind->arena, right.bytes);
-        }
-        plan_arena_unpin(bind->arena, left.bytes);
-    }
-    if (order != 0) return order;
-    return left.len < right.len ? -1 : left.len > right.len ? 1 : 0;
+    return bind_name_compare(bind->binder, lhs, rhs, &order) == CN_OK ? order : 0;
 }
 
 static cn_status columns(struct cy_bind *bind, uint32_t first, uint32_t count, plan_ref *items)
@@ -236,15 +224,21 @@ static cn_status item_name(struct cy_bind *bind, const struct lang_ast *item, pl
         CN_TRY(cy_ast(bind, alias, &node));
         return cy_name(bind, &node, 0, name);
     }
-    uint8_t text[1000];
-    uint32_t len = 0;
-    if (item->len > sizeof text)
-        return cy_fail(bind, CN_ERR_UNSUPPORTED, CY_DETAIL_NOT_SUPPORTED, item->offset,
-                       "unaliased items longer than 1,000 bytes are not supported yet");
-    CN_TRY(lang_scan_read(bind->parser->scanner, item->offset, text, (uint32_t)item->len, &len));
-    while (len > 0 && (text[len - 1] == ' ' || text[len - 1] == '\t' || text[len - 1] == '\n' || text[len - 1] == '\r'))
-        len--;
-    return cy_name_bytes(bind, text, len, 0, name);
+    // The trailing blanks are found from the end, a piece at a time, so the item may be of any length.
+    uint64_t len = item->len;
+    for (bool blank = true; blank && len > 0;) {
+        uint8_t piece[256];
+        const uint32_t want = len < sizeof piece ? (uint32_t)len : (uint32_t)sizeof piece;
+        uint32_t got = 0;
+        CN_TRY(lang_scan_read(bind->parser->scanner, item->offset + len - want, piece, want, &got));
+        if (got != want) return CN_ERR_INTERNAL;
+        for (uint32_t i = want; blank && i > 0; i--) {
+            const uint8_t c = piece[i - 1];
+            blank = c == ' ' || c == '\t' || c == '\n' || c == '\r';
+            if (blank) len--;
+        }
+    }
+    return cy_name_src(bind, item->offset, len, 0, name);
 }
 
 static cn_status proj_part(struct cy_bind *bind, struct cy_proj *proj, plan_ref ref, bool *star)

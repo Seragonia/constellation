@@ -35,7 +35,7 @@ static cn_status host_bind(cn_stmt handle, const char *name, uint64_t name_len, 
         status = CN_ERR_ARGUMENT;
         for (uint32_t i = 0; i < stmt->n_params; i++) {
             struct api_param *param = &stmt->params[i];
-            if (param->name_len != name_len || memcmp(param->name, name, name_len) != 0) continue;
+            if (!api_pieces_equal(&param->name, (const uint8_t *)name, name_len)) continue;
             if (kind == API_HOST_SOURCE)
                 memcpy(&param->host.source, callbacks, sizeof param->host.source);
             else

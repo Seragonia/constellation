@@ -8,18 +8,6 @@
 
 enum : uint32_t { API_BUILDER_PREPARE = 1, API_BUILDER_TEMPLATE = 2 };
 
-/* One piece of a list: its bytes follow the header in the builder's chunk. */
-struct api_piece {
-    struct api_piece *next;
-    uint32_t len;
-};
-
-/* A list of pieces in order; len is the sum of their lengths. */
-struct api_pieces {
-    struct api_piece *first, *last;
-    uint64_t len;
-};
-
 /* A reader of a list from its start: piece is the piece the last read ended in, start the offset of its first byte. */
 struct api_pieces_cursor {
     const struct api_piece *first, *piece;

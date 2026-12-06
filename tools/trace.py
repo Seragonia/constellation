@@ -8,11 +8,12 @@ from pathlib import Path
 
 ARCHITECTURE_DIR = Path(__file__).resolve().parent.parent / "docs" / "architecture"
 CN_TEST = re.compile(r"CN_TEST\(([a-z0-9_]+)\)")
-# Java and Python tests carry their ids as CN_TEST markers in comments.
+# Java, Python and CMake-script tests carry their ids as CN_TEST markers in comments.
 TEST_MARKERS = {
     ".c": CN_TEST,
     ".java": re.compile(r"(?://|/\*|^\s*\*).*?CN_TEST\(([a-z0-9_]+)\)"),
-    ".py": re.compile(r"#.*?CN_TEST\(([a-z0-9_]+)\)"),
+    ".py": re.compile(r"^\s*#.*?CN_TEST\(([a-z0-9_]+)\)"),
+    ".cmake": re.compile(r"^\s*#.*?CN_TEST\(([a-z0-9_]+)\)"),
 }
 RECORD_ONLY = frozenset(f"R{number}" for number in range(47, 52))
 REQUIREMENT_ID = re.compile(r"R\d+")

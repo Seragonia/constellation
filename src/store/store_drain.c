@@ -1135,12 +1135,24 @@ static uint32_t splice_pages(const struct work *work, uint32_t n_in, uint32_t n_
     return splice + 3 * op_m + flushes * flush;
 }
 
+/* The most leaves the packed rows waiting in the block can seal. The builder seals a leaf only when the next row does
+ * not fit, and a row is its columns, a value of at most 1,000 bytes and, at the start of a part, the part's head: so
+ * every leaf it seals is more than half full. The leaf under way may seal on the first row, which is the one more. */
+static uint32_t pending_leaves(const struct work *work)
+{
+    const uint32_t rows = work->packed ? work->out_block->n_rows : 0;
+    const uint32_t head = (uint32_t)work->info->arity * 22 + 16, row = (uint32_t)work->info->arity * 8 + 3;
+    const uint32_t half = FMT_PAGE_SIZE / 2 - head;
+    return rows == 0 ? 0 : 1 + (rows * row + work->out_used + head + half - 1) / half;
+}
+
 /* Whether the step may take one more item: after it, a stop that copies the rest of the input leaf into two more
- * leaves still keeps every bound. Packed rows waiting in the block may each seal a leaf, so they go first. */
+ * leaves still keeps every bound. The leaves the waiting packed rows may seal count as taken; when they do not fit,
+ * the rows go to the builder first. */
 static cn_status room(struct work *work, struct sch_wait_desc *wait, bool *allowed)
 {
     const uint32_t cell_max = CELL_FIXED + work->key_hi + (work->info->summary != 0 ? FMT_INNER_SUMMARY_MAX : 0);
-    const uint32_t pending = work->packed ? work->out_block->n_rows : 0;
+    const uint32_t pending = pending_leaves(work);
     bool fits = work->cell_bytes + (pending + 3) * cell_max <= SPLICE_ROOM && work->n_cells + pending + 3 <= OUT_MAX;
     if (!fits && pending != 0) {
         CN_TRY(block_flush(work, wait));
@@ -1538,10 +1550,10 @@ static cn_status drain_run(struct task *task, struct sch_wait_desc *wait)
                 abandon(task, CN_OK);
                 pos_set(task);
             } else {
-                // Emptying the level-1 root empties the tree; bt_splice removes an emptied level-1 parent below the root.
-                work->empty_tree = work->n_cells == 0 &&
-                                   (!work->has_base || work->base_ref.height <= 1 ||
-                                    (whole && work->base_ref.height == 2));
+                // Emptying the level-1 root empties the tree; bt_splice removes an emptied level-1 parent below the
+                // root.
+                work->empty_tree = work->n_cells == 0 && (!work->has_base || work->base_ref.height <= 1 ||
+                                                          (whole && work->base_ref.height == 2));
                 work->phase = D_SPLICE;
             }
             break;

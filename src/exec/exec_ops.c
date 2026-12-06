@@ -376,7 +376,7 @@ static void keep_end(exec_op *oper, struct exec_batch *batch, struct keep_state 
 struct filter_state {
     struct exec_expr pred;
     struct keep_state keep;
-    struct exec_vec vec;
+    struct exec_vprog prog;
 };
 static_assert(sizeof(struct filter_state) <= sizeof(((exec_op *)nullptr)->priv));
 
@@ -387,21 +387,30 @@ static cn_status filter_open(exec_op *oper, struct exec_ctx *ctx)
     CN_TRY(exec_node_get(ctx, oper->node, &node));
     CN_TRY(exec_object_get(ctx, node.params, &params, sizeof params));
     CN_TRY(exec_expr_open(&PRIV(struct filter_state, oper)->pred, ctx, params.predicate));
-    return exec_expr_vec(&PRIV(struct filter_state, oper)->pred, &PRIV(struct filter_state, oper)->vec);
+    return exec_vprog_open(&PRIV(struct filter_state, oper)->pred, &PRIV(struct filter_state, oper)->prog);
 }
 
 static cn_status filter_push(exec_op *oper, struct exec_batch *batch)
 {
     struct filter_state *state = PRIV(struct filter_state, oper);
-    const bool vec = state->vec.n != 0 && exec_vec_fits(&state->vec, batch);
     keep_begin(oper, batch, &state->keep);
+    // A batch that goes on as it is and whose vectors decide the predicate: its rows are selected in one pass. The
+    // rows are gathered apart, since a batch the evaluator gives up on is read again from its own selection.
+    if (state->keep.pos == 0 && state->keep.passing && state->prog.n != 0) {
+        uint16_t kept[EXEC_BATCH_ROWS_MAX];
+        uint32_t n_kept = 0;
+        if (exec_vprog_select(&state->prog, batch, batch->has_sel ? exec_batch_sel(batch) : nullptr,
+                              exec_live_count(batch), kept, &n_kept)) {
+            memcpy(exec_batch_sel(batch), kept, n_kept * sizeof kept[0]);
+            state->keep.kept = (uint16_t)n_kept;
+            keep_end(oper, batch, &state->keep);
+            return CN_OK;
+        }
+    }
     for (; state->keep.pos < exec_live_count(batch); state->keep.pos++) {
         uint32_t row = exec_live_row(batch, state->keep.pos);
         int8_t tri = 0;
-        if (vec)
-            tri = exec_vec_test(&state->vec, batch, row);
-        else
-            CN_TRY(exec_expr_test(&state->pred, batch, row, &tri));
+        CN_TRY(exec_expr_test(&state->pred, batch, row, &tri));
         if (tri == 1) CN_TRY(keep_row(oper, batch, &state->keep, row));
     }
     keep_end(oper, batch, &state->keep);
