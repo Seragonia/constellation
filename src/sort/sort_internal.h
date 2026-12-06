@@ -18,6 +18,7 @@ enum : uint32_t {
     SORT_CHUNK = 4096,
     SORT_HEADER_MAX = 14,
     SORT_TAIL_CACHE_BYTES = 2048,
+    SORT_DEDUP_SLOTS = 16,
 };
 
 /* One merge input: its run, the stream and reader over it, and its head: the key, seq and payload length, the payload
@@ -71,6 +72,9 @@ struct sort_work {
     uint8_t cache[2][SORT_TAIL_CACHE_BYTES]; /* two whole key tails, by key stream offset */
     uint64_t cache_off[2];
     uint32_t cache_len[2]; /* 0 when the slot is empty */
+    uint64_t dedup_hash[SORT_DEDUP_SLOTS]; /* long keys appended lately, by hash: an equal key reuses the copy */
+    uint64_t dedup_off[SORT_DEDUP_SLOTS];
+    uint32_t dedup_len[SORT_DEDUP_SLOTS]; /* 0 when the slot is empty */
     uint8_t last_key[SORT_KEY_MAX];
     uint8_t pend_key[SORT_KEY_MAX];
     struct sort_frame frames[SORT_FRAMES_MAX];

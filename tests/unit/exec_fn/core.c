@@ -314,10 +314,12 @@ static void registry_body(void *, uint32_t, int *failed)
         while (lang < 32 && (entry->langs & 1u << lang) == 0) lang++;
         CN_CHECK(entry->name_len == strlen(entry->name) && entry->argc_min <= entry->argc_max);
         CN_CHECK(exec_func_id(funcs, entry) == id);
+        CN_CHECK(entry->kind == FUNC_PROCEDURE_OPERATOR || entry->impl != nullptr);
+        // An entry of no language is the optimizer's own (row count sum): no name finds it.
+        if (entry->langs == 0) continue;
         CN_CHECK(exec_func_find(funcs, lang, (cn_slice){(const uint8_t *)entry->name, entry->name_len}, entry->argc_min,
                                 &found) == CN_OK);
         CN_CHECK(found == entry);
-        CN_CHECK(entry->kind == FUNC_PROCEDURE_OPERATOR || entry->impl != nullptr);
     }
     CN_CHECK(n_seen > 60);
     /* size([1, 2]) through the evaluator */

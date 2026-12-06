@@ -234,6 +234,10 @@ static void zstd_body(void *arg, uint32_t, int *failed)
     fixture_open(&fix, test);
     // The batch counts; the statement's large-value table does not.
     uint32_t start = tmp_test_slabs(&test->base) - 1;
+    // Other dynamic accounts hold slabs too; the peak below sums them all.
+    struct mem_stats stats;
+    mem_stats_read(test->base.base.runtime, &stats);
+    uint32_t all_start = stats.used_slabs[MEM_ACC_FIRST_DYNAMIC] - 1;
     uint32_t len = io_test_file("rows.csv.zst", g_file, FILE_MAX);
     CN_CHECK(len != UINT32_MAX);
     struct memory_source memory = {.bytes = g_file, .len = len, .test = test, .base = start};
@@ -254,10 +258,9 @@ static void zstd_body(void *arg, uint32_t, int *failed)
     }
     CN_CHECK(status == CN_EOF && totals_match(&totals));
     io_reader_close(&reader);
-    struct mem_stats stats;
     mem_stats_read(test->base.base.runtime, &stats);
     // The batch and the window in both; the decoder's 4 while staging; the staged file's read slab after.
-    CN_CHECK(memory.peak <= 6 && stats.peak_slabs[MEM_ACC_FIRST_DYNAMIC] - start <= 6 && rows_peak <= 3);
+    CN_CHECK(memory.peak <= 6 && stats.peak_slabs[MEM_ACC_FIRST_DYNAMIC] - all_start <= 6 && rows_peak <= 3);
     // A Parquet file with zstd pages: the row group's pages decompressed into temp, then decoded column by column.
     len = io_test_file("pq_zstd.parquet", g_file, FILE_MAX);
     CN_CHECK(len != UINT32_MAX);
@@ -273,7 +276,7 @@ static void zstd_body(void *arg, uint32_t, int *failed)
     io_reader_close(&reader);
     mem_stats_read(test->base.base.runtime, &stats);
     CN_CHECK(status == CN_EOF && rows == 2500);
-    CN_CHECK(memory.peak <= 6 && stats.peak_slabs[MEM_ACC_FIRST_DYNAMIC] - start <= 6);
+    CN_CHECK(memory.peak <= 6 && stats.peak_slabs[MEM_ACC_FIRST_DYNAMIC] - all_start <= 6);
     fixture_close(&fix);
     CN_CHECK(tmp_test_balanced(&test->base, 0));
 }

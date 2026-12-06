@@ -2252,7 +2252,7 @@ static bool reject_graph_found(const char *name)
 static void reject_body(void *, uint32_t, int *failed)
 {
     struct io_sink sink = {.write = collect_write, .finish = collect_finish, .ctx = &collected};
-    struct ld_result on = {0}, clean = {0}, nulled = {0}, fail = {0};
+    struct ld_result on = {0}, clean = {0};
     collected.len = 0;
     CN_CHECK(reject_load(rej_persons_dirty, sizeof rej_persons_dirty - 1, rej_rels_dirty, sizeof rej_rels_dirty - 1,
                          "rej_on", &sink, UINT64_MAX, LD_MISSING_REJECT, ld_test.b.ctx.account, &on) == CN_OK);
@@ -2291,7 +2291,17 @@ static void reject_body(void *, uint32_t, int *failed)
         CN_CHECK(rows_on > 0 && rows_on == rows_clean && hash_on == hash_clean);
     }
     txn_rollback(txn);
+}
 
+CN_TEST(u_ld_reject_rows)
+{
+    run_fixture(failed, reject_body);
+}
+
+static void reject_limit_body(void *, uint32_t, int *failed)
+{
+    struct io_sink sink = {.write = collect_write, .finish = collect_finish, .ctx = &collected};
+    struct ld_result fail = {0}, nulled = {0};
     // Past the limit the load fails and publishes nothing; at the limit it succeeds, and without a sink the rows are counted.
     collected.len = 0;
     CN_CHECK(reject_load(rej_persons_dirty, sizeof rej_persons_dirty - 1, rej_rels_dirty, sizeof rej_rels_dirty - 1,
@@ -2302,9 +2312,9 @@ static void reject_body(void *, uint32_t, int *failed)
     CN_CHECK(nulled.rows_rejected == 5 && nulled.rows_read == 11 && reject_graph_found("rej_null"));
 }
 
-CN_TEST(u_ld_reject_rows)
+CN_TEST(u_ld_reject_limit)
 {
-    run_fixture(failed, reject_body);
+    run_fixture(failed, reject_limit_body);
 }
 
 /* The same policies at a size where the key map is refused: REJ_BIG persons, every 100th a row with too few fields, and
@@ -2507,4 +2517,50 @@ static void reject_big_body(void *, uint32_t, int *failed)
 CN_TEST(u_ld_reject_big)
 {
     run_fixture(failed, reject_big_body);
+}
+
+/* Key labels: a node labelled {A} and one labelled {A, B}, both of key label A, share A's ID space, so the same key in
+ * both is a duplicate; with distinct keys an end (A, 1) matches the one node of key 1. */
+static void key_label_body(void *, uint32_t, int *failed)
+{
+    static const char one_a[] = "id,name\n1,Ann\n";
+    static const char one_ab[] = "id,name\n1,Bob\n";
+    static const char two_ab[] = "id,name\n2,Bob\n";
+    static const char rels[] = "src,dst\n1,2\n";
+    static const uint8_t node_roles[2] = {LD_COL_KEY, LD_COL_PROPERTY};
+    static const uint8_t rel_roles[2] = {LD_COL_SRC_KEY, LD_COL_DST_KEY};
+    static struct src_desc descs[4];
+    const char *texts[3] = {one_a, one_ab, two_ab};
+    const size_t lens[3] = {sizeof one_a - 1, sizeof one_ab - 1, sizeof two_ab - 1};
+    for (uint32_t i = 0; i < 3; i++) {
+        desc_init(&descs[i], texts[i], lens[i]);
+        descs[i].kind = LD_NODES;
+        desc_labels(&descs[i], "A", i == 0 ? nullptr : "B");
+        descs[i].key_label = text_of("A");
+        desc_roles(&descs[i], node_roles, 2);
+    }
+    desc_init(&descs[3], rels, sizeof rels - 1);
+    descs[3].kind = LD_RELS;
+    descs[3].type = text_of("R");
+    descs[3].src_label = text_of("A");
+    descs[3].dst_label = text_of("A");
+    desc_roles(&descs[3], rel_roles, 2);
+    struct ld_result result = {0};
+    static const uint32_t same_key[2] = {0, 1};
+    CN_CHECK(load_list(descs, same_key, 2, "kl_dup", ld_test.b.ctx.account, &result) == CN_ERR_CONSTRAINT);
+    static const uint32_t with_rel[3] = {0, 2, 3};
+    CN_CHECK(load_list(descs, with_rel, 3, "kl_ok", ld_test.b.ctx.account, &result) == CN_OK);
+    CN_CHECK(result.nodes_loaded == 2 && result.rels_loaded == 1 && result.rows_rejected == 0);
+    struct txn *txn = nullptr;
+    bool found = false;
+    CN_CHECK(read_begin(&txn) == CN_OK);
+    const uint64_t graph = graph_of(txn, "kl_ok", &found);
+    CN_CHECK(found && stat_of(txn, graph, STAT_NODES, 0, 0) == 2);
+    CN_CHECK(!(graph_of(txn, "kl_dup", &found), found));
+    txn_rollback(txn);
+}
+
+CN_TEST(u_ld_key_label)
+{
+    run_fixture(failed, key_label_body);
 }

@@ -387,6 +387,35 @@ cn_status sort_slab_take(struct sort_state *sst, mem_slab *out)
     return status == CN_OK ? CN_OK : sort_fail(sst, status);
 }
 
+/* The key stream offset of a long key: an equal key appended lately is reused, else the key is appended. Equal keys
+ * on one copy compare from the tail cache instead of reading a copy each. */
+static cn_status sort_key_copy(struct sort_state *sst, const uint8_t *key, uint32_t key_len, uint64_t *off)
+{
+    struct sort_work *work = sort_work_of(sst);
+    uint64_t hash = 14695981039346656037ull;
+    for (uint32_t idx = 0; idx < key_len; idx++) hash = (hash ^ key[idx]) * 1099511628211ull;
+    uint32_t slot = (uint32_t)(hash % SORT_DEDUP_SLOTS);
+    if (work->dedup_len[slot] == key_len && work->dedup_hash[slot] == hash) {
+        bool same = true;
+        for (uint32_t pos = 0; pos < key_len && same;) {
+            uint32_t chunk = key_len - pos < SORT_CHUNK ? key_len - pos : SORT_CHUNK;
+            CN_TRY(sort_keys_read(sst, work->dedup_off[slot] + pos, work->tail_a, chunk));
+            same = memcmp(work->tail_a, key + pos, chunk) == 0;
+            pos += chunk;
+        }
+        if (same) {
+            *off = work->dedup_off[slot];
+            return CN_OK;
+        }
+    }
+    *off = work->keys.length;
+    CN_TRY(sort_fail(sst, tmp_stream_append(&work->keys, (cn_slice){key, key_len})));
+    work->dedup_hash[slot] = hash;
+    work->dedup_off[slot] = *off;
+    work->dedup_len[slot] = key_len;
+    return CN_OK;
+}
+
 /* Places a record in the area: CN_OK with *stored, or false when the area is full. A new slab costs one of the g − 2.
  */
 /* Slabs a sorter may hold in its run area: g less the workspace and the output tail, and with long keys the key
@@ -421,21 +450,23 @@ cn_status sort_area_add(struct sort_state *sst, const uint8_t *key, uint32_t key
     mem_slab got[2] = {{nullptr}, {nullptr}};
     uint32_t n_got = 0;
     for (uint32_t k = 0; k < (need_rec ? 1u : 0u) + (need_ent ? 1u : 0u); k++) {
-        if (slabs_needed - ((need_rec ? 1u : 0u) + (need_ent ? 1u : 0u)) + k < sort_area_budget(sst)) {
-            CN_TRY(sort_slab_take(sst, &got[n_got++]));
-            continue;
-        }
-        const uint32_t past = slabs_needed - ((need_rec ? 1u : 0u) + (need_ent ? 1u : 0u)) + k - sort_area_budget(sst);
         cn_status status = CN_ERR_NO_GRANT;
-        if (past < sst->spec.share) status = mem_slab_get(sst->ctx->runtime, sst->ctx->account, &got[n_got]);
-        if (status == CN_ERR_NO_GRANT && mem_grant_grow(sst->ctx->runtime, sst->ctx->account, 1))
-            status = mem_slab_get(sst->ctx->runtime, sst->ctx->account, &got[n_got]);
-        if (status == CN_ERR_NO_GRANT) {
+        if (slabs_needed - ((need_rec ? 1u : 0u) + (need_ent ? 1u : 0u)) + k < sort_area_budget(sst)) {
+            status = sort_slab_take(sst, &got[n_got]);
+        } else {
+            const uint32_t past =
+                slabs_needed - ((need_rec ? 1u : 0u) + (need_ent ? 1u : 0u)) + k - sort_area_budget(sst);
+            if (past < sst->spec.share) status = mem_slab_get(sst->ctx->runtime, sst->ctx->account, &got[n_got]);
+            if (status == CN_ERR_NO_GRANT && mem_grant_grow(sst->ctx->runtime, sst->ctx->account, 1))
+                status = mem_slab_get(sst->ctx->runtime, sst->ctx->account, &got[n_got]);
+        }
+        if (status != CN_OK) {
+            // A slab taken for this record goes back on any failure: the area holds only placed slabs.
             while (n_got > 0) mem_slab_put(sst->ctx->runtime, sst->ctx->account, got[--n_got]);
+            if (status != CN_ERR_NO_GRANT) return sort_fail(sst, status);
             if (sst->ent_n == 0) return sort_fail(sst, CN_ERR_INTERNAL);
             return CN_OK;
         }
-        if (status != CN_OK) return sort_fail(sst, status);
         n_got++;
     }
     n_got = 0;
@@ -447,8 +478,8 @@ cn_status sort_area_add(struct sort_state *sst, const uint8_t *key, uint32_t key
     uint8_t stored_key[SORT_KEY_MAX];
     memcpy(stored_key, key, long_key ? sst->spec.prefix_len : key_len);
     if (long_key) {
-        uint64_t off = work->keys.length;
-        CN_TRY(sort_fail(sst, tmp_stream_append(&work->keys, (cn_slice){key, key_len})));
+        uint64_t off = 0;
+        CN_TRY(sort_key_copy(sst, key, key_len, &off));
         for (uint32_t idx = 0; idx < 8; idx++) stored_key[sst->spec.prefix_len + idx] = (uint8_t)(off >> (8 * idx));
         for (uint32_t idx = 0; idx < 4; idx++)
             stored_key[sst->spec.prefix_len + 8 + idx] = (uint8_t)(key_len >> (8 * idx));
