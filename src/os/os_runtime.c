@@ -6,6 +6,8 @@ struct os_state os_state = {
     .term_once = INIT_ONCE_STATIC_INIT,
     .paths = {{.lock = SRWLOCK_INIT}, {.lock = SRWLOCK_INIT}},
     .refused_lock = SRWLOCK_INIT,
+    .file_pool = {.first.slots = (uint8_t *)os_state.files, .size = sizeof(struct os_file)},
+    .dir_pool = {.first.slots = (uint8_t *)os_state.dirs, .size = sizeof(struct os_dir)},
 };
 thread_local struct os_thread_local os_tls;
 
@@ -75,24 +77,53 @@ HANDLE os_port(void)
     return os_state.port;
 }
 
-bool os_pool_take(_Atomic uint64_t *used, uint32_t count, uint32_t *index)
+static bool os_block_take(struct os_pool_block *block, uint32_t *index)
 {
-    uint64_t all = count == 64 ? UINT64_MAX : (1ull << count) - 1;
-    uint64_t now = atomic_load_explicit(used, memory_order_relaxed);
-    for (;;) {
-        if ((now & all) == all) return false;
+    uint64_t now = atomic_load_explicit(&block->used, memory_order_relaxed);
+    while (now != UINT64_MAX) {
         uint32_t free_bit = (uint32_t)__builtin_ctzll(~now);
-        if (atomic_compare_exchange_weak_explicit(used, &now, now | 1ull << free_bit, memory_order_acquire,
+        if (atomic_compare_exchange_weak_explicit(&block->used, &now, now | 1ull << free_bit, memory_order_acquire,
                                                   memory_order_relaxed)) {
             *index = free_bit;
             return true;
         }
     }
+    return false;
 }
 
-void os_pool_give(_Atomic uint64_t *used, uint32_t index)
+void *os_pool_take(struct os_pool *pool)
 {
-    atomic_fetch_and_explicit(used, ~(1ull << index), memory_order_release);
+    static_assert(OS_POOL_SLOTS == 64, "one used bit per slot");
+    for (struct os_pool_block *block = &pool->first;;) {
+        uint32_t index = 0;
+        if (os_block_take(block, &index)) return block->slots + (size_t)index * pool->size;
+        struct os_pool_block *next = atomic_load_explicit(&block->next, memory_order_acquire);
+        if (next == nullptr) {
+            os_count(OS_CALL_OTHER);
+            struct os_pool_block *grown = VirtualAlloc(nullptr, sizeof *grown + (size_t)OS_POOL_SLOTS * pool->size,
+                                                       MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (grown == nullptr) return nullptr;
+            grown->slots = (uint8_t *)(grown + 1);
+            // Another thread may have chained its block first: that one is used and this one goes back.
+            if (!atomic_compare_exchange_strong_explicit(&block->next, &next, grown, memory_order_acq_rel,
+                                                         memory_order_acquire)) {
+                VirtualFree(grown, 0, MEM_RELEASE);
+            } else {
+                next = grown;
+            }
+        }
+        block = next;
+    }
+}
+
+void os_pool_give(struct os_pool *pool, void *object)
+{
+    const uint8_t *at = object;
+    struct os_pool_block *block = &pool->first;
+    while (at < block->slots || at >= block->slots + (size_t)OS_POOL_SLOTS * pool->size)
+        block = atomic_load_explicit(&block->next, memory_order_acquire);
+    const uint32_t index = (uint32_t)((size_t)(at - block->slots) / pool->size);
+    atomic_fetch_and_explicit(&block->used, ~(1ull << index), memory_order_release);
 }
 
 cn_status os_io_status(DWORD err)

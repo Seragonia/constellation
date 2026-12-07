@@ -40,12 +40,15 @@ struct vec_query {
     uint8_t pad[2];
 };
 
-/* A vector index's catalog bytes: element type, dimension, metric. */
+/* A vector index's catalog bytes: element type, dimension, metric, and VEC_SPEC_APPROX for the approximate index,
+ * which ranks by squared L2 only. */
+enum : uint8_t { VEC_SPEC_APPROX = 1 };
 struct vec_spec {
     uint32_t dims;
     uint8_t elem;
     uint8_t metric;
-    uint8_t pad[2];
+    uint8_t flags;
+    uint8_t pad;
 };
 cn_status vec_spec_encode(const struct vec_spec *spec, uint8_t out[VEC_SPEC_BYTES]);
 cn_status vec_spec_decode(cn_slice bytes, struct vec_spec *out);
@@ -84,7 +87,8 @@ cn_status vec_topk_next(struct vec_topk *topk, uint64_t *owner, double *distance
 /* Safe after a failed open. */
 void vec_topk_close(struct vec_topk *topk);
 
-/* Creating a vector index: a validating scan after the index gate; fails naming the first bad owner. */
+/* Creating a vector index: a validating scan after the index gate, which fails naming the first bad owner; an
+ * approximate index's build also writes its trees. */
 struct vec_build {
     alignas(8) uint8_t state[VEC_BUILD_BYTES];
 };
@@ -92,7 +96,7 @@ cn_status vec_build_open(struct vec_build *build, struct exec_ctx *exec, const s
 cn_status vec_build_step(struct vec_build *build, struct sch_wait_desc *wait, bool *done);
 void vec_build_close(struct vec_build *build);
 
-/* Registers the vector.* procedures in funcs (search_approx planned as the exact scan until X24), and the validating
+/* Registers the vector.* procedures in funcs (search_approx probes an approximate index, else scans exactly), and the
  * store_index_ops table once per process; before the workers start. */
 cn_status vec_register(struct exec_funcs *funcs);
 

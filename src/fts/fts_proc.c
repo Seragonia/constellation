@@ -53,7 +53,9 @@ cn_status fts_index_find(struct exec_ctx *ctx, uint8_t cat_kind, const val_ref *
     }
     const cn_status status = found ? store_catalog_get(ctx->txn, cat_kind, id, entry) : CN_ERR_ENTITY_NOT_FOUND;
     if (status == CN_ERR_ENTITY_NOT_FOUND)
-        return exec_error(ctx, CN_ERR_ARGUMENT, EXEC_DETAIL_ARG_VALUE, &name->u.s, inline_name ? 1 : 0);
+        return fts_option_error(ctx, inline_name ? name->u.s : (cn_slice){0},
+                                cat_kind == CAT_FT_INDEX ? "no full-text index of this name"
+                                                         : "no vector index of this name");
     CN_TRY(status);
     return store_cat_index_decode(entry, out);
 }

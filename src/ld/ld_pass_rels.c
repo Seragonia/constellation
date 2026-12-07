@@ -12,14 +12,6 @@
 /* The relationship source's phases inside the pass: its first batch, its type, its properties, its rows. */
 enum : uint32_t { R_BATCH = 2, R_TYPE, R_PROPS, R_ROWS };
 
-static uint64_t get_u64be(const uint8_t *at)
-{
-    uint64_t value = 0;
-    for (uint32_t i = 0; i < 8; i++)
-        value = value << 8 | at[i];
-    return value;
-}
-
 /* Compares two keys as the sorters order them: bytes, then length. */
 static int key_order(const uint8_t *a, uint32_t alen, const uint8_t *b, uint32_t blen)
 {
@@ -122,10 +114,14 @@ static cn_status end_cast(struct ld_state *st, uint64_t rank, uint32_t k, uint64
 }
 
 /* One key of a relationship end into dst: the rank of its label, then the encodings of its columns in column order, read
- * from the batch row. second reads the target's cells. Returns its length. */
+ * from the batch row. second reads the target's cells. Returns its length. With missing 'create' the end also goes to
+ * ENDS with its columns' values, which a created node stores; pay is free until the row's payload is made. */
 static cn_status end_key(struct ld_state *st, const struct exec_batch *batch, uint32_t row, uint64_t ordinal,
                          struct ld_vec *columns, uint32_t count, bool second, uint64_t rank, uint8_t *dst, uint32_t *len)
 {
+    uint8_t *vals = st->pay.ptr;
+    uint32_t at = 4;
+    put_u32le(vals, count);
     put_u64be(dst, rank);
     uint32_t n = 8;
     for (uint32_t k = 0; k < count; k++) {
@@ -143,9 +139,16 @@ static cn_status end_key(struct ld_state *st, const struct exec_batch *batch, ui
         uint32_t part = 0;
         CN_TRY(ld_encode_key(st, &value, dst + n, SORT_RECORD_MAX - n, &part));
         n += part;
+        if (st->rels_early) {
+            if (at + 4 > LD_PAYLOAD_MAX)
+                return ld_fail(st, CN_ERR_UNSUPPORTED, "a relationship end above the loader's record limit");
+            CN_TRY(ld_encode_value(st, &value, vals + at + 4, LD_PAYLOAD_MAX - at - 4, &part));
+            put_u32le(vals + at, part);
+            at += 4 + part;
+        }
     }
     *len = n;
-    return CN_OK;
+    return st->rels_early ? ld_put_var(st, LD_S_ENDS, dst, n, vals, at) : CN_OK;
 }
 
 /* One relationship row into the source sorter. Payload: the sequence, the target key's length and key, the type's id,
@@ -217,15 +220,24 @@ cn_status ld_pass_rel_parse(struct ld_state *st)
     if (st->sub == 0) {
         CN_TRY(ld_sort_open(st, SORT_RECORD_MAX));
         CN_TRY(ld_stream_open(st, LD_S_RROWS));
-        st->cur_source = 0;
+        if (st->rels_early)
+            CN_TRY(ld_stream_open(st, LD_S_ENDS));
+        if (st->resume != LD_RELS)
+            st->cur_source = 0;
         st->sub = 1;
     }
     for (;;) {
-        if (!st->source_open) {
+        if (st->resume == LD_RELS) {
+            CN_TRY(ld_batch_resume(st, LD_RELS));
+            batch = (struct exec_batch *)st->batch.ptr;
+            st->sub = R_TYPE;
+        } else if (!st->source_open) {
             uint32_t index = 0;
             CN_TRY(ld_next_source(st, LD_RELS, &index));
             if (index == st->spec.n_sources) {
                 CN_TRY(ld_stream_seal(st, LD_S_RROWS));
+                if (st->rels_early)
+                    CN_TRY(ld_stream_seal(st, LD_S_ENDS));
                 return CN_OK;
             }
             st->src_index = index;
@@ -286,6 +298,11 @@ cn_status ld_pass_rel_parse(struct ld_state *st)
         }
         if (st->sub == R_ROWS) {
             for (;;) {
+                if (st->spec.batch_rows != 0 && st->rows_read == st->spec.batch_rows) {
+                    if (st->rels_early)
+                        CN_TRY(ld_stream_seal(st, LD_S_ENDS));
+                    return ld_batch_cut(st, LD_S_RROWS);
+                }
                 if (st->batch_row >= st->batch_rows) {
                     st->exec->wait = &st->wait;
                     const cn_status status = io_reader_next(&st->reader, batch);
@@ -356,7 +373,7 @@ cn_status ld_pass_rel_join(struct ld_state *st)
     uint8_t *pay = st->pay.ptr;
     if (st->sub == 0) {
         CN_TRY(ld_reader_open(st, 0, LD_S_RROWS));
-        CN_TRY(ld_reader_open(st, 1, LD_S_IDS_SORTED));
+        CN_TRY(ld_reader_open(st, 1, LD_S_TIDS_SORTED));
         if (st->keymap_on) {
             CN_TRY(ld_stream_open(st, LD_S_END2));
             st->n_rels = 0;
@@ -395,7 +412,7 @@ cn_status ld_pass_rel_join(struct ld_state *st)
     ld_reader_close(st, 0);
     ld_reader_close(st, 1);
     ld_stream_drop(st, LD_S_RROWS);
-    ld_stream_drop(st, LD_S_IDS_SORTED);
+    ld_stream_drop(st, LD_S_TIDS_SORTED);
     if (!via_map)
         return CN_OK;
     ld_keymap_release(st);

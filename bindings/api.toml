@@ -20,7 +20,7 @@ name = "Statement"
 java = ["parameterNames", "setOption", "bind", "bindText", "bindStream", "bindWriter", "bindSource", "bindSink",
     "execute", "cancel", "close"]
 python = ["close", "param_names", "set_option", "bind", "bind_text", "bind_stream", "bind_writer", "bind_source",
-    "bind_sink", "execute"]
+    "bind_sink", "bind_arrow", "execute"]
 
 [[class]]
 name = "Result"

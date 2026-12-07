@@ -140,6 +140,8 @@ static void buf_write_prepare(buf_pool *pool, struct buf_request *req, buf_frame
     req->io.op = OS_IO_WRITE;
     req->io.complete = buf_write_done;
     req->io.owner = pool;
+    if (atomic_load_explicit(&slot->kind, memory_order_relaxed) == BUF_FILE_TEMP)
+        base_obs_add(BASE_OBS_TEMP_WRITTEN, FMT_PAGE_SIZE);
 }
 
 static bool buf_page_before(const buf_frame *left, const buf_frame *right)

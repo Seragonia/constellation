@@ -342,6 +342,102 @@ CN_TEST(u_exec_expr_eval)
     CN_CHECK(ok);
 }
 
+/* A node of kind over the n children that child gives. */
+static plan_ref wide(uint8_t kind, uint32_t n, plan_ref (*child)(uint32_t idx))
+{
+    struct plan_expr node = {.kind = kind, .child_count = n};
+    for (uint32_t i = 0; i < n; i++)
+        if (plan_list_append(&fixture.arena, &node.children, child(i)) != CN_OK) return 0;
+    return exec_test_object(&fixture, &node, sizeof node);
+}
+
+static plan_ref int_at(uint32_t idx)
+{
+    return exec_test_int(&fixture, idx);
+}
+
+static plan_ref text_at(uint32_t idx)
+{
+    static char text[501];
+    memset(text, 'a' + (int)(idx % 26), sizeof text - 1);
+    return exec_test_str(&fixture, text);
+}
+
+static plan_ref size_of(plan_ref value)
+{
+    return exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, vec_func("size", 1), 0, 1, value);
+}
+
+/* An expression has no depth or width limit: the compile walk and the value stack continue in paged stacks, a long
+ * list adds its items one by one, and each step gives back the bytes of what it popped. */
+static void deep_body(void *, uint32_t, int *failed)
+{
+    enum : uint32_t { TERMS = 100000, TEXTS = 600, ITEMS = 20000 };
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    plan_ref left = exec_test_int(&fixture, 1), right = left;
+    for (uint32_t i = 1; i < TERMS; i++) {
+        left = two(PLAN_EXPR_ARITH, PLAN_ARITH_ADD, left, exec_test_int(&fixture, 1));
+        right = two(PLAN_EXPR_ARITH, PLAN_ARITH_ADD, exec_test_int(&fixture, 1), right);
+    }
+    CN_CHECK(is_int(left, TERMS));
+    CN_CHECK(is_int(right, TERMS));
+    /* 600 strings of 500 bytes joined: each join gives back the bytes of its sides. */
+    plan_ref joined = text_at(0);
+    for (uint32_t i = 1; i < TEXTS; i++) joined = two(PLAN_EXPR_ARITH, PLAN_ARITH_ADD, joined, text_at(i));
+    CN_CHECK(is_int(size_of(joined), 500 * TEXTS));
+    plan_ref numbers = wide(PLAN_EXPR_LIST, ITEMS, int_at);
+    CN_CHECK(is_int(size_of(numbers), ITEMS));
+    CN_CHECK(is_tag(two(PLAN_EXPR_IN, 0, exec_test_int(&fixture, ITEMS - 1), numbers), FMT_TAG_TRUE));
+    CN_CHECK(is_tag(two(PLAN_EXPR_IN, 0, exec_test_int(&fixture, ITEMS), numbers), FMT_TAG_FALSE));
+    CN_CHECK(is_int(size_of(wide(PLAN_EXPR_LIST, TEXTS, text_at)), TEXTS));
+    /* A long list of long lists, and one of 9 items, the shortest that takes the builder. */
+    CN_CHECK(is_int(two(PLAN_EXPR_INDEX, 0, wide(PLAN_EXPR_LIST, 9, int_at), exec_test_int(&fixture, 8)), 8));
+    plan_ref rows = exec_test_expr(&fixture, PLAN_EXPR_LIST, 0, 0, 0, 2, numbers, wide(PLAN_EXPR_LIST, TEXTS, text_at));
+    CN_CHECK(is_int(size_of(two(PLAN_EXPR_INDEX, 0, rows, exec_test_int(&fixture, 1))), TEXTS));
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+enum : uint32_t { ARENA_ROWS = 500, ARENA_RUNS = 100 };
+
+/* ARENA_RUNS statements, each in its own arena as the engine runs them, of a Values node of ARENA_ROWS rows of two
+ * integer cells. Every cell is compiled, so the temp file stays within 1 MiB only when a compiled cell takes the arena
+ * bytes of its insns, and only when each statement gives its extents back for the next. */
+static void arena_body(void *, uint32_t, int *failed)
+{
+    static const uint32_t tags[] = {1u << FMT_TAG_INTEGER, 1u << FMT_TAG_INTEGER};
+    static plan_ref cells[2 * ARENA_ROWS];
+    static char out[16 * ARENA_ROWS];
+    for (uint32_t run = 0; run < ARENA_RUNS; run++) {
+        CN_CHECK(exec_test_open(&fixture) == CN_OK);
+        for (uint32_t i = 0; i < 2 * ARENA_ROWS; i++) cells[i] = exec_test_int(&fixture, i);
+        const plan_ref values = exec_test_values(&fixture, ARENA_ROWS, 2, cells, tags);
+        uint32_t batches = 0;
+        CN_CHECK(exec_test_rows(&fixture, exec_test_result(&fixture, values, 2, tags), 40, out, sizeof out,
+                                &batches) == CN_OK &&
+                 batches > 0);
+        CN_CHECK(exec_test_close(&fixture));
+    }
+    struct tmp_stats stats;
+    tmp_space_stats(fixture.base.space, &stats);
+    CN_CHECK(stats.file_extents <= 16);
+}
+
+CN_TEST(u_exec_expr_arena)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, arena_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
+CN_TEST(u_exec_expr_deep)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, deep_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
 static cn_status fn_twice(struct exec_ctx *, const val_ref *args, uint32_t, val_ref *out)
 {
     *out = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = 2 * args[0].u.i};

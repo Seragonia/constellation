@@ -216,180 +216,34 @@ cn_status sparql_text_equal(struct sparql_lower *lower, const struct sparql_term
     return CN_OK;
 }
 
-/* A source read byte by byte through a window, for the scans of IRI resolution. */
-struct window {
-    const struct base_src *src;
-    uint64_t at;
-    uint32_t n;
-    uint8_t bytes[256];
-};
-
-/* The byte at i, or -1 past the end. */
-static cn_status byte_at(struct window *win, uint64_t i, int *out)
-{
-    *out = -1;
-    if (i >= win->src->len) return CN_OK;
-    if (i < win->at || i - win->at >= win->n) {
-        win->at = i;
-        CN_TRY(win->src->read_at(win->src, i, win->bytes, sizeof win->bytes, &win->n));
-        if (win->n == 0) return CN_ERR_INTERNAL;
-    }
-    *out = win->bytes[i - win->at];
-    return CN_OK;
-}
-
-/* The first position in [i, end) that holds one of stops, or end. */
-static cn_status scan_to(struct window *win, uint64_t i, uint64_t end, const char *stops, uint64_t *out)
-{
-    for (int c = 0; i < end; i++) {
-        CN_TRY(byte_at(win, i, &c));
-        if (strchr(stops, c) != nullptr) break;
-    }
-    *out = i;
-    return CN_OK;
-}
-
-/* The parts of a reference: scheme ends before scheme_end (0 when none), authority in [auth, path), the path up to
- * query, the query up to fragment (each the length when absent). */
-struct iri_parts {
-    uint64_t scheme_end, auth, path, query, fragment;
-    bool has_auth;
-};
-
-static cn_status iri_split(struct window *win, struct iri_parts *parts)
-{
-    const uint64_t len = win->src->len;
-    uint64_t i = 0;
-    int c = 0, next = 0;
-    *parts = (struct iri_parts){.query = len, .fragment = len};
-    CN_TRY(scan_to(win, 0, len, ":/?#", &i));
-    CN_TRY(byte_at(win, i, &c));
-    parts->scheme_end = i > 0 && c == ':' ? i + 1 : 0;
-    i = parts->auth = parts->path = parts->scheme_end;
-    CN_TRY(byte_at(win, i, &c));
-    CN_TRY(byte_at(win, i + 1, &next));
-    if (c == '/' && next == '/') {
-        parts->has_auth = true;
-        parts->auth = i + 2;
-        CN_TRY(scan_to(win, i + 2, len, "/?#", &i));
-        parts->path = i;
-    }
-    CN_TRY(scan_to(win, i, len, "?#", &parts->query));
-    CN_TRY(scan_to(win, parts->query, len, "#", &parts->fragment));
-    CN_TRY(byte_at(win, parts->query, &c));
-    if (c != '?') parts->query = parts->fragment;
-    return CN_OK;
-}
-
-/* The resolved IRI as pieces of its sources, newest first while it is built. */
-enum : uint8_t { FROM_REF, FROM_BASE, FROM_SLASH, FROM_MERGED, FROM_N };
+/* The resolved IRI as pieces of its sources (base_iri_resolve), in records linked newest first while it is built. */
 struct piece {
-    uint8_t from;
-    uint8_t pad[7];
-    uint64_t start, end;
+    struct base_iri_piece at;
     plan_ref link; /* the previous piece while building, the next one once in order */
 };
 
 struct resolve {
     struct sparql_lower *lower;
-    struct window wins[FROM_N];
-    struct sparql_cat merged;
-    struct base_src merged_src;
+    const struct base_src *srcs[3];
     plan_ref top;
-    uint64_t len;
 };
 
-static cn_status put(struct resolve *res, uint8_t from, uint64_t start, uint64_t end)
+static cn_status piece_push(void *ctx, const struct base_iri_piece *at)
 {
-    if (start == end) return CN_OK;
-    struct piece piece = {.from = from, .start = start, .end = end, .link = res->top};
-    res->len += end - start;
+    struct resolve *res = ctx;
+    const struct piece piece = {.at = *at, .link = res->top};
     return sparql_rec_new(res->lower, &piece, sizeof piece, &res->top);
 }
 
-/* RFC 3986 5.2.4 over [start, end) of a source: each kept segment is a range of it, so removing the last segment
- * drops the newest piece, down to floor. */
-static cn_status remove_dots(struct resolve *res, uint8_t from, uint64_t start, uint64_t end)
+static cn_status piece_pop(void *ctx, struct base_iri_piece *at)
 {
-    struct window *win = &res->wins[from];
-    const plan_ref floor = res->top;
-    for (uint64_t at = start; at < end;) {
-        const uint64_t rest = end - at;
-        int c[4] = {-1, -1, -1, -1};
-        for (uint32_t k = 0; k < 4 && k < rest; k++) CN_TRY(byte_at(win, at + k, &c[k]));
-        const bool dot2 = c[0] == '.' && c[1] == '.', slash_dot = c[0] == '/' && c[1] == '.';
-        if (rest >= 3 && dot2 && c[2] == '/') {
-            at += 3;
-        } else if ((rest >= 2 && c[0] == '.' && c[1] == '/') || (rest >= 3 && slash_dot && c[2] == '/')) {
-            at += 2;
-        } else if (rest == 2 && slash_dot) {
-            CN_TRY(put(res, from, at, at + 1));
-            at = end;
-        } else if ((rest >= 4 && slash_dot && c[2] == '.' && c[3] == '/') || (rest == 3 && slash_dot && c[2] == '.')) {
-            if (res->top != floor) {
-                struct piece last;
-                CN_TRY(sparql_rec_read(res->lower, res->top, &last, sizeof last));
-                res->len -= last.end - last.start;
-                res->top = last.link;
-            }
-            if (rest == 3) CN_TRY(put(res, from, at, at + 1));
-            at = rest == 3 ? end : at + 3;
-        } else if ((rest == 1 && c[0] == '.') || (rest == 2 && dot2)) {
-            at = end;
-        } else {
-            uint64_t next = 0;
-            CN_TRY(scan_to(win, at + 1, end, "/", &next));
-            CN_TRY(put(res, from, at, next));
-            at = next;
-        }
-    }
+    struct resolve *res = ctx;
+    struct piece piece;
+    if (res->top == 0) return CN_ERR_INTERNAL;
+    CN_TRY(sparql_rec_read(res->lower, res->top, &piece, sizeof piece));
+    res->top = piece.link;
+    *at = piece.at;
     return CN_OK;
-}
-
-/* RFC 3986 5.2.2: the pieces of ref resolved against base. */
-static cn_status resolve_pieces(struct resolve *res)
-{
-    struct iri_parts ref, base;
-    CN_TRY(iri_split(&res->wins[FROM_REF], &ref));
-    CN_TRY(iri_split(&res->wins[FROM_BASE], &base));
-    const uint64_t ref_len = res->wins[FROM_REF].src->len;
-    if (ref.scheme_end != 0) {
-        CN_TRY(put(res, FROM_REF, 0, ref.path));
-        CN_TRY(remove_dots(res, FROM_REF, ref.path, ref.query));
-        return put(res, FROM_REF, ref.query, ref_len);
-    }
-    CN_TRY(put(res, FROM_BASE, 0, base.scheme_end));
-    int first = 0;
-    CN_TRY(byte_at(&res->wins[FROM_REF], ref.path, &first));
-    if (ref.has_auth) {
-        CN_TRY(put(res, FROM_REF, 0, ref.path));
-        CN_TRY(remove_dots(res, FROM_REF, ref.path, ref.query));
-        return put(res, FROM_REF, ref.query, ref_len);
-    }
-    CN_TRY(put(res, FROM_BASE, base.scheme_end, base.path));
-    if (ref.path == ref.query) {
-        CN_TRY(put(res, FROM_BASE, base.path, base.query));
-        if (ref.query == ref.fragment) CN_TRY(put(res, FROM_BASE, base.query, base.fragment));
-    } else if (first == '/') {
-        CN_TRY(remove_dots(res, FROM_REF, ref.path, ref.query));
-    } else {
-        // Merge: the base path up to its last '/', or "/" when the base has an authority and no path.
-        uint64_t slash = base.path;
-        for (uint64_t at = base.path; at < base.query; slash = ++at) {
-            CN_TRY(scan_to(&res->wins[FROM_BASE], at, base.query, "/", &at));
-            if (at == base.query) break;
-        }
-        struct sparql_cat *merged = &res->merged;
-        if (base.has_auth && base.path == base.query)
-            merged->parts[0] = (struct sparql_range){res->wins[FROM_SLASH].src, 0, 1};
-        else
-            merged->parts[0] = (struct sparql_range){res->wins[FROM_BASE].src, base.path, slash - base.path};
-        merged->parts[1] = (struct sparql_range){res->wins[FROM_REF].src, ref.path, ref.query - ref.path};
-        merged->n = 2;
-        res->merged_src = sparql_cat_src(merged);
-        CN_TRY(remove_dots(res, FROM_MERGED, 0, res->merged_src.len));
-    }
-    return put(res, FROM_REF, ref.query, ref_len);
 }
 
 /* The pieces in order, read as one source. */
@@ -410,12 +264,12 @@ static cn_status pieces_read(const struct base_src *src, uint64_t off, uint8_t *
     }
     while (pieces->cur != 0) {
         CN_TRY(sparql_rec_read(pieces->res->lower, pieces->cur, &piece, sizeof piece));
-        const uint64_t len = piece.end - piece.start;
+        const uint64_t len = piece.at.end - piece.at.start;
         if (off < pieces->cur_at + len) {
-            const struct base_src *from = pieces->res->wins[piece.from].src;
+            const struct base_src *from = pieces->res->srcs[piece.at.from];
             const uint64_t skip = off - pieces->cur_at;
             const uint32_t want = len - skip < cap ? (uint32_t)(len - skip) : cap;
-            return from->read_at(from, piece.start + skip, dst, want, n);
+            return from->read_at(from, piece.at.start + skip, dst, want, n);
         }
         pieces->cur_at += len;
         pieces->cur = piece.link;
@@ -428,10 +282,11 @@ cn_status sparql_iri_resolve(struct sparql_lower *lower, uint64_t pos, const str
 {
     static const cn_slice slash_bytes = {(const uint8_t *)"/", 1};
     const struct base_src slash = base_src_slice(&slash_bytes);
-    struct resolve res = {.lower = lower};
-    const struct base_src *srcs[FROM_N] = {ref, base, &slash, &res.merged_src};
-    for (uint32_t i = 0; i < FROM_N; i++) res.wins[i].src = srcs[i];
-    CN_TRY(resolve_pieces(&res));
+    struct resolve res = {.lower = lower,
+                          .srcs = {[BASE_IRI_REF] = ref, [BASE_IRI_BASE] = base, [BASE_IRI_SLASH] = &slash}};
+    const struct base_iri_stack stack = {piece_push, piece_pop, &res};
+    uint64_t len = 0;
+    CN_TRY(base_iri_resolve(ref, base, &stack, &len));
     // In order: each piece's link becomes the next one.
     plan_ref next = 0;
     for (plan_ref at = res.top; at != 0;) {
@@ -444,6 +299,6 @@ cn_status sparql_iri_resolve(struct sparql_lower *lower, uint64_t pos, const str
         at = prev;
     }
     struct pieces pieces = {.res = &res, .first = next};
-    const struct base_src resolved = {.len = res.len, .read_at = pieces_read, .ctx = &pieces};
+    const struct base_src resolved = {.len = len, .read_at = pieces_read, .ctx = &pieces};
     return sparql_text_term(lower, TERM_IRI, pos, &resolved, out);
 }

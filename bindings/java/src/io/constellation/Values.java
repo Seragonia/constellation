@@ -108,7 +108,7 @@ final class Values {
                 case CnType.NODE:
                     return new Node(b.getLong(), b.getLong());
                 case CnType.RELATIONSHIP:
-                    return new Relationship(b.getLong(), b.getLong(), b.getLong(), b.getLong());
+                    return new Relationship(b.getLong(), b.getLong(), b.getLong(), b.getLong(), b.getLong());
                 case CnType.RDF_TERM: {
                     int kind = b.get();
                     int direction = b.get();
@@ -208,7 +208,7 @@ final class Values {
         if (v instanceof Node) return r.head(CnType.NODE).i64(((Node) v).graph()).i64(((Node) v).id()).done();
         if (v instanceof Relationship) {
             Relationship x = (Relationship) v;
-            return r.head(CnType.RELATIONSHIP).i64(x.graph()).i64(x.id()).i64(x.start()).i64(x.end()).done();
+            return r.head(CnType.RELATIONSHIP).i64(x.graph()).i64(x.id()).i64(x.start()).i64(x.end()).i64(x.typeKey).done();
         }
         if (v instanceof RdfTerm) {
             RdfTerm t = (RdfTerm) v;

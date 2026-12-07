@@ -40,6 +40,15 @@ static void os_io_refuse(os_io *req)
     ReleaseSRWLockExclusive(&os_state.refused_lock);
 }
 
+static bool os_write_faulted(const os_io *req)
+{
+    if ((atomic_load_explicit(&os_state.faults, memory_order_relaxed) & OS_FAULT_WRITE) == 0) return false;
+    if (req->offset < atomic_load_explicit(&os_state.fault_write_from, memory_order_relaxed) ||
+        req->offset >= atomic_load_explicit(&os_state.fault_write_to, memory_order_relaxed))
+        return false;
+    return os_fault(OS_FAULT_WRITE);
+}
+
 static bool os_io_post(HANDLE port, ULONG_PTR key, OVERLAPPED *overlapped)
 {
     if (os_fault(OS_FAULT_PORT_POST)) return false;
@@ -124,9 +133,13 @@ cn_status os_io_submit(os_io **reqs, uint32_t n)
         os_count(read ? OS_CALL_READ : OS_CALL_WRITE);
         // A request past the largest file is refused before Windows could take its offset as the file pointer.
         bool in_range = os_io_in_range(req->offset, req->len);
-        BOOL started = in_range && (read ? ReadFile(file->handle, req->buf, req->len, nullptr, overlapped)
-                                         : WriteFile(file->handle, req->buf, req->len, nullptr, overlapped));
-        DWORD err = !in_range ? ERROR_INVALID_PARAMETER : started ? ERROR_SUCCESS : GetLastError();
+        bool faulted = !read && os_write_faulted(req);        BOOL started = in_range && !faulted &&
+                       (read ? ReadFile(file->handle, req->buf, req->len, nullptr, overlapped)
+                             : WriteFile(file->handle, req->buf, req->len, nullptr, overlapped));
+        DWORD err = !in_range ? ERROR_INVALID_PARAMETER
+                    : faulted ? ERROR_IO_DEVICE
+                    : started ? ERROR_SUCCESS
+                              : GetLastError();
         if (started || err == ERROR_IO_PENDING) continue;
         // A request refused at once still goes to the collector, through the port or, when the port cannot take the
         // packet, through the refused list, so the submitter never sees a request finish.

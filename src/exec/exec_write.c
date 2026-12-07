@@ -19,20 +19,26 @@ struct wstep {
     plan_ref key_expr; /* PROP: the compiled expression naming the key per row, with key PLAN_ID_ANY */
 };
 
-/* The scratch slab: what each step of the row made, the label ids being written, then a chunk of properties: the ids
- * a SET n = value removes, or the key and value pairs it copies from another element. */
+/* The scratch slab: what each of the row's first MADE_SLAB steps made, the paged array that holds it for the steps
+ * past them, the first label ids being written (a paged array takes the ones past LABELS_SLAB), then a chunk of
+ * properties: the ids a SET n = value removes, or the key and value pairs it copies from another element. */
 struct made {
     uint32_t col;
     uint32_t pad;
     val_ref v;
 };
-enum : uint32_t {
-    STEPS_MAX = 512,
-    LABELS_AT = STEPS_MAX * sizeof(struct made),
-    LABELS_MAX = FMT_INLINE_VALUE_MAX / 9,
+struct made_more {
+    struct pc_array more;
+    uint64_t open;
 };
 enum : uint32_t {
-    PROPS_AT = LABELS_AT + (LABELS_MAX + 1) * sizeof(uint64_t),
+    MADE_SLAB = 500,
+    MORE_AT = MADE_SLAB * sizeof(struct made),
+    LABELS_AT = MORE_AT + sizeof(struct made_more),
+    LABELS_SLAB = 112,
+};
+enum : uint32_t {
+    PROPS_AT = LABELS_AT + LABELS_SLAB * sizeof(uint64_t),
     PROPS_CHUNK = (MEM_SLAB_BYTES - PROPS_AT) / sizeof(uint64_t) - 1,
 };
 static_assert(PROPS_AT + 2 * FMT_INLINE_VALUE_MAX <= MEM_SLAB_BYTES);
@@ -126,21 +132,34 @@ static struct write_state *wstate_of(exec_op *oper)
     return (struct write_state *)(void *)oper->priv;
 }
 
-static struct made *made_at(struct write_state *state, uint32_t idx)
+static struct made_more *made_more(const struct write_state *state)
 {
-    return (struct made *)state->scratch.ptr + idx;
+    return (struct made_more *)(void *)((uint8_t *)state->scratch.ptr + MORE_AT);
 }
 
-static cn_status unsupported(struct exec_ctx *ctx, const char *what)
+static cn_status made_get(const struct write_state *state, uint32_t idx, struct made *out)
 {
-    return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0, what);
+    if (idx >= MADE_SLAB) return pc_array_get(&made_more(state)->more, idx - MADE_SLAB, out);
+    *out = ((const struct made *)state->scratch.ptr)[idx];
+    return CN_OK;
+}
+
+static cn_status made_set(struct exec_ctx *ctx, struct write_state *state, uint32_t idx, const struct made *made)
+{
+    struct made_more *paged = made_more(state);
+    if (idx < MADE_SLAB) {
+        ((struct made *)state->scratch.ptr)[idx] = *made;
+        return CN_OK;
+    }
+    if (!paged->open) CN_TRY(pc_array_open(&paged->more, &ctx->run, sizeof *made, PC_HINT_GROW));
+    paged->open = 1;
+    return pc_array_set(&paged->more, idx - MADE_SLAB, made);
 }
 
 /* Opening: parameters to steps. */
 
 static cn_status step_add(struct exec_ctx *ctx, struct write_state *state, const struct wstep *step_def)
 {
-    if (state->n_steps == STEPS_MAX) return unsupported(ctx, "too many writes in one operator");
     plan_ref ref = 0;
     void *pinned = nullptr;
     CN_TRY(plan_arena_alloc(ctx->arena, sizeof *step_def, &ref));
@@ -180,7 +199,6 @@ static cn_status label_ids(struct exec_ctx *ctx, struct write_state *state, plan
 {
     uint64_t count = 0;
     CN_TRY(plan_list_count(ctx->arena, exprs, &count));
-    if (count > LABELS_MAX) return unsupported(ctx, "too many labels");
     for (uint64_t i = 0; i < count; i++) {
         plan_ref ref = 0;
         struct plan_expr node_expr;
@@ -389,6 +407,7 @@ static cn_status merge_slabs(exec_op *oper, struct write_state *state)
 static cn_status write_slabs(exec_op *oper, struct write_state *state)
 {
     CN_TRY(exec_op_slab(oper, &state->scratch));
+    *made_more(state) = (struct made_more){0};
     return state->merge ? merge_slabs(oper, state) : CN_OK;
 }
 
@@ -486,11 +505,14 @@ static cn_status cell(struct exec_ctx *ctx, struct write_state *state, const str
                       uint32_t col, val_ref *value)
 {
     *value = (val_ref){.tag = FMT_TAG_NULL};
-    for (uint32_t i = state->first; i < state->step; i++)
-        if (made_at(state, i)->col == col) {
-            *value = made_at(state, i)->v;
+    for (uint32_t i = state->first; i < state->step; i++) {
+        struct made made;
+        CN_TRY(made_get(state, i, &made));
+        if (made.col == col) {
+            *value = made.v;
             return CN_OK;
         }
+    }
     if (col < batch->n_cols) {
         uint8_t buf[FMT_INLINE_VALUE_MAX];
         CN_TRY(exec_cell_read(ctx, batch, col, row, buf, value));
@@ -524,36 +546,123 @@ static cn_status owner_of(struct exec_ctx *ctx, const struct write_state *state,
     return CN_OK;
 }
 
+/* The label ids of the node being written, in the scratch slab and past LABELS_SLAB in more: any number of them.
+ * Zeroed but for ids and run; labels_close after use. */
 struct label_list {
     uint64_t *ids;
-    uint32_t n;
+    struct run_ctx *run;
+    uint64_t n;
+    struct pc_array more;
+    bool paged;
 };
+
+static struct label_list labels_of(struct exec_ctx *ctx, const struct write_state *state)
+{
+    return (struct label_list){.ids = (uint64_t *)(void *)((uint8_t *)state->scratch.ptr + LABELS_AT), .run = &ctx->run};
+}
+
+static void labels_close(struct label_list *labels)
+{
+    if (labels->paged) pc_array_close(&labels->more);
+    labels->paged = false;
+}
+
+static cn_status label_at(void *ctx, uint64_t idx, uint64_t *id)
+{
+    struct label_list *labels = ctx;
+    if (idx >= LABELS_SLAB) return pc_array_get(&labels->more, idx - LABELS_SLAB, id);
+    *id = labels->ids[idx];
+    return CN_OK;
+}
+
+static cn_status label_put(struct label_list *labels, uint64_t idx, uint64_t id)
+{
+    if (idx < LABELS_SLAB) {
+        labels->ids[idx] = id;
+        return CN_OK;
+    }
+    if (!labels->paged) {
+        CN_TRY(pc_array_open(&labels->more, labels->run, sizeof(uint64_t), PC_HINT_GROW));
+        labels->paged = true;
+    }
+    return pc_array_set(&labels->more, idx - LABELS_SLAB, &id);
+}
 
 static cn_status label_seen(void *ctx, uint64_t label)
 {
     struct label_list *labels = ctx;
-    if (labels->n == LABELS_MAX) return CN_ERR_ARGUMENT;
-    labels->ids[labels->n++] = label;
+    return label_put(labels, labels->n++, label);
+}
+
+/* Moves the id at root down the heap of [0, end) to its place. */
+static cn_status label_sift(struct label_list *labels, uint64_t root, uint64_t end)
+{
+    uint64_t top = 0;
+    CN_TRY(label_at(labels, root, &top));
+    for (uint64_t child = 0; (child = 2 * root + 1) < end; root = child) {
+        uint64_t big = 0, right = 0;
+        CN_TRY(label_at(labels, child, &big));
+        if (child + 1 < end) CN_TRY(label_at(labels, child + 1, &right));
+        if (right > big) {
+            big = right;
+            child++;
+        }
+        if (big <= top) break;
+        CN_TRY(label_put(labels, root, big));
+    }
+    return label_put(labels, root, top);
+}
+
+/* Ascending with each id once, as a set is stored: a heap sort, which needs the ids by position only. */
+static cn_status labels_sort(struct label_list *labels)
+{
+    for (uint64_t root = labels->n / 2; root-- > 0;) CN_TRY(label_sift(labels, root, labels->n));
+    for (uint64_t end = labels->n; end-- > 1;) {
+        uint64_t first = 0, last = 0;
+        CN_TRY(label_at(labels, 0, &first));
+        CN_TRY(label_at(labels, end, &last));
+        CN_TRY(label_put(labels, end, first));
+        CN_TRY(label_put(labels, 0, last));
+        CN_TRY(label_sift(labels, 0, end));
+    }
+    uint64_t kept = 0, before = 0;
+    for (uint64_t i = 0; i < labels->n; i++) {
+        uint64_t id = 0;
+        CN_TRY(label_at(labels, i, &id));
+        if (i != 0 && id == before) continue;
+        CN_TRY(label_put(labels, kept++, id));
+        before = id;
+    }
+    labels->n = kept;
     return CN_OK;
 }
 
-static void sort_ids(uint64_t *ids, uint32_t n)
-{
-    for (uint32_t i = 1; i < n; i++)
-        for (uint32_t j = i; j > 0 && ids[j - 1] > ids[j]; j--) {
-            uint64_t tri = ids[j];
-            ids[j] = ids[j - 1];
-            ids[j - 1] = tri;
-        }
-}
-
-/* The label set id of ids (sorted, no duplicates): 0 for none. */
-static cn_status label_set(exec_op *oper, struct write_state *state, const uint64_t *ids, uint32_t n)
+/* The label set id of the sorted labels: 0 for none. */
+static cn_status label_set(exec_op *oper, struct write_state *state, struct label_list *labels)
 {
     struct exec_ctx *ctx = exec_op_ctx(oper);
     state->set_id = 0;
-    if (n == 0) return CN_OK;
-    return store_intern_set(ctx->txn, &state->ws, ctx->wait, FMT_NAME_LABEL_SET, ids, n, &state->set_id);
+    CN_TRY(labels_sort(labels));
+    if (labels->n == 0) return CN_OK;
+    return store_intern_set_each(ctx->txn, &state->ws, ctx->wait, FMT_NAME_LABEL_SET, labels->n, label_at, labels,
+                                 &state->set_id);
+}
+
+/* The node's labels with the step's one added or removed; CN_EOF when it changes nothing. */
+static cn_status labels_changed(struct exec_ctx *ctx, const struct wstep *step_def, const struct store_owner *owner,
+                                uint64_t label, struct label_list *labels)
+{
+    CN_TRY(store_element_labels(ctx->txn, owner, label_seen, labels));
+    uint64_t pos = 0, id = 0;
+    for (; pos < labels->n; pos++) {
+        CN_TRY(label_at(labels, pos, &id));
+        if (id == label) break;
+    }
+    const bool has = pos < labels->n;
+    if (has == (step_def->kind == W_LABEL_ADD)) return CN_EOF;
+    if (!has) return label_seen(labels, label);
+    CN_TRY(label_at(labels, --labels->n, &id));
+    return label_put(labels, pos, id);
 }
 
 /* The label work of a SET or REMOVE of one label: phase 0 interns the new set, phase 1 writes it. */
@@ -564,18 +673,11 @@ static cn_status label_step(exec_op *oper, struct write_state *state, const stru
     uint64_t label = 0;
     CN_TRY(id_of(ctx, state, step_def->key, &label));
     if (state->phase == 0) {
-        struct label_list labels_l = {(uint64_t *)(void *)((uint8_t *)state->scratch.ptr + LABELS_AT), 0};
-        CN_TRY(store_element_labels(ctx->txn, owner, label_seen, &labels_l));
-        uint32_t pos = 0;
-        while (pos < labels_l.n && labels_l.ids[pos] != label) pos++;
-        bool has = pos < labels_l.n;
-        if (has == (step_def->kind == W_LABEL_ADD)) return CN_EOF; /* nothing changes */
-        if (has)
-            labels_l.ids[pos] = labels_l.ids[--labels_l.n];
-        else if (label_seen(&labels_l, label) != CN_OK)
-            return unsupported(ctx, "too many labels");
-        sort_ids(labels_l.ids, labels_l.n);
-        CN_TRY(label_set(oper, state, labels_l.ids, labels_l.n));
+        struct label_list labels = labels_of(ctx, state);
+        cn_status status = labels_changed(ctx, step_def, owner, label, &labels);
+        if (status == CN_OK) status = label_set(oper, state, &labels);
+        labels_close(&labels);
+        CN_TRY(status);
         memset(&state->ws, 0, sizeof state->ws);
         state->phase = 1;
     }
@@ -608,20 +710,20 @@ static cn_status node_step(exec_op *oper, struct write_state *state, const struc
                            const struct exec_batch *batch, uint32_t row)
 {
     struct exec_ctx *ctx = exec_op_ctx(oper);
-    struct made *made = made_at(state, state->step);
+    struct made made;
+    CN_TRY(made_get(state, state->step, &made));
     if (state->phase == 0) {
-        uint64_t *ids = (uint64_t *)(void *)((uint8_t *)state->scratch.ptr + LABELS_AT);
-        uint32_t n = 0;
-        for (uint32_t i = 0; i < step_def->n_labels; i++) {
+        struct label_list labels = labels_of(ctx, state);
+        cn_status status = CN_OK;
+        for (uint32_t i = 0; status == CN_OK && i < step_def->n_labels; i++) {
             uint64_t id = 0;
-            CN_TRY(plan_list_get(ctx->arena, step_def->labels, i, &id));
-            CN_TRY(id_of(ctx, state, id, &id));
-            bool seen = false;
-            for (uint32_t j = 0; j < n; j++) seen = seen || ids[j] == id;
-            if (!seen) ids[n++] = id;
+            status = plan_list_get(ctx->arena, step_def->labels, i, &id);
+            if (status == CN_OK) status = id_of(ctx, state, id, &id);
+            if (status == CN_OK) status = label_seen(&labels, id);
         }
-        sort_ids(ids, n);
-        CN_TRY(label_set(oper, state, ids, n));
+        if (status == CN_OK) status = label_set(oper, state, &labels);
+        labels_close(&labels);
+        CN_TRY(status);
         memset(&state->ws, 0, sizeof state->ws);
         state->phase = 1;
     }
@@ -629,12 +731,13 @@ static cn_status node_step(exec_op *oper, struct write_state *state, const struc
         uint64_t node = 0;
         CN_TRY(store_node_create(ctx->txn, &state->ws, ctx->wait, state->graph, state->set_id, &node));
         memset(&state->ws, 0, sizeof state->ws);
-        *made = (struct made){.col = step_def->col,
-                              .v = exec_element(FMT_TAG_NODE, (const uint64_t[]){state->graph, node}, 2)};
+        made = (struct made){.col = step_def->col,
+                             .v = exec_element(FMT_TAG_NODE, (const uint64_t[]){state->graph, node}, 2)};
+        CN_TRY(made_set(ctx, state, state->step, &made));
         state->phase = 2;
     }
     const struct store_owner owner = {
-        .kind = FMT_TAG_NODE, .graph = state->graph, .node = exec_u64_at(made->v.u.raw, 1)};
+        .kind = FMT_TAG_NODE, .graph = state->graph, .node = exec_u64_at(made.v.u.raw, 1)};
     return props_step(oper, state, step_def, batch, row, &owner, 2);
 }
 
@@ -655,7 +758,8 @@ static cn_status rel_step(exec_op *oper, struct write_state *state, const struct
                           const struct exec_batch *batch, uint32_t row)
 {
     struct exec_ctx *ctx = exec_op_ctx(oper);
-    struct made *made = made_at(state, state->step);
+    struct made made;
+    CN_TRY(made_get(state, state->step, &made));
     if (state->phase == 0) {
         uint64_t src = 0;
         uint64_t dst = 0;
@@ -666,14 +770,15 @@ static cn_status rel_step(exec_op *oper, struct write_state *state, const struct
         CN_TRY(endpoint(ctx, state, batch, row, step_def->to_col, &dst));
         CN_TRY(store_rel_create(ctx->txn, &state->ws, ctx->wait, state->graph, src, type, dst, &rel));
         memset(&state->ws, 0, sizeof state->ws);
-        *made = (struct made){
+        made = (struct made){
             .col = step_def->col,
             .v = exec_element(FMT_TAG_RELATIONSHIP, (const uint64_t[]){state->graph, src, type, dst, rel}, 5)};
+        CN_TRY(made_set(ctx, state, state->step, &made));
         state->phase = 1;
     }
     struct store_owner owner;
     bool present = false;
-    CN_TRY(owner_of(ctx, state, &made->v, false, &owner, &present));
+    CN_TRY(owner_of(ctx, state, &made.v, false, &owner, &present));
     return props_step(oper, state, step_def, batch, row, &owner, 1);
 }
 
@@ -889,7 +994,7 @@ static cn_status step_run(exec_op *oper, struct write_state *state, const struct
     struct wstep step_def;
     CN_TRY(plan_list_get(ctx->arena, state->steps, state->step, &ref));
     CN_TRY(exec_object_get(ctx, ref, &step_def, sizeof step_def));
-    if (state->phase == 0) made_at(state, state->step)->col = PLAN_COL_NONE;
+    if (state->phase == 0) CN_TRY(made_set(ctx, state, state->step, &(struct made){.col = PLAN_COL_NONE}));
     switch (step_def.kind) {
     case W_NODE: return node_step(oper, state, &step_def, batch, row);
     case W_REL: return rel_step(oper, state, &step_def, batch, row);
@@ -934,10 +1039,11 @@ static cn_status create_cells(struct exec_ctx *ctx, struct write_state *state, c
 {
     CN_TRY(exec_copy_cells(ctx, batch, row, out, 0));
     for (uint32_t i = 0; i < state->n_steps; i++) {
-        const struct made *made = made_at(state, i);
-        if (made->col == PLAN_COL_NONE || made->col < batch->n_cols) continue;
-        if (made->col >= out->n_cols) return CN_ERR_INTERNAL;
-        CN_TRY(exec_batch_cell_set(ctx, out, made->col, &made->v));
+        struct made made;
+        CN_TRY(made_get(state, i, &made));
+        if (made.col == PLAN_COL_NONE || made.col < batch->n_cols) continue;
+        if (made.col >= out->n_cols) return CN_ERR_INTERNAL;
+        CN_TRY(exec_batch_cell_set(ctx, out, made.col, &made.v));
     }
     return CN_OK;
 }
@@ -950,11 +1056,12 @@ static cn_status merge_cells(struct exec_ctx *ctx, struct write_state *state, st
         uint32_t src_col = state->n_args + col;
         val_ref value = {.tag = FMT_TAG_NULL};
         bool made = false;
-        for (uint32_t i = state->first; i < state->end && !made; i++)
-            if (made_at(state, i)->col == src_col) {
-                value = made_at(state, i)->v;
-                made = true;
-            }
+        for (uint32_t i = state->first; i < state->end && !made; i++) {
+            struct made step_made;
+            CN_TRY(made_get(state, i, &step_made));
+            made = step_made.col == src_col;
+            if (made) value = step_made.v;
+        }
         if (src_col == state->created_col) {
             value.tag = state->created ? FMT_TAG_TRUE : FMT_TAG_FALSE;
         } else if (!made && src_col < comb->n_cols) {
@@ -1060,6 +1167,7 @@ static void write_close(exec_op *oper)
         exec_batch_unref(exec_op_ctx(oper)->lobs, state->comb.ptr);
         exec_op_slab_put(oper, state->comb);
     }
+    if (state->scratch.ptr != nullptr && made_more(state)->open) pc_array_close(&made_more(state)->more);
     mem_slab *slabs[] = {&state->scratch, &state->deleted, &state->arg};
     for (size_t i = 0; i < sizeof slabs / sizeof slabs[0]; i++)
         if (slabs[i]->ptr != nullptr) exec_op_slab_put(oper, *slabs[i]);

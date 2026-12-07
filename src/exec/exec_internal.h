@@ -342,6 +342,7 @@ struct exec_hg_spec {
     cn_status (*merge)(void *ctx, struct exec_hg_rec *acc, const struct exec_hg_rec *next);
     void *ctx;
     bool multi; /* a join's build side: every insert is a record of its own, no find, no merge */
+    bool outer; /* multi: a probe record is given even when its pass holds no build record */
 };
 struct exec_hg;
 static inline uint8_t *exec_hg_key(struct exec_hg_rec *rec)
@@ -386,8 +387,9 @@ uint64_t exec_hg_spills(const struct exec_hg *hg);
  * the probe records back one at a time, CN_EOF after the last, each while the table holds the build records it can
  * match (exec_hg_match), and each exactly once with every build record of its hash: a partition that does not fit is
  * split again with its probes, and one hash whose build records do not fit is handled in passes that each give the
- * probes again. A probe record of a pass that holds no build record is not given. The record given holds until the next
- * call. */
+ * probes again. A probe record of a pass that holds no build record is not given unless spec.outer. The record given
+ * holds until the next call, and exec_hg_probe_done follows its pairs: *last is whether no later pass gives it again;
+ * if one does, it gives it with flags added to its own. */
 cn_status exec_hg_built(struct exec_hg *hg, bool *spilled);
 cn_status exec_hg_match(struct exec_hg *hg, uint64_t hash, uint64_t *at, struct exec_hg_rec **rec);
 /* A built multi table that did not spill, by slot: the records of one hash stand in consecutive slots, in arrival
@@ -398,6 +400,7 @@ struct exec_hg_rec *exec_hg_slot(struct exec_hg *hg, uint64_t slot);
 uint64_t exec_hg_run(const struct exec_hg *hg, uint64_t slot);
 cn_status exec_hg_defer(struct exec_hg *hg, uint64_t hash, const uint8_t *body, uint32_t body_len);
 cn_status exec_hg_next_probe(struct exec_hg *hg, struct exec_hg_rec **rec);
+cn_status exec_hg_probe_done(struct exec_hg *hg, struct exec_hg_rec *rec, uint32_t flags, bool *last);
 
 /* A label expression (LABEL, WILDCARD, AND, OR, NOT) as a postfix program, tested against one element's labels or its
  * one relationship type. */
@@ -421,6 +424,8 @@ cn_status exec_value_add(struct exec_ctx *ctx, const val_ref *left, const val_re
 cn_status exec_value_prop(struct exec_ctx *ctx, const val_ref *element, uint64_t key, val_ref *out);
 cn_status exec_value_get(struct exec_ctx *ctx, const val_ref *map, const val_ref *key, val_ref *out);
 cn_status exec_value_map(struct exec_ctx *ctx, val_ref *pairs, uint32_t n, val_ref *out);
+/* The union of two maps; for a key in both, the entry of upper. */
+cn_status exec_value_map_join(struct exec_ctx *ctx, const val_ref *lower, const val_ref *upper, val_ref *out);
 cn_status exec_value_list(struct exec_ctx *ctx, const val_ref *items, uint32_t n, val_ref *out);
 cn_status exec_value_in(struct exec_ctx *ctx, uint8_t mode, const val_ref *item, const val_ref *list, val_ref *out);
 cn_status exec_value_index(struct exec_ctx *ctx, const val_ref *subject, const val_ref *index, val_ref *out);
@@ -436,6 +441,9 @@ cn_status exec_eval_term_id(struct exec_ctx *ctx, uint64_t graph, const val_ref 
 enum : uint64_t { EXEC_EPHEMERAL_ID_BASE = 1ull << 63 };
 /* BNODE's id: graph 0's term sequence below 2^63 when the transaction can write, else an ephemeral id from 2^63 up. */
 cn_status exec_eval_blank_id(struct exec_ctx *ctx, uint64_t *id);
+/* run(ctx, arg) with the byte area of an evaluation, for a caller outside one (the loader making RDF terms); what run
+ * returns may borrow it until the next evaluation. */
+cn_status exec_scratch_run(struct exec_ctx *ctx, cn_status (*run)(struct exec_ctx *ctx, void *arg), void *arg);
 
 /* Inline sub-plans, for an operator that holds a SUBQUERY run at each evaluation (a Project, a PathSearch): children
  * 1 on are the sub-plans, and the holder takes EXEC_INLINE_SLABS more than its minimum. Before each evaluation of a
@@ -473,6 +481,7 @@ extern const exec_vtab exec_write_vtab;
 extern const exec_vtab exec_join_vtab;
 extern const exec_vtab exec_apply_vtab;
 extern const exec_vtab exec_union_vtab;
+extern const exec_vtab exec_side_effect_vtab;
 extern const exec_vtab exec_repeat_vtab;
 extern const exec_vtab exec_minus_vtab;
 extern const exec_vtab exec_construct_vtab;
@@ -499,7 +508,7 @@ cn_status exec_quad_eval(struct exec_ctx *ctx, plan_ref quad, const struct exec_
 void exec_quad_release(struct exec_ctx *ctx, val_ref vals[4]);
 extern const exec_vtab exec_aggregate_vtab;
 /* An aggregate's value over no row: the plan's plan_empty_result, else the function's own empty value. */
-cn_status exec_agg_empty(uint8_t empty_result, const struct exec_agg_vtab *vtab, val_ref *out);
+cn_status exec_agg_empty(struct exec_ctx *ctx, uint8_t empty_result, const struct exec_agg_vtab *vtab, val_ref *out);
 /* The content of a string, bytes or list value, inline or large, into dst; CN_ERR_INTERNAL past cap. */
 /* The AggFanout STATE bound: a combining Sort's payload holds it with a 3-byte head and a 12-byte side reference. */
 enum : uint32_t { EXEC_FANOUT_STATE_MAX = 4080 };
@@ -538,6 +547,11 @@ const struct func_entry *exec_fn_sparql_rows(uint32_t *n);
 const struct func_entry *exec_fn_gremlin_rows(uint32_t *n);
 const struct func_entry *exec_fn_element_rows(uint32_t *n);
 const struct func_entry *exec_agg_core_rows(uint32_t *n);
+const struct func_entry *exec_effect_rows(uint32_t *n);
+const struct func_entry *exec_fn_gtype_rows(uint32_t *n);
+const struct func_entry *exec_fn_gby_rows(uint32_t *n);
+const struct func_entry *exec_agg_gremlin_rows(uint32_t *n);
+void exec_effects_close(struct exec_ctx *ctx);
 
 /* Temporal and duration values for the evaluator: a property of one (CN_ERR_NOT_FOUND, no error set, for a name it
  * lacks), temporal + duration in either order, temporal - duration, duration +- duration, duration * number in either
@@ -607,6 +621,11 @@ cn_status fn_out_end(struct fn_out *out, val_ref *result); /* closes out */
 cn_status fn_out_keep(struct fn_out *out, val_ref *result);
 void fn_out_close(struct fn_out *out);
 cn_status fn_string(struct exec_ctx *ctx, const uint8_t *bytes, uint64_t n, val_ref *out);
+/* The operator needs no more input (a satisfied Limit): in a transaction that cannot write, the driver ends the
+ * inputs of the operators before it; elsewhere it changes nothing and the operator keeps skipping rows. */
+void exec_input_done(exec_op *oper);
+/* Cypher's range(from, upto[, step]); Unwind gives its items without building the list. */
+cn_status fn_range(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out);
 
 /* The items of a list, set or map, inline or large; a map's key comes as a string. */
 struct fn_iter {

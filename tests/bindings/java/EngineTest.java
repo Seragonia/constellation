@@ -114,6 +114,12 @@ public final class EngineTest {
             Check.equal(Arrays.asList(x, rel, y), (List<?>) b.getObject(3, 0));
             Check.equal("a", b.getObject(4, 0));
             Check.equal(2020L, b.getObject(5, 0));
+            Check.equal(Collections.singletonList("Person"), b.labels(x));
+            Check.equal(Collections.singletonMap("name", "a"), b.properties(x));
+            Check.equal("a", b.property(x, "name"));
+            Check.equal(null, b.property(x, "missing"));
+            Check.equal(Collections.singletonList("KNOWS"), b.labels(rel));
+            Check.equal(Collections.singletonMap("since", 2020L), b.properties(rel));
         }
     }
 

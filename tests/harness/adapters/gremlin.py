@@ -503,7 +503,7 @@ class Handle(ctypes.Structure):
 
 
 class CnError(ctypes.Structure):
-    _fields_ = (("opaque", ctypes.c_uint64 * 97),)
+    _fields_ = (("opaque", ctypes.c_uint64 * 99),)  # cn_error: 792 bytes
 
 
 CN_TYPE = {
@@ -632,7 +632,7 @@ class Driver:
     def bind(self, stmt: Handle, name: str, value: Value) -> None:
         raw = name.encode("utf-8")
         if value.kind in ("list", "map", "set"):
-            text = json.dumps(value.to_json() if value.kind != "set" else [json_of(item) for item in value.payload])
+            text = json.dumps(plain_json(value))
             data = text.encode("utf-8")
             self.call("cn_bind_text", stmt, raw, ctypes.c_uint64(len(raw)), CN_TYPE["JSON"], data,
                       ctypes.c_uint64(len(data)), ctypes.byref(self.error))  # fmt: skip
@@ -734,6 +734,19 @@ class Driver:
 
 class EngineError(Exception):
     """The engine returned an error; the message is its text."""
+
+
+def plain_json(value: Value) -> Any:
+    """A list, set or map parameter as the plain JSON that cn_bind_text reads; a set's elements are canonical."""
+    if value.kind == "set":
+        return [json_of(item) for item in value.payload]
+    if value.kind == "list":
+        return [plain_json(item) for item in value.payload]
+    if value.kind == "map":
+        return {key: plain_json(item) for key, item in value.payload}
+    if value.kind in ("null", "bool", "int", "float", "string"):
+        return value.payload
+    raise CaseError(f"a parameter of kind {value.kind} inside a list or map the adapter cannot bind")
 
 
 def json_of(canonical: list[Any]) -> Any:

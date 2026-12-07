@@ -135,6 +135,7 @@ ARROW_ERROR, ARROW_REFERENCE, ARROW_HOST = 0, 1, 2
     TRIPLE_END,
 ) = range(1, 15)
 _INT64_MIN, _INT64_MAX = -(2**63), 2**63 - 1
+_UINT64_MAX = 2**64 - 1  # a streamed value's length: unknown, ended by end()
 _EVENTS_PER_READ = 16  # the extension reads at most this many events per call
 KIND_NAMES = ("", "database", "connection", "statement", "builder", "result", "batch", "lob", "reader", "writer")
 
@@ -328,7 +329,7 @@ class Statement(_c.Statement, _Closing):
     def bind_stream(self, name, fileobj, type_code=_STRING, chunk=1 << 16):
         """Binds a string (UTF-8 bytes) or bytes value of any length read from a binary file object."""
         with self.bind_writer(name) as writer:
-            writer.scalar("" if type_code == _STRING else b"")
+            writer._large(type_code, _UINT64_MAX)
             while data := fileobj.read(chunk):
                 writer.write(bytes(data))
             writer.end()

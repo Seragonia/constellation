@@ -280,9 +280,9 @@ static bool sp_agg_out(const char *name, uint32_t argc, const val_ref *rows, uin
     const struct exec_agg_vtab *vtab = entry->impl;
     cn_status status = CN_OK;
     if (n_rows == 0) {
-        status = vtab->empty(out);
+        status = vtab->empty(&fixture.ctx, out);
     } else {
-        vtab->init(sp_state);
+        vtab->init(&fixture.ctx, sp_state);
         for (uint32_t i = 0; i < n_rows && status == CN_OK; i++)
             status = vtab->step(&fixture.ctx, sp_state, &rows[(size_t)i * argc], argc);
         if (status == CN_OK) status = vtab->finalize(&fixture.ctx, sp_state, out);
@@ -346,12 +346,12 @@ static void typed_aggregates_body(void *, uint32_t, int *failed)
     /* two partial states merge: the integers of one join the decimal total of the other */
     const struct exec_agg_vtab *sum = fn_find(5, "SUM", 1)->impl;
     val_ref left[] = {fn_i(1), sp_dec("0.5")}, right[] = {fn_i(2)}, merged;
-    sum->init(sp_state);
-    sum->init(sp_other);
+    sum->init(&fixture.ctx, sp_state);
+    sum->init(&fixture.ctx, sp_other);
     CN_CHECK(sum->step(&fixture.ctx, sp_state, &left[0], 1) == CN_OK);
     CN_CHECK(sum->step(&fixture.ctx, sp_state, &left[1], 1) == CN_OK);
     CN_CHECK(sum->step(&fixture.ctx, sp_other, &right[0], 1) == CN_OK);
-    CN_CHECK(sum->merge(sp_state, sp_other) == CN_OK);
+    CN_CHECK(sum->merge(&fixture.ctx, sp_state, sp_other) == CN_OK);
     CN_CHECK(sum->finalize(&fixture.ctx, sp_state, &merged) == CN_OK && fn_is(&merged, "3.5"));
     val_ref order[] = {fn_i(3), sp_dec("2.5"), fn_f(2.75)};
     CN_CHECK(sp_agg("MIN", 1, order, 3, "2.5") && sp_agg("MAX", 1, order, 3, "3"));

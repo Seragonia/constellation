@@ -72,6 +72,16 @@ struct io_read_parquet {
     uint8_t meta_saved[TMP_SAVED_BYTES]; /* per row group its rows and column chunks */
 };
 
+/* The arrow_c reader: pos is the next record, the buffer holds buf_len bytes from buf_off. */
+struct io_read_arrow {
+    uint64_t pos;
+    uint64_t record;
+    uint64_t buf_off;
+    uint32_t buf_len;
+    uint32_t n_cols;
+    bool ended;
+};
+
 struct io_reader_state {
     struct exec_ctx *ctx;
     const struct io_options *options;
@@ -84,6 +94,7 @@ struct io_reader_state {
     union {
         struct io_read_csv csv;
         struct io_read_parquet parquet;
+        struct io_read_arrow arrow;
     } u;
 };
 static_assert(sizeof(struct io_reader_state) <= IO_HANDLE_BYTES);
@@ -154,7 +165,7 @@ struct io_nt_statement {
     bool empty; /* a blank or comment line */
 };
 
-/* The statement on line. A line that is not one is CN_ERR_IMPORT_CORRUPT, RDF 1.2 syntax CN_ERR_UNSUPPORTED, both
+/* The statement on line. A line that is not one is CN_ERR_IMPORT_CORRUPT, RDF 1.2 syntax CN_ERR_UNSUPPORTED_RDF12, both
  * with *column (1 to IO_NT_COLS, 0 for the line) and *reason; read errors pass through. */
 cn_status io_nt_parse(struct io_nt_line *line, bool quads, struct io_nt_statement *out, uint32_t *column,
                       const char **reason);
@@ -162,11 +173,92 @@ cn_status io_nt_parse(struct io_nt_line *line, bool quads, struct io_nt_statemen
 cn_status io_nt_set(struct io_reader_state *reader, struct exec_batch *batch, struct io_nt_line *line,
                     const struct io_nt_statement *statement, uint8_t *scratch);
 
+/* The term lexer N-Triples and Turtle share. A lexer that fails sets reason and returns CN_ERR_IMPORT_CORRUPT, or
+ * CN_ERR_UNSUPPORTED_RDF12 for RDF 1.2 syntax. */
+struct io_nt_cursor {
+    struct io_nt_line *line;
+    uint64_t pos;
+    const char *reason;
+    uint32_t column;
+};
+int io_nt_at(struct io_nt_line *line, uint64_t pos);
+bool io_nt_char(struct io_nt_line *line, uint64_t pos, uint32_t *cp, uint32_t *len);
+/* A term's next character, an escape its kind allows decoded. */
+bool io_nt_unit(struct io_nt_line *line, uint8_t kind, uint64_t pos, uint32_t *cp, uint32_t *len);
+/* The IRI from the '<' at cur->pos; *absolute when it has a scheme. */
+cn_status io_nt_iri(struct io_nt_cursor *cur, struct io_nt_term *term, bool *absolute);
+/* The blank node label from the "_:" at cur->pos; colon: ':' is a label character, as in N-Triples. */
+cn_status io_nt_blank(struct io_nt_cursor *cur, struct io_nt_term *term, bool colon);
+/* The language tag from the '@' at cur->pos. */
+cn_status io_nt_lang(struct io_nt_cursor *cur, struct io_nt_term *lang);
+cn_status io_nt_decode(struct io_nt_line *line, const struct io_nt_term *term, uint8_t *buf, uint32_t cap,
+                       io_piece_fn *piece, void *ctx);
+bool io_pn_u(uint32_t c);
+bool io_pn_chars(uint32_t c);
+
+/* Turtle and TriG go through the CSV reader too, a record being a statement: a directive, triples up to their '.', a
+ * TriG graph's opening up to its '{', or its '}' with the triples before it. The columns are those of N-Quads; a row's
+ * sequence is its triple's ordinal in the source. */
+struct io_ttl_scan {
+    uint32_t depth; /* of '[' and '(' */
+    uint8_t state;
+    uint8_t quotes; /* closing quotes seen in a long string */
+    uint8_t quote;
+    bool escape;
+    bool content; /* more than spaces and comments */
+    bool word_start;
+};
+/* Scans bytes[0, n) of a record from where scan stands: IO_CSV_RECORD with *used its last bytes, IO_CSV_COMMENT for
+ * a tail of spaces and comments, or IO_CSV_MORE with *used the bytes taken, which may stop short of n so that the next
+ * call sees a byte again with what follows it. */
+uint8_t io_ttl_feed(struct io_ttl_scan *scan, const uint8_t *bytes, uint32_t n, bool at_end, uint32_t *used);
+
+/* The reader state of Turtle and TriG, in the window's column area, which a park keeps. The prefix table is the names
+ * area; the work array (the CSV column table) holds the TriG graph label, then a record's parse. */
+enum : uint32_t { IO_TTL_CUT_BYTES = 192 };
+struct io_ttl_state {
+    uint64_t triples;  /* in the records before this one */
+    uint64_t skip;     /* this record's triples already in a batch */
+    uint64_t line;     /* where the record starts, from 1 */
+    uint64_t base_off; /* the base IRI in the names area */
+    uint64_t base_len;
+    uint64_t graph_len;
+    uint64_t held_start; /* a record past the input area that a full batch cut, kept in temp */
+    uint64_t held_lines;
+    uint8_t held[TMP_SAVED_BYTES];
+    uint8_t cut[IO_TTL_CUT_BYTES]; /* where a full batch cut the record's parse */
+    uint8_t graph_tag; /* FMT_TAG_NULL: the default graph */
+    bool has_base;
+    bool checked; /* the record was checked whole and its directives applied */
+    bool in_block;
+    bool is_held;
+    bool has_cut;
+};
+struct io_ttl_state *io_csv_ttl(struct io_reader_state *reader);
+struct pc_array *io_csv_work(struct io_reader_state *reader);
+uint8_t *io_csv_scratch(struct io_reader_state *reader);
+cn_status io_csv_names_add(struct io_reader_state *reader, const uint8_t *bytes, uint32_t len);
+cn_status io_csv_names_read(struct io_reader_state *reader, uint64_t off, uint32_t len, uint8_t *dst);
+uint64_t io_csv_names_len(const struct io_reader_state *reader);
+
+cn_status io_ttl_open(struct io_reader_state *reader);
+/* The record on line, which starts at start in the text: its triples into out after the skipped ones; CN_PENDING
+ * when out fills. A record that is not well formed is CN_ERR_IMPORT_CORRUPT, RDF 1.2 syntax CN_ERR_UNSUPPORTED_RDF12,
+ * with *row its line and *reason; read errors pass through. */
+cn_status io_ttl_record(struct io_reader_state *reader, struct exec_batch *out, struct io_nt_line *line, uint64_t start,
+                        uint64_t *row, const char **reason);
+
 cn_status io_parquet_open(struct io_reader_state *reader);
 cn_status io_parquet_next(struct io_reader_state *reader, struct exec_batch *out);
 cn_status io_parquet_schema(struct io_reader_state *reader, struct io_schema *out);
 void io_parquet_close(struct io_reader_state *reader);
 cn_status io_parquet_park(struct io_reader_state *reader);
 cn_status io_parquet_unpark(struct io_reader_state *reader);
+
+cn_status io_arrow_open(struct io_reader_state *reader);
+cn_status io_arrow_next(struct io_reader_state *reader, struct exec_batch *out);
+cn_status io_arrow_schema(struct io_reader_state *reader, struct io_schema *out);
+cn_status io_arrow_park(struct io_reader_state *reader);
+cn_status io_arrow_unpark(struct io_reader_state *reader);
 
 #endif

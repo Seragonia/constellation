@@ -1,0 +1,1 @@
+g.V().hasLabel('person').has('age', gt(30)).out('knows').values('name').order().by(desc).limit(3)

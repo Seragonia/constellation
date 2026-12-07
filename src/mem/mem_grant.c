@@ -248,6 +248,11 @@ uint32_t mem_grant_shrink(mem_runtime *runtime, mem_account account, uint32_t sl
     return taken;
 }
 
+uint32_t mem_grant_of(mem_runtime *runtime, mem_account account)
+{
+    return mem_word_granted(atomic_load_explicit(&mem_account_entry(runtime, account)->grant_used, memory_order_relaxed));
+}
+
 uint32_t mem_grant_shrink_request(mem_runtime *runtime, mem_account account)
 {
     return atomic_load_explicit(&mem_account_entry(runtime, account)->shrink_wanted, memory_order_relaxed);

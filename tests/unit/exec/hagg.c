@@ -113,12 +113,41 @@ static plan_ref group_top(plan_ref child, uint32_t n_keys, uint32_t n_items, con
     return exec_test_result(&fixture, node, n, any_tags());
 }
 
+/* group_top with each item's value shown by its size and the 12 characters from start: the text of a large value
+ * does not show its content. */
+static plan_ref group_view(plan_ref child, uint32_t n_keys, uint32_t n_items, const plan_ref *items, int64_t start)
+{
+    plan_ref cols[GROUP_COLS_MAX];
+    for (uint32_t i = 0; i < n_keys; i++) cols[i] = exec_test_col(&fixture, i);
+    struct plan_aggregate params = {.keys = exec_test_list(&fixture, n_keys, cols),
+                                    .functions = exec_test_list(&fixture, n_items, items)};
+    plan_ref node = exec_test_node(&fixture, PLAN_OP_AGGREGATE, child, &params, sizeof params, n_keys + n_items,
+                                   any_tags());
+    uint32_t n = n_keys;
+    for (uint32_t i = 0; i < n_items; i++) {
+        const plan_ref col = exec_test_col(&fixture, n_keys + i);
+        cols[n++] = exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, builtin("size", 1), 0, 1, col);
+        cols[n++] = exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, builtin("substring", 3), 0, 3, col,
+                                   exec_test_int(&fixture, start), exec_test_int(&fixture, 12));
+    }
+    struct plan_project project = {.items = exec_test_list(&fixture, n, cols)};
+    node = exec_test_node(&fixture, PLAN_OP_PROJECT, node, &project, sizeof project, n, any_tags());
+    return exec_test_result(&fixture, node, n, any_tags());
+}
+
+/* Whether the Sort keys VALUE; without, its slot repeats the ordinal, as the optimizer plans items without DISTINCT or
+ * ORDER BY. */
+static bool value_keyed = true;
+
 /* The sort-based grouping: AggFanout, a Sort that combines equal keys, then group_top. */
-static plan_ref sort_group(plan_ref child, uint32_t n_keys, const plan_ref *keys, uint32_t n_items,
-                           const plan_ref *items)
+static plan_ref sort_group_view(plan_ref child, uint32_t n_keys, const plan_ref *keys, uint32_t n_items,
+                                const plan_ref *items, int64_t view)
 {
     static plan_ref sort_keys[GROUP_KEYS_MAX + PLAN_FANOUT_STATE];
-    for (uint32_t i = 0; i < n_keys + PLAN_FANOUT_STATE; i++) sort_keys[i] = sort_key_of(exec_test_col(&fixture, i));
+    for (uint32_t i = 0; i < n_keys + PLAN_FANOUT_STATE; i++) {
+        const bool ordinal = !value_keyed && i == n_keys + PLAN_FANOUT_VALUE;
+        sort_keys[i] = sort_key_of(exec_test_col(&fixture, ordinal ? n_keys + PLAN_FANOUT_ORDINAL : i));
+    }
     struct plan_aggregate params = {.keys = exec_test_list(&fixture, n_keys, keys),
                                     .functions = exec_test_list(&fixture, n_items, items)};
     const uint32_t n_fan = n_keys + PLAN_FANOUT_COLUMNS;
@@ -130,18 +159,31 @@ static plan_ref sort_group(plan_ref child, uint32_t n_keys, const plan_ref *keys
     if (plan_node_pin(&fixture.arena, node, &pinned) != CN_OK) return 0;
     pinned->flags |= PLAN_NODE_SORT_COMBINE;
     plan_node_unpin(&fixture.arena, node);
-    return group_top(node, n_keys, n_items, items);
+    return view >= 0 ? group_view(node, n_keys, n_items, items, view) : group_top(node, n_keys, n_items, items);
 }
 
 /* The hash grouping: a HashAggregate with the same parameters as sort_group's AggFanout, then group_top. */
-static plan_ref hash_group(plan_ref child, uint32_t n_keys, const plan_ref *keys, uint32_t n_items,
-                           const plan_ref *items)
+static plan_ref hash_group_view(plan_ref child, uint32_t n_keys, const plan_ref *keys, uint32_t n_items,
+                                const plan_ref *items, int64_t view)
 {
     struct plan_aggregate params = {.keys = exec_test_list(&fixture, n_keys, keys),
                                     .functions = exec_test_list(&fixture, n_items, items)};
     plan_ref node = exec_test_node(&fixture, PLAN_OP_HASH_AGG, child, &params, sizeof params,
                                    n_keys + PLAN_FANOUT_COLUMNS, any_tags());
-    return group_top(node, n_keys, n_items, items);
+    return view >= 0 ? group_view(node, n_keys, n_items, items, view) : group_top(node, n_keys, n_items, items);
+}
+
+/* The groupings without a view of their values. */
+static plan_ref sort_group(plan_ref child, uint32_t n_keys, const plan_ref *keys, uint32_t n_items,
+                           const plan_ref *items)
+{
+    return sort_group_view(child, n_keys, keys, n_items, items, -1);
+}
+
+static plan_ref hash_group(plan_ref child, uint32_t n_keys, const plan_ref *keys, uint32_t n_items,
+                           const plan_ref *items)
+{
+    return hash_group_view(child, n_keys, keys, n_items, items, -1);
 }
 
 /* A Distinct over the whole row of n columns, sorted or hashed, and its Result. */
@@ -321,6 +363,120 @@ static void limits_body(void *, uint32_t, int *failed)
     const plan_ref input = exec_test_values(&fixture, 1, 1, &zero, any_tags());
     const plan_ref root = hash_group(input, GROUP_KEYS_MAX, keys, 1, &count_star);
     CN_CHECK(exec_test_rows(&fixture, root, GRANT, got, sizeof got, &batches) == CN_ERR_INTERNAL);
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+enum : uint32_t { TEXT_KEYS = 300, TEXT_PAD = 500 };
+
+static plan_ref item_distinct(uint32_t func, plan_ref arg)
+{
+    struct plan_agg_item spec = {.func = func, .distinct = 1, .args = exec_test_list(&fixture, 1, &arg)};
+    return exec_test_object(&fixture, &spec, sizeof spec);
+}
+
+static uint32_t sparql_builtin(const char *name)
+{
+    const struct func_entry *found = nullptr;
+    if (exec_func_find(fixture.ctx.funcs, 5, (cn_slice){(const uint8_t *)name, strlen(name)}, 1, &found) != CN_OK)
+        return UINT32_MAX;
+    return exec_func_id(fixture.ctx.funcs, found);
+}
+
+/* One row per integer i from 0 to rows - 1: i mod TEXT_KEYS, and a string of TEXT_PAD bytes, i's digits and TEXT_PAD
+ * bytes again, which passes the inline bound and so is a temp large value, then doubled the given number of times. */
+static plan_ref text_input(uint32_t rows, uint32_t doublings)
+{
+    static char pad[TEXT_PAD + 1];
+    memset(pad, 'p', TEXT_PAD);
+    const plan_ref zero = exec_test_int(&fixture, 0);
+    plan_ref root = exec_test_values(&fixture, 1, 1, &zero, any_tags());
+    const plan_ref list = exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, builtin("range", 2), 0, 2,
+                                         exec_test_int(&fixture, 0), exec_test_int(&fixture, (int64_t)rows - 1));
+    struct plan_unwind unwind = {.list = list, .out_col = 1};
+    root = exec_test_node(&fixture, PLAN_OP_UNWIND, root, &unwind, sizeof unwind, 2, any_tags());
+    const plan_ref i = exec_test_col(&fixture, 1);
+    const plan_ref key = exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_MOD, 0, 0, 2, i,
+                                        exec_test_int(&fixture, TEXT_KEYS));
+    const plan_ref digits = exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, builtin("toString", 1), 0, 1, i);
+    plan_ref text = exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_ADD, 0, 0, 2, exec_test_str(&fixture, pad),
+                                   digits);
+    text = exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_ADD, 0, 0, 2, text, exec_test_str(&fixture, pad));
+    const plan_ref items[] = {key, text};
+    struct plan_project project = {.items = exec_test_list(&fixture, 2, items)};
+    root = exec_test_node(&fixture, PLAN_OP_PROJECT, root, &project, sizeof project, 2, any_tags());
+    for (uint32_t d = 0; d < doublings; d++) {
+        const plan_ref twice[] = {exec_test_col(&fixture, 0),
+                                  exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_ADD, 0, 0, 2,
+                                                 exec_test_col(&fixture, 1), exec_test_col(&fixture, 1))};
+        project = (struct plan_project){.items = exec_test_list(&fixture, 2, twice)};
+        root = exec_test_node(&fixture, PLAN_OP_PROJECT, root, &project, sizeof project, 2, any_tags());
+    }
+    return root;
+}
+
+/* min and max in the hash plan give the sort plan's rows: over mixed types with equivalent values (1 and 1.0, 0.0 and
+ * -0.0, NaN), with DISTINCT, in SPARQL's order, and over temp large values in a table that spills. */
+static void choose_body(void *, uint32_t, int *failed)
+{
+    uint32_t batches = 0;
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    const uint32_t count_star = builtin("count", 0);
+    const uint32_t min = builtin("min", 1);
+    const uint32_t max = builtin("max", 1);
+    const uint32_t sum = builtin("sum", 1);
+    const uint32_t sp_min = sparql_builtin("MIN");
+    const uint32_t sp_max = sparql_builtin("MAX");
+    CN_CHECK(count_star != UINT32_MAX && min != UINT32_MAX && max != UINT32_MAX && sum != UINT32_MAX &&
+             sp_min != UINT32_MAX && sp_max != UINT32_MAX);
+    const plan_ref mixed = exec_test_col(&fixture, 1);
+    const plan_ref value = exec_test_col(&fixture, 2);
+    const plan_ref items[] = {item(min, 1, &mixed),    item(count_star, 0, nullptr), item(max, 1, &mixed),
+                              item_distinct(min, value), item(sum, 1, &value),        item(max, 1, &value),
+                              item(sp_min, 1, &mixed), item(sp_max, 1, &mixed)};
+    const plan_ref keys[] = {exec_test_col(&fixture, 0)};
+    CN_CHECK(exec_test_rows(&fixture, sort_group(small_input(3, true), 1, keys, 8, items), GRANT, want, sizeof want,
+                            &batches) == CN_OK);
+    CN_CHECK(exec_test_rows(&fixture, hash_group(small_input(3, true), 1, keys, 8, items), GRANT, got, sizeof got,
+                            &batches) == CN_OK);
+    CN_CHECK(want[0] != '\0' && bag_equal(want, got));
+
+    const plan_ref text = exec_test_col(&fixture, 1);
+    const plan_ref text_items[] = {item(min, 1, &text), item(max, 1, &text)};
+    const plan_ref text_keys[] = {exec_test_col(&fixture, 0)};
+    const plan_ref sorted = sort_group_view(text_input(3 * TEXT_KEYS, 0), 1, text_keys, 2, text_items, TEXT_PAD - 2);
+    CN_CHECK(exec_test_rows(&fixture, sorted, GRANT, want, sizeof want, &batches) == CN_OK);
+    CN_CHECK(strstr(want, "1001,pp0ppppppppp,1003,pp600ppppppp;") != nullptr);
+    exec_hg_test_fixed = true;
+    const uint64_t before = exec_hg_test_spilled;
+    const plan_ref hashed = hash_group_view(text_input(3 * TEXT_KEYS, 0), 1, text_keys, 2, text_items, TEXT_PAD - 2);
+    const cn_status spilled = exec_test_rows(&fixture, hashed, GRANT_SMALL, got, sizeof got, &batches);
+    exec_hg_test_fixed = false;
+    CN_CHECK(spilled == CN_OK && exec_hg_test_spilled > before && bag_equal(want, got));
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+/* An aggregate of two arguments through the fanout gives what it gives over its input directly: with a first argument
+ * above 1,000 bytes, and above 32,000 bytes, the list of arguments is a temp large value. */
+static void large_args_body(void *, uint32_t, int *failed)
+{
+    uint32_t batches = 0;
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    const struct func_entry *found = nullptr;
+    CN_CHECK(exec_func_find(fixture.ctx.funcs, 5, (cn_slice){(const uint8_t *)"GROUP_CONCAT", 12}, 2, &found) ==
+             CN_OK);
+    const uint32_t concat = exec_func_id(fixture.ctx.funcs, found);
+    const plan_ref args[] = {exec_test_col(&fixture, 1), exec_test_str(&fixture, ",")};
+    const plan_ref items[] = {item(concat, 2, args)};
+    for (uint32_t doublings = 0; doublings <= 6; doublings += 6) {
+        const int64_t at = ((int64_t)1000 << doublings) - 4;
+        const plan_ref direct = group_view(text_input(3, doublings), 0, 1, items, at);
+        CN_CHECK(exec_test_rows(&fixture, direct, GRANT, want, sizeof want, &batches) == CN_OK);
+        value_keyed = false;
+        const plan_ref sorted = sort_group_view(text_input(3, doublings), 0, nullptr, 1, items, at);
+        value_keyed = true;
+        CN_CHECK(exec_test_rows(&fixture, sorted, GRANT, got, sizeof got, &batches) == CN_OK);
+        CN_CHECK(strtoull(want, nullptr, 10) == 3 * (1001ull << doublings) + 2 && strcmp(want, got) == 0);
+    }
     CN_CHECK(exec_test_close(&fixture));
 }
 
@@ -709,6 +865,71 @@ CN_TEST(u_exec_hdistinct_equal)
     bool ok = exec_test_run(&fixture, distinct_body);
     exec_test_stop(&fixture);
     exec_hg_test_fixed = false;
+    CN_CHECK(ok);
+}
+
+CN_TEST(u_exec_hagg_choose)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, choose_body);
+    exec_test_stop(&fixture);
+    exec_hg_test_fixed = false;
+    CN_CHECK(ok);
+}
+
+CN_TEST(u_exec_agg_large_args)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, large_args_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
+enum : uint32_t { GROUP_PAIRS = 6000, GROUP_MAP_KEYS = 2000 };
+
+/* Gremlin group() over GROUP_PAIRS pairs (toString(i % GROUP_MAP_KEYS), i), whose list passes the inline bound many
+ * times: the map has every key once, with the last value given for it. */
+static void group_map_body(void *, uint32_t, int *failed)
+{
+    uint32_t batches = 0;
+    static char out[256];
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    const struct func_entry *found = nullptr;
+    CN_CHECK(exec_func_find(fixture.ctx.funcs, 4, (cn_slice){(const uint8_t *)"group", 5}, 2, &found) == CN_OK);
+    const plan_ref zero = exec_test_int(&fixture, 0);
+    plan_ref root = exec_test_values(&fixture, 1, 1, &zero, any_tags());
+    const plan_ref list = exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, builtin("range", 2), 0, 2,
+                                         exec_test_int(&fixture, 0), exec_test_int(&fixture, GROUP_PAIRS - 1));
+    struct plan_unwind unwind = {.list = list, .out_col = 1};
+    root = exec_test_node(&fixture, PLAN_OP_UNWIND, root, &unwind, sizeof unwind, 2, any_tags());
+    const plan_ref i = exec_test_col(&fixture, 1);
+    const plan_ref mod = exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_MOD, 0, 0, 2, i,
+                                        exec_test_int(&fixture, GROUP_MAP_KEYS));
+    plan_ref cols[3] = {exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, builtin("toString", 1), 0, 1, mod), i};
+    struct plan_project pairs = {.items = exec_test_list(&fixture, 2, cols)};
+    root = exec_test_node(&fixture, PLAN_OP_PROJECT, root, &pairs, sizeof pairs, 2, any_tags());
+    const plan_ref args[2] = {exec_test_col(&fixture, 0), exec_test_col(&fixture, 1)};
+    const plan_ref group = item(exec_func_id(fixture.ctx.funcs, found), 2, args);
+    struct plan_aggregate params = {.functions = exec_test_list(&fixture, 1, &group)};
+    root = exec_test_node(&fixture, PLAN_OP_AGGREGATE, root, &params, sizeof params, 1, any_tags());
+    const plan_ref map = exec_test_col(&fixture, 0);
+    cols[0] = exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, builtin("size", 1), 0, 1,
+                             exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, builtin("keys", 1), 0, 1, map));
+    cols[1] = exec_test_expr(&fixture, PLAN_EXPR_INDEX, 0, 0, 0, 2, map, exec_test_str(&fixture, "0"));
+    cols[2] = exec_test_expr(&fixture, PLAN_EXPR_INDEX, 0, 0, 0, 2, map, exec_test_str(&fixture, "1999"));
+    struct plan_project view = {.items = exec_test_list(&fixture, 3, cols)};
+    root = exec_test_node(&fixture, PLAN_OP_PROJECT, root, &view, sizeof view, 3, any_tags());
+    root = exec_test_result(&fixture, root, 3, any_tags());
+    CN_CHECK(exec_test_rows(&fixture, root, GRANT_SMALL, out, sizeof out, &batches) == CN_OK);
+    CN_CHECK(strcmp(out, "2000,4000,5999;") == 0);
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_exec_agg_group_map)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, group_map_body);
+    exec_test_stop(&fixture);
     CN_CHECK(ok);
 }
 

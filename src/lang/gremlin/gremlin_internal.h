@@ -75,7 +75,7 @@ enum : uint16_t {
     GREMLIN_TOK_PLUS,
 };
 
-enum : uint32_t { GREMLIN_PUNCT_COUNT = 13, GREMLIN_ERROR_COUNT = 67 };
+enum : uint32_t { GREMLIN_PUNCT_COUNT = 13, GREMLIN_ERROR_COUNT = 70 };
 extern const struct lang_punct gremlin_puncts[GREMLIN_PUNCT_COUNT];
 /* Sorted by (detail, func) with strcmp; a func of "step:variant" names one of a step's checks. */
 extern const struct lang_error_map gremlin_errors[GREMLIN_ERROR_COUNT];
@@ -141,7 +141,9 @@ struct gremlin_state {
     uint8_t phase;
     uint8_t mode;        /* the parse loop's position, a gremlin_parse_mode */
     uint8_t query_flags; /* the check phase's findings on the current query, GREMLIN_QUERY_* */
-    uint8_t pad[5];
+    uint8_t deferred;    /* a parameter names a label or key, and the compile has no values: wait for the execute */
+    uint8_t value_keyed; /* a parameter's value named a label or key, so the plan holds for that value only */
+    uint8_t pad[3];
     plan_ref tree;      /* the QUERIES node */
     plan_ref frames;    /* the parse phase's open containers: a chain of gremlin_frame records */
     plan_ref pending;   /* the parse phase's last finished node */
@@ -150,7 +152,11 @@ struct gremlin_state {
     uint64_t budget;    /* units left in this turn: tokens when parsing, tree nodes after */
     uint64_t query_pos; /* offset of the current query */
     plan_ref params;    /* the query's parameter names, plan_name records in order of first use */
-    uint64_t graph;     /* the statement's bound graph, where scans, expands and writes run; set before each turn */
+    struct bind_name_index param_index;
+    uint64_t graph;    /* the statement's bound graph, where scans, expands and writes run; set before each turn */
+    /* The execute's parameter values, set before each turn; null at prepare. */
+    cn_status (*param)(void *param_ctx, uint32_t index, val_ref *out);
+    void *param_ctx;
 };
 enum : uint8_t {
     GREMLIN_QUERY_READ_ONLY = 1,   /* withStrategies(ReadOnlyStrategy) */

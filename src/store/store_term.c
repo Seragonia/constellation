@@ -350,6 +350,23 @@ cn_status store_term_get(struct txn *txn, uint64_t graph, uint64_t id, struct va
     return CN_OK;
 }
 
+cn_status store_term_value(struct txn *txn, uint64_t graph, uint64_t id, uint8_t *buf, val_ref *out)
+{
+    if ((id & INLINE_INT) != 0) return inline_term(id, out) ? CN_OK : CN_ERR_ENTITY_NOT_FOUND;
+    uint32_t len = 0;
+    bool lob = false, found = false;
+    lob_loc loc;
+    CN_TRY(id2term_read(txn, graph, id, buf, &len, &lob, &loc, &found));
+    if (!found) return CN_ERR_ENTITY_NOT_FOUND;
+    if (lob) {
+        *out = (val_ref){.tag = FMT_TAG_LOB_REF};
+        memcpy(out->u.raw, &loc, sizeof loc);
+        return CN_OK;
+    }
+    base_cursor cur = {buf, buf + len};
+    return val_decode(&cur, out) && cur.p == cur.end ? CN_OK : CN_ERR_CORRUPT_PAGE;
+}
+
 cn_status store_key_tuple(const struct txn *txn, uint16_t tag, uint64_t graph, uint64_t index, uint32_t n,
                           store_tuple_fn *value_of, void *ctx, struct store_key *key, bool *present, bool *cut)
 {

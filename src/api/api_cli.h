@@ -43,5 +43,8 @@ cn_status cli_chain_append(struct cli_chain *c, const uint8_t *bytes, uint64_t n
 uint32_t cli_chain_at(const struct cli_chain *c, uint64_t offset, const uint8_t **ptr);
 /* Gives every slab of the chain back and empties it. */
 void cli_chain_free(struct cli_chain *c);
+/* cn_bind_text's CN_TYPE_JSON for the parameter at index, from the len bytes of the chain at offset, so a JSON value
+ * of any size is never held whole. */
+cn_status cn_cli_bind_json_at(cn_stmt, uint32_t index, const struct cli_chain *chain, uint64_t offset, uint64_t len);
 
 #endif

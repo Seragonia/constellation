@@ -22,6 +22,8 @@ enum : uint32_t {
      * graph (append mode, the node sorter) is its real id alone, 8 bytes; a load's node record is never that short. */
     LD_NODE_LABELS_AT = 20,
 };
+/* The label set of a created candidate's node record (missing 'create') until the ids pass keeps it. */
+static constexpr uint64_t LD_CANDIDATE = UINT64_MAX;
 
 /* Byte offsets. The work slab holds one key at 0; the aux slab the other key at 0 and, between two keys, the ids of a set
  * (ld_set_read). The cells slab holds the two cells read from the batch and the stream record head. The pay slab holds a
@@ -67,6 +69,7 @@ enum ld_phase : uint8_t {
     LD_PH_REL_SORT_RTYPE,
     LD_PH_REL_BUILD_RTYPE,
     LD_PH_STATS,         /* KS_STATDELTA from the counts */
+    LD_PH_QUADS,         /* the quad sources, written through the store (ld_pass_quads.c) */
     LD_PH_REJECTS,       /* every rejected row, in input order, to the reject sink; the reject limit is checked here */
     LD_PH_PUBLISH,       /* the graph's descriptor, then the tree references for the commit */
     LD_PH_DONE,
@@ -104,6 +107,9 @@ enum ld_stream_id : uint8_t {
     LD_S_OCC,         /* the occurrences of data names, in name order: name, then (sequence, slot) */
     LD_S_IDS,         /* the occurrences with their ids: (sequence, slot) key, then the id */
     LD_S_IDS_SORTED,
+    LD_S_TERMV,       /* the value encoding of each distinct RDF term, in NAMES order */
+    LD_S_TIDS_SORTED, /* the type names' IDS_SORTED: with missing 'create' the type names are joined before the label ones are read */
+    LD_S_ENDS,        /* missing 'create': each relationship end's key, then its key columns' value encodings */
     LD_S_COUNT,
 };
 
@@ -117,6 +123,7 @@ struct ld_keylabel {
     uint64_t arity;
     uint64_t props_at, props_n;
     uint64_t tags_at; /* its key columns' tags in keytags: 0 until a node key is read */
+    uint64_t label_index; /* missing 'create': the label's index in labels, which a created node carries */
     bool node_source, key_only;
 };
 
@@ -191,6 +198,7 @@ struct ld_state {
     struct ld_vec keycols;    /* the current source's key columns: a node's key, or a relationship's source key */
     struct ld_vec keycols2;   /* a relationship's target key columns */
     struct ld_vec kprops;     /* append mode: the stored properties of the key labels, by ld_keylabel */
+    struct ld_vec kpidx;      /* missing 'create': the index in props of each kprops entry */
     struct ld_vec labcols;    /* the current node source's label columns: the columns of its data label slots */
     struct ld_vec name_ids;   /* the id of each distinct name of the kind being interned, by its rank */
     struct ld_vec rcols;      /* the current relationship source's property columns */
@@ -207,7 +215,9 @@ struct ld_state {
     mem_slab aux;    /* the other key, and the property ids of a set */
     mem_slab pay;    /* the payload of a record */
     mem_slab batch;  /* the reader's batch; in NODE_JOIN of append mode, the store iterator of the existing nodes */
+    mem_slab carry;  /* batch_rows: the reader's batch with the rows the next batch takes, kept aside until its pass */
     uint64_t instance;
+    uint64_t old_instance; /* the fast path: the empty instance the graph's name held at open, 0 when none */
     uint64_t base_id;     /* the first node id, from the node sequence */
     uint64_t label_set;
     uint64_t set_id;
@@ -224,6 +234,8 @@ struct ld_state {
     uint64_t prev_seq;
     uint64_t group_seq;   /* the first load row of the current run of equal keys in NODE_IDS */
     bool group_load, group_existing; /* the run holds a load row, an existing node; the held one is the existing node */
+    bool group_created;   /* the held record is a created end (missing 'create') */
+    uint64_t n_cands;     /* created-end candidates so far: their sequences count down from LD_CANDIDATE */
     uint64_t n_kprops;    /* ids in kprops */
     uint64_t n_keys;      /* the records of KEYS */
     uint64_t km_slabs;    /* slabs in keymap */
@@ -252,6 +264,7 @@ struct ld_state {
     uint32_t n_keycols;   /* key columns of the current node source, or the source columns of the relationship */
     uint32_t n_keycols2;  /* target columns of the relationship */
     uint32_t n_rel_sources;
+    uint32_t n_quad_sources;
     uint32_t sub;         /* the place inside a phase */
     uint32_t batch_row, batch_rows;
     uint32_t rec_len;
@@ -277,6 +290,15 @@ struct ld_state {
     bool have_ids;      /* the next record of IDS_SORTED is held in ids_seq, ids_slot and ids_id */
     uint32_t ids_slot;
     uint64_t ids_seq, ids_id;
+    uint64_t blank_next, blank_left; /* blank node ids taken from the term sequence and not given yet */
+    uint64_t quad[4];   /* the quad being written: its term ids, s p o g */
+    bool quad_held;
+    bool open_failed;   /* the quad source being opened could not be: its document's failure */
+    bool long_terms;    /* TERMV holds large values the loader owns */
+    bool cut;           /* batch_rows: this batch stopped at its last row; the source being read stays open */
+    bool rels_early;    /* missing 'create': the relationship sources are read before the node ids (ld_bulk_step) */
+    bool rels_parsed;   /* they were */
+    uint8_t resume;     /* the kind of the source the last batch stopped in (LD_NODES or LD_RELS), 0 when none */
     uint32_t nlab;      /* the distinct label ids of the current node, sorted, in cells */
     uint32_t lab_cache_len;
     bool lab_cached;
@@ -305,12 +327,17 @@ static inline cn_status ld_append_node(struct ld_state *st, uint64_t id, uint64_
 }
 
 cn_status ld_fail(struct ld_state *st, cn_status code, const char *message);
+/* batch_rows reached in a parse pass: the reader's batch is kept aside for the next batch, stream is sealed. */
+cn_status ld_batch_cut(struct ld_state *st, uint8_t stream);
+/* The parse pass of kind takes back the source the last batch stopped in, with the reader's batch kept aside. */
+cn_status ld_batch_resume(struct ld_state *st, uint8_t kind);
 cn_status ld_cell(struct ld_state *st, const struct exec_batch *batch, uint32_t col, uint32_t row, val_ref *out);
 cn_status ld_cell2(struct ld_state *st, const struct exec_batch *batch, uint32_t col, uint32_t row, val_ref *out);
 uint64_t ld_seq(uint32_t source, uint64_t row);
 cn_status ld_encode_value(struct ld_state *st, const val_ref *value, uint8_t *dst, uint32_t cap, uint32_t *len);
 cn_status ld_encode_key(struct ld_state *st, const val_ref *value, uint8_t *dst, uint32_t cap, uint32_t *len);
 uint64_t get_u64le(const uint8_t *at);
+uint64_t get_u64be(const uint8_t *at);
 uint64_t *ld_ids(struct ld_state *st);
 /* Copies the first n ids of set_ids into the aux slab as one array (ld_ids); n is at most one record's properties. */
 cn_status ld_set_read(struct ld_state *st, uint64_t n);
@@ -343,6 +370,8 @@ cn_status ld_label_index(struct ld_state *st, uint64_t id, uint64_t *index);
 /* The index of a node property id in the properties of the load. source is the source's index plus one; a source that
  * names the property twice is refused. */
 cn_status ld_prop_claim(struct ld_state *st, uint64_t id, uint64_t source, uint64_t *index);
+/* The index of property id in props, added when the load has none: a property a created node carries. */
+cn_status ld_prop_index(struct ld_state *st, uint64_t id, uint64_t *index);
 
 /* ld_stream.c: the streams and their readers. Variable records are [key length u32][key][payload length u32][payload]. */
 cn_status ld_stream_open(struct ld_state *st, uint32_t which);
@@ -375,6 +404,10 @@ cn_status ld_pass_parse(struct ld_state *st);
 /* The names of a kind found in data (labels or types): the distinct names interned in one batch, and the occurrences
  * joined with their ids into IDS_SORTED, by (sequence, slot). Waits like ld_intern_name. */
 cn_status ld_pass_names(struct ld_state *st, uint8_t kind);
+/* Its steps: the sorted names into NAMES (distinct, reader 1 open on it) and OCC; once name_ids holds the id of each
+ * distinct name, OCC joined with them into IDS. */
+cn_status ld_names_split(struct ld_state *st);
+cn_status ld_names_join(struct ld_state *st);
 /* The next record of IDS_SORTED into ids_seq, ids_slot and ids_id; have_ids false at its end. */
 cn_status ld_ids_advance(struct ld_state *st);
 cn_status ld_pass_node_join(struct ld_state *st);
@@ -402,6 +435,7 @@ cn_status ld_pass_rel_build_in(struct ld_state *st);
 cn_status ld_pass_rel_sort_rtype(struct ld_state *st);
 cn_status ld_pass_rel_build_rtype(struct ld_state *st);
 cn_status ld_pass_stats(struct ld_state *st);
+cn_status ld_pass_quads(struct ld_state *st);
 cn_status ld_pass_publish(struct ld_state *st);
 
 /* The node record's steps, shared with the append mode (ld_pass_nodes.c). */

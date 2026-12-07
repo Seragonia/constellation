@@ -418,16 +418,25 @@ CN_TEST(u_vec_spec_codec)
     static const uint8_t want[VEC_SPEC_BYTES] = {0x00, 0x03, 0, 0, VEC_F32, VEC_COSINE};
     CN_CHECK(memcmp(out, want, sizeof want) == 0);
     CN_CHECK(vec_spec_decode((cn_slice){out, VEC_SPEC_BYTES}, &back) == CN_OK);
-    CN_CHECK(back.dims == 768 && back.elem == VEC_F32 && back.metric == VEC_COSINE);
-    // L1 is for exact scans only; no dimension, an unknown element type or metric, a pad byte or a length is refused.
+    CN_CHECK(back.dims == 768 && back.elem == VEC_F32 && back.metric == VEC_COSINE && back.flags == 0);
+    const struct vec_spec approx = {.dims = 8, .elem = VEC_F32, .metric = VEC_L2SQ, .flags = VEC_SPEC_APPROX};
+    CN_CHECK(vec_spec_encode(&approx, out) == CN_OK && out[6] == VEC_SPEC_APPROX);
+    CN_CHECK(vec_spec_decode((cn_slice){out, VEC_SPEC_BYTES}, &back) == CN_OK && back.flags == VEC_SPEC_APPROX);
+    // L1 is for exact scans only, the approximate index ranks by squared L2 only; no dimension, an unknown element
+    // type, metric or flag, a pad byte or a length is refused.
     static const struct vec_spec bad[] = {
-        {.dims = 3, .elem = VEC_F32, .metric = VEC_L1}, {.dims = 0, .elem = VEC_F32, .metric = VEC_L2SQ},
-        {.dims = 3, .elem = 5, .metric = VEC_L2SQ},     {.dims = 3, .elem = 0, .metric = VEC_L2SQ},
-        {.dims = 3, .elem = VEC_I8, .metric = 0},       {.dims = 3, .elem = VEC_I8, .metric = 5},
+        {.dims = 3, .elem = VEC_F32, .metric = VEC_L1},
+        {.dims = 0, .elem = VEC_F32, .metric = VEC_L2SQ},
+        {.dims = 3, .elem = 5, .metric = VEC_L2SQ},
+        {.dims = 3, .elem = 0, .metric = VEC_L2SQ},
+        {.dims = 3, .elem = VEC_I8, .metric = 0},
+        {.dims = 3, .elem = VEC_I8, .metric = 5},
+        {.dims = 3, .elem = VEC_F32, .metric = VEC_COSINE, .flags = VEC_SPEC_APPROX},
+        {.dims = 3, .elem = VEC_F32, .metric = VEC_L2SQ, .flags = 2},
     };
     for (uint32_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
         CN_CHECK(vec_spec_encode(&bad[i], out) == CN_ERR_ARGUMENT);
-        uint8_t raw[VEC_SPEC_BYTES] = {(uint8_t)bad[i].dims, 0, 0, 0, bad[i].elem, bad[i].metric};
+        uint8_t raw[VEC_SPEC_BYTES] = {(uint8_t)bad[i].dims, 0, 0, 0, bad[i].elem, bad[i].metric, bad[i].flags};
         CN_CHECK(vec_spec_decode((cn_slice){raw, VEC_SPEC_BYTES}, &back) == CN_ERR_CORRUPT_PAGE);
     }
     CN_CHECK(vec_spec_encode(&spec, out) == CN_OK);

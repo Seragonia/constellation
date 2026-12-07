@@ -3,7 +3,7 @@
  *   BOOL u8 | INT64 i64 | FLOAT64 f64 bits | STRING, BYTES u64 len, bytes
  *   DECIMAL i64 scale, u8 negative, u64 digits_len, digits | DATE..DATETIME i64 days, i64 nanos, i32 offset, u32
  * zone_len, zone DURATION i64 months, i64 days, i64 seconds, i32 nanos | UUID 16 bytes | VECTOR u32 element, u32 dim,
- * data NODE u64 graph, id | RELATIONSHIP u64 graph, id, start, end | PATH, LIST, SET, MAP, RDF_TRIPLE u64 count
+ * data NODE u64 graph, id | RELATIONSHIP u64 graph, id, start, end, type key | PATH, LIST, SET, MAP, RDF_TRIPLE u64 count
  *   RDF_TERM u8 kind, u8 direction, u32 lexical_len, u16 datatype_len, u16 lang_len, lexical, datatype, lang
  *   NULL, UNBOUND and any LARGE value: nothing (a LARGE value is read through cn_lob). */
 #ifndef CN_RECORD_H
@@ -125,6 +125,9 @@ static inline bool cn_record_put(const cn_value *v, struct cn_rec_out *o)
         cn_rec_put(o, v->u.relationship.id, 8);
         cn_rec_put(o, v->u.relationship.start, 8);
         cn_rec_put(o, v->u.relationship.end, 8);
+        uint64_t key;
+        memcpy(&key, v->u.raw + 32, 8);
+        cn_rec_put(o, key, 8);
         break;
     case CN_TYPE_RDF_TERM:
         cn_rec_put(o, v->u.term.kind, 1);
@@ -227,6 +230,8 @@ static inline bool cn_record_get(const uint8_t *r, uint64_t len, cn_value *v)
         v->u.relationship.id = cn_rec_get(&in, 8);
         v->u.relationship.start = cn_rec_get(&in, 8);
         v->u.relationship.end = cn_rec_get(&in, 8);
+        const uint64_t key = cn_rec_get(&in, 8);
+        memcpy(v->u.raw + 32, &key, 8);
         break;
     case CN_TYPE_RDF_TERM:
         v->u.term.kind = (uint8_t)cn_rec_get(&in, 1);

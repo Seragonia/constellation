@@ -30,15 +30,59 @@ enum : uint8_t {
     X_CASE_TEST,    /* pops a when and compares it with the tested value under it: to extra unless equal */
     X_SWAP_DROP,    /* drops the value under the top: a simple CASE's tested value */
     X_CASE_MISS,    /* pops argc, pushes null or, under PLAN_CASE_UNBOUND_ON_MISS, unbound */
+    X_BUILD_OPEN,   /* opens the builder of a LIST of more than LIST_DIRECT items */
+    X_BUILD_ADD,    /* pops an item into the innermost builder */
+    X_MAP_JOIN,     /* pops two maps, pushes their union; the upper one's entry wins */
 };
 
 enum : uint32_t {
     BLOCK_INSNS = PLAN_OBJECT_MAX / sizeof(struct insn),
     BLOCK_BYTES = BLOCK_INSNS * sizeof(struct insn),
-    STACK_BYTES = MEM_SLAB_BYTES / 2, /* the value stack in the expression scratch slab */
-    STACK_VALUES = STACK_BYTES / sizeof(val_ref),
+    STACK_BYTES = MEM_SLAB_BYTES / 2, /* the value stack and its marks in the expression scratch slab */
+    STACK_VALUES = STACK_BYTES / (sizeof(val_ref) + sizeof(uint32_t)),
     CANCEL_STEPS = 4096,
+    LIST_DIRECT = 8, /* a longer LIST adds its items to a builder one by one, so they never share the stack or bytes */
+    MAP_CHUNK = 64,  /* a longer MAP is built this many entries at a time and joined */
 };
+
+/* The part of a window of elements that is deeper than the window: its lower half moves here when it fills and comes
+ * back when the window runs empty. */
+struct deep {
+    struct pc_stack stack;
+    uint64_t n;
+    bool open;
+};
+
+static cn_status deep_spill(struct deep *deep, struct run_ctx *run, void *window, uint32_t elem, uint32_t n)
+{
+    const uint8_t *from = window;
+    if (!deep->open) CN_TRY(pc_stack_open(&deep->stack, run, elem));
+    deep->open = true;
+    for (uint32_t i = 0; i < n / 2; i++) {
+        CN_TRY(pc_stack_push(&deep->stack, from + (size_t)i * elem));
+        deep->n++;
+    }
+    memmove(window, from + (size_t)(n / 2) * elem, (size_t)(n - n / 2) * elem);
+    return CN_OK;
+}
+
+/* Puts back elements under the n of the window; the caller checked that deep holds them. */
+static cn_status deep_fill(struct deep *deep, void *window, uint32_t elem, uint32_t n, uint32_t back)
+{
+    uint8_t *to = window;
+    memmove(to + (size_t)back * elem, to, (size_t)n * elem);
+    for (uint32_t i = back; i-- > 0;) {
+        CN_TRY(pc_stack_pop(&deep->stack, to + (size_t)i * elem));
+        deep->n--;
+    }
+    return CN_OK;
+}
+
+static void deep_close(struct deep *deep)
+{
+    if (deep->open) pc_stack_close(&deep->stack);
+    deep->open = false;
+}
 
 struct expr {
     struct exec_ctx *ctx;
@@ -103,13 +147,14 @@ static uint32_t arity(uint8_t kind, uint8_t oper, uint32_t child_count)
     }
 }
 
-/* Writes the full block of insns in the scratch to a new arena object. */
+/* Writes the n insns in the scratch to a new arena object of their size: most programs are a few insns, and one per
+ * Values cell, so a full block each would fill the arena with empty space. */
 static cn_status flush_block(struct expr *prog, const struct insn *insns, uint32_t n)
 {
     struct plan_arena *arena = prog->ctx->arena;
     plan_ref block = 0;
     void *pinned = nullptr;
-    CN_TRY(plan_arena_alloc(arena, BLOCK_BYTES, &block));
+    CN_TRY(plan_arena_alloc(arena, n * (uint32_t)sizeof *insns, &block));
     CN_TRY(plan_arena_pin(arena, block, &pinned));
     memcpy(pinned, insns, n * sizeof *insns);
     plan_arena_unpin(arena, block);
@@ -184,6 +229,15 @@ static cn_status between(struct expr *prog, struct insn *insns, struct walk_fram
                          uint32_t idx, uint32_t *loops)
 {
     if (idx == 1 && node->kind == PLAN_EXPR_HAS_LABELS) return emit(prog, insns, &(struct insn){.kind = X_SUBJECT});
+    if (node->kind == PLAN_EXPR_LIST) {
+        if (node->child_count <= LIST_DIRECT) return CN_OK;
+        return emit(prog, insns, &(struct insn){.kind = idx == 0 ? X_BUILD_OPEN : X_BUILD_ADD, .argc = idx != 0});
+    }
+    if (node->kind == PLAN_EXPR_MAP) {
+        if (idx == 0 || idx % MAP_CHUNK != 0) return CN_OK;
+        CN_TRY(emit(prog, insns, &(struct insn){.kind = PLAN_EXPR_MAP, .argc = 2 * MAP_CHUNK}));
+        return idx == MAP_CHUNK ? CN_OK : emit(prog, insns, &(struct insn){.kind = X_MAP_JOIN, .argc = 2});
+    }
     if (node->kind == PLAN_EXPR_CASE) {
         bool simple = node->op == PLAN_CASE_SIMPLE;
         if (idx <= (uint32_t)simple) return CN_OK;
@@ -226,9 +280,19 @@ static cn_status finish(struct expr *prog, struct insn *insns, struct walk_frame
     case PLAN_EXPR_PROP:
         if (frame->parent_kind == PLAN_EXPR_MAP) insn.kind = X_MAP_KEY;
         break;
+    case PLAN_EXPR_LIST:
+        if (node->child_count <= LIST_DIRECT) break;
+        CN_TRY(emit(prog, insns, &(struct insn){.kind = X_BUILD_ADD, .argc = 1}));
+        insn = (struct insn){.kind = PLAN_EXPR_COMPREHENSION}; /* the builder ends as a list comprehension does */
+        break;
     case PLAN_EXPR_MAP:
-        if (node->child_count > STACK_VALUES) return unsupported(prog->ctx, "expression needs a deeper value stack");
-        insn.argc = 2 * node->child_count;
+        if (node->child_count <= MAP_CHUNK) {
+            insn.argc = 2 * node->child_count;
+            break;
+        }
+        insn.argc = 2 * (node->child_count - (node->child_count - 1) / MAP_CHUNK * MAP_CHUNK);
+        CN_TRY(emit(prog, insns, &insn));
+        insn = (struct insn){.kind = X_MAP_JOIN, .argc = 2};
         break;
     case PLAN_EXPR_SLICE:
         insn.argc = 1u + (frame->present >> 1 & 1u) + (frame->present >> 2 & 1u);
@@ -292,29 +356,12 @@ cn_status exec_compiled_load(struct exec_ctx *ctx, plan_ref ref, void *out, uint
     return exec_object_get(ctx, cached[0], out, n);
 }
 
-/* Post-order over the plan_expr tree with an explicit stack, so depth costs no C stack. */
-cn_status exec_expr_open(struct exec_expr *compiled, struct exec_ctx *ctx, plan_ref expr)
+/* Post-order over the plan_expr tree with an explicit stack, so depth costs no C stack; the stack's frames past
+ * depth_max continue in deep. */
+static cn_status walk(struct expr *prog, struct insn *insns, struct walk_frame *stack, uint32_t depth_max,
+                      struct deep *deep, plan_ref expr)
 {
-    memset(compiled, 0, sizeof *compiled);
-    struct expr *prog = state(compiled);
-    struct plan_sem sem;
-    CN_TRY(plan_sem_get(ctx->arena, &sem));
-    *prog = (struct expr){.ctx = ctx,
-                          .mode = sem.cmp_mode != 0 ? sem.cmp_mode : VAL_CMP_CYPHER,
-                          .int_overflow = sem.int_overflow,
-                          .div_zero = sem.div_zero,
-                          .open = 1};
-    uint64_t cached[2];
-    CN_TRY(exec_compiled_get(ctx, expr, cached));
-    if (cached[0] != 0) {
-        prog->blocks = cached[0];
-        prog->n_insn = (uint32_t)cached[1];
-        return prog->n_insn == 0 ? CN_OK : plan_list_get(ctx->arena, prog->blocks, 0, &prog->first);
-    }
-    uint8_t *scratch = sch_worker_scratch(ctx->sch, SCH_SCRATCH_EXPRESSION).ptr;
-    struct insn *insns = (struct insn *)(void *)scratch;
-    struct walk_frame *stack = (struct walk_frame *)(void *)(scratch + BLOCK_BYTES);
-    uint32_t depth_max = (MEM_SLAB_BYTES - BLOCK_BYTES) / sizeof *stack;
+    struct exec_ctx *ctx = prog->ctx;
     uint32_t depth = 0;
     uint32_t loops = 0;
     stack[depth++] = (struct walk_frame){.node = expr, .child_count = UINT32_MAX};
@@ -336,13 +383,47 @@ cn_status exec_expr_open(struct exec_expr *compiled, struct exec_ctx *ctx, plan_
             CN_TRY(between(prog, insns, top, &node, idx, &loops));
             if (child == 0) continue;
             top->present |= (uint8_t)(1u << (idx & 7));
-            if (depth == depth_max) return unsupported(ctx, "expression nested too deeply");
+            if (depth == depth_max) {
+                CN_TRY(deep_spill(deep, &ctx->run, stack, sizeof *stack, depth));
+                depth -= depth / 2;
+            }
             stack[depth++] = (struct walk_frame){.node = child, .child_count = UINT32_MAX, .parent_kind = node.kind};
             continue;
         }
         CN_TRY(finish(prog, insns, top, &node, &loops));
-        depth--;
+        if (--depth == 0 && deep->n != 0) {
+            depth = deep->n < depth_max / 2 ? (uint32_t)deep->n : depth_max / 2;
+            CN_TRY(deep_fill(deep, stack, sizeof *stack, 0, depth));
+        }
     }
+    return CN_OK;
+}
+
+cn_status exec_expr_open(struct exec_expr *compiled, struct exec_ctx *ctx, plan_ref expr)
+{
+    memset(compiled, 0, sizeof *compiled);
+    struct expr *prog = state(compiled);
+    struct plan_sem sem;
+    CN_TRY(plan_sem_get(ctx->arena, &sem));
+    *prog = (struct expr){.ctx = ctx,
+                          .mode = sem.cmp_mode != 0 ? sem.cmp_mode : VAL_CMP_CYPHER,
+                          .int_overflow = sem.int_overflow,
+                          .div_zero = sem.div_zero,
+                          .open = 1};
+    uint64_t cached[2];
+    CN_TRY(exec_compiled_get(ctx, expr, cached));
+    if (cached[0] != 0) {
+        prog->blocks = cached[0];
+        prog->n_insn = (uint32_t)cached[1];
+        return prog->n_insn == 0 ? CN_OK : plan_list_get(ctx->arena, prog->blocks, 0, &prog->first);
+    }
+    uint8_t *scratch = sch_worker_scratch(ctx->sch, SCH_SCRATCH_EXPRESSION).ptr;
+    struct insn *insns = (struct insn *)(void *)scratch;
+    struct walk_frame *stack = (struct walk_frame *)(void *)(scratch + BLOCK_BYTES);
+    struct deep deep = {0};
+    cn_status status = walk(prog, insns, stack, (MEM_SLAB_BYTES - BLOCK_BYTES) / sizeof *stack, &deep, expr);
+    deep_close(&deep);
+    CN_TRY(status);
     if (prog->n_insn % BLOCK_INSNS != 0) CN_TRY(flush_block(prog, insns, prog->n_insn % BLOCK_INSNS));
     if (prog->n_insn != 0) CN_TRY(plan_list_get(ctx->arena, prog->blocks, 0, &prog->first));
     return exec_compiled_put(ctx, expr, prog->blocks, prog->n_insn);
@@ -362,6 +443,7 @@ struct loop {
     val_ref acc;  /* REDUCE's accumulator, the LOCAL of depth with aux 1; its bytes sit at mark */
     struct fn_out *out;
     uint64_t depth;
+    uint32_t floor; /* where the bytes of the list began: the result settles there */
     uint32_t base; /* bytes_used before the loop */
     uint32_t mark; /* bytes_used after it and its builder */
     uint32_t work; /* each item starts again here: mark, past the accumulator's bytes */
@@ -370,11 +452,15 @@ struct loop {
 };
 
 /* The evaluation's scratch: the value stack, then a bump area for bytes the results borrow. A nested evaluation
- * takes what its outer one leaves free of both. */
+ * takes what its outer one leaves free of both. marks[i] is bytes_used when the evaluation of stack[i] began, so a
+ * step that pops values gives back every byte since the first one's mark but its result's. The stack is a window:
+ * its lower half moves to the deep stacks when it fills. */
 struct eval {
     struct expr *x;
     struct eval *outer;
     val_ref *stack;
+    uint32_t *marks;
+    struct deep deep_values, deep_marks;
     uint32_t sp, stack_cap;
     uint8_t *bytes;
     uint32_t bytes_used, bytes_cap;
@@ -397,6 +483,46 @@ cn_status exec_func_bytes(struct exec_ctx *ctx, uint32_t n, uint8_t **out)
 static bool is_null(const val_ref *src_value)
 {
     return src_value->tag == FMT_TAG_NULL || src_value->tag == FMT_TAG_UNBOUND;
+}
+
+/* Ends the bytes at floor, after moving there the result's own when they lie above it. */
+static void reclaim(struct eval *evaluator, uint32_t floor, val_ref *out)
+{
+    uint8_t *low = evaluator->bytes + floor;
+    evaluator->bytes_used = floor;
+    if (exec_tag_body(out->tag) != EXEC_BODY_BYTES) return;
+    uintptr_t at = (uintptr_t)out->u.s.ptr;
+    if (at < (uintptr_t)low || at >= (uintptr_t)(evaluator->bytes + evaluator->bytes_cap)) return;
+    memmove(low, out->u.s.ptr, out->u.s.len);
+    out->u.s.ptr = low;
+    evaluator->bytes_used = floor + (uint32_t)out->u.s.len;
+}
+
+static cn_status push(struct eval *evaluator, const val_ref *value, uint32_t mark)
+{
+    if (evaluator->sp == evaluator->stack_cap) {
+        struct run_ctx *run = &evaluator->x->ctx->run;
+        if (evaluator->sp < 2) return unsupported(evaluator->x->ctx, "expression needs a deeper value stack");
+        CN_TRY(deep_spill(&evaluator->deep_values, run, evaluator->stack, sizeof(val_ref), evaluator->sp));
+        CN_TRY(deep_spill(&evaluator->deep_marks, run, evaluator->marks, sizeof(uint32_t), evaluator->sp));
+        evaluator->sp -= evaluator->sp / 2;
+    }
+    evaluator->marks[evaluator->sp] = mark;
+    evaluator->stack[evaluator->sp++] = *value;
+    return CN_OK;
+}
+
+/* Brings deeper values back under the window until it holds need, and up to half of it. */
+static cn_status stack_fill(struct eval *evaluator, uint32_t need)
+{
+    uint32_t back = need - evaluator->sp;
+    if (need > evaluator->stack_cap) return unsupported(evaluator->x->ctx, "expression needs a deeper value stack");
+    if (evaluator->stack_cap / 2 > need) back = evaluator->stack_cap / 2 - evaluator->sp;
+    if (back > evaluator->deep_values.n) back = (uint32_t)evaluator->deep_values.n;
+    CN_TRY(deep_fill(&evaluator->deep_values, evaluator->stack, sizeof(val_ref), evaluator->sp, back));
+    CN_TRY(deep_fill(&evaluator->deep_marks, evaluator->marks, sizeof(uint32_t), evaluator->sp, back));
+    evaluator->sp += back;
+    return CN_OK;
 }
 
 static cn_status operand_type(struct exec_ctx *ctx)
@@ -649,6 +775,12 @@ static cn_status do_prop(struct eval *evaluator, struct insn *insn, const val_re
         CN_TRY(exec_name_value(ctx, insn->aux, &key));
         return exec_value_get(ctx, subject, &key, out);
     }
+    if (tag >= FMT_TAG_DATE && tag <= FMT_TAG_DURATION && insn->aux != 0) {
+        val_ref key;
+        CN_TRY(exec_name_value(ctx, insn->aux, &key));
+        cn_status status = fn_temporal_field(ctx, subject, key.u.s, out);
+        return status == CN_ERR_NOT_FOUND ? operand_type(ctx) : status;
+    }
     if (tag != FMT_TAG_NODE && tag != FMT_TAG_RELATIONSHIP) return operand_type(ctx);
     CN_TRY(name_id(evaluator, insn, FMT_NAME_PROPERTY, &found));
     return found ? exec_value_prop(ctx, subject, insn->arg, out) : CN_OK;
@@ -712,6 +844,45 @@ static cn_status settle(struct eval *evaluator, uint32_t dest, val_ref *value)
     return CN_OK;
 }
 
+/* A loop's frame at the end of the bytes, with a list builder after it when it builds; the caller links it. */
+static cn_status loop_frame(struct eval *evaluator, bool builds, struct loop **out)
+{
+    struct exec_ctx *ctx = evaluator->x->ctx;
+    uint32_t base = evaluator->bytes_used;
+    uint32_t pad = (uint32_t)(-(uintptr_t)(evaluator->bytes + base) & (alignof(struct loop) - 1));
+    uint32_t frame = pad + (uint32_t)(sizeof(struct loop) + (builds ? sizeof(struct fn_out) : 0));
+    if (frame > evaluator->bytes_cap - base) return unsupported(ctx, "values too large for one expression");
+    struct loop *loop = (struct loop *)(void *)(evaluator->bytes + base + pad);
+    *loop = (struct loop){.outer = evaluator->loop, .floor = base, .base = base, .mark = base + frame};
+    loop->acc = (val_ref){.tag = FMT_TAG_NULL};
+    if (builds) {
+        loop->out = (struct fn_out *)(void *)(loop + 1);
+        fn_out_init(loop->out, ctx, FMT_TAG_LIST);
+    }
+    *out = loop;
+    return CN_OK;
+}
+
+/* A long LIST's builder is a loop frame no LOCAL names, with no list to walk. */
+static cn_status build_open(struct eval *evaluator)
+{
+    struct loop *loop = nullptr;
+    CN_TRY(loop_frame(evaluator, true, &loop));
+    loop->depth = UINT64_MAX;
+    evaluator->loop = loop;
+    evaluator->bytes_used = loop->mark;
+    return CN_OK;
+}
+
+/* The item's bytes go back once the builder holds it. */
+static cn_status build_add(struct eval *evaluator)
+{
+    struct loop *loop = evaluator->loop;
+    CN_TRY(fn_out_item(loop->out, &evaluator->stack[--evaluator->sp]));
+    evaluator->bytes_used = loop->mark;
+    return CN_OK;
+}
+
 /* Pops the list, and REDUCE's initial value under it; a null list gives null. */
 static cn_status loop_open(struct eval *evaluator, const struct insn *insn)
 {
@@ -724,19 +895,12 @@ static cn_status loop_open(struct eval *evaluator, const struct insn *insn)
         return CN_OK;
     }
     if (fn_tag(list) != FMT_TAG_LIST) return operand_type(ctx);
-    bool builds = insn->aux == PLAN_EXPR_COMPREHENSION && insn->op == PLAN_COMPREHEND_LIST;
-    uint32_t base = evaluator->bytes_used;
-    uint32_t pad = (uint32_t)(-(uintptr_t)(evaluator->bytes + base) & (alignof(struct loop) - 1));
-    uint32_t frame = pad + (uint32_t)(sizeof(struct loop) + (builds ? sizeof(struct fn_out) : 0));
-    if (frame > evaluator->bytes_cap - base) return unsupported(ctx, "values too large for one expression");
-    struct loop *loop = (struct loop *)(void *)(evaluator->bytes + base + pad);
-    *loop = (struct loop){.outer = evaluator->loop, .depth = insn->arg, .base = base, .mark = base + frame};
+    struct loop *loop = nullptr;
+    CN_TRY(loop_frame(evaluator, insn->aux == PLAN_EXPR_COMPREHENSION && insn->op == PLAN_COMPREHEND_LIST, &loop));
+    loop->depth = insn->arg;
+    loop->floor = evaluator->marks[evaluator->sp];
     CN_TRY(fn_iter_open(&loop->iter, ctx, list));
     evaluator->loop = loop;
-    if (builds) {
-        loop->out = (struct fn_out *)(void *)(loop + 1);
-        fn_out_init(loop->out, ctx, FMT_TAG_LIST);
-    }
     loop->acc = insn->argc == 2 ? list[-1] : (val_ref){.tag = FMT_TAG_NULL};
     CN_TRY(settle(evaluator, loop->mark, &loop->acc));
     loop->work = evaluator->bytes_used;
@@ -841,10 +1005,18 @@ static cn_status control(struct eval *evaluator, struct insn *insn)
         return CN_OK;
     case X_MAP_KEY: {
         val_ref value = evaluator->stack[evaluator->sp - 1];
-        if (evaluator->sp == evaluator->stack_cap) return unsupported(ctx, "expression needs a deeper value stack");
         if (insn->aux == 0) return unsupported(ctx, "a map key known only by its id");
         CN_TRY(exec_name_value(ctx, insn->aux, &evaluator->stack[evaluator->sp - 1]));
-        evaluator->stack[evaluator->sp++] = value;
+        return push(evaluator, &value, evaluator->marks[evaluator->sp - 1]);
+    }
+    case X_BUILD_OPEN: return build_open(evaluator);
+    case X_BUILD_ADD: return build_add(evaluator);
+    case X_MAP_JOIN: {
+        val_ref map;
+        evaluator->sp -= 2;
+        CN_TRY(exec_value_map_join(ctx, &evaluator->stack[evaluator->sp], &evaluator->stack[evaluator->sp + 1], &map));
+        reclaim(evaluator, evaluator->marks[evaluator->sp], &map);
+        evaluator->stack[evaluator->sp++] = map;
         return CN_OK;
     }
     case X_LOOP_OPEN: return loop_open(evaluator, insn);
@@ -856,21 +1028,22 @@ static cn_status control(struct eval *evaluator, struct insn *insn)
         evaluator->stack[evaluator->sp - 2] = evaluator->stack[evaluator->sp - 1];
         evaluator->sp--;
         return CN_OK;
-    case X_CASE_MISS:
+    case X_CASE_MISS: {
+        const val_ref miss = {.tag = (insn->flags & PLAN_CASE_UNBOUND_ON_MISS) ? FMT_TAG_UNBOUND : FMT_TAG_NULL};
         evaluator->sp -= insn->argc;
-        if (evaluator->sp == evaluator->stack_cap) return unsupported(ctx, "expression needs a deeper value stack");
-        evaluator->stack[evaluator->sp++] =
-            (val_ref){.tag = (insn->flags & PLAN_CASE_UNBOUND_ON_MISS) ? FMT_TAG_UNBOUND : FMT_TAG_NULL};
-        return CN_OK;
+        return push(evaluator, &miss, insn->argc != 0 ? evaluator->marks[evaluator->sp] : evaluator->bytes_used);
+    }
     default: break;
     }
-    /* The tests: X_LOOP_SKIP, X_JUMP_UNLESS and X_CASE_TEST jump to extra unless their test holds. */
+    /* The tests: X_LOOP_SKIP, X_JUMP_UNLESS and X_CASE_TEST jump to extra unless their test holds; the bytes of the
+     * tested value go back. */
     val_ref test = evaluator->stack[--evaluator->sp];
     int8_t tri = 0;
     if (insn->kind == X_CASE_TEST)
         CN_TRY(val_equal(&evaluator->stack[evaluator->sp - 1], &test, evaluator->x->mode, ctx->vals, &tri));
     else
         CN_TRY(as_tri(ctx, &test, &tri));
+    evaluator->bytes_used = evaluator->marks[evaluator->sp];
     if (tri != 1) evaluator->next = (uint32_t)insn->extra;
     return CN_OK;
 }
@@ -880,10 +1053,13 @@ static cn_status step(struct eval *evaluator, struct insn *insn, const struct ex
     struct expr *prog = evaluator->x;
     struct exec_ctx *ctx = prog->ctx;
     uint32_t argc = insn->argc;
+    /* A step reads at most one value under its arguments. */
+    if (evaluator->sp <= argc && evaluator->deep_values.n != 0) CN_TRY(stack_fill(evaluator, argc + 1));
     if (argc > evaluator->sp) return CN_ERR_INTERNAL;
     if (insn->kind >= X_MAP_KEY) return control(evaluator, insn);
     val_ref *args = &evaluator->stack[evaluator->sp - argc];
     val_ref out = {.tag = FMT_TAG_NULL};
+    uint32_t floor = argc != 0 ? evaluator->marks[evaluator->sp - argc] : evaluator->bytes_used;
     switch (insn->kind) {
     case PLAN_EXPR_CONST: CN_TRY(do_const(evaluator, insn, &out)); break;
     case PLAN_EXPR_PARAM:
@@ -933,20 +1109,28 @@ static cn_status step(struct eval *evaluator, struct insn *insn, const struct ex
         if (args[0].tag != FMT_TAG_NODE && args[0].tag != FMT_TAG_RELATIONSHIP) return operand_type(ctx);
         out = args[1];
         break;
-    case PLAN_EXPR_QUANTIFIER: out = loop_end(evaluator, insn->op); break;
-    case PLAN_EXPR_COMPREHENSION: CN_TRY(loop_result(evaluator, &out)); break;
+    case PLAN_EXPR_QUANTIFIER:
+        floor = evaluator->loop->floor;
+        out = loop_end(evaluator, insn->op);
+        break;
+    case PLAN_EXPR_COMPREHENSION:
+        floor = evaluator->loop->floor;
+        CN_TRY(loop_result(evaluator, &out));
+        break;
     case PLAN_EXPR_SUBQUERY:
         CN_TRY(exec_inline_value(ctx, insn->arg, insn->aux, insn->op, args, argc, batch, row, &out));
         break;
     default: return CN_ERR_INTERNAL;
     }
     evaluator->sp -= argc;
-    if (evaluator->sp == evaluator->stack_cap) return unsupported(ctx, "expression needs a deeper value stack");
-    evaluator->stack[evaluator->sp++] = out;
-    return CN_OK;
+    reclaim(evaluator, floor, &out);
+    return push(evaluator, &out, floor);
 }
 
-cn_status exec_expr_eval(struct exec_expr *expr, const struct exec_batch *input, uint32_t row, val_ref *out)
+/* Runs the steps before stop, which leave n values: the whole program leaves its result, and all but a root call
+ * leave the call's arguments. */
+static cn_status run_steps(struct exec_expr *expr, const struct exec_batch *input, uint32_t row, uint32_t stop,
+                           val_ref *out, uint32_t n)
 {
     struct expr *prog = state(expr);
     CN_ASSERT(prog->open);
@@ -956,11 +1140,13 @@ cn_status exec_expr_eval(struct exec_expr *expr, const struct exec_batch *input,
     if (outer == nullptr) {
         uint8_t *scratch = sch_worker_scratch(ctx->sch, SCH_SCRATCH_EXPRESSION).ptr;
         evaluator.stack = (val_ref *)(void *)scratch;
+        evaluator.marks = (uint32_t *)(void *)(scratch + STACK_VALUES * sizeof(val_ref));
         evaluator.stack_cap = STACK_VALUES;
         evaluator.bytes = scratch + STACK_BYTES;
         evaluator.bytes_cap = STACK_BYTES;
     } else {
         evaluator.stack = outer->stack + outer->sp;
+        evaluator.marks = outer->marks + outer->sp;
         evaluator.stack_cap = outer->stack_cap - outer->sp;
         evaluator.bytes = outer->bytes + outer->bytes_used;
         evaluator.bytes_cap = outer->bytes_cap - outer->bytes_used;
@@ -972,7 +1158,7 @@ cn_status exec_expr_eval(struct exec_expr *expr, const struct exec_batch *input,
     uint32_t pinned_idx = UINT32_MAX;
     struct insn *block = nullptr;
     cn_status status = CN_OK;
-    for (uint32_t pc = 0, steps = 0; pc < prog->n_insn && status == CN_OK; pc = evaluator.next) {
+    for (uint32_t pc = 0, steps = 0; pc < stop && status == CN_OK; pc = evaluator.next) {
         if (pc / BLOCK_INSNS != pinned_idx) {
             if (pinned_ref != 0) plan_arena_unpin(ctx->arena, pinned_ref);
             pinned_ref = 0;
@@ -993,12 +1179,63 @@ cn_status exec_expr_eval(struct exec_expr *expr, const struct exec_batch *input,
     }
     if (pinned_ref != 0) plan_arena_unpin(ctx->arena, pinned_ref);
     while (evaluator.loop != nullptr) loop_close(&evaluator);
+    if (status == CN_OK && evaluator.sp < n && evaluator.deep_values.n != 0) status = stack_fill(&evaluator, n);
+    const bool deeper = evaluator.deep_values.n != 0;
+    deep_close(&evaluator.deep_values);
+    deep_close(&evaluator.deep_marks);
     ctx->eval = outer;
     if (outer == nullptr && (status == CN_WAIT || status == CN_CALL)) fn_rand_restore(rand_state);
     CN_TRY(status);
-    if (evaluator.sp != 1) return CN_ERR_INTERNAL;
-    *out = evaluator.stack[0];
+    if (evaluator.sp != n || deeper) return CN_ERR_INTERNAL;
+    memcpy(out, evaluator.stack, n * sizeof *out);
     return CN_OK;
+}
+
+cn_status exec_expr_eval(struct exec_expr *expr, const struct exec_batch *input, uint32_t row, val_ref *out)
+{
+    return run_steps(expr, input, row, state(expr)->n_insn, out, 1);
+}
+
+cn_status exec_expr_root_call(struct exec_expr *expr, const struct func_entry **entry, uint32_t *argc)
+{
+    struct expr *prog = state(expr);
+    struct exec_ctx *ctx = prog->ctx;
+    const struct insn *pinned = nullptr;
+    *entry = nullptr;
+    if (prog->n_insn == 0) return CN_OK;
+    const uint32_t last = prog->n_insn - 1;
+    plan_ref block = prog->first;
+    if (last / BLOCK_INSNS != 0) CN_TRY(plan_list_get(ctx->arena, prog->blocks, last / BLOCK_INSNS, &block));
+    CN_TRY(plan_arena_pin(ctx->arena, block, (void **)&pinned));
+    const struct insn *insn = &pinned[last % BLOCK_INSNS];
+    if (insn->kind == PLAN_EXPR_CALL && insn->arg <= UINT32_MAX) {
+        *entry = exec_func_get(ctx->funcs, (uint32_t)insn->arg);
+        *argc = insn->argc;
+    }
+    plan_arena_unpin(ctx->arena, block);
+    return CN_OK;
+}
+
+cn_status exec_expr_args(struct exec_expr *expr, const struct exec_batch *input, uint32_t row, val_ref *args,
+                         uint32_t argc)
+{
+    return run_steps(expr, input, row, state(expr)->n_insn - 1, args, argc);
+}
+
+cn_status exec_scratch_run(struct exec_ctx *ctx, cn_status (*run)(struct exec_ctx *ctx, void *arg), void *arg)
+{
+    if (ctx->eval != nullptr) return run(ctx, arg);
+    uint8_t *scratch = sch_worker_scratch(ctx->sch, SCH_SCRATCH_EXPRESSION).ptr;
+    struct eval evaluator = {.stack = (val_ref *)(void *)scratch,
+                             .marks = (uint32_t *)(void *)(scratch + STACK_VALUES * sizeof(val_ref)),
+                             .stack_cap = STACK_VALUES,
+                             .bytes = scratch + STACK_BYTES,
+                             .bytes_cap = STACK_BYTES,
+                             .subject = {.tag = FMT_TAG_NULL}};
+    ctx->eval = &evaluator;
+    cn_status status = run(ctx, arg);
+    ctx->eval = nullptr;
+    return status;
 }
 
 cn_status exec_expr_test(struct exec_expr *expr, const struct exec_batch *input, uint32_t row, int8_t *tri)

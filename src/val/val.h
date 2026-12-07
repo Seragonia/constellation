@@ -82,6 +82,7 @@ struct val_builder {
     uint8_t tag;
     bool open;
     bool large;
+    bool encoded; /* appends are the value's encoding after its tag, head included */
     struct lob_writer lob;
 };
 
@@ -96,6 +97,11 @@ struct val_reader {
 
 /* CN_ERR_TYPE for another tag; the errors of tmp_pages_alloc and buf_new. Close it even when this fails. */
 [[nodiscard]] cn_status val_builder_init(struct val_builder *builder, struct run_ctx *ctx, uint8_t tag);
+/* A builder of a value of any tag with a variable body, given whole: each append adds to the value's encoding after
+ * its tag (head, then body), so the caller writes a decimal, vector, RDF literal, set, path or nested containers
+ * of any size and depth in one pass. Finish checks the encoding as val_decode does; CN_ERR_TYPE for a tag without a
+ * known head. */
+[[nodiscard]] cn_status val_builder_init_encoded(struct val_builder *builder, struct run_ctx *ctx, uint8_t tag);
 /* Temp and large-value errors. The first error sticks. */
 [[nodiscard]] cn_status val_builder_append(struct val_builder *builder, cn_slice bytes);
 /* An inline out borrows the pinned page until val_builder_close. A value whose encoding passes FMT_INLINE_VALUE_MAX

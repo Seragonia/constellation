@@ -258,11 +258,14 @@ static bool is_text(const val_ref *value)
 
 /* ---- the callbacks ---- */
 
+/* An index of another version takes no write: on_change, which has the statement's error, refuses it by name. */
 static cn_status fts_prepare(struct txn *txn, const struct cat_index *index, const val_ref *new_v,
                              struct store_index_stmt *, struct sch_wait_desc *wait, struct store_index_prep *out)
 {
     struct fts_tok_spec spec;
-    CN_TRY(fts_spec_decode(index->spec, &spec));
+    const cn_status status = fts_spec_decode(index->spec, &spec);
+    if (status == CN_ERR_INDEX_VERSION) return CN_OK;
+    CN_TRY(status);
     if (!is_text(new_v)) return CN_OK;
     return txn_seq_take(txn, FMT_SEQ_DOCUMENT, index->graph, 1, wait, &out->ids[0]);
 }
@@ -306,13 +309,41 @@ static val_ref doc_value(struct fts_work *work, const struct store_owner *owner,
     return (val_ref){.tag = FMT_TAG_BYTES, .u.s = {buf, (size_t)(cur.p - buf)}};
 }
 
+struct name_sink {
+    struct val_sink sink;
+    uint8_t bytes[BASE_DIAG_NAME_BYTES];
+    uint32_t n;
+};
+
+static cn_status name_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
+{
+    struct name_sink *name = (struct name_sink *)(void *)sink;
+    const uint32_t take = n < sizeof name->bytes - name->n ? n : (uint32_t)sizeof name->bytes - name->n;
+    memcpy(name->bytes + name->n, bytes, take);
+    name->n += take;
+    return CN_OK;
+}
+
+/* CN_ERR_INDEX_VERSION in the statement's error, naming the index by the first bytes of its name. */
+static cn_status version_refuse(struct txn *txn, const struct cat_index *index, const struct run_ctx *ctx)
+{
+    struct name_sink name = {.sink = {name_write}};
+    const cn_status named = store_name_get(txn, FMT_NAME_SCHEMA, index->id, &name.sink);
+    if (named != CN_OK && named != CN_ERR_ENTITY_NOT_FOUND) return named;
+    base_error_set(ctx->error, CN_ERR_INDEX_VERSION, 0, "the full-text index has another tokenizer or format version");
+    base_error_set_diag(ctx->error, CN_DIAG_OTHER, (cn_slice){name.bytes, name.n});
+    return CN_ERR_INDEX_VERSION;
+}
+
 /* Step 0 tokenizes; steps 1 to 5 are the installs, each made once across CN_WAIT. */
 static cn_status fts_on_change(struct txn *txn, const struct cat_index *index, const struct store_owner *owner,
                                uint64_t prop, const val_ref *old_v, const val_ref *new_v, struct store_index_stmt *stmt,
                                const struct run_ctx *ctx, struct store_wstate *wst, struct sch_wait_desc *wait,
                                struct store_index_prep *prep)
 {
-    CN_TRY(work_open(stmt, index, ctx));
+    const cn_status opened = work_open(stmt, index, ctx);
+    if (opened == CN_ERR_INDEX_VERSION) return version_refuse(txn, index, ctx);
+    CN_TRY(opened);
     struct fts_work *work = work_of(stmt);
     const uint64_t new_doc = prep->ids[0];
     if (prep->done == 0) {
@@ -588,8 +619,8 @@ static cn_status write_record(struct fts_work *work, struct txn *txn, const stru
         if (!work->term_known || !same_term(rec, &work->group)) {
             // A new term: its id once per term, interned when new.
             val_ref term = group_term(rec);
-            CN_TRY(
-                store_intern_n(txn, wst, wait, FMT_KS_FT_TERM, 0, index->graph, index->id, &term, 1, &work->term_id));
+            CN_TRY(store_intern_n(txn, wst, wait, FMT_KS_FT_TERM, 0, index->graph, index->key_index, &term, 1,
+                                  &work->term_id));
             memset(wst, 0, sizeof *wst);
             work->term_known = true;
         }
@@ -739,6 +770,7 @@ struct build_work {
     struct tmp_reader readers[STREAMS];
     struct store_tree_build trees[TREES];
     struct store_tree_ref refs[TREES];
+    uint64_t rows[TREES];
     uint64_t doc_next, doc_left; /* document ids taken and not given yet */
     uint64_t n_docs, n_tokens, n_terms;
     uint64_t row_term, term_id, df; /* the KS_FT_POST drain: the pending row's term, the open term and its count */
@@ -804,16 +836,37 @@ static void stream_end(struct build_work *bld, uint32_t which)
 static cn_status tree_open(struct build_work *bld, uint32_t tree, uint16_t keyspace)
 {
     if (bld->tree_open[tree]) return CN_OK;
-    CN_TRY(store_tree_build_open(bld->txn, keyspace, bld->index->graph, bld->index->id, &bld->trees[tree]));
+    CN_TRY(store_tree_build_open(bld->txn, keyspace, bld->index->graph, bld->index->key_index, &bld->trees[tree]));
     bld->tree_open[tree] = true;
     return CN_OK;
 }
 
+static cn_status tree_add(struct build_work *bld, uint32_t tree, struct sch_wait_desc *wait, cn_slice key,
+                          cn_slice value, bool lob)
+{
+    CN_TRY(store_tree_build_add(&bld->trees[tree], wait, key, value, lob));
+    bld->rows[tree]++;
+    return CN_OK;
+}
+
+/* A tree without rows is given back: there is nothing to publish, the first write makes the keyspace's entries. */
 static cn_status tree_end(struct build_work *bld, uint32_t tree, struct sch_wait_desc *wait)
 {
-    CN_TRY(store_tree_build_end(&bld->trees[tree], wait, &bld->refs[tree]));
+    if (bld->rows[tree] == 0)
+        CN_TRY(store_tree_build_abort(&bld->trees[tree], wait));
+    else
+        CN_TRY(store_tree_build_end(&bld->trees[tree], wait, &bld->refs[tree]));
     bld->tree_open[tree] = false;
     return CN_OK;
+}
+
+static cn_status publish(struct build_work *bld)
+{
+    struct store_tree_ref refs[TREES];
+    uint64_t n = 0;
+    for (uint32_t i = 0; i < TREES; i++)
+        if (bld->rows[i] != 0) refs[n++] = bld->refs[i];
+    return n == 0 ? CN_OK : store_tree_publish(bld->txn, refs, n);
 }
 
 /* The pending record into the sorter: false while a full run area spills, one turn per call. */
@@ -947,8 +1000,8 @@ static cn_status docs_step(struct build_work *bld, struct sch_wait_desc *wait)
             bld->n_tokens += row.tokens;
             bld->pending = true;
         }
-        CN_TRY(store_tree_build_add(&bld->trees[TREE_DOC], wait, (cn_slice){bld->key, bld->key_len},
-                                    (cn_slice){bld->payload, bld->payload_len}, false));
+        CN_TRY(tree_add(bld, TREE_DOC, wait, (cn_slice){bld->key, bld->key_len},
+                        (cn_slice){bld->payload, bld->payload_len}, false));
         bld->pending = false;
     }
     return CN_OK;
@@ -1013,8 +1066,8 @@ static cn_status owner_tree_step(struct build_work *bld, struct sch_wait_desc *w
             }
             bld->pending = true;
         }
-        CN_TRY(store_tree_build_add(&bld->trees[TREE_OWNER], wait, (cn_slice){bld->key, bld->key_len},
-                                    (cn_slice){bld->payload, bld->payload_len}, false));
+        CN_TRY(tree_add(bld, TREE_OWNER, wait, (cn_slice){bld->key, bld->key_len},
+                        (cn_slice){bld->payload, bld->payload_len}, false));
         bld->pending = false;
     }
     return CN_OK;
@@ -1131,7 +1184,7 @@ static cn_status term_id(void *arg, uint64_t, uint64_t id)
 static cn_status intern_step(struct build_work *bld, struct sch_wait_desc *wait)
 {
     if (bld->n_terms != 0) {
-        CN_TRY(store_intern_each(bld->txn, &bld->wst, wait, FMT_KS_FT_TERM, 0, bld->index->graph, bld->index->id,
+        CN_TRY(store_intern_each(bld->txn, &bld->wst, wait, FMT_KS_FT_TERM, 0, bld->index->graph, bld->index->key_index,
                                  bld->n_terms, term_entry, term_id, bld));
         memset(&bld->wst, 0, sizeof bld->wst);
         CN_TRY(tmp_stream_seal(&bld->streams[STREAM_IDS]));
@@ -1203,8 +1256,8 @@ static cn_status stat_add(struct build_work *bld, struct sch_wait_desc *wait, ui
     uint8_t key[FTS_KEY_MAX], value[STAT_VALUE_BYTES] = {FMT_TAG_MERGE_SUM};
     base_wcursor cur = {value + 1, value + sizeof value};
     CN_ASSERT(base_wr_u64le(&cur, sum) && base_wr_u64le(&cur, txn_snapshot(bld->txn)));
-    return store_tree_build_add(&bld->trees[TREE_STAT], wait, fts_key_stat(key, bld->index, stat, term),
-                                (cn_slice){value, sizeof value}, false);
+    return tree_add(bld, TREE_STAT, wait, fts_key_stat(key, bld->index, stat, term), (cn_slice){value, sizeof value},
+                    false);
 }
 
 /* KS_FT_POST in (term id, document) order and KS_FT_STAT beside it: the counters under term 0, then each term's
@@ -1240,8 +1293,8 @@ static cn_status post_tree_step(struct build_work *bld, struct sch_wait_desc *wa
             return CN_OK;
         }
         const bool lob = bld->payload[0] == VALUE_LOB;
-        CN_TRY(store_tree_build_add(&bld->trees[TREE_POST], wait, (cn_slice){bld->key, bld->key_len},
-                                    (cn_slice){bld->payload + 1, bld->payload_len - 1}, lob));
+        CN_TRY(tree_add(bld, TREE_POST, wait, (cn_slice){bld->key, bld->key_len},
+                        (cn_slice){bld->payload + 1, bld->payload_len - 1}, lob));
         bld->pending = false;
         bld->term_id = bld->row_term;
         bld->df++;
@@ -1293,7 +1346,7 @@ cn_status fts_build_step(struct fts_build *build, struct sch_wait_desc *wait, bo
     case BUILD_POST_FEED: return post_feed_step(bld);
     case BUILD_POST_TREE: return post_tree_step(bld, wait);
     case BUILD_PUBLISH:
-        CN_TRY(store_tree_publish(bld->txn, bld->refs, TREES));
+        CN_TRY(publish(bld));
         bld->phase = BUILD_DONE;
         *done = true;
         return CN_OK;
@@ -1324,7 +1377,10 @@ cn_status fts_register(struct exec_funcs *funcs)
 {
     // The maintenance table is the process's, the procedures each database's.
     static bool ops_set;
-    if (!ops_set) CN_TRY(store_index_ops_set(CAT_INDEX_FTS, &fts_ops));
+    if (!ops_set) {
+        CN_TRY(store_index_ops_set(CAT_INDEX_FTS, &fts_ops));
+        exec_index_kind_set(CAT_INDEX_FTS, &fts_index_kind);
+    }
     ops_set = true;
     return fts_search_register(funcs);
 }

@@ -97,17 +97,17 @@ CN_TEST(u_os_dir_pool)
 {
     char dir[OS_TEST_PATH];
     os_test_dir("dir_pool", dir);
-    os_dir *dirs[OS_DIRS_MAX + 1] = {0};
+    enum { MANY = 2 * 64 + 8 };
+    static os_dir *dirs[MANY + 1];
     uint32_t opened = 0;
-    while (opened < OS_DIRS_MAX && os_dir_open(dir, &dirs[opened], nullptr) == CN_OK) opened++;
-    cn_status full = os_dir_open(dir, &dirs[OS_DIRS_MAX], nullptr);
-    // A create while the pool is full fails before anything is made.
-    cn_status created = os_dir_create_dir(dirs[0], "made", &dirs[OS_DIRS_MAX], nullptr);
+    while (opened < MANY && os_dir_open(dir, &dirs[opened], nullptr) == CN_OK) opened++;
+    // Past two blocks of the pool a directory still opens, and creates inside the last one.
+    cn_status created = opened == MANY ? os_dir_create_dir(dirs[MANY - 1], "made", &dirs[MANY], nullptr) : CN_ERR_BUSY;
     os_file_id id;
     cn_status left = os_dir_entry_identity(dirs[0], "made", &id);
+    if (created == CN_OK) os_dir_close(dirs[MANY]);
     for (uint32_t i = 0; i < opened; i++) os_dir_close(dirs[i]);
-    CN_CHECK(opened == OS_DIRS_MAX && full == CN_ERR_BUSY && dirs[OS_DIRS_MAX] == nullptr);
-    CN_CHECK(created == CN_ERR_BUSY && left == CN_ERR_NOT_FOUND);
+    CN_CHECK(opened == MANY && created == CN_OK && left == CN_OK);
     os_test_remove(dir);
 }
 

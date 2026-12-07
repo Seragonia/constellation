@@ -134,6 +134,8 @@ bool mem_grant_grow(mem_runtime *runtime, mem_account account, uint32_t extra_sl
 /* The account's holder gives back up to slabs of its unused grant, never below its min, and wakes the admission queue;
  * returns the slabs given back. Not for fixed or transaction accounts. */
 uint32_t mem_grant_shrink(mem_runtime *runtime, mem_account account, uint32_t slabs);
+/* The account's grant in slabs now; never waits. */
+uint32_t mem_grant_of(mem_runtime *runtime, mem_account account);
 /* Slabs the scheduler asks the account to give back at its next morsel boundary. */
 uint32_t mem_grant_shrink_request(mem_runtime *runtime, mem_account account);
 /* A word bumped by every new shrink request, for a housekeeping task that parks polled on it to find idle holders

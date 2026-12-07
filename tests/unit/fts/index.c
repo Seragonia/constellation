@@ -659,13 +659,13 @@ static void build_body(void *, uint32_t, int *failed)
     const uint64_t cites = intern(txn, FMT_KS_NAMES, FMT_NAME_RTYPE, 0, "Cites", 5);
     const uint64_t likes = intern(txn, FMT_KS_NAMES, FMT_NAME_RTYPE, 0, "Likes", 5);
     struct cat_index rel_def = def, built_a = def, built_b = def;
-    rel_def.id = REL_INDEX;
+    rel_def.id = rel_def.key_index = REL_INDEX;
     rel_def.element = CAT_ELEM_REL;
     rel_def.label = cites;
     struct cat_index rel_built = rel_def;
-    rel_built.id = REL_BUILT;
-    built_a.id = BUILT_A;
-    built_b.id = BUILT_B;
+    rel_built.id = rel_built.key_index = REL_BUILT;
+    built_a.id = built_a.key_index = BUILT_A;
+    built_b.id = built_b.key_index = BUILT_B;
     CN_CHECK(store_index_register(txn, &index_test.b.ctx, CAT_INDEX_FTS, &rel_def) == CN_OK);
     for (uint32_t i = 0; i < 3; i++) CN_CHECK(set_text(txn, nodes[i], prop, texts[i], strlen(texts[i])));
     CN_CHECK(set_value(txn, nodes[3], prop, &value));
@@ -831,7 +831,7 @@ static uint64_t put_index(struct txn *txn, uint8_t cat, uint8_t kind, uint8_t el
     uint8_t body[1 + 8 * 3 + 4 + 8 + 2 + 64], key[11] = {FMT_KS_CATALOG >> 8, FMT_KS_CATALOG & 0xFF, cat};
     base_wcursor out = {body, body + sizeof body};
     const bool ok = id != 0 && base_wr_u8(&out, 0) && base_wr_u64le(&out, G) && base_wr_u64le(&out, label) &&
-                    base_wr_u64le(&out, 0) && base_wr_u8(&out, kind) && base_wr_u8(&out, element) &&
+                    base_wr_u64le(&out, id) && base_wr_u8(&out, kind) && base_wr_u8(&out, element) &&
                     base_wr_u8(&out, 0) && base_wr_u8(&out, 1) && base_wr_u64le(&out, prop_id) &&
                     base_wr_u16le(&out, (uint16_t)spec.len) && base_wr_bytes(&out, spec.ptr, spec.len);
     for (uint32_t i = 0; i < 8; i++) key[3 + i] = (uint8_t)(id >> (56 - 8 * i));
@@ -909,7 +909,8 @@ static void fts_proc_body(void *, uint32_t, int *failed)
     CN_CHECK(txn != nullptr);
     for (uint32_t i = 0; i < 4; i++) CN_CHECK(set_text(txn, nodes[i], prop, texts[i], strlen(texts[i])));
     struct cat_index docs = def;
-    docs.id = put_index(txn, CAT_FT_INDEX, CAT_INDEX_FTS, CAT_ELEM_NODE, def.label, "docs", prop, def.spec);
+    docs.id = docs.key_index =
+        put_index(txn, CAT_FT_INDEX, CAT_INDEX_FTS, CAT_ELEM_NODE, def.label, "docs", prop, def.spec);
     const uint64_t cites = intern(txn, FMT_KS_NAMES, FMT_NAME_RTYPE, 0, "Cites", 5);
     uint64_t rels[2];
     CN_CHECK(rel_text(txn, nodes[0], cites, nodes[1], "apple pie", &rels[0]) &&
@@ -917,7 +918,8 @@ static void fts_proc_body(void *, uint32_t, int *failed)
     struct cat_index notes = def;
     notes.element = CAT_ELEM_REL;
     notes.label = cites;
-    notes.id = put_index(txn, CAT_FT_INDEX, CAT_INDEX_FTS, CAT_ELEM_REL, cites, "notes", prop, def.spec);
+    notes.id = notes.key_index =
+        put_index(txn, CAT_FT_INDEX, CAT_INDEX_FTS, CAT_ELEM_REL, cites, "notes", prop, def.spec);
     CN_CHECK(docs.id != 0 && notes.id != 0 && end_commit(txn) && build_index(&docs) && build_index(&notes));
     txn = begin_stmt();
     CN_CHECK(txn != nullptr);
@@ -1103,6 +1105,82 @@ static void names_body(void *, uint32_t, int *failed)
     CN_CHECK(seen == 31);
 }
 
+/* Deleting a node removes its document, its postings and its share of every counter; the other document stays. */
+static void owner_delete_body(void *, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt();
+    CN_CHECK(txn != nullptr && set_text(txn, nodes[0], prop, "red fox", 7) && set_text(txn, nodes[1], prop, "fox", 3) &&
+             end_commit(txn));
+    txn = begin_stmt();
+    const uint64_t red = intern(txn, FMT_KS_FT_TERM, 0, INDEX_ID, "red", 3);
+    const uint64_t fox = intern(txn, FMT_KS_FT_TERM, 0, INDEX_ID, "fox", 3);
+    const uint64_t doc = doc_of(txn, nodes[0], prop);
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    cn_status status;
+    while ((status = store_node_delete(txn, &wst, &wait, G, nodes[0], false)) == CN_WAIT) spin(&wait);
+    CN_CHECK(status == CN_OK && end_commit(txn));
+    txn = begin_stmt();
+    struct hits hits;
+    CN_CHECK(doc != 0 && doc_of(txn, nodes[0], prop) == 0 && posting_is(txn, red, doc, nullptr, 0) &&
+             posting_is(txn, fox, doc, nullptr, 0));
+    CN_CHECK(stat(txn, FTS_STAT_DF, red) == 0 && stat(txn, FTS_STAT_DF, fox) == 1 && stat(txn, FTS_STAT_DOCS, 0) == 1 &&
+             stat(txn, FTS_STAT_TOKENS, 0) == 1);
+    CN_CHECK(query_run(txn, "fox OR red", true, &hits) == CN_OK && hits_are(&hits, (const uint32_t[]){1}, 1));
+    CN_CHECK(end_commit(txn));
+}
+
+/* A covered write to an index of another tokenizer version fails with CN_ERR_INDEX_VERSION and changes nothing; reads
+ * of the data go on, and the index answers again once its version is the binary's. */
+static void version_write_body(void *, uint32_t, int *failed)
+{
+    struct txn *txn = begin_stmt();
+    CN_CHECK(txn != nullptr && set_text(txn, nodes[0], prop, "red fox", 7) && end_commit(txn));
+    spec_bytes[0]++;
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    const struct store_owner owner = {.kind = FMT_TAG_NODE, .graph = G, .node = nodes[1]};
+    const val_ref text = {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)"fox", 3}};
+    for (uint32_t round = 0; round < 2; round++) {
+        txn = begin_stmt();
+        cn_status status;
+        if (round == 0)
+            while ((status = store_prop_set(txn, &wst, &wait, &owner, prop, &text)) == CN_WAIT) spin(&wait);
+        else
+            while ((status = store_node_delete(txn, &wst, &wait, G, nodes[0], false)) == CN_WAIT) spin(&wait);
+        CN_CHECK(status == CN_ERR_INDEX_VERSION);
+        (void)txn_stmt_end(txn, status);
+        txn_rollback(txn);
+        memset(&wst, 0, sizeof wst);
+    }
+    spec_bytes[0]--;
+    txn = begin_stmt();
+    struct hits hits;
+    CN_CHECK(doc_of(txn, nodes[1], prop) == 0 && stat(txn, FTS_STAT_DOCS, 0) == 1);
+    CN_CHECK(query_run(txn, "fox", true, &hits) == CN_OK && hits_are(&hits, (const uint32_t[]){0}, 1));
+    CN_CHECK(end_commit(txn));
+}
+
+/* An OR of 10,000 terms, 9,997 of them absent, goes through the combining sorter and gives the documents and scores of
+ * the OR of the three present ones, which the cursor merge evaluates. */
+static void or_many_body(void *, uint32_t, int *failed)
+{
+    static const char *const texts[4] = {"alpha beta", "beta gamma gamma", "delta", "alpha gamma delta"};
+    struct txn *txn = begin_stmt();
+    for (uint32_t i = 0; i < 4; i++) CN_CHECK(set_text(txn, nodes[i], prop, texts[i], strlen(texts[i])));
+    CN_CHECK(end_commit(txn));
+    static char many[10000 * 12];
+    size_t len = (size_t)snprintf(many, sizeof many, "alpha OR beta OR gamma");
+    for (uint32_t i = 0; i < 9997; i++) len += (size_t)snprintf(many + len, sizeof many - len, " OR zz%u", i);
+    txn = begin_stmt();
+    struct hits few, lots;
+    CN_CHECK(query_run(txn, "alpha OR beta OR gamma", false, &few) == CN_OK &&
+             hits_are(&few, (const uint32_t[]){0, 1, 3}, 3));
+    CN_CHECK(query_run(txn, many, false, &lots) == CN_OK && lots.n == few.n);
+    for (uint32_t i = 0; i < few.n; i++) CN_CHECK(lots.owner[i] == few.owner[i] && lots.score[i] == few.score[i]);
+    CN_CHECK(end_commit(txn));
+}
+
 static void run_with_index(int *failed, buf_test_body *body)
 {
     struct txn_test *test = &index_test;
@@ -1124,6 +1202,7 @@ static void run_with_index(int *failed, buf_test_body *body)
     uint32_t spec_len = 0;
     CN_CHECK(fts_spec_encode(&spec, spec_bytes, &spec_len) == CN_OK);
     def = (struct cat_index){.id = INDEX_ID,
+                             .key_index = INDEX_ID,
                              .graph = G,
                              .spec = {spec_bytes, spec_len},
                              .index_kind = CAT_INDEX_FTS,
@@ -1191,4 +1270,193 @@ CN_TEST(u_fts_long_posting)
 CN_TEST(u_fts_large_term_prefix)
 {
     run_with_index(failed, large_term_body);
+}
+
+CN_TEST(u_fts_owner_delete)
+{
+    run_with_index(failed, owner_delete_body);
+}
+
+CN_TEST(u_fts_version_write)
+{
+    run_with_index(failed, version_write_body);
+}
+
+CN_TEST(u_fts_or_many_terms)
+{
+    run_with_index(failed, or_many_body);
+}
+
+/* ---- store drain ---- */
+
+typedef cn_status fts_maint_fn(struct store *, const struct run_ctx *, struct store_maint *, struct sch_wait_desc *);
+
+enum : uint32_t { MAINT_CALLS_MAX = 100000, ANSWER_QUERIES = 5 };
+static struct store_maint maint;
+
+/* One call of step, waiting out CN_WAIT; the task's state stays in maint for the next call. */
+static cn_status maint_call(fts_maint_fn *step)
+{
+    struct sch_wait_desc wait = {0};
+    cn_status status;
+    while ((status = step(index_test.env.store, &index_test.b.ctx, &maint, &wait)) == CN_WAIT) spin(&wait);
+    return status;
+}
+
+/* Calls step until it returns CN_EOF; progress counts the calls that did work, CN_ERR_BUSY is retried. maint must
+ * be zeroed before the first call. */
+static cn_status maint_until_eof(fts_maint_fn *step, uint32_t *progress)
+{
+    cn_status status = CN_OK;
+    *progress = 0;
+    for (uint32_t calls = 0; calls < MAINT_CALLS_MAX; calls++) {
+        status = maint_call(step);
+        if (status == CN_OK) {
+            (*progress)++;
+        } else if (status == CN_ERR_BUSY) {
+            SwitchToThread();
+        } else {
+            break;
+        }
+    }
+    store_maint_drop(&maint);
+    return status;
+}
+
+static const char *const answer_texts[ANSWER_QUERIES] = {"quick", "brown OR dog", "\"brown fox\"", "qu*", "lazy AND fox"};
+
+/* Each answer query on index, its hits in owner order; false when one fails or finds nothing. */
+static bool answers_of(struct txn *txn, const struct cat_index *index, struct hits *out)
+{
+    for (uint32_t q = 0; q < ANSWER_QUERIES; q++) {
+        if (query_on(txn, index, answer_texts[q], false, &out[q]) != CN_OK || out[q].n == 0) return false;
+        by_owner(&out[q]);
+    }
+    return true;
+}
+
+/* Whether two answer sets have the same owners and bit-identical scores. */
+static bool answers_equal(const struct hits *lhs, const struct hits *rhs)
+{
+    for (uint32_t q = 0; q < ANSWER_QUERIES; q++) {
+        if (lhs[q].n != rhs[q].n) return false;
+        for (uint32_t i = 0; i < lhs[q].n; i++)
+            if (lhs[q].owner[i] != rhs[q].owner[i] ||
+                memcmp(&lhs[q].score[i], &rhs[q].score[i], sizeof(double)) != 0)
+                return false;
+    }
+    return true;
+}
+
+static struct hits stats_before[ANSWER_QUERIES], stats_mid[ANSWER_QUERIES], stats_after[ANSWER_QUERIES];
+
+/* BM25 answers before the drain, between the drain and the trim, and after the trim: the same bits each time. The
+ * second statement rewrites two texts, so the delta holds versions for the drain to fold. */
+static void stats_drain_body(void *, uint32_t, int *failed)
+{
+    static const char *const texts[4] = {"the quick brown fox", "quick fox jumps over the lazy dog",
+                                         "brown dog dutch made", "lazy brown fox quick"};
+    static const char rewrite_a[] = "quick brown quick dog", rewrite_b[] = "fox fox lazy";
+    struct txn *txn = begin_stmt();
+    CN_CHECK(txn != nullptr);
+    for (uint32_t i = 0; i < 4; i++) CN_CHECK(set_text(txn, nodes[i], prop, texts[i], strlen(texts[i])));
+    CN_CHECK(end_commit(txn));
+    txn = begin_stmt();
+    CN_CHECK(txn != nullptr && set_text(txn, nodes[1], prop, rewrite_a, sizeof rewrite_a - 1) &&
+             set_text(txn, nodes[3], prop, rewrite_b, sizeof rewrite_b - 1) && end_commit(txn));
+
+    txn = begin_stmt();
+    CN_CHECK(txn != nullptr);
+    const bool before_ok = answers_of(txn, &def, stats_before);
+    CN_CHECK(end_commit(txn) && before_ok);
+
+    // One drain step that folds leaves its KS_DRAIN row for the trim.
+    memset(&maint, 0, sizeof maint);
+    CN_CHECK(maint_call(store_drain_step) == CN_OK);
+    txn = begin_stmt();
+    CN_CHECK(txn != nullptr);
+    const bool mid_ok = answers_of(txn, &def, stats_mid);
+    CN_CHECK(end_commit(txn) && mid_ok && answers_equal(stats_before, stats_mid));
+
+    uint32_t progress = 0;
+    CN_CHECK(maint_until_eof(store_trim_step, &progress) == CN_EOF && progress > 0);
+    txn = begin_stmt();
+    CN_CHECK(txn != nullptr);
+    const bool after_ok = answers_of(txn, &def, stats_after);
+    CN_CHECK(end_commit(txn) && after_ok && answers_equal(stats_before, stats_after));
+}
+
+/* ---- two indexes over the same data ---- */
+
+enum : uint64_t { SECOND_INDEX = 12 };
+static struct cat_index second;
+static struct hits pair_before[2][ANSWER_QUERIES], pair_mid[2][ANSWER_QUERIES], pair_after[2][ANSWER_QUERIES];
+
+/* A statement that writes both indexes: each registered index's flush runs at its end. */
+static struct txn *begin_both(void)
+{
+    struct txn *txn = begin_stmt();
+    if (txn == nullptr) return nullptr;
+    if (store_index_register(txn, &index_test.b.ctx, CAT_INDEX_FTS, &second) == CN_OK) return txn;
+    (void)txn_stmt_end(txn, CN_ERR_INTERNAL);
+    txn_rollback(txn);
+    return nullptr;
+}
+
+static bool both_answer(struct txn *txn, struct hits out[2][ANSWER_QUERIES])
+{
+    return answers_of(txn, &def, out[0]) && answers_of(txn, &second, out[1]);
+}
+
+static bool pair_equal(struct hits a[2][ANSWER_QUERIES], struct hits b[2][ANSWER_QUERIES])
+{
+    return answers_equal(a[0], b[0]) && answers_equal(a[1], b[1]);
+}
+
+/* Two full-text indexes over the same texts, both maintained: after a drain each answers as before and as the other
+ * does, and after the trim too. */
+static void two_indexes_body(void *, uint32_t, int *failed)
+{
+    static const char *const texts[4] = {"the quick brown fox", "quick fox jumps over the lazy dog",
+                                         "brown dog dutch made", "lazy brown fox quick"};
+    static const char rewrite_a[] = "quick brown quick dog", rewrite_b[] = "fox fox lazy";
+    second = def;
+    second.id = second.key_index = SECOND_INDEX;
+    struct txn *txn = begin_both();
+    CN_CHECK(txn != nullptr);
+    for (uint32_t i = 0; i < 4; i++) CN_CHECK(set_text(txn, nodes[i], prop, texts[i], strlen(texts[i])));
+    CN_CHECK(end_commit(txn));
+    txn = begin_both();
+    CN_CHECK(txn != nullptr && set_text(txn, nodes[1], prop, rewrite_a, sizeof rewrite_a - 1) &&
+             set_text(txn, nodes[3], prop, rewrite_b, sizeof rewrite_b - 1) && end_commit(txn));
+
+    txn = begin_stmt();
+    CN_CHECK(txn != nullptr);
+    const bool before_ok = both_answer(txn, pair_before);
+    CN_CHECK(end_commit(txn) && before_ok && answers_equal(pair_before[0], pair_before[1]));
+
+    // One drain step folds one base tree; the answers between it and the rest of the drain must not move either.
+    memset(&maint, 0, sizeof maint);
+    CN_CHECK(maint_call(store_drain_step) == CN_OK);
+    txn = begin_stmt();
+    CN_CHECK(txn != nullptr);
+    const bool mid_ok = both_answer(txn, pair_mid);
+    CN_CHECK(end_commit(txn) && mid_ok && pair_equal(pair_before, pair_mid));
+
+    uint32_t progress = 0;
+    CN_CHECK(maint_until_eof(store_drain_step, &progress) == CN_EOF);
+    txn = begin_stmt();
+    CN_CHECK(txn != nullptr);
+    const bool after_ok = both_answer(txn, pair_after);
+    CN_CHECK(end_commit(txn) && after_ok && pair_equal(pair_before, pair_after));
+}
+
+CN_TEST(u_fts_stats_drain)
+{
+    run_with_index(failed, stats_drain_body);
+}
+
+CN_TEST(u_fts_two_indexes_reopen)
+{
+    run_with_index(failed, two_indexes_body);
 }

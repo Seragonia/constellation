@@ -10,6 +10,12 @@ static struct {
     cn_test_fn *run;
 } tests[MAX_TESTS];
 static int test_count;
+static void (*after_failure)(void);
+
+void cn_test_after_failure(void (*fn)(void))
+{
+    after_failure = fn;
+}
 
 void cn_test_register(const char *id, cn_test_fn *run)
 {
@@ -35,6 +41,7 @@ int main(int argc, char **argv)
         if (failed) {
             printf("FAIL %s\n", tests[i].id);
             failures++;
+            if (after_failure != nullptr) after_failure();
         }
     }
     printf("%d tests, %d failed\n", run, failures);

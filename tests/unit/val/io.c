@@ -240,6 +240,157 @@ CN_TEST(u_val_builder)
     tmp_test_stop(&test);
 }
 
+/* An encoding written into an encoded builder after its tag, which the sink drops. */
+struct encoded_sink {
+    struct val_sink base;
+    struct val_builder *builder;
+    bool tag_seen;
+};
+
+static cn_status encoded_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
+{
+    struct encoded_sink *out = (struct encoded_sink *)sink;
+    if (!out->tag_seen && n > 0) {
+        out->tag_seen = true;
+        bytes++;
+        n--;
+    }
+    return val_builder_append(out->builder, (cn_slice){bytes, n});
+}
+
+struct text_sink {
+    struct val_sink base;
+    uint8_t *text;
+    uint32_t len, cap;
+};
+
+static cn_status text_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
+{
+    struct text_sink *out = (struct text_sink *)sink;
+    if (n > out->cap - out->len) return CN_ERR_ARGUMENT;
+    memcpy(out->text + out->len, bytes, n);
+    out->len += n;
+    return CN_OK;
+}
+
+static cn_status slice_read(const struct base_src *src, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    uint64_t left = src->len - off;
+    *n = left < cap ? (uint32_t)left : cap;
+    memcpy(dst, (const uint8_t *)src->ctx + off, *n);
+    return CN_OK;
+}
+
+/* The decimal text parsed into an encoded builder and finished: a small one prints back the same, a large one holds
+ * the encoding the parser writes, after its tag. */
+static bool decimal_round_trip(struct tmp_test *test, const char *text, uint64_t len, bool large)
+{
+    static uint8_t printed[8192], stored[8192];
+    struct val_builder builder;
+    struct encoded_sink sink = {.base.write = encoded_write, .builder = &builder};
+    const struct base_src src = {len, slice_read, (void *)text};
+    val_ref out;
+    bool ok = val_builder_init_encoded(&builder, &test->ctx, FMT_TAG_DECIMAL) == CN_OK &&
+              val_dec_parse(&src, &sink.base) == CN_OK && val_builder_finish(&builder, &out) == CN_OK &&
+              (out.tag == FMT_TAG_LOB_REF) == large;
+    struct text_sink back = {.base.write = text_write, .text = printed, .cap = sizeof printed};
+    if (ok && !large) {
+        ok = val_dec_text(&out, &back.base) == CN_OK && back.len == len && memcmp(printed, text, len) == 0;
+    } else if (ok) {
+        const lob_loc *loc = (const lob_loc *)(const void *)out.u.raw;
+        uint32_t got = 0;
+        ok = val_dec_parse(&src, &back.base) == CN_OK && loc->lob.len == back.len - 1 &&
+             lob_read(test->ctx.pool, nullptr, loc, 0, stored, (uint32_t)loc->lob.len, &got) == CN_OK &&
+             got == loc->lob.len && memcmp(stored, printed + 1, got) == 0;
+        lob_drop_temp(&test->ctx, loc);
+    }
+    val_builder_close(&builder);
+    return ok;
+}
+
+enum : uint32_t { DEEP_LEVELS = 20000, VEC_DIM = 300 };
+
+/* A large value of an encoded builder: the encoding after the tag, with no length head. */
+static bool encoded_is(const val_ref *value, uint8_t inner_tag, uint64_t len)
+{
+    const lob_loc *loc = (const lob_loc *)(const void *)value->u.raw;
+    return value->tag == FMT_TAG_LOB_REF && loc->lob.inner_tag == inner_tag && loc->lob.len == len;
+}
+
+static void encoded_body(void *arg, uint32_t, int *failed)
+{
+    struct tmp_test *test = arg;
+    struct val_builder builder;
+    val_ref out;
+    // Decimals inline and of 3,000 digits, printed back the same.
+    CN_CHECK(decimal_round_trip(test, "12.5", 4, false));
+    static char digits[3001];
+    for (uint32_t i = 0; i < 3000; i++) digits[i] = (char)('1' + i % 9);
+    CN_CHECK(decimal_round_trip(test, digits, 3000, true));
+    // A limb of 10^9 is refused, inline and large.
+    static const uint8_t bad[] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x00, 0xCA, 0x9A, 0x3B};
+    CN_CHECK(val_builder_init_encoded(&builder, &test->ctx, FMT_TAG_DECIMAL) == CN_OK);
+    CN_CHECK(val_builder_append(&builder, (cn_slice){bad, sizeof bad}) == CN_OK);
+    CN_CHECK(val_builder_finish(&builder, &out) == CN_ERR_ARGUMENT);
+    val_builder_close(&builder);
+    // A vector of 300 float64 elements, past an inline value.
+    static uint8_t vector[5 + 8 * VEC_DIM];
+    vector[0] = FMT_VEC_F64;
+    const uint32_t dim = VEC_DIM;
+    memcpy(vector + 1, &dim, 4);
+    for (uint32_t i = 0; i < VEC_DIM; i++) {
+        double x = 1.5 * i;
+        memcpy(vector + 5 + 8 * i, &x, 8);
+    }
+    CN_CHECK(val_builder_init_encoded(&builder, &test->ctx, FMT_TAG_VECTOR) == CN_OK);
+    CN_CHECK(val_builder_append(&builder, (cn_slice){vector, sizeof vector}) == CN_OK);
+    CN_CHECK(val_builder_finish(&builder, &out) == CN_OK && encoded_is(&out, FMT_TAG_VECTOR, sizeof vector));
+    val_builder_close(&builder);
+    lob_drop_temp(&test->ctx, (const lob_loc *)(const void *)out.u.raw);
+    // Lists nested 20,000 deep around one integer, written outermost first in one pass.
+    static uint32_t body_len[DEEP_LEVELS];
+    uint8_t item[16];
+    uint32_t item_len = 0;
+    CN_CHECK(lit_encode("7", item, sizeof item, &item_len));
+    uint64_t inner = item_len;
+    for (uint32_t level = DEEP_LEVELS; level-- > 0;) {
+        body_len[level] = (uint32_t)inner;
+        uint8_t head[24];
+        base_wcursor cur = {head, head + sizeof head};
+        CN_CHECK(fmt_value_head_encode(&(struct fmt_value_head){.count = 1, .byte_len = inner, .tag = FMT_TAG_LIST},
+                                       &cur));
+        inner += (uint64_t)(cur.p - head);
+    }
+    CN_CHECK(val_builder_init_encoded(&builder, &test->ctx, FMT_TAG_LIST) == CN_OK);
+    for (uint32_t level = 0; level < DEEP_LEVELS; level++) {
+        uint8_t head[24];
+        base_wcursor cur = {head, head + sizeof head};
+        CN_CHECK(fmt_value_head_encode(
+            &(struct fmt_value_head){.count = 1, .byte_len = body_len[level], .tag = FMT_TAG_LIST}, &cur));
+        const uint32_t skip = level == 0 ? 1 : 0;
+        CN_CHECK(val_builder_append(&builder, (cn_slice){head + skip, (uint64_t)(cur.p - head) - skip}) == CN_OK);
+    }
+    CN_CHECK(val_builder_append(&builder, (cn_slice){item, item_len}) == CN_OK);
+    CN_CHECK(val_builder_finish(&builder, &out) == CN_OK && encoded_is(&out, FMT_TAG_LIST, inner - 1));
+    val_builder_close(&builder);
+    lob_drop_temp(&test->ctx, (const lob_loc *)(const void *)out.u.raw);
+    // Tags without a body take no encoded builder.
+    CN_CHECK(val_builder_init_encoded(&builder, &test->ctx, FMT_TAG_PROPERTY) == CN_ERR_TYPE);
+    val_builder_close(&builder);
+    CN_CHECK(val_builder_init_encoded(&builder, &test->ctx, FMT_TAG_INTEGER) == CN_ERR_TYPE);
+    val_builder_close(&builder);
+    CN_CHECK(tmp_test_balanced(test, 0));
+}
+
+CN_TEST(u_val_builder_encoded)
+{
+    static struct tmp_test test;
+    CN_CHECK(tmp_test_start(&test, 1, 0) == CN_OK);
+    test.ctx.runtime = test.base.runtime;
+    CN_CHECK(buf_test_run(&test.base, 1, encoded_body, &test));
+    tmp_test_stop(&test);
+}
+
 /* A temp large value of what u.s holds of a value of inner_tag, as val_builder writes one: a string, bytes or IRI
  * after its length. */
 static val_ref large_of(struct tmp_test *test, uint8_t inner_tag, cn_slice content)

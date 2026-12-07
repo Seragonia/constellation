@@ -9,46 +9,6 @@
 #include <stdio.h>
 #include <string.h>
 
-#ifndef ARROW_C_DATA_INTERFACE
-#define ARROW_C_DATA_INTERFACE
-#define ARROW_FLAG_DICTIONARY_ORDERED 1
-#define ARROW_FLAG_NULLABLE           2
-#define ARROW_FLAG_MAP_KEYS_SORTED    4
-struct ArrowSchema {
-    const char *format;
-    const char *name;
-    const char *metadata;
-    int64_t flags;
-    int64_t n_children;
-    struct ArrowSchema **children;
-    struct ArrowSchema *dictionary;
-    void (*release)(struct ArrowSchema *);
-    void *private_data;
-};
-struct ArrowArray {
-    int64_t length;
-    int64_t null_count;
-    int64_t offset;
-    int64_t n_buffers;
-    int64_t n_children;
-    const void **buffers;
-    struct ArrowArray **children;
-    struct ArrowArray *dictionary;
-    void (*release)(struct ArrowArray *);
-    void *private_data;
-};
-#endif
-#ifndef ARROW_C_STREAM_INTERFACE
-#define ARROW_C_STREAM_INTERFACE
-struct ArrowArrayStream {
-    int (*get_schema)(struct ArrowArrayStream *, struct ArrowSchema *out);
-    int (*get_next)(struct ArrowArrayStream *, struct ArrowArray *out);
-    const char *(*get_last_error)(struct ArrowArrayStream *);
-    void (*release)(struct ArrowArrayStream *);
-    void *private_data;
-};
-#endif
-
 /* The kinds of value a column slot holds; each is one Arrow type, and a slot of several is a dense union. A date and a
  * local datetime are two kinds each, in and out of the range of date32 and timestamp[ns]. */
 enum ax_kind : uint8_t {
@@ -80,19 +40,49 @@ enum ax_kind : uint8_t {
     VK_NONE = 0xFF
 };
 
-static const char *const kind_names[VK_COUNT] = {
-    "null",     "boolean",    "int64", "float64",        "decimal",             "string",   "bytes",
-    "date",     "date days",  "local time", "time",    "local datetime",      "local datetime wide",
-    "datetime", "duration",   "uuid",  "vector",       "node",                "relationship",
-    "path",     "list",       "set",   "map",          "rdf term"};
+static const char *const kind_names[VK_COUNT] = {"null",
+                                                 "boolean",
+                                                 "int64",
+                                                 "float64",
+                                                 "decimal",
+                                                 "string",
+                                                 "bytes",
+                                                 "date",
+                                                 "date days",
+                                                 "local time",
+                                                 "time",
+                                                 "local datetime",
+                                                 "local datetime wide",
+                                                 "datetime",
+                                                 "duration",
+                                                 "uuid",
+                                                 "vector",
+                                                 "node",
+                                                 "relationship",
+                                                 "path",
+                                                 "list",
+                                                 "set",
+                                                 "map",
+                                                 "rdf term"};
 
 /* Arrow layouts. */
-enum ax_layout : uint8_t { L_NULL, L_BOOL, L_FIXED, L_VAR32, L_VAR64, L_STRUCT, L_LIST32, L_LIST64, L_MAP, L_FSL, L_UNION };
+enum ax_layout : uint8_t {
+    L_NULL,
+    L_BOOL,
+    L_FIXED,
+    L_VAR32,
+    L_VAR64,
+    L_STRUCT,
+    L_LIST32,
+    L_LIST64,
+    L_MAP,
+    L_FSL,
+    L_UNION
+};
 
 enum : uint32_t {
-    AX_HEADER = 256,     /* the array header at the start of its slab */
-    AX_TEXT_MAX = 128,   /* a decimal's text */
-    AX_SLOTS_MAX = 3000, /* observation slots of one schema, in one chunk allocation */
+    AX_HEADER = 256,       /* the array header at the start of its slab */
+    AX_SLOTS_MAX = 2048,   /* observation slots of one schema, in one chunk allocation */
     AX_HOST_PER_FIELD = 2, /* host buffers of one field: offsets or values, and data */
     AX_MESSAGE = 512
 };
@@ -134,9 +124,9 @@ struct ax_state {
     cn_result result;
     uint32_t large_values;
     cn_arrow_allocator allocator;
-    _Atomic uint32_t refs; /* the stream, its schemas and its arrays */
-    _Atomic uint32_t live; /* arrays not released */
-    _Atomic uint32_t lob_live;
+    _Atomic uint32_t refs;      /* the stream, its schemas and its arrays */
+    _Atomic uint32_t live;      /* arrays not released */
+    _Atomic uint64_t lob_batch; /* the batch whose one lob an unreleased array holds, 0 for none */
     uint32_t credit;
     uint32_t n_cols;
     uint32_t *col_tags, *col_element_tags;
@@ -152,14 +142,13 @@ struct ax_state {
     cn_batch batch;
     uint32_t batch_rows, cursor;
     bool have_batch, eof;
-    uint64_t lob_batch; /* the batch whose lob an array holds, 0 for none */
     /* the walk */
     cn_value_reader reader;
     bool reader_open;
     bool write;
-    bool host;              /* the array's buffers are host memory */
-    uint32_t col, row;      /* the cell being walked */
-    int64_t ref_col;        /* REFERENCE: the column of this row read through a lob handle, -1 for none */
+    bool host;         /* the array's buffers are host memory */
+    uint32_t col, row; /* the cell being walked */
+    int64_t ref_col;   /* REFERENCE: the column of this row read through a lob handle, -1 for none */
     cn_lob ref_lob;
     int failed; /* the errno the stream ended with, 0 while it runs */
     int hint;   /* the errno of the last failure when its status does not say it: EINVAL, ENOMEM */
@@ -176,13 +165,15 @@ struct ax_array {
     struct ax_state *state;
     mem_slab slab;
     cn_lob lob;
+    uint64_t lob_batch;
     uint32_t n_host;
     struct ax_host *host; /* host buffers to free, at the end of the struct area */
 };
 
 static void state_unref(struct ax_state *state);
 
-static cn_status fail(struct ax_state *state, cn_status code, const char *format, ...) __attribute__((format(printf, 3, 4)));
+static cn_status fail(struct ax_state *state, cn_status code, const char *format, ...)
+    __attribute__((format(printf, 3, 4)));
 static cn_status fail(struct ax_state *state, cn_status code, const char *format, ...)
 {
     va_list args;
@@ -353,13 +344,16 @@ static cn_status lob_copy(struct ax_state *state, uint8_t *dst, uint64_t len)
     cn_lob lob;
     cn_error err;
     cn_status status = cn_value_reader_lob(state->reader, &lob);
-    if (status != CN_OK) return fail(state, status, "opening a large value of column %u, row %u", state->col, state->row);
+    if (status != CN_OK)
+        return fail(state, status, "opening a large value of column %u, row %u", state->col, state->row);
     uint64_t done = 0;
     while (status == CN_OK && done < len) {
         uint32_t n = 0, cap = len - done > UINT32_MAX ? UINT32_MAX : (uint32_t)(len - done);
         status = cn_lob_read(lob, done, dst + done, cap, &n, &err);
-        if (status == CN_OK && n == 0) status = fail(state, CN_ERR_INTERNAL, "a large value ended early");
-        else if (status != CN_OK) status = fail_err(state, status, &err, "reading a large value");
+        if (status == CN_OK && n == 0)
+            status = fail(state, CN_ERR_INTERNAL, "a large value ended early");
+        else if (status != CN_OK)
+            status = fail_err(state, status, &err, "reading a large value");
         done += n;
     }
     (void)cn_lob_close(lob);
@@ -389,7 +383,8 @@ static cn_status vector_head(struct ax_state *state, cn_value *value)
 
 static cn_status slot_new(struct ax_state *state, uint32_t *out)
 {
-    if (state->n_slots == AX_SLOTS_MAX) return fail(state, CN_ERR_ARROW_SCHEMA, "the values nest too deeply for one schema");
+    if (state->n_slots == AX_SLOTS_MAX)
+        return fail(state, CN_ERR_ARROW_SCHEMA, "the values nest too deeply for one schema");
     *out = state->n_slots++;
     state->slots[*out] = (struct ax_slot){0};
     return CN_OK;
@@ -418,7 +413,7 @@ static cn_status observe(struct ax_state *state, uint32_t slot, const cn_value *
         return fail(state, CN_ERR_ARROW_SCHEMA, "column %u holds a value of a type with no Arrow form (an RDF triple)",
                     state->col);
     state->slots[slot].mask |= 1u << kind;
-    uint32_t *part = kind == VK_LIST ? &state->slots[slot].list_item
+    uint32_t *part = kind == VK_LIST  ? &state->slots[slot].list_item
                      : kind == VK_SET ? &state->slots[slot].set_item
                      : kind == VK_MAP ? &state->slots[slot].map_value
                                       : nullptr;
@@ -430,7 +425,7 @@ static cn_status observe(struct ax_state *state, uint32_t slot, const cn_value *
             state->slots[slot].set_item = kind == VK_SET ? made : state->slots[slot].set_item;
             state->slots[slot].map_value = kind == VK_MAP ? made : state->slots[slot].map_value;
         }
-        uint32_t item = kind == VK_LIST ? state->slots[slot].list_item
+        uint32_t item = kind == VK_LIST  ? state->slots[slot].list_item
                         : kind == VK_SET ? state->slots[slot].set_item
                                          : state->slots[slot].map_value;
         return observe_items(state, item, kind == VK_MAP ? CN_VE_MAP_END : CN_VE_LIST_END);
@@ -458,8 +453,13 @@ static cn_status cell_open(struct ax_state *state, cn_value *value)
     if (status != CN_OK) return fail(state, status, "reading column %u, row %u", state->col, state->row);
     if (!walks_reader(value)) return CN_OK;
     CN_TRY(reader_open(state));
+    // The reader's first event begins the container or gives the large scalar; a container's type and count come
+    // from the cell.
     cn_value_event event = 0;
-    return reader_next(state, &event, value);
+    cn_value first;
+    CN_TRY(reader_next(state, &event, &first));
+    if (event == CN_VE_LARGE_SCALAR || event == CN_VE_SCALAR) *value = first;
+    return CN_OK;
 }
 
 static cn_status cell_close(struct ax_state *state)
@@ -557,7 +557,8 @@ static struct ax_field *kind_field(struct ax_state *state, uint32_t slot, uint8_
     case VK_STRING:
     case VK_BYTES: {
         const bool string = kind == VK_STRING;
-        field = field_new(state, L_VAR64, string ? "U" : "Z", top && state->large_values == CN_ARROW_REFERENCE ? "value" : name, 0);
+        field = field_new(state, L_VAR64, string ? "U" : "Z",
+                          top && state->large_values == CN_ARROW_REFERENCE ? "value" : name, 0);
         if (field != nullptr && top && state->large_values == CN_ARROW_REFERENCE) {
             field->kind = kind;
             struct ax_field *members[] = {field, fixed(state, "L", "handle", 8), fixed(state, "l", "length", 8)};
@@ -576,6 +577,7 @@ static struct ax_field *kind_field(struct ax_state *state, uint32_t slot, uint8_
         struct ax_field *members[] = {fixed(state, "ttn", "time", 8), fixed(state, "i", "offset_seconds", 4),
                                       text(state, "zone")};
         field = record(state, name, 3, members);
+        if (field != nullptr && (field->metadata = metadata(state, "time")) == nullptr) field = nullptr;
         break;
     }
     case VK_LDT_NS: field = fixed(state, "tsn:", name, 8); break;
@@ -596,6 +598,7 @@ static struct ax_field *kind_field(struct ax_state *state, uint32_t slot, uint8_
         struct ax_field *members[] = {fixed(state, "l", "months", 8), fixed(state, "l", "days", 8),
                                       fixed(state, "l", "seconds", 8), fixed(state, "i", "nanos", 4)};
         field = record(state, name, 4, members);
+        if (field != nullptr && (field->metadata = metadata(state, "duration")) == nullptr) field = nullptr;
         break;
     }
     case VK_UUID:
@@ -628,9 +631,9 @@ static struct ax_field *kind_field(struct ax_state *state, uint32_t slot, uint8_
         break;
     }
     case VK_PATH: {
-        struct ax_field *members[] = {fixed(state, "L", "graph", 8),       fixed(state, "L", "id", 8),
-                                      fixed(state, "L", "start", 8),       fixed(state, "L", "end", 8),
-                                      labels_list(state, "labels"),        text(state, "type")};
+        struct ax_field *members[] = {fixed(state, "L", "graph", 8), fixed(state, "L", "id", 8),
+                                      fixed(state, "L", "start", 8), fixed(state, "L", "end", 8),
+                                      labels_list(state, "labels"),  text(state, "type")};
         field = field_new(state, L_LIST32, "+l", name, 1);
         if (field != nullptr && (field->kids[0] = record(state, "item", 6, members)) == nullptr) return nullptr;
         break;
@@ -640,16 +643,15 @@ static struct ax_field *kind_field(struct ax_state *state, uint32_t slot, uint8_
         const uint32_t item = kind == VK_LIST ? s->list_item : s->set_item;
         field = field_new(state, L_LIST64, "+L", name, 1);
         if (field == nullptr) return nullptr;
-        field->kids[0] = item != 0 ? slot_field(state, item, "item", false)
-                                   : field_new(state, L_NULL, "n", "item", 0);
+        field->kids[0] = item != 0 ? slot_field(state, item, "item", false) : field_new(state, L_NULL, "n", "item", 0);
         if (field->kids[0] == nullptr) return nullptr;
         if (kind == VK_SET && (field->metadata = metadata(state, "set")) == nullptr) return nullptr;
         break;
     }
     case VK_MAP: {
-        struct ax_field *members[] = {text(state, "key"),
-                                      s->map_value != 0 ? slot_field(state, s->map_value, "value", false)
-                                                        : field_new(state, L_NULL, "n", "value", 0)};
+        struct ax_field *members[] = {text(state, "key"), s->map_value != 0
+                                                              ? slot_field(state, s->map_value, "value", false)
+                                                              : field_new(state, L_NULL, "n", "value", 0)};
         struct ax_field *entries = record(state, "entries", 2, members);
         if (entries == nullptr) return nullptr;
         entries->nullable = false;
@@ -662,6 +664,7 @@ static struct ax_field *kind_field(struct ax_state *state, uint32_t slot, uint8_
         struct ax_field *members[] = {fixed(state, "C", "kind", 1), text(state, "value"), text(state, "datatype"),
                                       text(state, "lang"), fixed(state, "C", "direction", 1)};
         field = record(state, name, 5, members);
+        if (field != nullptr && (field->metadata = metadata(state, "rdf")) == nullptr) field = nullptr;
         break;
     }
     default: return nullptr;
@@ -745,7 +748,8 @@ static cn_status schema_build(struct ax_state *state)
     if (state->code != CN_OK) return state->code;
     state->slots = chunk_alloc(state, sizeof *state->slots * AX_SLOTS_MAX);
     state->cols = chunk_alloc(state, sizeof *state->cols * (state->n_cols + 1ull));
-    if (state->slots == nullptr || state->cols == nullptr) return fail(state, CN_ERR_RESULT_CREDIT, "no memory for the schema");
+    if (state->slots == nullptr || state->cols == nullptr)
+        return fail(state, CN_ERR_RESULT_CREDIT, "no memory for the schema");
     state->n_slots = 1 + state->n_cols;
     for (uint32_t col = 0; col < state->n_cols; col++) {
         struct ax_slot *slot = &state->slots[1 + col];
@@ -810,7 +814,9 @@ static cn_status entry_end(struct ax_state *state, struct ax_field *field, int64
 {
     struct ax_count *count = count_of(state, field);
     if (field->layout == L_VAR32 || field->layout == L_LIST32 || field->layout == L_MAP) {
-        if (end > INT32_MAX) return fail(state, CN_ERR_ARROW_SCHEMA, "column %u, row %u: more than 2 GiB in one array", state->col, state->row);
+        if (end > INT32_MAX)
+            return fail(state, CN_ERR_ARROW_SCHEMA, "column %u, row %u: more than 2 GiB in one array", state->col,
+                        state->row);
         if (state->write) ((int32_t *)(void *)field->buf[1])[count->len + 1] = (int32_t)end;
     } else if (field->layout == L_VAR64 || field->layout == L_LIST64) {
         if (state->write) ((int64_t *)(void *)field->buf[1])[count->len + 1] = end;
@@ -895,16 +901,35 @@ static cn_status put_var(struct ax_state *state, struct ax_field *field, const v
     valid(state, field);
     if (state->write && len != 0) {
         uint8_t *dst = field->buf[2] + count->bytes;
-        if (bytes != nullptr) memcpy(dst, bytes, len);
-        else CN_TRY(lob_copy(state, dst, len));
+        if (bytes != nullptr)
+            memcpy(dst, bytes, len);
+        else
+            CN_TRY(lob_copy(state, dst, len));
     }
     count->bytes += (int64_t)len;
     return entry_end(state, field, count->bytes);
 }
 
-static cn_status put_text(struct ax_state *state, struct ax_field *field, const char *text)
+/* A decimal as its plain text, read in pieces. */
+static cn_status put_decimal(struct ax_state *state, struct ax_field *field, const cn_value *value)
 {
-    return text != nullptr ? put_var(state, field, text, strlen(text)) : put_null(state, field);
+    if (value->flags & CN_VALUE_LARGE)
+        return fail(state, CN_ERR_ARROW_SCHEMA, "column %u, row %u: a decimal above 1,000 bytes has no Arrow form",
+                    state->col, state->row);
+    struct ax_count *count = count_of(state, field);
+    char piece[256];
+    uint64_t len = 0;
+    valid(state, field);
+    for (uint8_t done = 0; !done;) {
+        uint32_t n = 0;
+        if (cn_value_text(value, CN_TEXT_PLAIN, len, piece, sizeof piece, &n, &done) != CN_OK)
+            return fail(state, CN_ERR_INTERNAL, "column %u, row %u: a decimal without its text", state->col,
+                        state->row);
+        if (state->write) memcpy(field->buf[2] + count->bytes + len, piece, n);
+        len += n;
+    }
+    count->bytes += (int64_t)len;
+    return entry_end(state, field, count->bytes);
 }
 
 static cn_status put_value(struct ax_state *state, struct ax_field *field, const cn_value *value);
@@ -924,7 +949,8 @@ static cn_status put_labels(struct ax_state *state, struct ax_field *field, cons
         cn_value value;
         status = cn_value_reader_next(reader, &event, &value, &err);
         if (status != CN_OK) {
-            status = fail_err(state, status == CN_EOF ? CN_ERR_INTERNAL : status, &err, "reading the labels of an element");
+            status =
+                fail_err(state, status == CN_EOF ? CN_ERR_INTERNAL : status, &err, "reading the labels of an element");
         } else if (event == CN_VE_SCALAR && value.type == CN_TYPE_STRING) {
             status = put_var(state, item, value.u.bytes.ptr, value.u.bytes.len);
             done = one;
@@ -1017,8 +1043,10 @@ static cn_status put_vector(struct ax_state *state, struct ax_field *field, cons
             for (uint64_t done = 0; status == CN_OK && done < bytes;) {
                 uint32_t n = 0;
                 status = cn_lob_read(lob, 5 + done, dst + done, (uint32_t)(bytes - done), &n, &err);
-                if (status != CN_OK) status = fail_err(state, status, &err, "reading a large vector");
-                else if (n == 0) status = fail(state, CN_ERR_INTERNAL, "a large vector ended early");
+                if (status != CN_OK)
+                    status = fail_err(state, status, &err, "reading a large vector");
+                else if (n == 0)
+                    status = fail(state, CN_ERR_INTERNAL, "a large vector ended early");
                 done += n;
             }
             (void)cn_lob_close(lob);
@@ -1037,10 +1065,14 @@ static cn_status put_rdf(struct ax_state *state, struct ax_field *field, const c
     valid(state, field);
     CN_TRY(put_u8(state, field->kids[0], value->u.term.kind));
     CN_TRY(put_var(state, field->kids[1], value->u.term.lexical, value->u.term.lexical_len));
-    if (value->u.term.datatype_len != 0) CN_TRY(put_var(state, field->kids[2], value->u.term.datatype, value->u.term.datatype_len));
-    else CN_TRY(put_null(state, field->kids[2]));
-    if (value->u.term.lang_len != 0) CN_TRY(put_var(state, field->kids[3], value->u.term.lang, value->u.term.lang_len));
-    else CN_TRY(put_null(state, field->kids[3]));
+    if (value->u.term.datatype_len != 0)
+        CN_TRY(put_var(state, field->kids[2], value->u.term.datatype, value->u.term.datatype_len));
+    else
+        CN_TRY(put_null(state, field->kids[2]));
+    if (value->u.term.lang_len != 0)
+        CN_TRY(put_var(state, field->kids[3], value->u.term.lang, value->u.term.lang_len));
+    else
+        CN_TRY(put_null(state, field->kids[3]));
     CN_TRY(put_u8(state, field->kids[4], value->u.term.direction));
     return entry_end(state, field, 0);
 }
@@ -1065,7 +1097,8 @@ static cn_status put_reference(struct ax_state *state, struct ax_field *field, c
         CN_TRY(put_null(state, field->kids[0]));
         CN_TRY(put_i64(state, field->kids[1], (int64_t)state->ref_lob.v));
     } else {
-        CN_TRY(put_var(state, field->kids[0], value->flags & CN_VALUE_LARGE ? nullptr : value->u.bytes.ptr, value->u.bytes.len));
+        CN_TRY(put_var(state, field->kids[0], value->flags & CN_VALUE_LARGE ? nullptr : value->u.bytes.ptr,
+                       value->u.bytes.len));
         CN_TRY(put_null(state, field->kids[1]));
     }
     CN_TRY(put_i64(state, field->kids[2], (int64_t)value->u.bytes.len));
@@ -1096,16 +1129,7 @@ static cn_status put_value(struct ax_state *state, struct ax_field *field, const
     case VK_BOOL: return put_u8(state, field, value->u.boolean != 0);
     case VK_INT: return put_i64(state, field, value->u.i64);
     case VK_FLOAT: return put_fixed(state, field, &value->u.f64);
-    case VK_DECIMAL: {
-        char digits[AX_TEXT_MAX];
-        uint32_t n = 0;
-        uint8_t done = 0;
-        if (value->flags & CN_VALUE_LARGE ||
-            cn_value_text(value, CN_TEXT_PLAIN, 0, digits, sizeof digits, &n, &done) != CN_OK || !done)
-            return fail(state, CN_ERR_ARROW_SCHEMA, "column %u, row %u: a decimal above %u digits has no Arrow form",
-                        state->col, state->row, AX_TEXT_MAX);
-        return put_var(state, field, digits, n);
-    }
+    case VK_DECIMAL: return put_decimal(state, field, value);
     case VK_STRING:
     case VK_BYTES:
         if (field->reference) return put_reference(state, field, value);
@@ -1292,9 +1316,37 @@ static int64_t reference_column(struct ax_state *state, uint32_t row)
 
 /* Arrays */
 
+static cn_status slab_take(struct ax_state *state, mem_slab *out)
+{
+    if (mem_slab_get(state->mem, state->account, out) != CN_OK &&
+        (!mem_grant_grow(state->mem, state->account, 1) || mem_slab_get(state->mem, state->account, out) != CN_OK))
+        return fail(state, CN_ERR_RESULT_CREDIT, "release earlier batches");
+    atomic_fetch_add_explicit(&state->runtime->result_slabs, 1, memory_order_relaxed);
+    return CN_OK;
+}
+
+static void slab_give(struct ax_state *state, mem_slab slab)
+{
+    mem_slab_put(state->mem, state->account, slab);
+    atomic_fetch_sub_explicit(&state->runtime->result_slabs, 1, memory_order_relaxed);
+}
+
 static void array_child_release(struct ArrowArray *array)
 {
     array->release = nullptr;
+}
+
+/* A batch has one lob: another oversized cell of the batch waits until the array holding it is released. */
+static bool lob_held(struct ax_state *state)
+{
+    return state->batch.v != 0 && atomic_load_explicit(&state->lob_batch, memory_order_acquire) == state->batch.v;
+}
+
+static void lob_give(struct ax_state *state, const struct ax_array *header)
+{
+    (void)cn_lob_close(header->lob);
+    uint64_t held = header->lob_batch;
+    atomic_compare_exchange_strong_explicit(&state->lob_batch, &held, 0, memory_order_acq_rel, memory_order_acquire);
 }
 
 static void array_release(struct ArrowArray *array)
@@ -1303,12 +1355,9 @@ static void array_release(struct ArrowArray *array)
     struct ax_state *state = header->state;
     for (uint32_t i = 0; i < header->n_host; i++)
         state->allocator.free(state->allocator.ctx, header->host[i].ptr, header->host[i].bytes);
-    if (header->lob.v != 0) {
-        (void)cn_lob_close(header->lob);
-        atomic_store_explicit(&state->lob_live, 0, memory_order_release);
-    }
+    if (header->lob.v != 0) lob_give(state, header);
     array->release = nullptr;
-    mem_slab_put(state->mem, state->account, header->slab);
+    slab_give(state, header->slab);
     atomic_fetch_sub_explicit(&state->live, 1, memory_order_acq_rel);
     state_unref(state);
 }
@@ -1336,25 +1385,18 @@ static struct ArrowArray *array_tree(struct ax_state *state, struct ax_field *fi
     return array;
 }
 
-static cn_status slab_take(struct ax_state *state, mem_slab *out)
-{
-    if (mem_slab_get(state->mem, state->account, out) == CN_OK) return CN_OK;
-    if (mem_grant_grow(state->mem, state->account, 1) && mem_slab_get(state->mem, state->account, out) == CN_OK)
-        return CN_OK;
-    return fail(state, CN_ERR_RESULT_CREDIT, "release earlier batches");
-}
-
 /* Builds the array of rows [first, first + rows) of the batch into out. */
-static cn_status array_build(struct ax_state *state, uint32_t first, uint32_t rows, mem_slab slab, struct ArrowArray *out)
+static cn_status array_build(struct ax_state *state, uint32_t first, uint32_t rows, mem_slab slab,
+                             struct ArrowArray *out)
 {
     struct ax_array *header = slab.ptr;
     uint8_t *at = (uint8_t *)slab.ptr + AX_HEADER;
     uint8_t *tree = at;
     at += state->tree_bytes;
-    *header = (struct ax_array){.state = state,
-                                .slab = slab,
-                                .host = (struct ax_host *)(void *)(at - state->n_fields * AX_HOST_PER_FIELD *
-                                                                            sizeof(struct ax_host))};
+    *header = (struct ax_array){
+        .state = state,
+        .slab = slab,
+        .host = (struct ax_host *)(void *)(at - state->n_fields * AX_HOST_PER_FIELD * sizeof(struct ax_host))};
     // Buffers at the measured sizes, from the slab, or with host from the host's allocator.
     for (uint32_t i = 0; i < state->n_fields; i++) {
         struct ax_field *field = state->fields[i];
@@ -1371,7 +1413,8 @@ static cn_status array_build(struct ax_state *state, uint32_t first, uint32_t ro
                 if (ptr == nullptr) {
                     state->row = first;
                     const uint32_t col = widest_column(state);
-                    fail(state, CN_ERR_MEMORY_LIMIT, "the host allocator returned null for column %u, row %u", col, first);
+                    fail(state, CN_ERR_MEMORY_LIMIT, "the host allocator returned null for column %u, row %u", col,
+                         first);
                     state->hint = ENOMEM;
                     return state->code;
                 }
@@ -1423,9 +1466,14 @@ static int stream_error(struct ax_state *state)
     return code;
 }
 
-/* The stream ends at a row of the current batch: the result hands it out again from there. */
+/* The stream ends at a row of the current batch: the result hands it out again from there. While an array still
+ * holds a lob of that batch the batch cannot go back yet, so the caller is asked to release first. */
 static int stream_end(struct ax_state *state, uint32_t row)
 {
+    if (state->have_batch && lob_held(state)) {
+        fail(state, CN_ERR_RESULT_CREDIT, "release earlier batches");
+        return EAGAIN;
+    }
     state->failed = errno_of(state);
     if (state->have_batch) {
         api_batch_resume(state->batch, row);
@@ -1479,14 +1527,16 @@ static int stream_get_next(struct ArrowArrayStream *stream, struct ArrowArray *o
             status = put_row(state, row);
             rows = status == CN_OK ? 1 : 0;
         } else if (state->large_values == CN_ARROW_REFERENCE && (state->ref_col = reference_column(state, row)) >= 0) {
-            if (atomic_load_explicit(&state->lob_live, memory_order_acquire) != 0) {
-                mem_slab_put(state->mem, state->account, slab);
+            if (lob_held(state)) {
+                slab_give(state, slab);
                 fail(state, CN_ERR_RESULT_CREDIT, "release earlier batches");
                 return EAGAIN;
             }
             status = put_row(state, row);
-            if (status == CN_OK && buffers_total(state) <= budget) rows = 1;
-            else if (status == CN_OK) memset(state->counts, 0, sizeof *state->counts * state->n_fields);
+            if (status == CN_OK && buffers_total(state) <= budget)
+                rows = 1;
+            else if (status == CN_OK)
+                memset(state->counts, 0, sizeof *state->counts * state->n_fields);
         }
         if (status == CN_OK && rows == 0) {
             state->row = row;
@@ -1497,29 +1547,26 @@ static int stream_get_next(struct ArrowArrayStream *stream, struct ArrowArray *o
         }
     }
     if (rows == 0) {
-        mem_slab_put(state->mem, state->account, slab);
+        slab_give(state, slab);
         return stream_end(state, first);
     }
     if (state->ref_col >= 0) {
         cn_error err;
         if (cn_lob_open(state->batch, (uint32_t)state->ref_col, first, &state->ref_lob, &err) != CN_OK) {
             fail_err(state, cn_error_code(&err), &err, "opening a lob handle");
-            mem_slab_put(state->mem, state->account, slab);
+            slab_give(state, slab);
             return stream_end(state, first);
         }
-        atomic_store_explicit(&state->lob_live, 1, memory_order_release);
+        atomic_store_explicit(&state->lob_batch, state->batch.v, memory_order_release);
     }
     status = array_build(state, first, rows, slab, out);
     struct ax_array *header = slab.ptr;
-    if (state->ref_col >= 0) header->lob = state->ref_lob;
+    if (state->ref_col >= 0) header->lob = state->ref_lob, header->lob_batch = state->batch.v;
     if (status != CN_OK) {
         for (uint32_t i = 0; i < header->n_host; i++)
             state->allocator.free(state->allocator.ctx, header->host[i].ptr, header->host[i].bytes);
-        if (header->lob.v != 0) {
-            (void)cn_lob_close(header->lob);
-            atomic_store_explicit(&state->lob_live, 0, memory_order_release);
-        }
-        mem_slab_put(state->mem, state->account, slab);
+        if (header->lob.v != 0) lob_give(state, header);
+        slab_give(state, slab);
         memset(out, 0, sizeof *out);
         return stream_end(state, first);
     }
@@ -1655,8 +1702,7 @@ cn_status cn_result_arrow_stream(cn_result handle, const cn_arrow_options *optio
     status = mem_chunk_init(runtime->mem, run->account, &chunk);
     if (status == CN_OK) status = mem_chunk_alloc(&chunk, sizeof(struct ax_state), 16, &place);
     uint32_t *tags = nullptr;
-    if (status == CN_OK && run->n_cols != 0)
-        status = mem_chunk_alloc(&chunk, 8u * run->n_cols, 8, (void **)&tags);
+    if (status == CN_OK && run->n_cols != 0) status = mem_chunk_alloc(&chunk, 8u * run->n_cols, 8, (void **)&tags);
     if (status != CN_OK) {
         if (chunk.first != nullptr) mem_chunk_deinit(&chunk);
         api_release(runtime, api_slot_of(handle.v));
@@ -1677,8 +1723,8 @@ cn_status cn_result_arrow_stream(cn_result handle, const cn_arrow_options *optio
     state->col_tags = tags;
     state->col_element_tags = tags + run->n_cols;
     for (uint32_t col = 0; col < run->n_cols; col++) {
-        tags[col] = run->cols[col].tags;
-        tags[run->n_cols + col] = run->cols[col].element_tags;
+        tags[col] = API_COL(run, col).tags;
+        tags[run->n_cols + col] = API_COL(run, col).element_tags;
     }
     atomic_store_explicit(&state->refs, 1, memory_order_relaxed);
     state->chunk = chunk;

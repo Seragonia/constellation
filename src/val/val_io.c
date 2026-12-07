@@ -89,10 +89,8 @@ static cn_status builder_fix(struct val_builder *builder, enum buf_mode mode, bu
     return CN_OK;
 }
 
-cn_status val_builder_init(struct val_builder *builder, struct run_ctx *ctx, uint8_t tag)
+static cn_status builder_open(struct val_builder *builder, struct run_ctx *ctx)
 {
-    *builder = (struct val_builder){.ctx = ctx, .tag = tag};
-    if (!content_tag(tag) && tag != FMT_TAG_LIST && tag != FMT_TAG_MAP) return CN_ERR_TYPE;
     builder->id = tmp_space_new_id(ctx->temp);
     CN_TRY(tmp_pages_alloc(ctx, 1, &builder->page));
     buf_frame *frame = nullptr;
@@ -106,6 +104,20 @@ cn_status val_builder_init(struct val_builder *builder, struct run_ctx *ctx, uin
     buf_unfix(ctx->pool, frame, BUF_EXCLUSIVE);
     builder->open = true;
     return CN_OK;
+}
+
+cn_status val_builder_init(struct val_builder *builder, struct run_ctx *ctx, uint8_t tag)
+{
+    *builder = (struct val_builder){.ctx = ctx, .tag = tag};
+    if (!content_tag(tag) && tag != FMT_TAG_LIST && tag != FMT_TAG_MAP) return CN_ERR_TYPE;
+    return builder_open(builder, ctx);
+}
+
+cn_status val_builder_init_encoded(struct val_builder *builder, struct run_ctx *ctx, uint8_t tag)
+{
+    *builder = (struct val_builder){.ctx = ctx, .tag = tag, .encoded = true};
+    if ((!content_tag(tag) && !body_tag(tag)) || tag == FMT_TAG_PROPERTY) return CN_ERR_TYPE;
+    return builder_open(builder, ctx);
 }
 
 /* Moves the inline body into a temp large value, which takes every later append. */
@@ -266,16 +278,42 @@ static cn_status finish_large(struct val_builder *builder, val_ref *out)
     val_ref value = {.tag = FMT_TAG_LOB_REF};
     lob_loc *loc = (lob_loc *)(void *)value.u.raw;
     CN_TRY(lob_write_end(&builder->lob, loc));
-    lob_loc body = *loc;
-    cn_status status = body_copy(builder, &value, loc);
-    lob_drop_temp(ctx, &body);
-    if (status != CN_OK) return status;
+    cn_status status = CN_OK;
+    if (!builder->encoded) {
+        lob_loc body = *loc;
+        status = body_copy(builder, &value, loc);
+        lob_drop_temp(ctx, &body);
+        if (status != CN_OK) return status;
+    }
     status = large_check(ctx->pool, &value);
     if (status != CN_OK) {
         lob_drop_temp(ctx, loc);
         return status;
     }
     *out = value;
+    return CN_OK;
+}
+
+/* An encoded value: the tag right before the bytes appended, decoded in place when it fits inline. */
+static cn_status finish_encoded(struct val_builder *builder, val_ref *out)
+{
+    if (1 + builder->len > FMT_INLINE_VALUE_MAX) {
+        cn_status status = builder_spill(builder);
+        return builder->status = status != CN_OK ? status : finish_large(builder, out);
+    }
+    buf_frame *frame = nullptr;
+    CN_TRY(builder_fix(builder, BUF_EXCLUSIVE, &frame));
+    buf_data(frame)[BODY_AT - 1] = builder->tag;
+    buf_mark_dirty(builder->ctx->pool, frame);
+    buf_unfix(builder->ctx->pool, frame, BUF_EXCLUSIVE);
+    CN_TRY(builder_fix(builder, BUF_PIN, &builder->frame));
+    const uint8_t *body = buf_data(builder->frame) + BODY_AT;
+    base_cursor cur = {body - 1, body + builder->len};
+    if (!val_decode(&cur, out) || cur.p != body + builder->len) {
+        buf_unfix(builder->ctx->pool, builder->frame, BUF_PIN);
+        builder->frame = nullptr;
+        return builder->status = CN_ERR_ARGUMENT;
+    }
     return CN_OK;
 }
 
@@ -286,6 +324,7 @@ cn_status val_builder_finish(struct val_builder *builder, val_ref *out)
     *out = (val_ref){0};
     if (builder->status != CN_OK) return builder->status;
     if (builder->large) return builder->status = finish_large(builder, out);
+    if (builder->encoded) return finish_encoded(builder, out);
     buf_frame *frame = nullptr;
     CN_TRY(builder_fix(builder, BUF_EXCLUSIVE, &frame));
     uint8_t *body = buf_data(frame) + BODY_AT;

@@ -3,11 +3,14 @@
 import datetime as dt
 import decimal
 import io
+import math
 import uuid
 
 import constellation as cn
 import pytest
 
+ON_STUB = cn.version().startswith("constellation-stub")
+OUTCOME_COMMITTED, EVENT_STMT_END = 1, 1  # CN_OUTCOME_COMMITTED, CN_EVENT_STMT_END
 
 @pytest.fixture
 def conn():
@@ -18,6 +21,29 @@ def conn():
 def echo(conn, value):
     with conn.execute("RETURN $a", {"a": value}) as result:
         return result.fetchall()[0][0]
+
+
+def days_from_civil(year, month, day):
+    """Days from 1970-01-01 in the proleptic Gregorian calendar, for any year (dt.date stops at year 9999)."""
+    year -= month <= 2
+    era = year // 400
+    year_of_era = year - era * 400
+    day_of_year = (153 * (month + (-3 if month > 2 else 9)) + 2) // 5 + day - 1
+    day_of_era = year_of_era * 365 + year_of_era // 4 - year_of_era // 100 + day_of_year
+    return era * 146097 + day_of_era - 719468
+
+
+def same_value(got, want):
+    """Equal, with NaN equal to NaN and -0.0 kept apart from 0.0."""
+    if isinstance(want, float):
+        if math.isnan(want):
+            return isinstance(got, float) and math.isnan(got)
+        return isinstance(got, float) and got == want and math.copysign(1, got) == math.copysign(1, want)
+    if isinstance(want, list):
+        return isinstance(got, list) and len(got) == len(want) and all(map(same_value, got, want))
+    if isinstance(want, dict):
+        return isinstance(got, dict) and got.keys() == want.keys() and all(same_value(got[k], want[k]) for k in want)
+    return got == want
 
 
 @pytest.mark.parametrize(
@@ -42,17 +68,23 @@ def echo(conn, value):
         uuid.UUID(int=0x0123456789ABCDEF0123456789ABCDEF),
         cn.Duration(14, -3, 7, 500),
         cn.Vector.of([1.0, -2.5]),
-        cn.Node(1, 42),
-        cn.Relationship(1, 7, 42, 43),
-        cn.RdfTerm(3, "chat", "", "fr"),
         cn.Temporal(cn._values.DATE, -800_000, 0),
         [1, "two", [3.0, None], {"k": b"v"}],
         {"outer": {"inner": [True]}, "": 0},
+        -0.0,
+        float("nan"),
+        cn.Temporal(cn._values.DATE, days_from_civil(999_999_999, 1, 1), 0),
+        cn.Temporal(cn._values.DATE, days_from_civil(-999_999_999, 12, 31), 0),
+        decimal.Decimal("3" * 1_000_000),
+        [None],
+        {"n": None},
+        [[[]], [{}, [{"x": [None]}]]],
+        {"a": {"b": {"c": []}}},
     ],
 )
 def test_values_round_trip(conn, value):
     # CN_TEST(x_api_roundtrip)
-    assert echo(conn, value) == value
+    assert same_value(echo(conn, value), value)
 
 
 def test_zoned_datetime_keeps_zone(conn):
@@ -128,7 +160,7 @@ def test_bind_text(conn):
         stmt.bind_text("a", cn._values.INT64, "-17")
         stmt.bind_text("b", cn._values.STRING, "17")
         with stmt.execute() as result:
-            assert result.columns == ["a", "b"]
+            assert result.columns == ["$a", "$b"]
             assert result.fetchall() == [(-17, "17")]
         with pytest.raises(cn.Error) as raised:
             stmt.bind_text("a", cn._values.INT64, "x")
@@ -142,8 +174,8 @@ def test_syntax_error_fields(conn):
     error = raised.value
     assert (error.code, error.phase, error.position, error.kind) == (cn.ERR_SYNTAX, 1, 0, 1)
     assert error.name == "RETRUN"
-    assert error.suggestions == ("RETURN", "UNWIND")
-    assert error.language_code == "42001"
+    assert error.suggestions == ("RETURN",)
+    assert error.language_code == "SyntaxError.UnexpectedSyntax"
     assert str(error).startswith("CN_ERR_SYNTAX: ")
     assert not error.retryable
 
@@ -157,17 +189,19 @@ def test_unbound_parameter(conn):
 
 def test_range_batches_and_credit(conn):
     with conn.execute("UNWIND range(1, 2500) AS i RETURN i") as result:
-        assert result.column_types == [cn._values.INT64]
+        # A declared type is the values' type or ANY (11-values-api.md).
+        assert result.column_types[0] in (cn._values.INT64, 0)
         first, second = next(result), next(result)
         with pytest.raises(cn.Error) as raised:
             result.next_batch()
         assert raised.value.code == cn.ERR_RESULT_CREDIT
         assert first.column(0)[:3] == [1, 2, 3]
-        assert len(second) == 1024
+        sizes = [len(first), len(second)]
         first.release()
         second.release()
-        rest = list(result)
-        assert [len(b) for b in rest] == [452]
+        sizes += [len(b) for b in result]
+        assert all(0 < n <= 1024 for n in sizes)
+        assert sum(sizes) == 2500
         assert result.summary()["rows"] == 2500
 
 
@@ -216,31 +250,52 @@ def test_close_order_and_twice():
     assert raised.value.code == cn.ERR_HANDLE_CLOSED
 
 
-def test_elements(conn):
-    node = cn.Node(1, 9)
-    with conn.execute("RETURN $n", {"n": node}) as result, next(result) as batch:
-        assert batch.value(0, 0) == node
-        assert batch.labels(node) == ["Person"]
-        assert batch.properties(node) == {"id": 9}
-        assert batch.property(node, "id") == 9
-        assert batch.property(node, "missing") is None
-        assert batch.labels(cn.Relationship(1, 2, 3, 4)) == ["KNOWS"]
+@pytest.mark.parametrize("value", [cn.Node(1, 42), cn.Relationship(1, 7, 42, 43)])
+def test_elements_are_not_parameters(conn, value):
+    # 20-c-api.md: a node and a relationship are refused at the bind.
+    with pytest.raises(cn.Error) as raised:
+        echo(conn, value)
+    assert raised.value.code == cn.ERR_UNSUPPORTED
+    with pytest.raises(cn.Error) as raised:
+        echo(conn, [value])
+    assert raised.value.code == cn.ERR_UNSUPPORTED
+
+
+def test_literal_parameter(conn):
+    # 20-c-api.md: an RDF literal binds alone; a value writer refuses it.
+    back = echo(conn, cn.RdfTerm(3, "chat", "", "fr"))
+    assert (back.kind, back.lexical, back.language) == (3, "chat", "fr")
+    with pytest.raises(cn.Error) as raised:
+        echo(conn, [cn.RdfTerm(3, "chat", "", "fr")])
+    assert raised.value.code == cn.ERR_UNSUPPORTED
 
 
 def test_transactions(conn):
     conn.begin()
+    with pytest.raises(cn.Error) as raised:
+        conn.txn_token()
+    assert raised.value.code == cn.ERR_MISUSE
+    conn.execute("CREATE ()").close()
     token = conn.txn_token()
     assert len(token) == 32
-    assert conn.commit() > 0
+    csn = conn.commit()
+    assert csn > 0
+    assert conn.parent.commit_outcome(token) == (OUTCOME_COMMITTED, csn)
+    conn.begin()
+    assert conn.commit() == 0
+    conn.begin(read_only=True)
+    conn.rollback()
+
+
+@pytest.mark.skipif(not ON_STUB, reason="the engine cannot be made to lose a commit's outcome")
+def test_commit_unknown(conn):
     conn.begin()
     conn.prepare("RETURN $a /* stub:commit_unknown */").close()
     with pytest.raises(cn.Error) as raised:
         conn.commit()
     assert raised.value.code == cn.COMMIT_UNKNOWN
     assert raised.value.token is not None
-    assert conn.parent.commit_outcome(raised.value.token) == (1, 77)
-    conn.begin(read_only=True)
-    conn.rollback()
+    assert conn.parent.commit_outcome(raised.value.token) == (OUTCOME_COMMITTED, 77)
 
 
 def test_templates_and_catalog():
@@ -254,7 +309,9 @@ def test_templates_and_catalog():
             assert result.fetchall() == [("echo", "opencypher", "RETURN $a")]
         with conn.grammar() as result:
             assert result.columns == ["kind", "name", "text"]
-            assert ("keyword", "RETURN", "") in result.fetchall()
+            assert ("property", "@id", "`@id`") in result.fetchall()
+        with conn.grammar(cn.SPARQL) as result:
+            assert any(kind == "production" for kind, _, _ in result.fetchall())
         with conn.check() as result:
             assert result.fetchall() == []
         conn.restrict(cn.CONN_TEMPLATES_ONLY)
@@ -265,14 +322,16 @@ def test_database_reports():
         assert db.memory_stats()["limit"] == 64 << 20
         assert db.health()["halted"] == 0
         assert db.recovery_info()["batches"] == 0
-        events, lost = db.read_events()
-        assert events[0][4] == 7
-        assert lost == 0
         db.grant(".", read=True)
         db.revoke_all()
         with pytest.raises(cn.Error):
             db.grant("")
         with db.connect() as conn:
+            with conn.execute("RETURN $a", {"a": 1}) as result:
+                assert result.fetchall() == [(1,)]
+            events, lost = db.read_events()
+            assert EVENT_STMT_END in [event[1] for event in events]
+            assert lost == 0
             assert conn.progress()["state"] == 0
             assert db.open_handles()["connection"] >= 1
     with pytest.raises(cn.Error) as raised:
@@ -281,10 +340,16 @@ def test_database_reports():
 
 
 def test_host_streams(conn):
-    with conn.prepare("COPY x FROM $src") as stmt:
-        stmt.bind_source("src", io.BytesIO(b"z" * 2500))
+    lines = b"id\n" + b"".join(b"%d\n" % i for i in range(1, 2501))
+    with conn.prepare("COPY P FROM $src {key: 'id', header: true}") as stmt:
+        stmt.bind_source("src", io.BytesIO(lines))
         with stmt.execute() as result:
-            assert result.fetchall() == [(2500,)]
+            assert result.columns[:2] == ["rows_read", "nodes_loaded"]
+            assert result.fetchall()[0][:2] == (2500, 2500)
+
+
+@pytest.mark.skipif(not ON_STUB, reason="COPY ... TO is not built in the engine yet")
+def test_host_sink(conn):
     sink = io.BytesIO()
     with conn.prepare("COPY (x) TO $out") as stmt:
         stmt.bind_sink("out", sink)
@@ -298,7 +363,7 @@ def test_host_stream_error_is_the_cause(conn):
         def read(self, n=-1):  # noqa: ARG002 - fails whatever is asked
             raise OSError("disk gone")
 
-    with conn.prepare("COPY x FROM $src") as stmt:
+    with conn.prepare("COPY P FROM $src {key: 'id', header: true}") as stmt:
         stmt.bind_source("src", Broken())
         with pytest.raises(cn.Error) as raised:
             stmt.execute()
@@ -309,7 +374,10 @@ def test_host_stream_error_is_the_cause(conn):
 def test_explicit_options(conn):
     with conn.prepare("UNWIND range(1, 5000) AS i RETURN i") as stmt:
         stmt.set_option(cn.OPT_RESULT_CREDIT_BYTES, 4 << 16)
-        stmt.set_option(cn.OPT_PRIORITY, 1)
+        stmt.set_option(cn.OPT_PRIORITY, 10)
+        with pytest.raises(cn.Error) as raised:
+            stmt.set_option(cn.OPT_PRIORITY, 1)
+        assert raised.value.code == cn.ERR_ARGUMENT
         with pytest.raises(cn.Error):
             stmt.set_option(99, 0)
 

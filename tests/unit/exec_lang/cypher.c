@@ -124,6 +124,8 @@ static const char people[] = "CREATE (a:P {name: 'Ann', age: 30}), (b:P {name: '
                              "(c:P:Q {name: 'Cid', age: 35}), (d:Q {name: 'Dan'}), "
                              "(a)-[:K {w: 1}]->(b), (b)-[:K {w: 2}]->(c), (a)-[:L]->(c)";
 
+static bool read_only_plans; /* the statements hold no write: exec_ctx.read_only */
+
 /* The chain graph: nodes 1 to 6; relationships 1-2, 2-3, 3-6, 1-4, 4-6, 2-5 and 5-4, all of type R, with ids from
  * 500. */
 static void statements_body(void *, uint32_t, int *failed)
@@ -145,6 +147,7 @@ static void statements_body(void *, uint32_t, int *failed)
     } else if (graph_kind == GRAPH_PEOPLE) {
         CN_CHECK(query(people, got, sizeof got) == CN_OK && got[0] == 0);
     }
+    fixture.ctx.read_only = read_only_plans;
     for (uint32_t i = 0; i < n_statements; i++) {
         fixture.base.error.message[0] = 0;
         last_plan = 0;
@@ -242,6 +245,10 @@ CN_TEST(u_exec_lang_create)
         S("MATCH (a:A)-[:T]->(b:B) RETURN a.k, b.k", "1,3;2,3;"),
         S("CREATE (a)-[:T]->(b)<-[:T]-(c) RETURN id(a) < id(b), id(b) < id(c)", "t,t;"),
         S("MATCH ()-[r:T]->() RETURN count(r)", "4;"),
+        S("CREATE (a:D {k: 7}), (:D {k: a.k + 1})-[:T {w: a.k}]->(a)", ""),
+        S("MATCH (b:D)-[r:T]->(a:D) RETURN a.k, b.k, r.w", "7,8,7;"),
+        S("MATCH (:D) CREATE (:E) WITH * MATCH (:D) CREATE (:F)", ""),
+        S("MATCH (e:E), (f:F) RETURN count(DISTINCT e), count(DISTINCT f)", "2,4;"),
     };
     RUN(list, GRAPH_EMPTY);
 }
@@ -274,6 +281,7 @@ CN_TEST(u_exec_lang_where)
         S("MATCH (n) WHERE n.age = 30 XOR n.name = 'Bob' RETURN n.name", "Ann;Bob;"),
         S("MATCH (a), (b) WHERE a.age < b.age RETURN a.name, b.name", "Ann,Cid;Bob,Ann;Bob,Cid;"),
         S("MATCH (a:Q), (b:Q) WHERE a <> b RETURN a.name, b.name", "Cid,Dan;Dan,Cid;"),
+        S("MATCH (a:Q), (b) WHERE b:P RETURN a.name, b.name", "Cid,Ann;Cid,Bob;Cid,Cid;Dan,Ann;Dan,Bob;Dan,Cid;"),
     };
     RUN(list, GRAPH_PEOPLE);
 }
@@ -478,6 +486,10 @@ CN_TEST(u_exec_lang_lists)
           "34)",
           "90,t;"),
         S("WITH {k: [1, 2]} AS m UNWIND m.k AS x RETURN x, m", "1,{k:[1,2]};2,{k:[1,2]};"),
+        // Comprehensions without a filter or a mapping, and a slice without a bound, over a scan's own columns.
+        S("MATCH (n:P) RETURN [l IN labels(n) | l], [x IN [1, 2] WHERE n.age > 26], "
+          "reduce(s = 0, x IN [1, 2] | s + n.age), [0, n.age][1..]",
+          "[P,Q],[1,2],70,[35];[P],[1,2],60,[30];[P],[],50,[25];"),
     };
     RUN(list, GRAPH_PEOPLE);
 }
@@ -502,6 +514,10 @@ CN_TEST(u_exec_lang_subquery)
         S("MATCH (n:P) CALL { WITH n MATCH (n)-->(m) RETURN m ORDER BY m.age DESC LIMIT 1 } RETURN n.name, m.name",
           "Ann,Cid;Bob,Cid;"),
         S("UNWIND [1, 2] AS x CALL { WITH x RETURN x * 10 AS y } RETURN x, y", "1,10;2,20;"),
+        S("MATCH (n:P) WHERE (n)-[:K]->() AND (n)-[:L]->() RETURN n.name", "Ann;"),
+        S("MATCH (n:P) RETURN n.name, COUNT { (n)-->() }, COUNT { (n)<--() }, EXISTS { (n)-[:L]->() }",
+          "Ann,2,0,t;Bob,1,1,f;Cid,0,2,f;"),
+        S("RETURN date('1984-10-11').quarter, localtime('10:35').minute, duration('P1Y2M').months", "4,35,14;"),
     };
     RUN(list, GRAPH_PEOPLE);
 }
@@ -607,6 +623,7 @@ CN_TEST(u_exec_lang_paths)
         S("MATCH SHORTEST 2 GROUPS (a)-->{1,3}(b) WHERE id(a) = 1 RETURN b", "n2;n3;n4;n4;n5;n6;n6;"),
         S("MATCH (a)-[rs*1..2]->(b) WHERE id(a) = 2 RETURN b, size(rs)", "n3,1;n4,2;n5,1;n6,2;"),
         S("MATCH (a)-[*0..1]->(b) WHERE id(a) = 1 RETURN b", "n1;n2;n4;"),
+        S("MATCH (x)-[q]->(a) WHERE id(x) = 1 AND id(a) = 2 MATCH (b)-[*1]-(a)<-[q]-(x) RETURN b", "n3;n5;"),
         S("MATCH (a)-[:R*2..3]->(b) WHERE id(a) = 1 RETURN count(*)", "5;"),
         S("MATCH p = (a)-[*]->(b) WHERE id(a) = 1 AND id(b) = 6 RETURN length(p)", "2;3;4;"),
         S("MATCH (a)((x)-[:R]->(y)){2}(b) WHERE id(a) = 1 RETURN b", "n3;n5;n6;"),
@@ -758,4 +775,63 @@ CN_TEST(u_exec_lang_triangles_named)
         S("MATCH (a:N)-[:K]->(b:N)-[:K]->(c:N), (c)-[:Z]->(a) RETURN count(*)", "0;"),
     };
     RUN(list, GRAPH_EMPTY);
+}
+
+/* Statements longer than a literal: a map of 1,000 keys with one given twice, a sum of 5,000 terms, an OR of 3,000
+ * tests and a list of 20,000 items. */
+CN_TEST(u_exec_lang_long_expressions)
+{
+    enum : uint32_t { KEYS = 1000, TERMS = 5000, TESTS = 3000, ITEMS = 20000, CAP = 1u << 18 };
+    static char map[CAP], sum[CAP], tests[CAP], items[CAP];
+    int at = snprintf(map, CAP, "WITH {");
+    for (uint32_t i = 0; i < KEYS; i++) at += snprintf(map + at, CAP - (size_t)at, "k%u: %u, ", KEYS - 1 - i, i);
+    (void)snprintf(map + at, CAP - (size_t)at, "k5: -1} AS m RETURN size(keys(m)), m.k5, m.k999, m.k0");
+    at = snprintf(sum, CAP, "RETURN 1");
+    for (uint32_t i = 1; i < TERMS; i++) at += snprintf(sum + at, CAP - (size_t)at, " + 1");
+    at = snprintf(tests, CAP, "MATCH (n) WHERE id(n) = 0");
+    for (uint32_t i = 1; i < TESTS; i++) at += snprintf(tests + at, CAP - (size_t)at, " OR id(n) = %u", i);
+    (void)snprintf(tests + at, CAP - (size_t)at, " RETURN count(n)");
+    at = snprintf(items, CAP, "MATCH (n) WHERE id(n) + 10000 IN [0");
+    for (uint32_t i = 1; i < ITEMS; i++) at += snprintf(items + at, CAP - (size_t)at, ", %u", i);
+    (void)snprintf(items + at, CAP - (size_t)at, "] RETURN count(n)");
+    const struct statement list[] = {S(map, "1000,-1,0,999;"), S(sum, "5000;"), S(tests, "6;"), S(items, "6;")};
+    RUN(list, GRAPH_CHAIN);
+}
+
+/* UNWIND of a call of range counts the integers and builds no list. */
+CN_TEST(u_exec_lang_unwind_range)
+{
+    static const struct statement list[] = {
+        O("UNWIND range(1, 1000000000, 250000000) AS i RETURN i", "1;250000001;500000001;750000001;"),
+        O("UNWIND range(5, 1, -2) AS i RETURN i", "5;3;1;"),
+        O("UNWIND range(9223372036854775806, 9223372036854775807) AS i RETURN i",
+          "9223372036854775806;9223372036854775807;"),
+        S("UNWIND range(3, 1) AS i RETURN i", ""),
+        S("UNWIND range(1, null) AS i RETURN i", ""),
+        S("MATCH (n) UNWIND range(1, id(n)) AS i RETURN count(i)", "21;"),
+        S("UNWIND range(1, 100000) AS i RETURN count(i), sum(i)", "100000,5000050000;"),
+        E("UNWIND range(1, 3, 0) AS i RETURN i", CN_ERR_ARGUMENT),
+        E("UNWIND range(1, 'a') AS i RETURN i", CN_ERR_TYPE),
+    };
+    RUN(list, GRAPH_CHAIN);
+}
+
+/* A satisfied LIMIT ends its inputs: each of these ranges would otherwise run for hours. */
+CN_TEST(u_exec_lang_limit_stops)
+{
+    static const struct statement list[] = {
+        O("UNWIND range(1, 1000000000000) AS i RETURN i LIMIT 3", "1;2;3;"),
+        O("UNWIND range(1, 1000000000000) AS i RETURN i SKIP 2 LIMIT 2", "3;4;"),
+        O("UNWIND range(1, 1000000000000) AS i RETURN i LIMIT 0", ""),
+        S("UNWIND range(1, 1000000000000) AS i WITH i LIMIT 5 RETURN count(i), sum(i)", "5,15;"),
+        S("UNWIND range(1, 1000000000000) AS i WITH i WHERE i % 1000 = 0 RETURN i LIMIT 2", "1000;2000;"),
+        S("MATCH (n) UNWIND range(1, 1000000000000) AS i WITH n, i LIMIT 4 RETURN count(*)", "4;"),
+        S("UNWIND range(1, 3000) AS i WITH i ORDER BY i DESC LIMIT 2 UNWIND range(1, 1000000000000) AS j "
+          "RETURN i, j LIMIT 3",
+          "3000,1;3000,2;3000,3;"),
+        S("MATCH (n) CALL { WITH n UNWIND range(1, 1000000000000) AS i RETURN i LIMIT 2 } RETURN count(i)", "12;"),
+    };
+    read_only_plans = true;
+    RUN(list, GRAPH_CHAIN);
+    read_only_plans = false;
 }

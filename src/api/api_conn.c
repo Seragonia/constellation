@@ -1,4 +1,5 @@
 #include "api_internal.h"
+#include "txn.h"
 
 cn_status cn_connect(cn_db database, cn_conn *out, cn_error *err)
 {
@@ -134,7 +135,16 @@ cn_status cn_conn_restrict(cn_conn handle, uint32_t mode)
     void *object = nullptr;
     cn_status status = api_acquire(runtime, handle.v, CN_KIND_CONN, &object);
     if (status == CN_OK) {
-        atomic_fetch_or_explicit(&((struct api_conn *)object)->restrict_mode, mode, memory_order_release);
+        struct api_conn *conn = object;
+        status = api_call_begin(conn);
+        if (status == CN_OK) {
+            // A transaction has an id from its first write on: its writes would stay committable.
+            if (conn->txn != nullptr && txn_id(conn->txn) != 0)
+                status = CN_ERR_MISUSE;
+            else
+                atomic_fetch_or_explicit(&conn->restrict_mode, mode, memory_order_release);
+            api_call_end(conn);
+        }
         api_release(runtime, api_slot_of(handle.v));
     }
     api_leave();

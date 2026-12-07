@@ -191,7 +191,7 @@ static bool read_parquet(struct fixture *fix, const char *name, uint32_t *peak)
             line[0] = '\0';
             val_ref sequence;
             exec_cell_get(batch, 0, row, &sequence);
-            same = sequence.u.i == (int64_t)rows;
+            same = sequence.u.i == (int64_t)rows + 1;
             for (uint32_t col = 1; col < batch->n_cols; col++) {
                 val_ref value;
                 exec_cell_get(batch, col, row, &value);
@@ -727,7 +727,7 @@ static bool read_flat(struct fixture *fix, struct flat_case flat)
         if (status == CN_OK) status = io_reader_unpark(&reader);
         if (status == CN_OK) status = io_reader_next(&reader, fix->batch.ptr);
         if (status != CN_OK) break;
-        same = wide_batch_is(&fix->ctx, fix->batch.ptr, &seen, 0, flat.shape);
+        same = wide_batch_is(&fix->ctx, fix->batch.ptr, &seen, 1, flat.shape);
         exec_batch_unref(fix->ctx.lobs, fix->batch.ptr);
     }
     struct io_schema schema;

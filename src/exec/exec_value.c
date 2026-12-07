@@ -222,6 +222,44 @@ cn_status exec_value_map(struct exec_ctx *ctx, val_ref *pairs, uint32_t n, val_r
     return status;
 }
 
+/* Both maps give their keys in order, so one pass merges them. */
+cn_status exec_value_map_join(struct exec_ctx *ctx, const val_ref *lower, const val_ref *upper, val_ref *out)
+{
+    struct fn_iter iters[2];
+    struct fn_out map;
+    val_ref keys[2], values[2];
+    cn_status ends[2] = {CN_EOF, CN_EOF};
+    CN_TRY(fn_iter_open(&iters[0], ctx, lower));
+    cn_status status = fn_iter_open(&iters[1], ctx, upper);
+    if (status != CN_OK) {
+        fn_iter_close(&iters[0]);
+        return status;
+    }
+    fn_out_init(&map, ctx, FMT_TAG_MAP);
+    for (int side = 0; side < 2 && status == CN_OK; side++) {
+        ends[side] = fn_iter_next(&iters[side], &keys[side], &values[side]);
+        if (ends[side] != CN_EOF) status = ends[side];
+    }
+    while (status == CN_OK && (ends[0] == CN_OK || ends[1] == CN_OK)) {
+        int8_t ord = ends[0] != CN_OK ? 1 : -1;
+        if (ends[0] == CN_OK && ends[1] == CN_OK) status = key_order(ctx, &keys[0], &keys[1], &ord);
+        const int side = ord >= 0;
+        if (status == CN_OK) status = key_add(&map, ctx, &keys[side]);
+        if (status == CN_OK) status = fn_out_item(&map, &values[side]);
+        // An equal key leaves both sides; the one written was upper's.
+        for (int step = 0; step < 2 && status == CN_OK; step++) {
+            if (step != side && ord != 0) continue;
+            ends[step] = fn_iter_next(&iters[step], &keys[step], &values[step]);
+            if (ends[step] != CN_EOF) status = ends[step];
+        }
+    }
+    fn_iter_close(&iters[0]);
+    fn_iter_close(&iters[1]);
+    if (status == CN_OK) return fn_out_end(&map, out);
+    fn_out_close(&map);
+    return status;
+}
+
 /* Lists */
 
 cn_status exec_value_list(struct exec_ctx *ctx, const val_ref *items, uint32_t n, val_ref *out)

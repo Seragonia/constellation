@@ -1,0 +1,224 @@
+/* COPY from a stream bound with cn_bind_arrow_source on the real engine: the export's arrays of every type, read back
+ * after the COPY equal to what was exported; a producer that fails, a type the engine has no form for, and an array
+ * that breaks its schema. */
+#include "engine_test.h"
+
+#include "cn_arrow_abi.h"
+#include "constellation_arrow.h"
+
+#include <errno.h>
+
+enum { REPLAY_MAX = 4 };
+
+/* The names of the parameters a query of these tests binds, in order. */
+static const char *const names[] = {"d", "far", "wide"};
+
+/* A stream handing out one schema and up to REPLAY_MAX arrays it owns, then the end or the error at fail_at. */
+struct replay {
+    struct ArrowSchema schema;
+    struct ArrowArray arrays[REPLAY_MAX];
+    uint32_t n, next, fail_at;
+};
+
+static int replay_schema(struct ArrowArrayStream *stream, struct ArrowSchema *out)
+{
+    struct replay *r = stream->private_data;
+    if (r->schema.release == nullptr) return EINVAL;
+    *out = r->schema;
+    r->schema.release = nullptr;
+    return 0;
+}
+
+static int replay_next(struct ArrowArrayStream *stream, struct ArrowArray *out)
+{
+    struct replay *r = stream->private_data;
+    if (r->next == r->fail_at) return EIO;
+    if (r->next == r->n) {
+        out->release = nullptr;
+        return 0;
+    }
+    *out = r->arrays[r->next];
+    r->arrays[r->next++].release = nullptr;
+    return 0;
+}
+
+static const char *replay_error(struct ArrowArrayStream *)
+{
+    return "the producer lost its file";
+}
+
+static void replay_release(struct ArrowArrayStream *stream)
+{
+    struct replay *r = stream->private_data;
+    if (r->schema.release != nullptr) r->schema.release(&r->schema);
+    for (uint32_t i = 0; i < r->n; i++)
+        if (r->arrays[i].release != nullptr) r->arrays[i].release(&r->arrays[i]);
+    stream->release = nullptr;
+}
+
+static struct ArrowArrayStream replay_stream(struct replay *r)
+{
+    return (struct ArrowArrayStream){.get_schema = replay_schema,
+                                     .get_next = replay_next,
+                                     .get_last_error = replay_error,
+                                     .release = replay_release,
+                                     .private_data = r};
+}
+
+/* The query's schema and arrays, taken from its export; the statement and result are closed after. */
+static bool exported(cn_conn conn, const char *text, const cn_value *params, uint32_t n_params, struct replay *out)
+{
+    cn_stmt stmt;
+    cn_result result;
+    struct ArrowArrayStream stream = {0};
+    cn_arrow_options options = {.struct_size = sizeof options, .large_values = CN_ARROW_ERROR};
+    *out = (struct replay){.fail_at = UINT32_MAX};
+    if (cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, &stmt, nullptr) != CN_OK) return false;
+    bool ok = true;
+    for (uint32_t i = 0; i < n_params; i++)
+        ok = ok && cn_bind_value(stmt, names[i], strlen(names[i]), &params[i]) == CN_OK;
+    ok = ok && cn_execute(stmt, &result, nullptr) == CN_OK;
+    if (!ok) return cn_stmt_close(stmt) == CN_OK && false;
+    ok = cn_result_arrow_stream(result, &options, &stream, nullptr) == CN_OK &&
+         stream.get_schema(&stream, &out->schema) == 0;
+    while (ok && out->n < REPLAY_MAX) {
+        struct ArrowArray array;
+        ok = stream.get_next(&stream, &array) == 0;
+        if (!ok || array.release == nullptr) break;
+        out->arrays[out->n++] = array;
+    }
+    if (stream.release != nullptr) stream.release(&stream);
+    return cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK && ok;
+}
+
+/* COPY P FROM $rows {format: 'arrow_c', key: 'id'} of the stream: its status and message; cells gets the rows read and
+ * the nodes loaded. */
+static cn_status copy_arrow(cn_conn conn, struct ArrowArrayStream *stream, int64_t cells[2], cn_error *error)
+{
+    static const char text[] = "COPY P FROM $rows {format: 'arrow_c', key: 'id'}";
+    cn_stmt stmt;
+    cn_result result;
+    cn_batch batch;
+    cn_status status = cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, &stmt, error);
+    if (status != CN_OK) return status;
+    status = cn_bind_arrow_source(stmt, "rows", 4, stream);
+    if (status == CN_OK) status = cn_execute(stmt, &result, error);
+    if (status == CN_OK) {
+        status = cn_result_next(result, &batch, error);
+        for (uint32_t i = 0; status == CN_OK && i < 2; i++) {
+            cn_value value;
+            status = cn_batch_value(batch, i, 0, &value);
+            if (status == CN_OK) cells[i] = value.u.i64;
+        }
+        if (status == CN_OK) cn_batch_release(batch);
+        (void)cn_result_close(result);
+    }
+    (void)cn_stmt_close(stmt);
+    return status;
+}
+
+/* The one row of a query whose columns are booleans: true when each is true, else the first false one printed. */
+static bool all_true(cn_conn conn, const char *text, const cn_value *params, uint32_t n_params)
+{
+    cn_stmt stmt;
+    cn_result result;
+    cn_batch batch;
+    cn_error error;
+    if (cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, &stmt, &error) != CN_OK) {
+        printf("  check: %s\n", cn_error_message(&error));
+        return false;
+    }
+    bool ok = true;
+    for (uint32_t i = 0; i < n_params; i++)
+        ok = ok && cn_bind_value(stmt, names[i], strlen(names[i]), &params[i]) == CN_OK;
+    if (ok && (cn_execute(stmt, &result, &error) != CN_OK || cn_result_next(result, &batch, &error) != CN_OK)) {
+        printf("  check: %s\n", cn_error_message(&error));
+        return cn_stmt_close(stmt) == CN_OK && false;
+    }
+    uint32_t cols = 0;
+    ok = ok && cn_result_column_count(result, &cols) == CN_OK;
+    for (uint32_t i = 0; ok && i < cols; i++) {
+        cn_value value;
+        ok = cn_batch_value(batch, i, 0, &value) == CN_OK && value.type == CN_TYPE_BOOL && value.u.boolean;
+        if (!ok) printf("  check: column %u is not true\n", i);
+    }
+    cn_batch_release(batch);
+    return cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK && ok;
+}
+
+CN_TEST(u_api_engine_arrow_copy_types)
+{
+    static const char text[] =
+        "RETURN 1 AS id, 2.5 AS f, true AS b, 'été' AS s, date('2024-02-29') AS d, localtime('12:00:01') AS lt, "
+        "localdatetime('2024-01-02T03:04:05') AS ldt, duration({months: 14, days: -3, seconds: 7, nanoseconds: 500}) "
+        "AS du, [1, 2, 3] AS l, {b: 1, a: 'x'} AS m, null AS n, [1, 'two', null] AS mixed, $d AS dec, $far AS far, "
+        "$wide AS wide, time('12:00:01+02:00') AS t, datetime('2024-01-02T03:04:05+01:00') AS dt";
+    static const char check[] =
+        "MATCH (p:P) RETURN p.f = 2.5, p.b, p.s = 'été', p.d = date('2024-02-29'), p.lt = localtime('12:00:01'), "
+        "p.ldt = localdatetime('2024-01-02T03:04:05'), "
+        "p.du = duration({months: 14, days: -3, seconds: 7, nanoseconds: 500}), p.l = [1, 2, 3], "
+        "p.m = {a: 'x', b: 1}, p.n IS NULL, size(p.mixed) = 3, p.mixed[0] = 1, p.mixed[1] = 'two', p.mixed[2] IS NULL, "
+        "p.dec = $d, p.far = $far, p.wide = $wide, "
+        "p.t = time('12:00:01+02:00'), p.dt = datetime('2024-01-02T03:04:05+01:00')";
+    const cn_value params[] = {
+        {.type = CN_TYPE_DECIMAL, .u.decimal = {.digits = "12345", .digits_len = 5, .scale = 2, .negative = 1}},
+        {.type = CN_TYPE_DATE, .u.temporal.days = 10000000000ll},
+        {.type = CN_TYPE_LOCAL_DATETIME, .u.temporal = {.days = 1000000, .nanos = 1500000000ll}},
+    };
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    cn_error error;
+    struct replay replay;
+    int64_t cells[2] = {0};
+    scratch_path(path, sizeof path, "arrow_copy_types");
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(exported(conn, text, params, 3, &replay) && replay.n == 1);
+    struct ArrowArrayStream stream = replay_stream(&replay);
+    const cn_status status = copy_arrow(conn, &stream, cells, &error);
+    if (status != CN_OK) printf("  copy: %d %s\n", status, cn_error_message(&error));
+    CN_CHECK(status == CN_OK && cells[0] == 1 && cells[1] == 1 && stream.release == nullptr);
+    CN_CHECK(all_true(conn, check, params, 3));
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path));
+}
+
+/* A producer whose second get_next fails, a column of an Arrow type the engine has no form for, and an array shorter
+ * than its rows: each fails the COPY with its message, loads nothing, and releases the stream. */
+CN_TEST(u_api_engine_arrow_copy_failures)
+{
+    static const char text[] = "UNWIND range(1, 3) AS id RETURN id, toString(id) AS s";
+    static const char count[] = "MATCH (p:P) RETURN count(p) = 0";
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    cn_error error;
+    struct replay replay;
+    int64_t cells[2] = {0};
+    scratch_path(path, sizeof path, "arrow_copy_failures");
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+
+    CN_CHECK(exported(conn, text, nullptr, 0, &replay) && replay.n == 1);
+    replay.fail_at = 1;
+    struct ArrowArrayStream stream = replay_stream(&replay);
+    CN_CHECK(copy_arrow(conn, &stream, cells, &error) == CN_ERR_IO && stream.release == nullptr);
+    CN_CHECK(strstr(cn_error_message(&error), "the producer lost its file") != nullptr);
+    CN_CHECK(all_true(conn, count, nullptr, 0));
+
+    CN_CHECK(exported(conn, text, nullptr, 0, &replay) && replay.n == 1);
+    replay.schema.children[1]->format = "+r"; /* run-end encoded without its two children */
+    stream = replay_stream(&replay);
+    CN_CHECK(copy_arrow(conn, &stream, cells, &error) == CN_ERR_ARROW_SCHEMA && stream.release == nullptr);
+    CN_CHECK(strstr(cn_error_message(&error), "column 2") != nullptr);
+    CN_CHECK(all_true(conn, count, nullptr, 0));
+
+    CN_CHECK(exported(conn, text, nullptr, 0, &replay) && replay.n == 1);
+    replay.arrays[0].children[1]->length = 2;
+    stream = replay_stream(&replay);
+    CN_CHECK(copy_arrow(conn, &stream, cells, &error) == CN_ERR_IMPORT_CORRUPT && stream.release == nullptr);
+    CN_CHECK(strstr(cn_error_message(&error), "column 2 is shorter than its rows") != nullptr);
+    CN_CHECK(all_true(conn, count, nullptr, 0));
+
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path));
+}

@@ -58,6 +58,8 @@ cn_status opt_expr_scan(struct plan_arena *arena, plan_ref root, plan_ref *cols,
         for (uint32_t child = 0; child < expr.child_count; child++) {
             plan_ref next = 0;
             CN_TRY(plan_list_get(arena, expr.children, child, &next));
+            // A SLICE's bounds and a comprehension's filter and mapping may be absent: a child of 0.
+            if (next == 0) continue;
             CN_TRY(plan_list_append(arena, &queue, next));
             n++;
         }
@@ -101,6 +103,10 @@ cn_status opt_expr_copy(struct plan_arena *arena, plan_ref root, const struct op
         for (uint32_t child = 0; child < expr.child_count; child++) {
             struct opt_copy_pair next = {.map_entry = expr.kind == PLAN_EXPR_MAP};
             CN_TRY(plan_list_get(arena, expr.children, child, &next.src));
+            if (next.src == 0) {
+                CN_TRY(plan_list_append(arena, &copy.children, 0));
+                continue;
+            }
             CN_TRY(opt_new(arena, &blank, sizeof blank, &next.dst));
             CN_TRY(plan_list_append(arena, &copy.children, next.dst));
             CN_TRY(opt_new(arena, &next, sizeof next, &item));

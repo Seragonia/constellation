@@ -81,13 +81,19 @@ static DWORD WINAPI cat_writer(void *)
 CN_TEST(u_store_cat_cache_version)
 {
     static_assert(STORE_CAT_SEGMENT * 2 >= CAT_N);
-    struct cat_entry entry = cat_make(7, 3), out;
+    static struct cat_entry entry, out;
+    entry = cat_make(7, 3);
     CN_CHECK(!store_cat_lookup(&cache, CAT_GRAPH, 7, 3, &out));
     store_cat_fill(&cache, &entry);
     CN_CHECK(store_cat_lookup(&cache, CAT_GRAPH, 7, 3, &out) && memcmp(&out, &entry, sizeof entry) == 0);
     CN_CHECK(!store_cat_lookup(&cache, CAT_GRAPH, 7, 4, &out));
     CN_CHECK(!store_cat_lookup(&cache, CAT_INDEX, 7, 3, &out));
     CN_CHECK(!store_cat_lookup(&cache, CAT_GRAPH, 8, 3, &out));
+    // A descriptor longer than a slot's body is not kept: its reader takes it from the tree.
+    entry = cat_make(9, 3);
+    entry.len = STORE_CAT_BODY + 1;
+    store_cat_fill(&cache, &entry);
+    CN_CHECK(!store_cat_lookup(&cache, CAT_GRAPH, 9, 3, &out));
     // Readers racing a writer see whole entries or miss.
     HANDLE writer = CreateThread(nullptr, 0, cat_writer, nullptr, 0, nullptr);
     uint32_t hits = 0;
@@ -96,13 +102,12 @@ CN_TEST(u_store_cat_cache_version)
         for (uint32_t i = 0; i < CAT_N && slot == nullptr; i++)
             if (atomic_load(&cat_slots[i].words[1]) == 42) slot = &cat_slots[i];
     for (uint32_t i = 0; i < 1000000; i++) {
-        struct cat_entry got;
         // Ask for the version the slot holds right now, so most reads race a fill of the same entry.
         uint64_t version = atomic_load(&slot->words[0]);
-        if (store_cat_lookup(&cache, CAT_GRAPH, 42, version, &got)) {
+        if (store_cat_lookup(&cache, CAT_GRAPH, 42, version, &out)) {
             hits++;
-            struct cat_entry want = cat_make(42, got.catalog_version);
-            if (memcmp(&got, &want, sizeof want) != 0) atomic_fetch_add(&cat_torn, 1);
+            entry = cat_make(42, out.catalog_version);
+            if (memcmp(&out, &entry, sizeof entry) != 0) atomic_fetch_add(&cat_torn, 1);
         }
     }
     atomic_store(&cat_stop, true);

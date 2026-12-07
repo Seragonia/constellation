@@ -12,7 +12,7 @@ import java.util.TreeMap;
 public final class ValueWriter extends Handle {
     ValueWriter(long handle, Statement statement) { super(9, handle, statement); }
 
-    /** A scalar; a string or bytes scalar can continue with bytes(). */
+    /** A scalar. */
     public ValueWriter scalar(Object v) {
         byte[] record = Values.encode(v);
         if (record == null) throw new IllegalArgumentException("not a scalar: " + v.getClass().getName());
@@ -24,6 +24,17 @@ public final class ValueWriter extends Handle {
         }
     }
 
+    /** A string or bytes value whose bytes follow by bytes(); a length of -1 is unknown and end() ends it. */
+    ValueWriter large(int type, long length) {
+        try {
+            Native.writerLarge(handle, type, length);
+            return this;
+        } finally {
+            Reference.reachabilityFence(this);
+        }
+    }
+
+    /** The next bytes of an open map key or large value. */
     public ValueWriter bytes(byte[] b, int off, int len) {
         try {
             Native.writerBytes(handle, b, off, len);

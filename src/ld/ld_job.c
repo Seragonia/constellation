@@ -32,6 +32,14 @@ void put_u64le(uint8_t *at, uint64_t value)
         at[i] = (uint8_t)(value >> (8 * i));
 }
 
+uint64_t get_u64be(const uint8_t *at)
+{
+    uint64_t value = 0;
+    for (uint32_t i = 0; i < 8; i++)
+        value = value << 8 | at[i];
+    return value;
+}
+
 void put_u64be(uint8_t *at, uint64_t value)
 {
     for (uint32_t i = 0; i < 8; i++)
@@ -138,6 +146,8 @@ cn_status ld_fail(struct ld_state *st, cn_status code, const char *message)
     return code;
 }
 
+static cn_status job_init(struct ld_state *st);
+
 /* Opens every table of the job, then checks the spec. Reads no input. */
 cn_status ld_job_open(struct ld_job *job, const struct ld_env *env, const struct ld_spec *spec,
                       const _Atomic(uint32_t) *cancel, struct base_error *err)
@@ -148,6 +158,12 @@ cn_status ld_job_open(struct ld_job *job, const struct ld_env *env, const struct
     memset(st, 0, sizeof *st);
     st->spec = *spec;
     st->exec = env->exec;
+    return job_init(st);
+}
+
+/* The tables of a job whose spec and exec are set; the batch slab is taken unless a batch going on brought its own. */
+static cn_status job_init(struct ld_state *st)
+{
     st->rej_sink = ld_reject_sink(st);
     CN_TRY(ld_vec_open(st, &st->keylabels, sizeof(struct ld_keylabel)));
     CN_TRY(ld_vec_open(st, &st->keytags, sizeof(uint8_t)));
@@ -164,13 +180,28 @@ cn_status ld_job_open(struct ld_job *job, const struct ld_env *env, const struct
     CN_TRY(ld_vec_open(st, &st->rprops, sizeof(struct ld_count)));
     CN_TRY(ld_vec_open(st, &st->set_ids, sizeof(uint64_t)));
     CN_TRY(ld_vec_open(st, &st->kprops, sizeof(uint64_t)));
+    CN_TRY(ld_vec_open(st, &st->kpidx, sizeof(uint64_t)));
     CN_TRY(mem_slab_get(st->exec->run.runtime, st->exec->run.account, &st->work));
     CN_TRY(mem_slab_get(st->exec->run.runtime, st->exec->run.account, &st->aux));
     CN_TRY(mem_slab_get(st->exec->run.runtime, st->exec->run.account, &st->cells));
     CN_TRY(mem_slab_get(st->exec->run.runtime, st->exec->run.account, &st->pay));
-    CN_TRY(mem_slab_get(st->exec->run.runtime, st->exec->run.account, &st->batch));
+    if (st->batch.ptr == nullptr)
+        CN_TRY(mem_slab_get(st->exec->run.runtime, st->exec->run.account, &st->batch));
     st->batch_open = true;
-    return ld_spec_check(st);
+    CN_TRY(ld_spec_check(st));
+    st->rels_early = st->spec.missing == LD_MISSING_CREATE && st->n_rel_sources != 0;
+    return CN_OK;
+}
+
+/* Whether the graph declares an index or a constraint at the snapshot. */
+static cn_status graph_declares(struct txn *txn, uint64_t graph, bool *declared)
+{
+    struct store_cat_cursor cur = {0};
+    struct cat_entry entry = {0};
+    store_constraints_open(txn, graph, &cur);
+    const cn_status status = store_constraints_next(txn, &cur, &entry);
+    *declared = status == CN_OK;
+    return status == CN_EOF ? CN_OK : status;
 }
 
 /* The open phase, in sub steps: the graph's state, the statement state, the instance. A sub step that waits returns
@@ -186,14 +217,23 @@ static cn_status open_phase(struct ld_state *st)
             const uint64_t zero[3] = {0, 0, 0};
             int64_t nodes = 0;
             CN_TRY(store_stat_read(txn, old, STAT_NODES, zero, &nodes));
-            if (nodes != 0 || st->spec.rowwise) {
+            // The fast path builds no index and checks no constraint: a graph that declares one takes the append path.
+            bool declared = false;
+            if (nodes == 0)
+                CN_TRY(graph_declares(txn, old, &declared));
+            if (nodes != 0 || declared || st->spec.rowwise || st->n_quad_sources != 0) {
                 st->append = true;
                 st->instance = old;
                 st->result.path = LD_PATH_APPEND;
                 CN_TRY(ld_vec_open(st, &st->nmap, sizeof(uint64_t)));
+            } else {
+                st->old_instance = old;
             }
         } else if (status != CN_ERR_ENTITY_NOT_FOUND) {
             return status;
+        } else if (st->n_quad_sources != 0) {
+            // Quads are written through the store, which writes into a graph that exists.
+            return ld_fail(st, CN_ERR_ENTITY_NOT_FOUND, "an RDF load needs an existing graph: create the graph first");
         }
         st->sub = 1;
     }
@@ -249,6 +289,7 @@ cn_status ld_bulk_step(struct ld_job *job, bool *done)
         case LD_PH_REL_SORT_RTYPE: status = ld_pass_rel_sort_rtype(st); break;
         case LD_PH_REL_BUILD_RTYPE: status = ld_pass_rel_build_rtype(st); break;
         case LD_PH_STATS: status = ld_pass_stats(st); break;
+        case LD_PH_QUADS: status = ld_pass_quads(st); break;
         case LD_PH_REJECTS: status = ld_pass_rejects(st); break;
         case LD_PH_PUBLISH: status = ld_pass_publish(st); break;
         case LD_PH_DONE:
@@ -259,28 +300,47 @@ cn_status ld_bulk_step(struct ld_job *job, bool *done)
         if (status == CN_WAIT)
             return CN_WAIT;
         CN_TRY(status);
-        st->phase++;
+        const uint8_t ended = st->phase++;
         st->sub = 0;
         // Append mode: the labels are the store's, as the reverse and type entries and the statistics are.
         if (st->append && st->phase == LD_PH_SORT_LABELS)
             st->phase = LD_PH_REL_PARSE;
+        // missing 'create': the relationship rows and their type names come before the node ids, so the ends join the node
+        // sort as created candidates; after the node passes the relationship passes go on at the key map.
+        if (st->rels_early) {
+            if (ended == LD_PH_REL_PARSE)
+                st->rels_parsed = true;
+            if (ended == LD_PH_NAMES_LABEL && !st->cut)
+                st->phase = LD_PH_REL_PARSE;
+            else if (ended == LD_PH_NAMES_TYPE)
+                st->phase = LD_PH_NODE_JOIN;
+            else if (st->phase == LD_PH_REL_PARSE)
+                st->phase = st->rels_parsed ? LD_PH_KEYMAP : LD_PH_STATS;
+        }
         // The relationship ends were resolved in the key map: the source and target sorts and merges are not needed.
         if (st->phase == LD_PH_REL_SORT_SRC && st->keymap_used)
             st->phase = LD_PH_REL_SORT_ORDER;
         // No relationship source, or no relationship: the passes that only build relationship trees are skipped.
-        if (st->phase == LD_PH_REL_PARSE && st->n_rel_sources == 0)
+        if (st->phase == LD_PH_REL_PARSE && (st->n_rel_sources == 0 || st->cut))
             st->phase = LD_PH_STATS;
         if (st->phase == LD_PH_REL_BUILD_OUT && st->n_rels == 0)
             st->phase = LD_PH_STATS;
-        // Append mode ends after the relationship properties, and after the rejects: the commit of the statement publishes
-        // the load.
-        if (st->append && st->phase >= LD_PH_REL_STREAMS && st->phase < LD_PH_REJECTS) {
+        // Append mode ends after the relationship properties, the quads and the rejects: the commit of the statement
+        // publishes the load.
+        if (st->append && st->phase >= LD_PH_REL_STREAMS && st->phase < LD_PH_QUADS) {
             st->result.rows_read = st->rows_read;
             st->result.rels_loaded = st->n_rels;
-            st->phase = LD_PH_REJECTS;
+            st->phase = LD_PH_QUADS;
         }
         if (st->append && st->phase == LD_PH_PUBLISH)
             st->phase = LD_PH_DONE;
+        // A commit that changed the graph would fail the publish; it fails the load at the next pass instead.
+        if (st->old_instance != 0 && st->phase < LD_PH_PUBLISH) {
+            bool changed = false;
+            CN_TRY(store_graph_changed(st->exec->txn, st->old_instance, &changed));
+            if (changed)
+                return ld_fail(st, CN_ERR_CONFLICT, "the graph changed after the load began");
+        }
     }
 }
 
@@ -298,11 +358,9 @@ void ld_job_result(const struct ld_job *job, struct ld_result *out)
     out->rows_rejected = st->reader_rejects + st->missed;
 }
 
-void ld_job_close(struct ld_job *job)
+/* Frees what the job holds; keep_input leaves the source being read, its reader and its batch open. */
+static void job_release(struct ld_state *st, bool keep_input)
 {
-    struct ld_state *st = state_of(job);
-    if (st->exec == nullptr)
-        return;
     struct run_ctx *run = &st->exec->run;
     for (uint32_t r = 0; r < 2; r++)
         ld_reader_close(st, r);
@@ -318,7 +376,11 @@ void ld_job_close(struct ld_job *job)
     for (uint32_t i = 0; i < LD_S_COUNT; i++)
         if (st->stream_open[i])
             ld_stream_drop(st, i);
-    ld_source_close(st);
+    if (!keep_input) {
+        ld_source_close(st);
+        if (st->carry.ptr != nullptr)
+            mem_slab_put(run->runtime, run->account, st->carry);
+    }
     if (st->work.ptr != nullptr)
         mem_slab_put(run->runtime, run->account, st->work);
     if (st->aux.ptr != nullptr)
@@ -329,8 +391,12 @@ void ld_job_close(struct ld_job *job)
         mem_slab_put(run->runtime, run->account, st->pay);
     if (st->batch.ptr != nullptr)
         mem_slab_put(run->runtime, run->account, st->batch);
-    ld_vec_close(&st->keylabels);
-    ld_vec_close(&st->keytags);
+    // A batch going on takes over the key declarations (ld_job_next).
+    if (!keep_input) {
+        ld_vec_close(&st->keylabels);
+        ld_vec_close(&st->keytags);
+        ld_vec_close(&st->kprops);
+    }
     ld_vec_close(&st->labels);
     ld_vec_close(&st->props);
     ld_vec_close(&st->cols);
@@ -343,9 +409,108 @@ void ld_job_close(struct ld_job *job)
     ld_vec_close(&st->rtypes);
     ld_vec_close(&st->rprops);
     ld_vec_close(&st->set_ids);
-    ld_vec_close(&st->kprops);
+    ld_vec_close(&st->kpidx);
     ld_vec_close(&st->nmap);
+}
+
+void ld_job_close(struct ld_job *job)
+{
+    struct ld_state *st = state_of(job);
+    if (st->exec == nullptr)
+        return;
+    job_release(st, false);
     const struct ld_result result = st->result;
     memset(st, 0, sizeof *st);
     st->result = result;
+}
+
+cn_status ld_batch_cut(struct ld_state *st, uint8_t stream)
+{
+    mem_slab fresh = {0};
+    CN_TRY(mem_slab_get(st->exec->run.runtime, st->exec->run.account, &fresh));
+    st->carry = st->batch;
+    st->batch = fresh;
+    st->cut = true;
+    st->resume = st->phase == LD_PH_PARSE ? LD_NODES : LD_RELS;
+    return ld_stream_seal(st, stream);
+}
+
+cn_status ld_batch_resume(struct ld_state *st, uint8_t kind)
+{
+    st->resume = 0;
+    mem_slab_put(st->exec->run.runtime, st->exec->run.account, st->batch);
+    st->batch = st->carry;
+    st->carry = (mem_slab){0};
+    return kind == LD_NODES ? ld_node_source_begin(st, st->src_index) : ld_rel_source_begin(st, st->src_index);
+}
+
+bool ld_job_more(const struct ld_job *job)
+{
+    return ((const struct ld_state *)(const void *)job->state)->cut;
+}
+
+/* The key labels' declarations and key column tags of the batches before: the node sources that made them may have no
+ * row left. The spec gives the key labels and their tag places in the same order every batch. */
+static cn_status keys_take(struct ld_state *st, struct ld_state *old)
+{
+    for (uint64_t r = 0; r < st->n_keylabels; r++) {
+        struct ld_keylabel was = {0}, kl = {0};
+        CN_TRY(ld_vec_get(&old->keylabels, r, &was));
+        CN_TRY(ld_vec_get(&st->keylabels, r, &kl));
+        kl.node_source = was.node_source;
+        kl.key_only = was.key_only;
+        kl.props_at = was.props_at;
+        kl.props_n = was.props_n;
+        CN_TRY(ld_vec_put(&st->keylabels, r, &kl));
+    }
+    const struct ld_vec kprops = st->kprops, keytags = st->keytags;
+    st->kprops = old->kprops;
+    st->n_kprops = old->n_kprops;
+    st->keytags = old->keytags;
+    st->n_keytags = old->n_keytags;
+    old->kprops = kprops;
+    old->keytags = keytags;
+    return CN_OK;
+}
+
+cn_status ld_job_next(struct ld_job *job)
+{
+    struct ld_state *st = state_of(job);
+    struct run_ctx *run = &st->exec->run;
+    mem_slab keep = {0};
+    CN_TRY(mem_slab_get(run->runtime, run->account, &keep));
+    static_assert(sizeof(struct ld_state) <= MEM_SLAB_BYTES);
+    struct ld_state *old = keep.ptr;
+    memcpy(old, st, sizeof *st);
+    job_release(st, true);
+    memset(st, 0, sizeof *st);
+    st->spec = old->spec;
+    st->exec = old->exec;
+    // The reader keeps pointers to the source and its options, which stay at the same place in the state.
+    st->src = old->src;
+    st->src_index = old->src_index;
+    st->cur_source = old->cur_source;
+    st->file = old->file;
+    st->source = old->source;
+    st->reader = old->reader;
+    st->ropts = old->ropts;
+    st->carry = old->carry;
+    st->batch_row = old->batch_row;
+    st->batch_rows = old->batch_rows;
+    st->source_open = old->source_open;
+    st->file_open = old->file_open;
+    st->reader_open = old->reader_open;
+    st->resume = old->resume;
+    // The rejects of the batches before count against the limit.
+    const uint64_t rejected = old->reader_rejects + old->missed;
+    if (st->spec.reject_limit != UINT64_MAX)
+        st->spec.reject_limit = rejected < st->spec.reject_limit ? st->spec.reject_limit - rejected : 0;
+    cn_status status = job_init(st);
+    if (status == CN_OK)
+        status = keys_take(st, old);
+    ld_vec_close(&old->keylabels);
+    ld_vec_close(&old->keytags);
+    ld_vec_close(&old->kprops);
+    mem_slab_put(run->runtime, run->account, keep);
+    return status;
 }

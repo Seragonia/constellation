@@ -1,7 +1,9 @@
-/* Value writers and statement options: a parameter value streamed in pieces is built in temp storage through
- * val_builder (a container's items, a streamed string, a key), the open containers sit on a paged stack, and the bound
- * value is kept as its inline encoding or, above 1,000 bytes, as a temp large value that the statement gives back when
- * its parameter is bound again or it is destroyed. Builder work runs as worker tasks, one per call. */
+/* Value writers and statement options: a parameter value streamed in pieces is logged to a temp stream as it comes,
+ * each container, streamed scalar and key as a begin record and every other byte as data, while a stack of the open
+ * ones counts their items and bytes; a container's head needs both, so when the whole value ends the log is replayed
+ * into one encoded builder with each head in place. The bound value is kept as its inline encoding or, above 1,000
+ * bytes, as a temp large value that the statement gives back when its parameter is bound again or it is destroyed.
+ * Builder work runs as worker tasks, one per call. */
 #include "api_cli.h"
 #include "api_stmt.h"
 #include "fmt_cursor.h"
@@ -15,29 +17,43 @@ enum : uint32_t {
     WRITER_BATCHES_DEFAULT = 2,
 };
 
+/* Log records: a begin names the tag of what opens (0 for a map key), data carries its length and bytes. */
+enum : uint8_t { REC_BEGIN = 1, REC_DATA = 2, REC_KEY = 0 };
+
 struct api_lob {
     struct api_lob *next;
     lob_loc loc;
     uint32_t param;
 };
 
-/* One open container: its items so far, and for a map whether the next item is a key. */
+/* One open container, streamed scalar or key: its begin's place in the log, its items (a map counts entries) and body
+ * bytes so far, and for a map whether the next item is a key. */
 struct api_wframe {
-    struct val_builder items;
+    uint64_t ordinal;
+    uint64_t count;
+    uint64_t body_len;
     uint8_t tag;
     bool expect_key;
+    bool key;
 };
-static_assert(sizeof(struct api_wframe) <= PC_ELEM_MAX);
+
+/* What a frame's head is built from at the replay. */
+struct api_whead {
+    uint64_t count;
+    uint64_t body_len;
+};
 
 struct api_writer {
     struct run_ctx ctx;
     struct base_error error;
-    struct pc_stack frames;
-    struct val_builder scalar; /* a streamed string, bytes or IRI in progress */
-    struct val_builder key;    /* a map key in progress */
+    struct tmp_stream log;
+    struct pc_stack frames; /* the open frames below top */
+    struct pc_array heads;  /* api_whead by begin ordinal */
+    struct api_wframe top;
     _Atomic uint32_t cancel;
     uint64_t stmt; /* the statement's handle: a call finds the statement closed through it */
     uint64_t remaining;
+    uint64_t begun;
     uint32_t param;
     uint32_t depth;
     uint32_t staged_len;
@@ -45,8 +61,12 @@ struct api_writer {
     lob_loc staged_lob;
     cn_status status;
     uint8_t root; /* 1 once the whole value is staged */
-    bool open, stack_open, scalar_open, key_open, staged_is_lob;
+    bool open, log_open, stack_open, heads_open, scalar_open, key_open, staged_is_lob;
+    mem_slab fn_slab; /* a host function's result writer: the slab it lives in */
 };
+
+/* The result writer of the host function running on this thread, which the API_FN_WRITER handle names. */
+static thread_local struct api_writer *t_fn_writer;
 
 enum writer_op : uint8_t { WOP_SCALAR = 1, WOP_BYTES, WOP_BEGIN, WOP_END, WOP_DISCARD };
 
@@ -60,98 +80,35 @@ struct writer_job {
     bool bind;
 };
 
-struct emit_sink {
-    struct val_sink base;
-    struct val_builder *dst;
-};
+static cn_status wlog_open(struct api_writer *w)
+{
+    if (w->log_open) return CN_OK;
+    CN_TRY(tmp_stream_create(&w->ctx, TMP_FORWARD, &w->log));
+    w->log_open = true;
+    return CN_OK;
+}
 
-struct stage_sink {
+/* n bytes of the value, logged as data and counted in the open frame. */
+static cn_status log_data(struct api_writer *w, const uint8_t *bytes, uint64_t n)
+{
+    uint8_t head[11] = {REC_DATA};
+    base_wcursor cur = {head + 1, head + sizeof head};
+    if (n == 0) return CN_OK;
+    if (!base_wr_leb128(&cur, n)) return CN_ERR_INTERNAL;
+    CN_TRY(tmp_stream_append(&w->log, (cn_slice){head, (uint64_t)(cur.p - head)}));
+    CN_TRY(tmp_stream_append(&w->log, (cn_slice){bytes, n}));
+    w->top.body_len += n;
+    return CN_OK;
+}
+
+struct data_sink {
     struct val_sink base;
     struct api_writer *w;
 };
 
-static cn_status emit_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
+static cn_status data_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
 {
-    struct emit_sink *out = (struct emit_sink *)sink;
-    return val_builder_append(out->dst, (cn_slice){bytes, n});
-}
-
-static cn_status stage_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
-{
-    struct api_writer *w = ((struct stage_sink *)sink)->w;
-    if (n > sizeof w->staged - w->staged_len) return CN_ERR_ARGUMENT;
-    memcpy(w->staged + w->staged_len, bytes, n);
-    w->staged_len += n;
-    return CN_OK;
-}
-
-/* A value's encoding appended to dst: an inline one as val_encode writes it, a temp large one as its tag and content.
- */
-static cn_status emit_value(struct val_builder *dst, struct run_ctx *ctx, const val_ref *value)
-{
-    if (value->tag != FMT_TAG_LOB_REF) {
-        struct emit_sink sink = {.base.write = emit_write, .dst = dst};
-        return val_encode(value, &sink.base);
-    }
-    const lob_loc *loc = (const lob_loc *)(const void *)value->u.raw;
-    uint8_t piece[WRITER_PIECE];
-    uint8_t tag = loc->lob.inner_tag;
-    CN_TRY(val_builder_append(dst, (cn_slice){&tag, 1}));
-    for (uint64_t off = 0; off < loc->lob.len;) {
-        uint32_t n = 0;
-        CN_TRY(lob_read(ctx->pool, nullptr, loc, off, piece, sizeof piece, &n));
-        if (n == 0) return CN_ERR_CORRUPT_PAGE;
-        CN_TRY(val_builder_append(dst, (cn_slice){piece, n}));
-        off += n;
-    }
-    return CN_OK;
-}
-
-/* A map key's encoding in the items: its length as LEB128, then its bytes. */
-static cn_status key_bytes(struct val_builder *dst, struct run_ctx *ctx, const val_ref *key)
-{
-    struct val_reader reader;
-    uint8_t head[10];
-    uint8_t piece[WRITER_PIECE];
-    CN_TRY(val_reader_open(&reader, key, ctx));
-    base_wcursor cur = {head, head + sizeof head};
-    if (!base_wr_leb128(&cur, reader.len)) return CN_ERR_ARGUMENT;
-    CN_TRY(val_builder_append(dst, (cn_slice){head, (uint64_t)(cur.p - head)}));
-    while (reader.pos < reader.len) {
-        uint32_t n = 0;
-        CN_TRY(val_reader_read(&reader, piece, sizeof piece, &n));
-        if (n == 0) return CN_ERR_CORRUPT_PAGE;
-        CN_TRY(val_builder_append(dst, (cn_slice){piece, n}));
-    }
-    return CN_OK;
-}
-
-/* The value, or the whole of it when the writer has no open container: staged for the bind. A temp value's root may be
- * temp page 0, which the database place refuses, so it is checked as a value head. */
-static cn_status root_stage(struct api_writer *w, const val_ref *value)
-{
-    if (value->tag == FMT_TAG_LOB_REF) {
-        const lob_loc *loc = (const lob_loc *)(const void *)value->u.raw;
-        base_wcursor cur = {w->staged + 1, w->staged + sizeof w->staged};
-        if (!fmt_lob_write(&loc->lob, FMT_LOB_HEAD, &cur)) return CN_ERR_ARGUMENT;
-        w->staged[0] = FMT_TAG_LOB_REF;
-        w->staged_len = (uint32_t)(cur.p - w->staged);
-        w->staged_lob = *loc;
-        w->staged_is_lob = true;
-    } else {
-        struct stage_sink sink = {.base.write = stage_write, .w = w};
-        w->staged_len = 0;
-        CN_TRY(val_encode(value, &sink.base));
-    }
-    w->root = 1;
-    return CN_OK;
-}
-
-/* Copies the top frame out and back in, after the work on it, so the stack keeps its order. */
-static cn_status top_peek(struct api_writer *w, struct api_wframe *frame)
-{
-    CN_TRY(pc_stack_pop(&w->frames, frame));
-    return pc_stack_push(&w->frames, frame);
+    return log_data(((struct data_sink *)sink)->w, bytes, n);
 }
 
 /* Whether the next item may be written here: a key (key true) only where a map expects one, a value anywhere a value
@@ -160,65 +117,216 @@ static cn_status item_gate(struct api_writer *w, bool key)
 {
     if (w->scalar_open || w->key_open) return CN_ERR_MISUSE;
     if (w->depth == 0) return key || w->root != 0 ? CN_ERR_MISUSE : CN_OK;
-    struct api_wframe top;
-    CN_TRY(top_peek(w, &top));
-    if (top.tag != FMT_TAG_MAP) return key ? CN_ERR_MISUSE : CN_OK;
-    return top.expect_key == key ? CN_OK : CN_ERR_MISUSE;
+    if (w->top.tag != FMT_TAG_MAP) return key ? CN_ERR_MISUSE : CN_OK;
+    return w->top.expect_key == key ? CN_OK : CN_ERR_MISUSE;
 }
 
-static cn_status emit_item(struct api_writer *w, const val_ref *value)
+static cn_status frame_begin(struct api_writer *w, uint8_t tag, bool key)
 {
-    if (w->depth == 0) return root_stage(w, value);
-    struct api_wframe top;
-    CN_TRY(pc_stack_pop(&w->frames, &top));
-    cn_status status = emit_value(&top.items, &w->ctx, value);
-    if (status == CN_OK && top.tag == FMT_TAG_MAP) top.expect_key = true;
-    cn_status pushed = pc_stack_push(&w->frames, &top);
-    return status != CN_OK ? status : pushed;
+    if (!w->stack_open) {
+        CN_TRY(pc_stack_open(&w->frames, &w->ctx, sizeof(struct api_wframe)));
+        w->stack_open = true;
+    }
+    if (!w->heads_open) {
+        CN_TRY(pc_array_open(&w->heads, &w->ctx, sizeof(struct api_whead), 0));
+        w->heads_open = true;
+    }
+    if (w->depth > 0) CN_TRY(pc_stack_push(&w->frames, &w->top));
+    const uint8_t record[2] = {REC_BEGIN, key ? REC_KEY : tag};
+    cn_status status = tmp_stream_append(&w->log, (cn_slice){record, sizeof record});
+    if (status != CN_OK) {
+        if (w->depth > 0) (void)pc_stack_pop(&w->frames, &w->top);
+        return status;
+    }
+    w->top = (struct api_wframe){.ordinal = w->begun++, .tag = tag, .expect_key = tag == FMT_TAG_MAP, .key = key};
+    w->depth++;
+    return CN_OK;
 }
 
-static cn_status emit_key(struct api_writer *w, const val_ref *key)
+/* The head of a frame as the replay writes it: a key's is a string head without its tag. */
+static bool frame_head(uint8_t tag, bool key, const struct api_whead *head, uint8_t *bytes, uint32_t *len)
 {
-    struct api_wframe top;
-    CN_TRY(pc_stack_pop(&w->frames, &top));
-    cn_status status = key_bytes(&top.items, &w->ctx, key);
-    if (status == CN_OK) top.expect_key = false;
-    cn_status pushed = pc_stack_push(&w->frames, &top);
-    return status != CN_OK ? status : pushed;
+    const bool content = tag == FMT_TAG_STRING || tag == FMT_TAG_BYTES || tag == FMT_TAG_IRI;
+    struct fmt_value_head encoded = {.count = content ? head->body_len : head->count,
+                                     .byte_len = head->body_len,
+                                     .tag = key ? FMT_TAG_STRING : tag};
+    base_wcursor cur = {bytes, bytes + 24};
+    if (!fmt_value_head_encode(&encoded, &cur)) return false;
+    *len = (uint32_t)(cur.p - bytes);
+    if (key) {
+        *len -= 1;
+        memmove(bytes, bytes + 1, *len);
+    }
+    return true;
 }
 
-static cn_status scalar_finish(struct api_writer *w)
+static cn_status root_finish(struct api_writer *w);
+
+/* A whole item was logged in the open frame, or it is the whole value. */
+static cn_status item_done(struct api_writer *w)
 {
-    val_ref value = {0};
-    cn_status status = val_builder_finish(&w->scalar, &value);
-    if (status == CN_OK) status = emit_item(w, &value);
-    val_builder_close(&w->scalar);
-    w->scalar_open = false;
-    return status;
+    if (w->depth == 0) return root_finish(w);
+    w->top.count++;
+    if (w->top.tag == FMT_TAG_MAP) w->top.expect_key = true;
+    return CN_OK;
 }
 
-static cn_status key_finish(struct api_writer *w)
+static cn_status frame_end(struct api_writer *w)
 {
-    val_ref key = {0};
-    cn_status status = val_builder_finish(&w->key, &key);
-    if (status == CN_OK) status = emit_key(w, &key);
-    val_builder_close(&w->key);
-    w->key_open = false;
-    return status;
+    const struct api_wframe child = w->top;
+    const struct api_whead head = {child.count, child.body_len};
+    uint8_t bytes[24];
+    uint32_t head_len = 0;
+    if (!frame_head(child.tag, child.key, &head, bytes, &head_len)) return CN_ERR_ARGUMENT;
+    CN_TRY(pc_array_set(&w->heads, child.ordinal, &head));
+    w->depth--;
+    if (w->depth == 0) return root_finish(w);
+    CN_TRY(pc_stack_pop(&w->frames, &w->top));
+    w->top.body_len += head_len + child.body_len;
+    if (!child.key) return item_done(w);
+    w->top.expect_key = false;
+    return CN_OK;
 }
 
-struct room {
-    struct val_sink base;
-    uint8_t *bytes;
-    uint32_t len;
+/* The replayed value: the first bytes in staged, moved to an encoded builder of the root's tag once they pass an inline
+ * value. */
+struct root_out {
+    struct api_writer *w;
+    struct val_builder builder;
+    bool large;
 };
 
-static cn_status room_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
+static cn_status out_put(struct root_out *out, const uint8_t *bytes, uint64_t n)
 {
-    struct room *out = (struct room *)sink;
-    if (n > API_PARAM_BYTES - out->len) return CN_ERR_UNSUPPORTED;
-    memcpy(out->bytes + out->len, bytes, n);
-    out->len += n;
+    struct api_writer *w = out->w;
+    if (!out->large && n <= FMT_INLINE_VALUE_MAX - w->staged_len) {
+        memcpy(w->staged + w->staged_len, bytes, n);
+        w->staged_len += (uint32_t)n;
+        return CN_OK;
+    }
+    if (!out->large) {
+        const uint8_t tag = w->staged_len > 0 ? w->staged[0] : bytes[0];
+        cn_status status = val_builder_init_encoded(&out->builder, &w->ctx, tag);
+        if (status != CN_OK) return status == CN_ERR_TYPE ? CN_ERR_ARGUMENT : status;
+        out->large = true;
+        if (w->staged_len == 0) {
+            bytes++;
+            n--;
+        } else {
+            CN_TRY(val_builder_append(&out->builder, (cn_slice){w->staged + 1, w->staged_len - 1u}));
+        }
+        w->staged_len = 0;
+    }
+    return val_builder_append(&out->builder, (cn_slice){bytes, n});
+}
+
+/* Buffered reads of the sealed log. */
+struct log_in {
+    struct tmp_reader reader;
+    uint32_t at, len;
+    uint8_t buf[WRITER_PIECE];
+};
+
+static cn_status log_take(struct log_in *in, uint8_t *dst, uint32_t n)
+{
+    for (uint32_t done = 0; done < n;) {
+        if (in->at == in->len) {
+            in->at = 0;
+            cn_status status = tmp_stream_read(&in->reader, in->buf, sizeof in->buf, &in->len);
+            if (status == CN_EOF) return done == 0 ? CN_EOF : CN_ERR_CORRUPT_TEMP;
+            CN_TRY(status);
+        }
+        const uint32_t part = n - done < in->len - in->at ? n - done : in->len - in->at;
+        memcpy(dst + done, in->buf + in->at, part);
+        in->at += part;
+        done += part;
+    }
+    return CN_OK;
+}
+
+/* Not inlined: its piece buffer stays out of root_finish, whose frame holds the log reader. */
+[[gnu::noinline]] static cn_status replay(struct api_writer *w, struct log_in *in, struct root_out *out)
+{
+    uint64_t ordinal = 0;
+    for (;;) {
+        uint8_t record[2];
+        cn_status status = log_take(in, record, 1);
+        if (status == CN_EOF) return ordinal == w->begun ? CN_OK : CN_ERR_CORRUPT_TEMP;
+        CN_TRY(status);
+        if (record[0] == REC_BEGIN) {
+            struct api_whead head;
+            uint8_t bytes[24];
+            uint32_t len = 0;
+            CN_TRY(log_take(in, record + 1, 1));
+            CN_TRY(pc_array_get(&w->heads, ordinal++, &head));
+            const bool key = record[1] == REC_KEY;
+            if (!frame_head(key ? FMT_TAG_STRING : record[1], key, &head, bytes, &len)) return CN_ERR_ARGUMENT;
+            CN_TRY(out_put(out, bytes, len));
+            continue;
+        }
+        uint64_t n = 0;
+        for (uint32_t shift = 0;; shift += 7) {
+            uint8_t byte = 0;
+            CN_TRY(log_take(in, &byte, 1));
+            n |= (uint64_t)(byte & 0x7F) << shift;
+            if ((byte & 0x80) == 0) break;
+        }
+        while (n > 0) {
+            uint8_t piece[WRITER_PIECE];
+            const uint32_t part = n < sizeof piece ? (uint32_t)n : (uint32_t)sizeof piece;
+            CN_TRY(log_take(in, piece, part));
+            CN_TRY(out_put(out, piece, part));
+            n -= part;
+        }
+    }
+}
+
+static void log_close(struct api_writer *w)
+{
+    if (w->log_open) tmp_stream_drop(&w->log);
+    if (w->heads_open) pc_array_close(&w->heads);
+    if (w->stack_open) pc_stack_close(&w->frames);
+    w->log_open = w->heads_open = w->stack_open = false;
+    w->begun = 0;
+}
+
+/* The whole value is logged: replayed with its heads and staged for the bind, inline when it fits, checked as a value
+ * either way. A failure leaves the writer unusable. */
+static cn_status root_finish(struct api_writer *w)
+{
+    struct root_out out = {.w = w};
+    static_assert(sizeof(struct log_in) <= 4096);
+    struct log_in in = {0};
+    w->staged_len = 0;
+    cn_status status = tmp_stream_seal(&w->log);
+    if (status == CN_OK) status = tmp_reader_open(&w->log, &in.reader);
+    if (status == CN_OK) {
+        status = replay(w, &in, &out);
+        tmp_reader_close(&in.reader);
+    }
+    log_close(w);
+    val_ref value = {.tag = FMT_TAG_LOB_REF};
+    if (status == CN_OK && out.large) {
+        status = val_builder_finish(&out.builder, &value);
+        if (status == CN_OK) {
+            const lob_loc *loc = (const lob_loc *)(const void *)value.u.raw;
+            base_wcursor cur = {w->staged + 1, w->staged + sizeof w->staged};
+            w->staged_lob = *loc;
+            w->staged_is_lob = true;
+            if (!fmt_lob_write(&loc->lob, FMT_LOB_HEAD, &cur)) status = CN_ERR_ARGUMENT;
+            w->staged[0] = FMT_TAG_LOB_REF;
+            w->staged_len = (uint32_t)(cur.p - w->staged);
+        }
+    } else if (status == CN_OK) {
+        base_cursor cur = {w->staged, w->staged + w->staged_len};
+        if (!val_decode(&cur, &value) || cur.p != cur.end) status = CN_ERR_ARGUMENT;
+    }
+    if (out.large) val_builder_close(&out.builder);
+    if (status != CN_OK) {
+        w->status = status;
+        return status;
+    }
+    w->root = 1;
     return CN_OK;
 }
 
@@ -227,15 +335,11 @@ static cn_status writer_scalar(struct api_writer *w, const cn_value *value)
     bool text = value->type == CN_TYPE_STRING || value->type == CN_TYPE_BYTES ||
                 (value->type == CN_TYPE_RDF_TERM && value->u.term.kind == CN_RDF_IRI);
     CN_TRY(item_gate(w, false));
+    CN_TRY(wlog_open(w));
     if (!text) {
-        // Encoded, then read back as the value the items take.
-        uint8_t encoded[API_PARAM_BYTES];
-        struct room room = {.base.write = room_write, .bytes = encoded};
-        val_ref scalar = {0};
-        CN_TRY(api_value_encode(value, &room.base));
-        base_cursor cur = {encoded, encoded + room.len};
-        if (!val_decode(&cur, &scalar)) return CN_ERR_INTERNAL;
-        return emit_item(w, &scalar);
+        struct data_sink sink = {.base.write = data_write, .w = w};
+        CN_TRY(api_value_encode(value, &sink.base));
+        return item_done(w);
     }
     const uint8_t *ptr = value->type == CN_TYPE_RDF_TERM ? value->u.term.lexical : value->u.bytes.ptr;
     uint64_t len = value->type == CN_TYPE_RDF_TERM ? value->u.term.lexical_len : value->u.bytes.len;
@@ -243,100 +347,82 @@ static cn_status writer_scalar(struct api_writer *w, const cn_value *value)
                   : value->type == CN_TYPE_BYTES ? FMT_TAG_BYTES
                                                  : FMT_TAG_IRI;
     if (!(value->flags & CN_VALUE_LARGE) && len != 0 && ptr == nullptr) return CN_ERR_ARGUMENT;
-    CN_TRY(val_builder_init(&w->scalar, &w->ctx, tag));
-    w->scalar_open = true;
     if (value->flags & CN_VALUE_LARGE) {
+        CN_TRY(frame_begin(w, tag, false));
+        w->scalar_open = true;
         w->remaining = len;
-        return len == 0 ? scalar_finish(w) : CN_OK;
+        if (len != 0) return CN_OK;
+        w->scalar_open = false;
+        return frame_end(w);
     }
-    if (len != 0) CN_TRY(val_builder_append(&w->scalar, (cn_slice){ptr, len}));
-    w->remaining = 0;
-    return scalar_finish(w);
+    uint8_t head[11];
+    base_wcursor cur = {head, head + sizeof head};
+    if (!fmt_value_head_encode(&(struct fmt_value_head){.count = len, .tag = tag}, &cur)) return CN_ERR_ARGUMENT;
+    CN_TRY(log_data(w, head, (uint64_t)(cur.p - head)));
+    CN_TRY(log_data(w, ptr, len));
+    return item_done(w);
 }
 
 static cn_status writer_bytes(struct api_writer *w, const uint8_t *bytes, uint64_t n)
 {
     if (!w->key_open && !w->scalar_open) return CN_ERR_MISUSE;
     if (n == 0) return CN_OK;
-    if (w->key_open) return val_builder_append(&w->key, (cn_slice){bytes, n});
+    if (w->key_open) return log_data(w, bytes, n);
     if (n > w->remaining) return CN_ERR_ARGUMENT;
-    CN_TRY(val_builder_append(&w->scalar, (cn_slice){bytes, n}));
+    CN_TRY(log_data(w, bytes, n));
+    // A declared length of UINT64_MAX is unknown: the value ends at cn_value_writer_end.
+    if (w->remaining == UINT64_MAX) return CN_OK;
     w->remaining -= n;
-    return w->remaining == 0 ? scalar_finish(w) : CN_OK;
+    if (w->remaining != 0) return CN_OK;
+    w->scalar_open = false;
+    return frame_end(w);
 }
 
 static cn_status writer_key_begin(struct api_writer *w)
 {
     CN_TRY(item_gate(w, true));
-    CN_TRY(val_builder_init(&w->key, &w->ctx, FMT_TAG_STRING));
+    CN_TRY(frame_begin(w, FMT_TAG_STRING, true));
     w->key_open = true;
     return CN_OK;
 }
 
 static cn_status writer_begin(struct api_writer *w, uint32_t event)
 {
-    uint8_t tag = event == CN_VE_MAP_BEGIN ? FMT_TAG_MAP : FMT_TAG_LIST;
     CN_TRY(item_gate(w, false));
-    if (!w->stack_open) {
-        CN_TRY(pc_stack_open(&w->frames, &w->ctx, sizeof(struct api_wframe)));
-        w->stack_open = true;
-    }
-    struct api_wframe frame = {.tag = tag, .expect_key = tag == FMT_TAG_MAP};
-    CN_TRY(val_builder_init(&frame.items, &w->ctx, tag));
-    cn_status status = pc_stack_push(&w->frames, &frame);
-    if (status != CN_OK) {
-        val_builder_close(&frame.items);
-        return status;
-    }
-    w->depth++;
-    return CN_OK;
+    CN_TRY(wlog_open(w));
+    return frame_begin(w, event == CN_VE_MAP_BEGIN ? FMT_TAG_MAP : FMT_TAG_LIST, false);
 }
 
 /* Ends the key, the container or the whole value; *bind is set when the whole value is staged. */
 static cn_status writer_end(struct api_writer *w, bool *bind)
 {
     *bind = false;
-    if (w->key_open) return key_finish(w);
-    if (w->scalar_open) return CN_ERR_ARGUMENT;
+    if (w->key_open) {
+        w->key_open = false;
+        return frame_end(w);
+    }
+    if (w->scalar_open && w->remaining != UINT64_MAX) return CN_ERR_ARGUMENT;
     if (w->depth == 0) {
         if (w->root == 0) return CN_ERR_MISUSE;
         *bind = true;
         return CN_OK;
     }
-    struct api_wframe frame;
-    CN_TRY(top_peek(w, &frame));
-    if (frame.tag == FMT_TAG_MAP && !frame.expect_key) return CN_ERR_ARGUMENT;
-    CN_TRY(pc_stack_pop(&w->frames, &frame));
-    val_ref value = {0};
-    cn_status status = val_builder_finish(&frame.items, &value);
-    if (status == CN_OK) {
-        w->depth--;
-        status = emit_item(w, &value);
-        *bind = status == CN_OK && w->depth == 0;
-    } else {
-        w->status = status;
-    }
-    val_builder_close(&frame.items);
-    return status;
+    if (w->top.tag == FMT_TAG_MAP && !w->top.expect_key) return CN_ERR_ARGUMENT;
+    w->scalar_open = false;
+    CN_TRY(frame_end(w));
+    *bind = w->depth == 0;
+    return CN_OK;
 }
 
 /* Frees what an unfinished value holds. The bound value of the parameter is left as it was. */
 static cn_status writer_discard(struct api_writer *w)
 {
-    if (w->key_open) val_builder_close(&w->key);
-    if (w->scalar_open) val_builder_close(&w->scalar);
-    w->key_open = false;
-    w->scalar_open = false;
-    while (w->depth > 0) {
-        struct api_wframe frame;
-        if (pc_stack_pop(&w->frames, &frame) != CN_OK) break;
-        val_builder_close(&frame.items);
-        w->depth--;
-    }
-    if (w->stack_open) pc_stack_close(&w->frames);
-    w->stack_open = false;
+    log_close(w);
     if (w->staged_is_lob) lob_drop_temp(&w->ctx, &w->staged_lob);
     w->staged_is_lob = false;
+    w->key_open = false;
+    w->scalar_open = false;
+    w->depth = 0;
     w->staged_len = 0;
     w->root = 0;
     w->remaining = 0;
@@ -351,7 +437,6 @@ static cn_status writer_fail(struct api_writer *w, cn_status status)
         w->status = status;
     return status;
 }
-
 static cn_status writer_run(struct writer_job *job)
 {
     struct api_writer *w = job->w;
@@ -429,15 +514,15 @@ static cn_status writer_bind(struct writer_call *call)
 {
     struct api_writer *w = call->w;
     struct api_stmt *stmt = call->stmt;
-    struct api_param *param = &stmt->params[w->param];
+    struct api_param *param = &API_PARAM(stmt, w->param);
     struct api_lob *node = nullptr;
     void *room = nullptr;
     if (w->staged_is_lob) {
-        if (mem_chunk_alloc(&stmt->chunk, sizeof *node, 8, &room) != CN_OK) return CN_ERR_MEMORY_LIMIT;
+        CN_TRY(api_chunk_alloc(call->runtime->mem, &stmt->chunk, sizeof *node, &room));
         node = room;
     }
     if (param->value == nullptr) {
-        if (mem_chunk_alloc(&stmt->chunk, API_PARAM_BYTES, 1, &room) != CN_OK) return CN_ERR_MEMORY_LIMIT;
+        CN_TRY(api_chunk_alloc(call->runtime->mem, &stmt->chunk, API_PARAM_BYTES, &room));
         param->value = room;
     }
     api_lobs_rebind(call->runtime, stmt, w->param);
@@ -470,13 +555,13 @@ static cn_status writer_open(struct api_runtime *runtime, struct api_stmt *stmt,
 {
     uint32_t i = index;
     if (index == API_PARAM_BY_NAME)
-        for (i = 0; i < stmt->n_params && !name_is(&stmt->params[i], name, name_len);) i++;
+        for (i = 0; i < stmt->n_params && !name_is(&API_PARAM(stmt, i), name, name_len);) i++;
     if (i >= stmt->n_params) return CN_ERR_ARGUMENT;
-    struct api_param *param = &stmt->params[i];
+    struct api_param *param = &API_PARAM(stmt, i);
     if (param->writer != nullptr && param->writer->open) return CN_ERR_MISUSE;
     if (param->writer == nullptr) {
         void *room = nullptr;
-        if (mem_chunk_alloc(&stmt->chunk, sizeof(struct api_writer), 8, &room) != CN_OK) return CN_ERR_MEMORY_LIMIT;
+        CN_TRY(api_chunk_alloc(runtime->mem, &stmt->chunk, sizeof(struct api_writer), &room));
         param->writer = room;
     }
     struct api_writer *w = param->writer;
@@ -532,10 +617,62 @@ cn_status cn_cli_bind_value_begin_at(cn_stmt handle, uint32_t index, cn_value_wr
     return index == API_PARAM_BY_NAME ? CN_ERR_ARGUMENT : value_begin(handle, nullptr, 0, index, out);
 }
 
+/* A call on the host function's result writer runs here, on the worker: the value is staged and kept by api_host.c. */
+static cn_status fn_writer_run(struct writer_job *job)
+{
+    if (t_fn_writer == nullptr) return CN_ERR_MISUSE;
+    job->w = t_fn_writer;
+    return writer_run(job);
+}
+
+cn_status api_fn_writer_open(const struct run_ctx *ctx, struct api_writer **out)
+{
+    mem_slab slab;
+    static_assert(sizeof(struct api_writer) <= MEM_SLAB_BYTES);
+    CN_TRY(mem_slab_get(ctx->runtime, ctx->account, &slab));
+    struct api_writer *w = slab.ptr;
+    memset(w, 0, sizeof *w);
+    w->ctx = *ctx;
+    w->ctx.error = &w->error;
+    w->fn_slab = slab;
+    w->open = true;
+    t_fn_writer = w;
+    *out = w;
+    return CN_OK;
+}
+
+void api_fn_writer_leave(void)
+{
+    t_fn_writer = nullptr;
+}
+
+cn_status api_fn_writer_take(struct api_writer *w, const uint8_t **bytes, uint32_t *len)
+{
+    if (w->root == 0 || w->depth != 0 || w->scalar_open || w->key_open) return CN_ERR_MISUSE;
+    *bytes = w->staged;
+    *len = w->staged_len;
+    // The temp large value is the caller's now.
+    w->staged_is_lob = false;
+    return CN_OK;
+}
+
+void api_fn_writer_close(struct api_writer *w)
+{
+    (void)writer_discard(w);
+    mem_slab slab = w->fn_slab;
+    mem_runtime *runtime = w->ctx.runtime;
+    mem_account account = w->ctx.account;
+    mem_slab_put(runtime, account, slab);
+}
+
 cn_status cn_value_writer_scalar(cn_value_writer handle, const cn_value *value)
 {
     struct writer_call call;
     if (value == nullptr) return CN_ERR_ARGUMENT;
+    if (handle.v == API_FN_WRITER) {
+        struct writer_job job = {.op = WOP_SCALAR, .value = value};
+        return fn_writer_run(&job);
+    }
     CN_TRY(writer_enter(handle, &call));
     struct writer_job job = {.op = WOP_SCALAR, .value = value};
     cn_status status = writer_work(&call, &job);
@@ -547,6 +684,10 @@ cn_status cn_value_writer_bytes(cn_value_writer handle, const void *bytes, uint3
 {
     struct writer_call call;
     if (bytes == nullptr && n != 0) return CN_ERR_ARGUMENT;
+    if (handle.v == API_FN_WRITER) {
+        struct writer_job job = {.op = WOP_BYTES, .bytes = bytes, .n = n};
+        return fn_writer_run(&job);
+    }
     CN_TRY(writer_enter(handle, &call));
     struct writer_job job = {.op = WOP_BYTES, .bytes = bytes, .n = n};
     cn_status status = writer_work(&call, &job);
@@ -559,6 +700,10 @@ cn_status cn_value_writer_begin(cn_value_writer handle, cn_value_event container
     struct writer_call call;
     if (container != CN_VE_LIST_BEGIN && container != CN_VE_MAP_BEGIN && container != CN_VE_MAP_KEY)
         return CN_ERR_ARGUMENT;
+    if (handle.v == API_FN_WRITER) {
+        struct writer_job job = {.op = WOP_BEGIN, .event = container};
+        return fn_writer_run(&job);
+    }
     CN_TRY(writer_enter(handle, &call));
     struct writer_job job = {.op = WOP_BEGIN, .event = container};
     cn_status status = writer_work(&call, &job);
@@ -569,6 +714,10 @@ cn_status cn_value_writer_begin(cn_value_writer handle, cn_value_event container
 cn_status cn_value_writer_end(cn_value_writer handle)
 {
     struct writer_call call;
+    if (handle.v == API_FN_WRITER) {
+        struct writer_job job = {.op = WOP_END};
+        return fn_writer_run(&job);
+    }
     CN_TRY(writer_enter(handle, &call));
     struct writer_job job = {.op = WOP_END};
     cn_status status = writer_work(&call, &job);
@@ -580,6 +729,10 @@ cn_status cn_value_writer_end(cn_value_writer handle)
 
 cn_status cn_value_writer_close(cn_value_writer handle)
 {
+    if (handle.v == API_FN_WRITER) {
+        struct writer_job job = {.op = WOP_DISCARD};
+        return fn_writer_run(&job);
+    }
     return api_handle_close(handle.v, CN_KIND_VALUE_WRITER, writer_on_close);
 }
 
@@ -757,15 +910,15 @@ cn_status api_stmt_param_read(cn_stmt handle, const char *name, uint64_t name_le
         status = api_call_begin(stmt->conn);
         if (status == CN_OK) {
             uint32_t i = 0;
-            while (i < stmt->n_params && !name_is(&stmt->params[i], name, name_len)) i++;
-            if (i == stmt->n_params || stmt->params[i].value == nullptr) {
+            while (i < stmt->n_params && !name_is(&API_PARAM(stmt, i), name, name_len)) i++;
+            if (i == stmt->n_params || API_PARAM(stmt, i).value == nullptr) {
                 status = CN_ERR_ARGUMENT;
             } else {
                 _Atomic uint32_t cancel = 0;
                 struct base_error error;
                 base_error_set(&error, CN_OK, 0, nullptr);
                 struct read_job job = {.stmt = stmt,
-                                       .param = &stmt->params[i],
+                                       .param = &API_PARAM(stmt, i),
                                        .ctx = {.runtime = runtime->mem,
                                                .account = stmt->account,
                                                .temp = stmt->engine->temp,

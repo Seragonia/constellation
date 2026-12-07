@@ -35,6 +35,8 @@ enum : uint32_t {
     CY_DETAIL_PROCEDURE_NOT_FOUND,
     CY_DETAIL_INVALID_RELATIONSHIP_PATTERN,
     CY_DETAIL_UNEXPECTED_SYNTAX,
+    CY_DETAIL_INVALID_NUMBER_OF_ARGUMENTS,
+    CY_DETAIL_INVALID_ARGUMENT_PASSING_MODE,
     CY_DETAIL_END
 };
 
@@ -181,6 +183,7 @@ enum : uint8_t {
     CY_F_LOAD,
     CY_F_COPY,
     CY_F_SUBPLAN,
+    CY_F_SCHEMA, /* a schema command whose OPTIONS expression was bound */
 };
 
 /* Expression frame flags: a pattern may stand as a predicate here. */
@@ -236,15 +239,20 @@ struct cy_bind {
     plan_ref imports;     /* the subquery being entered: (name, cy_var) pairs, the comprehension variables it reads */
     plan_ref match_where; /* the WHERE of the MATCH whose pattern binds next */
     plan_ref params;      /* parameter name records by index */
-    uint64_t graph;       /* every scan, expand, path search, write and procedure call reads or writes it */
+    struct bind_name_index param_index;
+    uint64_t graph;      /* every scan, expand, path search, write and procedure call reads or writes it */
     struct base_error miss;
     struct base_error refusal;
 };
 
 /* Errors. cy_fail sets the error with the TCK name of detail; cy_miss records a registry miss, cy_refuse a form the
  * plan contract cannot express yet: both are raised at the end, when binding found nothing else. */
+/* An undefined variable: its name, and the variables in scope close to it as suggestions. */
+cn_status cy_undefined(struct cy_bind *bind, const struct lang_ast *variable, const char *message);
 cn_status cy_fail(struct cy_bind *bind, cn_status code, uint32_t detail, uint64_t pos, const char *message);
 cn_status cy_miss(struct cy_bind *bind, cn_status code, uint32_t detail, uint64_t pos, const char *message);
+/* cy_miss of an unknown function, naming it and offering the registry's close names. */
+cn_status cy_miss_function(struct cy_bind *bind, uint64_t pos, const char *message, const uint8_t *name, uint32_t len);
 cn_status cy_refuse(struct cy_bind *bind, uint64_t pos, const char *message);
 cn_status cy_error_code(struct base_error *err, cn_status status);
 

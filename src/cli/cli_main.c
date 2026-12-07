@@ -25,9 +25,10 @@ struct slab_list {
     uint32_t slabs;
 };
 
-/* One parameter: its text is the name, then the value, in a chain of its own. */
+/* One parameter: its text is the name, then the value, len bytes at `at` in the shared parameter chain. */
 struct cli_param {
-    struct cli_chain text;
+    uint64_t at, len;
+    uint64_t hash; /* of the name, so a statement's names are matched without reading every parameter's */
     uint32_t name_len, type;
     char type_name[16];
 };
@@ -64,10 +65,24 @@ struct output {
     bool open;
 };
 
+/* The interactive terminal: the editor's line, the keys read and not yet taken, the drawing, each in a slab, and the
+ * history; this struct has a slab of its own. */
+struct cli_term {
+    struct cli_edit edit;
+    struct cli_history history;
+    bool history_on;
+    uint32_t browse; /* the history entry shown, 0 for the line being typed */
+    uint8_t *keys, *draw;
+    uint32_t keys_pos, keys_len;
+};
+
 struct cli {
     struct cli_options opts;
+    struct cli_term *term; /* null unless both standard streams are a terminal and no statement or file is given */
     struct cli_out out; /* standard output, or the output file */
     struct slab_list params;
+    struct cli_chain param_bytes; /* every parameter's text; a replaced one stays as dead bytes until a compaction */
+    uint64_t param_dead;
     struct slab_list inputs;
     uint32_t n_params;
     uint32_t depth;
@@ -78,7 +93,9 @@ struct cli {
     bool reported; /* a failed cell has been reported on standard error */
     bool terminal;
     bool json_first; /* no result row printed yet in the json array */
+    bool rows_only;  /* print_rows continues the previous result's rows: no column header */
     bool timer, quit, cap_set, argv_params_done;
+    bool out_lost; /* a write to standard output failed: the reader is gone, so nothing more is reported */
     cn_status first_error;
     cn_db database;
     cn_conn conn;
@@ -90,7 +107,9 @@ static uint8_t out_buf[CLI_OUT_BYTES], piece_buf[CLI_PIECE_BYTES];
 
 static cn_status out_flush(void *, const uint8_t *bytes, uint32_t n)
 {
-    return os_std_write(1, bytes, n);
+    cn_status status = os_std_write(1, bytes, n);
+    if (status != CN_OK) cli.out_lost = true;
+    return status;
 }
 
 static void err_text(const char *text)
@@ -110,6 +129,7 @@ static void err_number(uint64_t value)
 /* The error of a refused call on standard error: its code, its message, and the offset in the statement. */
 static void err_report(const char *what, cn_status status, const cn_error *error)
 {
+    if (cli.out_lost) return;
     err_text(what);
     err_text(": error ");
     err_number(status);
@@ -143,7 +163,7 @@ static bool feed_failed(cn_status status)
 {
     if (status == CN_OK) return true;
     if (cli.first_error == CN_OK) cli.first_error = status;
-    if (cli.opts.continue_on_error) return true;
+    if (cli.opts.continue_on_error || cli.term != nullptr) return true;
     cli.quit = true;
     return false;
 }
@@ -167,6 +187,7 @@ static void put_u64(struct cli_out *out, uint64_t value)
 static void err_cell(cn_status status, const char *message)
 {
     cli.reported = true;
+    if (cli.out_lost) return;
     err_text("statement: error ");
     err_number(status);
     if (message != nullptr && message[0] != '\0') {
@@ -280,14 +301,87 @@ static cn_status put_piece(struct cli_out *out, uint32_t mode, uint32_t cut, boo
     return CN_OK;
 }
 
-/* A large string or bytes value, read through its lob. The engine gives the type of a large value only through the
- * scalar's type, so a large value of another type cannot be written yet. */
+/* A large vector's text, made in runs of VEC_RUN elements: the lob holds the element kind, the dimension and the
+ * elements, and each run is printed as a small vector whose brackets are dropped. */
+enum : uint32_t { VEC_RUN = 32 };
+
+struct vector_src {
+    struct lob_src lob;
+    uint32_t style;
+    uint8_t element;
+    uint32_t size, dim, next; /* element bytes, elements, the next element to print */
+    uint32_t len, pos;        /* the run's text in text, and how much of it is written */
+    char text[VEC_RUN * 32];
+};
+
+/* The text of the next run: "[" before the first, the separator before the others, "]" after the last. */
+static cn_status vector_fill(struct vector_src *src)
+{
+    uint8_t elements[VEC_RUN * 8];
+    uint32_t k = src->dim - src->next < VEC_RUN ? src->dim - src->next : VEC_RUN;
+    for (uint32_t done = 0; done < k * src->size;) {
+        uint32_t n = 0;
+        CN_TRY(cn_lob_read(src->lob.lob, 5 + (uint64_t)src->next * src->size + done, elements + done,
+                           k * src->size - done, &n, &src->lob.error));
+        if (n == 0) return CN_ERR_CORRUPT_PAGE;
+        done += n;
+    }
+    const char *sep = src->style == CN_TEXT_JSON ? "," : ", ";
+    uint32_t head = src->next == 0 ? 0 : (uint32_t)strlen(sep) - 1;
+    if (src->next != 0) memcpy(src->text, sep, head);
+    cn_value run = {.type = CN_TYPE_VECTOR, .u.vector = {.element = src->element, .dim = k, .data = elements}};
+    uint32_t n = 0;
+    uint8_t whole = 0;
+    CN_TRY(cn_value_text(&run, src->style, 0, src->text + head, sizeof src->text - head, &n, &whole));
+    if (!whole || n < 2) return CN_ERR_INTERNAL;
+    // The run's "[" becomes the separator's last byte, and its "]" stays only after the last run.
+    if (src->next != 0) src->text[head] = sep[head];
+    src->next += k;
+    src->len = head + n - (src->next == src->dim ? 0 : 1);
+    src->pos = 0;
+    return CN_OK;
+}
+
+static cn_status read_vector(void *ctx, uint64_t offset, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    struct vector_src *src = ctx;
+    *n = 0;
+    if (offset == 0) src->next = src->len = src->pos = 0;
+    cn_status status = CN_OK;
+    while (status == CN_OK && *n < cap) {
+        if (src->pos == src->len) {
+            if (src->next == src->dim) break;
+            status = vector_fill(src);
+            continue;
+        }
+        uint32_t take = src->len - src->pos < cap - *n ? src->len - src->pos : cap - *n;
+        memcpy(dst + *n, src->text + src->pos, take);
+        src->pos += take, *n += take;
+    }
+    if (status != CN_OK) err_cell(status, cn_error_message(&src->lob.error));
+    return status;
+}
+
+/* A large string, bytes or vector value, read through its lob. */
 static cn_status put_large(struct cli_out *out, uint32_t format, uint32_t type, cn_lob lob)
 {
-    if (type != CN_TYPE_STRING && type != CN_TYPE_BYTES) {
-        err_cell(CN_ERR_UNSUPPORTED, "a large value of this type cannot be printed yet");
-        return CN_ERR_UNSUPPORTED;
+    bool json = format == CLI_FORMAT_JSON || format == CLI_FORMAT_JSONL;
+    if (type == CN_TYPE_VECTOR) {
+        struct vector_src src = {.lob.lob = lob, .style = json ? CN_TEXT_JSON : CN_TEXT_PLAIN};
+        uint8_t head[5];
+        uint32_t n = 0;
+        cn_status status = cn_lob_read(lob, 0, head, sizeof head, &n, &src.lob.error);
+        if (status == CN_OK && n != sizeof head) status = CN_ERR_CORRUPT_PAGE;
+        if (status != CN_OK) {
+            err_cell(status, cn_error_message(&src.lob.error));
+            return status;
+        }
+        src.element = head[0];
+        memcpy(&src.dim, head + 1, 4);
+        src.size = src.element == CN_VEC_F64 ? 8 : src.element == CN_VEC_F32 ? 4 : src.element == CN_VEC_F16 ? 2 : 1;
+        return put_piece(out, json ? CLI_OUT_RAW : text_mode(format), cell_cut(format), false, read_vector, &src);
     }
+    // A large decimal's lob is its text, a large RDF literal's its lexical form.
     struct lob_src src = {.lob = lob};
     return put_piece(out, text_mode(format), cell_cut(format), type == CN_TYPE_BYTES, read_lob, &src);
 }
@@ -359,40 +453,31 @@ static bool is_container(const cn_value *value)
            value->type == CN_TYPE_PATH;
 }
 
-/* A list, map or path as JSON, a path as the array of its nodes and relationships, read through its reader. One bit per
- * open container says whether it has an item yet. */
+/* A list, map or path as JSON, a path as the array of its nodes and relationships, read through its reader. An item
+ * takes a comma unless the event before it opened a container or a key, so any depth needs no state per level. */
 static cn_status put_json_container(struct cli_out *out, cn_batch batch, uint32_t col, uint32_t row)
 {
-    static uint8_t has_item[512];
     cn_value_reader reader = {0};
     cn_value_event event = 0;
     cn_value scalar;
     cn_error error = {0};
-    uint32_t depth = 0;
-    bool after_key = false;
+    bool opened = true;
     cn_status status = cn_value_reader_open(batch, col, row, &reader, &error);
     if (status != CN_OK) {
         err_cell(status, cn_error_message(&error));
         return status;
     }
-    has_item[0] = 0;
     while ((status = cn_value_reader_next(reader, &event, &scalar, &error)) == CN_OK && event != CN_VE_END) {
         if (event == CN_VE_LIST_END || event == CN_VE_PATH_END || event == CN_VE_MAP_END) {
             put(out, event == CN_VE_MAP_END ? "}" : "]");
-            depth--;
+            opened = false;
             continue;
         }
-        if (!after_key && has_item[depth]) put(out, ",");
-        has_item[depth] = 1;
-        after_key = event == CN_VE_MAP_KEY;
+        if (!opened) put(out, ",");
+        opened = event == CN_VE_MAP_KEY || event == CN_VE_LIST_BEGIN || event == CN_VE_PATH_BEGIN ||
+                 event == CN_VE_MAP_BEGIN;
         if (event == CN_VE_LIST_BEGIN || event == CN_VE_PATH_BEGIN || event == CN_VE_MAP_BEGIN) {
             put(out, event == CN_VE_MAP_BEGIN ? "{" : "[");
-            if (++depth == sizeof has_item) {
-                err_cell(CN_ERR_UNSUPPORTED, "a value nested deeper than 512 levels cannot be printed yet");
-                status = CN_ERR_UNSUPPORTED;
-                break;
-            }
-            has_item[depth] = 0;
         } else if (event == CN_VE_MAP_KEY && !(scalar.flags & CN_VALUE_LARGE)) {
             struct bytes_src key = {.ptr = scalar.u.bytes.ptr, .len = scalar.u.bytes.len};
             status = put_piece(out, CLI_OUT_JSON, 0, false, read_bytes, &key);
@@ -507,7 +592,7 @@ static cn_status print_rows(cn_result result, uint32_t format, row_filter *keep,
     bool next_failed = false;
     cli.reported = false;
     cn_status status = cn_result_column_count(result, &n_cols);
-    for (uint32_t col = 0; status == CN_OK && !json && col < n_cols; col++) {
+    for (uint32_t col = 0; status == CN_OK && !json && !cli.rows_only && col < n_cols; col++) {
         status = put_column(out, result, col, format);
         if (status == CN_OK) put_separator(format, col + 1 == n_cols);
     }
@@ -607,48 +692,20 @@ static struct cli_param *param_at(uint32_t index)
     return out;
 }
 
-/* Stores a parameter whose text is built: the same name is replaced, the old text freed only after the new is built,
- * so a refusal earlier leaves the old value. Takes the chain in every case. */
-static cn_status param_put(struct cli_chain *text, uint32_t name_len, uint32_t type, const char *type_name)
+enum : uint64_t { NAME_HASH_SEED = 0xcbf29ce484222325u };
+
+/* FNV-1a over a parameter name's pieces: the names are the user's own, so no seed is kept secret. */
+static uint64_t name_hash(uint64_t hash, const uint8_t *bytes, uint32_t n)
 {
-    uint32_t found = UINT32_MAX;
-    for (uint32_t i = 0; i < cli.n_params && found == UINT32_MAX; i++) {
-        struct cli_param *param = param_at(i);
-        if (param->name_len != name_len) continue;
-        // The names are compared through the new text, which starts with the name.
-        bool same = true;
-        for (uint64_t at = 0; same && at < name_len;) {
-            const uint8_t *a = nullptr, *b = nullptr;
-            uint32_t ka = cli_chain_at(&param->text, at, &a);
-            uint32_t kb = cli_chain_at(text, at, &b);
-            uint64_t k2 = name_len - at;
-            if (ka > k2) ka = (uint32_t)k2;
-            if (kb > ka) kb = ka;
-            if (memcmp(a, b, kb) != 0) same = false;
-            at += kb;
-        }
-        if (same) found = i;
-    }
-    struct cli_param *slot = nullptr;
-    if (found == UINT32_MAX) {
-        cn_status status = list_at(&cli.params, cli.n_params, sizeof(struct cli_param), (void **)&slot);
-        if (status != CN_OK) {
-            cli_chain_free(text);
-            return status;
-        }
-        *slot = (struct cli_param){0};
-        cli.n_params++;
-    } else {
-        slot = param_at(found);
-        cli_chain_free(&slot->text);
-    }
-    slot->text = *text;
-    *text = (struct cli_chain){0};
-    slot->name_len = name_len;
-    slot->type = type;
-    memset(slot->type_name, 0, sizeof slot->type_name);
-    memcpy(slot->type_name, type_name, strlen(type_name) < 15 ? strlen(type_name) : 15);
-    return CN_OK;
+    for (uint32_t i = 0; i < n; i++) hash = (hash ^ bytes[i]) * 0x100000001b3u;
+    return hash;
+}
+
+/* The parameter's text from off: how many bytes are contiguous at *ptr, up to the end of its text. */
+static uint32_t param_piece(const struct cli_param *param, uint64_t off, const uint8_t **ptr)
+{
+    uint32_t k = cli_chain_at(&cli.param_bytes, param->at + off, ptr);
+    return k > param->len - off ? (uint32_t)(param->len - off) : k;
 }
 
 /* The bytes of a chain from `from` to `to` appended to dst. */
@@ -661,6 +718,89 @@ static cn_status chain_copy(struct cli_chain *dst, const struct cli_chain *src, 
         CN_TRY(cli_chain_append(dst, piece, k));
         at += k;
     }
+    return CN_OK;
+}
+
+/* Rewrites the parameter chain with the live texts only, once the dead bytes outweigh them; a failure keeps the old
+ * chain, which stays correct. */
+static void param_compact(void)
+{
+    if (cli.param_dead < CLI_SLAB_PAYLOAD || cli.param_dead * 2 < cli.param_bytes.len) return;
+    struct cli_chain fresh = {0};
+    for (uint32_t i = 0; i < cli.n_params; i++) {
+        const struct cli_param *param = param_at(i);
+        if (chain_copy(&fresh, &cli.param_bytes, param->at, param->at + param->len) != CN_OK) {
+            cli_chain_free(&fresh);
+            return;
+        }
+    }
+    uint64_t at = 0;
+    for (uint32_t i = 0; i < cli.n_params; i++) {
+        struct cli_param *param = param_at(i);
+        param->at = at;
+        at += param->len;
+    }
+    cli_chain_free(&cli.param_bytes);
+    cli.param_bytes = fresh;
+    cli.param_dead = 0;
+}
+
+/* Stores a parameter whose text is built: the same name is replaced only once the new text is stored, so a refusal
+ * leaves the old value. Frees the chain in every case. */
+static cn_status param_put(struct cli_chain *text, uint32_t name_len, uint32_t type, const char *type_name)
+{
+    uint64_t hash = NAME_HASH_SEED;
+    for (uint64_t at = 0; at < name_len;) {
+        const uint8_t *piece = nullptr;
+        uint32_t k = cli_chain_at(text, at, &piece);
+        if (k > name_len - at) k = (uint32_t)(name_len - at);
+        hash = name_hash(hash, piece, k);
+        at += k;
+    }
+    uint32_t found = UINT32_MAX;
+    for (uint32_t i = 0; i < cli.n_params && found == UINT32_MAX; i++) {
+        const struct cli_param *param = param_at(i);
+        if (param->name_len != name_len || param->hash != hash) continue;
+        // The names are compared through the new text, which starts with the name.
+        bool same = true;
+        for (uint64_t at = 0; same && at < name_len;) {
+            const uint8_t *a = nullptr, *b = nullptr;
+            uint32_t ka = param_piece(param, at, &a);
+            uint32_t kb = cli_chain_at(text, at, &b);
+            uint64_t k2 = name_len - at;
+            if (ka > k2) ka = (uint32_t)k2;
+            if (kb > ka) kb = ka;
+            if (memcmp(a, b, kb) != 0) same = false;
+            at += kb;
+        }
+        if (same) found = i;
+    }
+    uint64_t start = cli.param_bytes.len;
+    cn_status status = chain_copy(&cli.param_bytes, text, 0, text->len);
+    struct cli_param *slot = nullptr;
+    if (status == CN_OK && found == UINT32_MAX) {
+        status = list_at(&cli.params, cli.n_params, sizeof(struct cli_param), (void **)&slot);
+        if (status == CN_OK) {
+            *slot = (struct cli_param){0};
+            cli.n_params++;
+        }
+    } else if (status == CN_OK) {
+        slot = param_at(found);
+        cli.param_dead += slot->len;
+    }
+    cli_chain_free(text);
+    if (status != CN_OK) {
+        cli.param_dead += cli.param_bytes.len - start;
+        return status;
+    }
+    slot->at = start;
+    slot->len = cli.param_bytes.len - start;
+    slot->hash = hash;
+    slot->name_len = name_len;
+    slot->type = type;
+    memset(slot->type_name, 0, sizeof slot->type_name);
+    memcpy(slot->type_name, type_name, strlen(type_name) < 15 ? strlen(type_name) : 15);
+    param_compact();
     return CN_OK;
 }
 
@@ -940,38 +1080,42 @@ static void err_param(const struct cli_param *param)
     err_text("parameter ");
     for (uint64_t at = 0; at < param->name_len;) {
         const uint8_t *piece = nullptr;
-        uint32_t k = cli_chain_at(&param->text, at, &piece);
+        uint32_t k = param_piece(param, at, &piece);
         if (k > param->name_len - at) k = (uint32_t)(param->name_len - at);
         (void)os_std_write(2, piece, k);
         at += k;
     }
 }
 
-/* Binds one parameter to the statement's parameter at index. A string above CLI_STRING_BIND_MIN goes through the value
- * writer in the pieces of its chain; the other values are bound from one contiguous copy, which a slab holds. *printed
- * is set when the failure has been reported. */
+/* Binds one parameter to the statement's parameter at index. JSON and a string above CLI_STRING_BIND_MIN are read from
+ * the pieces of their chain; the other values are bound from one contiguous copy, which a slab holds. *printed is set
+ * when the failure has been reported. */
 static cn_status bind_entry(cn_stmt stmt, uint32_t index, const struct cli_param *param, cn_error *error,
                             bool *printed)
 {
     uint64_t value_at = param->name_len;
-    uint64_t value_len = param->text.len - param->name_len;
-    if (param->type == CN_TYPE_STRING && value_len > CLI_STRING_BIND_MIN) {
-        cn_value_writer writer = {0};
-        cn_status status = cn_cli_bind_value_begin_at(stmt, index, &writer);
-        if (status == CN_OK)
-            status = cn_value_writer_scalar(
-                writer, &(cn_value){.type = CN_TYPE_STRING, .flags = CN_VALUE_LARGE, .u.bytes.len = value_len});
-        for (uint64_t off = 0; status == CN_OK && off < value_len;) {
-            const uint8_t *piece = nullptr;
-            uint32_t k = cli_chain_at(&param->text, value_at + off, &piece);
-            if (k > value_len - off) k = (uint32_t)(value_len - off);
-            status = cn_value_writer_bytes(writer, piece, k);
-            off += k;
+    uint64_t value_len = param->len - param->name_len;
+    if (param->type == CN_TYPE_JSON || (param->type == CN_TYPE_STRING && value_len > CLI_STRING_BIND_MIN)) {
+        cn_status status = CN_OK;
+        if (param->type == CN_TYPE_JSON) {
+            status = cn_cli_bind_json_at(stmt, index, &cli.param_bytes, param->at + value_at, value_len);
+        } else {
+            cn_value_writer writer = {0};
+            status = cn_cli_bind_value_begin_at(stmt, index, &writer);
+            if (status == CN_OK)
+                status = cn_value_writer_scalar(
+                    writer, &(cn_value){.type = CN_TYPE_STRING, .flags = CN_VALUE_LARGE, .u.bytes.len = value_len});
+            for (uint64_t off = 0; status == CN_OK && off < value_len;) {
+                const uint8_t *piece = nullptr;
+                uint32_t k = param_piece(param, value_at + off, &piece);
+                status = cn_value_writer_bytes(writer, piece, k);
+                off += k;
+            }
+            if (status == CN_OK)
+                status = cn_value_writer_end(writer);
+            else
+                (void)cn_value_writer_close(writer);
         }
-        if (status == CN_OK)
-            status = cn_value_writer_end(writer);
-        else
-            (void)cn_value_writer_close(writer);
         if (status != CN_OK) {
             err_param(param);
             err_text(": error ");
@@ -990,13 +1134,14 @@ static cn_status bind_entry(cn_stmt stmt, uint32_t index, const struct cli_param
         return status;
     }
     char *text = copy;
-    status = chain_copy_to(text, &param->text, value_at, value_len);
+    status = chain_copy_to(text, &cli.param_bytes, param->at + value_at, value_len);
     text[value_len] = '\0';
     if (status != CN_OK) return status;
     return cn_cli_bind_text_at(stmt, index, param->type, text, value_len, error);
 }
 
 /* Whether the statement's parameter at index, of len bytes, is the parameter's name, read in pieces. */
+[[gnu::noinline]]
 static cn_status param_name_is(cn_stmt stmt, uint32_t index, uint64_t len, const struct cli_param *param, bool *same)
 {
     char piece[2048];
@@ -1008,7 +1153,7 @@ static cn_status param_name_is(cn_stmt stmt, uint32_t index, uint64_t len, const
         if (n == 0) return CN_ERR_INTERNAL;
         for (uint32_t at = 0; *same && at < n;) {
             const uint8_t *held = nullptr;
-            uint32_t k = cli_chain_at(&param->text, off + at, &held);
+            uint32_t k = param_piece(param, off + at, &held);
             if (k > n - at) k = n - at;
             *same = memcmp(held, piece + at, k) == 0;
             at += k;
@@ -1027,8 +1172,17 @@ static cn_status bind_params(cn_stmt stmt, cn_error *error, bool *printed)
         uint32_t n = 0;
         uint64_t len = 0;
         CN_TRY(cn_stmt_param_name(stmt, index, 0, nullptr, 0, &n, &len));
+        uint64_t hash = NAME_HASH_SEED;
+        char piece[2048];
+        for (uint64_t off = 0; off < len; off += n) {
+            uint64_t total = 0;
+            CN_TRY(cn_stmt_param_name(stmt, index, off, piece, sizeof piece, &n, &total));
+            if (n == 0) return CN_ERR_INTERNAL;
+            hash = name_hash(hash, (const uint8_t *)piece, n);
+        }
         for (uint32_t i = 0; i < cli.n_params; i++) {
             const struct cli_param *param = param_at(i);
+            if (param->name_len != len || param->hash != hash) continue;
             bool same = false;
             CN_TRY(param_name_is(stmt, index, len, param, &same));
             if (same) CN_TRY(bind_entry(stmt, index, param, error, printed));
@@ -1155,6 +1309,28 @@ static cn_status dot_grammar(bool schema, const char *arg)
     }
     status = print_rows(result, format, schema ? schema_row : nullptr, arg);
     (void)cn_result_close(result);
+    if (status != CN_OK || !schema) return status;
+    // The indexes of every kind follow, as rows of the same shape; db.indexes is an openCypher procedure.
+    static const char indexes[] =
+        "CALL db.indexes() YIELD name, type, entityType, labelsOrTypes, properties "
+        "RETURN 'index' AS kind, name, type + ' ' + entityType + ' ' + labelsOrTypes[0] + ' (' + "
+        "reduce(s = '', p IN properties | s + CASE s WHEN '' THEN '' ELSE ', ' END + p) + ')' AS text";
+    cn_stmt stmt;
+    status = cn_prepare(cli.conn, CN_LANG_OPENCYPHER, indexes, sizeof indexes - 1, 0, &stmt, &error);
+    if (status != CN_OK) {
+        err_report("schema", status, &error);
+        return status;
+    }
+    status = cn_execute(stmt, &result, &error);
+    if (status != CN_OK) {
+        err_report("schema", status, &error);
+    } else {
+        cli.rows_only = true;
+        status = print_rows(result, format, schema_row, arg);
+        cli.rows_only = false;
+        (void)cn_result_close(result);
+    }
+    (void)cn_stmt_close(stmt);
     return status;
 }
 
@@ -1165,7 +1341,7 @@ static void dot_help(void)
     put(&cli.out, ".params                     the parameters bound\n");
     put(&cli.out, ".run NAME                   run a template with the parameters bound\n");
     put(&cli.out, ".templates                  the templates of the database\n");
-    put(&cli.out, ".schema [NAME]              the labels, types and property keys, or those named NAME\n");
+    put(&cli.out, ".schema [NAME]              the labels, types, property keys and indexes, or those named NAME\n");
     put(&cli.out, ".grammar [LANGUAGE]         the grammar export of the statement language or of LANGUAGE\n");
     put(&cli.out, ".format NAME                table, csv, tsv, json or jsonl\n");
     put(&cli.out, ".language NAME              the statement language\n");
@@ -1226,7 +1402,7 @@ static void dot_params(void)
         const struct cli_param *param = param_at(i);
         for (uint64_t at = 0; at < param->name_len;) {
             const uint8_t *piece = nullptr;
-            uint32_t k = cli_chain_at(&param->text, at, &piece);
+            uint32_t k = param_piece(param, at, &piece);
             if (k > param->name_len - at) k = (uint32_t)(param->name_len - at);
             cli_out_terminal(&cli.out, piece, k);
             at += k;
@@ -1234,9 +1410,9 @@ static void dot_params(void)
         put(&cli.out, "=");
         put(&cli.out, param->type_name);
         put(&cli.out, ":");
-        for (uint64_t at = param->name_len; at < param->text.len;) {
+        for (uint64_t at = param->name_len; at < param->len;) {
             const uint8_t *piece = nullptr;
-            uint32_t k = cli_chain_at(&param->text, at, &piece);
+            uint32_t k = param_piece(param, at, &piece);
             cli_out_terminal(&cli.out, piece, k);
             at += k;
         }
@@ -1624,9 +1800,15 @@ static cn_status dot_line(struct feed *feed)
     cli_dot_parse(buf, &dot);
     if (dot.kind == CLI_DOT_PARAM) {
         status = dot_param(&feed->line, (uint64_t)(dot.arg - buf));
+        // A malformed line was named already; this is a refused allocation.
+        if (status != CN_OK && status != CN_ERR_ARGUMENT) {
+            err_text(".param: error ");
+            err_number(status);
+            err_text("\n");
+        }
     } else if (n > prefix) {
-        err_text("a dot command above 65,528 bytes is not supported by this build of the program\n");
-        status = CN_ERR_UNSUPPORTED;
+        err_text("a dot command line other than .param is at most 65,528 bytes, one slab\n");
+        status = CN_ERR_ARGUMENT;
     } else {
         status = run_dot(&dot, feed);
     }
@@ -1704,7 +1886,7 @@ static bool feed_bytes(struct feed *feed, const uint8_t *bytes, uint64_t len, ui
             ok = false;
             break;
         }
-        if (atomic_load(&cli.interrupts) != 0) {
+        if (atomic_load(&cli.interrupts) != 0 && cli.term == nullptr) {
             ok = false;
             break;
         }
@@ -1728,6 +1910,106 @@ static void feed_end(struct feed *feed)
     }
 }
 
+/* Starts the editor and the history; without the memory for them the input is read as from a pipe. */
+static void term_open(void)
+{
+    uint8_t *slabs[4] = {nullptr};
+    uint32_t got = 0;
+    while (got < 4 && cn_cli_slab_get(&slabs[got]) == CN_OK) got++;
+    static_assert(sizeof(struct cli_term) <= CLI_SLAB_BYTES);
+    if (got < 4) {
+        while (got > 0) cn_cli_slab_put(slabs[--got]);
+        return;
+    }
+    struct cli_term *term = (struct cli_term *)(void *)slabs[0];
+    memset(term, 0, sizeof *term);
+    term->keys = slabs[1];
+    term->draw = slabs[2];
+    // The drawing holds the prompt, the line and the cursor moves in one slab.
+    cli_edit_init(&term->edit, slabs[3], CLI_SLAB_BYTES - 64);
+    char *dir = (char *)term->draw;
+    term->history_on = !cli.opts.no_history && os_state_dir(dir, CLI_SLAB_BYTES) == CN_OK &&
+                       cli_history_open(&term->history, dir) == CN_OK;
+    cli.term = term;
+}
+
+static void term_close(void)
+{
+    struct cli_term *term = cli.term;
+    if (term == nullptr) return;
+    if (term->history_on) cli_history_close(&term->history);
+    cn_cli_slab_put(term->edit.line);
+    cn_cli_slab_put(term->draw);
+    cn_cli_slab_put(term->keys);
+    cn_cli_slab_put((uint8_t *)(void *)term);
+    cli.term = nullptr;
+}
+
+/* Shows history entry seq in the editor, or an empty line for 0. */
+static void term_show(struct cli_term *term, uint32_t seq)
+{
+    uint32_t len = 0;
+    if (seq != 0 && cli_history_read(&term->history, seq, &len) != CN_OK) return;
+    term->browse = seq;
+    cli_edit_set(&term->edit, term->history.slot + 8, len);
+}
+
+/* Whether a line is a .param command, which history never keeps. */
+static bool is_param_line(const uint8_t *line, uint32_t len)
+{
+    uint32_t at = 0;
+    while (at < len && (line[at] == ' ' || line[at] == '\t')) at++;
+    return len - at >= 6 && memcmp(line + at, ".param", 6) == 0;
+}
+
+/* One line typed at the prompt, with its line end, into block; *n is 0 at the end of input, Ctrl+D at an empty line
+ * or a second Ctrl+C there. A line longer than the editor holds is passed on in pieces. */
+static cn_status term_line(const struct feed *feed, uint8_t *block, uint32_t *n)
+{
+    struct cli_term *term = cli.term;
+    const char *prompt = feed->open || cli_split_pending(&feed->split) ? "...> " : "cn> ";
+    *n = 0;
+    CN_TRY(os_term_raw(true));
+    cn_status status = CN_OK;
+    for (;;) {
+        (void)os_std_write(1, term->draw, cli_edit_draw(&term->edit, prompt, term->draw));
+        if (term->keys_pos == term->keys_len) {
+            term->keys_pos = term->keys_len = 0;
+            status = os_std_read(term->keys, CLI_SLAB_BYTES, &term->keys_len);
+            if (status != CN_OK || term->keys_len == 0) break;
+        }
+        uint32_t event = CLI_EDIT_MORE;
+        while (event == CLI_EDIT_MORE && term->keys_pos < term->keys_len)
+            event = cli_edit_key(&term->edit, term->keys[term->keys_pos++]);
+        if (event == CLI_EDIT_UP && term->history_on) {
+            const uint32_t seq = cli_history_older(&term->history, term->browse == 0 ? UINT32_MAX : term->browse);
+            if (seq != 0) term_show(term, seq);
+        } else if (event == CLI_EDIT_DOWN && term->history_on && term->browse != 0) {
+            term_show(term, cli_history_newer(&term->history, term->browse));
+        } else if (event == CLI_EDIT_CLEARED) {
+            (void)os_std_write(1, "^C\r\n", 4);
+            term->browse = 0;
+        } else if (event == CLI_EDIT_EXIT || event == CLI_EDIT_EOF) {
+            (void)os_std_write(1, "\r\n", 2);
+            break;
+        } else if (event == CLI_EDIT_LINE || event == CLI_EDIT_FULL) {
+            (void)os_std_write(1, term->draw, cli_edit_draw(&term->edit, prompt, term->draw));
+            (void)os_std_write(1, "\r\n", 2);
+            const struct cli_edit *edit = &term->edit;
+            memcpy(block, edit->line, edit->len);
+            *n = edit->len;
+            if (event == CLI_EDIT_LINE) block[(*n)++] = '\n';
+            if (event == CLI_EDIT_LINE && term->history_on && !is_param_line(edit->line, edit->len))
+                (void)cli_history_add(&term->history, edit->line, edit->len);
+            cli_edit_set(&term->edit, nullptr, 0);
+            term->browse = 0;
+            break;
+        }
+    }
+    (void)os_term_raw(false);
+    return status;
+}
+
 /* Reads the inputs on the stack until none is left: each block is fed, a .read pushes its file above the input that
  * asked, and an input ends when it has no more blocks or the program stops. */
 static void run_inputs(void)
@@ -1735,7 +2017,11 @@ static void run_inputs(void)
     while (cli.depth > 0) {
         struct input *top = nullptr;
         (void)list_at(&cli.inputs, cli.depth - 1, sizeof(struct input), (void **)&top);
-        if (atomic_load(&cli.interrupts) != 0) cli.quit = true;
+        // At the prompt a Ctrl+C only cancels the statement it interrupted.
+        if (cli.term != nullptr)
+            atomic_store(&cli.interrupts, 0);
+        else if (atomic_load(&cli.interrupts) != 0)
+            cli.quit = true;
         if (cli.quit) {
             top->feed.stopped = true;
             pop_input();
@@ -1762,6 +2048,8 @@ static void run_inputs(void)
                 n = 0;
             }
             top->offset += n;
+        } else if (cli.term != nullptr) {
+            if (term_line(&top->feed, top->block, &n) != CN_OK) n = 0;
         } else if (os_std_read(top->block, CLI_SLAB_BYTES, &n) != CN_OK) {
             n = 0;
         }
@@ -1878,7 +2166,9 @@ static void release_memory(void)
 {
     while (cli.depth > 0) pop_input();
     list_free(&cli.inputs);
-    for (uint32_t i = 0; i < cli.n_params; i++) cli_chain_free(&param_at(i)->text);
+    term_close();
+    cli_chain_free(&cli.param_bytes);
+    cli.param_dead = 0;
     list_free(&cli.params);
     cli.n_params = 0;
     cli_chain_free(&cli.output.final_name);
@@ -1931,6 +2221,8 @@ int main(int argc, char **argv)
     }
     bool array = cli.opts.format == CLI_FORMAT_JSON;
     if (array) put(&cli.out, "[");
+    if (cli.opts.statement == nullptr && cli.opts.file == nullptr && os_std_is_terminal(0) && cli.terminal)
+        term_open();
     status = run_input();
     if (array) put(&cli.out, "]\n");
     cn_status closed = output_close();

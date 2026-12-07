@@ -46,17 +46,22 @@ static cn_status emit_candidate(struct ld_state *st)
         put_u64le(id_bytes, get_u64le(st->pay.ptr) | 1ull << 63);
         CN_TRY(ld_put_var(st, LD_S_KEYS, st->aux.ptr, st->rec_len, id_bytes, 8));
     } else {
-        const uint64_t id = st->base_id + st->result.nodes_loaded;
+        const uint64_t id = st->base_id + st->result.nodes_loaded + st->result.nodes_created;
         put_u64le(id_bytes, id);
         CN_TRY(ld_put_var(st, LD_S_KEYS, st->aux.ptr, st->rec_len, id_bytes, 8));
+        if (st->group_created) {
+            put_u64le((uint8_t *)st->pay.ptr + 8, 0);
+            st->result.nodes_created++;
+        } else {
+            st->result.nodes_loaded++;
+        }
         CN_TRY(node_record(st, id, (cn_slice){st->pay.ptr, st->cand_len}));
-        st->result.nodes_loaded++;
     }
     st->n_keys++;
     return CN_OK;
 }
 
-static void hold(struct ld_state *st, cn_slice key, cn_slice payload, uint64_t seq, bool existing)
+static void hold(struct ld_state *st, cn_slice key, cn_slice payload, uint64_t seq, bool existing, bool created)
 {
     memcpy(st->aux.ptr, key.ptr, key.len);
     memcpy(st->pay.ptr, payload.ptr, payload.len);
@@ -64,8 +69,9 @@ static void hold(struct ld_state *st, cn_slice key, cn_slice payload, uint64_t s
     st->cand_len = (uint32_t)payload.len;
     st->prev_seq = seq;
     st->group_existing = existing;
-    st->group_load = !existing;
-    if (!existing)
+    st->group_created = created;
+    st->group_load = !existing && !created;
+    if (st->group_load)
         st->group_seq = seq;
 }
 
@@ -97,7 +103,7 @@ cn_status ld_pass_node_ids(struct ld_state *st)
     }
     if (st->sub == 1) {
         // The ids run from the instance's first id. One is taken here, the rest after the pass: a dropped row takes none.
-        if (st->n_nodes != 0 && !st->append)
+        if ((st->n_nodes != 0 || st->rels_parsed) && !st->append)
             CN_TRY(txn_seq_take(st->exec->txn, FMT_SEQ_NODE, st->instance, 1, &st->wait, &st->base_id));
         CN_TRY(ld_stream_open(st, LD_S_NODES));
         st->sub = 2;
@@ -111,6 +117,7 @@ cn_status ld_pass_node_ids(struct ld_state *st)
                 break;
             // An existing node's record is its real id alone (append mode); a load node's record starts with its sequence.
             const bool existing = payload.len == 8;
+            const bool created = !existing && get_u64le(payload.ptr + 8) == LD_CANDIDATE;
             const uint64_t seq = existing ? 0 : get_u64le(payload.ptr);
             // A group is the adjacent records of one key, in input order. Two existing nodes of one key are not grouped.
             const bool same = st->rec_len != 0 && key.len == st->rec_len && memcmp(key.ptr, aux, key.len) == 0 &&
@@ -118,7 +125,17 @@ cn_status ld_pass_node_ids(struct ld_state *st)
             if (!same) {
                 if (st->rec_len != 0)
                     CN_TRY(emit_candidate(st));
-                hold(st, key, payload, seq, existing);
+                hold(st, key, payload, seq, existing, created);
+                continue;
+            }
+            // A created end is a node only where nothing else holds its key: it is no duplicate, and is dropped.
+            if (created) {
+                release_lobs(st, payload.ptr, (uint32_t)payload.len);
+                continue;
+            }
+            if (st->group_created) {
+                release_lobs(st, st->pay.ptr, st->cand_len);
+                hold(st, key, payload, seq, existing, false);
                 continue;
             }
             if (st->spec.duplicates == LD_DUP_ERROR)
@@ -130,12 +147,12 @@ cn_status ld_pass_node_ids(struct ld_state *st)
                                                            "graph is not available yet");
                 release_lobs(st, st->pay.ptr, st->cand_len);
                 st->result.duplicates_dropped++;
-                hold(st, key, payload, seq, false);
+                hold(st, key, payload, seq, false, false);
             } else if (existing) {
                 // FIRST: the existing node was there first, so it replaces the held load row, which is dropped.
                 release_lobs(st, st->pay.ptr, st->cand_len);
                 st->result.duplicates_dropped++;
-                hold(st, key, payload, seq, true);
+                hold(st, key, payload, seq, true, false);
             } else {
                 release_lobs(st, payload.ptr, (uint32_t)payload.len);
                 st->result.duplicates_dropped++;
@@ -154,7 +171,7 @@ cn_status ld_pass_node_ids(struct ld_state *st)
             if (status == CN_EOF)
                 break;
             CN_TRY(status);
-            const uint64_t id = st->base_id + st->result.nodes_loaded;
+            const uint64_t id = st->base_id + st->result.nodes_loaded + st->result.nodes_created;
             CN_TRY(node_record(st, id, (cn_slice){pay, plen}));
             st->result.nodes_loaded++;
         }
@@ -166,9 +183,10 @@ cn_status ld_pass_node_ids(struct ld_state *st)
     }
     if (st->sub == 4) {
         // The instance's sequence then ends after the ids kept, as the ids are the rank from the first one.
-        if (st->result.nodes_loaded > 1 && !st->append) {
+        const uint64_t nodes = st->result.nodes_loaded + st->result.nodes_created;
+        if (nodes > 1 && !st->append) {
             uint64_t next = 0;
-            CN_TRY(txn_seq_take(st->exec->txn, FMT_SEQ_NODE, st->instance, st->result.nodes_loaded - 1, &st->wait, &next));
+            CN_TRY(txn_seq_take(st->exec->txn, FMT_SEQ_NODE, st->instance, nodes - 1, &st->wait, &next));
             if (next != st->base_id + 1)
                 return CN_ERR_INTERNAL;
         }
@@ -348,6 +366,94 @@ cn_status ld_pass_node_build(struct ld_state *st)
     return CN_OK;
 }
 
+/* The temp large values of an ENDS record's values, which no created node keeps. */
+static void release_end_lobs(struct ld_state *st, const uint8_t *vals, uint32_t len)
+{
+    for (uint32_t pos = 4; pos + 4 <= len;) {
+        const uint32_t enc_len = get_u32le(vals + pos);
+        if (enc_len > 0 && vals[pos + 4] == FMT_TAG_LOB_REF) {
+            lob_loc loc;
+            memcpy(&loc, vals + pos + 5, sizeof loc);
+            lob_drop_temp(&st->exec->run, &loc);
+        }
+        pos += 4 + enc_len;
+    }
+}
+
+/* missing 'create': each relationship end joins the node sorter as a candidate, a node row of its key label holding the
+ * key columns as the label's key properties, which the ids pass keeps only when no row of the load and no node of the
+ * graph holds the key. A key label whose key properties the graph does not know (append mode) gets none: its ends stay
+ * missing and fail as such. */
+static cn_status end_candidates(struct ld_state *st)
+{
+    uint8_t *work = st->work.ptr;
+    uint8_t *vals = st->pay.ptr;
+    uint8_t *out = st->aux.ptr;
+    // The key labels' label indexes and key property indexes, a label at a time: a wait runs the same one again.
+    for (; st->at < st->n_keylabels; st->at++) {
+        struct ld_keylabel kl = {0};
+        CN_TRY(ld_vec_get(&st->keylabels, st->at, &kl));
+        uint64_t id = 0;
+        CN_TRY(ld_intern_name(st, FMT_NAME_LABEL, kl.name, &id));
+        CN_TRY(ld_label_index(st, id, &kl.label_index));
+        CN_TRY(ld_vec_put(&st->keylabels, st->at, &kl));
+        for (uint64_t k = 0; k < kl.props_n; k++) {
+            uint64_t prop = 0, index = 0;
+            CN_TRY(ld_vec_get(&st->kprops, kl.props_at + k, &prop));
+            CN_TRY(ld_prop_index(st, prop, &index));
+            CN_TRY(ld_vec_put(&st->kpidx, kl.props_at + k, &index));
+        }
+    }
+    CN_TRY(ld_reader_open(st, 0, LD_S_ENDS));
+    for (;;) {
+        uint32_t klen = 0, vlen = 0;
+        const cn_status status = ld_read_var(st, 0, work, &klen, vals, &vlen, SORT_RECORD_MAX, LD_PAYLOAD_MAX);
+        if (status == CN_EOF)
+            break;
+        CN_TRY(status);
+        if (klen < 8 || vlen < 4)
+            return CN_ERR_CORRUPT_TEMP;
+        struct ld_keylabel kl = {0};
+        CN_TRY(ld_vec_get(&st->keylabels, get_u64be(work), &kl));
+        if (st->append && kl.props_n == 0) {
+            release_end_lobs(st, vals, vlen);
+            continue;
+        }
+        // Ends of one key, as both ends of a loop, are distinct sorter records: a candidate's sequence is its own, above
+        // every row's, since a row's names a source below LD_SOURCES_MAX in its top 16 bits.
+        const uint64_t seq = LD_CANDIDATE - st->n_cands++;
+        put_u64le(out, seq);
+        put_u64le(out + 8, LD_CANDIDATE);
+        put_u32le(out + 16, 1);
+        put_u64le(out + LD_NODE_LABELS_AT, kl.label_index);
+        uint32_t pos = LD_NODE_LABELS_AT + 8, at = 4;
+        for (uint64_t k = 0; k < get_u32le(vals); k++) {
+            if (at + 4 > vlen)
+                return CN_ERR_CORRUPT_TEMP;
+            const uint32_t enc_len = get_u32le(vals + at);
+            if (k < kl.props_n) {
+                if (pos + 12 + enc_len > LD_PAYLOAD_MAX)
+                    return ld_fail(st, CN_ERR_UNSUPPORTED, "a node row does not fit one sorter record");
+                uint64_t index = 0;
+                CN_TRY(ld_vec_get(&st->kpidx, kl.props_at + k, &index));
+                put_u64le(out + pos, index);
+                put_u32le(out + pos + 8, enc_len);
+                memcpy(out + pos + 12, vals + at + 4, enc_len);
+                pos += 12 + enc_len;
+            } else if (enc_len > 0 && vals[at + 4] == FMT_TAG_LOB_REF) {
+                lob_loc loc;
+                memcpy(&loc, vals + at + 5, sizeof loc);
+                lob_drop_temp(&st->exec->run, &loc);
+            }
+            at += 4 + enc_len;
+        }
+        CN_TRY(ld_sort_add(st, work, klen, seq, out, pos));
+    }
+    ld_reader_close(st, 0);
+    ld_stream_drop(st, LD_S_ENDS);
+    return CN_OK;
+}
+
 /* The node rows with their data labels: the occurrences of a row, in slot order, append their label indexes to the
  * constant ones. Keyed rows go to the node sorter, unkeyed rows to NOKEY, in input order. */
 cn_status ld_pass_node_join(struct ld_state *st)
@@ -411,7 +517,11 @@ cn_status ld_pass_node_join(struct ld_state *st)
     if (st->sub == 2) {
         if (st->append)
             CN_TRY(ld_append_existing(st));
+        st->at = 0;
         st->sub = 3;
     }
+    if (st->sub == 3 && st->stream_open[LD_S_ENDS])
+        CN_TRY(end_candidates(st));
+    st->sub = 4;
     return ld_stream_seal(st, LD_S_NOKEY);
 }

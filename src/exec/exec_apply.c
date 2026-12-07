@@ -142,7 +142,8 @@ static cn_status inner_cells(exec_op *oper, const struct exec_batch *inner, uint
         CN_TRY(exec_object_get(ctx, item_ref, &item, sizeof item));
         const struct func_entry *entry = exec_func_get(ctx->funcs, item.func);
         if (entry == nullptr || entry->impl == nullptr) return CN_ERR_INTERNAL;
-        CN_TRY(exec_agg_empty(item.empty_result, entry->impl, &value));
+        ctx->entry = entry;
+        CN_TRY(exec_agg_empty(ctx, item.empty_result, entry->impl, &value));
         CN_TRY(exec_batch_cell_set(ctx, out, dest_col, &value));
     }
     return CN_OK;

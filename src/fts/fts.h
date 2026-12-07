@@ -126,8 +126,19 @@ cn_status fts_owners_next(struct fts_owners *walk, struct store_owner *out); /* 
 void fts_owners_close(struct fts_owners *walk);
 
 /* Registers the fts.* procedures in funcs, and the store_index_ops table (prepare, on_change, flush_step, stmt_drop)
- * once per process; before the workers start. */
+ * and exec's CREATE FULLTEXT INDEX part once per process; before the workers start. */
 cn_status fts_register(struct exec_funcs *funcs);
+
+/* The OPTIONS map of CREATE FULLTEXT INDEX and CREATE VECTOR INDEX, {indexConfig: {name: value, ...}}: fn is called
+ * once per entry of indexConfig, name borrowed for the call. Null options call nothing; another shape, or another key
+ * than indexConfig, is CN_ERR_ARGUMENT in ctx's error. */
+typedef cn_status fts_option_fn(void *arg, cn_slice name, const val_ref *value);
+cn_status fts_options_read(struct exec_ctx *ctx, const val_ref *options, fts_option_fn *fn, void *arg);
+/* CN_ERR_ARGUMENT with message, naming name when it is not empty. */
+cn_status fts_option_error(struct exec_ctx *ctx, cn_slice name, const char *message);
+/* name equals word, ASCII letters in any case; word is lower case. */
+bool fts_option_is(cn_slice name, const char *word);
+extern const struct exec_index_kind fts_index_kind;
 
 /* The search procedures' shared pieces. The index of kind cat_kind (CAT_FT_INDEX, CAT_VEC_INDEX) a name argument
  * names, its spec borrowing entry; CN_ERR_ARGUMENT naming it when there is none. */

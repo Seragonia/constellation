@@ -3,6 +3,8 @@
 
 static_assert(sizeof(struct base_event) == 64 && sizeof(struct base_events) == 65536);
 
+thread_local struct base_obs *base_obs_now;
+
 void base_events_init(struct base_events *events)
 {
     memset(events, 0, sizeof *events);

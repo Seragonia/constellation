@@ -190,6 +190,7 @@ static cn_status integer_value(struct gql_lower *lower, const struct gql_node *n
 /* The type a value position expects: a named type, maybe a list, maybe non-null. */
 struct gql_expect {
     struct gql_source name;
+    plan_ref shape; /* a list of lists: the schema's node of its item type */
     bool list, non_null, as_id;
     uint8_t pad[5];
 };
@@ -204,7 +205,7 @@ static cn_status expect_field(struct gql_lower *lower, const struct gql_mfield *
                               struct gql_expect *out)
 {
     static const char *const builtins[] = {"Int", "Float", "String", "Boolean", "ID"};
-    *out = (struct gql_expect){.list = list, .as_id = field->map == GQL_MAP_ID};
+    *out = (struct gql_expect){.shape = field->inner, .list = list, .as_id = field->map == GQL_MAP_ID};
     if (field->scalar >= GQL_SC_INT && field->scalar <= GQL_SC_ID) {
         out->name = gql_source_text(builtins[field->scalar - GQL_SC_INT]);
         return CN_OK;
@@ -235,11 +236,18 @@ static cn_status check_variable(struct gql_lower *lower, const struct gql_node *
             has_default = child.kind != GQL_NULL;
     }
     named = type;
-    if (type.kind == GQL_LIST_TYPE) CN_TRY(gql_node_get(arena, type.first, &named));
+    bool shape = true;
+    if (type.kind == GQL_LIST_TYPE) {
+        CN_TRY(gql_node_get(arena, type.first, &named));
+        shape = named.kind != GQL_LIST_TYPE;
+        if (expect->shape != 0) CN_TRY(gql_shape_fits(arena, type.first, expect->shape, &shape));
+        while (shape && named.kind == GQL_LIST_TYPE) CN_TRY(gql_node_get(arena, named.first, &named));
+    }
     struct gql_source name = span_src(lower, named.name);
     if (named.kind == GQL_NAMED_TYPE) CN_TRY(gql_same(&lower->names, &name, &expect->name, &same));
     bool non_null = (type.flags & GQL_F_NON_NULL) != 0 || has_default;
-    if (same && (type.kind == GQL_LIST_TYPE) == expect->list && (non_null || !expect->non_null)) return CN_OK;
+    if (same && shape && (type.kind == GQL_LIST_TYPE) == expect->list && (non_null || !expect->non_null))
+        return CN_OK;
     struct gql_source variable_name = span_src(lower, variable->name);
     return fail(lower, CN_ERR_SEMANTIC, CN_DIAG_TYPE, variable->offset,
                 "Variable \"$%s\" is used in a position expecting type \"%s\".", &variable_name, &expect->name);
@@ -528,6 +536,32 @@ static cn_status unroll(struct gql_lower *lower, plan_ref ref, const struct gql_
     return status;
 }
 
+/* A float literal of any length: a long one is read into the arena. */
+static cn_status float_value(struct gql_lower *lower, const struct gql_node *node, double *out)
+{
+    struct plan_arena *arena = arena_of(lower);
+    char text[64];
+    uint64_t len = 0;
+    CN_TRY(gql_span_text(scanner_of(lower), node->name, (uint8_t *)text, sizeof text - 1, &len));
+    if (len < sizeof text) {
+        text[len] = 0;
+        *out = strtod(text, nullptr);
+        return CN_OK;
+    }
+    plan_ref bytes = 0;
+    void *ptr = nullptr;
+    if (len >= UINT32_MAX) return CN_ERR_MEMORY_LIMIT; // more than the plan arena holds
+    CN_TRY(plan_arena_alloc(arena, (uint32_t)len + 1, &bytes));
+    CN_TRY(plan_arena_pin(arena, bytes, &ptr));
+    cn_status status = gql_span_text(scanner_of(lower), node->name, ptr, (uint32_t)len, &len);
+    if (status == CN_OK) {
+        ((char *)ptr)[len] = 0;
+        *out = strtod(ptr, nullptr);
+    }
+    plan_arena_unpin(arena, bytes);
+    return status;
+}
+
 /* The expected type named by a model type and a suffix, such as T_Where or T_Input. */
 static cn_status suffix_expect(struct gql_lower *lower, plan_ref type_ref, const char *suffix, bool list, bool non_null,
                                struct gql_expect *out)
@@ -554,6 +588,105 @@ static cn_status id_const(struct gql_lower *lower, uint64_t pos, const uint8_t *
     return gql_const_expr(arena_of(lower), &value, out);
 }
 
+static cn_status literal_expr(struct gql_lower *lower, plan_ref ref, const struct gql_expect *expect, plan_ref *out);
+
+/* Whether expect names a custom scalar, which takes any value. */
+static cn_status custom_scalar(struct gql_lower *lower, const struct gql_expect *expect, bool *any)
+{
+    plan_ref type_ref = 0;
+    struct gql_mtype type = {0};
+    CN_TRY(gql_model_type(&lower->names, &lower->model, &expect->name, &type_ref));
+    if (type_ref != 0) CN_TRY(gql_rec_get(arena_of(lower), type_ref, &type, sizeof type));
+    *any = type.kind == GQL_SCALAR_TYPE;
+    return CN_OK;
+}
+
+/* One open list or object of a nested value: its expression, the item being read and the type its items want. */
+struct gql_nest {
+    plan_ref below, expr, cursor, item_type;
+    uint8_t object, pad[7];
+};
+
+/* The value a list item or an object field holds. */
+static cn_status nest_value(struct plan_arena *arena, const struct gql_nest *level, plan_ref *out)
+{
+    struct gql_node field;
+    *out = level->cursor;
+    if (!level->object) return CN_OK;
+    CN_TRY(gql_node_get(arena, level->cursor, &field));
+    *out = field.first;
+    return CN_OK;
+}
+
+/* A list inside a list, or an object, as a LIST or MAP expression, read without recursion to any depth: a list where
+ * the list of lists expects one, anything for a custom scalar. */
+static cn_status nested_expr(struct gql_lower *lower, plan_ref ref, const struct gql_expect *expect, plan_ref *out)
+{
+    struct plan_arena *arena = arena_of(lower);
+    struct gql_expect leaf = *expect;
+    bool any = false;
+    CN_TRY(custom_scalar(lower, expect, &any));
+    leaf.list = false;
+    leaf.shape = 0;
+    plan_ref levels = 0, value_ref = ref, wanted = expect->shape;
+    uint64_t depth = 0;
+    for (;;) {
+        struct gql_node node, wanted_node = {0};
+        plan_ref built = 0;
+        CN_TRY(gql_node_get(arena, value_ref, &node));
+        if (wanted != 0) CN_TRY(gql_node_get(arena, wanted, &wanted_node));
+        if (node.kind == GQL_LIST || node.kind == GQL_OBJECT) {
+            if (!any && (node.kind != GQL_LIST || wanted_node.kind != GQL_LIST_TYPE))
+                return fail(lower, CN_ERR_SEMANTIC, CN_DIAG_TYPE, node.offset, "Expected a value of type \"%s\".",
+                            &expect->name, nullptr);
+            CN_TRY(expr_new(arena, node.kind == GQL_LIST ? PLAN_EXPR_LIST : PLAN_EXPR_MAP, 0, 0, 0, &built));
+            if (node.first != 0) {
+                struct gql_nest level = {.below = levels,
+                                         .expr = built,
+                                         .cursor = node.first,
+                                         .item_type = any ? 0 : wanted_node.first,
+                                         .object = node.kind == GQL_OBJECT};
+                CN_TRY(gql_rec_new(arena, &level, sizeof level, &levels));
+                CN_TRY(nest_value(arena, &level, &value_ref));
+                wanted = level.item_type;
+                depth++;
+                continue;
+            }
+        } else {
+            CN_TRY(literal_expr(lower, value_ref, &leaf, &built));
+        }
+        for (;;) {
+            if (depth == 0) {
+                *out = built;
+                return CN_OK;
+            }
+            struct gql_nest level;
+            struct gql_node cursor;
+            CN_TRY(gql_rec_get(arena, levels, &level, sizeof level));
+            CN_TRY(gql_node_get(arena, level.cursor, &cursor));
+            if (level.object) {
+                plan_ref key = 0, entry = 0;
+                struct gql_source name = span_src(lower, cursor.name);
+                CN_TRY(gql_name_from(&lower->names, &name, FMT_NAME_PROPERTY, &key));
+                CN_TRY(expr_new(arena, PLAN_EXPR_PROP, 0, PLAN_ID_ANY, key, &entry));
+                CN_TRY(expr_child(arena, entry, built));
+                built = entry;
+            }
+            CN_TRY(expr_child(arena, level.expr, built));
+            if (cursor.next != 0) {
+                level.cursor = cursor.next;
+                CN_TRY(gql_rec_put(arena, levels, &level, sizeof level));
+                CN_TRY(nest_value(arena, &level, &value_ref));
+                wanted = level.item_type;
+                break;
+            }
+            built = level.expr;
+            levels = level.below;
+            depth--;
+        }
+    }
+}
+
 /* A literal or a variable as an expression. A string written for an ID becomes the integer it spells. */
 static cn_status literal_expr(struct gql_lower *lower, plan_ref ref, const struct gql_expect *expect, plan_ref *out)
 {
@@ -572,17 +705,14 @@ static cn_status literal_expr(struct gql_lower *lower, plan_ref ref, const struc
         CN_TRY(gql_span_text(scanner_of(lower), node.name, text, 20, &len));
         return id_const(lower, node.offset, text, len, out);
     case GQL_LIST:
-    case GQL_OBJECT:
-        return unsupported(lower, node.offset, "nested lists and objects in a filter are not supported yet");
+    case GQL_OBJECT: return nested_expr(lower, ref, expect, out);
     case GQL_INT:
         value.tag = FMT_TAG_INTEGER;
         CN_TRY(integer_value(lower, &node, &value.u.i));
         break;
     case GQL_FLOAT:
-        CN_TRY(gql_span_text(scanner_of(lower), node.name, text, 63, &len));
-        if (len > 63) return unsupported(lower, node.offset, "float literals above 63 bytes are not supported yet");
-        text[len] = 0;
-        value = (val_ref){.tag = FMT_TAG_FLOAT, .u.f = strtod((const char *)text, nullptr)};
+        CN_TRY(float_value(lower, &node, &value.u.f));
+        value.tag = FMT_TAG_FLOAT;
         break;
     case GQL_STRING: {
         if (!expect->as_id) {

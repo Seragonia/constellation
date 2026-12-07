@@ -135,8 +135,8 @@ static cn_status stat_add(struct ld_state *st, uint8_t stat, uint64_t a, uint64_
 
 static cn_status collect_stats(struct ld_state *st)
 {
-    if (st->result.nodes_loaded > 0)
-        CN_TRY(stat_add(st, STAT_NODES, 0, 0, st->result.nodes_loaded));
+    if (st->result.nodes_loaded + st->result.nodes_created > 0)
+        CN_TRY(stat_add(st, STAT_NODES, 0, 0, st->result.nodes_loaded + st->result.nodes_created));
     for (uint64_t i = 0; i < st->n_glabels; i++) {
         struct ld_count lab = {0};
         CN_TRY(ld_vec_get(&st->labels, i, &lab));
@@ -240,14 +240,6 @@ cn_status ld_pass_publish(struct ld_state *st)
     st->result.rows_read = st->rows_read;
     st->result.path = LD_PATH_FAST;
     return CN_OK;
-}
-
-static uint64_t get_u64be(const uint8_t *at)
-{
-    uint64_t value = 0;
-    for (uint32_t i = 0; i < 8; i++)
-        value = value << 8 | at[i];
-    return value;
 }
 
 /* The reject records. A record is the reader's: "%u,%llu,%llu,\"", the reason, "\",\"", the raw bytes with each quote

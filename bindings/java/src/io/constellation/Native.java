@@ -128,6 +128,7 @@ final class Native {
     static native long bindWriter(long stmt, byte[] name);
     static native void writerScalar(long writer, byte[] record);
     static native void writerBytes(long writer, byte[] buf, int off, int len);
+    static native void writerLarge(long writer, int type, long length);
     static native void writerBegin(long writer, int event);
     static native void writerEnd(long writer);
     static native long bindStream(long stmt, byte[] name, HostStream stream, boolean sink);

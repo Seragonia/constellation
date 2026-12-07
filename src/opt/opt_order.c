@@ -407,7 +407,12 @@ static cn_status opt_collect(struct opt_state *state, struct opt_seg *seg, const
         uint64_t pos = opt_pos(params.out_col, off);
         CN_TRY(opt_var_kind(state, seg, pos, OPT_VAR_NODE));
         CN_TRY(opt_var_get(state, seg, pos, &var, &ref));
-        var.labels = params.labels;
+        // A HAS_LABELS condition seen before this Scan already set the labels: the Scan's own, if any, win and the
+        // condition stays a Filter.
+        if (params.labels != 0 || var.label_cond == 0) {
+            var.labels = params.labels;
+            var.label_cond = 0;
+        }
         var.scan = rec.node;
         CN_TRY(opt_write(state->arena, ref, &var, sizeof var));
         seg->n_scans++;

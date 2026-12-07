@@ -7,13 +7,6 @@
 #include "ld_internal.h"
 #include "val.h"
 
-static uint64_t get_u64be(const uint8_t *at)
-{
-    uint64_t value = 0;
-    for (uint32_t i = 0; i < 8; i++) value = value << 8 | at[i];
-    return value;
-}
-
 /* A record's value: its encoding at at, or a temp large value's locator. A large value is held in lob until its store
  * call completed, so the store copies it from there. */
 static cn_status record_value(struct ld_state *st, const uint8_t *at, uint32_t n, val_ref *out)

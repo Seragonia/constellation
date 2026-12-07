@@ -590,6 +590,15 @@ FN(void, writerBytes)(JNIEnv *env, jclass c, jlong h, jbyteArray buf, jint off, 
     throw_status(env, s, nullptr);
 }
 
+/* A large string or bytes scalar of the declared length, sent with writerBytes; -1 (UINT64_MAX): ended by writerEnd. */
+FN(void, writerLarge)(JNIEnv *env, jclass c, jlong h, jint type, jlong length)
+{
+    (void)c;
+    ENTRY();
+    cn_value v = {.type = (uint32_t)type, .flags = CN_VALUE_LARGE, .u.bytes.len = (uint64_t)length};
+    throw_status(env, cn_value_writer_scalar((cn_value_writer){(uint64_t)h}, &v), nullptr);
+}
+
 FN(void, writerBegin)(JNIEnv *env, jclass c, jlong h, jint event)
 {
     (void)c;

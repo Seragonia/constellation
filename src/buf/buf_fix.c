@@ -71,6 +71,10 @@ static void buf_read_prepare(buf_pool *pool, struct buf_request *req, buf_frame 
     req->io.op = OS_IO_READ;
     req->io.complete = buf_read_done;
     req->io.owner = pool;
+    if (atomic_load_explicit(&slot->kind, memory_order_relaxed) == BUF_FILE_TEMP)
+        base_obs_add(BASE_OBS_TEMP_READ, FMT_PAGE_SIZE);
+    else
+        base_obs_add(BASE_OBS_PAGES_READ, 1);
 }
 
 /* A resident page answers only the generation, type and tree it holds; a temp page its id alone. */

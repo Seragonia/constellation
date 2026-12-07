@@ -116,7 +116,8 @@ void exec_funcs_close(struct exec_funcs *funcs)
 /* The built-in tables in id order: this file's rows, then the builtin library's. */
 static const struct func_entry *(*const tables[])(uint32_t *n) = {
     exec_fn_core_rows,  exec_fn_time_rows,    exec_fn_graphql_rows, exec_fn_sparql_rows,
-    exec_agg_core_rows, exec_fn_gremlin_rows, exec_fn_element_rows};
+    exec_agg_core_rows, exec_fn_gremlin_rows, exec_fn_element_rows, exec_effect_rows,
+    exec_fn_gtype_rows, exec_fn_gby_rows, exec_agg_gremlin_rows};
 
 const struct func_entry *exec_func_get(const struct exec_funcs *funcs, uint32_t id)
 {

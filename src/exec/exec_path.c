@@ -551,21 +551,6 @@ static cn_status types_load(exec_op *oper, plan_ref types)
 
 /* Values of elements. */
 
-struct term_sink {
-    struct val_sink base;
-    uint8_t *buf;
-    uint32_t len;
-};
-
-static cn_status term_sink_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
-{
-    struct term_sink *term = (struct term_sink *)sink;
-    if (n > TERM_BYTES - term->len) return CN_ERR_INTERNAL;
-    memcpy(term->buf + term->len, bytes, n);
-    term->len += n;
-    return CN_OK;
-}
-
 /* A node (or term) as a value; a term borrows buf. The start reads back as the input's value. */
 static cn_status node_value(exec_op *oper, uint64_t node, uint8_t *buf, val_ref *out)
 {
@@ -576,10 +561,7 @@ static cn_status node_value(exec_op *oper, uint64_t node, uint8_t *buf, val_ref 
         return CN_OK;
     }
     if (node == state->start) return exec_cell_read(ctx, state->input, state->from_col, state->row, buf, out);
-    struct term_sink sink = {{term_sink_write}, buf, 0};
-    CN_TRY(store_term_get(ctx->txn, state->graph, node, &sink.base));
-    base_cursor cursor = {buf, buf + sink.len};
-    return val_decode(&cursor, out) ? CN_OK : CN_ERR_CORRUPT_PAGE;
+    return store_term_value(ctx->txn, state->graph, node, buf, out);
 }
 
 /* The relationship of a step; under quads, its predicate. */

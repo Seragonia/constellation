@@ -153,6 +153,8 @@ CN_TEST(u_buf_claim_once)
     clean_close(&run);
 }
 
+enum : uint32_t { ACCOUNT_SLABS = 4 };
+
 /* Every frame in use is linked under its own key, and attached cache frames are either listed free or linked. */
 static bool shrink_consistent(buf_pool *pool)
 {
@@ -237,6 +239,46 @@ CN_TEST(u_buf_shrink_grow)
     static struct clean_run run;
     CN_CHECK(clean_open(&run, "shrink_grow", 1) == CN_OK);
     CN_CHECK(buf_test_run(&run.test, 1, shrink_grow_body, &run));
+    clean_close(&run);
+}
+
+/* The cache grows into every free slab with dirty pages, then an account of several slabs opens: the cache writes its
+ * pages and gives whole groups back. */
+static void account_dirty_body(void *arg, uint32_t, int *failed)
+{
+    struct clean_run *run = arg;
+    struct buf_test *test = &run->test;
+    buf_pool *pool = test->pool;
+    uint64_t id = 0;
+    for (; buf_test_stats(test).evictions == 0; id++) {
+        buf_frame *frame = nullptr;
+        CN_CHECK(buf_test_new(test, &run->db, id, (uint8_t)id, &frame) == CN_OK);
+        buf_unfix(pool, frame, BUF_EXCLUSIVE);
+    }
+    const uint32_t attached = atomic_load_explicit(&pool->frames_attached, memory_order_relaxed);
+    CN_CHECK(buf_test_stats(test).frames_dirty * 10 > (uint64_t)attached * 9);
+    mem_account account = 0;
+    CN_CHECK(mem_account_open(test->runtime, ACCOUNT_SLABS, ACCOUNT_SLABS, &account) == CN_ERR_MEMORY_LIMIT);
+    CN_CHECK(buf_account_open(pool, ACCOUNT_SLABS, ACCOUNT_SLABS, &account) == CN_OK);
+    CN_CHECK(atomic_load_explicit(&pool->frames_attached, memory_order_relaxed) + ACCOUNT_SLABS * BUF_GROUP_FRAMES <=
+             attached);
+    CN_CHECK(shrink_consistent(pool));
+    mem_account_close(test->runtime, account);
+    for (uint64_t page = 0; page < id; page += 97) {
+        buf_frame *frame = nullptr;
+        CN_CHECK(buf_test_fix(test, &run->db, page, 0, BUF_SHARED, &frame) == CN_OK);
+        CN_CHECK(buf_data(frame)[BUF_TEST_FILL_AT] == (uint8_t)page);
+        buf_unfix(pool, frame, BUF_SHARED);
+    }
+}
+
+CN_TEST(u_buf_account_open_dirty)
+{
+    static struct clean_run run;
+    run = (struct clean_run){0};
+    CN_CHECK(buf_test_start(&run.test, 1, 16ull << 20) == CN_OK);
+    CN_CHECK(buf_test_file_open(&run.test, &run.db, "account_dirty", false, BUF_TEST_SEED));
+    CN_CHECK(buf_test_run(&run.test, 1, account_dirty_body, &run));
     clean_close(&run);
 }
 

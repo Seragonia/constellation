@@ -160,29 +160,30 @@ CN_TEST(u_os_file_pool)
     char dir[OS_TEST_PATH], path[OS_TEST_PATH];
     os_test_dir("file_pool", dir);
     os_test_join(path, dir, "pooled.db");
-    os_file *files[OS_FILES_MAX + 1] = {0};
+    enum { MANY = 3 * 64 + 8 };
+    static os_file *files[MANY + 1];
     CN_CHECK(os_file_open(path, OS_READ | OS_WRITE | OS_CREATE_NEW, &files[0], nullptr) == CN_OK);
     uint32_t opened = 1;
-    while (opened < OS_FILES_MAX && os_file_open(path, OS_READ, &files[opened], nullptr) == CN_OK) opened++;
-    cn_status full = os_file_open(path, OS_READ, &files[OS_FILES_MAX], nullptr);
-    // A create while the pool is full fails before anything is made, by path and inside a directory.
-    os_test_join(path, dir, "made.db");
-    cn_status created = os_file_open(path, OS_WRITE | OS_CREATE_NEW, &files[OS_FILES_MAX], nullptr);
-    os_file_id id;
-    cn_status left = os_path_identity(path, &id);
-    for (uint32_t i = 0; i < opened; i++) os_file_close(files[i]);
-    CN_CHECK(opened == OS_FILES_MAX && full == CN_ERR_BUSY && files[OS_FILES_MAX] == nullptr);
-    CN_CHECK(created == CN_ERR_BUSY && left == CN_ERR_NOT_FOUND);
+    while (opened < MANY && os_file_open(path, OS_READ, &files[opened], nullptr) == CN_OK) opened++;
+    // Past three blocks of the pool every file is open at once, and a create inside a directory still works.
+    bool distinct = true;
+    for (uint32_t i = 1; i < opened; i++) distinct = distinct && files[i] != files[i - 1];
     os_dir *held = nullptr;
+    os_file_id id;
     CN_CHECK(os_dir_open(dir, &held, nullptr) == CN_OK);
-    os_test_join(path, dir, "pooled.db");
-    opened = 0;
-    while (opened < OS_FILES_MAX && os_file_open(path, OS_READ, &files[opened], nullptr) == CN_OK) opened++;
-    created = os_dir_create_file(held, "made.db", OS_WRITE, &files[OS_FILES_MAX], nullptr);
-    left = os_dir_entry_identity(held, "made.db", &id);
-    for (uint32_t i = 0; i < opened; i++) os_file_close(files[i]);
+    cn_status created = os_dir_create_file(held, "made.db", OS_WRITE, &files[MANY], nullptr);
+    cn_status left = os_dir_entry_identity(held, "made.db", &id);
+    if (created == CN_OK) os_file_close(files[MANY]);
+    CN_CHECK(os_dir_remove(held, "made.db") == CN_OK);
     os_dir_close(held);
-    CN_CHECK(created == CN_ERR_BUSY && left == CN_ERR_NOT_FOUND);
+    for (uint32_t i = 0; i < opened; i++) os_file_close(files[i]);
+    CN_CHECK(opened == MANY && distinct && created == CN_OK && left == CN_OK);
+    // Closed objects go back to their blocks: the same count opens again.
+    opened = 0;
+    while (opened < MANY && os_file_open(path, OS_READ, &files[opened], nullptr) == CN_OK) opened++;
+    for (uint32_t i = 0; i < opened; i++) os_file_close(files[i]);
+    CN_CHECK(opened == MANY);
+    files[0] = nullptr;
     // A created file the completion port then refuses is removed again; an opened one stays.
     os_test_join(path, dir, "made.db");
     os_test_fault(OS_FAULT_PORT_ADD);

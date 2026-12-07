@@ -422,10 +422,11 @@ static const exec_vtab filter_vtab = {filter_open,  filter_push,    nullptr,    
 
 /* Unwind: the input row, then one element of the list per row. The row's list is kept (an inline one in the slab, a
  * temp large one by the evaluation's count) and its iterator stays open across emits; an element is taken only once its
- * row fits. */
+ * row fits. A list that is a call of range is never built: its arguments are evaluated and the integers counted. */
 struct unwind_state {
     struct exec_expr list;
     struct fn_iter iter;
+    int64_t next, last, step; /* UNWIND_RANGE: the next integer while it has not passed last */
     val_ref held;    /* the row's value */
     val_ref element; /* the next row's element */
     mem_slab buf;
@@ -436,9 +437,10 @@ struct unwind_state {
     uint8_t phase; /* UNWIND_NEXT: none held; UNWIND_LIST: iterating; UNWIND_ONE: held is the one element */
     uint8_t has_element;
     uint8_t counted; /* held is a temp large value whose count we give back */
+    uint8_t ranged;  /* the list is a call of range with this many arguments */
 };
 static_assert(sizeof(struct unwind_state) <= sizeof(((exec_op *)nullptr)->priv));
-enum : uint8_t { UNWIND_NEXT, UNWIND_LIST, UNWIND_ONE };
+enum : uint8_t { UNWIND_NEXT, UNWIND_LIST, UNWIND_ONE, UNWIND_RANGE };
 
 static cn_status unwind_open(exec_op *oper, struct exec_ctx *ctx)
 {
@@ -450,7 +452,40 @@ static cn_status unwind_open(exec_op *oper, struct exec_ctx *ctx)
     state->out_col = params.out_col;
     state->optional = (params.flags & PLAN_PARAM_OPTIONAL) != 0;
     CN_TRY(exec_op_slab(oper, &state->buf));
-    return exec_expr_open(&state->list, ctx, params.list);
+    CN_TRY(exec_expr_open(&state->list, ctx, params.list));
+    const struct func_entry *entry = nullptr;
+    uint32_t argc = 0;
+    CN_TRY(exec_expr_root_call(&state->list, &entry, &argc));
+    if (entry != nullptr && (uintptr_t)entry->impl == (uintptr_t)fn_range) state->ranged = (uint8_t)argc;
+    return CN_OK;
+}
+
+/* The range's bounds when its arguments are integers and its step is not 0; the call itself gives the null or the
+ * error of any others. */
+static cn_status unwind_range(struct unwind_state *state, const struct exec_batch *batch, uint32_t row)
+{
+    val_ref args[3] = {{0}, {0}, {.tag = FMT_TAG_INTEGER, .u.i = 1}};
+    CN_TRY(exec_expr_args(&state->list, batch, row, args, state->ranged));
+    for (uint32_t i = 0; i < 3; i++)
+        if (args[i].tag != FMT_TAG_INTEGER) return CN_OK;
+    if (args[2].u.i == 0) return CN_OK;
+    state->next = args[0].u.i;
+    state->last = args[1].u.i;
+    state->step = args[2].u.i;
+    state->phase = UNWIND_RANGE;
+    return CN_OK;
+}
+
+/* The next integer of the range; a step past the integers ends it. */
+static bool range_next(struct unwind_state *state)
+{
+    if (state->step > 0 ? state->next > state->last : state->next < state->last) return false;
+    state->element = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = state->next};
+    if (ckd_add(&state->next, state->next, state->step)) {
+        state->next = state->step > 0;
+        state->last = state->step < 0;
+    }
+    return true;
 }
 
 static void unwind_release(exec_op *oper)
@@ -470,6 +505,8 @@ static cn_status unwind_start(exec_op *oper, const struct exec_batch *batch, uin
     struct unwind_state *state = PRIV(struct unwind_state, oper);
     struct exec_ctx *ctx = exec_op_ctx(oper);
     val_ref value;
+    if (state->ranged != 0) CN_TRY(unwind_range(state, batch, row));
+    if (state->phase == UNWIND_RANGE) return CN_OK;
     CN_TRY(exec_expr_eval(&state->list, batch, row, &value));
     if (value.tag == FMT_TAG_LOB_REF) {
         state->counted = exec_lob_is_temp(&ctx->run, &value); /* the evaluation's count is ours */
@@ -510,6 +547,7 @@ static cn_status unwind_push(exec_op *oper, struct exec_batch *batch)
                 if (status != CN_EOF) CN_TRY(status);
                 state->has_element = status == CN_OK;
             }
+            if (!state->has_element && state->phase == UNWIND_RANGE) state->has_element = range_next(state);
             if (!state->has_element) {
                 if (state->rows > 0 || !state->optional) break;
                 state->element = (val_ref){.tag = FMT_TAG_NULL};
@@ -1031,7 +1069,11 @@ static cn_status limit_push(exec_op *oper, struct exec_batch *batch)
     struct limit_state *state = PRIV(struct limit_state, oper);
     struct exec_batch *out = exec_out(oper);
     for (; state->pos < exec_live_count(batch); state->pos++, state->seen++) {
-        if (state->seen < state->skip || state->seen - state->skip >= state->limit) continue;
+        if (state->seen >= state->skip && state->seen - state->skip >= state->limit) {
+            exec_input_done(oper);
+            break;
+        }
+        if (state->seen < state->skip) continue;
         CN_TRY(exec_row_begin_or_emit(oper, out));
         cn_status status = exec_copy_cells(exec_op_ctx(oper), batch, exec_live_row(batch, state->pos), out, 0);
         if (status != CN_OK) return exec_row_fail(oper, out, status);
@@ -1046,7 +1088,8 @@ static const exec_vtab limit_vtab = {limit_open,   limit_push,     nullptr,     
 
 /* Sort and TopK: one sorter keyed by the keys' normalized values; the payload is the row. A combining Sort's payload
  * is a flags byte, the u16 length of the AggFanout state, the state, then the other columns' encoding, or when that
- * would pass the sorter's combining bound, its offset (u64) and length (u32) in a side stream. */
+ * would pass the sorter's combining bound, its offset (u64) and length (u32) in a side stream. A row whose key passes
+ * the window is kept whole in the long rows' stream, and the output merges those rows with the sorter's. */
 enum : uint32_t { SORT_KEY_ROOM = EXEC_KEY_WINDOW + 8, SORT_PAYLOAD_ROOM = MEM_SLAB_BYTES - SORT_KEY_ROOM };
 /* A limited sort's heap of keys lies in the upper half of the record slab's key room, which only a key of more than
  * HEAP_AT bytes reaches; such a key ends the heap. */
@@ -1070,18 +1113,48 @@ enum : uint8_t { COMBINE_SIDE = 1, COMBINE_STATE = 2 };
 enum : uint32_t { COMBINE_HEAD = 3, COMBINE_REF = 12, SIDE_BUF = 4096 };
 static_assert(sizeof(struct tmp_stream) <= SIDE_BUF && SIDE_BUF + EXEC_ROW_ENC_MAX <= MEM_SLAB_BYTES);
 static_assert(COMBINE_HEAD + EXEC_FANOUT_STATE_MAX + COMBINE_REF <= SORT_COMBINE_MAX);
+/* The long rows of a Sort, the ones whose key passes the window: each one's whole key, then its payload, in a temp
+ * stream, and one long_rec per row in order. They sit in the side slab after its stream; two keys are compared through
+ * the halves of the slab's buffer. */
+enum : uint32_t {
+    LONG_AT = ((uint32_t)sizeof(struct tmp_stream) + 7) / 8 * 8,
+    LONG_CHUNK = (MEM_SLAB_BYTES - SIDE_BUF) / 2
+};
+struct long_rec {
+    uint64_t key_at; /* in rows; the payload follows the key */
+    uint64_t key_len;
+    uint64_t seq;
+    uint32_t pay_len;
+    uint32_t pad;
+};
+struct long_rows {
+    struct tmp_stream rows;
+    struct pc_array order; /* the long_rec of every long row; sorted by key then seq once output starts */
+    uint64_t n;
+    uint64_t next;    /* the next long row of order to output */
+    uint32_t key_len; /* the sorter record held back: its key at the record slab's start, its payload after */
+    uint32_t payload_len;
+    bool open;
+    bool sorted;
+    bool pending;
+    bool sorter_done;
+};
+static_assert(LONG_AT + sizeof(struct long_rows) <= SIDE_BUF);
+static_assert(SIDE_BUF + SORT_PAYLOAD_ROOM <= MEM_SLAB_BYTES);
 
 struct sort_state {
     struct sorter sorter;
     plan_ref keys;  /* compiled key expressions */
     plan_ref specs; /* the plan_sort_key list */
     plan_ref combine_items;
-    mem_slab side;   /* a stream (combine's rows, or the references a unique or limited sorter holds), then a buffer */
+    /* A stream (combine's rows, or the references a unique or limited sorter holds), the long rows, then a buffer. */
+    mem_slab side;
     mem_slab record; /* the key and payload being built: a key expression's store reads reuse the worker's scratch */
     uint8_t *heap;
     uint32_t heap_cap;
     uint32_t heap_len;
     uint64_t seq;
+    uint64_t left; /* the limit, less the rows the merge of long rows has given */
     uint32_t n_keys;
     uint32_t n_combine;
     uint32_t order_key; /* a combining Sort's ORDER key, already normalized */
@@ -1090,10 +1163,17 @@ struct sort_state {
     uint8_t mode;
     bool parked;
     bool combine;
+    bool unique;
     bool drops;         /* unique or limit: records can go without being output */
     uint8_t heap_fixed; /* every slot in the heap carries its key's integer values, in the heap_key table's columns */
 };
 static_assert(sizeof(struct sort_state) <= sizeof(((exec_op *)nullptr)->priv));
+
+/* The long rows of a Sort, in the side slab, which holds them once a key passes the window. */
+static struct long_rows *long_of(const struct sort_state *state)
+{
+    return (struct long_rows *)((uint8_t *)state->side.ptr + LONG_AT);
+}
 
 struct combined {
     uint8_t flags;
@@ -1274,6 +1354,8 @@ static cn_status sort_open_op(exec_op *oper, struct exec_ctx *ctx)
     }
     bool unique = (node.flags & PLAN_NODE_SORT_UNIQUE) != 0;
     state->drops = unique || limit != UINT64_MAX;
+    state->unique = unique;
+    state->left = limit;
     struct sort_spec spec = {.slabs = SORT_SLABS_LONG_MIN,
                              .prefix_len = SORT_PREFIX_MAX,
                              .share = oper->slabs_extra,
@@ -1291,27 +1373,64 @@ static cn_status sort_open_op(exec_op *oper, struct exec_ctx *ctx)
     return sort_open(&state->sorter, &ctx->run, &spec);
 }
 
+static cn_status long_open(exec_op *oper);
+
+/* The key's bytes as they pass: the first window in buf; past it, all of them in the long rows' stream, as the key of a
+ * long row. A descending key's bytes are inverted, which reverses the order of prefix-free keys. */
 struct key_sink {
     struct val_sink base;
+    exec_op *oper;
     uint8_t *buf;
     uint32_t len;
+    uint64_t total;
+    bool spilled;
+    bool invert;
 };
 
-static cn_status key_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
+static cn_status key_put(struct key_sink *sink, const uint8_t *bytes, uint32_t n)
 {
-    struct key_sink *sink_k = (struct key_sink *)sink;
-    if (n > EXEC_KEY_WINDOW - sink_k->len) return CN_ERR_UNSUPPORTED;
-    memcpy(sink_k->buf + sink_k->len, bytes, n);
-    sink_k->len += n;
+    struct sort_state *state = PRIV(struct sort_state, sink->oper);
+    if (!sink->spilled && n <= EXEC_KEY_WINDOW - sink->len) {
+        memcpy(sink->buf + sink->len, bytes, n);
+        sink->len += n;
+    } else {
+        if (state->combine) return CN_ERR_UNSUPPORTED;
+        if (!sink->spilled) {
+            CN_TRY(long_open(sink->oper));
+            CN_TRY(tmp_stream_append(&long_of(state)->rows, (cn_slice){sink->buf, sink->len}));
+            sink->spilled = true;
+        }
+        CN_TRY(tmp_stream_append(&long_of(state)->rows, (cn_slice){bytes, n}));
+    }
+    sink->total += n;
     return CN_OK;
 }
 
-/* The concatenated keys of row; a descending key's bytes are inverted, which reverses the order of prefix-free keys. */
-static cn_status sort_key(exec_op *oper, const struct exec_batch *batch, uint32_t row, uint8_t *buf, uint32_t *len)
+static cn_status key_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
+{
+    struct key_sink *key = (struct key_sink *)sink;
+    while (n > 0) {
+        uint8_t chunk[512];
+        uint32_t part = n < sizeof chunk ? n : (uint32_t)sizeof chunk;
+        const uint8_t *src = bytes;
+        if (key->invert) {
+            for (uint32_t i = 0; i < part; i++) chunk[i] = (uint8_t)~bytes[i];
+            src = chunk;
+        }
+        CN_TRY(key_put(key, src, part));
+        bytes += part;
+        n -= part;
+    }
+    return CN_OK;
+}
+
+/* The concatenated keys of row, in the sorter's form; *len is the whole key's length, past the window when the row is
+ * a long row. */
+static cn_status sort_key(exec_op *oper, const struct exec_batch *batch, uint32_t row, uint8_t *buf, uint64_t *len)
 {
     struct sort_state *state = PRIV(struct sort_state, oper);
     struct exec_ctx *ctx = exec_op_ctx(oper);
-    struct key_sink sink = {{key_write}, buf, 0};
+    struct key_sink sink = {{key_write}, oper, buf, 0, 0, false, false};
     for (uint32_t i = 0; i < state->n_keys; i++) {
         plan_ref ref = 0;
         struct plan_sort_key spec;
@@ -1319,24 +1438,25 @@ static cn_status sort_key(exec_op *oper, const struct exec_batch *batch, uint32_
         CN_TRY(plan_list_get(ctx->arena, state->specs, i, &ref));
         CN_TRY(exec_object_get(ctx, ref, &spec, sizeof spec));
         CN_TRY(exec_exprs_eval(ctx, state->keys, i, batch, row, &value));
-        uint32_t start = sink.len;
-        uint32_t taken = 0;
         cn_status status = CN_OK;
+        sink.invert = spec.descending != 0;
         if (i == state->order_key) {
+            uint32_t taken = 0;
             status = exec_value_bytes(ctx, &value, buf + sink.len, EXEC_KEY_WINDOW - sink.len, &taken);
             if (status == CN_ERR_INTERNAL) status = CN_ERR_UNSUPPORTED; /* past the window */
+            if (status == CN_OK && sink.invert)
+                for (uint32_t byte = sink.len; byte < sink.len + taken; byte++) buf[byte] = (uint8_t)~buf[byte];
             sink.len += taken;
+            sink.total += taken;
         } else {
             exec_mode_value(state->mode, &value);
             status = val_key(&value, state->mode, ctx->run.pool, &sink.base);
         }
-        if (status == CN_ERR_UNSUPPORTED)
+        if (status == CN_ERR_UNSUPPORTED && state->combine)
             return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0, "sort key longer than 32,000 bytes");
         CN_TRY(status);
-        if (spec.descending)
-            for (uint32_t byte = start; byte < sink.len; byte++) buf[byte] = (uint8_t)~buf[byte];
     }
-    *len = sink.len;
+    *len = sink.total;
     return CN_OK;
 }
 
@@ -1352,11 +1472,215 @@ static cn_status side_open(exec_op *oper)
     struct sort_state *state = PRIV(struct sort_state, oper);
     if (state->side.ptr != nullptr) return CN_OK;
     CN_TRY(exec_op_slab(oper, &state->side));
+    memset((uint8_t *)state->side.ptr + LONG_AT, 0, sizeof(struct long_rows));
     cn_status status = tmp_stream_create(&exec_op_ctx(oper)->run, TMP_REWINDABLE, state->side.ptr);
     if (status == CN_OK) return CN_OK;
     exec_op_slab_put(oper, state->side);
     state->side = (mem_slab){0};
     return status;
+}
+
+static uint64_t long_count(const struct sort_state *state)
+{
+    return state->side.ptr == nullptr ? 0 : long_of(state)->n;
+}
+
+/* Opens the long rows' stream and the offsets of their ends, when the first key passes the window. */
+static cn_status long_open(exec_op *oper)
+{
+    struct sort_state *state = PRIV(struct sort_state, oper);
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    CN_TRY(side_open(oper));
+    struct long_rows *lr = long_of(state);
+    if (lr->open) return CN_OK;
+    CN_TRY(pc_array_open(&lr->order, &ctx->run, sizeof(struct long_rec), PC_HINT_GROW));
+    cn_status status = tmp_stream_create(&ctx->run, TMP_REWINDABLE, &lr->rows);
+    if (status != CN_OK) {
+        pc_array_close(&lr->order);
+        return status;
+    }
+    lr->open = true;
+    return CN_OK;
+}
+
+/* A long row's payload after its key, which is the stream's last key_len bytes; its record goes to order. */
+static cn_status long_add(exec_op *oper, const uint8_t *payload, uint32_t payload_len, uint64_t key_len)
+{
+    struct sort_state *state = PRIV(struct sort_state, oper);
+    struct long_rows *lr = long_of(state);
+    const struct long_rec rec = {
+        .key_at = lr->rows.length - key_len, .key_len = key_len, .seq = state->seq, .pay_len = payload_len};
+    CN_TRY(tmp_stream_append(&lr->rows, (cn_slice){payload, payload_len}));
+    CN_TRY(pc_array_set(&lr->order, lr->n, &rec));
+    lr->n++;
+    return CN_OK;
+}
+
+/* len bytes of stream from offset, in as many reads as the stream gives. */
+static cn_status stream_read(struct tmp_stream *stream, uint64_t offset, uint8_t *dst, uint32_t len)
+{
+    for (uint32_t got = 0; got < len;) {
+        uint32_t n = 0;
+        CN_TRY(tmp_stream_read_at(stream, offset + got, dst + got, len - got, &n));
+        if (n == 0) return CN_ERR_INTERNAL;
+        got += n;
+    }
+    return CN_OK;
+}
+
+/* Two long rows in order: memcmp of their keys' common bytes, then the shorter key first, then the smaller seq; *same
+ * when the keys are equal. A read serves LONG_CHUNK bytes of each key, so the stream's cache is refilled twice a
+ * chunk and not at every byte compared. */
+static cn_status long_order(struct sort_state *state, const struct long_rec *a, const struct long_rec *b, int *cmp,
+                            bool *same)
+{
+    struct long_rows *lr = long_of(state);
+    uint8_t *chunk_a = (uint8_t *)state->side.ptr + SIDE_BUF;
+    uint8_t *chunk_b = chunk_a + LONG_CHUNK;
+    const uint64_t common = a->key_len < b->key_len ? a->key_len : b->key_len;
+    *same = false;
+    for (uint64_t pos = 0; pos < common;) {
+        const uint32_t part = (uint32_t)(common - pos < LONG_CHUNK ? common - pos : LONG_CHUNK);
+        CN_TRY(stream_read(&lr->rows, a->key_at + pos, chunk_a, part));
+        CN_TRY(stream_read(&lr->rows, b->key_at + pos, chunk_b, part));
+        const int diff = memcmp(chunk_a, chunk_b, part);
+        if (diff != 0) {
+            *cmp = diff < 0 ? -1 : 1;
+            return CN_OK;
+        }
+        pos += part;
+    }
+    *same = a->key_len == b->key_len;
+    *cmp = !*same ? (a->key_len < b->key_len ? -1 : 1) : a->seq < b->seq ? -1 : 1;
+    return CN_OK;
+}
+
+/* A heap sort of order, which needs its records by position only. */
+static cn_status order_sift(struct sort_state *state, uint64_t root, uint64_t size)
+{
+    struct long_rows *lr = long_of(state);
+    struct long_rec top;
+    CN_TRY(pc_array_get(&lr->order, root, &top));
+    for (uint64_t child = 0; (child = 2 * root + 1) < size; root = child) {
+        struct long_rec big, right;
+        int cmp = 0;
+        bool same = false;
+        CN_TRY(pc_array_get(&lr->order, child, &big));
+        if (child + 1 < size) {
+            CN_TRY(pc_array_get(&lr->order, child + 1, &right));
+            CN_TRY(long_order(state, &right, &big, &cmp, &same));
+            if (cmp > 0) {
+                big = right;
+                child++;
+            }
+        }
+        CN_TRY(long_order(state, &big, &top, &cmp, &same));
+        if (cmp <= 0) break;
+        CN_TRY(pc_array_set(&lr->order, root, &big));
+    }
+    return pc_array_set(&lr->order, root, &top);
+}
+
+static cn_status order_sort(struct sort_state *state)
+{
+    struct long_rows *lr = long_of(state);
+    for (uint64_t root = lr->n / 2; root-- > 0;) CN_TRY(order_sift(state, root, lr->n));
+    for (uint64_t size = lr->n; size-- > 1;) {
+        struct long_rec first, last;
+        CN_TRY(pc_array_get(&lr->order, 0, &first));
+        CN_TRY(pc_array_get(&lr->order, size, &last));
+        CN_TRY(pc_array_set(&lr->order, size, &first));
+        CN_TRY(pc_array_set(&lr->order, 0, &last));
+        CN_TRY(order_sift(state, 0, size));
+    }
+    return CN_OK;
+}
+
+/* Whether the sorter record held back goes before the long row rec. A sorter key is shorter than any long key, so one
+ * that is a prefix of the long key goes first. */
+static cn_status pending_first(struct sort_state *state, const struct long_rec *rec, bool *first)
+{
+    struct long_rows *lr = long_of(state);
+    uint8_t *chunk = (uint8_t *)state->side.ptr + SIDE_BUF;
+    *first = true;
+    for (uint32_t pos = 0; pos < lr->key_len;) {
+        const uint32_t part = lr->key_len - pos < LONG_CHUNK ? lr->key_len - pos : LONG_CHUNK;
+        CN_TRY(stream_read(&lr->rows, rec->key_at + pos, chunk, part));
+        const int diff = memcmp((const uint8_t *)state->record.ptr + pos, chunk, part);
+        if (diff != 0) {
+            *first = diff < 0;
+            return CN_OK;
+        }
+        pos += part;
+    }
+    return CN_OK;
+}
+
+/* The output of a Sort with long rows: the sorter's records and the long rows, each in order, merged by key. A record
+ * is decoded into out only while out has room for a row. */
+static cn_status merge_output(exec_op *oper)
+{
+    struct sort_state *state = PRIV(struct sort_state, oper);
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    struct exec_batch *out = exec_out(oper);
+    struct long_rows *lr = long_of(state);
+    if (!lr->sorted) {
+        CN_TRY(tmp_stream_seal(&lr->rows));
+        CN_TRY(order_sort(state));
+        lr->sorted = true;
+    }
+    while (state->left > 0) {
+        if (!exec_batch_room(out)) return exec_emit(oper);
+        if (!lr->pending && !lr->sorter_done) {
+            cn_slice key;
+            cn_slice payload;
+            cn_status status = sort_next(&state->sorter, &key, &payload);
+            if (status == CN_EOF) {
+                lr->sorter_done = true;
+            } else {
+                CN_TRY(status);
+                if (key.len > EXEC_KEY_WINDOW || payload.len > SORT_PAYLOAD_ROOM) return CN_ERR_INTERNAL;
+                memcpy(state->record.ptr, key.ptr, key.len);
+                memcpy((uint8_t *)state->record.ptr + SORT_KEY_ROOM, payload.ptr, payload.len);
+                lr->key_len = (uint32_t)key.len;
+                lr->payload_len = (uint32_t)payload.len;
+                lr->pending = true;
+            }
+        }
+        const bool have_long = lr->next < lr->n;
+        if (!lr->pending && !have_long) break;
+        struct long_rec rec = {0};
+        if (have_long) CN_TRY(pc_array_get(&lr->order, lr->next, &rec));
+        if (have_long && state->unique && lr->next > 0) {
+            // A unique Sort gives one row per key: a long row with the key of the one before it goes.
+            struct long_rec before;
+            int cmp = 0;
+            bool same = false;
+            CN_TRY(pc_array_get(&lr->order, lr->next - 1, &before));
+            CN_TRY(long_order(state, &before, &rec, &cmp, &same));
+            if (same) {
+                lr->next++;
+                continue;
+            }
+        }
+        bool from_sorter = lr->pending;
+        if (lr->pending && have_long) CN_TRY(pending_first(state, &rec, &from_sorter));
+        if (from_sorter) {
+            cn_slice payload = {(uint8_t *)state->record.ptr + SORT_KEY_ROOM, lr->payload_len};
+            CN_TRY(exec_row_decode_append(ctx, out, payload));
+            lr->pending = false;
+        } else {
+            uint8_t *buf = (uint8_t *)state->side.ptr + SIDE_BUF;
+            if (rec.pay_len > SORT_PAYLOAD_ROOM) return CN_ERR_INTERNAL;
+            CN_TRY(stream_read(&lr->rows, rec.key_at + rec.key_len, buf, rec.pay_len));
+            CN_TRY(exec_row_decode_append(ctx, out, (cn_slice){buf, rec.pay_len}));
+            lr->next++;
+        }
+        if (!state->drops) payload_refs(ctx, out, out->rows - 1u, exec_batch_phys(out), false);
+        state->left--;
+    }
+    oper->phase = SORT_DONE;
+    return CN_EOF;
 }
 
 /* A sorter that may drop records holds row's references until it closes, listed in its stream: an output record's
@@ -1570,7 +1894,7 @@ static cn_status sort_push_op(exec_op *oper, struct exec_batch *batch)
     const bool vectors = heap_vectors(batch, state, keys, cols, valid);
     for (; state->pos < exec_live_count(batch); state->pos++) {
         uint32_t row = exec_live_row(batch, state->pos);
-        uint32_t key_len = 0;
+        uint64_t key_len = 0;
         uint32_t payload_len = 0;
         int64_t values[HEAP_FIXED_KEYS];
         const int64_t *row_values = nullptr;
@@ -1599,20 +1923,28 @@ static cn_status sort_push_op(exec_op *oper, struct exec_batch *batch)
             }
         }
         CN_TRY(sort_key(oper, batch, row, scratch, &key_len));
-        if (!heap_keep(state, scratch, key_len, row_values)) {
-            state->seq++;
-            continue;
-        }
-        if (state->combine)
-            CN_TRY(combine_payload(oper, batch, row, scratch + SORT_KEY_ROOM, &payload_len));
-        else
+        if (key_len > EXEC_KEY_WINDOW) {
+            // The key's window lies over the heap's slots in the record slab, so the heap ends here.
+            heap_release(oper);
             CN_TRY(exec_row_encode(batch, row, scratch + SORT_KEY_ROOM, SORT_PAYLOAD_ROOM, &payload_len));
-        bool stored = false;
-        for (;;) {
-            CN_TRY(
-                sort_add(&state->sorter, scratch, key_len, state->seq, scratch + SORT_KEY_ROOM, payload_len, &stored));
-            if (stored) break;
-            for (bool done = false; !done;) CN_TRY(sort_spill_step(&state->sorter, &done));
+            CN_TRY(long_add(oper, scratch + SORT_KEY_ROOM, payload_len, key_len));
+        } else {
+            const uint32_t short_len = (uint32_t)key_len;
+            if (!heap_keep(state, scratch, short_len, row_values)) {
+                state->seq++;
+                continue;
+            }
+            if (state->combine)
+                CN_TRY(combine_payload(oper, batch, row, scratch + SORT_KEY_ROOM, &payload_len));
+            else
+                CN_TRY(exec_row_encode(batch, row, scratch + SORT_KEY_ROOM, SORT_PAYLOAD_ROOM, &payload_len));
+            bool stored = false;
+            for (;;) {
+                CN_TRY(sort_add(&state->sorter, scratch, short_len, state->seq, scratch + SORT_KEY_ROOM, payload_len,
+                                &stored));
+                if (stored) break;
+                for (bool done = false; !done;) CN_TRY(sort_spill_step(&state->sorter, &done));
+            }
         }
         state->seq++;
         if (state->drops)
@@ -1667,6 +1999,7 @@ static cn_status sort_finish_op(exec_op *oper)
         return CN_OK;
     }
     if (oper->phase == SORT_DONE) return CN_EOF;
+    if (long_count(state) > 0) return merge_output(oper);
     for (;;) {
         if (!exec_batch_room(out)) return exec_emit(oper);
         cn_slice key;
@@ -1692,6 +2025,7 @@ static cn_status sort_park_op(exec_op *oper)
     if (oper->phase == SORT_INPUT || oper->phase == SORT_DONE || state->parked) return CN_OK;
     heap_release(oper);
     CN_TRY(sort_park(&state->sorter));
+    if (long_count(state) > 0) CN_TRY(pc_array_park(&long_of(state)->order));
     state->parked = true;
     return CN_OK;
 }
@@ -1701,6 +2035,7 @@ static cn_status sort_unpark_op(exec_op *oper)
     struct sort_state *state = PRIV(struct sort_state, oper);
     if (!state->parked) return CN_OK;
     CN_TRY(sort_unpark(&state->sorter, SORT_SLABS_LONG_MIN));
+    if (long_count(state) > 0) CN_TRY(pc_array_unpark(&long_of(state)->order, 1));
     state->parked = false;
     return CN_OK;
 }
@@ -1714,6 +2049,10 @@ static void sort_close_op(exec_op *oper)
     state->record = (mem_slab){0};
     if (state->side.ptr == nullptr) return;
     if (state->drops) refs_release(oper);
+    if (long_of(state)->open) {
+        pc_array_close(&long_of(state)->order);
+        tmp_stream_drop(&long_of(state)->rows);
+    }
     tmp_stream_drop(state->side.ptr);
     exec_op_slab_put(oper, state->side);
     state->side = (mem_slab){0};
@@ -1726,6 +2065,7 @@ static const exec_vtab sort_vtab = {sort_open_op,   sort_push_op,   sort_finish_
 struct result_state {
     plan_ref columns;
     uint32_t pos;
+    uint8_t empty_rows;
 };
 
 static cn_status result_open(exec_op *oper, struct exec_ctx *ctx)
@@ -1735,6 +2075,7 @@ static cn_status result_open(exec_op *oper, struct exec_ctx *ctx)
     CN_TRY(exec_node_get(ctx, oper->node, &node));
     CN_TRY(exec_object_get(ctx, node.params, &params, sizeof params));
     PRIV(struct result_state, oper)->columns = params.columns;
+    PRIV(struct result_state, oper)->empty_rows = params.empty_rows != 0;
     return CN_OK;
 }
 
@@ -1743,7 +2084,7 @@ static cn_status result_push(exec_op *oper, struct exec_batch *batch)
     struct result_state *state = PRIV(struct result_state, oper);
     struct exec_ctx *ctx = exec_op_ctx(oper);
     struct exec_batch *out = exec_out(oper);
-    if (out->n_cols == 0) return CN_OK; /* a statement that returns no column gives no row */
+    if (out->n_cols == 0 && !state->empty_rows) return CN_OK; /* a statement that returns no column gives no row */
     for (; state->pos < exec_live_count(batch); state->pos++) {
         uint32_t row = exec_live_row(batch, state->pos);
         CN_TRY(exec_row_begin_or_emit(oper, out));
@@ -1790,6 +2131,7 @@ static const exec_vtab *vtabs[PLAN_OP_COUNT] = {
     [PLAN_OP_JOIN] = &exec_join_vtab,
     [PLAN_OP_APPLY] = &exec_apply_vtab,
     [PLAN_OP_UNION] = &exec_union_vtab,
+    [PLAN_OP_SIDE_EFFECT] = &exec_side_effect_vtab,
     [PLAN_OP_REPEAT] = &exec_repeat_vtab,
     [PLAN_OP_MINUS] = &exec_minus_vtab,
     [PLAN_OP_CONSTRUCT_GRAPH] = &exec_construct_vtab,
@@ -1844,7 +2186,7 @@ static struct exec_op_decl decls[PLAN_OP_COUNT] = {
     [PLAN_OP_UNION] = DECL(2, SUB),
     [PLAN_OP_INTERSECT] = DECL(6, SUB),
     [PLAN_OP_EXCEPT] = DECL(6, SUB),
-    [PLAN_OP_MINUS] = DECL(9, SUB),
+    [PLAN_OP_MINUS] = DECL(10, SUB),
     [PLAN_OP_AGGREGATE] = DECL(3, EXEC_OP_PARK_INPUT),
     [PLAN_OP_EAGER] = DECL(2, BLOCK_PARK),
     [PLAN_OP_REPEAT] = DECL(4, SUB),

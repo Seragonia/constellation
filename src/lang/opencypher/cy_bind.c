@@ -45,8 +45,21 @@ static const char *detail_code(uint32_t detail)
     case CY_DETAIL_PROCEDURE_NOT_FOUND: return "ProcedureError.ProcedureNotFound";
     case CY_DETAIL_INVALID_RELATIONSHIP_PATTERN: return "SyntaxError.InvalidRelationshipPattern";
     case CY_DETAIL_UNEXPECTED_SYNTAX: return "SyntaxError.UnexpectedSyntax";
+    case CY_DETAIL_INVALID_NUMBER_OF_ARGUMENTS: return "SyntaxError.InvalidNumberOfArguments";
+    case CY_DETAIL_INVALID_ARGUMENT_PASSING_MODE: return "SyntaxError.InvalidArgumentPassingMode";
     default: return "";
     }
+}
+
+/* The diagnostic kind of an error the binder raises. */
+static uint8_t diag_kind(cn_status code, uint32_t detail)
+{
+    if (code == CN_ERR_UNSUPPORTED) return CN_DIAG_UNSUPPORTED;
+    if (code == CN_ERR_TYPE || detail == CY_DETAIL_INVALID_ARGUMENT_TYPE) return CN_DIAG_TYPE;
+    if (detail == CY_DETAIL_INVALID_NUMBER_OF_ARGUMENTS || detail == CY_DETAIL_INVALID_ARGUMENT_PASSING_MODE)
+        return CN_DIAG_ARGUMENTS;
+    if (detail == LANG_DETAIL_UNDEFINED_VARIABLE || detail == CY_DETAIL_PROCEDURE_NOT_FOUND) return CN_DIAG_UNKNOWN_NAME;
+    return CN_DIAG_SYNTAX;
 }
 
 static void error_fill(struct base_error *err, cn_status code, uint32_t detail, uint64_t pos, const char *message)
@@ -56,8 +69,9 @@ static void error_fill(struct base_error *err, cn_status code, uint32_t detail, 
     err->position = pos;
     err->phase = CN_PHASE_COMPILE;
     (void)snprintf(err->language_code, sizeof err->language_code, "%s", detail_code(detail));
-    base_error_set_diag(err, code == CN_ERR_UNSUPPORTED ? CN_DIAG_UNSUPPORTED : CN_DIAG_SYNTAX, (cn_slice){0});
+    base_error_set_diag(err, diag_kind(code, detail), (cn_slice){0});
 }
+
 
 cn_status cy_fail(struct cy_bind *bind, cn_status code, uint32_t detail, uint64_t pos, const char *message)
 {
@@ -69,6 +83,15 @@ cn_status cy_miss(struct cy_bind *bind, cn_status code, uint32_t detail, uint64_
 {
     if (!bind->missed) error_fill(&bind->miss, code, detail, pos, message);
     bind->missed = true;
+    return CN_OK;
+}
+
+cn_status cy_miss_function(struct cy_bind *bind, uint64_t pos, const char *message, const uint8_t *name, uint32_t len)
+{
+    if (bind->missed) return CN_OK;
+    CN_TRY(cy_miss(bind, CN_ERR_SEMANTIC, CY_DETAIL_UNKNOWN_FUNCTION, pos, message));
+    base_error_set_diag(&bind->miss, CN_DIAG_UNKNOWN_NAME, (cn_slice){name, len});
+    lang_suggest_functions(&bind->miss, bind->binder->funcs, CN_LANG_OPENCYPHER, name, len);
     return CN_OK;
 }
 
@@ -341,6 +364,21 @@ cn_status cy_lookup(struct cy_bind *bind, const struct lang_ast *variable, struc
     return CN_OK;
 }
 
+cn_status cy_undefined(struct cy_bind *bind, const struct lang_ast *variable, const char *message)
+{
+    plan_ref record = 0;
+    struct lang_name name;
+    CN_TRY(cy_name(bind, variable, 0, &record));
+    CN_TRY(lang_name_of(bind, record, &name));
+    cn_status code = bind_error(bind->binder, CN_ERR_SEMANTIC, LANG_DETAIL_UNDEFINED_VARIABLE, CN_DIAG_UNKNOWN_NAME,
+                                variable->offset, &name);
+    struct base_error *err = bind->run->error;
+    if (code != CN_ERR_SEMANTIC || err == nullptr) return code;
+    (void)snprintf(err->message, sizeof err->message, "%s", message);
+    (void)snprintf(err->language_code, sizeof err->language_code, "%s", detail_code(LANG_DETAIL_UNDEFINED_VARIABLE));
+    return code;
+}
+
 cn_status cy_watch_begin(struct cy_bind *bind, uint32_t first, uint32_t past, plan_ref *saved)
 {
     CN_TRY(cy_new(bind, &bind->watch, sizeof bind->watch, saved));
@@ -440,10 +478,11 @@ cn_status cy_argument(struct cy_bind *bind, plan_ref *out)
     return plan_node_new(bind->arena, PLAN_OP_ARGUMENT, out);
 }
 
-/* A new level over the current row: an Argument of every column, which projections keep in front. */
+/* A new level over the current row: an Argument of every column, which projections keep in front. The waiting
+ * sub-plans each add a column before this one runs (cy_place), so its own columns start after theirs. */
 cn_status cy_ctx_nested(struct cy_bind *bind)
 {
-    uint32_t n_cols = bind->ctx.n_cols;
+    uint32_t n_cols = bind->ctx.n_cols + bind->ctx.n_subs;
     plan_ref argument = 0;
     CN_TRY(cy_argument(bind, &argument));
     bind->ctx = (struct cy_ctx){
@@ -821,6 +860,8 @@ cn_status cy_done(struct cy_bind *bind)
     return CN_OK;
 }
 
+static cn_status cy_schema_step(struct cy_bind *bind);
+
 static cn_status frame_step(struct cy_bind *bind)
 {
     switch (bind->top.kind) {
@@ -830,6 +871,7 @@ static cn_status frame_step(struct cy_bind *bind)
     case CY_F_MATCH: return cy_match_step(bind);
     case CY_F_PATTERN: return cy_pattern_step(bind);
     case CY_F_SUBPLAN: return cy_subplan_step(bind);
+    case CY_F_SCHEMA: return cy_schema_step(bind);
     case CY_F_CREATE:
     case CY_F_MERGE:
     case CY_F_SET:
@@ -896,12 +938,14 @@ static cn_status schema_name_arg(struct cy_bind *bind, const struct lang_ast *no
     return cy_append(bind, args, expr);
 }
 
-/* CREATE or DROP of an index or constraint: one Catalog node whose arguments are constants (plan.h). An unnamed
- * object is named index_ or constraint_, then its label or type and its keys, joined by '_'. */
-static cn_status schema_plan(struct cy_bind *bind, const struct lang_ast *node, plan_ref *out)
+/* CREATE or DROP of an index or constraint: one Catalog node whose arguments are constants (plan.h), but for the
+ * bound OPTIONS expression of a full-text or vector index. An unnamed object is named index_, fulltext_, vector_ or
+ * constraint_, then its label or type and its keys, joined by '_'. */
+static cn_status schema_plan(struct cy_bind *bind, const struct lang_ast *node, plan_ref options, plan_ref *out)
 {
     const bool create = node->op == PLAN_CATALOG_CREATE_INDEX || node->op == PLAN_CATALOG_CREATE_CONSTRAINT;
     const bool index = node->op == PLAN_CATALOG_CREATE_INDEX || node->op == PLAN_CATALOG_DROP_INDEX;
+    const bool fulltext = (node->flags & CY_SCHEMA_FULLTEXT) != 0, vector = (node->flags & CY_SCHEMA_VECTOR) != 0;
     const val_ref flag = {.tag = (node->flags & CY_SCHEMA_IF) ? FMT_TAG_TRUE : FMT_TAG_FALSE};
     uint64_t count = 0, parts[CAT_PROPS_MAX + 1] = {0};
     plan_ref args = 0, first = 0;
@@ -911,10 +955,13 @@ static cn_status schema_plan(struct cy_bind *bind, const struct lang_ast *node, 
         CN_TRY(schema_name_arg(bind, node, &args, nullptr, parts, first != 0 ? 1 : 0));
         CN_TRY(schema_arg(bind, &args, &flag));
     } else {
-        const uint64_t n_props = (count - 3) / 2;
+        const uint64_t n_props = (count - 3 - ((node->flags & CY_SCHEMA_OPTIONS) ? 1 : 0)) / 2;
         if (n_props > 8)
             return cy_fail(bind, CN_ERR_UNSUPPORTED, CY_DETAIL_NOT_SUPPORTED, node->offset,
                            "an index or constraint takes at most 8 properties");
+        if (vector && n_props != 1)
+            return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_UNEXPECTED_SYNTAX, node->offset,
+                           "a vector index takes one property");
         if ((node->flags & CY_SCHEMA_NOT_NULL) && n_props != 1)
             return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_UNEXPECTED_SYNTAX, node->offset,
                            "IS NOT NULL takes one property");
@@ -934,14 +981,17 @@ static cn_status schema_plan(struct cy_bind *bind, const struct lang_ast *node, 
         } else {
             parts[0] = 2;
             for (uint64_t i = 0; i < n_props; i++) parts[1 + i] = 4 + 2 * i;
-            CN_TRY(schema_name_arg(bind, node, &args, index ? "index" : "constraint", parts, (uint32_t)n_props + 1));
+            const char *prefix = fulltext ? "fulltext" : vector ? "vector" : index ? "index" : "constraint";
+            CN_TRY(schema_name_arg(bind, node, &args, prefix, parts, (uint32_t)n_props + 1));
         }
         parts[0] = 2;
         CN_TRY(schema_name_arg(bind, node, &args, nullptr, parts, 1));
-        const int64_t kind = index                                  ? PLAN_SCHEMA_VALUE
-                             : (node->flags & CY_SCHEMA_UNIQUE)     ? PLAN_SCHEMA_UNIQUE
+        const int64_t kind = fulltext                             ? PLAN_SCHEMA_FULLTEXT
+                             : vector                             ? PLAN_SCHEMA_VECTOR
+                             : index                              ? PLAN_SCHEMA_VALUE
+                             : (node->flags & CY_SCHEMA_UNIQUE)   ? PLAN_SCHEMA_UNIQUE
                              : (node->flags & CY_SCHEMA_NOT_NULL) ? PLAN_SCHEMA_NOT_NULL
-                                                                    : PLAN_SCHEMA_KEY;
+                                                                  : PLAN_SCHEMA_KEY;
         const val_ref kind_value = {.tag = FMT_TAG_INTEGER, .u.i = kind};
         const val_ref element = {.tag = FMT_TAG_INTEGER,
                                  .u.i = (node->flags & CY_SCHEMA_REL) ? PLAN_SCHEMA_REL : PLAN_SCHEMA_NODE};
@@ -952,6 +1002,9 @@ static cn_status schema_plan(struct cy_bind *bind, const struct lang_ast *node, 
             parts[0] = 4 + 2 * i;
             CN_TRY(schema_name_arg(bind, node, &args, nullptr, parts, 1));
         }
+        if (options != 0) CN_TRY(cy_append(bind, &args, options));
+        if (options == 0 && (fulltext || vector))
+            CN_TRY(schema_arg(bind, &args, &(const val_ref){.tag = FMT_TAG_NULL}));
     }
     const struct plan_catalog params = {.args = args, .op = node->op};
     CN_TRY(cy_node(bind, PLAN_OP_CATALOG, 0, &params, sizeof params, out));
@@ -973,7 +1026,23 @@ static cn_status schema_query(struct cy_bind *bind, plan_ref root, bool *done)
     if (node.kind != CY_AST_SCHEMA) return CN_OK;
     *done = true;
     bind->has_top = false;
-    return schema_plan(bind, &node, &bind->value.expr);
+    if (!(node.flags & CY_SCHEMA_OPTIONS)) return schema_plan(bind, &node, 0, &bind->value.expr);
+    // The OPTIONS expression binds in a frame of its own; cy_schema_step makes the plan after it.
+    plan_ref options = 0;
+    CN_TRY(cy_push(bind, CY_F_SCHEMA, child, 0));
+    CN_TRY(cy_child(bind, &node, bind->top.count - 1, &options));
+    return cy_push_expr(bind, options, 0);
+}
+
+static cn_status cy_schema_step(struct cy_bind *bind)
+{
+    const struct lang_ast node = bind->top.node;
+    const plan_ref options = bind->value.expr;
+    plan_ref plan = 0;
+    CN_TRY(schema_plan(bind, &node, options, &plan));
+    CN_TRY(cy_done(bind));
+    bind->value = (struct cy_val){.expr = plan};
+    return CN_OK;
 }
 
 cn_status cy_bind_open(struct lang_compile *compile, struct cy_bind *bind, plan_ref root)
@@ -1014,4 +1083,5 @@ void cy_bind_close(struct cy_bind *bind)
 {
     if (bind->frames_open) pc_stack_close(&bind->frames);
     bind->frames_open = false;
+    bind_name_index_close(&bind->param_index);
 }

@@ -7,7 +7,12 @@ import time
 import constellation as cn
 import pytest
 
-LONG = "UNWIND range(1, 1000000000) AS i RETURN i"
+# Its one row needs every input row, so the call that parks is execute or the first fetch, whichever waits for it.
+LONG = "UNWIND range(1, 1000000000) AS i RETURN count(i)"
+# The stub's markers hold a commit for 300 ms or lose its outcome; the engine has no such hook.
+STUB_ONLY = pytest.mark.skipif(
+    not cn.version().startswith("constellation-stub"), reason="needs the stub's slow or unknown commit"
+)
 
 
 @pytest.fixture
@@ -20,6 +25,11 @@ def later(seconds, action):
     timer = threading.Timer(seconds, action)
     timer.start()
     return timer
+
+
+def run_long(conn):
+    with conn.execute(LONG) as result:
+        result.fetchall()
 
 
 def test_other_threads_run_during_a_query(conn):
@@ -38,7 +48,7 @@ def test_other_threads_run_during_a_query(conn):
     before = len(ticks)
     try:
         with pytest.raises(cn.Error) as raised:
-            conn.execute(LONG)
+            run_long(conn)
         during = len(ticks) - before
     finally:
         stop.set()
@@ -52,14 +62,16 @@ def test_ctrl_c_stops_a_query(conn):
     later(0.3, _thread.interrupt_main)
     start = time.monotonic()
     with pytest.raises(KeyboardInterrupt):
-        conn.execute(LONG)
+        run_long(conn)
     assert time.monotonic() - start < 5
     with conn.execute("RETURN $a", {"a": 1}) as result:
         assert result.fetchall() == [(1,)]
 
 
+@STUB_ONLY
 def test_ctrl_c_during_a_queued_commit(conn):
     conn.begin()
+    conn.execute("CREATE ()").close()
     conn.prepare("RETURN $a /* stub:slow_commit */").close()
     later(0.1, _thread.interrupt_main)
     with pytest.raises(KeyboardInterrupt) as raised:
@@ -67,6 +79,7 @@ def test_ctrl_c_during_a_queued_commit(conn):
     assert raised.value.commit_csn > 0
 
 
+@STUB_ONLY
 def test_ctrl_c_during_a_commit_with_unknown_outcome(conn):
     conn.begin()
     conn.prepare("RETURN $a /* stub:slow_commit stub:commit_unknown */").close()
@@ -81,7 +94,7 @@ def test_ctrl_c_during_a_commit_with_unknown_outcome(conn):
 def test_close_from_another_thread_during_a_query(conn):
     later(0.3, conn.cancel)
     with pytest.raises(cn.Error):
-        conn.execute(LONG)
+        run_long(conn)
     closer = threading.Thread(target=conn.parent.close)
     closer.start()
     closer.join()

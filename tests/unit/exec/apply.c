@@ -24,7 +24,7 @@ static void graph(void)
     sd_rel_add(GRAPH, 2, T1, 3);
 }
 
-static void cnt_init(uint8_t *state)
+static void cnt_init(struct exec_ctx *, uint8_t *state)
 {
     memset(state, 0, 8);
 }
@@ -41,7 +41,7 @@ static cn_status cnt_finalize(struct exec_ctx *, const uint8_t *state, val_ref *
     return CN_OK;
 }
 
-static cn_status cnt_empty(val_ref *out)
+static cn_status cnt_empty(struct exec_ctx *, val_ref *out)
 {
     *out = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = 0};
     return CN_OK;

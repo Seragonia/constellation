@@ -1,0 +1,174 @@
+/* One workload run in full on a database at the smallest memory limit (16 MiB temp cap) and on one at 256 MiB, at one
+ * and four workers: every statement must succeed on both and give the same rows, across writes, sorts, aggregates,
+ * merges, subqueries, deletes and the SPARQL and Gremlin front ends. */
+#include "engine_test.h"
+
+#include <stdlib.h>
+
+enum : uint32_t { TEXT_MAX = 1u << 12 };
+
+static cn_error error;
+static char got[TEXT_MAX];
+static size_t got_len;
+
+static void put(const char *bytes, size_t n)
+{
+    if (n > sizeof got - 1 - got_len) n = sizeof got - 1 - got_len;
+    memcpy(got + got_len, bytes, n);
+    got_len += n;
+    got[got_len] = 0;
+}
+
+/* Runs text and keeps its rows in got: scalar cells joined by ',', rows ended by ';', null as '-'. */
+static cn_status run(cn_conn conn, uint32_t lang, const char *text)
+{
+    cn_stmt stmt;
+    cn_result result;
+    cn_batch batch;
+    got_len = 0;
+    got[0] = 0;
+    cn_status status = cn_prepare(conn, lang, text, strlen(text), 0, &stmt, &error);
+    if (status != CN_OK) return status;
+    status = cn_execute(stmt, &result, &error);
+    if (status == CN_OK) {
+        uint32_t n_cols = 0;
+        cn_result_column_count(result, &n_cols);
+        while ((status = cn_result_next(result, &batch, &error)) == CN_OK) {
+            uint32_t rows = 0;
+            cn_batch_rows(batch, &rows);
+            for (uint32_t row = 0; row < rows; row++)
+                for (uint32_t col = 0; col < n_cols; col++) {
+                    cn_value value;
+                    char buf[256];
+                    uint32_t n = 0;
+                    uint8_t done = 0;
+                    if (cn_batch_value(batch, col, row, &value) == CN_OK && value.type == CN_TYPE_NULL)
+                        put("-", 1);
+                    else if (cn_value_text(&value, CN_TEXT_PLAIN, 0, buf, sizeof buf, &n, &done) == CN_OK && done)
+                        put(buf, n);
+                    else
+                        put("?", 1);
+                    put(col + 1 == n_cols ? ";" : ",", 1);
+                }
+            cn_batch_release(batch);
+        }
+        if (status == CN_EOF) status = CN_OK;
+        if (cn_result_close(result) != CN_OK && status == CN_OK) status = CN_ERR_INTERNAL;
+    }
+    if (cn_stmt_close(stmt) != CN_OK && status == CN_OK) status = CN_ERR_INTERNAL;
+    return status;
+}
+
+/* A fresh database at N workers, this limit and a 16 MiB temp cap, with one connection. */
+static bool open_capped(const char *name, uint32_t threads, uint64_t limit, char *path, cn_db *database, cn_conn *conn)
+{
+    char tagged[64];
+    snprintf(tagged, sizeof tagged, "%s_%u_%llu", name, threads, (unsigned long long)(limit >> 20));
+    scratch_path(path, MAX_PATH, tagged);
+    cn_open_options options = {
+        .struct_size = sizeof options, .memory_limit = limit, .threads = threads, .temp_max_bytes = 16ull << 20};
+    if (cn_open(path, strlen(path), &options, database, &error) != CN_OK) {
+        printf("  open %s at N=%u: %s\n", tagged, threads, cn_error_message(&error));
+        return false;
+    }
+    if (cn_connect(*database, conn, nullptr) == CN_OK) return true;
+    cn_close(*database);
+    DeleteFileA(path);
+    return false;
+}
+
+static bool close_at(const char *path, cn_db database, cn_conn conn)
+{
+    return cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK && DeleteFileA(path);
+}
+
+/* The smallest limit cn_open accepts at N workers, read from the refusal of a smaller one. */
+static uint64_t smallest_limit(uint32_t threads)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    scratch_path(path, sizeof path, "operators_smallest");
+    cn_open_options options = {.struct_size = sizeof options, .memory_limit = 1u << 20, .threads = threads};
+    if (cn_open(path, strlen(path), &options, &database, &error) != CN_ERR_LIMIT_TOO_SMALL) return 0;
+    const char *digits = strpbrk(cn_error_message(&error), "0123456789");
+    DeleteFileA(path);
+    return digits == nullptr ? 0 : strtoull(digits, nullptr, 10);
+}
+
+struct step {
+    uint32_t lang;
+    const char *text;
+    const char *rows; /* the rows both databases must give, or nullptr to compare the two only */
+};
+
+static const struct step workload[] = {
+    {CN_LANG_OPENCYPHER, "UNWIND range(1, 20000) AS i CREATE (:P {i: i, s: 'p' + toString(i), g: i % 100})", ""},
+    {CN_LANG_OPENCYPHER,
+     "MATCH (a:P), (b:P) WHERE b.i = a.i + 1 AND a.i % 2 = 0 CREATE (a)-[:N {w: a.i}]->(b)", ""},
+    {CN_LANG_OPENCYPHER, "MATCH (p:P) RETURN p.g AS g, count(*) AS c, sum(p.i) AS s ORDER BY g LIMIT 5", nullptr},
+    {CN_LANG_OPENCYPHER, "MATCH (p:P) RETURN p.s ORDER BY p.s DESC SKIP 100 LIMIT 3", nullptr},
+    {CN_LANG_OPENCYPHER, "MATCH (p:P) RETURN DISTINCT p.g ORDER BY p.g LIMIT 3", "0;1;2;"},
+    {CN_LANG_OPENCYPHER, "MATCH (a:P)-[r:N]->(b:P) RETURN count(*), sum(r.w)", "9999,99990000;"},
+    {CN_LANG_OPENCYPHER, "MATCH (a:P) WHERE a.i < 2000 OPTIONAL MATCH (a)-[:N]->(b) RETURN count(a), count(b)",
+     "1999,999;"},
+    {CN_LANG_OPENCYPHER, "MATCH (a:P) WITH a.g AS g, collect(a.i) AS l RETURN g, size(l) ORDER BY g LIMIT 3", nullptr},
+    {CN_LANG_OPENCYPHER, "UNWIND range(1, 30000) AS i WITH i ORDER BY (i * 7919) % 30011 RETURN sum(i)",
+     "450015000;"},
+    {CN_LANG_OPENCYPHER, "MATCH (p:P) WHERE p.i % 10 = 0 SET p.t = true", ""},
+    {CN_LANG_OPENCYPHER, "MATCH (p:P {t: true}) RETURN count(*)", "2000;"},
+    {CN_LANG_OPENCYPHER, "MATCH (p:P) WHERE p.i > 19000 DETACH DELETE p", ""},
+    {CN_LANG_OPENCYPHER, "MATCH (p:P) RETURN count(*)", "19000;"},
+    {CN_LANG_OPENCYPHER, "MERGE (x:M {k: 1}) ON CREATE SET x.n = 1 ON MATCH SET x.n = x.n + 1 RETURN x.n", "1;"},
+    {CN_LANG_OPENCYPHER, "MERGE (x:M {k: 1}) ON CREATE SET x.n = 1 ON MATCH SET x.n = x.n + 1 RETURN x.n", "2;"},
+    {CN_LANG_OPENCYPHER, "CALL { MATCH (p:P) RETURN max(p.i) AS m } RETURN m", "19000;"},
+    {CN_LANG_OPENCYPHER, "MATCH (p:P) WHERE p.i <= 50 RETURN reduce(s = 0, x IN collect(p.i) | s + x)", "1275;"},
+    {CN_LANG_SPARQL, "PREFIX x: <http://x/> INSERT DATA { x:a x:p x:b . x:b x:p x:c }", ""},
+    {CN_LANG_SPARQL, "PREFIX x: <http://x/> SELECT ?s ?o WHERE { ?s x:p ?o } ORDER BY ?s", nullptr},
+    {CN_LANG_GREMLIN, "g.V().hasLabel('P').count()", "19000;"},
+};
+
+/* The workload on A at the smallest limit and on B at 256 MiB, both at N workers; each step must agree. */
+static bool compare_at(uint32_t threads)
+{
+    char path_a[MAX_PATH], path_b[MAX_PATH];
+    static char rows_a[TEXT_MAX], msg_a[256];
+    cn_db db_a, db_b;
+    cn_conn conn_a, conn_b;
+    // smallest_limit opens a database of its own, so it is read before A and B exist.
+    const uint64_t small = smallest_limit(threads);
+    if (small == 0) {
+        printf("  no smallest limit at N=%u\n", threads);
+        return false;
+    }
+    if (!open_capped("e2e_small_a", threads, small, path_a, &db_a, &conn_a)) return false;
+    if (!open_capped("e2e_small_b", threads, 256ull << 20, path_b, &db_b, &conn_b)) {
+        close_at(path_a, db_a, conn_a);
+        return false;
+    }
+    bool ok = true;
+    for (uint32_t i = 0; i < sizeof workload / sizeof workload[0]; i++) {
+        const struct step *s = &workload[i];
+        const cn_status status_a = run(conn_a, s->lang, s->text);
+        snprintf(msg_a, sizeof msg_a, "%s", status_a != CN_OK ? cn_error_message(&error) : "");
+        snprintf(rows_a, sizeof rows_a, "%s", got);
+        const cn_status status_b = run(conn_b, s->lang, s->text);
+        const char *msg_b = status_b != CN_OK ? cn_error_message(&error) : "";
+        const bool same = status_a == CN_OK && status_b == CN_OK && strcmp(rows_a, got) == 0;
+        if (same && (s->rows == nullptr || strcmp(got, s->rows) == 0)) continue;
+        ok = false;
+        printf("  N=%u: %.300s\n  at the smallest limit: status %u %s\n  rows %s\n  at 256 MiB: status %u %s\n  rows %s\n",
+               threads, s->text, status_a, msg_a, rows_a, status_b, msg_b, got);
+        if (s->rows != nullptr) printf("  want %s\n", s->rows);
+    }
+    ok &= close_at(path_a, db_a, conn_a);
+    ok &= close_at(path_b, db_b, conn_b);
+    return ok;
+}
+
+/* At the smallest limit every statement succeeds with the rows it gives at 256 MiB, at 1 and 4 workers. */
+CN_TEST(u_api_e2e_smallest_limit)
+{
+    bool ok = compare_at(1);
+    ok &= compare_at(4);
+    CN_CHECK(ok);
+}

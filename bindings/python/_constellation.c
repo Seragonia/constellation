@@ -868,6 +868,24 @@ static PyObject *stmt_bind_sink(PyObject *self, PyObject *args)
     return stmt_bind_stream(self, args, true);
 }
 
+/* bind_arrow(name, data): the stream of data's __arrow_c_stream__() capsule, which the statement takes. */
+static PyObject *stmt_bind_arrow(PyObject *self, PyObject *args)
+{
+    ENTER(self);
+    const char *name;
+    Py_ssize_t len;
+    PyObject *data;
+    if (!PyArg_ParseTuple(args, "s#O", &name, &len, &data)) return nullptr;
+    PyObject *capsule = PyObject_CallMethod(data, "__arrow_c_stream__", nullptr);
+    if (!capsule) return nullptr;
+    struct ArrowArrayStream *stream = PyCapsule_GetPointer(capsule, "arrow_array_stream");
+    cn_status s = CN_OK;
+    if (stream) s = cn_bind_arrow_source((cn_stmt){o->h}, name, (uint64_t)len, stream);
+    Py_DECREF(capsule);
+    if (!stream) return nullptr;
+    return s ? fail(s, nullptr) : Py_NewRef(Py_None);
+}
+
 static PyObject *stmt_execute(PyObject *self, PyObject *unused)
 {
     (void)unused;
@@ -1148,6 +1166,19 @@ static PyObject *writer_scalar(PyObject *self, PyObject *args)
     return s ? fail(s, nullptr) : Py_NewRef(Py_None);
 }
 
+/* A large string or bytes scalar of the declared length, sent with write(); UINT64_MAX: ended by end(). */
+static PyObject *writer_large(PyObject *self, PyObject *args)
+{
+    ENTER(self);
+    unsigned int type;
+    unsigned long long length;
+    if (!PyArg_ParseTuple(args, "IK", &type, &length)) return nullptr;
+    cn_value v = {.type = type, .flags = CN_VALUE_LARGE, .u.bytes.len = length};
+    cn_status s;
+    UNLOCKED(s = cn_value_writer_scalar((cn_value_writer){o->h}, &v));
+    return s ? fail(s, nullptr) : Py_NewRef(Py_None);
+}
+
 static PyObject *writer_write(PyObject *self, PyObject *args)
 {
     ENTER(self);
@@ -1251,6 +1282,7 @@ static PyMethodDef stmt_methods[] = {
     M("bind_writer", stmt_writer, METH_VARARGS),
     M("bind_source", stmt_bind_source, METH_VARARGS),
     M("bind_sink", stmt_bind_sink, METH_VARARGS),
+    M("bind_arrow", stmt_bind_arrow, METH_VARARGS),
     M("_execute", stmt_execute, METH_NOARGS),
     M_END,
 };
@@ -1282,8 +1314,9 @@ static PyMethodDef reader_methods[] = {
 };
 static PyMethodDef writer_methods[] = {
     M("close", obj_close, METH_NOARGS),     M("_scalar", writer_scalar, METH_VARARGS),
-    M("write", writer_write, METH_VARARGS), M("_begin", writer_begin, METH_VARARGS),
-    M("end", writer_end, METH_NOARGS),      M_END,
+    M("_large", writer_large, METH_VARARGS), M("write", writer_write, METH_VARARGS),
+    M("_begin", writer_begin, METH_VARARGS), M("end", writer_end, METH_NOARGS),
+    M_END,
 };
 static PyMethodDef lob_methods[] = {
     M("close", obj_close, METH_NOARGS),

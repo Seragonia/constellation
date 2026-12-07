@@ -198,8 +198,97 @@ static bool json_holds(const val_ref *value)
     }
 }
 
+static bool is_container(const val_ref *value)
+{
+    uint8_t tag = fn_tag(value);
+    return tag == FMT_TAG_LIST || tag == FMT_TAG_SET || tag == FMT_TAG_MAP;
+}
+
+/* The open containers of a value written as JSON, in slabs chained as it nests. */
+struct json_level {
+    struct fn_iter iter;
+    uint8_t first;
+};
+struct json_slab {
+    mem_slab self;
+    struct json_slab *below;
+    uint64_t used_below;
+    struct json_level levels[];
+};
+enum : uint64_t { JSON_LEVELS = (MEM_SLAB_BYTES - sizeof(struct json_slab)) / sizeof(struct json_level) };
+
+static cn_status json_push(struct exec_ctx *ctx, struct json_slab **top, uint64_t *used, const val_ref *value,
+                           struct val_builder *out)
+{
+    if (*top == nullptr || *used == JSON_LEVELS) {
+        mem_slab slab;
+        CN_TRY(mem_slab_get(ctx->run.runtime, ctx->run.account, &slab));
+        struct json_slab *next = slab.ptr;
+        *next = (struct json_slab){.self = slab, .below = *top, .used_below = *used};
+        *top = next;
+        *used = 0;
+    }
+    struct json_level *level = &(*top)->levels[*used];
+    level->first = 1;
+    CN_TRY(fn_iter_open(&level->iter, ctx, value));
+    (*used)++;
+    return out == nullptr ? CN_OK : put_char(out, level->iter.tag == FMT_TAG_MAP ? '{' : '[');
+}
+
+static void json_pop(struct exec_ctx *ctx, struct json_slab **top, uint64_t *used)
+{
+    fn_iter_close(&(*top)->levels[--*used].iter);
+    if (*used != 0) return;
+    struct json_slab *below = (*top)->below;
+    *used = (*top)->used_below;
+    mem_slab_put(ctx->run.runtime, ctx->run.account, (*top)->self);
+    *top = below;
+}
+
+static cn_status put_value(struct exec_ctx *ctx, struct val_builder *out, const val_ref *value, bool as_id);
+
+/* A list, set or map as JSON to any depth, or with out null only whether JSON holds every item. */
+static cn_status put_container(struct exec_ctx *ctx, struct val_builder *out, const val_ref *value, bool *fits)
+{
+    struct json_slab *top = nullptr;
+    uint64_t used = 0;
+    *fits = true;
+    cn_status status = json_push(ctx, &top, &used, value, out);
+    while (status == CN_OK && top != nullptr) {
+        struct json_level *level = &top->levels[used - 1];
+        val_ref key, item;
+        status = fn_iter_next(&level->iter, &key, &item);
+        if (status == CN_EOF) {
+            uint8_t closer = level->iter.tag == FMT_TAG_MAP ? '}' : ']';
+            json_pop(ctx, &top, &used);
+            status = out == nullptr ? CN_OK : put_char(out, closer);
+            continue;
+        }
+        if (status != CN_OK) break;
+        if (out != nullptr) {
+            if (!level->first) status = put_char(out, ',');
+            if (status == CN_OK && key.tag != FMT_TAG_NULL) status = put_json_string(ctx, out, &key);
+            if (status == CN_OK && key.tag != FMT_TAG_NULL) status = put_char(out, ':');
+        }
+        level->first = 0;
+        if (status != CN_OK) break;
+        if (is_container(&item)) {
+            status = json_push(ctx, &top, &used, &item, out);
+        } else if (!json_holds(&item) || (item.tag == FMT_TAG_FLOAT && !isfinite(item.u.f))) {
+            *fits = false;
+            break;
+        } else if (out != nullptr) {
+            status = put_value(ctx, out, &item, false);
+        }
+    }
+    while (top != nullptr) json_pop(ctx, &top, &used);
+    return status;
+}
+
 static cn_status put_value(struct exec_ctx *ctx, struct val_builder *out, const val_ref *value, bool as_id)
 {
+    bool fits = true;
+    if (is_container(value)) return put_container(ctx, out, value, &fits);
     if (value->tag == FMT_TAG_STRING || value->tag == FMT_TAG_LOB_REF) return put_json_string(ctx, out, value);
     struct tree_sink sink = {{tree_sink_write}, out};
     if (as_id && value->tag == FMT_TAG_INTEGER) {
@@ -384,6 +473,11 @@ static cn_status scalar_entry(struct exec_ctx *ctx, struct tree_state *st, struc
         if (non_null) error = msg_null;
     } else if (value.tag == FMT_TAG_FLOAT && !isfinite(value.u.f)) {
         error = msg_float;
+    } else if (is_container(&value)) {
+        // Checked whole first, so a value JSON cannot hold leaves no part written.
+        bool fits = true;
+        CN_TRY(put_container(ctx, nullptr, &value, &fits));
+        if (!fits) error = msg_value;
     } else if (!json_holds(&value)) {
         error = msg_value;
     }

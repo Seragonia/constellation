@@ -820,6 +820,7 @@ static void hash_group_body(void *arg, uint32_t, int *failed)
     CN_CHECK(exec_funcs_open(&funcs, test->base.ctx.runtime, test->base.ctx.account) == CN_OK);
     static struct ot_rows rows;
     const uint32_t count_id = hash_func(funcs, "count", 0), min_id = hash_func(funcs, "min", 1);
+    const uint32_t collect_id = hash_func(funcs, "collect", 1);
     CN_CHECK(hash_rows(test, funcs, hash_agg_plan(test, count_id, 0, false), 0, &rows));
     CN_CHECK(count_rows_op(&rows, PLAN_OP_HASH_AGG) == 1 && count_rows_op(&rows, PLAN_OP_AGGREGATE) == 1 &&
              count_rows_op(&rows, PLAN_OP_SORT) == 0 && count_rows_op(&rows, PLAN_OP_AGG_FANOUT) == 0);
@@ -830,6 +831,10 @@ static void hash_group_body(void *arg, uint32_t, int *failed)
     CN_CHECK(count_rows_op(&rows, PLAN_OP_HASH_AGG) == 0 && count_rows_op(&rows, PLAN_OP_SORT) == 1 &&
              count_rows_op(&rows, PLAN_OP_AGG_FANOUT) == 1);
     CN_CHECK(hash_rows(test, funcs, hash_agg_plan(test, min_id, 1, false), 0, &rows));
+    CN_CHECK(count_rows_op(&rows, PLAN_OP_HASH_AGG) == 1 && count_rows_op(&rows, PLAN_OP_SORT) == 0);
+    CN_CHECK(hash_rows(test, funcs, hash_agg_plan(test, min_id, 1, true), 0, &rows));
+    CN_CHECK(count_rows_op(&rows, PLAN_OP_HASH_AGG) == 1 && count_rows_op(&rows, PLAN_OP_SORT) == 0);
+    CN_CHECK(hash_rows(test, funcs, hash_agg_plan(test, collect_id, 1, false), 0, &rows));
     CN_CHECK(count_rows_op(&rows, PLAN_OP_HASH_AGG) == 0 && count_rows_op(&rows, PLAN_OP_SORT) == 1);
     CN_CHECK(hash_rows(test, funcs, hash_distinct_plan(test), 0, &rows));
     CN_CHECK(count_rows_op(&rows, PLAN_OP_HASH_DISTINCT) == 1 && count_rows_op(&rows, PLAN_OP_DISTINCT) == 0);
@@ -1407,6 +1412,40 @@ static void count_join_swap_body(void *arg, uint32_t, int *failed)
 CN_TEST(u_opt_count_join_swapped)
 {
     CN_CHECK(ot_run(count_join_swap_body));
+}
+
+/* A keyed left, semi or anti Join of two scans becomes a HashJoin of its kind; under UNBOUND_COMPATIBLE, or inside
+ * an Apply, it stays a Join. */
+static void outer_hash_body(void *arg, uint32_t, int *failed)
+{
+    static const uint8_t kinds[] = {PLAN_JOIN_LEFT, PLAN_JOIN_SEMI, PLAN_JOIN_ANTI};
+    struct plan_test *test = arg;
+    base_counts();
+    for (size_t k = 0; k < sizeof kinds; k++) {
+        for (uint8_t rule = PLAN_NULL_NEVER_EQUAL; rule <= PLAN_UNBOUND_COMPATIBLE; rule++) {
+            plan_ref left = count_var(test, ot_scan(test, ot_label(test, 1), 0), 0);
+            plan_ref right = count_var(test, ot_scan(test, ot_label(test, 2), 0), 1);
+            plan_ref join = ot_join(test, kinds[k], left, right, true);
+            struct plan_node node;
+            struct plan_join params;
+            CN_CHECK(opt_node_read(&test->arena, join, &node) == CN_OK &&
+                     opt_read(&test->arena, node.params, &params, sizeof params) == CN_OK);
+            params.missing_rule = rule;
+            join = ot_set(test, join, OT_PARAMS(test, params), kinds[k], 0);
+            join = join_columns(test, join, kinds[k] == PLAN_JOIN_LEFT ? 2 : 1, 1);
+            plan_ref out = 0;
+            CN_CHECK(ot_compile(test, plan_test_node(test, PLAN_OP_RESULT, 1, 0, join), 0, &out, nullptr) == CN_OK);
+            const bool hashed = join_find(test, out, PLAN_OP_HASH_JOIN, &node) != 0;
+            CN_CHECK(hashed == (rule != PLAN_UNBOUND_COMPATIBLE));
+            CN_CHECK(!hashed || node.join_kind == kinds[k]);
+        }
+    }
+    plan_arena_unpin_all(&test->arena);
+}
+
+CN_TEST(u_opt_outer_hash_join)
+{
+    CN_CHECK(ot_run(outer_hash_body));
 }
 
 enum adj_shape { ADJ_ONE_HOP, ADJ_TWO_HOPS, ADJ_TO_BOUND, ADJ_INTO, ADJ_INTO_ANY };

@@ -786,6 +786,47 @@ CN_TEST(u_api_engine_sparql_long_iris)
     CN_CHECK(close_big(path, database, conn));
 }
 
+/* Terms of 990, 1,100 and 9,000 bytes, each a predicate and an object: every scan of the quads reads them back, and
+ * a pattern naming one finds its quad, before and after a reopen. */
+CN_TEST(u_api_engine_sparql_long_terms)
+{
+    static const uint32_t sizes[] = {990, 1100, 9000};
+    enum : size_t { TEXT = 20000 };
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    char *text = malloc(TEXT), *name = malloc(9001);
+    CN_CHECK(text != nullptr && name != nullptr);
+    CN_CHECK(open_big("sparql_long_terms", path, sizeof path, &database, &conn));
+    int64_t total = 0;
+    for (uint32_t i = 0; i < 3; i++) {
+        memset(name, 'k', sizes[i]);
+        name[sizes[i]] = 0;
+        (void)snprintf(text, TEXT, "INSERT DATA { <http://e/a> <http://p/%s> \"%s\" }", name, name);
+        CN_CHECK(sparql_write(conn, text));
+        total += sizes[i];
+    }
+    for (uint32_t pass = 0; pass < 2; pass++) {
+        CN_CHECK(sparql_int(conn, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }", 3));
+        CN_CHECK(sparql_int(conn, "SELECT (SUM(STRLEN(STR(?p))) AS ?n) WHERE { ?s ?p ?o }", total + 3 * 9));
+        CN_CHECK(sparql_int(conn, "SELECT (SUM(STRLEN(?o)) AS ?n) WHERE { ?s ?p ?o }", total));
+        for (uint32_t i = 0; i < 3; i++) {
+            memset(name, 'k', sizes[i]);
+            name[sizes[i]] = 0;
+            (void)snprintf(text, TEXT, "SELECT (COUNT(*) AS ?n) WHERE { ?s <http://p/%s> ?o }", name);
+            CN_CHECK(sparql_int(conn, text, 1));
+            (void)snprintf(text, TEXT, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p \"%s\" }", name);
+            CN_CHECK(sparql_int(conn, text, 1));
+        }
+        if (pass == 1) break;
+        CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+        CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    }
+    free(name);
+    free(text);
+    CN_CHECK(close_big(path, database, conn));
+}
+
 /* A write naming a 100,000-byte property key and a 100,000-byte parameter, bound by name. */
 CN_TEST(u_api_engine_long_names_write)
 {
@@ -860,4 +901,186 @@ CN_TEST(u_api_engine_long_schema_names)
     free(drop_unique);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path) != 0);
+}
+
+static bool cypher_int(cn_conn conn, const char *text, int64_t want)
+{
+    struct query q;
+    cn_value value = {0};
+    bool ok = query_open(conn, text, &q) && cn_batch_value(q.batch, 0, 0, &value) == CN_OK &&
+              value.type == CN_TYPE_INT64 && value.u.i64 == want;
+    return query_close(&q) && ok;
+}
+
+/* Nodes of 200 and 5,000 labels, one of them written twice: a label added, added again and one removed, the labels
+ * counted and matched, before and after a reopen. */
+CN_TEST(u_api_engine_many_labels)
+{
+    static const uint32_t counts[] = {200, 5000};
+    enum : size_t { TEXT = 60000 };
+    char path[MAX_PATH], query[256];
+    cn_db database;
+    cn_conn conn;
+    char *text = malloc(TEXT);
+    CN_CHECK(text != nullptr);
+    scratch_path(path, sizeof path, "many_labels");
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    for (uint32_t i = 0; i < 2; i++) {
+        const uint32_t count = counts[i];
+        size_t at = (size_t)snprintf(text, TEXT, "CREATE (");
+        // Descending, so the write sorts them.
+        for (uint32_t label = count; label-- > 0;) at += (size_t)snprintf(text + at, TEXT - at, ":L%u", label);
+        (void)snprintf(text + at, TEXT - at, ":L7 {k: %u})", count);
+        CN_CHECK(exec_text(conn, text) == CN_OK);
+        (void)snprintf(query, sizeof query, "MATCH (n {k: %u}) RETURN size(labels(n))", count);
+        CN_CHECK(cypher_int(conn, query, count));
+        (void)snprintf(text, TEXT, "MATCH (n {k: %u}) SET n:Extra", count);
+        CN_CHECK(exec_text(conn, text) == CN_OK && cypher_int(conn, query, count + 1));
+        CN_CHECK(exec_text(conn, text) == CN_OK && cypher_int(conn, query, count + 1));
+        (void)snprintf(text, TEXT, "MATCH (n {k: %u}) REMOVE n:L3", count);
+        CN_CHECK(exec_text(conn, text) == CN_OK && cypher_int(conn, query, count));
+    }
+    for (uint32_t pass = 0; pass < 2; pass++) {
+        CN_CHECK(cypher_int(conn, "MATCH (n:Extra) RETURN count(*)", 2));
+        CN_CHECK(cypher_int(conn, "MATCH (n:L3) RETURN count(*)", 0));
+        CN_CHECK(cypher_int(conn, "MATCH (n:L199) RETURN count(*)", 2));
+        CN_CHECK(cypher_int(conn, "MATCH (n:L4999) RETURN count(*)", 1));
+        CN_CHECK(cypher_int(conn, "MATCH (n {k: 5000}) RETURN size(labels(n))", 5000));
+        CN_CHECK(cypher_int(conn,
+                            "MATCH (n {k: 5000}) UNWIND labels(n) AS l WITH l WHERE l = 'Extra' OR l = 'L7' "
+                            "RETURN count(*)",
+                            2));
+        CN_CHECK(cypher_int(conn, "MATCH (n {k: 200}) RETURN size(labels(n))", 200));
+        // Label tests that read each node's labels: the node of 5,000 has more than a scan keeps.
+        CN_CHECK(cypher_int(conn, "MATCH (n) WHERE n:L7 OR n:Nope RETURN count(*)", 2));
+        CN_CHECK(cypher_int(conn, "MATCH (n) WHERE n:L4999 AND NOT n:L3 RETURN count(*)", 1));
+        CN_CHECK(cypher_int(conn, "MATCH (n) WHERE NOT n:L4999 RETURN count(*)", 1));
+        if (pass == 1) break;
+        CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+        CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    }
+    free(text);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path) != 0);
+}
+
+/* A 50,000-byte key: 'k' repeated, so keys that differ only at their tail or that are prefixes of one another are told
+ * apart only past the sorter's key window. */
+#define LONG_KEY "reduce(s = '', x IN range(1, 5000) | s + 'kkkkkkkkkk')"
+
+static bool list_is(cn_conn conn, const char *text, const char *want)
+{
+    struct text t;
+    return show(conn, text, &t) && strcmp(t.bytes, want) == 0;
+}
+
+CN_TEST(u_api_engine_sort_long_keys)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    scratch_path(path, sizeof path, "sort_long_keys");
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(list_is(conn,
+                     "WITH " LONG_KEY " AS big UNWIND [3, 1, 2, 1, 0] AS i "
+                     "WITH CASE i WHEN 0 THEN 'a' ELSE big + toString(i) END AS k, i ORDER BY k RETURN collect(i)",
+                     "[0,1,1,2,3]"));
+    CN_CHECK(list_is(conn,
+                     "WITH " LONG_KEY " AS big UNWIND [3, 1, 2, 1, 0] AS i "
+                     "WITH CASE i WHEN 0 THEN 'a' ELSE big + toString(i) END AS k, i ORDER BY k DESC RETURN collect(i)",
+                     "[3,2,1,1,0]"));
+    CN_CHECK(list_is(conn,
+                     "WITH " LONG_KEY " AS big UNWIND [1, 2, 3, 4] AS i "
+                     "WITH big + toString(i % 2) AS k, i ORDER BY k, i DESC RETURN collect(i)",
+                     "[4,2,3,1]"));
+    CN_CHECK(list_is(conn,
+                     "WITH " LONG_KEY " AS big UNWIND [3, 1, 2, 1, 0] AS i "
+                     "WITH CASE i WHEN 0 THEN 'a' ELSE big + toString(i) END AS k, i ORDER BY k LIMIT 3 "
+                     "RETURN collect(i)",
+                     "[0,1,1]"));
+    CN_CHECK(list_is(conn,
+                     "WITH " LONG_KEY " AS big UNWIND [3, 1, 2, 1, 0] AS i "
+                     "WITH CASE i WHEN 0 THEN 'a' ELSE big + toString(i) END AS k, i ORDER BY k DESC LIMIT 2 "
+                     "RETURN collect(i)",
+                     "[3,2]"));
+    CN_CHECK(list_is(conn,
+                     "WITH " LONG_KEY " AS big UNWIND [1, 0, 2] AS i "
+                     "WITH CASE i WHEN 0 THEN 'z' ELSE big + toString(i) END AS k, i ORDER BY k RETURN collect(i)",
+                     "[1,2,0]"));
+    CN_CHECK(list_is(conn,
+                     "WITH " LONG_KEY " AS big UNWIND [11, 1, 2] AS i "
+                     "WITH big + toString(i) AS k, i ORDER BY k RETURN collect(i)",
+                     "[1,11,2]"));
+    // 60 long rows of 7 keys, sorted among themselves.
+    CN_CHECK(list_is(conn,
+                     "WITH " LONG_KEY " AS big UNWIND range(1, 60) AS i "
+                     "WITH big + toString(i % 7) AS k, i % 7 AS r ORDER BY k WITH collect(r) AS rs "
+                     "RETURN CASE WHEN size(rs) = 60 AND all(j IN range(1, 59) WHERE rs[j - 1] <= rs[j]) "
+                     "THEN 1 ELSE 0 END",
+                     "1"));
+    // 2,500 rows over several output batches, one in 50 a long row whose key lies between the short keys 5 and 6.
+    CN_CHECK(list_is(conn,
+                     "WITH " LONG_KEY " AS big UNWIND range(1, 2500) AS i "
+                     "WITH CASE WHEN i % 50 = 0 THEN '5' + big + toString(i % 7) ELSE toString(i % 9) END AS k, "
+                     "CASE WHEN i % 50 = 0 THEN 50 + i % 7 ELSE 10 * (i % 9) END AS r ORDER BY k "
+                     "WITH collect(r) AS rs "
+                     "RETURN CASE WHEN size(rs) = 2500 AND all(j IN range(1, 2499) WHERE rs[j - 1] <= rs[j]) "
+                     "THEN 1 ELSE 0 END",
+                     "1"));
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path) != 0);
+}
+
+/* One CREATE of 700 nodes and 699 relationships (1,399 steps), run once and then under three rows, counted before and
+ * after a reopen: the operator takes any number of steps. */
+CN_TEST(u_api_engine_many_writes)
+{
+    static const char unwind[] = "UNWIND range(1, 3) AS i ";
+    enum : size_t { TEXT = 200000, PREFIX = sizeof unwind - 1 };
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    char *text = malloc(TEXT);
+    CN_CHECK(text != nullptr);
+    scratch_path(path, sizeof path, "many_writes");
+    memcpy(text, unwind, PREFIX);
+    size_t at = PREFIX;
+    at += (size_t)snprintf(text + at, TEXT - at, "CREATE (n0:W {k: 0})");
+    for (uint32_t i = 1; i < 700; i++) at += (size_t)snprintf(text + at, TEXT - at, ", (n%u:W {k: %u})", i, i);
+    for (uint32_t i = 0; i < 699; i++) at += (size_t)snprintf(text + at, TEXT - at, ", (n%u)-[:R]->(n%u)", i, i + 1);
+    CN_CHECK(at < TEXT);
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(exec_text(conn, text + PREFIX) == CN_OK);
+    CN_CHECK(cypher_int(conn, "MATCH (n:W) RETURN count(n)", 700));
+    CN_CHECK(cypher_int(conn, "MATCH (n:W) RETURN sum(n.k)", 244650));
+    CN_CHECK(cypher_int(conn, "MATCH (:W)-[r:R]->(:W) RETURN count(r)", 699));
+    CN_CHECK(cypher_int(conn, "MATCH (a:W {k: 698})-[:R]->(b:W) RETURN b.k", 699));
+    CN_CHECK(exec_text(conn, text) == CN_OK);
+    CN_CHECK(cypher_int(conn, "MATCH (n:W) RETURN count(n)", 2800));
+    CN_CHECK(cypher_int(conn, "MATCH (:W)-[r:R]->(:W) RETURN count(r)", 2796));
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(cypher_int(conn, "MATCH (n:W) RETURN count(n)", 2800));
+    CN_CHECK(cypher_int(conn, "MATCH (:W)-[r:R]->(:W) RETURN count(r)", 2796));
+    free(text);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path) != 0);
+}
+
+/* A satisfied LIMIT ends a read statement's inputs in a read-write transaction too; under a write it does not. */
+CN_TEST(u_api_engine_limit_stops)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    scratch_path(path, sizeof path, "limit_stops");
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(cypher_int(conn, "UNWIND range(1, 1000000000000) AS i WITH i LIMIT 3 RETURN sum(i)", 6));
+    CN_CHECK(cn_begin(conn, 0, nullptr) == CN_OK);
+    CN_CHECK(exec_text(conn, "CREATE (:L {k: 1})") == CN_OK);
+    CN_CHECK(cypher_int(conn, "UNWIND range(1, 1000000000000) AS i WITH i LIMIT 3 RETURN sum(i)", 6));
+    CN_CHECK(exec_text(conn, "UNWIND range(1, 50) AS i CREATE (:L {k: i}) WITH i LIMIT 2 RETURN i") == CN_OK);
+    CN_CHECK(cn_commit(conn, nullptr, nullptr) == CN_OK);
+    CN_CHECK(cypher_int(conn, "MATCH (n:L) RETURN count(n)", 51));
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
 }

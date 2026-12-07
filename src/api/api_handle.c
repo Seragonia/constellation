@@ -201,3 +201,38 @@ cn_status api_handle_close(uint64_t handle, uint8_t kind, void (*on_close)(struc
     api_leave();
     return CN_OK;
 }
+
+/* Test harness only: closes every live handle, leaves before their parents, so a test that failed half way leaves no
+ * database open with options the next test's open would have to match. */
+void api_test_close_all(void)
+{
+    static const uint8_t order[] = {CN_KIND_LOB,          CN_KIND_VALUE_READER, CN_KIND_VALUE_WRITER,
+                                    CN_KIND_BATCH,        CN_KIND_RESULT,       CN_KIND_STMT_BUILDER,
+                                    CN_KIND_STMT,         CN_KIND_CONN,         CN_KIND_DB};
+    for (uint32_t k = 0; k < sizeof order; k++) {
+        struct api_runtime *runtime = nullptr;
+        if (api_enter(&runtime) != CN_OK) return;
+        const uint32_t count = runtime->slot_count;
+        api_leave();
+        for (uint32_t slot = 0; slot < count; slot++) {
+            if (api_enter(&runtime) != CN_OK) return;
+            const struct api_slot *entry = api_slot_at(runtime, slot);
+            const uint64_t state = atomic_load_explicit(&entry->state, memory_order_acquire);
+            const bool live = (state & API_REFS) != 0 && !(state & API_CLOSING) && entry->kind == order[k];
+            const uint64_t handle = API_HANDLE(slot, order[k], api_state_gen(state));
+            api_leave();
+            if (!live) continue;
+            switch (order[k]) {
+            case CN_KIND_LOB: (void)cn_lob_close((cn_lob){handle}); break;
+            case CN_KIND_VALUE_READER: (void)cn_value_reader_close((cn_value_reader){handle}); break;
+            case CN_KIND_VALUE_WRITER: (void)cn_value_writer_close((cn_value_writer){handle}); break;
+            case CN_KIND_BATCH: (void)cn_batch_release((cn_batch){handle}); break;
+            case CN_KIND_RESULT: (void)cn_result_close((cn_result){handle}); break;
+            case CN_KIND_STMT_BUILDER: (void)cn_stmt_builder_abort((cn_stmt_builder){handle}); break;
+            case CN_KIND_STMT: (void)cn_stmt_close((cn_stmt){handle}); break;
+            case CN_KIND_CONN: (void)cn_disconnect((cn_conn){handle}); break;
+            default: (void)cn_close((cn_db){handle}); break;
+            }
+        }
+    }
+}

@@ -39,7 +39,7 @@ static int fixed_rank(const val_ref *left, const val_ref *right)
     return numeric != 0 ? numeric : (signbit(left->u.f) != 0) - (signbit(right->u.f) != 0);
 }
 
-static void count_init(uint8_t *state)
+static void count_init(struct exec_ctx *, uint8_t *state)
 {
     memset(state, 0, sizeof(uint64_t));
 }
@@ -67,7 +67,7 @@ static bool count_step_fixed(uint8_t *state, const uint64_t *, const uint64_t *v
     return true;
 }
 
-static cn_status count_merge(uint8_t *state, const uint8_t *other)
+static cn_status count_merge(struct exec_ctx *, uint8_t *state, const uint8_t *other)
 {
     uint64_t left = 0, right = 0;
     memcpy(&left, state, sizeof left);
@@ -85,7 +85,7 @@ static cn_status count_finalize(struct exec_ctx *, const uint8_t *state, val_ref
     return CN_OK;
 }
 
-static cn_status zero_int(val_ref *out)
+static cn_status zero_int(struct exec_ctx *, val_ref *out)
 {
     *out = (val_ref){.tag = FMT_TAG_INTEGER};
     return CN_OK;
@@ -100,7 +100,7 @@ struct sum_state {
     struct val_xacc36 acc;
 };
 
-static void sum_init(uint8_t *state)
+static void sum_init(struct exec_ctx *, uint8_t *state)
 {
     memset(state, 0, sizeof(struct sum_state));
 }
@@ -148,7 +148,7 @@ static bool sum_step_fixed(uint8_t *state, const uint64_t *values, const uint64_
     return true;
 }
 
-static cn_status sum_merge(uint8_t *state, const uint8_t *other_bytes)
+static cn_status sum_merge(struct exec_ctx *, uint8_t *state, const uint8_t *other_bytes)
 {
     struct sum_state *sum = (struct sum_state *)(void *)state;
     const struct sum_state *other = (const struct sum_state *)(const void *)other_bytes;
@@ -203,7 +203,7 @@ struct sp_sum {
 };
 static_assert(sizeof(struct sp_sum) <= SORT_COMBINE_MAX);
 
-static void sp_init(uint8_t *state)
+static void sp_init(struct exec_ctx *, uint8_t *state)
 {
     memset(state, 0, sizeof(struct sp_sum));
 }
@@ -265,7 +265,7 @@ static cn_status sp_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *ar
     }
 }
 
-static cn_status sp_merge(uint8_t *state, const uint8_t *other_bytes)
+static cn_status sp_merge(struct exec_ctx *ctx, uint8_t *state, const uint8_t *other_bytes)
 {
     struct sp_sum *sum = (struct sp_sum *)(void *)state;
     const struct sp_sum *other = (const struct sp_sum *)(const void *)other_bytes;
@@ -284,7 +284,7 @@ static cn_status sp_merge(uint8_t *state, const uint8_t *other_bytes)
         rest.lo = 0;
         rest.hi = 0;
     }
-    return sum_merge((uint8_t *)(void *)&sum->num, (const uint8_t *)(const void *)&rest);
+    return sum_merge(ctx, (uint8_t *)(void *)&sum->num, (const uint8_t *)(const void *)&rest);
 }
 
 static cn_status sp_finalize(struct exec_ctx *ctx, const uint8_t *state, val_ref *out)
@@ -365,13 +365,13 @@ static cn_status sp_avg_finalize(struct exec_ctx *ctx, const uint8_t *state, val
     return sp_decode(&sum->total, out);
 }
 
-static cn_status null_empty(val_ref *out)
+static cn_status null_empty(struct exec_ctx *, val_ref *out)
 {
     *out = (val_ref){.tag = FMT_TAG_NULL};
     return CN_OK;
 }
 
-static void best_init(uint8_t *state)
+static void best_init(struct exec_ctx *, uint8_t *state)
 {
     state[0] = 0;
 }
@@ -506,7 +506,7 @@ static void best_close(struct exec_ctx *ctx, uint8_t *state)
 
 static_assert(sizeof(struct fn_out) <= SORT_COMBINE_MAX);
 
-static void collect_init(uint8_t *state)
+static void collect_init(struct exec_ctx *, uint8_t *state)
 {
     memset(state, 0, sizeof(struct fn_out));
 }
@@ -531,7 +531,7 @@ static void collect_close(struct exec_ctx *, uint8_t *state)
     if (list->ctx != nullptr) fn_out_close(list);
 }
 
-static cn_status empty_list(val_ref *out)
+static cn_status empty_list(struct exec_ctx *, val_ref *out)
 {
     static const uint8_t body[2] = {0, 0};
     *out = (val_ref){.tag = FMT_TAG_LIST, .u.s = {body, sizeof body}};
@@ -550,7 +550,7 @@ static cn_status best_or_unbound(struct exec_ctx *, const uint8_t *state, val_re
     return CN_OK;
 }
 
-static cn_status unbound_empty(val_ref *out)
+static cn_status unbound_empty(struct exec_ctx *, val_ref *out)
 {
     *out = (val_ref){.tag = FMT_TAG_UNBOUND};
     return CN_OK;
@@ -563,7 +563,7 @@ struct concat_state {
 };
 static_assert(sizeof(struct concat_state) <= SORT_COMBINE_MAX);
 
-static void concat_init(uint8_t *state)
+static void concat_init(struct exec_ctx *, uint8_t *state)
 {
     memset(state, 0, sizeof(struct concat_state));
 }
@@ -615,7 +615,7 @@ static void concat_close(struct exec_ctx *, uint8_t *state)
     if (concat->text.ctx != nullptr) fn_out_close(&concat->text);
 }
 
-static cn_status empty_string(val_ref *out)
+static cn_status empty_string(struct exec_ctx *, val_ref *out)
 {
     *out = (val_ref){.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)"", 0}};
     return CN_OK;
@@ -627,7 +627,7 @@ struct dev_state {
     struct val_xacc72 squares;
 };
 
-static void dev_init(uint8_t *state)
+static void dev_init(struct exec_ctx *, uint8_t *state)
 {
     memset(state, 0, sizeof(struct dev_state));
 }
@@ -644,7 +644,7 @@ static cn_status dev_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *a
     return CN_OK;
 }
 
-static cn_status dev_merge(uint8_t *state, const uint8_t *other_bytes)
+static cn_status dev_merge(struct exec_ctx *, uint8_t *state, const uint8_t *other_bytes)
 {
     struct dev_state *dev = (struct dev_state *)(void *)state;
     const struct dev_state *other = (const struct dev_state *)(const void *)other_bytes;
@@ -694,7 +694,7 @@ static cn_status stdevp_finalize(struct exec_ctx *, const uint8_t *state, val_re
     return CN_OK;
 }
 
-static cn_status zero_float(val_ref *out)
+static cn_status zero_float(struct exec_ctx *, val_ref *out)
 {
     *out = (val_ref){.tag = FMT_TAG_FLOAT};
     return CN_OK;
@@ -706,7 +706,7 @@ struct pct_state {
 };
 static_assert(sizeof(struct pct_state) <= SORT_COMBINE_MAX);
 
-static void pct_init(uint8_t *state)
+static void pct_init(struct exec_ctx *, uint8_t *state)
 {
     memset(state, 0, sizeof(struct pct_state));
 }
@@ -992,7 +992,7 @@ struct tail_state {
 };
 static_assert(sizeof(struct tail_state) <= SORT_COMBINE_MAX);
 
-static void tail_init(uint8_t *state)
+static void tail_init(struct exec_ctx *, uint8_t *state)
 {
     memset(state, 0, sizeof(struct tail_state));
 }
@@ -1045,7 +1045,7 @@ struct group_state {
 };
 static_assert(sizeof(struct group_state) <= SORT_COMBINE_MAX);
 
-static void group_init(uint8_t *state)
+static void group_init(struct exec_ctx *, uint8_t *state)
 {
     memset(state, 0, sizeof(struct group_state));
 }
@@ -1081,28 +1081,90 @@ static cn_status group_key_add(struct fn_out *map, struct exec_ctx *ctx, const v
     return status == CN_EOF ? CN_OK : status;
 }
 
-/* exec_value_map's result is built with fn_out_end, which needs an expression's byte area; an aggregate has none, so
- * the map is kept in the state instead. The pairs are read in place from the state's inline list, so they stay valid
- * while they are sorted; a list past its inline bound is refused, as the sort has no stable place for its items. */
-static cn_status group_finalize(struct exec_ctx *ctx, const uint8_t *state, val_ref *out)
+enum : uint32_t {
+    GROUP_CHUNK = 16,  /* pairs sorted in the scratch slab at a time */
+    GROUP_LEVELS = 48, /* level k holds the map of GROUP_CHUNK << k pairs */
+    GROUP_ROOM = 2 * GROUP_CHUNK * (FMT_INLINE_VALUE_MAX + 16),
+};
+
+/* Finalize's working set in the expression scratch slab: one chunk of pairs, their items' bytes copied out of the
+ * reader's room, and the map of each level. */
+struct group_work {
+    val_ref flat[2 * GROUP_CHUNK];
+    val_ref levels[GROUP_LEVELS];
+    uint8_t room[GROUP_ROOM];
+};
+static_assert(sizeof(struct group_work) <= MEM_SLAB_BYTES);
+
+static void group_drop(struct exec_ctx *ctx, const val_ref *value)
 {
-    struct group_state *group = (struct group_state *)(void *)(uint8_t *)state;
-    if (group->pairs.ctx == nullptr) fn_out_init(&group->pairs, ctx, FMT_TAG_LIST);
-    if (group->pairs.large) return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0, "too many groups for one map");
-    const uint64_t n = group->pairs.count / 2;
-    val_ref *flat = (val_ref *)(void *)sch_worker_scratch(ctx->sch, SCH_SCRATCH_EXPRESSION).ptr;
-    val_ref list = {.tag = FMT_TAG_NULL};
-    cn_status status = fn_out_keep(&group->pairs, &list);
-    struct fn_iter iter = {0};
-    val_ref key;
-    if (status == CN_OK) status = fn_iter_open(&iter, ctx, &list);
-    uint64_t filled = 0;
-    while (status == CN_OK && filled < 2 * n && (status = fn_iter_next(&iter, &key, &flat[filled])) == CN_OK) filled++;
-    fn_iter_close(&iter);
-    if (status == CN_EOF) status = CN_OK;
+    if (value->tag == FMT_TAG_LOB_REF && exec_lob_is_temp(&ctx->run, value))
+        exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)value->u.raw);
+}
+
+/* The map group->map built, as a counted temp large value that outlives the next use of group->map. */
+static cn_status group_map_take(struct exec_ctx *ctx, struct group_state *group, val_ref *out)
+{
+    val_ref map;
+    cn_status status = fn_out_keep(&group->map, &map);
+    if (status != CN_OK) {
+        fn_out_close(&group->map);
+        return status;
+    }
+    if (map.tag == FMT_TAG_LOB_REF) {
+        *out = map;
+        return CN_OK;
+    }
+    status = exec_lob_spill(ctx, &map, out);
+    fn_out_close(&group->map);
+    return status;
+}
+
+/* The union of two maps in key order, upper's value for a key both hold; exec_value_map_join, kept in the state. */
+static cn_status group_join(struct exec_ctx *ctx, struct group_state *group, const val_ref *lower, const val_ref *upper,
+                            val_ref *out)
+{
+    struct fn_iter iters[2];
+    val_ref keys[2], values[2];
+    cn_status ends[2] = {CN_EOF, CN_EOF};
+    CN_TRY(fn_iter_open(&iters[0], ctx, lower));
+    cn_status status = fn_iter_open(&iters[1], ctx, upper);
+    if (status != CN_OK) {
+        fn_iter_close(&iters[0]);
+        return status;
+    }
+    fn_out_init(&group->map, ctx, FMT_TAG_MAP);
+    for (int side = 0; side < 2 && status == CN_OK; side++) {
+        ends[side] = fn_iter_next(&iters[side], &keys[side], &values[side]);
+        if (ends[side] != CN_EOF) status = ends[side];
+    }
+    while (status == CN_OK && (ends[0] == CN_OK || ends[1] == CN_OK)) {
+        int8_t ord = ends[0] != CN_OK ? 1 : -1;
+        if (ends[0] == CN_OK && ends[1] == CN_OK) status = group_key_order(ctx, &keys[0], &keys[1], &ord);
+        const int side = ord >= 0;
+        if (status == CN_OK) status = group_key_add(&group->map, ctx, &keys[side]);
+        if (status == CN_OK) status = fn_out_item(&group->map, &values[side]);
+        for (int step = 0; step < 2 && status == CN_OK; step++) {
+            if (step != side && ord != 0) continue;
+            group_drop(ctx, &values[step]);
+            ends[step] = fn_iter_next(&iters[step], &keys[step], &values[step]);
+            if (ends[step] != CN_EOF) status = ends[step];
+        }
+    }
+    fn_iter_close(&iters[0]);
+    fn_iter_close(&iters[1]);
+    if (status == CN_OK) return group_map_take(ctx, group, out);
+    fn_out_close(&group->map);
+    return status;
+}
+
+/* The map of the n pairs in flat, sorted stably by key, the last value of a key kept. */
+static cn_status group_chunk(struct exec_ctx *ctx, struct group_state *group, val_ref *flat, uint32_t n)
+{
+    cn_status status = CN_OK;
     int8_t ord = 0;
-    for (uint64_t i = 1; status == CN_OK && i < n; i++)
-        for (uint64_t at = i; status == CN_OK && at > 0; at--) {
+    for (uint32_t i = 1; status == CN_OK && i < n; i++)
+        for (uint32_t at = i; status == CN_OK && at > 0; at--) {
             status = group_key_order(ctx, &flat[2 * (at - 1)], &flat[2 * at], &ord);
             if (status != CN_OK || ord <= 0) break;
             const val_ref swap[2] = {flat[2 * at], flat[2 * at + 1]};
@@ -1112,7 +1174,7 @@ static cn_status group_finalize(struct exec_ctx *ctx, const uint8_t *state, val_
             flat[2 * (at - 1) + 1] = swap[1];
         }
     fn_out_init(&group->map, ctx, FMT_TAG_MAP);
-    for (uint64_t i = 0; status == CN_OK && i < n; i++) {
+    for (uint32_t i = 0; status == CN_OK && i < n; i++) {
         if (i + 1 < n) {
             status = group_key_order(ctx, &flat[2 * i], &flat[2 * (i + 1)], &ord);
             if (status != CN_OK || ord == 0) continue;
@@ -1120,12 +1182,99 @@ static cn_status group_finalize(struct exec_ctx *ctx, const uint8_t *state, val_
         status = group_key_add(&group->map, ctx, &flat[2 * i]);
         if (status == CN_OK) status = fn_out_item(&group->map, &flat[2 * i + 1]);
     }
-    if (status == CN_OK) return fn_out_keep(&group->map, out);
-    fn_out_close(&group->map);
+    if (status != CN_OK) fn_out_close(&group->map);
     return status;
 }
 
-static cn_status group_empty(val_ref *out)
+/* Folds a chunk's map into the levels as a binary counter: a level that holds a map takes the newer one as the upper
+ * side of their join and carries the result up, so every pair goes through one join per level. */
+static cn_status group_carry(struct exec_ctx *ctx, struct group_state *group, struct group_work *work, val_ref map)
+{
+    for (uint32_t k = 0; k < GROUP_LEVELS; k++) {
+        if (work->levels[k].tag == FMT_TAG_NULL) {
+            work->levels[k] = map;
+            return CN_OK;
+        }
+        val_ref joined;
+        cn_status status = group_join(ctx, group, &work->levels[k], &map, &joined);
+        group_drop(ctx, &work->levels[k]);
+        group_drop(ctx, &map);
+        work->levels[k] = (val_ref){.tag = FMT_TAG_NULL};
+        CN_TRY(status);
+        map = joined;
+    }
+    return CN_ERR_INTERNAL; /* 16 << 48 pairs */
+}
+
+/* exec_value_map's result is built with fn_out_end, which needs an expression's byte area; an aggregate has none, so
+ * the map is kept in the state instead. The pairs are read in order, GROUP_CHUNK at a time, with each item copied out
+ * of the reader's room; each chunk's map goes into the levels, and the levels are joined from the oldest at the end. */
+static cn_status group_finalize(struct exec_ctx *ctx, const uint8_t *state, val_ref *out)
+{
+    struct group_state *group = (struct group_state *)(void *)(uint8_t *)state;
+    if (group->pairs.ctx == nullptr) fn_out_init(&group->pairs, ctx, FMT_TAG_LIST);
+    struct group_work *work = sch_worker_scratch(ctx->sch, SCH_SCRATCH_EXPRESSION).ptr;
+    for (uint32_t k = 0; k < GROUP_LEVELS; k++) work->levels[k] = (val_ref){.tag = FMT_TAG_NULL};
+    val_ref list = {.tag = FMT_TAG_NULL};
+    cn_status status = fn_out_keep(&group->pairs, &list);
+    struct fn_iter iter = {0};
+    if (status == CN_OK) status = fn_iter_open(&iter, ctx, &list);
+    bool small = !group->pairs.large && group->pairs.count < 2 * GROUP_CHUNK, more = status == CN_OK;
+    while (status == CN_OK && more) {
+        uint32_t filled = 0;
+        base_wcursor room = {work->room, work->room + GROUP_ROOM};
+        while (status == CN_OK && filled < 2 * GROUP_CHUNK) {
+            val_ref key, item;
+            status = fn_iter_next(&iter, &key, &item);
+            if (status != CN_OK) break;
+            uint8_t *at = room.p;
+            base_cursor copy = {at, at};
+            if (!exec_value_write(&room, &item)) status = CN_ERR_INTERNAL;
+            copy.end = room.p;
+            if (status == CN_OK && !exec_value_read(&copy, &work->flat[filled])) status = CN_ERR_INTERNAL;
+            if (status == CN_OK) filled++;
+        }
+        if (status == CN_EOF) {
+            status = CN_OK;
+            more = false;
+        }
+        const uint32_t n = filled / 2;
+        if (status == CN_OK && (n > 0 || small)) status = group_chunk(ctx, group, work->flat, n);
+        if (status == CN_OK && !small && n > 0) {
+            val_ref map;
+            status = group_map_take(ctx, group, &map);
+            if (status == CN_OK) status = group_carry(ctx, group, work, map);
+        }
+        for (uint32_t i = 0; i < filled; i++) group_drop(ctx, &work->flat[i]);
+    }
+    fn_iter_close(&iter);
+    group_drop(ctx, &list);
+    if (small || status != CN_OK) {
+        for (uint32_t k = 0; k < GROUP_LEVELS; k++) group_drop(ctx, &work->levels[k]);
+        return status == CN_OK ? fn_out_keep(&group->map, out) : status;
+    }
+    val_ref acc = {.tag = FMT_TAG_NULL};
+    for (uint32_t k = GROUP_LEVELS; k-- > 0;) {
+        if (work->levels[k].tag == FMT_TAG_NULL) continue;
+        if (acc.tag == FMT_TAG_NULL) {
+            acc = work->levels[k];
+            continue;
+        }
+        val_ref joined = acc;
+        if (status == CN_OK) status = group_join(ctx, group, &acc, &work->levels[k], &joined);
+        if (status == CN_OK) group_drop(ctx, &acc);
+        group_drop(ctx, &work->levels[k]);
+        acc = joined;
+    }
+    if (status != CN_OK) {
+        group_drop(ctx, &acc);
+        return status;
+    }
+    *out = acc;
+    return CN_OK;
+}
+
+static cn_status group_empty(struct exec_ctx *, val_ref *out)
 {
     static const uint8_t body[2] = {0, 0};
     *out = (val_ref){.tag = FMT_TAG_MAP, .u.s = {body, sizeof body}};
@@ -1211,6 +1360,11 @@ uint8_t exec_agg_counts(const struct func_entry *entry)
 {
     if (entry->impl == &gremlin_count_vt) return EXEC_COUNTS_ROWS;
     return entry->impl == &count_vt ? EXEC_COUNTS_VALUES : 0;
+}
+
+bool exec_agg_chooses(const struct exec_agg_vtab *vtab)
+{
+    return vtab == &min_vt || vtab == &max_vt || vtab == &sp_min_vt || vtab == &sp_max_vt;
 }
 
 const struct func_entry *exec_agg_row_sum(void)

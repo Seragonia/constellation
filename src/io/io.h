@@ -72,6 +72,7 @@ struct io_source {
     void (*close)(void *ctx);
     void *ctx;
     uint32_t ordinal;
+    uint8_t format; /* a host source whose binding fixes its format: that IO_FMT_*; else 0 */
 };
 
 /* finish is called exactly once; commit false: discard every byte written. */
@@ -169,6 +170,8 @@ cn_status io_path_check(struct exec_ctx *ctx, cn_slice path, bool write);
  * or CN_FS_ALL, rights CN_FS_READ | CN_FS_WRITE. Host threads grant and revoke while workers open files. */
 enum : uint32_t { IO_GRANTS_MAX = 32, IO_GRANT_PATH = 512 };
 enum : uint32_t { IO_FS_NONE = 0, IO_FS_GRANTED_ONLY = 1, IO_FS_ALL = 2, IO_FS_READ = 1, IO_FS_WRITE = 2 };
+/* The setting of a restricted connection's own statements (20-c-api.md): no file, CN_ERR_NOT_ALLOWED. */
+enum : uint32_t { IO_FS_RESTRICTED = 3 };
 struct io_fs {
     os_mutex lock;
     uint32_t file_access;
@@ -248,6 +251,8 @@ cn_status io_writer_push(struct io_writer *writer, const struct exec_batch *batc
 cn_status io_writer_park(struct io_writer *writer);
 cn_status io_writer_unpark(struct io_writer *writer);
 cn_status io_writer_close(struct io_writer *writer, bool commit);
+/* Rows pushed so far. */
+uint64_t io_writer_rows(const struct io_writer *writer);
 
 /* Registers the COPY FROM, COPY TO, LOAD CSV, ParquetTranspose and ParquetWrite operators; api/modules.c, before the
  * workers start. */

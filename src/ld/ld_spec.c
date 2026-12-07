@@ -161,12 +161,18 @@ cn_status ld_spec_check(struct ld_state *st)
     for (uint32_t i = 0; i < spec->n_sources; i++) {
         struct ld_source src = {0};
         CN_TRY(spec->source(spec->ctx, i, &src));
-        if (src.options == nullptr || src.column == nullptr || src.n_columns == 0)
+        if (src.options == nullptr || (src.kind != LD_QUADS && (src.column == nullptr || src.n_columns == 0)))
             return CN_ERR_ARGUMENT;
         if (src.input == nullptr && src.path.len == 0)
             return CN_ERR_ARGUMENT;
         if (src.kind == LD_NODES) {
             CN_TRY(check_node(st, &src));
+        } else if (src.kind == LD_QUADS) {
+            // The reader's columns are the quad's terms.
+            if (src.format != IO_FMT_NTRIPLES && src.format != IO_FMT_NQUADS && src.format != IO_FMT_TURTLE &&
+                src.format != IO_FMT_TRIG)
+                return ld_fail(st, CN_ERR_ARGUMENT, "a quad source is N-Triples, N-Quads, Turtle or TriG");
+            st->n_quad_sources++;
         } else if (src.kind != LD_RELS) {
             return CN_ERR_ARGUMENT;
         }
@@ -201,16 +207,19 @@ cn_status ld_open_input(struct ld_state *st, const struct ld_source *src)
     st->ropts.on_error = skip ? IO_ON_ERROR_SKIP : IO_ON_ERROR_STOP;
     st->ropts.reject = &st->rej_sink;
     st->ropts.reject_limit = st->reader_rejects < st->spec.reject_limit ? st->spec.reject_limit - st->reader_rejects : 0;
-    CN_TRY(io_reader_open(&st->reader, st->exec, src->format, &st->ropts, &st->source, nullptr));
+    // A reader that failed to open may hold its window and arrays: closing it frees them.
     st->reader_open = true;
-    return CN_OK;
+    return io_reader_open(&st->reader, st->exec, src->format, &st->ropts, &st->source, nullptr);
 }
 
 /* The node source at index: its labels count, and its input opened. */
 cn_status ld_node_source_begin(struct ld_state *st, uint32_t index)
 {
-    CN_TRY(st->spec.source(st->spec.ctx, index, &st->src));
-    CN_TRY(ld_open_input(st, &st->src));
+    // A batch that goes on in this source keeps its input (ld_job_next).
+    if (!st->source_open) {
+        CN_TRY(st->spec.source(st->spec.ctx, index, &st->src));
+        CN_TRY(ld_open_input(st, &st->src));
+    }
     st->n_labels = (uint32_t)st->src.labels.n;
     return CN_OK;
 }
@@ -218,7 +227,9 @@ cn_status ld_node_source_begin(struct ld_state *st, uint32_t index)
 /* The relationship source at index: its end ranks, its key and property columns, and its input opened. */
 cn_status ld_rel_source_begin(struct ld_state *st, uint32_t index)
 {
-    CN_TRY(st->spec.source(st->spec.ctx, index, &st->src));
+    const bool going_on = st->source_open;
+    if (!going_on)
+        CN_TRY(st->spec.source(st->spec.ctx, index, &st->src));
     const struct ld_source *src = &st->src;
     bool found = false;
     CN_TRY(ld_keylabel_find(st, src->src_label, &st->src_rank, &found));
@@ -227,7 +238,8 @@ cn_status ld_rel_source_begin(struct ld_state *st, uint32_t index)
     CN_TRY(ld_keylabel_find(st, src->dst_label, &st->dst_rank, &found));
     if (!found)
         return ld_fail(st, CN_ERR_INTERNAL, "a relationship end names no key label of the load");
-    CN_TRY(ld_open_input(st, src));
+    if (!going_on)
+        CN_TRY(ld_open_input(st, src));
     st->n_keycols = 0;
     st->n_keycols2 = 0;
     st->rel_cols = 0;

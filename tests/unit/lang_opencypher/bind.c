@@ -142,8 +142,11 @@ static void shapes_body(void *arg, uint32_t, int *failed)
         {"MATCH (a)-[r:T* {k: a.k}]->(b) RETURN b", "0Result 1Project 2Filter 3PathSearch 4Scan"},
         {"MATCH (a)-[:T]->(b) SET (CASE WHEN a.k = 1 THEN a ELSE b END).k = 1, [b][0]:L",
          "0Result 1SetLabels 2Eager3 3SetProperty 4Eager3 5Project 6Expand 7Scan"},
-        {"MATCH (n) CREATE (a {k: EXISTS { (n)-->() }})-[:T {j: a.k}]->(b) RETURN a, b",
+        {"MATCH (n) CREATE (a {k: EXISTS { (n)-->() }})-[:T {j: n.k}]->(b) RETURN a, b",
          "0Result 1Project 2Project 3Create 4Eager3 5Apply 6Scan 6Expand 7Argument"},
+        // The relationship reads a property of a, made by the same clause: a second Create runs over the first.
+        {"MATCH (n) CREATE (a {k: EXISTS { (n)-->() }})-[:T {j: a.k}]->(b) RETURN a, b",
+         "0Result 1Project 2Project 3Create 4Eager3 5Create 6Eager3 7Apply 8Scan 8Expand 9Argument"},
         {"MATCH (n) RETURN n.k AS k ORDER BY EXISTS { (n)-->() }",
          "0Result 1Project 2Sort 3Apply 4Project 5Scan 4Expand 5Argument"},
         {"MATCH (n) RETURN DISTINCT n AS m ORDER BY EXISTS { (m)-->() }",
@@ -441,7 +444,7 @@ static bool create_cols_ok(struct plan_test *test, plan_ref root)
     for (uint64_t i = 0; i < 3 && rel != nullptr; i++)
         if (items[i].out_col == rel->from_col) from = &items[i];
     return rel != nullptr && from != nullptr && reads_col(test, from->properties, 1) &&
-           reads_col(test, rel->properties, rel->from_col);
+           reads_col(test, rel->properties, 0);
 }
 
 /* SET n[k] = v writes the property whose key k gives per row, SET (expr).k the element expr gives, projected
@@ -450,7 +453,7 @@ static void writes_body(void *arg, uint32_t, int *failed)
 {
     static const char good[] = "MATCH (n) SET n['k' + 'x'] = 1";
     static const char subject[] = "MATCH (a) SET (CASE WHEN a.k = 1 THEN a END).k = 1";
-    static const char create[] = "MATCH (n) CREATE (a {k: EXISTS { (n)-->() }})-[:T {j: a.k}]->(b)";
+    static const char create[] = "MATCH (n) CREATE (a {k: EXISTS { (n)-->() }})-[:T {j: n.k}]->(b)";
     static const char *const bad[] = {"MATCH (n) SET n[1] = 2", "MATCH (n) SET (1).k = 2"};
     struct plan_test *test = arg;
     struct exec_funcs *funcs = nullptr;

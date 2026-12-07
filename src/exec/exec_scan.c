@@ -4,12 +4,12 @@
 /* Scan and Seek: one key range at a time through a store iterator, resumed from its last key after a full output
  * batch. A Scan or Seek with a child runs its ranges once per input row and keeps the row's cells in front. */
 
-enum : uint32_t { TYPES_MAX = 256, PROG_MAX = 1024, LABELS_MAX = 128, PROBE_BYTES = FMT_INLINE_VALUE_MAX + 16 };
+enum : uint32_t { TYPES_MAX = 256, PROG_MAX = 1024, PROBE_BYTES = FMT_INLINE_VALUE_MAX + 16 };
 enum : uint8_t { SRC_NODES = 1, SRC_LABEL, SRC_RELS, SRC_RTYPE, SRC_SEEK, SRC_INDEX, SRC_QUAD };
 /* Quads: the graph column of the default graph (0), of any named graph, or of the listed graphs; with merge, the
  * default graph is the merge of the listed ones (FROM), so a triple in an earlier listed graph is not repeated. */
 enum : uint8_t { G_DEFAULT = 1, G_NAMED, G_LISTED };
-enum : uint32_t { GRAPHS_MAX = 256, TERM_BYTES = FMT_INLINE_VALUE_MAX + 64 };
+enum : uint32_t { GRAPHS_MAX = 256, TERM_BYTES = FMT_INLINE_VALUE_MAX + 1 };
 
 struct scan_area {
     struct store_iter iter;
@@ -20,7 +20,7 @@ struct scan_area {
         struct fmt_block block;                /* a column Scan's element block: no label program is compiled */
     };
     bool stack[PROG_MAX];
-    uint64_t labels[LABELS_MAX];
+    uint64_t labels[PROG_MAX + 1]; /* of the node tested: its first label and those the program names */
     uint64_t props[CAT_PROPS_MAX];
     val_ref probe[CAT_PROPS_MAX];
     uint8_t probe_bytes[CAT_PROPS_MAX][PROBE_BYTES];
@@ -678,11 +678,15 @@ static void range_done(struct scan_state *state)
 
 /* Elements. */
 
+/* A node has any number of labels: the test needs those its program names, and one of any name for a wildcard. */
 static cn_status label_add(void *ctx, uint64_t label)
 {
     struct scan_state *state = ctx;
-    if (state->n_labels == LABELS_MAX) return CN_ERR_INTERNAL;
-    area_of(state)->labels[state->n_labels++] = label;
+    struct scan_area *area = area_of(state);
+    bool kept = state->n_labels == 0;
+    for (uint32_t i = 0; i < state->n_prog && !kept; i++)
+        kept = area->prog[i].kind == PLAN_EXPR_LABEL && area->prog[i].id == label;
+    if (kept) area->labels[state->n_labels++] = label;
     return CN_OK;
 }
 
@@ -776,21 +780,6 @@ static cn_status quad_seen(struct exec_ctx *ctx, struct scan_state *state, const
     return CN_OK;
 }
 
-struct term_sink {
-    struct val_sink base;
-    uint8_t *buf;
-    uint32_t len;
-};
-
-static cn_status term_sink_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
-{
-    struct term_sink *term = (struct term_sink *)sink;
-    if (n > TERM_BYTES - term->len) return CN_ERR_INTERNAL;
-    memcpy(term->buf + term->len, bytes, n);
-    term->len += n;
-    return CN_OK;
-}
-
 /* A quad key as its four term values; false to skip it. */
 static cn_status quad_values(struct exec_ctx *ctx, struct scan_state *state, cn_slice key, val_ref *out, bool *keep)
 {
@@ -815,10 +804,7 @@ static cn_status quad_values(struct exec_ctx *ctx, struct scan_state *state, cn_
     for (uint32_t i = 0; i < 4; i++) {
         out[i] = (val_ref){.tag = FMT_TAG_NULL};
         if (i == 3 && (spog[3] == 0 || state->merge)) continue; /* the default graph has no name */
-        struct term_sink sink = {{term_sink_write}, area->terms[i], 0};
-        CN_TRY(store_term_get(ctx->txn, state->graph, spog[i], &sink.base));
-        base_cursor cursor = {area->terms[i], area->terms[i] + sink.len};
-        if (!val_decode(&cursor, &out[i])) return CN_ERR_CORRUPT_PAGE;
+        CN_TRY(store_term_value(ctx->txn, state->graph, spog[i], area->terms[i], &out[i]));
     }
     *keep = true;
     return CN_OK;

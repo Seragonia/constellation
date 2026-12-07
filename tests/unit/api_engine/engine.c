@@ -15,6 +15,15 @@ enum : uint32_t { TEXT_MAX = 1u << 13, ROWS_MAX = 128 };
 static char db_path[MAX_PATH];
 static cn_error last_error;
 
+/* A test that failed half way leaves its handles open; the runtime keeps the first database's options, so the next
+ * test's open would fail on a mismatch. Every handle is closed after a failure. */
+void api_test_close_all(void);
+
+[[gnu::constructor]] static void engine_tests_isolated(void)
+{
+    cn_test_after_failure(api_test_close_all);
+}
+
 /* A fresh database path for this process; no file of the name is left from an earlier run. */
 static const char *scratch_path(const char *name)
 {
@@ -1261,8 +1270,8 @@ static uint32_t find_row(const char *rows, const char *op)
     return UINT32_MAX;
 }
 
-/* Rows without counts are null in all eight added cells; a row with counts has them, the two temp byte cells apart,
- * and the rows_in of a row with one child that carries counts is that child's rows_out. */
+/* Rows without counts are null in all eight added cells; a row with counts has them all, and the rows_in of a row with
+ * one child that carries counts is that child's rows_out. */
 static bool counts_consistent(const char *rows)
 {
     uint32_t n = rows_of(rows);
@@ -1274,13 +1283,8 @@ static bool counts_consistent(const char *rows)
                 if (!cell_is(rows, r, c, "-")) return false;
             continue;
         }
-        for (uint32_t c = 8; c < 16; c++) {
-            if (c == 13 || c == 14) {
-                if (!cell_is(rows, r, c, "-")) return false;
-            } else if (!cell_int(rows, r, c, &value)) {
-                return false;
-            }
-        }
+        for (uint32_t c = 8; c < 16; c++)
+            if (!cell_int(rows, r, c, &value)) return false;
         for (uint32_t k = 0; k < n; k++)
             if (cell_int(rows, k, 1, &parent_of) && parent_of == r) {
                 kids++;
@@ -1324,6 +1328,15 @@ CN_TEST(u_api_engine_profile)
     CN_CHECK(run(conn, "MATCH (z:Z) RETURN count(*)") == CN_OK && strcmp(got.bytes, "1;") == 0);
     CN_CHECK(run(conn, "PROFILE CREATE (:Z)") == CN_OK && strstr(got.bytes, ",Create,") != nullptr);
     CN_CHECK(run(conn, "MATCH (z:Z) RETURN count(*)") == CN_OK && strcmp(got.bytes, "2;") == 0);
+    // A sort past its grant writes its runs to temp and reads them back: the bytes are on its own row.
+    CN_CHECK(flagged_text(conn,
+                          "UNWIND range(1, 600000) AS x RETURN x, 'some padding of the row to fill the sort' AS p "
+                          "ORDER BY -x",
+                          CN_PROFILE, &wrote, &n_cols) == CN_OK);
+    uint64_t sort_written = 0, sort_read = 0;
+    const uint32_t sort_row = find_row(wrote.bytes, "Sort");
+    CN_CHECK(sort_row != UINT32_MAX && cell_int(wrote.bytes, sort_row, 13, &sort_written) &&
+             cell_int(wrote.bytes, sort_row, 14, &sort_read) && sort_written > 0 && sort_read > 0);
     plain = failure_of(conn, failing, 0, &plain_error);
     flagged = failure_of(conn, failing, CN_PROFILE, &flagged_error);
     CN_CHECK(plain != CN_OK && plain == flagged && cn_error_detail(&plain_error) == cn_error_detail(&flagged_error));
@@ -1332,8 +1345,9 @@ CN_TEST(u_api_engine_profile)
     CN_CHECK(DeleteFileA(db_path));
 }
 
-/* PROFILE of a join and of a union: the counts sit on the rows of the chain the runner holds, consistent across the
- * plan, and the join's and the union's own rows carry the rows they produced (u_api_engine_profile_join). */
+/* PROFILE of a join and of a union: the counts sit on every operator that ran, the root frame's and the sub-plan
+ * frames', consistent across the plan, and the join's and the union's own rows carry the rows they produced
+ * (u_api_engine_profile_join). */
 CN_TEST(u_api_engine_profile_join)
 {
     cn_db database;
@@ -1361,7 +1375,7 @@ CN_TEST(u_api_engine_profile_join)
                 CN_CHECK(value == 3 || value == 4);
             }
         }
-    CN_CHECK(scans == 2 && counted == 1);
+    CN_CHECK(scans == 2 && counted == 2);
     row = find_row(joined.bytes, "Result");
     CN_CHECK(row != UINT32_MAX && cell_int(joined.bytes, row, 9, &value) && value == 4);
     CN_CHECK(flagged_text(conn, union_all, CN_PROFILE, &merged, &n_cols) == CN_OK && n_cols == 16);
@@ -1762,4 +1776,24 @@ CN_TEST(u_api_engine_two_databases)
     CN_CHECK(DeleteFileA(path_a));
     CN_CHECK(DeleteFileA(path_b));
     CN_CHECK(DeleteFileA(path_c));
+}
+
+CN_TEST(u_api_engine_many_databases)
+{
+    enum { HELD = 32 };
+    static cn_conn held[HELD];
+    const cn_open_options options = {.struct_size = sizeof options};
+    // Closed databases a connection still holds keep their files, two each in the buffer pool's 64.
+    uint32_t opened = 0;
+    for (cn_db db; opened < HELD && cn_open(nullptr, 0, &options, &db, &last_error) == CN_OK; opened++) {
+        CN_CHECK(cn_connect(db, &held[opened], nullptr) == CN_OK && cn_close(db) == CN_OK);
+    }
+    cn_db extra = {0};
+    cn_status full = cn_open(nullptr, 0, &options, &extra, &last_error);
+    bool said = strstr(cn_error_message(&last_error), "close a database first") != nullptr;
+    S(held[HELD - 1], "RETURN 1", "1;");
+    CN_CHECK(cn_disconnect(held[0]) == CN_OK && cn_open(nullptr, 0, &options, &extra, &last_error) == CN_OK);
+    CN_CHECK(cn_close(extra) == CN_OK);
+    for (uint32_t i = 1; i < opened; i++) CN_CHECK(cn_disconnect(held[i]) == CN_OK);
+    CN_CHECK(opened == HELD && full == CN_ERR_BUSY && said);
 }

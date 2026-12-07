@@ -124,9 +124,9 @@ static const uint32_t one_int[] = {INT_TAGS};
 /* A Result over a join of op (PLAN_OP_HASH_JOIN, or PLAN_OP_JOIN with a Sort on each side). The keys of the Join are
  * over the pair's columns (the right ones from n_left on); right_own are the same keys over the right input's own
  * columns, for its Sort. With count, the HashJoin counts its pairs (params.count) and the Result passes that column. */
-static plan_ref join_variant(bool count, uint16_t op, plan_ref left, plan_ref right, uint32_t n_left, uint32_t n_right,
-                             uint32_t n_keys, const plan_ref *left_keys, const plan_ref *right_keys,
-                             const plan_ref *right_own, plan_ref predicate, uint8_t rule)
+static plan_ref join_typed(uint8_t kind, bool count, uint16_t op, plan_ref left, plan_ref right, uint32_t n_left,
+                           uint32_t n_right, uint32_t n_keys, const plan_ref *left_keys, const plan_ref *right_keys,
+                           const plan_ref *right_own, plan_ref predicate, uint8_t rule)
 {
     if (op == PLAN_OP_JOIN) {
         left = sorted_on(left, n_left, n_keys, left_keys);
@@ -137,17 +137,25 @@ static plan_ref join_variant(bool count, uint16_t op, plan_ref left, plan_ref ri
                                .predicate = predicate,
                                .missing_rule = rule,
                                .count = count ? 1 : 0};
-    const uint32_t n_out = n_left + n_right;
+    const uint32_t n_out = kind == PLAN_JOIN_SEMI || kind == PLAN_JOIN_ANTI ? n_left : n_left + n_right;
     plan_ref node = exec_test_node(&fixture, op, left, &params, sizeof params, count ? n_out + 1 : n_out, any_tags());
     struct plan_node *pinned = nullptr;
     CN_ASSERT(plan_node_child_add(&fixture.arena, node, right) == CN_OK);
     CN_ASSERT(plan_node_pin(&fixture.arena, node, &pinned) == CN_OK);
-    pinned->join_kind = PLAN_JOIN_INNER;
+    pinned->join_kind = kind;
     plan_node_unpin(&fixture.arena, node);
     if (!count) return exec_test_result(&fixture, node, n_out, any_tags());
     struct plan_result result = {0};
     CN_ASSERT(plan_list_append(&fixture.arena, &result.columns, n_out) == CN_OK);
     return exec_test_node(&fixture, PLAN_OP_RESULT, node, &result, sizeof result, 1, one_int);
+}
+
+static plan_ref join_variant(bool count, uint16_t op, plan_ref left, plan_ref right, uint32_t n_left, uint32_t n_right,
+                             uint32_t n_keys, const plan_ref *left_keys, const plan_ref *right_keys,
+                             const plan_ref *right_own, plan_ref predicate, uint8_t rule)
+{
+    return join_typed(PLAN_JOIN_INNER, count, op, left, right, n_left, n_right, n_keys, left_keys, right_keys, right_own,
+                      predicate, rule);
 }
 
 static plan_ref join_of(uint16_t op, plan_ref left, plan_ref right, uint32_t n_left, uint32_t n_right, uint32_t n_keys,
@@ -304,6 +312,94 @@ static void spill_body(void *, uint32_t, int *failed)
     CN_CHECK(small_status == CN_OK && grew);
     CN_CHECK(large_status == CN_OK && stayed);
     CN_CHECK(same_rows(want, got) && same_rows(want, again));
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+static const uint8_t outer_kinds[] = {PLAN_JOIN_LEFT, PLAN_JOIN_SEMI, PLAN_JOIN_ANTI};
+
+/* Left, semi and anti HashJoins give the sort-based Join's rows over keys of every kind, both null rules and a
+ * residual predicate, at a grant where the table fits. */
+static void kinds_body(void *, uint32_t, int *failed)
+{
+    uint32_t batches = 0;
+    size_t filled = 0;
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    for (size_t k = 0; k < sizeof outer_kinds; k++) {
+        for (size_t c = 0; c < sizeof equal_cases / sizeof equal_cases[0]; c++) {
+            const struct equal_case *e = &equal_cases[c];
+            const plan_ref lk[] = {exec_test_col(&fixture, 0), exec_test_col(&fixture, 1)};
+            const plan_ref rk[] = {exec_test_col(&fixture, 3), exec_test_col(&fixture, 4)};
+            const plan_ref own[] = {exec_test_col(&fixture, 0), exec_test_col(&fixture, 1)};
+            plan_ref joins[2];
+            for (uint32_t h = 0; h < 2; h++)
+                joins[h] = join_typed(outer_kinds[k], false, h == 0 ? PLAN_OP_JOIN : PLAN_OP_HASH_JOIN,
+                                      join_input(LEFT_SEED, false), join_input(RIGHT_SEED, false), 3, 3, e->n_keys,
+                                      lk, rk, own, residual(e->residual), e->rule);
+            CN_CHECK(exec_test_rows(&fixture, joins[0], GRANT, want,
+                                    sizeof want, &batches) == CN_OK);
+            CN_CHECK(exec_test_rows(&fixture, joins[1], GRANT, got,
+                                    sizeof got, &batches) == CN_OK);
+            CN_CHECK(same_rows(want, got));
+            filled += want[0] != '\0';
+        }
+    }
+    // Only anti under the not-distinct rule, where every left key meets a right one, is empty.
+    CN_CHECK(filled == sizeof outer_kinds * (sizeof equal_cases / sizeof equal_cases[0]) - 1);
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+/* The outer kinds when the table spills: left rows of 40 keys against one key of ONE_RIGHT rows, so the right rows go
+ * through passes and most left rows meet partitions without a right row. The predicates keep pairs in the first pass
+ * only, in the last only, in none, or everywhere. */
+static void kinds_spill_body(void *, uint32_t, int *failed)
+{
+    uint32_t batches = 0;
+    size_t filled = 0;
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    const plan_ref lk[] = {exec_test_col(&fixture, 0)};
+    const plan_ref rk[] = {exec_test_col(&fixture, 2)};
+    const plan_ref own[] = {exec_test_col(&fixture, 0)};
+    const plan_ref preds[] = {less(exec_test_col(&fixture, 3), exec_test_int(&fixture, 3)),
+                              less(exec_test_int(&fixture, ONE_RIGHT - 3), exec_test_col(&fixture, 3)),
+                              less(exec_test_col(&fixture, 3), exec_test_int(&fixture, 0)), 0};
+    for (size_t k = 0; k < sizeof outer_kinds; k++) {
+        for (size_t p = 0; p < sizeof preds / sizeof preds[0]; p++) {
+            plan_ref joins[2];
+            for (uint32_t h = 0; h < 2; h++)
+                joins[h] = join_typed(outer_kinds[k], false, h == 0 ? PLAN_OP_JOIN : PLAN_OP_HASH_JOIN,
+                                      big_side(40, 40, 0), big_side(ONE_RIGHT, 1, 7), 2, 2, 1, lk, rk, own, preds[p],
+                                      PLAN_NULL_NEVER_EQUAL);
+            CN_CHECK(exec_test_rows(&fixture, joins[0], GRANT, want,
+                                    sizeof want, &batches) == CN_OK);
+            exec_hg_test_fixed = true;
+            const uint64_t before = exec_hg_test_spilled;
+            const cn_status status = exec_test_rows(&fixture, joins[1],
+                                                    GRANT_SMALL, got, sizeof got, &batches);
+            const bool spilled = exec_hg_test_spilled > before;
+            exec_hg_test_fixed = false;
+            CN_CHECK(status == CN_OK && spilled);
+            CN_CHECK(same_rows(want, got));
+            filled += want[0] != '\0';
+        }
+        // Keys 0 to 2,999 against keys 1,500 to 5,499: half the left rows have no match in any partition.
+        plan_ref joins[2];
+        for (uint32_t h = 0; h < 2; h++)
+            joins[h] = join_typed(outer_kinds[k], false, h == 0 ? PLAN_OP_JOIN : PLAN_OP_HASH_JOIN,
+                                  big_side(BIG_LEFT, BIG_KEYS, 0), big_side(BIG_RIGHT, BIG_KEYS, BIG_LEFT / 2), 2, 2, 1,
+                                  lk, rk, own, 0, PLAN_NULL_NEVER_EQUAL);
+        CN_CHECK(exec_test_rows(&fixture, joins[0], GRANT, want,
+                                sizeof want, &batches) == CN_OK);
+        exec_hg_test_fixed = true;
+        const uint64_t before = exec_hg_test_spilled;
+        const cn_status status = exec_test_rows(&fixture, joins[1],
+                                                GRANT_SMALL, got, sizeof got, &batches);
+        const bool spilled = exec_hg_test_spilled > before;
+        exec_hg_test_fixed = false;
+        CN_CHECK(status == CN_OK && spilled);
+        CN_CHECK(want[0] != '\0' && same_rows(want, got));
+    }
+    // Only semi under the predicate that never holds is empty.
+    CN_CHECK(filled == sizeof outer_kinds * (sizeof preds / sizeof preds[0]) - 1);
     CN_CHECK(exec_test_close(&fixture));
 }
 
@@ -471,6 +567,8 @@ static cn_status multi_match(struct exec_hg *hg, uint64_t build, uint64_t keys, 
             multi_seen[i] = 1;
             (*matched)++;
         }
+        bool last = false;
+        CN_TRY(exec_hg_probe_done(hg, probe, 0, &last));
         status = exec_hg_next_probe(hg, &probe);
     }
     return status == CN_EOF ? CN_OK : status;
@@ -774,6 +872,23 @@ CN_TEST(u_exec_hjoin_long_key)
     CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
     bool ok = exec_test_run(&fixture, long_key_body);
     exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
+CN_TEST(u_exec_hjoin_kinds)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, kinds_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
+CN_TEST(u_exec_hjoin_kinds_spill)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, kinds_spill_body);
+    exec_test_stop(&fixture);
+    exec_hg_test_fixed = false;
     CN_CHECK(ok);
 }
 

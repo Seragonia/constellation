@@ -68,6 +68,23 @@ cn_status pc_fix(struct pc_arr *arr, uint64_t page, uint8_t type, enum buf_mode 
     return CN_OK;
 }
 
+/* SPILL, when the container moves from its slabs to temp pages: the slabs it held in RAM and its account's grant. The execution id
+ * is the error record's address, as in the statement's STMT_END. */
+static void pc_spill_event(const struct pc_arr *arr)
+{
+    const struct run_ctx *ctx = arr->ctx;
+    if (ctx->events == nullptr) return;
+    struct base_event event = {
+        .version = 1,
+        .kind = BASE_EVENT_SPILL,
+        .exec_id = (uint64_t)(uintptr_t)ctx->error,
+        .time_ns = os_now_monotonic_ns(),
+        .counters = {(uint64_t)arr->n_slabs * MEM_SLAB_BYTES,
+                     (uint64_t)mem_grant_of(ctx->runtime, ctx->account) * MEM_SLAB_BYTES},
+    };
+    base_event_emit(ctx->events, &event);
+}
+
 /* A new extent: its header links the extent before it. A failed header frees the extent again. */
 static cn_status pc_extent_new(struct pc_arr *arr)
 {
@@ -317,6 +334,7 @@ void pc_array_release_slabs(struct pc_arr *arr)
 cn_status pc_array_move_to_pages(struct pc_arr *arr)
 {
     if (!arr->in_grant) return CN_OK;
+    pc_spill_event(arr);
     for (uint64_t i = 0; i < arr->size; i++) {
         const uint8_t *elem = pc_in_grant_elem(arr, i);
         bool zero = true;

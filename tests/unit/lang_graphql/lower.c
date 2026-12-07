@@ -956,6 +956,10 @@ static const struct refusal schema_errors[] = {
     {"type A @node { x: Int @id }", CN_ERR_SEMANTIC, "@id needs a field of type ID"},
     {"type A @node { x: Int } scalar A", CN_ERR_SEMANTIC, "There can be only one type named \"A\"."},
     {"type A @node { x: A @relationship(type: \"R\", direction: UP) }", CN_ERR_SEMANTIC, "OUT or IN"},
+    {"type A @node { x: Int } extend type B { y: Int }", CN_ERR_SEMANTIC, "Cannot extend \"B\""},
+    {"type A @node { x: Int } extend interface A { y: Int }", CN_ERR_SEMANTIC, "Cannot extend \"A\""},
+    {"type A @node { x: Int } extend type A @node(label: \"B\")", CN_ERR_SEMANTIC, "has @node twice"},
+    {"extend type A { y: B } type A @node { x: Int }", CN_ERR_SEMANTIC, "Unknown type \"B\"."},
 };
 
 static void schema_body(void *arg, uint32_t, int *failed)
@@ -983,6 +987,16 @@ static void schema_body(void *arg, uint32_t, int *failed)
     CN_CHECK(plan_list_get(&test->arena, type.fields, 3, &ref) == CN_OK);
     CN_CHECK(gql_rec_get(&test->arena, ref, &field, sizeof field) == CN_OK && field.map == GQL_MAP_RELATIONSHIP);
     CN_CHECK(field.direction == PLAN_DIR_IN && field.list == 0 && field.scalar == GQL_SC_OBJECT);
+    // Extensions before and after their type add fields, values and the @node label.
+    CN_CHECK(model_of(test,
+                      "extend type A { y: Int } type A { x: Int } extend type A @node(label: \"L\") { z: E } "
+                      "enum E { P } extend enum E { Q }",
+                      &model) == CN_OK);
+    CN_CHECK(plan_list_get(&test->arena, model.types, 0, &ref) == CN_OK);
+    CN_CHECK(gql_rec_get(&test->arena, ref, &type, sizeof type) == CN_OK && type.is_node && type.field_count == 3);
+    CN_CHECK(gql_rec_get(&test->arena, type.label, &label, sizeof label) == CN_OK && label.len == 1);
+    CN_CHECK(plan_list_get(&test->arena, model.types, 1, &ref) == CN_OK);
+    CN_CHECK(gql_rec_get(&test->arena, ref, &type, sizeof type) == CN_OK && type.member_count == 2);
 }
 
 CN_TEST(u_graphql_schema_model)

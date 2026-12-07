@@ -121,7 +121,9 @@ void buf_epoch_advance(buf_pool *pool, uint8_t file);
  * mem asked for. */
 [[nodiscard]] cn_status buf_clean_step(buf_pool *pool, uint32_t max_pages);
 /* mem_account_open for a holder that never waits; holding no latch or pin. When too few slabs are free, the cache
- * first gives back unpinned clean frames above its floor, so the slabs it grew into never refuse the account. */
+ * first gives back unpinned clean frames above its floor, and on a worker thread it writes its dirty pages first, so
+ * the slabs it grew into never refuse the account. A host thread that gets CN_ERR_MEMORY_LIMIT calls again from a
+ * worker task. */
 [[nodiscard]] cn_status buf_account_open(buf_pool *pool, uint32_t min_slabs, uint32_t want_slabs, mem_account *out);
 /* False if a frame of the run is pinned, being read or written; else unlinks every frame of it. A frame that a
  * cleaner pins while the call runs may leave the run partly unlinked, and false. */

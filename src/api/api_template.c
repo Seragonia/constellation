@@ -637,6 +637,7 @@ static cn_status tmpl_prepare_on(struct api_runtime *runtime, struct api_conn *c
     status = api_stmt_compile(runtime, conn, conn_slot, rec->lang, 0, rec->text_len, tmpl_fill, &text, &stmt, error);
     tmpl_fill_release(&text, error);
     if (status != CN_OK) return status;
+    stmt->from_template = true;
     status = api_handle_new(runtime, CN_KIND_STMT, stmt, conn_slot, &out->v);
     if (status != CN_OK) {
         api_stmt_destroy(runtime, stmt);

@@ -103,6 +103,30 @@ cn_status gr_sub(struct plan_arena *arena, struct lower_subs *subs, plan_ref pla
     return CN_OK;
 }
 
+cn_status gr_union(struct lower_ctx *ctx, plan_ref branches, uint32_t width, plan_ref *out)
+{
+    struct plan_arena *arena = ctx->arena;
+    uint64_t count = 0;
+    CN_TRY(plan_list_count(arena, branches, &count));
+    CN_TRY(plan_node_new(arena, PLAN_OP_UNION, out));
+    CN_TRY(gr_node_flags(arena, *out, PLAN_NODE_ORDERED_BRANCHES, 0));
+    struct plan_set_op record = {.by_name = PLAN_UNION_BY_POSITION};
+    for (uint64_t i = 0; i < count; i++) {
+        plan_ref branch = 0, map = 0;
+        CN_TRY(plan_list_get(arena, branches, i, &branch));
+        CN_TRY(plan_node_child_add(arena, *out, branch));
+        for (uint32_t col = 0; col < width; col++) CN_TRY(plan_list_append(arena, &map, col));
+        CN_TRY(plan_list_append(arena, &record.columns, map));
+    }
+    plan_ref params = 0;
+    CN_TRY(gr_new(arena, &record, sizeof record, &params));
+    struct plan_node *pinned = nullptr;
+    CN_TRY(plan_node_pin(arena, *out, &pinned));
+    pinned->params = params;
+    plan_node_unpin(arena, *out);
+    return CN_OK;
+}
+
 /* The inner plan of one sub-plan: EXISTS as is, VALUE its first value or null, COUNT and COLLECT one aggregate. */
 static cn_status sub_inner(struct lower_ctx *ctx, plan_ref plan, uint8_t oper, plan_ref *out)
 {
@@ -120,26 +144,15 @@ static cn_status sub_inner(struct lower_ctx *ctx, plan_ref plan, uint8_t oper, p
     }
     // The first value, else one null row: an ordered Union of the sub-plan and a null, cut to one row.
     val_ref null_value = {.tag = FMT_TAG_NULL};
-    plan_ref null_expr = 0, row = 0, values = 0, both = 0, map = 0, maps = 0, params = 0, one = 0;
+    plan_ref null_expr = 0, row = 0, values = 0, both = 0, branches = 0, one = 0;
     CN_TRY(gr_const(ctx, 0, &null_value, &null_expr));
     CN_TRY(plan_list_append(arena, &row, null_expr));
     struct plan_values none = {.n_rows = 1, .n_cols = 1};
     CN_TRY(plan_list_append(arena, &none.rows, row));
     CN_TRY(gr_node(arena, PLAN_OP_VALUES, 0, sizeof none, &none, &values));
-    CN_TRY(plan_node_new(arena, PLAN_OP_UNION, &both));
-    CN_TRY(plan_node_child_add(arena, both, plan));
-    CN_TRY(plan_node_child_add(arena, both, values));
-    CN_TRY(gr_node_flags(arena, both, PLAN_NODE_ORDERED_BRANCHES, 0));
-    struct plan_set_op set = {.by_name = PLAN_UNION_BY_POSITION};
-    CN_TRY(plan_list_append(arena, &map, 0));
-    CN_TRY(plan_list_append(arena, &maps, map));
-    CN_TRY(plan_list_append(arena, &maps, map));
-    set.columns = maps;
-    CN_TRY(gr_new(arena, &set, sizeof set, &params));
-    struct plan_node *pinned = nullptr;
-    CN_TRY(plan_node_pin(arena, both, &pinned));
-    pinned->params = params;
-    plan_node_unpin(arena, both);
+    CN_TRY(plan_list_append(arena, &branches, plan));
+    CN_TRY(plan_list_append(arena, &branches, values));
+    CN_TRY(gr_union(ctx, branches, 1, &both));
     CN_TRY(gr_int(ctx, 1, &one));
     struct plan_limit limit = {.limit = one};
     return gr_node(arena, PLAN_OP_LIMIT, both, sizeof limit, &limit, out);
@@ -214,6 +227,23 @@ cn_status gr_call_expr(struct lower_ctx *ctx, const struct lang_ast *site, const
     CN_TRY(gr_func_id(ctx, site, name, argc, &id));
     CN_TRY(gr_expr(ctx->arena, PLAN_EXPR_CALL, 0, id, 0, out));
     for (uint32_t i = 0; i < argc; i++) CN_TRY(gr_expr_child(ctx->arena, *out, args[i]));
+    return CN_OK;
+}
+
+/* gr_call_expr over an arena list of arguments, for calls with any number of them. */
+cn_status gr_call_list(struct lower_ctx *ctx, const struct lang_ast *site, const char *name, plan_ref args, plan_ref *out)
+{
+    uint64_t argc = 0;
+    CN_TRY(plan_list_count(ctx->arena, args, &argc));
+    if (argc > UINT16_MAX) return gr_unsupported(ctx, site);
+    uint32_t id = 0;
+    CN_TRY(gr_func_id(ctx, site, name, (uint32_t)argc, &id));
+    CN_TRY(gr_expr(ctx->arena, PLAN_EXPR_CALL, 0, id, 0, out));
+    for (uint64_t i = 0; i < argc; i++) {
+        plan_ref arg = 0;
+        CN_TRY(plan_list_get(ctx->arena, args, i, &arg));
+        CN_TRY(gr_expr_child(ctx->arena, *out, arg));
+    }
     return CN_OK;
 }
 
@@ -302,7 +332,8 @@ cn_status gr_enum(struct plan_arena *arena, plan_ref ref, uint8_t group, uint16_
     *member = 0;
     struct lang_ast ast;
     CN_TRY(gremlin_ast_get(arena, ref, &ast));
-    if (ast.kind != GREMLIN_AST_CALL) return CN_OK;
+    // values('name') is the step, values alone the Column member.
+    if (ast.kind != GREMLIN_AST_CALL || (ast.flags & GREMLIN_CALL_PARENS)) return CN_OK;
     uint16_t class_keyword = 0;
     plan_ref receiver = 0;
     if (ast.children != 0) CN_TRY(plan_list_get(arena, ast.children, 0, &receiver));
@@ -407,16 +438,57 @@ cn_status gr_name(struct lower_ctx *ctx, const uint8_t *bytes, uint32_t len, uin
     return gr_new(ctx->arena, &name, sizeof name, out);
 }
 
-/* The name record of a string literal argument. */
-cn_status gr_name_of(struct lower_ctx *ctx, plan_ref ref, uint8_t kind, plan_ref *out)
+/* The name record of a string literal argument, or of a parameter's string value, which keys the plan on that value;
+ * *out is 0 for null, a name no element has. Without values the compile waits for the execute's. */
+cn_status gr_name_or_null(struct lower_ctx *ctx, plan_ref ref, uint8_t kind, plan_ref *out)
 {
     bool is_string = false;
     CN_TRY(gr_string_name(ctx, ref, kind, &is_string, out));
     if (is_string) return CN_OK;
     struct lang_ast ast;
     CN_TRY(gremlin_ast_get(ctx->arena, ref, &ast));
-    return gremlin_error(ctx->parser, CN_ERR_UNSUPPORTED, GREMLIN_DETAIL_NOT_SUPPORTED, CN_DIAG_UNSUPPORTED, ast.offset,
-                         "a name given as a parameter or expression is not supported here yet");
+    *out = 0;
+    if (ast.kind == GREMLIN_AST_CALL && ast.op == GREMLIN_KW_NULL) return CN_OK;
+    plan_ref receiver = 0;
+    if (ast.kind == GREMLIN_AST_CALL && ast.children != 0) CN_TRY(plan_list_get(ctx->arena, ast.children, 0, &receiver));
+    if (ast.kind != GREMLIN_AST_CALL || ast.op != 0 || receiver != 0 || (ast.flags & GREMLIN_CALL_PARENS) != 0)
+        return gremlin_error(ctx->parser, CN_ERR_UNSUPPORTED, GREMLIN_DETAIL_NOT_SUPPORTED, CN_DIAG_UNSUPPORTED,
+                             ast.offset, "a name computed by a traversal is not supported here");
+    uint64_t index = 0;
+    plan_ref param = 0;
+    CN_TRY(gr_param_index(ctx, &ast, &index, &param));
+    struct gremlin_state *state = ctx->state;
+    if (state->param == nullptr) {
+        // A prepare: the lowering goes on with the parameter's own text as the name, so every later parameter is
+        // learnt, and the plan is dropped for the one made at the first execute.
+        state->deferred = 1;
+        return gr_raw_name(ctx, ast.offset, ast.len, kind, out);
+    }
+    val_ref value;
+    CN_TRY(state->param(state->param_ctx, (uint32_t)index, &value));
+    state->value_keyed = 1;
+    if (value.tag == FMT_TAG_NULL) return CN_OK;
+    struct val_reader reader;
+    struct base_src src;
+    cn_status status = value.tag == FMT_TAG_STRING || value.tag == FMT_TAG_LOB_REF
+                           ? val_src_open(&src, &reader, &value, ctx->binder->ctx)
+                           : CN_ERR_TYPE;
+    if (status == CN_ERR_TYPE)
+        return gremlin_error(ctx->parser, CN_ERR_TYPE, GREMLIN_DETAIL_ARGUMENTS, CN_DIAG_TYPE, ast.offset,
+                             "a parameter that names a label or key holds a string");
+    CN_TRY(status);
+    return gr_name_src(ctx, &src, kind, ast.offset, out);
+}
+
+/* A name that must not be null: a string, or a parameter holding one. */
+cn_status gr_name_of(struct lower_ctx *ctx, plan_ref ref, uint8_t kind, plan_ref *out)
+{
+    CN_TRY(gr_name_or_null(ctx, ref, kind, out));
+    if (*out != 0) return CN_OK;
+    struct lang_ast ast;
+    CN_TRY(gremlin_ast_get(ctx->arena, ref, &ast));
+    return gremlin_error(ctx->parser, CN_ERR_ARGUMENT, GREMLIN_DETAIL_ARGUMENTS, CN_DIAG_OTHER, ast.offset,
+                         "a label, key or step label cannot be null");
 }
 
 bool gr_name_equal(struct lower_ctx *ctx, plan_ref a_name, plan_ref b_name)
@@ -592,6 +664,7 @@ cn_status gr_aggregate(struct lower_ctx *ctx, struct lower_frame *frame, plan_re
                             .loops_col = PLAN_COL_NONE,
                             .track_path = frame->row.track_path};
     frame->row = row;
+    frame->keep_lost = 1;
     return gr_set_current(ctx, frame, (uint32_t)(n_keys + n_items) - 1u, CUR_VALUE);
 }
 
@@ -716,6 +789,35 @@ static uint32_t tag_count(struct plan_arena *arena, plan_ref tags)
     return n;
 }
 
+cn_status gr_unroll(struct lower_ctx *ctx, uint32_t n_cols, plan_ref *out)
+{
+    struct plan_arena *arena = ctx->arena;
+    plan_ref list = 0, items = 0;
+    CN_TRY(plan_node_new(arena, PLAN_OP_ARGUMENT, out));
+    CN_TRY(gr_column(arena, 0, &list));
+    struct plan_unwind unwind = {.list = list, .out_col = 1};
+    CN_TRY(gr_node(arena, PLAN_OP_UNWIND, *out, sizeof unwind, &unwind, out));
+    for (uint32_t col = 0; col < n_cols; col++) {
+        plan_ref row = 0, at = 0, item = 0;
+        CN_TRY(gr_column(arena, 1, &row));
+        CN_TRY(gr_int(ctx, col, &at));
+        CN_TRY(gr_expr2(arena, PLAN_EXPR_INDEX, 0, row, at, &item));
+        CN_TRY(plan_list_append(arena, &items, item));
+    }
+    struct plan_project record = {.items = items};
+    return gr_node(arena, PLAN_OP_PROJECT, *out, sizeof record, &record, out);
+}
+
+cn_status gr_adopt_branch(struct lower_ctx *ctx, struct lower_row *row, uint32_t base, uint8_t kind)
+{
+    return adopt_branch(ctx, row, base, kind);
+}
+
+uint32_t gr_branch_width(const struct lower_row *row)
+{
+    return branch_width(row);
+}
+
 /* A child frame for one request, starting at an Argument that receives the row. */
 static cn_status push_request(struct lower_ctx *ctx, plan_ref self, const struct lower_frame *parent,
                               const struct lower_request *request)
@@ -733,7 +835,12 @@ static cn_status push_request(struct lower_ctx *ctx, plan_ref self, const struct
         child.row = parent->row;
     }
     child.row.n_cols += request->extra_cols;
-    CN_TRY(plan_node_new(arena, PLAN_OP_ARGUMENT, &child.current));
+    if (request->together) {
+        CN_TRY(gr_unroll(ctx, child.row.n_cols, &child.current));
+        child.keep_cols = child.row.n_cols;
+    } else {
+        CN_TRY(plan_node_new(arena, PLAN_OP_ARGUMENT, &child.current));
+    }
     if (request->start_col != PLAN_COL_NONE) {
         uint8_t kind = CUR_VALUE;
         for (plan_ref ref = child.row.tags; ref != 0;) {
@@ -764,6 +871,14 @@ static cn_status hand_back(struct lower_ctx *ctx, struct lower_frame *child)
         CN_TRY(gr_filter(ctx, child, test, nullptr));
     }
     plan_ref items = 0, expr = 0;
+    for (uint32_t col = 0; col < child->keep_cols; col++) {
+        val_ref null_value = {.tag = FMT_TAG_NULL};
+        if (child->keep_lost)
+            CN_TRY(gr_const(ctx, 0, &null_value, &expr));
+        else
+            CN_TRY(gr_column(arena, col, &expr));
+        CN_TRY(plan_list_append(arena, &items, expr));
+    }
     CN_TRY(gr_cur(ctx, child, &expr));
     CN_TRY(plan_list_append(arena, &items, expr));
     if (child->hand != HAND_SUB) {

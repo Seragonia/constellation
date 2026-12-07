@@ -27,10 +27,11 @@ struct exec_ctx;
 struct lang_param {
     uint32_t types;
 };
+/* Parameter i is pages[i / per_page][i % per_page]: a statement may have any number of parameters. */
 struct lang_param_types {
-    const struct lang_param *params;
+    const struct lang_param *const *pages;
     uint32_t n;
-    uint32_t pad;
+    uint32_t per_page;
 };
 struct func_entry;
 struct exec_funcs;
@@ -383,6 +384,9 @@ cn_status lang_parser_error(struct lang_parser *parser, const char *message);
 /* Offers the keywords of table within the binder's edit distance of wrong as the error's suggestions. */
 void lang_suggest_keywords(struct base_error *error, const struct lang_scan_table *table, const uint8_t *wrong,
                            uint64_t len);
+/* The same for the scalar and aggregate functions of lang in the registry. */
+void lang_suggest_functions(struct base_error *error, const struct exec_funcs *funcs, uint32_t lang,
+                            const uint8_t *wrong, uint64_t len);
 cn_status lang_ast_new(struct lang_parser *parser, uint16_t kind, uint16_t oper, const struct lang_token *token,
                        plan_ref *out);
 cn_status lang_ast_child_add(struct lang_parser *parser, plan_ref node, plan_ref child); /* child may be 0 */
@@ -460,6 +464,20 @@ enum : uint32_t { LANG_TEXT_INLINE_MAX = FMT_INLINE_VALUE_MAX - 16 };
 /* Name records compared by their bytes, whatever their length. */
 cn_status bind_name_equal(struct binder *binder, plan_ref lhs, plan_ref rhs, bool *equal);
 cn_status bind_name_compare(struct binder *binder, plan_ref lhs, plan_ref rhs, int *order);
+/* Whether two of the first n name records of list are equal, by hashing: a projection of any width is checked in time
+ * linear in its names. */
+cn_status bind_names_repeat(struct binder *binder, plan_ref list, uint64_t n, bool *repeat);
+/* A hashed index over a list of distinct name records, so a statement with any number of names finds each in constant
+ * time. Zeroed means empty; closed by its owner. */
+struct bind_name_index {
+    struct pc_array slots; /* a list index plus one per slot; zero is empty */
+    uint64_t capacity;     /* a power of two, at least twice the list */
+    bool open;
+};
+/* *at is name's index in *list, appended at the end when no equal record is there. */
+cn_status bind_name_index_find(struct binder *binder, struct bind_name_index *index, plan_ref *list, plan_ref name,
+                               uint64_t *at);
+void bind_name_index_close(struct bind_name_index *index);
 /* min(cap, len - off) bytes of a name record from off; CN_ERR_ARGUMENT past its end. */
 cn_status bind_name_read(struct binder *binder, plan_ref record, uint64_t off, uint8_t *dst, uint32_t cap,
                          uint32_t *n);

@@ -179,8 +179,36 @@ cn_status ckpt_default_graph(struct ckpt *ckp)
     return status;
 }
 
+void ckpt_set_events(struct ckpt *ckp, struct base_events *events)
+{
+    atomic_store_explicit(&ckp->events, events, memory_order_release);
+}
+
+/* CHECKPOINT at C1's start and at the end: the file's dirty pages, its pages written since C1 and the microseconds. */
+static void checkpoint_event(struct ckpt *ckp, bool start, cn_status status)
+{
+    struct base_events *events = atomic_load_explicit(&ckp->events, memory_order_acquire);
+    struct buf_file_stats file;
+    buf_file_stats(ckp->deps.buf, ckp->deps.db_slot, &file);
+    const uint64_t now = os_now_monotonic_ns();
+    // Kept with no ring set too: the ring may be set while this checkpoint runs, and its end needs its own start.
+    if (start) {
+        ckp->run_start_ns = now;
+        ckp->run_start_written = file.written;
+    }
+    if (events == nullptr) return;
+    struct base_event event = {.version = 1,
+                               .kind = BASE_EVENT_CHECKPOINT,
+                               .outcome = (uint16_t)status,
+                               .time_ns = now,
+                               .counters = {file.dirty, file.written - ckp->run_start_written,
+                                            (now - ckp->run_start_ns) / 1000}};
+    base_event_emit(events, &event);
+}
+
 static void finish(struct ckpt *ckp, cn_status status)
 {
+    checkpoint_event(ckp, false, status);
     ckp->ended_status = status;
     os_mutex_lock(&ckp->queue_mutex);
     uint32_t number = ckp->started;
@@ -241,6 +269,7 @@ enum sch_turn_result ckpt_task_turn(void *state, struct sch_wait_desc *wait, cn_
                 return SCH_WAIT;
             }
             ckp->ckpt_phase = PHASE_C1;
+            checkpoint_event(ckp, true, CN_OK);
         }
         if (ckp->ckpt_phase == PHASE_C1) {
             cn_status halt = ckpt_halted(ckp);

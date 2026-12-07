@@ -11,6 +11,8 @@ enum : uint32_t {
     /* A delta value: the flag byte and an inline value. */
     STORE_DVAL_MAX = FMT_INLINE_VALUE_MAX + 1,
     STORE_PREFIX_MAX = 18,
+    /* The catalog cache keeps descriptors whose body is at most this; a longer one is read from the tree. */
+    STORE_CAT_BODY = 232,
     STORE_CAT_SEGMENT = MEM_CHUNK_ALLOC_MAX / 264,
 };
 
@@ -129,7 +131,7 @@ void store_claim_drop(struct store_claim *table, uint32_t slot);
 /* The catalog cache: direct-mapped, a 64-bit sequence lock per entry. */
 struct store_cat_slot {
     _Atomic uint64_t seq;
-    _Atomic uint64_t words[sizeof(struct cat_entry) / 8];
+    _Atomic uint64_t words[(offsetof(struct cat_entry, body) + STORE_CAT_BODY) / 8];
 };
 struct store_cat {
     struct store_cat_slot **segments;

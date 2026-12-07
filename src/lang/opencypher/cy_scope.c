@@ -183,7 +183,7 @@ static cn_status selector_direct(struct cy_bind *bind, struct cy_bind_frame *fra
     bool found = false;
     CN_TRY(cy_lookup(bind, &key, &var, &found));
     if (!found)
-        return cy_fail(bind, CN_ERR_SEMANTIC, LANG_DETAIL_UNDEFINED_VARIABLE, key.offset, "variable not defined");
+        return cy_undefined(bind, &key, "variable not defined");
     CN_TRY(cy_var_expr(bind, &var, &value));
     return map_entry(bind, frame->out, &key, value);
 }

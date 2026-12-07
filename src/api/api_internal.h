@@ -61,6 +61,7 @@ struct api_conn {
     void *poll_ctx;
     _Atomic uint64_t call_start_ns;
     struct txn *txn;    /* the transaction cn_begin opened, or null: autocommit */
+    uint64_t txn_seq;   /* counts cn_begin's transactions: a batch knows whether its own is still open */
     bool txn_read_only; /* that transaction's */
     bool dead;          /* a commit ended CN_COMMIT_UNKNOWN: only cn_disconnect is left */
 };
@@ -76,6 +77,7 @@ struct api_runtime {
     uint64_t limit;
     mem_account cli_account; /* the CLI's account, 0 unless the CLI enabled it (api_cli.h) */
     uint32_t cli_extra;      /* slabs the CLI's account grew beyond its initial grant */
+    _Atomic uint64_t result_slabs; /* slabs of result batches and Arrow arrays the host holds */
     os_mutex lock; /* the free list and the object pools */
     struct api_slot *pages[API_PAGES_MAX];
     uint32_t page_count;
@@ -95,6 +97,8 @@ extern thread_local uint32_t api_t_callback_depth;
  * CN_ERR_HANDLE_CLOSED with no runtime. On CN_OK the caller must call api_leave. */
 [[nodiscard]] cn_status api_enter(struct api_runtime **out);
 void api_leave(void);
+/* Test harness only: closes every live handle, leaves first. */
+void api_test_close_all(void);
 
 /* Takes a reference on a live, not closing handle of kind; *object set. CN_ERR_HANDLE_CLOSED otherwise. */
 [[nodiscard]] cn_status api_acquire(struct api_runtime *runtime, uint64_t handle, uint8_t kind, void **object);
@@ -144,6 +148,10 @@ static inline uint32_t api_cat_entries(uint32_t arena_slabs)
 
 /* Host thread: runs turn as one worker task of its own owner and returns its status. */
 [[nodiscard]] cn_status api_task_run(struct sch *sch, sch_turn_fn *turn, void *state);
+/* buf_account_open for a host thread: when only dirty pages hold the slabs the cache grew into, a worker task writes
+ * them and opens the account. */
+[[nodiscard]] cn_status api_account_open(struct api_runtime *runtime, uint32_t min_slabs, uint32_t want_slabs,
+                                         mem_account *out);
 
 /* A call on a connection: CN_ERR_BUSY_CONNECTION while another runs; publishes a new call_seq with the cancel bit
  * clear. api_call_end clears the running bit, so a late cn_cancel reaches nothing. */

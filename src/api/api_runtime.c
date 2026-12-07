@@ -219,6 +219,27 @@ cn_status api_task_run(struct sch *sch, sch_turn_fn *turn, void *state)
     return status;
 }
 
+struct account_job {
+    buf_pool *pool;
+    uint32_t min_slabs, want_slabs;
+    mem_account *out;
+};
+
+static enum sch_turn_result account_turn(void *state, struct sch_wait_desc *, cn_status *status)
+{
+    const struct account_job *job = state;
+    *status = buf_account_open(job->pool, job->min_slabs, job->want_slabs, job->out);
+    return SCH_DONE;
+}
+
+cn_status api_account_open(struct api_runtime *runtime, uint32_t min_slabs, uint32_t want_slabs, mem_account *out)
+{
+    cn_status status = buf_account_open(runtime->pool, min_slabs, want_slabs, out);
+    if (status != CN_ERR_MEMORY_LIMIT || sch_on_worker()) return status;
+    struct account_job job = {.pool = runtime->pool, .min_slabs = min_slabs, .want_slabs = want_slabs, .out = out};
+    return api_task_run(runtime->sch, account_turn, &job);
+}
+
 static cn_status api_runtime_start(const cn_open_options *options, struct base_error *error)
 {
     struct api_runtime *runtime = &g_runtime;
@@ -421,6 +442,9 @@ cn_status cn_db_health(cn_db handle, struct cn_db_health *out)
 }
 
 static_assert(sizeof(cn_event) == sizeof(struct base_event) && offsetof(cn_event, counters) == offsetof(struct base_event, counters));
+static_assert(BASE_EVENT_STMT_END == CN_EVENT_STMT_END && BASE_EVENT_GRANT_WAIT == CN_EVENT_GRANT_WAIT &&
+              BASE_EVENT_SPILL == CN_EVENT_SPILL && BASE_EVENT_COMMIT == CN_EVENT_COMMIT &&
+              BASE_EVENT_CHECKPOINT == CN_EVENT_CHECKPOINT);
 
 cn_status cn_events_read(cn_db handle, cn_event *out, uint32_t cap, uint32_t *n, uint64_t *lost)
 {
@@ -543,6 +567,7 @@ cn_status cn_memory_stats(cn_db handle, struct cn_memory_stats *out)
         .cache_bytes = (uint64_t)stats.used_slabs[MEM_ACC_CACHE] * MEM_SLAB_BYTES,
         .plan_cache_bytes = (uint64_t)stats.used_slabs[MEM_ACC_PLANCACHE] * MEM_SLAB_BYTES,
         .statement_bytes = (uint64_t)stats.used_slabs[MEM_ACC_FIRST_DYNAMIC] * MEM_SLAB_BYTES,
+        .result_bytes = atomic_load_explicit(&runtime->result_slabs, memory_order_relaxed) * MEM_SLAB_BYTES,
         .commit_failures = stats.commit_failures,
         .os_cap_hits = stats.os_cap_hits,
         .admissions_waiting = stats.admissions_waiting,

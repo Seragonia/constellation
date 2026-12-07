@@ -214,8 +214,8 @@ cn_status store_node_set_labels(struct txn *, struct store_wstate *, struct sch_
 {
     return CN_ERR_INTERNAL;
 }
-cn_status store_intern_set(struct txn *, struct store_wstate *, struct sch_wait_desc *, uint8_t, const uint64_t *,
-                           uint32_t, uint64_t *set_id)
+cn_status store_intern_set_each(struct txn *, struct store_wstate *, struct sch_wait_desc *, uint8_t, uint64_t,
+                                store_id_fn *, void *, uint64_t *set_id)
 {
     *set_id = 0;
     return CN_ERR_INTERNAL;
@@ -245,7 +245,7 @@ cn_status store_term_find(struct txn *, uint64_t, const val_ref *, bool *found, 
     *id = 0;
     return CN_ERR_INTERNAL;
 }
-cn_status store_term_get(struct txn *, uint64_t, uint64_t, struct val_sink *)
+cn_status store_term_value(struct txn *, uint64_t, uint64_t, uint8_t *, val_ref *)
 {
     return CN_ERR_INTERNAL;
 }

@@ -63,8 +63,12 @@ static void unwind_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_func_find(fixture.ctx.funcs, 1, (cn_slice){(const uint8_t *)"range", 5}, 2, &range) == CN_OK &&
              range != nullptr);
     const plan_ref last = binary(PLAN_EXPR_ARITH, PLAN_ARITH_ADD, col0, exec_test_int(&fixture, BIG - 1));
-    const plan_ref big = exec_test_expr(
-        &fixture, PLAN_EXPR_CALL, 0, range != nullptr ? exec_func_id(fixture.ctx.funcs, range) : 0, 0, 2, col0, last);
+    /* under a CASE the call is not the list expression itself, so the list is built */
+    const plan_ref big =
+        exec_test_expr(&fixture, PLAN_EXPR_CASE, PLAN_CASE_SEARCHED, 0, 0, 2,
+                       exec_test_const(&fixture, &(val_ref){.tag = FMT_TAG_TRUE}),
+                       exec_test_expr(&fixture, PLAN_EXPR_CALL, 0,
+                                      range != nullptr ? exec_func_id(fixture.ctx.funcs, range) : 0, 0, 2, col0, last));
     const plan_ref hundreds =
         binary(PLAN_EXPR_COMPARE, PLAN_CMP_EQ,
                binary(PLAN_EXPR_ARITH, PLAN_ARITH_MOD, exec_test_col(&fixture, 1), exec_test_int(&fixture, 100)),

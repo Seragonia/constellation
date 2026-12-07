@@ -1,0 +1,27 @@
+# CN_TEST(u_cli_no_file_access): --no-file-access leaves statements no file and the program none of its own.
+include(${CMAKE_CURRENT_LIST_DIR}/cli_common.cmake)
+set(csv ${SCRATCH}/cli_${tag}_rows.csv)
+set(out ${SCRATCH}/cli_${tag}_out.csv)
+set(input ${SCRATCH}/cli_${tag}_input.cy)
+file(WRITE ${csv} "id\n1\n")
+file(WRITE ${input} ".output ${out}\nRETURN 1 AS one;\n")
+
+run(${common} --no-file-access ${db} "COPY T FROM '${csv}' {key: 'id', header: true}")
+expect("COPY from a file" 1 "")
+expect_err("COPY from a file" "error 412: this database was opened without file access")
+run(${common} --no-file-access --format csv ${db} "MATCH (n:T) RETURN count(n) AS c")
+expect("nothing loaded" 0 "c\r\n0\r\n")
+run(${common} --no-file-access -o ${out} ${db} "RETURN 1")
+expect("-o" 1 "")
+expect_err("-o" "--no-file-access: no output file")
+execute_process(COMMAND ${CLI} ${common} --no-file-access --format csv ${db} INPUT_FILE ${input}
+                RESULT_VARIABLE run_code OUTPUT_VARIABLE run_out ERROR_VARIABLE run_err)
+expect(".output" 1 "")
+expect_err(".output" "--no-file-access: no output file")
+if(EXISTS ${out} OR EXISTS ${out}.partial)
+  message(SEND_ERROR "--no-file-access wrote ${out}")
+endif()
+run(${common} ${db} "COPY T FROM '${csv}' {key: 'id', header: true}")
+expect("the same COPY with file access" 0 "-")
+
+file(REMOVE ${db} ${csv} ${input})

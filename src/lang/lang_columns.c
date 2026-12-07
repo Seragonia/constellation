@@ -341,10 +341,16 @@ static cn_status node_cols(struct cols *row, const struct plan_node *node, plan_
         return add(row, params.to_col, PLAN_COL_NODE, NODE);
     }
     case PLAN_OP_UNWIND: {
+        // The item type the front end knows of the list, a list or null.
         struct plan_unwind params;
+        struct plan_expr list;
+        struct plan_type item = {.tags = ANY};
         CN_TRY(obj_get(row->arena, node->params, &params, sizeof params));
+        CN_TRY(obj_get(row->arena, params.list, &list, sizeof list));
+        if ((list.type.tags & ~TAG(FMT_TAG_NULL)) == TAG(FMT_TAG_LIST) && list.type.element != 0)
+            CN_TRY(obj_get(row->arena, list.type.element, &item, sizeof item));
         CN_TRY(base_of(row, input));
-        return add(row, params.out_col, PLAN_COL_VALUE, ANY);
+        return add(row, params.out_col, PLAN_COL_VALUE, item.tags == 0 ? ANY : item.tags);
     }
     case PLAN_OP_CREATE: {
         struct plan_writes params;

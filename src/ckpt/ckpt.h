@@ -104,6 +104,8 @@ struct view *ckpt_pin_view(struct ckpt *ckp, uint64_t job, uint64_t *csn);
 /* CN_ERR_BUSY past 4. */
 [[nodiscard]] cn_status ckpt_pin_add(struct ckpt *ckp, uint64_t job, struct txn *txn);
 [[nodiscard]] cn_status ckpt_pin_drop(struct ckpt *ckp, uint64_t job, struct txn *txn);
+/* Host thread: the ring CHECKPOINT events go to from now on; nullptr, the default, emits none. */
+void ckpt_set_events(struct ckpt *ckp, struct base_events *events);
 /* Any thread. The first status wins: halts the log, the file's slot and every later commit and checkpoint. */
 void ckpt_halt(struct ckpt *ckp, cn_status status);
 /* CN_OK, or the status that halted writes. */

@@ -5,7 +5,7 @@
 
 #include <math.h>
 
-enum : uint32_t { SPEC_USED = 6 };
+enum : uint32_t { SPEC_USED = 7 };
 
 static const uint8_t elem_bytes[] = {[VEC_F16] = 2, [VEC_F32] = 4, [VEC_F64] = 8, [VEC_I8] = 1};
 
@@ -13,7 +13,8 @@ static bool spec_valid(const struct vec_spec *spec)
 {
     // The approximate index ranks by squared L2, cosine or inner product; L1 is for exact scans only.
     return spec->dims > 0 && spec->elem >= VEC_F16 && spec->elem <= VEC_I8 &&
-           (spec->metric == VEC_L2SQ || spec->metric == VEC_COSINE || spec->metric == VEC_NEG_IP);
+           (spec->metric == VEC_L2SQ || spec->metric == VEC_COSINE || spec->metric == VEC_NEG_IP) &&
+           (spec->flags & ~VEC_SPEC_APPROX) == 0 && (!(spec->flags & VEC_SPEC_APPROX) || spec->metric == VEC_L2SQ);
 }
 
 cn_status vec_spec_encode(const struct vec_spec *spec, uint8_t out[VEC_SPEC_BYTES])
@@ -21,7 +22,8 @@ cn_status vec_spec_encode(const struct vec_spec *spec, uint8_t out[VEC_SPEC_BYTE
     memset(out, 0, VEC_SPEC_BYTES);
     if (!spec_valid(spec)) return CN_ERR_ARGUMENT;
     base_wcursor cur = {out, out + VEC_SPEC_BYTES};
-    CN_ASSERT(base_wr_u32le(&cur, spec->dims) && base_wr_u8(&cur, spec->elem) && base_wr_u8(&cur, spec->metric));
+    CN_ASSERT(base_wr_u32le(&cur, spec->dims) && base_wr_u8(&cur, spec->elem) && base_wr_u8(&cur, spec->metric) &&
+              base_wr_u8(&cur, spec->flags));
     return CN_OK;
 }
 
@@ -31,26 +33,13 @@ cn_status vec_spec_decode(cn_slice bytes, struct vec_spec *out)
     struct vec_spec spec = {0};
     base_cursor cur = {bytes.ptr, bytes.ptr + bytes.len};
     if (bytes.len != VEC_SPEC_BYTES || !base_rd_u32le(&cur, &spec.dims) || !base_rd_u8(&cur, &spec.elem) ||
-        !base_rd_u8(&cur, &spec.metric) || !spec_valid(&spec))
+        !base_rd_u8(&cur, &spec.metric) || !base_rd_u8(&cur, &spec.flags) || !spec_valid(&spec))
         return CN_ERR_CORRUPT_PAGE;
     for (uint32_t i = SPEC_USED; i < VEC_SPEC_BYTES; i++)
         if (bytes.ptr[i] != 0) return CN_ERR_CORRUPT_PAGE;
     *out = spec;
     return CN_OK;
 }
-
-/* A vector's elements in order: inline from the value, large through a window refilled from the lob. */
-struct vec_body {
-    const uint8_t *values;
-    const struct run_ctx *run;
-    lob_loc loc;
-    uint32_t dims;
-    uint32_t window_first; /* the element at window[0] */
-    uint32_t window_n;
-    uint8_t elem;
-    bool large;
-    uint8_t window[256];
-};
 
 enum : uint32_t { HEAD_BYTES = 5 };
 
@@ -59,7 +48,7 @@ static bool head_valid(uint8_t elem, uint32_t dims, uint64_t rest)
     return elem >= VEC_F16 && elem <= VEC_I8 && rest == (uint64_t)dims * elem_bytes[elem];
 }
 
-static cn_status body_of(const val_ref *value, const struct run_ctx *run, struct vec_body *out)
+cn_status vec_body_of(const val_ref *value, const struct run_ctx *run, struct vec_body *out)
 {
     out->window_first = out->window_n = 0;
     out->large = value->tag == FMT_TAG_LOB_REF;
@@ -120,7 +109,7 @@ static double widen(uint8_t elem, const uint8_t *src)
     }
 }
 
-static cn_status element(struct vec_body *body, uint32_t index, double *out)
+cn_status vec_body_at(struct vec_body *body, uint32_t index, double *out)
 {
     uint32_t size = elem_bytes[body->elem];
     if (!body->large) {
@@ -145,12 +134,12 @@ cn_status vec_check(const val_ref *value, uint32_t dims, uint8_t metric, const s
 {
     if (metric < VEC_L2SQ || metric > VEC_L1) return CN_ERR_ARGUMENT;
     struct vec_body body;
-    CN_TRY(body_of(value, run, &body));
+    CN_TRY(vec_body_of(value, run, &body));
     if (body.dims != dims) return CN_ERR_ARGUMENT;
     bool nonzero = false;
     for (uint32_t i = 0; i < body.dims; i++) {
         double coord = 0;
-        CN_TRY(element(&body, i, &coord));
+        CN_TRY(vec_body_at(&body, i, &coord));
         if (!isfinite(coord)) return CN_ERR_ARGUMENT;
         nonzero |= coord != 0;
     }
@@ -161,12 +150,12 @@ cn_status vec_query_open(struct vec_query *query, const val_ref *value, uint8_t 
 {
     memset(query, 0, sizeof *query);
     struct vec_body body;
-    CN_TRY(body_of(value, run, &body));
+    CN_TRY(vec_body_of(value, run, &body));
     CN_TRY(vec_check(value, body.dims, metric, run));
     struct val_xacc72 *norm = (struct val_xacc72 *)(void *)query->norm;
     for (uint32_t i = 0; metric == VEC_COSINE && i < body.dims; i++) {
         double coord = 0;
-        CN_TRY(element(&body, i, &coord));
+        CN_TRY(vec_body_at(&body, i, &coord));
         val_xacc_add_product(norm, coord, coord);
     }
     query->vector = *value;
@@ -181,14 +170,14 @@ cn_status vec_key_compute(const struct vec_query *query, const val_ref *row, con
 {
     memset(out, 0, sizeof *out);
     struct vec_body qbody, body;
-    CN_TRY(body_of(&query->vector, run, &qbody));
-    CN_TRY(body_of(row, run, &body));
+    CN_TRY(vec_body_of(&query->vector, run, &qbody));
+    CN_TRY(vec_body_of(row, run, &body));
     CN_ASSERT(body.dims == qbody.dims);
     struct val_xacc72 *acc = (struct val_xacc72 *)(void *)out->acc, *norm = (struct val_xacc72 *)(void *)out->norm;
     for (uint32_t i = 0; i < body.dims; i++) {
         double coord = 0, target = 0;
-        CN_TRY(element(&body, i, &coord));
-        CN_TRY(element(&qbody, i, &target));
+        CN_TRY(vec_body_at(&body, i, &coord));
+        CN_TRY(vec_body_at(&qbody, i, &target));
         switch (query->metric) {
         case VEC_L2SQ:
             // (x - y)^2 = x^2 - 2xy + y^2, each product exact, so no difference can overflow.

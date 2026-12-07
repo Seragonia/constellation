@@ -48,6 +48,7 @@ class Relationship(NamedTuple):
     id: int
     start: int
     end: int
+    type_key: int = 0  # the engine's key for the type, which Batch.labels and Batch.properties need
 
 
 class RdfTerm(NamedTuple):
@@ -167,7 +168,7 @@ def decode(record):  # noqa: PLR0911, PLR0912 - one branch per type
     if kind == NODE:
         return Node(*struct.unpack_from("<QQ", record, at))
     if kind == RELATIONSHIP:
-        return Relationship(*struct.unpack_from("<QQQQ", record, at))
+        return Relationship(*struct.unpack_from("<QQQQQ", record, at))
     if kind == RDF_TERM:
         term_kind, direction, lexical, datatype, lang = struct.unpack_from("<BBIHH", record, at)
         at += 10
@@ -233,7 +234,7 @@ def encode(value):  # noqa: PLR0911, PLR0912 - one branch per type
     if isinstance(value, Node):
         return struct.pack("<IIQQ", NODE, 0, *value)
     if isinstance(value, Relationship):
-        return struct.pack("<IIQQQQ", RELATIONSHIP, 0, *value)
+        return struct.pack("<IIQQQQQ", RELATIONSHIP, 0, *value)
     if isinstance(value, RdfTerm):
         parts = [value.lexical.encode(), value.datatype.encode(), value.language.encode()]
         lengths = struct.pack("<BBIHH", value.kind, value.direction, *map(len, parts))

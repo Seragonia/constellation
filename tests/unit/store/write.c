@@ -79,6 +79,14 @@ static uint64_t name_id(struct txn *txn, uint8_t kind, const char *name, uint32_
     return intern_n(txn, &wst, kind, &val, 1, &id) == CN_OK ? id : 0;
 }
 
+/* The id at idx of a set that ascends by *ctx; a step of 0 repeats its last id. */
+static cn_status stepped_id(void *ctx, uint64_t idx, uint64_t *id)
+{
+    const uint64_t step = *(const uint64_t *)ctx;
+    *id = step == 0 ? (idx < 4999 ? idx + 1 : 4999) : 1 + idx * step;
+    return CN_OK;
+}
+
 static uint64_t set_id(struct txn *txn, uint8_t kind, const uint64_t *ids, uint32_t n)
 {
     struct store_wstate wst = {0};
@@ -412,6 +420,13 @@ static void large_terms(struct txn_test *test, int *failed)
             struct test_sink sink = {{test_write}, got, 0};
             CN_CHECK(store_term_get(txn, G, again[i], &sink.sink) == CN_OK && sink.len == 3 + LARGE_TERM);
             CN_CHECK(got[0] == FMT_TAG_IRI && got[3] == 'L' && got[sink.len - 1] == (i == 0 ? 'a' : 'b'));
+            // As a value the large term is its database large value, read in place.
+            uint8_t inline_buf[FMT_INLINE_VALUE_MAX + 1];
+            val_ref value;
+            lob_loc loc;
+            CN_CHECK(store_term_value(txn, G, again[i], inline_buf, &value) == CN_OK && value.tag == FMT_TAG_LOB_REF);
+            memcpy(&loc, value.u.raw, sizeof loc);
+            CN_CHECK(loc.lob.inner_tag == FMT_TAG_IRI && loc.lob.len == 2 + LARGE_TERM);
         }
         if (round == 1) continue;
         // A cut full-text entry past the inline limit reads back through store_row_lob: bytes head, id, then term.
@@ -1338,6 +1353,20 @@ static void write_body(void *arg, uint32_t, int *failed)
     CN_CHECK(set1 != 0 && set2 != 0 && set1 != set2 && set_id(txn, FMT_NAME_LABEL_SET, one, 1) == set1);
     const uint64_t backwards[] = {two[1], two[0]};
     CN_CHECK(store_intern_set(txn, &wst, &wait, FMT_NAME_LABEL_SET, backwards, 2, &id) == CN_ERR_ARGUMENT);
+    // A set read by position has no size limit: 5,000 ids are one set, the same one when given again, and an id out of
+    // order is refused wherever it stands.
+    uint64_t stride = 3, big_set = 0, same = 0;
+    status = CN_OK;
+    while ((status = store_intern_set_each(txn, &wst, &wait, FMT_NAME_LABEL_SET, 5000, stepped_id, &stride, &big_set)) ==
+           CN_WAIT)
+        spin(&wait);
+    CN_CHECK(status == CN_OK && big_set != 0 && big_set != set1 && big_set != set2);
+    wst = (struct store_wstate){0};
+    CN_CHECK(store_intern_set_each(txn, &wst, &wait, FMT_NAME_LABEL_SET, 5000, stepped_id, &stride, &same) == CN_OK &&
+             same == big_set);
+    stride = 0;
+    CN_CHECK(store_intern_set_each(txn, &wst, &wait, FMT_NAME_LABEL_SET, 5000, stepped_id, &stride, &same) ==
+             CN_ERR_ARGUMENT);
 
     // Names past 400 bytes take cut keys and still resolve one to one.
     char longa[600], longb[600];

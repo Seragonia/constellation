@@ -562,6 +562,8 @@ cn_status plan_explain(struct plan_arena *arena, plan_ref root, plan_ref stage_l
                        cn_status (*emit)(void *ctx, const struct plan_explain_row *), void *ctx)
 {
     struct plan_walk walk = {0};
+    uint64_t n_staged = 0, staged = 0;
+    CN_TRY(plan_list_count(arena, stage_list, &n_staged));
     CN_TRY(plan_walk_build(arena, root, &walk));
     cn_status status = CN_OK;
     for (uint64_t i = 0; i < walk.count && status == CN_OK; i++) {
@@ -578,15 +580,18 @@ cn_status plan_explain(struct plan_arena *arena, plan_ref root, plan_ref stage_l
                                        .eager_reason = node.eager_reason,
                                        .row_order = node.row_order,
                                        .null_target = node.null_target,
-                                       .join_kind = node.join_kind};
+                                       .join_kind = node.join_kind,
+                                       .node = rec.ref};
         uint64_t reads = 0, writes = 0;
         if (status == CN_OK) status = plan_effect_count(arena, &node.reads, &reads);
         if (status == CN_OK) status = plan_effect_count(arena, &node.writes, &writes);
         row.reads = reads > UINT32_MAX ? UINT32_MAX : (uint32_t)reads;
         row.writes = writes > UINT32_MAX ? UINT32_MAX : (uint32_t)writes;
-        if (status == CN_OK && stage_list != 0) {
+        // The stages cover the chain from the root, the first nodes of the walk but its Eager and Barrier cuts; a
+        // sub-plan's nodes have none.
+        if (status == CN_OK && staged < n_staged && node.op != PLAN_OP_EAGER && node.op != PLAN_OP_BARRIER) {
             plan_ref stage = 0;
-            status = plan_list_get(arena, stage_list, i, &stage);
+            status = plan_list_get(arena, stage_list, staged++, &stage);
             row.stage = stage > UINT32_MAX ? UINT32_MAX : (uint32_t)stage;
         }
         if (status == CN_OK && node.physical != 0) {

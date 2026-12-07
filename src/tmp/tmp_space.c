@@ -77,6 +77,7 @@ cn_status tmp_extent_io(struct tmp_space *space, struct base_error *error, uint8
     os_io *batch = &req;
     cn_status status = os_io_submit(&batch, 1);
     if (status == CN_OK) {
+        base_obs_add(direction == OS_IO_READ ? BASE_OBS_TEMP_READ : BASE_OBS_TEMP_WRITTEN, TMP_EXTENT_BYTES);
         sch_wait_io(space->sch, &req);
         status = req.status == CN_ERR_CORRUPT_TRUNCATED ? CN_ERR_CORRUPT_TEMP : req.status;
     }

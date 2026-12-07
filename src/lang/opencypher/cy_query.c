@@ -317,15 +317,11 @@ static cn_status proj_open(struct cy_bind *bind, struct cy_bind_frame *frame)
     if (star && proj.n_items == 0 && !proj.is_with)
         return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_NO_VARIABLES_IN_SCOPE, frame->node.offset,
                        "* needs a variable in scope");
-    for (uint64_t i = 0; i < proj.n_items; i++)
-        for (uint64_t j = 0; j < i; j++) {
-            plan_ref lhs = 0, rhs = 0;
-            CN_TRY(cy_get(bind, proj.names, i, &lhs));
-            CN_TRY(cy_get(bind, proj.names, j, &rhs));
-            if (cy_name_equal(bind, lhs, rhs))
-                return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_COLUMN_NAME_CONFLICT, frame->node.offset,
-                               "two columns have the same name");
-        }
+    bool repeat = false;
+    CN_TRY(bind_names_repeat(bind->binder, proj.names, proj.n_items, &repeat));
+    if (repeat)
+        return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_COLUMN_NAME_CONFLICT, frame->node.offset,
+                       "two columns have the same name");
     CN_TRY(proj_classify(bind, &proj));
     CN_TRY(cy_new(bind, &proj, sizeof proj, &frame->out));
     bind->ctx.proj = frame->out;
@@ -607,6 +603,16 @@ static cn_status proj_finish(struct cy_bind *bind, struct cy_bind_frame *frame, 
     if (proj->no_alias != 0)
         return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_NO_EXPRESSION_ALIAS, proj->no_alias - 1,
                        "an expression in WITH needs an alias");
+    uint64_t n_sorts = 0;
+    CN_TRY(plan_list_count(bind->arena, proj->sorts, &n_sorts));
+    if (proj->is_with && proj->n_items == 0 && proj->base == 0 && !proj->distinct && n_sorts == 0 &&
+        frame->keep[0] == 0 && frame->keep[1] == 0) {
+        // WITH * over anonymous elements only: the rows go on unchanged, with no variable in scope.
+        CN_TRY(proj_new_part(bind, proj));
+        bind->value = (struct cy_val){0};
+        if (proj->where == 0) return cy_done(bind);
+        return proj_where(bind, frame, proj, P_WHERE);
+    }
     CN_TRY(proj_build(bind, frame, proj));
     if (proj->is_with && proj->where != 0 && (keeps_input(bind, proj) || (proj->distinct && !proj->aggregating))) {
         CN_TRY(order_scope(bind, proj));

@@ -1,0 +1,272 @@
+# x_api_scenarios: one script run by the C, Java and Python runners (21-bindings.md, shared rule 6).
+#
+# A line is one step: a verb and its words, split on spaces; the last word of prepare, bind and value runs to the end
+# of the line. "!CODE step" expects the step to fail with that status. Each scenario opens a new database.
+#
+#   connect C                    prepare S C TEXT            bind S NAME TYPE TEXT (cn_bind_text; TYPE a CN_TYPE_ name)
+#   execute R S                  next B R ROWS               eof R
+#   value B COL ROW CANON        read B COL ROW OFFSET CANON (a lob read of a large string from OFFSET to its end)
+#   release B                    close R                     begin C | commit C | rollback C
+#   cancel C MS                  (a second thread cancels C after MS milliseconds; the next step runs meanwhile)
+#   close X                      (any connection, statement, result or batch)
+#   labels B COL ROW CANON       properties B COL ROW CANON (of the node or relationship in the cell)
+#   template NAME TEXT           use S C NAME                templates R C | grammar R C (OpenCypher)
+#   restrict C READ_ONLY|TEMPLATES_ONLY                      source S NAME TEXT (a host stream; \n is a newline)
+#   diag KIND NAME SUGGESTION…   (the error of the step before: its CN_DIAG_ kind, name or -, and suggestions)
+#   events KIND                  (the pending events hold one of that CN_EVENT_ kind)
+#   handles KIND N               (N open handles of kind connection, statement, result or batch)
+#
+# ROWS * in next is any number of rows.
+#
+# CANON is the value as each runner writes it: null, true, false; an integer in decimal; f: and the float's 16 hex
+# bits; d: a decimal in plain text; "text" for a string of at most 64 bytes, s#LENGTH:CRC32 above; date:, ltime:,
+# time:, ldt:, dt: with a year of at least 4 digits, 9 fraction digits, an offset +HH:MM and a [zone];
+# dur:months,days,seconds,nanos; [a,b] for a list; {key:value,…} for a map, in the order the engine returns.
+
+scenario every_type
+connect c
+prepare s c RETURN $i AS i, $f AS f, $d AS d, $s AS s, $da AS da, $dt AS dt, null AS n, true AS b, localtime('12:00:01.5') AS lt, time('12:00:01+02:00') AS t, localdatetime('2024-01-02T03:04:05.000001') AS ldt, duration({months: 14, days: -3, seconds: 7, nanoseconds: 500}) AS du, [1, 'two', [3.5, null]] AS l, {b: 1, a: [true]} AS m
+bind s i INT64 -9223372036854775808
+bind s f FLOAT64 -0.0
+bind s d DECIMAL -123.45
+bind s s STRING été
+bind s da DATE 2024-02-29
+bind s dt DATETIME 2024-01-02T03:04:05+01:00
+execute r s
+next b r 1
+value b 0 0 -9223372036854775808
+value b 1 0 f:8000000000000000
+value b 2 0 d:-123.45
+value b 3 0 "été"
+value b 4 0 date:2024-02-29
+value b 5 0 dt:2024-01-02T03:04:05.000000000+01:00
+value b 6 0 null
+value b 7 0 true
+value b 8 0 ltime:12:00:01.500000000
+value b 9 0 time:12:00:01.000000000+02:00
+value b 10 0 ldt:2024-01-02T03:04:05.000001000
+value b 11 0 dur:14,-3,7,500
+value b 12 0 [1,"two",[f:400c000000000000,null]]
+value b 13 0 {a:[true],b:1}
+release b
+eof r
+
+scenario large_values
+connect c
+prepare s c WITH reduce(s = '', x IN range(1, 1200) | s + 'y') AS big UNWIND [1, 2] AS i RETURN i, CASE i WHEN 2 THEN big ELSE 'small' END AS v, [big] AS l
+execute r s
+next b r 2
+value b 1 0 "small"
+value b 1 1 s#1200:bf069b60
+read b 1 1 1190 "yyyyyyyyyy"
+value b 2 1 [s#1200:bf069b60]
+release b
+eof r
+
+scenario batch_edges
+connect c
+prepare s c UNWIND range(1, 2500) AS i RETURN i
+execute r s
+next b r 1024
+value b 0 0 1
+value b 0 1023 1024
+next b2 r 1024
+value b2 0 0 1025
+release b
+release b2
+next b3 r 452
+value b3 0 451 2500
+release b3
+eof r
+
+scenario two_results
+connect c
+prepare s1 c UNWIND range(1, 3) AS i RETURN i
+prepare s2 c RETURN 'other' AS o
+execute r1 s1
+execute r2 s2
+next b2 r2 1
+value b2 0 0 "other"
+next b1 r1 3
+value b1 0 2 3
+release b1
+release b2
+eof r1
+eof r2
+
+scenario transactions
+connect c
+connect other
+begin c
+prepare w c CREATE (:T {x: 1})
+execute rw w
+eof rw
+prepare count_other other MATCH (t:T) RETURN count(t)
+execute ro count_other
+next bo ro 1
+value bo 0 0 0
+release bo
+eof ro
+close ro
+commit c
+execute ro2 count_other
+next bo2 ro2 1
+value bo2 0 0 1
+release bo2
+eof ro2
+close ro2
+begin c
+close rw
+execute rw2 w
+eof rw2
+rollback c
+execute ro3 count_other
+next bo3 ro3 1
+value bo3 0 0 1
+release bo3
+eof ro3
+
+scenario abort_only
+connect c
+begin c
+prepare bad c CREATE (:T {x: 1 / 0})
+!ERR_ARGUMENT execute r bad
+prepare good c CREATE (:T {x: 2})
+!ERR_TXN_ABORTED execute r2 good
+!ERR_TXN_ABORTED commit c
+rollback c
+
+scenario errors_at_each_step
+connect c
+!ERR_SYNTAX prepare s c RETRUN 1
+diag SYNTAX RETRUN RETURN
+!ERR_SEMANTIC prepare u c WITH 1 AS name RETURN nme
+diag UNKNOWN_NAME nme name
+prepare p c RETURN $a AS a
+!ERR_ARGUMENT bind p nope INT64 1
+!ERR_SEMANTIC execute r p
+prepare late c UNWIND range(1, 3000) AS i RETURN 10 / (2500 - i) AS q
+execute r2 late
+next b r2 638
+release b
+next b r2 638
+release b
+next b r2 638
+release b
+!ERR_ARGUMENT next b r2 638
+
+scenario cancel
+connect c
+prepare long c UNWIND range(1, 1000000000) AS i RETURN count(i)
+cancel c 300
+!ERR_CANCELLED execute r long
+prepare after c RETURN 1 AS one
+execute r2 after
+next b r2 1
+value b 0 0 1
+release b
+eof r2
+
+scenario sources_templates_restriction
+connect c
+template people MATCH (p:P) RETURN p.id AS id ORDER BY id
+!ERR_ARGUMENT template people RETURN 1
+prepare load c COPY P FROM $src {key: 'id', header: true}
+source load src id,name\n1,a\n2,b\n
+execute rl load
+next bl rl 1
+value bl 0 0 2
+value bl 1 0 2
+release bl
+eof rl
+events STMT_END
+templates rt c
+next bt rt 1
+value bt 0 0 "people"
+value bt 1 0 "opencypher"
+value bt 2 0 "MATCH (p:P) RETURN p.id AS id ORDER BY id"
+release bt
+eof rt
+grammar rg c
+next bg rg *
+release bg
+close rg
+restrict c READ_ONLY
+prepare w c CREATE (:Q)
+!ERR_NOT_ALLOWED execute rw w
+!ERR_NOT_ALLOWED begin c
+prepare read c MATCH (p:P) RETURN count(p)
+restrict c TEMPLATES_ONLY
+!ERR_NOT_ALLOWED prepare s c RETURN 1
+!ERR_ARGUMENT use t c nobody
+use t c people
+execute r t
+next b r 2
+value b 0 0 1
+value b 0 1 2
+release b
+eof r
+
+scenario ownership
+connect c
+prepare s c UNWIND range(1, 3) AS i RETURN i
+execute r s
+handles statement 1
+handles result 1
+close c
+close c
+close s
+next b r 3
+value b 0 2 3
+handles batch 1
+release b
+release b
+eof r
+close r
+close r
+handles connection 0
+handles statement 0
+handles result 0
+handles batch 0
+!ERR_HANDLE_CLOSED execute r2 s
+!ERR_HANDLE_CLOSED next b2 r 1
+
+scenario elements
+connect c
+prepare w c CREATE (:Person {name: 'a'})-[:KNOWS {since: 2020}]->(:Person:Admin {name: 'b', age: 7})
+execute rw w
+eof rw
+prepare s c MATCH (x:Person {name: 'a'})-[r:KNOWS]->(y) RETURN x, r, y
+execute r s
+next b r 1
+labels b 0 0 ["Person"]
+properties b 0 0 {name:"a"}
+labels b 1 0 ["KNOWS"]
+properties b 1 0 {since:2020}
+labels b 2 0 ["Person","Admin"]
+properties b 2 0 {name:"b",age:7}
+release b
+eof r
+
+scenario boundaries
+connect c
+prepare s c RETURN $max AS max, $nan AS nan, $inf AS inf, $d AS d, $late AS late, $early AS early, '' AS empty, [] AS l, {} AS m
+bind s max INT64 9223372036854775807
+bind s nan FLOAT64 NaN
+bind s inf FLOAT64 -Infinity
+bind s d DECIMAL -0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001
+bind s late DATE +999999999-12-31
+bind s early DATE -999999999-01-01
+execute r s
+next b r 1
+value b 0 0 9223372036854775807
+value b 1 0 f:7ff8000000000000
+value b 2 0 f:fff0000000000000
+value b 3 0 d:-0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001
+value b 4 0 date:999999999-12-31
+value b 5 0 date:-999999999-01-01
+value b 6 0 ""
+value b 7 0 []
+value b 8 0 {}
+release b
+eof r

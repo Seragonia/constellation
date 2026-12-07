@@ -399,8 +399,8 @@ static cn_status gr_agg_run(const char *name, uint32_t argc, const val_ref *rows
     if (entry == nullptr || (entry->kind != FUNC_AGGREGATE && entry->kind != FUNC_AGGREGATE_COLLECTING))
         return CN_ERR_NOT_FOUND;
     const struct exec_agg_vtab *vtab = entry->impl;
-    if (n_rows == 0) return vtab->empty(out);
-    vtab->init(gr_state);
+    if (n_rows == 0) return vtab->empty(&fixture.ctx, out);
+    vtab->init(&fixture.ctx, gr_state);
     cn_status status = CN_OK;
     for (uint32_t i = 0; i < n_rows && status == CN_OK; i++)
         status = vtab->step(&fixture.ctx, gr_state, &rows[(size_t)i * argc], argc);

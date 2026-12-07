@@ -4,8 +4,8 @@
 
 #include "base.h"
 
-typedef struct os_file os_file; /* opaque, from a fixed pool of OS_FILES_MAX = 64 */
-typedef struct os_dir os_dir;   /* an open directory, from a pool of 8 */
+typedef struct os_file os_file; /* opaque, from a pool that grows by 64 as files open */
+typedef struct os_dir os_dir;   /* an open directory, from a pool that grows by 64 */
 typedef struct {
     uint8_t bytes[24];
 } os_file_id; /* volume + file identity */

@@ -337,6 +337,35 @@ static cn_status type_ref(struct gql_lower *lower, uint64_t named, bool list, bo
     return CN_OK;
 }
 
+/* A schema field's type: inside its outer list, the levels of a list of lists as the schema writes them. */
+static cn_status field_ref(struct gql_lower *lower, uint64_t named, const struct gql_mfield *field, bool non_null,
+                           uint64_t *id)
+{
+    if (field->inner == 0) return type_ref(lower, named, field->list, field->item_non_null, non_null, id);
+    struct plan_arena *arena = lower->names.arena;
+    struct gql_node node;
+    plan_ref ref = field->inner, levels = 0;
+    uint64_t depth = 0;
+    CN_TRY(gql_node_get(arena, ref, &node));
+    while (node.kind == GQL_LIST_TYPE) {
+        CN_TRY(plan_list_append(arena, &levels, ref));
+        depth++;
+        ref = node.first;
+        CN_TRY(gql_node_get(arena, ref, &node));
+    }
+    *id = named;
+    if (node.flags & GQL_F_NON_NULL) CN_TRY(wrap(lower, "NON_NULL", id));
+    while (depth-- > 0) {
+        CN_TRY(plan_list_get(arena, levels, depth, &ref));
+        CN_TRY(gql_node_get(arena, ref, &node));
+        CN_TRY(wrap(lower, "LIST", id));
+        if (node.flags & GQL_F_NON_NULL) CN_TRY(wrap(lower, "NON_NULL", id));
+    }
+    CN_TRY(wrap(lower, "LIST", id));
+    if (non_null) CN_TRY(wrap(lower, "NON_NULL", id));
+    return CN_OK;
+}
+
 /* A type written as text: Name, Name!, [Name], [Name!] or [Name!]!, Name a type of the tables above. */
 static cn_status type_text(struct gql_lower *lower, const char *text, uint64_t *id)
 {
@@ -628,7 +657,7 @@ static cn_status emit_generated(struct gql_lower *lower, const struct gql_mtype 
             CN_TRY(gql_rec_get(arena, field.target, &target, sizeof target));
             CN_TRY(suffix_id(lower, target.name, "_Link", &value));
         } else {
-            CN_TRY(type_ref(lower, named, field.list, field.item_non_null, false, &value));
+            CN_TRY(field_ref(lower, named, &field, false, &value));
         }
         CN_TRY(input_row(lower, input, &field_name, value, field.description, nullptr));
     }
@@ -717,7 +746,7 @@ static cn_status emit_input_type(struct gql_lower *lower, const struct gql_mtype
         CN_TRY(name_id(lower, &type_name, &value));
         struct gql_source written;
         if (field.default_value != 0) CN_TRY(gql_source_of(&lower->names, field.default_value, &written));
-        CN_TRY(type_ref(lower, value, field.list, field.item_non_null, field.non_null, &value));
+        CN_TRY(field_ref(lower, value, &field, field.non_null, &value));
         CN_TRY(input_row(lower, row->id, &field_name, value, field.description,
                          field.default_value != 0 ? &written : nullptr));
     }
@@ -754,7 +783,7 @@ static cn_status emit_type(struct gql_lower *lower, const struct gql_mtype *type
         CN_TRY(gql_rec_get(arena, ref, &field, sizeof field));
         CN_TRY(gql_source_of(&lower->names, field.name, &field_name));
         CN_TRY(field_named(lower, &field, &named, &filter));
-        CN_TRY(type_ref(lower, named, field.list, field.item_non_null, field.non_null, &value));
+        CN_TRY(field_ref(lower, named, &field, field.non_null, &value));
         CN_TRY(field_row(lower, id, &field_name, value, field.description, &field_id));
         if (field.scalar >= GQL_SC_OBJECT && field.list) {
             struct gql_mtype target;

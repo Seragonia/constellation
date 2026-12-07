@@ -83,6 +83,7 @@ const struct lang_error_map cy_errors[] = {
     {EXEC_DETAIL_ARG_TYPE, CN_ERR_TYPE, "toString", "TypeError.InvalidArgumentValue", nullptr},
     {EXEC_DETAIL_ARG_TYPE, CN_ERR_TYPE, "type", "TypeError.InvalidArgumentValue", nullptr},
     {EXEC_DETAIL_ARG_VALUE, CN_ERR_TYPE, "", "TypeError.InvalidArgumentValue", nullptr},
+    {EXEC_DETAIL_ARG_VALUE, CN_ERR_ARGUMENT, "range", "ArgumentError.NumberOutOfRange", nullptr},
     {EXEC_DETAIL_NUMBER_OUT_OF_RANGE, CN_ERR_ARGUMENT, "", "ArgumentError.NumberOutOfRange", nullptr},
     {EXEC_DETAIL_MAP_KEY_NOT_STRING, CN_ERR_TYPE, "", "TypeError.MapElementAccessByNonString", nullptr},
     {EXEC_DETAIL_INDEX_NOT_INTEGER, CN_ERR_TYPE, "", "TypeError.InvalidArgumentType", nullptr},

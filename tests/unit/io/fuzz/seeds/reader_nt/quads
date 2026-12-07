@@ -1,0 +1,3 @@
+<http://a/s> <http://a/p> <http://a/o> <http://a/g> .
+_:x <http://a/p> "v"@en _:g .
+<http://a/s> <http://a/p> <http://a/o> .

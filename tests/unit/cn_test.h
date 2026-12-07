@@ -6,6 +6,8 @@
 
 typedef void cn_test_fn(int *failed);
 void cn_test_register(const char *id, cn_test_fn *run);
+/* fn runs after each failed test, to undo what the failure left behind before the next test. */
+void cn_test_after_failure(void (*fn)(void));
 
 #define CN_TEST(id)                                                                                                    \
     static void id(int *failed);                                                                                       \

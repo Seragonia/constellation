@@ -33,7 +33,7 @@ struct os_open_request os_file_request(uint32_t flags)
     return req;
 }
 
-cn_status os_file_adopt(uint32_t index, HANDLE handle, uint32_t flags, bool direct, os_file **out)
+cn_status os_file_adopt(os_file *file, HANDLE handle, uint32_t flags, bool direct, os_file **out)
 {
     *out = nullptr;
     bool overlapped = (flags & (OS_DIRECT | OS_TEMP)) != 0;
@@ -45,15 +45,14 @@ cn_status os_file_adopt(uint32_t index, HANDLE handle, uint32_t flags, bool dire
         bool ok = port != nullptr && GetFileInformationByHandleEx(handle, FileStorageInfo, &storage, sizeof(storage));
         os_count(OS_CALL_OTHER);
         if (!ok || os_fault(OS_FAULT_PORT_ADD) || CreateIoCompletionPort(handle, port, OS_KEY_FILE, 0) == nullptr) {
-            os_pool_give(&os_state.files_used, index);
+            os_pool_give(&os_state.file_pool, file);
             return CN_ERR_IO;
         }
         align = storage.PhysicalBytesPerSectorForAtomicity > OS_ALIGN_MIN ? storage.PhysicalBytesPerSectorForAtomicity
                                                                           : OS_ALIGN_MIN;
     }
-    os_state.files[index] =
-        (struct os_file){.handle = handle, .align = align, .direct = direct, .overlapped = overlapped};
-    *out = &os_state.files[index];
+    *file = (struct os_file){.handle = handle, .align = align, .direct = direct, .overlapped = overlapped};
+    *out = file;
     return CN_OK;
 }
 
@@ -98,8 +97,8 @@ cn_status os_file_open(const char *utf8_path, uint32_t flags, os_file **out, str
         return os_error_set(error, CN_ERR_ARGUMENT, 0, nullptr);
     // A statement's file never shows its path in an error.
     const char *shown = regular ? nullptr : utf8_path;
-    uint32_t index = 0;
-    if (!os_pool_take(&os_state.files_used, OS_FILES_MAX, &index)) return os_error_set(error, CN_ERR_BUSY, 0, shown);
+    os_file *file = os_pool_take(&os_state.file_pool);
+    if (file == nullptr) return os_error_set(error, CN_ERR_OS_COMMIT, 0, shown);
     struct os_open_request req = os_file_request(flags);
     HANDLE handle = nullptr;
     DWORD os_err = 0;
@@ -116,10 +115,10 @@ cn_status os_file_open(const char *utf8_path, uint32_t flags, os_file **out, str
         status = CN_ERR_FILE_ACCESS_DENIED;
     }
     if (status != CN_OK) {
-        os_pool_give(&os_state.files_used, index);
+        os_pool_give(&os_state.file_pool, file);
         return os_error_set(error, status, os_err, shown);
     }
-    status = os_file_adopt(index, handle, flags, direct, out);
+    status = os_file_adopt(file, handle, flags, direct, out);
     if (status == CN_OK) return CN_OK;
     if (req.disposition == FILE_CREATE && (flags & OS_TEMP) == 0)
         os_file_unlink_created(utf8_path, handle);
@@ -134,7 +133,7 @@ void os_file_close(os_file *file)
     os_count(OS_CALL_OTHER);
     BOOL closed = CloseHandle(file->handle);
     CN_ASSERT(closed);
-    os_pool_give(&os_state.files_used, (uint32_t)(file - os_state.files));
+    os_pool_give(&os_state.file_pool, file);
 }
 
 cn_status os_file_identity(os_file *file, os_file_id *out)
@@ -175,6 +174,7 @@ cn_status os_file_resize(os_file *file, uint64_t new_size)
 cn_status os_file_sync(os_file *file)
 {
     os_count(OS_CALL_SYNC);
+    if (os_fault(OS_FAULT_SYNC)) return CN_ERR_IO;
     if (!FlushFileBuffers(file->handle)) return os_io_status(GetLastError());
     return CN_OK;
 }

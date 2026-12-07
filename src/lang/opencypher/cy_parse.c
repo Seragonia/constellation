@@ -429,7 +429,11 @@ enum : uint8_t {
     Q_COPY_SOURCE,
     Q_COPY_MAP,
     Q_COPY_ITEM_END,
-    Q_COPY_OPTIONS
+    Q_COPY_OPTIONS,
+    Q_COPY_QUERY,
+    Q_COPY_TARGET,
+    Q_COPY_TO_MAP,
+    Q_SCHEMA_OPTIONS
 };
 
 /* A clause part (WHERE, SKIP, LIMIT): a clause node of the part's keyword under the current clause. */
@@ -586,9 +590,10 @@ static cn_status schema_element(struct cy *cyp, plan_ref schema)
     return expect(cyp, CY_P_RPAREN, "expected '()'");
 }
 
-/* v.p, or (v.p, w.q ...) when parenthesized: each property's variable and key. */
-static cn_status schema_props(struct cy *cyp, plan_ref schema, bool parenthesized)
+/* v.p, or v.p, w.q ... up to close (')' or ']') when given: each property's variable and key. */
+static cn_status schema_props(struct cy *cyp, plan_ref schema, uint16_t close)
 {
+    const bool parenthesized = close != 0;
     bool more = true;
     while (more) {
         plan_ref var = 0, key = 0;
@@ -600,7 +605,8 @@ static cn_status schema_props(struct cy *cyp, plan_ref schema, bool parenthesize
         more = false;
         if (parenthesized) CN_TRY(accept(cyp, CY_P_COMMA, &more));
     }
-    return parenthesized ? expect(cyp, CY_P_RPAREN, "expected ')'") : CN_OK;
+    if (!parenthesized) return CN_OK;
+    return expect(cyp, close, close == CY_P_RPAREN ? "expected ')'" : "expected ']'");
 }
 
 /* IS UNIQUE, IS NODE KEY, IS RELATIONSHIP KEY, IS KEY or IS NOT NULL. */
@@ -623,9 +629,11 @@ static cn_status schema_rule(struct cy *cyp, plan_ref schema)
     return set_flags(cyp, schema, CY_SCHEMA_KEY);
 }
 
-/* CREATE INDEX [name] [IF NOT EXISTS] FOR element ON (v.p, ...), CREATE CONSTRAINT [name] [IF NOT EXISTS] FOR element
- * REQUIRE props rule, DROP INDEX name [IF EXISTS], DROP CONSTRAINT name [IF EXISTS], after CREATE or DROP. */
-static cn_status schema_command(struct cy *cyp, bool create, bool index)
+/* CREATE INDEX [name] [IF NOT EXISTS] FOR element ON (v.p, ...), CREATE FULLTEXT INDEX ... ON EACH [v.p, ...]
+ * [OPTIONS map], CREATE VECTOR INDEX ... ON v.p [OPTIONS map], CREATE CONSTRAINT [name] [IF NOT EXISTS] FOR element
+ * REQUIRE props rule, DROP INDEX name [IF EXISTS], DROP CONSTRAINT name [IF EXISTS], after CREATE or DROP and, for
+ * the full-text and vector forms, after FULLTEXT or VECTOR (search the CY_SCHEMA_ flag). */
+static cn_status schema_command(struct cy *cyp, bool create, bool index, uint32_t search, uint8_t *verdict)
 {
     struct cy_frame *frame = &cyp->st->top;
     const uint16_t op = create ? (index ? PLAN_CATALOG_CREATE_INDEX : PLAN_CATALOG_CREATE_CONSTRAINT)
@@ -634,6 +642,7 @@ static cn_status schema_command(struct cy *cyp, bool create, bool index)
     plan_ref name = 0;
     bool taken = false, if_seen = false;
     CN_TRY(set_kind(cyp, frame->cur, CY_AST_SCHEMA, op));
+    if (search != 0) CN_TRY(set_flags(cyp, frame->cur, search));
     CN_TRY(lang_parser_advance(cyp->p));
     CN_TRY(peek(cyp, &tok));
     if (tok->kind != CY_KW_FOR) {
@@ -658,25 +667,52 @@ static cn_status schema_command(struct cy *cyp, bool create, bool index)
     if (!create) return name != 0 ? CN_OK : lang_parser_error(cyp->p, "expected the name to drop");
     CN_TRY(expect(cyp, CY_KW_FOR, "expected FOR"));
     CN_TRY(schema_element(cyp, frame->cur));
-    if (index) {
-        CN_TRY(expect(cyp, CY_KW_ON, "expected ON"));
-        CN_TRY(expect(cyp, CY_P_LPAREN, "expected '(' after ON"));
-        return schema_props(cyp, frame->cur, true);
+    if (!index) {
+        CN_TRY(expect(cyp, CY_KW_REQUIRE, "expected REQUIRE"));
+        CN_TRY(accept(cyp, CY_P_LPAREN, &taken));
+        CN_TRY(schema_props(cyp, frame->cur, taken ? CY_P_RPAREN : 0));
+        return schema_rule(cyp, frame->cur);
     }
-    CN_TRY(expect(cyp, CY_KW_REQUIRE, "expected REQUIRE"));
-    CN_TRY(accept(cyp, CY_P_LPAREN, &taken));
-    CN_TRY(schema_props(cyp, frame->cur, taken));
-    return schema_rule(cyp, frame->cur);
+    CN_TRY(expect(cyp, CY_KW_ON, "expected ON"));
+    if (search == CY_SCHEMA_FULLTEXT) {
+        CN_TRY(peek(cyp, &tok));
+        if (!is_word(cyp, tok, "EACH")) return lang_parser_error(cyp->p, "expected EACH after ON");
+        CN_TRY(lang_parser_advance(cyp->p));
+        CN_TRY(expect(cyp, CY_P_LBRACKET, "expected '[' after EACH"));
+        CN_TRY(schema_props(cyp, frame->cur, CY_P_RBRACKET));
+    } else if (search == CY_SCHEMA_VECTOR) {
+        CN_TRY(accept(cyp, CY_P_LPAREN, &taken));
+        CN_TRY(schema_props(cyp, frame->cur, taken ? CY_P_RPAREN : 0));
+    } else {
+        CN_TRY(expect(cyp, CY_P_LPAREN, "expected '(' after ON"));
+        return schema_props(cyp, frame->cur, CY_P_RPAREN);
+    }
+    CN_TRY(accept(cyp, CY_KW_OPTIONS, &taken));
+    if (!taken) return CN_OK;
+    CN_TRY(set_flags(cyp, frame->cur, CY_SCHEMA_OPTIONS));
+    frame->state = Q_SCHEMA_OPTIONS;
+    *verdict = V_EXPR;
+    return CN_OK;
 }
 
-/* After CREATE or DROP: INDEX or CONSTRAINT starts a schema command. */
-static cn_status schema_start(struct cy *cyp, bool create, bool *started)
+/* After CREATE or DROP: INDEX or CONSTRAINT starts a schema command, and after CREATE so do FULLTEXT INDEX and
+ * VECTOR INDEX. */
+static cn_status schema_start(struct cy *cyp, bool create, bool *started, uint8_t *verdict)
 {
     const struct lang_token *tok = nullptr;
     CN_TRY(peek(cyp, &tok));
+    const uint32_t search = !create                         ? 0
+                            : is_word(cyp, tok, "FULLTEXT") ? CY_SCHEMA_FULLTEXT
+                            : is_word(cyp, tok, "VECTOR")   ? CY_SCHEMA_VECTOR
+                                                            : 0;
+    if (search != 0) {
+        CN_TRY(lang_parser_advance(cyp->p));
+        CN_TRY(peek(cyp, &tok));
+        if (!is_word(cyp, tok, "INDEX")) return lang_parser_error(cyp->p, "expected INDEX");
+    }
     const bool index = is_word(cyp, tok, "INDEX");
     *started = index || tok->kind == CY_KW_CONSTRAINT;
-    return *started ? schema_command(cyp, create, index) : CN_OK;
+    return *started ? schema_command(cyp, create, index, search, verdict) : CN_OK;
 }
 
 static cn_status query_clause(struct cy *cyp, uint8_t *verdict)
@@ -702,7 +738,7 @@ static cn_status query_clause(struct cy *cyp, uint8_t *verdict)
         return push_pattern(cyp, 0);
     case CY_KW_CREATE:
         CN_TRY(start_clause(cyp, next, 0));
-        CN_TRY(schema_start(cyp, true, &taken));
+        CN_TRY(schema_start(cyp, true, &taken, verdict));
         if (taken) return CN_OK;
         frame->state = Q_PATTERN_DONE;
         return push_pattern(cyp, 0);
@@ -754,10 +790,15 @@ static cn_status query_clause(struct cy *cyp, uint8_t *verdict)
     }
     case CY_KW_DROP:
         CN_TRY(start_clause(cyp, next, 0));
-        CN_TRY(schema_start(cyp, false, &taken));
+        CN_TRY(schema_start(cyp, false, &taken, verdict));
         return taken ? CN_OK : lang_parser_error(cyp->p, "expected INDEX or CONSTRAINT after DROP");
     case CY_KW_COPY:
         CN_TRY(start_clause(cyp, next, 0));
+        CN_TRY(accept(cyp, CY_P_LPAREN, &taken));
+        if (taken) {
+            frame->state = Q_COPY_QUERY;
+            return push_query(cyp, 0, CY_P_RPAREN);
+        }
         frame->state = Q_COPY_ITEM;
         return CN_OK;
     case CY_KW_LOAD:
@@ -1012,6 +1053,20 @@ static cn_status copy_next(struct cy *cyp, uint8_t *verdict)
     return CN_OK;
 }
 
+/* COPY (query) TO target [map]: after the query, TO and the target expression; the map, or 0, is the third child. */
+static cn_status copy_to(struct cy *cyp, plan_ref got, uint8_t *verdict)
+{
+    struct cy_frame *frame = &cyp->st->top;
+    const struct lang_token *tok = nullptr;
+    CN_TRY(add(cyp, frame->cur, got));
+    CN_TRY(peek(cyp, &tok));
+    if (!is_word(cyp, tok, "TO")) return lang_parser_error(cyp->p, "expected TO after the query in COPY");
+    CN_TRY(lang_parser_advance(cyp->p));
+    frame->state = Q_COPY_TARGET;
+    *verdict = V_EXPR;
+    return CN_OK;
+}
+
 static cn_status query_step(struct cy *cyp, uint8_t *verdict)
 {
     struct cy_frame *frame = &cyp->st->top;
@@ -1048,6 +1103,21 @@ static cn_status query_step(struct cy *cyp, uint8_t *verdict)
     }
     case Q_COPY_ITEM_END: return copy_next(cyp, verdict);
     case Q_COPY_OPTIONS: frame->state = Q_NEXT; return clause_part(cyp, CY_KW_OPTIONS, got);
+    case Q_COPY_QUERY: return copy_to(cyp, got, verdict);
+    case Q_COPY_TARGET: {
+        uint16_t next = 0;
+        CN_TRY(add(cyp, frame->cur, got));
+        CN_TRY(look_kind(cyp, &next));
+        if (next == CY_P_LBRACE) {
+            frame->state = Q_COPY_TO_MAP;
+            *verdict = V_EXPR;
+            return CN_OK;
+        }
+        frame->state = Q_NEXT;
+        return add(cyp, frame->cur, 0);
+    }
+    case Q_COPY_TO_MAP: frame->state = Q_NEXT; return add(cyp, frame->cur, got);
+    case Q_SCHEMA_OPTIONS: frame->state = Q_NEXT; return add(cyp, frame->cur, got);
     case Q_SET_DONE: return set_item(cyp, got, verdict);
     case Q_SET_VALUE_DONE: {
         plan_ref item = 0;

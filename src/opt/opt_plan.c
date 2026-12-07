@@ -261,13 +261,14 @@ static cn_status opt_in_apply(struct opt_state *state, uint64_t index, bool *ins
     }
 }
 
-/* Whether every item of the aggregate keeps a fixed state (exec_agg_fixed) and takes few arguments, and its keys are
- * few: what a HashAggregate holds in one record. */
+/* Whether every item of the aggregate keeps a fixed state (exec_agg_fixed) or chooses one of its values
+ * (exec_agg_chooses, DISTINCT or not), and takes few arguments, and its keys are few: what a HashAggregate holds in one
+ * record. */
 static cn_status opt_hash_items(struct opt_state *state, plan_ref agg, bool *fits)
 {
     struct plan_aggregate params;
     uint64_t n_keys = 0, n_items = 0;
-    uint32_t fixed_len = 0;
+    uint32_t fixed_len = 0, n_chosen = 0;
     CN_TRY(opt_read(state->arena, agg, &params, sizeof params));
     CN_TRY(plan_list_count(state->arena, params.keys, &n_keys));
     CN_TRY(plan_list_count(state->arena, params.functions, &n_items));
@@ -281,8 +282,13 @@ static cn_status opt_hash_items(struct opt_state *state, plan_ref agg, bool *fit
         CN_TRY(plan_list_count(state->arena, item.args, &n_args));
         const struct func_entry *entry = exec_func_get(state->funcs, item.func);
         *fits = entry != nullptr && entry->impl != nullptr &&
-                (entry->kind == FUNC_AGGREGATE || entry->kind == FUNC_AGGREGATE_COLLECTING) && item.distinct == 0 &&
-                item.order_by == 0 && n_args <= OPT_HASH_ARGS_MAX && exec_agg_fixed(entry->impl, &fixed_len);
+                (entry->kind == FUNC_AGGREGATE || entry->kind == FUNC_AGGREGATE_COLLECTING) && item.order_by == 0 &&
+                n_args <= OPT_HASH_ARGS_MAX;
+        if (!*fits) break;
+        if (exec_agg_chooses(entry->impl))
+            *fits = ++n_chosen <= EXEC_AGG_CHOSEN_MAX;
+        else
+            *fits = item.distinct == 0 && exec_agg_fixed(entry->impl, &fixed_len);
     }
     return CN_OK;
 }
@@ -328,22 +334,25 @@ static cn_status opt_hash_group(struct opt_state *state, uint64_t index, const s
     return CN_OK;
 }
 
-/* An inner Join on keys becomes a HashJoin where its rows may come in any order and its sides can run right side
- * first: outside an Apply, with keys that are never unbound, nothing written below it, and a row the batch holds
- * without an overflow column. */
+/* An inner, left, semi or anti Join on keys becomes a HashJoin where its rows may come in any order and its sides can
+ * run right side first: outside an Apply, with keys that are never unbound, nothing written below it, and a pair row
+ * the batch holds without an overflow column. */
 static cn_status opt_hash_join(struct opt_state *state, uint64_t index, const struct plan_node *node, plan_ref ref,
                                bool *hashed)
 {
     struct plan_join params;
     struct plan_node *pinned = nullptr;
     bool inside = false, writes = false;
-    uint64_t width = 0;
+    uint64_t width = 0, pair = 0;
     *hashed = false;
-    if (node->child_count != 2 || node->join_kind != PLAN_JOIN_INNER) return CN_OK;
+    const uint8_t kind = node->join_kind;
+    if (node->child_count != 2 ||
+        (kind != PLAN_JOIN_INNER && kind != PLAN_JOIN_LEFT && kind != PLAN_JOIN_SEMI && kind != PLAN_JOIN_ANTI))
+        return CN_OK;
     CN_TRY(opt_read(state->arena, node->params, &params, sizeof params));
     if (params.left_keys == 0 || params.missing_rule == PLAN_UNBOUND_COMPATIBLE) return CN_OK;
     CN_TRY(plan_list_count(state->arena, node->columns, &width));
-    if (width == 0 || width >= EXEC_COLS_MAX) return CN_OK;
+    if (width == 0) return CN_OK;
     for (uint32_t side = 0; side < 2; side++) {
         plan_ref child = 0;
         struct plan_node input;
@@ -352,7 +361,10 @@ static cn_status opt_hash_join(struct opt_state *state, uint64_t index, const st
         CN_TRY(opt_node_read(state->arena, child, &input));
         CN_TRY(plan_list_count(state->arena, input.columns, &side_width));
         if (side_width == 0) return CN_OK;
+        pair += side_width;
     }
+    // An inner join keeps room for the count column a later rewrite may add.
+    if (pair + (kind == PLAN_JOIN_INNER) >= EXEC_COLS_MAX) return CN_OK;
     CN_TRY(opt_in_apply(state, index, &inside));
     if (inside) return CN_OK;
     CN_TRY(opt_subtree_find(state->arena, ref, opt_writes, &writes));

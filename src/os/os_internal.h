@@ -12,8 +12,7 @@
 #include <winternl.h>
 
 enum {
-    OS_FILES_MAX = 64,
-    OS_DIRS_MAX = 8,
+    OS_POOL_SLOTS = 64, /* objects in place per pool, and per block the OS gives once they are taken */
     OS_THREADS_MAX = 256,
     OS_RANKS = OS_RANK_IO_POOL,
     OS_QD_MAX = 32,
@@ -34,7 +33,7 @@ static inline bool os_io_in_range(uint64_t offset, uint32_t len)
     return offset <= OS_FILE_MAX && len <= OS_FILE_MAX - offset;
 }
 
-/* Failures the real OS cannot be made to produce on demand, armed by the os tests; each armed bit fails the next
+/* Failures the real OS cannot be made to produce on demand, armed by tests; each armed bit fails the next
  * call at its site once. Nothing outside the tests arms them. */
 enum os_fault : uint32_t {
     OS_FAULT_PORT_POST = 1,   /* PostQueuedCompletionStatus */
@@ -45,6 +44,8 @@ enum os_fault : uint32_t {
     OS_FAULT_REMOTE = 32,     /* a volume that reports a remote device */
     OS_FAULT_ODD_LINK = 64,   /* a link target at an odd offset in the reparse data */
     OS_FAULT_LINK_SWAP = 128, /* a link that replaced the last component after its probe */
+    OS_FAULT_WRITE = 256,     /* an asynchronous write in the armed range, refused before any byte is written */
+    OS_FAULT_SYNC = 512,      /* a file sync failing after the writes it covers reached the OS */
 };
 
 enum os_call_kind : uint8_t {
@@ -95,11 +96,23 @@ struct os_path_slot {
     wchar_t link[OS_REPARSE_BYTES / sizeof(wchar_t)]; /* a link target copied out of reparse, aligned */
 };
 
+/* A pool of fixed-size objects: a block in place, then blocks the OS gives as they fill, kept until the process ends,
+ * so open files and directories have no fixed count. */
+struct os_pool_block {
+    _Atomic uint64_t used;
+    _Atomic(struct os_pool_block *) next;
+    uint8_t *slots;
+};
+struct os_pool {
+    struct os_pool_block first;
+    uint32_t size;
+};
+
 struct os_state {
-    struct os_file files[OS_FILES_MAX];
-    _Atomic uint64_t files_used;
-    struct os_dir dirs[OS_DIRS_MAX];
-    _Atomic uint64_t dirs_used;
+    struct os_file files[OS_POOL_SLOTS];
+    struct os_pool file_pool;
+    struct os_dir dirs[OS_POOL_SLOTS];
+    struct os_pool dir_pool;
     struct os_thread_slot threads[OS_THREADS_MAX];
     struct os_counter_block host_counters;
     struct os_path_slot paths[OS_PATH_SLOTS];
@@ -115,6 +128,8 @@ struct os_state {
     _Atomic DWORD collectors[OS_COLLECTORS]; /* ids of threads waiting in os_io_collect, 0 when free */
     _Atomic bool wake_pending;               /* a wake token the port could not take */
     _Atomic uint32_t faults;                 /* armed os_fault bits */
+    _Atomic uint64_t fault_write_from;       /* OS_FAULT_WRITE takes a write starting in [from, to) */
+    _Atomic uint64_t fault_write_to;
 };
 
 struct os_thread_local {
@@ -137,9 +152,9 @@ void os_count(enum os_call_kind kind);
 /* The completion port, created on first use; nullptr if the OS refused it. Any thread. */
 HANDLE os_port(void);
 
-/* Takes a free slot of a pool whose used bits are in *used, holding count entries; false when all are taken. */
-bool os_pool_take(_Atomic uint64_t *used, uint32_t count, uint32_t *index);
-void os_pool_give(_Atomic uint64_t *used, uint32_t index);
+/* A free object of the pool, its bytes unset; nullptr only when the OS has no memory for another block. */
+void *os_pool_take(struct os_pool *pool);
+void os_pool_give(struct os_pool *pool, void *object);
 
 /* Error classes: os_io_status for data transfers and syncs, os_open_status for names and opens. */
 cn_status os_io_status(DWORD err);
@@ -186,8 +201,8 @@ cn_status os_handle_dispose(HANDLE handle);
 /* The NtCreateFile request for os_file_open flags. */
 struct os_open_request os_file_request(uint32_t flags);
 
-/* Puts an opened handle into pool slot index, taken before the open so a full pool creates nothing, and onto the
- * completion port when overlapped. On failure gives the slot back; the caller still owns the handle. */
-cn_status os_file_adopt(uint32_t index, HANDLE handle, uint32_t flags, bool direct, os_file **out);
+/* Puts an opened handle into file, a pool object taken before the open so a failed take creates nothing, and onto the
+ * completion port when overlapped. On failure gives the object back; the caller still owns the handle. */
+cn_status os_file_adopt(os_file *file, HANDLE handle, uint32_t flags, bool direct, os_file **out);
 
 #endif

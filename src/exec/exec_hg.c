@@ -934,15 +934,23 @@ cn_status exec_hg_next_probe(struct exec_hg *hg, struct exec_hg_rec **rec)
             CN_TRY(hg_writer_add(hg, &hg->writers[hg_part_index(next->hash, hg->w_shift, hg->w_bits)], next));
             continue;
         }
-        // With no build record in the pass nothing of the partition can match.
-        if (hg->n_records == 0) {
+        // With no build record in the pass nothing of the partition can match, which only an outer join reads.
+        if (hg->n_records == 0 && !hg->spec.outer) {
             CN_TRY(hg_probe_pass_end(hg));
             continue;
         }
-        if (hg->rest_used) CN_TRY(hg_rest_add(hg, next));
         *rec = next;
         return CN_OK;
     }
+}
+
+cn_status exec_hg_probe_done(struct exec_hg *hg, struct exec_hg_rec *rec, uint32_t flags, bool *last)
+{
+    CN_ASSERT(hg->spec.multi && hg->finished && (rec->flags & EXEC_HG_PROBE));
+    *last = !hg->rest_used;
+    if (*last) return CN_OK;
+    rec->flags |= flags;
+    return hg_rest_add(hg, rec);
 }
 
 static uint64_t hg_mix(uint64_t a, uint64_t b)

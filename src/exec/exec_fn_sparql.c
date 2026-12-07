@@ -374,127 +374,52 @@ static cn_status fn_lang(struct exec_ctx *ctx, const val_ref *args, uint32_t, va
     return lit_piece(ctx, &(struct lit){0}, &lit.lang, 0, lit.lang.len, out);
 }
 
-/* An IRI reference's parts (RFC 3986, 3): each a [from, upto) range of text, has_* false when absent. */
-struct iri_parts {
-    uint32_t scheme, auth_from, auth_upto, path_from, path_upto, query_from, query_upto, frag_from, len;
-    bool has_scheme, has_auth, has_query, has_frag;
+/* The resolver's pieces, in the expression area: at most two per '/' of either IRI, plus scheme, authority, query,
+ * fragment and the merge's "/". */
+struct iri_stack {
+    uint8_t *at;
+    uint32_t n, cap;
 };
 
-static void iri_split(const uint8_t *text, uint32_t len, struct iri_parts *parts)
+static cn_status iri_push(void *ctx, const struct base_iri_piece *piece)
 {
-    *parts = (struct iri_parts){.len = len};
-    uint32_t pos = 0;
-    while (pos < len && text[pos] != ':' && text[pos] != '/' && text[pos] != '?' && text[pos] != '#') pos++;
-    bool scheme = pos > 0 && pos < len && text[pos] == ':';
-    for (uint32_t i = 0; i < pos && scheme; i++) {
-        uint8_t low = text[i] | 0x20;
-        scheme = (low >= 'a' && low <= 'z') ||
-                 (i > 0 && ((text[i] >= '0' && text[i] <= '9') || text[i] == '+' || text[i] == '-' || text[i] == '.'));
-    }
-    parts->has_scheme = scheme;
-    pos = parts->has_scheme ? pos + 1 : 0;
-    parts->scheme = pos;
-    if (len - pos >= 2 && text[pos] == '/' && text[pos + 1] == '/') {
-        parts->has_auth = true;
-        parts->auth_from = pos;
-        pos += 2;
-        while (pos < len && text[pos] != '/' && text[pos] != '?' && text[pos] != '#') pos++;
-        parts->auth_upto = pos;
-    }
-    parts->path_from = pos;
-    while (pos < len && text[pos] != '?' && text[pos] != '#') pos++;
-    parts->path_upto = pos;
-    parts->has_query = pos < len && text[pos] == '?';
-    parts->query_from = pos;
-    while (pos < len && text[pos] != '#') pos++;
-    parts->query_upto = pos;
-    parts->has_frag = pos < len;
-    parts->frag_from = pos;
+    struct iri_stack *stack = ctx;
+    if (stack->n == stack->cap) return CN_ERR_INTERNAL;
+    memcpy(stack->at + sizeof *piece * stack->n++, piece, sizeof *piece);
+    return CN_OK;
 }
 
-/* remove_dot_segments (5.2.4) over path, in place; returns the new length. */
-static uint32_t dot_segments(uint8_t *path, uint32_t len)
+static cn_status iri_pop(void *ctx, struct base_iri_piece *piece)
 {
-    uint32_t inpos = 0, outlen = 0;
-    while (inpos < len) {
-        const uint8_t *seg = path + inpos;
-        uint32_t left = len - inpos;
-        if (left >= 3 && memcmp(seg, "../", 3) == 0) {
-            inpos += 3;
-        } else if (left >= 2 && memcmp(seg, "./", 2) == 0) {
-            inpos += 2;
-        } else if ((left >= 3 && memcmp(seg, "/./", 3) == 0) || (left == 2 && memcmp(seg, "/.", 2) == 0)) {
-            inpos += 2;
-            if (left == 2) path[--inpos] = '/';
-        } else if ((left >= 4 && memcmp(seg, "/../", 4) == 0) || (left == 3 && memcmp(seg, "/..", 3) == 0)) {
-            inpos += 3;
-            if (left == 3) path[--inpos] = '/';
-            while (outlen > 0 && path[outlen - 1] != '/') outlen--;
-            if (outlen > 0) outlen--;
-        } else if ((left == 1 && seg[0] == '.') || (left == 2 && memcmp(seg, "..", 2) == 0)) {
-            inpos = len;
-        } else {
-            uint32_t end = inpos + 1;
-            while (end < len && path[end] != '/') end++;
-            memmove(path + outlen, path + inpos, end - inpos);
-            outlen += end - inpos;
-            inpos = end;
-        }
-    }
-    return outlen;
+    struct iri_stack *stack = ctx;
+    if (stack->n == 0) return CN_ERR_INTERNAL;
+    memcpy(piece, stack->at + sizeof *piece * --stack->n, sizeof *piece);
+    return CN_OK;
 }
 
-static cn_status iri_add(struct fn_out *out, const uint8_t *text, uint32_t from, uint32_t upto)
-{
-    return fn_out_add(out, text + from, upto - from);
-}
-
-/* RFC 3986 5.2.2: ref resolved against base, written to out. */
+/* RFC 3986 5.2.2 (base_iri_resolve): ref resolved against base, written to out. */
 static cn_status iri_resolve(struct exec_ctx *ctx, const uint8_t *ref, uint32_t ref_len, const uint8_t *base,
                              uint32_t base_len, struct fn_out *out)
 {
-    struct iri_parts refp, basep;
-    iri_split(ref, ref_len, &refp);
-    iri_split(base, base_len, &basep);
-    uint8_t *path = nullptr;
-    uint32_t path_len = 0;
-    CN_TRY(exec_func_bytes(ctx, base_len + ref_len + 1, &path));
-    const uint8_t *scheme = refp.has_scheme ? ref : base;
-    uint32_t scheme_upto = refp.has_scheme ? refp.scheme : basep.scheme;
-    const uint8_t *auth = refp.has_scheme || refp.has_auth ? ref : base;
-    const struct iri_parts *authp = refp.has_scheme || refp.has_auth ? &refp : &basep;
-    const uint8_t *query = ref;
-    const struct iri_parts *queryp = &refp;
-    bool own_path = refp.has_scheme || refp.has_auth || (refp.path_upto > refp.path_from && ref[refp.path_from] == '/');
-    if (own_path) {
-        path_len = refp.path_upto - refp.path_from;
-        memcpy(path, ref + refp.path_from, path_len);
-    } else if (refp.path_upto == refp.path_from) {
-        path_len = basep.path_upto - basep.path_from;
-        memcpy(path, base + basep.path_from, path_len);
-        if (!refp.has_query) {
-            query = base;
-            queryp = &basep;
-        }
-    } else {
-        // merge (5.2.3): the base path up to its last slash, or "/" under an authority with an empty path
-        if (basep.has_auth && basep.path_upto == basep.path_from) {
-            path[path_len++] = '/';
-        } else {
-            uint32_t cut = basep.path_upto;
-            while (cut > basep.path_from && base[cut - 1] != '/') cut--;
-            path_len = cut - basep.path_from;
-            memcpy(path, base + basep.path_from, path_len);
-        }
-        memcpy(path + path_len, ref + refp.path_from, refp.path_upto - refp.path_from);
-        path_len += refp.path_upto - refp.path_from;
+    uint64_t slashes = 8;
+    for (uint32_t i = 0; i < ref_len; i++) slashes += ref[i] == '/';
+    for (uint32_t i = 0; i < base_len; i++) slashes += base[i] == '/';
+    const uint64_t bytes = 2 * slashes * sizeof(struct base_iri_piece);
+    if (bytes > UINT32_MAX) return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0, "IRIs past 4 GB");
+    uint8_t *area = nullptr;
+    CN_TRY(exec_func_bytes(ctx, (uint32_t)bytes, &area));
+    struct iri_stack stack = {area, 0, (uint32_t)(2 * slashes)};
+    const cn_slice texts[3] = {{ref, ref_len}, {base, base_len}, {(const uint8_t *)"/", 1}};
+    const struct base_src ref_src = base_src_slice(&texts[0]), base_src = base_src_slice(&texts[1]);
+    const struct base_iri_stack ops = {iri_push, iri_pop, &stack};
+    uint64_t len = 0;
+    CN_TRY(base_iri_resolve(&ref_src, &base_src, &ops, &len));
+    for (uint32_t i = 0; i < stack.n; i++) {
+        struct base_iri_piece piece;
+        memcpy(&piece, stack.at + sizeof piece * i, sizeof piece);
+        CN_TRY(fn_out_add(out, texts[piece.from].ptr + piece.start, piece.end - piece.start));
     }
-    path_len = dot_segments(path, path_len);
-    CN_TRY(iri_add(out, scheme, 0, scheme_upto));
-    if (authp->has_auth) CN_TRY(iri_add(out, auth, authp->auth_from, authp->auth_upto));
-    CN_TRY(fn_out_add(out, path, path_len));
-    if (queryp->has_query) CN_TRY(iri_add(out, query, queryp->query_from, queryp->query_upto));
-    return refp.has_frag ? iri_add(out, ref, refp.frag_from, refp.len) : CN_OK;
+    return CN_OK;
 }
 
 /* A text value's bytes in the expression area. */
@@ -1222,9 +1147,9 @@ static cn_status fn_datatype(struct exec_ctx *ctx, const val_ref *args, uint32_t
     }
     if (ctx->txn == nullptr)
         return base_error_set(ctx->run.error, CN_ERR_INTERNAL, 0, "no transaction to read a datatype");
-    struct fn_enc_sink enc = {{fn_enc_write}, 0, {0}};
-    CN_TRY(store_term_get(ctx->txn, 0, lit.datatype, &enc.base));
-    return enc_value(ctx, &enc, out);
+    uint8_t *bytes = nullptr;
+    CN_TRY(exec_func_bytes(ctx, FMT_INLINE_VALUE_MAX + 1, &bytes));
+    return store_term_value(ctx->txn, 0, lit.datatype, bytes, out);
 }
 
 static cn_status text_read_at(const struct base_src *src, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
@@ -1302,9 +1227,8 @@ static cn_status datatype_iri(struct exec_ctx *ctx, uint64_t id, struct fn_enc_s
 {
     if (ctx->txn == nullptr)
         return base_error_set(ctx->run.error, CN_ERR_INTERNAL, 0, "no transaction to read a datatype");
-    CN_TRY(store_term_get(ctx->txn, 0, id, &enc->base));
-    base_cursor cur = {enc->bytes, enc->bytes + enc->len};
-    return val_decode(&cur, iri) && iri->tag == FMT_TAG_IRI ? CN_OK : CN_ERR_INTERNAL;
+    CN_TRY(store_term_value(ctx->txn, 0, id, enc->bytes, iri));
+    return fn_tag(iri) == FMT_TAG_IRI ? CN_OK : CN_ERR_INTERNAL;
 }
 
 /* Whether iri is the XSD type named local, such as "float". */
@@ -1759,7 +1683,8 @@ static cn_status fn_strdt(struct exec_ctx *ctx, const val_ref *args, uint32_t, v
             }
         }
     }
-    return fn_literal_out(ctx, &iri, lex, len, nullptr, 0, out);
+    // The datatype as given: a large IRI is interned from its large value.
+    return fn_literal_out(ctx, &args[1], lex, len, nullptr, 0, out);
 }
 
 /* STRLANG(simple lexical, language tag): the tag lower-cased, as a language-tagged literal. */
@@ -1783,6 +1708,34 @@ static cn_status fn_strlang(struct exec_ctx *ctx, const val_ref *args, uint32_t,
         lower[i] = lower_ascii(byte);
     }
     return fn_literal_out(ctx, &lang_string, lex, lex_len, lower, tag_len, out);
+}
+
+struct literal_args {
+    val_ref args[2];
+    bool tagged;
+    val_ref *out;
+};
+
+static cn_status literal_run(struct exec_ctx *ctx, void *arg)
+{
+    struct literal_args *literal = arg;
+    if (literal->tagged) return fn_strlang(ctx, literal->args, 2, literal->out);
+    CN_TRY(fn_strdt(ctx, literal->args, 2, literal->out));
+    if (literal->out->tag != FMT_TAG_UNBOUND) return CN_OK;
+    const val_ref *lex = &literal->args[0];
+    return fn_literal_out(ctx, &literal->args[1], lex->u.s.ptr, lex->u.s.len, nullptr, 0, literal->out);
+}
+
+cn_status exec_literal_term(struct exec_ctx *ctx, const val_ref *lexical, const val_ref *datatype, const val_ref *lang,
+                            val_ref *out)
+{
+    bool tagged = fn_tag(lang) == FMT_TAG_STRING;
+    if (!tagged && fn_tag(datatype) != FMT_TAG_IRI) {
+        *out = *lexical;
+        return CN_OK;
+    }
+    struct literal_args literal = {{*lexical, tagged ? *lang : *datatype}, tagged, out};
+    return exec_scratch_run(ctx, literal_run, &literal);
 }
 
 #define SROW(fname, func, lo, hi, flags_)                                                                              \

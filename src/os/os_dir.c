@@ -64,24 +64,24 @@ static cn_status os_dir_entry_open(const os_dir *dir, const char *name, const st
     return os_open_status(*os_err);
 }
 
-/* Opens a directory, by path when parent is nullptr, else as a name inside parent, into a pool slot taken before the
- * open, so a full pool creates nothing. */
+/* Opens a directory, by path when parent is nullptr, else as a name inside parent, into a pool object taken before the
+ * open, so a failed take creates nothing. */
 static cn_status os_dir_slot_open(const os_dir *parent, const char *name, const struct os_open_request *req,
                                   os_dir **out, DWORD *os_err)
 {
     *out = nullptr;
     *os_err = 0;
-    uint32_t index = 0;
-    if (!os_pool_take(&os_state.dirs_used, OS_DIRS_MAX, &index)) return CN_ERR_BUSY;
+    os_dir *dir = os_pool_take(&os_state.dir_pool);
+    if (dir == nullptr) return CN_ERR_OS_COMMIT;
     HANDLE handle = nullptr;
     cn_status status = parent == nullptr ? os_path_open(name, req, &handle, os_err)
                                          : os_dir_entry_open(parent, name, req, &handle, os_err);
     if (status != CN_OK) {
-        os_pool_give(&os_state.dirs_used, index);
+        os_pool_give(&os_state.dir_pool, dir);
         return status;
     }
-    os_state.dirs[index].handle = handle;
-    *out = &os_state.dirs[index];
+    dir->handle = handle;
+    *out = dir;
     return CN_OK;
 }
 
@@ -103,19 +103,19 @@ static cn_status os_dir_file_open(const os_dir *dir, const char *name, uint32_t 
 {
     *out = nullptr;
     CN_ASSERT((flags & (OS_DIRECT | OS_TEMP)) == 0);
-    uint32_t index = 0;
-    if (!os_pool_take(&os_state.files_used, OS_FILES_MAX, &index)) return os_error_set(error, CN_ERR_BUSY, 0, name);
+    os_file *file = os_pool_take(&os_state.file_pool);
+    if (file == nullptr) return os_error_set(error, CN_ERR_OS_COMMIT, 0, name);
     struct os_open_request req = os_file_request(create ? flags | OS_CREATE_NEW : flags & ~(uint32_t)OS_CREATE_NEW);
     if (create) req.access |= DELETE; // os_dir_publish renames a created file through this handle
     HANDLE handle = nullptr;
     DWORD os_err = 0;
     cn_status status = os_dir_entry_open(dir, name, &req, &handle, &os_err);
     if (status != CN_OK) {
-        os_pool_give(&os_state.files_used, index);
+        os_pool_give(&os_state.file_pool, file);
         return os_error_set(error, status, os_err, name);
     }
     // Synchronous files never take the port, so adopting cannot fail here.
-    status = os_file_adopt(index, handle, flags, false, out);
+    status = os_file_adopt(file, handle, flags, false, out);
     CN_ASSERT(status == CN_OK);
     return CN_OK;
 }
@@ -346,5 +346,5 @@ void os_dir_close(os_dir *dir)
     os_count(OS_CALL_OTHER);
     BOOL closed = CloseHandle(dir->handle);
     CN_ASSERT(closed);
-    os_pool_give(&os_state.dirs_used, (uint32_t)(dir - os_state.dirs));
+    os_pool_give(&os_state.dir_pool, dir);
 }

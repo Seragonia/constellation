@@ -292,6 +292,7 @@ static cn_status rel_element(struct walk *walk, plan_ref ref, uint32_t from, pla
         CN_TRY(var_length(walk, &rel, from, *dest, to_bound, rel_col, &transition));
         struct cy_type list = {CY_BIT(FMT_TAG_LIST), CY_BIT(FMT_TAG_RELATIONSHIP)};
         if (!rel_bound) CN_TRY(declare_var(bind, var_ref, BIND_KIND_VALUE, list, rel_col));
+        CN_TRY(cy_append(bind, &walk->frame->keep[1], rel_col)); // its list is unique against the later ones too
         CN_TRY(pend(bind, walk->frame, PEND_VARLEN_PROPS, props, rel_col, transition));
     } else {
         plan_ref types_expr = 0, input = 0;
@@ -2428,6 +2429,26 @@ static cn_status sub_aggregate(struct cy_bind *bind, uint64_t pos, const char *n
     return cy_node(bind, PLAN_OP_AGGREGATE, *plan, &group, sizeof group, plan);
 }
 
+/* A pattern comprehension's list keeps its null values, which collect() drops: the registry's fold does that, under
+ * its Gremlin name, which no openCypher text can call. */
+static cn_status keep_nulls(struct cy_bind *bind, plan_ref value, plan_ref *plan)
+{
+    static const uint8_t fold[] = "fold";
+    plan_ref args = 0, item_ref = 0, copy = 0;
+    struct plan_aggregate group = {0};
+    struct plan_agg_item item = {.func = UINT32_MAX};
+    const struct func_entry *entry = nullptr;
+    CN_TRY(cy_append(bind, &args, value));
+    item.args = args;
+    CN_TRY(plan_arena_alloc(bind->arena, sizeof fold - 1, &copy));
+    CN_TRY(cy_write(bind, copy, fold, sizeof fold - 1));
+    struct lang_name key = {.len = sizeof fold - 1, .u.inline_bytes = copy};
+    CN_TRY(bind_func_lookup(bind->binder, CN_LANG_GREMLIN, &key, 1, &entry, &item.func));
+    CN_TRY(cy_new(bind, &item, sizeof item, &item_ref));
+    CN_TRY(cy_append(bind, &group.functions, item_ref));
+    return cy_node(bind, PLAN_OP_AGGREGATE, *plan, &group, sizeof group, plan);
+}
+
 static cn_status sub_finish(struct cy_bind *bind, struct cy_bind_frame *frame, plan_ref projection)
 {
     plan_ref plan = 0;
@@ -2453,7 +2474,10 @@ static cn_status sub_finish(struct cy_bind *bind, struct cy_bind_frame *frame, p
     if (oper == PLAN_SUBQUERY_COLLECT) {
         plan_ref value = projection;
         if (value == 0) CN_TRY(cy_column(bind, 0, &value));
-        CN_TRY(sub_aggregate(bind, frame->node.offset, "collect", value, &plan));
+        if (comprehension && bind->binder->funcs != nullptr)
+            CN_TRY(keep_nulls(bind, value, &plan));
+        else
+            CN_TRY(sub_aggregate(bind, frame->node.offset, "collect", value, &plan));
     }
     CN_TRY(bind_scope_pop(bind->binder));
     CN_TRY(cy_ctx_restore(bind, frame->keep[0]));

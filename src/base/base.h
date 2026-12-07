@@ -184,6 +184,25 @@ struct base_src {
  * off > len, and returns only CN_OK. Any thread. */
 struct base_src base_src_slice(const cn_slice *bytes);
 
+/* RFC 3986 reference resolution (5.2) over sources of any length. The result is pieces of ref, of base and of a "/",
+ * pushed on the caller's stack in order, so the stack holds them bottom to top once it returns. remove_dot_segments
+ * pops the pieces of a segment it drops; it never pops a piece it did not push in that call. */
+enum : uint8_t { BASE_IRI_REF, BASE_IRI_BASE, BASE_IRI_SLASH };
+struct base_iri_piece {
+    uint64_t start, end;
+    uint8_t from;
+    bool segment; /* the first piece of a path segment */
+    uint8_t pad[6];
+};
+struct base_iri_stack {
+    cn_status (*push)(void *ctx, const struct base_iri_piece *piece);
+    cn_status (*pop)(void *ctx, struct base_iri_piece *piece);
+    void *ctx;
+};
+/* *len is the resolved IRI's length. base is used only when ref has no scheme. */
+cn_status base_iri_resolve(const struct base_src *ref, const struct base_src *base, const struct base_iri_stack *stack,
+                           uint64_t *len);
+
 /* Borrowed for the statement or task; the owners are the modules that made each object. */
 struct mem_runtime;
 struct tmp_space;
@@ -197,6 +216,14 @@ struct base_event {
 };
 
 enum { BASE_EVENT_SLOTS = 910 };
+/* The kinds, equal to CN_EVENT_*. */
+enum : uint8_t {
+    BASE_EVENT_STMT_END = 1,
+    BASE_EVENT_GRANT_WAIT = 2,
+    BASE_EVENT_SPILL = 3,
+    BASE_EVENT_COMMIT = 4,
+    BASE_EVENT_CHECKPOINT = 5,
+};
 
 struct base_event_slot {
     _Atomic uint64_t seq; /* 2h + 1 while event h is written, 2h + 2 once it is whole */
@@ -209,6 +236,20 @@ struct base_events {
     _Atomic uint64_t cursor; /* the next event a reader returns */
     struct base_event_slot slots[BASE_EVENT_SLOTS];
 };
+
+/* A statement's running totals for its STMT_END and PROFILE: database pages read, temp bytes written and read. */
+enum : uint32_t { BASE_OBS_PAGES_READ, BASE_OBS_TEMP_WRITTEN, BASE_OBS_TEMP_READ, BASE_OBS_COUNTERS };
+struct base_obs {
+    _Atomic uint64_t n[BASE_OBS_COUNTERS];
+};
+/* The statement whose turn this thread runs, set by the api around each turn; nullptr outside one. buf and tmp count
+ * there, since a page read or a temp write is charged to the statement whose turn caused it. */
+extern thread_local struct base_obs *base_obs_now;
+static inline void base_obs_add(uint32_t which, uint64_t n)
+{
+    struct base_obs *obs = base_obs_now;
+    if (obs != nullptr) atomic_fetch_add_explicit(&obs->n[which], n, memory_order_relaxed);
+}
 
 void base_events_init(struct base_events *events);
 /* Any thread, after leaving its critical section; never waits, allocates or fails. A full or contended slot drops the

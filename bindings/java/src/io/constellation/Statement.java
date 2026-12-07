@@ -62,7 +62,7 @@ public final class Statement extends Handle {
     public void bindStream(String name, InputStream in, int type) throws IOException {
         if (type != CnType.STRING && type != CnType.BYTES) throw new IllegalArgumentException("STRING or BYTES");
         try (ValueWriter w = bindWriter(name)) {
-            w.scalar(type == CnType.STRING ? "" : new byte[0]);
+            w.large(type, -1L);
             w.copy(in);
             w.end();
         }

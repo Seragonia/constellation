@@ -84,6 +84,30 @@ static cn_status texts_alloc(struct api_run *run, struct api_texts *texts, uint6
     return CN_OK;
 }
 
+cn_status api_texts_copy(struct api_run *run, struct api_texts *texts, const uint8_t *bytes, uint32_t len,
+                         const uint8_t **out)
+{
+    void *copy = nullptr;
+    CN_TRY(texts_alloc(run, texts, len, &copy));
+    if (len != 0) memcpy(copy, bytes, len);
+    *out = copy;
+    return CN_OK;
+}
+
+cn_status api_texts_table(struct api_run *run, struct api_texts *texts, uint32_t n, uint32_t size,
+                          struct api_table *out)
+{
+    *out = (struct api_table){.per_page = MEM_CHUNK_ALLOC_MAX / size, .size = size};
+    const uint32_t n_pages = (n + out->per_page - 1) / out->per_page;
+    CN_TRY(texts_alloc(run, texts, (uint64_t)n_pages * sizeof(void *), (void **)&out->pages));
+    for (uint32_t page = 0; page < n_pages; page++) {
+        const uint32_t records = n - page * out->per_page < out->per_page ? n - page * out->per_page : out->per_page;
+        CN_TRY(texts_alloc(run, texts, (uint64_t)records * size, &out->pages[page]));
+        memset(out->pages[page], 0, (size_t)records * size);
+    }
+    return CN_OK;
+}
+
 static struct api_lent *lent_find(const struct api_texts *texts, uint8_t kind, uint64_t key)
 {
     if (texts->slots == nullptr) return nullptr;
@@ -177,34 +201,36 @@ static enum sch_turn_result datatype_turn(void *state, struct sch_wait_desc *wai
     return SCH_DONE;
 }
 
-/* The IRI of datatype id, read once per batch: the dictionary entry is committed before any literal names it and
- * never changes, so a snapshot of its own reads it whatever the statement's transaction did since. */
-static cn_status datatype_iri(struct api_batch *batch, uint64_t id, const uint8_t **iri, uint16_t *len)
+/* The IRI of datatype id, read once per vc: the dictionary entry is committed before any literal names it and never
+ * changes, so a snapshot of its own reads it whatever the statement's transaction did since. A host call reads it
+ * through its statement's transaction, which sees it as well. */
+static cn_status datatype_iri(struct api_value_ctx *vc, uint64_t id, const uint8_t **iri, uint16_t *len)
 {
-    struct api_run *run = batch->run;
-    const struct api_lent *known = lent_find(&batch->texts, LENT_DATATYPE, id);
+    struct api_run *run = vc->run;
+    const struct api_lent *known = lent_find(&vc->texts, LENT_DATATYPE, id);
     if (known == nullptr) {
-        struct txn *txn = nullptr;
-        struct iri_sink sink = {.base.write = iri_write, .run = run, .texts = &batch->texts};
-        CN_TRY(txn_begin(ckpt_txn_mgr(run->engine->ckpt), TXN_READ_ONLY, nullptr, run->engine->busy_timeout_ms,
-                         &txn));
+        struct txn *txn = vc->txn;
+        struct iri_sink sink = {.base.write = iri_write, .run = run, .texts = &vc->texts};
+        if (txn == nullptr)
+            CN_TRY(txn_begin(ckpt_txn_mgr(run->engine->ckpt), TXN_READ_ONLY, nullptr, run->engine->busy_timeout_ms,
+                             &txn));
         struct datatype_job job = {.txn = txn, .id = id, .sink = &sink};
-        cn_status status = api_task_run(run->runtime->sch, datatype_turn, &job);
-        txn_rollback(txn);
+        cn_status status = api_vc_task(vc, datatype_turn, &job);
+        if (txn != vc->txn) txn_rollback(txn);
         CN_TRY(status);
         if (!sink.sized || sink.got != sink.len) return CN_ERR_CORRUPT_PAGE;
-        CN_TRY(lent_keep(run, &batch->texts, true, LENT_DATATYPE, id, sink.dst, sink.len));
-        known = lent_find(&batch->texts, LENT_DATATYPE, id);
+        CN_TRY(lent_keep(run, &vc->texts, true, LENT_DATATYPE, id, sink.dst, sink.len));
+        known = lent_find(&vc->texts, LENT_DATATYPE, id);
     }
     *iri = known->ptr;
     *len = (uint16_t)known->len;
     return CN_OK;
 }
 
-cn_status api_value_lend(struct api_batch *batch, struct api_texts *texts, const val_ref *value, cn_value *out)
+cn_status api_value_lend(struct api_value_ctx *vc, struct api_texts *texts, const val_ref *value, cn_value *out)
 {
-    struct api_run *run = batch->run;
-    const bool keep = texts == &batch->texts;
+    struct api_run *run = vc->run;
+    const bool keep = texts == &vc->texts;
     if (value->tag == FMT_TAG_DECIMAL) {
         // The body starts with the sign byte and the scale.
         base_cursor head = {value->u.s.ptr, value->u.s.ptr + value->u.s.len};
@@ -268,9 +294,9 @@ cn_status api_value_lend(struct api_batch *batch, struct api_texts *texts, const
     out->u.term.lang = lang_len == 0 ? nullptr : lang;
     out->u.term.lang_len = (uint16_t)lang_len;
     out->u.term.direction = direction;
-    if (!keep) batch_lock(batch);
-    cn_status status = datatype_iri(batch, datatype, &out->u.term.datatype, &out->u.term.datatype_len);
-    if (!keep) batch_unlock(batch);
+    if (!keep) api_vc_lock(vc);
+    cn_status status = datatype_iri(vc, datatype, &out->u.term.datatype, &out->u.term.datatype_len);
+    if (!keep) api_vc_unlock(vc);
     return status;
 }
 
@@ -374,10 +400,22 @@ static cn_status decimal_read(const struct base_src *src, uint64_t off, uint8_t 
     return CN_OK;
 }
 
+/* The pad bytes of a decimal or an RDF term, which cn_batch_value leaves zero. */
+bool api_value_pads_zero(const cn_value *value)
+{
+    const uint8_t *pad = value->type == CN_TYPE_DECIMAL    ? value->u.decimal.pad
+                         : value->type == CN_TYPE_RDF_TERM ? value->u.term.pad
+                                                           : nullptr;
+    const uint32_t n = value->type == CN_TYPE_DECIMAL ? sizeof value->u.decimal.pad : sizeof value->u.term.pad;
+    for (uint32_t i = 0; pad != nullptr && i < n; i++)
+        if (pad[i] != 0) return false;
+    return true;
+}
+
 cn_status api_value_encode(const cn_value *value, struct val_sink *sink)
 {
     val_ref scalar = {.tag = FMT_TAG_NULL};
-    if (value->flags != 0) return CN_ERR_ARGUMENT;
+    if (value->flags != 0 || !api_value_pads_zero(value)) return CN_ERR_ARGUMENT;
     if (value->type == CN_TYPE_DECIMAL) {
         const char *digits = value->u.decimal.digits;
         const uint64_t len = value->u.decimal.digits_len;
@@ -401,7 +439,8 @@ cn_status api_value_encode(const cn_value *value, struct val_sink *sink)
         return val_dec_parse(&src, sink);
     }
     if (value->type == CN_TYPE_VECTOR) {
-        // The body is the element kind, the dimension and the elements; one that passes an inline value is refused.
+        // The body is the element kind, the dimension and the elements; one that passes an inline value is written
+        // as it is, for a builder that checks it whole.
         const uint32_t size = value->u.vector.element == CN_VEC_F16   ? 2
                               : value->u.vector.element == CN_VEC_F32 ? 4
                               : value->u.vector.element == CN_VEC_F64 ? 8
@@ -409,7 +448,19 @@ cn_status api_value_encode(const cn_value *value, struct val_sink *sink)
                                                                       : 0;
         uint8_t body[FMT_INLINE_VALUE_MAX];
         if (size == 0 || (value->u.vector.data == nullptr && value->u.vector.dim != 0)) return CN_ERR_ARGUMENT;
-        if ((uint64_t)value->u.vector.dim * size > sizeof body - 5) return CN_ERR_UNSUPPORTED;
+        if ((uint64_t)value->u.vector.dim * size > sizeof body - 5) {
+            const uint8_t head[2] = {FMT_TAG_VECTOR, (uint8_t)value->u.vector.element};
+            CN_TRY(sink->write(sink, head, 2));
+            CN_TRY(sink->write(sink, (const uint8_t *)&value->u.vector.dim, 4));
+            const uint8_t *data = value->u.vector.data;
+            for (uint64_t left = (uint64_t)value->u.vector.dim * size; left > 0;) {
+                const uint32_t part = left < (1u << 30) ? (uint32_t)left : 1u << 30;
+                CN_TRY(sink->write(sink, data, part));
+                data += part;
+                left -= part;
+            }
+            return CN_OK;
+        }
         body[0] = (uint8_t)value->u.vector.element;
         memcpy(body + 1, &value->u.vector.dim, 4);
         if (value->u.vector.dim != 0) memcpy(body + 5, value->u.vector.data, (size_t)value->u.vector.dim * size);

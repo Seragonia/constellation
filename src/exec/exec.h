@@ -143,6 +143,9 @@ enum : uint32_t { EXEC_ERROR_ARGS = 3 };
 struct exec_ctx;
 /* Sets the statement's error to code and detail with args; returns code. */
 cn_status exec_error(struct exec_ctx *ctx, cn_status code, uint32_t detail, const cn_slice *args, uint32_t n_args);
+/* A term's id in graph, interned in the statement's transaction when it has none; CN_WAIT resumes as an expression's
+ * function does. Needs the statement open (ctx->stmt). */
+cn_status exec_eval_term_id(struct exec_ctx *ctx, uint64_t graph, const val_ref *term, uint64_t *id);
 
 struct exec_lobs;   /* the statement's temp large-value table, owned by the api statement object */
 struct exec_funcs;  /* the static registry and one database's host table */
@@ -172,6 +175,10 @@ struct exec_ctx {
     /* The host source bound to parameter index (cn_bind_source), read on the worker through handoff; CN_ERR_ARGUMENT
      * when the parameter holds none. nullptr when the caller binds no host source. */
     cn_status (*host_source)(void *param_ctx, uint32_t index, struct io_source *out);
+    /* Commits the statement's writes so far and goes on in a new transaction, which ctx->txn then names; CN_WAIT with
+     * ctx->wait armed: call again. nullptr when the statement cannot commit as it goes: inside an explicit transaction
+     * or under PROFILE. */
+    cn_status (*commit_point)(void *param_ctx);
     void *param_ctx;
     struct io_fs *fs; /* the database's file-access setting and grants; nullptr: statements touch no file */
     void *host;       /* the database's host object, which procedures such as alg's read their environment through */
@@ -181,6 +188,7 @@ struct exec_ctx {
     uint16_t clock_zone;
     uint8_t autocommit; /* the statement runs in its own transaction: a procedure may refuse otherwise */
     uint8_t profile;    /* PROFILE: each operator call is timed; without it the statement reads no clock for them */
+    uint8_t read_only;  /* the plan holds no write: an operator that needs no more input ends it (exec_input_done) */
     uint32_t n_workers;
     void *eval;                     /* the running expression evaluation, nullptr outside one */
     uint64_t names_added;           /* names this statement interned: a name an expression missed is looked up again */
@@ -194,6 +202,7 @@ struct exec_ctx {
     const struct func_entry *entry;
     /* The key of the last exec_error, NUL-terminated, "" outside a function: lang_error_find's func. */
     char error_func[EXEC_FUNC_KEY_BYTES];
+    struct exec_effect *effects; /* the open SideEffect collections, which cap() reads (exec_effect.c) */
 };
 
 struct run_ctx *exec_ctx_run(struct exec_ctx *ctx);
@@ -338,15 +347,25 @@ cn_status exec_result_take(struct exec_stmt *stmt, mem_slab *out);
 /* Brings an idle statement to its parked floor, in turns; done when only control and result slabs remain. */
 cn_status exec_stmt_park_step(struct exec_stmt *stmt, bool *done);
 void exec_stmt_close(struct exec_stmt *stmt); /* cancels and waits for instances; frees all; safe zeroed */
+/* A commit point inside a statement (COPY batch_rows), in two halves around the commit the caller makes: prepare
+ * flushes every registered index and runs the end-of-statement checks in ctx->txn (CN_WAIT: call again); resume, once
+ * ctx->txn is the new transaction with its statement begun, opens the store's statement state and registers the
+ * indexes again. */
+cn_status exec_stmt_commit_prepare(struct exec_stmt *stmt);
+cn_status exec_stmt_commit_resume(struct exec_stmt *stmt);
 
+/* op_id counts from the root along the root frame's chain; UINT32_MAX for an operator of a sub-plan frame, whose
+ * counts are summed over the frame's runs. node is the operator's plan node. */
 struct exec_op_stats {
     uint32_t op_id;
     uint32_t stage;
+    plan_ref node;
     uint64_t rows_in, rows_out, turns, cpu_ns, io_wait_ns;
     uint64_t pages_hit, pages_missed, temp_written, temp_read;
     uint32_t peak_slabs, grant_slabs, parks, pad;
     uint64_t alternatives[2];
 };
+/* The root frame's operators, then those of the sub-plan frames that ended. */
 cn_status exec_stmt_profile(struct exec_stmt *stmt, cn_status (*emit)(void *ctx, const struct exec_op_stats *),
                             void *emit_ctx);
 
@@ -358,20 +377,31 @@ cn_status exec_expr_open(struct exec_expr *compiled, struct exec_ctx *ctx, plan_
 /* out borrows the worker's scratch until the next call; a result above 1,000 bytes is a counted temp large value. */
 cn_status exec_expr_eval(struct exec_expr *expr, const struct exec_batch *input, uint32_t row, val_ref *out);
 cn_status exec_expr_test(struct exec_expr *expr, const struct exec_batch *input, uint32_t row, int8_t *tri);
+/* The function of an expression that is a call, else nullptr; and that call's arguments without running it. */
+cn_status exec_expr_root_call(struct exec_expr *expr, const struct func_entry **entry, uint32_t *argc);
+cn_status exec_expr_args(struct exec_expr *expr, const struct exec_batch *input, uint32_t row, val_ref *args,
+                         uint32_t argc);
 void exec_expr_close(struct exec_expr *expr);
 /* n bytes for a function's result, live until the running expression evaluation ends. CN_ERR_UNSUPPORTED when the
  * evaluation's byte area is full; CN_ERR_INTERNAL outside an evaluation. */
 cn_status exec_func_bytes(struct exec_ctx *ctx, uint32_t n, uint8_t **out);
+/* The RDF term of a parsed literal, as a SPARQL constant of it is: STRLANG's for a language tag (lang a string), else
+ * STRDT's (datatype an IRI; a null datatype is a plain string), whose error keeps the exact literal. Runs outside an
+ * expression; out borrows the worker's scratch until the next evaluation. CN_WAIT while the datatype is interned, armed
+ * on ctx->wait; call again with the same arguments. Needs the statement (ctx->stmt). */
+cn_status exec_literal_term(struct exec_ctx *ctx, const val_ref *lexical, const val_ref *datatype, const val_ref *lang,
+                            val_ref *out);
 
 /* Function registry. */
 typedef cn_status exec_func_fn(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out);
+/* Every call is made with ctx->entry set to the aggregate's registry entry, as around a scalar call. */
 struct exec_agg_vtab {
     uint32_t state_bytes; /* at most SORT_COMBINE_MAX */
-    void (*init)(uint8_t *state);
+    void (*init)(struct exec_ctx *, uint8_t *state);
     cn_status (*step)(struct exec_ctx *, uint8_t *state, const val_ref *args, uint32_t n);
-    cn_status (*merge)(uint8_t *state, const uint8_t *other);
+    cn_status (*merge)(struct exec_ctx *, uint8_t *state, const uint8_t *other);
     cn_status (*finalize)(struct exec_ctx *, const uint8_t *state, val_ref *out);
-    cn_status (*empty)(val_ref *out); /* the plan's empty_agg value */
+    cn_status (*empty)(struct exec_ctx *, val_ref *out); /* the plan's empty_agg value */
     /* Optional, for a state that owns memory, temp streams or pointers: close releases it after finalize and on
      * failure; park writes the state to image and releases it, unpark reads it back. Without park and unpark the
      * state's bytes are copied as they are. */
@@ -467,11 +497,29 @@ bool exec_agg_fixed(const struct exec_agg_vtab *vtab, uint32_t *fixed_len);
  * (every row without an argument). 0 for any other function. */
 enum : uint8_t { EXEC_COUNTS_ROWS = 1, EXEC_COUNTS_VALUES };
 uint8_t exec_agg_counts(const struct func_entry *entry);
+/* Whether the aggregate's result is one of the values it was stepped with, the same at every split of its input:
+ * min and max. A state then folds into another as one step with the value its finalize gives, and a hash group
+ * hands it on as that value. Such a state owns its value's temp large value. A hash group holds at most
+ * EXEC_AGG_CHOSEN_MAX of them beside its fixed states. */
+bool exec_agg_chooses(const struct exec_agg_vtab *vtab);
+enum : uint32_t { EXEC_AGG_CHOSEN_MAX = 8 };
 /* The aggregate that stands for such a count over an operator that gives row counts in place of rows
  * (PLAN_PARAM_COUNT): the sum of its one integer argument, 0 over no row. */
 const struct func_entry *exec_agg_row_sum(void);
 /* api, for cn_register_*: CN_ERR_ARGUMENT for a name already registered; mem_slab_get's status when the entry needs
  * one more slab that the account's grant does not cover. */
 cn_status exec_func_register(struct exec_funcs *funcs, const struct func_entry *entry);
+
+/* CREATE of a full-text or vector index (fts, vec): set once per process for CAT_INDEX_FTS and CAT_INDEX_VEC before
+ * the workers start. spec turns the OPTIONS value (null when absent) into the descriptor's spec bytes, at most cap, and
+ * refuses a bad option with CN_ERR_ARGUMENT in ctx's error; the build runs in a state of EXEC_INDEX_BUILD_BYTES. */
+enum : uint32_t { EXEC_INDEX_BUILD_BYTES = 4096 };
+struct exec_index_kind {
+    cn_status (*spec)(struct exec_ctx *ctx, const val_ref *options, uint8_t *out, uint32_t cap, uint32_t *len);
+    cn_status (*build_open)(void *build, struct exec_ctx *ctx, const struct cat_index *index);
+    cn_status (*build_step)(void *build, struct sch_wait_desc *wait, bool *done);
+    void (*build_close)(void *build);
+};
+void exec_index_kind_set(uint8_t index_kind, const struct exec_index_kind *kind);
 
 #endif

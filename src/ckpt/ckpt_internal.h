@@ -88,6 +88,9 @@ struct ckpt {
     _Atomic uint64_t published; /* the last csn published, read by outcome lookups */
     _Atomic uint64_t floor_txn;
     uint64_t last_ckpt_ns;
+    _Atomic(struct base_events *) events; /* CHECKPOINT events, nullptr for none */
+    uint64_t run_start_ns;                /* the running checkpoint's C1 start, and its file's pages written then */
+    uint64_t run_start_written;
     struct txn *committing[CKPT_GROUP_MAX];
     struct ckpt_commit *committing_recs[CKPT_GROUP_MAX];
     struct ckpt_commit *wake[CKPT_GROUP_MAX];

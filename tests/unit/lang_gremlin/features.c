@@ -62,3 +62,37 @@ CN_TEST(u_gremlin_feature_syntax)
     CN_CHECK(plan_test_close(&test));
     plan_test_stop(&test);
 }
+
+/* Every scenario that expects no compile-time error lowers to a plan over exec's registry. */
+static void features_lower_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    struct exec_funcs *funcs = nullptr;
+    CN_CHECK(exec_funcs_open(&funcs, test->base.ctx.runtime, test->base.ctx.account) == CN_OK);
+    struct gremlin_state state;
+    uint32_t lowered = 0, refused = 0;
+    for (size_t i = 0; i < sizeof gremlin_features / sizeof gremlin_features[0]; i++) {
+        const struct gremlin_feature *row = &gremlin_features[i];
+        if (compile_time(row->error)) continue;
+        cn_status status = gremlin_test_run_funcs(test, funcs, row->text, true, &state);
+        if (status == CN_OK) {
+            lowered++;
+            continue;
+        }
+        if (row->error != nullptr && strstr(test->base.error.message, row->error) != nullptr) continue;
+        if (refused++ < 1000)
+            printf("  %s: status %u '%s': %s\n", row->name, status, test->base.error.message, row->text);
+    }
+    printf("  %u lowered, %u refused\n", lowered, refused);
+    exec_funcs_close(funcs);
+    if (refused != 0) *failed = 1;
+}
+
+CN_TEST(u_gremlin_feature_lower)
+{
+    struct plan_test test;
+    CN_CHECK(plan_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, features_lower_body, &test));
+    CN_CHECK(plan_test_close(&test));
+    plan_test_stop(&test);
+}

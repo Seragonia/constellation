@@ -1,0 +1,150 @@
+/* Open, fail, read and close cycles from two threads over the real engine, watched for leaks. */
+#include "engine_test.h"
+
+// Another thread's open database moves the handle count between two samples of this thread: hence the slack.
+enum : uint32_t { CYCLES_PER_THREAD = 50000, SAMPLE_CYCLE = 1000, WORKER_COUNT = 2, HANDLE_SLACK = 16 };
+enum : uint64_t { PRIVATE_SLACK = 16ull << 20 };
+
+struct leak_sample {
+    DWORD handles;
+    uint64_t private_bytes;
+};
+
+struct cycle_worker {
+    char path[MAX_PATH];
+    uint32_t failed_cycle; /* 0 while the thread runs clean, else the cycle whose check failed */
+    struct leak_sample at_sample;
+    struct leak_sample at_last;
+};
+
+static struct cycle_worker workers[WORKER_COUNT];
+
+static int64_t count_of(cn_conn conn, const char *text)
+{
+    cn_stmt stmt;
+    cn_result result;
+    cn_batch batch;
+    cn_value value;
+    int64_t got = -1;
+    if (cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, &stmt, nullptr) != CN_OK) return -1;
+    if (cn_execute(stmt, &result, nullptr) == CN_OK) {
+        if (cn_result_next(result, &batch, nullptr) == CN_OK) {
+            if (cn_batch_value(batch, 0, 0, &value) == CN_OK && value.type == CN_TYPE_INT64) got = value.u.i64;
+            cn_batch_release(batch);
+        }
+        cn_result_close(result);
+    }
+    cn_stmt_close(stmt);
+    return got;
+}
+
+static bool syntax_error_refused(cn_conn conn)
+{
+    cn_stmt stmt;
+    const char *text = "RETURN 1 +";
+    cn_status status = cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, &stmt, nullptr);
+    if (status == CN_OK) cn_stmt_close(stmt);
+    return status != CN_OK;
+}
+
+static bool sample_process(struct leak_sample *out, cn_db database)
+{
+    DWORD handles = 0;
+    struct cn_memory_stats stats = {.struct_size = sizeof stats};
+    if (!GetProcessHandleCount(GetCurrentProcess(), &handles)) return false;
+    if (cn_memory_stats(database, &stats) != CN_OK) return false;
+    out->handles = handles;
+    out->private_bytes = stats.process_private_bytes;
+    return true;
+}
+
+static bool cycle_checks(struct cycle_worker *worker, uint32_t cycle, cn_db database, cn_conn conn)
+{
+    if (!syntax_error_refused(conn)) return false;
+    if (exec_text(conn, "UNWIND [1, 0] AS x RETURN 1 / x") == CN_OK) return false;
+    if (count_of(conn, "RETURN 41 + 1") != 42) return false;
+    if (cycle == 1 && exec_text(conn, "CREATE (:C)") != CN_OK) return false;
+    if (count_of(conn, "MATCH (c:C) RETURN count(c)") != 1) return false;
+    if (cycle == SAMPLE_CYCLE && !sample_process(&worker->at_sample, database)) return false;
+    if (cycle == CYCLES_PER_THREAD && !sample_process(&worker->at_last, database)) return false;
+    return true;
+}
+
+static bool run_cycle(struct cycle_worker *worker, uint32_t cycle)
+{
+    cn_db database;
+    cn_conn conn;
+    if (db_open_at(worker->path, &database) != CN_OK) return false;
+    if (cn_connect(database, &conn, nullptr) != CN_OK) {
+        cn_close(database);
+        return false;
+    }
+    bool ok = cycle_checks(worker, cycle, database, conn);
+    /* The connection holds a handle until it is disconnected, so the handle check comes after the disconnect. */
+    bool handles_clear = cn_disconnect(conn) == CN_OK && all_closed(database);
+    bool closed = cn_close(database) == CN_OK;
+    return ok && handles_clear && closed;
+}
+
+static DWORD WINAPI cycle_worker_run(LPVOID arg)
+{
+    struct cycle_worker *worker = arg;
+    for (uint32_t cycle = 1; cycle <= CYCLES_PER_THREAD; cycle++) {
+        if (!run_cycle(worker, cycle)) {
+            worker->failed_cycle = cycle;
+            break;
+        }
+    }
+    return 0;
+}
+
+static bool worker_clean(const struct cycle_worker *worker)
+{
+    if (worker->failed_cycle == 0) return true;
+    printf("  %s: cycle %u failed\n", worker->path, worker->failed_cycle);
+    return false;
+}
+
+static bool handles_and_bytes_flat(const struct cycle_worker *worker)
+{
+    return worker->at_last.handles <= worker->at_sample.handles + HANDLE_SLACK &&
+           worker->at_last.private_bytes <= worker->at_sample.private_bytes + PRIVATE_SLACK;
+}
+
+static bool reopens_clean(const char *path)
+{
+    cn_db database;
+    if (db_open_at(path, &database) != CN_OK) return false;
+    bool closed = all_closed(database);
+    return cn_close(database) == CN_OK && closed;
+}
+
+/* Two threads each run 50,000 open, fail, read, close cycles on their own file: no thread fails, the process's
+ * handle count and private bytes at the last cycle stay within slack of cycle 1,000, and both files reopen clean. */
+CN_TEST(x_api_cycles)
+{
+    memset(workers, 0, sizeof workers);
+    scratch_path(workers[0].path, sizeof workers[0].path, "cycles_a");
+    scratch_path(workers[1].path, sizeof workers[1].path, "cycles_b");
+
+    HANDLE threads[WORKER_COUNT];
+    bool created = true;
+    for (uint32_t i = 0; i < WORKER_COUNT; i++) {
+        threads[i] = CreateThread(nullptr, 0, cycle_worker_run, &workers[i], 0, nullptr);
+        if (threads[i] == nullptr) created = false;
+    }
+    for (uint32_t i = 0; i < WORKER_COUNT; i++) {
+        if (threads[i] == nullptr) continue;
+        WaitForSingleObject(threads[i], INFINITE);
+        CloseHandle(threads[i]);
+    }
+
+    bool clean = created && worker_clean(&workers[0]) && worker_clean(&workers[1]);
+    bool flat = clean && handles_and_bytes_flat(&workers[0]) && handles_and_bytes_flat(&workers[1]);
+    bool reopened = reopens_clean(workers[0].path) && reopens_clean(workers[1].path);
+    DeleteFileA(workers[0].path);
+    DeleteFileA(workers[1].path);
+    CN_CHECK(clean);
+    CN_CHECK(flat);
+    CN_CHECK(reopened);
+}

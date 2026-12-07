@@ -231,11 +231,20 @@ cn_status ld_pass_parse(struct ld_state *st)
         CN_TRY(ld_stream_open(st, LD_S_REJ_TEXT));
         CN_TRY(ld_stream_open(st, LD_S_REJ));
         CN_TRY(ld_sort_open(st, SORT_RECORD_MAX));
-        st->cur_source = 0;
+        if (st->resume == 0)
+            st->cur_source = 0;
         st->sub = 1;
     }
+    // A batch that goes on in a relationship source has read every node source.
+    if (st->resume == LD_RELS)
+        return ld_stream_seal(st, LD_S_NROWS);
     for (;;) {
-        if (!st->source_open) {
+        if (st->resume == LD_NODES) {
+            CN_TRY(ld_batch_resume(st, LD_NODES));
+            batch = (struct exec_batch *)st->batch.ptr;
+            st->at = 0;
+            st->sub = P_LABELS;
+        } else if (!st->source_open) {
             uint32_t index = 0;
             CN_TRY(ld_next_source(st, LD_NODES, &index));
             if (index == st->spec.n_sources) {
@@ -305,13 +314,17 @@ cn_status ld_pass_parse(struct ld_state *st)
                 CN_TRY(ld_keylabel_find(st, st->src.key_label, &st->key_rank, &found));
                 if (!found)
                     return ld_fail(st, CN_ERR_INTERNAL, "the key label of a node source is not a key label of the load");
-                if (st->append)
+                // A created node stores the key columns the key label's node sources store.
+                if (st->append || st->rels_early)
                     CN_TRY(ld_key_declare(st));
             }
             st->sub = P_ROWS;
         }
         if (st->sub == P_ROWS) {
             for (;;) {
+                if (st->spec.batch_rows != 0 && st->rows_read == st->spec.batch_rows) {
+                    return ld_batch_cut(st, LD_S_NROWS);
+                }
                 if (st->batch_row >= st->batch_rows) {
                     st->exec->wait = &st->wait;
                     const cn_status status = io_reader_next(&st->reader, batch);

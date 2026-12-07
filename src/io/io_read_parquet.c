@@ -535,7 +535,8 @@ static cn_status zip(struct io_reader_state *reader, struct exec_batch *out)
         cn_status status = exec_batch_row_begin(out);
         if (status == CN_PENDING) return CN_PENDING;
         CN_TRY(status);
-        val_ref sequence = {.tag = FMT_TAG_INTEGER, .u.i = (int64_t)(pstate->record + pstate->row)};
+        // Rows count from 1: the loader's sequence 0 is a node the graph already holds.
+        val_ref sequence = {.tag = FMT_TAG_INTEGER, .u.i = (int64_t)(pstate->record + pstate->row + 1)};
         CN_TRY(exec_batch_cell_set(reader->ctx, out, 0, &sequence));
         CN_TRY(zip_row(reader, out));
         status = exec_batch_row_end(reader->ctx, out);

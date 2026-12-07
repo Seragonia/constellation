@@ -1,6 +1,7 @@
 /* The vector.* procedures: the exact top k over one property of a label's nodes, or of a vector index's nodes or
- * relationships. vector.search_approx is planned as the exact scan until X24 admits the approximate index, which meets
- * its contract with recall 1. */
+ * relationships. vector.search_approx reads an approximate index's probed lists and reranks their best candidates
+ * exactly; over a vector index without the approximate option it is the exact scan, which meets its contract with
+ * recall 1. */
 #include <stdio.h>
 #include <string.h>
 
@@ -10,13 +11,14 @@
 #include "vec.h"
 #include "vec_internal.h"
 
-enum : uint32_t { STEP_OWNERS = 256, REL_PAYLOAD = 24, LIST_CHUNK_BYTES = 512 };
-enum : uint8_t { PH_SCAN, PH_EMIT };
+enum : uint32_t { STEP_OWNERS = 256, REL_PAYLOAD = 24, LIST_CHUNK_BYTES = 512, NPROBE_DEFAULT = 32 };
+enum : uint8_t { PH_SCAN, PH_PROBE, PH_RERANK, PH_EMIT };
 
 struct search_work {
     struct fts_owners owners;
     struct vec_query query;
     struct vec_topk topk;
+    struct vec_probe probe;
     struct cat_entry entry;
     struct cat_index index; /* the label or type and property scanned; a vector index's spec borrows entry */
     struct val_items items;
@@ -30,7 +32,7 @@ struct search_work {
     double held_distance;
     const uint8_t *held_payload;
     uint8_t buf[FMT_INLINE_VALUE_MAX], qbuf[FMT_INLINE_VALUE_MAX];
-    bool owners_open, topk_open, held, found, coerced_lob;
+    bool owners_open, topk_open, probe_open, held, found, coerced_lob;
     uint8_t phase;
 };
 static_assert(sizeof(struct search_work) <= MEM_SLAB_BYTES);
@@ -46,6 +48,7 @@ static void work_free(struct exec_ctx *ctx, uint8_t *state)
     if (work == nullptr) return;
     if (work->owners_open) fts_owners_close(&work->owners);
     if (work->topk_open) vec_topk_close(&work->topk);
+    if (work->probe_open) vec_probe_close(&work->probe);
     if (work->coerced_lob) {
         lob_loc loc;
         memcpy(&loc, work->coerced.u.raw, sizeof loc);
@@ -250,6 +253,31 @@ static cn_status scan_open(struct exec_ctx *ctx, struct search_work *work, const
     return CN_OK;
 }
 
+/* The probe's candidates, each read again and ranked by its exact distance. */
+static cn_status rerank_step(struct search_work *work)
+{
+    for (uint32_t item = 0; item < STEP_OWNERS; item++) {
+        const cn_status status = vec_probe_next(&work->probe, &work->owner);
+        if (status == CN_EOF) {
+            vec_probe_close(&work->probe);
+            work->probe_open = false;
+            work->phase = PH_EMIT;
+            return CN_OK;
+        }
+        CN_TRY(status);
+        work->found = false;
+        CN_TRY(store_element_props(work->txn, &work->owner, take_prop, work));
+        if (!work->found) return CN_ERR_CORRUPT_PAGE;
+        const bool rel = work->owner.kind == FMT_TAG_RELATIONSHIP;
+        uint8_t payload[REL_PAYLOAD];
+        base_wcursor cur = {payload, payload + sizeof payload};
+        CN_ASSERT(base_wr_u64le(&cur, work->owner.node) && base_wr_u64le(&cur, work->owner.type) &&
+                  base_wr_u64le(&cur, work->owner.dst));
+        CN_TRY(vec_topk_add(&work->topk, rel ? work->owner.rel_id : work->owner.node, &work->fetched, payload));
+    }
+    return CN_PENDING;
+}
+
 static cn_status scan_step(struct search_work *work)
 {
     for (uint32_t item = 0; item < STEP_OWNERS; item++) {
@@ -320,8 +348,18 @@ static cn_status emit(struct exec_ctx *ctx, struct search_work *work, struct exe
 
 static cn_status search_step(struct exec_ctx *ctx, struct search_work *work, struct exec_proc_sink *sink)
 {
-    if (work->phase == PH_SCAN) CN_TRY(scan_step(work));
-    return work->phase == PH_SCAN ? CN_PENDING : emit(ctx, work, sink);
+    switch (work->phase) {
+    case PH_SCAN: CN_TRY(scan_step(work)); break;
+    case PH_PROBE: {
+        bool done = false;
+        CN_TRY(vec_probe_step(&work->probe, &done));
+        if (done) work->phase = PH_RERANK;
+        break;
+    }
+    case PH_RERANK: CN_TRY(rerank_step(work)); break;
+    default: return emit(ctx, work, sink);
+    }
+    return work->phase == PH_EMIT ? emit(ctx, work, sink) : CN_PENDING;
 }
 
 /* vector.search_exact(label, property, query, k, metric) */
@@ -350,18 +388,50 @@ static cn_status proc_exact(struct exec_ctx *ctx, const val_ref *args, uint32_t,
     return search_step(ctx, work, sink);
 }
 
-/* vector.search_approx(index, query, k, {nprobe}): the index's property, dimension and metric, scanned exactly. */
-static cn_status proc_approx(struct exec_ctx *ctx, const val_ref *args, uint32_t, struct exec_proc_sink *sink)
+/* The options map of vector.search_approx: nprobe, a positive integer. */
+static cn_status nprobe_of(struct exec_ctx *ctx, struct search_work *work, const val_ref *options, uint64_t *nprobe)
+{
+    if (options->tag == FMT_TAG_NULL) return CN_OK;
+    cn_status status = val_items_open(&work->items, options, work->run->pool);
+    if (status == CN_ERR_TYPE) return fts_option_error(ctx, (cn_slice){0}, "the search options must be a map");
+    while (status == CN_OK) {
+        val_ref key, value;
+        status = val_items_next(&work->items, &key, &value);
+        if (status != CN_OK) break;
+        const cn_slice name = key.u.s.ptr != nullptr ? (cn_slice){key.u.s.ptr, key.u.s.len} : (cn_slice){0};
+        if (!fts_option_is(name, "nprobe")) return fts_option_error(ctx, name, "unknown search option");
+        if (value.tag != FMT_TAG_INTEGER || value.u.i < 1)
+            return fts_option_error(ctx, name, "nprobe must be a positive integer");
+        *nprobe = (uint64_t)value.u.i;
+    }
+    return status == CN_EOF ? CN_OK : status;
+}
+
+/* vector.search_approx(index, query, k, {nprobe}): an approximate index's probe, else the index's property scanned
+ * exactly. */
+static cn_status proc_approx(struct exec_ctx *ctx, const val_ref *args, uint32_t argc, struct exec_proc_sink *sink)
 {
     struct search_work *work = *work_slot(sink->state);
     if (work != nullptr) return search_step(ctx, work, sink);
     uint64_t limit = 0;
     CN_TRY(limit_of(ctx, &args[2], &limit));
     CN_TRY(work_open(ctx, sink, limit, &work));
+    uint64_t nprobe = NPROBE_DEFAULT;
+    if (argc > 3) CN_TRY(nprobe_of(ctx, work, &args[3], &nprobe));
     CN_TRY(fts_index_find(ctx, CAT_VEC_INDEX, &args[0], &work->entry, &work->index));
     struct vec_spec spec;
     CN_TRY(vec_spec_decode(work->index.spec, &spec));
-    CN_TRY(scan_open(ctx, work, &args[1], spec.dims, spec.metric));
+    if (!(spec.flags & VEC_SPEC_APPROX)) {
+        CN_TRY(scan_open(ctx, work, &args[1], spec.dims, spec.metric));
+        return search_step(ctx, work, sink);
+    }
+    const val_ref *vector = nullptr;
+    CN_TRY(query_of(ctx, work, &args[1], spec.dims, spec.metric, &vector));
+    CN_TRY(vec_topk_open(&work->topk, work->run, &work->query, work->limit, rels(work) ? REL_PAYLOAD : 0, fetch, work));
+    work->topk_open = true;
+    CN_TRY(vec_probe_open(&work->probe, work->txn, work->run, &work->index, &work->query, limit, nprobe));
+    work->probe_open = true;
+    work->phase = PH_PROBE;
     return search_step(ctx, work, sink);
 }
 

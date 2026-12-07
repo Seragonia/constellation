@@ -33,15 +33,17 @@ struct store_owner {
 };
 static_assert(sizeof(struct store_owner) == 48);
 
-/* One descriptor as of one catalog version; body holds len bytes, the rest zero. */
+/* One descriptor as of one catalog version; body holds len bytes, the rest zero. The catalog row is an inline value:
+ * its state byte and a body of at most CAT_BODY_BYTES. */
+enum : uint32_t { CAT_BODY_BYTES = 976 };
 struct cat_entry {
     uint64_t catalog_version, id;
     uint8_t kind, state;
     uint16_t len;
     uint8_t pad[4];
-    uint8_t body[232];
+    uint8_t body[CAT_BODY_BYTES];
 };
-static_assert(sizeof(struct cat_entry) == 256);
+static_assert(sizeof(struct cat_entry) == 1000);
 
 struct store_shape {
     uint64_t pages, entries;
@@ -89,7 +91,7 @@ enum : uint32_t { CAT_PROPS_MAX = 8 };
 struct cat_index {
     uint64_t id, graph;
     uint64_t label;     /* a label id on nodes, a relationship type id on relationships */
-    uint64_t key_index; /* the index component of its KS_KEY entries; 0 when it keeps none */
+    uint64_t key_index; /* the index component of its KS_KEY or KS_FT_* entries, new at each creation; 0 when it keeps none */
     uint64_t props[CAT_PROPS_MAX];
     cn_slice spec; /* kind-specific bytes (fts_tok_spec, vec_spec), borrowed from the cat_entry */
     uint8_t index_kind, element, n_props;
@@ -217,6 +219,12 @@ uint64_t store_fixed_bytes(uint32_t claim_slots, uint32_t cat_entries);
  * interned like store_intern_n; CN_ERR_ARGUMENT for ids out of order. */
 [[nodiscard]] cn_status store_intern_set(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
                                          uint8_t kind, const uint64_t *ids, uint32_t n, uint64_t *set_id);
+/* The same for a set of any size, its ids read by position through id_at(ctx, idx, &id), each possibly more than once;
+ * an error of id_at ends the call. */
+typedef cn_status store_id_fn(void *ctx, uint64_t idx, uint64_t *id);
+[[nodiscard]] cn_status store_intern_set_each(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                              uint8_t kind, uint64_t n, store_id_fn *id_at, void *ctx,
+                                              uint64_t *set_id);
 /* The KS_KEY range [low, high) of an equality probe on index's tuple values[0..n), each bound at most FMT_KEY_MAX
  * bytes: the tuple's value component as store writes it, cut past 400 bytes with the database's hash, so a cut range
  * also holds other tuples with the same cut and the caller compares the full values. CN_ERR_ARGUMENT for n of 0 or past
@@ -243,6 +251,9 @@ uint64_t store_fixed_bytes(uint32_t claim_slots, uint32_t cat_entries);
                                            bool *found, uint64_t *id);
 /* The term of id, written to out: decoded from an inline id, else read from KS_ID2TERM; CN_ERR_ENTITY_NOT_FOUND. */
 [[nodiscard]] cn_status store_term_get(struct txn *txn, uint64_t graph, uint64_t id, struct val_sink *out);
+/* The same term as a value: an inline one borrows buf (FMT_INLINE_VALUE_MAX + 1 bytes), a longer one is the LOB_REF of
+ * its database large value, valid while the transaction's view is. */
+[[nodiscard]] cn_status store_term_value(struct txn *txn, uint64_t graph, uint64_t id, uint8_t *buf, val_ref *out);
 /* The text of the label, type or property name id at the transaction's view, any length; CN_ERR_ENTITY_NOT_FOUND for an
  * unknown id, CN_ERR_ARGUMENT for a set kind. */
 [[nodiscard]] cn_status store_name_get(struct txn *txn, uint8_t kind, uint64_t id, struct val_sink *out);

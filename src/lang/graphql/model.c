@@ -106,15 +106,39 @@ static cn_status find_argument(struct gql_parser *sdl, const struct gql_node *di
     return CN_OK;
 }
 
+/* The @node directive of an object type, on its definition or on one of its extensions; two are an error. */
+static cn_status node_directive(struct gql_names *names, struct gql_parser *sdl, plan_ref doc_first,
+                                const struct gql_node *def, struct gql_mtype *type, struct gql_node *out, bool *found)
+{
+    struct lang_scanner *scanner = sdl->syntax->scanner;
+    struct gql_node ext, directive;
+    CN_TRY(find_directive(sdl, def->first, "node", out, found));
+    for (plan_ref ref = doc_first; ref != 0; ref = ext.next) {
+        bool same = false, has = false;
+        CN_TRY(gql_node_get(sdl->arena, ref, &ext));
+        if (ext.kind != GQL_OBJECT_TYPE || (ext.flags & GQL_F_EXTENSION) == 0) continue;
+        struct gql_source ext_name = gql_source_span(scanner, ext.name);
+        CN_TRY(gql_record_is(names, type->name, &ext_name, &same));
+        if (same) CN_TRY(find_directive(sdl, ext.first, "node", &directive, &has));
+        if (!has) continue;
+        if (*found)
+            return schema_error(names, directive.offset, "Object type \"%s\" has @node twice.", type->name,
+                                type->name);
+        *out = directive;
+        *found = true;
+    }
+    return CN_OK;
+}
+
 /* @node(label): the label, the type name by default, whose first letter lower-cased names the root field. */
-static cn_status read_node(struct gql_names *names, struct gql_parser *sdl, const struct gql_node *def,
-                           struct gql_mtype *type)
+static cn_status read_node(struct gql_names *names, struct gql_parser *sdl, plan_ref doc_first,
+                           const struct gql_node *def, struct gql_mtype *type)
 {
     struct lang_scanner *scanner = sdl->syntax->scanner;
     struct gql_node directive, value;
     struct gql_source label;
     bool found = false, valid = false;
-    CN_TRY(find_directive(sdl, def->first, "node", &directive, &found));
+    CN_TRY(node_directive(names, sdl, doc_first, def, type, &directive, &found));
     if (!found) return schema_error(names, def->offset, "Object type \"%s\" needs @node.", type->name, type->name);
     CN_TRY(gql_source_of(names, type->name, &label));
     CN_TRY(find_argument(sdl, &directive, "label", &value, &found));
@@ -140,11 +164,28 @@ static cn_status field_type(struct gql_names *names, struct gql_parser *sdl, con
     field->non_null = (named->flags & GQL_F_NON_NULL) != 0;
     if (named->kind != GQL_LIST_TYPE) return CN_OK;
     field->list = 1;
-    CN_TRY(gql_node_get(sdl->arena, named->first, named));
-    if (named->kind != GQL_NAMED_TYPE)
-        return gql_error(names->run, CN_ERR_UNSUPPORTED, CN_DIAG_UNSUPPORTED, named->offset,
-                         "lists of lists are not supported yet");
+    plan_ref item = named->first;
+    CN_TRY(gql_node_get(sdl->arena, item, named));
     field->item_non_null = (named->flags & GQL_F_NON_NULL) != 0;
+    if (named->kind == GQL_LIST_TYPE) field->inner = item;
+    while (named->kind == GQL_LIST_TYPE) CN_TRY(gql_node_get(sdl->arena, named->first, named));
+    (void)names;
+    return CN_OK;
+}
+
+cn_status gql_shape_fits(struct plan_arena *arena, plan_ref own, plan_ref wanted, bool *fits)
+{
+    struct gql_node lhs = {0}, rhs = {0};
+    *fits = own == 0 && wanted == 0;
+    while (own != 0 && wanted != 0) {
+        CN_TRY(gql_node_get(arena, own, &lhs));
+        CN_TRY(gql_node_get(arena, wanted, &rhs));
+        if (lhs.kind != rhs.kind || (rhs.flags & GQL_F_NON_NULL & ~lhs.flags) != 0) return CN_OK;
+        *fits = lhs.kind != GQL_LIST_TYPE;
+        if (*fits) return CN_OK;
+        own = lhs.first;
+        wanted = rhs.first;
+    }
     return CN_OK;
 }
 
@@ -211,6 +252,9 @@ static cn_status read_field(struct gql_names *names, struct gql_parser *sdl, con
         }
         field->target = target;
     }
+    if (field->scalar >= GQL_SC_OBJECT && field->inner != 0)
+        return schema_error(names, named.offset, "Field \"%s.%s\" is a list of lists of objects; a relationship is "
+                                                 "one list.", owner->name, field->name);
     if (field->scalar >= GQL_SC_OBJECT) return read_relationship(names, sdl, owner, def, field);
     bool found = false;
     CN_TRY(find_directive(sdl, def->first, "id", &directive, &found));
@@ -385,9 +429,10 @@ static cn_status check_implements(struct gql_names *names, plan_ref object_ref, 
             CN_TRY(gql_rec_get(arena, ref, &own, sizeof own));
             CN_TRY(gql_names_equal(names, own.name, wanted.name, &same));
         }
-        bool keys = same && own.key == 0 && wanted.key == 0;
+        bool keys = same && own.key == 0 && wanted.key == 0, shape = false;
         if (same && own.key != 0 && wanted.key != 0) CN_TRY(gql_names_equal(names, own.key, wanted.key, &keys));
-        if (!keys || own.scalar != wanted.scalar || own.list != wanted.list || own.target != wanted.target ||
+        CN_TRY(gql_shape_fits(arena, own.inner, wanted.inner, &shape));
+        if (!keys || !shape || own.scalar != wanted.scalar || own.list != wanted.list || own.target != wanted.target ||
             own.map != wanted.map || own.direction != wanted.direction || own.non_null < wanted.non_null)
             return schema_error(names, 0,
                                 "Type \"%s\" must define the field \"%s\" of its interface with the same type and "
@@ -436,10 +481,7 @@ cn_status gql_model_build(struct gql_names *names, struct gql_parser *sdl, struc
     CN_TRY(gql_node_get(arena, sdl->doc, &doc));
     for (plan_ref ref = doc.first; ref != 0; ref = def.next) {
         CN_TRY(gql_node_get(arena, ref, &def));
-        if (def.kind < GQL_SCALAR_TYPE || def.kind > GQL_INPUT_TYPE) continue;
-        if (def.flags & GQL_F_EXTENSION)
-            return gql_error(names->run, CN_ERR_UNSUPPORTED, CN_DIAG_UNSUPPORTED, def.offset,
-                             "type extensions in a stored schema are not supported yet");
+        if (def.kind < GQL_SCALAR_TYPE || def.kind > GQL_INPUT_TYPE || (def.flags & GQL_F_EXTENSION)) continue;
         struct gql_mtype type = {.kind = def.kind};
         struct gql_source name = gql_source_span(scanner, def.name);
         plan_ref existing = 0, added = 0;
@@ -451,19 +493,29 @@ cn_status gql_model_build(struct gql_names *names, struct gql_parser *sdl, struc
                             "There can be only one type named \"%s\".", &name, nullptr);
         CN_TRY(gql_name_from(names, &name, 0, &type.name));
         CN_TRY(describe(names, scanner, &def, &type.description));
-        if (def.kind == GQL_OBJECT_TYPE) CN_TRY(read_node(names, sdl, &def, &type));
+        if (def.kind == GQL_OBJECT_TYPE) CN_TRY(read_node(names, sdl, doc.first, &def, &type));
         CN_TRY(gql_rec_new(arena, &type, sizeof type, &added));
         CN_TRY(list_add(arena, &out->types, &out->type_count, added));
     }
-    // Fields once every type is known, so a field may name a type defined after it.
+    // Fields once every type is known, so a field may name a type defined after it. An extension adds its fields,
+    // interfaces, members or values to the type of its name and kind, wherever that type is defined.
     uint64_t index = 0;
     for (plan_ref ref = doc.first; ref != 0; ref = def.next) {
         CN_TRY(gql_node_get(arena, ref, &def));
         if (def.kind < GQL_SCALAR_TYPE || def.kind > GQL_INPUT_TYPE) continue;
         plan_ref type_ref = 0;
-        struct gql_mtype type;
-        CN_TRY(plan_list_get(arena, out->types, index++, &type_ref));
-        CN_TRY(gql_rec_get(arena, type_ref, &type, sizeof type));
+        struct gql_mtype type = {0};
+        if (def.flags & GQL_F_EXTENSION) {
+            struct gql_source name = gql_source_span(scanner, def.name);
+            CN_TRY(gql_model_type(names, out, &name, &type_ref));
+            if (type_ref != 0) CN_TRY(gql_rec_get(arena, type_ref, &type, sizeof type));
+            if (type_ref == 0 || type.kind != def.kind)
+                return gql_fail(names, CN_ERR_SEMANTIC, CN_DIAG_OTHER, def.offset,
+                                "Cannot extend \"%s\": no type of that name and kind is defined.", &name, nullptr);
+        } else {
+            CN_TRY(plan_list_get(arena, out->types, index++, &type_ref));
+            CN_TRY(gql_rec_get(arena, type_ref, &type, sizeof type));
+        }
         CN_TRY(read_definition(names, sdl, out, &def, &type));
         CN_TRY(gql_rec_put(arena, type_ref, &type, sizeof type));
     }

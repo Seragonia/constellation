@@ -78,6 +78,14 @@ def test_elements_and_paths(conn):
     assert (r.start, r.end) == (x.id, y.id)
     assert list(p) == [x, r, y]
     assert (name, since) == ("a", 2020)
+    with conn.execute("MATCH (x:Person {name: 'a'})-[r:KNOWS]->() RETURN x, r") as result, next(result) as batch:
+        x, r = batch.value(0, 0), batch.value(1, 0)
+        assert batch.labels(x) == ["Person"]
+        assert batch.properties(x) == {"name": "a"}
+        assert batch.property(x, "name") == "a"
+        assert batch.property(x, "missing") is None
+        assert batch.labels(r) == ["KNOWS"]
+        assert batch.properties(r) == {"since": 2020}
 
 
 def test_transactions(db, conn):

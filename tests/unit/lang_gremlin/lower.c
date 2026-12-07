@@ -8,7 +8,9 @@
  * lower to plans that validate.
  * u_gremlin_repeat_times: times() before repeat() sets the Repeat's flag to test the bound before each pass.
  * u_gremlin_branch_columns: branches of and, or, coalesce, optional and option() place their Expands past the columns
- * the Apply passes, and a Join's right Scan numbers its own row from 0. */
+ * the Apply passes, and a Join's right Scan numbers its own row from 0.
+ * u_gremlin_param_names: labels and keys given as parameters or null.
+ * u_gremlin_big_literals: BigInteger and BigDecimal literals as decimals. */
 #include "gremlin_test.h"
 
 /* The shape of text's plan, validated; stand-ins counts the registry entries stood in for. */
@@ -556,6 +558,80 @@ CN_TEST(u_gremlin_repeat_times)
     struct plan_test test;
     CN_CHECK(plan_test_start(&test, 0) == CN_OK);
     CN_CHECK(buf_test_run(&test.base.base, 1, repeat_times_body, &test));
+    CN_CHECK(plan_test_close(&test));
+    plan_test_stop(&test);
+}
+
+static cn_status param_text(void *, uint32_t index, val_ref *out)
+{
+    if (index == 0)
+        *out = (val_ref){.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)"person", 6}};
+    else
+        *out = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = 1};
+    return CN_OK;
+}
+
+/* Without values a name parameter defers the compile and every parameter is still learnt; with a string the plan is
+ * the literal's and keyed on the value; a non-string is refused. */
+static void param_names_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    struct exec_funcs *funcs = nullptr;
+    CN_CHECK(exec_funcs_open(&funcs, test->base.ctx.runtime, test->base.ctx.account) == CN_OK);
+    struct gremlin_state state;
+    uint64_t count = 0;
+    gremlin_test_param = nullptr;
+    CN_CHECK(gremlin_test_run_funcs(test, funcs, "g.V().hasLabel(a).out(b).has('k', c)", true, &state) == CN_OK);
+    CN_CHECK(state.deferred && plan_list_count(&test->arena, state.params, &count) == CN_OK && count == 3);
+    gremlin_test_param = param_text;
+    CN_CHECK(gremlin_test_run_funcs(test, funcs, "g.V().hasLabel(a)", true, &state) == CN_OK);
+    CN_CHECK(!state.deferred && state.value_keyed && plan_test_shape_is(test, state.plan, "0Result 1Filter 2Scan"));
+    CN_CHECK(gremlin_test_run_funcs(test, funcs, "g.V().hasLabel('person')", true, &state) == CN_OK);
+    CN_CHECK(!state.value_keyed && plan_test_shape_is(test, state.plan, "0Result 1Filter 2Scan"));
+    CN_CHECK(gremlin_test_run_funcs(test, funcs, "g.V().hasLabel(a, b)", true, &state) == CN_ERR_TYPE);
+    CN_CHECK(gremlin_test_run_funcs(test, funcs, "g.V().out(null).hasLabel(null, 'x').has(null)", true, &state) ==
+             CN_OK);
+    CN_CHECK(gremlin_test_run_funcs(test, funcs, "g.V().values(a)", false, &state) == CN_ERR_SYNTAX);
+    gremlin_test_param = nullptr;
+    exec_funcs_close(funcs);
+}
+
+CN_TEST(u_gremlin_param_names)
+{
+    struct plan_test test;
+    CN_CHECK(plan_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, param_names_body, &test));
+    CN_CHECK(plan_test_close(&test));
+    plan_test_stop(&test);
+}
+
+/* BigInteger and BigDecimal literals lower to decimal constants, in every radix and with '_' separators; a hex
+ * BigInteger beyond int64 is refused by name. */
+static void big_literals_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    struct exec_funcs *funcs = nullptr;
+    CN_CHECK(exec_funcs_open(&funcs, test->base.ctx.runtime, test->base.ctx.account) == CN_OK);
+    static const char *const lowered[] = {
+        "g.V().has('a', 25n)",       "g.V().has('a', -0x19N)",  "g.V().has('a', 1_000.25m)",
+        "g.V().has('a', 1.5e-3M)",   "g.V().has('a', 017n)",
+        "g.V().has('a', 123456789012345678901234567890123456789012345678901234567890123456789n)",
+    };
+    struct gremlin_state state;
+    for (size_t i = 0; i < sizeof lowered / sizeof lowered[0]; i++)
+        if (gremlin_test_run_funcs(test, funcs, lowered[i], true, &state) != CN_OK) {
+            printf("  %s: %s\n", lowered[i], test->base.error.message);
+            *failed = 1;
+        }
+    CN_CHECK(gremlin_test_run_funcs(test, funcs, "g.V().has('a', 0xFFFFFFFFFFFFFFFFFFn)", true, &state) != CN_OK);
+    exec_funcs_close(funcs);
+}
+
+CN_TEST(u_gremlin_big_literals)
+{
+    struct plan_test test;
+    CN_CHECK(plan_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, big_literals_body, &test));
     CN_CHECK(plan_test_close(&test));
     plan_test_stop(&test);
 }

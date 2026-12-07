@@ -7,7 +7,7 @@ static base_wcursor key_start(uint8_t *buf, uint16_t keyspace, const struct cat_
 {
     base_wcursor cur = {buf, buf + FTS_KEY_MAX};
     CN_ASSERT(base_wr_u8(&cur, (uint8_t)(keyspace >> 8)) && base_wr_u8(&cur, (uint8_t)keyspace) &&
-              base_wr_u64be(&cur, index->graph) && base_wr_u64be(&cur, index->id));
+              base_wr_u64be(&cur, index->graph) && base_wr_u64be(&cur, index->key_index));
     return cur;
 }
 
@@ -59,7 +59,7 @@ cn_status fts_point_read(struct store_iter *iter, struct txn *txn, const struct 
     memcpy(high, key.ptr, key.len);
     high[key.len] = 0;
     *found = false;
-    CN_TRY(store_iter_open(iter, txn, ctx, keyspace, index->graph, index->id, key, (cn_slice){high, key.len + 1},
+    CN_TRY(store_iter_open(iter, txn, ctx, keyspace, index->graph, index->key_index, key, (cn_slice){high, key.len + 1},
                            nullptr));
     const struct store_rows *rows = nullptr;
     cn_status status = store_iter_next_rows(iter, &rows);

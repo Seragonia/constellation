@@ -12,7 +12,7 @@ struct sch_wait_desc;
 
 enum : uint32_t {
     LD_SOURCES_MAX = 65535,
-    LD_JOB_BYTES = 17408,
+    LD_JOB_BYTES = 17920,
 };
 enum : uint64_t { LD_ROWS_PER_SOURCE_MAX = 1ull << 48 };
 
@@ -57,6 +57,7 @@ struct ld_source {
     cn_slice type;          /* LD_RELS: empty when an LD_COL_TYPE column gives it */
     cn_slice src_label;     /* LD_RELS: key labels of the ends */
     cn_slice dst_label;
+    cn_slice rdf_graph;     /* LD_QUADS: the graph IRI of a statement without one; empty: the default graph */
     uint64_t n_columns;
     cn_status (*column)(void *ctx, uint64_t index, struct ld_column *out);
     void *column_ctx;
@@ -76,7 +77,9 @@ struct ld_spec {
     uint8_t missing;
     uint8_t on_error;
     bool rowwise; /* bulk: false: the rows are written as ordinary versions (the append path) on any graph */
-    uint8_t pad[4];
+    bool silent;  /* LD_QUADS: a document that cannot be read loads nothing and is no error (SPARQL LOAD SILENT) */
+    uint8_t pad[3];
+    uint64_t batch_rows; /* rowwise: a job stops after this many rows and the next batch goes on (ld_job_next); 0: none */
 };
 
 /* The issuing statement's execution context: its run_ctx (account, temp, pool), its transaction and its lob cache.
@@ -110,7 +113,13 @@ cn_status ld_job_open(struct ld_job *job, const struct ld_env *env, const struct
  * the job with nothing published; done after the commit. Call again with the same job after a wait. */
 cn_status ld_bulk_step(struct ld_job *job, bool *done);
 struct sch_wait_desc *ld_job_wait(struct ld_job *job);
+/* The counts of the job, or of its last batch. */
 void ld_job_result(const struct ld_job *job, struct ld_result *out);
+/* After done with spec.batch_rows: the batch stopped at batch_rows rows, and the input may go on. The caller commits,
+ * then ld_job_next starts the next batch where this one stopped, with the source it was reading still open, and
+ * ld_bulk_step runs it. */
+bool ld_job_more(const struct ld_job *job);
+cn_status ld_job_next(struct ld_job *job);
 /* Any state, never fails: an unpublished load's staged owner is left to the reclaim, every stream and sorter dropped. */
 void ld_job_close(struct ld_job *job);
 

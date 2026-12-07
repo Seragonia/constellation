@@ -16,11 +16,11 @@ static const char *format_name(uint8_t format)
     return format < sizeof(names) / sizeof(names[0]) ? names[format] : "unknown";
 }
 
-/* The line formats the CSV reader frames: N-Triples and N-Quads as one field per line. */
+/* The text formats the CSV reader frames: N-Triples and N-Quads as one field per line, Turtle and TriG by statement. */
 static bool is_csv(uint8_t format)
 {
     return format == IO_FMT_CSV || format == IO_FMT_TSV || format == IO_FMT_EDGES || format == IO_FMT_NTRIPLES ||
-           format == IO_FMT_NQUADS;
+           format == IO_FMT_NQUADS || format == IO_FMT_TURTLE || format == IO_FMT_TRIG;
 }
 
 cn_status io_reader_open(struct io_reader *reader, struct exec_ctx *ctx, uint8_t format,
@@ -32,24 +32,27 @@ cn_status io_reader_open(struct io_reader *reader, struct exec_ctx *ctx, uint8_t
                                       .src = src,
                                       .format = format,
                                       .range = range != nullptr ? *range : (struct io_range){.end = UINT64_MAX}};
-    if (!is_csv(format) && format != IO_FMT_PARQUET) {
+    if (!is_csv(format) && format != IO_FMT_PARQUET && format != IO_FMT_ARROW_C) {
         char message[96];
         snprintf(message, sizeof(message), "format %s is not available in this build for reading", format_name(format));
         return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0, message);
     }
     CN_TRY(mem_slab_get(ctx->run.runtime, ctx->run.account, &state->window));
+    if (format == IO_FMT_ARROW_C) return io_arrow_open(state);
     return is_csv(format) ? io_csv_open(state) : io_parquet_open(state);
 }
 
 cn_status io_reader_next(struct io_reader *reader, struct exec_batch *out)
 {
     struct io_reader_state *state = reader_state(reader);
+    if (state->format == IO_FMT_ARROW_C) return io_arrow_next(state, out);
     return is_csv(state->format) ? io_csv_next(state, out) : io_parquet_next(state, out);
 }
 
 cn_status io_reader_schema(struct io_reader *reader, struct io_schema *out)
 {
     struct io_reader_state *state = reader_state(reader);
+    if (state->format == IO_FMT_ARROW_C) return io_arrow_schema(state, out);
     return is_csv(state->format) ? io_csv_schema(state, out) : io_parquet_schema(state, out);
 }
 
@@ -63,7 +66,9 @@ cn_status io_reader_park(struct io_reader *reader)
 {
     struct io_reader_state *state = reader_state(reader);
     if (state->window.ptr == nullptr) return CN_OK;
-    CN_TRY(is_csv(state->format) ? io_csv_park(state) : io_parquet_park(state));
+    CN_TRY(state->format == IO_FMT_ARROW_C ? io_arrow_park(state)
+           : is_csv(state->format)         ? io_csv_park(state)
+                                           : io_parquet_park(state));
     mem_slab_put(state->ctx->run.runtime, state->ctx->run.account, state->window);
     state->window = (mem_slab){0};
     return CN_OK;
@@ -74,6 +79,7 @@ cn_status io_reader_unpark(struct io_reader *reader)
     struct io_reader_state *state = reader_state(reader);
     if (state->window.ptr != nullptr) return CN_OK;
     CN_TRY(mem_slab_get(state->ctx->run.runtime, state->ctx->run.account, &state->window));
+    if (state->format == IO_FMT_ARROW_C) return io_arrow_unpark(state);
     return is_csv(state->format) ? io_csv_unpark(state) : io_parquet_unpark(state);
 }
 

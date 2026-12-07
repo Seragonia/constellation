@@ -1,0 +1,1 @@
+query Q($id: ID!) { person(id: $id) { name knows(first: 2) { name ... on Person { age } } } }

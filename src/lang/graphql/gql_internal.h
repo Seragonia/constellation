@@ -282,7 +282,10 @@ struct gql_mfield {
     plan_ref key;           /* plan name of the property or relationship type */
     plan_ref description;   /* name record of its description, 0 when none */
     plan_ref default_value; /* an input field's default as written in the schema, 0 when none */
+    plan_ref inner;         /* a list of lists: the schema's node of its item type, itself a list type; else 0 */
 };
+/* Two list item types of the schema with the same nesting, own's levels non-null wherever wanted's are. */
+cn_status gql_shape_fits(struct plan_arena *arena, plan_ref own, plan_ref wanted, bool *fits);
 struct gql_mtype {
     plan_ref name;
     uint8_t kind; /* gql_kind of its definition */

@@ -1,0 +1,1 @@
+SELECT * FROM GRAPH_TABLE (g MATCH (a:P)-[e:K]->(b) COLUMNS (a.name AS n, b.name AS m))

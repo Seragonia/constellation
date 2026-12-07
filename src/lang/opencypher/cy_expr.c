@@ -54,6 +54,7 @@ static const struct known_func known_funcs[] = {
     {"percentiledisc", 1, 0, {0}, 0, CY_ANY, 0},
     {"properties", 0, 0, {0}, MAP_T | CY_ENTITY | CY_NULL, MAP_T | CY_NULL, 0},
     {"rand", 0, 1, {0}, 0, FLOAT_T, 0},
+    {"range", 0, 0, {0}, 0, LIST_T | CY_NULL, INT_T},
     {"relationships", 0, 0, {0}, PATH_T | CY_NULL, LIST_T | CY_NULL, REL_T},
     {"size", 0, 0, {0}, LIST_T | STRING_T | CY_NULL, INT_T | CY_NULL, 0},
     {"startnode", 0, 0, {0}, REL_T | CY_NULL, NODE_T | CY_NULL, 0},
@@ -89,6 +90,10 @@ static cn_status deliver(struct cy_bind *bind, plan_ref expr, struct cy_type typ
         struct plan_expr record;
         CN_TRY(cy_read(bind, expr, &record, sizeof record));
         record.type.tags = type.tags;
+        // A list's item type, which UNWIND gives its column.
+        const struct plan_type element = {.tags = type.elem};
+        if (cy_type_known((struct cy_type){type.elem, 0}))
+            CN_TRY(cy_new(bind, &element, sizeof element, &record.type.element));
         CN_TRY(cy_write(bind, expr, &record, sizeof record));
     }
     bind->value = (struct cy_val){.expr = expr, .type = type, .flags = flags};
@@ -224,15 +229,9 @@ static cn_status literal(struct cy_bind *bind, const struct lang_ast *node, bool
 static cn_status parameter(struct cy_bind *bind, const struct lang_ast *node)
 {
     plan_ref name = 0, out = 0;
-    uint64_t count = 0, index = 0;
+    uint64_t index = 0;
     CN_TRY(cy_name(bind, node, 0, &name));
-    CN_TRY(plan_list_count(bind->arena, bind->params, &count));
-    for (index = 0; index < count; index++) {
-        plan_ref known = 0;
-        CN_TRY(cy_get(bind, bind->params, index, &known));
-        if (cy_name_equal(bind, known, name)) break;
-    }
-    if (index == count) CN_TRY(cy_append(bind, &bind->params, name));
+    CN_TRY(bind_name_index_find(bind->binder, &bind->param_index, &bind->params, name, &index));
     CN_TRY(cy_expr_new(bind, PLAN_EXPR_PARAM, 0, index, name, &out));
     return deliver(bind, out, type_of(CY_ANY, 0), CY_V_CONST);
 }
@@ -246,8 +245,7 @@ static cn_status variable(struct cy_bind *bind, const struct lang_ast *node)
         return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_NON_CONSTANT_EXPRESSION, node->offset,
                        "SKIP and LIMIT take a constant expression");
     CN_TRY(cy_lookup(bind, node, &var, &found));
-    if (!found)
-        return cy_fail(bind, CN_ERR_SEMANTIC, LANG_DETAIL_UNDEFINED_VARIABLE, node->offset, "variable not defined");
+    if (!found) return cy_undefined(bind, node, "variable not defined");
     bool local = (var.flags & CY_VAR_LOCAL) != 0;
     bool own_part = !local && var.part == bind->ctx.part;
     if (bind->ctx.mode == CY_MODE_AGG_ITEM && bind->ctx.in_agg == 0 && own_part)
@@ -335,7 +333,7 @@ static struct cy_type arith_type(uint8_t oper, struct cy_type lhs, struct cy_typ
 {
     uint32_t both = lhs.tags | rhs.tags;
     if (!cy_type_known(lhs) || !cy_type_known(rhs)) return type_of(CY_ANY, 0);
-    if ((both & ~(INT_T | CY_NULL)) == 0) return type_of(both, 0);
+    if ((both & ~(INT_T | CY_NULL)) == 0 && oper != PLAN_ARITH_POW) return type_of(both, 0);
     if ((both & ~(CY_NUMBER | CY_NULL)) == 0)
         return type_of(oper == PLAN_ARITH_POW ? FLOAT_T | (both & CY_NULL) : both, 0);
     return type_of(CY_ANY, 0);
@@ -509,7 +507,7 @@ static cn_status func_id(struct cy_bind *bind, const struct lang_ast *call, uint
     }
     char message[CALLEE_MAX + 64];
     (void)snprintf(message, sizeof message, "unknown function %s with %u arguments", name, argc);
-    return cy_miss(bind, CN_ERR_SEMANTIC, CY_DETAIL_UNKNOWN_FUNCTION, call->offset, message);
+    return cy_miss_function(bind, call->offset, message, (const uint8_t *)name, len);
 }
 
 /* An aggregate's column: in an item, after the grouping keys in the Aggregate's output; in ORDER BY, a hidden column
@@ -687,7 +685,8 @@ static cn_status absorb(struct cy_bind *bind, struct cy_bind_frame *frame, struc
     case CY_AST_CASE: return case_value(bind, frame, got);
     case LANG_AST_LIST:
         frame->vflags = merge_flags(frame->vflags, got.flags);
-        frame->type.elem = frame->index == 0 ? got.type.tags : frame->type.elem | got.type.tags;
+        // An item of unknown type makes the item type unknown, also when that type reads as no tags.
+        frame->type.elem = (frame->index == 0 ? 0 : frame->type.elem) | (cy_type_known(got.type) ? got.type.tags : CY_ANY);
         return cy_expr_add(bind, frame->out, got.expr);
     default:
         frame->vflags = merge_flags(frame->vflags, got.flags);
@@ -1161,7 +1160,7 @@ cn_status cy_agg_item(struct cy_bind *bind, uint64_t pos, const uint8_t *name, u
         char message[CALLEE_MAX + 64];
         (void)snprintf(message, sizeof message, "unknown function %.*s with %u arguments", (int)len, (const char *)name,
                        argc);
-        CN_TRY(cy_miss(bind, CN_ERR_SEMANTIC, CY_DETAIL_UNKNOWN_FUNCTION, pos, message));
+        CN_TRY(cy_miss_function(bind, pos, message, name, len));
     }
     return cy_new(bind, &item, sizeof item, out);
 }

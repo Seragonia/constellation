@@ -584,7 +584,8 @@ struct plan_aggregate {
  * item's index in functions, or the item count in a fixed row; ORDER, the item's order_by values as one sort key
  * (bytes), empty without; VALUE, the argument (a list for several), null in a fixed row; IDENTITY, the input row's
  * sequence number, 0 in a fixed row, so the fixed rows of one group share a key and combine; STATE, the fixed items'
- * packed states (bytes, possibly empty, or a temp large value above 1,000 bytes), null in a collecting row. */
+ * packed states (bytes, possibly empty, or a temp large value above 1,000 bytes), null in a collecting row; a
+ * HashAggregate's row follows them with the value of each choosing item (exec_agg_chooses), which the Aggregate steps. */
 enum : uint32_t {
     PLAN_FANOUT_ORDINAL,
     PLAN_FANOUT_ORDER,
@@ -776,16 +777,19 @@ struct plan_catalog {
     uint8_t pad[6];
 };
 /* CREATE_INDEX and CREATE_CONSTRAINT take [name, label or type, kind, element, if_not_exists, property...], names as
- * strings; DROP_INDEX and DROP_CONSTRAINT take [name, if_exists]. kind and element are 06-model.md's descriptor codes.
+ * strings, and a full-text or vector index then its OPTIONS map or null; DROP_INDEX and DROP_CONSTRAINT take [name,
+ * if_exists]. kind and element are 06-model.md's descriptor codes.
  */
-enum : uint8_t { PLAN_SCHEMA_VALUE = 1 };
+enum : uint8_t { PLAN_SCHEMA_VALUE = 1, PLAN_SCHEMA_FULLTEXT, PLAN_SCHEMA_VECTOR };
 enum : uint8_t { PLAN_SCHEMA_UNIQUE = 1, PLAN_SCHEMA_NOT_NULL, PLAN_SCHEMA_KEY };
 enum : uint8_t { PLAN_SCHEMA_NODE = 1, PLAN_SCHEMA_REL };
 
-/* Result: the output columns (integers) and their names (name records). */
+/* Result: the output columns (integers) and their names (name records). Without a column it returns no row, unless
+ * empty_rows is 1: a SPARQL SELECT of no variable returns its solutions as rows of no column. */
 struct plan_result {
     plan_ref columns;
     plan_ref names;
+    uint64_t empty_rows;
 };
 
 /* ConstructTree: fields, a list of plan_tree_field; a field with children is an object or a list of objects. condition
@@ -903,6 +907,7 @@ struct plan_explain_row {
     uint32_t writes; /* entries in the write set */
     cn_slice op_name;
     cn_slice eager_text;
+    plan_ref node; /* the row's plan node, which PROFILE's counts name */
 };
 static_assert(offsetof(struct plan_explain_row, op_name) == 96);
 

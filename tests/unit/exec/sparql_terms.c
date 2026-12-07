@@ -226,7 +226,7 @@ static cn_status sum_of(struct exec_ctx *ctx, const val_ref *args, uint32_t n, v
     CN_TRY(exec_func_find(ctx->funcs, 5, key, 1, &entry));
     const struct exec_agg_vtab *vtab = entry->impl;
     static _Alignas(16) uint8_t state[4096];
-    vtab->init(state);
+    vtab->init(ctx, state);
     for (uint32_t i = 0; i < n; i++) CN_TRY(vtab->step(ctx, state, &args[i], 1));
     return vtab->finalize(ctx, state, out);
 }

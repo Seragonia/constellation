@@ -1,0 +1,6 @@
+<http://a/s> <http://a/p> <http://a/o> .
+<rel> <http://a/p> <http://a/o> .
+"s" <http://a/p> <http://a/o> .
+<http://a/s> <http://a/p> "unterminated .
+<http://a/s> <http://a/p> <http://a/o> <http://a/g> .
+<http://a/s> <http://a/p> <http://a/o> .

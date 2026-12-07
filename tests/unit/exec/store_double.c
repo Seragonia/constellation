@@ -164,6 +164,15 @@ cn_status store_intern_n(struct txn *, struct store_wstate *wstate, struct sch_w
     return CN_OK;
 }
 
+cn_status store_intern_set_each(struct txn *txn, struct store_wstate *wstate, struct sch_wait_desc *wait, uint8_t kind,
+                                uint64_t n, store_id_fn *id_at, void *ctx, uint64_t *set_id)
+{
+    uint64_t ids[SD_SET_IDS];
+    if (n > SD_SET_IDS) return CN_ERR_ARGUMENT;
+    for (uint64_t i = 0; i < n; i++) CN_TRY(id_at(ctx, i, &ids[i]));
+    return store_intern_set(txn, wstate, wait, kind, ids, (uint32_t)n, set_id);
+}
+
 cn_status store_intern_set(struct txn *, struct store_wstate *wstate, struct sch_wait_desc *, uint8_t kind,
                            const uint64_t *ids, uint32_t n, uint64_t *set_id)
 {
@@ -917,6 +926,15 @@ cn_status store_term_get(struct txn *, uint64_t, uint64_t id, struct val_sink *o
     else
         value.u.s = (cn_slice){(const uint8_t *)term->text, term->len};
     return val_encode(&value, out);
+}
+
+cn_status store_term_value(struct txn *txn, uint64_t graph, uint64_t id, uint8_t *buf, val_ref *out)
+{
+    struct sd_sink enc = {{sd_sink_write}, {0}, 0};
+    CN_TRY(store_term_get(txn, graph, id, &enc.base));
+    memcpy(buf, enc.buf, enc.len);
+    base_cursor cur = {buf, buf + enc.len};
+    return val_decode(&cur, out) ? CN_OK : CN_ERR_CORRUPT_PAGE;
 }
 
 struct sd_one_prop {

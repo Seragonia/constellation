@@ -391,7 +391,7 @@ static cn_status describe(struct sparql_lower *lower, const struct sparql_query 
     }
     uint64_t n = 0, base = lower->n_items;
     CN_TRY(sparql_list_count(lower, resources, &n));
-    if (n == 0) return sparql_unsupported(lower, pattern->offset, "DESCRIBE * of a pattern without variables");
+    if (n == 0) return construct_graph(lower, pattern, 0); // no resource: the empty description
     for (uint64_t i = 0; i < n; i++) {
         plan_ref term = 0, expr = 0, syms = 0;
         struct sparql_item one = *pattern;
@@ -454,7 +454,7 @@ static cn_status describe(struct sparql_lower *lower, const struct sparql_query 
 
 static cn_status result(struct sparql_lower *lower, struct sparql_item *pattern, bool columns)
 {
-    struct plan_result record = {0};
+    struct plan_result record = {.empty_rows = columns};
     for (uint32_t i = 0; columns && i < pattern->n; i++) {
         plan_ref sym_ref = 0, name = 0;
         CN_TRY(sparql_list_get(lower, pattern->b, i, &sym_ref));
@@ -605,28 +605,83 @@ static cn_status option(struct sparql_lower *lower, plan_ref map, const char *ke
     return sparql_expr_child(lower, map, prop);
 }
 
+/* The COPY format of a LOAD document, by the extension of its file IRI; 0 for SILENT when the IRI names no file of a
+ * format COPY reads, as that load fails. */
+static cn_status load_format(struct sparql_lower *lower, const struct sparql_item *iri, bool silent, plan_ref *out)
+{
+    static const char *const formats[][2] = {
+        {".nt", "ntriples"}, {".nq", "nquads"}, {".ttl", "turtle"}, {".trig", "trig"}};
+    struct sparql_term term;
+    struct sparql_term_text text;
+    struct base_src src;
+    uint8_t head[5], tail[5];
+    uint32_t got = 0, head_got = 0;
+    *out = 0;
+    CN_TRY(sparql_rec_read(lower, iri->a, &term, sizeof term));
+    CN_TRY(sparql_term_src(lower, &term, &text, &src));
+    const uint32_t n = src.len < sizeof tail ? (uint32_t)src.len : (uint32_t)sizeof tail;
+    CN_TRY(src.read_at(&src, 0, head, n, &head_got));
+    bool file = head_got == 5;
+    for (uint32_t k = 0; file && k < 5; k++) file = (head[k] | 0x20) == (uint8_t)"file:"[k];
+    if (!file) {
+        if (silent) return CN_OK;
+        return sparql_fail(lower, CN_ERR_SEMANTIC, 0, iri->offset, "LOAD reads a file: IRI; nothing is fetched");
+    }
+    CN_TRY(src.read_at(&src, src.len - n, tail, n, &got));
+    for (size_t i = 0; i < sizeof formats / sizeof formats[0]; i++) {
+        const size_t len = strlen(formats[i][0]);
+        bool same = got >= len;
+        for (size_t k = 0; same && k < len; k++) same = (tail[got - len + k] | 0x20) == (uint8_t)formats[i][0][k];
+        if (!same) continue;
+        val_ref value = {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)formats[i][1], strlen(formats[i][1])}};
+        return sparql_const(lower, &value, out);
+    }
+    if (silent) return CN_OK;
+    return sparql_unsupported(lower, iri->offset,
+                              "LOAD of a document other than .nt, .nq, .ttl or .trig is not available yet");
+}
+
+/* LOAD as a COPY of one RDF item named _: INTO names the graph of its triples, SILENT a document that cannot be read. */
 static cn_status load(struct sparql_lower *lower, uint64_t base, bool silent, struct sparql_item *out)
 {
-    struct plan_load record = {0};
-    plan_ref flag = 0;
+    struct plan_copy_from record = {.graph = lower->graph};
+    struct plan_copy_item copy = {0};
+    plan_ref flag = 0, name = 0, format = 0, item = 0;
+    CN_TRY(sparql_expr(lower, PLAN_EXPR_MAP, 0, 0, 0, &copy.options));
     CN_TRY(sparql_expr(lower, PLAN_EXPR_MAP, 0, 0, 0, &record.options));
     for (uint64_t i = base; i < lower->n_items; i++) {
-        struct sparql_item item;
-        CN_TRY(item_at(lower, i, &item));
-        if (item.what != ITEM_TERM) continue;
-        if (record.source == 0) {
-            CN_TRY(sparql_term_expr(lower, item.a, false, &record.source));
+        struct sparql_item term;
+        CN_TRY(item_at(lower, i, &term));
+        if (term.what != ITEM_TERM) continue;
+        if (copy.source == 0) {
+            CN_TRY(sparql_term_expr(lower, term.a, false, &copy.source));
+            CN_TRY(load_format(lower, &term, silent, &format));
+            // Under SILENT a load that cannot read its IRI is no operation.
+            if (format == 0) {
+                *out = (struct sparql_item){.what = ITEM_OPS};
+                return CN_OK;
+            }
+            CN_TRY(option(lower, copy.options, "format", format));
+            // Relative IRIs in a Turtle or TriG document resolve against the document's own IRI.
+            plan_ref document = 0;
+            CN_TRY(sparql_term_expr(lower, term.a, false, &document));
+            CN_TRY(option(lower, copy.options, "base_iri", document));
             continue;
         }
         plan_ref graph = 0;
-        CN_TRY(sparql_term_expr(lower, item.a, false, &graph));
-        CN_TRY(option(lower, record.options, "graph", graph));
+        CN_TRY(sparql_term_expr(lower, term.a, false, &graph));
+        CN_TRY(option(lower, copy.options, "rdf_graph", graph));
     }
+    CN_TRY(sparql_name(lower, (const uint8_t *)"_", 1, &name));
+    CN_TRY(plan_list_append(lower->arena, &copy.names, name));
+    CN_TRY(sparql_rec_new(lower, &copy, sizeof copy, &item));
+    CN_TRY(plan_list_append(lower->arena, &record.items, item));
     CN_TRY(bool_const(lower, silent, &flag));
     CN_TRY(option(lower, record.options, "silent", flag));
     plan_ref node = 0;
-    CN_TRY(sparql_node(lower, PLAN_OP_LOAD, 0, &record, sizeof record, &node));
+    CN_TRY(sparql_node(lower, PLAN_OP_COPY_FROM, 0, &record, sizeof record, &node));
     CN_TRY(plan_effect_add(lower->arena, node, true, PLAN_EFFECT_GRAPH, PLAN_ID_ANY));
+    CN_TRY(plan_effect_add(lower->arena, node, true, PLAN_EFFECT_CATALOG, PLAN_ID_ANY));
     CN_TRY(plan_effect_add(lower->arena, node, false, PLAN_EFFECT_FILE, PLAN_ID_ANY));
     return ops_one(lower, node, out);
 }

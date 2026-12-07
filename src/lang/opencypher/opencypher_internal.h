@@ -155,27 +155,31 @@ enum cy_ast : uint16_t {
     CY_AST_COUNT_STAR,
     CY_AST_PROCEDURE, /* name, arguments (or none when implicit), YIELD items, WHERE */
     CY_AST_SCHEMA,    /* op a PLAN_CATALOG_* index or constraint operation: name or 0, then for a create the variable,
-                         the label or type, and each property's variable and key; flags CY_SCHEMA_* */
+                         the label or type, each property's variable and key, then OPTIONS' expression when
+                         CY_SCHEMA_OPTIONS; flags CY_SCHEMA_* */
     CY_AST_COPY_ITEM, /* COPY's item: the names (a list), the source expression, then the item map or 0 */
 };
 enum : uint32_t {
-    CY_RANGE_STAR = 1,         /* written with * */
-    CY_RANGE_DOTS = 2,         /* .. or a comma present: a range, not one count */
-    CY_FLAG_DISTINCT = 4,      /* WITH, RETURN, function calls */
-    CY_FLAG_IMPLICIT_ARGS = 8, /* CALL name without parentheses */
-    CY_FLAG_OPTIONAL = 16,     /* OPTIONAL MATCH */
-    CY_FLAG_MANDATORY = 32,    /* MANDATORY MATCH */
-    CY_FLAG_DETACH = 64,       /* DETACH DELETE */
-    CY_FLAG_HEADERS = 128,     /* LOAD CSV WITH HEADERS */
-    CY_FLAG_ALL = 256,         /* UNION ALL */
-    CY_FLAG_STAR = 512,        /* YIELD * */
-    CY_FLAG_ON_CREATE = 1024,  /* ON CREATE SET; ON MATCH SET without it */
-    CY_SCHEMA_IF = 2048,       /* IF NOT EXISTS, IF EXISTS */
-    CY_SCHEMA_REL = 4096,      /* FOR ()-[v:TYPE]-() */
-    CY_SCHEMA_UNIQUE = 8192,   /* IS UNIQUE */
-    CY_SCHEMA_KEY = 16384,     /* IS NODE KEY, IS RELATIONSHIP KEY, IS KEY */
+    CY_RANGE_STAR = 1,          /* written with * */
+    CY_RANGE_DOTS = 2,          /* .. or a comma present: a range, not one count */
+    CY_FLAG_DISTINCT = 4,       /* WITH, RETURN, function calls */
+    CY_FLAG_IMPLICIT_ARGS = 8,  /* CALL name without parentheses */
+    CY_FLAG_OPTIONAL = 16,      /* OPTIONAL MATCH */
+    CY_FLAG_MANDATORY = 32,     /* MANDATORY MATCH */
+    CY_FLAG_DETACH = 64,        /* DETACH DELETE */
+    CY_FLAG_HEADERS = 128,      /* LOAD CSV WITH HEADERS */
+    CY_FLAG_ALL = 256,          /* UNION ALL */
+    CY_FLAG_STAR = 512,         /* YIELD * */
+    CY_FLAG_ON_CREATE = 1024,   /* ON CREATE SET; ON MATCH SET without it */
+    CY_SCHEMA_IF = 2048,        /* IF NOT EXISTS, IF EXISTS */
+    CY_SCHEMA_REL = 4096,       /* FOR ()-[v:TYPE]-() */
+    CY_SCHEMA_UNIQUE = 8192,    /* IS UNIQUE */
+    CY_SCHEMA_KEY = 16384,      /* IS NODE KEY, IS RELATIONSHIP KEY, IS KEY */
     CY_SCHEMA_NOT_NULL = 32768, /* IS NOT NULL */
-    CY_SEL_SHORTEST = 1,       /* path selector flags */
+    CY_SCHEMA_FULLTEXT = 65536, /* CREATE FULLTEXT INDEX */
+    CY_SCHEMA_VECTOR = 131072,  /* CREATE VECTOR INDEX */
+    CY_SCHEMA_OPTIONS = 262144, /* OPTIONS: the map expression is the last child */
+    CY_SEL_SHORTEST = 1,        /* path selector flags */
     CY_SEL_GROUP = 2,
     CY_SEL_FUNCTION = 4 /* shortestPath() or allShortestPaths() */
 };
@@ -215,7 +219,7 @@ enum : uint32_t {
     CY_KEYWORD_COUNT = (uint32_t)CY_KW_PAST_LAST - (uint32_t)LANG_TOK_KEYWORD,
     CY_PUNCT_COUNT = (uint32_t)CY_P_BANG - (uint32_t)CY_P_LPAREN + 1,
     CY_OP_COUNT = 26,
-    CY_ERROR_COUNT = 28
+    CY_ERROR_COUNT = 29
 };
 extern const struct lang_keyword cy_keywords[CY_KEYWORD_COUNT];
 extern const uint32_t cy_keyword_count;

@@ -309,6 +309,41 @@ static void pc_park_body(void *arg, uint32_t, int *failed)
     (void)failed;
 }
 
+/* Moving from slabs to pages gives one SPILL with the slabs held; a second park and an array opened on pages give
+ * none. */
+static void pc_spill_body(void *arg, uint32_t, int *failed)
+{
+    static struct base_events ring;
+    static struct base_event got[4];
+    uint32_t n = 0;
+    uint64_t lost = 0;
+    struct pc_test *test = arg;
+    base_events_init(&ring);
+    test->base.ctx.events = &ring;
+    struct pc_array arr = {0}, paged = {0};
+    uint64_t val = 5;
+    CN_CHECK(pc_array_open(&arr, &test->base.ctx, 8, 1000) == CN_OK && pc_array_set(&arr, 3, &val) == CN_OK);
+    CN_CHECK(pc_array_open(&paged, &test->base.ctx, 8, 0) == CN_OK && pc_array_set(&paged, 3, &val) == CN_OK);
+    base_events_read(&ring, got, 4, &n, &lost);
+    CN_CHECK(n == 0);
+    CN_CHECK(pc_array_park(&arr) == CN_OK && pc_array_park(&arr) == CN_OK);
+    base_events_read(&ring, got, 4, &n, &lost);
+    CN_CHECK(n == 1 && got[0].kind == BASE_EVENT_SPILL && got[0].version == 1 && got[0].counters[0] == MEM_SLAB_BYTES);
+    pc_array_close(&paged);
+    pc_array_close(&arr);
+    test->base.ctx.events = nullptr;
+    CN_CHECK(tmp_test_balanced(&test->base, 0));
+    (void)failed;
+}
+
+CN_TEST(u_pc_spill_event)
+{
+    static struct pc_test test;
+    CN_CHECK(pc_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, pc_spill_body, &test));
+    pc_test_stop(&test);
+}
+
 CN_TEST(u_pc_park)
 {
     static struct pc_test test;

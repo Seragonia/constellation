@@ -68,5 +68,7 @@ cn_status store_index_flush(struct txn *txn, struct store_wstate *wst, struct sc
         for (bool done = false; !done;)
             CN_TRY(kinds[ent->kind]->flush_step(txn, ent->index, &ent->state, ctx, &ent->ws, wait, &done));
     }
+    // A statement flushes again after more writes (an Eager barrier, then its end): the next flush starts over.
+    *pos = 0;
     return CN_OK;
 }

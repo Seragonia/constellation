@@ -1034,10 +1034,10 @@ static void nt_rdf12(struct io_test *test, struct fixture *fix, int *failed)
     struct io_options options = {.on_error = IO_ON_ERROR_SKIP, .reject = &sink, .reject_limit = 10};
     CN_CHECK(read_text(fix, IO_FMT_NTRIPLES, &options,
                        "<http://a/s> <http://a/p> <<( <http://a/s> <http://a/p> <http://a/o> )>> .\n",
-                       true) == CN_ERR_UNSUPPORTED);
+                       true) == CN_ERR_UNSUPPORTED_RDF12);
     CN_CHECK(strstr(test->base.error.message, "source #3:1:3: RDF 1.2 triple terms are not available") != nullptr);
     CN_CHECK(read_text(fix, IO_FMT_NTRIPLES, &options, "<http://a/s> <http://a/p> \"x\"@en--ltr .\n", true) ==
-             CN_ERR_UNSUPPORTED);
+             CN_ERR_UNSUPPORTED_RDF12);
     CN_CHECK(strstr(test->base.error.message, "RDF 1.2 base directions are not available") != nullptr);
     CN_CHECK(rejects.len == 0);
 }
@@ -1052,5 +1052,501 @@ CN_TEST(u_io_nt_rdf12_refused)
     static struct io_test test;
     CN_CHECK(io_test_start(&test, 0) == CN_OK);
     CN_CHECK(buf_test_run(&test.base.base, 1, nt_rdf12_body, &test));
+    io_test_stop(&test);
+}
+
+static void ttl_terms(struct io_test *test, struct fixture *fix, int *failed)
+{
+    struct io_options options = {.base_iri = {(const uint8_t *)"http://b/doc", 12}};
+    static const char text[] = "@prefix ex: <http://a/> .\n"
+                               "ex:s a ex:C ; ex:p \"v\"@EN, 'w', \"\"\"l\n\"q\" \"\"\", 42, -1.5, 2e3, true ;\n"
+                               "  ex:q <rel>, <../up#f> ; .\n"
+                               "@base <x/y/> .\n"
+                               "PREFIX e2: <z> BASE <http://c/> e2:s e2:p <o>, ex:a\\.b%20c,\"7\"^^ex:t .\n"
+                               "_:x ex:p [ ex:q ex:r ; ex:q [] ], ( 1 ( ) ), () .\n"
+                               "[ ex:p ex:o ] .\n";
+    CN_CHECK(read_text(fix, IO_FMT_TURTLE, &options, text, true) == CN_OK);
+    // The blank nodes a statement makes are named from its offset: 0xFF, the offset, '.', their order.
+    char want[2048];
+    uint64_t list = (uint64_t)(strstr(text, "_:x ex:p [") - text) - 1;
+    uint64_t alone = (uint64_t)(strstr(text, "[ ex:p ex:o ]") - text) - 1;
+    snprintf(want, sizeof want,
+             "<http://a/s>,<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>,<http://a/C>,-,-,-;"
+             "<http://a/s>,<http://a/p>,v,-,en,-;"
+             "<http://a/s>,<http://a/p>,w,-,-,-;"
+             "<http://a/s>,<http://a/p>,l\n\"q\" ,-,-,-;"
+             "<http://a/s>,<http://a/p>,42,<http://www.w3.org/2001/XMLSchema#integer>,-,-;"
+             "<http://a/s>,<http://a/p>,-1.5,<http://www.w3.org/2001/XMLSchema#decimal>,-,-;"
+             "<http://a/s>,<http://a/p>,2e3,<http://www.w3.org/2001/XMLSchema#double>,-,-;"
+             "<http://a/s>,<http://a/p>,true,<http://www.w3.org/2001/XMLSchema#boolean>,-,-;"
+             "<http://a/s>,<http://a/q>,<http://b/rel>,-,-,-;"
+             "<http://a/s>,<http://a/q>,<http://b/up#f>,-,-,-;"
+             "<http://b/x/y/zs>,<http://b/x/y/zp>,<http://c/o>,-,-,-;"
+             "<http://b/x/y/zs>,<http://b/x/y/zp>,<http://a/a.b%%20c>,-,-,-;"
+             "<http://b/x/y/zs>,<http://b/x/y/zp>,7,<http://a/t>,-,-;"
+             "_:x,<http://a/p>,_:\xFF%llu.0,-,-,-;"
+             "_:\xFF%llu.0,<http://a/q>,<http://a/r>,-,-,-;"
+             "_:\xFF%llu.0,<http://a/q>,_:\xFF%llu.1,-,-,-;"
+             "_:x,<http://a/p>,_:\xFF%llu.2,-,-,-;"
+             "_:\xFF%llu.2,<http://www.w3.org/1999/02/22-rdf-syntax-ns#first>,1,<http://www.w3.org/2001/XMLSchema#integer>,-,-;"
+             "_:\xFF%llu.2,<http://www.w3.org/1999/02/22-rdf-syntax-ns#rest>,_:\xFF%llu.3,-,-,-;"
+             "_:\xFF%llu.3,<http://www.w3.org/1999/02/22-rdf-syntax-ns#first>,<http://www.w3.org/1999/02/22-rdf-syntax-ns#nil>,-,-,-;"
+             "_:\xFF%llu.3,<http://www.w3.org/1999/02/22-rdf-syntax-ns#rest>,<http://www.w3.org/1999/02/22-rdf-syntax-ns#nil>,-,-,-;"
+             "_:x,<http://a/p>,<http://www.w3.org/1999/02/22-rdf-syntax-ns#nil>,-,-,-;"
+             "_:\xFF%llu.0,<http://a/p>,<http://a/o>,-,-,-;",
+             (unsigned long long)list, (unsigned long long)list, (unsigned long long)list, (unsigned long long)list,
+             (unsigned long long)list, (unsigned long long)list, (unsigned long long)list, (unsigned long long)list,
+             (unsigned long long)list, (unsigned long long)list, (unsigned long long)alone);
+    CN_CHECK(text_is(want));
+    // Each row's sequence is its triple's ordinal; the columns are those of N-Quads, over a stream too.
+    struct memory_source memory = {.bytes = (const uint8_t *)text, .len = sizeof(text) - 1, .test = test};
+    struct io_source stream = source_of(&memory, false);
+    struct io_reader reader;
+    val_ref first = {0}, last = {0};
+    CN_CHECK(io_reader_open(&reader, &fix->ctx, IO_FMT_TURTLE, &options, &stream, nullptr) == CN_OK &&
+             io_reader_next(&reader, fix->batch.ptr) == CN_OK && nt_schema_is(&reader));
+    struct exec_batch *batch = fix->batch.ptr;
+    exec_cell_get(batch, 0, 0, &first);
+    exec_cell_get(batch, 0, batch->rows - 1, &last);
+    CN_CHECK(batch->rows == 23 && first.u.i == 1 && last.u.i == 23);
+    exec_batch_unref(fix->ctx.lobs, batch);
+    io_reader_close(&reader);
+    // A relative base_iri is refused; a relative IRI with no base fails its statement.
+    options.base_iri = (cn_slice){(const uint8_t *)"rel/", 4};
+    CN_CHECK(read_text(fix, IO_FMT_TURTLE, &options, "", true) == CN_ERR_ARGUMENT);
+    options = (struct io_options){0};
+    CN_CHECK(read_text(fix, IO_FMT_TURTLE, &options, "<s> <http://a/p> <http://a/o> .\n", true) ==
+             CN_ERR_IMPORT_CORRUPT);
+    CN_CHECK(message_is(test, "source #3:1: relative IRI with no base IRI at byte 0: \"<s> <http://a/p> <http://a/o> .\"", 0));
+}
+
+static void ttl_terms_body(void *arg, uint32_t, int *failed)
+{
+    nt_run(arg, ttl_terms, failed);
+}
+
+CN_TEST(u_io_ttl_terms)
+{
+    static struct io_test test;
+    CN_CHECK(io_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, ttl_terms_body, &test));
+    io_test_stop(&test);
+}
+
+/* An RDF graph read by one of the readers: each row's six cells, a blank node as its label's number. */
+enum : uint32_t { RDF_ROWS = 1024, RDF_POOL = 1u << 20, RDF_BLANKS = 512 };
+struct rdf_cell {
+    uint32_t off, len;
+    uint8_t tag;
+};
+struct rdf_graph {
+    struct rdf_cell cells[RDF_ROWS][IO_NT_COLS];
+    uint32_t rows, used, blanks;
+    char pool[RDF_POOL];
+};
+
+static bool cell_bytes(struct fixture *fix, const val_ref *cell, struct rdf_graph *graph, struct rdf_cell *out)
+{
+    out->tag = cell->tag;
+    out->off = graph->used;
+    out->len = 0;
+    if (cell->tag == FMT_TAG_NULL) return true;
+    if (cell->tag != FMT_TAG_LOB_REF) {
+        if (cell->u.s.len > RDF_POOL - graph->used) return false;
+        memcpy(graph->pool + graph->used, cell->u.s.ptr, cell->u.s.len);
+        out->len = (uint32_t)cell->u.s.len;
+    } else {
+        lob_loc loc;
+        memcpy(&loc, cell->u.raw, sizeof(loc));
+        out->tag = loc.lob.inner_tag;
+        struct val_reader content;
+        if (val_reader_open(&content, cell, &fix->ctx.run) != CN_OK) return false;
+        uint32_t piece = 0;
+        cn_status status = CN_OK;
+        while ((status = val_reader_read(&content, (uint8_t *)graph->pool + graph->used + out->len,
+                                         RDF_POOL - graph->used - out->len, &piece)) == CN_OK &&
+               piece > 0)
+            out->len += piece;
+        if (status != CN_EOF) return false;
+    }
+    if (out->tag != FMT_TAG_BYTES) {
+        graph->used += out->len;
+        return true;
+    }
+    // A blank node: the number of its label, the first seen being 0.
+    for (uint32_t r = 0; r <= graph->rows; r++)
+        for (uint32_t c = 0; c < IO_NT_COLS; c++) {
+            const struct rdf_cell *seen = &graph->cells[r][c];
+            if (r == graph->rows && seen == out) break;
+            if (seen->tag == FMT_TAG_BYTES && seen->len == out->len &&
+                memcmp(graph->pool + seen->off, graph->pool + graph->used, out->len) == 0) {
+                out->off = seen->off;
+                out->len = seen->len;
+                out->tag = FMT_TAG_BYTES;
+                return true;
+            }
+        }
+    graph->used += out->len;
+    return true;
+}
+
+/* The file at path through the reader into graph, rows the same as one before dropped. */
+static cn_status graph_read(struct fixture *fix, uint8_t format, const char *base, const char *path,
+                            struct rdf_graph *graph)
+{
+    FILE *file = fopen(path, "rb");
+    if (file == nullptr) return CN_ERR_IO;
+    size_t len = fread(g_file, 1, FILE_MAX, file);
+    fclose(file);
+    graph->rows = graph->used = 0;
+    struct io_options options = {.base_iri = {(const uint8_t *)base, strlen(base)}};
+    struct memory_source memory = {.bytes = g_file, .len = len, .test = fix->test};
+    struct io_source src = source_of(&memory, true);
+    struct io_reader reader;
+    cn_status status = io_reader_open(&reader, &fix->ctx, format, &options, &src, nullptr);
+    while (status == CN_OK && (status = io_reader_next(&reader, fix->batch.ptr)) == CN_OK) {
+        struct exec_batch *batch = fix->batch.ptr;
+        for (uint32_t row = 0; row < batch->rows && status == CN_OK; row++) {
+            if (graph->rows == RDF_ROWS) status = CN_ERR_IMPORT_LIMIT;
+            for (uint32_t col = 0; col < IO_NT_COLS && status == CN_OK; col++) {
+                val_ref cell;
+                exec_cell_get(batch, col + 1, row, &cell);
+                if (!cell_bytes(fix, &cell, graph, &graph->cells[graph->rows][col])) status = CN_ERR_IMPORT_LIMIT;
+            }
+            bool repeated = false;
+            for (uint32_t r = 0; status == CN_OK && r < graph->rows && !repeated; r++) {
+                repeated = true;
+                for (uint32_t c = 0; c < IO_NT_COLS && repeated; c++) {
+                    const struct rdf_cell *a = &graph->cells[r][c], *b = &graph->cells[graph->rows][c];
+                    repeated = a->tag == b->tag && a->len == b->len &&
+                               memcmp(graph->pool + a->off, graph->pool + b->off, a->len) == 0;
+                }
+            }
+            if (status == CN_OK && !repeated) graph->rows++;
+        }
+        exec_batch_unref(fix->ctx.lobs, batch);
+    }
+    io_reader_close(&reader);
+    return status == CN_EOF ? CN_OK : status;
+}
+
+/* Blank node labels are their offsets in the pool, so a map pairs offsets. */
+struct iso {
+    const struct rdf_graph *a, *b;
+    uint32_t from[RDF_BLANKS], to[RDF_BLANKS];
+    uint32_t n_pairs;
+    bool used[RDF_ROWS];
+    uint64_t steps;
+};
+
+static bool cell_match(struct iso *iso, const struct rdf_cell *x, const struct rdf_cell *y, uint32_t *added)
+{
+    if (x->tag != y->tag) return false;
+    if (x->tag != FMT_TAG_BYTES)
+        return x->len == y->len && memcmp(iso->a->pool + x->off, iso->b->pool + y->off, x->len) == 0;
+    for (uint32_t i = 0; i < iso->n_pairs; i++)
+        if (iso->from[i] == x->off || iso->to[i] == y->off) return iso->from[i] == x->off && iso->to[i] == y->off;
+    if (iso->n_pairs == RDF_BLANKS) return false;
+    iso->from[iso->n_pairs] = x->off;
+    iso->to[iso->n_pairs++] = y->off;
+    (*added)++;
+    return true;
+}
+
+/* Row i of a onward matched to unused rows of b, the blank node pairs kept consistent. */
+static bool iso_from(struct iso *iso, uint32_t i)
+{
+    if (i == iso->a->rows) return true;
+    for (uint32_t j = 0; j < iso->b->rows; j++) {
+        if (iso->used[j] || ++iso->steps > 5000000) continue;
+        uint32_t added = 0;
+        bool same = true;
+        for (uint32_t c = 0; c < IO_NT_COLS && same; c++)
+            same = cell_match(iso, &iso->a->cells[i][c], &iso->b->cells[j][c], &added);
+        if (same) {
+            iso->used[j] = true;
+            if (iso_from(iso, i + 1)) return true;
+            iso->used[j] = false;
+        }
+        iso->n_pairs -= added;
+    }
+    return false;
+}
+
+static bool isomorphic(const struct rdf_graph *a, const struct rdf_graph *b)
+{
+    static struct iso iso;
+    memset(&iso, 0, sizeof iso);
+    iso.a = a;
+    iso.b = b;
+    return a->rows == b->rows && iso_from(&iso, 0);
+}
+
+/* Every case of a W3C suite list: + reads, - fails, = reads the graph its N-Triples or N-Quads file holds. */
+static uint32_t w3c_suite(struct fixture *fix, const char *list_path, uint8_t format, uint8_t expected)
+{
+    static struct rdf_graph got, want;
+    static char line[4096];
+    FILE *list = fopen(list_path, "rb");
+    uint32_t failures = 0, cases = 0;
+    if (list == nullptr) return 1;
+    while (fgets(line, sizeof line, list) != nullptr) {
+        char *fields[5] = {line};
+        for (uint32_t i = 1; i < 5 && fields[i - 1] != nullptr; i++) {
+            fields[i] = strchr(fields[i - 1], '\t');
+            if (fields[i] != nullptr) *fields[i]++ = '\0';
+        }
+        if (fields[4] == nullptr) continue;
+        fields[4][strcspn(fields[4], "\r\n")] = '\0';
+        cases++;
+        cn_status status = graph_read(fix, format, fields[3], fields[1], &got);
+        bool ok = fields[0][0] == '-' ? status == CN_ERR_IMPORT_CORRUPT || status == CN_ERR_UNSUPPORTED_RDF12
+                                      : status == CN_OK;
+        if (ok && fields[0][0] == '=') {
+            ok = graph_read(fix, expected, fields[3], fields[2], &want) == CN_OK && isomorphic(&got, &want);
+            if (!ok) printf("  %s: %u rows, %u expected\n", fields[4], got.rows, want.rows);
+        } else if (!ok) {
+            printf("  %s: status %d %s\n", fields[4], status, fix->test->base.error.message);
+        }
+        failures += ok ? 0 : 1;
+    }
+    fclose(list);
+    return cases == 0 ? 1 : failures;
+}
+
+static void ttl_w3c(struct io_test *, struct fixture *fix, int *failed)
+{
+#ifdef CN_W3C_TURTLE_LIST
+    CN_CHECK(w3c_suite(fix, CN_W3C_TURTLE_LIST, IO_FMT_TURTLE, IO_FMT_NTRIPLES) == 0);
+    CN_CHECK(w3c_suite(fix, CN_W3C_TRIG_LIST, IO_FMT_TRIG, IO_FMT_NQUADS) == 0);
+#else
+    (void)fix;
+    (void)failed;
+#endif
+}
+
+static void ttl_w3c_body(void *arg, uint32_t, int *failed)
+{
+    nt_run(arg, ttl_w3c, failed);
+}
+
+CN_TEST(u_io_ttl_w3c)
+{
+    static struct io_test test;
+    CN_CHECK(io_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, ttl_w3c_body, &test));
+    io_test_stop(&test);
+}
+
+static void ttl_reject(struct io_test *test, struct fixture *fix, int *failed)
+{
+    static const char *const reasons[] = {"prefix not declared",
+                                          "expected an IRI, a prefixed name or a blank node",
+                                          "no '.' at the end of the statement",
+                                          "a literal cannot be a subject",
+                                          "character not allowed in an IRI",
+                                          "a graph in Turtle",
+                                          "no '.' at the end of the statement"};
+    static const uint32_t rows[] = {3, 4, 5, 6, 7, 8, 8};
+    static const char text[] = "@prefix ex: <http://a/> .\n"
+                               "ex:s ex:p ex:o .\n"
+                               "ex:s ex:p und:o .\n"
+                               "ex:s \"p\" ex:o .\n"
+                               "ex:s ex:p ex:o ex:x .\n"
+                               "\"s\" ex:p ex:o .\n"
+                               "ex:s ex:p <http://a/b c> .\n"
+                               "{ ex:s ex:p ex:o }\n"
+                               "ex:s ex:p ex:o2 .\n";
+    static struct memory_sink rejects;
+    memset(&rejects, 0, sizeof(rejects));
+    struct io_sink sink = {.write = memory_write, .ctx = &rejects};
+    struct io_options options = {.on_error = IO_ON_ERROR_SKIP, .reject = &sink, .reject_limit = 7};
+    CN_CHECK(read_text(fix, IO_FMT_TURTLE, &options, text, true) == CN_OK);
+    CN_CHECK(text_is("<http://a/s>,<http://a/p>,<http://a/o>,-,-,-;<http://a/s>,<http://a/p>,<http://a/o2>,-,-,-;"));
+    // One reject record per bad statement, with the line it starts on.
+    const char *at = rejects.text;
+    for (uint32_t i = 0; i < sizeof(reasons) / sizeof(reasons[0]); i++) {
+        char want[96];
+        snprintf(want, sizeof(want), "3,%u,", rows[i]);
+        bool found = strncmp(at, want, strlen(want)) == 0 && strstr(at, reasons[i]) != nullptr;
+        if (!found) printf("  reject %u: %.80s\n", i, at);
+        CN_CHECK(found);
+        const char *next = strstr(at, "\"\n3,");
+        at = next != nullptr ? next + 2 : at + strlen(at);
+    }
+    options.reject_limit = 6;
+    CN_CHECK(read_text(fix, IO_FMT_TURTLE, &options, text, true) == CN_ERR_IMPORT_LIMIT);
+    // Without skip the first bad statement stops the load, naming its line and byte.
+    options = (struct io_options){0};
+    CN_CHECK(read_text(fix, IO_FMT_TURTLE, &options, text, true) == CN_ERR_IMPORT_CORRUPT);
+    CN_CHECK(message_is(test, "source #3:3: prefix not declared at byte 42: \"\\x0Aex:s ex:p und:o .\"", 42));
+    // RDF 1.2 syntax is refused by name, also when bad statements are skipped.
+    options = (struct io_options){.on_error = IO_ON_ERROR_SKIP, .reject = &sink, .reject_limit = 10};
+    rejects.len = 0;
+    CN_CHECK(read_text(fix, IO_FMT_TURTLE, &options,
+                       "<http://a/s> <http://a/p> <<( <http://a/s> <http://a/p> <http://a/o> )>> .\n",
+                       true) == CN_ERR_UNSUPPORTED_RDF12);
+    CN_CHECK(strstr(test->base.error.message, "source #3:1: RDF 1.2 triple terms are not available") != nullptr);
+    CN_CHECK(read_text(fix, IO_FMT_TRIG, &options, "<http://a/s> <http://a/p> \"x\"@en--ltr .\n", true) ==
+             CN_ERR_UNSUPPORTED_RDF12);
+    CN_CHECK(strstr(test->base.error.message, "RDF 1.2 base directions are not available") != nullptr);
+    CN_CHECK(rejects.len == 0);
+}
+
+static void ttl_reject_body(void *arg, uint32_t, int *failed)
+{
+    nt_run(arg, ttl_reject, failed);
+}
+
+CN_TEST(u_io_ttl_reject)
+{
+    static struct io_test test;
+    CN_CHECK(io_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, ttl_reject_body, &test));
+    io_test_stop(&test);
+}
+
+/* The text read through batches, parked and unparked before each: rows, the sum of their sequences and of the
+ * integer objects, and whether every subject is <http://a/s>. */
+struct ttl_totals {
+    uint64_t rows, seq_sum, value_sum, batches;
+    bool subjects;
+};
+
+static cn_status ttl_totals(struct fixture *fix, const char *text, uint64_t len, bool seekable, struct ttl_totals *out)
+{
+    struct memory_source memory = {.bytes = (const uint8_t *)text, .len = len, .test = fix->test};
+    struct io_source src = source_of(&memory, seekable);
+    struct io_options options = {0};
+    struct io_reader reader;
+    *out = (struct ttl_totals){.subjects = true};
+    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_TURTLE, &options, &src, nullptr);
+    while (status == CN_OK) {
+        if (seekable) status = io_reader_park(&reader);
+        if (status == CN_OK && seekable) status = io_reader_unpark(&reader);
+        if (status == CN_OK) status = io_reader_next(&reader, fix->batch.ptr);
+        if (status != CN_OK) break;
+        struct exec_batch *batch = fix->batch.ptr;
+        for (uint32_t row = 0; row < batch->rows; row++, out->rows++) {
+            val_ref seq, subject, value;
+            exec_cell_get(batch, 0, row, &seq);
+            exec_cell_get(batch, 1, row, &subject);
+            exec_cell_get(batch, 3, row, &value);
+            out->seq_sum += (uint64_t)seq.u.i;
+            out->subjects = out->subjects && subject.tag == FMT_TAG_IRI && subject.u.s.len == 10 &&
+                            memcmp(subject.u.s.ptr, "http://a/s", 10) == 0;
+            uint64_t number = 0;
+            for (uint64_t i = 0; value.tag == FMT_TAG_STRING && i < value.u.s.len; i++)
+                number = number * 10 + (uint64_t)(value.u.s.ptr[i] - '0');
+            out->value_sum += number;
+        }
+        out->batches++;
+        exec_batch_unref(fix->ctx.lobs, batch);
+    }
+    io_reader_close(&reader);
+    return status == CN_EOF ? CN_OK : status;
+}
+
+static void ttl_long(struct io_test *test, struct fixture *fix, int *failed)
+{
+    static char text[400000];
+    static uint8_t value[8000];
+    // 3,000 objects in a statement the input area holds, then 20,000 in one past it, each cut by full batches.
+    for (uint32_t n = 3000; n <= 20000; n += 17000) {
+        uint32_t pos = (uint32_t)snprintf(text, sizeof(text), "@prefix ex: <http://a/> .\nex:s ex:p 1");
+        for (uint32_t i = 2; i <= n; i++) pos += (uint32_t)snprintf(text + pos, sizeof(text) - pos, ",\n %u", i);
+        pos += (uint32_t)snprintf(text + pos, sizeof(text) - pos, " .\nex:s ex:q 0 .\n");
+        for (uint32_t seekable = 0; seekable < 2; seekable++) {
+            struct ttl_totals totals;
+            CN_CHECK(ttl_totals(fix, text, pos, seekable == 1, &totals) == CN_OK);
+            uint64_t rows = n + 1;
+            CN_CHECK(totals.rows == rows && totals.seq_sum == rows * (rows + 1) / 2 &&
+                     totals.value_sum == (uint64_t)n * (n + 1) / 2 && totals.subjects && totals.batches > 2);
+        }
+    }
+    // Terms past 1,000 bytes: a long literal, a prefixed name whose IRI is long, a relative IRI resolved long.
+    uint32_t pos = (uint32_t)snprintf(text, sizeof(text), "@prefix ex: <http://a/");
+    memset(text + pos, 'p', 900);
+    pos += 900;
+    pos += (uint32_t)snprintf(text + pos, sizeof(text) - pos, "/> .\n@base <http://b/");
+    memset(text + pos, 'b', 1000);
+    pos += 1000;
+    pos += (uint32_t)snprintf(text + pos, sizeof(text) - pos, "/> .\n<s> ex:");
+    memset(text + pos, 'l', 200);
+    pos += 200;
+    pos += (uint32_t)snprintf(text + pos, sizeof(text) - pos, " '''");
+    memset(text + pos, 'v', 5000);
+    pos += 5000;
+    pos += (uint32_t)snprintf(text + pos, sizeof(text) - pos, "''' .\n");
+    struct memory_source memory = {.bytes = (const uint8_t *)text, .len = pos, .test = test};
+    struct io_source src = source_of(&memory, true);
+    struct io_options options = {0};
+    struct io_reader reader;
+    CN_CHECK(io_reader_open(&reader, &fix->ctx, IO_FMT_TURTLE, &options, &src, nullptr) == CN_OK &&
+             io_reader_next(&reader, fix->batch.ptr) == CN_OK);
+    uint32_t subject = cell_content(fix, 1, 0, FMT_TAG_IRI, value, sizeof(value));
+    CN_CHECK(subject == 1011 && memcmp(value, "http://b/bbb", 12) == 0 && value[subject - 1] == 's');
+    uint32_t predicate = cell_content(fix, 2, 0, FMT_TAG_IRI, value, sizeof(value));
+    CN_CHECK(predicate == 910 + 200 && value[909] == '/' && value[910] == 'l');
+    CN_CHECK(cell_content(fix, 3, 0, FMT_TAG_STRING, value, sizeof(value)) == 5000 && value[4999] == 'v');
+    exec_batch_unref(fix->ctx.lobs, fix->batch.ptr);
+    io_reader_close(&reader);
+}
+
+static void ttl_long_body(void *arg, uint32_t, int *failed)
+{
+    nt_run(arg, ttl_long, failed);
+}
+
+CN_TEST(u_io_ttl_long)
+{
+    static struct io_test test;
+    CN_CHECK(io_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, ttl_long_body, &test));
+    io_test_stop(&test);
+}
+
+static void trig_graphs(struct io_test *test, struct fixture *fix, int *failed)
+{
+    struct io_options options = {0};
+    static const char text[] = "@prefix ex: <http://a/> .\n"
+                               "ex:s ex:p ex:o .\n"
+                               "ex:g1 { ex:s ex:p ex:o1 . ex:s ex:p ex:o2 }\n"
+                               "GRAPH ex:g2 { ex:s ex:p ex:o3 . }\n"
+                               "{ ex:s ex:p ex:o4 }\n"
+                               "_:b { ex:s ex:p ex:o5 }\n"
+                               "[] {}\n";
+    CN_CHECK(read_text(fix, IO_FMT_TRIG, &options, text, true) == CN_OK);
+    CN_CHECK(text_is("<http://a/s>,<http://a/p>,<http://a/o>,-,-,-;"
+                     "<http://a/s>,<http://a/p>,<http://a/o1>,-,-,<http://a/g1>;"
+                     "<http://a/s>,<http://a/p>,<http://a/o2>,-,-,<http://a/g1>;"
+                     "<http://a/s>,<http://a/p>,<http://a/o3>,-,-,<http://a/g2>;"
+                     "<http://a/s>,<http://a/p>,<http://a/o4>,-,-,-;"
+                     "<http://a/s>,<http://a/p>,<http://a/o5>,-,-,_:b;"));
+    static const char *const bad[][2] = {
+        {"<http://a/s> <http://a/p> <http://a/o> .\n}\n", "'}' outside a graph"},
+        {"<http://a/g> { <http://a/s> <http://a/p> <http://a/o> .\n", "the source ends inside a graph"},
+        {"<http://a/g> { <http://a/h> { } }\n", "a graph inside a graph"},
+        {"<http://a/g> { @prefix ex: <http://a/> . }\n", "a directive inside a graph"},
+        {"GRAPH ( <http://a/x> ) { }\n", "a graph is named by an IRI or a blank node"},
+    };
+    for (uint32_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        bool refused = read_text(fix, IO_FMT_TRIG, &options, bad[i][0], true) == CN_ERR_IMPORT_CORRUPT &&
+                       strstr(test->base.error.message, bad[i][1]) != nullptr;
+        if (!refused) printf("  %s: %s\n", bad[i][0], test->base.error.message);
+        CN_CHECK(refused);
+    }
+}
+
+static void trig_graphs_body(void *arg, uint32_t, int *failed)
+{
+    nt_run(arg, trig_graphs, failed);
+}
+
+CN_TEST(u_io_trig_graphs)
+{
+    static struct io_test test;
+    CN_CHECK(io_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, trig_graphs_body, &test));
     io_test_stop(&test);
 }

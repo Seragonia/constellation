@@ -273,7 +273,7 @@ static cn_status target_col(struct cy_bind *bind, const struct cy_update *rec, p
     if (node.kind != LANG_AST_VARIABLE) return CN_ERR_INTERNAL; // subjects_next projected every other subject
     CN_TRY(cy_lookup(bind, &node, &var, &found));
     if (!found)
-        return cy_fail(bind, CN_ERR_SEMANTIC, LANG_DETAIL_UNDEFINED_VARIABLE, node.offset, "variable not defined");
+        return cy_undefined(bind, &node, "variable not defined");
     if (var.flags & CY_VAR_LOCAL) return cy_refuse(bind, node.offset, "writing to a local variable is not supported");
     *col = var.col;
     return CN_OK;
@@ -507,13 +507,65 @@ static cn_status create_with_subs(struct cy_bind *bind, const struct cy_update *
     return CN_OK;
 }
 
+/* Whether the expression under root reads a column in [from, to). */
+static cn_status reads_columns(struct cy_bind *bind, plan_ref root, uint32_t from, uint32_t to, bool *reads)
+{
+    plan_ref queue = 0;
+    uint64_t count = 1;
+    *reads = false;
+    if (root == 0 || from >= to) return CN_OK;
+    CN_TRY(cy_append(bind, &queue, root));
+    for (uint64_t i = 0; i < count && !*reads; i++) {
+        plan_ref ref = 0;
+        struct plan_expr expr;
+        CN_TRY(cy_get(bind, queue, i, &ref));
+        CN_TRY(cy_read(bind, ref, &expr, sizeof expr));
+        *reads = expr.kind == PLAN_EXPR_COLUMN && expr.arg >= from && expr.arg < to;
+        for (uint32_t j = 0; j < expr.child_count; j++) {
+            plan_ref child = 0;
+            CN_TRY(cy_get(bind, expr.children, j, &child));
+            CN_TRY(cy_append(bind, &queue, child));
+        }
+        CN_TRY(plan_list_count(bind->arena, queue, &count));
+    }
+    return CN_OK;
+}
+
+/* Create evaluates properties over its input row, so an element whose properties read one made earlier in the same
+ * clause, as in CREATE (a {id: 0}), ({num: a.id}), starts another Create over the first one's output. */
+static cn_status create_runs(struct cy_bind *bind, const struct cy_update *rec)
+{
+    uint64_t count = 0;
+    plan_ref run = 0;
+    uint32_t first = 0;
+    CN_TRY(plan_list_count(bind->arena, rec->items, &count));
+    for (uint64_t i = 0; i <= count; i++) {
+        plan_ref ref = 0;
+        struct plan_create_item item = {0};
+        bool reads = i == count;
+        if (i < count) {
+            CN_TRY(cy_get(bind, rec->items, i, &ref));
+            CN_TRY(cy_read(bind, ref, &item, sizeof item));
+            if (run != 0) CN_TRY(reads_columns(bind, item.properties, first, item.out_col, &reads));
+        }
+        if (reads && (run != 0 || count == 0)) {
+            struct plan_writes record = {.items = run, .graph = bind->graph};
+            CN_TRY(write_node(bind, PLAN_OP_CREATE, &record, sizeof record, &bind->ctx.plan));
+            run = 0;
+        }
+        if (i == count) break;
+        if (run == 0) first = item.out_col;
+        CN_TRY(cy_append(bind, &run, ref));
+    }
+    return CN_OK;
+}
+
 static cn_status create_finish(struct cy_bind *bind, const struct cy_update *rec)
 {
-    struct plan_writes record = {.items = rec->items, .graph = bind->graph};
     uint32_t n_cols = bind->ctx.n_cols;
     plan_ref reorder = 0;
     if (bind->ctx.n_subs > 0) CN_TRY(create_with_subs(bind, rec, &reorder));
-    CN_TRY(write_node(bind, PLAN_OP_CREATE, &record, sizeof record, &bind->ctx.plan));
+    CN_TRY(create_runs(bind, rec));
     if (reorder != 0) CN_TRY(cy_project(bind, reorder, false, n_cols));
     return bind_paths(bind, rec);
 }

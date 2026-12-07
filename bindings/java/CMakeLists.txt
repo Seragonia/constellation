@@ -60,7 +60,8 @@ foreach(t IN LISTS CN_JAVA_TESTS)
     cn_add_test(java_${name}_${v} COMMAND ${exe} -Xcheck:jni -cp ${CN_JAVA_CP}
                 -Dconstellation.library.path=$<TARGET_FILE:constellation_jni>
                 -Dconstellation.cache.dir=${CMAKE_CURRENT_BINARY_DIR}/cache
-                -Dconstellation.jar=${CN_JAR} -Dother.native=$<TARGET_FILE:other_native> ${name})
+                -Dconstellation.jar=${CN_JAR} -Dother.native=$<TARGET_FILE:other_native>
+                -Dconstellation.tests=${CN_BIND_TESTS} ${name})
     # -Xcheck:jni only warns; a warning is a binding bug.
     set_tests_properties(java_${name}_${v} PROPERTIES FAIL_REGULAR_EXPRESSION "WARNING in native method|FATAL ERROR")
   endwhile()

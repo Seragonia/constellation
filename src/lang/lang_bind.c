@@ -136,6 +136,92 @@ cn_status bind_name_equal(struct binder *binder, plan_ref lhs, plan_ref rhs, boo
     return views_equal(binder, &left, &right, equal);
 }
 
+static cn_status names_probe(struct binder *binder, struct bind_name_index *index, plan_ref list, plan_ref record,
+                             uint64_t *slot, uint64_t *held);
+
+cn_status bind_names_repeat(struct binder *binder, plan_ref list, uint64_t n, bool *repeat)
+{
+    *repeat = false;
+    struct bind_name_index index = {.capacity = 16};
+    while (index.capacity < 2 * n) index.capacity *= 2;
+    CN_TRY(pc_array_open(&index.slots, binder->ctx, sizeof(uint64_t), index.capacity));
+    index.open = true;
+    cn_status status = CN_OK;
+    for (uint64_t i = 0; status == CN_OK && !*repeat && i < n; i++) {
+        plan_ref record = 0;
+        uint64_t slot = 0, held = 0;
+        status = plan_list_get(binder->arena, list, i, &record);
+        if (status == CN_OK) status = names_probe(binder, &index, list, record, &slot, &held);
+        *repeat = status == CN_OK && held != 0;
+        held = i + 1;
+        if (status == CN_OK && !*repeat) status = pc_array_set(&index.slots, slot, &held);
+    }
+    bind_name_index_close(&index);
+    return status;
+}
+
+/* The slot of record in index: the one holding an equal name (*held its list index plus one), else the empty one
+ * where it goes (*held 0). */
+static cn_status names_probe(struct binder *binder, struct bind_name_index *index, plan_ref list, plan_ref record,
+                             uint64_t *slot, uint64_t *held)
+{
+    struct name_view view;
+    uint64_t hash = 0;
+    CN_TRY(view_of_record(binder, record, &view));
+    CN_TRY(name_hash(binder, &view, &hash));
+    for (*slot = hash & (index->capacity - 1);; *slot = (*slot + 1) & (index->capacity - 1)) {
+        CN_TRY(pc_array_get(&index->slots, *slot, held));
+        if (*held == 0) return CN_OK;
+        plan_ref other = 0;
+        bool equal = false;
+        CN_TRY(plan_list_get(binder->arena, list, *held - 1, &other));
+        CN_TRY(bind_name_equal(binder, record, other, &equal));
+        if (equal) return CN_OK;
+    }
+}
+
+/* Reopens the index at twice the list's length, every entry placed again. */
+static cn_status names_grow(struct binder *binder, struct bind_name_index *index, plan_ref list, uint64_t count)
+{
+    bind_name_index_close(index);
+    index->capacity = 16;
+    while (index->capacity < 4 * (count + 1)) index->capacity *= 2;
+    CN_TRY(pc_array_open(&index->slots, binder->ctx, sizeof(uint64_t), index->capacity));
+    index->open = true;
+    for (uint64_t i = 0; i < count; i++) {
+        plan_ref record = 0;
+        uint64_t slot = 0, held = 0;
+        CN_TRY(plan_list_get(binder->arena, list, i, &record));
+        CN_TRY(names_probe(binder, index, list, record, &slot, &held));
+        held = i + 1;
+        CN_TRY(pc_array_set(&index->slots, slot, &held));
+    }
+    return CN_OK;
+}
+
+cn_status bind_name_index_find(struct binder *binder, struct bind_name_index *index, plan_ref *list, plan_ref name,
+                               uint64_t *at)
+{
+    uint64_t count = 0, slot = 0, held = 0;
+    CN_TRY(plan_list_count(binder->arena, *list, &count));
+    if (!index->open || 2 * (count + 1) > index->capacity) CN_TRY(names_grow(binder, index, *list, count));
+    CN_TRY(names_probe(binder, index, *list, name, &slot, &held));
+    if (held != 0) {
+        *at = held - 1;
+        return CN_OK;
+    }
+    CN_TRY(plan_list_append(binder->arena, list, name));
+    held = count + 1;
+    *at = count;
+    return pc_array_set(&index->slots, slot, &held);
+}
+
+void bind_name_index_close(struct bind_name_index *index)
+{
+    if (index->open) pc_array_close(&index->slots);
+    index->open = false;
+}
+
 cn_status bind_name_compare(struct binder *binder, plan_ref lhs, plan_ref rhs, int *order)
 {
     struct name_view left, right;
@@ -553,6 +639,31 @@ void lang_suggest_keywords(struct base_error *error, const struct lang_scan_tabl
         const uint32_t dist = osa_distance(wrong_cps, n, cand_cps, cand_len, limit);
         if (dist <= limit && !(text_len == len && memcmp(text, wrong, len) == 0))
             suggestion_offer(best, &count, dist, (const uint8_t *)text, (uint32_t)text_len);
+    }
+    for (uint32_t i = 0; i < count; i++) base_error_suggest(error, (cn_slice){best[i].bytes, best[i].len});
+}
+
+void lang_suggest_functions(struct base_error *error, const struct exec_funcs *funcs, uint32_t lang,
+                            const uint8_t *wrong, uint64_t len)
+{
+    uint32_t wrong_cps[SUGGEST_MAX_CPS], cand_cps[SUGGEST_MAX_CPS], n = 0, cand_len = 0, count = 0;
+    if (error == nullptr || funcs == nullptr || len == 0 || !fold_cps(wrong, len, wrong_cps, &n)) return;
+    const uint32_t limit = n <= 3 ? 1 : n <= 6 ? 2 : 3;
+    const uint32_t lang_bit = lang < 32 ? 1u << lang : 0;
+    struct suggestion best[BASE_DIAG_SUGGESTIONS];
+    const struct func_entry *entry = nullptr;
+    for (uint32_t id = 0; (entry = exec_func_get(funcs, id)) != nullptr; id++) {
+        if ((entry->langs & lang_bit) == 0 || entry->kind > FUNC_AGGREGATE_COLLECTING) continue;
+        if (entry->name_len > BASE_DIAG_NAME_BYTES ||
+            !fold_cps((const uint8_t *)entry->name, entry->name_len, cand_cps, &cand_len))
+            continue;
+        const uint32_t dist = osa_distance(wrong_cps, n, cand_cps, cand_len, limit);
+        // One name registered for several arities is offered once.
+        bool known = false;
+        for (uint32_t i = 0; i < count; i++)
+            known |= best[i].len == entry->name_len && memcmp(best[i].bytes, entry->name, entry->name_len) == 0;
+        if (dist <= limit && !known && !(entry->name_len == len && memcmp(entry->name, wrong, len) == 0))
+            suggestion_offer(best, &count, dist, (const uint8_t *)entry->name, entry->name_len);
     }
     for (uint32_t i = 0; i < count; i++) base_error_suggest(error, (cn_slice){best[i].bytes, best[i].len});
 }

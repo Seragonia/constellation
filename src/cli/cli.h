@@ -129,4 +129,52 @@ void cli_dot_parse(char *line, struct cli_dot *out);
 /* name=type:value: the name, the CN_TYPE_* the engine parses the value as, and the value. */
 bool cli_param_parse(const char *text, const char **name, uint32_t *name_len, uint32_t *type, const char **value);
 
+/* The interactive line editor, fed one byte at a time; the caller reads the terminal in raw mode and draws. */
+enum : uint32_t {
+    CLI_EDIT_MORE = 0, /* nothing to do but draw */
+    CLI_EDIT_LINE,     /* Enter: the line is complete */
+    CLI_EDIT_FULL,     /* the buffer is full: pass the line on as a piece and go on */
+    CLI_EDIT_CLEARED,  /* Ctrl+C: the line was cleared */
+    CLI_EDIT_EXIT,     /* Ctrl+C a second time at an empty line */
+    CLI_EDIT_EOF,      /* Ctrl+D at an empty line */
+    CLI_EDIT_UP,       /* the caller loads an older history entry through cli_edit_set */
+    CLI_EDIT_DOWN,     /* a newer one, or an empty line past the newest */
+};
+struct cli_edit {
+    uint8_t *line;
+    uint32_t cap, len, cursor; /* bytes; the cursor sits on a character boundary */
+    uint8_t esc[8];
+    uint32_t esc_len;   /* an escape sequence being read */
+    bool interrupted;   /* the last key was Ctrl+C at an empty line */
+};
+void cli_edit_init(struct cli_edit *edit, uint8_t *line, uint32_t cap);
+uint32_t cli_edit_key(struct cli_edit *edit, uint8_t byte);
+/* Replaces the line, cursor at its end; text past cap is dropped at a character boundary. */
+void cli_edit_set(struct cli_edit *edit, const uint8_t *text, uint32_t len);
+/* The bytes that redraw the prompt and line on the terminal's current row and place the cursor: at most
+ * 32 + strlen(prompt) + len bytes. */
+uint32_t cli_edit_draw(const struct cli_edit *edit, const char *prompt, uint8_t *out);
+
+/* The history file: CLI_HISTORY_SLOTS slots of CLI_HISTORY_SLOT bytes used as a ring and written in place. A slot is
+ * its sequence number (0 for empty) and length, 4 bytes each little-endian, then the entry. */
+enum : uint32_t { CLI_HISTORY_SLOTS = 1000, CLI_HISTORY_SLOT = 1024, CLI_HISTORY_ENTRY_MAX = CLI_HISTORY_SLOT - 8 };
+struct os_file;
+struct cli_history {
+    struct os_file *file;
+    uint32_t seq[CLI_HISTORY_SLOTS];
+    uint32_t newest;              /* the highest sequence number */
+    uint8_t slot[CLI_HISTORY_SLOT]; /* one slot's bytes being read or written */
+};
+/* Opens or creates `history` in dir, never following a link; a file of another size is not used. */
+cn_status cli_history_open(struct cli_history *history, const char *dir);
+void cli_history_close(struct cli_history *history);
+/* Saves an entry in the oldest slot; one above CLI_HISTORY_ENTRY_MAX bytes is not saved. */
+cn_status cli_history_add(struct cli_history *history, const uint8_t *text, uint32_t len);
+/* The sequence number of the newest entry older than before (UINT32_MAX for the newest of all), 0 when none. */
+uint32_t cli_history_older(const struct cli_history *history, uint32_t before);
+/* The entry newer than after, 0 when after is the newest. */
+uint32_t cli_history_newer(const struct cli_history *history, uint32_t after);
+/* The entry of a sequence number, in history->slot from 8, *len bytes. */
+cn_status cli_history_read(struct cli_history *history, uint32_t seq, uint32_t *len);
+
 #endif

@@ -111,6 +111,80 @@ static cn_status large_string(struct lower_ctx *ctx, uint64_t pos, const struct 
     return gr_write(ctx->arena, *out, &expr, sizeof expr);
 }
 
+/* The digits of a decimal literal as text, read in pieces: a sign, then the token without '_' and its suffix. */
+struct dec_text {
+    struct lang_scanner *scanner;
+    uint64_t offset;
+    uint64_t len; /* the token's bytes before the suffix */
+    bool negative;
+};
+
+static cn_status dec_text_read(const struct base_src *src, uint64_t pos, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    const struct dec_text *text = src->ctx;
+    *n = 0;
+    if (text->negative && pos == 0 && cap > 0) {
+        dst[(*n)++] = '-';
+        pos++;
+    }
+    // pos counts kept bytes; the scan walks the token from its start, skipping '_'.
+    uint64_t kept = text->negative ? 1 : 0;
+    uint8_t piece[256];
+    for (uint64_t at = 0; at < text->len && *n < cap;) {
+        uint32_t got = 0;
+        uint64_t left = text->len - at;
+        CN_TRY(lang_scan_read(text->scanner, text->offset + at, piece,
+                              left < sizeof piece ? (uint32_t)left : (uint32_t)sizeof piece, &got));
+        if (got == 0) return CN_ERR_INTERNAL;
+        for (uint32_t i = 0; i < got && *n < cap; i++) {
+            if (piece[i] == '_') continue;
+            if (kept++ >= pos) dst[(*n)++] = piece[i];
+        }
+        at += got;
+    }
+    return CN_OK;
+}
+
+/* A BigInteger or BigDecimal literal, a decimal as Gremlin's section says; a hex or octal BigInteger reads as an
+ * integer first. */
+static cn_status big_literal(struct lower_ctx *ctx, const struct lang_ast *ast, const struct lang_token *token,
+                             bool negative, plan_ref *out)
+{
+    char small[24];
+    cn_slice digits = {0};
+    struct dec_text text = {ctx->parser->scanner, token->offset, token->len - 1, negative};
+    struct base_src src = {.read_at = dec_text_read, .ctx = &text};
+    if (token->flags & (LANG_NUM_HEX | LANG_NUM_OCTAL)) {
+        int64_t number = 0;
+        CN_TRY(bind_integer(ctx->parser->scanner, token, negative, &number));
+        digits = (cn_slice){(const uint8_t *)small, (size_t)snprintf(small, sizeof small, "%lld", (long long)number)};
+        src = base_src_slice(&digits);
+    } else {
+        uint32_t n = 0;
+        uint8_t byte = 0;
+        for (uint64_t at = 0; at < text.len; at++) {
+            CN_TRY(lang_scan_read(text.scanner, text.offset + at, &byte, 1, &n));
+            src.len += byte != '_';
+        }
+        src.len += negative;
+    }
+    struct copy_sink sink = {{copy_write}, nullptr, 0};
+    cn_status status = val_dec_parse(&src, &sink.sink);
+    if (status == CN_ERR_ARGUMENT || status == CN_ERR_UNSUPPORTED)
+        return gremlin_error(ctx->parser, CN_ERR_ARGUMENT, GREMLIN_DETAIL_ARGUMENTS, CN_DIAG_OTHER, ast->offset,
+                             "this BigDecimal is outside the range of a decimal");
+    CN_TRY(status);
+    uint32_t len = sink.len;
+    plan_ref ref = 0;
+    CN_TRY(plan_arena_alloc(ctx->arena, len == 0 ? 1 : len, &ref));
+    struct copy_sink copy = {{copy_write}, nullptr, 0};
+    CN_TRY(plan_arena_pin(ctx->arena, ref, (void **)&copy.bytes));
+    status = val_dec_parse(&src, &copy.sink);
+    plan_arena_unpin(ctx->arena, ref);
+    CN_TRY(status);
+    return gr_expr(ctx->arena, PLAN_EXPR_CONST, 0, ref, len, out);
+}
+
 /* A number or string literal. */
 cn_status gr_literal(struct lower_ctx *ctx, const struct lang_ast *ast, plan_ref *out)
 {
@@ -137,13 +211,14 @@ cn_status gr_literal(struct lower_ctx *ctx, const struct lang_ast *ast, plan_ref
         return status;
     }
     uint8_t text[64];
+    uint32_t n = 0;
+    uint8_t suffix = 0;
+    if (token.flags & LANG_NUM_SUFFIX)
+        CN_TRY(lang_scan_read(ctx->parser->scanner, token.offset + token.len - 1, &suffix, 1, &n));
+    if (suffix == 'n' || suffix == 'N' || suffix == 'm' || suffix == 'M')
+        return big_literal(ctx, ast, &token, negative, out);
     if (token.len >= 64)
         return refuse_at(ctx, ast->offset, "number literals above 63 characters are not supported yet");
-    uint32_t n = 0;
-    CN_TRY(lang_scan_read(ctx->parser->scanner, token.offset, text, (uint32_t)token.len, &n));
-    uint8_t suffix = n > 0 && (token.flags & LANG_NUM_SUFFIX) ? text[n - 1] : 0;
-    if (suffix == 'n' || suffix == 'N' || suffix == 'm' || suffix == 'M')
-        return refuse_at(ctx, ast->offset, "BigInteger and BigDecimal literals are not supported yet");
     if (token.kind == LANG_TOK_INTEGER) {
         int64_t number = 0;
         CN_TRY(bind_integer(ctx->parser->scanner, &token, negative, &number));
@@ -174,22 +249,30 @@ static cn_status word_expr(struct lower_ctx *ctx, const struct lang_ast *ast, pl
 }
 
 /* A parameter: its index in order of first use. */
-static cn_status param_expr(struct lower_ctx *ctx, const struct lang_ast *ast, plan_ref *out)
+cn_status gr_param_index(struct lower_ctx *ctx, const struct lang_ast *ast, uint64_t *index, plan_ref *name)
 {
-    plan_ref name = 0;
-    CN_TRY(gr_raw_name(ctx, ast->offset, ast->len, 0, &name));
+    CN_TRY(gr_raw_name(ctx, ast->offset, ast->len, 0, name));
+    if (ctx->binder != nullptr)
+        return bind_name_index_find(ctx->binder, &ctx->state->param_index, &ctx->state->params, *name, index);
     uint64_t count = 0;
     CN_TRY(plan_list_count(ctx->arena, ctx->state->params, &count));
-    uint64_t index = count;
+    *index = count;
     for (uint64_t i = 0; i < count; i++) {
         plan_ref known = 0;
         CN_TRY(plan_list_get(ctx->arena, ctx->state->params, i, &known));
-        if (gr_name_equal(ctx, known, name)) {
-            index = i;
-            break;
+        if (gr_name_equal(ctx, known, *name)) {
+            *index = i;
+            return CN_OK;
         }
     }
-    if (index == count) CN_TRY(plan_list_append(ctx->arena, &ctx->state->params, name));
+    return plan_list_append(ctx->arena, &ctx->state->params, *name);
+}
+
+static cn_status param_expr(struct lower_ctx *ctx, const struct lang_ast *ast, plan_ref *out)
+{
+    plan_ref name = 0;
+    uint64_t index = 0;
+    CN_TRY(gr_param_index(ctx, ast, &index, &name));
     return gr_expr(ctx->arena, PLAN_EXPR_PARAM, 0, index, name, out);
 }
 
@@ -304,8 +387,12 @@ static cn_status value_one(struct step_ctx *step, plan_ref ref, uint32_t role, s
     if (gr_is_traversal(arena, ref)) {
         plan_ref plan = 0;
         struct lower_request request = gr_request_of(ref, role, HAND_SUB);
+        request.extra_cols = subs->count; // the earlier sub-plans' columns, placed before this one's Apply
         CN_TRY(gr_child(step, &request, &plan));
-        if (step->planning) return gr_expr(arena, PLAN_EXPR_CONST, 0, 0, 0, out);
+        if (step->planning) {
+            subs->count++;
+            return gr_expr(arena, PLAN_EXPR_CONST, 0, 0, 0, out);
+        }
         return gr_sub(arena, subs, plan, PLAN_SUBQUERY_VALUE, out);
     }
     plan_ref receiver = 0;
@@ -315,7 +402,8 @@ static cn_status value_one(struct step_ctx *step, plan_ref ref, uint32_t role, s
         uint64_t args = 0;
         CN_TRY(gr_args(arena, &ast, &args));
         // datetime('...'), UUID('...') and enum members that take a value: a registry conversion of the text.
-        if ((ast.op == GREMLIN_KW_DATETIME || ast.op == GREMLIN_KW_UUID) && args <= 1) {
+        bool datetime = ast.op == GREMLIN_KW_DATETIME || ast.op == GREMLIN_KW_DATETIMEC;
+        if ((datetime || ast.op == GREMLIN_KW_UUID) && args <= 1) {
             plan_ref text = 0;
             if (args == 1) {
                 plan_ref arg = 0;
@@ -372,13 +460,22 @@ static uint8_t compare_op(uint16_t keyword)
     }
 }
 
+/* A predicate's argument: a value, or under where() the value of the step label or side effect it names. */
+static cn_status pred_value(struct step_ctx *step, plan_ref arg, struct lower_subs *subs, plan_ref *out,
+                            bool *collection)
+{
+    *collection = false;
+    if (step->pred_arg != nullptr) return step->pred_arg(step, arg, subs, out, collection);
+    return gr_value(step, arg, 0, subs, out);
+}
+
 /* within() and without(): one list or collection argument, or the arguments as the list. */
 static cn_status member_list(struct step_ctx *step, const struct lang_ast *call, struct lower_subs *subs, plan_ref *out)
 {
     struct plan_arena *arena = step->ctx->arena;
     uint64_t args = 0;
     CN_TRY(gr_args(arena, call, &args));
-    if (args == 1) {
+    if (args == 1 && step->pred_arg == nullptr) {
         plan_ref arg = 0;
         struct lang_ast ast;
         CN_TRY(gr_arg(arena, call, 0, &arg));
@@ -390,8 +487,13 @@ static cn_status member_list(struct step_ctx *step, const struct lang_ast *call,
     CN_TRY(gr_expr(arena, PLAN_EXPR_LIST, 0, 0, 0, out));
     for (uint64_t i = 0; i < args; i++) {
         plan_ref arg = 0, item = 0;
+        bool collection = false;
         CN_TRY(gr_arg(arena, call, i, &arg));
-        CN_TRY(gr_value(step, arg, 0, subs, &item));
+        CN_TRY(pred_value(step, arg, subs, &item, &collection));
+        if (collection && args == 1) {
+            *out = item;
+            return CN_OK;
+        }
         CN_TRY(gr_expr_child(arena, *out, item));
     }
     return CN_OK;
@@ -431,10 +533,11 @@ static cn_status base_predicate(struct step_ctx *step, plan_ref value, const str
     *nested = 0;
     uint8_t cmp = compare_op(call->op);
     plan_ref first = 0, second = 0, low = 0, high = 0, left = 0, right = 0;
+    bool collection = false;
     if (args > 0) CN_TRY(gr_arg(arena, call, 0, &first));
     if (args > 1) CN_TRY(gr_arg(arena, call, 1, &second));
     if (cmp != 0 && args == 1) {
-        CN_TRY(gr_value(step, first, 0, subs, &low));
+        CN_TRY(pred_value(step, first, subs, &low, &collection));
         return gr_expr2(arena, PLAN_EXPR_COMPARE, cmp, value, low, out);
     }
     switch (call->op) {
@@ -453,8 +556,8 @@ static cn_status base_predicate(struct step_ctx *step, plan_ref value, const str
     case GREMLIN_KW_INSIDE:
     case GREMLIN_KW_OUTSIDE:
         if (args != 2) break;
-        CN_TRY(gr_value(step, first, 0, subs, &low));
-        CN_TRY(gr_value(step, second, 0, subs, &high));
+        CN_TRY(pred_value(step, first, subs, &low, &collection));
+        CN_TRY(pred_value(step, second, subs, &high, &collection));
         if (call->op == GREMLIN_KW_OUTSIDE) {
             CN_TRY(gr_expr2(arena, PLAN_EXPR_COMPARE, PLAN_CMP_LT, value, low, &left));
             CN_TRY(gr_expr2(arena, PLAN_EXPR_COMPARE, PLAN_CMP_GT, value, high, &right));
@@ -472,7 +575,7 @@ static cn_status base_predicate(struct step_ctx *step, plan_ref value, const str
     default: {
         const char *name = text_predicate(call->op);
         if (name == nullptr || args != 1) break;
-        CN_TRY(gr_value(step, first, 0, subs, &low));
+        CN_TRY(pred_value(step, first, subs, &low, &collection));
         const plan_ref call_args[2] = {value, low};
         return gr_call_expr(ctx, call, name, call_args, 2, out);
     }
@@ -501,7 +604,8 @@ static cn_status predicate_chain(struct step_ctx *step, plan_ref value, plan_ref
     if ((call.flags & GREMLIN_CALL_PARENS) == 0) {
         // A bare value is equality.
         plan_ref constant = 0;
-        CN_TRY(gr_value(step, ref, 0, subs, &constant));
+        bool collection = false;
+        CN_TRY(pred_value(step, ref, subs, &constant, &collection));
         return gr_expr2(arena, PLAN_EXPR_COMPARE, PLAN_CMP_EQ, value, constant, out);
     }
     plan_ref nested = 0;

@@ -540,6 +540,22 @@ cn_status sort_add(struct sorter *sst, const uint8_t *key, uint32_t key_len, uin
     return sort_area_add(state, key, key_len, seq, payload, payload_len, stored);
 }
 
+/* SPILL, at the sorter's first run: the run area it held in RAM and its grant. The execution id is the error record's
+ * address, as in the statement's STMT_END. */
+static void sort_spill_event(const struct sort_state *sst)
+{
+    const struct run_ctx *ctx = sst->ctx;
+    struct base_event event = {
+        .version = 1,
+        .kind = BASE_EVENT_SPILL,
+        .exec_id = (uint64_t)(uintptr_t)ctx->error,
+        .time_ns = os_now_monotonic_ns(),
+        .counters = {(uint64_t)(sst->rec_slabs + sst->ent_slabs) * MEM_SLAB_BYTES,
+                     (uint64_t)(sst->spec.slabs + sst->spec.share) * MEM_SLAB_BYTES},
+    };
+    base_event_emit(ctx->events, &event);
+}
+
 /* The spill: sorting the area in bounded steps, then writing it as one run in bounded steps. */
 cn_status sort_spill_advance(struct sort_state *sst, bool *done)
 {
@@ -565,6 +581,7 @@ cn_status sort_spill_advance(struct sort_state *sst, bool *done)
             return CN_OK;
         }
         CN_TRY(sort_fail(sst, tmp_stream_create(sst->ctx, TMP_FORWARD, &work->out_stream)));
+        if (sst->phase == SORT_PH_OPEN && work->lists[sst->cur].runs == 0) sort_spill_event(sst);
         sst->out_open = true;
         sst->write_pos = 0;
         sst->emitted = 0;

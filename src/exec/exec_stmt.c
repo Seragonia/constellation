@@ -10,15 +10,23 @@ enum : uint32_t {
     CTRL_OPS = CTRL_RUNNER_BYTES,
     CTRL_SPOOLS = CTRL_OPS + EXEC_CHAIN_MAX * EXEC_CTRL_BYTES,
     CTRL_STATS = CTRL_SPOOLS + (EXEC_STAGES_MAX - 1) * EXEC_SPOOL_BYTES,
-    CTRL_FLUSH = CTRL_STATS + EXEC_CHAIN_MAX * 40, /* struct op_stats */
+    CTRL_FLUSH = CTRL_STATS + EXEC_CHAIN_MAX * 56, /* struct op_stats */
     STEPS_PER_TURN = 64,
     GRANT_FIXED = 5, /* control 1, compile window 2, result credit 2 */
 };
 
 struct op_stats {
-    uint64_t rows_in, rows_out, turns, cpu_ns, io_wait_ns;
+    uint64_t rows_in, rows_out, turns, cpu_ns, io_wait_ns, temp_written, temp_read;
 };
-static_assert(sizeof(struct op_stats) == 40);
+static_assert(sizeof(struct op_stats) == 56);
+
+/* Under PROFILE, the counts of a sub-plan frame's operator, summed over the frame's runs. */
+struct frame_stats {
+    plan_ref node;
+    uint32_t stage;
+    uint32_t pad;
+    struct op_stats counts;
+};
 static_assert(CTRL_FLUSH + sizeof(struct store_wstate) <= MEM_SLAB_BYTES);
 
 enum switch_dir : uint8_t { SWITCH_NONE, SWITCH_DOWN, SWITCH_UP };
@@ -48,6 +56,7 @@ struct runner {
     uint8_t flushed;
     uint8_t calling; /* a sub-plan call is pending: call_plan, call_arg, call_out */
     uint8_t passing; /* the running push hands its input batch on: exec_pass */
+    uint16_t stop;   /* 1 + the operator that needs no more input: exec_input_done */
     plan_ref call_plan;
     struct exec_spool *call_arg;
     struct exec_spool *call_out;
@@ -73,8 +82,13 @@ struct stmt {
     mem_slab check_iter;
     bool yield;               /* an operator asked to be called again later: the turn ends */
     struct pc_array compiled; /* ctx->compiled while the statement is open */
-    mem_slab adj;             /* the adjacency sets, exec_adj.c */
+    struct pc_array frames;   /* PROFILE: struct frame_stats of the sub-plan frames' operators, once one ended */
+    uint32_t n_frame_ops;
+    bool frames_open;
+    mem_slab adj; /* the adjacency sets, exec_adj.c */
     struct store_wstate eval_ws;
+    struct store_wstate commit_ws; /* the index flush of a commit point */
+    bool commit_flushed;
 };
 static_assert(sizeof(struct stmt) <= EXEC_STMT_BYTES);
 
@@ -109,6 +123,11 @@ static struct op_stats *stats_at(struct runner *self, uint32_t idx)
 static struct store_wstate *flush_state(struct runner *self)
 {
     return (struct store_wstate *)(void *)((uint8_t *)self->ctrl.ptr + CTRL_FLUSH);
+}
+
+static cn_status index_flush(struct runner *self)
+{
+    return store_index_flush(self->ctx->txn, flush_state(self), self->ctx->wait, &self->ctx->run);
 }
 
 static struct exec_batch *batch_of(mem_slab slab)
@@ -218,6 +237,8 @@ static uint32_t op_min(struct plan_arena *arena, const struct plan_node *node)
         if (phys->min_slabs != 0) min = phys->min_slabs;
         plan_arena_unpin(arena, node->physical);
     }
+    // A semi or anti HashJoin keeps its pair batch while it probes.
+    if (node->op == PLAN_OP_HASH_JOIN && (node->join_kind == PLAN_JOIN_SEMI || node->join_kind == PLAN_JOIN_ANTI)) min++;
     return holds_inline(node) ? min + EXEC_INLINE_SLABS : min;
 }
 
@@ -249,7 +270,7 @@ cn_status exec_chain_plan(struct plan_arena *arena, plan_ref root, uint32_t gran
         plan_node_unpin(arena, ref);
         /* An Eager is a whole cut, not an operator. On top of a chain it needs none: the chain's reader starts after
          * the chain ends. */
-        if (copy.op == PLAN_OP_EAGER) {
+        if (copy.op == PLAN_OP_EAGER || copy.op == PLAN_OP_BARRIER) {
             if (n > 0) cut_below[n - 1] = true;
             CN_TRY(plan_list_get(arena, copy.children, 0, &ref));
             continue;
@@ -479,6 +500,36 @@ void exec_pass(exec_op *oper)
     runner_of(oper)->passing = 1;
 }
 
+void exec_input_done(exec_op *oper)
+{
+    struct runner *self = runner_of(oper);
+    /* A write below runs to completion. */
+    if (self->ctx->read_only) self->stop = (uint16_t)(oper->id + 1u);
+}
+
+static void batch_drop(struct runner *self, mem_slab slab)
+{
+    exec_batch_unref(self->ctx->lobs, batch_of(slab));
+    exec_batch_clear(batch_of(slab));
+}
+
+/* Ends the inputs of the operator that asked: the operators before it in the stage give nothing more, and the
+ * stage reads no more of its spool, so the stages above are not run again. They close with the statement. */
+static void input_stop(struct runner *self, uint32_t first)
+{
+    const uint32_t at = self->stop - 1u;
+    self->stop = 0;
+    for (uint32_t j = first; j < at; j++) {
+        batch_drop(self, self->out[j]);
+        self->full[j] = 0;
+        self->finished[j] = 1;
+    }
+    if (self->in_full) batch_drop(self, self->in);
+    self->in_full = 0;
+    self->input_eof[self->stage] = 1;
+    if (self->want == SWITCH_UP) self->want = SWITCH_NONE;
+}
+
 bool exec_op_ends_stage(exec_op *oper)
 {
     const struct runner *self = runner_of(oper);
@@ -495,21 +546,33 @@ static cn_status run_op(struct runner *self, uint32_t first, uint32_t jdx, bool 
     exec_op *oper = op_at(self, jdx);
     struct exec_batch *batch = push ? batch_of(jdx == first ? self->in : self->out[jdx - 1]) : nullptr;
     stats_at(self, jdx)->turns++;
-    // Timed only under PROFILE: the call's time, and of it the time its turn waited for I/O.
+    // Timed only under PROFILE: the call's time, of it the time its turn waited for I/O, and the temp bytes the call
+    // moved, from the statement's counters the turn charges.
     const bool timed = self->ctx->profile != 0;
-    uint64_t began = 0, parked = 0, parked_after = 0;
+    struct base_obs *obs = nullptr;
+    uint64_t began = 0, parked = 0, parked_after = 0, written = 0, read = 0;
     uint32_t requests = 0;
     if (timed) {
+        obs = base_obs_now;
         sch_turn_waits(self->ctx->sch, &parked, &requests);
         began = os_now_monotonic_ns();
+        if (obs != nullptr) {
+            written = atomic_load_explicit(&obs->n[BASE_OBS_TEMP_WRITTEN], memory_order_relaxed);
+            read = atomic_load_explicit(&obs->n[BASE_OBS_TEMP_READ], memory_order_relaxed);
+        }
     }
     cn_status status = push                          ? oper->vt->push(oper, batch)
                        : oper->vt->finish != nullptr ? oper->vt->finish(oper)
                                                      : CN_EOF;
     if (timed) {
-        stats_at(self, jdx)->cpu_ns += os_now_monotonic_ns() - began;
+        struct op_stats *counts = stats_at(self, jdx);
+        counts->cpu_ns += os_now_monotonic_ns() - began;
         sch_turn_waits(self->ctx->sch, &parked_after, &requests);
-        stats_at(self, jdx)->io_wait_ns += parked_after - parked;
+        counts->io_wait_ns += parked_after - parked;
+        if (obs != nullptr) {
+            counts->temp_written += atomic_load_explicit(&obs->n[BASE_OBS_TEMP_WRITTEN], memory_order_relaxed) - written;
+            counts->temp_read += atomic_load_explicit(&obs->n[BASE_OBS_TEMP_READ], memory_order_relaxed) - read;
+        }
     }
     plan_arena_unpin_all(self->ctx->arena);
     switch (status) {
@@ -673,6 +736,7 @@ static cn_status step(struct runner *self)
     uint32_t first = 0;
     uint32_t last = 0;
     stage_bounds(self, self->stage, &first, &last);
+    if (self->stop != 0) input_stop(self, first);
     if (self->full[last]) return deliver(self, last);
     if (self->want != SWITCH_NONE) {
         cn_status status = CN_OK;
@@ -681,8 +745,7 @@ static cn_status step(struct runner *self)
     }
     if (self->finished[last]) {
         if (self->stage + 1 == self->chain.n_stages) {
-            if (self->indexes && !self->flushed)
-                CN_TRY(store_index_flush(self->ctx->txn, flush_state(self), self->ctx->wait, &self->ctx->run));
+            if (self->indexes && !self->flushed) CN_TRY(index_flush(self));
             self->flushed = 1;
             if (self->parent == nullptr && self->owner->writes) {
                 bool checked = false;
@@ -693,8 +756,7 @@ static cn_status step(struct runner *self)
             return CN_EOF;
         }
         uint32_t next = self->stage + 1;
-        if (self->indexes && self->chain.eager[next])
-            CN_TRY(store_index_flush(self->ctx->txn, flush_state(self), self->ctx->wait, &self->ctx->run));
+        if (self->indexes && self->chain.eager[next]) CN_TRY(index_flush(self));
         CN_TRY(spool_ensure(self, next));
         CN_TRY(exec_spool_seal(spool_at(self, next)));
         self->upstream_done[next] = 1;
@@ -901,12 +963,46 @@ static cn_status frame_push(struct stmt *self)
     return CN_OK;
 }
 
+/* Adds the counts of an ending sub-plan frame to those its operators' plan nodes have from earlier runs. A frame runs
+ * once per call, so a node is looked up among the few the sub-plans hold. */
+static cn_status frame_stats_add(struct stmt *self, struct runner *frame)
+{
+    if (!self->frames_open) {
+        CN_TRY(pc_array_open(&self->frames, &self->ctx->run, sizeof(struct frame_stats), PC_HINT_GROW));
+        self->frames_open = true;
+    }
+    for (uint32_t i = 0; i < frame->chain.n_ops; i++) {
+        const exec_op *oper = op_at(frame, i);
+        const struct op_stats *add = stats_at(frame, i);
+        struct frame_stats entry = {0};
+        uint32_t k = 0;
+        for (; k < self->n_frame_ops; k++) {
+            CN_TRY(pc_array_get(&self->frames, k, &entry));
+            if (entry.node == oper->node) break;
+        }
+        if (k == self->n_frame_ops) {
+            entry = (struct frame_stats){.node = oper->node, .stage = frame->chain.stage[i]};
+            self->n_frame_ops++;
+        }
+        entry.counts.rows_in += add->rows_in;
+        entry.counts.rows_out += add->rows_out;
+        entry.counts.turns += add->turns;
+        entry.counts.cpu_ns += add->cpu_ns;
+        entry.counts.io_wait_ns += add->io_wait_ns;
+        entry.counts.temp_written += add->temp_written;
+        entry.counts.temp_read += add->temp_read;
+        CN_TRY(pc_array_set(&self->frames, k, &entry));
+    }
+    return CN_OK;
+}
+
 /* Ends the top sub-plan frame: its spool sealed for the caller, which makes its call again. */
 static cn_status frame_pop(struct stmt *self)
 {
     struct runner *callee = self->top;
     struct runner *caller = callee->parent;
     cn_status status = exec_spool_seal(callee->sink);
+    if (status == CN_OK && self->ctx->profile != 0) status = frame_stats_add(self, callee);
     runner_close(callee);
     self->top = caller;
     caller->calling = 0;
@@ -992,6 +1088,36 @@ cn_status exec_stmt_park_step(struct exec_stmt *stmt, bool *done)
     return stage_park(self);
 }
 
+cn_status exec_stmt_commit_prepare(struct exec_stmt *stmt)
+{
+    struct stmt *self = state(stmt);
+    struct exec_ctx *ctx = self->ctx;
+    if (!self->commit_flushed && self->n_held != 0) {
+        CN_TRY(store_index_flush(ctx->txn, &self->commit_ws, ctx->wait, &ctx->run));
+        memset(&self->commit_ws, 0, sizeof self->commit_ws);
+    }
+    self->commit_flushed = true;
+    if (self->writes) {
+        for (bool done = false; !done;) CN_TRY(end_checks(self, &done));
+    }
+    self->commit_flushed = false;
+    return CN_OK;
+}
+
+cn_status exec_stmt_commit_resume(struct exec_stmt *stmt)
+{
+    struct stmt *self = state(stmt);
+    struct exec_ctx *ctx = self->ctx;
+    self->eval_waiting = 0;
+    if (!self->store_open) return CN_OK;
+    self->store_open = 0;
+    CN_TRY(stmt_store_open(self));
+    const struct held_index *held = self->held.ptr;
+    for (uint32_t i = 0; i < self->n_held; i++)
+        CN_TRY(store_index_register(ctx->txn, &ctx->run, held[i].index.index_kind, &held[i].index));
+    return CN_OK;
+}
+
 void exec_stmt_close(struct exec_stmt *stmt)
 {
     struct stmt *self = state(stmt);
@@ -1002,27 +1128,44 @@ void exec_stmt_close(struct exec_stmt *stmt)
         self->top = parent;
     }
     if (self->held.ptr != nullptr) mem_slab_put(self->ctx->run.runtime, self->ctx->run.account, self->held);
+    exec_effects_close(self->ctx);
     check_end(self);
     exec_adj_close(self->ctx);
     pc_array_close(&self->compiled);
+    if (self->frames_open) pc_array_close(&self->frames);
     self->ctx->compiled = nullptr;
     self->ctx->stmt = nullptr;
     memset(stmt, 0, sizeof *stmt);
 }
 
+static struct exec_op_stats profile_row(uint32_t op_id, uint32_t stage, plan_ref node, const struct op_stats *c)
+{
+    return (struct exec_op_stats){.op_id = op_id,
+                                  .stage = stage,
+                                  .node = node,
+                                  .rows_in = c->rows_in,
+                                  .rows_out = c->rows_out,
+                                  .turns = c->turns,
+                                  .cpu_ns = c->cpu_ns,
+                                  .io_wait_ns = c->io_wait_ns,
+                                  .temp_written = c->temp_written,
+                                  .temp_read = c->temp_read};
+}
+
 cn_status exec_stmt_profile(struct exec_stmt *stmt, cn_status (*emit)(void *ctx, const struct exec_op_stats *),
                             void *emit_ctx)
 {
-    struct runner *self = state(stmt)->root;
+    struct stmt *owner = state(stmt);
+    struct runner *self = owner->root;
     for (uint32_t i = 0; self != nullptr && i < self->chain.n_ops; i++) {
-        const struct op_stats *counts = stats_at(self, i);
-        struct exec_op_stats row = {.op_id = self->chain.n_ops - 1 - i,
-                                    .stage = self->chain.stage[i],
-                                    .rows_in = counts->rows_in,
-                                    .rows_out = counts->rows_out,
-                                    .turns = counts->turns,
-                                    .cpu_ns = counts->cpu_ns,
-                                    .io_wait_ns = counts->io_wait_ns};
+        const struct exec_op_stats row =
+            profile_row(self->chain.n_ops - 1 - i, self->chain.stage[i], op_at(self, i)->node, stats_at(self, i));
+        CN_TRY(emit(emit_ctx, &row));
+    }
+    for (uint32_t k = 0; k < owner->n_frame_ops; k++) {
+        struct frame_stats entry;
+        CN_TRY(pc_array_get(&owner->frames, k, &entry));
+        const struct exec_op_stats row = profile_row(UINT32_MAX, entry.stage, entry.node, &entry.counts);
         CN_TRY(emit(emit_ctx, &row));
     }
     return CN_OK;

@@ -83,7 +83,64 @@ static cn_status subquery_step(struct cy_bind *bind, struct cy_bind_frame *frame
     return finish(bind);
 }
 
-/* The procedure's registry id, or a recorded ProcedureNotFound. */
+/* An openCypher procedure of this name with any number of arguments, or nullptr. */
+static const struct func_entry *procedure_named(const struct cy_bind *bind, const uint8_t *text, uint32_t len)
+{
+    const struct exec_funcs *funcs = bind->binder->funcs;
+    const struct func_entry *entry = nullptr;
+    for (uint32_t id = 0; funcs != nullptr && (entry = exec_func_get(funcs, id)) != nullptr; id++)
+        if ((entry->kind == FUNC_PROCEDURE_TABLE || entry->kind == FUNC_PROCEDURE_OPERATOR) &&
+            (entry->langs & (UINT32_C(1) << CN_LANG_OPENCYPHER)) && entry->name_len == len &&
+            memcmp(entry->name, text, len) == 0)
+            return entry;
+    return nullptr;
+}
+
+/* A call without parentheses takes the parameters named after the procedure's arguments, and only when it is the
+ * whole query; *argc becomes their number. */
+static cn_status implicit_args(struct cy_bind *bind, struct cy_bind_frame *frame, const struct lang_ast *name,
+                               uint64_t *argc)
+{
+    uint8_t text[256];
+    uint32_t len = 0;
+    uint32_t want = name->len < sizeof text ? (uint32_t)name->len : (uint32_t)sizeof text;
+    CN_TRY(lang_scan_read(bind->parser->scanner, name->offset, text, want, &len));
+    const struct func_entry *entry = procedure_named(bind, text, len);
+    if (entry == nullptr || entry->argc_max == 0) return CN_OK;
+    if (!(frame->flags & CY_QF_ALONE) || entry->args == nullptr)
+        return cy_fail(bind, CN_ERR_SYNTAX, CY_DETAIL_INVALID_ARGUMENT_PASSING_MODE, name->offset,
+                       "only a call that is the whole query takes its arguments from parameters");
+    for (uint16_t i = 0; i < entry->argc_max; i++) {
+        plan_ref param = 0, expr = 0;
+        uint64_t index = 0;
+        CN_TRY(cy_name_bytes(bind, (const uint8_t *)entry->args[i].name, entry->args[i].name_len, 0, &param));
+        CN_TRY(bind_name_index_find(bind->binder, &bind->param_index, &bind->params, param, &index));
+        CN_TRY(cy_expr_new(bind, PLAN_EXPR_PARAM, 0, index, param, &expr));
+        CN_TRY(cy_append(bind, &frame->keep[0], expr));
+        CN_TRY(cy_append(bind, &frame->keep[2], CY_ANY));
+    }
+    *argc = entry->argc_max;
+    return CN_OK;
+}
+
+/* An argument whose type is known and that no type of the procedure's argument admits. */
+static cn_status argument_types(struct cy_bind *bind, const struct func_entry *entry, plan_ref types, uint64_t argc,
+                                uint64_t offset)
+{
+    for (uint64_t i = 0; entry != nullptr && i < argc; i++) {
+        uint64_t tags = 0;
+        uint32_t want = entry->args != nullptr && i < entry->argc_max ? entry->args[i].types
+                                                                       : entry->arg_types[i < 8 ? i : 7];
+        CN_TRY(cy_get(bind, types, i, &tags));
+        if (want & CY_BIT(FMT_TAG_FLOAT)) want |= CY_BIT(FMT_TAG_INTEGER); // an integer is assignable to a float
+        if (want != 0 && tags != CY_ANY && (tags & ~CY_NULL) != 0 && (tags & want) == 0)
+            return cy_fail(bind, CN_ERR_SYNTAX, CY_DETAIL_INVALID_ARGUMENT_TYPE, offset,
+                           "an argument has a type the procedure does not take");
+    }
+    return CN_OK;
+}
+
+/* The procedure's registry id, or a recorded ProcedureNotFound; InvalidNumberOfArguments when the name is known. */
 static cn_status procedure_id(struct cy_bind *bind, const struct lang_ast *name, uint32_t argc, uint32_t *id,
                               const struct func_entry **entry)
 {
@@ -99,6 +156,9 @@ static cn_status procedure_id(struct cy_bind *bind, const struct lang_ast *name,
         struct lang_name key = {.len = len, .u.inline_bytes = bytes};
         cn_status status = bind_func_lookup(bind->binder, CN_LANG_OPENCYPHER, &key, argc, entry, id);
         if (status != CN_ERR_NOT_FOUND) return status;
+        if (procedure_named(bind, text, len) != nullptr)
+            return cy_fail(bind, CN_ERR_SYNTAX, CY_DETAIL_INVALID_NUMBER_OF_ARGUMENTS, name->offset,
+                           "the procedure takes another number of arguments");
     }
     char message[320];
     (void)snprintf(message, sizeof message, "there is no procedure %.*s with %u arguments", (int)len,
@@ -187,7 +247,9 @@ static cn_status procedure_step(struct cy_bind *bind, struct cy_bind_frame *fram
         frame->index = 1;
         frame->state = 1;
     } else {
+        struct cy_type type = bind->value.type;
         CN_TRY(cy_append(bind, &frame->keep[0], bind->value.expr));
+        CN_TRY(cy_append(bind, &frame->keep[2], cy_type_known(type) ? type.tags : CY_ANY));
         frame->index++;
     }
     CN_TRY(cy_ast(bind, proc_ref, &proc));
@@ -207,10 +269,12 @@ static cn_status procedure_step(struct cy_bind *bind, struct cy_bind_frame *fram
     CN_TRY(plan_list_count(bind->arena, frame->keep[0], &argc));
     CN_TRY(cy_child(bind, &proc, 0, &name_ref));
     CN_TRY(cy_ast(bind, name_ref, &name));
+    if (proc.flags & CY_FLAG_IMPLICIT_ARGS) CN_TRY(implicit_args(bind, frame, &name, &argc));
     struct plan_procedure_call call = {.args = frame->keep[0], .graph = bind->graph};
     const struct func_entry *entry = nullptr;
     plan_ref fields = 0, cols = 0, aliases = 0, names = 0;
     CN_TRY(procedure_id(bind, &name, (uint32_t)argc, &call.func, &entry));
+    CN_TRY(argument_types(bind, entry, frame->keep[2], argc, name.offset));
     CN_TRY(cy_place(bind));
     CN_TRY(cy_source(bind, &source));
     CN_TRY(yield_items(bind, &proc, frame->index, &fields, &cols, &aliases, &where));

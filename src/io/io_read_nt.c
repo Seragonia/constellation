@@ -4,7 +4,7 @@
 #include <string.h>
 
 /* A line's byte at pos, -1 past its end or after a read error, which stays in line->status. */
-static int nt_at(struct io_nt_line *line, uint64_t pos)
+int io_nt_at(struct io_nt_line *line, uint64_t pos)
 {
     if (pos >= line->len || line->status != CN_OK) return -1;
     if (line->mem != nullptr) return line->mem[pos];
@@ -28,10 +28,10 @@ static int nt_at(struct io_nt_line *line, uint64_t pos)
 }
 
 /* The well-formed UTF-8 character at pos: its code point and length. */
-static bool nt_char(struct io_nt_line *line, uint64_t pos, uint32_t *cp, uint32_t *len)
+bool io_nt_char(struct io_nt_line *line, uint64_t pos, uint32_t *cp, uint32_t *len)
 {
     static const uint32_t least[] = {0, 0, 0x80, 0x800, 0x10000};
-    int first = nt_at(line, pos);
+    int first = io_nt_at(line, pos);
     if (first < 0) return false;
     if (first < 0x80) {
         *cp = (uint32_t)first;
@@ -42,7 +42,7 @@ static bool nt_char(struct io_nt_line *line, uint64_t pos, uint32_t *cp, uint32_
     if (n == 0 || first > 0xF4) return false;
     uint32_t value = (uint32_t)first & (0x3Fu >> (n - 1));
     for (uint32_t i = 1; i < n; i++) {
-        int next = nt_at(line, pos + i);
+        int next = io_nt_at(line, pos + i);
         if (next < 0 || (next & 0xC0) != 0x80) return false;
         value = value << 6 | ((uint32_t)next & 0x3F);
     }
@@ -62,12 +62,12 @@ static int hex_value(int digit)
 /* \uXXXX or \UXXXXXXXX at pos, the backslash, giving a Unicode scalar value. */
 static bool nt_uchar(struct io_nt_line *line, uint64_t pos, uint32_t *cp, uint32_t *len)
 {
-    int kind = nt_at(line, pos + 1);
+    int kind = io_nt_at(line, pos + 1);
     uint32_t digits = kind == 'u' ? 4 : kind == 'U' ? 8 : 0;
     if (digits == 0) return false;
     uint32_t value = 0;
     for (uint32_t i = 0; i < digits; i++) {
-        int digit = hex_value(nt_at(line, pos + 2 + i));
+        int digit = hex_value(io_nt_at(line, pos + 2 + i));
         if (digit < 0) return false;
         value = value << 4 | (uint32_t)digit;
     }
@@ -78,13 +78,13 @@ static bool nt_uchar(struct io_nt_line *line, uint64_t pos, uint32_t *cp, uint32
 }
 
 /* The next character of a term's raw content at pos, an escape decoded: its code point and raw length. */
-static bool nt_unit(struct io_nt_line *line, uint8_t kind, uint64_t pos, uint32_t *cp, uint32_t *len)
+bool io_nt_unit(struct io_nt_line *line, uint8_t kind, uint64_t pos, uint32_t *cp, uint32_t *len)
 {
-    if (nt_at(line, pos) != '\\') return nt_char(line, pos, cp, len);
+    if (io_nt_at(line, pos) != '\\') return io_nt_char(line, pos, cp, len);
     if (kind == IO_NT_LITERAL) {
         static const char from[] = "tbnrf\"'\\";
         static const char to[] = "\t\b\n\r\f\"'\\";
-        int escaped = nt_at(line, pos + 1);
+        int escaped = io_nt_at(line, pos + 1);
         for (uint32_t i = 0; i < sizeof from - 1; i++)
             if (escaped == from[i]) {
                 *cp = (uint8_t)to[i];
@@ -100,23 +100,16 @@ static uint32_t utf8_len(uint32_t cp)
     return cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
 }
 
-struct nt_cursor {
-    struct io_nt_line *line;
-    uint64_t pos;
-    const char *reason;
-    uint32_t column;
-};
-
-static cn_status fail(struct nt_cursor *cur, const char *reason)
+static cn_status fail(struct io_nt_cursor *cur, const char *reason)
 {
     cur->reason = reason;
     return CN_ERR_IMPORT_CORRUPT;
 }
 
-static cn_status refuse(struct nt_cursor *cur, const char *reason)
+static cn_status refuse(struct io_nt_cursor *cur, const char *reason)
 {
     cur->reason = reason;
-    return CN_ERR_UNSUPPORTED;
+    return CN_ERR_UNSUPPORTED_RDF12;
 }
 
 static bool is_alpha(uint32_t cp)
@@ -124,8 +117,7 @@ static bool is_alpha(uint32_t cp)
     return cp < 0x80 && (cp | 0x20) >= 'a' && (cp | 0x20) <= 'z';
 }
 
-/* An absolute IRI from the '<' at cur->pos; a character an IRI cannot hold is refused written or escaped. */
-static cn_status nt_iri(struct nt_cursor *cur, struct io_nt_term *term)
+cn_status io_nt_iri(struct io_nt_cursor *cur, struct io_nt_term *term, bool *absolute)
 {
     struct io_nt_line *line = cur->line;
     uint64_t pos = cur->pos + 1;
@@ -133,12 +125,12 @@ static cn_status nt_iri(struct nt_cursor *cur, struct io_nt_term *term)
     bool in_scheme = true;
     bool has_scheme = false;
     for (;;) {
-        int byte = nt_at(line, pos);
+        int byte = io_nt_at(line, pos);
         if (byte < 0) return fail(cur, "IRI not closed");
         if (byte == '>') break;
         uint32_t cp = 0;
         uint32_t len = 0;
-        if (!nt_unit(line, IO_NT_IRI, pos, &cp, &len))
+        if (!io_nt_unit(line, IO_NT_IRI, pos, &cp, &len))
             return fail(cur, byte == '\\' ? "bad escape in an IRI" : "invalid UTF-8");
         if (cp <= 0x20 || (cp < 0x80 && strchr("<>\"{}|^`\\", (int)cp) != nullptr))
             return fail(cur, "character not allowed in an IRI");
@@ -155,10 +147,17 @@ static cn_status nt_iri(struct nt_cursor *cur, struct io_nt_term *term)
         term->decoded += utf8_len(cp);
         pos += len;
     }
-    if (!has_scheme) return fail(cur, "relative IRI");
+    *absolute = has_scheme;
     term->end = pos;
     cur->pos = pos + 1;
     return CN_OK;
+}
+
+static cn_status nt_iri(struct io_nt_cursor *cur, struct io_nt_term *term)
+{
+    bool absolute = false;
+    CN_TRY(io_nt_iri(cur, term, &absolute));
+    return absolute ? CN_OK : fail(cur, "relative IRI");
 }
 
 static bool pn_base(uint32_t c)
@@ -169,30 +168,40 @@ static bool pn_base(uint32_t c)
            (c >= 0xF900 && c <= 0xFDCF) || (c >= 0xFDF0 && c <= 0xFFFD) || (c >= 0x10000 && c <= 0xEFFFF);
 }
 
-static bool pn_u(uint32_t c)
+bool io_pn_u(uint32_t c)
 {
-    return pn_base(c) || c == '_' || c == ':';
+    return pn_base(c) || c == '_';
 }
 
-static bool pn_chars(uint32_t c)
+bool io_pn_chars(uint32_t c)
 {
-    return pn_u(c) || c == '-' || (c >= '0' && c <= '9') || c == 0xB7 || (c >= 0x300 && c <= 0x36F) ||
+    return io_pn_u(c) || c == '-' || (c >= '0' && c <= '9') || c == 0xB7 || (c >= 0x300 && c <= 0x36F) ||
            (c >= 0x203F && c <= 0x2040);
 }
 
-/* A blank node label from the "_:" at cur->pos; a '.' ends it unless a label character follows. */
-static cn_status nt_blank(struct nt_cursor *cur, struct io_nt_term *term)
+/* N-Triples lets a label hold ':', Turtle does not. */
+static bool pn_u(uint32_t c, bool colon)
+{
+    return io_pn_u(c) || (colon && c == ':');
+}
+
+static bool pn_chars(uint32_t c, bool colon)
+{
+    return io_pn_chars(c) || (colon && c == ':');
+}
+
+cn_status io_nt_blank(struct io_nt_cursor *cur, struct io_nt_term *term, bool colon)
 {
     struct io_nt_line *line = cur->line;
     uint64_t pos = cur->pos + 2;
     *term = (struct io_nt_term){.kind = IO_NT_BLANK, .begin = pos};
     uint32_t cp = 0;
     uint32_t len = 0;
-    if (!nt_char(line, pos, &cp, &len) || !(pn_u(cp) || (cp >= '0' && cp <= '9')))
+    if (!io_nt_char(line, pos, &cp, &len) || !(pn_u(cp, colon) || (cp >= '0' && cp <= '9')))
         return fail(cur, "bad blank node label");
     pos += len;
     uint64_t last = pos;
-    while (nt_char(line, pos, &cp, &len) && (pn_chars(cp) || cp == '.')) {
+    while (io_nt_char(line, pos, &cp, &len) && (pn_chars(cp, colon) || cp == '.')) {
         pos += len;
         if (cp != '.') last = pos;
     }
@@ -203,27 +212,27 @@ static cn_status nt_blank(struct nt_cursor *cur, struct io_nt_term *term)
 }
 
 /* A literal from the quote at cur->pos, with its language tag or datatype IRI. */
-static cn_status nt_literal(struct nt_cursor *cur, struct io_nt_term *lexical, struct io_nt_term *datatype,
+static cn_status nt_literal(struct io_nt_cursor *cur, struct io_nt_term *lexical, struct io_nt_term *datatype,
                             struct io_nt_term *lang)
 {
     struct io_nt_line *line = cur->line;
     uint64_t pos = cur->pos + 1;
     *lexical = (struct io_nt_term){.kind = IO_NT_LITERAL, .begin = pos};
     for (;;) {
-        int byte = nt_at(line, pos);
+        int byte = io_nt_at(line, pos);
         if (byte < 0 || byte == '\n' || byte == '\r') return fail(cur, "literal not closed");
         if (byte == '"') break;
         uint32_t cp = 0;
         uint32_t len = 0;
-        if (!nt_unit(line, IO_NT_LITERAL, pos, &cp, &len))
+        if (!io_nt_unit(line, IO_NT_LITERAL, pos, &cp, &len))
             return fail(cur, byte == '\\' ? "bad escape in a literal" : "invalid UTF-8");
         lexical->decoded += utf8_len(cp);
         pos += len;
     }
     lexical->end = pos++;
-    int next = nt_at(line, pos);
+    int next = io_nt_at(line, pos);
     if (next == '^') {
-        if (nt_at(line, pos + 1) != '^' || nt_at(line, pos + 2) != '<') return fail(cur, "bad datatype");
+        if (io_nt_at(line, pos + 1) != '^' || io_nt_at(line, pos + 2) != '<') return fail(cur, "bad datatype");
         cur->pos = pos + 2;
         cur->column = 4;
         return nt_iri(cur, datatype);
@@ -231,17 +240,24 @@ static cn_status nt_literal(struct nt_cursor *cur, struct io_nt_term *lexical, s
     cur->pos = pos;
     if (next != '@') return CN_OK;
     cur->column = 5;
+    return io_nt_lang(cur, lang);
+}
+
+cn_status io_nt_lang(struct io_nt_cursor *cur, struct io_nt_term *lang)
+{
+    struct io_nt_line *line = cur->line;
+    uint64_t pos = cur->pos;
     *lang = (struct io_nt_term){.kind = IO_NT_LANG, .begin = ++pos};
     uint64_t part = 0;
     bool first = true;
     for (;;) {
-        int byte = nt_at(line, pos);
+        int byte = io_nt_at(line, pos);
         bool letter = byte >= 0 && is_alpha((uint32_t)byte);
         if (letter || (!first && byte >= '0' && byte <= '9')) {
             part++;
             pos++;
         } else if (byte == '-' && part > 0) {
-            if (nt_at(line, pos + 1) == '-') return refuse(cur, "RDF 1.2 base directions are not available");
+            if (io_nt_at(line, pos + 1) == '-') return refuse(cur, "RDF 1.2 base directions are not available");
             first = false;
             part = 0;
             pos++;
@@ -257,19 +273,19 @@ static cn_status nt_literal(struct nt_cursor *cur, struct io_nt_term *lexical, s
 }
 
 /* An IRI or a blank node at cur->pos; what names the position when it is neither. */
-static cn_status nt_node(struct nt_cursor *cur, struct io_nt_term *term, const char *what)
+static cn_status nt_node(struct io_nt_cursor *cur, struct io_nt_term *term, const char *what)
 {
-    int byte = nt_at(cur->line, cur->pos);
-    int next = nt_at(cur->line, cur->pos + 1);
+    int byte = io_nt_at(cur->line, cur->pos);
+    int next = io_nt_at(cur->line, cur->pos + 1);
     if (byte == '<' && next == '<') return refuse(cur, "RDF 1.2 triple terms are not available");
     if (byte == '<') return nt_iri(cur, term);
-    if (byte == '_' && next == ':') return nt_blank(cur, term);
+    if (byte == '_' && next == ':') return io_nt_blank(cur, term, true);
     return fail(cur, what);
 }
 
-static void nt_space(struct nt_cursor *cur)
+static void nt_space(struct io_nt_cursor *cur)
 {
-    for (int byte = nt_at(cur->line, cur->pos); byte == ' ' || byte == '\t'; byte = nt_at(cur->line, ++cur->pos)) {}
+    for (int byte = io_nt_at(cur->line, cur->pos); byte == ' ' || byte == '\t'; byte = io_nt_at(cur->line, ++cur->pos)) {}
 }
 
 static bool line_end(int byte)
@@ -277,11 +293,11 @@ static bool line_end(int byte)
     return byte < 0 || byte == '#' || byte == '\n' || byte == '\r';
 }
 
-static cn_status nt_statement(struct nt_cursor *cur, bool quads, struct io_nt_statement *out)
+static cn_status nt_statement(struct io_nt_cursor *cur, bool quads, struct io_nt_statement *out)
 {
     struct io_nt_line *line = cur->line;
     nt_space(cur);
-    if (line_end(nt_at(line, cur->pos))) {
+    if (line_end(io_nt_at(line, cur->pos))) {
         out->empty = true;
         return CN_OK;
     }
@@ -289,16 +305,16 @@ static cn_status nt_statement(struct nt_cursor *cur, bool quads, struct io_nt_st
     CN_TRY(nt_node(cur, &out->terms[0], "subject is not an IRI or a blank node"));
     nt_space(cur);
     cur->column = 2;
-    if (nt_at(line, cur->pos) != '<') return fail(cur, "predicate is not an IRI");
+    if (io_nt_at(line, cur->pos) != '<') return fail(cur, "predicate is not an IRI");
     CN_TRY(nt_iri(cur, &out->terms[1]));
     nt_space(cur);
     cur->column = 3;
-    if (nt_at(line, cur->pos) == '"')
+    if (io_nt_at(line, cur->pos) == '"')
         CN_TRY(nt_literal(cur, &out->terms[2], &out->terms[3], &out->terms[4]));
     else
         CN_TRY(nt_node(cur, &out->terms[2], "object is not an IRI, a blank node or a literal"));
     nt_space(cur);
-    int byte = nt_at(line, cur->pos);
+    int byte = io_nt_at(line, cur->pos);
     if (byte == '<' || byte == '_') {
         cur->column = 6;
         if (!quads) return fail(cur, "graph label in N-Triples");
@@ -306,16 +322,16 @@ static cn_status nt_statement(struct nt_cursor *cur, bool quads, struct io_nt_st
         nt_space(cur);
     }
     cur->column = 0;
-    if (nt_at(line, cur->pos) != '.') return fail(cur, "no '.' at the end of the statement");
+    if (io_nt_at(line, cur->pos) != '.') return fail(cur, "no '.' at the end of the statement");
     cur->pos++;
     nt_space(cur);
-    return line_end(nt_at(line, cur->pos)) ? CN_OK : fail(cur, "text after the statement's '.'");
+    return line_end(io_nt_at(line, cur->pos)) ? CN_OK : fail(cur, "text after the statement's '.'");
 }
 
 cn_status io_nt_parse(struct io_nt_line *line, bool quads, struct io_nt_statement *out, uint32_t *column,
                       const char **reason)
 {
-    struct nt_cursor cur = {.line = line};
+    struct io_nt_cursor cur = {.line = line};
     *out = (struct io_nt_statement){0};
     cn_status status = nt_statement(&cur, quads, out);
     if (line->status != CN_OK) return line->status;
@@ -325,14 +341,14 @@ cn_status io_nt_parse(struct io_nt_line *line, bool quads, struct io_nt_statemen
 }
 
 /* The term's content unescaped, a language tag lower-cased, in pieces of whole characters through buf. */
-static cn_status nt_decode(struct io_nt_line *line, const struct io_nt_term *term, uint8_t *buf, uint32_t cap,
+cn_status io_nt_decode(struct io_nt_line *line, const struct io_nt_term *term, uint8_t *buf, uint32_t cap,
                            io_piece_fn *piece, void *ctx)
 {
     uint32_t have = 0;
     for (uint64_t pos = term->begin; pos < term->end;) {
         uint32_t cp = 0;
         uint32_t len = 0;
-        if (!nt_unit(line, term->kind, pos, &cp, &len)) return line->status != CN_OK ? line->status : CN_ERR_INTERNAL;
+        if (!io_nt_unit(line, term->kind, pos, &cp, &len)) return line->status != CN_OK ? line->status : CN_ERR_INTERNAL;
         if (have + 4 > cap) {
             CN_TRY(piece(ctx, (cn_slice){buf, have}));
             have = 0;
@@ -360,7 +376,7 @@ static cn_status nt_pieces(void *ctx, io_piece_fn *piece, void *piece_ctx)
 {
     const struct nt_emit *emit = ctx;
     uint8_t buf[512];
-    return nt_decode(emit->line, emit->term, buf, sizeof buf, piece, piece_ctx);
+    return io_nt_decode(emit->line, emit->term, buf, sizeof buf, piece, piece_ctx);
 }
 
 cn_status io_nt_set(struct io_reader_state *reader, struct exec_batch *batch, struct io_nt_line *line,
@@ -378,7 +394,7 @@ cn_status io_nt_set(struct io_reader_state *reader, struct exec_batch *batch, st
             CN_TRY(io_set_long(reader, batch, i + 1, tags[term->kind], nt_pieces, &emit));
             continue;
         }
-        if (term->kind != IO_NT_NONE) CN_TRY(nt_decode(line, term, scratch, IO_NT_SCRATCH, nt_keep, &emit));
+        if (term->kind != IO_NT_NONE) CN_TRY(io_nt_decode(line, term, scratch, IO_NT_SCRATCH, nt_keep, &emit));
         val_ref value = {.tag = tags[term->kind], .u.s = emit.text};
         CN_TRY(exec_batch_cell_set(reader->ctx, batch, i + 1, &value));
     }

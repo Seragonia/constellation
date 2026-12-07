@@ -1,4 +1,4 @@
-set(FTS_SOURCES fts_expr.c fts_index.c fts_keys.c fts_porter.c fts_proc.c fts_query.c fts_scan.c fts_score.c fts_tok.c fts_topk.c fts_unicode.c)
+set(FTS_SOURCES fts_expr.c fts_index.c fts_keys.c fts_schema.c fts_porter.c fts_proc.c fts_query.c fts_scan.c fts_score.c fts_tok.c fts_topk.c fts_unicode.c)
 add_library(fts STATIC ${FTS_SOURCES})
 target_include_directories(fts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 # The search procedures register in exec's function table and report through its errors.

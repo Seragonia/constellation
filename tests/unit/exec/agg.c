@@ -9,7 +9,7 @@ static struct exec_test fixture;
 
 /* Test aggregates: count of non-null arguments (of rows with none), integer sum (null when empty), a sum of products
  * of two arguments, and a count with a 4,096-byte state that checks its own last bytes. */
-static void cnt_init(uint8_t *state)
+static void cnt_init(struct exec_ctx *, uint8_t *state)
 {
     memset(state, 0, 8);
 }
@@ -26,13 +26,13 @@ static cn_status cnt_finalize(struct exec_ctx *, const uint8_t *state, val_ref *
     return CN_OK;
 }
 
-static cn_status cnt_empty(val_ref *out)
+static cn_status cnt_empty(struct exec_ctx *, val_ref *out)
 {
     *out = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = 0};
     return CN_OK;
 }
 
-static void sum_init(uint8_t *state)
+static void sum_init(struct exec_ctx *, uint8_t *state)
 {
     memset(state, 0, 16);
 }
@@ -53,7 +53,7 @@ static cn_status sum_finalize(struct exec_ctx *, const uint8_t *state, val_ref *
     return CN_OK;
 }
 
-static void big_init(uint8_t *state)
+static void big_init(struct exec_ctx *, uint8_t *state)
 {
     memset(state, 0, BIG_STATE);
     memset(state + BIG_STATE - 8, 0xA5, 8);
@@ -190,7 +190,7 @@ struct col_state {
     uint32_t n;
 };
 
-static void col_init(uint8_t *state)
+static void col_init(struct exec_ctx *, uint8_t *state)
 {
     memset(state, 0, sizeof(struct col_state));
 }
@@ -371,13 +371,13 @@ enum : uint32_t {
     FAN_ITEMS = 9
 };
 
-static cn_status cnt_merge(uint8_t *state, const uint8_t *other)
+static cn_status cnt_merge(struct exec_ctx *, uint8_t *state, const uint8_t *other)
 {
     *(int64_t *)(void *)state += *(const int64_t *)(const void *)other;
     return CN_OK;
 }
 
-static cn_status sum_merge(uint8_t *state, const uint8_t *other)
+static cn_status sum_merge(struct exec_ctx *, uint8_t *state, const uint8_t *other)
 {
     const int64_t *from = (const int64_t *)(const void *)other;
     ((int64_t *)(void *)state)[0] += from[0];
@@ -385,7 +385,7 @@ static cn_status sum_merge(uint8_t *state, const uint8_t *other)
     return CN_OK;
 }
 
-static void wide_init(uint8_t *state)
+static void wide_init(struct exec_ctx *, uint8_t *state)
 {
     memset(state, 0, WIDE_STATE);
     memset(state + WIDE_STATE - 8, 0xA5, 8);
@@ -405,10 +405,10 @@ static cn_status wide_step(struct exec_ctx *, uint8_t *state, const val_ref *, u
     return CN_OK;
 }
 
-static cn_status wide_merge(uint8_t *state, const uint8_t *other)
+static cn_status wide_merge(struct exec_ctx *ctx, uint8_t *state, const uint8_t *other)
 {
     if (!wide_ok(state) || !wide_ok(other)) return CN_ERR_INTERNAL;
-    return cnt_merge(state, other);
+    return cnt_merge(ctx, state, other);
 }
 
 static cn_status lst_step(struct exec_ctx *, uint8_t *state, const val_ref *args, uint32_t)
@@ -766,7 +766,7 @@ CN_TEST(u_exec_agg_fixed_equal)
 /* wait_once steps: CN_WAIT at its first call with the row unchanged, then the row is added to the sum. */
 static uint32_t wait_calls;
 
-static void wait_init(uint8_t *state)
+static void wait_init(struct exec_ctx *, uint8_t *state)
 {
     memset(state, 0, 8);
 }
@@ -844,7 +844,7 @@ static bool fixed_match(const struct exec_agg_vtab *vt, uint32_t argc, const uin
                         const uint16_t *rows, uint32_t n, uint8_t tag, bool expect)
 {
     memset(state_row, 0, vt->state_bytes);
-    vt->init(state_row);
+    vt->init(&fixture.ctx, state_row);
     memcpy(state_fixed, state_row, vt->state_bytes);
     memcpy(state_init, state_row, vt->state_bytes);
     for (uint32_t i = 0; i < n; i++) {
@@ -901,7 +901,7 @@ static void fixed_step_body(void *, uint32_t, int *failed)
     for (uint32_t v = 4; v < 6; v++) {
         const val_ref text = {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)"a", 1}};
         memset(state_row, 0, vts[v]->state_bytes);
-        vts[v]->init(state_row);
+        vts[v]->init(&fixture.ctx, state_row);
         CN_CHECK(vts[v]->step(&fixture.ctx, state_row, &text, 1) == CN_OK);
         memcpy(state_init, state_row, vts[v]->state_bytes);
         CN_CHECK(!vts[v]->step_fixed(state_row, ints, ints_valid, nullptr, 5, FMT_TAG_INTEGER));

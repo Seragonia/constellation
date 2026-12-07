@@ -54,10 +54,11 @@ static bool schema_op(uint16_t op)
 }
 
 /* A create of an index or constraint takes [name, label, kind, element, if_not_exists] and 1 to CAT_PROPS_MAX
- * properties. */
+ * properties, then a full-text or vector index its options. */
 static bool arity_ok(uint16_t op, uint32_t n)
 {
-    if (op == PLAN_CATALOG_CREATE_INDEX || op == PLAN_CATALOG_CREATE_CONSTRAINT) return n > 5 && n <= 5 + CAT_PROPS_MAX;
+    if (op == PLAN_CATALOG_CREATE_INDEX) return n > 5 && n <= 6 + CAT_PROPS_MAX;
+    if (op == PLAN_CATALOG_CREATE_CONSTRAINT) return n > 5 && n <= 5 + CAT_PROPS_MAX;
     switch (op) {
     case PLAN_CATALOG_DROP_INDEX:
     case PLAN_CATALOG_DROP_CONSTRAINT:

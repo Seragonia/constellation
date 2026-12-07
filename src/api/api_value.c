@@ -1,6 +1,9 @@
 /* Values across the boundary: batch cells as cn_value, typed column copies, scalar text and the reader that walks
  * lists, maps and paths. */
+#include <math.h>
+
 #include "api_stmt.h"
+#include "exec_internal.h"
 
 enum : int64_t { DAY_SECONDS = 86400, SECOND_NANOS = 1000000000 };
 
@@ -74,6 +77,8 @@ void api_value_from_val(const val_ref *value, cn_value *out)
         out->u.relationship.start = (uint64_t)raw_i64(raw, 8);
         out->u.relationship.end = (uint64_t)raw_i64(raw, 24);
         out->u.relationship.id = (uint64_t)raw_i64(raw, 32);
+        // The type, which cn_element_open needs to find it, rides past the identity in the union's last 8 bytes.
+        memcpy(out->u.raw + 32, raw + 16, 8);
         break;
     case FMT_TAG_LIST:
     case FMT_TAG_SET:
@@ -172,6 +177,21 @@ void api_value_from_val(const val_ref *value, cn_value *out)
     }
 }
 
+uint32_t api_value_column_type(uint32_t tags)
+{
+    uint32_t type = CN_TYPE_ANY;
+    tags &= ~(1u << FMT_TAG_NULL | 1u << FMT_TAG_UNBOUND);
+    if (tags == 0 || tags >> FMT_TAG_LOB_REF != 0) return CN_TYPE_ANY;
+    for (uint8_t tag = 0; tag < FMT_TAG_LOB_REF; tag++) {
+        if ((tags & 1u << tag) == 0) continue;
+        cn_value one;
+        api_value_from_val(&(val_ref){.tag = tag}, &one);
+        if (one.type == CN_TYPE_ANY || (type != CN_TYPE_ANY && one.type != type)) return CN_TYPE_ANY;
+        type = one.type;
+    }
+    return type;
+}
+
 cn_status api_value_to_val(const cn_value *value, val_ref *out)
 {
     uint8_t *raw = out->u.raw;
@@ -265,6 +285,44 @@ static cn_status text_write(struct val_sink *sink, const uint8_t *bytes, uint32_
     return CN_OK;
 }
 
+static double half_value(uint16_t half)
+{
+    const int exp = half >> 10 & 31, mant = half & 1023;
+    const double mag = exp == 0 ? ldexp(mant, -24) : exp == 31 ? (mant ? NAN : INFINITY) : ldexp(mant + 1024, exp - 25);
+    return half >> 15 ? -mag : mag;
+}
+
+/* A vector as the list of its elements: each element is val_text's float64 text, or its integer text for i8. */
+static cn_status vector_text(const cn_value *value, uint8_t style, struct val_sink *sink)
+{
+    const uint8_t element = (uint8_t)value->u.vector.element;
+    const uint32_t size = element == CN_VEC_F16   ? 2
+                          : element == CN_VEC_F32 ? 4
+                          : element == CN_VEC_F64 ? 8
+                          : element == CN_VEC_I8  ? 1
+                                                  : 0;
+    if (size == 0 || (value->u.vector.data == nullptr && value->u.vector.dim != 0)) return CN_ERR_ARGUMENT;
+    const uint8_t *data = value->u.vector.data;
+    CN_TRY(sink->write(sink, (const uint8_t *)"[", 1));
+    for (uint32_t i = 0; i < value->u.vector.dim; i++) {
+        if (i > 0) CN_TRY(sink->write(sink, (const uint8_t *)", ", style == VAL_TEXT_JSON ? 1 : 2));
+        val_ref item = {.tag = FMT_TAG_FLOAT};
+        if (element == CN_VEC_I8) {
+            item = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = (int8_t)data[i]};
+        } else if (element == CN_VEC_F16) {
+            item.u.f = half_value((uint16_t)(data[2 * i] | data[2 * i + 1] << 8));
+        } else if (element == CN_VEC_F32) {
+            float f;
+            memcpy(&f, data + 4 * (size_t)i, 4);
+            item.u.f = f;
+        } else {
+            memcpy(&item.u.f, data + 8 * (size_t)i, 8);
+        }
+        CN_TRY(val_text(&item, style, sink));
+    }
+    return sink->write(sink, (const uint8_t *)"]", 1);
+}
+
 cn_status cn_value_text(const cn_value *value, uint32_t style, uint64_t offset, char *buf, uint32_t cap, uint32_t *n,
                         uint8_t *done)
 {
@@ -275,7 +333,9 @@ cn_status cn_value_text(const cn_value *value, uint32_t style, uint64_t offset, 
         return CN_ERR_ARGUMENT;
     val_ref scalar;
     struct text_sink sink = {.base.write = text_write, .buf = buf, .skip = offset, .cap = cap};
-    if (value->flags == 0 && (value->type == CN_TYPE_DECIMAL ||
+    if (value->flags == 0 && value->type == CN_TYPE_VECTOR) {
+        CN_TRY(vector_text(value, style == CN_TEXT_JSON ? VAL_TEXT_JSON : VAL_TEXT_PLAIN, &sink.base));
+    } else if (value->flags == 0 && (value->type == CN_TYPE_DECIMAL ||
                               (value->type == CN_TYPE_RDF_TERM && value->u.term.kind != CN_RDF_IRI))) {
         CN_TRY(api_term_text(value, style == CN_TEXT_JSON, &sink.base));
     } else {
@@ -307,15 +367,73 @@ static void batch_end(struct api_runtime *runtime, cn_batch handle)
     api_leave();
 }
 
-/* The cell as val reads it; CN_ERR_ARGUMENT outside the batch. A column past the physical ones lives in the row's
- * overflow body, which only a worker reads. */
-cn_status batch_cell(const struct api_batch *batch, uint32_t col, uint32_t row, val_ref *out)
+enum : uint32_t { OV_FIRST = EXEC_COLS_MAX - 1 /* the first column a wide row keeps in its overflow body */ };
+
+struct overflow_job {
+    struct exec_ctx ctx;
+    struct api_batch *batch;
+    uint32_t row;
+    struct exec_ov_iter iter;
+};
+
+/* Decodes the row's overflow body into the batch's table: reading every column costs one pass over it. The body may
+ * be a temp large value, whose pages only a worker reads. */
+static enum sch_turn_result overflow_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
+{
+    (void)wait;
+    struct overflow_job *job = state;
+    struct api_batch *batch = job->batch;
+    const uint8_t *buf = job->iter.buf;
+    *status = exec_ov_open(&job->ctx, batch->slab.ptr, job->row, &job->iter);
+    while (*status == CN_OK) {
+        uint32_t col = 0;
+        val_ref value;
+        *status = exec_ov_next(&job->iter, &col, &value);
+        if (*status != CN_OK) break;
+        // A short value of a large body sits in the iterator's buffer: the batch's texts keep it until release.
+        const uint8_t *bytes = value.u.s.ptr;
+        if (exec_tag_body(value.tag) == EXEC_BODY_BYTES && bytes >= buf && bytes < buf + sizeof job->iter.buf)
+            *status = api_texts_copy(batch->vc.run, &batch->vc.texts, bytes, (uint32_t)value.u.s.len, &value.u.s.ptr);
+        if (*status == CN_OK) *(val_ref *)api_table_at(&batch->ov_cells, col - OV_FIRST) = value;
+    }
+    if (*status == CN_EOF) *status = CN_OK;
+    return SCH_DONE;
+}
+
+static cn_status overflow_load(struct api_batch *batch, uint32_t row)
+{
+    const struct exec_batch *rows = batch->slab.ptr;
+    struct api_run *run = batch->vc.run;
+    if (batch->ov_cells.pages == nullptr)
+        CN_TRY(api_texts_table(run, &batch->vc.texts, rows->n_cols - OV_FIRST, sizeof(val_ref), &batch->ov_cells));
+    else
+        for (uint32_t col = OV_FIRST; col < rows->n_cols; col++)
+            *(val_ref *)api_table_at(&batch->ov_cells, col - OV_FIRST) = (val_ref){.tag = FMT_TAG_NULL};
+    batch->ov_ready = false;
+    struct base_error error;
+    struct overflow_job job = {.ctx.run = run->ctx.run, .batch = batch, .row = row};
+    job.ctx.run.error = &error;
+    CN_TRY(api_task_run(run->runtime->sch, overflow_turn, &job));
+    batch->ov_row = row;
+    batch->ov_ready = true;
+    return CN_OK;
+}
+
+/* The cell as val reads it; CN_ERR_ARGUMENT outside the batch. */
+cn_status batch_cell(struct api_batch *batch, uint32_t col, uint32_t row, bool locked, val_ref *out)
 {
     const struct exec_batch *rows = batch->slab.ptr;
     if (col >= rows->n_cols || row >= rows->rows - batch->first) return CN_ERR_ARGUMENT;
-    if (rows->n_cols > EXEC_COLS_MAX && col >= EXEC_COLS_MAX - 1) return CN_ERR_UNSUPPORTED;
-    exec_cell_get(rows, col, batch->first + row, out);
-    return CN_OK;
+    if (rows->n_cols <= EXEC_COLS_MAX || col < OV_FIRST) {
+        exec_cell_get(rows, col, batch->first + row, out);
+        return CN_OK;
+    }
+    if (!locked) batch_lock(batch);
+    cn_status status = CN_OK;
+    if (!batch->ov_ready || batch->ov_row != batch->first + row) status = overflow_load(batch, batch->first + row);
+    if (status == CN_OK) *out = *(const val_ref *)api_table_at(&batch->ov_cells, col - OV_FIRST);
+    if (!locked) batch_unlock(batch);
+    return status;
 }
 
 cn_status cn_batch_rows(cn_batch handle, uint32_t *n)
@@ -338,11 +456,11 @@ cn_status cn_batch_value(cn_batch handle, uint32_t col, uint32_t row, cn_value *
     if (out == nullptr) return CN_ERR_ARGUMENT;
     *out = (cn_value){0};
     CN_TRY(batch_begin(handle, &runtime, &batch));
-    cn_status status = batch_cell(batch, col, row, &cell);
+    cn_status status = batch_cell(batch, col, row, false, &cell);
     if (status == CN_OK) api_value_from_val(&cell, out);
     if (status == CN_OK && api_value_lent(&cell)) {
         batch_lock(batch);
-        status = api_value_lend(batch, &batch->texts, &cell, out);
+        status = api_value_lend(&batch->vc, &batch->vc.texts, &cell, out);
         batch_unlock(batch);
         if (status != CN_OK) *out = (cn_value){0};
     }
@@ -355,16 +473,34 @@ cn_status cn_batch_release(cn_batch batch)
     return api_handle_close(batch.v, CN_KIND_BATCH, nullptr);
 }
 
-void batch_lock(struct api_batch *batch)
+void api_vc_lock(struct api_value_ctx *vc)
 {
     uint32_t idle = 0;
-    while (!atomic_compare_exchange_weak_explicit(&batch->lock, &idle, 1, memory_order_acquire, memory_order_relaxed))
+    while (!atomic_compare_exchange_weak_explicit(&vc->lock, &idle, 1, memory_order_acquire, memory_order_relaxed))
         idle = 0;
+}
+
+void api_vc_unlock(struct api_value_ctx *vc)
+{
+    atomic_store_explicit(&vc->lock, 0, memory_order_release);
+}
+
+void batch_lock(struct api_batch *batch)
+{
+    api_vc_lock(&batch->vc);
 }
 
 void batch_unlock(struct api_batch *batch)
 {
-    atomic_store_explicit(&batch->lock, 0, memory_order_release);
+    api_vc_unlock(&batch->vc);
+}
+
+cn_status api_vc_task(const struct api_value_ctx *vc, sch_turn_fn *turn, void *state)
+{
+    if (!sch_on_worker()) return api_task_run(vc->run->runtime->sch, turn, state);
+    cn_status status = CN_OK;
+    (void)turn(state, nullptr, &status);
+    return status;
 }
 
 enum column_kind : uint32_t { COLUMN_INT64 = 1, COLUMN_DOUBLE, COLUMN_BOOL };
@@ -378,7 +514,7 @@ static cn_status batch_column(cn_batch handle, uint32_t col, uint32_t kind, cons
     *data = nullptr;
     *valid = nullptr;
     CN_TRY(batch_begin(handle, &runtime, &batch));
-    struct api_run *run = batch->run;
+    struct api_run *run = batch->vc.run;
     uint32_t rows = ((const struct exec_batch *)batch->slab.ptr)->rows - batch->first;
     uint32_t width = kind == COLUMN_BOOL ? 1 : 8;
     uint32_t need = (rows * width + rows + 7) & ~7u;
@@ -398,7 +534,7 @@ static cn_status batch_column(cn_batch handle, uint32_t col, uint32_t kind, cons
         uint8_t *base = status == CN_OK ? (uint8_t *)batch->aux.ptr + batch->aux_used : nullptr;
         for (uint32_t row = 0; status == CN_OK && row < rows; row++) {
             uint8_t *flag = base + rows * width + row;
-            status = batch_cell(batch, col, row, &cell);
+            status = batch_cell(batch, col, row, true, &cell);
             if (status != CN_OK) break;
             *flag = cell.tag != FMT_TAG_NULL;
             if (cell.tag == FMT_TAG_NULL) {
@@ -535,11 +671,12 @@ static cn_status long_open(struct api_reader *reader, cn_value_event *event, cn_
 {
     const uint8_t tag = ((const lob_loc *)(const void *)reader->top.u.raw)->lob.inner_tag;
     CN_TRY(val_items_open(api_reader_items(reader, 0), &reader->top, reader->ctx.pool));
-    reader->meta[0] = (struct api_long_level){.tag = tag};
+    reader->meta[0] = (struct api_long_level){.tag = reader->pairs ? FMT_TAG_MAP : tag};
     reader->long_depth = 1;
     reader->state = READER_LONG;
-    *event = tag == FMT_TAG_MAP ? CN_VE_MAP_BEGIN : CN_VE_LIST_BEGIN;
+    *event = reader->meta[0].tag == FMT_TAG_MAP ? CN_VE_MAP_BEGIN : CN_VE_LIST_BEGIN;
     api_value_from_val(&reader->top, scalar);
+    if (reader->pairs) scalar->type = CN_TYPE_MAP;
     return CN_OK;
 }
 
@@ -617,7 +754,9 @@ static cn_status long_step(struct api_reader *reader, cn_value_event *event, cn_
     struct val_items *cur = api_reader_items(reader, d);
     struct api_long_level *m = &reader->meta[d % 2];
     const bool map = m->tag == FMT_TAG_MAP;
-    if (!m->done && !(map && m->phase == 1)) {
+    // An element's properties are a list of names and values in turn: each is an item of its own.
+    const bool pairs = reader->pairs && d == 0;
+    if (!m->done && !(map && !pairs && m->phase == 1)) {
         cn_status status = val_items_next(cur, &reader->key, &reader->item);
         if (status == CN_EOF) {
             m->done = 1;
@@ -634,13 +773,15 @@ static cn_status long_step(struct api_reader *reader, cn_value_event *event, cn_
         return reader->long_depth >= 2 ? level_pop(reader, reader->long_depth - 2) : CN_OK;
     }
     if (map && m->phase == 0) {
+        const val_ref *key = pairs ? &reader->item : &reader->key;
+        if (pairs && key->tag != FMT_TAG_STRING) return CN_ERR_CORRUPT_PAGE;
         m->phase = 1;
-        reader->item_part = 1;
+        reader->item_part = pairs ? 2 : 1;
         *event = CN_VE_MAP_KEY;
         scalar->type = CN_TYPE_STRING;
-        scalar->u.bytes.ptr = reader->key.u.s.ptr;
-        scalar->u.bytes.len = reader->key.u.s.len;
-        if (reader->key.u.s.ptr == nullptr) scalar->flags = CN_VALUE_LARGE;
+        scalar->u.bytes.ptr = key->u.s.ptr;
+        scalar->u.bytes.len = key->u.s.len;
+        if (key->u.s.ptr == nullptr) scalar->flags = CN_VALUE_LARGE;
         return CN_OK;
     }
     if (map) m->phase = 0;
@@ -657,7 +798,7 @@ static cn_status long_step(struct api_reader *reader, cn_value_event *event, cn_
         return CN_OK;
     }
     if (v->tag == FMT_TAG_PATH && v->u.s.ptr == nullptr) {
-        reader->path = (struct api_cell_lob){.batch = reader->batch, .large = true, .items = cur, .len = v->u.s.len};
+        reader->path = (struct api_cell_lob){.vc = reader->vc, .large = true, .items = cur, .len = v->u.s.len};
         path_begin(reader, v, event, scalar);
         return CN_OK;
     }
@@ -696,13 +837,15 @@ static enum sch_turn_result reader_turn(void *state, struct sch_wait_desc *wait,
 static cn_status reader_long(struct api_reader *reader, cn_value_event *event, cn_value *scalar)
 {
     struct reader_job job = {.reader = reader, .event = event, .scalar = scalar};
-    return api_task_run(reader->batch->run->runtime->sch, reader_turn, &job);
+    return api_vc_task(reader->vc, reader_turn, &job);
 }
 
 static enum sch_turn_result reader_close_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
 {
     (void)wait;
-    pc_stack_close(&((struct api_reader *)state)->saved);
+    struct api_reader *reader = state;
+    if (reader->stack_open) pc_stack_close(&reader->saved);
+    if (reader->element_lob) lob_drop_temp(&reader->ctx, &reader->element);
     *status = CN_OK;
     return SCH_DONE;
 }
@@ -722,7 +865,7 @@ static cn_status reader_next(struct api_reader *reader, cn_value_event *event, c
     if (reader->long_depth != 0 && reader->lob_open) return CN_ERR_MISUSE;
     if (reader->state == READER_PATH) return path_step(reader, event, scalar);
     if (reader->state == READER_START && top_is_path(reader)) {
-        reader->path = (struct api_cell_lob){.batch = reader->batch};
+        reader->path = (struct api_cell_lob){.vc = reader->vc};
         CN_TRY(api_lob_fill(&reader->path, &reader->top, true));
         path_begin(reader, &reader->top, event, scalar);
         return CN_OK;
@@ -732,7 +875,17 @@ static cn_status reader_next(struct api_reader *reader, cn_value_event *event, c
     if (reader->state == READER_START) {
         if (tag_is_container(reader->top.tag)) {
             reader->state = READER_RUN;
-            return reader_push(reader, &reader->top, event);
+            reader_scalar(reader, &reader->top, scalar);
+            CN_TRY(reader_push(reader, &reader->top, event));
+            if (reader->pairs) {
+                // Names and values in turn, read as a map's keys and values.
+                reader->frames[0].tag = FMT_TAG_MAP;
+                *event = CN_VE_MAP_BEGIN;
+                api_value_from_val(&reader->top, scalar);
+                scalar->type = CN_TYPE_MAP;
+                scalar->u.container.count /= 2;
+            }
+            return CN_OK;
         }
         reader->state = READER_TOP_DONE;
         *event = reader->top.tag == FMT_TAG_LOB_REF ? CN_VE_LARGE_SCALAR : CN_VE_SCALAR;
@@ -766,6 +919,10 @@ static cn_status reader_next(struct api_reader *reader, cn_value_event *event, c
     }
     if (frame->tag == FMT_TAG_MAP && frame->phase == 0) {
         uint64_t len = 0;
+        // An element's properties: the key is a whole string item.
+        uint8_t tag = FMT_TAG_STRING;
+        if (reader->pairs && reader->depth == 1 && (!base_rd_u8(&cur, &tag) || tag != FMT_TAG_STRING))
+            return CN_ERR_INTERNAL;
         if (!base_rd_leb128(&cur, &len) || len > base_cursor_remaining(&cur)) return CN_ERR_INTERNAL;
         frame->phase = 1;
         *event = CN_VE_MAP_KEY;
@@ -801,63 +958,157 @@ cn_status cn_value_reader_open(cn_batch handle, uint32_t col, uint32_t row, cn_v
         return api_error_out(err, &error);
     }
     val_ref cell;
-    status = batch_cell(batch, col, row, &cell);
+    struct api_reader *reader = nullptr;
+    status = batch_cell(batch, col, row, false, &cell);
     if (status != CN_OK) {
         base_error_set(&error, status, 0, "no such cell in this batch");
+    } else if ((reader = api_reader_claim(&batch->vc, &batch->reader, &cell)) == nullptr) {
+        base_error_set(&error, CN_ERR_RESULT_CREDIT, 0, "the result's memory has no room for another reader");
     } else {
-        batch_lock(batch);
-        bool taken = batch->reader_open;
-        batch->reader_open = true;
-        batch_unlock(batch);
-        if (taken) {
-            base_error_set(&error, CN_ERR_RESULT_CREDIT, 0, "close this batch's open reader first");
-        } else {
-            struct api_reader *reader = &batch->reader;
-            reader->batch = batch;
-            reader->top = cell;
-            reader->cur = (base_cursor){cell.u.s.ptr, cell.u.s.ptr};
-            reader->base = cell.u.s.ptr;
-            reader->depth = 0;
-            reader->long_depth = 0;
-            reader->item_part = 0;
-            reader->lob_open = false;
-            reader->stack_open = false;
-            reader->lend = false;
-            reader->texts = (struct api_texts){0};
-            reader->ctx = (struct run_ctx){.runtime = runtime->mem,
-                                           .account = batch->run->account,
-                                           .temp = batch->run->engine->temp,
-                                           .pool = batch->run->engine->pool,
-                                           .cancel = &batch->run->cancelled,
-                                           .error = &reader->error};
-            reader->state = READER_START;
-            status = api_handle_new(runtime, CN_KIND_VALUE_READER, reader, api_slot_of(handle.v), &out->v);
-            if (status != CN_OK) {
-                base_error_set(&error, status, 0, "the handle table is full");
-                api_reader_destroy(runtime, reader);
-            }
+        status = api_handle_new(runtime, CN_KIND_VALUE_READER, reader, api_slot_of(handle.v), &out->v);
+        if (status != CN_OK) {
+            base_error_set(&error, status, 0, "the handle table is full");
+            api_reader_destroy(runtime, reader);
         }
     }
     batch_end(runtime, handle);
     return api_error_out(err, &error);
 }
 
+struct api_reader *api_reader_claim(struct api_value_ctx *vc, struct api_reader *spare, const val_ref *top)
+{
+    struct api_run *run = vc->run;
+    bool taken = true;
+    if (spare != nullptr) {
+        api_vc_lock(vc);
+        taken = vc->reader_open;
+        vc->reader_open = true;
+        api_vc_unlock(vc);
+    }
+    struct api_reader *reader = spare;
+    mem_slab slab = {0};
+    if (taken) {
+        static_assert(sizeof(struct api_reader) <= MEM_SLAB_BYTES);
+        mem_runtime *mem = run->runtime->mem;
+        cn_status status = mem_slab_get(mem, run->account, &slab);
+        if (status == CN_ERR_NO_GRANT && mem_grant_grow(mem, run->account, 1))
+            status = mem_slab_get(mem, run->account, &slab);
+        if (status != CN_OK) return nullptr;
+        reader = memset(slab.ptr, 0, sizeof *reader);
+    }
+    reader->own = taken;
+    reader->slab = slab;
+    reader->vc = vc;
+    reader->top = *top;
+    reader->cur = (base_cursor){top->u.s.ptr, top->u.s.ptr};
+    reader->base = top->u.s.ptr;
+    reader->depth = 0;
+    reader->long_depth = 0;
+    reader->item_part = 0;
+    reader->lob_open = false;
+    reader->stack_open = false;
+    reader->lend = false;
+    reader->pairs = false;
+    reader->element_lob = false;
+    reader->texts = (struct api_texts){0};
+    reader->ctx = (struct run_ctx){.runtime = run->runtime->mem,
+                                   .account = run->account,
+                                   .temp = run->engine->temp,
+                                   .pool = run->engine->pool,
+                                   .cancel = &run->cancelled,
+                                   .error = &reader->error};
+    reader->state = READER_START;
+    return reader;
+}
+
 void api_reader_destroy(struct api_runtime *runtime, void *object)
 {
     struct api_reader *reader = object;
-    if (reader->stack_open) {
-        (void)api_task_run(runtime->sch, reader_close_turn, reader);
+    (void)runtime;
+    if (reader->stack_open || reader->element_lob) {
+        (void)api_vc_task(reader->vc, reader_close_turn, reader);
         reader->stack_open = false;
+        reader->element_lob = false;
     }
     api_texts_free(&reader->texts, true);
-    batch_lock(reader->batch);
-    reader->batch->reader_open = false;
-    batch_unlock(reader->batch);
+    if (reader->own) {
+        const struct api_run *run = reader->vc->run;
+        mem_slab_put(run->runtime->mem, run->account, reader->slab);
+        return;
+    }
+    api_vc_lock(reader->vc);
+    reader->vc->reader_open = false;
+    api_vc_unlock(reader->vc);
+}
+
+/* The argument readers of the host call running on this thread, which API_FN_READER handles name. */
+static thread_local struct api_value_ctx *t_fn_vc;
+static thread_local struct api_reader *t_fn_readers;
+
+void api_fn_readers_begin(struct api_value_ctx *vc, struct api_run *run, struct txn *txn)
+{
+    *vc = (struct api_value_ctx){.run = run, .txn = txn};
+    t_fn_vc = vc;
+    t_fn_readers = nullptr;
+}
+
+struct api_reader *api_fn_reader(uint64_t handle)
+{
+    if (t_fn_vc == nullptr || handle != API_FN_READER(api_slot_of(handle))) return nullptr;
+    struct api_reader *reader = t_fn_readers;
+    while (reader != nullptr && reader->fn_arg != api_slot_of(handle)) reader = reader->fn_next;
+    return reader;
+}
+
+static void fn_reader_drop(struct api_reader *reader)
+{
+    struct api_reader **at = &t_fn_readers;
+    while (*at != reader) at = &(*at)->fn_next;
+    *at = reader->fn_next;
+    api_reader_destroy(nullptr, reader);
+}
+
+cn_status api_fn_reader_open(uint32_t arg, const val_ref *value, cn_value_reader *out)
+{
+    out->v = 0;
+    if (t_fn_vc == nullptr || arg > API_SLOTS_MAX) return CN_ERR_MISUSE;
+    // An argument read again starts over.
+    struct api_reader *old = api_fn_reader(API_FN_READER(arg));
+    if (old != nullptr) fn_reader_drop(old);
+    struct api_reader *reader = api_reader_claim(t_fn_vc, nullptr, value);
+    if (reader == nullptr) return CN_ERR_MEMORY_LIMIT;
+    reader->fn_arg = arg;
+    reader->fn_next = t_fn_readers;
+    t_fn_readers = reader;
+    out->v = API_FN_READER(arg);
+    return CN_OK;
+}
+
+void api_fn_readers_end(void)
+{
+    while (t_fn_readers != nullptr) fn_reader_drop(t_fn_readers);
+    if (t_fn_vc != nullptr) api_texts_free(&t_fn_vc->texts, true);
+    t_fn_vc = nullptr;
 }
 
 cn_status cn_value_reader_close(cn_value_reader reader)
 {
-    return api_handle_close(reader.v, CN_KIND_VALUE_READER, nullptr);
+    struct api_reader *fn_reader = api_fn_reader(reader.v);
+    if (fn_reader == nullptr) return api_handle_close(reader.v, CN_KIND_VALUE_READER, nullptr);
+    fn_reader_drop(fn_reader);
+    return CN_OK;
+}
+
+/* The next event, its scalar's text lent. */
+static cn_status reader_next_lent(struct api_reader *reader, cn_value_event *event, cn_value *out,
+                                  struct base_error *error)
+{
+    cn_status status = reader_next(reader, event, out);
+    if (status == CN_OK && reader->lend) {
+        status = api_value_lend(reader->vc, &reader->texts, &reader->lent, out);
+        if (status != CN_OK) base_error_set(error, status, 0, "the text of this value could not be read");
+    }
+    return status;
 }
 
 cn_status cn_value_reader_next(cn_value_reader handle, cn_value_event *event, cn_value *scalar, cn_error *err)
@@ -872,17 +1123,13 @@ cn_status cn_value_reader_next(cn_value_reader handle, cn_value_event *event, cn
         return api_error_out(err, &error);
     }
     *event = 0;
-    cn_status status = api_enter(&runtime);
-    if (status == CN_OK) {
+    cn_value *out = scalar != nullptr ? scalar : &unused;
+    struct api_reader *fn_reader = api_fn_reader(handle.v);
+    cn_status status = fn_reader != nullptr ? reader_next_lent(fn_reader, event, out, &error) : api_enter(&runtime);
+    if (fn_reader == nullptr && status == CN_OK) {
         status = api_acquire(runtime, handle.v, CN_KIND_VALUE_READER, &object);
         if (status == CN_OK) {
-            struct api_reader *reader = object;
-            cn_value *out = scalar != nullptr ? scalar : &unused;
-            status = reader_next(reader, event, out);
-            if (status == CN_OK && reader->lend) {
-                status = api_value_lend(reader->batch, &reader->texts, &reader->lent, out);
-                if (status != CN_OK) base_error_set(&error, status, 0, "the text of this value could not be read");
-            }
+            status = reader_next_lent(object, event, out, &error);
             api_release(runtime, api_slot_of(handle.v));
         }
         api_leave();
@@ -893,24 +1140,31 @@ cn_status cn_value_reader_next(cn_value_reader handle, cn_value_event *event, cn
     return api_error_out(err, &error);
 }
 
+/* Leaves the container just begun: its end event comes next. */
+static cn_status reader_skip(struct api_reader *reader)
+{
+    if (reader->state == READER_LONG)
+        reader->meta[(reader->long_depth - 1) % 2].done = 1;
+    else if (reader->state == READER_PATH) {
+        reader->path_counted = true;
+        reader->path_left = 0;
+    } else if (reader->state == READER_RUN && reader->depth > 0)
+        reader->frames[reader->depth - 1].left = 0;
+    else
+        return CN_ERR_MISUSE;
+    return CN_OK;
+}
+
 cn_status cn_value_reader_skip(cn_value_reader handle)
 {
     struct api_runtime *runtime = nullptr;
     void *object = nullptr;
+    struct api_reader *fn_reader = api_fn_reader(handle.v);
+    if (fn_reader != nullptr) return reader_skip(fn_reader);
     CN_TRY(api_enter(&runtime));
     cn_status status = api_acquire(runtime, handle.v, CN_KIND_VALUE_READER, &object);
     if (status == CN_OK) {
-        struct api_reader *reader = object;
-        // Leaves the container just begun: its end event comes next.
-        if (reader->state == READER_LONG)
-            reader->meta[(reader->long_depth - 1) % 2].done = 1;
-        else if (reader->state == READER_PATH) {
-            reader->path_counted = true;
-            reader->path_left = 0;
-        } else if (reader->state == READER_RUN && reader->depth > 0)
-            reader->frames[reader->depth - 1].left = 0;
-        else
-            status = CN_ERR_MISUSE;
+        status = reader_skip(object);
         api_release(runtime, api_slot_of(handle.v));
     }
     api_leave();

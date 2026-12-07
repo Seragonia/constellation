@@ -662,7 +662,19 @@ static uint32_t buf_give_back(buf_pool *pool, uint32_t slabs)
 cn_status buf_account_open(buf_pool *pool, uint32_t min_slabs, uint32_t want_slabs, mem_account *out)
 {
     cn_status status = mem_account_open(pool->runtime, min_slabs, want_slabs, out);
-    while (status == CN_ERR_MEMORY_LIMIT && buf_give_back(pool, min_slabs) != 0)
-        status = mem_account_open(pool->runtime, min_slabs, want_slabs, out);
+    for (uint32_t examined = 0; status == CN_ERR_MEMORY_LIMIT;) {
+        if (buf_give_back(pool, min_slabs) != 0) {
+            status = mem_account_open(pool->runtime, min_slabs, want_slabs, out);
+            continue;
+        }
+        // The slabs the cache grew into may hold only dirty pages, as after a large write: a worker writes them, a
+        // batch at a time, until a group comes free or the cleaning hand has passed every frame.
+        if (!sch_on_worker() || atomic_load_explicit(&pool->frames_dirty, memory_order_relaxed) == 0 ||
+            examined >= atomic_load_explicit(&pool->frames_used, memory_order_relaxed))
+            break;
+        const uint32_t batch = buf_clean_and_wait(pool);
+        if (batch == 0) break;
+        examined += batch;
+    }
     return status;
 }

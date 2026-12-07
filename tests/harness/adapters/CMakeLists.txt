@@ -60,3 +60,15 @@ if(CN_GREMLIN_FEATURES)
     endif()
   endforeach()
 endif()
+
+# constellation: the engine as a DLL for the adapters' ctypes drivers (CN_LIBRARY=<path>); exports the C API calls they use.
+if(WIN32 AND TARGET api)
+  add_library(constellation_dll SHARED constellation.def)
+  set_target_properties(constellation_dll PROPERTIES LINKER_LANGUAGE C OUTPUT_NAME constellation)
+  target_link_libraries(constellation_dll PRIVATE api)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
+    target_link_options(constellation_dll PRIVATE LINKER:/machine:x64) # no object of its own names the machine
+  endif()
+  cn_add_test(u_api_exports COMMAND ${CMAKE_COMMAND} -DNM=${CMAKE_NM} -DLIBRARY=$<TARGET_LINKER_FILE:constellation_dll>
+              -DINCLUDE=${CMAKE_SOURCE_DIR}/include -P ${CMAKE_SOURCE_DIR}/tests/harness/api_exports.cmake)
+endif()

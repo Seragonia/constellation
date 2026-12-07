@@ -462,3 +462,63 @@ CN_TEST(u_exec_topk_vectors_equal)
     exec_test_stop(&fixture);
     CN_CHECK(ok);
 }
+
+/* Rows of (id, then KEY_COLS strings of KEY_TEXT bytes): the key is the list of those strings, 39,600 bytes, past the
+ * sorter's window. Rows 0, 1 and 3 have equal keys; row 2 differs from them only in the last byte of the last string.
+ */
+enum : uint32_t { KEY_COLS = 40, KEY_TEXT = 990, KEY_ROWS = 4 };
+
+static plan_ref long_key_plan(bool unique)
+{
+    static plan_ref cells[KEY_ROWS * (KEY_COLS + 1)];
+    static uint32_t tags[KEY_COLS + 1];
+    static char text[KEY_TEXT + 1];
+    plan_ref items[KEY_COLS];
+    for (uint32_t col = 0; col <= KEY_COLS; col++) tags[col] = PLAN_TYPE_ANY_TAGS;
+    for (uint32_t row = 0; row < KEY_ROWS; row++) {
+        cells[(size_t)row * (KEY_COLS + 1)] = exec_test_int(&fixture, row);
+        for (uint32_t col = 1; col <= KEY_COLS; col++) {
+            memset(text, 'a', KEY_TEXT);
+            text[KEY_TEXT] = 0;
+            if (row == 2 && col == KEY_COLS) text[KEY_TEXT - 1] = 'b';
+            cells[(size_t)row * (KEY_COLS + 1) + col] = exec_test_str(&fixture, text);
+        }
+    }
+    plan_ref input = exec_test_values(&fixture, KEY_ROWS, KEY_COLS + 1, cells, tags);
+    for (uint32_t i = 0; i < KEY_COLS; i++) items[i] = exec_test_col(&fixture, i + 1);
+    struct plan_expr list = {.kind = PLAN_EXPR_LIST, .child_count = KEY_COLS};
+    list.children = exec_test_list(&fixture, KEY_COLS, items);
+    struct plan_sort_key key = {.expr = exec_test_object(&fixture, &list, sizeof list)};
+    plan_ref key_ref = exec_test_object(&fixture, &key, sizeof key);
+    struct plan_sort sort = {.keys = exec_test_list(&fixture, 1, &key_ref)};
+    plan_ref node = exec_test_node(&fixture, PLAN_OP_SORT, input, &sort, sizeof sort, KEY_COLS + 1, tags);
+    struct plan_node *pinned = nullptr;
+    if (unique && plan_node_pin(&fixture.arena, node, &pinned) == CN_OK) {
+        pinned->flags |= PLAN_NODE_SORT_UNIQUE;
+        plan_node_unpin(&fixture.arena, node);
+    }
+    return exec_test_result(&fixture, node, KEY_COLS + 1, tags);
+}
+
+static void long_key_body(void *, uint32_t, int *failed)
+{
+    static char got[KEY_ROWS * (KEY_COLS + 1) * (KEY_TEXT + 1) + 64];
+    uint32_t batches = 0;
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    /* Unique keeps the first row of the equal keys (seq order) and the row whose key differs in its last byte. */
+    CN_CHECK(exec_test_rows(&fixture, long_key_plan(true), 16, got, sizeof got, &batches) == CN_OK);
+    CN_CHECK(topk_count(got) == 2 && strncmp(got, "0,", 2) == 0 && strstr(got, ";2,") != nullptr);
+    CN_CHECK(exec_test_rows(&fixture, long_key_plan(false), 16, got, sizeof got, &batches) == CN_OK);
+    const char *second = strstr(got, ";1,"), *third = strstr(got, ";3,"), *last = strstr(got, ";2,");
+    CN_CHECK(topk_count(got) == KEY_ROWS && strncmp(got, "0,", 2) == 0 && second != nullptr && third != nullptr &&
+             last != nullptr && second < third && third < last);
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_exec_sort_long_keys)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, long_key_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}

@@ -10,6 +10,7 @@ import ctypes
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,13 @@ CASE_TIMEOUT_S = 60
 EXIT_OK, EXIT_FAILED, EXIT_HARNESS, EXIT_CRASH = 0, 1, 2, 3
 CN_LANG_OPENCYPHER = 1
 CN_OK, CN_EOF = 0, 1
+CN_TYPE_NULL, CN_TYPE_BOOL, CN_TYPE_INT64, CN_TYPE_FLOAT64, CN_TYPE_STRING = 1, 2, 3, 4, 6
+CN_TYPE_NODE, CN_TYPE_JSON = 16, 25
+JAVA_ZERO_SECONDS = re.compile(r"((?:^|T)\d{2}:\d{2}):00(?![.\d])")
+CN_VALUE_LARGE, CN_TEXT_PLAIN = 1, 1
+CN_PART_LABELS, CN_PART_PROPERTIES = 1, 2
+(CN_VE_SCALAR, CN_VE_LARGE_SCALAR, CN_VE_LIST_BEGIN, CN_VE_LIST_END, CN_VE_MAP_BEGIN, CN_VE_MAP_KEY, CN_VE_MAP_END,
+ CN_VE_PATH_BEGIN, CN_VE_PATH_NODE, CN_VE_PATH_REL, CN_VE_PATH_END, CN_VE_END) = range(1, 13)
 PHASES = {1: "compile time", 2: "runtime"}
 SIDE_EFFECTS = (
     "+nodes",
@@ -608,6 +616,21 @@ def child_prepare_process(sanitizer_dir: str | None) -> None:
             os.add_dll_directory(sanitizer_dir)
 
 
+class CnValue(ctypes.Structure):
+    _fields_ = (("type", ctypes.c_uint32), ("flags", ctypes.c_uint32), ("raw", ctypes.c_uint8 * 40))
+
+
+class CnTableProcedureDef(ctypes.Structure):
+    _fields_ = (
+        ("struct_size", ctypes.c_uint32),
+        ("pad", ctypes.c_uint32),
+        ("signature", ctypes.c_char_p),
+        ("signature_len", ctypes.c_uint64),
+        ("cells", ctypes.POINTER(CnValue)),
+        ("rows", ctypes.c_uint64),
+    )
+
+
 class Driver:
     """The C API of 20-c-api.md through ctypes."""
 
@@ -622,10 +645,368 @@ class Driver:
         if missing:
             raise CaseError(f"the library lacks the C API: {', '.join(missing)}")
 
+        self._declare()
+        self.db = ctypes.c_uint64(0)
+        self.conn = ctypes.c_uint64(0)
+
+    def _declare(self) -> None:
+        handle, out, error = ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64), ctypes.c_void_p
+        signatures = {
+            "cn_open": (ctypes.c_char_p, ctypes.c_uint64, ctypes.c_void_p, out, error),
+            "cn_close": (handle,),
+            "cn_connect": (handle, out, error),
+            "cn_disconnect": (handle,),
+            "cn_prepare": (handle, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint32, out, error),
+            "cn_stmt_close": (handle,),
+            "cn_bind_value": (handle, ctypes.c_char_p, ctypes.c_uint64, ctypes.POINTER(CnValue)),
+            "cn_bind_text": (handle, ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_char_p,
+                             ctypes.c_uint64, error),
+            "cn_execute": (handle, out, error),
+            "cn_result_column_count": (handle, ctypes.POINTER(ctypes.c_uint32)),
+            "cn_result_column_name": (handle, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_char_p, ctypes.c_uint32,
+                                      ctypes.POINTER(ctypes.c_uint32)),
+            "cn_result_next": (handle, out, error),
+            "cn_result_close": (handle,),
+            "cn_batch_rows": (handle, ctypes.POINTER(ctypes.c_uint32)),
+            "cn_batch_release": (handle,),
+            "cn_value_reader_open": (handle, ctypes.c_uint32, ctypes.c_uint32, out, error),
+            "cn_value_reader_next": (handle, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(CnValue), error),
+            "cn_value_reader_lob": (handle, out),
+            "cn_value_reader_close": (handle,),
+            "cn_element_open": (handle, ctypes.POINTER(CnValue), ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint64,
+                                out, error),
+            "cn_lob_size": (handle, out),
+            "cn_lob_read": (handle, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint32,
+                            ctypes.POINTER(ctypes.c_uint32), error),
+            "cn_lob_close": (handle,),
+            "cn_value_text": (ctypes.POINTER(CnValue), ctypes.c_uint32, ctypes.c_uint64, ctypes.c_char_p,
+                              ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint8)),
+            "cn_register_table_procedure": (handle, ctypes.POINTER(CnTableProcedureDef), error),
+            "cn_error_phase": (error,),
+            "cn_error_code": (error,),
+            "cn_error_message": (error,),
+            "cn_error_language_code": (error,),
+        }
+        for name, argtypes in signatures.items():
+            function = getattr(self.lib, name)
+            function.argtypes = argtypes
+            function.restype = ctypes.c_uint32
+        self.lib.cn_error_message.restype = ctypes.c_char_p
+        self.lib.cn_error_language_code.restype = ctypes.c_char_p
+
+    # Errors and statements
+
+    def _failure(self, error: ctypes.Array[ctypes.c_uint64], status: int) -> dict[str, Any]:
+        message = (self.lib.cn_error_message(error) or b"").decode("utf-8", "replace")
+        code = (self.lib.cn_error_language_code(error) or b"").decode("utf-8", "replace")
+        phase = PHASES.get(self.lib.cn_error_phase(error), "unknown")
+        return {"status": "error", "error": {"code": status, "language_code": code, "phase": phase, "message": message}}
+
+    def run(self, text: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        """One statement in autocommit: its columns and rows as JSON values, or its error."""
+        error = (ctypes.c_uint64 * 99)()
+        stmt = ctypes.c_uint64(0)
+        data = text.encode("utf-8")
+        status = self.lib.cn_prepare(self.conn, CN_LANG_OPENCYPHER, data, len(data), 0, ctypes.byref(stmt), error)
+        if status != CN_OK:
+            return self._failure(error, status)
+        try:
+            for name, value in (params or {}).items():
+                status = self._bind(stmt, name, value, error)
+                if status != CN_OK:
+                    return self._failure(error, status)
+            result = ctypes.c_uint64(0)
+            status = self.lib.cn_execute(stmt, ctypes.byref(result), error)
+            if status != CN_OK:
+                return self._failure(error, status)
+            try:
+                return self._drain(result, error)
+            finally:
+                self.lib.cn_result_close(result)
+        finally:
+            self.lib.cn_stmt_close(stmt)
+
+    def _bind(self, stmt: ctypes.c_uint64, name: str, value: Any, error: ctypes.Array[ctypes.c_uint64]) -> int:
+        key = name.encode("utf-8")
+        plain = plain_json(value)
+        if isinstance(plain, (list, dict)):
+            text = json.dumps(plain).encode("utf-8")
+            return self.lib.cn_bind_text(stmt, key, len(key), CN_TYPE_JSON, text, len(text), error)
+        cell, keep = scalar_value(plain)
+        status = self.lib.cn_bind_value(stmt, key, len(key), ctypes.byref(cell))
+        del keep
+        return status
+
+    def _drain(self, result: ctypes.c_uint64, error: ctypes.Array[ctypes.c_uint64]) -> dict[str, Any]:
+        count = ctypes.c_uint32(0)
+        self.lib.cn_result_column_count(result, ctypes.byref(count))
+        columns = []
+        buf, got = ctypes.create_string_buffer(256), ctypes.c_uint32(0)
+        for index in range(count.value):
+            name = b""
+            while self.lib.cn_result_column_name(result, index, len(name), buf, len(buf), ctypes.byref(got)) == CN_OK:
+                name += buf.raw[: got.value]
+                if got.value < len(buf):
+                    break
+            columns.append(name.decode("utf-8", "replace"))
+        rows: list[list[Any]] = []
+        while True:
+            batch = ctypes.c_uint64(0)
+            status = self.lib.cn_result_next(result, ctypes.byref(batch), error)
+            if status == CN_EOF:
+                break
+            if status != CN_OK:
+                return self._failure(error, status)
+            try:
+                n = ctypes.c_uint32(0)
+                self.lib.cn_batch_rows(batch, ctypes.byref(n))
+                for row in range(n.value):
+                    rows.append([self._cell(batch, col, row) for col in range(count.value)])
+            finally:
+                self.lib.cn_batch_release(batch)
+        return {"status": "ok", "columns": columns, "rows": rows}
+
+    # Values
+
+    def _reader(self, reader: ctypes.c_uint64, batch: ctypes.c_uint64) -> Any:
+        error = (ctypes.c_uint64 * 99)()
+        event, cell = ctypes.c_uint32(0), CnValue()
+        stack: list[Any] = []
+        keys: list[str | None] = []
+        done: Any = None
+        finished = False
+
+        def put(value: Any) -> None:
+            nonlocal done, finished
+            if not stack:
+                done, finished = value, True
+                return
+            top = stack[-1]
+            if top["t"] == "map":
+                top["entries"].append([keys.pop(), value])
+            else:
+                top["items"].append(value)
+
+        while not finished:
+            status = self.lib.cn_value_reader_next(reader, ctypes.byref(event), ctypes.byref(cell), error)
+            if status != CN_OK:
+                raise CaseError(f"value reader: {self._failure(error, status)['error']['message']}")
+            kind = event.value
+            if kind in (CN_VE_SCALAR, CN_VE_PATH_NODE, CN_VE_PATH_REL):
+                put(self._scalar(cell, batch))
+            elif kind == CN_VE_LARGE_SCALAR:
+                put(self._large(reader, cell))
+            elif kind == CN_VE_LIST_BEGIN:
+                stack.append({"t": "list", "items": []})
+            elif kind == CN_VE_MAP_BEGIN:
+                stack.append({"t": "map", "entries": []})
+            elif kind == CN_VE_MAP_KEY:
+                key = self._large(reader, cell) if cell.flags & CN_VALUE_LARGE else self._scalar(cell, batch)
+                keys.append(key)
+            elif kind == CN_VE_PATH_BEGIN:
+                stack.append({"t": "path", "items": []})
+            elif kind in (CN_VE_LIST_END, CN_VE_MAP_END, CN_VE_PATH_END):
+                top = stack.pop()
+                put(top["items"] if top["t"] == "list" else path_json(top) if top["t"] == "path" else top)
+            elif kind == CN_VE_END:
+                finished = True
+            else:
+                raise CaseError(f"value reader: unexpected event {kind}")
+        return done
+
+    def _cell(self, batch: ctypes.c_uint64, col: int, row: int) -> Any:
+        error = (ctypes.c_uint64 * 99)()
+        reader = ctypes.c_uint64(0)
+        status = self.lib.cn_value_reader_open(batch, col, row, ctypes.byref(reader), error)
+        if status != CN_OK:
+            raise CaseError(f"value reader: {self._failure(error, status)['error']['message']}")
+        try:
+            return self._reader(reader, batch)
+        finally:
+            self.lib.cn_value_reader_close(reader)
+
+    def _large(self, reader: ctypes.c_uint64, cell: CnValue) -> Any:
+        error = (ctypes.c_uint64 * 99)()
+        lob = ctypes.c_uint64(0)
+        if self.lib.cn_value_reader_lob(reader, ctypes.byref(lob)) != CN_OK:
+            raise CaseError("value reader: a large value has no reader")
+        try:
+            size = ctypes.c_uint64(0)
+            self.lib.cn_lob_size(lob, ctypes.byref(size))
+            buf = ctypes.create_string_buffer(max(int(size.value), 1))
+            got, at = ctypes.c_uint32(0), 0
+            while at < size.value:
+                status = self.lib.cn_lob_read(lob, at, ctypes.byref(buf, at), int(size.value) - at, ctypes.byref(got),
+                                              error)
+                if status != CN_OK or got.value == 0:
+                    raise CaseError("value reader: a large value ended early")
+                at += got.value
+            data = buf.raw[: size.value]
+        finally:
+            self.lib.cn_lob_close(lob)
+        return data.decode("utf-8", "replace") if cell.type == CN_TYPE_STRING else {"t": "bytes", "value": data.hex()}
+
+    def _text(self, cell: CnValue) -> str:
+        parts, at = [], 0
+        buf = ctypes.create_string_buffer(256)
+        got, done = ctypes.c_uint32(0), ctypes.c_uint8(0)
+        while not done.value:
+            if self.lib.cn_value_text(ctypes.byref(cell), CN_TEXT_PLAIN, at, buf, len(buf), ctypes.byref(got),
+                                      ctypes.byref(done)) != CN_OK:
+                raise CaseError(f"cn_value_text failed on type {cell.type}")
+            parts.append(buf.raw[: got.value])
+            at += got.value
+        return b"".join(parts).decode("utf-8", "replace")
+
+    def _element(self, batch: ctypes.c_uint64, cell: CnValue, part: int) -> Any:
+        error = (ctypes.c_uint64 * 99)()
+        reader = ctypes.c_uint64(0)
+        status = self.lib.cn_element_open(batch, ctypes.byref(cell), part, None, 0, ctypes.byref(reader), error)
+        if status != CN_OK:
+            raise CaseError(f"element: {self._failure(error, status)['error']['message']}")
+        try:
+            return self._reader(reader, batch)
+        finally:
+            self.lib.cn_value_reader_close(reader)
+
+    def _scalar(self, cell: CnValue, batch: ctypes.c_uint64) -> Any:
+        raw = bytes(cell.raw)
+        match cell.type:
+            case 1 | 24:
+                return None
+            case 2:
+                return bool(raw[0])
+            case 3:
+                return struct.unpack_from("<q", raw)[0]
+            case 4:
+                return struct.unpack_from("<d", raw)[0]
+            case 6 | 7:
+                ptr, size = struct.unpack_from("<QQ", raw)
+                data = ctypes.string_at(ptr, size) if size else b""
+                return data.decode("utf-8", "replace") if cell.type == CN_TYPE_STRING else {"t": "bytes",
+                                                                                           "value": data.hex()}
+            case 5:
+                return {"t": "decimal", "value": self._text(cell)}
+            case 16 | 17:
+                ident = struct.unpack_from("<Q", raw, 8)[0]
+                names = self._element(batch, cell, CN_PART_LABELS)
+                props = self._element(batch, cell, CN_PART_PROPERTIES)
+                entries = props["entries"] if isinstance(props, dict) else []
+                if cell.type == CN_TYPE_NODE:
+                    return {"t": "node", "id": ident, "labels": names or [], "props": entries}
+                start = struct.unpack_from("<Q", raw, 16)[0]
+                rel_type = names[0] if names else ""
+                return {"t": "rel", "id": ident, "type": rel_type, "props": entries, "start": start}
+            case _:
+                # Temporal values, durations and UUIDs compare by their text as the TCK writes it, which leaves out
+                # zero seconds as Java's java.time does: 12:00, not 12:00:00.
+                return JAVA_ZERO_SECONDS.sub(r"\1", self._text(cell))
+
+    # A case
+
+    def snapshot(self) -> dict[str, Any]:
+        nodes = self.run("MATCH (n) RETURN n")
+        rels = self.run("MATCH ()-[r]->() RETURN r")
+        if nodes["status"] != "ok" or rels["status"] != "ok":
+            raise CaseError("the graph snapshot query failed")
+        return {
+            "nodes": [[cell["id"], cell["labels"], cell["props"]] for (cell,) in nodes["rows"]],
+            "relationships": [[cell["id"], cell["type"], cell["props"]] for (cell,) in rels["rows"]],
+        }
+
+    def register(self, proc: dict[str, Any]) -> None:
+        def fields(pairs: list[list[str]]) -> str:
+            return ", ".join(f"{name} :: {kind}" for name, kind in pairs)
+
+        signature = f"{proc['name']}({fields(proc['inputs'])}) :: ({fields(proc['outputs'])})".encode("utf-8")
+        order = [name for name, _ in proc["inputs"]] + [name for name, _ in proc["outputs"]]
+        where = {name: index for index, name in enumerate(proc["columns"])}
+        cells = (CnValue * max(len(proc["rows"]) * len(order), 1))()
+        keep = []
+        for row_index, row in enumerate(proc["rows"]):
+            for col_index, name in enumerate(order):
+                value, held = scalar_value(plain_json(row[where[name]]))
+                cells[row_index * len(order) + col_index] = value
+                keep.append(held)
+        definition = CnTableProcedureDef(ctypes.sizeof(CnTableProcedureDef), 0, signature, len(signature),
+                                         ctypes.cast(cells, ctypes.POINTER(CnValue)), len(proc["rows"]))
+        error = (ctypes.c_uint64 * 99)()
+        status = self.lib.cn_register_table_procedure(self.db, ctypes.byref(definition), error)
+        if status != CN_OK:
+            raise CaseError(f"procedure {proc['name']}: {self._failure(error, status)['error']['message']}")
+
     def run_case(self, request: dict[str, Any]) -> dict[str, Any]:
-        # The value reader, parameter binding and table procedures need the cn_value and cn_table_procedure_def
-        # layouts, which 11-values-api.md and 20-c-api.md have not frozen yet.
-        raise CaseError(f"the C API value layouts are not frozen; {len(request['setup'])} setup statement(s) unrun")
+        error = (ctypes.c_uint64 * 99)()
+        status = self.lib.cn_open(None, 0, None, ctypes.byref(self.db), error)
+        if status != CN_OK:
+            raise CaseError(f"cn_open: {self._failure(error, status)['error']['message']}")
+        try:
+            status = self.lib.cn_connect(self.db, ctypes.byref(self.conn), error)
+            if status != CN_OK:
+                raise CaseError(f"cn_connect: {self._failure(error, status)['error']['message']}")
+            try:
+                for proc in request["procedures"]:
+                    self.register(proc)
+                for text in request["setup"]:
+                    outcome = self.run(text)
+                    if outcome["status"] != "ok":
+                        raise CaseError(f"setup failed: {outcome['error']['message']}")
+                before = self.snapshot()
+                query = self.run(request["query"], request["params"])
+                controls = [self.run(text) for text in request["controls"]]
+                return {"query": query, "controls": controls, "before": before, "after": self.snapshot()}
+            finally:
+                self.lib.cn_disconnect(self.conn)
+        finally:
+            self.lib.cn_close(self.db)
+
+
+def plain_json(obj: Any) -> Any:
+    """A request value as plain JSON: typed maps become objects; scalars stay."""
+    if isinstance(obj, list):
+        return [plain_json(item) for item in obj]
+    if isinstance(obj, dict) and obj.get("t") == "map":
+        return {key: plain_json(value) for key, value in obj["entries"]}
+    if isinstance(obj, dict) and obj.get("t") == "null":
+        return None
+    if isinstance(obj, dict):
+        raise CaseError(f"a parameter or procedure value of kind {obj.get('t')} cannot be bound")
+    return obj
+
+
+def scalar_value(obj: Any) -> tuple[CnValue, Any]:
+    """A cn_value for a plain scalar, and the buffer its pointer borrows."""
+    cell, held = CnValue(), None
+    if obj is None:
+        cell.type = CN_TYPE_NULL
+    elif isinstance(obj, bool):
+        cell.type, cell.raw[0] = CN_TYPE_BOOL, int(obj)
+    elif isinstance(obj, int):
+        cell.type = CN_TYPE_INT64
+        struct.pack_into("<q", cell.raw, 0, obj)
+    elif isinstance(obj, float):
+        cell.type = CN_TYPE_FLOAT64
+        struct.pack_into("<d", cell.raw, 0, obj)
+    elif isinstance(obj, str):
+        held = ctypes.create_string_buffer(obj.encode("utf-8"))
+        cell.type = CN_TYPE_STRING
+        struct.pack_into("<QQ", cell.raw, 0, ctypes.addressof(held), len(held) - 1)
+    else:
+        raise CaseError(f"{obj!r} is not a scalar")
+    return cell, held
+
+
+def path_json(path: dict[str, Any]) -> dict[str, Any]:
+    """A path's steps with each relationship id +1 when it points along the path and -1 when against it."""
+    items, previous = [], None
+    for step in path["items"]:
+        if step.get("t") == "rel":
+            items.append({"t": "rel", "id": 1 if step["start"] == previous else -1, "type": step["type"],
+                          "props": step["props"]})
+        else:
+            previous = step["id"]
+            items.append(step)
+    return {"t": "path", "items": items}
 
 
 def child_main() -> int:

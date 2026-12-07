@@ -17,10 +17,11 @@ struct exec_funcs;
 struct sch;
 
 /* What one open takes in accounts beside its tables, part of the minimum limit: the engine's, name interning's, the
- * job table's and one prepared statement's at its minimum of 1. */
+ * job table's, one prepared statement's at its minimum of 1 and the builder's that holds its text while it is
+ * prepared in pieces, also 1. */
 enum : uint32_t {
     API_ENGINE_ACCOUNT_WANT = 8,
-    API_DB_ACCOUNT_SLABS = API_ENGINE_ACCOUNT_WANT + STORE_INTERN_SLABS + ALG_JOB_TABLE_SLABS + 1
+    API_DB_ACCOUNT_SLABS = API_ENGINE_ACCOUNT_WANT + STORE_INTERN_SLABS + ALG_JOB_TABLE_SLABS + 2
 };
 
 enum : uint32_t { API_TMPL_PAGES = 64, API_TMPL_PAGE_BUCKETS = 1024 };
@@ -33,6 +34,13 @@ struct api_templates {
     struct api_tmpl **pages[API_TMPL_PAGES];
     struct api_tmpl *first, *last; /* in the order they were added */
     uint64_t count;
+};
+
+/* The host registrations of one database (api_host.c): each in its own chunk of the database's account, kept until
+ * close, since the function registry's entries point into them. lock serializes registrations. */
+struct api_hosts {
+    os_mutex lock;
+    struct api_host *first;
 };
 
 /* One open database. Everything is set by api_engine_open and constant until api_engine_close, so statements read
@@ -48,6 +56,7 @@ struct api_engine {
     os_dir *temp_parent;
     os_dir *temp_dir; /* the private directory of the temp file, and of an in-memory database's file */
     os_file *temp_file;
+    os_file *temp_owner; /* the owner record in temp_dir, held locked until close */
     struct tmp_space *temp;
     struct ckpt *ckpt;
     struct exec_funcs *funcs;
@@ -55,7 +64,9 @@ struct api_engine {
     mem_slab events_slab;
     struct alg_env alg; /* exec_ctx.host of every statement */
     struct io_fs fs;    /* exec_ctx.fs of every statement; its grants change under its own lock */
+    struct io_fs no_fs; /* exec_ctx.fs of a restricted connection's own statements: IO_FS_RESTRICTED */
     struct api_templates templates;
+    struct api_hosts hosts;
     uint32_t threads;
     uint32_t busy_timeout_ms;
     uint8_t slot; /* the file's pool slot */
@@ -94,4 +105,6 @@ void api_engine_health(struct api_engine *engine, struct cn_db_health *out);
  * space closes, dropping the streams of the templates still registered. */
 void api_templates_open(struct api_engine *engine);
 void api_templates_close(struct api_engine *engine);
+void api_hosts_open(struct api_engine *engine);
+void api_hosts_close(struct api_engine *engine);
 #endif

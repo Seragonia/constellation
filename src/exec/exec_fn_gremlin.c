@@ -21,6 +21,7 @@ enum : uint32_t {
     T_REL = 1u << FMT_TAG_RELATIONSHIP,
     T_BOOL = 1u << FMT_TAG_TRUE | 1u << FMT_TAG_FALSE,
     T_NULL = 1u << FMT_TAG_NULL,
+    T_SET = 1u << FMT_TAG_SET,
     T_ANY = PLAN_TYPE_ANY_TAGS,
 };
 
@@ -67,7 +68,7 @@ static cn_status finish(struct fn_out *out, cn_status status, val_ref *result)
 static cn_status list_open(struct exec_ctx *ctx, const val_ref *list, struct fn_iter *iter)
 {
     cn_status status = fn_iter_open(iter, ctx, list);
-    if (status == CN_OK && iter->tag != FMT_TAG_LIST) {
+    if (status == CN_OK && iter->tag != FMT_TAG_LIST && iter->tag != FMT_TAG_SET) {
         fn_iter_close(iter);
         return fn_type_error(ctx);
     }
@@ -137,15 +138,101 @@ static bool word_is(const val_ref *value, const char *word)
     return true;
 }
 
+static cn_status label_into(struct exec_ctx *ctx, const val_ref *element, struct fn_out *out);
+
+static cn_status as_text_into(struct exec_ctx *ctx, struct fn_out *out, const val_ref *value);
+
+static cn_status literal_into(struct fn_out *out, const char *text)
+{
+    return fn_out_add(out, (const uint8_t *)text, strlen(text));
+}
+
+static cn_status number_into(struct fn_out *out, uint64_t n)
+{
+    char digits[24];
+    int len = snprintf(digits, sizeof digits, "%llu", (unsigned long long)n);
+    return fn_out_add(out, (const uint8_t *)digits, (uint64_t)len);
+}
+
+/* A vertex as v[id], an edge as e[id][out-label->in], as TinkerPop writes them. */
+static cn_status element_into(struct exec_ctx *ctx, const val_ref *element, struct fn_out *out)
+{
+    if (element->tag == FMT_TAG_NODE) {
+        CN_TRY(literal_into(out, "v["));
+        CN_TRY(number_into(out, exec_u64_at(element->u.raw, 1)));
+        return literal_into(out, "]");
+    }
+    CN_TRY(literal_into(out, "e["));
+    CN_TRY(number_into(out, exec_u64_at(element->u.raw, 4)));
+    CN_TRY(literal_into(out, "]["));
+    CN_TRY(number_into(out, exec_u64_at(element->u.raw, 1)));
+    CN_TRY(literal_into(out, "-"));
+    CN_TRY(label_into(ctx, element, out));
+    CN_TRY(literal_into(out, "->"));
+    CN_TRY(number_into(out, exec_u64_at(element->u.raw, 3)));
+    return literal_into(out, "]");
+}
+
+/* A list as [a, b] and a map as {k=v}, each item as its own text. */
+static cn_status items_into(struct exec_ctx *ctx, const val_ref *value, struct fn_out *out)
+{
+    const bool map = fn_tag(value) == FMT_TAG_MAP;
+    struct fn_iter iter = {0};
+    val_ref key, item;
+    CN_TRY(fn_iter_open(&iter, ctx, value));
+    cn_status status = literal_into(out, map ? "{" : "[");
+    for (bool first = true; status == CN_OK && (status = fn_iter_next(&iter, &key, &item)) == CN_OK; first = false) {
+        if (!first) status = literal_into(out, ", ");
+        if (status == CN_OK && map) status = as_text_into(ctx, out, &key);
+        if (status == CN_OK && map) status = literal_into(out, "=");
+        if (status == CN_OK) status = as_text_into(ctx, out, &item);
+        item_release(ctx, &key);
+        item_release(ctx, &item);
+    }
+    fn_iter_close(&iter);
+    if (status == CN_EOF) status = CN_OK;
+    return status == CN_OK ? literal_into(out, map ? "}" : "]") : status;
+}
+
+static cn_status as_text_into(struct exec_ctx *ctx, struct fn_out *out, const val_ref *value)
+{
+    switch (fn_tag(value)) {
+    case FMT_TAG_NODE:
+    case FMT_TAG_RELATIONSHIP: return element_into(ctx, value, out);
+    case FMT_TAG_LIST:
+    case FMT_TAG_SET:
+    case FMT_TAG_MAP: return items_into(ctx, value, out);
+    default: return text_into(ctx, out, value);
+    }
+}
+
+/* The argument of a conversion that cannot read it, named in the message by its text. */
+static cn_status parse_error(struct exec_ctx *ctx, const val_ref *value)
+{
+    struct fn_out text;
+    fn_out_init(&text, ctx, FMT_TAG_STRING);
+    cn_status status = as_text_into(ctx, &text, value);
+    if (status != CN_OK) {
+        fn_out_close(&text);
+        return status;
+    }
+    val_ref built = null_value();
+    CN_TRY(fn_out_end(&text, &built));
+    if (built.tag == FMT_TAG_LOB_REF) return exec_error(ctx, CN_ERR_ARGUMENT, EXEC_DETAIL_ARG_VALUE, nullptr, 0);
+    const cn_slice name = {built.u.s.ptr, built.u.s.len};
+    return exec_error(ctx, CN_ERR_ARGUMENT, EXEC_DETAIL_ARG_VALUE, &name, 1);
+}
+
 static cn_status fn_as_string(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
+    if (fn_is_null(&args[0])) return parse_error(ctx, &args[0]);
     if (fn_tag(&args[0]) == FMT_TAG_STRING) {
         *out = args[0];
         return CN_OK;
     }
     struct fn_out result;
     fn_out_init(&result, ctx, FMT_TAG_STRING);
-    return finish(&result, text_into(ctx, &result, &args[0]), out);
+    return finish(&result, as_text_into(ctx, &result, &args[0]), out);
 }
 
 static cn_status fn_as_bool(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
@@ -157,9 +244,11 @@ static cn_status fn_as_bool(struct exec_ctx *ctx, const val_ref *args, uint32_t,
     case FMT_TAG_FLOAT: *out = bool_value(args[0].u.f != 0 && !isnan(args[0].u.f)); return CN_OK;
     default: break;
     }
-    if (fn_tag(&args[0]) != FMT_TAG_STRING) return fn_type_error(ctx);
-    *out = bool_value(word_is(&args[0], "true"));
-    return CN_OK;
+    if (word_is(&args[0], "true") || word_is(&args[0], "false")) {
+        *out = bool_value(word_is(&args[0], "true"));
+        return CN_OK;
+    }
+    return parse_error(ctx, &args[0]);
 }
 
 static cn_status fn_as_number(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
@@ -196,6 +285,11 @@ static cn_status fn_conjoin(struct exec_ctx *ctx, const val_ref *args, uint32_t,
     struct fn_out result;
     val_ref key, item;
     bool first = true;
+    if (fn_is_null(&args[0])) return exec_error(ctx, CN_ERR_ARGUMENT, EXEC_DETAIL_ARG_VALUE, nullptr, 0);
+    if (fn_is_null(&args[1])) {
+        *out = null_value();
+        return CN_OK;
+    }
     CN_TRY(list_open(ctx, &args[0], &iter));
     fn_out_init(&result, ctx, FMT_TAG_STRING);
     cn_status status = CN_OK;
@@ -359,8 +453,38 @@ static cn_status append_all(struct exec_ctx *ctx, struct fn_out *result, const v
     return status == CN_EOF ? CN_OK : status;
 }
 
+/* An error of one argument of a collection step, keyed "step:argument" or "step:traversal" as the error table names it. */
+static cn_status arg_error(struct exec_ctx *ctx, const char *step, const char *part, cn_status code, uint32_t detail)
+{
+    char key[32];
+    (void)snprintf(key, sizeof key, "%s:%s", step, part);
+    const cn_slice outer = ctx->func;
+    ctx->func = (cn_slice){(const uint8_t *)key, strlen(key)};
+    cn_status status = exec_error(ctx, code, detail, nullptr, 0);
+    ctx->func = outer;
+    return status;
+}
+
+static bool is_collection(const val_ref *value)
+{
+    return fn_tag(value) == FMT_TAG_LIST || fn_tag(value) == FMT_TAG_SET;
+}
+
+/* The incoming traverser and the argument of a collection step must both be lists or sets. args[2] is 1 when the
+ * argument came from a nested traversal. */
+static cn_status collection_args(struct exec_ctx *ctx, const val_ref *args, const char *step)
+{
+    if (fn_is_null(&args[0])) return exec_error(ctx, CN_ERR_ARGUMENT, EXEC_DETAIL_ARG_VALUE, nullptr, 0);
+    if (!is_collection(&args[0])) return fn_type_error(ctx);
+    const char *part = args[2].u.i != 0 ? "traversal" : "argument";
+    if (fn_is_null(&args[1])) return arg_error(ctx, step, part, CN_ERR_ARGUMENT, EXEC_DETAIL_ARG_VALUE);
+    if (!is_collection(&args[1])) return arg_error(ctx, step, part, CN_ERR_TYPE, EXEC_DETAIL_ARG_TYPE);
+    return CN_OK;
+}
+
 static cn_status fn_combine(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
+    CN_TRY(collection_args(ctx, args, "combine"));
     struct fn_out result;
     fn_out_init(&result, ctx, FMT_TAG_LIST);
     cn_status status = append_all(ctx, &result, &args[0]);
@@ -391,32 +515,39 @@ static cn_status keep_unique(struct exec_ctx *ctx, struct fn_out *result, const 
     return status == CN_EOF ? CN_OK : status;
 }
 
+/* The set operations give sets: each item once, in no order. */
 static cn_status fn_difference(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
+    CN_TRY(collection_args(ctx, args, "difference"));
     struct fn_out result;
-    fn_out_init(&result, ctx, FMT_TAG_LIST);
+    fn_out_init(&result, ctx, FMT_TAG_SET);
     return finish(&result, keep_unique(ctx, &result, &args[0], &args[1], KEEP_ABSENT), out);
 }
 
 static cn_status fn_intersect(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
+    CN_TRY(collection_args(ctx, args, "intersect"));
     struct fn_out result;
-    fn_out_init(&result, ctx, FMT_TAG_LIST);
+    fn_out_init(&result, ctx, FMT_TAG_SET);
     return finish(&result, keep_unique(ctx, &result, &args[0], &args[1], KEEP_PRESENT), out);
 }
 
 static cn_status fn_disjunct(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
+    CN_TRY(collection_args(ctx, args, "disjunct"));
     struct fn_out result;
-    fn_out_init(&result, ctx, FMT_TAG_LIST);
+    fn_out_init(&result, ctx, FMT_TAG_SET);
     cn_status status = keep_unique(ctx, &result, &args[0], &args[1], KEEP_ABSENT);
     if (status == CN_OK) status = keep_unique(ctx, &result, &args[1], &args[0], KEEP_ABSENT);
     return finish(&result, status, out);
 }
 
-static cn_status merge_maps(struct exec_ctx *ctx, const val_ref *left, const val_ref *right, val_ref *out)
+static cn_status merge_maps(struct exec_ctx *ctx, const val_ref *left, const val_ref *right, bool traversal,
+                            val_ref *out)
 {
-    if (fn_tag(right) != FMT_TAG_MAP) return fn_type_error(ctx);
+    if (fn_is_null(right))
+        return arg_error(ctx, "merge", traversal ? "traversal" : "argument", CN_ERR_ARGUMENT, EXEC_DETAIL_ARG_VALUE);
+    if (fn_tag(right) != FMT_TAG_MAP) return arg_error(ctx, "merge", "map", CN_ERR_TYPE, EXEC_DETAIL_ARG_TYPE);
     struct fn_iter first = {0}, second = {0};
     CN_TRY(fn_iter_open(&first, ctx, left));
     cn_status status = fn_iter_open(&second, ctx, right);
@@ -453,9 +584,13 @@ static cn_status merge_maps(struct exec_ctx *ctx, const val_ref *left, const val
 
 static cn_status fn_merge(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
-    if (fn_tag(&args[0]) == FMT_TAG_MAP) return merge_maps(ctx, &args[0], &args[1], out);
+    const bool traversal = args[2].u.i != 0;
+    if (fn_tag(&args[0]) == FMT_TAG_MAP) return merge_maps(ctx, &args[0], &args[1], traversal, out);
+    if (is_collection(&args[0]) && fn_tag(&args[1]) == FMT_TAG_MAP)
+        return arg_error(ctx, "merge", traversal ? "traversal" : "mismatch", CN_ERR_TYPE, EXEC_DETAIL_ARG_TYPE);
+    CN_TRY(collection_args(ctx, args, "merge"));
     struct fn_out result;
-    fn_out_init(&result, ctx, FMT_TAG_LIST);
+    fn_out_init(&result, ctx, FMT_TAG_SET);
     cn_status status = keep_unique(ctx, &result, &args[0], &args[0], KEEP_ANY);
     if (status == CN_OK) status = keep_unique(ctx, &result, &args[1], &args[0], KEEP_ABSENT);
     return finish(&result, status, out);
@@ -480,6 +615,7 @@ static cn_status fn_product(struct exec_ctx *ctx, const val_ref *args, uint32_t,
     struct fn_iter iter = {0};
     struct fn_out result;
     val_ref key, left;
+    CN_TRY(collection_args(ctx, args, "product"));
     CN_TRY(list_open(ctx, &args[0], &iter));
     fn_out_init(&result, ctx, FMT_TAG_LIST);
     cn_status status = CN_OK;
@@ -1882,21 +2018,33 @@ static cn_status fn_merge_match(struct exec_ctx *ctx, const val_ref *args, uint3
 
 
 /* Each :local row binds this wrapper to a registry scalar of Gremlin, applied to every item in order. */
+/* The scalar function on one item; the step's other arguments are passed as they are. */
+static cn_status local_item(struct exec_ctx *ctx, const struct func_entry *entry, exec_func_fn *fn,
+                            const val_ref *args, uint32_t n, const val_ref *item, val_ref *value)
+{
+    val_ref call[3] = {*item, n > 1 ? args[1] : *item, n > 2 ? args[2] : *item};
+    *value = null_value();
+    if ((entry->flags & FUNC_NULL_IN_NULL_OUT) && fn_is_null(item)) return CN_OK;
+    return fn(ctx, call, n, value);
+}
+
+/* With Scope.local a value that is not a list is its own only item. */
 static cn_status map_local(struct exec_ctx *ctx, const val_ref *args, uint32_t n, const char *name, val_ref *out)
 {
     const struct func_entry *entry = nullptr;
     struct fn_iter iter = {0};
     val_ref key, item;
     CN_TRY(exec_func_find(ctx->funcs, 4, (cn_slice){(const uint8_t *)name, strlen(name)}, n, &entry));
+    // NOLINTNEXTLINE(performance-no-int-to-ptr): impl holds the function pointer
+    exec_func_fn *fn = (exec_func_fn *)(uintptr_t)entry->impl;
+    if (!is_collection(&args[0])) return local_item(ctx, entry, fn, args, n, &args[0], out);
     CN_TRY(list_open(ctx, &args[0], &iter));
     struct fn_out result;
     fn_out_init(&result, ctx, FMT_TAG_LIST);
     cn_status status = CN_OK;
-    // NOLINTNEXTLINE(performance-no-int-to-ptr): impl holds the function pointer
-    exec_func_fn *fn = (exec_func_fn *)(uintptr_t)entry->impl;
     while (status == CN_OK && (status = fn_iter_next(&iter, &key, &item)) == CN_OK) {
-        val_ref value = null_value(), call[3] = {item, n > 1 ? args[1] : item, n > 2 ? args[2] : item};
-        if (!((entry->flags & FUNC_NULL_IN_NULL_OUT) && fn_is_null(&item))) status = fn(ctx, call, n, &value);
+        val_ref value = null_value();
+        status = local_item(ctx, entry, fn, args, n, &item, &value);
         if (status == CN_OK) status = fn_out_item(&result, &value);
         item_release(ctx, &item);
     }
@@ -1938,11 +2086,11 @@ LOCAL(local_to_upper, "toUpper")
      .flags = (bits)}
 
 static const struct func_entry rows[] = {
-    ROW("asString", fn_as_string, 1, 1, T_ANY, T_STR, FUNC_ERR_ON_ARGUMENT, DET | NN),
-    ROW("asBool", fn_as_bool, 1, 1, T_ANY, T_BOOL, FUNC_ERR_ON_ARGUMENT, DET | NN),
+    ROW("asString", fn_as_string, 1, 1, T_ANY, T_STR, FUNC_ERR_ON_ARGUMENT, DET),
+    ROW("asBool", fn_as_bool, 1, 1, T_ANY, T_BOOL, FUNC_ERR_ON_ARGUMENT, DET),
     ROW("asNumber", fn_as_number, 1, 1, T_ANY, T_NUM, FUNC_ERR_ON_ARGUMENT, DET | NN),
     ROW("concat", fn_concat, 1, UINT16_MAX, T_ANY, T_STR, FUNC_ERR_ON_ARGUMENT, DET | NN),
-    ROW("conjoin", fn_conjoin, 2, 2, T_LIST, T_STR, FUNC_ERR_ON_ARGUMENT, DET | NN),
+    ROW("conjoin", fn_conjoin, 2, 2, T_LIST, T_STR, FUNC_ERR_ON_ARGUMENT, DET),
     ROW("substring", fn_substring_g, 2, 3, T_STR, T_STR, FUNC_ERR_ON_ARGUMENT, DET | NN),
     ROW("containing", fn_containing, 2, 2, T_STR, T_BOOL, FUNC_ERR_NEVER, DET),
     ROW("notContaining", fn_not_containing, 2, 2, T_STR, T_BOOL, FUNC_ERR_NEVER, DET),
@@ -1953,12 +2101,12 @@ static const struct func_entry rows[] = {
     ROW("endingWith", fn_ending_with, 2, 2, T_STR, T_BOOL, FUNC_ERR_NEVER, DET),
     ROW("notEndingWith", fn_not_ending_with, 2, 2, T_STR, T_BOOL, FUNC_ERR_NEVER, DET),
     ROW("index", fn_index, 1, 1, T_LIST, T_LIST, FUNC_ERR_ON_ARGUMENT, DET | NN),
-    ROW("combine", fn_combine, 2, 2, T_LIST, T_LIST, FUNC_ERR_ON_ARGUMENT, DET | NN),
-    ROW("difference", fn_difference, 2, 2, T_LIST, T_LIST, FUNC_ERR_ON_ARGUMENT, DET | NN),
-    ROW("disjunct", fn_disjunct, 2, 2, T_LIST, T_LIST, FUNC_ERR_ON_ARGUMENT, DET | NN),
-    ROW("intersect", fn_intersect, 2, 2, T_LIST, T_LIST, FUNC_ERR_ON_ARGUMENT, DET | NN),
-    ROW("merge", fn_merge, 2, 2, T_LIST | T_MAP, T_LIST | T_MAP, FUNC_ERR_ON_ARGUMENT, DET | NN),
-    ROW("product", fn_product, 2, 2, T_LIST, T_LIST, FUNC_ERR_ON_ARGUMENT, DET | NN),
+    ROW("combine", fn_combine, 3, 3, T_LIST | T_SET, T_LIST, FUNC_ERR_ON_ARGUMENT, DET),
+    ROW("difference", fn_difference, 3, 3, T_LIST | T_SET, T_LIST | T_SET, FUNC_ERR_ON_ARGUMENT, DET),
+    ROW("disjunct", fn_disjunct, 3, 3, T_LIST | T_SET, T_LIST | T_SET, FUNC_ERR_ON_ARGUMENT, DET),
+    ROW("intersect", fn_intersect, 3, 3, T_LIST | T_SET, T_LIST | T_SET, FUNC_ERR_ON_ARGUMENT, DET),
+    ROW("merge", fn_merge, 3, 3, T_LIST | T_MAP | T_SET, T_LIST | T_MAP | T_SET, FUNC_ERR_ON_ARGUMENT, DET),
+    ROW("product", fn_product, 3, 3, T_LIST | T_SET, T_LIST, FUNC_ERR_ON_ARGUMENT, DET),
     ROW("unfold", fn_unfold, 1, 1, T_ANY, T_LIST, FUNC_ERR_ON_ARGUMENT, DET),
     ROW("outV", fn_out_v, 1, 1, T_REL, T_NODE, FUNC_ERR_ON_ARGUMENT, DET | NN),
     ROW("inV", fn_in_v, 1, 1, T_REL, T_NODE, FUNC_ERR_ON_ARGUMENT, DET | NN),
@@ -1975,8 +2123,8 @@ static const struct func_entry rows[] = {
     ROW("elementMap", fn_element_map, 1, UINT16_MAX, T_NODE | T_REL, T_MAP, FUNC_ERR_ON_ARGUMENT, DET | NN),
     ROW("mergeV:match", fn_merge_match, 2, 2, T_NODE | T_REL, T_BOOL, FUNC_ERR_ON_ARGUMENT, DET | NN),
     ROW("mergeE:match", fn_merge_match, 2, 2, T_NODE | T_REL, T_BOOL, FUNC_ERR_ON_ARGUMENT, DET | NN),
-    ROW("asString:local", local_as_string, 1, 1, T_LIST, T_LIST, FUNC_ERR_ON_ARGUMENT, DET | NN),
-    ROW("asBool:local", local_as_bool, 1, 1, T_LIST, T_LIST, FUNC_ERR_ON_ARGUMENT, DET | NN),
+    ROW("asString:local", local_as_string, 1, 1, T_ANY, T_LIST, FUNC_ERR_ON_ARGUMENT, DET),
+    ROW("asBool:local", local_as_bool, 1, 1, T_ANY, T_LIST, FUNC_ERR_ON_ARGUMENT, DET | NN),
     ROW("asNumber:local", local_as_number, 1, 1, T_LIST, T_LIST, FUNC_ERR_ON_ARGUMENT, DET | NN),
     ROW("substring:local", local_substring, 2, 3, T_LIST, T_LIST, FUNC_ERR_ON_ARGUMENT, DET | NN),
     ROW("replace:local", local_replace, 3, 3, T_LIST, T_LIST, FUNC_ERR_ON_ARGUMENT, DET | NN),

@@ -9,6 +9,7 @@
 
 enum : uint64_t { ENGINE_LOG_BYTES = 8ull << 20 };
 enum : uint32_t { ENGINE_ACCOUNT_MIN = 3, ENGINE_PATH_MAX = 32768 };
+#define ENGINE_FILES_FULL "the buffer pool serves 64 files, two per open database: close a database first"
 enum engine_op : uint8_t { ENGINE_READ_ID, ENGINE_CREATE, ENGINE_RECOVER, ENGINE_DISCARD, ENGINE_TEMP_CLOSE, ENGINE_JOBS };
 
 /* One step of the open or the close that must run on a worker. */
@@ -93,6 +94,39 @@ static void hex(char *out, const uint8_t *bytes, uint32_t n)
     }
 }
 
+/* Removes the temp directories of this database whose opener is gone: the name starts with the first 36 bytes of
+ * temp_name and the owner record inside can be opened exclusively. Best effort: an open never fails here. */
+static void engine_temp_sweep(struct api_engine *engine, char *name)
+{
+    bool is_dir = false, restart = true;
+    while (os_dir_next(engine->temp_parent, restart, name, OS_DIR_NAME_BYTES, &is_dir) == CN_OK) {
+        restart = false;
+        if (!is_dir || strncmp(name, engine->temp_name, 36) != 0) continue;
+        os_dir *dead = nullptr;
+        os_file *owner = nullptr;
+        if (os_dir_open_dir(engine->temp_parent, name, &dead) != CN_OK) continue;
+        bool gone = os_dir_open_file(dead, "owner", OS_READ | OS_LOCK_EXCLUSIVE, &owner, nullptr) == CN_OK;
+        if (gone) os_file_close(owner);
+        gone = gone && os_dir_clear(dead) == CN_OK;
+        os_dir_close(dead);
+        if (gone) (void)os_dir_remove(engine->temp_parent, name);
+    }
+}
+
+/* The owner record: db_id, the random half of the name and the process id, held open and locked until close. */
+static cn_status engine_temp_owner(struct api_engine *engine, const uint8_t db_id[16], const uint8_t random[16],
+                                   struct base_error *error)
+{
+    uint8_t record[64] = {0};
+    uint32_t pid = os_process_id();
+    memcpy(record, db_id, 16);
+    memcpy(record + 16, random, 16);
+    memcpy(record + 32, &pid, sizeof pid);
+    CN_TRY(os_dir_create_file(engine->temp_dir, "owner", OS_READ | OS_WRITE | OS_LOCK_EXCLUSIVE, &engine->temp_owner,
+                              error));
+    return os_file_write_at(engine->temp_owner, 0, record, sizeof record);
+}
+
 /* The private temp directory under dir and the temp file in it; an in-memory database's file lives there too. */
 static cn_status engine_temp_open(struct api_engine *engine, const char *dir, const uint8_t db_id[16],
                                   uint64_t temp_max_bytes, bool in_memory, char *scratch, struct base_error *error)
@@ -107,13 +141,17 @@ static cn_status engine_temp_open(struct api_engine *engine, const char *dir, co
     cn_status found = os_dir_open(dir, &engine->temp_parent, error);
     if (found == CN_ERR_NOT_FOUND) return base_error_set(error, CN_ERR_IO, 0, "the temp directory does not exist");
     CN_TRY(found);
+    if (!in_memory) engine_temp_sweep(engine, scratch);
     CN_TRY(os_dir_create_dir(engine->temp_parent, engine->temp_name, &engine->temp_dir, error));
+    CN_TRY(engine_temp_owner(engine, db_id, random, error));
     CN_TRY(os_dir_canonical(engine->temp_dir, scratch, ENGINE_PATH_MAX - 8));
     size_t len = strlen(scratch);
     memcpy(scratch + len, "\\temp", 6);
     CN_TRY(os_file_open(scratch, OS_READ | OS_WRITE | OS_TEMP | OS_DIRECT, &engine->temp_file, error));
-    CN_TRY(tmp_space_open(engine->mem, engine->account, engine->sch, engine->pool, engine->temp_file, temp_max_bytes,
-                          &engine->temp));
+    cn_status status = tmp_space_open(engine->mem, engine->account, engine->sch, engine->pool, engine->temp_file,
+                                      temp_max_bytes, &engine->temp);
+    if (status == CN_ERR_BUSY) return base_error_set(error, status, 0, ENGINE_FILES_FULL);
+    CN_TRY(status);
     if (!in_memory) return CN_OK;
     memcpy(scratch + len, "\\data", 6);
     return os_file_open(scratch, OS_READ | OS_WRITE | OS_TEMP | OS_DIRECT, &engine->file, error);
@@ -159,6 +197,7 @@ static cn_status engine_attach(struct api_engine *engine, uint32_t seed, struct 
     for (;;) {
         cn_status status = buf_file_attach(engine->pool, engine->file, false, seed, &engine->slot);
         engine->attached = status == CN_OK;
+        if (status == CN_ERR_BUSY) return base_error_set(error, status, 0, ENGINE_FILES_FULL);
         if (status != CN_ERR_NO_GRANT) return status;
         if (engine->busy_timeout_ms != UINT32_MAX && os_now_monotonic_ns() >= deadline)
             return base_error_set(error, CN_ERR_BUSY, 0,
@@ -265,7 +304,8 @@ static cn_status engine_open(struct api_engine *engine, const char *path, uint64
     CN_TRY(engine_run(engine, &step, ENGINE_RECOVER));
     CN_TRY(store_start(ckpt_store(engine->ckpt)));
     CN_TRY(engine_registries(engine));
-    engine->alg = (struct alg_env){.mgr = ckpt_txn_mgr(engine->ckpt),
+    ckpt_set_events(engine->ckpt, engine->events);
+    engine->alg =(struct alg_env){.mgr = ckpt_txn_mgr(engine->ckpt),
                                    .ckpt = engine->ckpt,
                                    .store = ckpt_store(engine->ckpt),
                                    .sch = engine->sch,
@@ -467,8 +507,10 @@ cn_status api_engine_open(struct mem_runtime *mem, struct sch *sch, buf_pool *po
                                   .busy_timeout_ms = options->busy_timeout_ms,
                                   .read_only = (options->flags & CN_OPEN_READ_ONLY) != 0};
     api_templates_open(engine);
+    api_hosts_open(engine);
     void *grants = nullptr;
     io_fs_init(&engine->fs, options->file_access, nullptr);
+    io_fs_init(&engine->no_fs, IO_FS_RESTRICTED, nullptr);
     status = mem_chunk_alloc(&engine->chunk, IO_GRANTS_MAX * sizeof(struct io_grant), 8, &grants);
     engine->fs.grants = grants;
     if (status == CN_OK) status = engine_open(engine, path, path_len, options, recovery, error);
@@ -514,13 +556,19 @@ void api_engine_close(struct api_engine *engine)
         ckpt_close(engine->ckpt);
     }
     if (engine->funcs != nullptr) exec_funcs_close(engine->funcs);
+    api_hosts_close(engine);
     if (engine->events != nullptr) mem_slab_put(engine->mem, engine->account, engine->events_slab);
     if (engine->attached) (void)engine_run(engine, &step, ENGINE_DISCARD);
     if (engine->file != nullptr) os_file_close(engine->file);
     io_fs_deinit(&engine->fs);
+    io_fs_deinit(&engine->no_fs);
     api_templates_close(engine);
     if (engine->temp != nullptr) (void)engine_run(engine, &step, ENGINE_TEMP_CLOSE);
     if (engine->temp_file != nullptr) os_file_close(engine->temp_file);
+    if (engine->temp_owner != nullptr) {
+        os_file_close(engine->temp_owner);
+        (void)os_dir_remove(engine->temp_dir, "owner");
+    }
     if (engine->temp_dir != nullptr) {
         os_dir_close(engine->temp_dir);
         (void)os_dir_remove(engine->temp_parent, engine->temp_name);

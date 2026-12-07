@@ -20,7 +20,7 @@ public final class CleanerTest {
             AtomicReference<Throwable> outcome = new AtomicReference<>();
             Thread worker = new Thread(() -> {
                 try {
-                    db.connect().execute("UNWIND range(1, 1000000000) AS i RETURN i");
+                    db.connect().execute("UNWIND range(1, 1000000000) AS i RETURN count(i)").next();
                 } catch (Throwable t) {
                     outcome.set(t);
                 }

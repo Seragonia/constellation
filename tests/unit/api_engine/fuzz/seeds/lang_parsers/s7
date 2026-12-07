@@ -1,0 +1,1 @@
+PREFIX x: <http://x/> SELECT ?s (COUNT(?o) AS ?n) WHERE { ?s x:p ?o OPTIONAL { ?o x:q ?z } FILTER(?n > 1) } GROUP BY ?s ORDER BY DESC(?n)

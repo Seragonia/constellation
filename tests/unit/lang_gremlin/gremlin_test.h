@@ -14,6 +14,8 @@
 enum : uint64_t { GREMLIN_TEST_GRAPH = 7 }; /* non-zero, so a record left on graph 0 shows */
 /* The table counting the temp large values of long names and literals; a test that lowers them opens it. */
 static struct exec_lobs *gremlin_test_lobs;
+/* The execute's parameter values a test lowers with; null compiles as a prepare does. */
+static cn_status (*gremlin_test_param)(void *param_ctx, uint32_t index, val_ref *out);
 
 static inline cn_status gremlin_test_run_funcs(struct plan_test *test, const struct exec_funcs *funcs, const char *text,
                                                bool lower, struct gremlin_state *state)
@@ -30,7 +32,7 @@ static inline cn_status gremlin_test_run_funcs(struct plan_test *test, const str
     cn_status status = bind_open(&binder, &test->arena, &test->base.ctx, key);
     binder.funcs = funcs;
     binder.lobs = gremlin_test_lobs;
-    *state = (struct gremlin_state){.graph = GREMLIN_TEST_GRAPH};
+    *state = (struct gremlin_state){.graph = GREMLIN_TEST_GRAPH, .param = gremlin_test_param};
     uint8_t last = lower ? GREMLIN_PHASE_DONE : GREMLIN_PHASE_LOWER;
     while (status == CN_OK && state->phase != last) {
         state->budget = 256; // small turns, so every phase resumes on long statements
@@ -46,6 +48,7 @@ static inline cn_status gremlin_test_run_funcs(struct plan_test *test, const str
         if (status == CN_OK) state->phase++;
         if (status == LANG_YIELD) status = CN_OK;
     }
+    bind_name_index_close(&state->param_index);
     bind_close(&binder);
     lang_parser_close(&parser);
     lang_scan_close(&scanner);

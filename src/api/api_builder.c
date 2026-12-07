@@ -21,7 +21,8 @@ cn_status api_builder_new(struct api_runtime *runtime, struct api_engine *engine
     mem_account account = 0;
     mem_chunk chunk = {0};
     void *object = nullptr;
-    cn_status status = buf_account_open(runtime->pool, 1, 2, &account);
+    // One slab at the open: a second taken ahead would be the one the minimum limit keeps for the statement.
+    cn_status status = api_account_open(runtime, 1, 1, &account);
     if (status == CN_OK) status = mem_chunk_init(runtime->mem, account, &chunk);
     if (status == CN_OK) status = builder_alloc(engine, account, &chunk, sizeof(struct api_builder), &object);
     if (status == CN_OK) {

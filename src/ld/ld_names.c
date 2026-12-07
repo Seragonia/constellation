@@ -62,6 +62,21 @@ cn_status ld_prop_claim(struct ld_state *st, uint64_t id, uint64_t source, uint6
     return CN_OK;
 }
 
+cn_status ld_prop_index(struct ld_state *st, uint64_t id, uint64_t *index)
+{
+    for (uint64_t i = 0; i < st->n_props; i++) {
+        struct ld_prop prop = {0};
+        CN_TRY(ld_vec_get(&st->props, i, &prop));
+        if (prop.id == id) {
+            *index = i;
+            return CN_OK;
+        }
+    }
+    CN_TRY(ld_vec_put(&st->props, st->n_props, &(struct ld_prop){.id = id}));
+    *index = st->n_props++;
+    return CN_OK;
+}
+
 /* The bytes order of the sorters and the streams: memcmp, then length. */
 static int name_order(const uint8_t *a, uint32_t alen, const uint8_t *b, uint32_t blen)
 {
@@ -70,14 +85,6 @@ static int name_order(const uint8_t *a, uint32_t alen, const uint8_t *b, uint32_
     if (c != 0)
         return c;
     return alen < blen ? -1 : alen > blen;
-}
-
-static uint64_t get_u64be(const uint8_t *at)
-{
-    uint64_t value = 0;
-    for (uint32_t i = 0; i < 8; i++)
-        value = value << 8 | at[i];
-    return value;
 }
 
 static uint32_t get_u32be(const uint8_t *at)
@@ -110,41 +117,87 @@ static cn_status names_id(void *ctx, uint64_t idx, uint64_t id)
     return ld_vec_put(&((struct ld_state *)ctx)->name_ids, idx, &id);
 }
 
-/* The occurrences of the names of a kind, joined with their ids. Four steps, each one a call (CN_WAIT only in the batch):
- * the sorter's records split into the distinct names (NAMES) and the occurrences in name order (OCC); the distinct names
- * interned in one batch in byte order; OCC merged with NAMES and the ids into IDS, keyed by (sequence, slot) big-endian;
- * IDS sorted by that key. */
-cn_status ld_pass_names(struct ld_state *st, uint8_t kind)
+cn_status ld_names_split(struct ld_state *st)
+{
+    uint8_t *pay = st->pay.ptr;
+    uint8_t *aux = st->aux.ptr;
+    CN_TRY(ld_sort_finish(st));
+    CN_TRY(ld_stream_open(st, LD_S_NAMES));
+    CN_TRY(ld_stream_open(st, LD_S_OCC));
+    bool have_prev = false;
+    uint32_t prev_len = 0;
+    st->n_names = 0;
+    for (;;) {
+        cn_slice key = {nullptr, 0}, payload = {nullptr, 0};
+        bool eof = false;
+        CN_TRY(ld_sort_next(st, &key, &payload, &eof));
+        if (eof)
+            break;
+        if (!have_prev || name_order(aux, prev_len, key.ptr, (uint32_t)key.len) != 0) {
+            CN_TRY(ld_put_var(st, LD_S_NAMES, key.ptr, (uint32_t)key.len, pay, 0));
+            memcpy(aux, key.ptr, key.len);
+            prev_len = (uint32_t)key.len;
+            have_prev = true;
+            st->n_names++;
+        }
+        CN_TRY(ld_put_var(st, LD_S_OCC, key.ptr, (uint32_t)key.len, payload.ptr, (uint32_t)payload.len));
+    }
+    ld_sort_close(st);
+    CN_TRY(ld_stream_seal(st, LD_S_NAMES));
+    CN_TRY(ld_stream_seal(st, LD_S_OCC));
+    return ld_reader_open(st, 1, LD_S_NAMES);
+}
+
+cn_status ld_names_join(struct ld_state *st)
 {
     uint8_t *work = st->work.ptr;
     uint8_t *pay = st->pay.ptr;
     uint8_t *aux = st->aux.ptr;
-    if (st->sub == 0) {
-        CN_TRY(ld_sort_finish(st));
-        CN_TRY(ld_stream_open(st, LD_S_NAMES));
-        CN_TRY(ld_stream_open(st, LD_S_OCC));
-        bool have_prev = false;
-        uint32_t prev_len = 0;
-        st->n_names = 0;
-        for (;;) {
-            cn_slice key = {nullptr, 0}, payload = {nullptr, 0};
-            bool eof = false;
-            CN_TRY(ld_sort_next(st, &key, &payload, &eof));
-            if (eof)
-                break;
-            if (!have_prev || name_order(aux, prev_len, key.ptr, (uint32_t)key.len) != 0) {
-                CN_TRY(ld_put_var(st, LD_S_NAMES, key.ptr, (uint32_t)key.len, pay, 0));
-                memcpy(aux, key.ptr, key.len);
-                prev_len = (uint32_t)key.len;
-                have_prev = true;
-                st->n_names++;
-            }
-            CN_TRY(ld_put_var(st, LD_S_OCC, key.ptr, (uint32_t)key.len, payload.ptr, (uint32_t)payload.len));
+    CN_TRY(ld_reader_rewind(st, 1));
+    CN_TRY(ld_reader_open(st, 0, LD_S_OCC));
+    CN_TRY(ld_stream_open(st, LD_S_IDS));
+    st->have_u = false;
+    st->uidx = 0;
+    for (;;) {
+        uint32_t klen = 0, plen = 0;
+        const cn_status status = ld_read_var(st, 0, work, &klen, pay, &plen, SORT_RECORD_MAX, 12);
+        if (status == CN_EOF)
+            break;
+        CN_TRY(status);
+        // The distinct names come in the same order: the next one until it reaches this occurrence's name.
+        while (!st->have_u || name_order(aux, st->ulen, work, klen) < 0) {
+            uint32_t ulen = 0, unused = 0;
+            const cn_status next = ld_read_var(st, 1, aux, &ulen, pay, &unused, SORT_RECORD_MAX, 0);
+            if (next == CN_EOF)
+                return CN_ERR_CORRUPT_TEMP;
+            CN_TRY(next);
+            st->ulen = ulen;
+            st->have_u = true;
+            st->uidx++;
         }
-        ld_sort_close(st);
-        CN_TRY(ld_stream_seal(st, LD_S_NAMES));
-        CN_TRY(ld_stream_seal(st, LD_S_OCC));
-        CN_TRY(ld_reader_open(st, 1, LD_S_NAMES));
+        if (name_order(aux, st->ulen, work, klen) != 0)
+            return CN_ERR_CORRUPT_TEMP;
+        uint64_t id = 0;
+        CN_TRY(ld_vec_get(&st->name_ids, st->uidx - 1, &id));
+        uint8_t key[12], value[8];
+        put_u64be(key, get_u64le(pay));
+        put_u32be(key + 8, get_u32le(pay + 8));
+        put_u64le(value, id);
+        CN_TRY(ld_put_var(st, LD_S_IDS, key, sizeof key, value, sizeof value));
+    }
+    ld_reader_close(st, 0);
+    ld_reader_close(st, 1);
+    ld_stream_drop(st, LD_S_OCC);
+    ld_stream_drop(st, LD_S_NAMES);
+    return ld_stream_seal(st, LD_S_IDS);
+}
+
+/* The occurrences of the names of a kind, joined with their ids, in four steps, each one a call (CN_WAIT only in the
+ * batch): ld_names_split; the distinct names interned in one batch in byte order; ld_names_join; IDS sorted by its key. */
+cn_status ld_pass_names(struct ld_state *st, uint8_t kind)
+{
+    if (st->sub == 0) {
+        CN_TRY(ld_names_split(st));
         st->sub = 1;
     }
     if (st->sub == 1) {
@@ -159,47 +212,11 @@ cn_status ld_pass_names(struct ld_state *st, uint8_t kind)
         st->sub = 2;
     }
     if (st->sub == 2) {
-        CN_TRY(ld_reader_rewind(st, 1));
-        CN_TRY(ld_reader_open(st, 0, LD_S_OCC));
-        CN_TRY(ld_stream_open(st, LD_S_IDS));
-        st->have_u = false;
-        st->uidx = 0;
-        for (;;) {
-            uint32_t klen = 0, plen = 0;
-            const cn_status status = ld_read_var(st, 0, work, &klen, pay, &plen, SORT_RECORD_MAX, 12);
-            if (status == CN_EOF)
-                break;
-            CN_TRY(status);
-            // The distinct names come in the same order: the next one until it reaches this occurrence's name.
-            while (!st->have_u || name_order(aux, st->ulen, work, klen) < 0) {
-                uint32_t ulen = 0, unused = 0;
-                const cn_status next = ld_read_var(st, 1, aux, &ulen, pay, &unused, SORT_RECORD_MAX, 0);
-                if (next == CN_EOF)
-                    return CN_ERR_CORRUPT_TEMP;
-                CN_TRY(next);
-                st->ulen = ulen;
-                st->have_u = true;
-                st->uidx++;
-            }
-            if (name_order(aux, st->ulen, work, klen) != 0)
-                return CN_ERR_CORRUPT_TEMP;
-            uint64_t id = 0;
-            CN_TRY(ld_vec_get(&st->name_ids, st->uidx - 1, &id));
-            uint8_t key[12], value[8];
-            put_u64be(key, get_u64le(pay));
-            put_u32be(key + 8, get_u32le(pay + 8));
-            put_u64le(value, id);
-            CN_TRY(ld_put_var(st, LD_S_IDS, key, sizeof key, value, sizeof value));
-        }
-        ld_reader_close(st, 0);
-        ld_reader_close(st, 1);
-        ld_stream_drop(st, LD_S_OCC);
-        ld_stream_drop(st, LD_S_NAMES);
-        CN_TRY(ld_stream_seal(st, LD_S_IDS));
+        CN_TRY(ld_names_join(st));
         st->sub = 3;
     }
     if (st->sub == 3)
-        CN_TRY(ld_sort_stream(st, LD_S_IDS, LD_S_IDS_SORTED, 12, false));
+        CN_TRY(ld_sort_stream(st, LD_S_IDS, kind == FMT_NAME_RTYPE ? LD_S_TIDS_SORTED : LD_S_IDS_SORTED, 12, false));
     return CN_OK;
 }
 

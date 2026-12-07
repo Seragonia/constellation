@@ -433,7 +433,7 @@ static cn_status term_ids_of(struct qwork *work, const val_ref *word, uint64_t w
     uint64_t id = 0;
     if (!prefix) {
         bool found = false;
-        CN_TRY(store_ft_term_find(work->txn, work->index.graph, work->index.id, word, &found, &id));
+        CN_TRY(store_ft_term_find(work->txn, work->index.graph, work->index.key_index, word, &found, &id));
         if (!found) return CN_OK;
         uint8_t bytes[8];
         put_u64(bytes, 0, id);
@@ -448,8 +448,9 @@ static cn_status term_ids_of(struct qwork *work, const val_ref *word, uint64_t w
     const uint32_t len = sink.len - 2 > FMT_KEY_CUT_PREFIX ? FMT_KEY_CUT_PREFIX : (uint32_t)(sink.len - 2);
     memcpy(work->key_high, work->key, head + len);
     memset(work->key_high + head + len, 0xFF, 24);
-    CN_TRY(store_iter_open(&work->terms, work->txn, &work->run, FMT_KS_FT_TERM, work->index.graph, work->index.id,
-                           (cn_slice){work->key, head + len}, (cn_slice){work->key_high, head + len + 24}, nullptr));
+    CN_TRY(store_iter_open(&work->terms, work->txn, &work->run, FMT_KS_FT_TERM, work->index.graph,
+                           work->index.key_index, (cn_slice){work->key, head + len},
+                           (cn_slice){work->key_high, head + len + 24}, nullptr));
     cn_status status = CN_OK;
     while (status == CN_OK) {
         const struct store_rows *rows = nullptr;
@@ -596,8 +597,8 @@ static cn_status term_postings(struct qwork *work, uint64_t term_id, bool sorted
     memcpy(high, low, start.len - 8);
     memset(high + start.len - 8, 0xFF, 9);
     CN_TRY(fts_stat_read(&work->point, work->txn, &work->run, &work->index, FTS_STAT_DF, term_id, &work->df));
-    CN_TRY(store_iter_open(&work->posts, work->txn, &work->run, FMT_KS_FT_POST, work->index.graph, work->index.id,
-                           start, (cn_slice){high, start.len + 1}, nullptr));
+    CN_TRY(store_iter_open(&work->posts, work->txn, &work->run, FMT_KS_FT_POST, work->index.graph,
+                           work->index.key_index, start, (cn_slice){high, start.len + 1}, nullptr));
     cn_status status = CN_OK;
     while (status == CN_OK) {
         const struct store_rows *rows = nullptr;
@@ -995,7 +996,7 @@ static cn_status eval_all(struct qwork *work)
     CN_ASSERT(val_xacc_encode(&none, zero));
     CN_TRY(stream_begin(work, &work->out));
     cn_status status = store_iter_open(&work->posts, work->txn, &work->run, FMT_KS_FT_DOC, work->index.graph,
-                                       work->index.id, start, (cn_slice){high, start.len + 9}, nullptr);
+                                       work->index.key_index, start, (cn_slice){high, start.len + 9}, nullptr);
     while (status == CN_OK) {
         const struct store_rows *rows = nullptr;
         status = store_iter_next_rows(&work->posts, &rows);

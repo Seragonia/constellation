@@ -39,7 +39,9 @@ cn_status io_fs_grant(struct io_fs *fs, const char *dir, uint64_t len, uint32_t 
     memcpy(name, dir, len);
     name[len] = '\0';
     os_dir *opened = nullptr;
-    CN_TRY(os_dir_open(name, &opened, error));
+    const cn_status found = os_dir_open(name, &opened, error);
+    if (found == CN_ERR_NOT_FOUND) return base_error_set(error, CN_ERR_IO, 0, "no directory has this path");
+    CN_TRY(found);
     // The canonical path is the grant, so case, short names and links cannot make a later check miss.
     cn_status status = os_dir_canonical(opened, grant.dir, sizeof grant.dir);
     os_dir_close(opened);
@@ -62,6 +64,8 @@ void io_fs_revoke_all(struct io_fs *fs)
 
 static cn_status denied(struct exec_ctx *ctx, uint32_t detail, const char *message)
 {
+    if (ctx->fs != nullptr && ctx->fs->file_access == IO_FS_RESTRICTED)
+        return base_error_set(ctx->run.error, CN_ERR_NOT_ALLOWED, 0, "a restricted connection's statements access no file");
     return base_error_set(ctx->run.error, CN_ERR_FILE_ACCESS_DENIED, detail, message);
 }
 
@@ -89,7 +93,7 @@ static cn_status opened_allowed(struct exec_ctx *ctx, os_file *file, uint32_t ri
 /* The path as the NUL-terminated name os_file_open takes, in a slab of the statement's account. */
 static cn_status path_open(struct exec_ctx *ctx, cn_slice path, uint32_t flags, os_file **out)
 {
-    if (ctx->fs == nullptr || ctx->fs->file_access == IO_FS_NONE)
+    if (ctx->fs == nullptr || ctx->fs->file_access == IO_FS_NONE || ctx->fs->file_access == IO_FS_RESTRICTED)
         return denied(ctx, 0, "this database was opened without file access");
     if (path.len == 0 || path.len >= IO_PATH_MAX || memchr(path.ptr, 0, path.len) != nullptr)
         return base_error_set(ctx->run.error, CN_ERR_ARGUMENT, 0, "file name is not a path");
@@ -99,6 +103,8 @@ static cn_status path_open(struct exec_ctx *ctx, cn_slice path, uint32_t flags, 
     ((char *)slab.ptr)[path.len] = '\0';
     cn_status status = os_file_open(slab.ptr, flags, out, ctx->run.error);
     mem_slab_put(ctx->run.runtime, ctx->run.account, slab);
+    // The engine's own not-found status never reaches the host.
+    if (status == CN_ERR_NOT_FOUND) return base_error_set(ctx->run.error, CN_ERR_IO, 0, "no file has this path");
     return status;
 }
 
@@ -238,7 +244,7 @@ static cn_status sink_finish(void *ctx, bool commit)
 
 cn_status io_sink_open_path(struct exec_ctx *ctx, cn_slice path, struct io_file *file, struct io_sink *out)
 {
-    if (ctx->fs == nullptr || ctx->fs->file_access == IO_FS_NONE)
+    if (ctx->fs == nullptr || ctx->fs->file_access == IO_FS_NONE || ctx->fs->file_access == IO_FS_RESTRICTED)
         return denied(ctx, 0, "this database was opened without file access");
     if (path.len == 0 || path.len >= IO_PATH_MAX || memchr(path.ptr, 0, path.len) != nullptr)
         return base_error_set(ctx->run.error, CN_ERR_ARGUMENT, 0, "file name is not a path");
@@ -249,6 +255,7 @@ cn_status io_sink_open_path(struct exec_ctx *ctx, cn_slice path, struct io_file 
     CN_TRY(split_path(ctx, path, sink, &dir_slab, &has_dir));
     cn_status status = os_dir_open(has_dir ? dir_slab.ptr : ".", &sink->dir, ctx->run.error);
     mem_slab_put(ctx->run.runtime, ctx->run.account, dir_slab);
+    if (status == CN_ERR_NOT_FOUND) return base_error_set(ctx->run.error, CN_ERR_IO, 0, "no directory has this path");
     CN_TRY(status);
     os_file_id existing;
     if (os_dir_entry_identity(sink->dir, sink->name, &existing) == CN_OK) {

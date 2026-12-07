@@ -213,7 +213,7 @@ static cn_status fn_reverse(struct exec_ctx *ctx, const val_ref *args, uint32_t,
     return fn_type_error(ctx);
 }
 
-static cn_status fn_range(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
+cn_status fn_range(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
 {
     for (uint32_t i = 0; i < n; i++)
         if (args[i].tag != FMT_TAG_INTEGER) return fn_type_error(ctx);
@@ -540,10 +540,9 @@ static cn_status trim(struct exec_ctx *ctx, const val_ref *value, uint8_t sides,
         upto = cps.pos;
     }
     if (status != CN_EOF) return status;
-    if (!seen) from = upto = 0;
+    if (!seen) return fn_text_piece(ctx, &text, 0, 0, out);
     if (!(sides & TRIM_LEFT)) from = 0;
     if (!(sides & TRIM_RIGHT)) upto = text.len;
-    if (from > upto) from = upto; /* all white space, trimmed on one side only */
     return fn_text_piece(ctx, &text, from, upto, out);
 }
 
@@ -635,6 +634,43 @@ static cn_status fn_split(struct exec_ctx *ctx, const val_ref *args, uint32_t, v
         }
         if (status == CN_OK) status = split_add(&result, &text, from, text.len);
     }
+    if (status == CN_OK) return fn_out_end(&result, out);
+    fn_out_close(&result);
+    return status;
+}
+
+/* Gremlin split(): a null delimiter splits at white space, a null text gives null. */
+static cn_status fn_split_gremlin(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
+{
+    if (fn_is_null(&args[0])) {
+        *out = null_value();
+        return CN_OK;
+    }
+    if (!fn_is_null(&args[1])) return fn_split(ctx, args, n, out);
+    if (fn_tag(&args[0]) != FMT_TAG_STRING) return fn_type_error(ctx);
+    struct fn_text text;
+    CN_TRY(fn_text_open(&text, ctx, &args[0]));
+    struct fn_out result;
+    fn_out_init(&result, ctx, FMT_TAG_LIST);
+    struct fn_cps cps;
+    uint32_t code_point = 0, len = 0;
+    uint64_t begin = 0;
+    bool in_word = false;
+    cn_status status = CN_OK;
+    fn_cps_open(&cps, &text, 0);
+    for (uint64_t pos = 0; status == CN_OK && (status = fn_cps_next(&cps, &code_point, &len)) == CN_OK;
+         pos = cps.pos) {
+        bool space = base_ucd_is_space(code_point);
+        if (!space && !in_word) {
+            begin = pos;
+            in_word = true;
+        } else if (space && in_word) {
+            status = split_add(&result, &text, begin, pos);
+            in_word = false;
+        }
+    }
+    if (status == CN_EOF) status = CN_OK;
+    if (status == CN_OK && in_word) status = split_add(&result, &text, begin, text.len);
     if (status == CN_OK) return fn_out_end(&result, out);
     fn_out_close(&result);
     return status;
@@ -1256,7 +1292,7 @@ static const struct func_entry rows[] = {
     LROW(GR, "replace", fn_replace, 3, 3, T_STR, T_STR, NN),
     LROW(GR, "toUpper", fn_to_upper, 1, 1, T_STR, T_STR, NN),
     LROW(GR, "toLower", fn_to_lower, 1, 1, T_STR, T_STR, NN),
-    LROW(GR, "split", fn_split, 2, 2, T_STR, T_LIST, NN),
+    LROW(GR, "split", fn_split_gremlin, 2, 2, T_STR, T_LIST, 0),
     /* GraphQL's element id and string filters */
     LROW(GQ, "id", fn_id, 1, 1, T_NODE | T_REL, T_INT, NN),
     LROW(GQ, "contains", fn_contains, 2, 2, T_ANY, T_BOOL, NN),

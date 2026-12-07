@@ -718,17 +718,27 @@ static cn_status one_id(void *ctx, uint64_t, uint64_t id)
 
 /* A set's ids as its list body, 9 bytes per id, made as they are read. */
 struct id_list {
-    const uint64_t *ids;
+    store_id_fn *id_at;
+    void *ctx;
 };
 
 static cn_status ids_read(const struct base_src *src, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
 {
     const struct id_list *list = src->ctx;
     *n = (uint32_t)(src->len - off < cap ? src->len - off : cap);
-    for (uint32_t i = 0; i < *n; i++) {
-        const uint64_t pos = off + i, item = pos / 9, byte = pos % 9;
-        dst[i] = byte == 0 ? FMT_TAG_INTEGER : (uint8_t)(list->ids[item] >> (8 * (byte - 1)));
+    for (uint32_t i = 0; i < *n;) {
+        const uint64_t pos = off + i;
+        uint64_t id = 0;
+        CN_TRY(list->id_at(list->ctx, pos / 9, &id));
+        for (uint32_t byte = (uint32_t)(pos % 9); byte < 9 && i < *n; byte++, i++)
+            dst[i] = byte == 0 ? FMT_TAG_INTEGER : (uint8_t)(id >> (8 * (byte - 1)));
     }
+    return CN_OK;
+}
+
+static cn_status ids_at(void *ctx, uint64_t idx, uint64_t *id)
+{
+    *id = ((const uint64_t *)ctx)[idx];
     return CN_OK;
 }
 
@@ -742,11 +752,22 @@ static cn_status name_entry(const void *ctx, uint64_t, struct entry *out)
 cn_status store_intern_set(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait, uint8_t kind,
                            const uint64_t *ids, uint32_t n, uint64_t *set_id)
 {
+    return store_intern_set_each(txn, wst, wait, kind, n, ids_at, (void *)(uintptr_t)ids, set_id);
+}
+
+cn_status store_intern_set_each(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait, uint8_t kind,
+                                uint64_t n, store_id_fn *id_at, void *ctx, uint64_t *set_id)
+{
     if (!store_name_is_set(kind)) return CN_ERR_ARGUMENT;
-    for (uint32_t i = 0; i < n; i++)
-        if (ids[i] > INT64_MAX || (i > 0 && ids[i] <= ids[i - 1])) return CN_ERR_ARGUMENT;
-    struct id_list list = {ids};
-    const struct store_name name = {.kind = kind, .count = n, .body = {(uint64_t)n * 9, ids_read, &list}};
+    uint64_t last = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        uint64_t id = 0;
+        CN_TRY(id_at(ctx, i, &id));
+        if (id > INT64_MAX || (i > 0 && id <= last)) return CN_ERR_ARGUMENT;
+        last = id;
+    }
+    struct id_list list = {id_at, ctx};
+    const struct store_name name = {.kind = kind, .count = n, .body = {n * 9, ids_read, &list}};
     return intern(txn, wst, wait, kind, nullptr, 1, name_entry, &name, one_id, set_id);
 }
 

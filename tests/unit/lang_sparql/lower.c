@@ -57,7 +57,7 @@ static void shapes_body(void *arg, uint32_t, int *failed)
         {"DELETE WHERE { ?s <p> ?o }", "0Result 1UpdateQuads 2Eager3 3Scan"},
         {"DELETE { ?s <p> ?o } INSERT { ?s <q> ?o } WHERE { ?s <p> ?o }", "0Result 1UpdateQuads 2Eager3 3Scan"},
         {"WITH <g> DELETE { ?s <p> ?o } WHERE { ?s <p> ?o }", "0Result 1UpdateQuads 2Eager3 3Scan"},
-        {"LOAD <file:x.ttl> INTO GRAPH <g>", "0Result 1Load"},
+        {"LOAD <file:x.ttl> INTO GRAPH <g>", "0Result 1CopyFrom"},
         {"ADD <a> TO <b>", "0Result 1Union 2Catalog 2UpdateQuads 3Eager3 4Scan"},
         {"MOVE SILENT <a> TO <b>", "0Result 1Union 2Catalog 2Eager5 3Catalog 2UpdateQuads 3Eager3 4Scan 2Catalog"},
         {"COPY DEFAULT TO <b>", "0Result 1Union 2Eager5 3Catalog 2UpdateQuads 3Eager3 4Scan"},

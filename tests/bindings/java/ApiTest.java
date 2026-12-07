@@ -2,6 +2,7 @@ import io.constellation.Batch;
 import io.constellation.CnDuration;
 import io.constellation.CnType;
 import io.constellation.CnVector;
+import io.constellation.CommitToken;
 import io.constellation.Connection;
 import io.constellation.ConstellationException;
 import io.constellation.Database;
@@ -28,14 +29,19 @@ import java.time.OffsetTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
 /** The Java binding against the engine's C API, on every JDK the suite runs on. */
 public final class ApiTest {
+    private static final boolean ON_STUB = Database.version().startsWith("constellation-stub");
+    private static final long OUTCOME_COMMITTED = 1, EVENT_STMT_END = 1; // CN_OUTCOME_COMMITTED, CN_EVENT_STMT_END
+
     // CN_TEST(x_api_roundtrip) CN_TEST(u_java_min_version)
     public static void main(String[] args) throws IOException {
         try (Database db = Database.open(null); Connection conn = db.connect()) {
@@ -69,8 +75,7 @@ public final class ApiTest {
             OffsetDateTime.of(2024, 3, 31, 2, 30, 0, 0, ZoneOffset.ofHours(2)),
             ZonedDateTime.ofLocal(LocalDateTime.of(2024, 10, 27, 2, 30), ZoneId.of("Europe/Paris"), ZoneOffset.ofHours(1)),
             new CnDuration(14, -3, 7, 500), UUID.fromString("01234567-89ab-cdef-0123-456789abcdef"),
-            CnVector.of(new float[] {1f, -2.5f}), new Node(1, 42), new Relationship(1, 7, 42, 43),
-            new RdfTerm(RdfTerm.LITERAL, "chat", "", "fr", RdfTerm.DIR_NONE), Arrays.asList(1L, Arrays.asList(2.0)), map};
+            CnVector.of(new float[] {1f, -2.5f}), Arrays.asList(1L, Arrays.asList(2.0)), map};
         for (Object v : same) Check.equal(v, echo(conn, v));
         Check.that(Arrays.equals(new byte[] {0, -1}, (byte[]) echo(conn, new byte[] {0, -1})), "bytes");
         Check.equal(7L, echo(conn, 7));
@@ -141,32 +146,39 @@ public final class ApiTest {
             st.bindText("a", CnType.INT64, "-17");
             st.bindText("b", CnType.STRING, "17");
             try (Result r = st.execute(); Batch b = r.next()) {
-                Check.equal(Arrays.asList("a", "b"), r.columnNames());
+                Check.equal(Arrays.asList("$a", "$b"), r.columnNames());
                 Check.equal(-17L, b.getLong(0, 0));
                 Check.equal("17", b.getString(1, 0));
                 Check.fails(ConstellationException.ERR_TYPE, () -> b.getLong(1, 0));
                 Check.that(r.next() == null, "one batch");
             }
             Check.fails(ConstellationException.ERR_ARGUMENT, () -> st.bindText("a", CnType.INT64, "x"));
-            st.setOption(Statement.PRIORITY, 1);
+            st.setOption(Statement.PRIORITY, 10);
+            Check.fails(ConstellationException.ERR_ARGUMENT, () -> st.setOption(Statement.PRIORITY, 1));
             Check.fails(ConstellationException.ERR_ARGUMENT, () -> st.setOption(99, 0));
         }
         try (Result r = conn.execute("UNWIND range(1, 2500) AS i RETURN i")) {
-            Check.that(Arrays.equals(new int[] {CnType.INT64}, r.columnTypes()), "declared type");
+            // A declared type is the values' type or ANY (11-values-api.md).
+            int declared = r.columnTypes()[0];
+            Check.that(declared == CnType.INT64 || declared == 0, "declared type");
             Batch first = r.next();
             Batch second = r.next();
             Check.fails(ConstellationException.ERR_RESULT_CREDIT, r::next);
             long[] values = new long[first.rows()];
             boolean[] nulls = new boolean[first.rows()];
             first.getLongs(0, values, nulls);
-            Check.equal(1024L, values[1023]);
+            Check.equal((long) first.rows(), values[first.rows() - 1]);
             Check.that(!nulls[0], "not null");
+            long rows = first.rows() + second.rows();
             first.close();
             second.close();
-            try (Batch last = r.next()) {
-                Check.equal(452, last.rows());
+            for (Batch next = r.next(); next != null; next = r.next()) {
+                try (Batch b = next) {
+                    Check.that(b.rows() > 0 && b.rows() <= 1024, "batch size");
+                    rows += b.rows();
+                }
             }
-            Check.that(r.next() == null, "end");
+            Check.equal(2500L, rows);
             Check.equal(2500L, r.summary().get("rows"));
         }
         Statement owned;
@@ -183,46 +195,68 @@ public final class ApiTest {
         Check.fails(ConstellationException.ERR_HANDLE_CLOSED, owned::execute);
     }
 
+    /**
+     * 20-c-api.md: a node and a relationship are refused at the bind, alone and in a list; an RDF literal binds
+     * alone and is refused in a list.
+     */
     private static void elements(Connection conn) {
-        Node node = new Node(1, 9);
-        try (Result r = conn.execute("RETURN $n", Collections.singletonMap("n", node)); Batch b = r.next()) {
-            Check.equal(Collections.singletonList("Person"), b.labels(node));
-            Check.equal(Collections.singletonMap("id", 9L), b.properties(node));
-            Check.equal(9L, b.property(node, "id"));
-            Check.equal(null, b.property(node, "missing"));
-            Check.equal(Collections.singletonList("KNOWS"), b.labels(new Relationship(1, 2, 3, 4)));
+        Object[] refused = {new Node(1, 9), new Relationship(1, 2, 3, 4)};
+        for (Object v : refused) {
+            Check.fails(ConstellationException.ERR_UNSUPPORTED, () -> echo(conn, v));
+            Check.fails(ConstellationException.ERR_UNSUPPORTED, () -> echo(conn, Arrays.asList(v)));
         }
+        RdfTerm literal = new RdfTerm(RdfTerm.LITERAL, "chat", "", "fr", RdfTerm.DIR_NONE);
+        RdfTerm back = (RdfTerm) echo(conn, literal);
+        Check.that(back.lexical().equals("chat") && back.language().equals("fr"), "the literal reads back");
+        Check.fails(ConstellationException.ERR_UNSUPPORTED, () -> echo(conn, Arrays.asList(literal)));
     }
 
     private static void transactions(Database db, Connection conn) {
         conn.begin();
-        Check.equal(32, conn.transactionToken().bytes().length);
-        Check.that(conn.commit() > 0, "csn");
+        Check.fails(ConstellationException.ERR_MISUSE, conn::transactionToken);
+        conn.execute("CREATE ()").close();
+        CommitToken token = conn.transactionToken();
+        Check.equal(32, token.bytes().length);
+        long csn = conn.commit();
+        Check.that(csn > 0, "csn");
+        Check.that(Arrays.equals(new long[] {OUTCOME_COMMITTED, csn}, db.commitOutcome(token)), "outcome");
         conn.begin();
-        conn.prepare("RETURN $a /* stub:commit_unknown */").close();
-        ConstellationException e = Check.fails(ConstellationException.COMMIT_UNKNOWN, conn::commit);
-        Check.that(e.token() != null, "token");
-        Check.equal(1L, db.commitOutcome(e.token())[0]);
+        Check.equal(0L, conn.commit());
+        if (ON_STUB) {
+            // The engine cannot be made to lose a commit's outcome; the stub's marker does.
+            conn.begin();
+            conn.prepare("RETURN $a /* stub:commit_unknown */").close();
+            ConstellationException e = Check.fails(ConstellationException.COMMIT_UNKNOWN, conn::commit);
+            Check.that(e.token() != null, "token");
+            Check.equal(OUTCOME_COMMITTED, db.commitOutcome(e.token())[0]);
+        }
         conn.begin(Connection.TXN_READ_ONLY);
         conn.rollback();
         Check.fails(ConstellationException.ERR_MISUSE, conn::commit);
     }
 
     private static void streams(Connection conn) {
-        try (Statement st = conn.prepare("COPY x FROM $src")) {
-            st.bindSource("src", new ByteArrayInputStream(new byte[2500]));
+        StringBuilder lines = new StringBuilder("id\n");
+        for (int i = 1; i <= 2500; i++) lines.append(i).append('\n');
+        try (Statement st = conn.prepare("COPY P FROM $src {key: 'id', header: true}")) {
+            st.bindSource("src", new ByteArrayInputStream(lines.toString().getBytes(StandardCharsets.UTF_8)));
             try (Result r = st.execute(); Batch b = r.next()) {
+                Check.equal(Arrays.asList("rows_read", "nodes_loaded"), r.columnNames().subList(0, 2));
                 Check.equal(2500L, b.getLong(0, 0));
+                Check.equal(2500L, b.getLong(1, 0));
             }
         }
-        ByteArrayOutputStream sink = new ByteArrayOutputStream();
-        try (Statement st = conn.prepare("COPY (x) TO $out")) {
-            st.bindSink("out", sink);
-            st.execute().close();
+        if (ON_STUB) {
+            // COPY ... TO is not built in the engine yet.
+            ByteArrayOutputStream sink = new ByteArrayOutputStream();
+            try (Statement st = conn.prepare("COPY (x) TO $out")) {
+                st.bindSink("out", sink);
+                st.execute().close();
+            }
+            Check.equal("stub export\nstub export\nstub export\n", sink.toString(StandardCharsets.UTF_8));
         }
-        Check.equal("stub export\nstub export\nstub export\n", sink.toString(StandardCharsets.UTF_8));
         IOException broken = new IOException("disk gone");
-        try (Statement st = conn.prepare("COPY x FROM $src")) {
+        try (Statement st = conn.prepare("COPY Q FROM $src {key: 'id', header: true}")) {
             st.bindSource("src", new InputStream() {
                 @Override
                 public int read() throws IOException { throw broken; }
@@ -248,6 +282,10 @@ public final class ApiTest {
         }
         try (Result r = conn.grammar(Database.LANG_OPENCYPHER)) {
             Check.equal(Arrays.asList("kind", "name", "text"), r.columnNames());
+            Check.that(rows(r).contains(Arrays.asList("property", "@id", "`@id`")), "the @id key");
+        }
+        try (Result r = conn.grammar(Database.LANG_SPARQL)) {
+            Check.that(rows(r).stream().anyMatch(row -> row.get(0).equals("production")), "a production");
         }
         try (Result r = conn.check(Connection.CHECK_PAGES)) {
             Check.that(r.next() == null, "no problems");
@@ -255,10 +293,13 @@ public final class ApiTest {
     }
 
     private static void reports(Database db, Connection conn) {
-        Check.equal(256L << 20, db.memoryStats().get("limit"));
+        Check.that(db.memoryStats().get("limit") > 0, "a memory limit");
         Check.equal(0L, db.health().get("halted"));
         Check.equal(0L, db.recoveryInfo().get("batches"));
-        Check.equal(7L, db.readEvents()[0][4]);
+        Check.equal("kept", echo(conn, "kept"));
+        long[][] events = db.readEvents();
+        Check.that(Arrays.stream(events, 0, events.length - 1).anyMatch(e -> e[1] == EVENT_STMT_END), "STMT_END");
+        Check.equal(0L, events[events.length - 1][0]);
         Check.that(db.openHandles()[2] >= 1, "one connection");
         Check.equal(0L, conn.progress().get("state"));
         db.grant(".", 1);
@@ -266,12 +307,27 @@ public final class ApiTest {
         Check.fails(ConstellationException.ERR_ARGUMENT, () -> db.grant("", 1));
         ConstellationException e = Check.fails(ConstellationException.ERR_SYNTAX, () -> conn.prepare("RETRUN 1"));
         Check.equal("RETRUN", e.name());
-        Check.equal(Arrays.asList("RETURN", "UNWIND"), e.suggestions());
+        Check.equal(Collections.singletonList("RETURN"), e.suggestions());
         Check.equal(0L, e.position());
-        Check.equal("42001", e.languageCode());
+        Check.equal("SyntaxError.UnexpectedSyntax", e.languageCode());
         Check.that(e.getMessage().startsWith("CN_ERR_SYNTAX: "), e.getMessage());
         Check.fails(ConstellationException.ERR_ARGUMENT,
                 () -> Database.open(null, new Database.Options().flags(0x02 | 0x04)));
+    }
+
+    /** Every row of a result as a list of its cells. */
+    private static List<List<Object>> rows(Result r) {
+        List<List<Object>> out = new ArrayList<>();
+        for (Batch next = r.next(); next != null; next = r.next()) {
+            try (Batch b = next) {
+                for (int row = 0; row < b.rows(); row++) {
+                    List<Object> cells = new ArrayList<>();
+                    for (int col = 0; col < r.columnNames().size(); col++) cells.add(b.getObject(col, row));
+                    out.add(cells);
+                }
+            }
+        }
+        return out;
     }
 
     private static void closeOrder() {

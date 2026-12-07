@@ -1,0 +1,1 @@
+PREFIX x: <http://x/> DELETE { ?s x:p ?o } INSERT { ?o x:p ?s } WHERE { ?s x:p ?o MINUS { ?s x:q ?o } }

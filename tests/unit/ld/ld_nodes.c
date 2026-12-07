@@ -18,6 +18,7 @@ enum : uint64_t { G_FIRST = 200, ROWS_BIG = 100000, ROWS_RELS = 500000, NAME_LON
 static struct txn_test ld_test;
 /* Whether the last load that succeeded resolved its relationship ends through the key map. */
 static bool keymap_last;
+static uint8_t phase_last; /* the phase the last run_load's job stopped in */
 static char csv_big[ROWS_BIG * 32];
 static char csv_long[NAME_LONG + 64];
 
@@ -195,6 +196,9 @@ static bool install_published(struct txn *txn)
     return bt_test_publish_owner(&ld_test.b, owner) == CN_OK;
 }
 
+/* Called by run_load after its transaction began and before its job opens, when set. */
+static void (*step_hook)(void);
+
 /* Runs the load of job_spec in a transaction of its own; committed on success. The status of the load, and its result. */
 static cn_status run_load(struct ld_spec *job_spec, uint64_t instance_seq_node, mem_account account, struct ld_result *result)
 {
@@ -212,6 +216,8 @@ static cn_status run_load(struct ld_spec *job_spec, uint64_t instance_seq_node, 
     struct ld_env env = {.exec = &exec};
     static struct ld_job job;
     struct base_error err = {0};
+    if (status == CN_OK && step_hook != nullptr)
+        step_hook();
     if (status == CN_OK)
         status = ld_job_open(&job, &env, job_spec, &no_cancel, &err);
     bool done = false;
@@ -222,6 +228,7 @@ static cn_status run_load(struct ld_spec *job_spec, uint64_t instance_seq_node, 
             status = CN_OK;
         }
     }
+    phase_last = ((const struct ld_state *)(const void *)job.state)->phase;
     if (status == CN_OK) {
         ld_job_result(&job, result);
         keymap_last = ((const struct ld_state *)(const void *)job.state)->keymap_used;
@@ -2575,4 +2582,62 @@ static void key_label_body(void *, uint32_t, int *failed)
 CN_TEST(u_ld_key_label)
 {
     run_fixture(failed, key_label_body);
+}
+
+/* Points the graph name at instance in a transaction of its own, committed. */
+static cn_status graph_point(const char *name, uint64_t instance)
+{
+    struct txn *txn = nullptr;
+    uint32_t stmt_no = 0;
+    CN_TRY(txn_begin(ld_test.mgr, 0, nullptr, 1, &txn));
+    cn_status status = txn_stmt_begin(txn, true, &stmt_no);
+    if (status == CN_OK)
+        status = store_stmt_open(txn, &ld_test.b.ctx);
+    struct sch_wait_desc wait = {0};
+    struct store_wstate wst = {0};
+    const struct base_src src = base_src_slice(&(const cn_slice){(const uint8_t *)name, strlen(name)});
+    while (status == CN_OK && (status = store_graph_replace(txn, &wst, &wait, &src, instance)) == CN_WAIT) {
+        spin(&wait);
+        status = CN_OK;
+    }
+    status = txn_stmt_end(txn, status);
+    if (status == CN_OK)
+        return txn_test_commit(&ld_test, txn);
+    txn_rollback(txn);
+    return status;
+}
+
+static bool fe_replaced;
+
+/* After the load's snapshot, another transaction points the graph's name elsewhere and commits. */
+static void replace_after_snapshot(void)
+{
+    fe_replaced = graph_point("fe", 960) == CN_OK;
+}
+
+/* A commit that changes the target graph after the load's snapshot fails the load at its first pass with CN_ERR_CONFLICT,
+ * before its publish; with no such commit the same load into an empty graph publishes. */
+static void fail_early_body(void *, uint32_t, int *failed)
+{
+    static const char text[] = "id,name,age\n1,Ann,30\n2,Bob,40\n";
+    struct ld_result result = {0};
+    CN_CHECK(graph_point("fe", 950) == CN_OK);
+    step_hook = replace_after_snapshot;
+    const cn_status status = load_text(text, sizeof text - 1, "fe", 0, ld_test.b.ctx.account, &result);
+    step_hook = nullptr;
+    CN_CHECK(fe_replaced && status == CN_ERR_CONFLICT && phase_last == LD_PH_PARSE);
+    struct txn *txn = nullptr;
+    bool found = false;
+    CN_CHECK(read_begin(&txn) == CN_OK);
+    CN_CHECK(graph_of(txn, "fe", &found) == 960 && found);
+    txn_rollback(txn);
+
+    CN_CHECK(graph_point("fe2", 970) == CN_OK);
+    CN_CHECK(load_text(text, sizeof text - 1, "fe2", 0, ld_test.b.ctx.account, &result) == CN_OK);
+    CN_CHECK(result.path == LD_PATH_FAST && result.nodes_loaded == 2);
+}
+
+CN_TEST(u_ld_fail_early)
+{
+    run_fixture(failed, fail_early_body);
 }

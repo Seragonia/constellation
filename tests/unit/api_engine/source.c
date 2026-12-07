@@ -331,3 +331,83 @@ CN_TEST(u_api_copy_rowwise)
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path));
 }
+
+/* A COPY of nodes from $people and, when knows is not null, relationships from $knows: its first row's cells. */
+static cn_status batch_copy(cn_conn conn, const char *text, const char *people, const char *knows, int64_t cells[7],
+                            cn_error *error)
+{
+    struct text_source nodes = {.text = people, .len = (uint32_t)strlen(people), .piece = 4096};
+    struct text_source rels = {.text = knows, .len = knows != nullptr ? (uint32_t)strlen(knows) : 0, .piece = 4096};
+    cn_source node_source = {.struct_size = sizeof node_source, .read = text_read, .ctx = &nodes};
+    cn_source rel_source = {.struct_size = sizeof rel_source, .read = text_read, .ctx = &rels};
+    cn_stmt stmt;
+    cn_result result;
+    cn_batch batch;
+    cn_status status = cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, &stmt, error);
+    if (status != CN_OK) return status;
+    status = cn_bind_source(stmt, "people", 6, &node_source);
+    if (status == CN_OK && knows != nullptr) status = cn_bind_source(stmt, "knows", 5, &rel_source);
+    if (status == CN_OK) status = cn_execute(stmt, &result, error);
+    if (status == CN_OK) {
+        status = cn_result_next(result, &batch, error);
+        for (uint32_t i = 0; status == CN_OK && i < 7; i++) {
+            cn_value value;
+            status = cn_batch_value(batch, i, 0, &value);
+            cells[i] = value.u.i64;
+        }
+        if (status == CN_OK) cn_batch_release(batch);
+        (void)cn_result_close(result);
+    }
+    (void)cn_stmt_close(stmt);
+    return status;
+}
+
+CN_TEST(u_api_copy_batch_rows)
+{
+    static const char nodes_text[] = "COPY Person FROM $people {key: 'id', header: true} OPTIONS {batch_rows: 700}";
+    static const char both_text[] = "COPY Person FROM $people {key: 'id', header: true}, "
+                                    "KNOWS FROM $knows {from: 'src', to: 'dst', from_label: 'Person', "
+                                    "to_label: 'Person', header: true} OPTIONS {batch_rows: 3}";
+    enum { N = 3000 };
+    static char people[16 + N * 24];
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    cn_error error;
+    int64_t cells[7] = {0};
+    int64_t count = 0;
+    size_t used = (size_t)snprintf(people, sizeof people, "id,name\n");
+    for (int i = 1; i <= N; i++) used += (size_t)snprintf(people + used, sizeof people - used, "%d,p%d\n", i, i);
+    scratch_path(path, sizeof path, "src_copy_batch_rows");
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    // Five batches, the reader's batches cut across them: every row once.
+    CN_CHECK(batch_copy(conn, nodes_text, people, nullptr, cells, &error) == CN_OK);
+    CN_CHECK(cells[0] == N && cells[1] == N);
+    CN_CHECK(row_int(conn, "MATCH (n:Person) RETURN count(*)", 0, &count) && count == N);
+    CN_CHECK(row_int(conn, "MATCH (n:Person) RETURN sum(n.id)", 0, &count) && count == (int64_t)N * (N + 1) / 2);
+
+    // Nodes, then relationships, in batches of 3: a batch holds the last node and the first relationships.
+    CN_CHECK(batch_copy(conn, both_text, "id,name\n3001,a\n3002,b\n3003,c\n3004,d\n",
+                        "src,dst\n3004,1\n3001,3002\n3002,3003\n3003,3004\n3004,3001\n", cells, &error) == CN_OK);
+    CN_CHECK(cells[0] == 9 && cells[1] == 4 && cells[2] == 5);
+    CN_CHECK(row_int(conn, "MATCH (:Person)-[r:KNOWS]->(:Person) RETURN count(r)", 0, &count) && count == 5);
+
+    // A failure keeps the batches before it: the seventh row repeats key 1.
+    CN_CHECK(batch_copy(conn, "COPY Person FROM $people {key: 'id', header: true} OPTIONS {batch_rows: 2}",
+                        "id\n5001\n5002\n5003\n5004\n5005\n5006\n1\n5008\n", nullptr, cells,
+                        &error) == CN_ERR_CONSTRAINT);
+    CN_CHECK(strstr(cn_error_message(&error), "6 rows were committed in 3 batches before this failure") != nullptr);
+    CN_CHECK(row_int(conn, "MATCH (n:Person) WHERE n.id > 5000 RETURN count(*)", 0, &count) && count == 6);
+
+    CN_CHECK(batch_copy(conn, "COPY Person FROM $people {key: 'id', header: true} OPTIONS {batch_rows: 2, bulk: true}",
+                        "id\n7001\n", nullptr, cells, &error) == CN_ERR_ARGUMENT);
+    CN_CHECK(batch_copy(conn, "COPY Person FROM $people {key: 'id', header: true} OPTIONS {batch_rows: 0}", "id\n7001\n",
+                        nullptr, cells, &error) == CN_ERR_SEMANTIC);
+    CN_CHECK(cn_begin(conn, 0, nullptr) == CN_OK);
+    CN_CHECK(batch_copy(conn, nodes_text, "id\n7001\n", nullptr, cells, &error) == CN_ERR_NOT_ALLOWED);
+    CN_CHECK(cn_rollback(conn) == CN_OK);
+    CN_CHECK(row_int(conn, "MATCH (n:Person) WHERE n.id > 7000 RETURN count(*)", 0, &count) && count == 0);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path));
+}

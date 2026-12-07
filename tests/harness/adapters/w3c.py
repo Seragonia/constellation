@@ -2,7 +2,8 @@
 cases reachable from the top-level manifests. `python w3c.py syntax ROOT OUT` writes the SPARQL syntax cases as
 tab-separated lines (kind, file, name), kind being query+, query-, update+ or update-, for c_sparql_w3c_syntax.
 `python w3c.py evaluation ROOT OUT` writes the evaluation cases' query and update files the same way, kind query or
-update, for c_sparql_w3c_lower.
+update, for c_sparql_w3c_lower. `python w3c.py rdf MANIFEST OUT` lists the cases of one RDF syntax manifest, for
+u_io_ttl_w3c.
 """
 
 import re
@@ -241,8 +242,47 @@ def cases(root):
     return out
 
 
+RDFT = "http://www.w3.org/ns/rdftest#"
+RDF_KINDS = {"PositiveSyntax": "+", "NegativeSyntax": "-", "Eval": "=", "NegativeEval": "-"}
+
+
+def rdf_cases(manifest_path, out_path):
+    """The cases of one RDF syntax manifest (Turtle, TriG, N-Triples, N-Quads) as lines of kind (+, - or =), the
+    input file, the expected N-Triples or N-Quads file (or -), the base IRI the input is read with, and the name."""
+    manifest = Path(manifest_path).resolve()
+    triples = read_turtle(str(manifest), manifest.as_uri())
+    assumed = next((o for _, p, o in triples if p == MF + "assumedTestBase"), manifest.parent.as_uri() + "/")
+    lines = []
+    for _, p, o in triples:
+        if p != MF + "entries":
+            continue
+        for entry in collection(triples, o):
+            props = {}
+            for s2, p2, o2 in triples:
+                if s2 == entry:
+                    props.setdefault(p2, o2)
+            kind = props.get(RDF + "type", "").removeprefix(RDFT + "Test")
+            kind = next((v for k, v in RDF_KINDS.items() if kind.endswith(k) and kind[: -len(k)] in RDF_FORMATS), None)
+            action = props.get(MF + "action")
+            if kind is None or not isinstance(action, str):
+                continue
+            result = props.get(MF + "result", "-")
+            name = action.rsplit("/", 1)[-1]
+            path = action.removeprefix("file:///")
+            fields = (kind, path, result.removeprefix("file:///"), assumed + name, entry)
+            lines.append("\t".join(fields) + "\n")
+    Path(out_path).write_text("".join(lines), encoding="utf-8")
+    print(f"{len(lines)} rdf cases")
+
+
+RDF_FORMATS = ("Turtle", "Trig", "NTriples", "NQuads")
+
+
 def main():
     mode, root, out_path = sys.argv[1:4]
+    if mode == "rdf":
+        rdf_cases(root, out_path)
+        return
     if mode not in ("syntax", "evaluation"):
         raise SystemExit(f"w3c.py: unknown mode {mode}")
     kinds = SYNTAX_KINDS if mode == "syntax" else EVALUATION_KINDS

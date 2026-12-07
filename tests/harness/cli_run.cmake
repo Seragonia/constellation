@@ -1,25 +1,7 @@
 # CN_TEST(u_cli_run): the constellation program on a scratch database. Run as
 #   cmake -DCLI=<program> -DSCRATCH=<directory> [-DSANITIZE=asan] -P cli_run.cmake
-file(MAKE_DIRECTORY ${SCRATCH})
-string(RANDOM LENGTH 8 tag)
-set(db ${SCRATCH}/cli_${tag}.cndb)
+include(${CMAKE_CURRENT_LIST_DIR}/cli_common.cmake)
 set(script ${SCRATCH}/cli_${tag}.cypher)
-set(common --memory-scope engine --memory 64m --threads 2)
-
-# execute_process gives the output without its carriage returns, so CSV's line ends are compared as newlines.
-function(expect what code out_want)
-  string(REPLACE "\r" "" out_want "${out_want}")
-  if(NOT "${run_code}" STREQUAL "${code}")
-    message(SEND_ERROR "${what}: exit code ${run_code}, want ${code}\nstdout: ${run_out}\nstderr: ${run_err}")
-  endif()
-  if(NOT "${out_want}" STREQUAL "-" AND NOT "${run_out}" STREQUAL "${out_want}")
-    message(SEND_ERROR "${what}: stdout [${run_out}], want [${out_want}]\nstderr: ${run_err}")
-  endif()
-endfunction()
-
-macro(run)
-  execute_process(COMMAND ${CLI} ${ARGN} RESULT_VARIABLE run_code OUTPUT_VARIABLE run_out ERROR_VARIABLE run_err)
-endmacro()
 
 # A statement argument creates the database and writes to it; nothing is printed for a statement without rows.
 run(${common} --create ${db} "CREATE (:P {name: 'Ann', age: 30}), (:P {name: 'Bob', age: 25})")
@@ -238,6 +220,29 @@ run(${common} --format csv --template adults=${adults} --template two=${two} --p
 expect("templates run from a script" 0 "n.name\r\nAnn\r\ntwo\r\n2\r\n")
 run(${common} --format csv --template adults=${adults} -f ${dots2} ${db})
 expect(".param replaces a value" 0 "n.name\r\nAnn\r\nn.name\r\n")
+run(${common} --format csv --param "j=json:{\"b\": [1, 2], \"a\": \"xé\"}" ${db} "RETURN $j.b[1] AS b, $j.a AS a")
+expect("a JSON parameter" 0 "b,a\r\n2,xé\r\n")
+set(plain "[1.0")
+set(json "[1.0")
+foreach(i RANGE 2 200)
+  string(APPEND plain ", ${i}.0")
+  string(APPEND json ",${i}.0")
+endforeach()
+run(${common} --format csv ${db} "RETURN vector(range(1, 200)) AS v, vector([1, 2], 'i8') AS s")
+expect("a large vector as csv" 0 "v,s\r\n\"${plain}]\",\"[1, 2]\"\r\n")
+run(${common} --format jsonl ${db} "RETURN vector(range(1, 200)) AS v")
+expect("a large vector as json" 0 "{\"v\":${json}]}\n")
+# A list nested 600 levels deep prints whole.
+string(REPEAT "[" 600 open)
+string(REPEAT "]" 600 close)
+run(${common} --format jsonl --param "d=json:${open}1,{\"k\":[]}${close}" ${db} "RETURN $d AS v")
+expect("a list nested 600 levels" 0 "{\"v\":${open}1,{\"k\":[]}${close}}\n")
+# A JSON parameter above one slab, from a script line.
+string(REPEAT "1234567," 10000 items)
+file(WRITE ${SCRATCH}/cli_${tag}_json.txt ".param j=json:[${items}9]\nRETURN size($j) AS n, $j[10000] AS last;\n")
+run(${common} --format csv -f ${SCRATCH}/cli_${tag}_json.txt ${db})
+expect("a JSON parameter above one slab" 0 "n,last\r\n10001,9\r\n")
+file(REMOVE ${SCRATCH}/cli_${tag}_json.txt)
 run(${common} --templates-only --format csv --template adults=${adults} --template two=${two} --param min=int:26 -f ${dots} ${db})
 expect("templates only runs templates" 0 "n.name\r\nAnn\r\ntwo\r\n2\r\n")
 
@@ -411,9 +416,9 @@ file(REMOVE ${open_script} ${inside}/count.cy ${second} ${listed})
 # .schema prints the labels, types and property keys, or those of one name; .grammar prints the export of a language.
 set(schema_db ${SCRATCH}/cli_${tag}_schema.cndb)
 set(schema_script ${SCRATCH}/cli_${tag}_schema.cy)
-file(WRITE ${schema_script} "CREATE (:P {age: 1})-[:K]->(:Q);\n.schema\n.schema age\n.schema none\n")
+file(WRITE ${schema_script} "CREATE (:P {age: 1})-[:K]->(:Q);\nCREATE INDEX FOR (n:P) ON (n.age);\nCREATE FULLTEXT INDEX notes FOR ()-[r:K]-() ON EACH [r.a, r.b];\n.schema\n.schema age\n.schema notes\n.schema none\n")
 run(${common} --format csv -f ${schema_script} ${schema_db})
-expect(".schema" 0 "kind,name,text\r\nlabel,P,`P`\r\nlabel,Q,`Q`\r\ntype,K,`K`\r\nproperty,@id,`@id`\r\nproperty,age,`age`\r\nkind,name,text\r\nproperty,age,`age`\r\nkind,name,text\r\n")
+expect(".schema" 0 "kind,name,text\r\nlabel,P,`P`\r\nlabel,Q,`Q`\r\ntype,K,`K`\r\nproperty,@id,`@id`\r\nproperty,a,`a`\r\nproperty,age,`age`\r\nproperty,b,`b`\r\nindex,index_P_age,RANGE NODE P (age)\r\nindex,notes,\"FULLTEXT RELATIONSHIP K (a, b)\"\r\nkind,name,text\r\nproperty,age,`age`\r\nkind,name,text\r\nindex,notes,\"FULLTEXT RELATIONSHIP K (a, b)\"\r\nkind,name,text\r\n")
 file(WRITE ${schema_script} ".grammar sparql\n")
 run(${common} --format csv -f ${schema_script} ${schema_db})
 expect(".grammar of another language" 0 "-")

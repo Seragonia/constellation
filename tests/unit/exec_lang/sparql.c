@@ -68,10 +68,11 @@ static void cell_text(const val_ref *v, char *out, size_t cap, size_t *len)
         exec_test_put(out, cap, len, "?%u", v->tag);
 }
 
-/* The rows of one batch as text, cells by ',' and rows by ';'. */
+/* The rows of one batch as text, cells by ',' and rows by ';'; a row of no column is a lone ';'. */
 static void batch_text(struct exec_ctx *ctx, const struct exec_batch *b, char *out, size_t cap, size_t *len)
 {
-    for (uint32_t row = 0; row < b->rows; row++)
+    for (uint32_t row = 0; row < b->rows; row++) {
+        if (b->n_cols == 0) exec_test_put(out, cap, len, ";");
         for (uint32_t col = 0; col < b->n_cols; col++) {
             uint8_t buf[FMT_INLINE_VALUE_MAX];
             val_ref v;
@@ -79,6 +80,7 @@ static void batch_text(struct exec_ctx *ctx, const struct exec_batch *b, char *o
             cell_text(&v, out, cap, len);
             exec_test_put(out, cap, len, col + 1 == b->n_cols ? ";" : ",");
         }
+    }
 }
 
 /* Runs the plan to its end; the rows as text. exec_test_rows renders IRIs by tag number, so this one renders them. */
@@ -241,6 +243,10 @@ CN_TEST(u_exec_lang_sparql_bgp)
         S("SELECT ?n WHERE { ?p <e:name> ?n . ?p <e:age> ?a }", "Ann;Bob;"),
         S("SELECT ?x ?y WHERE { ?x <e:knows> ?y . ?y <e:knows> ?z }", "<e:Ann>,<e:Bob>;"),
         S("SELECT * WHERE { ?s <e:knows> ?o }", "<e:Ann>,<e:Bob>;<e:Bob>,<e:Cid>;"),
+        S("SELECT * WHERE { <e:Ann> <e:knows> <e:Bob> }", ";"),
+        S("SELECT * WHERE { <e:Ann> <e:knows> <e:Cid> }", ""),
+        S("SELECT * WHERE { SERVICE SILENT <e:s> { ?x ?p ?o } }", ";"),
+        S("SELECT * WHERE { }", ";"),
         S("SELECT ?s WHERE { ?s <e:name> 'Bob' }", "<e:Bob>;"),
         S("SELECT ?s WHERE { ?s <e:name> 'Nobody' }", ""),
         S("SELECT ?s WHERE { ?s <e:name> 'Dan' }", ""),
@@ -314,6 +320,9 @@ CN_TEST(u_exec_lang_sparql_construct)
         S("CONSTRUCT { ?s <e:friend> ?o } WHERE { ?s <e:knows> ?o }",
           "<e:Ann>,<e:friend>,<e:Bob>;<e:Bob>,<e:friend>,<e:Cid>;"),
         S("DESCRIBE <e:Cid>",
+          "<e:Cid>,<e:name>,Cid;<e:Cid>,<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>,<e:Person>;"),
+        S("DESCRIBE * WHERE { <e:Ann> <e:knows> <e:Bob> }", ""),
+        S("DESCRIBE * WHERE { ?p <e:name> 'Cid' }",
           "<e:Cid>,<e:name>,Cid;<e:Cid>,<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>,<e:Person>;"),
     };
     RUN(list);

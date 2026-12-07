@@ -1,20 +1,24 @@
 #include "exec_internal.h"
 #include "pc.h"
 
-/* HashJoin: an inner Join on keys that are never unbound. The left input is the operator's own input and streams
- * through; the right input runs once as a sub-plan into a spool, and its rows become the records of a multi table
- * (exec_hg): the row's key, then its cells. A left row is paired with every record of its key's hash whose key is
- * equal; the pair is made in the open output row, where the key values are compared when the bytes do not decide and
- * the predicate is tested. When the table does not fit the grant its records go to partitions, every left row follows
- * as a probe record, and after the input the table gives each left row back beside the right rows of its hash. The
- * output is the bag of the sort-based Join's, in no stated order. Parked, the operator keeps what it holds; the cut
- * after its stage reads the stage's whole output (EXEC_OP_HOLDS), so a stage switch never parks it in mid-output. */
+/* HashJoin: an inner, left, semi or anti Join on keys that are never unbound. The left input is the operator's own
+ * input and streams through; the right input runs once as a sub-plan into a spool, and its rows become the records of
+ * a multi table (exec_hg): the row's key, then its cells. A left row is paired with every record of its key's hash
+ * whose key is equal; the pair is made in the open output row (in the pair batch for semi and anti, whose output is the
+ * left row alone), where the key values are compared when the bytes do not decide and the predicate is tested. A left
+ * row without a kept pair is given padded (left) or alone (anti) once its last pair is tried. When the table does not
+ * fit the grant its records go to partitions, every left row follows as a probe record, and after the input the table
+ * gives each left row back beside the right rows of its hash; a hash handled in passes carries the row's match into
+ * the next pass. The output is the bag of the sort-based Join's, in no stated order. Parked, the operator keeps what it
+ * holds; the cut after its stage reads the stage's whole output (EXEC_OP_HOLDS), so a stage switch never parks it in
+ * mid-output. */
 
 enum : uint32_t {
     HJ_KEYS_CACHED = 16,
     HJ_CHUNK = 4096,
-    HJ_LONG = 1u << 8,  /* a record's flag: its key is longer than the bytes kept */
-    HJ_NOFIX = 1u << 9, /* a record's flag: its fixed values do not stand for its row's cells */
+    HJ_LONG = 1u << 8,     /* a record's flag: its key is longer than the bytes kept */
+    HJ_NOFIX = 1u << 9,    /* a record's flag: its fixed values do not stand for its row's cells */
+    HJ_MATCHED = 1u << 10, /* a probe record's flag: an earlier pass kept a pair of its row */
     HJ_FIX_VALUES = 2 * EXEC_VEC_TERMS,
     HJ_DENSE_BYTES = 2816, /* of dense entries read at once */
     HJ_LEADERS = 8,        /* distinct keys of one hash that get a group; more are tested as records */
@@ -56,9 +60,13 @@ struct hjoin_state {
     uint32_t
         fix_bytes; /* at the start of a build record's body: the validity bits, then the predicate's right values */
     uint32_t count_col;
-    uint32_t n_keys, n_left, n_right, pos;
-    uint8_t phase, rule, mode;
+    uint32_t n_keys, n_left, n_right, n_out, pos;
+    uint8_t phase, rule, mode, kind;
     bool has_predicate, cached, plain, spilled, build_open, in_row, loose, count, left_fix;
+    bool matched;    /* the row in hand kept a pair */
+    bool tried;      /* its pairs are all tried: what is left is its unmatched row */
+    bool last;       /* the probe record in hand is given by no later pass */
+    bool pad_unbound; /* PLAN_MISSING_UNBOUND: a left row's padded right side reads as unbound */
     alignas(16) uint8_t key[EXEC_KEY_WINDOW];
     uint8_t chunk[2][HJ_CHUNK];
 };
@@ -222,8 +230,8 @@ static cn_status hj_build_row(exec_op *oper, const struct exec_batch *batch, uin
     return hj_refs(ctx, cells, len);
 }
 
-/* Whether the two sides' keys over the open output row are the same bytes, compared a chunk at a time. */
-static cn_status hj_long_equal(exec_op *oper, const struct exec_batch *out, bool *equal)
+/* Whether the two sides' keys over a pair row are the same bytes, compared a chunk at a time. */
+static cn_status hj_long_equal(exec_op *oper, const struct exec_batch *out, uint32_t row, bool *equal)
 {
     struct hjoin_state *state = hjoin_of(oper);
     *equal = false;
@@ -234,7 +242,7 @@ static cn_status hj_long_equal(exec_op *oper, const struct exec_batch *out, bool
             bool loose = false;
             sinks[side] =
                 (struct hj_sink){.base = {hj_sink_write}, .buf = state->chunk[side], .from = from, .cap = HJ_CHUNK};
-            CN_TRY(hj_keys(oper, side == 1, false, out, out->rows, &sinks[side], &cls, &loose));
+            CN_TRY(hj_keys(oper, side == 1, false, out, row, &sinks[side], &cls, &loose));
             if (cls != HJ_BOUND) return CN_OK;
         }
         if (sinks[0].pos != sinks[1].pos || sinks[0].got != sinks[1].got ||
@@ -246,8 +254,8 @@ static cn_status hj_long_equal(exec_op *oper, const struct exec_batch *out, bool
     return CN_OK;
 }
 
-/* Whether every key of the open output row is equal by val_equal, as the Join's pair_equal. */
-static cn_status hj_values_equal(exec_op *oper, const struct exec_batch *out, bool *equal)
+/* Whether every key of a pair row is equal by val_equal, as the Join's pair_equal. */
+static cn_status hj_values_equal(exec_op *oper, const struct exec_batch *out, uint32_t row, bool *equal)
 {
     struct hjoin_state *state = hjoin_of(oper);
     struct exec_ctx *ctx = exec_op_ctx(oper);
@@ -256,23 +264,44 @@ static cn_status hj_values_equal(exec_op *oper, const struct exec_batch *out, bo
     for (uint32_t i = 0; i < state->n_keys && *equal; i++) {
         val_ref left, right;
         int8_t tri = 0;
-        CN_TRY(hj_key_value(oper, false, false, i, out, out->rows, &left));
+        CN_TRY(hj_key_value(oper, false, false, i, out, row, &left));
         if (exec_tag_body(left.tag) == EXEC_BODY_BYTES && left.u.s.len > 0) {
             if (left.u.s.len > sizeof held) return CN_ERR_INTERNAL;
             memcpy(held, left.u.s.ptr, left.u.s.len);
             left.u.s.ptr = held;
         }
-        CN_TRY(hj_key_value(oper, true, false, i, out, out->rows, &right));
+        CN_TRY(hj_key_value(oper, true, false, i, out, row, &right));
         CN_TRY(val_equal(&left, &right, state->mode, ctx->vals, &tri));
         *equal = tri == 1;
     }
     return CN_OK;
 }
 
+/* Whether the kind gives pairs as rows: inner and left; semi and anti give the left row alone. */
+static bool hj_rows_out(const struct hjoin_state *state)
+{
+    return state->kind == PLAN_JOIN_INNER || state->kind == PLAN_JOIN_LEFT;
+}
+
+/* A semi or anti row kept a pair: semi gives the left row now, anti never. */
+static cn_status hj_matched(exec_op *oper, const struct exec_batch *batch, uint32_t row)
+{
+    struct hjoin_state *state = hjoin_of(oper);
+    if (state->kind == PLAN_JOIN_SEMI) {
+        struct exec_batch *out = exec_out(oper);
+        CN_TRY(exec_row_begin_or_emit(oper, out));
+        cn_status status = exec_copy_cells(exec_op_ctx(oper), batch, row, out, 0);
+        if (status != CN_OK) return exec_row_fail(oper, out, status);
+        CN_TRY(exec_row_end_or_emit(oper, out));
+    }
+    state->matched = true;
+    return CN_OK;
+}
+
 /* The pair of a left row and a record of its hash: kept when the keys are equal and the predicate holds; a kept pair
- * is an output row, or in count mode one more pair. Where the predicate has the vector shape it is tested first on the
- * left row and the record's fixed values, and only a pair that passes, and that the bytes do not decide, is made as a
- * row. CN_PENDING: the output was handed on and the pair is made again. */
+ * is an output row, in count mode one more pair, and for semi and anti the row's match. Where the predicate has the
+ * vector shape it is tested first on the left row and the record's fixed values, and only a pair that passes, and that
+ * the bytes do not decide, is made as a row. CN_PENDING: the output was handed on and the pair is made again. */
 static cn_status hj_pair(exec_op *oper, const struct exec_batch *batch, uint32_t row, struct exec_hg_rec *rec)
 {
     struct hjoin_state *state = hjoin_of(oper);
@@ -295,8 +324,16 @@ static cn_status hj_pair(exec_op *oper, const struct exec_batch *batch, uint32_t
         state->total++;
         return CN_OK;
     }
-    struct exec_batch *out = exec_out(oper);
-    CN_TRY(exec_row_begin_or_emit(oper, out));
+    const bool rows_out = hj_rows_out(state);
+    if (!rows_out && by_bytes && tested) return hj_matched(oper, batch, row);
+    struct exec_batch *out = rows_out ? exec_out(oper) : state->pair.ptr;
+    if (rows_out) {
+        CN_TRY(exec_row_begin_or_emit(oper, out));
+    } else {
+        exec_batch_unref(ctx->lobs, out);
+        exec_batch_clear(out);
+        CN_TRY(exec_batch_row_begin(out));
+    }
     cn_status status = exec_copy_cells(ctx, batch, row, out, 0);
     base_cursor cur = {exec_hg_body(rec) + state->fix_bytes, exec_hg_body(rec) + rec->body_len};
     for (uint32_t col = 0; col < state->n_right && status == CN_OK; col++) {
@@ -304,12 +341,14 @@ static cn_status hj_pair(exec_op *oper, const struct exec_batch *batch, uint32_t
         status = exec_value_read(&cur, &value) ? exec_batch_cell_set(ctx, out, state->n_left + col, &value)
                                                : CN_ERR_CORRUPT_TEMP;
     }
+    // The pair batch is empty, so a pair that overflows it does not fit any batch.
+    if (status == CN_OK && !rows_out && exec_batch_row_overflow(out)) status = CN_ERR_INTERNAL;
     if (status != CN_OK) return exec_row_fail(oper, out, status);
     if (!exec_batch_row_overflow(out)) {
         bool keep = true;
-        if (is_long) status = hj_long_equal(oper, out, &keep);
+        if (is_long) status = hj_long_equal(oper, out, out->rows, &keep);
         if (status == CN_OK && keep && state->loose && state->rule != PLAN_SQL_NOT_DISTINCT)
-            status = hj_values_equal(oper, out, &keep);
+            status = hj_values_equal(oper, out, out->rows, &keep);
         if (status == CN_OK && keep && !tested) {
             int8_t tri = 0;
             if (state->vec.n != 0 && exec_vec_fits(&state->vec, out))
@@ -320,9 +359,30 @@ static cn_status hj_pair(exec_op *oper, const struct exec_batch *batch, uint32_t
         }
         if (status != CN_OK || !keep) return exec_row_fail(oper, out, status);
     }
-    if (!state->count) return exec_row_end_or_emit(oper, out);
+    if (!rows_out) {
+        exec_row_fail(oper, out, CN_OK);
+        return hj_matched(oper, batch, row);
+    }
+    if (!state->count) {
+        CN_TRY(exec_row_end_or_emit(oper, out));
+        state->matched = true;
+        return CN_OK;
+    }
     state->total++;
     return exec_row_fail(oper, out, CN_OK);
+}
+
+/* A left row whose pairs are all tried and none kept: left gives it padded, anti alone. CN_PENDING: made again. */
+static cn_status hj_unmatched(exec_op *oper, const struct exec_batch *batch, uint32_t row)
+{
+    struct hjoin_state *state = hjoin_of(oper);
+    if (state->matched || (state->kind != PLAN_JOIN_LEFT && state->kind != PLAN_JOIN_ANTI)) return CN_OK;
+    struct exec_batch *out = exec_out(oper);
+    CN_TRY(exec_row_begin_or_emit(oper, out));
+    cn_status status = exec_copy_cells(exec_op_ctx(oper), batch, row, out, 0);
+    if (status != CN_OK) return exec_row_fail(oper, out, status);
+    if (state->kind == PLAN_JOIN_LEFT && state->pad_unbound) exec_batch_pad_unbound(out, state->n_left, state->n_out);
+    return exec_row_end_or_emit(oper, out);
 }
 
 /* Count mode: the pairs counted so far as one row, its pair columns null. */
@@ -347,6 +407,8 @@ static cn_status hj_pairs(exec_op *oper, const struct exec_batch *batch, uint32_
     for (;;) {
         uint64_t at = state->at;
         struct exec_hg_rec *rec = nullptr;
+        // Semi and anti need one kept pair of the row.
+        if (state->matched && !hj_rows_out(state)) return CN_OK;
         CN_TRY(exec_hg_match(state->hg, state->hash, &at, &rec));
         if (rec == nullptr) return CN_OK;
         CN_TRY(hj_pair(oper, batch, row, rec));
@@ -451,23 +513,38 @@ static cn_status hj_side_init(exec_op *oper, uint32_t child)
     return exec_batch_init(state->side.ptr, defs, n, 0, 0);
 }
 
-/* After the build sub-plan ran: the table, and the batch its rows are read into. */
+/* The pair batch: the left columns, then the right ones. */
+static cn_status hj_pair_init(exec_op *oper)
+{
+    struct hjoin_state *state = hjoin_of(oper);
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    struct exec_col_def defs[EXEC_COLS_MAX];
+    struct plan_node node;
+    uint32_t n[2] = {0};
+    CN_TRY(exec_op_slab(oper, &state->pair));
+    CN_TRY(exec_node_get(ctx, oper->node, &node));
+    for (uint32_t side = 0; side < 2; side++) {
+        plan_ref ref = 0;
+        CN_TRY(plan_list_get(ctx->arena, node.children, side, &ref));
+        CN_TRY(exec_out_defs(ctx, ref, defs + (side == 0 ? 0 : n[0]), &n[side]));
+    }
+    return exec_batch_init(state->pair.ptr, defs, n[0] + n[1], 0, 0);
+}
+
+/* After the build sub-plan ran: the table, and the batch its rows are read into. Semi and anti keep the pair batch
+ * for the pairs their output has no room for. */
 static cn_status hj_build_start(exec_op *oper)
 {
     struct hjoin_state *state = hjoin_of(oper);
     struct exec_ctx *ctx = exec_op_ctx(oper);
     CN_TRY(exec_op_slab(oper, &state->side));
-    if (!state->plain) {
-        struct exec_col_def defs[EXEC_COLS_MAX];
-        uint32_t n = 0;
-        CN_TRY(exec_op_slab(oper, &state->pair));
-        CN_TRY(exec_out_defs(ctx, oper->node, defs, &n));
-        CN_TRY(exec_batch_init(state->pair.ptr, defs, n, 0, 0));
-    }
+    if (!state->plain || !hj_rows_out(state)) CN_TRY(hj_pair_init(oper));
     state->phase = HJ_BUILD;
-    return exec_hg_open(
-        &state->hg, &ctx->run,
-        &(struct exec_hg_spec){.min_slabs = EXEC_HG_MIN_SLABS, .extra_slabs = oper->slabs_extra, .multi = true});
+    return exec_hg_open(&state->hg, &ctx->run,
+                        &(struct exec_hg_spec){.min_slabs = EXEC_HG_MIN_SLABS,
+                                               .extra_slabs = oper->slabs_extra,
+                                               .multi = true,
+                                               .outer = state->kind == PLAN_JOIN_LEFT || state->kind == PLAN_JOIN_ANTI});
 }
 
 /* One batch of right rows into the table; CN_EOF after the last, with the table ready for the left rows. */
@@ -486,7 +563,7 @@ static cn_status hj_build_step(exec_op *oper)
     if (status != CN_EOF) return status;
     exec_spool_close(&state->build);
     state->build_open = false;
-    if (state->pair.ptr != nullptr) {
+    if (state->pair.ptr != nullptr && hj_rows_out(state)) {
         exec_batch_unref(ctx->lobs, state->pair.ptr);
         exec_op_slab_put(oper, state->pair);
         state->pair = (mem_slab){0};
@@ -524,8 +601,10 @@ static cn_status hjoin_push(exec_op *oper, struct exec_batch *batch)
         if (!state->in_row) {
             uint8_t cls = HJ_BOUND;
             CN_TRY(hj_row_key(oper, false, false, batch, row, &cls));
-            if (cls != HJ_BOUND) continue;
-            if (state->spilled) {
+            state->matched = false;
+            // A key that never matches leaves only the row's unmatched form.
+            state->tried = cls != HJ_BOUND;
+            if (!state->tried && state->spilled) {
                 uint32_t len = 0;
                 CN_TRY(exec_row_encode(batch, row, state->side.ptr, MEM_SLAB_BYTES, &len));
                 CN_TRY(hj_refs(ctx, state->side.ptr, len));
@@ -544,10 +623,12 @@ static cn_status hjoin_push(exec_op *oper, struct exec_batch *batch)
                 if (rec == nullptr) state->at = 0;
             }
         }
-        if (state->dense_on)
+        if (state->dense_on && !state->tried)
             CN_TRY(hj_count_run(oper, batch, row));
-        else
+        else if (!state->tried)
             CN_TRY(hj_pairs(oper, batch, row));
+        state->tried = true;
+        CN_TRY(hj_unmatched(oper, batch, row));
         state->in_row = false;
     }
     // The count's row is written with pos at the end, so a push called again for room makes no pair twice.
@@ -586,11 +667,18 @@ static cn_status hjoin_finish(exec_op *oper)
             CN_TRY(hj_row_key(oper, false, false, side, 0, &cls));
             if (cls != HJ_BOUND) return CN_ERR_CORRUPT_TEMP;
             state->in_row = true;
+            state->tried = false;
+            state->matched = (state->probe->flags & HJ_MATCHED) != 0;
             state->at = EXEC_HG_FIRST;
             state->left_fix = state->fix_bytes != 0 && exec_vec_left_fits(&state->vec, side, state->n_left);
             if (state->left_fix) exec_vec_row(&state->vec, side, 0, state->n_left, &state->vrow);
         }
-        CN_TRY(hj_pairs(oper, side, 0));
+        if (!state->tried) {
+            CN_TRY(hj_pairs(oper, side, 0));
+            state->tried = true;
+            CN_TRY(exec_hg_probe_done(state->hg, state->probe, state->matched ? HJ_MATCHED : 0, &state->last));
+        }
+        if (state->last) CN_TRY(hj_unmatched(oper, side, 0));
         state->in_row = false;
     }
     CN_TRY(hj_count_row(oper));
@@ -603,27 +691,34 @@ static cn_status hjoin_open(exec_op *oper, struct exec_ctx *ctx)
     struct plan_join params;
     struct plan_sem sem;
     struct exec_col_def defs[EXEC_COLS_MAX];
-    plan_ref left = 0;
+    plan_ref left = 0, right = 0;
     uint32_t n_right_keys = 0, n_out = 0;
     CN_TRY(exec_node_get(ctx, oper->node, &node));
     CN_TRY(exec_object_get(ctx, node.params, &params, sizeof params));
     CN_TRY(plan_sem_get(ctx->arena, &sem));
-    if (node.join_kind != PLAN_JOIN_INNER || node.child_count != 2 || params.missing_rule == PLAN_UNBOUND_COMPATIBLE)
+    const bool kind_ok = node.join_kind == PLAN_JOIN_INNER || node.join_kind == PLAN_JOIN_LEFT ||
+                         node.join_kind == PLAN_JOIN_SEMI || node.join_kind == PLAN_JOIN_ANTI;
+    if (!kind_ok || node.child_count != 2 || params.missing_rule == PLAN_UNBOUND_COMPATIBLE ||
+        (params.count != 0 && node.join_kind != PLAN_JOIN_INNER))
         return CN_ERR_INTERNAL;
     struct hjoin_priv *priv = (struct hjoin_priv *)(void *)oper->priv;
     CN_TRY(exec_op_slab(oper, &priv->state));
     struct hjoin_state *state = priv->state.ptr;
     memset(state, 0, sizeof *state);
     state->rule = params.missing_rule;
+    state->kind = node.join_kind;
     state->mode = sem.cmp_mode != 0 ? sem.cmp_mode : VAL_CMP_CYPHER;
+    state->pad_unbound = sem.missing == PLAN_MISSING_UNBOUND;
     CN_TRY(plan_list_get(ctx->arena, node.children, 0, &left));
     CN_TRY(exec_out_defs(ctx, left, defs, &state->n_left));
+    CN_TRY(plan_list_get(ctx->arena, node.children, 1, &right));
+    CN_TRY(exec_out_defs(ctx, right, defs, &state->n_right));
     CN_TRY(exec_out_defs(ctx, oper->node, defs, &n_out));
     state->count = params.count != 0;
-    if (n_out < state->n_left + state->count || n_out >= EXEC_COLS_MAX) return CN_ERR_INTERNAL;
-    n_out -= state->count;
-    state->count_col = n_out;
-    state->n_right = n_out - state->n_left;
+    const uint32_t n_pair = state->n_left + state->n_right;
+    if (n_out != (hj_rows_out(state) ? n_pair + state->count : state->n_left) || n_pair + state->count >= EXEC_COLS_MAX)
+        return CN_ERR_INTERNAL;
+    state->n_out = state->count_col = n_out = n_pair;
     CN_TRY(exec_exprs_open(ctx, params.left_keys, &state->left_keys, &state->n_keys));
     CN_TRY(exec_exprs_open(ctx, params.right_keys, &state->right_keys, &n_right_keys));
     if (state->n_keys == 0 || n_right_keys != state->n_keys) return CN_ERR_INTERNAL;
