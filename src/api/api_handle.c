@@ -27,7 +27,8 @@ static uint32_t api_slots_for(uint32_t arena_slabs, uint32_t statements_max)
     return slots > API_SLOTS_MAX ? API_SLOTS_MAX : (uint32_t)slots;
 }
 
-enum : uint32_t { API_DBS_MAX = 64, API_OBJECT_STRIDE = 256 };
+enum : uint32_t { API_DBS_MAX = 64, API_OBJECT_STRIDE = 512 };
+static_assert(sizeof(struct api_db) <= API_OBJECT_STRIDE && sizeof(struct api_conn) <= API_OBJECT_STRIDE);
 
 static uint64_t api_pool_bytes(uint32_t count)
 {

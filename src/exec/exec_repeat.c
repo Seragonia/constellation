@@ -16,6 +16,7 @@ struct repeat_state {
     uint32_t n_cols;
     uint8_t has_until, has_emit, has_times, until_first, emit_first, times_first;
     uint8_t phase, calling, parked;
+    uint8_t first_result;
     struct exec_col_def defs[EXEC_COLS_MAX];
 };
 static_assert(sizeof(struct repeat_state) <= MEM_SLAB_BYTES);
@@ -53,6 +54,8 @@ static cn_status spool_start(exec_op *oper, uint32_t idx)
     struct repeat_state *state = repeat_of(oper);
     spool_drop(state, idx);
     CN_TRY(exec_spool_open(&state->spools[idx], exec_op_ctx(oper), TMP_REWINDABLE));
+    // A frontier of a few rows stays in a slab: a round then opens no temp stream.
+    exec_spool_hold(&state->spools[idx]);
     state->spool_open[idx] = 1;
     return CN_OK;
 }
@@ -167,6 +170,7 @@ static cn_status repeat_finish(exec_op *oper)
             CN_TRY(status);
             CN_TRY(classify(oper, state->cur.batch, row, true));
             exec_cursor_next(&state->cur);
+            if (state->first_result && exec_out(oper)->rows != 0) return CN_EOF;
         }
         spool_drop(state, SPOOL_BODY);
         state->loops++;
@@ -216,6 +220,7 @@ static cn_status repeat_open(exec_op *oper, struct exec_ctx *ctx)
     state->until_first = (params.flags & PLAN_REPEAT_UNTIL_FIRST) != 0;
     state->emit_first = (params.flags & PLAN_REPEAT_EMIT_FIRST) != 0;
     state->times_first = (params.flags & PLAN_REPEAT_TIMES_FIRST) != 0;
+    state->first_result = (params.flags & PLAN_REPEAT_FIRST_RESULT) != 0;
     CN_TRY(plan_list_get(ctx->arena, node.children, 0, &input));
     CN_TRY(exec_out_defs(ctx, input, state->defs, &state->n_cols));
     if (params.until != 0) {

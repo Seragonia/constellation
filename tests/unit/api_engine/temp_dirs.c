@@ -115,8 +115,10 @@ CN_TEST(u_os_temp_cleanup)
     CN_CHECK(cn_close(first) == CN_OK);
     CN_CHECK(cn_dirs(dir, name, sizeof name) == 3);
 
+    CN_CHECK(open_with_temp(":memory:", dir, &first) == CN_OK);
+    CN_CHECK(!is_dir(dir, other) && is_dir(dir, ownerless) && is_dir(dir, "cn-keep"));
+    CN_CHECK(cn_close(first) == CN_OK);
     remove_dir(dir, ownerless);
-    remove_dir(dir, other);
     remove_dir(dir, "cn-keep");
     CN_CHECK(DeleteFileA(a));
     CN_CHECK(DeleteFileA(b));

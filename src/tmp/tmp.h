@@ -80,6 +80,8 @@ void tmp_reader_close(struct tmp_reader *reader);
 /* Reads min(cap, bytes left); CN_EOF with *n 0 only at the end of a sealed stream. In TMP_FORWARD mode it first frees
  * the extents the reads before it passed, and at the end all. */
 [[nodiscard]] cn_status tmp_stream_read(struct tmp_reader *reader, uint8_t *dst, uint32_t cap, uint32_t *n);
+/* Moves the reader forward to pos, at most the stream's length, as reads of the bytes between would. */
+void tmp_reader_skip_to(struct tmp_reader *reader, uint64_t pos);
 /* Reads min(cap, length - offset) for an offset in [retained, length]; the first call that reaches the disk takes one
  * slab, held until the drop. */
 [[nodiscard]] cn_status tmp_stream_read_at(struct tmp_stream *stream, uint64_t offset, uint8_t *dst, uint32_t cap,

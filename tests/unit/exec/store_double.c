@@ -64,6 +64,7 @@ uint32_t sd_live_rels(void)
 
 static uint64_t name_find(uint8_t kind, const uint8_t *bytes, uint64_t len)
 {
+    if (kind == FMT_NAME_PROPERTY && len == 3 && memcmp(bytes, "@id", 3) == 0) return FMT_PROP_USERID;
     for (uint32_t i = 0; i < store_dbl.n_names; i++)
         if (store_dbl.name[i].kind == kind && store_dbl.name[i].len == len &&
             memcmp(store_dbl.name[i].text, bytes, len) == 0)
@@ -257,15 +258,21 @@ cn_status store_rel_delete(struct txn *, struct store_wstate *wstate, struct sch
     return CN_ERR_ENTITY_NOT_FOUND;
 }
 
-cn_status store_prop_set(struct txn *, struct store_wstate *wstate, struct sch_wait_desc *,
+cn_status store_prop_put(struct txn *, struct store_wstate *wstate, struct sch_wait_desc *,
                          const struct store_owner *owner, uint64_t prop, const val_ref *value)
 {
     scratch_overwrite();
     if (owner->kind == FMT_TAG_NODE && node_find(owner->graph, owner->node) == nullptr) return CN_ERR_ENTITY_NOT_FOUND;
     if (waits(wstate)) return CN_WAIT;
+    if (prop == FMT_PROP_USERID && value != nullptr) {
+        bool found = false;
+        struct store_owner other;
+        CN_TRY(store_userid_find(nullptr, owner->graph, owner->kind, value, &found, &other));
+        if (found && owner_id(&other) != owner_id(owner)) return CN_ERR_CONSTRAINT;
+    }
     // NOLINTNEXTLINE(performance-no-int-to-ptr): the double owns the row it found
     struct sd_prop *prop_p = (struct sd_prop *)(uintptr_t)sd_prop_get(owner->kind, owner_id(owner), prop);
-    if (value->tag == FMT_TAG_NULL) {
+    if (value == nullptr) {
         if (prop_p != nullptr) prop_p->live = false;
         return CN_OK;
     }
@@ -799,6 +806,50 @@ cn_status store_graph_default(struct txn *, uint64_t *instance, uint64_t *catalo
     return CN_OK;
 }
 
+static uint32_t lpg_find(const struct base_src *name, char *text, uint32_t *len)
+{
+    *len = 0;
+    if (name->len >= sizeof store_dbl.lpg[0].name || name->read_at(name, 0, (uint8_t *)text, (uint32_t)name->len, len) != CN_OK)
+        return UINT32_MAX - 1;
+    for (uint32_t i = 0; i < store_dbl.n_lpg; i++)
+        if (store_dbl.lpg[i].len == *len && memcmp(store_dbl.lpg[i].name, text, *len) == 0) return i;
+    return UINT32_MAX;
+}
+
+cn_status store_graph_resolve(struct txn *, const struct base_src *name, uint64_t *graph)
+{
+    char text[32];
+    uint32_t len = 0;
+    const uint32_t at = lpg_find(name, text, &len);
+    if (len == 7 && memcmp(text, "default", 7) == 0) {
+        *graph = SD_DEFAULT_GRAPH;
+        return CN_OK;
+    }
+    if (at >= store_dbl.n_lpg || store_dbl.lpg[at].instance == 0) return CN_ERR_ENTITY_NOT_FOUND;
+    *graph = store_dbl.lpg[at].instance;
+    return CN_OK;
+}
+
+/* Names only: the instance a name points at, 0 once dropped. With wait set the first call returns CN_WAIT. */
+cn_status store_graph_replace(struct txn *, struct store_wstate *wst, struct sch_wait_desc *, const struct base_src *name,
+                              uint64_t new_graph)
+{
+    char text[32];
+    uint32_t len = 0;
+    uint32_t at = lpg_find(name, text, &len);
+    if (at == UINT32_MAX - 1) return CN_ERR_ARGUMENT;
+    if (at == UINT32_MAX && new_graph == 0) return CN_ERR_ENTITY_NOT_FOUND;
+    if (waits(wst)) return CN_WAIT;
+    if (at == UINT32_MAX) {
+        if (store_dbl.n_lpg == SD_LPG_NAMES) return CN_ERR_CATALOG_FULL;
+        at = store_dbl.n_lpg++;
+        memcpy(store_dbl.lpg[at].name, text, len);
+        store_dbl.lpg[at].len = len;
+    }
+    store_dbl.lpg[at].instance = new_graph;
+    return CN_OK;
+}
+
 static struct sd_graph *graph_row(uint64_t graph, uint64_t named)
 {
     for (uint32_t i = 0; i < store_dbl.n_graphs; i++)
@@ -1009,4 +1060,23 @@ cn_status store_del(struct txn *, struct store_wstate *, struct sch_wait_desc *,
 cn_status txn_build_settle(struct txn *, uint64_t *, struct sch_wait_desc *)
 {
     return CN_ERR_INTERNAL;
+}
+
+/* The element whose @id encodes as id does. */
+cn_status store_userid_find(struct txn *, uint64_t graph, uint8_t kind, const val_ref *id, bool *found,
+                            struct store_owner *out)
+{
+    static struct sd_sink want, have;
+    want = (struct sd_sink){{sd_sink_write}, {0}, 0};
+    CN_TRY(val_encode(id, &want.base));
+    *found = false;
+    for (uint32_t i = 0; i < store_dbl.n_props && !*found; i++) {
+        const struct sd_prop *row = &store_dbl.prop[i];
+        if (!row->live || row->key != FMT_PROP_USERID || row->owner.kind != kind || row->owner.graph != graph) continue;
+        have = (struct sd_sink){{sd_sink_write}, {0}, 0};
+        CN_TRY(val_encode(&row->v, &have.base));
+        *found = have.len == want.len && memcmp(have.buf, want.buf, want.len) == 0;
+        if (*found) *out = row->owner;
+    }
+    return CN_OK;
 }

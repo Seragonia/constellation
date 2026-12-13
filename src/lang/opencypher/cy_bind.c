@@ -2,6 +2,7 @@
  * contexts, plan nodes and sub-plan placement. */
 #include "cy_bind.h"
 
+#include "store.h"
 #include "val.h"
 
 #include <stdio.h>
@@ -239,6 +240,17 @@ static cn_status cy_leaf_src(struct cy_bind *bind, const struct lang_ast *node, 
     *text = (struct cy_src){.scanner = bind->parser->scanner, .token = token, .raw = !decoded};
     *src = (struct base_src){.len = len, .read_at = cy_src_read, .ctx = text};
     return CN_OK;
+}
+
+cn_status cy_graph_resolve(struct cy_bind *bind, const struct lang_ast *name, uint64_t *graph)
+{
+    struct cy_src source;
+    struct base_src src;
+    CN_TRY(cy_leaf_src(bind, name, &source, &src));
+    const cn_status status = bind->txn != nullptr ? store_graph_resolve(bind->txn, &src, graph) : CN_ERR_ENTITY_NOT_FOUND;
+    if (status == CN_ERR_ENTITY_NOT_FOUND)
+        return cy_fail(bind, CN_ERR_ENTITY_NOT_FOUND, 0, name->offset, "COPY GRAPH names a graph that does not exist");
+    return status;
 }
 
 cn_status cy_name(struct cy_bind *bind, const struct lang_ast *node, uint8_t kind, plan_ref *out)
@@ -889,6 +901,7 @@ static void bind_attach(struct lang_compile *compile, struct cy_bind *bind)
     bind->arena = lang_compile_arena(compile);
     bind->run = &compile->ctx->run;
     bind->lobs = compile->ctx->lobs;
+    bind->txn = compile->ctx->txn;
 }
 
 static cn_status schema_arg(struct cy_bind *bind, plan_ref *args, const val_ref *value)
@@ -943,6 +956,29 @@ static cn_status schema_name_arg(struct cy_bind *bind, const struct lang_ast *no
  * constraint_, then its label or type and its keys, joined by '_'. */
 static cn_status schema_plan(struct cy_bind *bind, const struct lang_ast *node, plan_ref options, plan_ref *out)
 {
+    if (node->op == PLAN_CATALOG_CREATE_PROPERTY_GRAPH || node->op == PLAN_CATALOG_DROP_PROPERTY_GRAPH) {
+        // GQL's graphs: the name, then IF [NOT] EXISTS or OR REPLACE, then for a create the LIKE name or null.
+        const uint64_t name_part[1] = {0}, like_part[1] = {1};
+        plan_ref args = 0, like = 0;
+        CN_TRY(schema_name_arg(bind, node, &args, nullptr, name_part, 1));
+        const bool if_flag = (node->flags & CY_SCHEMA_IF) != 0;
+        if (node->op == PLAN_CATALOG_DROP_PROPERTY_GRAPH) {
+            CN_TRY(schema_arg(bind, &args, &(const val_ref){.tag = if_flag ? FMT_TAG_TRUE : FMT_TAG_FALSE}));
+        } else {
+            const int64_t how = (node->flags & CY_FLAG_GQL_REPLACE) ? PLAN_GRAPH_OR_REPLACE
+                                : if_flag                            ? PLAN_GRAPH_IF_NOT_EXISTS
+                                                                     : PLAN_GRAPH_NEW;
+            CN_TRY(schema_arg(bind, &args, &(const val_ref){.tag = FMT_TAG_INTEGER, .u.i = how}));
+            CN_TRY(cy_child(bind, node, 1, &like));
+            if (like != 0)
+                CN_TRY(schema_name_arg(bind, node, &args, nullptr, like_part, 1));
+            else
+                CN_TRY(schema_arg(bind, &args, &(const val_ref){.tag = FMT_TAG_NULL}));
+        }
+        const struct plan_catalog params = {.args = args, .op = node->op};
+        CN_TRY(cy_node(bind, PLAN_OP_CATALOG, 0, &params, sizeof params, out));
+        return cy_effect(bind, *out, true, PLAN_EFFECT_CATALOG);
+    }
     const bool create = node->op == PLAN_CATALOG_CREATE_INDEX || node->op == PLAN_CATALOG_CREATE_CONSTRAINT;
     const bool index = node->op == PLAN_CATALOG_CREATE_INDEX || node->op == PLAN_CATALOG_DROP_INDEX;
     const bool fulltext = (node->flags & CY_SCHEMA_FULLTEXT) != 0, vector = (node->flags & CY_SCHEMA_VECTOR) != 0;
@@ -1020,6 +1056,27 @@ static cn_status schema_query(struct cy_bind *bind, plan_ref root, bool *done)
     *done = false;
     CN_TRY(cy_ast(bind, root, &query));
     CN_TRY(cy_count(bind, &query, &count));
+    if (bind->gql && count > 0) {
+        // GQL's catalog statements, one Catalog over the one before.
+        plan_ref plan = 0;
+        CN_TRY(cy_child(bind, &query, 0, &child));
+        CN_TRY(cy_ast(bind, child, &node));
+        if (node.kind != CY_AST_SCHEMA) return CN_OK;
+        for (uint64_t i = 0; i < count; i++) {
+            plan_ref one = 0;
+            CN_TRY(cy_child(bind, &query, i, &child));
+            CN_TRY(cy_ast(bind, child, &node));
+            CN_TRY(schema_plan(bind, &node, 0, &one));
+            if (plan != 0) CN_TRY(plan_node_child_add(bind->arena, one, plan));
+            plan = one;
+        }
+        const struct plan_result none = {0}; // a catalog statement returns no row
+        CN_TRY(cy_node(bind, PLAN_OP_RESULT, plan, &none, sizeof none, &plan));
+        *done = true;
+        bind->has_top = false;
+        bind->value.expr = plan;
+        return CN_OK;
+    }
     if (count != 1) return CN_OK;
     CN_TRY(cy_child(bind, &query, 0, &child));
     CN_TRY(cy_ast(bind, child, &node));
@@ -1047,10 +1104,17 @@ static cn_status cy_schema_step(struct cy_bind *bind)
 
 cn_status cy_bind_open(struct lang_compile *compile, struct cy_bind *bind, plan_ref root)
 {
-    *bind = (struct cy_bind){.ctx = {.part = 1, .id = 1}, .next_id = 1};
+    uint64_t graph = 0;
+    CN_TRY(lang_bound_graph(compile, &graph));
+    return cy_bind_open_on(compile, bind, root, graph);
+}
+
+cn_status cy_bind_open_on(struct lang_compile *compile, struct cy_bind *bind, plan_ref root, uint64_t graph)
+{
+    *bind = (struct cy_bind){.ctx = {.part = 1, .id = 1}, .next_id = 1, .graph = graph};
     bind->root = root;
+    bind->gql = compile->frontend->lang == CN_LANG_GQL;
     bind_attach(compile, bind);
-    CN_TRY(lang_bound_graph(compile, &bind->graph));
     CN_TRY(pc_stack_open(&bind->frames, bind->run, sizeof(struct cy_bind_frame)));
     bind->frames_open = true;
     bool done = false;

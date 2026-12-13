@@ -179,9 +179,22 @@ enum : uint32_t {
     CY_SCHEMA_FULLTEXT = 65536, /* CREATE FULLTEXT INDEX */
     CY_SCHEMA_VECTOR = 131072,  /* CREATE VECTOR INDEX */
     CY_SCHEMA_OPTIONS = 262144, /* OPTIONS: the map expression is the last child */
+    CY_FLAG_COPY_GRAPH = 524288, /* COPY GRAPH: the graph's name or 0, the target, the map or 0 */
     CY_SEL_SHORTEST = 1,        /* path selector flags */
     CY_SEL_GROUP = 2,
     CY_SEL_FUNCTION = 4 /* shortestPath() or allShortestPaths() */
+};
+/* GQL (src/lang/gql) parses with this parser when cy_state.gql is set: its punctuation beyond openCypher's, the clause
+ * ops of FINISH and the conjunctions of composite queries (CY_AST_UNION's op; 0 is UNION), its clause flags, and the
+ * path mode a selector node carries in bits CY_SEL_MODE_SHIFT and up as a PLAN_PATH_* value (0: none written). */
+enum : uint16_t { CY_P_TILDE = CY_P_BANG + 1, CY_P_QUESTION };
+enum : uint16_t { CY_GQL_FINISH = CY_KW_PAST_LAST, CY_GQL_EXCEPT, CY_GQL_INTERSECT, CY_GQL_OTHERWISE };
+enum : uint32_t {
+    CY_FLAG_GQL_NO_AGG = 1u << 20, /* the WITH of FILTER or LET: no aggregate */
+    CY_FLAG_GQL_STAR = 1u << 21,   /* the WITH * of an ORDER BY, OFFSET or LIMIT statement: no WHERE */
+    CY_FLAG_REPEATABLE = 1u << 22, /* MATCH REPEATABLE ELEMENTS */
+    CY_FLAG_GQL_REPLACE = 1u << 23, /* CREATE OR REPLACE GRAPH; CY_SCHEMA_IF is IF NOT EXISTS or IF EXISTS */
+    CY_SEL_MODE_SHIFT = 3
 };
 enum : uint16_t {
     CY_DIR_RIGHT = 1,
@@ -211,7 +224,8 @@ struct cy_state {
         pending; /* ALL read as a clause quantifier but followed by '(': the operand all(...) starts here */
     bool started;
     bool has_pending;
-    uint8_t pad[6];
+    bool gql; /* the GQL dialect: set by the GQL front end before the first step */
+    uint8_t pad[5];
 };
 static_assert(sizeof(struct cy_state) <= LANG_FRONTEND_STATE_MAX);
 

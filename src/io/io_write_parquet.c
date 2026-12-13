@@ -1,19 +1,17 @@
-/* Parquet: each row group's cells go through a sorter keyed (column, row), then column by column into data pages
- * (v1, PLAIN values, RLE definition levels); each page is staged in temp, through the codec, before its header and
- * bytes reach the sink. The chunk and group records are spooled and become the footer at the end. A column takes the
- * type of its first value. */
+/* Parquet: the rows come column-major from a ParquetTranspose through a Sort: (group, -1, rows in the group, null),
+ * then each non-null cell of the group as (group, column, row, value). Each column becomes data pages (v1, PLAIN
+ * values, RLE definition levels); each page is staged in temp, through the codec, before its header and bytes reach
+ * the sink. The chunk and group records are spooled and become the footer at the end. A column takes the type of its
+ * first value. */
 #include <string.h>
 
 #include "io_thrift.h"
 #include "io_write.h"
 #include "pc.h"
-#include "sort.h"
 
 enum : uint32_t {
     PQ_DEF_CAP = 16384,
-    PQ_CANCEL_EVERY = 65536,
     PQ_DECIMAL_BYTES_MAX = 900, /* what the reader takes */
-    PQ_KEY_BYTES = 12,
 };
 
 enum pq_class : uint8_t {
@@ -56,7 +54,6 @@ struct pq_out {
 
 struct io_pq_write {
     mem_slab slab;
-    struct sorter sorter;
     struct tmp_stream values; /* the page's values */
     struct tmp_stream packed; /* the page through the codec */
     struct tmp_stream footer; /* chunk and group records */
@@ -64,7 +61,9 @@ struct io_pq_write {
     struct io_thrift_writer thrift;
     struct pq_out out;
     uint64_t offset; /* bytes given to the sink */
-    uint64_t group_rows, group_bytes, groups, total_rows;
+    uint64_t group_rows, group_raw, groups, total_rows;
+    uint64_t row;   /* the next row of the column being written */
+    uint32_t col;   /* the column being written */
     struct pq_chunk_rec chunk;
     uint64_t page_rows, run_len;
     uint32_t def_len;
@@ -72,7 +71,7 @@ struct io_pq_write {
     uint8_t bits, n_bits; /* booleans not yet a whole byte */
     uint8_t codec;
     uint8_t cls; /* the class of the chunk being written */
-    bool sorter_open, values_open, cols_open, footer_open;
+    bool in_group, values_open, cols_open, footer_open;
     uint8_t def[PQ_DEF_CAP];
 };
 static_assert(sizeof(struct io_pq_write) <= MEM_SLAB_BYTES);
@@ -285,52 +284,6 @@ static cn_status cell_record(struct io_write_state *w, uint32_t index, const val
     return CN_OK;
 }
 
-static bool lob_temp(struct io_write_state *w, const lob_loc *loc)
-{
-    return w->ctx->run.temp != nullptr && loc->file == tmp_space_slot(w->ctx->run.temp);
-}
-
-static cn_status group_flush(struct io_write_state *w);
-
-cn_status io_write_pq_row(struct io_write_state *w, const struct exec_batch *batch, uint32_t row)
-{
-    struct io_pq_write *pq = w->pq;
-    uint8_t buf[FMT_INLINE_VALUE_MAX];
-    uint8_t rec[1 + FMT_INLINE_VALUE_MAX];
-    for (uint32_t col = 0; col < w->n_cols; col++) {
-        val_ref v;
-        w->col = col;
-        CN_TRY(exec_cell_read(w->ctx, batch, col, row, buf, &v));
-        if (v.tag == FMT_TAG_NULL || v.tag == FMT_TAG_UNBOUND) continue;
-        uint32_t len = 0;
-        CN_TRY(cell_record(w, col, &v, rec, &len));
-        if (!pq->sorter_open) {
-            struct sort_spec spec = {.slabs = SORT_SLABS_MIN, .prefix_len = PQ_KEY_BYTES, .limit = UINT64_MAX};
-            CN_TRY(sort_open(&pq->sorter, &w->ctx->run, &spec));
-            pq->sorter_open = true;
-        }
-        uint8_t key[PQ_KEY_BYTES];
-        for (uint32_t i = 0; i < 4; i++) key[i] = (uint8_t)(col >> (24 - 8 * i));
-        for (uint32_t i = 0; i < 8; i++) key[4 + i] = (uint8_t)(pq->group_rows >> (56 - 8 * i));
-        const lob_loc *loc = (const lob_loc *)(const void *)v.u.raw;
-        bool held = v.tag == FMT_TAG_LOB_REF && lob_temp(w, loc);
-        if (held) CN_TRY(exec_lob_ref(w->ctx->lobs, loc));
-        bool stored = false;
-        cn_status status = sort_add(&pq->sorter, key, sizeof key, 0, rec, len, &stored);
-        while (status == CN_OK && !stored) {
-            bool done = false;
-            while (status == CN_OK && !done) status = sort_spill_step(&pq->sorter, &done);
-            if (status == CN_OK) status = sort_add(&pq->sorter, key, sizeof key, 0, rec, len, &stored);
-        }
-        if (status != CN_OK && held) exec_lob_unref(w->ctx->lobs, loc);
-        CN_TRY(status);
-        pq->group_bytes += PQ_KEY_BYTES + len;
-    }
-    pq->group_rows++;
-    if (pq->group_rows == IO_PARQUET_GROUP_ROWS || pq->group_bytes >= IO_PARQUET_GROUP_BYTES) return group_flush(w);
-    return CN_OK;
-}
-
 static void def_close_run(struct io_pq_write *pq)
 {
     if (pq->run_len == 0) return;
@@ -526,7 +479,6 @@ static cn_status cell_write(struct io_write_state *w, cn_slice rec)
             CN_TRY(status);
             CN_TRY(values_put(w, buf, got));
         }
-        if (lob_temp(w, &loc)) exec_lob_unref(w->ctx->lobs, &loc);
         return CN_OK;
     }
     if (pq->cls == PC_BOOL) {
@@ -555,46 +507,93 @@ static cn_status chunk_end(struct io_write_state *w)
     return CN_OK;
 }
 
-static cn_status group_flush(struct io_write_state *w)
+static void column_begin(struct io_pq_write *pq)
+{
+    pq->chunk = (struct pq_chunk_rec){.offset = pq->offset};
+    pq->run_len = 0;
+    pq->row = 0;
+}
+
+/* The column's nulls after its last value, then its chunk. */
+static cn_status column_end(struct io_write_state *w)
 {
     struct io_pq_write *pq = w->pq;
-    if (pq->group_rows == 0) return CN_OK;
-    if (pq->sorter_open)
-        for (bool ready = false; !ready;) CN_TRY(sort_finish_step(&pq->sorter, &ready));
-    cn_slice key = {0}, rec = {0};
-    cn_status status = pq->sorter_open ? sort_next(&pq->sorter, &key, &rec) : CN_EOF;
-    uint64_t group_raw = 0, seen = 0;
-    for (uint32_t col = 0; col < w->n_cols; col++) {
-        struct pq_col info;
-        CN_TRY(pc_array_get(&pq->cols, col, &info));
-        w->col = col;
-        pq->cls = info.cls;
-        pq->chunk = (struct pq_chunk_rec){.offset = pq->offset};
-        pq->run_len = 0;
-        uint64_t row = 0;
-        for (; status == CN_OK; status = sort_next(&pq->sorter, &key, &rec)) {
-            uint32_t at = (uint32_t)key.ptr[0] << 24 | (uint32_t)key.ptr[1] << 16 | (uint32_t)key.ptr[2] << 8 | key.ptr[3];
-            if (at != col) break;
-            uint64_t r = 0;
-            for (uint32_t i = 4; i < PQ_KEY_BYTES; i++) r = r << 8 | key.ptr[i];
-            if (r > row) CN_TRY(def_push(w, 0, r - row, 0));
-            CN_TRY(cell_write(w, rec));
-            row = r + 1;
-            if (++seen % PQ_CANCEL_EVERY == 0 && w->ctx->run.cancel != nullptr && atomic_load(w->ctx->run.cancel) != 0)
-                return CN_ERR_CANCELLED;
-        }
-        if (status != CN_OK && status != CN_EOF) return status;
-        if (pq->group_rows > row) CN_TRY(def_push(w, 0, pq->group_rows - row, 0));
-        CN_TRY(chunk_end(w));
-        group_raw += pq->chunk.raw;
+    w->col = pq->col;
+    if (pq->group_rows > pq->row) CN_TRY(def_push(w, 0, pq->group_rows - pq->row, 0));
+    CN_TRY(chunk_end(w));
+    pq->group_raw += pq->chunk.raw;
+    return CN_OK;
+}
+
+/* Closes every column up to column `to`, starting each next one. */
+static cn_status columns_close(struct io_write_state *w, uint32_t to)
+{
+    struct io_pq_write *pq = w->pq;
+    while (pq->col < to) {
+        CN_TRY(column_end(w));
+        if (++pq->col < w->n_cols) column_begin(pq);
     }
-    struct pq_group_rec group = {.rows = pq->group_rows, .bytes = group_raw};
+    return CN_OK;
+}
+
+static cn_status group_end(struct io_write_state *w)
+{
+    struct io_pq_write *pq = w->pq;
+    if (!pq->in_group) return CN_OK;
+    CN_TRY(columns_close(w, w->n_cols));
+    struct pq_group_rec group = {.rows = pq->group_rows, .bytes = pq->group_raw};
     CN_TRY(tmp_stream_append(&pq->footer, (cn_slice){(const uint8_t *)&group, sizeof group}));
-    if (pq->sorter_open) sort_close(&pq->sorter);
-    pq->sorter_open = false;
     pq->groups++;
     pq->total_rows += pq->group_rows;
-    pq->group_rows = pq->group_bytes = 0;
+    pq->in_group = false;
+    return CN_OK;
+}
+
+static cn_status integer_at(struct io_write_state *w, const struct exec_batch *batch, uint32_t col, uint32_t row,
+                            int64_t *out)
+{
+    uint8_t buf[FMT_INLINE_VALUE_MAX];
+    val_ref v;
+    CN_TRY(exec_cell_read(w->ctx, batch, col, row, buf, &v));
+    if (v.tag != FMT_TAG_INTEGER)
+        return base_error_set(w->ctx->run.error, CN_ERR_INTERNAL, 0, "a Parquet cell's place is not an integer");
+    *out = v.u.i;
+    return CN_OK;
+}
+
+cn_status io_write_pq_row(struct io_write_state *w, const struct exec_batch *batch, uint32_t row)
+{
+    struct io_pq_write *pq = w->pq;
+    int64_t col = 0, at = 0;
+    CN_TRY(integer_at(w, batch, 1, row, &col));
+    CN_TRY(integer_at(w, batch, 2, row, &at));
+    if (col < 0) {
+        CN_TRY(group_end(w));
+        pq->group_rows = (uint64_t)at;
+        pq->group_raw = 0;
+        pq->col = 0;
+        pq->in_group = true;
+        w->rows += (uint64_t)at;
+        if (w->n_cols > 0) column_begin(pq);
+        return CN_OK;
+    }
+    if (!pq->in_group || (uint64_t)col >= w->n_cols || (uint32_t)col < pq->col ||
+        ((uint32_t)col == pq->col && (uint64_t)at < pq->row) || (uint64_t)at >= pq->group_rows)
+        return base_error_set(w->ctx->run.error, CN_ERR_INTERNAL, 0, "Parquet cells out of group, column and row order");
+    CN_TRY(columns_close(w, (uint32_t)col));
+    w->col = pq->col;
+    uint8_t buf[FMT_INLINE_VALUE_MAX];
+    uint8_t rec[1 + FMT_INLINE_VALUE_MAX];
+    uint32_t len = 0;
+    val_ref v;
+    CN_TRY(exec_cell_read(w->ctx, batch, 3, row, buf, &v));
+    CN_TRY(cell_record(w, pq->col, &v, rec, &len));
+    struct pq_col info;
+    CN_TRY(pc_array_get(&pq->cols, pq->col, &info));
+    pq->cls = info.cls;
+    if ((uint64_t)at > pq->row) CN_TRY(def_push(w, 0, (uint64_t)at - pq->row, 0));
+    CN_TRY(cell_write(w, (cn_slice){rec, len}));
+    pq->row = (uint64_t)at + 1;
     return CN_OK;
 }
 
@@ -759,7 +758,7 @@ static cn_status row_groups(struct io_write_state *w, struct tmp_reader *reader)
 cn_status io_write_pq_finish(struct io_write_state *w)
 {
     struct io_pq_write *pq = w->pq;
-    CN_TRY(group_flush(w));
+    CN_TRY(group_end(w));
     CN_TRY(tmp_stream_seal(&pq->footer));
     struct tmp_reader reader;
     CN_TRY(tmp_reader_open(&pq->footer, &reader));
@@ -788,7 +787,6 @@ void io_write_pq_close(struct io_write_state *w)
     struct io_pq_write *pq = w->pq;
     if (pq == nullptr) return;
     struct run_ctx *run = &w->ctx->run;
-    if (pq->sorter_open) sort_close(&pq->sorter);
     if (pq->values_open) tmp_stream_drop(&pq->values);
     if (pq->footer_open) tmp_stream_drop(&pq->footer);
     if (pq->cols_open) pc_array_close(&pq->cols);

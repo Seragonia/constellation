@@ -27,20 +27,17 @@ static cn_status listed(struct plan_arena *arena, plan_ref list, plan_ref ref, b
     return CN_OK;
 }
 
-cn_status gql_fragment_named(struct gql_names *names, struct gql_parser *query, struct gql_span name, plan_ref *out,
-                             uint64_t *count)
+cn_status gql_fragment_named(struct gql_names *names, struct gql_parser *query, struct gql_span name, plan_ref *out)
 {
     struct plan_arena *arena = query->arena;
     struct lang_scanner *scanner = query->syntax->scanner;
     struct gql_source wanted = gql_source_span(scanner, name);
     struct gql_node doc, def;
     *out = 0;
-    *count = 0;
     CN_TRY(gql_node_get(arena, query->doc, &doc));
     for (plan_ref ref = doc.first; ref != 0; ref = def.next) {
         CN_TRY(gql_node_get(arena, ref, &def));
         if (def.kind != GQL_FRAGMENT_DEFINITION) continue;
-        (*count)++;
         struct gql_source own = gql_source_span(scanner, def.name);
         bool equal = false;
         CN_TRY(gql_same(names, &own, &wanted, &equal));
@@ -81,6 +78,8 @@ static cn_status visit(struct gql_names *names, struct gql_parser *query, struct
     struct lang_scanner *scanner = query->syntax->scanner;
     struct gql_node node;
     CN_TRY(gql_node_get(arena, ref, &node));
+    // A definition on the stack marks the return from a fragment, including spreads under child fields.
+    if (node.kind == GQL_FRAGMENT_DEFINITION) return plan_list_append(arena, &check->visited, ref);
     CN_TRY(push(arena, &check->stack, node.next));
     if (node.kind == GQL_VARIABLE_DEFINITION) return CN_OK;
     CN_TRY(push(arena, &check->stack, node.first));
@@ -98,18 +97,25 @@ static cn_status visit(struct gql_names *names, struct gql_parser *query, struct
     }
     if (node.kind != GQL_FRAGMENT_SPREAD) return CN_OK;
     plan_ref def = 0;
-    uint64_t count = 0;
     bool seen = false;
-    CN_TRY(gql_fragment_named(names, query, node.name, &def, &count));
+    CN_TRY(gql_fragment_named(names, query, node.name, &def));
     struct gql_source name = gql_source_span(scanner, node.name);
     if (def == 0)
         return gql_fail(names, CN_ERR_SEMANTIC, CN_DIAG_UNKNOWN_NAME, node.offset, "Unknown fragment \"%s\".", &name,
                         nullptr);
     CN_TRY(listed(arena, check->visited, def, &seen));
     if (seen) return CN_OK;
+    for (plan_ref at = check->stack; at != 0;) {
+        struct gql_pending pending;
+        CN_TRY(gql_rec_get(arena, at, &pending, sizeof pending));
+        if (pending.ref == def)
+            return gql_fail(names, CN_ERR_SEMANTIC, CN_DIAG_OTHER, node.offset,
+                            "Cannot spread fragment \"%s\" within itself.", &name, nullptr);
+        at = pending.below;
+    }
     struct gql_node fragment;
     CN_TRY(gql_node_get(arena, def, &fragment));
-    CN_TRY(plan_list_append(arena, &check->visited, def));
+    CN_TRY(push(arena, &check->stack, def));
     CN_TRY(listed(arena, check->used_fragments, def, &seen));
     if (!seen) CN_TRY(plan_list_append(arena, &check->used_fragments, def));
     return push(arena, &check->stack, fragment.first);

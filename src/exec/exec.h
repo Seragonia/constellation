@@ -17,6 +17,7 @@
 enum : uint32_t {
     EXEC_BATCH_HDR_BYTES = 256,
     EXEC_BATCH_ROWS_MAX = 1024,
+    EXEC_BATCH_TEMPS = 64, /* counts of temp large values a batch takes before it is full: each pins an extent */
     EXEC_COLS_MAX = 512,          /* physical columns; the last is the overflow column of a wider schema */
     EXEC_SCHEMA_COLS_MAX = 65535, /* logical columns of one row */
     EXEC_ROW_BYTES_MAX = 32768,   /* fixed cells, bitmaps and variable bytes of one row */
@@ -91,7 +92,8 @@ struct exec_batch {
     uint16_t n_cols;
     uint16_t n_sel;
     uint8_t has_sel;
-    uint8_t pad[3];
+    uint8_t pad;
+    uint16_t temps; /* counts of temp large values its rows took since it was cleared */
     uint64_t unflat[EXEC_COLS_MAX / 64]; /* one bit per column group; version 1: all zero */
     uint8_t reserved[EXEC_BATCH_HDR_BYTES - 104];
 };
@@ -151,6 +153,7 @@ struct exec_lobs;   /* the statement's temp large-value table, owned by the api 
 struct exec_funcs;  /* the static registry and one database's host table */
 struct exec_inline; /* an operator's inline sub-plans (exec_internal.h) */
 struct io_source;   /* io.h */
+struct io_sink;     /* io.h */
 struct exec_stmt {
     alignas(8) uint8_t state[EXEC_STMT_BYTES]; /* in the statement's control slab; zeroed is closed */
 };
@@ -175,6 +178,11 @@ struct exec_ctx {
     /* The host source bound to parameter index (cn_bind_source), read on the worker through handoff; CN_ERR_ARGUMENT
      * when the parameter holds none. nullptr when the caller binds no host source. */
     cn_status (*host_source)(void *param_ctx, uint32_t index, struct io_source *out);
+    /* The host sink bound to parameter index (cn_bind_sink); CN_ERR_ARGUMENT when the parameter holds none. Its write
+     * and finish hand their bytes to the host thread: CN_WAIT with ctx->wait armed, then the same call again gives the
+     * host's answer. Every sink given here gets its finish: one that the statement did not finish with commit gets
+     * finish(false) from the host thread when the statement ends. nullptr when the caller binds no host sink. */
+    cn_status (*host_sink)(void *param_ctx, uint32_t index, struct io_sink *out);
     /* Commits the statement's writes so far and goes on in a new transaction, which ctx->txn then names; CN_WAIT with
      * ctx->wait armed: call again. nullptr when the statement cannot commit as it goes: inside an explicit transaction
      * or under PROFILE. */
@@ -183,6 +191,9 @@ struct exec_ctx {
     struct io_fs *fs; /* the database's file-access setting and grants; nullptr: statements touch no file */
     void *host;       /* the database's host object, which procedures such as alg's read their environment through */
     uint64_t seed;    /* read once at statement start */
+    uint64_t rand_state; /* follows the statement between worker turns */
+    uint64_t identity_start; /* first ordinal for a source, batch or Apply chunk */
+    uint64_t closed;  /* statements closed on this context, so a worker's per-statement state sees the next one */
     int64_t clock_utc_ns; /* read once at statement start */
     int32_t clock_offset_s;
     uint16_t clock_zone;
@@ -238,6 +249,11 @@ uint64_t *exec_col_valid(struct exec_batch *batch, uint32_t col);
 uint64_t *exec_col_bound(struct exec_batch *batch, uint32_t col);
 uint16_t *exec_batch_sel(struct exec_batch *batch);
 uint32_t exec_batch_bytes(const struct exec_batch *batch);
+/* The bytes of a batch that hold something, piece i of them in slab order: the header, the directory, each column's
+ * cells of the rows in use and then its bitmaps, the selection, the heap. False past the last. Every piece is placed
+ * by the header and the directory alone, so a reader fills a slab piece by piece; it checks each offset and length
+ * against the slab, since nothing here does. */
+bool exec_batch_span(const struct exec_batch *batch, uint32_t i, uint32_t *off, uint32_t *len);
 /* CN_ERR_CORRUPT_TEMP for header, directory or offsets the writer would not produce; for spooled batches. */
 cn_status exec_batch_check(const struct exec_batch *batch, uint32_t len, struct base_error *err);
 void exec_batch_assert_flat(const struct exec_batch *batch, uint32_t group);
@@ -260,8 +276,11 @@ cn_status exec_spool_write(struct exec_spool *spool, const struct exec_batch *ba
 cn_status exec_spool_seal(struct exec_spool *spool);                         /* ends the current segment; idempotent */
 cn_status exec_spool_read(struct exec_spool *spool, struct exec_batch *out); /* CN_EOF after the last sealed segment */
 cn_status exec_spool_rewind(struct exec_spool *spool);                       /* TMP_REWINDABLE only */
-cn_status exec_spool_read_at(struct exec_spool *spool, uint64_t offset, uint8_t *dst, uint32_t cap, uint32_t *n);
+/* The first batch written, read without moving the reader; CN_EOF for a spool with no sealed batch. */
+cn_status exec_spool_first(struct exec_spool *spool, struct exec_batch *out);
 void exec_spool_park(struct exec_spool *spool);  /* closes the reader, keeps segment and offset */
+/* Right after open: bytes that fit in one slab stay in it, read in place of a reader's window, until a park. */
+void exec_spool_hold(struct exec_spool *spool);
 void exec_spool_close(struct exec_spool *spool); /* every segment dropped; safe zeroed */
 
 /* Operators. */
@@ -328,9 +347,8 @@ cn_status exec_emit(exec_op *oper);
 cn_status exec_subplan_call(exec_op *oper, uint32_t child, struct exec_spool *arg, struct exec_spool *out);
 
 /* Layer 14, io and opt operators, before the workers start; kinds are plan.h's PLAN_OP_* values. io registers
- * PLAN_OP_FILE_READ (one source format per node), PLAN_OP_PARQUET_TRANSPOSE (sorter of 4 slabs) and
- * PLAN_OP_PARQUET_WRITE (up to 6 slabs), cut by a spool (io-ld I17); the other export formats are
- * PLAN_OP_FILE_WRITE. */
+ * nothing; ld registers PLAN_OP_COPY_FROM and PLAN_OP_FILE_WRITE, which writes every export format through
+ * io_writer. */
 cn_status exec_op_register(uint16_t op_kind, const exec_vtab *vtab, const struct exec_op_decl *decl);
 /* Never nullptr for a kind that runs. */
 const struct exec_op_decl *exec_op_decl_get(uint16_t op_kind);
@@ -400,6 +418,7 @@ struct exec_agg_vtab {
     void (*init)(struct exec_ctx *, uint8_t *state);
     cn_status (*step)(struct exec_ctx *, uint8_t *state, const val_ref *args, uint32_t n);
     cn_status (*merge)(struct exec_ctx *, uint8_t *state, const uint8_t *other);
+    /* A temp large value in out comes with one count for the caller, apart from any the state keeps. */
     cn_status (*finalize)(struct exec_ctx *, const uint8_t *state, val_ref *out);
     cn_status (*empty)(struct exec_ctx *, val_ref *out); /* the plan's empty_agg value */
     /* Optional, for a state that owns memory, temp streams or pointers: close releases it after finalize and on
@@ -421,14 +440,20 @@ struct exec_agg_vtab {
  * sink->row as the procedure's outputs in declared order, which the operator maps to its YIELD columns. CN_PENDING
  * from row means the row was not taken: the procedure keeps its place in sink->state (zeroed before each input row)
  * and returns CN_PENDING. A procedure holding resources between calls sets sink->cleanup, which runs when the
- * operator closes before the row's CN_OK. */
+ * operator closes before the row's CN_OK. A FUNC_EXPLAINS procedure called with detail set yields no row: it writes
+ * how it would run into detail (at most detail_cap bytes, the length in detail_len), and an argument that is not
+ * known before the run comes as FMT_TAG_UNBOUND. */
 enum : uint32_t { EXEC_PROC_STATE_BYTES = 4096 };
 struct exec_proc_sink {
     cn_status (*row)(struct exec_proc_sink *sink, const val_ref *values, uint32_t n);
     void (*cleanup)(struct exec_ctx *ctx, uint8_t *state);
     uint8_t *state;
     uint64_t graph; /* the statement's bound graph, plan_procedure_call.graph */
+    char *detail;
+    uint32_t detail_cap, detail_len;
 };
+/* The EXPLAIN detail of a ProcedureCall node whose procedure is FUNC_EXPLAINS; *len 0 for none. */
+cn_status exec_proc_explain(struct exec_ctx *ctx, plan_ref node, char *out, uint32_t cap, uint32_t *len);
 typedef cn_status exec_proc_fn(struct exec_ctx *ctx, const val_ref *args, uint32_t n, struct exec_proc_sink *sink);
 struct func_column {
     const char *name;
@@ -455,6 +480,8 @@ enum : uint8_t {
     FUNC_FOLDABLE = 1u << 2, /* may run at compile time when its arguments are constant */
     FUNC_READS_CLOCK = 1u << 3,
     FUNC_READS_RANDOM = 1u << 4,
+    FUNC_EXPLAINS = 1u << 5, /* a procedure that tells EXPLAIN how it will run (exec_proc_sink.detail) */
+    FUNC_HOSTED = 1u << 6,   /* a procedure the host registered (cn_register_table_procedure); CALL --list names it */
 };
 /* 96 bytes; static read-only for built-ins, one database's table for host registrations. */
 struct func_entry {

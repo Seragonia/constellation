@@ -1,7 +1,7 @@
 #include "exec_internal.h"
 
 enum : uint32_t { ARGS_MAX = 16, KEY_CATALOG = 11, GRAPH_KEY_MAX = EXEC_KEY_HEAD + 8 };
-enum : uint8_t { STEP_START, STEP_CREATED };
+enum : uint8_t { STEP_START, STEP_CREATED, STEP_NAMED };
 
 struct catalog_state {
     struct store_wstate ws;
@@ -65,7 +65,9 @@ static bool arity_ok(uint16_t op, uint32_t n)
     case PLAN_CATALOG_CREATE_GRAPH:
     case PLAN_CATALOG_DROP_GRAPH:
     case PLAN_CATALOG_CLEAR_GRAPH:
-    case PLAN_CATALOG_CHECK_GRAPH: return n == 2;
+    case PLAN_CATALOG_CHECK_GRAPH:
+    case PLAN_CATALOG_DROP_PROPERTY_GRAPH: return n == 2;
+    case PLAN_CATALOG_CREATE_PROPERTY_GRAPH: return n == 3;
     case PLAN_CATALOG_GRAPHQL_SCHEMA: return n == 1;
     default: return false;
     }
@@ -258,6 +260,61 @@ static cn_status graph_step(struct exec_ctx *ctx, struct catalog_state *st)
     return store_named_graph_op(ctx->txn, &st->ws, ctx->wait, graph, st->named, action, silent);
 }
 
+static cn_status lpg_exists(struct exec_ctx *ctx, const val_ref *name, bool *exists)
+{
+    const cn_slice bytes = {name->u.s.ptr, name->u.s.len};
+    const struct base_src src = base_src_slice(&bytes);
+    uint64_t instance = 0;
+    const cn_status status = store_graph_resolve(ctx->txn, &src, &instance);
+    *exists = status == CN_OK;
+    return status == CN_ERR_ENTITY_NOT_FOUND ? CN_OK : status;
+}
+
+static cn_status lpg_fail(struct exec_ctx *ctx, cn_status code, const char *message)
+{
+    return base_error_set(ctx->run.error, code, 0, message);
+}
+
+/* A GQL property graph: a name for a new instance, or a dropped name. The name is resolved again on a resume, which
+ * finds the same answer: nothing else writes in this transaction meanwhile. */
+static cn_status lpg_step(struct exec_ctx *ctx, struct catalog_state *st)
+{
+    const val_ref *name = &st->vals[0];
+    if (name->tag != FMT_TAG_STRING) return CN_ERR_TYPE;
+    if (word_is(name, "default")) return lpg_fail(ctx, CN_ERR_SEMANTIC, "the default graph is never created or dropped");
+    const cn_slice bytes = {name->u.s.ptr, name->u.s.len};
+    const struct base_src src = base_src_slice(&bytes);
+    if (st->step == STEP_START) {
+        bool exists = false;
+        CN_TRY(lpg_exists(ctx, name, &exists));
+        if (st->op == PLAN_CATALOG_DROP_PROPERTY_GRAPH) {
+            if (!exists)
+                return st->vals[1].tag == FMT_TAG_TRUE ? CN_OK
+                                                       : lpg_fail(ctx, CN_ERR_ENTITY_NOT_FOUND, "no graph has this name");
+            st->named = 0;
+            st->step = STEP_NAMED;
+        } else {
+            const int64_t how = st->vals[1].u.i;
+            if (exists && how == PLAN_GRAPH_IF_NOT_EXISTS) return CN_OK;
+            if (exists && how == PLAN_GRAPH_NEW) return lpg_fail(ctx, CN_ERR_SEMANTIC, "a graph has this name");
+            if (st->vals[2].tag == FMT_TAG_STRING) {
+                bool like = false;
+                CN_TRY(lpg_exists(ctx, &st->vals[2], &like));
+                if (!like) return lpg_fail(ctx, CN_ERR_ENTITY_NOT_FOUND, "LIKE names no graph");
+            }
+            st->step = STEP_CREATED;
+        }
+    }
+    if (st->step == STEP_CREATED) {
+        CN_TRY(txn_seq_take(ctx->txn, FMT_SEQ_CATALOG, 0, 1, ctx->wait, &st->named));
+        st->step = STEP_NAMED;
+    }
+    const cn_status status = store_graph_replace(ctx->txn, &st->ws, ctx->wait, &src, st->named);
+    if (status == CN_WAIT) return status;
+    memset(&st->ws, 0, sizeof st->ws);
+    return status;
+}
+
 static cn_status schema_step(struct exec_ctx *ctx, struct catalog_state *st)
 {
     uint64_t graph = 0, catalog_id = 0;
@@ -275,6 +332,8 @@ static cn_status run_row(struct exec_ctx *ctx, struct catalog_state *st, const s
     if (status == CN_OK) {
         switch (st->op) {
         case PLAN_CATALOG_GRAPHQL_SCHEMA: status = schema_step(ctx, st); break;
+        case PLAN_CATALOG_CREATE_PROPERTY_GRAPH:
+        case PLAN_CATALOG_DROP_PROPERTY_GRAPH: status = lpg_step(ctx, st); break;
         default:
             status = schema_op(st->op) ? exec_schema_step(ctx, schema, st->op, st->vals, st->n_args)
                                        : graph_step(ctx, st);
@@ -298,7 +357,8 @@ static cn_status catalog_open(exec_op *oper, struct exec_ctx *ctx)
     if (ctx->txn == nullptr) return CN_ERR_INTERNAL;
     CN_TRY(exec_node_get(ctx, oper->node, &node));
     CN_TRY(exec_object_get(ctx, node.params, &params, sizeof params));
-    if (params.op == PLAN_CATALOG_SHOW || params.op > PLAN_CATALOG_CHECK_GRAPH) return unsupported(ctx, params.op);
+    if (params.op == PLAN_CATALOG_SHOW || params.op > PLAN_CATALOG_DROP_PROPERTY_GRAPH)
+        return unsupported(ctx, params.op);
     CN_TRY(exec_op_slab(oper, &priv->state));
     struct catalog_state *st = priv->state.ptr;
     memset(st, 0, sizeof *st);

@@ -8,7 +8,7 @@
 #include "vec.h"
 
 enum : uint64_t { ENGINE_LOG_BYTES = 8ull << 20 };
-enum : uint32_t { ENGINE_ACCOUNT_MIN = 3, ENGINE_PATH_MAX = 32768 };
+enum : uint32_t { ENGINE_ACCOUNT_MIN = 3 };
 #define ENGINE_FILES_FULL "the buffer pool serves 64 files, two per open database: close a database first"
 enum engine_op : uint8_t { ENGINE_READ_ID, ENGINE_CREATE, ENGINE_RECOVER, ENGINE_DISCARD, ENGINE_TEMP_CLOSE, ENGINE_JOBS };
 
@@ -94,14 +94,18 @@ static void hex(char *out, const uint8_t *bytes, uint32_t n)
     }
 }
 
-/* Removes the temp directories of this database whose opener is gone: the name starts with the first 36 bytes of
- * temp_name and the owner record inside can be opened exclusively. Best effort: an open never fails here. */
-static void engine_temp_sweep(struct api_engine *engine, char *name)
+/* Removes the temp directories whose opener is gone: the name starts with the first `match` bytes of temp_name and the
+ * owner record inside can be opened exclusively. A database sweeps its own (36 bytes: "cn-" and its id); an in-memory
+ * one, whose id no later open shares, matches any database id. Best effort: an open never fails here. */
+static void engine_temp_sweep(struct api_engine *engine, char *name, uint32_t match)
 {
     bool is_dir = false, restart = true;
     while (os_dir_next(engine->temp_parent, restart, name, OS_DIR_NAME_BYTES, &is_dir) == CN_OK) {
         restart = false;
-        if (!is_dir || strncmp(name, engine->temp_name, 36) != 0) continue;
+        static const char digits[] = "0123456789abcdef";
+        if (!is_dir || strncmp(name, engine->temp_name, match) != 0 || strspn(name + 3, digits) != 32 ||
+            name[35] != '-' || strspn(name + 36, digits) != 32 || name[68] != 0)
+            continue;
         os_dir *dead = nullptr;
         os_file *owner = nullptr;
         if (os_dir_open_dir(engine->temp_parent, name, &dead) != CN_OK) continue;
@@ -141,7 +145,7 @@ static cn_status engine_temp_open(struct api_engine *engine, const char *dir, co
     cn_status found = os_dir_open(dir, &engine->temp_parent, error);
     if (found == CN_ERR_NOT_FOUND) return base_error_set(error, CN_ERR_IO, 0, "the temp directory does not exist");
     CN_TRY(found);
-    if (!in_memory) engine_temp_sweep(engine, scratch);
+    engine_temp_sweep(engine, scratch, in_memory ? 3 : 36);
     CN_TRY(os_dir_create_dir(engine->temp_parent, engine->temp_name, &engine->temp_dir, error));
     CN_TRY(engine_temp_owner(engine, db_id, random, error));
     CN_TRY(os_dir_canonical(engine->temp_dir, scratch, ENGINE_PATH_MAX - 8));
@@ -173,19 +177,29 @@ static void engine_dir_of(char *out, const char *db_path, uint64_t path_len)
     }
 }
 
-static cn_status engine_file_open(struct api_engine *engine, const char *path, uint32_t flags, bool *created,
-                                  struct base_error *error)
+/* Opens the file at path, held in scratch as a C string, or creates it. A created file's directory is open in
+ * engine->made_dir before the file exists, so a failed open can always remove the name again. */
+static cn_status engine_file_open(struct api_engine *engine, char *scratch, const char *path, uint64_t path_len,
+                                  uint32_t flags, bool *created, struct base_error *error)
 {
     uint32_t mode = OS_READ | OS_DIRECT | (engine->read_only ? OS_LOCK_SHARED : OS_WRITE | OS_LOCK_EXCLUSIVE);
     *created = false;
     cn_status status = CN_ERR_NOT_FOUND;
-    if (!(flags & CN_OPEN_CREATE)) status = os_file_open(path, mode, &engine->file, error);
+    if (!(flags & CN_OPEN_CREATE)) status = os_file_open(scratch, mode, &engine->file, error);
     if (status != CN_ERR_NOT_FOUND) return status;
     if (engine->read_only || (flags & CN_OPEN_MUST_EXIST))
         return base_error_set(error, CN_ERR_IO, 0, "the database file does not exist");
-    status = os_file_open(path, mode | OS_CREATE_NEW, &engine->file, error);
+    engine_dir_of(scratch, path, path_len);
+    CN_TRY(os_dir_open(scratch, &engine->made_dir, error));
+    memcpy(scratch, path, path_len);
+    scratch[path_len] = '\0';
+    status = os_file_open(scratch, mode | OS_CREATE_NEW, &engine->file, error);
     *created = status == CN_OK;
     if (status == CN_ERR_FILE_EXISTS) base_error_set(error, status, 0, "the database file already exists");
+    if (!*created) {
+        os_dir_close(engine->made_dir);
+        engine->made_dir = nullptr;
+    }
     return status;
 }
 
@@ -233,7 +247,9 @@ static cn_status engine_open(struct api_engine *engine, const char *path, uint64
     void *scratch_mem = nullptr;
     CN_TRY(mem_chunk_alloc(&engine->chunk, ENGINE_PATH_MAX, 1, &scratch_mem));
     char *scratch = scratch_mem;
+    engine->path_buffer = scratch;
     bool in_memory = path == nullptr, created = in_memory;
+    engine->in_memory = in_memory;
     uint8_t db_id[16];
     struct engine_step step = {.error = error, .db_id = db_id};
     if (path_len >= ENGINE_PATH_MAX - 8 || options->temp_dir_len >= ENGINE_PATH_MAX - 8)
@@ -241,11 +257,7 @@ static cn_status engine_open(struct api_engine *engine, const char *path, uint64
     if (!in_memory) {
         memcpy(scratch, path, path_len);
         scratch[path_len] = '\0';
-        CN_TRY(engine_file_open(engine, scratch, options->flags, &created, error));
-        if (created) {
-            engine_dir_of(scratch, path, path_len);
-            CN_TRY(os_dir_open(scratch, &engine->made_dir, error));
-        }
+        CN_TRY(engine_file_open(engine, scratch, path, path_len, options->flags, &created, error));
     }
     if (created)
         CN_TRY(os_random(db_id, sizeof db_id));
@@ -253,7 +265,13 @@ static cn_status engine_open(struct api_engine *engine, const char *path, uint64
         CN_TRY(engine_run(engine, &step, ENGINE_READ_ID));
     memcpy(engine->db_id, db_id, sizeof db_id);
 
+    engine->options.temp_dir = nullptr;
     if (options->temp_dir != nullptr) {
+        if (!in_memory && options->temp_dir_len != 0) {
+            void *copy = nullptr;
+            CN_TRY(mem_chunk_alloc(&engine->chunk, (uint32_t)options->temp_dir_len, 1, &copy));
+            engine->options.temp_dir = memcpy(copy, options->temp_dir, options->temp_dir_len);
+        }
         memcpy(scratch, options->temp_dir, options->temp_dir_len);
         scratch[options->temp_dir_len] = '\0';
     } else if (in_memory) {
@@ -278,6 +296,15 @@ static cn_status engine_open(struct api_engine *engine, const char *path, uint64
                              .accept_log_loss_block = (options->flags & CN_OPEN_ACCEPT_LOG_LOSS)
                                                           ? options->accept_log_loss_block
                                                           : LOG_SCAN_ACCEPT_NONE};
+    // An in-memory database's file lives in the temp directory, so the temp limit holds it too: one budget for the file
+    // and the temp streams where the storage layer shares it, else the file alone is held to the limit.
+#ifdef CKPT_TEMP_SHARES_FILE
+    deps.temp_shares_file = in_memory;
+#else
+    if (in_memory && options->temp_max_bytes != 0 &&
+        (deps.max_file_bytes == 0 || options->temp_max_bytes < deps.max_file_bytes))
+        deps.max_file_bytes = options->temp_max_bytes;
+#endif
     step.deps = &deps;
     CN_TRY(engine_attach(engine, seed, error));
     deps.db_slot = engine->slot;
@@ -484,7 +511,7 @@ cn_status api_engine_open(struct mem_runtime *mem, struct sch *sch, buf_pool *po
     *out = nullptr;
     mem_account account = 0;
     cn_status status = buf_account_open(pool, ENGINE_ACCOUNT_MIN, API_ENGINE_ACCOUNT_WANT, &account);
-    // An admission that waits holds the open back like any shortage: the caller's limit is too small for now.
+    // An admission that waits holds the open back like any shortage: cn_open retries while another database is open.
     if (status != CN_OK)
         return base_error_set(error, status == CN_ERR_NO_GRANT ? CN_ERR_MEMORY_LIMIT : status, 0,
                               "no memory left for another open database");
@@ -505,6 +532,7 @@ cn_status api_engine_open(struct mem_runtime *mem, struct sch *sch, buf_pool *po
                                   .chunk = chunk,
                                   .threads = options->threads,
                                   .busy_timeout_ms = options->busy_timeout_ms,
+                                  .options = *options,
                                   .read_only = (options->flags & CN_OPEN_READ_ONLY) != 0};
     api_templates_open(engine);
     api_hosts_open(engine);

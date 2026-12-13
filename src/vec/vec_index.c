@@ -38,7 +38,7 @@ static cn_status vec_prepare(struct txn *, const struct cat_index *, const val_r
 }
 
 static cn_status vec_on_change(struct txn *txn, const struct cat_index *index, const struct store_owner *owner,
-                               uint64_t, const val_ref *, const val_ref *new_v, struct store_index_stmt *stmt,
+                               uint64_t, const val_ref *old_v, const val_ref *new_v, struct store_index_stmt *stmt,
                                const struct run_ctx *ctx, struct store_wstate *wst, struct sch_wait_desc *wait,
                                struct store_index_prep *prep)
 {
@@ -49,12 +49,19 @@ static cn_status vec_on_change(struct txn *txn, const struct cat_index *index, c
     // Other values are not vectors of this index and stay out of it, as nulls do.
     if (status != CN_ERR_TYPE) CN_TRY(vec_refuse(&run, owner, &spec, new_v, status));
     if (!(spec.flags & VEC_SPEC_APPROX)) return CN_OK;
-    return vec_ivf_change(txn, index, owner, status == CN_OK ? new_v : nullptr, stmt, ctx, wst, wait, prep);
+    // The old vector leads to the leaf it leaves, which may then merge.
+    const bool old_vec = old_v != nullptr && vec_check(old_v, spec.dims, spec.metric, &run) == CN_OK;
+    return vec_ivf_change(txn, index, owner, old_vec ? old_v : nullptr, status == CN_OK ? new_v : nullptr, stmt, ctx,
+                          wst, wait, prep);
 }
 
-static cn_status vec_flush_step(struct txn *, const struct cat_index *, struct store_index_stmt *,
-                                const struct run_ctx *, struct store_wstate *, struct sch_wait_desc *, bool *done)
+static cn_status vec_flush_step(struct txn *txn, const struct cat_index *index, struct store_index_stmt *stmt,
+                                const struct run_ctx *ctx, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                bool *done)
 {
+    struct vec_spec spec;
+    CN_TRY(vec_spec_decode(index->spec, &spec));
+    if (spec.flags & VEC_SPEC_APPROX) return vec_ivf_flush_step(txn, index, stmt, ctx, wst, wait, done);
     *done = true;
     return CN_OK;
 }

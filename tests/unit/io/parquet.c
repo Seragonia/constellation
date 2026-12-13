@@ -366,6 +366,14 @@ static void refuse_body(void *arg, uint32_t, int *failed)
     len = io_test_file("pq_zstd.parquet", g_file, FILE_MAX);
     CN_ASSERT(len < FILE_MAX);
     CN_CHECK(refused(&fix, nullptr, g_file, len, false, CN_ERR_ARGUMENT, "seekable"));
+    uint8_t length[4];
+    memcpy(length, g_file + len - 8, 4);
+    memset(g_file + len - 8, 0xff, 4);
+    CN_CHECK(refused(&fix, nullptr, g_file, len, true, CN_ERR_IMPORT_CORRUPT, "footer length"));
+    memcpy(g_file + len - 8, length, 4);
+    g_file[0] ^= 1;
+    CN_CHECK(refused(&fix, nullptr, g_file, len, true, CN_ERR_IMPORT_CORRUPT, "not a Parquet file"));
+    g_file[0] ^= 1;
     // A cut file has no footer magic; a damaged page body fails its checksum.
     CN_CHECK(refused(&fix, nullptr, g_file, len - 1, true, CN_ERR_IMPORT_CORRUPT, "not a Parquet file"));
     g_file[len / 3 % FILE_MAX] ^= 0x55;

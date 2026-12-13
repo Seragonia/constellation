@@ -214,7 +214,8 @@ CN_TEST(u_lang_source_window_split)
 static void paren_body(void *arg, uint32_t, int *failed)
 {
     struct lang_test *test = arg;
-    // Patterns where an edge follows the ')', expressions otherwise, nested ones decided by the same pass.
+    // An edge or a juxtaposed path group continues a pattern.
+    CN_CHECK(scan_is(test, "(a)((b))", CY, LANG_IDENT_XID, "37p:( 2:a 38:) 37:( 37:( 2:b 38:) 38:)"));
     CN_CHECK(
         scan_is(test, "(a)-[r]->(b)", CY, LANG_IDENT_XID, "37p:( 2:a 38:) 47:- 39:[ 2:r 40:] 47:- 54:> 37:( 2:b 38:)"));
     CN_CHECK(scan_is(test, "((a)<--(b)) - (1)", CY, LANG_IDENT_XID,

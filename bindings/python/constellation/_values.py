@@ -5,6 +5,7 @@ rounded."""
 import datetime as dt
 import decimal
 import struct
+import sys
 import uuid
 from typing import NamedTuple
 
@@ -152,7 +153,9 @@ def decode(record):  # noqa: PLR0911, PLR0912 - one branch per type
     if kind == DECIMAL:
         scale, negative, n = struct.unpack_from("<qBQ", record, at)
         digits = record[at + 17 : at + 17 + n].decode("ascii")
-        if scale == 0 and int(digits) not in _INT64:
+        # Python refuses int() of a digit string above its limit; such a value stays a Decimal.
+        limit = sys.get_int_max_str_digits()
+        if scale == 0 and (limit == 0 or n <= limit) and int(digits) not in _INT64:
             return -int(digits) if negative else int(digits)
         return decimal.Decimal((negative, tuple(int(c) for c in digits), -scale))
     if DATE <= kind <= DATETIME:

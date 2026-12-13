@@ -1405,6 +1405,16 @@ static void write_body(void *arg, uint32_t, int *failed)
     CN_CHECK(store_element_prop(txn, &owner_a, person, single, &single_len, &single_lob, &single_found) == CN_OK && !single_found);
     // A key below the set's first one goes in front, and the set stays sorted.
     memset(&wst, 0, sizeof wst);
+    static const uint8_t nested[] = {1, 3, FMT_TAG_OBJECT_PATH, 0, 0};
+    static const val_ref row = {.tag = FMT_TAG_LIST, .u.s = {nested, sizeof nested}};
+    CN_CHECK(store_prop_put(txn, &wst, &wait, &owner_a, person, &row) == CN_ERR_TYPE);
+    cn_status put;
+    while ((put = store_prop_put(txn, &wst, &wait, &owner_a, person, &(val_ref){.tag = FMT_TAG_NULL})) == CN_WAIT)
+        spin(&wait);
+    CN_CHECK(put == CN_OK);
+    CN_CHECK(store_element_prop(txn, &owner_a, person, single, &single_len, &single_lob, &single_found) == CN_OK &&
+             single_found && !single_lob && single_len == 1 && single[0] == FMT_TAG_NULL);
+    memset(&wst, 0, sizeof wst);
     CN_CHECK(person < pname && prop_set(txn, &wst, &owner_a, person, &ann) == CN_OK);
     seen = (struct props_seen){0};
     CN_CHECK(store_element_props(txn, &owner_a, see_prop, &seen) == CN_OK && seen.n == 2 && seen.prop == pname);

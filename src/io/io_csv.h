@@ -5,6 +5,8 @@
 
 #include "io_internal.h"
 
+cn_status io_csv_match(const struct base_src *marker, uint64_t off, cn_slice bytes, bool *same);
+
 /* ASCII bytes of the options; 0 is none. escape equal to quote is the doubled quote. */
 struct io_csv_dialect {
     uint8_t delimiter;

@@ -372,6 +372,11 @@ static cn_status node_cols(struct cols *row, const struct plan_node *node, plan_
     case PLAN_OP_COPY_FROM: // rows_read to nodes_created, as integers
         for (uint64_t i = 0; i < 7; i++) CN_TRY(add(row, i, PLAN_COL_VALUE, TAG(FMT_TAG_INTEGER)));
         return CN_OK;
+    case PLAN_OP_FILE_WRITE:
+    case PLAN_OP_PARQUET_WRITE: return add(row, 0, PLAN_COL_VALUE, TAG(FMT_TAG_INTEGER)); // rows_written
+    case PLAN_OP_PARQUET_TRANSPOSE: // group, column, row, value
+        for (uint64_t i = 0; i < 3; i++) CN_TRY(add(row, i, PLAN_COL_VALUE, TAG(FMT_TAG_INTEGER)));
+        return add(row, 3, PLAN_COL_VALUE, ANY);
     case PLAN_OP_FILTER:
     case PLAN_OP_LIMIT:
     case PLAN_OP_DISTINCT:
@@ -396,13 +401,9 @@ static cn_status node_cols(struct cols *row, const struct plan_node *node, plan_
     case PLAN_OP_AGG_FANOUT:
     case PLAN_OP_HASH_AGG:
     case PLAN_OP_HASH_DISTINCT:
-    case PLAN_OP_FILE_READ:
-    case PLAN_OP_FILE_WRITE:
-    case PLAN_OP_PARQUET_TRANSPOSE:
-    case PLAN_OP_PARQUET_WRITE:
     case PLAN_OP_COUNT: break;
     }
-    return bad(row, "an operator the optimizer or io makes, in a lowered plan");
+    return bad(row, "an operator the optimizer makes, in a lowered plan");
 }
 
 static cn_status finish(struct cols *row, plan_ref node_ref)

@@ -408,7 +408,7 @@ static cn_status pair_step(struct val_cmp *cmp, const struct val_item *left, con
     if (left->in == VAL_IN_MAP && cmp->mode == VAL_CMP_CYPHER &&
         (left->v.tag == FMT_TAG_NULL || right->v.tag == FMT_TAG_NULL))
         null_here(cmp);
-    if (left->ev == VAL_EV_KEY) {
+    if (left->ev == VAL_EV_KEY && cmp->mode != VAL_CMP_GREMLIN) {
         if (right->ev != VAL_EV_KEY) return CN_ERR_INTERNAL;
         struct val_span first = val_item_bytes(left);
         struct val_span second = val_item_bytes(right);
@@ -416,7 +416,8 @@ static cn_status pair_step(struct val_cmp *cmp, const struct val_item *left, con
         if (order != 0) fold(cmp, ordered(order));
         return CN_OK;
     }
-    if (left->ev == VAL_EV_BEGIN && right->ev == VAL_EV_BEGIN && left->v.tag == right->v.tag) {
+    if (left->ev == VAL_EV_BEGIN && right->ev == VAL_EV_BEGIN &&
+        val_rank(cmp->mode, left->v.tag) == val_rank(cmp->mode, right->v.tag)) {
         cmp->depth++;
         if (cmp->mode == VAL_CMP_GREMLIN) null_here(cmp);
         return CN_OK;
@@ -512,7 +513,8 @@ static bool pair_is_key(uint8_t mode, uint8_t left, uint8_t right)
     static const uint32_t holding[] = {
         [VAL_CMP_CYPHER] = 1u << FMT_TAG_LIST | 1u << FMT_TAG_MAP,
         [VAL_CMP_SQL] = 1u << FMT_TAG_LIST,
-        [VAL_CMP_GREMLIN] = 1u << FMT_TAG_LIST | 1u << FMT_TAG_MAP,
+        [VAL_CMP_GREMLIN] = 1u << FMT_TAG_LIST | 1u << FMT_TAG_MAP | 1u << FMT_TAG_VALUE_MAP |
+                            1u << FMT_TAG_OBJECT_PATH,
         [VAL_CMP_SPARQL_TERM] = 0,
         [VAL_CMP_SPARQL_VALUE] = 0,
     };
@@ -520,6 +522,9 @@ static bool pair_is_key(uint8_t mode, uint8_t left, uint8_t right)
     bool mixed = (numbers >> left & 1) && (numbers >> right & 1) && left != right &&
                  (mode == VAL_CMP_GREMLIN ||
                   (mode == VAL_CMP_SPARQL_VALUE && (left == FMT_TAG_FLOAT || right == FMT_TAG_FLOAT)));
+    if (mode == VAL_CMP_GREMLIN && val_rank(mode, left) == val_rank(mode, right) &&
+        ((left >= FMT_TAG_VALUE_MAP && left <= FMT_TAG_OBJECT_PATH) ||
+         (right >= FMT_TAG_VALUE_MAP && right <= FMT_TAG_OBJECT_PATH))) return false;
     return !mixed && !(left == right && (holding[mode] >> left & 1));
 }
 

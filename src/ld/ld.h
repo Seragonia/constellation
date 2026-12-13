@@ -16,6 +16,10 @@ enum : uint32_t {
 };
 enum : uint64_t { LD_ROWS_PER_SOURCE_MAX = 1ull << 48 };
 
+/* The names and texts of a spec are short or long. A long one, of more than LD_TEXT_SHORT_MAX bytes, is a temp large
+ * value of text: its cn_slice has the text's length and points at the value's lob_loc. Paths are always short. */
+enum : uint32_t { LD_TEXT_SHORT_MAX = 65520 };
+
 enum ld_kind : uint8_t { LD_NODES = 1, LD_RELS = 2, LD_QUADS = 3 };
 enum ld_role : uint8_t {
     LD_COL_SKIP = 0,
@@ -122,6 +126,15 @@ bool ld_job_more(const struct ld_job *job);
 cn_status ld_job_next(struct ld_job *job);
 /* Any state, never fails: an unpublished load's staged owner is left to the reclaim, every stream and sorter dropped. */
 void ld_job_close(struct ld_job *job);
+
+/* For tests (u_ld_parallel_past_2_32): while n is not 0, a fast-path load takes, in place of relationship sources, n
+ * relationships of type `type` from its node of rank src to its node of rank dst, as the sorted runs the relationship
+ * passes read, generated as they are read and never staged in temp. */
+struct ld_synthetic {
+    uint64_t n, src, dst;
+    cn_slice type;
+};
+extern struct ld_synthetic ld_test_synthetic;
 
 /* Registers the bulk COPY operator; api/modules.c, before the workers start. */
 cn_status ld_register(void);

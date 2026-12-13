@@ -205,6 +205,7 @@ enum : uint16_t {
     CY_PF_PREDICATE = 2, /* a pattern predicate: no new named variables */
     CY_PF_MERGE = 4,
     CY_PF_VALUE = 8, /* shortestPath or allShortestPaths as a value: its path gets a column */
+    CY_PF_REPEATABLE = 16, /* GQL's MATCH REPEATABLE ELEMENTS: no relationship uniqueness */
 };
 
 /* Reads of variables a later plan step cannot see. While hi is not 0, a variable looked up from a context other than
@@ -223,6 +224,7 @@ struct cy_bind {
     struct plan_arena *arena;
     struct run_ctx *run;
     struct exec_lobs *lobs; /* holds the statement's large constants; 0 outside a statement */
+    struct txn *txn;        /* the statement's transaction; nullptr outside one */
     struct pc_stack frames;
     plan_ref root;  /* the statement being bound: where a path variable's uses are counted */
     uint64_t depth; /* frames on the stack below top */
@@ -241,6 +243,7 @@ struct cy_bind {
     plan_ref params;      /* parameter name records by index */
     struct bind_name_index param_index;
     uint64_t graph;      /* every scan, expand, path search, write and procedure call reads or writes it */
+    bool gql;            /* the statement is GQL (src/lang/gql), parsed and bound in this front end's GQL mode */
     struct base_error miss;
     struct base_error refusal;
 };
@@ -272,6 +275,8 @@ cn_status cy_name(struct cy_bind *bind, const struct lang_ast *node, uint8_t kin
 cn_status cy_name_bytes(struct cy_bind *bind, const uint8_t *bytes, uint64_t len, uint8_t kind, plan_ref *out);
 /* A name record of the source text at offset, len bytes of any length. */
 cn_status cy_name_src(struct cy_bind *bind, uint64_t offset, uint64_t len, uint8_t kind, plan_ref *out);
+/* The instance of the graph a name leaf names at the statement's snapshot; CN_ERR_ENTITY_NOT_FOUND when none. */
+cn_status cy_graph_resolve(struct cy_bind *bind, const struct lang_ast *name, uint64_t *graph);
 bool cy_name_equal(struct cy_bind *bind, plan_ref lhs, plan_ref rhs);
 bool cy_word_is(struct cy_bind *bind, const struct lang_ast *node, const char *word);
 cn_status cy_ast_equal(struct cy_bind *bind, plan_ref lhs, plan_ref rhs, bool *equal);
@@ -316,6 +321,14 @@ cn_status cy_inline_hoist(struct cy_bind *bind, plan_ref *expr, bool *hoisted);
 /* Beside an aggregate: keeps *out as the next extra grouping key and makes *out that key's column. */
 cn_status cy_extra_key(struct cy_bind *bind, plan_ref *out);
 
+/* Composite queries: the column maps of a Union by name, and GQL's EXCEPT and INTERSECT over the branches' plans and
+ * names (cy_gql.c). */
+cn_status cy_union_maps(struct cy_bind *bind, plan_ref branch_names, uint64_t n_branches, uint64_t pos, plan_ref *maps);
+cn_status cy_gql_conjunction(struct cy_bind *bind, plan_ref branches, plan_ref branch_names, bool intersect, bool all,
+                             uint64_t pos, plan_ref *out);
+/* The openCypher name of a GQL function name of len bytes, any case; nullptr when GQL has no other name for it. */
+const char *cy_gql_alias(const char *name, uint32_t len);
+
 /* Expressions. */
 cn_status cy_expr_new(struct cy_bind *bind, uint8_t kind, uint8_t oper, uint64_t arg, uint64_t aux, plan_ref *out);
 cn_status cy_expr_add(struct cy_bind *bind, plan_ref expr, plan_ref child);
@@ -358,6 +371,8 @@ struct cy_type cy_kind_type(uint8_t kind);
 /* Binding in turns of LANG_TURN_STEPS frame steps: run gives LANG_YIELD until it delivers the plan; close frees what
  * a bind abandoned between turns still holds, and is a no-op on a zeroed bind. */
 cn_status cy_bind_open(struct lang_compile *compile, struct cy_bind *bind, plan_ref root);
+/* The same on graph, the instance GQL's USE or session graph names. */
+cn_status cy_bind_open_on(struct lang_compile *compile, struct cy_bind *bind, plan_ref root, uint64_t graph);
 cn_status cy_bind_run(struct lang_compile *compile, struct cy_bind *bind, plan_ref *plan);
 void cy_bind_close(struct cy_bind *bind);
 

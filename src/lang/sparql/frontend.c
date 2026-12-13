@@ -43,7 +43,7 @@ static cn_status stage_step(struct lang_compile *compile, struct sparql_state *s
         CN_TRY(sparql_syms_open(&state->syms, lang_compile_arena(compile), binder->ctx, binder->key));
         state->syms_open = true;
         state->syms.lobs = compile->ctx->lobs;
-        sparql_check_open(&state->u.check, &state->parse, &state->syms);
+        sparql_check_open(&state->u.check, &state->parse, &state->syms, binder);
         state->stage = STAGE_CHECK;
         return LANG_YIELD;
     case STAGE_CHECK:

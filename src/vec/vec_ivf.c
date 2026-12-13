@@ -298,14 +298,21 @@ static cn_status out_begin(struct outval *out, const struct run_ctx *run, uint64
     return CN_OK;
 }
 
+/* A put can be longer than the buffer (a chunk of 256 coordinates is 2 KiB): a large value takes it in pieces. */
 static cn_status out_put(struct outval *out, const uint8_t *bytes, uint32_t n)
 {
-    if (out->large && out->used + n > FMT_INLINE_VALUE_MAX) {
-        CN_TRY(lob_write(&out->writer, (cn_slice){out->buf + 16, out->used}));
-        out->used = 0;
+    while (n != 0) {
+        if (out->used == FMT_INLINE_VALUE_MAX) {
+            if (!out->large) return CN_ERR_INTERNAL;
+            CN_TRY(lob_write(&out->writer, (cn_slice){out->buf + 16, out->used}));
+            out->used = 0;
+        }
+        const uint32_t room = FMT_INLINE_VALUE_MAX - out->used, take = n < room ? n : room;
+        memcpy(out->buf + 16 + out->used, bytes, take);
+        out->used += take;
+        bytes += take;
+        n -= take;
     }
-    memcpy(out->buf + 16 + out->used, bytes, n);
-    out->used += n;
     return CN_OK;
 }
 
@@ -412,6 +419,15 @@ static cn_status cent_check(const struct blob *blob, uint32_t dims)
 
 /* ---- maintenance ---- */
 
+/* A leaf the statement's changes touched: a split when it gained members, a merge when it lost some. */
+enum : uint8_t { CAND_SPLIT = 1, CAND_MERGE = 2 };
+struct cand {
+    uint64_t cluster, parent;
+    uint8_t level, kinds, pad[6];
+};
+
+struct build_work;
+
 struct change_work {
     struct run_ctx run;
     mem_slab slab;
@@ -419,7 +435,11 @@ struct change_work {
     struct scratch s;
     struct outval list, cent;
     uint64_t old_cluster, new_cluster;
-    bool had, has, root_new;
+    struct pc_array cands[2]; /* open addressing by cluster; cands[live] is the table, the other one its growth */
+    uint64_t cand_cap, cand_n, flush_pos;
+    struct build_work *rebal;
+    uint8_t live;
+    bool had, has, root_new, cands_open;
 };
 static_assert(sizeof(struct change_work) <= MEM_SLAB_BYTES);
 
@@ -498,8 +518,97 @@ static cn_status point_row(struct store_iter *iter, struct txn *txn, const struc
     return blob_of_row(txn, run, &rows->row[0], out);
 }
 
+static uint64_t cand_slot(uint64_t cluster, uint64_t cap)
+{
+    return (cluster * 0x9E3779B97F4A7C15ull >> 20) & (cap - 1);
+}
+
+static cn_status cand_put(struct pc_array *table, uint64_t cap, const struct cand *cand, bool *added)
+{
+    *added = false;
+    for (uint64_t i = cand_slot(cand->cluster, cap);; i = (i + 1) & (cap - 1)) {
+        struct cand at;
+        CN_TRY(pc_array_get(table, i, &at));
+        if (at.cluster == cand->cluster) {
+            at.kinds |= cand->kinds;
+            return pc_array_set(table, i, &at);
+        }
+        if (at.cluster == 0) {
+            *added = true;
+            return pc_array_set(table, i, cand);
+        }
+    }
+}
+
+static cn_status cands_new(struct change_work *work, uint32_t which, uint64_t cap)
+{
+    CN_TRY(pc_array_open(&work->cands[which], &work->run, sizeof(struct cand), PC_HINT_GROW));
+    const struct cand none = {0};
+    cn_status status = CN_OK;
+    for (uint64_t i = 0; status == CN_OK && i < cap; i++) status = pc_array_set(&work->cands[which], i, &none);
+    if (status != CN_OK) pc_array_close(&work->cands[which]);
+    return status;
+}
+
+static void cands_close(struct change_work *work)
+{
+    if (work->cands_open) pc_array_close(&work->cands[work->live]);
+    work->cands_open = false;
+    work->cand_n = 0;
+    work->flush_pos = 0;
+}
+
+/* The table doubles past half full. */
+static cn_status cand_add(struct change_work *work, uint64_t cluster, uint64_t parent, uint8_t level, uint8_t kind)
+{
+    if (!work->cands_open) {
+        work->live = 0;
+        work->cand_cap = 64;
+        CN_TRY(cands_new(work, 0, work->cand_cap));
+        work->cands_open = true;
+    }
+    if (2 * (work->cand_n + 1) > work->cand_cap) {
+        const uint32_t next = work->live ^ 1u;
+        const uint64_t cap = 2 * work->cand_cap;
+        CN_TRY(cands_new(work, next, cap));
+        cn_status status = CN_OK;
+        for (uint64_t i = 0; status == CN_OK && i < work->cand_cap; i++) {
+            struct cand at;
+            bool added = false;
+            status = pc_array_get(&work->cands[work->live], i, &at);
+            if (status == CN_OK && at.cluster != 0) status = cand_put(&work->cands[next], cap, &at, &added);
+        }
+        if (status != CN_OK) {
+            pc_array_close(&work->cands[next]);
+            return status;
+        }
+        pc_array_close(&work->cands[work->live]);
+        work->live = (uint8_t)next;
+        work->cand_cap = cap;
+    }
+    const struct cand cand = {.cluster = cluster, .parent = parent, .level = level, .kinds = kind};
+    bool added = false;
+    CN_TRY(cand_put(&work->cands[work->live], work->cand_cap, &cand, &added));
+    work->cand_n += added;
+    return CN_OK;
+}
+
+/* The leaf an old vector left, when the walk down the tree still leads to it. */
+static cn_status merge_note(struct change_work *work, struct txn *txn, const struct cat_index *index,
+                            const struct vec_spec *spec, const val_ref *old_v)
+{
+    struct src o;
+    uint64_t leaf = 0, parent = 0;
+    uint8_t level = 0;
+    bool found = false;
+    CN_TRY(src_value(old_v, &work->run, &o));
+    CN_TRY(descend(work, txn, index, &o, spec->dims, &leaf, &level, &parent, &found));
+    return found && leaf == work->old_cluster ? cand_add(work, leaf, parent, level, CAND_MERGE) : CN_OK;
+}
+
 static cn_status change_plan(struct change_work *work, struct txn *txn, const struct cat_index *index,
-                             const struct vec_spec *spec, const struct store_owner *owner, const val_ref *new_v)
+                             const struct vec_spec *spec, const struct store_owner *owner, const val_ref *old_v,
+                             const val_ref *new_v)
 {
     uint8_t key[KEY_MAX];
     struct blob blob;
@@ -518,6 +627,7 @@ static cn_status change_plan(struct change_work *work, struct txn *txn, const st
     CN_TRY(status);
     work->has = new_v != nullptr;
     work->root_new = false;
+    if (work->had && old_v != nullptr) CN_TRY(merge_note(work, txn, index, spec, old_v));
     if (!work->has) return CN_OK;
     struct src o;
     CN_TRY(src_value(new_v, &work->run, &o));
@@ -530,9 +640,11 @@ static cn_status change_plan(struct change_work *work, struct txn *txn, const st
         // The first vector of an empty tree is its root and only leaf.
         work->root_new = true;
         work->new_cluster = 1;
+        CN_TRY(cand_add(work, 1, 0, 0, CAND_SPLIT));
         CN_TRY(cent_make(&o, spec->dims, 0, 0, &work->s, &work->cent, &work->run));
         return code_make(&o, &o, spec->dims, &work->s, owner_bytes, &work->list, &work->run);
     }
+    CN_TRY(cand_add(work, work->new_cluster, parent, level, CAND_SPLIT));
     status = point_row(&work->iter, txn, &work->run, FMT_KS_VEC_CENT, index,
                        cent_key(key, index, level, parent, work->new_cluster), &blob, &found);
     if (status == CN_OK && !found) status = CN_ERR_CORRUPT_PAGE;
@@ -544,8 +656,9 @@ static cn_status change_plan(struct change_work *work, struct txn *txn, const st
 }
 
 cn_status vec_ivf_change(struct txn *txn, const struct cat_index *index, const struct store_owner *owner,
-                         const val_ref *new_v, struct store_index_stmt *stmt, const struct run_ctx *ctx,
-                         struct store_wstate *wst, struct sch_wait_desc *wait, struct store_index_prep *prep)
+                         const val_ref *old_v, const val_ref *new_v, struct store_index_stmt *stmt,
+                         const struct run_ctx *ctx, struct store_wstate *wst, struct sch_wait_desc *wait,
+                         struct store_index_prep *prep)
 {
     struct change_stmt *state = (struct change_stmt *)(void *)stmt->state;
     if (state->work == nullptr) {
@@ -560,7 +673,7 @@ cn_status vec_ivf_change(struct txn *txn, const struct cat_index *index, const s
     struct vec_spec spec;
     CN_TRY(vec_spec_decode(index->spec, &spec));
     if (prep->done == 0) {
-        CN_TRY(change_plan(work, txn, index, &spec, owner, new_v));
+        CN_TRY(change_plan(work, txn, index, &spec, owner, old_v, new_v));
         prep->done = 1;
     }
     uint8_t key[KEY_MAX];
@@ -601,10 +714,14 @@ cn_status vec_ivf_change(struct txn *txn, const struct cat_index *index, const s
     return CN_OK;
 }
 
+static void rebal_close(struct change_work *work);
+
 void vec_ivf_stmt_drop(struct store_index_stmt *stmt)
 {
     struct change_work *work = ((struct change_stmt *)(void *)stmt->state)->work;
     if (work == nullptr) return;
+    rebal_close(work);
+    cands_close(work);
     out_drop(&work->list, &work->run);
     out_drop(&work->cent, &work->run);
     mem_slab_put(work->run.runtime, work->run.account, work->slab);
@@ -614,6 +731,7 @@ void vec_ivf_stmt_drop(struct store_index_stmt *stmt)
 /* ---- builds ---- */
 
 enum : uint8_t { B_SCAN, B_MEAN, B_PART, B_FINISH, B_TREES, B_CENT, B_PUBLISH, B_DONE };
+enum : uint8_t { MODE_BUILD, MODE_SPLIT, MODE_MERGE };
 enum : uint8_t { K_START, K_TRAIN, K_ASSIGN, K_LEAF };
 enum : uint32_t { TREE_LIST, TREE_OWNER, TREE_CENT, TREES };
 
@@ -636,8 +754,9 @@ struct build_work {
     struct store_owner owner;
     struct vec_spec spec;
     struct tmp_stream vecs; /* per vector: the owner, then its f64 coordinates */
-    struct pc_array perm, perm2, asg, cent, meta, sums, tdist;
+    struct pc_array perm, perm2, asg, cent, meta, sums, tdist, leafof;
     struct pc_queue parts;
+    struct store_iter rows_iter; /* a split or merge: the leaf's list, then centroids */
     struct sorter sorter;
     struct store_tree_build trees[TREES];
     struct store_tree_ref refs[TREES];
@@ -647,11 +766,12 @@ struct build_work {
     struct part part;
     uint64_t n, rec_bytes, next_id, pos, train, iter, members[FANOUT];
     double dist[FANOUT];
-    double *cache; /* the current children's centroids when they fit one slab */
+    double *cache;                            /* the current children's centroids when they fit one slab */
+    uint64_t target, target_parent, to, base; /* a split or merge: the leaf, its parent, the merge's sibling, ids */
     uint32_t k, tree;
-    uint8_t phase, kphase, key[KEY_MAX], payload[16];
+    uint8_t phase, kphase, mode, target_level, sub, key[KEY_MAX], payload[16];
     uint32_t key_len;
-    bool owners_open, vecs_open, arrays_open, parts_open, sorter_open, pending, out_ready, tree_open[TREES];
+    bool owners_open, vecs_open, arrays_open, parts_open, sorter_open, iter_open, pending, out_ready, tree_open[TREES];
 };
 static_assert(sizeof(struct build_work) <= MEM_SLAB_BYTES);
 
@@ -726,14 +846,25 @@ static cn_status meta_set(struct build_work *bld, uint64_t id, uint64_t parent, 
     return pc_array_set(&bld->meta, id, &meta);
 }
 
+enum : uint32_t { ARRAYS = 8 };
+
+static void arrays_of(struct build_work *bld, struct pc_array *out[ARRAYS])
+{
+    struct pc_array *arrays[ARRAYS] = {&bld->perm, &bld->perm2, &bld->asg,   &bld->cent,
+                                       &bld->meta, &bld->sums,  &bld->tdist, &bld->leafof};
+    memcpy(out, arrays, sizeof arrays);
+}
+
 static cn_status arrays_open(struct build_work *bld)
 {
-    struct pc_array *arrays[] = {&bld->perm, &bld->perm2, &bld->asg, &bld->cent, &bld->meta, &bld->sums, &bld->tdist};
-    static const uint32_t sizes[] = {8, 8, 1, 8, sizeof(struct meta), 8, 8};
+    struct pc_array *arrays[ARRAYS];
+    static const uint32_t sizes[ARRAYS] = {8, 8, 1, 8, sizeof(struct meta), 8, 8, 8};
+    arrays_of(bld, arrays);
     bld->arrays_open = true;
-    for (uint32_t i = 0; i < 7; i++) CN_TRY(pc_array_open(arrays[i], &bld->run, sizes[i], PC_HINT_GROW));
+    for (uint32_t i = 0; i < ARRAYS; i++) CN_TRY(pc_array_open(arrays[i], &bld->run, sizes[i], PC_HINT_GROW));
     CN_TRY(pc_queue_open(&bld->parts, &bld->run, sizeof(struct part)));
     bld->parts_open = true;
+    if (bld->mode != MODE_BUILD) return CN_OK;
     const struct sort_spec spec = {.slabs = SORT_SLABS_MIN, .prefix_len = KEY_MAX, .limit = UINT64_MAX};
     CN_TRY(sort_open(&bld->sorter, &bld->run, &spec));
     bld->sorter_open = true;
@@ -1015,13 +1146,18 @@ static cn_status sorter_put(struct build_work *bld, cn_slice key, const uint8_t 
     }
 }
 
-/* A leaf's members go to the sorter: each list key with its record, and each owner key with its row. */
+/* A leaf's members go to the sorter: each list key with its record, and each owner key with its row. A split notes
+ * each member's leaf instead. */
 static cn_status leaf_step(struct build_work *bld)
 {
     const uint64_t end = bld->pos + STEP_MEMBERS < bld->part.hi ? bld->pos + STEP_MEMBERS : bld->part.hi;
     for (; bld->pos < end; bld->pos++) {
         uint64_t rec = 0;
         CN_TRY(perm_at(bld, bld->pos, &rec));
+        if (bld->mode != MODE_BUILD) {
+            CN_TRY(pc_array_set(&bld->leafof, rec, &bld->part.id));
+            continue;
+        }
         uint8_t owner_bytes[OWNER_BYTES];
         struct blob vecs = {.kind = BLOB_TEMP, .stream = &bld->vecs, .run = &bld->run, .len = UINT64_MAX};
         CN_TRY(blob_read(&vecs, rec * bld->rec_bytes, owner_bytes, OWNER_BYTES));
@@ -1206,17 +1342,16 @@ cn_status vec_ivf_build_step(struct vec_build *build, struct sch_wait_desc *wait
     }
 }
 
-void vec_ivf_build_close(struct vec_build *build)
+static void bld_free(struct build_work *bld)
 {
-    struct build_work *bld = build_of(build);
-    if (bld == nullptr) return;
     if (bld->owners_open) fts_owners_close(&bld->owners);
+    if (bld->iter_open) store_iter_close(&bld->rows_iter);
     if (bld->sorter_open) sort_close(&bld->sorter);
     if (bld->parts_open) pc_queue_close(&bld->parts);
     if (bld->arrays_open) {
-        struct pc_array *arrays[] = {&bld->perm, &bld->perm2, &bld->asg,  &bld->cent,
-                                     &bld->meta, &bld->sums,  &bld->tdist};
-        for (uint32_t i = 0; i < 7; i++) pc_array_close(arrays[i]);
+        struct pc_array *arrays[ARRAYS];
+        arrays_of(bld, arrays);
+        for (uint32_t i = 0; i < ARRAYS; i++) pc_array_close(arrays[i]);
     }
     if (bld->vecs_open) tmp_stream_drop(&bld->vecs);
     out_drop(&bld->out, &bld->run);
@@ -1227,7 +1362,400 @@ void vec_ivf_build_close(struct vec_build *build)
     const struct run_ctx run = bld->run;
     if (bld->cache != nullptr) mem_slab_put(run.runtime, run.account, bld->cache_slab);
     mem_slab_put(run.runtime, run.account, bld->slab);
+}
+
+void vec_ivf_build_close(struct vec_build *build)
+{
+    struct build_work *bld = build_of(build);
+    if (bld != nullptr) bld_free(bld);
     memset(build, 0, sizeof *build);
+}
+
+/* ---- rebalancing ---- */
+
+/* At the statement's flush, inside its transaction, each leaf its changes touched is judged: past SPLIT_AT members it
+ * splits as a build splits a partition, its members moving to the new leaves under it; below MERGE_AT its members move
+ * to the nearest sibling leaf and its centroid goes. */
+enum : uint32_t { SPLIT_AT = 2 * LEAF_MAX, MERGE_AT = LEAF_TARGET / 2 };
+enum : uint8_t { R_SCAN = B_DONE + 1, R_IDS, R_MOVE, R_CENT, R_PICK, R_DROP, R_END };
+
+static void rebal_close(struct change_work *work)
+{
+    if (work->rebal == nullptr) return;
+    bld_free(work->rebal);
+    work->rebal = nullptr;
+}
+
+/* New centroids take ids from the catalog sequence with the top bit set, past every id a build numbers. */
+static uint64_t global_id(const struct build_work *bld, uint64_t local)
+{
+    return local == 1 ? bld->target : 1ull << 63 | (bld->base + local - 2);
+}
+
+static cn_status cent_load(struct build_work *bld, const struct blob *blob, uint64_t local)
+{
+    struct src c = src_blob(blob, CENT_HEAD);
+    const uint32_t dims = bld->spec.dims;
+    for (uint32_t first = 0; first < dims; first += CHUNK) {
+        const uint32_t n = dims - first < CHUNK ? dims - first : CHUNK;
+        CN_TRY(src_read(&c, first, n, bld->s.x, bld->s.raw));
+        CN_TRY(pc_array_write_run(&bld->cent, local * dims + first, n, bld->s.x));
+    }
+    return CN_OK;
+}
+
+/* The leaf's members with their vectors, as a build's scan records them. */
+static cn_status rebal_scan_step(struct build_work *bld)
+{
+    const struct store_rows *rows = nullptr;
+    const cn_status status = store_iter_next_rows(&bld->rows_iter, &rows);
+    if (status == CN_EOF) {
+        store_iter_close(&bld->rows_iter);
+        bld->iter_open = false;
+        CN_TRY(tmp_stream_seal(&bld->vecs));
+        CN_TRY(arrays_open(bld));
+        for (uint64_t i = 0; i < bld->n; i++) CN_TRY(pc_array_set(&bld->perm, i, &i));
+        if (bld->mode == MODE_MERGE) {
+            bld->phase = R_PICK;
+            return CN_OK;
+        }
+        CN_TRY(meta_set(bld, 1, 0, bld->n, bld->target_level, 0));
+        CN_TRY(pc_queue_push(&bld->parts, &(struct part){0, bld->n, 1}));
+        bld->next_id = 2;
+        bld->kphase = K_START;
+        bld->phase = B_PART;
+        return CN_OK;
+    }
+    CN_TRY(status);
+    for (uint32_t i = 0; i < rows->n; i++) {
+        struct blob blob;
+        uint8_t owner_bytes[OWNER_BYTES];
+        CN_TRY(blob_of_row(bld->txn, &bld->run, &rows->row[i], &blob));
+        CN_TRY(blob_read(&blob, 16, owner_bytes, OWNER_BYTES));
+        CN_TRY(owner_get(owner_bytes, bld->index->graph, &bld->owner));
+        CN_TRY(store_element_props(bld->txn, &bld->owner, scan_prop, bld));
+    }
+    return CN_OK;
+}
+
+/* The centroid row of id under the target's parent into cent[local]; *found false when it is gone. */
+static cn_status sibling_load(struct build_work *bld, uint64_t id, uint64_t local, bool *found)
+{
+    uint8_t key[KEY_MAX];
+    struct blob blob;
+    cn_status status = point_row(&bld->rows_iter, bld->txn, &bld->run, FMT_KS_VEC_CENT, bld->index,
+                                 cent_key(key, bld->index, bld->target_level, bld->target_parent, id), &blob, found);
+    if (status == CN_OK && *found) status = cent_check(&blob, bld->spec.dims);
+    if (status == CN_OK && *found) status = cent_load(bld, &blob, local);
+    store_iter_close(&bld->rows_iter);
+    return status;
+}
+
+/* Whether a centroid has no children. */
+static cn_status is_leaf(struct build_work *bld, uint64_t id, bool *leaf)
+{
+    uint8_t low[KEY_MAX], high[KEY_MAX];
+    *leaf = bld->target_level == UINT8_MAX;
+    if (*leaf) return CN_OK;
+    const cn_slice prefix = cent_prefix(low, bld->index, (uint8_t)(bld->target_level + 1), id);
+    CN_TRY(store_iter_open(&bld->rows_iter, bld->txn, &bld->run, FMT_KS_VEC_CENT, bld->index->graph, bld->index->key_index,
+                           prefix, prefix_end(prefix, high), nullptr));
+    const struct store_rows *rows = nullptr;
+    const cn_status status = store_iter_next_rows(&bld->rows_iter, &rows);
+    store_iter_close(&bld->rows_iter);
+    if (status == CN_EOF) *leaf = true;
+    if (status == CN_OK) *leaf = rows->n == 0;
+    return status == CN_EOF ? CN_OK : status;
+}
+
+/* The merge's sibling: the leaf under the same parent whose centroid is nearest the target's (cent[1] and cent[0]). */
+static cn_status pick_step(struct build_work *bld)
+{
+    bool found = false;
+    CN_TRY(sibling_load(bld, bld->target, 1, &found));
+    if (!found) {
+        bld->phase = R_END;
+        return CN_OK;
+    }
+    uint8_t low[KEY_MAX], high[KEY_MAX];
+    const cn_slice prefix = cent_prefix(low, bld->index, bld->target_level, bld->target_parent);
+    CN_TRY(store_iter_open(&bld->rows_iter, bld->txn, &bld->run, FMT_KS_VEC_CENT, bld->index->graph, bld->index->key_index,
+                           prefix, prefix_end(prefix, high), nullptr));
+    uint64_t n = 0;
+    cn_status status = CN_OK;
+    while (status == CN_OK) {
+        const struct store_rows *rows = nullptr;
+        status = store_iter_next_rows(&bld->rows_iter, &rows);
+        for (uint32_t i = 0; status == CN_OK && i < rows->n; i++) {
+            const uint64_t id = key_u64(rows->row[i].key, prefix.len);
+            if (id == bld->target) continue;
+            struct blob blob;
+            double d = 0;
+            status = blob_of_row(bld->txn, &bld->run, &rows->row[i], &blob);
+            if (status == CN_OK) status = cent_check(&blob, bld->spec.dims);
+            struct src c = src_blob(&blob, CENT_HEAD), t = cent_src(bld, 1);
+            if (status == CN_OK) status = dist2(&c, &t, bld->spec.dims, &bld->s, &d);
+            if (status == CN_OK) status = pc_array_set(&bld->perm2, n, &id);
+            if (status == CN_OK) status = pc_array_set(&bld->tdist, n++, &d);
+        }
+    }
+    store_iter_close(&bld->rows_iter);
+    if (status != CN_EOF) return status;
+    // Nearest first; an inner sibling is passed over.
+    for (uint64_t tried = 0; tried < n; tried++) {
+        uint64_t best = n, id = 0;
+        double best_d = 0;
+        for (uint64_t i = 0; i < n; i++) {
+            double d = 0;
+            CN_TRY(pc_array_get(&bld->tdist, i, &d));
+            if (d >= 0 && (best == n || d < best_d)) {
+                best = i;
+                best_d = d;
+            }
+        }
+        const double used = -1;
+        CN_TRY(pc_array_set(&bld->tdist, best, &used));
+        CN_TRY(pc_array_get(&bld->perm2, best, &id));
+        bool leaf = false;
+        CN_TRY(is_leaf(bld, id, &leaf));
+        if (!leaf) continue;
+        CN_TRY(sibling_load(bld, id, 0, &found));
+        if (!found) return CN_ERR_CORRUPT_PAGE;
+        bld->to = id;
+        bld->pos = 0;
+        bld->sub = 0;
+        bld->phase = R_MOVE;
+        return CN_OK;
+    }
+    bld->phase = R_END;
+    return CN_OK;
+}
+
+/* Each member to its new leaf: the list row from the old leaf to the new one, its code against the new centroid, and
+ * the owner row; a write that waits is made again. */
+static cn_status move_step(struct build_work *bld, struct store_wstate *wst, struct sch_wait_desc *wait)
+{
+    for (uint32_t item = 0; item < STEP_MEMBERS / 8 && bld->pos < bld->n; item++) {
+        uint64_t local = 0;
+        if (bld->mode == MODE_SPLIT) CN_TRY(pc_array_get(&bld->leafof, bld->pos, &local));
+        if (bld->mode == MODE_SPLIT && local == 1) {
+            bld->pos++;
+            continue;
+        }
+        const uint64_t to = bld->mode == MODE_SPLIT ? global_id(bld, local) : bld->to;
+        uint8_t owner_bytes[OWNER_BYTES], key[KEY_MAX];
+        struct src x = rec_src(bld, bld->pos);
+        struct store_owner owner;
+        CN_TRY(blob_read(&x.blob, bld->pos * bld->rec_bytes, owner_bytes, OWNER_BYTES));
+        CN_TRY(owner_get(owner_bytes, bld->index->graph, &owner));
+        const uint64_t vec = vec_id(&owner);
+        if (bld->sub == 0) {
+            struct src c = cent_src(bld, local);
+            CN_TRY(code_make(&x, &c, bld->spec.dims, &bld->s, owner_bytes, &bld->out, &bld->run));
+            bld->sub = 1;
+        }
+        if (bld->sub == 1) {
+            CN_TRY(store_del(bld->txn, wst, wait, list_key(key, bld->index, bld->target, vec)));
+            memset(wst, 0, sizeof *wst);
+            bld->sub = 2;
+        }
+        if (bld->sub == 2) {
+            const val_ref value = out_value(&bld->out);
+            CN_TRY(store_put(bld->txn, wst, wait, list_key(key, bld->index, to, vec), &value));
+            memset(wst, 0, sizeof *wst);
+            out_drop(&bld->out, &bld->run);
+            bld->sub = 3;
+        }
+        uint8_t row[FMT_VEC_OWNER_ROW_BYTES];
+        base_wcursor cur = {row, row + sizeof row};
+        CN_ASSERT(fmt_vec_owner_row_encode(&(struct fmt_vec_owner_row){.cluster = to, .vec = vec}, &cur));
+        CN_TRY(store_put_raw(bld->txn, wst, wait, owner_key(key, bld->index, &owner), (cn_slice){row, sizeof row}));
+        memset(wst, 0, sizeof *wst);
+        bld->sub = 0;
+        bld->pos++;
+    }
+    if (bld->pos < bld->n) return CN_OK;
+    bld->pos = 2;
+    bld->phase = bld->mode == MODE_SPLIT ? R_CENT : R_DROP;
+    return CN_OK;
+}
+
+/* The split's new centroids, then the leaf's own row again when the split made no progress. */
+static cn_status split_cent_step(struct build_work *bld, struct store_wstate *wst, struct sch_wait_desc *wait)
+{
+    uint8_t key[KEY_MAX];
+    struct meta meta;
+    if (bld->pos < bld->next_id) {
+        CN_TRY(meta_get(bld, bld->pos, &meta));
+        if (!bld->pending) {
+            struct src c = cent_src(bld, bld->pos);
+            CN_TRY(cent_make(&c, bld->spec.dims, meta.members, (uint8_t)(meta.level_flags >> 8), &bld->s, &bld->out,
+                             &bld->run));
+            bld->pending = true;
+        }
+        const val_ref value = out_value(&bld->out);
+        CN_TRY(store_put(
+            bld->txn, wst, wait,
+            cent_key(key, bld->index, (uint8_t)meta.level_flags, global_id(bld, meta.parent), global_id(bld, bld->pos)),
+            &value));
+        memset(wst, 0, sizeof *wst);
+        out_drop(&bld->out, &bld->run);
+        bld->pending = false;
+        bld->pos++;
+        return CN_OK;
+    }
+    CN_TRY(meta_get(bld, 1, &meta));
+    if (!(meta.level_flags >> 8 & FMT_VEC_CENT_NO_SPLIT)) {
+        bld->phase = R_END;
+        return CN_OK;
+    }
+    const cn_slice at = cent_key(key, bld->index, bld->target_level, bld->target_parent, bld->target);
+    if (!bld->pending) {
+        struct blob blob;
+        bool found = false;
+        cn_status status = point_row(&bld->rows_iter, bld->txn, &bld->run, FMT_KS_VEC_CENT, bld->index, at, &blob, &found);
+        if (status == CN_OK && !found) status = CN_ERR_CORRUPT_PAGE;
+        if (status == CN_OK) status = cent_check(&blob, bld->spec.dims);
+        struct src c = src_blob(&blob, CENT_HEAD);
+        if (status == CN_OK)
+            status = cent_make(&c, bld->spec.dims, bld->n, FMT_VEC_CENT_NO_SPLIT, &bld->s, &bld->out, &bld->run);
+        store_iter_close(&bld->rows_iter);
+        CN_TRY(status);
+        bld->pending = true;
+    }
+    const val_ref value = out_value(&bld->out);
+    CN_TRY(store_put(bld->txn, wst, wait, at, &value));
+    memset(wst, 0, sizeof *wst);
+    out_drop(&bld->out, &bld->run);
+    bld->pending = false;
+    bld->phase = R_END;
+    return CN_OK;
+}
+
+static cn_status rebal_step(struct build_work *bld, struct store_wstate *wst, struct sch_wait_desc *wait)
+{
+    uint8_t key[KEY_MAX];
+    switch (bld->phase) {
+    case R_SCAN: return rebal_scan_step(bld);
+    case B_PART: return part_step(bld);
+    case B_FINISH: bld->phase = R_IDS; return CN_OK;
+    case R_IDS:
+        if (bld->next_id > 2) CN_TRY(txn_seq_take(bld->txn, FMT_SEQ_CATALOG, 0, bld->next_id - 2, wait, &bld->base));
+        bld->pos = 0;
+        bld->sub = 0;
+        bld->phase = R_MOVE;
+        return CN_OK;
+    case R_PICK: return pick_step(bld);
+    case R_MOVE: return move_step(bld, wst, wait);
+    case R_CENT: return split_cent_step(bld, wst, wait);
+    case R_DROP:
+        CN_TRY(store_del(bld->txn, wst, wait,
+                         cent_key(key, bld->index, bld->target_level, bld->target_parent, bld->target)));
+        memset(wst, 0, sizeof *wst);
+        bld->phase = R_END;
+        return CN_OK;
+    default: return CN_OK;
+    }
+}
+
+/* What a touched leaf needs: its flags and, counted up to the bounds, its members. */
+static cn_status rebal_judge(struct change_work *work, struct txn *txn, const struct cat_index *index,
+                             const struct cand *cand, uint8_t *mode)
+{
+    uint8_t key[KEY_MAX], high[KEY_MAX];
+    struct blob blob;
+    bool found = false;
+    *mode = MODE_BUILD;
+    cn_status status = point_row(&work->iter, txn, &work->run, FMT_KS_VEC_CENT, index,
+                                 cent_key(key, index, cand->level, cand->parent, cand->cluster), &blob, &found);
+    uint8_t tail[CENT_HEAD];
+    struct fmt_vec_cent_tail decoded = {0};
+    if (status == CN_OK && found) status = blob_read(&blob, 0, tail, CENT_HEAD);
+    base_cursor cur = {tail, tail + CENT_HEAD};
+    if (status == CN_OK && found && !fmt_vec_cent_tail_decode(&cur, &decoded)) status = CN_ERR_CORRUPT_PAGE;
+    store_iter_close(&work->iter);
+    // A leaf merged away earlier in this flush has no row.
+    if (status != CN_OK || !found) return status;
+    const cn_slice prefix = list_prefix(key, index, cand->cluster);
+    CN_TRY(store_iter_open(&work->iter, txn, &work->run, FMT_KS_VEC_LIST, index->graph, index->key_index, prefix,
+                           prefix_end(prefix, high), nullptr));
+    uint64_t members = 0;
+    while (status == CN_OK && members <= SPLIT_AT) {
+        const struct store_rows *rows = nullptr;
+        status = store_iter_next_rows(&work->iter, &rows);
+        if (status == CN_OK) members += rows->n;
+    }
+    store_iter_close(&work->iter);
+    if (status != CN_OK && status != CN_EOF) return status;
+    if ((cand->kinds & CAND_SPLIT) && members > SPLIT_AT && !(decoded.flags & FMT_VEC_CENT_NO_SPLIT))
+        *mode = MODE_SPLIT;
+    else if ((cand->kinds & CAND_MERGE) && members < MERGE_AT)
+        *mode = MODE_MERGE;
+    return CN_OK;
+}
+
+static cn_status rebal_open(struct change_work *work, struct txn *txn, const struct cat_index *index,
+                            const struct cand *cand, uint8_t mode)
+{
+    mem_slab slab;
+    CN_TRY(mem_slab_get(work->run.runtime, work->run.account, &slab));
+    struct build_work *bld = slab.ptr;
+    memset(bld, 0, sizeof *bld);
+    work->rebal = bld;
+    bld->run = work->run;
+    bld->slab = slab;
+    bld->txn = txn;
+    bld->index = index;
+    bld->mode = mode;
+    bld->target = cand->cluster;
+    bld->target_parent = cand->parent;
+    bld->target_level = cand->level;
+    bld->phase = R_SCAN;
+    CN_TRY(vec_spec_decode(index->spec, &bld->spec));
+    bld->rec_bytes = OWNER_BYTES + 8ull * bld->spec.dims;
+    if (mem_slab_get(bld->run.runtime, bld->run.account, &bld->cache_slab) == CN_OK) bld->cache = bld->cache_slab.ptr;
+    CN_TRY(tmp_stream_create(&bld->run, TMP_REWINDABLE, &bld->vecs));
+    bld->vecs_open = true;
+    uint8_t low[KEY_MAX], high[KEY_MAX];
+    const cn_slice prefix = list_prefix(low, index, cand->cluster);
+    CN_TRY(store_iter_open(&bld->rows_iter, txn, &bld->run, FMT_KS_VEC_LIST, index->graph, index->key_index, prefix,
+                           prefix_end(prefix, high), nullptr));
+    bld->iter_open = true;
+    return CN_OK;
+}
+
+cn_status vec_ivf_flush_step(struct txn *txn, const struct cat_index *index, struct store_index_stmt *stmt,
+                             const struct run_ctx *ctx, struct store_wstate *wst, struct sch_wait_desc *wait,
+                             bool *done)
+{
+    struct change_work *work = ((struct change_stmt *)(void *)stmt->state)->work;
+    *done = false;
+    if (work == nullptr || !work->cands_open) {
+        *done = true;
+        return CN_OK;
+    }
+    work->run = *ctx;
+    if (work->rebal != nullptr) {
+        const cn_status status = rebal_step(work->rebal, wst, wait);
+        if (status == CN_WAIT) return status;
+        if (status != CN_OK || work->rebal->phase == R_END) rebal_close(work);
+        return status;
+    }
+    if (work->flush_pos == work->cand_cap) {
+        // The next flush of the statement judges only the leaves touched after this one.
+        cands_close(work);
+        *done = true;
+        return CN_OK;
+    }
+    struct cand cand;
+    uint8_t mode = MODE_BUILD;
+    CN_TRY(pc_array_get(&work->cands[work->live], work->flush_pos, &cand));
+    if (cand.cluster != 0) CN_TRY(rebal_judge(work, txn, index, &cand, &mode));
+    work->flush_pos++;
+    if (mode == MODE_BUILD) return CN_OK;
+    const cn_status status = rebal_open(work, txn, index, &cand, mode);
+    if (status != CN_OK) rebal_close(work);
+    return status;
 }
 
 /* ---- probes ---- */
@@ -1245,10 +1773,10 @@ struct probe_work {
     struct run_ctx *run;
     const struct cat_index *index;
     mem_slab slab;
-    uint64_t k, nprobe, lists, entries;
+    uint64_t k, nprobe, lists, entries, rerank;
     uint32_t dims;
     uint8_t phase;
-    bool front_open, cands_open, resid_open;
+    bool front_open, cands_open, resid_open, exhausted;
 };
 static_assert(sizeof(struct probe_work) <= MEM_SLAB_BYTES);
 
@@ -1388,12 +1916,12 @@ cn_status vec_probe_open(struct vec_probe *probe, struct txn *txn, struct run_ct
     work->nprobe = nprobe;
     work->dims = query->dims;
     probe->work = work;
-    const uint64_t rerank = k > RERANK_MIN / 4 ? 4 * k : RERANK_MIN;
+    work->rerank = k > RERANK_MIN / 4 ? 4 * k : RERANK_MIN;
     cn_status status = src_value(&query->vector, run, &work->q);
     if (status == CN_OK) status = pc_pq_open(&work->front, run, FRONT_BYTES, FRONT_SLABS);
     work->front_open = status == CN_OK;
     if (status == CN_OK)
-        status = fts_topk_open(&work->cands, run, rerank, VEC_ENTRY_BYTES, VEC_ENTRY_BYTES, CAND_PAYLOAD);
+        status = fts_topk_open(&work->cands, run, work->rerank, VEC_ENTRY_BYTES, VEC_ENTRY_BYTES, CAND_PAYLOAD);
     work->cands_open = status == CN_OK;
     if (status == CN_OK) status = pc_array_open(&work->resid, run, sizeof(double), PC_HINT_GROW);
     work->resid_open = status == CN_OK;
@@ -1421,6 +1949,7 @@ cn_status vec_probe_step(struct vec_probe *probe, bool *done)
         const cn_status status = pc_pq_pop_min(&work->front, entry);
         if (status == CN_EOF) {
             work->phase = P_DONE;
+            work->exhausted = true;
             continue;
         }
         CN_TRY(status);
@@ -1464,6 +1993,12 @@ void vec_probe_counts(const struct vec_probe *probe, uint64_t *lists, uint64_t *
     const struct probe_work *work = probe->work;
     *lists = work == nullptr ? 0 : work->lists;
     *entries = work == nullptr ? 0 : work->entries;
+}
+
+bool vec_probe_cut(const struct vec_probe *probe)
+{
+    const struct probe_work *work = probe->work;
+    return work->exhausted && work->entries > work->rerank;
 }
 
 void vec_probe_close(struct vec_probe *probe)

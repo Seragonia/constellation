@@ -39,6 +39,22 @@ CN_TEST(u_api_engine_gremlin_label_param)
     CN_CHECK(count_with(stmt, CN_TYPE_STRING, "P", &count) == CN_OK && count == 3);
     CN_CHECK(count_with(stmt, CN_TYPE_INT64, "3", &count) == CN_ERR_TYPE);
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
+    CN_CHECK(exec_text(conn, "CREATE (v:Loop), (v)-[:R]->(v), (v)-[:R]->(v)") == CN_OK);
+    const char bulk[] = "g.V().hasLabel('Loop').repeat(__.out()).times(12)";
+    CN_CHECK(cn_prepare(conn, CN_LANG_GREMLIN, bulk, sizeof bulk - 1, 0, &stmt, nullptr) == CN_OK);
+    cn_result result;
+    cn_batch batch;
+    cn_status status;
+    CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK);
+    count = 0;
+    while ((status = cn_result_next(result, &batch, nullptr)) == CN_OK) {
+        uint32_t rows = 0;
+        CN_CHECK(cn_batch_rows(batch, &rows) == CN_OK);
+        count += rows;
+        CN_CHECK(cn_batch_release(batch) == CN_OK);
+    }
+    CN_CHECK(status == CN_EOF && count == 4096);
+    CN_CHECK(cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path) != 0);
 }
@@ -85,28 +101,6 @@ CN_TEST(u_api_engine_gremlin_call)
     CN_CHECK(gremlin_count(conn, "g.call('algo.estimate').with('name', 'wcc').count()", &count) == CN_OK &&
              count == 1);
     CN_CHECK(gremlin_count(conn, "g.call('no.such').count()", &count) == CN_ERR_SEMANTIC);
-    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
-    CN_CHECK(DeleteFileA(path) != 0);
-}
-
-/* GQL and SQL/PGQ wait for the ISO texts (decision Q12): a prepare is CN_ERR_UNSUPPORTED and names the language. */
-CN_TEST(u_api_engine_unbuilt_languages)
-{
-    static const struct {
-        uint32_t lang;
-        const char *name;
-    } unbuilt[] = {{CN_LANG_GQL, "GQL"}, {CN_LANG_SQLPGQ, "SQL/PGQ"}};
-    char path[MAX_PATH];
-    cn_db database;
-    cn_conn conn;
-    scratch_path(path, sizeof path, "unbuilt_languages");
-    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
-    for (uint32_t i = 0; i < sizeof unbuilt / sizeof unbuilt[0]; i++) {
-        cn_error error;
-        cn_stmt stmt;
-        CN_CHECK(cn_prepare(conn, unbuilt[i].lang, "RETURN 1", 8, 0, &stmt, &error) == CN_ERR_UNSUPPORTED);
-        CN_CHECK(strstr(cn_error_message(&error), unbuilt[i].name) != nullptr);
-    }
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path) != 0);
 }

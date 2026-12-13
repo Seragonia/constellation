@@ -447,6 +447,7 @@ struct loop {
     uint32_t base; /* bytes_used before the loop */
     uint32_t mark; /* bytes_used after it and its builder */
     uint32_t work; /* each item starts again here: mark, past the accumulator's bytes */
+    uint64_t made; /* exec_lobs_mark when the loop began */
     uint32_t trues, falses;
     bool nulls;
 };
@@ -904,6 +905,7 @@ static cn_status loop_open(struct eval *evaluator, const struct insn *insn)
     loop->acc = insn->argc == 2 ? list[-1] : (val_ref){.tag = FMT_TAG_NULL};
     CN_TRY(settle(evaluator, loop->mark, &loop->acc));
     loop->work = evaluator->bytes_used;
+    loop->made = exec_lobs_mark(ctx->lobs);
     return CN_OK;
 }
 
@@ -949,6 +951,9 @@ static cn_status loop_next(struct eval *evaluator, const struct insn *insn)
     struct loop *loop = evaluator->loop;
     val_ref key;
     evaluator->bytes_used = loop->work;
+    // Of the large values the loop made so far only the accumulator is of use: a string joined in a loop holds two
+    // copies in temp, not one per item.
+    exec_lobs_made_drop(evaluator->x->ctx->lobs, loop->made, &loop->acc, 1);
     cn_status status = fn_iter_next(&loop->iter, &key, &loop->item);
     if (status != CN_EOF) return status;
     evaluator->next = (uint32_t)insn->extra;
@@ -1152,7 +1157,8 @@ static cn_status run_steps(struct exec_expr *expr, const struct exec_batch *inpu
         evaluator.bytes_cap = outer->bytes_cap - outer->bytes_used;
     }
     /* An evaluation cut by CN_WAIT or CN_CALL runs again: it must draw the same rand() values. */
-    const uint64_t rand_state = outer == nullptr ? fn_rand_save() : 0;
+    const uint64_t rand_state = ctx->rand_state;
+    const uint64_t made = exec_lobs_mark(ctx->lobs);
     ctx->eval = &evaluator;
     plan_ref pinned_ref = 0;
     uint32_t pinned_idx = UINT32_MAX;
@@ -1184,11 +1190,19 @@ static cn_status run_steps(struct exec_expr *expr, const struct exec_batch *inpu
     deep_close(&evaluator.deep_values);
     deep_close(&evaluator.deep_marks);
     ctx->eval = outer;
-    if (outer == nullptr && (status == CN_WAIT || status == CN_CALL)) fn_rand_restore(rand_state);
+    if (outer == nullptr && (status == CN_WAIT || status == CN_CALL)) ctx->rand_state = rand_state;
+    if (status == CN_OK && (evaluator.sp != n || deeper)) status = CN_ERR_INTERNAL;
+    // Every large value the steps made and the results do not name is of no use past this point.
+    exec_lobs_made_drop(ctx->lobs, made, evaluator.stack, status == CN_OK ? n : 0);
     CN_TRY(status);
-    if (evaluator.sp != n || deeper) return CN_ERR_INTERNAL;
     memcpy(out, evaluator.stack, n * sizeof *out);
     return CN_OK;
+}
+
+bool exec_expr_running(const struct exec_ctx *ctx)
+{
+    const struct eval *evaluator = ctx->eval;
+    return evaluator != nullptr && evaluator->x != nullptr;
 }
 
 cn_status exec_expr_eval(struct exec_expr *expr, const struct exec_batch *input, uint32_t row, val_ref *out)
@@ -1250,7 +1264,9 @@ enum : uint8_t { VEC_CONST = 1, VEC_INT, VEC_NODE_ID };
 static bool vec_is_id(const struct exec_ctx *ctx, uint64_t func)
 {
     const struct func_entry *entry = func <= UINT32_MAX ? exec_func_get(ctx->funcs, (uint32_t)func) : nullptr;
-    return entry != nullptr && entry->kind == FUNC_SCALAR && entry->name_len == 2 && memcmp(entry->name, "id", 2) == 0;
+    // Gremlin's id() may be a user-supplied id of any type, not the integer the store gave the element.
+    return entry != nullptr && entry->kind == FUNC_SCALAR && entry->name_len == 2 && memcmp(entry->name, "id", 2) == 0 &&
+           (entry->result_types & ~(1u << FMT_TAG_NULL)) == 1u << FMT_TAG_INTEGER;
 }
 
 static cn_status vec_const(struct exec_ctx *ctx, const struct insn *insn, struct exec_vec_side *side, bool *ok)

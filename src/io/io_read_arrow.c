@@ -1,6 +1,7 @@
-/* The arrow_c reader: the byte form of io_arrow.h, read by position from the staged copy of a stream bound with
- * cn_bind_arrow_source. */
+/* The arrow reader: the byte form of io_arrow.h, read by position from the source bound with cn_bind_arrow_source, or
+ * from the arrow_c byte form an Arrow IPC stream or file converts into at open. */
 #include "io_arrow.h"
+#include "io_conv.h"
 #include "io_read.h"
 
 #include <stdio.h>
@@ -35,16 +36,38 @@ static cn_status corrupt(struct io_reader_state *reader, uint64_t offset)
                            "not an Arrow stream bound with cn_bind_arrow_source");
 }
 
+static bool is_stream_format(uint8_t format)
+{
+    return format == IO_FMT_ARROW_STREAM || format == IO_FMT_ARROW_FILE;
+}
+
+static cn_status stream_read_at(void *ctx, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    return tmp_stream_read_at(ctx, off, dst, cap, n);
+}
+
+static cn_status stream_size(void *ctx, uint64_t *bytes)
+{
+    *bytes = ((struct tmp_stream *)ctx)->length;
+    return CN_OK;
+}
+
+static void stream_close(void *ctx)
+{
+    (void)ctx;
+}
+
 /* n bytes at pos, read into the buffer when they are not all in it. */
 static cn_status bytes_at(struct io_reader_state *reader, uint64_t pos, uint32_t n, const uint8_t **out)
 {
     struct io_read_arrow *a = ar_of(reader);
     if (pos < a->buf_off || pos - a->buf_off + n > a->buf_len) {
         uint8_t *buf = win(reader, AR_WIN_BUF);
+        const struct io_source *in = a->converted ? &a->over : reader->src;
         uint32_t len = 0;
         while (len < AR_BUF_BYTES) {
             uint32_t got = 0;
-            cn_status status = reader->src->read_at(reader->src->ctx, pos + len, buf + len, AR_BUF_BYTES - len, &got);
+            cn_status status = in->read_at(in->ctx, pos + len, buf + len, AR_BUF_BYTES - len, &got);
             if (status == CN_EOF || (status == CN_OK && got == 0)) break;
             CN_TRY(status);
             len += got;
@@ -73,11 +96,49 @@ static cn_status column_at(struct io_reader_state *reader, uint64_t *pos, struct
     return CN_OK;
 }
 
+/* An Arrow IPC source, made seekable in the window's first bytes, converted into a temp stream of arrow_c bytes. */
+static cn_status convert_stream(struct io_reader_state *reader)
+{
+    struct io_read_arrow *a = ar_of(reader);
+    struct run_ctx *run = &reader->ctx->run;
+    struct io_seekable *seekable = (struct io_seekable *)(void *)win(reader, AR_WIN_BUF);
+    cn_status status = io_seekable_open(seekable, run, reader->src);
+    bool done = status != CN_OK;
+    while (!done && status == CN_OK) status = io_seekable_step(seekable, &done);
+    if (status == CN_OK) status = tmp_stream_create(run, TMP_REWINDABLE, &a->stream);
+    if (status == CN_OK) {
+        a->stream_open = true;
+        struct io_source in;
+        io_seekable_source(seekable, &in);
+        struct io_conv_error err = {0};
+        status = io_conv_arrow_ipc(run, &in, reader->format == IO_FMT_ARROW_FILE, &a->stream, &err);
+        if (status != CN_OK && err.reason != nullptr) status = io_source_error(reader, status, err.offset, err.reason);
+    }
+    if (status == CN_OK) status = tmp_stream_seal(&a->stream);
+    io_seekable_close(seekable);
+    if (status != CN_OK) {
+        if (a->stream_open) tmp_stream_drop(&a->stream);
+        a->stream_open = false;
+        return status;
+    }
+    a->converted = true;
+    a->over = (struct io_source){.read_at = stream_read_at,
+                                 .size = stream_size,
+                                 .close = stream_close,
+                                 .ctx = &a->stream,
+                                 .ordinal = reader->src->ordinal};
+    return CN_OK;
+}
+
 cn_status io_arrow_open(struct io_reader_state *reader)
 {
-    if (reader->src->read_at == nullptr) return corrupt(reader, 0);
     struct io_read_arrow *a = ar_of(reader);
     *a = (struct io_read_arrow){0};
+    if (is_stream_format(reader->format)) {
+        CN_TRY(convert_stream(reader));
+    } else if (reader->src->read_at == nullptr) {
+        return corrupt(reader, 0);
+    }
     const uint8_t *p = nullptr;
     CN_TRY(bytes_at(reader, 0, AR_HEAD_BYTES, &p));
     if (memcmp(p, IO_ARROW_MAGIC, IO_ARROW_MAGIC_BYTES) != 0) return corrupt(reader, 0);
@@ -254,15 +315,33 @@ cn_status io_arrow_schema(struct io_reader_state *reader, struct io_schema *out)
     return CN_OK;
 }
 
-/* Parked, the reader keeps its position; the buffer is read again. */
+/* Parked, the reader keeps its position and the converted stream is saved; the buffer is read again. */
 cn_status io_arrow_park(struct io_reader_state *reader)
 {
-    ar_of(reader)->buf_len = 0;
+    struct io_read_arrow *a = ar_of(reader);
+    a->buf_len = 0;
+    if (a->stream_open && !a->parked) {
+        tmp_stream_save(&a->stream, a->saved);
+        a->parked = true;
+    }
     return CN_OK;
 }
 
 cn_status io_arrow_unpark(struct io_reader_state *reader)
 {
-    ar_of(reader)->buf_len = 0;
+    struct io_read_arrow *a = ar_of(reader);
+    a->buf_len = 0;
+    if (a->parked) {
+        CN_TRY(tmp_stream_load(&reader->ctx->run, a->saved, &a->stream));
+        a->parked = false;
+    }
     return CN_OK;
+}
+
+void io_arrow_close(struct io_reader_state *reader)
+{
+    struct io_read_arrow *a = ar_of(reader);
+    if (a->parked) io_drop_saved(&reader->ctx->run, a->saved);
+    else if (a->stream_open) tmp_stream_drop(&a->stream);
+    *a = (struct io_read_arrow){0};
 }

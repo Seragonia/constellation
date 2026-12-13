@@ -1,6 +1,21 @@
 /* CSV and TSV records: where a record ends, and its fields decoded in place. */
 #include "io_csv.h"
 
+cn_status io_csv_match(const struct base_src *marker, uint64_t off, cn_slice bytes, bool *same)
+{
+    uint8_t buf[512];
+    *same = off <= marker->len && bytes.len <= marker->len - off;
+    for (uint64_t i = 0; *same && i < bytes.len;) {
+        uint32_t got = 0;
+        uint32_t n = bytes.len - i < sizeof buf ? (uint32_t)(bytes.len - i) : (uint32_t)sizeof buf;
+        CN_TRY(marker->read_at(marker, off + i, buf, n, &got));
+        if (got == 0) return CN_ERR_INTERNAL;
+        *same = memcmp(bytes.ptr + i, buf, got) == 0;
+        i += got;
+    }
+    return CN_OK;
+}
+
 enum csv_state : uint8_t {
     CSV_FIELD_START,
     CSV_UNQUOTED,

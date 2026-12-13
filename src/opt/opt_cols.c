@@ -18,7 +18,7 @@ enum : uint8_t {
     OC_IN_EXPRS,  /* list of expressions over the input row */
     OC_IN_INTS,   /* list of input columns */
     OC_OUT_INTS,  /* list of output columns */
-    OC_BINDINGS,  /* list of output columns, each with PLAN_PATH_BIND_ONE kept */
+    OC_BINDINGS,  /* list of output columns, each with its PLAN_PATH_BIND_* flags kept */
     OC_RECORDS    /* list of records of kind aux */
 };
 
@@ -125,7 +125,9 @@ static const struct oc_record oc_records[OCR_KINDS] = {
                         {OC_F(OC_OUT, plan_write_item, target_col, 0), OC_F(OC_IN_EXPR, plan_write_item, value, 0),
                          OC_F(OC_IN_EXPR, plan_write_item, key_expr, 0)}},
     [OCR_DELETE] = {sizeof(struct plan_delete), 1, {OC_F(OC_IN_EXPRS, plan_delete, targets, 0)}},
-    [OCR_RESULT] = {sizeof(struct plan_result), 1, {OC_F(OC_IN_INTS, plan_result, columns, 0)}},
+    [OCR_RESULT] = {sizeof(struct plan_result),
+                    2,
+                    {OC_F(OC_IN_INTS, plan_result, columns, 0), OC_F(OC_IN_INTS, plan_result, bulk, 0)}},
     [OCR_TREE] = {sizeof(struct plan_construct_tree),
                   1,
                   {OC_F(OC_RECORDS, plan_construct_tree, fields, OCR_TREE_FIELD)}},
@@ -209,7 +211,7 @@ static cn_status oc_ints(struct opt_state *state, const struct opt_col_map *map,
         CN_TRY(plan_list_get(state->arena, *list, at, &entry));
         uint32_t col = (uint32_t)entry;
         CN_TRY(oc_col(map, &col));
-        CN_TRY(plan_list_append(state->arena, &out, col | (one ? entry & PLAN_PATH_BIND_ONE : 0)));
+        CN_TRY(plan_list_append(state->arena, &out, col | (one ? entry & ~(uint64_t)UINT32_MAX : 0)));
     }
     *list = out;
     return CN_OK;

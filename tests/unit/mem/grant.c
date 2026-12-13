@@ -602,6 +602,27 @@ CN_TEST(u_mem_account_retire)
     CN_CHECK(mem_admit(runtime, 3, 3, 0, &queue, &account) == CN_OK);
     mem_account_close(runtime, account);
     CN_CHECK(runtime->accounts[holder].state == MEM_ACCOUNT_CLOSED && mem_test_invariants(runtime));
+
+    // Only the host gives a retired grant back: an admission nothing else can serve fails at once instead of waiting.
+    holder = mem_test_admit_now(runtime, 1, available, 0);
+    while (count < available && mem_slab_get(runtime, holder, &held[count]) == CN_OK) count++;
+    CN_CHECK(holder != 0 && count == available);
+    mem_account_retire(runtime, holder);
+    CN_CHECK(mem_admit(runtime, 3, 3, 0, &queue, &account) == CN_ERR_MEMORY_LIMIT && !queue.queued);
+    // A head that leaves clears the requests it made, never a retired one: each put still returns its slab.
+    while (count > 2) mem_slab_put(runtime, holder, held[--count]);
+    mem_account other = mem_test_admit_now(runtime, 1, available, 0);
+    mem_slab other_held[128];
+    uint32_t other_count = 0;
+    while (other_count < 128 && mem_slab_get(runtime, other, &other_held[other_count]) == CN_OK) other_count++;
+    CN_CHECK(other != 0 && mem_admit(runtime, 3, 3, 0, &queue, &account) == CN_WAIT);
+    mem_admit_cancel(runtime, &queue);
+    mem_slab_put(runtime, holder, held[--count]);
+    CN_CHECK(mem_test_granted(runtime, holder) == 1 && !mem_grant_grow(runtime, holder, 1));
+    mem_test_put_all(runtime, holder, held, &count);
+    mem_test_put_all(runtime, other, other_held, &other_count);
+    mem_account_close(runtime, other);
+    CN_CHECK(runtime->accounts[holder].state == MEM_ACCOUNT_CLOSED && mem_test_invariants(runtime));
     mem_runtime_deinit(runtime);
 }
 
@@ -642,7 +663,8 @@ CN_TEST(u_mem_reserve_db)
     CN_CHECK(mem_reserve_db_add(runtime) == CN_OK && mem_test_free(runtime) == free_slabs);
     CN_CHECK(mem_reserve_db_add(runtime) == CN_ERR_MEMORY_LIMIT);
     CN_CHECK(mem_test_granted(runtime, MEM_ACC_RES_COMMIT) == MEM_DB_RES_COMMIT_SLABS &&
-             mem_test_granted(runtime, MEM_ACC_RES_CKPT) == MEM_DB_RES_CKPT_SLABS);
+             mem_test_granted(runtime, MEM_ACC_RES_CKPT) == MEM_DB_RES_CKPT_SLABS &&
+             mem_test_granted(runtime, MEM_ACC_RES_SYSTXN) == MEM_DB_RES_SYSTXN_SLABS);
     mem_reserve_db_remove(runtime);
     CN_CHECK(mem_test_free(runtime) == free_slabs && mem_test_invariants(runtime));
     mem_runtime_deinit(runtime);
@@ -652,16 +674,29 @@ CN_TEST(u_mem_reserve_db)
     CN_CHECK(runtime != nullptr);
     free_slabs = mem_test_free(runtime);
     CN_CHECK(mem_reserve_db_add(runtime) == CN_OK && mem_reserve_db_add(runtime) == CN_OK);
-    enum : uint32_t { COMMIT = 2 * MEM_DB_RES_COMMIT_SLABS, ALL = COMMIT + 2 * MEM_DB_RES_CKPT_SLABS };
+    // Each database has its own system transaction slab, so two databases intern at once.
+    enum : uint32_t {
+        COMMIT = 2 * MEM_DB_RES_COMMIT_SLABS,
+        CKPT = COMMIT + 2 * MEM_DB_RES_CKPT_SLABS,
+        ALL = CKPT + 2 * MEM_DB_RES_SYSTXN_SLABS,
+    };
     mem_slab slabs[ALL], extra = {0};
     uint32_t got = 0;
-    while (got < ALL &&
-           mem_slab_get(runtime, got < COMMIT ? MEM_ACC_RES_COMMIT : MEM_ACC_RES_CKPT, &slabs[got]) == CN_OK)
+    while (got < ALL && mem_slab_get(runtime,
+                                     got < COMMIT ? MEM_ACC_RES_COMMIT
+                                     : got < CKPT ? MEM_ACC_RES_CKPT
+                                                  : MEM_ACC_RES_SYSTXN,
+                                     &slabs[got]) == CN_OK)
         got++;
-    CN_CHECK(got == ALL && mem_slab_get(runtime, MEM_ACC_RES_CKPT, &extra) == CN_ERR_NO_GRANT);
+    CN_CHECK(got == ALL && mem_slab_get(runtime, MEM_ACC_RES_CKPT, &extra) == CN_ERR_NO_GRANT &&
+             mem_slab_get(runtime, MEM_ACC_RES_SYSTXN, &extra) == CN_ERR_NO_GRANT);
     while (got > 0) {
         got--;
-        mem_slab_put(runtime, got < COMMIT ? MEM_ACC_RES_COMMIT : MEM_ACC_RES_CKPT, slabs[got]);
+        mem_slab_put(runtime,
+                     got < COMMIT ? MEM_ACC_RES_COMMIT
+                     : got < CKPT ? MEM_ACC_RES_CKPT
+                                  : MEM_ACC_RES_SYSTXN,
+                     slabs[got]);
     }
     mem_reserve_db_remove(runtime);
     CN_CHECK(mem_test_free(runtime) == free_slabs);
@@ -708,7 +743,7 @@ static mem_runtime *mem_test_share_runtime(uint32_t extra_slabs)
 /* Each database after the first takes its share of MEM_ACC_FIXED with its reserves, and gives it all back. */
 CN_TEST(u_mem_db_fixed_share)
 {
-    enum : uint32_t { SHARE = MEM_DB_RES_COMMIT_SLABS + MEM_DB_RES_CKPT_SLABS + 3 };
+    enum : uint32_t { SHARE = MEM_DB_RES_COMMIT_SLABS + MEM_DB_RES_CKPT_SLABS + MEM_DB_RES_SYSTXN_SLABS + 3 };
     mem_runtime *runtime = mem_test_share_runtime(20);
     CN_CHECK(runtime != nullptr);
     if (runtime == nullptr) return;

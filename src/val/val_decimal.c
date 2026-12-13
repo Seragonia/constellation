@@ -92,16 +92,22 @@ static int aligned_compare(const struct aligned *left, const struct aligned *rig
 }
 
 /* The decimal head: tag, sign, scale, limb count; the limbs follow. */
-static void put_head(struct val_out *out, bool negative, int64_t scale, uint64_t n)
+/* The tag and head of a decimal of n limbs, into bytes (24); its length. */
+static uint32_t head_of(bool negative, int64_t scale, uint64_t n, uint8_t *bytes)
 {
     uint8_t fixed[9] = {negative && n != 0};
     for (uint32_t i = 0; i < 8; i++) fixed[1 + i] = (uint8_t)((uint64_t)scale >> (8 * i));
-    uint8_t bytes[24];
-    base_wcursor cur = {bytes, bytes + sizeof bytes};
+    base_wcursor cur = {bytes, bytes + 24};
     struct fmt_value_head head = {.fixed = {fixed, sizeof fixed}, .count = n, .tag = FMT_TAG_DECIMAL};
     bool ok = fmt_value_head_encode(&head, &cur);
     CN_ASSERT(ok);
-    val_out_put(out, bytes, (uint64_t)(cur.p - bytes));
+    return (uint32_t)(cur.p - bytes);
+}
+
+static void put_head(struct val_out *out, bool negative, int64_t scale, uint64_t n)
+{
+    uint8_t bytes[24];
+    val_out_put(out, bytes, head_of(negative, scale, n, bytes));
 }
 
 static void put_limb(struct val_out *out, uint32_t limb)
@@ -484,6 +490,53 @@ cn_status val_dec_parse(const struct base_src *text, struct val_sink *sink)
         put_limb(&out, limb);
     }
     return val_out_flush(&out);
+}
+
+cn_status val_dec_stream_open(struct val_dec_stream *stream, const struct base_src *text, uint64_t *size)
+{
+    struct reader reader = {.src = text};
+    struct parsed parsed;
+    CN_TRY(forward_pass(&reader, &parsed));
+    *stream = (struct val_dec_stream){.src = text, .off = parsed.digits_end, .significant = parsed.significant};
+    stream->limbs = parsed.significant / 9 + (parsed.significant % 9 != 0);
+    stream->head_len = head_of(parsed.negative, parsed.scale, stream->limbs, stream->head);
+    stream->part_pos = sizeof stream->part;
+    *size = stream->head_len + 4 * stream->limbs;
+    return CN_OK;
+}
+
+cn_status val_dec_stream_next(struct val_dec_stream *stream, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    *n = 0;
+    while (*n < cap) {
+        if (stream->head_pos < stream->head_len) {
+            dst[(*n)++] = stream->head[stream->head_pos++];
+            continue;
+        }
+        if (stream->part_pos < sizeof stream->part) {
+            dst[(*n)++] = stream->part[stream->part_pos++];
+            continue;
+        }
+        if (stream->limb == stream->limbs) break;
+        // The limb's digits backward from off, the point skipped: at most nine digits and the point.
+        const uint64_t left = stream->limb + 1 < stream->limbs ? 9 : stream->significant - 9 * stream->limb;
+        const uint32_t window = (uint32_t)(stream->off < left + 1 ? stream->off : left + 1);
+        uint8_t text[10];
+        uint32_t got = 0;
+        CN_TRY(stream->src->read_at(stream->src, stream->off - window, text, window, &got));
+        if (got != window) return CN_ERR_ARGUMENT;
+        uint32_t limb = 0;
+        for (uint32_t place = 0, at = window; place < left; stream->off--) {
+            if (at == 0) return CN_ERR_ARGUMENT;
+            const uint8_t byte = text[--at];
+            if (byte == '.') continue;
+            limb += (uint32_t)(byte - '0') * pow10[place++];
+        }
+        for (uint32_t i = 0; i < 4; i++) stream->part[i] = (uint8_t)(limb >> (8 * i));
+        stream->part_pos = 0;
+        stream->limb++;
+    }
+    return CN_OK;
 }
 
 static void put_zeros(struct val_out *out, uint64_t count)

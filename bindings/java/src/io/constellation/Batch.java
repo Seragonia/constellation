@@ -34,11 +34,7 @@ public final class Batch extends Handle {
         Object v = Values.decode(record);
         if (v == Values.LARGE) {
             try (Lob lob = openChannel(col, row)) {
-                byte[] b = lob.readAll(max);
-                int type = Values.type(record);
-                if (type == CnType.STRING) return Values.utf8(b);
-                if (type == CnType.BYTES) return b;
-                throw Values.unrepresentable("large value of type " + type + " has no Java object; use openStream");
+                return Values.large(Values.type(record), lob.readAll(max));
             }
         }
         if (v != Values.CONTAINER) return v;

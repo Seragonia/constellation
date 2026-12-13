@@ -33,6 +33,7 @@ struct tree_frame {
 
 struct tree_state {
     struct tree_frame frames[TREE_DEPTH_MAX];
+    mem_slab texts; /* one inline scalar string per open frame */
     struct val_builder errors, final;
     val_ref result;
     uint64_t n_errors;
@@ -41,6 +42,7 @@ struct tree_state {
     uint8_t cell[FMT_INLINE_VALUE_MAX];
 };
 static_assert(sizeof(struct tree_state) <= MEM_SLAB_BYTES);
+static_assert(TREE_DEPTH_MAX * FMT_INLINE_VALUE_MAX <= MEM_SLAB_BYTES);
 
 struct tree_priv {
     mem_slab state;
@@ -506,6 +508,8 @@ static cn_status frame_start(struct exec_ctx *ctx, struct tree_state *st, const 
         if (!is_object(&fld)) CN_TRY(scalar_entry(ctx, st, f, &fld, batch, row));
     }
     CN_TRY(val_builder_finish(&f->scalars, &f->scalar_text));
+    val_builder_keep(&f->scalars, &f->scalar_text,
+                     (uint8_t *)st->texts.ptr + (st->depth - 1) * FMT_INLINE_VALUE_MAX);
     return text_span(ctx, &f->scalar_text, &f->scan_base, &f->scan_len);
 }
 
@@ -618,6 +622,7 @@ static cn_status frame_close(struct exec_ctx *ctx, struct tree_state *st)
     } else {
         val_ref text = {0};
         CN_TRY(val_builder_finish(&f->out, &text));
+        val_builder_keep(&f->out, &text, st->cell);
         cn_status status = put_content(ctx, &parent->out, &text, false);
         text_release(ctx, &text);
         CN_TRY(status);
@@ -706,7 +711,11 @@ static cn_status tree_build(struct exec_ctx *ctx, struct tree_state *st)
     CN_TRY(put_char(&root->out, '}'));
     val_ref root_text = {0}, errors_text = {0};
     CN_TRY(val_builder_finish(&root->out, &root_text));
-    if (st->n_errors > 0) CN_TRY(val_builder_finish(&st->errors, &errors_text));
+    val_builder_keep(&root->out, &root_text, st->texts.ptr);
+    if (st->n_errors > 0) {
+        CN_TRY(val_builder_finish(&st->errors, &errors_text));
+        val_builder_keep(&st->errors, &errors_text, st->cell);
+    }
     CN_TRY(val_builder_init(&st->final, &ctx->run, FMT_TAG_STRING));
     st->final_open = 1;
     CN_TRY(put_text(&st->final, "{\"data\":"));
@@ -721,6 +730,7 @@ static cn_status tree_build(struct exec_ctx *ctx, struct tree_state *st)
     }
     CN_TRY(put_char(&st->final, '}'));
     CN_TRY(val_builder_finish(&st->final, &st->result));
+    val_builder_keep(&st->final, &st->result, st->cell);
     text_release(ctx, &root_text);
     text_release(ctx, &errors_text);
     frame_release(ctx, root);
@@ -740,6 +750,7 @@ static cn_status tree_open(exec_op *oper, struct exec_ctx *ctx)
     CN_TRY(exec_op_slab(oper, &priv->state));
     struct tree_state *st = priv->state.ptr;
     memset(st, 0, sizeof *st);
+    CN_TRY(exec_op_slab(oper, &st->texts));
     return frame_open(ctx, st, 0, params.fields, nullptr, 0, 0);
 }
 
@@ -786,6 +797,7 @@ static void tree_close(exec_op *oper)
     if (st->errors_open) val_builder_close(&st->errors);
     if (st->final_open) val_builder_close(&st->final);
     if (st->phase == TREE_EMIT) text_release(ctx, &st->result);
+    if (st->texts.ptr != nullptr) exec_op_slab_put(oper, st->texts);
     exec_op_slab_put(oper, priv->state);
     priv->state = (mem_slab){0};
 }

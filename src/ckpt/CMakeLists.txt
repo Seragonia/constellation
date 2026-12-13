@@ -8,7 +8,7 @@ cn_trap_ubsan(ckpt)
 file(GLOB sim_srcs CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/unit/ckpt_sim/*.c)
 if(sim_srcs)
   set(lower_srcs)
-  foreach(m mem sch buf sm tmp bt log txn val sort store)
+  foreach(m mem sch buf sm tmp bt pc log txn val sort store)
     get_target_property(srcs ${m} SOURCES)
     list(TRANSFORM srcs PREPEND ${CMAKE_SOURCE_DIR}/src/${m}/)
     list(APPEND lower_srcs ${srcs})
@@ -19,7 +19,8 @@ if(sim_srcs)
                                                    ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src/buf
                                                    ${CMAKE_SOURCE_DIR}/src/mem ${CMAKE_SOURCE_DIR}/src/sch
                                                    ${CMAKE_SOURCE_DIR}/src/sm ${CMAKE_SOURCE_DIR}/src/tmp
-                                                   ${CMAKE_SOURCE_DIR}/src/bt ${CMAKE_SOURCE_DIR}/src/log
+                                                   ${CMAKE_SOURCE_DIR}/src/bt ${CMAKE_SOURCE_DIR}/src/pc
+                                                   ${CMAKE_SOURCE_DIR}/src/log
                                                    ${CMAKE_SOURCE_DIR}/src/txn ${CMAKE_SOURCE_DIR}/src/val
                                                    ${CMAKE_SOURCE_DIR}/src/store ${CMAKE_SOURCE_DIR}/src/sort ${CMAKE_SOURCE_DIR}/include)
   target_link_libraries(unit_ckpt_sim PRIVATE base fmt os_sim)

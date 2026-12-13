@@ -377,7 +377,23 @@ CN_TEST(u_api_engine_open_rules)
     options.temp_dir = nullptr;
     options.temp_dir_len = 0;
     CN_CHECK(cn_open(path, strlen(path), &options, &database, &last_error) == CN_OK);
-    CN_CHECK(cn_close(database) == CN_OK);
+    char link[MAX_PATH];
+    snprintf(link, sizeof link, "%s.alias", path);
+    CN_CHECK(CreateHardLinkA(link, path, nullptr));
+    cn_db alias;
+    options.flags = CN_OPEN_READ_ONLY;
+    CN_CHECK(cn_open(link, strlen(link), &options, &alias, &last_error) == CN_ERR_ALREADY_OPEN && !alias.v);
+    CN_CHECK(cn_error_phase(&last_error) == CN_PHASE_OPEN);
+    options.flags = CN_OPEN_MUST_EXIST;
+    CN_CHECK(cn_open(link, strlen(link), &options, &alias, &last_error) == CN_OK && alias.v != database.v);
+    cn_conn conn;
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    S(conn, "CREATE (:Shared)", "");
+    CN_CHECK(cn_disconnect(conn) == CN_OK && cn_close(database) == CN_OK);
+    CN_CHECK(cn_connect(alias, &conn, nullptr) == CN_OK);
+    S(conn, "MATCH (n:Shared) RETURN count(n)", "1;");
+    CN_CHECK(cn_disconnect(conn) == CN_OK && cn_close(alias) == CN_OK);
+    CN_CHECK(DeleteFileA(link));
     CN_CHECK(db_open(path, CN_OPEN_MUST_EXIST, &database) == CN_OK && cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path));
 
@@ -1141,7 +1157,7 @@ CN_TEST(u_api_engine_explain)
     CN_CHECK(run_twice(stmt, &worded, &again) == CN_OK && strcmp(flagged.bytes, worded.bytes) == 0);
     cn_result result;
     CN_CHECK(cn_execute(stmt, &result, &last_error) == CN_OK);
-    CN_CHECK(cn_result_column_count(result, &n_cols) == CN_OK && n_cols == 10);
+    CN_CHECK(cn_result_column_count(result, &n_cols) == CN_OK && n_cols == 11);
     CN_CHECK(cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
     // A stated grant is the dry run's: printed in the first row, and every operator has a stage.
     CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, text, sizeof text - 1, CN_EXPLAIN, &stmt, &last_error) == CN_OK);
@@ -1313,17 +1329,17 @@ CN_TEST(u_api_engine_profile)
     CN_CHECK(db_open(scratch_path("profile"), 0, &database) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     CN_CHECK(run(conn, people) == CN_OK);
-    CN_CHECK(flagged_text(conn, text, CN_EXPLAIN, &explained, &n_cols) == CN_OK && n_cols == 10);
-    CN_CHECK(flagged_text(conn, text, CN_PROFILE, &profiled, &n_cols) == CN_OK && n_cols == 16);
+    CN_CHECK(flagged_text(conn, text, CN_EXPLAIN, &explained, &n_cols) == CN_OK && n_cols == 11);
+    CN_CHECK(flagged_text(conn, text, CN_PROFILE, &profiled, &n_cols) == CN_OK && n_cols == 17);
     CN_CHECK(same_heads(explained.bytes, profiled.bytes) && rows_of(profiled.bytes) == rows_of(explained.bytes));
     CN_CHECK(cell_is(profiled.bytes, 0, 2, "Result") && cell_is(profiled.bytes, 0, 9, "3"));
     CN_CHECK(cell_is(profiled.bytes, rows_of(profiled.bytes) - 1, 9, "3"));
     const char *cpu = cell_at(profiled.bytes, 0, 11, &len);
     CN_CHECK(cpu != nullptr && len > 0 && isdigit((unsigned char)cpu[0]));
     CN_CHECK(strstr(profiled.bytes, "Ann") == nullptr && strstr(profiled.bytes, "Bob") == nullptr);
-    CN_CHECK(flagged_text(conn, keyword, 0, &worded, &n_cols) == CN_OK && n_cols == 16);
+    CN_CHECK(flagged_text(conn, keyword, 0, &worded, &n_cols) == CN_OK && n_cols == 17);
     CN_CHECK(same_heads(profiled.bytes, worded.bytes) && rows_of(worded.bytes) == rows_of(profiled.bytes));
-    CN_CHECK(flagged_text(conn, "CREATE (:Z)", CN_PROFILE, &wrote, &n_cols) == CN_OK && n_cols == 16);
+    CN_CHECK(flagged_text(conn, "CREATE (:Z)", CN_PROFILE, &wrote, &n_cols) == CN_OK && n_cols == 17);
     CN_CHECK(strstr(wrote.bytes, ",Create,") != nullptr);
     CN_CHECK(run(conn, "MATCH (z:Z) RETURN count(*)") == CN_OK && strcmp(got.bytes, "1;") == 0);
     CN_CHECK(run(conn, "PROFILE CREATE (:Z)") == CN_OK && strstr(got.bytes, ",Create,") != nullptr);
@@ -1362,7 +1378,7 @@ CN_TEST(u_api_engine_profile_join)
     CN_CHECK(
         run(conn, "CREATE (:A {k: 1}), (:A {k: 1}), (:A {k: 2}), (:A {k: 3}), (:B {k: 1}), (:B {k: 2}), (:B {k: 2})") ==
         CN_OK);
-    CN_CHECK(flagged_text(conn, join, CN_PROFILE, &joined, &n_cols) == CN_OK && n_cols == 16);
+    CN_CHECK(flagged_text(conn, join, CN_PROFILE, &joined, &n_cols) == CN_OK && n_cols == 17);
     CN_CHECK(counts_consistent(joined.bytes));
     row = find_row(joined.bytes, "HashJoin");
     CN_CHECK(row != UINT32_MAX && cell_int(joined.bytes, row, 9, &value) && value == 4);
@@ -1378,7 +1394,7 @@ CN_TEST(u_api_engine_profile_join)
     CN_CHECK(scans == 2 && counted == 2);
     row = find_row(joined.bytes, "Result");
     CN_CHECK(row != UINT32_MAX && cell_int(joined.bytes, row, 9, &value) && value == 4);
-    CN_CHECK(flagged_text(conn, union_all, CN_PROFILE, &merged, &n_cols) == CN_OK && n_cols == 16);
+    CN_CHECK(flagged_text(conn, union_all, CN_PROFILE, &merged, &n_cols) == CN_OK && n_cols == 17);
     CN_CHECK(counts_consistent(merged.bytes));
     row = find_row(merged.bytes, "Union");
     CN_CHECK(row != UINT32_MAX && cell_int(merged.bytes, row, 9, &value) && value == 7);
@@ -1554,6 +1570,10 @@ CN_TEST(u_api_copy_from)
     CN_CHECK(db_open_granted(scratch_path("copy_from"), &database) == CN_OK);
     CN_CHECK(cn_fs_grant(database, granted_dir, strlen(granted_dir), CN_FS_READ, &last_error) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(cn_fs_grant(database, granted_dir, strlen(granted_dir), 0, &last_error) == CN_ERR_ARGUMENT);
+    CN_CHECK(cn_fs_revoke_all(database) == CN_OK);
+    CN_CHECK(run(conn, copy_both()) == CN_ERR_FILE_ACCESS_DENIED);
+    CN_CHECK(cn_fs_grant(database, granted_dir, strlen(granted_dir), CN_FS_READ, &last_error) == CN_OK);
     cn_status copied = run(conn, copy_both());
     CN_CHECK(copied == CN_OK && strcmp(got.bytes, "5,3,2,0,0,0,0;") == 0);
     S(conn, "MATCH (n:Person) RETURN count(*)", "3;");
@@ -1567,6 +1587,8 @@ CN_TEST(u_api_copy_from)
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(db_path));
 
+    CN_CHECK(cn_fs_revoke_all(database) == CN_ERR_HANDLE_CLOSED);
+    CN_CHECK(cn_fs_grant(database, granted_dir, strlen(granted_dir), CN_FS_READ, &last_error) == CN_ERR_HANDLE_CLOSED);
     CN_CHECK(db_open_granted(scratch_path("copy_from_refused"), &database) == CN_OK);
     CN_CHECK(cn_fs_grant(database, granted_dir, strlen(granted_dir), CN_FS_READ, &last_error) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);

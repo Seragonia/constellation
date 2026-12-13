@@ -27,7 +27,8 @@ struct opt_edge {
     uint8_t direction;
     bool applied;
     bool into;      /* both ends bound in the logical order */
-    uint8_t pad[4]; // cppcheck-suppress unusedStructMember ; keeps the edge record at a fixed size
+    bool loops_twice; /* PLAN_PARAM_LOOP_TWICE of an Expand: a BOTH walk counts a self-loop from both ends */
+    uint8_t pad[3]; // cppcheck-suppress unusedStructMember ; keeps the edge record at a fixed size
     uint64_t from, to, rel, path, off;
     uint64_t graph;
     plan_ref types;
@@ -426,6 +427,7 @@ static cn_status opt_collect(struct opt_state *state, struct opt_seg *seg, const
         const struct opt_edge edge = {.kind = OPT_EDGE_EXPAND,
                                       .direction = params.direction,
                                       .into = (params.flags & PLAN_PARAM_TO_BOUND) != 0,
+                                      .loops_twice = (params.flags & PLAN_PARAM_LOOP_TWICE) != 0,
                                       .from = opt_pos(params.from_col, off),
                                       .to = opt_pos(params.to_col, off),
                                       .rel = opt_pos(params.rel_col, off),
@@ -667,6 +669,7 @@ static uint8_t opt_flip(uint8_t direction)
 static struct plan_expand opt_edge_params(const struct opt_edge *edge, uint64_t pos)
 {
     return (struct plan_expand){.direction = pos == edge->from ? edge->direction : opt_flip(edge->direction),
+                                .flags = edge->loops_twice ? PLAN_PARAM_LOOP_TWICE : 0,
                                 .graph = edge->graph,
                                 .types = edge->types};
 }
@@ -1278,7 +1281,7 @@ static cn_status opt_apply_path(struct opt_state *state, struct opt_seg *seg, ui
     for (uint64_t at = 0; at < n; at++) {
         plan_ref entry = 0;
         CN_TRY(plan_list_get(state->arena, logical, at, &entry));
-        CN_TRY(plan_list_append(state->arena, &params.bindings, (next + at) | (entry & PLAN_PATH_BIND_ONE)));
+        CN_TRY(plan_list_append(state->arena, &params.bindings, (next + at) | (entry & ~(uint64_t)UINT32_MAX)));
     }
     struct plan_card card;
     CN_TRY(opt_path_card(state, &params, seg->top_card, &card));
@@ -1370,7 +1373,7 @@ static cn_status opt_apply_into(struct opt_state *state, struct opt_seg *seg, ui
     params.from_col = (uint32_t)from.new_col;
     params.to_col = (uint32_t)dest.new_col;
     params.rel_col = edge.rel == UINT64_MAX ? PLAN_COL_NONE : (uint32_t)seg->top_width;
-    params.flags = PLAN_PARAM_TO_BOUND;
+    params.flags |= PLAN_PARAM_TO_BOUND;
     struct opt_est est;
     CN_TRY(opt_expand_est(state, &params, seg->top_card, &est));
     plan_ref params_ref = 0, node = 0;

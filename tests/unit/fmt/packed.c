@@ -615,10 +615,10 @@ static const struct {
 } not_values[] = {
     {{1, 0, FMT_VENC_VAR, 0, 0, 8, 0, FMT_TAG_INTEGER, 1, 2, 3, 4, 5, 6, 7}, 15}, // integer body of 7 bytes
     {{1, 0, FMT_VENC_VAR, 0, 0, 1, 0, FMT_TAG_RDF_TRIPLE}, 8},                    // RDF triple term
-    {{1, 0, FMT_VENC_VAR, 0, 0, 1, 0, FMT_TAG_MERGE_SUM + 1}, 8},                 // unknown tag
+    {{1, 0, FMT_VENC_VAR, 0, 0, 1, 0, FMT_TAG_OBJECT_PATH + 1}, 8},               // unknown tag
     {{1, 0, FMT_VENC_VAR, 0, 0, 3, 0, FMT_TAG_STRING, 5, 'a'}, 10},               // length 5 with 1 byte
     {{1, 0, FMT_VENC_VAR, 0, 0, 2, 0, FMT_TAG_TRUE, 0}, 9},                       // a byte after true
-    {{1, 0, FMT_VENC_VAR, 0, 0, 1, 0, FMT_TAG_NULL}, 8},                          // null
+    {{1, 0, FMT_VENC_VAR, 0, 0, 2, 0, FMT_TAG_NULL, 1}, 9},                       // trailing byte
     {{1, 0, FMT_VENC_VAR, 0, 0, 1, 0, FMT_TAG_UNBOUND}, 8},                       // unbound
     // Decimals: limb 10^9, sign 1 with no limbs (negative zero), top limb 0.
     {{1, 0, FMT_VENC_VAR, 0, 0, 15, 0, FMT_TAG_DECIMAL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x00, 0xCA, 0x9A, 0x3B}, 22},
@@ -742,6 +742,9 @@ static struct fmt_value_ref lob_value(uint32_t slot, uint64_t root, uint64_t len
 
 CN_TEST(u_fmt_packed_payload_forms)
 {
+    block_shape(1, FMT_KS_NPROP);
+    block.values[0] = (struct fmt_value_ref){.tag = FMT_TAG_NULL};
+    CN_CHECK(!refused(FMT_KS_NPROP) && !refused(FMT_KS_EPROP) && refused(FMT_KS_ID2TERM));
     static const char tag_rule[] = "packed: value tag not the keyspace's";
     static const char venc_rule[] = "packed: value vector encoding not the keyspace's";
     static const char entry_rule[] = "packed: value entry not a valid value encoding";

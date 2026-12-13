@@ -298,8 +298,29 @@ cn_status gr_chain(struct plan_arena *arena, plan_ref last, plan_ref *list, uint
     *list = 0;
     for (uint64_t i = n; i > 0; i--) {
         plan_ref ref = 0;
+        struct lang_ast call;
         CN_TRY(plan_list_get(arena, reversed, i - 1, &ref));
         CN_TRY(plan_list_append(arena, list, ref));
+        CN_TRY(gremlin_ast_get(arena, ref, &call));
+        if (call.kind != GREMLIN_AST_CALL || call.op != GREMLIN_KW_ADDE) continue;
+        // addE(l).property(k, v).from(a).to(b): from() and to() modulate addE wherever they come among its property()
+        // calls, so they move up to it.
+        uint64_t run = i - 1;
+        while (run > 0) {
+            CN_TRY(plan_list_get(arena, reversed, run - 1, &ref));
+            CN_TRY(gremlin_ast_get(arena, ref, &call));
+            if (call.kind != GREMLIN_AST_CALL || (call.op != GREMLIN_KW_PROPERTY && call.op != GREMLIN_KW_FROM &&
+                                                  call.op != GREMLIN_KW_TO))
+                break;
+            run--;
+        }
+        for (uint32_t pass = 0; pass < 2; pass++)
+            for (uint64_t j = i - 1; j > run; j--) {
+                CN_TRY(plan_list_get(arena, reversed, j - 1, &ref));
+                CN_TRY(gremlin_ast_get(arena, ref, &call));
+                if ((call.op == GREMLIN_KW_PROPERTY) == (pass == 1)) CN_TRY(plan_list_append(arena, list, ref));
+            }
+        i = run + 1;
     }
     plan_ref root = 0;
     struct lang_ast ast;
@@ -665,6 +686,10 @@ cn_status gr_aggregate(struct lower_ctx *ctx, struct lower_frame *frame, plan_re
                             .track_path = frame->row.track_path};
     frame->row = row;
     frame->keep_lost = 1;
+    if (n_keys + n_items == 0) {
+        frame->row.cur_col = PLAN_COL_NONE;
+        return CN_OK;
+    }
     return gr_set_current(ctx, frame, (uint32_t)(n_keys + n_items) - 1u, CUR_VALUE);
 }
 
@@ -754,18 +779,67 @@ static cn_status body_row(struct lower_ctx *ctx, const struct lower_row *outer, 
         CN_TRY(gr_read(arena, ref, &tag, sizeof tag));
         CN_TRY(gr_column(arena, tag.col, &expr));
         CN_TRY(plan_list_append(arena, items, expr));
-        CN_TRY(gr_tag_add(ctx, out, tag.name, col++, tag.kind));
+        tag.below = out->tags;
+        tag.col = col++;
+        tag.carried = 0;
+        if (tag.position) {
+            CN_TRY(gr_column(arena, tag.position - 1, &expr));
+            CN_TRY(plan_list_append(arena, items, expr));
+            tag.position = ++col;
+        }
+        if (tag.history) {
+            CN_TRY(gr_column(arena, tag.history - 1, &expr));
+            CN_TRY(plan_list_append(arena, items, expr));
+            tag.history = ++col;
+        }
+        CN_TRY(gr_new(arena, &tag, sizeof tag, &out->tags));
     }
     out->n_cols = col;
     out->cur_col = 0;
     return CN_OK;
 }
 
-/* repeat(): the Repeat's row shape, computed the same way when asking for the body and when building. */
-cn_status gr_repeat_row(struct lower_ctx *ctx, const struct lower_row *outer, struct lower_row *out, plan_ref *items)
+/* repeat(): the Repeat's row shape, computed the same way when asking for the body and when building. Each label the
+ * body binds is a column after the tags, null until a round binds it, so it outlives the round. With bulk the row
+ * ends with the bulk column: the count the traverser came with, or 1. */
+cn_status gr_repeat_row(struct lower_ctx *ctx, const struct lower_row *outer, bool bulk, plan_ref body_names,
+                        struct lower_row *out, plan_ref *items)
 {
     bool loops = (ctx->state->query_flags & GREMLIN_QUERY_LOOPS) != 0;
-    return body_row(ctx, outer, loops, out, items);
+    CN_TRY(body_row(ctx, outer, loops, out, items));
+    uint64_t names = 0;
+    CN_TRY(plan_list_count(ctx->arena, body_names, &names));
+    for (uint64_t i = 0; i < names; i++) {
+        struct lower_tag tag = {.below = out->tags, .col = out->n_cols++, .kind = CUR_VALUE, .carried = 1};
+        const val_ref null_value = {.tag = FMT_TAG_NULL};
+        plan_ref start = 0;
+        uint32_t bound = PLAN_COL_NONE;
+        CN_TRY(plan_list_get(ctx->arena, body_names, i, &tag.name));
+        CN_TRY(gr_tag_find(ctx, outer, tag.name, &bound));
+        // A label bound before the repeat() keeps that binding until a round binds it.
+        tag.absent = bound == PLAN_COL_NONE;
+        if (tag.absent)
+            CN_TRY(gr_const(ctx, 0, &null_value, &start));
+        else
+            CN_TRY(gr_column(ctx->arena, bound, &start));
+        CN_TRY(plan_list_append(ctx->arena, items, start));
+        if (ctx->state->tag_history) {
+            plan_ref history = 0;
+            CN_TRY(gr_expr(ctx->arena, PLAN_EXPR_LIST, 0, 0, 0, &history));
+            CN_TRY(plan_list_append(ctx->arena, items, history));
+            tag.history = ++out->n_cols;
+        }
+        CN_TRY(gr_new(ctx->arena, &tag, sizeof tag, &out->tags));
+    }
+    if (!bulk) return CN_OK;
+    plan_ref count = 0;
+    if (outer->bulk)
+        CN_TRY(gr_column(ctx->arena, outer->bulk_col, &count));
+    else
+        CN_TRY(gr_int(ctx, 1, &count));
+    out->bulk = 1;
+    out->bulk_col = out->n_cols++;
+    return plan_list_append(ctx->arena, items, count);
 }
 
 static cn_status frame_push(struct plan_arena *arena, plan_ref *top, const struct lower_frame *frame)
@@ -789,11 +863,12 @@ static uint32_t tag_count(struct plan_arena *arena, plan_ref tags)
     return n;
 }
 
-cn_status gr_unroll(struct lower_ctx *ctx, uint32_t n_cols, plan_ref *out)
+cn_status gr_unroll(struct lower_ctx *ctx, plan_ref input, uint32_t n_cols, plan_ref *out)
 {
     struct plan_arena *arena = ctx->arena;
     plan_ref list = 0, items = 0;
-    CN_TRY(plan_node_new(arena, PLAN_OP_ARGUMENT, out));
+    *out = input;
+    if (*out == 0) CN_TRY(plan_node_new(arena, PLAN_OP_ARGUMENT, out));
     CN_TRY(gr_column(arena, 0, &list));
     struct plan_unwind unwind = {.list = list, .out_col = 1};
     CN_TRY(gr_node(arena, PLAN_OP_UNWIND, *out, sizeof unwind, &unwind, out));
@@ -818,6 +893,383 @@ uint32_t gr_branch_width(const struct lower_row *row)
     return branch_width(row);
 }
 
+/* withStrategies(SubgraphStrategy) and (PartitionStrategy) filter a chain: a filter after each step that reads
+ * elements, a property after each step that adds one. The filters are synthetic calls, so the traversals they
+ * hold are not filtered again. */
+cn_status gr_strategy_arg(struct lower_ctx *ctx, plan_ref strategy, const char *key, plan_ref *value)
+{
+    struct plan_arena *arena = ctx->arena;
+    struct lang_ast call;
+    uint64_t count = 0;
+    *value = 0;
+    CN_TRY(gremlin_ast_get(arena, strategy, &call));
+    if (call.children == 0) return CN_OK;
+    CN_TRY(plan_list_count(arena, call.children, &count));
+    for (uint64_t i = 1; i < count; i++) {
+        plan_ref entry_ref = 0, name_ref = 0;
+        struct lang_ast entry, name;
+        CN_TRY(plan_list_get(arena, call.children, i, &entry_ref));
+        CN_TRY(gremlin_ast_get(arena, entry_ref, &entry));
+        if (entry.kind != GREMLIN_AST_ENTRY) continue;
+        CN_TRY(plan_list_get(arena, entry.children, 0, &name_ref));
+        CN_TRY(gremlin_ast_get(arena, name_ref, &name));
+        char text[32];
+        CN_TRY(gremlin_text(ctx->parser, name.offset, name.len, text, sizeof text));
+        if (strcmp(text, key) == 0) return plan_list_get(arena, entry.children, 1, value);
+    }
+    return CN_OK;
+}
+
+/* A synthetic call: op with receiver kids[0] and arguments kids[1..n). */
+static cn_status synth_call(struct lower_ctx *ctx, const struct lang_ast *site, uint16_t op, const plan_ref *kids,
+                            uint32_t n, plan_ref *out)
+{
+    struct lang_ast ast = {
+        .kind = GREMLIN_AST_CALL, .op = op, .flags = GREMLIN_CALL_SYNTHETIC, .offset = site->offset, .len = site->len};
+    for (uint32_t i = 0; i < n; i++) CN_TRY(plan_list_append(ctx->arena, &ast.children, kids[i]));
+    return gr_new(ctx->arena, &ast, sizeof ast, out);
+}
+
+/* withStrategies(SubgraphStrategy) with checkAdjacentVertices: both ends of an edge pass the vertex filter. */
+static cn_status ends_filter(struct lower_ctx *ctx, const struct lang_ast *site, plan_ref vertices, plan_ref *out)
+{
+    plan_ref sides[3] = {0, 0, 0};
+    const uint16_t ends[2] = {GREMLIN_KW_INV, GREMLIN_KW_OUTV};
+    CN_TRY(synth_call(ctx, site, GREMLIN_KW_ANON_TRAVERSAL_ROOT, nullptr, 0, &sides[0]));
+    for (uint32_t side = 0; side < 2; side++) {
+        plan_ref anon = 0, end_step = 0, kids[2] = {0, 0};
+        CN_TRY(synth_call(ctx, site, GREMLIN_KW_ANON_TRAVERSAL_ROOT, nullptr, 0, &anon));
+        CN_TRY(synth_call(ctx, site, ends[side], &anon, 1, &end_step));
+        kids[0] = end_step;
+        kids[1] = vertices;
+        CN_TRY(synth_call(ctx, site, GREMLIN_KW_FILTER, kids, 2, &sides[side + 1]));
+    }
+    return synth_call(ctx, site, GREMLIN_KW_AND, sides, 3, out);
+}
+
+/* The edge filters after an edge step: the edge criterion, then (checkAdjacentVertices) its ends. */
+static cn_status edge_filters(struct lower_ctx *ctx, const struct lang_ast *site, plan_ref edges, plan_ref vertices,
+                              bool ends, plan_ref *out)
+{
+    plan_ref kids[2] = {0, 0}, test = 0;
+    if (edges != 0) {
+        kids[1] = edges;
+        CN_TRY(synth_call(ctx, site, GREMLIN_KW_FILTER, kids, 2, &test));
+        CN_TRY(plan_list_append(ctx->arena, out, test));
+    }
+    if (ends) {
+        CN_TRY(ends_filter(ctx, site, vertices, &kids[1]));
+        CN_TRY(synth_call(ctx, site, GREMLIN_KW_FILTER, kids, 2, &test));
+        CN_TRY(plan_list_append(ctx->arena, out, test));
+    }
+    return CN_OK;
+}
+
+/* has(partitionKey, within(readPartitions)): the element is in a partition that is read. */
+static cn_status partition_read(struct lower_ctx *ctx, const struct lang_ast *site, plan_ref key, plan_ref read,
+                                plan_ref *out)
+{
+    struct plan_arena *arena = ctx->arena;
+    struct lang_ast read_ast;
+    CN_TRY(gremlin_ast_get(arena, read, &read_ast));
+    struct lang_ast within = {.kind = GREMLIN_AST_CALL,
+                              .op = GREMLIN_KW_WITHIN,
+                              .flags = GREMLIN_CALL_SYNTHETIC | GREMLIN_CALL_PARENS,
+                              .offset = site->offset,
+                              .len = site->len};
+    plan_ref zero = 0, within_ref = 0, kids[3] = {0, key, 0};
+    CN_TRY(plan_list_append(arena, &within.children, zero));
+    if (read_ast.kind != GREMLIN_AST_LIST) {
+        CN_TRY(plan_list_append(arena, &within.children, read));
+    } else if (read_ast.children != 0) {
+        uint64_t count = 0;
+        CN_TRY(plan_list_count(arena, read_ast.children, &count));
+        for (uint64_t i = 0; i < count; i++) {
+            plan_ref item = 0;
+            CN_TRY(plan_list_get(arena, read_ast.children, i, &item));
+            CN_TRY(plan_list_append(arena, &within.children, item));
+        }
+    }
+    CN_TRY(gr_new(arena, &within, sizeof within, &within_ref));
+    kids[2] = within_ref;
+    return synth_call(ctx, site, GREMLIN_KW_HAS, kids, 3, out);
+}
+
+/* A copy of a call whose receiver is the given plan, so the call runs on that plan's rows. */
+static cn_status rehome(struct lower_ctx *ctx, plan_ref ref, plan_ref receiver, plan_ref *out)
+{
+    struct plan_arena *arena = ctx->arena;
+    struct lang_ast ast, copy;
+    uint64_t count = 0;
+    CN_TRY(gremlin_ast_get(arena, ref, &ast));
+    copy = ast;
+    copy.children = 0;
+    CN_TRY(plan_list_append(arena, &copy.children, receiver));
+    if (ast.children != 0) CN_TRY(plan_list_count(arena, ast.children, &count));
+    for (uint64_t i = 1; i < count; i++) {
+        plan_ref item = 0;
+        CN_TRY(plan_list_get(arena, ast.children, i, &item));
+        CN_TRY(plan_list_append(arena, &copy.children, item));
+    }
+    return gr_new(arena, &copy, sizeof copy, out);
+}
+
+/* The steps list[from, to) as one anonymous traversal from the traverser: the first step gets an anonymous root, each
+ * later one the step before it. */
+static cn_status anon_chain(struct lower_ctx *ctx, const struct lang_ast *site, plan_ref list, uint64_t from,
+                            uint64_t to, plan_ref *out)
+{
+    plan_ref prev = 0;
+    CN_TRY(synth_call(ctx, site, GREMLIN_KW_ANON_TRAVERSAL_ROOT, nullptr, 0, &prev));
+    for (uint64_t i = from; i < to; i++) {
+        plan_ref ref = 0;
+        CN_TRY(plan_list_get(ctx->arena, list, i, &ref));
+        CN_TRY(rehome(ctx, ref, prev, &prev));
+    }
+    *out = prev;
+    return CN_OK;
+}
+
+/* and() or or() with no arguments, between two traversals. */
+static cn_status connective_at(struct plan_arena *arena, plan_ref list, uint64_t i, bool *out)
+{
+    plan_ref ref = 0;
+    struct lang_ast call;
+    uint64_t args = 0;
+    CN_TRY(plan_list_get(arena, list, i, &ref));
+    CN_TRY(gremlin_ast_get(arena, ref, &call));
+    CN_TRY(gr_args(arena, &call, &args));
+    *out = (call.op == GREMLIN_KW_OR || call.op == GREMLIN_KW_AND) && args == 0;
+    return CN_OK;
+}
+
+/* The steps that make traversers; an infix's left operand starts after the last of them. */
+static bool makes_traversers(uint16_t op)
+{
+    return op == GREMLIN_KW_V || op == GREMLIN_KW_E || op == GREMLIN_KW_ADDV || op == GREMLIN_KW_ADDE ||
+           op == GREMLIN_KW_INJECT;
+}
+
+/* The chain from index from on, where an and() or or() with no arguments is a filter over the steps before it, from
+ * the traverser, and the steps after it up to the next such infix: a.and().b is and(a, b), a.and().b.or().c is
+ * or(and(a, b), c). */
+/* Whether the query's source is g.withoutStrategies(..., ConnectiveStrategy, ...): its and() and or() with no arguments
+ * are then steps of their own, filters over no traversal. */
+static cn_status connective_off(struct lower_ctx *ctx, bool *off)
+{
+    struct plan_arena *arena = ctx->arena;
+    struct lang_ast ast;
+    plan_ref ref = 0;
+    *off = false;
+    CN_TRY(gremlin_ast_get(arena, ctx->state->tree, &ast));
+    CN_TRY(plan_list_get(arena, ast.children, 0, &ref));
+    while (ref != 0 && !*off) {
+        CN_TRY(gremlin_ast_get(arena, ref, &ast));
+        if (ast.kind != GREMLIN_AST_CALL) break;
+        uint64_t args = 0;
+        if (ast.op == GREMLIN_KW_WITHOUTSTRATEGIES) CN_TRY(gr_args(arena, &ast, &args));
+        for (uint64_t i = 0; i < args && !*off; i++) {
+            plan_ref arg = 0;
+            struct lang_ast name_ast;
+            char name[32];
+            CN_TRY(gr_arg(arena, &ast, i, &arg));
+            CN_TRY(gremlin_ast_get(arena, arg, &name_ast));
+            CN_TRY(gremlin_text(ctx->parser, name_ast.offset, name_ast.len, name, sizeof name));
+            *off = strcmp(name, "ConnectiveStrategy") == 0;
+        }
+        ref = 0;
+        if (ast.children != 0) CN_TRY(plan_list_get(arena, ast.children, 0, &ref));
+    }
+    return CN_OK;
+}
+
+cn_status gr_connective(struct lower_ctx *ctx, plan_ref *list, uint64_t from, uint64_t *end)
+{
+    struct plan_arena *arena = ctx->arena;
+    plan_ref out = 0;
+    uint64_t count = 0, base = from, n = *end;
+    bool off = false;
+    CN_TRY(connective_off(ctx, &off));
+    if (off) return CN_OK;
+    for (uint64_t i = 0; i < from; i++) {
+        plan_ref ref = 0;
+        CN_TRY(plan_list_get(arena, *list, i, &ref));
+        CN_TRY(plan_list_append(arena, &out, ref));
+        count++;
+    }
+    for (uint64_t i = from; i < n; i++) {
+        plan_ref ref = 0;
+        struct lang_ast call;
+        bool infix = false;
+        CN_TRY(plan_list_get(arena, *list, i, &ref));
+        CN_TRY(gremlin_ast_get(arena, ref, &call));
+        CN_TRY(connective_at(arena, *list, i, &infix));
+        uint64_t next = i + 1;
+        while (infix && next < n) {
+            bool more = false;
+            CN_TRY(connective_at(arena, *list, next, &more));
+            if (more) break;
+            next++;
+        }
+        if (!infix || count == base || next == i + 1) {
+            CN_TRY(plan_list_append(arena, &out, ref));
+            count++;
+            if (makes_traversers(call.op)) base = count;
+            continue;
+        }
+        plan_ref left = 0, right = 0, both = 0, kids[3] = {0, 0, 0}, kept = 0;
+        CN_TRY(anon_chain(ctx, &call, out, base, count, &left));
+        CN_TRY(anon_chain(ctx, &call, *list, i + 1, next, &right));
+        for (uint64_t k = 0; k < base; k++) {
+            plan_ref item = 0;
+            CN_TRY(plan_list_get(arena, out, k, &item));
+            CN_TRY(plan_list_append(arena, &kept, item));
+        }
+        kids[1] = left;
+        kids[2] = right;
+        CN_TRY(synth_call(ctx, &call, call.op, kids, 3, &both));
+        out = kept;
+        CN_TRY(plan_list_append(arena, &out, both));
+        count = base + 1;
+        i = next - 1;
+    }
+    *list = out;
+    *end = count;
+    return CN_OK;
+}
+
+/* The chain list from index from on, with the strategies' filters added. */
+cn_status gr_expand(struct lower_ctx *ctx, plan_ref subgraph, plan_ref partition, plan_ref *list, uint64_t from,
+                    uint64_t *end)
+{
+    struct plan_arena *arena = ctx->arena;
+    plan_ref vertices = 0, edges = 0, check = 0, key = 0, write = 0, read = 0;
+    if (subgraph != 0) {
+        CN_TRY(gr_strategy_arg(ctx, subgraph, "vertices", &vertices));
+        CN_TRY(gr_strategy_arg(ctx, subgraph, "edges", &edges));
+        CN_TRY(gr_strategy_arg(ctx, subgraph, "checkAdjacentVertices", &check));
+    }
+    if (partition != 0) {
+        CN_TRY(gr_strategy_arg(ctx, partition, "partitionKey", &key));
+        CN_TRY(gr_strategy_arg(ctx, partition, "writePartition", &write));
+        CN_TRY(gr_strategy_arg(ctx, partition, "readPartitions", &read));
+    }
+    bool adjacent = true;
+    if (check != 0) {
+        struct lang_ast value;
+        CN_TRY(gremlin_ast_get(arena, check, &value));
+        adjacent = value.op != GREMLIN_KW_FALSE;
+    }
+    bool ends = adjacent && vertices != 0;
+    uint64_t n = *end;
+    plan_ref out = 0;
+    for (uint64_t i = 0; i < from; i++) {
+        plan_ref ref = 0;
+        CN_TRY(plan_list_get(arena, *list, i, &ref));
+        CN_TRY(plan_list_append(arena, &out, ref));
+    }
+    for (uint64_t i = from, stop = i; i < n; i = stop) {
+        plan_ref ref = 0;
+        struct lang_ast call;
+        CN_TRY(plan_list_get(arena, *list, i, &ref));
+        CN_TRY(gremlin_ast_get(arena, ref, &call));
+        bool vertex_step = call.op == GREMLIN_KW_V || call.op == GREMLIN_KW_OUT || call.op == GREMLIN_KW_IN ||
+                           call.op == GREMLIN_KW_BOTH || call.op == GREMLIN_KW_OUTV || call.op == GREMLIN_KW_INV ||
+                           call.op == GREMLIN_KW_BOTHV || call.op == GREMLIN_KW_OTHERV;
+        bool edge_step = call.op == GREMLIN_KW_E || call.op == GREMLIN_KW_OUTE || call.op == GREMLIN_KW_INE ||
+                         call.op == GREMLIN_KW_BOTHE;
+        bool add = call.op == GREMLIN_KW_ADDV || call.op == GREMLIN_KW_ADDE;
+        stop = i + 1;
+        if (add) stop = gr_step_end(arena, *list, i, n, call.op);
+        if (!vertex_step && !edge_step && !add) {
+            CN_TRY(plan_list_append(arena, &out, ref));
+            continue;
+        }
+        bool rewrite = edges != 0 && (call.op == GREMLIN_KW_OUT || call.op == GREMLIN_KW_IN ||
+                                       call.op == GREMLIN_KW_BOTH);
+        if (rewrite) {
+            // out(l) is outE(l) with the edge filters, then inV(): the filter sees the edge that is walked.
+            struct lang_ast edge = call;
+            bool out_step = call.op == GREMLIN_KW_OUT;
+            bool in_step = call.op == GREMLIN_KW_IN;
+            edge.op = out_step ? GREMLIN_KW_OUTE : in_step ? GREMLIN_KW_INE : GREMLIN_KW_BOTHE;
+            edge.flags &= (1u << GREMLIN_ALT_SHIFT) - 1;
+            plan_ref edge_ref = 0, end_step = 0, zero = 0;
+            CN_TRY(gr_new(arena, &edge, sizeof edge, &edge_ref));
+            CN_TRY(plan_list_append(arena, &out, edge_ref));
+            CN_TRY(edge_filters(ctx, &call, edges, vertices, ends, &out));
+            uint16_t end_op = out_step ? GREMLIN_KW_INV : in_step ? GREMLIN_KW_OUTV : GREMLIN_KW_OTHERV;
+            CN_TRY(synth_call(ctx, &call, end_op, &zero, 1, &end_step));
+            CN_TRY(plan_list_append(arena, &out, end_step));
+        } else {
+            for (uint64_t j = i; j < stop; j++) {
+                plan_ref item = 0;
+                CN_TRY(plan_list_get(arena, *list, j, &item));
+                CN_TRY(plan_list_append(arena, &out, item));
+            }
+        }
+        if (edge_step && !rewrite) CN_TRY(edge_filters(ctx, &call, edges, vertices, ends, &out));
+        if (vertex_step && vertices != 0) {
+            plan_ref kids[2] = {0, vertices}, test = 0;
+            CN_TRY(synth_call(ctx, &call, GREMLIN_KW_FILTER, kids, 2, &test));
+            CN_TRY(plan_list_append(arena, &out, test));
+        }
+        if (key != 0 && read != 0 && (vertex_step || edge_step)) {
+            plan_ref test = 0;
+            CN_TRY(partition_read(ctx, &call, key, read, &test));
+            CN_TRY(plan_list_append(arena, &out, test));
+        }
+        if (add && key != 0 && write != 0) {
+            plan_ref kids[3] = {0, key, write}, prop = 0;
+            CN_TRY(synth_call(ctx, &call, GREMLIN_KW_PROPERTY, kids, 3, &prop));
+            CN_TRY(plan_list_append(arena, &out, prop));
+        }
+    }
+    *list = out;
+    uint64_t count = 0;
+    CN_TRY(plan_list_count(arena, out, &count));
+    *end = count;
+    return CN_OK;
+}
+
+/* A together branch's gate: the list row when some traverser passes the branch's prefix, else no row. Its branch runs
+ * only through the gate, so a reducing step in a branch no traverser reaches emits no row (TinkerPop runs no such
+ * option). */
+static cn_status branch_gate(struct lower_ctx *ctx, uint32_t n_cols, plan_ref prefix, plan_ref *out)
+{
+    struct plan_arena *arena = ctx->arena;
+    plan_ref probe = 0, arg = 0;
+    CN_TRY(gr_unroll(ctx, 0, n_cols, &probe));
+    struct plan_filter filter = {.predicate = prefix};
+    CN_TRY(gr_node(arena, PLAN_OP_FILTER, probe, sizeof filter, &filter, &probe));
+    CN_TRY(plan_node_new(arena, PLAN_OP_ARGUMENT, &arg));
+    struct plan_apply record = {.mark_col = PLAN_COL_NONE};
+    CN_TRY(plan_list_append(arena, &record.arguments, 0));
+    CN_TRY(gr_node(arena, PLAN_OP_APPLY, arg, sizeof record, &record, out));
+    CN_TRY(plan_node_child_add(arena, *out, probe));
+    return gr_node_flags(arena, *out, PLAN_NODE_ONE_ROW_PER_CHUNK, PLAN_JOIN_SEMI);
+}
+
+/* The branch's rows only for the gate's row: the gate is the outer row of an Apply over the branch, and the list
+ * column the Apply copies in is dropped again. */
+static cn_status gate_wrap(struct lower_ctx *ctx, struct lower_frame *child, uint64_t width)
+{
+    struct plan_arena *arena = ctx->arena;
+    struct plan_apply record = {.mark_col = PLAN_COL_NONE};
+    CN_TRY(plan_list_append(arena, &record.arguments, 0));
+    plan_ref apply = 0, items = 0;
+    CN_TRY(gr_node(arena, PLAN_OP_APPLY, child->gate, sizeof record, &record, &apply));
+    CN_TRY(plan_node_child_add(arena, apply, child->current));
+    CN_TRY(gr_node_flags(arena, apply, PLAN_NODE_ONE_ROW_PER_CHUNK, PLAN_JOIN_INNER));
+    for (uint64_t col = 1; col <= width; col++) {
+        plan_ref column = 0;
+        CN_TRY(gr_column(arena, (uint32_t)col, &column));
+        CN_TRY(plan_list_append(arena, &items, column));
+    }
+    child->current = apply;
+    return project_only(ctx, &child->current, items);
+}
+
 /* A child frame for one request, starting at an Argument that receives the row. */
 static cn_status push_request(struct lower_ctx *ctx, plan_ref self, const struct lower_frame *parent,
                               const struct lower_request *request)
@@ -826,17 +1278,34 @@ static cn_status push_request(struct lower_ctx *ctx, plan_ref self, const struct
     struct lower_frame child = {.attach = self, .hand = request->hand, .end_eq_col = request->end_eq_col};
     CN_TRY(gr_chain(arena, request->arg, &child.list, &child.next, &child.end));
     child.end = request->trim < child.end - child.next ? child.end - request->trim : child.next;
+    CN_TRY(gr_connective(ctx, &child.list, child.next, &child.end));
+    child.next = request->skip < child.end - child.next ? child.next + request->skip : child.end;
+    child.subgraph = request->plain ? 0 : parent->subgraph;
+    child.partition = request->plain ? 0 : parent->partition;
+    child.reserved = parent->reserved;
+    if (child.subgraph != 0 || child.partition != 0)
+        CN_TRY(gr_expand(ctx, child.subgraph, child.partition, &child.list, child.next, &child.end));
     child.effects = parent->effects;
+    child.productive = parent->productive;
+    child.hand_names = request->hand_names;
+    child.sack_merge = parent->sack_merge;
+    child.no_bulk = parent->no_bulk;
     if (request->hand == HAND_BODY || request->in_body) {
         plan_ref items = 0;
-        CN_TRY(gr_repeat_row(ctx, &parent->row, &child.row, &items));
+        CN_TRY(gr_repeat_row(ctx, &parent->row, request->bulk != 0, request->body_names, &child.row, &items));
+        // until() and emit() test one traverser: its bulk column is there, and nothing in the test counts by it.
+        if (request->hand != HAND_BODY) child.row.bulk = 0;
         child.hand_tags = tag_count(arena, child.row.tags);
+        if (request->loop_name != 0 && child.row.loops_col != PLAN_COL_NONE)
+            CN_TRY(gr_tag_add(ctx, &child.row, request->loop_name, child.row.loops_col, CUR_VALUE));
     } else {
         child.row = parent->row;
+        child.row.bulk = 0; // a nested traversal runs for one traverser, whatever its bulk
     }
     child.row.n_cols += request->extra_cols;
     if (request->together) {
-        CN_TRY(gr_unroll(ctx, child.row.n_cols, &child.current));
+        if (request->prefix != 0) CN_TRY(branch_gate(ctx, child.row.n_cols, request->prefix, &child.gate));
+        CN_TRY(gr_unroll(ctx, 0, child.row.n_cols, &child.current));
         child.keep_cols = child.row.n_cols;
     } else {
         CN_TRY(plan_node_new(arena, PLAN_OP_ARGUMENT, &child.current));
@@ -854,9 +1323,59 @@ static cn_status push_request(struct lower_ctx *ctx, plan_ref self, const struct
         }
         CN_TRY(gr_set_current(ctx, &child, request->start_col, kind));
     }
+    if (request->unwind) {
+        plan_ref items = 0;
+        CN_TRY(gr_cur(ctx, &child, &items));
+        CN_TRY(gr_unwind(ctx, &child, items, nullptr));
+    }
     if (request->start_expr != 0) CN_TRY(gr_project(ctx, &child, request->start_expr, nullptr, CUR_VALUE));
     if (request->prefix != 0) CN_TRY(gr_filter(ctx, &child, request->prefix, nullptr));
     return frame_push(arena, &ctx->state->work, &child);
+}
+
+/* Whether ref is one of the side-effect collections of chain. */
+static cn_status effect_known(struct plan_arena *arena, plan_ref chain, plan_ref ref, bool *known)
+{
+    *known = false;
+    for (plan_ref at = chain; at != 0 && !*known;) {
+        struct lower_effect effect;
+        CN_TRY(gr_read(arena, at, &effect, sizeof effect));
+        *known = at == ref;
+        at = effect.below;
+    }
+    return CN_OK;
+}
+
+/* The collections a finished child added on top of base, linked onto *effects oldest first, so a parent's cap sees
+ * the side effects its repeat(), union() or choose() branches wrote. */
+static cn_status adopt_effects(struct plan_arena *arena, plan_ref ref, plan_ref base, plan_ref *effects)
+{
+    bool known = false;
+    if (ref == 0) return CN_OK;
+    CN_TRY(effect_known(arena, base, ref, &known));
+    if (known) return CN_OK;
+    struct lower_effect effect;
+    CN_TRY(gr_read(arena, ref, &effect, sizeof effect));
+    CN_TRY(adopt_effects(arena, effect.below, base, effects));
+    effect.below = *effects;
+    return gr_new(arena, &effect, sizeof effect, effects);
+}
+
+/* Equal rows of width columns become one whose last column, the bulk, is the sum of theirs: each round of a repeat()
+ * then runs once per distinct traverser. The sum is checked, and the rows come out in key order. */
+static cn_status bulk_merge(struct lower_ctx *ctx, plan_ref *current, uint32_t width)
+{
+    struct plan_arena *arena = ctx->arena;
+    struct plan_aggregate record = {0};
+    plan_ref column = 0, item = 0;
+    for (uint32_t col = 0; col + 1 < width; col++) {
+        CN_TRY(gr_column(arena, col, &column));
+        CN_TRY(plan_list_append(arena, &record.keys, column));
+    }
+    CN_TRY(gr_column(arena, width - 1, &column));
+    CN_TRY(gr_agg_item(ctx, ctx->call, "bulk", &column, 1, &item));
+    CN_TRY(plan_list_append(arena, &record.functions, item));
+    return gr_node(arena, PLAN_OP_AGGREGATE, *current, sizeof record, &record, current);
 }
 
 /* A finished child frame: shaped as its request asked, then handed to its parent. */
@@ -911,20 +1430,79 @@ static cn_status hand_back(struct lower_ctx *ctx, struct lower_frame *child)
             skip = tag.below;
         }
         plan_ref reversed = 0;
+        uint32_t columns = child->hand_tags;
         for (plan_ref ref = skip; ref != 0;) {
             struct lower_tag tag;
             CN_TRY(gr_read(arena, ref, &tag, sizeof tag));
-            CN_TRY(plan_list_append(arena, &reversed, tag.col));
+            // A label of the body takes this round's binding.
+            if (tag.carried) CN_TRY(gr_tag_find(ctx, &child->row, tag.name, &tag.col));
+            if (tag.history) {
+                plan_ref history = 0;
+                CN_TRY(gr_column(arena, tag.history - 1, &history));
+                if (tag.carried) {
+                    // This round may have bound the same label at several steps.
+                    plan_ref values = 0, round = 0;
+                    uint64_t count = 0;
+                    for (plan_ref at = child->row.tags; at != skip;) {
+                        struct lower_tag bound;
+                        CN_TRY(gr_read(arena, at, &bound, sizeof bound));
+                        if (gr_name_equal(ctx, tag.name, bound.name)) {
+                            plan_ref value = 0;
+                            CN_TRY(gr_column(arena, bound.col, &value));
+                            CN_TRY(plan_list_append(arena, &values, value));
+                            count++;
+                        }
+                        at = bound.below;
+                    }
+                    CN_TRY(gr_expr(arena, PLAN_EXPR_LIST, 0, 0, 0, &round));
+                    while (count != 0) {
+                        plan_ref value = 0;
+                        CN_TRY(plan_list_get(arena, values, --count, &value));
+                        CN_TRY(gr_expr_child(arena, round, value));
+                    }
+                    CN_TRY(gr_expr2(arena, PLAN_EXPR_ARITH, PLAN_ARITH_ADD, history, round, &history));
+                }
+                CN_TRY(plan_list_append(arena, &reversed, history));
+                columns++;
+            }
+            if (tag.position) {
+                CN_TRY(gr_column(arena, tag.position - 1, &expr));
+                CN_TRY(plan_list_append(arena, &reversed, expr));
+                columns++;
+            }
+            CN_TRY(gr_column(arena, tag.col, &expr));
+            CN_TRY(plan_list_append(arena, &reversed, expr));
             ref = tag.below;
         }
-        for (uint32_t i = child->hand_tags; i > 0; i--) {
-            plan_ref col = 0;
-            CN_TRY(plan_list_get(arena, reversed, i - 1, &col));
-            CN_TRY(gr_column(arena, (uint32_t)col, &expr));
+        for (uint32_t i = columns; i > 0; i--) {
+            CN_TRY(plan_list_get(arena, reversed, i - 1, &expr));
             CN_TRY(plan_list_append(arena, &items, expr));
         }
     }
+    bool bulk = child->hand == HAND_BODY && child->row.bulk;
+    if (bulk) {
+        CN_TRY(gr_column(arena, child->row.bulk_col, &expr));
+        CN_TRY(plan_list_append(arena, &items, expr));
+    }
+    uint64_t names = 0;
+    CN_TRY(plan_list_count(arena, child->hand_names, &names));
+    for (uint64_t i = 0; i < names; i++) {
+        plan_ref name = 0;
+        uint32_t col = PLAN_COL_NONE;
+        CN_TRY(plan_list_get(arena, child->hand_names, i, &name));
+        CN_TRY(gr_tag_find(ctx, &child->row, name, &col));
+        val_ref null_value = {.tag = FMT_TAG_NULL};
+        if (col == PLAN_COL_NONE)
+            CN_TRY(gr_const(ctx, 0, &null_value, &expr));
+        else
+            CN_TRY(gr_column(arena, col, &expr));
+        CN_TRY(plan_list_append(arena, &items, expr));
+    }
+    uint64_t width = 0;
+    CN_TRY(plan_list_count(arena, items, &width));
     CN_TRY(project_only(ctx, &child->current, items));
+    if (bulk) CN_TRY(bulk_merge(ctx, &child->current, (uint32_t)width));
+    if (child->gate != 0) CN_TRY(gate_wrap(ctx, child, width));
     struct lower_frame parent;
     CN_TRY(gr_read(arena, child->attach, &parent, sizeof parent));
     plan_ref done_ref = 0, request_ref = 0;
@@ -937,6 +1515,8 @@ static cn_status hand_back(struct lower_ctx *ctx, struct lower_frame *child)
     struct lower_done done = {.arg = request.arg, .role = request.role, .plan = child->current};
     CN_TRY(gr_new(arena, &done, sizeof done, &done_ref));
     CN_TRY(plan_list_append(arena, &parent.done, done_ref));
+    CN_TRY(adopt_effects(arena, child->effects, parent.effects, &parent.effects));
+    if (child->hand == HAND_BODY) parent.body_kind = child->row.cur_kind;
     return gr_write(arena, child->attach, &parent, sizeof parent);
 }
 
@@ -961,7 +1541,7 @@ static cn_status root_frame(struct lower_ctx *ctx, plan_ref query, struct lower_
     }
     CN_TRY(gr_chain(arena, query, &frame->list, &frame->next, &frame->end));
     frame->next = 1;
-    return CN_OK;
+    return gr_connective(ctx, &frame->list, frame->next, &frame->end);
 }
 
 /* After a step's building pass: the next round of the same step, or the call after its modulators. */
@@ -973,6 +1553,7 @@ static cn_status step_done(struct lower_frame *frame, bool again)
     }
     frame->stage = 0;
     frame->stage_tags = 0;
+    frame->stage_row = 0;
     frame->next = frame->step_end;
     return CN_OK;
 }
@@ -1074,6 +1655,7 @@ cn_status gremlin_lower(struct lang_parser *parser, struct binder *binder, struc
             CN_TRY(gr_name(&ctx, (const uint8_t *)"result", 6, 0, &name));
             CN_TRY(plan_list_append(arena, &record.columns, frame.row.cur_col));
             CN_TRY(plan_list_append(arena, &record.names, name));
+            if (frame.row.bulk) CN_TRY(plan_list_append(arena, &record.bulk, frame.row.bulk_col));
         }
         if (frame.current == 0) {
             struct plan_values none = {0};

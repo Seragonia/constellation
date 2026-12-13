@@ -19,7 +19,9 @@ enum : uint32_t {
     LD_SET_CACHE_MAX = 64, /* property sets this long or shorter are cached, longer ones are interned each time */
     LD_KEY_BYTES = 16,     /* (property or label, node) keys of the node sorts */
     /* A node record: sequence (8), label set (8), label count (4), then the labels (8 each). A record of a node already in the
-     * graph (append mode, the node sorter) is its real id alone, 8 bytes; a load's node record is never that short. */
+     * graph (append mode, the node sorter) is its real id alone, 8 bytes; a load's node record is never that short. In
+     * NODES, the label set field of a row that replaces a node of the graph (duplicates 'last') is that node's id with bit
+     * 63 set. */
     LD_NODE_LABELS_AT = 20,
 };
 /* The label set of a created candidate's node record (missing 'create') until the ids pass keeps it. */
@@ -235,6 +237,12 @@ struct ld_state {
     uint64_t group_seq;   /* the first load row of the current run of equal keys in NODE_IDS */
     bool group_load, group_existing; /* the run holds a load row, an existing node; the held one is the existing node */
     bool group_created;   /* the held record is a created end (missing 'create') */
+    uint64_t group_ex;    /* duplicates 'last': the existing node the held load row replaces, bit 63 set; 0 when none */
+    uint64_t rep_n, rep_at; /* NODE_BUILD of append mode, a replaced node: the ids in set_ids, and the place in them */
+    bool synthetic;         /* ld_test_synthetic gives the relationships (ld_synthetic_begin) */
+    uint64_t synth_type;    /* their type id */
+    uint64_t synth_read[2]; /* the next generated record of each reader */
+    uint64_t synth_put[2];  /* the next record written to IN and to RTYPE, checked against the generated one */
     uint64_t n_cands;     /* created-end candidates so far: their sequences count down from LD_CANDIDATE */
     uint64_t n_kprops;    /* ids in kprops */
     uint64_t n_keys;      /* the records of KEYS */
@@ -282,6 +290,7 @@ struct ld_state {
     uint32_t kcur_len; /* the current key of KEYS, at WORK_PREV_AT */
     uint64_t kcur_id;
     uint32_t n_dcols;   /* data label columns of the current node source */
+    uint64_t label_occ; /* label names found in data so far: each its own names sorter sequence, as a row may repeat one */
     uint32_t type_col;  /* the data type column of the current relationship source, UINT32_MAX when it has none */
     uint64_t n_names;   /* the distinct names of the kind being interned */
     uint64_t uidx;      /* the distinct names passed in the join */
@@ -335,6 +344,8 @@ cn_status ld_cell(struct ld_state *st, const struct exec_batch *batch, uint32_t 
 cn_status ld_cell2(struct ld_state *st, const struct exec_batch *batch, uint32_t col, uint32_t row, val_ref *out);
 uint64_t ld_seq(uint32_t source, uint64_t row);
 cn_status ld_encode_value(struct ld_state *st, const val_ref *value, uint8_t *dst, uint32_t cap, uint32_t *len);
+/* A temp copy the loader owns of a large value of any type, which it drops once the value is stored. */
+cn_status ld_lob_copy(struct ld_state *st, const val_ref *value, lob_loc *out);
 cn_status ld_encode_key(struct ld_state *st, const val_ref *value, uint8_t *dst, uint32_t cap, uint32_t *len);
 uint64_t get_u64le(const uint8_t *at);
 uint64_t get_u64be(const uint8_t *at);
@@ -367,6 +378,19 @@ cn_status ld_intern_name(struct ld_state *st, uint8_t kind, cn_slice name, uint6
 cn_status ld_intern_set(struct ld_state *st, uint8_t kind, const uint64_t *ids, uint32_t n, uint64_t *set);
 /* The index of a label id in the labels of the load, added when it is not there yet. */
 cn_status ld_label_index(struct ld_state *st, uint64_t id, uint64_t *index);
+/* A temp string above the inline size, from bytes or the current item. */
+cn_status ld_text_build(struct run_ctx *run, const uint8_t *bytes, struct val_items *items, bool key, uint64_t len,
+                        val_ref *value);
+/* Short or long texts (ld.h). A text as a value of tag, string or IRI, borrowing text. */
+void ld_text_value(cn_slice text, uint8_t tag, val_ref *out);
+/* A value's tag, or the tag of what it holds when it is large. */
+uint8_t ld_value_tag(const val_ref *value);
+/* memcmp order, then length, as the key labels are sorted. */
+cn_status ld_text_order(struct run_ctx *run, cn_slice a, cn_slice b, int *order);
+/* A text as a source read by position; reader holds a long one's read and must outlive out. */
+cn_status ld_text_src(struct run_ctx *run, const cn_slice *text, struct val_reader *reader, struct base_src *out);
+/* Up to cap of a text's first bytes, for a message. */
+cn_status ld_text_head(struct run_ctx *run, cn_slice text, uint8_t *out, uint32_t cap, uint32_t *n);
 /* The index of a node property id in the properties of the load. source is the source's index plus one; a source that
  * names the property twice is refused. */
 cn_status ld_prop_claim(struct ld_state *st, uint64_t id, uint64_t source, uint64_t *index);
@@ -434,6 +458,11 @@ cn_status ld_pass_rel_sort_in(struct ld_state *st);
 cn_status ld_pass_rel_build_in(struct ld_state *st);
 cn_status ld_pass_rel_sort_rtype(struct ld_state *st);
 cn_status ld_pass_rel_build_rtype(struct ld_state *st);
+/* For tests, in place of the relationship parse: the synthetic relationships' type, count and rows (ld.h). */
+cn_status ld_synthetic_begin(struct ld_state *st);
+/* Whether stream which is generated for the synthetic relationships, and its record i, the key into key; its length. */
+bool ld_synthetic_stream(const struct ld_state *st, uint32_t which);
+uint32_t ld_synthetic_record(const struct ld_state *st, uint32_t which, uint64_t i, uint8_t *key);
 cn_status ld_pass_stats(struct ld_state *st);
 cn_status ld_pass_quads(struct ld_state *st);
 cn_status ld_pass_publish(struct ld_state *st);
@@ -471,5 +500,11 @@ cn_status ld_pass_rejects(struct ld_state *st);
 cn_status ld_pass_keymap(struct ld_state *st);
 cn_status ld_keymap_find(struct ld_state *st, const uint8_t *key, uint32_t len, bool *found, uint64_t *id);
 void ld_keymap_release(struct ld_state *st);
+
+/* The COPY (query) TO operator (ld_export.c), registered with ld_register. */
+cn_status ld_export_register(void);
+/* A sink that appends to spool, a TMP_FORWARD stream, and seals it on finish(true): bytes for a host sink, which
+ * takes them a slab per write once nothing more can fail half way. */
+struct io_sink ld_spool_sink(struct tmp_stream *spool);
 
 #endif

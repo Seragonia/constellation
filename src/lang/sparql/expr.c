@@ -4,6 +4,7 @@
 
 #include "val.h"
 
+#include <stdio.h>
 #include <string.h>
 
 /* The expression of an expression or term item. */
@@ -206,28 +207,14 @@ static cn_status bnode_call(struct sparql_lower *lower, uint64_t pos, plan_ref a
     uint64_t argc = 0;
     CN_TRY(sparql_list_count(lower, args, &argc));
     if (argc == 0) return sparql_call(lower, pos, "BNODE", 5, 0, out);
-    plan_ref arg = 0;
+    // BNODE(string): a node marked for place(), which reads it from the pattern's per-solution columns.
+    CN_TRY(sparql_expr(lower, PLAN_EXPR_COLUMN, 0, 0, 0, out));
     struct plan_expr node;
-    CN_TRY(sparql_list_get(lower, args, 0, &arg));
-    CN_TRY(sparql_expr_read(lower, arg, &node));
-    if (argc != 1 || node.kind != PLAN_EXPR_CONST)
-        return sparql_unsupported(lower, pos,
-                                  "the SPARQL function BNODE with a non-constant argument is not supported yet");
-    // The key is the constant's encoding, or a large one's content: its length head tells the two apart.
-    plan_ref key = 0;
-    if (node.flags & PLAN_EXPR_CONST_LOB) {
-        struct sparql_lob_text text = {.ctx = lower->parse->ctx};
-        CN_TRY(sparql_rec_read(lower, node.arg, &text.loc, sizeof text.loc));
-        const struct base_src src = sparql_lob_src(&text, 0, text.loc.lob.len);
-        CN_TRY(sparql_sym_get_src(lower->syms, SPARQL_SYM_BNODE, &src, &key));
-        return sparql_bnode_expr(lower, key, out);
-    }
-    uint8_t *bytes = nullptr;
-    CN_TRY(plan_arena_pin(lower->arena, node.arg, (void **)&bytes));
-    cn_status status = sparql_sym_get(lower->syms, SPARQL_SYM_BNODE, bytes, (uint32_t)node.aux, &key);
-    plan_arena_unpin(lower->arena, node.arg);
-    CN_TRY(status);
-    return sparql_bnode_expr(lower, key, out);
+    CN_TRY(sparql_expr_read(lower, *out, &node));
+    node.flags |= EXPR_BNODE;
+    node.children = args;
+    node.child_count = 1;
+    return sparql_expr_write(lower, *out, &node);
 }
 
 static cn_status builtin(struct sparql_lower *lower, uint64_t base, struct sparql_item *out)
@@ -271,6 +258,18 @@ static cn_status expression_list(struct sparql_lower *lower, uint64_t base, stru
     return call_args(lower, base, &out->a);
 }
 
+/* An aggregate's pending column, placed by the query's grouping. */
+static cn_status pending_agg(struct sparql_lower *lower, const struct sparql_agg *agg, plan_ref *out)
+{
+    plan_ref record = 0;
+    CN_TRY(sparql_rec_new(lower, agg, sizeof *agg, &record));
+    CN_TRY(sparql_expr(lower, PLAN_EXPR_COLUMN, 0, record, 0, out));
+    struct plan_expr node;
+    CN_TRY(sparql_expr_read(lower, *out, &node));
+    node.flags |= EXPR_AGG;
+    return sparql_expr_write(lower, *out, &node);
+}
+
 /* Iri ArgList: a call by the function's IRI. */
 static cn_status iri_call(struct sparql_lower *lower, uint64_t base, struct sparql_item *out)
 {
@@ -278,10 +277,22 @@ static cn_status iri_call(struct sparql_lower *lower, uint64_t base, struct spar
     struct sparql_term term;
     CN_TRY(sparql_item_get(lower, base, &iri));
     CN_TRY(sparql_item_get(lower, base + 1, &args));
-    if (args.flags & ITEM_DISTINCT)
-        return sparql_unsupported(lower, args.offset, "DISTINCT in a custom aggregate is not supported");
     CN_TRY(sparql_rec_read(lower, iri.a, &term, sizeof term));
     out->what = ITEM_EXPR;
+    bool aggregate = false;
+    uint64_t argc = 0;
+    CN_TRY(sparql_list_count(lower, args.a, &argc));
+    if (!term.is_lob) CN_TRY(sparql_is_aggregate(lower, term.bytes, (uint32_t)term.len, argc, &aggregate));
+    if (aggregate) {
+        // A host aggregate: a pending column, as COUNT or SUM is.
+        struct sparql_agg agg = {.col = SPARQL_COLS_NONE, .distinct = (args.flags & ITEM_DISTINCT) != 0,
+                                 .args = args.a};
+        struct plan_name name = {.len = term.len, .bytes = term.bytes};
+        CN_TRY(sparql_rec_new(lower, &name, sizeof name, &agg.name));
+        return pending_agg(lower, &agg, &out->a);
+    }
+    if (args.flags & ITEM_DISTINCT)
+        return sparql_unsupported(lower, args.offset, "DISTINCT in a custom aggregate is not supported");
     if (!term.is_lob) return sparql_call_ref(lower, iri.offset, term.bytes, (uint32_t)term.len, args.a, &out->a);
     // No function has a name above one arena object, as bind_func_lookup finds none for a large name.
     struct sparql_term_text text;
@@ -333,13 +344,7 @@ static cn_status aggregate(struct sparql_lower *lower, uint64_t base, struct spa
         else
             CN_TRY(plan_list_append(lower->arena, &agg.args, expr));
     }
-    plan_ref record = 0;
-    CN_TRY(sparql_rec_new(lower, &agg, sizeof agg, &record));
-    CN_TRY(sparql_expr(lower, PLAN_EXPR_COLUMN, 0, record, 0, &out->a));
-    struct plan_expr node;
-    CN_TRY(sparql_expr_read(lower, out->a, &node));
-    node.flags |= EXPR_AGG;
-    return sparql_expr_write(lower, out->a, &node);
+    return pending_agg(lower, &agg, &out->a);
 }
 
 cn_status sparql_expr_exit(struct sparql_lower *lower, uint16_t kind, uint64_t base, struct sparql_item *out)
@@ -439,33 +444,149 @@ static cn_status place_exists(struct sparql_lower *lower, struct sparql_item *pa
     return plan_list_append(lower->arena, &pattern->b, 0);
 }
 
-static cn_status bnode_columns(struct sparql_lower *lower, struct sparql_item *left, const struct sparql_item *right,
+static cn_status bnode_call_of(struct sparql_lower *lower, const char *name, plan_ref a, plan_ref b, plan_ref c,
+                               plan_ref *out)
+{
+    plan_ref args = 0;
+    const plan_ref all[3] = {a, b, c};
+    for (uint32_t i = 0; i < 3 && all[i] != 0; i++) CN_TRY(plan_list_append(lower->arena, &args, all[i]));
+    return sparql_call(lower, 0, name, (uint32_t)strlen(name), args, out);
+}
+
+/* The string of a BNODE(string) site: a column of the pattern, or with filter set the argument itself, copied. */
+static cn_status bnode_text(struct sparql_lower *lower, plan_ref arg, uint32_t col, bool filter, plan_ref *out)
+{
+    if (filter) return sparql_expr_copy(lower, arg, out);
+    return sparql_expr(lower, PLAN_EXPR_COLUMN, 0, col, 0, out);
+}
+
+/* The symbol of a BNODE(string) site's column: kind 's' its string, 'f' its fresh node, 'g' a filter's fresh node. */
+static cn_status bnode_slot(struct sparql_lower *lower, char kind, uint32_t site, plan_ref *out)
+{
+    char name[16];
+    const int n = snprintf(name, sizeof name, "%c%u", kind, site);
+    return sparql_sym_get(lower->syms, SPARQL_SYM_BNODE, (const uint8_t *)name, (uint32_t)n, out);
+}
+
+/* BNODE(string) gives one node per distinct string in a solution, so each site adds a fresh node column to the
+ * pattern, and reads the node of the first earlier site whose string is the same term, else its own. Outside a filter
+ * the sites' strings are columns too, as sites in other expressions of the solution compare with them. In an
+ * OPTIONAL's FILTER the node never leaves the expression: its fresh columns go on the right side, which keeps the
+ * left columns where the join row has them, and the sites compare their arguments within the expression. A string
+ * that is not a simple literal is an error. args holds the arguments of this expression's sites, base the number of
+ * the first. */
+static cn_status bnode_site(struct sparql_lower *lower, struct sparql_item *left, struct sparql_item *right,
+                            plan_ref ref, plan_ref args, uint32_t base, uint32_t site)
+{
+    const bool filter = right != nullptr;
+    struct sparql_item *pattern = filter ? right : left;
+    const char fresh_kind = filter ? 'g' : 'f';
+    plan_ref arg = 0, fresh_key = 0, text_key = 0, fresh = 0;
+    CN_TRY(sparql_list_get(lower, args, site - base, &arg));
+    struct plan_project project = {.keep_input = 1};
+    if (!filter) {
+        CN_TRY(bnode_slot(lower, 's', site, &text_key));
+        CN_TRY(plan_list_append(lower->arena, &project.items, arg));
+        CN_TRY(plan_list_append(lower->arena, &pattern->b, text_key));
+        pattern->n++;
+    }
+    CN_TRY(bnode_slot(lower, fresh_kind, site, &fresh_key));
+    CN_TRY(sparql_call(lower, left->offset, "BNODE", 5, 0, &fresh));
+    CN_TRY(plan_list_append(lower->arena, &project.items, fresh));
+    CN_TRY(plan_list_append(lower->arena, &pattern->b, fresh_key));
+    const uint32_t own = pattern->n++, text_col = own - 1, offset = filter ? left->n : 0;
+    pattern->flags &= (uint8_t)~ITEM_UNIT;
+    CN_TRY(sparql_node(lower, PLAN_OP_PROJECT, pattern->a, &project, sizeof project, &pattern->a));
+    plan_ref value = 0, here = 0, again = 0, plain = 0, simple = 0, gone = 0;
+    CN_TRY(sparql_expr(lower, PLAN_EXPR_COLUMN, 0, offset + own, 0, &value));
+    const val_ref no = {.tag = FMT_TAG_FALSE}, unbound_value = {.tag = FMT_TAG_UNBOUND};
+    // From the last earlier site to the first, so the first one with the same string wins.
+    for (uint32_t earlier = site; earlier-- > (filter ? base : 0);) {
+        plan_ref there = 0, same = 0, never = 0, test = 0, node_of = 0, key = 0;
+        uint32_t there_col = SPARQL_COLS_NONE, node_col = SPARQL_COLS_NONE;
+        CN_TRY(bnode_slot(lower, fresh_kind, earlier, &key));
+        CN_TRY(sparql_column(lower, pattern->b, key, &node_col));
+        if (filter) {
+            CN_TRY(sparql_list_get(lower, args, earlier - base, &there));
+            CN_TRY(sparql_expr_copy(lower, there, &there));
+        } else {
+            CN_TRY(bnode_slot(lower, 's', earlier, &key));
+            CN_TRY(sparql_column(lower, pattern->b, key, &there_col));
+            if (there_col == SPARQL_COLS_NONE) return CN_ERR_INTERNAL;
+            CN_TRY(sparql_expr(lower, PLAN_EXPR_COLUMN, 0, there_col, 0, &there));
+        }
+        if (node_col == SPARQL_COLS_NONE) return CN_ERR_INTERNAL;
+        CN_TRY(bnode_text(lower, arg, text_col, filter, &here));
+        CN_TRY(bnode_call_of(lower, "SAMETERM", here, there, 0, &same));
+        CN_TRY(sparql_const(lower, &no, &never));
+        CN_TRY(bnode_call_of(lower, "COALESCE", same, never, 0, &test));
+        CN_TRY(sparql_expr(lower, PLAN_EXPR_COLUMN, 0, offset + node_col, 0, &node_of));
+        CN_TRY(bnode_call_of(lower, "IF", test, node_of, value, &value));
+    }
+    CN_TRY(bnode_text(lower, arg, text_col, filter, &here));
+    CN_TRY(bnode_text(lower, arg, text_col, filter, &again));
+    CN_TRY(bnode_call_of(lower, "STR", again, 0, 0, &plain));
+    CN_TRY(bnode_call_of(lower, "SAMETERM", here, plain, 0, &simple));
+    CN_TRY(sparql_const(lower, &unbound_value, &gone));
+    CN_TRY(bnode_call_of(lower, "IF", simple, value, gone, &value));
+    struct plan_expr node;
+    CN_TRY(sparql_expr_read(lower, value, &node));
+    return sparql_expr_write(lower, ref, &node);
+}
+
+static cn_status bnode_columns(struct sparql_lower *lower, struct sparql_item *left, struct sparql_item *right,
                                plan_ref nodes)
 {
     uint64_t count = 0;
     CN_TRY(sparql_list_count(lower, nodes, &count));
     if (count == 0) return CN_OK;
-    if (right != nullptr)
-        return sparql_unsupported(lower, left->offset, "BNODE in an OPTIONAL's FILTER is not supported yet");
-    plan_ref keys = 0;
+    plan_ref keys = 0, sites = 0, args = 0;
     for (uint64_t i = 0; i < count; i++) {
-        plan_ref ref = 0;
+        plan_ref ref = 0, arg = 0;
         struct plan_expr node;
         CN_TRY(sparql_list_get(lower, nodes, i, &ref));
         CN_TRY(sparql_expr_read(lower, ref, &node));
-        CN_TRY(plan_list_append(lower->arena, &keys, node.arg));
+        if (node.child_count == 0) {
+            CN_TRY(plan_list_append(lower->arena, &keys, node.arg));
+            continue;
+        }
+        CN_TRY(plan_list_get(lower->arena, node.children, 0, &arg));
+        CN_TRY(plan_list_append(lower->arena, &sites, ref));
+        CN_TRY(plan_list_append(lower->arena, &args, arg));
     }
-    CN_TRY(sparql_bnode_columns(lower, left, keys));
-    for (uint64_t i = 0; i < count; i++) {
+    if (keys != 0) {
+        // A template's labels: only in a CONSTRUCT, never in a filter.
+        if (right != nullptr) return CN_ERR_INTERNAL;
+        CN_TRY(sparql_bnode_columns(lower, left, keys));
+        for (uint64_t i = 0; i < count; i++) {
+            plan_ref ref = 0;
+            struct plan_expr node;
+            uint32_t col = SPARQL_COLS_NONE;
+            CN_TRY(sparql_list_get(lower, nodes, i, &ref));
+            CN_TRY(sparql_expr_read(lower, ref, &node));
+            if (node.child_count != 0) continue;
+            CN_TRY(sparql_column(lower, left->b, node.arg, &col));
+            if (col == SPARQL_COLS_NONE) return CN_ERR_INTERNAL;
+            node = (struct plan_expr){.kind = PLAN_EXPR_COLUMN, .arg = col, .type = node.type};
+            CN_TRY(sparql_expr_write(lower, ref, &node));
+        }
+    }
+    uint64_t n_sites = 0;
+    CN_TRY(sparql_list_count(lower, sites, &n_sites));
+    if (n_sites == 0) return CN_OK;
+    // The sites placed before, in this pattern: their fresh columns are there.
+    const struct sparql_item *pattern = right != nullptr ? right : left;
+    uint32_t base = 0, col = 0;
+    for (;; base++) {
+        plan_ref key = 0;
+        CN_TRY(bnode_slot(lower, right != nullptr ? 'g' : 'f', base, &key));
+        CN_TRY(sparql_column(lower, pattern->b, key, &col));
+        if (col == SPARQL_COLS_NONE) break;
+    }
+    for (uint32_t i = 0; i < n_sites; i++) {
         plan_ref ref = 0;
-        struct plan_expr node;
-        uint32_t col = SPARQL_COLS_NONE;
-        CN_TRY(sparql_list_get(lower, nodes, i, &ref));
-        CN_TRY(sparql_expr_read(lower, ref, &node));
-        CN_TRY(sparql_column(lower, left->b, node.arg, &col));
-        if (col == SPARQL_COLS_NONE) return CN_ERR_INTERNAL;
-        node = (struct plan_expr){.kind = PLAN_EXPR_COLUMN, .arg = col, .type = node.type};
-        CN_TRY(sparql_expr_write(lower, ref, &node));
+        CN_TRY(sparql_list_get(lower, sites, i, &ref));
+        CN_TRY(bnode_site(lower, left, right, ref, args, base, base + i));
     }
     return CN_OK;
 }
@@ -473,7 +594,7 @@ static cn_status bnode_columns(struct sparql_lower *lower, struct sparql_item *l
 /* Rewrites the marked nodes of expr in place. With right set, variables come from a join's row: left columns first.
  * EXISTS nodes are placed after the walk, since placing one lowers a join that uses the scratch stack too, and blank
  * node columns are added after it as well. */
-static cn_status place(struct sparql_lower *lower, struct sparql_item *left, const struct sparql_item *right,
+static cn_status place(struct sparql_lower *lower, struct sparql_item *left, struct sparql_item *right,
                        plan_ref expr, plan_ref *out)
 {
     *out = expr;
@@ -521,6 +642,9 @@ static cn_status place(struct sparql_lower *lower, struct sparql_item *left, con
             continue;
         } else if (node.flags & EXPR_BNODE) {
             status = plan_list_append(lower->arena, &bnodes, ref);
+            plan_ref child = 0;
+            if (status == CN_OK && node.child_count == 1) status = plan_list_get(lower->arena, node.children, 0, &child);
+            if (status == CN_OK && child != 0) status = pc_stack_push(&lower->scratch, &child);
             continue;
         } else {
             for (uint32_t i = 0; i < node.child_count && status == CN_OK; i++) {
@@ -554,7 +678,7 @@ cn_status sparql_place(struct sparql_lower *lower, struct sparql_item *pattern, 
     return place(lower, pattern, nullptr, expr, out);
 }
 
-cn_status sparql_place_pair(struct sparql_lower *lower, const struct sparql_item *left, const struct sparql_item *right,
+cn_status sparql_place_pair(struct sparql_lower *lower, const struct sparql_item *left, struct sparql_item *right,
                             plan_ref expr, plan_ref *out)
 {
     struct sparql_item copy = *left;

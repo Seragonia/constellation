@@ -215,6 +215,25 @@ static cn_status length_bounds(struct cy_bind *bind, plan_ref range_ref, int64_t
     return CN_OK;
 }
 
+/* The PathSearch mode: the GQL path mode the selector carries, else TRAIL; under REPEATABLE ELEMENTS no mode is WALK,
+ * and otherwise WALK is TRAIL, since the match's relationships differ anyway. */
+static cn_status path_mode(struct walk *walk, plan_ref selector, uint8_t *mode)
+{
+    struct lang_ast sel = {0};
+    if (selector != 0 && walk->bind->gql) CN_TRY(cy_ast(walk->bind, selector, &sel));
+    const bool repeatable = walk->mode & CY_PF_REPEATABLE;
+    *mode = (uint8_t)((sel.flags >> CY_SEL_MODE_SHIFT) & 7);
+    if (*mode == PLAN_PATH_NONE) *mode = repeatable ? PLAN_PATH_WALK : PLAN_PATH_TRAIL;
+    if (*mode == PLAN_PATH_WALK && !repeatable) *mode = PLAN_PATH_TRAIL;
+    return CN_OK;
+}
+
+static cn_status endless_walk(struct cy_bind *bind, uint64_t pos)
+{
+    return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_INVALID_ARGUMENT_TYPE, pos,
+                   "an unbounded quantifier under REPEATABLE ELEMENTS needs a selector or a path mode other than WALK");
+}
+
 /* A variable-length relationship: a chain automaton whose states count the hops, accepting from lower to upper; an
  * unbounded length loops on its last state. */
 static cn_status var_length(struct walk *walk, const struct lang_ast *rel, uint32_t from, uint32_t dest, bool to_bound,
@@ -232,10 +251,12 @@ static cn_status var_length(struct walk *walk, const struct lang_ast *rel, uint3
                                       .to_col = dest,
                                       .path_col = PLAN_COL_NONE,
                                       .uniq_scope = walk->uniq,
-                                      .mode = PLAN_PATH_TRAIL,
                                       .selector = PLAN_SELECT_ALL,
                                       .flags = to_bound ? PLAN_PARAM_TO_BOUND : 0};
-    CN_TRY(list_concat(bind, &search.bound_rels, walk->frame->keep[1])); // later relationships join keep[1]
+    CN_TRY(path_mode(walk, 0, &search.mode));
+    if (search.mode == PLAN_PATH_WALK && upper < 0) return endless_walk(bind, rel->offset);
+    if (!(walk->mode & CY_PF_REPEATABLE))
+        CN_TRY(list_concat(bind, &search.bound_rels, walk->frame->keep[1])); // later relationships join keep[1]
     uint64_t last = upper < 0 ? (uint64_t)(lower > 0 ? lower : 1) : (uint64_t)upper;
     *transition = 0;
     for (uint64_t state = 0; state < last || (upper < 0 && state == last); state++) {
@@ -277,7 +298,7 @@ static cn_status rel_element(struct walk *walk, plan_ref ref, uint32_t from, pla
     if (walk->mode & (CY_PF_MATCH | CY_PF_PREDICATE)) CN_TRY(props_check(bind, props));
     bool repeated = false;
     if (rel_bound) CN_TRY(in_list(bind, walk->frame->keep[1], var.col, &repeated));
-    if (repeated)
+    if (repeated && !(walk->mode & CY_PF_REPEATABLE))
         return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_RELATIONSHIP_UNIQUENESS, rel.offset,
                        "a relationship variable stands twice in one pattern");
     uint32_t rel_col = bind->ctx.n_cols++;
@@ -385,6 +406,7 @@ struct swalk {
     plan_ref bindings;
     plan_ref after;   /* the tests that filter after it */
     uint32_t counted; /* a group whose WHERE counts its repetitions: its first element gets a binding */
+    bool unbounded;   /* a group repeats without an upper bound */
 };
 
 /* A search path's names: those it declares (its elements' and its own variable) and those it reads elsewhere. */
@@ -595,13 +617,8 @@ static cn_status reads_later(struct swalk *walker, uint8_t kind, plan_ref ast, u
         return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_INVALID_RELATIONSHIP_PATTERN, node.offset,
                        "path searches with a selector whose tests read each other select nothing defined");
     if (target != 0) { // bound in the search, over its group, then filtered after both
-        uint32_t subqueries = 0;
-        CN_TRY(cy_count_subqueries(bind, ast, false, &subqueries));
         *done = false;
-        if (subqueries == 0) return CN_OK;
-        return cy_refuse(bind, node.offset,
-                         "a test inside a quantified group that runs a subquery and reads a path search matched after "
-                         "it is not supported yet");
+        return CN_OK;
     }
     struct cy_pending record = {.ast = ast, .col = col, .kind = kind == PEND_SEARCH_PROPS ? PEND_PROPS : PEND_WHERE};
     plan_ref ref = 0;
@@ -731,22 +748,42 @@ static cn_status group_bounds(struct cy_bind *bind, plan_ref range_ref, int64_t 
     plan_ref low = 0, high = 0;
     CN_TRY(cy_ast(bind, range_ref, &range));
     *lower = range.op == CY_P_PLUS ? 1 : 0;
-    *upper = -1;
+    *upper = range.op == CY_P_QUESTION ? 1 : -1;
     if (range.op != CY_P_LBRACE) return CN_OK;
     CN_TRY(cy_child(bind, &range, 0, &low));
     CN_TRY(cy_child(bind, &range, 1, &high));
     if (low != 0) CN_TRY(literal_int(bind, low, lower));
     if (high != 0) CN_TRY(literal_int(bind, high, upper));
+    if (bind->gql && *upper >= 0 && *upper < *lower)
+        return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_INVALID_ARGUMENT_TYPE, range.offset,
+                       "a quantifier's upper bound is below its lower bound");
     return CN_OK;
+}
+
+/* A group nested in another, and the group around it, take the positions where their repetitions start, so that a
+ * test can tell which repetition of one holds a repetition of the other. */
+static cn_status group_mark(struct swalk *walker, uint32_t group)
+{
+    struct cy_bind *bind = walker->walk->bind;
+    struct cy_telem tel;
+    plan_ref ref = 0;
+    CN_TRY(telem_get(bind, walker->srch.elems, group - 1, &ref, &tel));
+    if (tel.col != PLAN_COL_NONE) return CN_OK;
+    tel.col = bind->ctx.n_cols++;
+    CN_TRY(cy_append(bind, &walker->bindings, tel.col | PLAN_PATH_BIND_POS));
+    return cy_write(bind, ref, &tel, sizeof tel);
 }
 
 static cn_status open_group(struct swalk *walker, int64_t lower, int64_t upper, uint32_t group, uint32_t *open)
 {
-    struct cy_telem tel = {.kind = T_OPEN, .group = group, .lower = lower, .upper = upper};
+    struct cy_telem tel = {.kind = T_OPEN, .col = PLAN_COL_NONE, .group = group, .lower = lower, .upper = upper};
+    walker->unbounded |= upper < 0;
     plan_ref ref = 0;
     CN_TRY(telem_add(walker, &tel, open, &ref));
     ++*open;
-    return CN_OK;
+    if (group == 0) return CN_OK;
+    CN_TRY(group_mark(walker, group));
+    return group_mark(walker, *open);
 }
 
 static cn_status close_group(struct swalk *walker, uint32_t open)
@@ -1206,12 +1243,14 @@ static cn_status search_walk(struct walk *walk, plan_ref path_ref, const struct 
     struct plan_path_search search = {.graph = bind->graph,
                                       .from_col = walker.srch.from_col,
                                       .path_col = PLAN_COL_NONE,
-                                      .uniq_scope = walk->uniq,
-                                      .mode = PLAN_PATH_TRAIL};
-    CN_TRY(list_concat(bind, &search.bound_rels, walk->frame->keep[1]));
+                                      .uniq_scope = walk->uniq};
+    CN_TRY(path_mode(walk, selector, &search.mode));
+    if (!(walk->mode & CY_PF_REPEATABLE)) CN_TRY(list_concat(bind, &search.bound_rels, walk->frame->keep[1]));
     walker.srch.first_col = bind->ctx.n_cols;
     if (walker.elem_tests) CN_TRY(key_node(&walker, 0));
     CN_TRY(search_template(&walker, path_ref, first_el, end_node ? count - 1 : count));
+    if (search.mode == PLAN_PATH_WALK && walker.unbounded && walker.srch.selector == PLAN_SELECT_ALL)
+        return endless_walk(bind, path->offset);
     if (walker.elem_tests && end_node) CN_TRY(key_node(&walker, 0));
     walker.srch.tmpl_end = bind->ctx.n_cols;
     search.to_col = bind->ctx.n_cols;
@@ -1303,7 +1342,14 @@ static cn_status move_add(struct abuild *bld, uint32_t dest, const struct cy_tel
         step.direction = tel->kind == T_REL ? tel->direction : 0;
         step.types = tel->types;
         step.row_predicate = tel->test;
-        uint32_t binding = tel->col == PLAN_COL_NONE ? 0 : 1 + tel->col - bld->srch->first_col;
+        uint32_t binding = 0;
+        uint64_t count = 0;
+        CN_TRY(plan_list_count(bld->bind->arena, bld->params->bindings, &count));
+        for (uint64_t i = 0; i < count && binding == 0 && tel->col != PLAN_COL_NONE; i++) {
+            uint64_t entry = 0;
+            CN_TRY(cy_get(bld->bind, bld->params->bindings, i, &entry));
+            if ((uint32_t)entry == tel->col) binding = (uint32_t)i + 1; // key columns sit between the bindings'
+        }
         if (tel->kind == T_REL) step.rel_binding = binding;
         if (tel->kind == T_NODE && binding != 0) CN_TRY(cy_append(bld->bind, &step.node_bindings, binding));
     }
@@ -1313,28 +1359,35 @@ static cn_status move_add(struct abuild *bld, uint32_t dest, const struct cy_tel
     return CN_OK;
 }
 
+/* A copy of the group b->g starts with the move that takes its position when the group has one (group_mark). */
+static cn_status copy_start(struct abuild *bld)
+{
+    struct cy_telem open;
+    plan_ref ref = 0;
+    bld->i = bld->grp.open + 1;
+    CN_TRY(telem_get(bld->bind, bld->srch->elems, bld->grp.open, &ref, &open));
+    if (open.col == PLAN_COL_NONE) return CN_OK;
+    const struct cy_telem mark = {.kind = T_NODE, .col = open.col};
+    return move_add(bld, bld->n_states++, &mark);
+}
+
 /* Starts the next copy of the group b->g, or leaves it: lower copies, then optional ones that may skip to the end,
  * or one that loops for no upper bound. */
 static cn_status group_next(struct abuild *bld)
 {
     struct gframe *grp = &bld->grp;
-    if (grp->done < grp->lower && (grp->upper < 0 || grp->lower <= grp->upper)) {
-        bld->i = grp->open + 1;
-        return CN_OK;
-    }
+    if (grp->done < grp->lower && (grp->upper < 0 || grp->lower <= grp->upper)) return copy_start(bld);
     if (grp->upper < 0 && !grp->loop) {
         grp->loop = true;
         grp->entry = bld->state;
-        bld->i = grp->open + 1;
-        return CN_OK;
+        return copy_start(bld);
     }
     if (grp->done < grp->upper && grp->lower <= grp->upper) {
         if (grp->skip == UINT32_MAX) grp->skip = bld->n_states++;
         uint32_t idx = bld->state;
         CN_TRY(move_add(bld, grp->skip, nullptr));
         bld->state = idx;
-        bld->i = grp->open + 1;
-        return CN_OK;
+        return copy_start(bld);
     }
     if (grp->upper >= 0 && grp->lower > grp->upper)
         bld->state = bld->n_states++; // no repetition count fits: unreachable
@@ -1540,15 +1593,39 @@ static cn_status reads_of(struct cy_bind *bind, plan_ref root, const struct cy_s
     return CN_OK;
 }
 
-/* Rewrites the expression under root in place: columns from[k] read to[k], and with slot set, columns of the group
- * read their element at local slot, the locals at slot and above moving one deeper. */
+/* Rewrites the expression under root in place: columns from[k] read to[k]; with wrap, the expression moves into a
+ * quantifier over the local at slot, the locals at slot and above moving one deeper, and the columns of the group read
+ * their element at the index the local gives; with record_cols, the local is a record: the index, then the value of
+ * each of record_cols. */
 struct remap {
     uint32_t from[3];
     uint32_t to[3];
     uint32_t n;
     uint32_t slot;
+    bool wrap;
     plan_ref group_cols;
+    plan_ref record_cols;
 };
+
+static cn_status list_index(struct cy_bind *bind, plan_ref list, uint64_t item, uint64_t *at)
+{
+    uint64_t count = 0;
+    *at = UINT64_MAX;
+    CN_TRY(plan_list_count(bind->arena, list, &count));
+    for (uint64_t i = 0; i < count && *at == UINT64_MAX; i++) {
+        uint64_t have = 0;
+        CN_TRY(cy_get(bind, list, i, &have));
+        if (have == item) *at = i;
+    }
+    return CN_OK;
+}
+
+static cn_status record_index(struct cy_bind *bind, plan_ref record, plan_ref *out)
+{
+    plan_ref zero = 0;
+    CN_TRY(cy_int(bind, 0, &zero));
+    return cy_expr2(bind, PLAN_EXPR_INDEX, 0, record, zero, out);
+}
 
 static cn_status remap_expr(struct cy_bind *bind, plan_ref root, const struct remap *map)
 {
@@ -1559,22 +1636,30 @@ static cn_status remap_expr(struct cy_bind *bind, plan_ref root, const struct re
         plan_ref ref = 0;
         struct plan_expr expr;
         bool in_group = false;
+        uint64_t field = UINT64_MAX;
         CN_TRY(cy_get(bind, queue, i, &ref));
         CN_TRY(cy_read(bind, ref, &expr, sizeof expr));
         if (expr.kind == PLAN_EXPR_COLUMN) {
             for (uint32_t k = 0; k < map->n; k++)
                 if (expr.arg == map->from[k]) expr.arg = map->to[k];
             if (map->group_cols != 0) CN_TRY(in_list(bind, map->group_cols, expr.arg, &in_group));
+            if (map->record_cols != 0) CN_TRY(list_index(bind, map->record_cols, expr.arg, &field));
         }
-        if (expr.kind == PLAN_EXPR_LOCAL && map->group_cols != 0 && expr.arg >= map->slot) expr.arg++;
-        if (in_group) {
-            plan_ref list = 0, local = 0;
-            CN_TRY(cy_column(bind, (uint32_t)expr.arg, &list));
-            CN_TRY(cy_expr_new(bind, PLAN_EXPR_LOCAL, 0, map->slot, 0, &local));
+        if (expr.kind == PLAN_EXPR_LOCAL && map->wrap && expr.arg >= map->slot) expr.arg++;
+        if (in_group || field != UINT64_MAX) {
+            plan_ref list = 0, at = 0;
+            CN_TRY(cy_expr_new(bind, PLAN_EXPR_LOCAL, 0, map->slot, 0, &at));
+            if (field != UINT64_MAX) {
+                list = at;
+                CN_TRY(cy_int(bind, (int64_t)field + 1, &at));
+            } else {
+                CN_TRY(cy_column(bind, (uint32_t)expr.arg, &list));
+                if (map->record_cols != 0) CN_TRY(record_index(bind, at, &at));
+            }
             expr = (struct plan_expr){.kind = PLAN_EXPR_INDEX, .type = expr.type};
             CN_TRY(cy_write(bind, ref, &expr, sizeof expr));
             CN_TRY(cy_expr_add(bind, ref, list));
-            CN_TRY(cy_expr_add(bind, ref, local));
+            CN_TRY(cy_expr_add(bind, ref, at));
             continue;
         }
         CN_TRY(cy_write(bind, ref, &expr, sizeof expr));
@@ -1628,19 +1713,17 @@ static cn_status one_move(struct cy_bind *bind, const struct cy_search *srch, ui
     return CN_OK;
 }
 
-/* A test inside a group whose elements are not all on one move: at the end, over the lists, for every repetition
- * (all(i IN range(0, size(list) - 1) WHERE test with each element of the group read at i)); another group stands for
- * its whole list. */
 /* A test of a group that reads none of its elements holds vacuously when the group repeats zero times: *col gets a
- * list of the group to count them, or *once is set when the group repeats at least once. */
-static cn_status group_list(struct cy_bind *bind, plan_ref elems, uint32_t group, uint64_t pos, uint64_t *col,
-                            bool *once)
+ * list of the group to count them, its positions when it holds only other groups, or *once is set when the group
+ * repeats at least once. */
+static cn_status group_list(struct cy_bind *bind, plan_ref elems, uint32_t group, uint64_t *col, bool *once)
 {
     struct cy_telem tel;
     plan_ref ref = 0;
     uint64_t count = 0;
     CN_TRY(telem_get(bind, elems, group - 1, &ref, &tel));
     *once = tel.lower > 0;
+    *col = tel.col;
     CN_TRY(plan_list_count(bind->arena, elems, &count));
     for (uint64_t i = group; i < count && !*once; i++) {
         CN_TRY(telem_get(bind, elems, i, &ref, &tel));
@@ -1648,52 +1731,160 @@ static cn_status group_list(struct cy_bind *bind, plan_ref elems, uint32_t group
         *col = tel.col;
         return CN_OK;
     }
-    if (*once) return CN_OK;
-    return cy_refuse(bind, pos,
-                     "a test of a quantified group that may repeat zero times and holds only another group is not "
-                     "supported yet");
+    return CN_OK;
 }
 
+/* range(0, size(list) - 1) over the list in col. */
+static cn_status indices(struct cy_bind *bind, uint64_t pos, uint32_t col, plan_ref *out)
+{
+    plan_ref args[2] = {0}, list = 0, size = 0, one = 0;
+    CN_TRY(cy_column(bind, col, &list));
+    CN_TRY(cy_call(bind, pos, "size", &list, 1, true, &size));
+    CN_TRY(cy_int(bind, 1, &one));
+    CN_TRY(cy_int(bind, 0, &args[0]));
+    CN_TRY(cy_expr2(bind, PLAN_EXPR_ARITH, PLAN_ARITH_SUB, size, one, &args[1]));
+    return cy_call(bind, pos, "range", args, 2, true, out);
+}
+
+static cn_status list_of(struct cy_bind *bind, plan_ref list, plan_ref filter, plan_ref value, plan_ref *out)
+{
+    CN_TRY(cy_expr_new(bind, PLAN_EXPR_COMPREHENSION, PLAN_COMPREHEND_LIST, 0, 0, out));
+    CN_TRY(cy_expr_add(bind, *out, list));
+    CN_TRY(cy_expr_add(bind, *out, filter));
+    return cy_expr_add(bind, *out, value);
+}
+
+/* The element of the list in col at the index the local at slot gives. */
+static cn_status at_local(struct cy_bind *bind, uint32_t col, uint32_t slot, plan_ref *out)
+{
+    plan_ref list = 0, local = 0;
+    CN_TRY(cy_column(bind, col, &list));
+    CN_TRY(cy_expr_new(bind, PLAN_EXPR_LOCAL, 0, slot, 0, &local));
+    return cy_expr2(bind, PLAN_EXPR_INDEX, 0, list, local, out);
+}
+
+/* Which repetition of the group whose starts are in marks holds the position at: size([q IN marks WHERE q < at]) - 1,
+ * q the local at slot. */
+static cn_status rep_of(struct cy_bind *bind, uint64_t pos, uint32_t marks, plan_ref at, uint32_t slot, plan_ref *out)
+{
+    plan_ref list = 0, local = 0, test = 0, before = 0, size = 0, one = 0;
+    CN_TRY(cy_column(bind, marks, &list));
+    CN_TRY(cy_expr_new(bind, PLAN_EXPR_LOCAL, 0, slot, 0, &local));
+    CN_TRY(cy_expr2(bind, PLAN_EXPR_COMPARE, PLAN_CMP_LT, local, at, &test));
+    CN_TRY(list_of(bind, list, test, 0, &before));
+    CN_TRY(cy_call(bind, pos, "size", &before, 1, true, &size));
+    CN_TRY(cy_int(bind, 1, &one));
+    return cy_expr2(bind, PLAN_EXPR_ARITH, PLAN_ARITH_SUB, size, one, out);
+}
+
+/* The positions of group's repetitions (group_mark). */
+static cn_status marks_of(struct cy_bind *bind, plan_ref elems, uint32_t group, uint32_t *col)
+{
+    struct cy_telem open;
+    plan_ref ref = 0;
+    CN_TRY(telem_get(bind, elems, group - 1, &ref, &open));
+    *col = open.col;
+    return CN_OK;
+}
+
+/* What a test of group home, at the repetition the local at slot counts, reads of col, an element of group other:
+ * around home, the element of the repetition of other that holds it; else the list of col's elements in the
+ * repetition of common, the innermost group around both, that holds it (common is home when other is nested in it).
+ */
+static cn_status nest_value(struct cy_bind *bind, uint64_t pos, plan_ref telems, uint32_t home, uint32_t other,
+                            uint32_t common, uint32_t col, uint32_t slot, plan_ref *out)
+{
+    plan_ref elems = 0, start = 0, rep = 0, want = 0;
+    uint32_t home_marks = 0, other_marks = 0, common_marks = 0;
+    CN_TRY(marks_of(bind, telems, home, &home_marks));
+    CN_TRY(marks_of(bind, telems, other, &other_marks));
+    CN_TRY(cy_column(bind, col, &elems));
+    if (common == 0) {
+        CN_TRY(at_local(bind, home_marks, slot, &start));
+        CN_TRY(rep_of(bind, pos, other_marks, start, slot + 1, &rep));
+        return cy_expr2(bind, PLAN_EXPR_INDEX, 0, elems, rep, out);
+    }
+    CN_TRY(marks_of(bind, telems, common, &common_marks));
+    if (common == home) {
+        CN_TRY(cy_expr_new(bind, PLAN_EXPR_LOCAL, 0, slot, 0, &want));
+    } else {
+        CN_TRY(at_local(bind, home_marks, slot, &start));
+        CN_TRY(rep_of(bind, pos, common_marks, start, slot + 2, &want));
+    }
+    plan_ref reps = 0, test = 0, local = 0, value = 0;
+    CN_TRY(indices(bind, pos, other_marks, &reps));
+    CN_TRY(at_local(bind, other_marks, slot + 1, &start));
+    CN_TRY(rep_of(bind, pos, common_marks, start, slot + 2, &rep));
+    CN_TRY(cy_expr2(bind, PLAN_EXPR_COMPARE, PLAN_CMP_EQ, rep, want, &test));
+    CN_TRY(cy_expr_new(bind, PLAN_EXPR_LOCAL, 0, slot + 1, 0, &local));
+    CN_TRY(cy_expr2(bind, PLAN_EXPR_INDEX, 0, elems, local, &value));
+    return list_of(bind, reps, test, value, out);
+}
+
+/* The innermost group around both a and b, a itself when b lies in it; 0 for none. */
+static cn_status common_group(struct cy_bind *bind, plan_ref elems, uint32_t a, uint32_t b, uint32_t *out)
+{
+    bool inside = false;
+    for (*out = a; *out != 0; *out = inside ? *out : 0) {
+        struct cy_telem open;
+        plan_ref ref = 0;
+        CN_TRY(group_inside(bind, elems, b, *out, &inside));
+        if (inside) return CN_OK;
+        CN_TRY(telem_get(bind, elems, *out - 1, &ref, &open));
+        *out = open.group;
+        inside = *out != 0;
+    }
+    return CN_OK;
+}
+
+/* A test inside a group whose elements are not all on one move: at the end, over the lists, for every repetition
+ * (all(i IN range(0, size(list) - 1) WHERE test with each element of the group read at i)). A group that shares an
+ * outer group with the test's is read at that repetition through a record per repetition (nest_value); another group
+ * stands for its whole list. */
 static cn_status per_repetition(struct cy_bind *bind, const struct cy_search *srch, uint32_t group, plan_ref cols,
                                 uint64_t pos, plan_ref *expr)
 {
-    struct remap map = {.slot = srch->slot0};
+    struct remap map = {.slot = srch->slot0, .wrap = true};
+    struct cy_telem home;
+    plan_ref ref = 0, record = 0, list = 0;
     uint64_t n_cols = 0, col = 0;
+    CN_TRY(telem_get(bind, srch->elems, group - 1, &ref, &home));
     CN_TRY(plan_list_count(bind->arena, cols, &n_cols));
     for (uint64_t i = 0; i < n_cols; i++) {
         struct cy_telem tel = {0};
-        uint32_t idx = 0;
-        bool inside = false, around = false;
+        uint32_t idx = 0, common = 0;
+        bool around = false;
+        plan_ref value = 0;
         CN_TRY(cy_get(bind, cols, i, &col));
         CN_TRY(telem_of_col(bind, srch->elems, col, &idx, &tel));
         if (tel.group == group) {
             CN_TRY(cy_append(bind, &map.group_cols, col));
             continue;
         }
-        CN_TRY(group_inside(bind, srch->elems, tel.group, group, &inside));
         CN_TRY(group_inside(bind, srch->elems, group, tel.group, &around));
-        if (inside || around)
-            return cy_refuse(bind, pos,
-                             "a test inside a quantified group that reads a group nested in it, or around it, on "
-                             "another move is not supported yet");
+        if (!around && tel.group != 0) CN_TRY(common_group(bind, srch->elems, group, tel.group, &common));
+        if (!around && common == 0) continue;
+        if (record == 0) {
+            CN_TRY(cy_expr_new(bind, PLAN_EXPR_LIST, 0, 0, 0, &record));
+            CN_TRY(cy_expr_new(bind, PLAN_EXPR_LOCAL, 0, map.slot, 0, &value));
+            CN_TRY(cy_expr_add(bind, record, value));
+        }
+        CN_TRY(nest_value(bind, pos, srch->elems, group, tel.group, common, (uint32_t)col, map.slot, &value));
+        CN_TRY(cy_expr_add(bind, record, value));
+        CN_TRY(cy_append(bind, &map.record_cols, col));
     }
-    if (map.group_cols != 0) CN_TRY(cy_get(bind, map.group_cols, 0, &col));
-    if (map.group_cols == 0) {
+    if (record != 0) {
+        CN_TRY(indices(bind, pos, home.col, &list));
+        CN_TRY(list_of(bind, list, 0, record, &list));
+    } else {
         bool once = false;
-        CN_TRY(group_list(bind, srch->elems, group, pos, &col, &once));
+        if (map.group_cols != 0) CN_TRY(cy_get(bind, map.group_cols, 0, &col));
+        if (map.group_cols == 0) CN_TRY(group_list(bind, srch->elems, group, &col, &once));
         if (once) return CN_OK;
+        CN_TRY(indices(bind, pos, (uint32_t)col, &list));
     }
-    plan_ref list = 0, size = 0, one = 0, zero = 0, last = 0, range = 0, args[2] = {0};
     CN_TRY(remap_expr(bind, *expr, &map));
-    CN_TRY(cy_column(bind, (uint32_t)col, &list));
-    CN_TRY(cy_call(bind, pos, "size", &list, 1, true, &size));
-    CN_TRY(cy_int(bind, 1, &one));
-    CN_TRY(cy_int(bind, 0, &zero));
-    CN_TRY(cy_expr2(bind, PLAN_EXPR_ARITH, PLAN_ARITH_SUB, size, one, &last));
-    args[0] = zero;
-    args[1] = last;
-    CN_TRY(cy_call(bind, pos, "range", args, 2, true, &range));
-    return cy_expr2(bind, PLAN_EXPR_QUANTIFIER, PLAN_QUANT_ALL, range, *expr, expr);
+    return cy_expr2(bind, PLAN_EXPR_QUANTIFIER, PLAN_QUANT_ALL, list, *expr, expr);
 }
 
 /* A test bound while the search's variables were locals reads them as their columns again; its own locals move back
@@ -1721,6 +1912,42 @@ static cn_status columns_back(struct cy_bind *bind, plan_ref root, const struct 
     return CN_OK;
 }
 
+/* A test with a subquery that filters the paths after the search: a Project after it computes the test, holding the
+ * sub-plans the test's subqueries took; the other tests' stay with the search. */
+static cn_status hoist_test(struct cy_bind *bind, plan_ref *expr)
+{
+    plan_ref queue = 0, mine_plans = 0, mine_exprs = 0, keep_plans = 0, keep_exprs = 0;
+    uint64_t count = 1, n_inline = 0;
+    CN_TRY(cy_append(bind, &queue, *expr));
+    for (uint64_t i = 0; i < count; i++) {
+        plan_ref ref = 0;
+        struct plan_expr node;
+        CN_TRY(cy_get(bind, queue, i, &ref));
+        CN_TRY(cy_read(bind, ref, &node, sizeof node));
+        CN_TRY(queue_children(bind, &node, &queue, &count));
+    }
+    CN_TRY(plan_list_count(bind->arena, bind->ctx.inline_exprs, &n_inline));
+    for (uint64_t i = 0; i < n_inline; i++) {
+        uint64_t sub = 0, plan = 0;
+        bool mine = false;
+        CN_TRY(cy_get(bind, bind->ctx.inline_exprs, i, &sub));
+        CN_TRY(cy_get(bind, bind->ctx.inline_plans, i, &plan));
+        CN_TRY(in_list(bind, queue, sub, &mine));
+        CN_TRY(cy_append(bind, mine ? &mine_exprs : &keep_exprs, sub));
+        CN_TRY(cy_append(bind, mine ? &mine_plans : &keep_plans, plan));
+    }
+    const uint16_t locals = bind->ctx.locals;
+    bool hoisted = false;
+    bind->ctx.inline_exprs = mine_exprs;
+    bind->ctx.inline_plans = mine_plans;
+    bind->ctx.locals = 0;
+    const cn_status status = cy_inline_hoist(bind, expr, &hoisted);
+    bind->ctx.locals = locals;
+    bind->ctx.inline_exprs = keep_exprs;
+    bind->ctx.inline_plans = keep_plans;
+    return status;
+}
+
 /* A bound test of a search element, group or path: on one move when it can be, else on each path reaching the end. */
 static cn_status search_test(struct cy_bind *bind, struct cy_bind_frame *frame, const struct cy_pending *pending,
                              uint64_t pos, plan_ref expr)
@@ -1729,13 +1956,14 @@ static cn_status search_test(struct cy_bind *bind, struct cy_bind_frame *frame, 
     struct cy_telem home = {0};
     struct reads reads;
     plan_ref ref = 0;
-    uint32_t home_at = UINT32_MAX, idx = UINT32_MAX, group = 0;
+    uint32_t home_at = UINT32_MAX, idx = UINT32_MAX, group = 0, subqueries = 0;
     CN_TRY(cy_read(bind, pending->search, &srch, sizeof srch));
     CN_TRY(columns_back(bind, expr, &srch));
     CN_TRY(reads_of(bind, expr, &srch, &reads));
     CN_TRY(home_group(bind, srch.elems, pending->target, &home_at, &home, &group));
+    if (pending->ast != 0) CN_TRY(cy_count_subqueries(bind, pending->ast, false, &subqueries));
     struct remap map = {0};
-    if (!reads.late && !reads.after && home_at != UINT32_MAX)
+    if (!reads.late && !reads.after && subqueries == 0 && home_at != UINT32_MAX)
         CN_TRY(one_move(bind, &srch, home_at, reads.cols, &idx, &map));
     if (idx != UINT32_MAX) {
         struct cy_telem tel;
@@ -1745,7 +1973,10 @@ static cn_status search_test(struct cy_bind *bind, struct cy_bind_frame *frame, 
         return cy_write(bind, ref, &tel, sizeof tel);
     }
     if (group != 0) CN_TRY(per_repetition(bind, &srch, group, reads.cols, pos, &expr));
-    if (reads.after) return and_predicate(bind, frame, expr); // over both searches' lists, after them
+    // With a selector the test holds before it picks paths: its subqueries run in the search, on each path it accepts.
+    bool after = reads.after || (subqueries != 0 && srch.selector == PLAN_SELECT_ALL);
+    if (subqueries != 0 && after) CN_TRY(hoist_test(bind, &expr));
+    if (after) return and_predicate(bind, frame, expr); // over the lists, after the searches
     CN_TRY(cy_and(bind, srch.accept, expr, &srch.accept));
     return cy_write(bind, pending->search, &srch, sizeof srch);
 }
@@ -2357,7 +2588,7 @@ static cn_status match_finish(struct cy_bind *bind, struct cy_bind_frame *frame)
     uint64_t n_rels = 0;
     CN_TRY(cy_filter(bind, frame->keep[1]));
     CN_TRY(plan_list_count(bind->arena, frame->keep[2], &n_rels));
-    if (n_rels > 1) {
+    if (n_rels > 1 && !(frame->node.flags & CY_FLAG_REPEATABLE)) {
         struct plan_unique_rels unique = {.columns = frame->keep[2], .scope = frame->vflags};
         CN_TRY(cy_node(bind, PLAN_OP_UNIQUE_RELS, bind->ctx.plan, &unique, sizeof unique, &bind->ctx.plan));
     }
@@ -2399,7 +2630,8 @@ cn_status cy_match_step(struct cy_bind *bind)
         CN_TRY(cy_ast(bind, where_clause, &clause));
         bind->match_where = 0;
         if (where_clause != 0) CN_TRY(cy_child(bind, &clause, 0, &bind->match_where));
-        return cy_push(bind, CY_F_PATTERN, pattern, CY_PF_MATCH);
+        const uint16_t repeatable = (frame->node.flags & CY_FLAG_REPEATABLE) ? CY_PF_REPEATABLE : 0;
+        return cy_push(bind, CY_F_PATTERN, pattern, CY_PF_MATCH | repeatable);
     }
     if (frame->state == M_WHERE) {
         CN_TRY(cy_check_predicate(bind, &bind->value, frame->node.offset));

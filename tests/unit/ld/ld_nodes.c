@@ -2151,11 +2151,12 @@ static void append_first_policy_body(void *, uint32_t, int *failed)
     txn_rollback(txn);
 }
 
-/* LAST against a key the graph holds: not available yet, and the graph is unchanged. */
+/* LAST against a key the graph holds: the graph's node takes the last load row of its key, the earlier rows are dropped,
+ * and the key 1001 keeps its last row as a new node. */
 static void append_last_body(void *, uint32_t, int *failed)
 {
     append_first(failed);
-    static const char rows[] = "id,name,age\n1000,x,1\n";
+    static const char rows[] = "id,name,age\n1000,x,1\n1000,y,2\n1001,z,3\n1001,w,4\n";
     static struct src_desc descs[1];
     desc_init(&descs[0], rows, sizeof rows - 1);
     desc_labels(&descs[0], "Person", nullptr);
@@ -2164,15 +2165,17 @@ static void append_last_body(void *, uint32_t, int *failed)
     descs[0].kind = LD_NODES;
     static const uint32_t order[1] = {0};
     struct ld_result result = {0};
-    CN_CHECK(policy_load(descs, order, 1, "g", LD_DUP_LAST, ld_test.seq_next[FMT_SEQ_NODE], &result) == CN_ERR_UNSUPPORTED);
-    CN_CHECK(ld_test.b.ctx.error != nullptr &&
-             strstr(ld_test.b.ctx.error->message,
-                    "duplicates: 'last' against a key that already exists in the graph is not available yet") != nullptr);
+    CN_CHECK(policy_load(descs, order, 1, "g", LD_DUP_LAST, ld_test.seq_next[FMT_SEQ_NODE], &result) == CN_OK);
+    CN_CHECK(result.path == LD_PATH_APPEND && result.nodes_loaded == 2 && result.duplicates_dropped == 2);
+    CN_CHECK(result.rows_read == 4 && result.rows_read == result.nodes_loaded + result.duplicates_dropped);
     struct txn *txn = nullptr;
     CN_CHECK(read_begin(&txn) == CN_OK);
     bool found = false;
     const uint64_t graph = graph_of(txn, "g", &found);
-    CN_CHECK(found && stat_of(txn, graph, STAT_NODES, 0, 0) == 1000);
+    CN_CHECK(found && stat_of(txn, graph, STAT_NODES, 0, 0) == 1001);
+    const uint64_t name_prop = prop_id(txn, "name"), age_prop = prop_id(txn, "age");
+    CN_CHECK(node_is(txn, graph, 999, name_prop, age_prop, "y", 2));
+    CN_CHECK(node_is(txn, graph, 1000, name_prop, age_prop, "w", 4));
     txn_rollback(txn);
 }
 

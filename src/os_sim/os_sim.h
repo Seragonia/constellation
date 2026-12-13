@@ -70,12 +70,17 @@ void os_sim_reset(uint64_t seed);
 enum : uint64_t { OS_SIM_MACHINE_BYTES = 16ull << 30, OS_SIM_MACHINE_CORES = 8 };
 /* Another copy of the engine holds the process's runtime mark, so os_runtime_claim refuses. */
 void os_sim_runtime_claimed_elsewhere(void);
+/* os_process_id answers as in a child forked from this process (true), or as in the parent again (false). The memory is
+ * the parent's, as a fork's copy is. */
+void os_sim_fork_child(bool child);
 /* A console interrupt, as Ctrl+C: adds 1 to the word os_cli_init took. */
 void os_sim_interrupt(void);
 
 /* Arms fault for call number nth of call_class, and for every later one when and_later. At most 16 armed; a fault
  * without and_later frees its slot when it fires. */
 void os_sim_fail_nth(uint32_t call_class, uint64_t nth, enum os_sim_fault fault, cn_status status, bool and_later);
+/* Disarms every armed fault and crash that has not fired. */
+void os_sim_fail_clear(void);
 
 /* Crashes now: the disk keeps what policy and choice select; open files and directories then fail with CN_ERR_IO,
  * and requests in flight complete with CN_ERR_IO. */

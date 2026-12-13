@@ -19,11 +19,12 @@ enum : uint32_t {
 };
 enum : uint8_t { PH_PRODUCTIONS, PH_NAMES, PH_DONE };
 
-/* One string built in temp storage, with the reference this file holds on a large one. */
+/* One string built in temp storage, inline in bytes, or large with the reference this file holds. */
 struct held {
     struct val_builder builder;
     val_ref value;
     bool open;
+    uint8_t bytes[FMT_INLINE_VALUE_MAX];
 };
 
 struct grammar_work {
@@ -91,7 +92,10 @@ static cn_status held_begin(struct exec_ctx *ctx, struct held *held, struct buil
 static cn_status held_end(struct exec_ctx *ctx, struct held *held)
 {
     CN_TRY(val_builder_finish(&held->builder, &held->value));
-    if (held->value.tag != FMT_TAG_LOB_REF) return CN_OK;
+    if (held->value.tag != FMT_TAG_LOB_REF) {
+        val_builder_keep(&held->builder, &held->value, held->bytes);
+        return CN_OK;
+    }
     const cn_status status = exec_lob_ref(ctx->lobs, (const lob_loc *)(const void *)held->value.u.raw);
     if (status != CN_OK) lob_drop_temp(&ctx->run, (const lob_loc *)(const void *)held->value.u.raw);
     if (status != CN_OK) held->value = (val_ref){.tag = FMT_TAG_NULL};
@@ -253,9 +257,10 @@ static cn_status group_step(struct exec_ctx *ctx, struct grammar_work *work)
         work->low_len = stem_after(work->stem, work->low);
         return CN_OK;
     }
-    const struct held swap = work->last;
-    work->last = work->best;
-    work->best = swap;
+    held_close(ctx, &work->last);
+    memcpy(&work->last, &work->best, sizeof work->last);
+    if (work->last.value.tag == FMT_TAG_STRING) work->last.value.u.s.ptr = work->last.bytes;
+    memset(&work->best, 0, sizeof work->best);
     work->have_last = true;
     return name_row(ctx, work, kind, best_id);
 }
@@ -380,12 +385,9 @@ cn_status cn_grammar_export(cn_conn conn, uint32_t lang, cn_result *out, cn_erro
     struct base_error error;
     base_error_set(&error, CN_OK, 0, nullptr);
     if (out != nullptr) out->v = 0;
-    if (out == nullptr || lang < CN_LANG_OPENCYPHER || lang > CN_LANG_GRAPHQL) {
+    if (out == nullptr || lang < CN_LANG_OPENCYPHER || lang > CN_LANG_GRAPHQL ||
+        lang_frontend_find((cn_lang)lang) == nullptr) {
         base_error_set(&error, CN_ERR_ARGUMENT, 0, "out is null, or lang is not a CN_LANG_* value");
-        return api_error_out(err, &error);
-    }
-    if (lang_frontend_find((cn_lang)lang) == nullptr) {
-        base_error_set(&error, CN_ERR_UNSUPPORTED, 0, "this query language is not built");
         return api_error_out(err, &error);
     }
     char text[96];

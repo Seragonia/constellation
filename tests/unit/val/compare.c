@@ -225,6 +225,38 @@ static val_ref raw_value(const uint8_t *bytes, uint32_t len)
     return value;
 }
 
+CN_TEST(u_val_gremlin_containers)
+{
+    static const uint8_t pairs[] = {FMT_TAG_VALUE_MAP, 2, 9, FMT_TAG_FALSE, FMT_TAG_NULL, FMT_TAG_LIST, 1, 1,
+                                    FMT_TAG_TRUE, FMT_TAG_OBJECT_PATH, 0, 0};
+    static const uint8_t broken[] = {FMT_TAG_VALUE_MAP, 1, 1, FMT_TAG_TRUE};
+    static const uint8_t strings[] = {FMT_TAG_MAP, 1, 3, 1, 'a', FMT_TAG_NULL};
+    static const uint8_t walk[18] = {FMT_TAG_PATH, 0};
+    static const uint8_t objects[20] = {FMT_TAG_OBJECT_PATH, 1, 17, FMT_TAG_NODE};
+    static struct val_items items;
+    val_ref map = raw_value(pairs, sizeof pairs), other = raw_value(strings, sizeof strings);
+    val_ref path = raw_value(objects, sizeof objects), step = raw_value(walk, sizeof walk);
+    val_ref key, value;
+    base_cursor bad = {broken, broken + sizeof broken};
+    CN_CHECK(!val_decode(&bad, &value) && bad.p == broken);
+    CN_CHECK(val_items_open(&items, &map, nullptr) == CN_OK);
+    CN_CHECK(val_items_next(&items, &key, &value) == CN_OK && key.tag == FMT_TAG_FALSE && value.tag == FMT_TAG_NULL);
+    CN_CHECK(val_items_next(&items, &key, &value) == CN_OK && key.tag == FMT_TAG_LIST && value.tag == FMT_TAG_OBJECT_PATH);
+    CN_CHECK(val_items_next(&items, &key, &value) == CN_EOF);
+    int8_t ord = 0, eq = 0;
+    uint8_t rel = 0;
+    CN_CHECK(val_compare(&map, &other, VAL_CMP_GREMLIN, &ctx, &ord, &rel) == CN_OK && ord < 0);
+    CN_CHECK(val_compare(&other, &map, VAL_CMP_GREMLIN, &ctx, &ord, &rel) == CN_OK && ord > 0);
+    CN_CHECK(val_equal(&path, &step, VAL_CMP_GREMLIN, &ctx, &eq) == CN_OK && eq == 1);
+    uint8_t a[128], b[128];
+    struct test_sink lhs = test_sink_of(a, sizeof a), rhs = test_sink_of(b, sizeof b);
+    CN_CHECK(val_key(&path, VAL_CMP_GREMLIN, nullptr, &lhs.sink) == CN_OK);
+    CN_CHECK(val_key(&step, VAL_CMP_GREMLIN, nullptr, &rhs.sink) == CN_OK);
+    CN_CHECK(lhs.len == rhs.len && memcmp(a, b, lhs.len) == 0);
+    CN_CHECK(val_key(&map, VAL_CMP_CYPHER, nullptr, &lhs.sink) == CN_ERR_TYPE);
+    CN_CHECK(val_key(&path, VAL_CMP_SQL, nullptr, &lhs.sink) == CN_ERR_TYPE);
+}
+
 static cn_status refusing_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
 {
     (void)sink;

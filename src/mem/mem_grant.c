@@ -67,6 +67,7 @@ static void mem_grant_count(mem_runtime *runtime, const struct mem_account_entry
     if (entry->state == MEM_ACCOUNT_BACKGROUND)
         runtime->background_granted = runtime->background_granted + added - removed;
     if (entry->state == MEM_ACCOUNT_TXN) runtime->txn_granted = runtime->txn_granted + added - removed;
+    if (entry->retired) runtime->retired_granted = runtime->retired_granted + added - removed;
 }
 
 static void mem_grant_change(mem_runtime *runtime, struct mem_account_entry *entry, uint32_t added, uint32_t removed)
@@ -137,12 +138,14 @@ cn_status mem_reserve_db_add(mem_runtime *runtime)
     if (runtime->db_shares != 0)
         status =
             mem_anyone_waits(runtime) ? CN_ERR_NO_GRANT
-            : mem_grow_available(runtime) < MEM_DB_RES_COMMIT_SLABS + MEM_DB_RES_CKPT_SLABS + runtime->db_fixed_slabs
+            : mem_grow_available(runtime) < MEM_DB_RES_COMMIT_SLABS + MEM_DB_RES_CKPT_SLABS + MEM_DB_RES_SYSTXN_SLABS +
+                                                  runtime->db_fixed_slabs
                 ? CN_ERR_MEMORY_LIMIT
                 : CN_OK;
     if (status == CN_OK && runtime->db_shares != 0) {
         mem_grant_change(runtime, &runtime->accounts[MEM_ACC_RES_COMMIT], MEM_DB_RES_COMMIT_SLABS, 0);
         mem_grant_change(runtime, &runtime->accounts[MEM_ACC_RES_CKPT], MEM_DB_RES_CKPT_SLABS, 0);
+        mem_grant_change(runtime, &runtime->accounts[MEM_ACC_RES_SYSTXN], MEM_DB_RES_SYSTXN_SLABS, 0);
         mem_grant_change(runtime, &runtime->accounts[MEM_ACC_FIXED], runtime->db_fixed_slabs, 0);
     }
     if (status == CN_OK) runtime->db_shares++;
@@ -153,11 +156,13 @@ cn_status mem_reserve_db_add(mem_runtime *runtime)
 void mem_reserve_db_remove(mem_runtime *runtime)
 {
     static const uint32_t share[] = {[MEM_ACC_RES_COMMIT] = MEM_DB_RES_COMMIT_SLABS,
-                                     [MEM_ACC_RES_CKPT] = MEM_DB_RES_CKPT_SLABS};
+                                     [MEM_ACC_RES_CKPT] = MEM_DB_RES_CKPT_SLABS,
+                                     [MEM_ACC_RES_SYSTXN] = MEM_DB_RES_SYSTXN_SLABS};
     os_mutex_lock(&runtime->budget_lock);
     CN_ASSERT(runtime->db_shares != 0);
     bool shrunk = runtime->db_shares > 1;
-    for (mem_account id = MEM_ACC_RES_COMMIT; id <= MEM_ACC_RES_CKPT; id++) {
+    for (mem_account id = MEM_ACC_RES_COMMIT; id <= MEM_ACC_RES_SYSTXN; id++) {
+        if (share[id] == 0) continue;
         struct mem_account_entry *entry = &runtime->accounts[id];
         uint64_t word = atomic_load_explicit(&entry->grant_used, memory_order_relaxed);
         CN_ASSERT(mem_word_granted(word) - mem_word_used(word) >= share[id]);
@@ -206,6 +211,7 @@ void mem_account_retire(mem_runtime *runtime, mem_account account)
     entry->retired = true;
     entry->floor = 0;
     uint32_t granted = mem_word_granted(atomic_load_explicit(&entry->grant_used, memory_order_relaxed));
+    runtime->retired_granted += granted;
     uint32_t wanted = atomic_load_explicit(&entry->shrink_wanted, memory_order_relaxed);
     runtime->shrink_outstanding += granted - wanted;
     atomic_store_explicit(&entry->shrink_wanted, granted, memory_order_seq_cst);
@@ -251,6 +257,11 @@ uint32_t mem_grant_shrink(mem_runtime *runtime, mem_account account, uint32_t sl
 uint32_t mem_grant_of(mem_runtime *runtime, mem_account account)
 {
     return mem_word_granted(atomic_load_explicit(&mem_account_entry(runtime, account)->grant_used, memory_order_relaxed));
+}
+
+uint32_t mem_used_of(mem_runtime *runtime, mem_account account)
+{
+    return mem_word_used(atomic_load_explicit(&mem_account_entry(runtime, account)->grant_used, memory_order_relaxed));
 }
 
 uint32_t mem_grant_shrink_request(mem_runtime *runtime, mem_account account)
@@ -316,7 +327,7 @@ static uint32_t mem_ask(mem_runtime *runtime, struct mem_account_entry *entry, u
  * statements and tasks above their minimum. Returns the slabs taken back at once. */
 static uint32_t mem_request_shrink(mem_runtime *runtime, uint32_t deficit)
 {
-    deficit = mem_saturating_sub(deficit, runtime->shrink_outstanding);
+    deficit = mem_saturating_sub(deficit, runtime->shrink_outstanding - runtime->retired_granted);
     uint32_t taken = mem_ask(runtime, &runtime->accounts[MEM_ACC_PLANCACHE], &deficit);
     taken += mem_ask(runtime, &runtime->accounts[MEM_ACC_CACHE], &deficit);
     for (uint32_t id = MEM_ACC_FIRST_DYNAMIC; deficit != 0 && id < runtime->account_high; id++)
@@ -324,10 +335,13 @@ static uint32_t mem_request_shrink(mem_runtime *runtime, uint32_t deficit)
     return taken;
 }
 
+/* A retired account keeps its request, its whole grant, which each put lowers. */
 static void mem_clear_shrink_requests(mem_runtime *runtime)
 {
-    for (uint32_t id = 0; runtime->shrink_outstanding != 0 && id < runtime->account_high; id++) {
+    for (uint32_t id = 0; runtime->shrink_outstanding != runtime->retired_granted && id < runtime->account_high;
+         id++) {
         struct mem_account_entry *entry = &runtime->accounts[id];
+        if (entry->retired) continue;
         runtime->shrink_outstanding -= atomic_load_explicit(&entry->shrink_wanted, memory_order_relaxed);
         atomic_store_explicit(&entry->shrink_wanted, 0, memory_order_relaxed);
     }
@@ -339,7 +353,7 @@ static uint64_t mem_releasable(const mem_runtime *runtime, bool background)
 {
     const struct mem_account_entry *cache = &runtime->accounts[MEM_ACC_CACHE];
     uint64_t releasable =
-        (uint64_t)mem_free_slabs(runtime) + runtime->admitted_total +
+        (uint64_t)mem_free_slabs(runtime) + runtime->admitted_total - runtime->retired_granted +
         mem_word_granted(atomic_load_explicit(&runtime->accounts[MEM_ACC_PLANCACHE].grant_used, memory_order_relaxed)) +
         mem_saturating_sub(mem_word_granted(atomic_load_explicit(&cache->grant_used, memory_order_relaxed)),
                            cache->floor);

@@ -7,11 +7,7 @@ cn_status lang_compile_open(struct lang_compile *comp, struct exec_ctx *ctx, cn_
 {
     memset(comp, 0, sizeof *comp);
     const struct lang_frontend *frontend = lang_frontend_find(lang);
-    if (frontend == nullptr)
-        return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0,
-                              lang == CN_LANG_GQL      ? "GQL is not built"
-                              : lang == CN_LANG_SQLPGQ ? "SQL/PGQ is not built"
-                                                       : "this query language is not built");
+    if (frontend == nullptr) return base_error_set(ctx->run.error, CN_ERR_ARGUMENT, 0, "no query language has this id");
     CN_ASSERT(frontend->state_bytes <= LANG_FRONTEND_STATE_MAX);
     comp->frontend = frontend;
     comp->ctx = ctx;

@@ -70,7 +70,7 @@ static void refusals(struct exec_batch *dest, int *failed)
         change;                                                                                                        \
         CN_CHECK(exec_batch_check(batch, len, fixture.ctx.run.error) == CN_ERR_CORRUPT_TEMP);                          \
     } while (0)
-    REFUSED(batch->pad[0] = 1);
+    REFUSED(batch->pad = 1);
     REFUSED(batch->reserved[3] = 1);
     REFUSED(batch->unflat[0] = 1);
     REFUSED(batch->rows = (uint16_t)(batch->capacity + 1));
@@ -458,6 +458,18 @@ CN_TEST(u_exec_batch_overflow)
     bool ok = exec_test_run(&fixture, wide_body);
     exec_test_stop(&fixture);
     CN_CHECK(ok);
+}
+
+CN_TEST(u_op_flat_state)
+{
+    struct exec_batch batch = {0};
+    for (uint32_t group = 0; group < EXEC_COLS_MAX; group++) {
+        exec_batch_assert_flat(&batch, group);
+        CN_CHECK(exec_batch_flat(&batch));
+        batch.unflat[group / 64] = UINT64_C(1) << (group % 64);
+        CN_CHECK(!exec_batch_flat(&batch));
+        batch.unflat[group / 64] = 0;
+    }
 }
 
 CN_TEST(u_exec_batch_format)

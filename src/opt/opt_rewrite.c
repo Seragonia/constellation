@@ -151,9 +151,42 @@ static cn_status opt_over(struct opt_state *state, uint16_t kind, uint8_t flags,
     return CN_OK;
 }
 
+/* Whether no two input rows of the Aggregate share a group: a key is the column that an Unwind of range() adds over
+ * an Argument without columns, one row at the top or one per outer row in an Apply, whose id leads the keys there. */
+static cn_status opt_groups_single(struct opt_state *state, plan_ref keys, plan_ref input, bool *single)
+{
+    struct plan_node unwind, below;
+    struct plan_unwind params;
+    struct plan_expr list;
+    plan_ref below_ref = 0;
+    uint64_t n_keys = 0, below_cols = 0;
+    *single = false;
+    CN_TRY(opt_node_read(state->arena, input, &unwind));
+    if (unwind.op != PLAN_OP_UNWIND || unwind.child_count != 1 || state->funcs == nullptr) return CN_OK;
+    CN_TRY(plan_list_get(state->arena, unwind.children, 0, &below_ref));
+    CN_TRY(opt_node_read(state->arena, below_ref, &below));
+    CN_TRY(plan_list_count(state->arena, below.columns, &below_cols));
+    if (below.op != PLAN_OP_ARGUMENT || below_cols != 0) return CN_OK;
+    CN_TRY(opt_read(state->arena, unwind.params, &params, sizeof params));
+    CN_TRY(opt_read(state->arena, params.list, &list, sizeof list));
+    if (list.kind != PLAN_EXPR_CALL || list.arg > UINT32_MAX) return CN_OK;
+    const struct func_entry *entry = exec_func_get(state->funcs, (uint32_t)list.arg);
+    if (entry == nullptr || entry->kind != FUNC_SCALAR || entry->name_len != 5 || memcmp(entry->name, "range", 5) != 0)
+        return CN_OK;
+    CN_TRY(plan_list_count(state->arena, keys, &n_keys));
+    for (uint64_t k = 0; k < n_keys && !*single; k++) {
+        plan_ref ref = 0;
+        struct plan_expr key;
+        CN_TRY(plan_list_get(state->arena, keys, k, &ref));
+        CN_TRY(opt_read(state->arena, ref, &key, sizeof key));
+        *single = key.kind == PLAN_EXPR_COLUMN && key.arg == params.out_col;
+    }
+    return CN_OK;
+}
+
 /* An Aggregate reads each group's rows together, and the values of a DISTINCT or ordered item in order
  * (10-operators.md): its input goes through an AggFanout and a combining Sort on every column before STATE. One with
- * no key and no such item streams over any input. Input already in key order is not recognized yet. */
+ * no key and no such item, or whose groups are one row each, streams over its input. */
 static cn_status opt_agg_input(struct opt_state *state, const struct plan_node *agg, plan_ref *input)
 {
     struct plan_aggregate params;
@@ -172,6 +205,9 @@ static cn_status opt_agg_input(struct opt_state *state, const struct plan_node *
         ordered = ordered || item.distinct != 0 || item.order_by != 0;
     }
     if (n_keys == 0 && !ordered) return CN_OK;
+    bool single = false;
+    if (!ordered) CN_TRY(opt_groups_single(state, params.keys, *input, &single));
+    if (single) return CN_OK;
     for (uint64_t col = 0; col < n_keys + PLAN_FANOUT_COLUMNS; col++) {
         plan_ref ref = 0;
         if (col < n_keys + PLAN_FANOUT_STATE) {
@@ -249,6 +285,73 @@ static cn_status opt_and(struct opt_state *state, plan_ref lhs, plan_ref rhs, pl
     return opt_expr_make(state->arena, PLAN_EXPR_AND, 0, 0, both, 2, out);
 }
 
+static cn_status opt_below_project(struct opt_state *state, plan_ref ref, const struct plan_node *node,
+                                   plan_ref child_ref, struct plan_node child, const struct plan_node *below)
+{
+    struct plan_node top = child, under = *node;
+    top.children = node->children;
+    under.children = child.children;
+    under.columns = below->columns;
+    const struct plan_node *top_effects[1] = {&child}, *under_effects[1] = {node};
+    CN_TRY(opt_replace(state, ref, top, top_effects, 1));
+    return opt_replace(state, child_ref, under, under_effects, 1);
+}
+
+/* A named path adds path([start, relationships, end]) above the search. Keep a test of the original columns
+ * in the search's segment so its start can be filtered before the walk. */
+static cn_status opt_path_filter(struct opt_state *state, plan_ref ref, const struct plan_node *node,
+                                 plan_ref child_ref, const struct plan_node *child)
+{
+    if (state->funcs == nullptr || child->child_count != 1 || opt_writes(child)) return CN_OK;
+    struct plan_node below;
+    plan_ref item = 0;
+    CN_TRY(opt_child_node(state, child, 0, &item, &below));
+    if (below.op != PLAN_OP_PATH_SEARCH) return CN_OK;
+    struct plan_project project;
+    uint64_t n = 0;
+    CN_TRY(opt_read(state->arena, child->params, &project, sizeof project));
+    CN_TRY(plan_list_count(state->arena, project.items, &n));
+    if (!project.keep_input || n != 1) return CN_OK;
+    struct plan_expr call, list;
+    CN_TRY(plan_list_get(state->arena, project.items, 0, &item));
+    CN_TRY(opt_read(state->arena, item, &call, sizeof call));
+    if (call.kind != PLAN_EXPR_CALL || call.child_count != 1 || call.arg > UINT32_MAX) return CN_OK;
+    const struct func_entry *entry = exec_func_get(state->funcs, (uint32_t)call.arg);
+    if (entry == nullptr || entry->kind != FUNC_SCALAR || !(entry->result_types & (1u << FMT_TAG_PATH)) ||
+        entry->name_len != 4 || memcmp(entry->name, "path", 4) != 0)
+        return CN_OK;
+    CN_TRY(plan_list_get(state->arena, call.children, 0, &item));
+    CN_TRY(opt_read(state->arena, item, &list, sizeof list));
+    if (list.kind != PLAN_EXPR_LIST || list.child_count != 3) return CN_OK;
+    struct plan_path_search search;
+    plan_ref rel = 0;
+    CN_TRY(opt_read(state->arena, below.params, &search, sizeof search));
+    CN_TRY(plan_list_count(state->arena, search.bindings, &n));
+    if (n != 1) return CN_OK;
+    CN_TRY(plan_list_get(state->arena, search.bindings, 0, &rel));
+    const uint64_t cols[] = {search.from_col, rel, search.to_col};
+    for (uint32_t i = 0; i < 3; i++) {
+        struct plan_expr expr;
+        CN_TRY(plan_list_get(state->arena, list.children, i, &item));
+        CN_TRY(opt_read(state->arena, item, &expr, sizeof expr));
+        if (expr.kind != PLAN_EXPR_COLUMN || expr.arg != cols[i]) return CN_OK;
+    }
+    struct plan_filter filter;
+    plan_ref reads = 0;
+    uint8_t flags = 0;
+    CN_TRY(opt_read(state->arena, node->params, &filter, sizeof filter));
+    if (filter.predicate == 0) return CN_OK;
+    CN_TRY(opt_expr_scan(state->arena, filter.predicate, &reads, &flags));
+    if (flags != 0) return CN_OK;
+    CN_TRY(plan_list_count(state->arena, reads, &n));
+    for (uint64_t i = 0; i < n; i++) {
+        plan_ref col = 0;
+        CN_TRY(plan_list_get(state->arena, reads, i, &col));
+        if (col > rel && col > search.to_col) return CN_OK;
+    }
+    return opt_below_project(state, ref, node, child_ref, *child, &below);
+}
+
 /* A Filter right above a node Scan moves into the Scan when it reads only the scanned element, cannot fail and is
  * deterministic: the scan then evaluates it on exactly the rows the Filter saw. */
 static cn_status opt_pushdown(struct opt_state *state, plan_ref ref, const struct plan_node *node)
@@ -259,6 +362,7 @@ static cn_status opt_pushdown(struct opt_state *state, plan_ref ref, const struc
     struct plan_scan params;
     struct plan_filter filter;
     CN_TRY(opt_child_node(state, node, 0, &scan_ref, &scan));
+    if (scan.op == PLAN_OP_PROJECT) return opt_path_filter(state, ref, node, scan_ref, &scan);
     if (scan.op != PLAN_OP_SCAN || scan.child_count != 0 || opt_writes(&scan)) return CN_OK;
     CN_TRY(opt_read(state->arena, scan.params, &params, sizeof params));
     CN_TRY(opt_read(state->arena, node->params, &filter, sizeof filter));
@@ -300,14 +404,7 @@ static cn_status opt_limit(struct opt_state *state, plan_ref ref, const struct p
         CN_TRY(opt_subtree_find(state->arena, below_ref, opt_writes, &writes));
         CN_TRY(opt_limit_can_cross(state->arena, child_ref, writes, &allowed));
         if (!allowed) return CN_OK;
-        struct plan_node top = child, under = *node;
-        top.children = node->children;
-        top.child_count = 1;
-        under.children = child.children;
-        under.columns = below.columns;
-        const struct plan_node *top_effects[1] = {&child}, *under_effects[1] = {node};
-        CN_TRY(opt_replace(state, ref, top, top_effects, 1));
-        return opt_replace(state, child_ref, under, under_effects, 1);
+        return opt_below_project(state, ref, node, child_ref, child, &below);
     }
     if (child.op != PLAN_OP_SORT || (child.flags & PLAN_NODE_SORT_LIMIT) || limit.ties || limit.skip != 0 ||
         limit.limit == 0)
@@ -429,6 +526,18 @@ static cn_status opt_id_call(struct opt_state *state, plan_ref ref, uint64_t *co
     return CN_OK;
 }
 
+/* Gremlin's id:given(value), which the Seek evaluates as its key, is sought as its argument would be. */
+static cn_status opt_id_given(struct opt_state *state, struct plan_expr *side)
+{
+    if (side->kind != PLAN_EXPR_CALL || side->child_count != 1 || side->arg > UINT32_MAX || state->funcs == nullptr)
+        return CN_OK;
+    const struct func_entry *entry = exec_func_get(state->funcs, (uint32_t)side->arg);
+    if (entry == nullptr || entry->name_len != 8 || memcmp(entry->name, "id:given", 8) != 0) return CN_OK;
+    plan_ref child = 0;
+    CN_TRY(plan_list_get(state->arena, side->children, 0, &child));
+    return opt_read(state->arena, child, side, sizeof *side);
+}
+
 /* A conjunct id(column) = value, either way round, with a constant or a parameter: a Seek takes an integer or an
  * integral float as the id, and the node part of an element id string; a decimal constant is left to the scan. With
  * each set, id(column) IN list also matches, the list a constant, a parameter or a list of them, sought per item. */
@@ -446,6 +555,7 @@ cn_status opt_id_eq(struct opt_state *state, plan_ref ref, uint64_t *col, plan_r
         CN_TRY(plan_list_get(state->arena, expr.children, slot, &call));
         CN_TRY(plan_list_get(state->arena, expr.children, 1 - slot, value));
         CN_TRY(opt_read(state->arena, *value, &side, sizeof side));
+        CN_TRY(opt_id_given(state, &side));
         if (in) CN_TRY(opt_list_value(state, &side, &usable));
         if (!in && !opt_row_value(&side)) continue;
         if (in && !usable) continue;

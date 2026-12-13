@@ -58,7 +58,14 @@ static cn_status text_read(const struct base_src *src, uint64_t off, uint8_t *ds
 /* The run's error for status: what the failing layer wrote, or a plain sentence when it wrote none. */
 static cn_status run_error(struct api_run *run, cn_status status, uint32_t phase)
 {
-    if (run->error.code != status) base_error_set(&run->error, status, 0, "the statement failed");
+    // The grant statuses never reach the host: a shortage no layer put into words is the limit's.
+    cn_status raw = status;
+    if (status == CN_ERR_NO_GRANT || status == CN_ERR_NO_FRAME) status = CN_ERR_MEMORY_LIMIT;
+    if (status == CN_ERR_DISK_FULL && run->engine->in_memory) status = CN_ERR_TEMP_FULL;
+    if (status != raw && run->error.code == raw) run->error.code = status;
+    if (run->error.code != status)
+        base_error_set(&run->error, status, 0,
+                       status == CN_ERR_CANCELLED ? "the statement was cancelled" : "the statement failed");
     if (run->error.phase == 0) run->error.phase = phase;
     return status;
 }
@@ -131,11 +138,21 @@ static void run_error_map(struct api_run *run)
     memcpy(run->error.message, text, len + 1);
 }
 
+/* An error no table row named takes the language's own code for its class, as GQL's GQLSTATUS. */
+static void run_status_code(struct api_run *run)
+{
+    const struct lang_frontend *frontend = lang_frontend_find(run->stmt->lang);
+    if (frontend == nullptr || frontend->status_code == nullptr || run->error.language_code[0] != 0) return;
+    snprintf(run->error.language_code, sizeof run->error.language_code, "%s", frontend->status_code(run->error.code));
+}
+
 static cn_status run_param(void *ctx, uint32_t index, val_ref *out)
 {
     struct api_run *run = ctx;
     if (index >= run->n_params || API_PARAM(run, index).value == nullptr) {
         cn_status status = exec_error(&run->ctx, CN_ERR_ARGUMENT, EXEC_DETAIL_PARAMETER_MISSING, nullptr, 0);
+        // The statement cannot be compiled without the value, as openCypher's ParameterMissing says.
+        run->error.phase = CN_PHASE_COMPILE;
         // The parameter's name is the offending name: its first piece holds the 64 bytes kept.
         const struct api_piece *first = index < run->n_params ? API_PARAM(run, index).name.first : nullptr;
         if (first != nullptr)
@@ -146,22 +163,24 @@ static cn_status run_param(void *ctx, uint32_t index, val_ref *out)
         return status;
     }
     struct api_param *param = &API_PARAM(run, index);
-    if (param->datatype_at != 0 && !param->datatype_done && run->ctx.stmt != nullptr) {
-        // The literal's datatype is interned in the run's transaction, once per run, into the run's copy.
-        const val_ref iri = {.tag = FMT_TAG_IRI, .u.s = {param->datatype, param->datatype_len}};
-        uint64_t id = 0;
-        CN_TRY(exec_eval_term_id(&run->ctx, 0, &iri, &id));
-        for (uint32_t i = 0; i < 8; i++) param->value[param->datatype_at + i] = (uint8_t)(id >> (8 * i));
-        param->datatype_done = true;
-    }
+    if (param->n_literals != 0 && !param->literals_done && run->ctx.stmt != nullptr)
+        CN_TRY(api_literals_apply(run, param));
     base_cursor cur = {param->value, param->value + param->value_len};
     return val_decode(&cur, out) ? CN_OK : CN_ERR_INTERNAL;
 }
 
-/* Host thread: the handoff slab filled from the host source being read; *len 0 at its end. */
+/* Host thread: the handoff slab filled from the host source being read, *len 0 at its end; or given to the host sink
+ * being written, or that sink finished. */
 static cn_status run_host_provide(void *ctx, uint8_t *slab, uint32_t *len)
 {
     struct api_run *run = ctx;
+    if (run->handoff.direction == SCH_HANDOFF_TO_HOST) {
+        struct api_host_sink *at = &run->sink[run->sink_at];
+        const cn_sink *sink = &API_PARAM(run, at->index).host.sink;
+        if (at->finishing) at->finished = true;
+        at->failed = at->finishing ? sink->finish(sink->ctx, at->commit ? 1 : 0) : sink->write(sink->ctx, slab, *len);
+        return at->failed;
+    }
     const struct api_param *param = &API_PARAM(run, run->host.index);
     run->host.failed = param->host_kind == API_HOST_ARROW
                            ? api_arrow_in_read(run, run->host.index, slab, MEM_SLAB_BYTES, len)
@@ -198,6 +217,64 @@ static cn_status run_host_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *
     host->pos += take;
     *n = take;
     return CN_OK;
+}
+
+/* Worker: hands n bytes, or the finish, to the host sink: CN_WAIT, then the host's answer on the next call. */
+static cn_status run_sink_hand(struct api_host_sink *sink, const uint8_t *src, uint32_t n, bool finishing, bool commit)
+{
+    struct api_run *run = sink->run;
+    if (!sink->asked) {
+        if (!finishing && n == 0) return CN_OK;
+        if (n > MEM_SLAB_BYTES) return CN_ERR_INTERNAL;
+        if (n > 0) memcpy(run->handoff.slab.ptr, src, n);
+        run->handoff.len = n;
+        sink->finishing = finishing;
+        sink->commit = commit;
+        sink->asked = true;
+        run->sink_at = (uint8_t)(sink - run->sink);
+        return sch_handoff(&run->handoff, SCH_HANDOFF_TO_HOST, run->ctx.wait);
+    }
+    sink->asked = false;
+    if (sink->failed != CN_OK)
+        return base_error_set(&run->error, sink->failed, 0,
+                              finishing ? "a host sink's finish failed" : "a host sink's write failed");
+    return sch_cancelled(run->owner) ? CN_ERR_CANCELLED : CN_OK;
+}
+
+static cn_status run_sink_write(void *ctx, const uint8_t *src, uint32_t n)
+{
+    return run_sink_hand(ctx, src, n, false, false);
+}
+
+static cn_status run_sink_finish(void *ctx, bool commit)
+{
+    return run_sink_hand(ctx, nullptr, 0, true, commit);
+}
+
+/* Worker: parameter index as a sink, when cn_bind_sink bound it. Up to two are written per statement, each once. */
+static cn_status run_host_sink(void *ctx, uint32_t index, struct io_sink *out)
+{
+    struct api_run *run = ctx;
+    const uint8_t kind = index < run->n_params ? API_PARAM(run, index).host_kind : API_HOST_NONE;
+    if (kind != API_HOST_SINK) return CN_ERR_ARGUMENT;
+    if (run->handoff.slab.ptr == nullptr || run->sink[1].started ||
+        (run->sink[0].started && run->sink[0].index == index))
+        return CN_ERR_INTERNAL;
+    struct api_host_sink *sink = &run->sink[run->sink[0].started ? 1 : 0];
+    *sink = (struct api_host_sink){.run = run, .index = index, .started = true};
+    *out = (struct io_sink){.write = run_sink_write, .finish = run_sink_finish, .ctx = sink};
+    return CN_OK;
+}
+
+/* Host thread: a sink the statement took and did not finish discards what it got. */
+static void run_sink_abandon(struct api_run *run)
+{
+    for (uint32_t i = 0; i < 2; i++) {
+        if (!run->sink[i].started || run->sink[i].finished) continue;
+        run->sink[i].finished = true;
+        const cn_sink *sink = &API_PARAM(run, run->sink[i].index).host.sink;
+        (void)sink->finish(sink->ctx, 0);
+    }
 }
 
 /* Worker: parameter index as a source, when cn_bind_source bound it. One is read at a time. */
@@ -471,6 +548,8 @@ static cn_status run_plan_load(struct api_run *run, bool *loaded)
     run->graph = 1;
     cn_status status = store_graph_default(run->txn, &run->graph, &catalog_id);
     if (status != CN_OK && status != CN_ERR_ENTITY_NOT_FOUND) return status;
+    // A GQL plan kept on the default graph does not serve a session that set another graph since.
+    if (run->stmt->lang == CN_LANG_GQL && run->conn->gql_graph_len != 0) return CN_OK;
     // A transaction that changed the catalog sees a catalog no version names: it compiles, and keeps nothing.
     if (!plan->valid || txn_catalog_changed(run->txn) || plan->catalog_version != txn_catalog_version(run->txn) ||
         plan->graph != run->graph || plan->key != run_plan_key(run, plan->value_keyed))
@@ -588,6 +667,7 @@ static cn_status phase_open(struct api_run *run)
     if (run->op == API_OP_PREPARE) run->ctx.param = nullptr; // a prepare has no values: front ends that need them defer
     CN_TRY(lang_compile_open(run->compile, &run->ctx, run->stmt->lang, &text,
                              run->op == API_OP_EXECUTE ? &run->types : nullptr, run->stmt->flags));
+    run->compile->gql_graph = (cn_slice){run->conn->gql_graph, run->conn->gql_graph_len};
     run->compile_open = true;
     run->phase = PH_LANG;
     return CN_OK;
@@ -624,6 +704,12 @@ static cn_status phase_lang(struct api_run *run, bool *done)
     CN_TRY(status);
     if (!compiled) return CN_OK;
     run->logical = lang_compile_result(run->compile);
+    if (run->stmt->lang == CN_LANG_GQL) { // the program's commands, and the graph it named
+        struct plan_sem sem;
+        CN_TRY(plan_sem_get(&run->arena, &sem));
+        memcpy(&run->stmt->gql, sem.pad, sizeof run->stmt->gql);
+        if (run->op == API_OP_EXECUTE) run->graph = run->stmt->gql.graph;
+    }
     // EXPLAIN runs only the rows that describe the plan.
     bool read_only =
         run->logical == 0 || plan_readonly(&run->arena, run->logical) || (run->stmt->flags & CN_EXPLAIN) != 0;
@@ -648,13 +734,18 @@ static cn_status phase_lang(struct api_run *run, bool *done)
 
 /* EXPLAIN: the rows of plan_explain over the plan the statement would run, under a Result over Values, then the
  * stage of each operator at the grant of the first row. PROFILE adds the actual figures of each operator of the root
- * frame after the shared columns. */
+ * frame after the shared columns. Both end with the detail a procedure gives of how it runs. */
 enum : uint32_t {
     EXPLAIN_COLS = 8,
     EXPLAIN_STAGE_COLS = 2,
     EXPLAIN_ACTUAL_COLS = 8,
     EXPLAIN_CELLS = EXPLAIN_COLS + EXPLAIN_ACTUAL_COLS
 };
+
+static uint32_t explain_cols(const struct pc_array *stats)
+{
+    return (stats == nullptr ? EXPLAIN_COLS + EXPLAIN_STAGE_COLS : EXPLAIN_CELLS) + 1;
+}
 
 struct explain_build {
     struct api_run *run;
@@ -718,7 +809,10 @@ static cn_status explain_row(void *ctx, const struct plan_explain_row *row)
     CN_TRY(explain_actual(build, row, &counts, &found));
     const struct exec_op_stats *actual = found ? &counts : nullptr;
     const struct exec_op_stats *a = &counts;
-    val_ref cells[EXPLAIN_CELLS] = {
+    char detail[256];
+    uint32_t detail_len = 0;
+    CN_TRY(exec_proc_explain(&build->run->ctx, row->node, detail, sizeof detail, &detail_len));
+    val_ref cells[EXPLAIN_CELLS + 1] = {
         {.tag = FMT_TAG_INTEGER, .u.i = (int64_t)row->id},
         row->parent == UINT64_MAX ? none : (val_ref){.tag = FMT_TAG_INTEGER, .u.i = (int64_t)row->parent},
         {.tag = FMT_TAG_STRING, .u.s = row->op_name},
@@ -742,7 +836,9 @@ static cn_status explain_row(void *ctx, const struct plan_explain_row *row)
         cells[EXPLAIN_COLS + 1] =
             build->n_rows != 0 ? none : (val_ref){.tag = FMT_TAG_INTEGER, .u.i = (int64_t)build->grant_bytes};
     }
-    const uint32_t n_cols = build->stats == nullptr ? EXPLAIN_COLS + EXPLAIN_STAGE_COLS : EXPLAIN_CELLS;
+    const uint32_t n_cols = explain_cols(build->stats);
+    cells[n_cols - 1] =
+        detail_len == 0 ? none : (val_ref){.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)detail, detail_len}};
     plan_ref list = 0;
     for (uint32_t i = 0; i < n_cols; i++) {
         struct const_sink sink = {{const_write}, {0}, 0};
@@ -796,14 +892,14 @@ static cn_status run_explain(struct api_run *run, struct pc_array *stats, uint64
         CN_TRY(exec_stage_plan(&run->arena, run->physical, slabs, run->runtime->threads, &stages));
     }
     CN_TRY(plan_explain(&run->arena, run->physical, stages, explain_row, &build));
-    const uint32_t n_cols = stats == nullptr ? EXPLAIN_COLS + EXPLAIN_STAGE_COLS : EXPLAIN_CELLS;
+    const uint32_t n_cols = explain_cols(stats);
     struct plan_values values = {.n_rows = build.n_rows, .n_cols = n_cols, .rows = build.rows};
     struct plan_result result = {0};
     plan_ref cols = 0, node = 0;
     for (uint32_t i = 0; i < n_cols; i++) {
-        const bool staged = stats == nullptr && i >= EXPLAIN_COLS;
-        const char *text = staged ? stage_names[i - EXPLAIN_COLS] : names[i];
-        const uint8_t tag = staged ? FMT_TAG_INTEGER : tags[i];
+        const bool detail = i + 1 == n_cols, staged = !detail && stats == nullptr && i >= EXPLAIN_COLS;
+        const char *text = detail ? "detail" : staged ? stage_names[i - EXPLAIN_COLS] : names[i];
+        const uint8_t tag = detail ? FMT_TAG_STRING : staged ? FMT_TAG_INTEGER : tags[i];
         struct plan_column col = {.type = {.tags = 1u << tag | 1u << FMT_TAG_NULL, .flags = PLAN_TYPE_NULLABLE},
                                   .kind = PLAN_COL_VALUE};
         struct plan_name name = {.len = strlen(text)};
@@ -1042,7 +1138,7 @@ static cn_status phase_commit(struct api_run *run, bool *done)
     } else {
         txn_rollback(txn);
     }
-    (void)run_error(run, status, CN_PHASE_COMMIT);
+    status = run_error(run, status, CN_PHASE_COMMIT);
     if (status == CN_COMMIT_UNKNOWN) memcpy(run->error.token, run->commit.token, sizeof run->error.token);
     return status;
 }
@@ -1142,6 +1238,9 @@ static enum sch_turn_result run_turn(void *state, struct sch_wait_desc *wait, cn
     base_obs_now = &((struct api_run *)state)->obs;
     enum sch_turn_result result = run_turn_body(state, wait, out);
     base_obs_now = outer;
+    // A pin kept past the turn would be given back by whichever worker runs the next one.
+    buf_pool *pool = ((struct api_run *)state)->ctx.run.pool;
+    CN_ASSERT(pool == nullptr || buf_pins_held(pool) == 0);
     return result;
 }
 
@@ -1200,6 +1299,7 @@ static enum sch_turn_result run_turn_body(void *state, struct sch_wait_desc *wai
                                                    : CN_PHASE_RUNTIME;
         (void)run_error(run, status, phase);
         if (phase == CN_PHASE_RUNTIME) run_error_map(run);
+        run_status_code(run);
         status = run->error.code;
         run_finish(run, status);
     }
@@ -1287,6 +1387,11 @@ static cn_status run_task(struct api_run *run, uint8_t op, bool interruptible)
         status = run->host.failed;
         base_error_set(&run->error, status, 0, "a host source's read failed");
     }
+    if (status != CN_OK && (run->sink[0].failed != CN_OK || run->sink[1].failed != CN_OK)) {
+        status = run->sink[0].failed != CN_OK ? run->sink[0].failed : run->sink[1].failed;
+        base_error_set(&run->error, status, 0, "a host sink's write failed");
+    }
+    if (status != CN_OK && status != CN_EOF && status != CN_PENDING) run_sink_abandon(run);
     run_unlock(run);
     while (atomic_load_explicit(&run->released_lock, memory_order_acquire) == 0 && run->released != nullptr &&
            run_try_lock(run)) {
@@ -1343,11 +1448,13 @@ static void run_free(struct api_run *run)
     struct api_runtime *runtime = run->runtime;
     mem_account account = run->account;
     mem_chunk chunk = run->chunk;
+    const bool retired = run->retired;
     api_arrow_in_close(run);
+    run_sink_abandon(run);
     if (run->owner != nullptr) sch_owner_close(runtime->sch, run->owner);
     sch_handoff_deinit(&run->handoff);
     mem_chunk_deinit(&chunk);
-    mem_account_close(runtime->mem, account);
+    if (!retired) mem_account_close(runtime->mem, account); // a retired account closed at its last put
 }
 
 /* A run of stmt with its account, owner and statement context; no task has run yet. */
@@ -1396,6 +1503,7 @@ static cn_status run_new(struct api_runtime *runtime, struct api_stmt *stmt, str
         .funcs = run->engine->funcs,
         .param = run_param,
         .host_source = run_host_source,
+        .host_sink = run_host_sink,
         .param_ctx = run,
         // A host vetted a template's text; a restricted connection's own text reaches no file.
         .fs = atomic_load_explicit(&stmt->conn->restrict_mode, memory_order_acquire) != 0 && !stmt->from_template
@@ -1444,7 +1552,7 @@ static cn_status run_params_snapshot(struct api_run *run)
     run->types.pages = (const struct lang_param *const *)run->param_types.pages;
     run->types.per_page = run->param_types.per_page;
     for (uint32_t i = 0; i < stmt->n_params; i++)
-        if (API_PARAM(stmt, i).host_kind == API_HOST_SOURCE || API_PARAM(stmt, i).host_kind == API_HOST_ARROW) {
+        if (API_PARAM(stmt, i).host_kind != API_HOST_NONE) {
             run->ctx.handoff = &run->handoff;
             return sch_handoff_init(run->runtime->mem, run->account, &run->handoff);
         }
@@ -1731,64 +1839,10 @@ static cn_status bind_write(struct val_sink *sink, const uint8_t *bytes, uint32_
     return CN_OK;
 }
 
-static cn_status stmt_bind(cn_stmt handle, const char *name, uint64_t name_len, uint32_t index, const val_ref *value,
-                           cn_status (*encode)(void *ctx, struct val_sink *sink), void *encode_ctx,
-                           const cn_value *literal);
-
-#define BIND_LANG_STRING "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString"
-#define BIND_XSD_STRING "http://www.w3.org/2001/XMLSchema#string"
-
-/* The datatype IRI of a literal bound to param, kept in the statement's memory: rdf:langString for a language tag,
- * xsd:string when the host names none. Its id goes after the lexical form, at datatype_at. */
-static cn_status literal_keep(struct api_runtime *runtime, struct api_stmt *stmt, struct api_param *param,
-                              const cn_value *literal)
-{
-    const uint8_t *iri = literal->u.term.datatype;
-    uint32_t len = literal->u.term.datatype_len;
-    if (len == 0) {
-        iri = (const uint8_t *)(literal->u.term.lang_len != 0 ? BIND_LANG_STRING : BIND_XSD_STRING);
-        len = (uint32_t)strlen((const char *)iri);
-    }
-    if (len > param->datatype_cap) {
-        void *room = nullptr;
-        CN_TRY(api_chunk_alloc(runtime->mem, &stmt->chunk, len, &room));
-        param->datatype = room;
-        param->datatype_cap = len;
-    }
-    memcpy(param->datatype, iri, len);
-    param->datatype_len = len;
-    uint32_t head = 1;
-    for (uint64_t rest = literal->u.term.lexical_len >> 7; rest != 0; rest >>= 7) head++;
-    param->datatype_at = 1 + head + literal->u.term.lexical_len;
-    return CN_OK;
-}
-
-/* An RDF literal: its body with datatype id 0, which each run replaces with the id interned when it runs. */
-static cn_status bind_literal(cn_stmt handle, const char *name, uint64_t name_len, const cn_value *literal)
-{
-    const struct cn_value *v = literal;
-    uint8_t body[FMT_INLINE_VALUE_MAX];
-    base_wcursor cur = {body, body + sizeof body};
-    if ((v->u.term.lexical == nullptr && v->u.term.lexical_len != 0) ||
-        (v->u.term.datatype == nullptr && v->u.term.datatype_len != 0) ||
-        (v->u.term.lang == nullptr && v->u.term.lang_len != 0) || (v->u.term.datatype_len != 0 && v->u.term.lang_len != 0) ||
-        !api_value_pads_zero(v))
-        return CN_ERR_ARGUMENT;
-    const uint8_t zero[8] = {0};
-    // A literal past an inline value would need its id written into a temp large value.
-    if (!base_wr_leb128(&cur, v->u.term.lexical_len) || !base_wr_bytes(&cur, v->u.term.lexical, v->u.term.lexical_len) ||
-        !base_wr_bytes(&cur, zero, sizeof zero) || !base_wr_leb128(&cur, v->u.term.lang_len) ||
-        !base_wr_bytes(&cur, v->u.term.lang, v->u.term.lang_len) || !base_wr_u8(&cur, v->u.term.direction))
-        return CN_ERR_UNSUPPORTED;
-    const val_ref value = {.tag = FMT_TAG_RDF_LITERAL, .u.s = {body, (uint64_t)(cur.p - body)}};
-    return stmt_bind(handle, name, name_len, API_PARAM_BY_NAME, &value, nullptr, nullptr, literal);
-}
-
 /* Stores the encoding of value, or what encode writes, as the bound value of the parameter name, or of the parameter
  * at index when index is not API_PARAM_BY_NAME. */
 static cn_status stmt_bind(cn_stmt handle, const char *name, uint64_t name_len, uint32_t index, const val_ref *value,
-                           cn_status (*encode)(void *ctx, struct val_sink *sink), void *encode_ctx,
-                           const cn_value *literal)
+                           cn_status (*encode)(void *ctx, struct val_sink *sink), void *encode_ctx)
 {
     struct call call;
     if (name == nullptr && name_len != 0) return CN_ERR_ARGUMENT;
@@ -1809,12 +1863,10 @@ static cn_status stmt_bind(cn_stmt handle, const char *name, uint64_t name_len, 
             if (status != CN_OK) break;
             param->value = room;
         }
-        if (literal != nullptr) status = literal_keep(call.runtime, stmt, param, literal);
-        if (status != CN_OK) break;
         api_lobs_rebind(call.runtime, stmt, i);
         memcpy(param->value, staged, sink.len);
         param->value_len = sink.len;
-        if (literal == nullptr) param->datatype_at = 0;
+        param->n_literals = 0;
         break;
     }
     call_end(&call);
@@ -1855,6 +1907,17 @@ static cn_status bind_streamed(cn_stmt handle, const char *name, uint64_t name_l
     return status;
 }
 
+/* An RDF literal goes through the statement's value writer, which records where its datatype id goes. */
+static cn_status bind_literal(cn_stmt handle, const char *name, uint64_t name_len, const cn_value *literal)
+{
+    cn_value_writer writer;
+    CN_TRY(cn_bind_value_begin(handle, name, name_len, &writer));
+    cn_status status = cn_value_writer_scalar(writer, literal);
+    if (status == CN_OK) status = cn_value_writer_end(writer);
+    if (status != CN_OK) (void)cn_value_writer_close(writer);
+    return status;
+}
+
 static cn_status value_encode(void *ctx, struct val_sink *sink)
 {
     return api_value_encode(ctx, sink);
@@ -1872,8 +1935,7 @@ cn_status cn_bind_value(cn_stmt handle, const char *name, uint64_t name_len, con
         return bind_streamed(handle, name, name_len, API_PARAM_BY_NAME, value);
     if (value->type == CN_TYPE_RDF_TERM && value->u.term.kind == CN_RDF_LITERAL)
         return bind_literal(handle, name, name_len, value);
-    return stmt_bind(handle, name, name_len, API_PARAM_BY_NAME, nullptr, value_encode, (void *)(uintptr_t)value,
-                     nullptr);
+    return stmt_bind(handle, name, name_len, API_PARAM_BY_NAME, nullptr, value_encode, (void *)(uintptr_t)value);
 }
 
 struct bind_text {
@@ -1941,7 +2003,7 @@ static cn_status bind_text_at(cn_stmt handle, const char *name, uint64_t name_le
                        : type == CN_TYPE_JSON      ? api_bind_json(handle, name, name_len, index, bind.text.ptr, len)
                        : type == CN_TYPE_STRING && len > FMT_INLINE_VALUE_MAX - 16
                            ? bind_streamed(handle, name, name_len, index, &string)
-                           : stmt_bind(handle, name, name_len, index, nullptr, bind_text_encode, &bind, nullptr);
+                           : stmt_bind(handle, name, name_len, index, nullptr, bind_text_encode, &bind);
     base_error_set(&error, status, 0,
                    status == CN_OK ? nullptr
                    : status == CN_ERR_UNSUPPORTED
@@ -1962,6 +2024,23 @@ cn_status cn_cli_bind_text_at(cn_stmt handle, uint32_t index, uint32_t type, con
     return index == API_PARAM_BY_NAME ? CN_ERR_ARGUMENT : bind_text_at(handle, nullptr, 0, index, type, text, len, err);
 }
 
+static uint64_t snapshot_deadline(const struct api_engine *engine, bool read_only)
+{
+    uint32_t ms = read_only ? engine->options.max_snapshot_age_ms : engine->options.max_txn_age_ms;
+    return ms == 0 ? 0 : os_now_monotonic_ns() + (uint64_t)ms * 1000000;
+}
+
+static bool snapshot_expired(uint64_t deadline)
+{
+    return deadline != 0 && os_now_monotonic_ns() >= deadline;
+}
+
+static cn_status expiry_error(struct base_error *error, bool read_only)
+{
+    return read_only ? base_error_set(error, CN_ERR_SNAPSHOT_EXPIRED, 0, "the read passed max_snapshot_age_ms")
+                     : base_error_set(error, CN_ERR_TXN_ABORTED, 0, "the transaction passed max_txn_age_ms");
+}
+
 /* The transaction an execution runs in: the connection's, or its own. */
 static cn_status execute_txn(struct api_run *run, struct api_stmt *stmt, struct base_error *error)
 {
@@ -1979,13 +2058,90 @@ static cn_status execute_txn(struct api_run *run, struct api_stmt *stmt, struct 
         if (status != CN_OK) return base_error_set(error, status, 0, "the statement's transaction could not begin");
         // Its batches read elements at its view while they live (11-values-api.md, Batch lease).
         if (run->read_only) run->view = run->txn;
+        if (run->read_only) run->snapshot_deadline_ns = snapshot_deadline(run->engine, true);
     } else {
+        run->snapshot_deadline_ns = conn->snapshot_deadline_ns;
         run->txn_seq = conn->txn_seq;
     }
     run->ctx.txn = run->txn;
     run->ctx.autocommit = run->own_txn;
     run->ctx.profile = run_profiling(run);
     run->ctx.commit_point = run->own_txn && !run->read_only && !run->ctx.profile ? run_commit_point : nullptr;
+    return CN_OK;
+}
+
+static cn_status conn_txn_end(struct api_runtime *runtime, struct api_conn *conn, bool commit,
+                              struct cn_commit_info *info);
+
+static cn_status gql_error(struct base_error *error, cn_status status, const char *code, const char *message)
+{
+    base_error_set(error, status, 0, message);
+    (void)snprintf(error->language_code, sizeof error->language_code, "%s", code);
+    return status;
+}
+
+/* GQL: START TRANSACTION, or a COMMIT or ROLLBACK with no transaction open, begins one on the connection, which the
+ * program's body runs in. */
+static cn_status gql_begin(struct api_runtime *runtime, struct api_conn *conn, const struct lang_actions *act,
+                           bool *began, struct base_error *error)
+{
+    *began = false;
+    if (act->begin != 0 && conn->txn != nullptr)
+        return gql_error(error, CN_ERR_MISUSE, "25G01", "a transaction is already open on this connection");
+    if (conn->txn != nullptr || (act->begin == 0 && act->end == 0)) return CN_OK;
+    const bool restricted =
+        (atomic_load_explicit(&conn->restrict_mode, memory_order_acquire) & CN_CONN_READ_ONLY) != 0;
+    if (restricted && act->begin == LANG_TXN_READ_WRITE)
+        return gql_error(error, CN_ERR_NOT_ALLOWED, "25G03", "this connection begins read-only transactions only");
+    const bool read_only = act->begin == LANG_TXN_READ_ONLY || restricted;
+    const struct api_engine *engine = conn_engine(runtime, conn);
+    cn_status status = txn_begin(ckpt_txn_mgr(engine->ckpt), read_only ? TXN_READ_ONLY : 0, nullptr,
+                                 engine->busy_timeout_ms, &conn->txn);
+    if (status != CN_OK) return base_error_set(error, status, 0, "the transaction could not begin");
+    conn->txn_read_only = read_only;
+    conn->snapshot_deadline_ns = snapshot_deadline(engine, read_only);
+    conn->txn_seq++;
+    *began = true;
+    return CN_OK;
+}
+
+/* GQL, once the body ran: a failure rolls back the transaction the program began; else COMMIT or ROLLBACK ends the
+ * connection's transaction and the session commands take effect. */
+static cn_status gql_end(struct api_runtime *runtime, struct api_conn *conn, struct api_stmt *stmt,
+                         struct api_run *run, cn_status status, bool began, struct base_error *error)
+{
+    const struct lang_actions *act = &stmt->gql;
+    if (status != CN_OK) {
+        if (error->code == CN_ERR_NOT_ALLOWED && conn->txn != nullptr && conn->txn_read_only)
+            (void)snprintf(error->language_code, sizeof error->language_code, "%s", "25G03");
+        if (began && conn->txn != nullptr) (void)conn_txn_end(runtime, conn, false, nullptr);
+        return status;
+    }
+    if (act->end != 0 && conn->txn != nullptr) {
+        struct cn_commit_info info = {0};
+        status = conn_txn_end(runtime, conn, act->end == LANG_TXN_COMMIT, &info);
+        if (status == CN_COMMIT_UNKNOWN) conn->dead = true;
+        if (status != CN_OK) {
+            (void)gql_error(error, status, "40000", "the commit failed and the transaction rolled back");
+            error->phase = CN_PHASE_COMMIT;
+            return status;
+        }
+        run->summary.csn = info.csn;
+        // Its batches read elements at a view begun right after the commit, as an autocommit write's do.
+        if (run->summary.rows != 0)
+            (void)txn_begin(ckpt_txn_mgr(run->engine->ckpt), TXN_READ_ONLY, nullptr, run->engine->busy_timeout_ms,
+                            &run->view);
+    }
+    if (act->session == LANG_SESSION_SET_GRAPH) {
+        for (uint32_t i = 0; i < act->name_len; i++) {
+            const uint64_t at = (uint64_t)act->name_off + i;
+            conn->gql_graph[i] = stmt->pieces[at / API_TEXT_PIECE][at % API_TEXT_PIECE];
+        }
+        conn->gql_graph_len = act->name_len;
+    } else if (act->session != 0) {
+        conn->gql_graph_len = 0;
+    }
+    if (act->session == LANG_SESSION_CLOSE && conn->txn != nullptr) (void)conn_txn_end(runtime, conn, false, nullptr);
     return CN_OK;
 }
 
@@ -2007,8 +2163,12 @@ cn_status cn_execute(cn_stmt handle, cn_result *out, cn_error *err)
     cn_status status = CN_OK;
     if (conn->dead)
         status = base_error_set(&error, CN_ERR_MISUSE, 0, "the connection's commit outcome is unknown: disconnect");
+    else if (conn->txn != nullptr && snapshot_expired(conn->snapshot_deadline_ns))
+        status = expiry_error(&error, conn->txn_read_only);
     else if (atomic_load_explicit(&stmt->result_open, memory_order_acquire) != 0)
         status = base_error_set(&error, CN_ERR_MISUSE, 0, "the statement has an open result: close it first");
+    bool began = false;
+    if (status == CN_OK && stmt->lang == CN_LANG_GQL) status = gql_begin(call.runtime, conn, &stmt->gql, &began, &error);
     const uint64_t start_ns = os_now_monotonic_ns();
     for (uint32_t attempt = 0; status == CN_OK && attempt < 2; attempt++) {
         status = run_new(call.runtime, stmt, &run, &error);
@@ -2043,6 +2203,14 @@ cn_status cn_execute(cn_stmt handle, cn_result *out, cn_error *err)
     }
     if (status == CN_OK && run == nullptr)
         status = base_error_set(&error, CN_ERR_INTERNAL, 0, "the statement's write proof changed twice");
+    if (stmt->lang == CN_LANG_GQL) {
+        status = gql_end(call.runtime, conn, stmt, run, status, began, &error);
+        if (status != CN_OK && run != nullptr) {
+            (void)run_task(run, API_OP_DESTROY, false);
+            run_free(run);
+            run = nullptr;
+        }
+    }
     // An autocommit write that returned rows: its batches read elements at a view begun right after its commit; with
     // none, those reads are CN_ERR_HANDLE_CLOSED.
     if (status == CN_OK && run->own_txn && !run->read_only && run->summary.rows != 0)
@@ -2093,6 +2261,11 @@ static void result_on_close(struct api_runtime *, void *object)
     // A task still running for this result ends at its next turn.
     atomic_store_explicit(&run->cancelled, 1, memory_order_release);
     (void)run_task(run, API_OP_CLOSE, false);
+    // Batches the host still holds keep only their own slabs: the rest of the grant serves the next statement.
+    if (run->outstanding != 0) {
+        mem_account_retire(run->runtime->mem, run->account);
+        run->retired = true;
+    }
     atomic_store_explicit(&run->stmt->result_open, 0, memory_order_release);
 }
 
@@ -2114,6 +2287,11 @@ cn_status cn_result_next(cn_result handle, cn_batch *out, cn_error *err)
     if (call_begin(&call, handle.v, CN_KIND_RESULT, &error) != CN_OK) return api_error_out(err, &error);
     struct api_run *run = call.object;
     atomic_store_explicit(&call.conn->state, CN_PROGRESS_RUNNING, memory_order_relaxed);
+    if (!run->finished && snapshot_expired(run->snapshot_deadline_ns)) {
+        expiry_error(&error, run->read_only);
+        call_end(&call);
+        return api_error_out(err, &error);
+    }
     struct api_batch *resumed = run_take_resumed(run);
     cn_status status = resumed != nullptr ? CN_OK : run_task(run, API_OP_NEXT, true);
     if (status == CN_OK) {
@@ -2279,6 +2457,8 @@ static enum sch_turn_result txn_end_turn(void *state, struct sch_wait_desc *wait
 static cn_status conn_txn_end(struct api_runtime *runtime, struct api_conn *conn, bool commit,
                               struct cn_commit_info *info)
 {
+    bool expired = commit && !conn->txn_read_only && snapshot_expired(conn->snapshot_deadline_ns);
+    if (expired) commit = false;
     // A transaction without an id never wrote: it ends like a read-only one, with nothing to log.
     struct txn_end end = {.engine = conn_engine(runtime, conn),
                           .txn = conn->txn,
@@ -2286,10 +2466,12 @@ static cn_status conn_txn_end(struct api_runtime *runtime, struct api_conn *conn
     struct sch_request request = {.turn = txn_end_turn, .state = &end};
     conn->txn = nullptr;
     CN_TRY(sch_owner_open(runtime->sch, SCH_TICKETS_DEFAULT, commit ? &conn->cancel : nullptr, &request.owner));
-    cn_status status = sch_request_run(runtime->sch, &request, 0, nullptr, nullptr);
+    cn_status status = end.commit && conn->poll != nullptr
+                           ? sch_request_run(runtime->sch, &request, conn->interrupt_ms, conn_poll, conn)
+                           : sch_request_run(runtime->sch, &request, 0, nullptr, nullptr);
     sch_owner_close(runtime->sch, request.owner);
     if (info != nullptr) *info = end.info;
-    return status;
+    return expired && status == CN_OK ? CN_ERR_TXN_ABORTED : status;
 }
 
 cn_status cn_begin(cn_conn handle, uint32_t flags, cn_error *err)
@@ -2318,6 +2500,7 @@ cn_status cn_begin(cn_conn handle, uint32_t flags, cn_error *err)
             txn_begin(ckpt_txn_mgr(engine->ckpt), txn_flags, nullptr, engine->busy_timeout_ms, &conn->txn);
         if (status != CN_OK) base_error_set(&error, status, 0, "the transaction could not begin");
         conn->txn_read_only = (flags & CN_TXN_READ_ONLY) != 0;
+        conn->snapshot_deadline_ns = snapshot_deadline(engine, conn->txn_read_only);
         conn->txn_seq++;
     }
     call_end(&call);
@@ -2346,9 +2529,8 @@ cn_status cn_commit(cn_conn handle, cn_commit_info *info, cn_error *err)
         cn_status status = conn_txn_end(call.runtime, conn, true, &filled);
         if (status != CN_OK) {
             base_error_set(&error, status, 0,
-                           status == CN_ERR_TXN_ABORTED
-                               ? "a statement failed after it wrote: the transaction rolled back"
-                               : "the commit failed and the transaction rolled back");
+                           status == CN_ERR_TXN_ABORTED ? "the transaction was abort-only or expired and rolled back"
+                                                        : "the commit failed and the transaction rolled back");
             error.phase = CN_PHASE_COMMIT;
         }
         if (status == CN_COMMIT_UNKNOWN) {

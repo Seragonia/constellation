@@ -68,6 +68,9 @@ struct val_ctx {
  * one whose encoding passes FMT_INLINE_VALUE_MAX until lob lands; sink errors pass through. */
 [[nodiscard]] cn_status val_encode(const val_ref *value, struct val_sink *sink);
 
+/* Reject row-only containers anywhere in a property. */
+[[nodiscard]] cn_status val_check_property(struct buf_pool *pool, const val_ref *value);
+
 /* Collects one string, bytes, IRI, list or map value: appends are its content, or whole item encodings of any length,
  * a map's keys (LEB128 length, then the bytes) before their values, that may be split across appends. Holds one temp
  * page from init to close, pinned once an inline value is finished; a value past an inline one goes on as a temp large
@@ -107,10 +110,14 @@ struct val_reader {
 /* An inline out borrows the pinned page until val_builder_close. A value whose encoding passes FMT_INLINE_VALUE_MAX
  * is a LOB_REF whose lob_loc holds the encoding after the tag; it is the caller's temp large value, to drop with
  * lob_drop_temp. CN_ERR_ARGUMENT for content the decoder refuses (bad UTF-8, a body that is not whole items, map keys
- * out of order), also in items longer than an inline value. Finish once. */
+ * out of order), also in items longer than an inline value. CN_ERR_CANCELLED when ctx->cancel is set while a large
+ * value's content is copied behind its head. Finish once. */
 [[nodiscard]] cn_status val_builder_finish(struct val_builder *builder, val_ref *out);
 /* Unpins and frees the page and a large value not yet finished; safe on a zeroed or failed builder. */
 void val_builder_close(struct val_builder *builder);
+/* For a value kept past the turn: an inline out of val_builder_finish is copied into bytes and its page unpinned, as a
+ * task holds no pin between turns; a large one is left as it is. */
+void val_builder_keep(struct val_builder *builder, val_ref *value, uint8_t bytes[FMT_INLINE_VALUE_MAX]);
 /* CN_ERR_TYPE for a value without byte content, also a large one; large values are read through lob_read, past their
  * length, which must match: read errors, CN_ERR_CORRUPT_PAGE. The reader borrows what value borrows. */
 [[nodiscard]] cn_status val_reader_open(struct val_reader *reader, const val_ref *value, struct run_ctx *ctx);
@@ -133,6 +140,7 @@ struct val_items {
  * value longer than an inline value comes with u.s.ptr nullptr and its length in u.s.len, to read with val_items_read
  * or, for a list, set or map, to open with val_items_open_item; a shorter one comes whole. Both borrow until the next
  * call. Read errors, and CN_ERR_CORRUPT_PAGE for a large value that breaks its layout, end the reading. */
+/* With key null, a value-keyed map yields the key and its value on successive calls. */
 [[nodiscard]] cn_status val_items_next(struct val_items *items, val_ref *key, val_ref *value);
 /* Up to cap bytes from off of what u.s holds for the last key (key true) or value; *n is 0 at the end. CN_ERR_TYPE for
  * an item without such bytes, CN_ERR_ARGUMENT for off past them, read errors. */
@@ -141,6 +149,16 @@ struct val_items {
 /* Opens the items of parent's last value, a list, set or map of any length; parent must not move while child reads
  * a short one. Errors as val_items_open. */
 [[nodiscard]] cn_status val_items_open_item(struct val_items *child, const struct val_items *parent);
+
+/* Where a reader of a large list, set or map stands between two of its items: enough to go on from there, so a
+ * reader deep in a value keeps 80 bytes per level it is inside instead of a val_items. */
+struct val_items_mark {
+    alignas(8) uint8_t state[80];
+};
+/* false when items is not between two items of its own large container. */
+[[nodiscard]] bool val_items_mark(const struct val_items *items, struct val_items_mark *mark);
+/* Goes on from mark in items, which must read the same large value. */
+void val_items_resume(struct val_items *items, const struct val_items_mark *mark);
 
 /* The normalized key of v in mode: equal keys exactly for equivalent values, memcmp order the total order, and no key
  * a proper prefix of another. A large value (LOB_REF) is read through pool and keys as its inline twin would.
@@ -164,6 +182,20 @@ struct val_items {
 /* Decimal text [+-](digits[.[digits]]|.digits)[(e|E)[+-]digits], read in pieces from text, to its decimal value
  * encoding. CN_ERR_ARGUMENT for other text or a scale outside +-(2^63 - 1); source errors pass through. */
 [[nodiscard]] cn_status val_dec_parse(const struct base_src *text, struct val_sink *sink);
+/* The same encoding written in pieces, for a caller that cannot take it whole: open checks text and gives the
+ * encoding's size; each next writes up to cap of the following bytes, fewer only at the end. text must outlive it. */
+struct val_dec_stream {
+    const struct base_src *src;
+    uint64_t off; /* past the next limb's last digit */
+    uint64_t significant, limbs, limb;
+    uint8_t head[24];
+    uint32_t head_len, head_pos;
+    uint8_t part[4];
+    uint32_t part_pos;
+};
+[[nodiscard]] cn_status val_dec_stream_open(struct val_dec_stream *stream, const struct base_src *text,
+                                            uint64_t *size);
+[[nodiscard]] cn_status val_dec_stream_next(struct val_dec_stream *stream, uint8_t *dst, uint32_t cap, uint32_t *n);
 
 /* A decimal or integer as plain text: sign, digits, a point before the last scale digits, zeros for a negative scale.
  * The text has no length limit; it stops at the sink's first error, so a sink that checks cancel bounds it. */

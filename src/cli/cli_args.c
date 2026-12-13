@@ -77,7 +77,7 @@ uint32_t cli_format_parse(const char *name)
 uint32_t cli_lang_parse(const char *name)
 {
     static const struct cli_name langs[] = {
-        {"opencypher", CN_LANG_OPENCYPHER}, {"gql", CN_LANG_GQL},       {"sqlpgq", CN_LANG_SQLPGQ},
+        {"opencypher", CN_LANG_OPENCYPHER}, {"gql", CN_LANG_GQL},
         {"gremlin", CN_LANG_GREMLIN},       {"sparql", CN_LANG_SPARQL}, {"graphql", CN_LANG_GRAPHQL},
     };
     return cli_lookup(langs, sizeof langs / sizeof langs[0], name);
@@ -208,7 +208,7 @@ static bool cli_option_value(struct cli_options *opts, uint32_t option, const ch
         opts->open_flags |= CN_OPEN_ACCEPT_LOG_LOSS;
         return cli_u64_parse(value, &opts->accept_log_loss_block);
     case CLI_OPT_LANGUAGE:
-        *message = "opencypher, gql, sqlpgq, gremlin, sparql or graphql";
+        *message = "opencypher, gql, gremlin, sparql or graphql";
         opts->lang = cli_lang_parse(value);
         return opts->lang != 0;
     case CLI_OPT_FORMAT:

@@ -52,6 +52,14 @@ final class Values {
         return new ConstellationException(ConstellationException.ERR_TYPE_UNREPRESENTABLE, what);
     }
 
+    /** A large scalar from its lob bytes; a large decimal's lob is its text. */
+    static Object large(int type, byte[] b) {
+        if (type == CnType.STRING) return utf8(b);
+        if (type == CnType.BYTES) return b;
+        if (type == CnType.DECIMAL) return new BigDecimal(new String(b, StandardCharsets.US_ASCII));
+        throw unrepresentable("large value of type " + type + " has no Java object; use openStream()");
+    }
+
     static int type(byte[] rec) {
         return ByteBuffer.wrap(rec, 4, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
     }

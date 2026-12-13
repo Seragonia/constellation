@@ -191,6 +191,9 @@ cn_status sparql_unsupported(struct sparql_lower *lower, uint64_t pos, const cha
 [[nodiscard]] cn_status sparql_iri_term(struct sparql_lower *lower, const uint8_t *iri, uint32_t len, plan_ref *out);
 [[nodiscard]] cn_status sparql_call_ref(struct sparql_lower *lower, uint64_t pos, plan_ref name, uint32_t len,
                                         plan_ref args, plan_ref *out);
+/* Whether the registry's function of name and argc is an aggregate (a host aggregate called by its IRI). */
+[[nodiscard]] cn_status sparql_is_aggregate(struct sparql_lower *lower, plan_ref name, uint32_t len, uint64_t argc,
+                                            bool *out);
 [[nodiscard]] cn_status sparql_name(struct sparql_lower *lower, const uint8_t *bytes, uint32_t len, plan_ref *out);
 /* The same for the bytes a source reads, of any length. */
 [[nodiscard]] cn_status sparql_name_src(struct sparql_lower *lower, const struct base_src *src, plan_ref *out);
@@ -272,9 +275,10 @@ struct base_src sparql_case_src(const struct base_src *inner);
  * and when after_group is set, aggregates their columns. */
 [[nodiscard]] cn_status sparql_place(struct sparql_lower *lower, struct sparql_item *pattern, plan_ref expr,
                                      plan_ref *out);
-/* Places expr over a join's row: the left columns, then the right ones; a shared variable is the bound side. */
+/* Places expr over a join's row: the left columns, then the right ones; a shared variable is the bound side. A
+ * BNODE(string) in expr adds columns to right. */
 [[nodiscard]] cn_status sparql_place_pair(struct sparql_lower *lower, const struct sparql_item *left,
-                                          const struct sparql_item *right, plan_ref expr, plan_ref *out);
+                                          struct sparql_item *right, plan_ref expr, plan_ref *out);
 /* The aggregates inside expr, appended to list once each. */
 [[nodiscard]] cn_status sparql_aggs_find(struct sparql_lower *lower, plan_ref expr, plan_ref *list);
 /* Whether expr holds an EXISTS or NOT EXISTS. */

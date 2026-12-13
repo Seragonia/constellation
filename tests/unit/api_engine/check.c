@@ -2,22 +2,44 @@
  * restricted connections. */
 #include "engine_test.h"
 
-static cn_status check_rows(cn_conn conn, uint32_t level, uint32_t *rows)
+/* One check: its rows, and whether one is the notice that the database changed during the check. */
+static cn_status check_once(cn_conn conn, uint32_t level, uint32_t *rows, bool *inexact)
 {
     cn_result report;
     cn_batch batch;
     cn_status status = cn_check(conn, level, &report, nullptr);
     if (status != CN_OK) return status;
     *rows = 0;
+    *inexact = false;
     while ((status = cn_result_next(report, &batch, nullptr)) == CN_OK) {
         uint32_t n = 0;
         status = cn_batch_rows(batch, &n);
+        for (uint32_t row = 0; status == CN_OK && row < n; row++) {
+            cn_value kind;
+            char text[16] = {0};
+            uint32_t len = 0;
+            uint8_t done = 0;
+            status = cn_batch_value(batch, 1, row, &kind);
+            if (status == CN_OK) status = cn_value_text(&kind, CN_TEXT_PLAIN, 0, text, sizeof text - 1, &len, &done);
+            if (status == CN_OK && strcmp(text, "inexact") == 0) *inexact = true;
+        }
         *rows += n;
         cn_batch_release(batch);
         if (status != CN_OK) break;
     }
     if (status == CN_EOF) status = CN_OK;
     if (cn_result_close(report) != CN_OK && status == CN_OK) status = CN_ERR_INTERNAL;
+    return status;
+}
+
+/* The rows of a check that ran over a database at rest: background work after an open or a write (a drain, a
+ * checkpoint) moves pages, and a check that saw it says so in a row and is run again. */
+static cn_status check_rows(cn_conn conn, uint32_t level, uint32_t *rows)
+{
+    bool inexact = true;
+    cn_status status = CN_OK;
+    for (uint32_t tries = 0; status == CN_OK && inexact && tries < 1000; tries++)
+        status = check_once(conn, level, rows, &inexact);
     return status;
 }
 
@@ -45,6 +67,31 @@ CN_TEST(u_api_check_clean)
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     CN_CHECK(check_rows(conn, CN_CHECK_PAGES, &rows) == CN_OK && rows == 0);
     CN_CHECK(check_rows(conn, CN_CHECK_FULL, &rows) == CN_OK && rows == 0);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path));
+}
+
+/* A property stored as a large value: the checks report nothing before the close and after a reopen. */
+CN_TEST(u_api_check_large_value)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    uint32_t rows = 1;
+    scratch_path(path, sizeof path, "check_large_value");
+    CN_CHECK(db_open_at(path, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(exec_text(conn, "CREATE (:Big {s: reduce(s = '', x IN range(1, 300) | s + 'abcdefghij')})") == CN_OK);
+    CN_CHECK(check_rows(conn, CN_CHECK_PAGES, &rows) == CN_OK && rows == 0);
+    CN_CHECK(check_rows(conn, CN_CHECK_FULL, &rows) == CN_OK && rows == 0);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(db_open_at(path, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(check_rows(conn, CN_CHECK_PAGES, &rows) == CN_OK && rows == 0);
+    CN_CHECK(check_rows(conn, CN_CHECK_FULL, &rows) == CN_OK && rows == 0);
+    CN_CHECK(exec_text(conn, "MATCH (b:Big) RETURN size(b.s)") == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path));

@@ -133,6 +133,13 @@ static void shapes(int *failed)
     static const int64_t v125[] = {1, 2, 5}, v12[] = {1, 2}, v1[] = {1}, v7[] = {7}, v05[] = {0, 2, 5};
     static const int64_t v12345[] = {1, 2, 3, 4, 5}, counted[] = {5, 0, 7, 0}, none[1] = {0};
     plan_ref times2 = exec_test_int(&fixture, 2), times3 = exec_test_int(&fixture, 3);
+    /* a frontier of a few rows never reaches a temp stream */
+    struct base_obs obs = {0};
+    base_obs_now = &obs;
+    bool small =
+        rows_are(loop_root(values_of(3, 1, v125), plus_one(int_arg(1), 1), 0, 0, times3, 0, 1, int1), 40, "4;5;8;");
+    base_obs_now = nullptr;
+    CN_CHECK(small && obs.n[BASE_OBS_TEMP_WRITTEN] == 0);
     CN_CHECK(
         rows_are(loop_root(values_of(3, 1, v125), plus_one(int_arg(1), 1), 0, 0, times3, 0, 1, int1), 16, "4;5;8;"));
     CN_CHECK(
@@ -237,6 +244,54 @@ CN_TEST(u_exec_repeat_ops)
 {
     CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
     bool ok = exec_test_run(&fixture, repeat_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
+/* A Result over (value, bulk) rows: column 0 out, column 1 the times each row is given. */
+static plan_ref bulk_root(uint32_t n_rows, const int64_t *v)
+{
+    struct plan_result p = {0};
+    if (plan_list_append(&fixture.arena, &p.columns, 0) != CN_OK) return 0;
+    if (plan_list_append(&fixture.arena, &p.bulk, 1) != CN_OK) return 0;
+    return exec_test_node(&fixture, PLAN_OP_RESULT, values_of(n_rows, 2, v), &p, sizeof p, 1, int1);
+}
+
+static void bulk_rows_body(void *, uint32_t, int *failed)
+{
+    static const int64_t few[] = {7, 3, 8, 1, 9, 2}, long_run[] = {7, 100000, 8, 1}, huge[] = {5, INT64_MAX, 6, 1};
+    static const int64_t none[] = {7, 0};
+    static char text[1 << 18];
+    uint32_t batches = 0;
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    CN_CHECK(rows_are(bulk_root(3, few), 16, "7;7;7;8;9;9;"));
+    /* a bulk of many batches: every copy once, then the next row */
+    CN_CHECK(exec_test_rows(&fixture, bulk_root(2, long_run), 16, text, sizeof text, &batches) == CN_OK);
+    CN_CHECK(batches > 1 && strlen(text) == 200002 && strcmp(text + 199998, "7;8;") == 0);
+    /* a bulk near 2^63 streams: the first batches come and the statement closes with the rest ungiven */
+    struct exec_stmt stmt;
+    cn_status status = exec_stmt_open(&stmt, &fixture.ctx, bulk_root(2, huge), 16);
+    size_t len = 0;
+    for (batches = 0; batches < 3 && (status == CN_OK || status == CN_PENDING || status == CN_WAIT);) {
+        status = exec_stmt_turn(&stmt);
+        if (status != CN_PENDING) continue;
+        mem_slab slab;
+        status = exec_result_take(&stmt, &slab);
+        if (status != CN_OK) break;
+        if (batches == 0) exec_test_text(&fixture.ctx, slab.ptr, text, sizeof text, &len);
+        mem_slab_put(fixture.ctx.run.runtime, fixture.ctx.run.account, slab);
+        batches++;
+    }
+    exec_stmt_close(&stmt);
+    CN_CHECK(status == CN_OK && batches == 3 && strncmp(text, "5;5;5;", 6) == 0 && strstr(text, "6") == nullptr);
+    CN_CHECK(exec_test_rows(&fixture, bulk_root(1, none), 16, text, sizeof text, &batches) == CN_ERR_INTERNAL);
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_gremlin_bulk_rows)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, bulk_rows_body);
     exec_test_stop(&fixture);
     CN_CHECK(ok);
 }

@@ -16,6 +16,7 @@ struct memory_source {
     const struct io_test *test;
     uint32_t base;
     uint32_t peak; /* slabs above base at any read */
+    bool quiet_end; /* gives no byte with CN_OK at the end, never CN_EOF */
 };
 
 static cn_status memory_read_at(void *ctx, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
@@ -24,7 +25,7 @@ static cn_status memory_read_at(void *ctx, uint64_t off, uint8_t *dst, uint32_t 
     uint32_t slabs = tmp_test_slabs(&src->test->base) - src->base;
     if (slabs > src->peak) src->peak = slabs;
     *n = 0;
-    if (off >= src->len) return CN_EOF;
+    if (off >= src->len) return src->quiet_end ? CN_OK : CN_EOF;
     // Short reads, so every refill loop runs.
     uint32_t give = cap < 3000 ? cap : 3000;
     *n = src->len - off < give ? (uint32_t)(src->len - off) : give;
@@ -170,7 +171,7 @@ static void rows_body(void *arg, uint32_t, int *failed)
     CN_CHECK(len != UINT32_MAX);
     struct memory_source memory = {.bytes = g_file, .len = len, .test = test};
     struct io_source src = source_of(&memory, true);
-    struct io_reader reader;
+    static struct io_reader reader;
     CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_CSV, &options, &src, nullptr) == CN_OK);
     struct io_schema schema;
     CN_CHECK(io_reader_schema(&reader, &schema) == CN_ERR_ARGUMENT);
@@ -338,6 +339,55 @@ static cn_status read_text(struct fixture *fix, uint8_t format, const struct io_
     return read_bytes(fix, format, options, (const uint8_t *)text, strlen(text), seekable);
 }
 
+static void malformed_body(void *arg, uint32_t, int *failed)
+{
+    static const struct {
+        uint8_t format;
+        const char *cut, *bad;
+    } cases[] = {
+        {IO_FMT_CSV, "1,\"cut", "1,\xc0\x80\n"},
+        {IO_FMT_JSON, "[{\"v\":[1", "[{\"v\":\"\xed\xa0\x80\"}]"},
+        {IO_FMT_JSONL, "{\"v\":", "{\"v\":\"\xf4\x90\x80\x80\"}\n"},
+        {IO_FMT_GRAPHML, "<graphml><graph>", "<graphml><graph><node id='\xff'/></graph></graphml>"},
+        {IO_FMT_RDFXML, "<rdf:Description", "<x xmlns='urn:x'>\xff</x>"},
+        {IO_FMT_JSONLD, "{\"@id\":\"", "{\"@id\":\"urn:\xff\"}"},
+        {IO_FMT_TURTLE, "<urn:s> <urn:p> [", "<urn:s> <urn:p> \"\x80\" ."},
+        {IO_FMT_TRIG, "<urn:g> {", "{ <urn:s> <urn:p> \"\xff\" . }"},
+        {IO_FMT_NTRIPLES, "<urn:s> <urn:p> \"", "<urn:s> <urn:p> \"\xff\" ."},
+        {IO_FMT_NQUADS, "<urn:s> <urn:p> \"v\" <urn:g", "<urn:s> <urn:p> \"v\" <urn:\xff> ."}};
+    struct io_test *test = arg;
+    struct fixture fix;
+    fixture_open(&fix, test);
+    struct io_options options = {0};
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        CN_CHECK(read_text(&fix, cases[i].format, &options, cases[i].cut, true) == CN_ERR_IMPORT_CORRUPT);
+        CN_CHECK(read_text(&fix, cases[i].format, &options, cases[i].bad, true) == CN_ERR_IMPORT_CORRUPT);
+    }
+    static char deep[50000];
+    memcpy(deep, "{\"v\":", 5);
+    memset(deep + 5, '[', sizeof deep - 6);
+    CN_CHECK(read_text(&fix, IO_FMT_JSON, &options, deep, true) == CN_ERR_IMPORT_CORRUPT);
+    CN_CHECK(read_text(&fix, IO_FMT_JSONL, &options, deep, true) == CN_ERR_IMPORT_CORRUPT);
+    CN_CHECK(read_text(&fix, IO_FMT_JSONLD, &options, deep, true) == CN_ERR_IMPORT_CORRUPT);
+    for (size_t i = 0; i + 3 < sizeof deep; i += 3) memcpy(deep + i, "<x>", 3);
+    deep[sizeof deep - 2] = 0;
+    CN_CHECK(read_text(&fix, IO_FMT_GRAPHML, &options, deep, true) == CN_ERR_IMPORT_CORRUPT);
+    CN_CHECK(read_text(&fix, IO_FMT_RDFXML, &options, deep, true) == CN_ERR_IMPORT_CORRUPT);
+    memset(deep, '(', sizeof deep - 1);
+    CN_CHECK(read_text(&fix, IO_FMT_TURTLE, &options, deep, true) == CN_ERR_IMPORT_CORRUPT);
+    CN_CHECK(read_text(&fix, IO_FMT_TRIG, &options, deep, true) == CN_ERR_IMPORT_CORRUPT);
+    fixture_close(&fix);
+    CN_CHECK(tmp_test_balanced(&test->base, 0));
+}
+
+CN_TEST(u_io_malformed_text)
+{
+    static struct io_test test;
+    CN_CHECK(io_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, malformed_body, &test));
+    io_test_stop(&test);
+}
+
 /* text as UTF-16, each byte a code unit; '~' is the BOM and '@' the surrogate pair of U+1F600. */
 static uint32_t utf16_of(const char *text, bool little, uint8_t *out)
 {
@@ -444,7 +494,7 @@ static void errors_body(void *arg, uint32_t, int *failed)
     static char big[60000];
     struct io_options options = {.header = true};
     // Quoted empty against null, null_text, booleans in any case, edge lists with comments.
-    options.null_text = (cn_slice){(const uint8_t *)"NA", 2};
+    options.null_text = base_src_slice(&(cn_slice){(const uint8_t *)"NA", 2});
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "a,b,c\n\"\",NA,TRUE\n,\"NA\",false\n", true) == CN_OK);
     CN_CHECK(text_is(",-,t;-,NA,f;"));
     options = (struct io_options){0};
@@ -561,7 +611,7 @@ static void errors_body(void *arg, uint32_t, int *failed)
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "1,caf\xE9\n", true) == CN_OK && text_is("1,caf\xC3\xA9;"));
     // Refused by name: a format this build does not read.
     options = (struct io_options){0};
-    CN_CHECK(read_text(&fix, IO_FMT_JSONL, &options, "{}\n", true) == CN_ERR_UNSUPPORTED);
+    CN_CHECK(read_text(&fix, 200, &options, "{}\n", true) == CN_ERR_UNSUPPORTED);
     fixture_close(&fix);
     CN_CHECK(tmp_test_balanced(&test->base, 0));
 }
@@ -1057,7 +1107,7 @@ CN_TEST(u_io_nt_rdf12_refused)
 
 static void ttl_terms(struct io_test *test, struct fixture *fix, int *failed)
 {
-    struct io_options options = {.base_iri = {(const uint8_t *)"http://b/doc", 12}};
+    struct io_options options = {.base_iri = base_src_slice(&(cn_slice){(const uint8_t *)"http://b/doc", 12})};
     static const char text[] = "@prefix ex: <http://a/> .\n"
                                "ex:s a ex:C ; ex:p \"v\"@EN, 'w', \"\"\"l\n\"q\" \"\"\", 42, -1.5, 2e3, true ;\n"
                                "  ex:q <rel>, <../up#f> ; .\n"
@@ -1112,7 +1162,7 @@ static void ttl_terms(struct io_test *test, struct fixture *fix, int *failed)
     exec_batch_unref(fix->ctx.lobs, batch);
     io_reader_close(&reader);
     // A relative base_iri is refused; a relative IRI with no base fails its statement.
-    options.base_iri = (cn_slice){(const uint8_t *)"rel/", 4};
+    options.base_iri = base_src_slice(&(cn_slice){(const uint8_t *)"rel/", 4});
     CN_CHECK(read_text(fix, IO_FMT_TURTLE, &options, "", true) == CN_ERR_ARGUMENT);
     options = (struct io_options){0};
     CN_CHECK(read_text(fix, IO_FMT_TURTLE, &options, "<s> <http://a/p> <http://a/o> .\n", true) ==
@@ -1199,7 +1249,7 @@ static cn_status graph_read(struct fixture *fix, uint8_t format, const char *bas
     size_t len = fread(g_file, 1, FILE_MAX, file);
     fclose(file);
     graph->rows = graph->used = 0;
-    struct io_options options = {.base_iri = {(const uint8_t *)base, strlen(base)}};
+    struct io_options options = {.base_iri = base_src_slice(&(cn_slice){(const uint8_t *)base, strlen(base)})};
     struct memory_source memory = {.bytes = g_file, .len = len, .test = fix->test};
     struct io_source src = source_of(&memory, true);
     struct io_reader reader;
@@ -1548,5 +1598,392 @@ CN_TEST(u_io_trig_graphs)
     static struct io_test test;
     CN_CHECK(io_test_start(&test, 0) == CN_OK);
     CN_CHECK(buf_test_run(&test.base.base, 1, trig_graphs_body, &test));
+    io_test_stop(&test);
+}
+
+/* JSON Lines rows as "cell,cell;": like row_text, with L, M and D for a list, a map and a decimal, date for a date. */
+static void jsonl_text(struct exec_batch *batch, char *out, size_t cap, size_t *len)
+{
+    for (uint32_t row = 0; row < batch->rows; row++)
+        for (uint32_t col = 1; col < batch->n_cols; col++) {
+            val_ref value;
+            exec_cell_get(batch, col, row, &value);
+            const char *sep = col + 1 == batch->n_cols ? ";" : ",";
+            const char *word = value.tag == FMT_TAG_LIST      ? "L"
+                               : value.tag == FMT_TAG_MAP     ? "M"
+                               : value.tag == FMT_TAG_DECIMAL ? "D"
+                               : value.tag == FMT_TAG_DATE    ? "date"
+                               : value.tag == FMT_TAG_TRUE    ? "t"
+                               : value.tag == FMT_TAG_FALSE   ? "f"
+                               : value.tag == FMT_TAG_NULL    ? "-"
+                                                              : nullptr;
+            int n = word != nullptr                ? snprintf(out + *len, cap - *len, "%s%s", word, sep)
+                    : value.tag == FMT_TAG_INTEGER ? snprintf(out + *len, cap - *len, "%lld%s", (long long)value.u.i, sep)
+                    : value.tag == FMT_TAG_FLOAT   ? snprintf(out + *len, cap - *len, "%g%s", value.u.f, sep)
+                    : value.tag == FMT_TAG_STRING  ? snprintf(out + *len, cap - *len, "%.*s%s", (int)value.u.s.len,
+                                                              (const char *)value.u.s.ptr, sep)
+                                                   : snprintf(out + *len, cap - *len, "?%s", sep);
+            if (n > 0 && (size_t)n < cap - *len) *len += (size_t)n;
+        }
+}
+
+/* A JSON text in format through a reader into g_text, and its schema's names as "name:tag,name:tag"; the status that
+ * ended it. */
+static cn_status json_read(struct fixture *fix, uint8_t format, const struct io_options *options, const char *text,
+                           bool seekable, char *names, size_t names_cap)
+{
+    struct memory_source memory = {.bytes = (const uint8_t *)text, .len = strlen(text), .test = fix->test};
+    struct io_source src = source_of(&memory, seekable);
+    struct io_reader reader;
+    size_t len = 0;
+    g_text[0] = '\0';
+    names[0] = '\0';
+    cn_status status = io_reader_open(&reader, &fix->ctx, format, options, &src, nullptr);
+    while (status == CN_OK) {
+        status = io_reader_next(&reader, fix->batch.ptr);
+        if (status != CN_OK) break;
+        jsonl_text(fix->batch.ptr, g_text, TEXT_MAX, &len);
+        exec_batch_unref(fix->ctx.lobs, fix->batch.ptr);
+        struct io_schema schema;
+        size_t at = 0;
+        if (io_reader_schema(&reader, &schema) != CN_OK) continue;
+        for (uint64_t i = 0; i < schema.n_columns; i++) {
+            struct io_column column;
+            if (schema.column(schema.ctx, i, &column) != CN_OK) continue;
+            int n = snprintf(names + at, names_cap - at, "%s%.*s:%u", i == 0 ? "" : ",", (int)column.name.len,
+                             (const char *)column.name.ptr, column.tag);
+            if (n > 0 && (size_t)n < names_cap - at) at += (size_t)n;
+        }
+    }
+    io_reader_close(&reader);
+    return status == CN_EOF ? CN_OK : status;
+}
+
+static bool names_are(const char *names, const char *want)
+{
+    if (strcmp(names, want) == 0) return true;
+    printf("  names: got \"%s\" want \"%s\"\n", names, want);
+    return false;
+}
+
+static void jsonl_rows(struct io_test *test, struct fixture *fix, int *failed)
+{
+    char names[256];
+    struct io_options options = {0};
+    // Columns are the keys of the sample in first-seen order; each value keeps its JSON type.
+    static const char text[] = "{\"id\":1,\"name\":\"a\",\"score\":1.5,\"ok\":true,\"tags\":[\"x\",\"y\"],\"m\":{\"k\":null}}\n"
+                               "{\"name\":\"b\\u00e9\",\"id\":2}\r\n"
+                               "\n"
+                               "  {\"id\":3,\"extra\":null}  \n"
+                               "{\"id\":9223372036854775808,\"score\":-0}";
+    CN_CHECK(json_read(fix, IO_FMT_JSONL, &options, text, true, names, sizeof names) == CN_OK);
+    CN_CHECK(text_is("1,a,1.5,t,L,M,-;2,b\xC3\xA9,-,-,-,-,-;3,-,-,-,-,-,-;D,-,0,-,-,-,-;"));
+    CN_CHECK(names_are(names, "id:0,name:0,score:0,ok:0,tags:0,m:0,extra:0"));
+    // Each row's sequence is its line.
+    struct memory_source memory = {.bytes = (const uint8_t *)text, .len = sizeof(text) - 1, .test = test};
+    struct io_source src = source_of(&memory, true);
+    struct io_reader reader;
+    CN_CHECK(io_reader_open(&reader, &fix->ctx, IO_FMT_JSONL, &options, &src, nullptr) == CN_OK &&
+             io_reader_next(&reader, fix->batch.ptr) == CN_OK);
+    struct exec_batch *batch = fix->batch.ptr;
+    val_ref seq[4] = {0};
+    for (uint32_t i = 0; i < 4 && i < batch->rows; i++) exec_cell_get(batch, 0, i, &seq[i]);
+    CN_CHECK(batch->rows == 4 && seq[0].u.i == 1 && seq[1].u.i == 2 && seq[2].u.i == 4 && seq[3].u.i == 5);
+    exec_batch_unref(fix->ctx.lobs, batch);
+    io_reader_close(&reader);
+    // A source that ends with an empty read instead of CN_EOF still ends.
+    memory.quiet_end = true;
+    CN_CHECK(io_reader_open(&reader, &fix->ctx, IO_FMT_JSONL, &options, &src, nullptr) == CN_OK);
+    uint32_t quiet_rows = 0;
+    cn_status quiet = CN_OK;
+    while ((quiet = io_reader_next(&reader, fix->batch.ptr)) == CN_OK) {
+        quiet_rows += batch->rows;
+        exec_batch_unref(fix->ctx.lobs, batch);
+    }
+    io_reader_close(&reader);
+    CN_CHECK(quiet == CN_EOF && quiet_rows == 4);
+    // A key past the sample is not a column; an empty file has none.
+    static char late[64 * 1100];
+    size_t n = 0;
+    for (uint32_t i = 0; i < 1100; i++) n += (size_t)snprintf(late + n, sizeof late - n, "{\"a\":%u}\n", i);
+    snprintf(late + n, sizeof late - n, "{\"b\":1}\n");
+    CN_CHECK(json_read(fix, IO_FMT_JSONL, &options, late, true, names, sizeof names) == CN_ERR_IMPORT_CORRUPT);
+    CN_CHECK(strstr(test->base.error.message, "source #3:1101: a key that is not a column") != nullptr);
+    CN_CHECK(json_read(fix, IO_FMT_JSONL, &options, "", true, names, sizeof names) == CN_OK && text_is("") && names_are(names, ""));
+    // Sampling reads the source twice: a stream needs a schema, which then fixes the columns.
+    CN_CHECK(json_read(fix, IO_FMT_JSONL, &options, text, false, names, sizeof names) == CN_ERR_ARGUMENT);
+}
+
+static void jsonl_rows_body(void *arg, uint32_t, int *failed)
+{
+    nt_run(arg, jsonl_rows, failed);
+}
+
+CN_TEST(u_io_jsonl_rows)
+{
+    static struct io_test test;
+    CN_CHECK(io_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, jsonl_rows_body, &test));
+    io_test_stop(&test);
+}
+
+static cn_status jsonl_declared_column(void *, uint64_t index, struct io_column *out)
+{
+    static const char *const names[] = {"id", "at", "f", "s", "b", "any"};
+    static const uint8_t tags[] = {FMT_TAG_INTEGER, FMT_TAG_DATE, FMT_TAG_FLOAT, FMT_TAG_STRING, FMT_TAG_FALSE, 0};
+    *out = (struct io_column){.name = {(const uint8_t *)names[index], strlen(names[index])}, .tag = tags[index]};
+    return CN_OK;
+}
+
+static void jsonl_declared(struct io_test *test, struct fixture *fix, int *failed)
+{
+    static const char *const reasons[] = {
+        "not an integer",       "not a date",       "not a string", "a key that is not a column",
+        "a line that is not a JSON object", "text after the JSON value", "repeated key", "object key expected",
+        "number out of range",  "not a float"};
+    static const char line1[] = "{\"id\":1,\"at\":\"2024-01-02\",\"f\":3,\"s\":\"x\",\"b\":false,\"any\":[1]}\n";
+    static const char text[] = "{\"id\":1,\"at\":\"2024-01-02\",\"f\":3,\"s\":\"x\",\"b\":false,\"any\":[1]}\n"
+                               "{\"id\":1.5}\n"
+                               "{\"at\":\"nope\"}\n"
+                               "{\"s\":5}\n"
+                               "{\"zz\":1}\n"
+                               "[1]\n"
+                               "{\"id\":1} x\n"
+                               "{\"id\":1,\"id\":2}\n"
+                               "{bad\n"
+                               "{\"f\":1e400}\n"
+                               "{\"id\":2,\"f\":\"1\"}\n"
+                               "{\"id\":3,\"b\":null}\n";
+    char names[256];
+    struct io_schema schema = {.n_columns = 6, .column = jsonl_declared_column};
+    static struct memory_sink rejects;
+    memset(&rejects, 0, sizeof(rejects));
+    struct io_sink sink = {.write = memory_write, .ctx = &rejects};
+    struct io_options options = {.schema = &schema, .on_error = IO_ON_ERROR_SKIP, .reject = &sink, .reject_limit = 10};
+    // Declared columns need no sample, so a stream reads.
+    CN_CHECK(json_read(fix, IO_FMT_JSONL, &options, text, false, names, sizeof names) == CN_OK);
+    CN_CHECK(text_is("1,date,3,x,f,L;3,-,-,-,-,-;"));
+    CN_CHECK(names_are(names, "id:3,at:12,f:4,s:5,b:2,any:0"));
+    const char *at = rejects.text;
+    for (uint32_t i = 0; i < sizeof(reasons) / sizeof(reasons[0]); i++) {
+        char want[16];
+        snprintf(want, sizeof(want), "3,%u,", i + 2);
+        bool found = strncmp(at, want, strlen(want)) == 0 && strstr(at, reasons[i]) != nullptr;
+        if (!found) printf("  reject %u: %.60s\n", i, at);
+        CN_CHECK(found);
+        const char *next = strstr(at, "\n3,");
+        at = next != nullptr ? next + 1 : at + strlen(at);
+    }
+    options.reject_limit = 9;
+    CN_CHECK(json_read(fix, IO_FMT_JSONL, &options, text, false, names, sizeof names) == CN_ERR_IMPORT_LIMIT);
+    // Without skip the first bad line stops the read, naming its line, column and the value's byte.
+    options = (struct io_options){.schema = &schema};
+    CN_CHECK(json_read(fix, IO_FMT_JSONL, &options, text, false, names, sizeof names) == CN_ERR_IMPORT_CORRUPT);
+    char want[96];
+    snprintf(want, sizeof(want), "source #3:2:1: not an integer at byte %zu", sizeof(line1) - 1 + 6);
+    CN_CHECK(strstr(test->base.error.message, want) != nullptr);
+}
+
+static void jsonl_declared_body(void *arg, uint32_t, int *failed)
+{
+    nt_run(arg, jsonl_declared, failed);
+}
+
+CN_TEST(u_io_jsonl_declared)
+{
+    static struct io_test test;
+    CN_CHECK(io_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, jsonl_declared_body, &test));
+    io_test_stop(&test);
+}
+
+static void jsonl_long(struct io_test *test, struct fixture *fix, int *failed)
+{
+    enum : uint32_t { LONG = 70000, ITEMS = 300 };
+    static char text[LONG + ITEMS * 8 + 256];
+    static uint8_t value[LONG + 16];
+    // The first line passes the input area: it is sampled and read through temp, its long values temp large values.
+    size_t n = (size_t)snprintf(text, sizeof text, "{\"id\":1,\"text\":\"");
+    memset(text + n, 'a', LONG);
+    n += LONG;
+    n += (size_t)snprintf(text + n, sizeof text - n, "\",\"list\":[");
+    for (uint32_t i = 0; i < ITEMS; i++) n += (size_t)snprintf(text + n, sizeof text - n, "%s\"abcd\"", i ? "," : "");
+    n += (size_t)snprintf(text + n, sizeof text - n, "]}\n{\"id\":2,\"text\":\"s\",\"list\":[]}\n");
+    struct memory_source memory = {.bytes = (const uint8_t *)text, .len = n, .test = test};
+    struct io_source src = source_of(&memory, true);
+    struct io_options options = {0};
+    struct io_reader reader;
+    CN_CHECK(io_reader_open(&reader, &fix->ctx, IO_FMT_JSONL, &options, &src, nullptr) == CN_OK);
+    uint32_t rows = 0;
+    for (cn_status status; (status = io_reader_next(&reader, fix->batch.ptr)) == CN_OK;) {
+        struct exec_batch *batch = fix->batch.ptr;
+        for (uint32_t row = 0; row < batch->rows; row++, rows++) {
+            val_ref id, list;
+            exec_cell_get(batch, 1, row, &id);
+            exec_cell_get(batch, 3, row, &list);
+            CN_CHECK(id.tag == FMT_TAG_INTEGER && id.u.i == rows + 1);
+            if (rows == 0) {
+                CN_CHECK(cell_content(fix, 2, row, FMT_TAG_STRING, value, sizeof value) == LONG && value[LONG - 1] == 'a');
+                CN_CHECK(list.tag == FMT_TAG_LOB_REF &&
+                         ((const lob_loc *)(const void *)list.u.raw)->lob.inner_tag == FMT_TAG_LIST);
+            } else {
+                CN_CHECK(list.tag == FMT_TAG_LIST);
+            }
+        }
+        exec_batch_unref(fix->ctx.lobs, batch);
+    }
+    CN_CHECK(rows == 2);
+    io_reader_close(&reader);
+}
+
+static void jsonl_long_body(void *arg, uint32_t, int *failed)
+{
+    nt_run(arg, jsonl_long, failed);
+}
+
+CN_TEST(u_io_jsonl_long)
+{
+    static struct io_test test;
+    CN_CHECK(io_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, jsonl_long_body, &test));
+    io_test_stop(&test);
+}
+
+static void jsonl_wide(struct io_test *test, struct fixture *fix, int *failed)
+{
+    enum : uint32_t { COLS = 600 };
+    static char text[COLS * 32];
+    size_t n = 0;
+    // Past a batch's own columns, keys out of column order in the second line: the index finds them.
+    for (uint32_t i = 0; i < COLS; i++) n += (size_t)snprintf(text + n, sizeof text - n, "%s\"c%u\":%u", i ? "," : "{", i, i);
+    n += (size_t)snprintf(text + n, sizeof text - n, "}\n");
+    for (uint32_t i = COLS; i-- > 0;)
+        n += (size_t)snprintf(text + n, sizeof text - n, "%s\"c%u\":%u", i + 1 == COLS ? "{" : ",", i, 1000 + i);
+    n += (size_t)snprintf(text + n, sizeof text - n, "}\n");
+    struct memory_source memory = {.bytes = (const uint8_t *)text, .len = n, .test = test};
+    struct io_source src = source_of(&memory, true);
+    struct io_options options = {0};
+    struct io_reader reader;
+    uint32_t base = tmp_test_slabs(&test->base);
+    // Parked inside the prelude, then between batches: a parked reader holds no slab.
+    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_JSONL, &options, &src, nullptr);
+    uint32_t rows = 0;
+    while (status == CN_OK) {
+        status = io_reader_park(&reader);
+        if (status == CN_OK && tmp_test_slabs(&test->base) != base) status = CN_ERR_INTERNAL;
+        if (status == CN_OK) status = io_reader_unpark(&reader);
+        if (status == CN_OK) status = io_reader_next(&reader, fix->batch.ptr);
+        if (status != CN_OK) break;
+        struct exec_batch *batch = fix->batch.ptr;
+        bool right = batch->n_cols == COLS + 1;
+        for (uint32_t row = 0; row < batch->rows; row++, rows++) {
+            // Overflow columns come from the row's iterator, in column order.
+            struct exec_ov_iter iter;
+            right = right && exec_ov_open(&fix->ctx, batch, row, &iter) == CN_OK;
+            for (uint32_t col = 1; col <= COLS && right; col++) {
+                val_ref v = {0};
+                uint32_t got = 0;
+                if (col < EXEC_COLS_MAX - 1)
+                    exec_cell_get(batch, col, row, &v);
+                else
+                    right = exec_ov_next(&iter, &got, &v) == CN_OK && got == col;
+                right = right && v.tag == FMT_TAG_INTEGER && v.u.i == (rows == 0 ? 0 : 1000) + col - 1;
+            }
+        }
+        CN_CHECK(right);
+        exec_batch_unref(fix->ctx.lobs, batch);
+    }
+    CN_CHECK(status == CN_EOF && rows == 2);
+    io_reader_close(&reader);
+}
+
+static void jsonl_wide_body(void *arg, uint32_t, int *failed)
+{
+    nt_run(arg, jsonl_wide, failed);
+}
+
+CN_TEST(u_io_jsonl_wide)
+{
+    static struct io_test test;
+    CN_CHECK(io_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, jsonl_wide_body, &test));
+    io_test_stop(&test);
+}
+
+static void json_documents(struct io_test *test, struct fixture *fix, int *failed)
+{
+    char names[256];
+    struct io_options options = {0};
+    // An array's elements are the rows, written over any lines; its whole text is read once, so a stream reads.
+    static const char array[] = "\xEF\xBB\xBF[\n"
+                                "  {\"id\": 1,\n"
+                                "   \"name\": \"a\\n\"},\n"
+                                "  {\"id\": 2, \"tags\": [1,\r\n"
+                                "     2]}\n"
+                                "]\n";
+    CN_CHECK(json_read(fix, IO_FMT_JSON, &options, array, false, names, sizeof names) == CN_OK);
+    CN_CHECK(text_is("1,a\n,-;2,-,L;") && names_are(names, "id:0,name:0,tags:0"));
+    CN_CHECK(json_read(fix, IO_FMT_JSON, &options, " { \"id\" : 7 }\n", true, names, sizeof names) == CN_OK &&
+             text_is("7;"));
+    CN_CHECK(json_read(fix, IO_FMT_JSON, &options, "[ ]", true, names, sizeof names) == CN_OK && text_is(""));
+    CN_CHECK(json_read(fix, IO_FMT_JSON, &options, "", true, names, sizeof names) == CN_OK && text_is(""));
+    // A document that is not one array or object stops the read, naming the byte.
+    static const char *const bad[][3] = {
+        {"[{\"a\":1},,{\"a\":2}]", "a value expected in the array", "at byte 9"},
+        {"[{\"a\":1},]", "a value expected in the array", "at byte 9"},
+        {"[{\"a\":1}] x", "text after the JSON document", "at byte 10"},
+        {"\"x\"", "a JSON document is an array or an object", "at byte 0"},
+        {"[{\"a\":1}", "the JSON document ends inside a value", "at byte 8"},
+    };
+    for (uint32_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        bool refused = json_read(fix, IO_FMT_JSON, &options, bad[i][0], true, names, sizeof names) ==
+                           CN_ERR_IMPORT_CORRUPT &&
+                       strstr(test->base.error.message, bad[i][1]) != nullptr &&
+                       strstr(test->base.error.message, bad[i][2]) != nullptr;
+        if (!refused) printf("  %s: %s\n", bad[i][0], test->base.error.message);
+        CN_CHECK(refused);
+    }
+    // An element is a row: one that is not an object, or with a line end in a string, fails as its row.
+    CN_CHECK(json_read(fix, IO_FMT_JSON, &options, "[{\"a\":1}, 2]", true, names, sizeof names) ==
+             CN_ERR_IMPORT_CORRUPT);
+    CN_CHECK(strstr(test->base.error.message, "source #3:2: a line that is not a JSON object") != nullptr);
+    CN_CHECK(json_read(fix, IO_FMT_JSON, &options, "[{\"a\":\"x\ny\"}]", true, names, sizeof names) ==
+             CN_ERR_IMPORT_CORRUPT);
+    CN_CHECK(strstr(test->base.error.message, "control character in a string") != nullptr);
+    // Parked in the prelude and between batches: the rows resume from the staged lines.
+    struct memory_source memory = {.bytes = (const uint8_t *)array, .len = sizeof(array) - 1, .test = test};
+    struct io_source src = source_of(&memory, false);
+    struct io_reader reader;
+    uint32_t base = tmp_test_slabs(&test->base), rows = 0;
+    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_JSON, &options, &src, nullptr);
+    status = status == CN_OK ? io_reader_park(&reader) : status;
+    // A stream cannot be read again: it parks only once staged, in the rows.
+    CN_CHECK(status == CN_ERR_ARGUMENT);
+    io_reader_close(&reader);
+    src = source_of(&memory, true);
+    status = io_reader_open(&reader, &fix->ctx, IO_FMT_JSON, &options, &src, nullptr);
+    while (status == CN_OK) {
+        status = io_reader_park(&reader);
+        if (status == CN_OK && tmp_test_slabs(&test->base) != base) status = CN_ERR_INTERNAL;
+        if (status == CN_OK) status = io_reader_unpark(&reader);
+        if (status == CN_OK) status = io_reader_next(&reader, fix->batch.ptr);
+        if (status != CN_OK) break;
+        rows += ((struct exec_batch *)fix->batch.ptr)->rows;
+        exec_batch_unref(fix->ctx.lobs, fix->batch.ptr);
+    }
+    CN_CHECK(status == CN_EOF && rows == 2);
+    io_reader_close(&reader);
+}
+
+static void json_documents_body(void *arg, uint32_t, int *failed)
+{
+    nt_run(arg, json_documents, failed);
+}
+
+CN_TEST(u_io_json_documents)
+{
+    static struct io_test test;
+    CN_CHECK(io_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, json_documents_body, &test));
     io_test_stop(&test);
 }

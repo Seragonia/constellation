@@ -75,6 +75,8 @@ bool buf_try_fix_resident(buf_pool *pool, uint8_t file, fmt_pref expect, enum bu
 bool buf_fix_lost(buf_pool *pool, uint8_t file, uint64_t page_id, buf_frame **out);
 /* mode is what the caller holds now: the mode it fixed with, or the one buf_latch added. */
 void buf_unfix(buf_pool *pool, buf_frame *frame, enum buf_mode mode);
+/* The pins the calling worker holds; a task ends its turn holding none. */
+uint32_t buf_pins_held(buf_pool *pool);
 /* Latches a frame fixed with BUF_PIN, ranked like any latch. */
 void buf_latch(buf_pool *pool, buf_frame *frame, enum buf_mode mode);
 /* Page size bytes, valid while fixed. */

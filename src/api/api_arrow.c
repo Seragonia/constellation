@@ -910,12 +910,20 @@ static cn_status put_var(struct ax_state *state, struct ax_field *field, const v
     return entry_end(state, field, count->bytes);
 }
 
-/* A decimal as its plain text, read in pieces. */
+/* A decimal as its plain text, read in pieces, or from its lob when it is large. */
 static cn_status put_decimal(struct ax_state *state, struct ax_field *field, const cn_value *value)
 {
-    if (value->flags & CN_VALUE_LARGE)
-        return fail(state, CN_ERR_ARROW_SCHEMA, "column %u, row %u: a decimal above 1,000 bytes has no Arrow form",
-                    state->col, state->row);
+    if (value->flags & CN_VALUE_LARGE) {
+        cn_lob lob;
+        uint64_t len = 0;
+        cn_status status = cn_value_reader_lob(state->reader, &lob);
+        if (status != CN_OK) return fail(state, status, "opening a large decimal of column %u, row %u", state->col,
+                                         state->row);
+        status = cn_lob_size(lob, &len);
+        (void)cn_lob_close(lob);
+        if (status != CN_OK) return fail(state, status, "sizing a large decimal");
+        return put_var(state, field, nullptr, len);
+    }
     struct ax_count *count = count_of(state, field);
     char piece[256];
     uint64_t len = 0;

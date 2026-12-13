@@ -124,6 +124,7 @@ struct path_state {
     const struct store_rows *rows;
     plan_ref exprs; /* compiled: move predicates, then the path predicate, then graph_expr */
     plan_ref bindings, bound_rels, types_ref;
+    struct exec_inline *inl; /* the path predicate's subqueries */
     uint64_t graph, row_graph, k, gen, start, target, round, n_pairs, n_edges, n_queue, n_accepts, n_ends, ai, n_open,
         depth, n_key_words, side_gen, walk_gen;
     uint32_t from_col, to_col, path_col, n_out, n_bind, n_moves, start_state, path_pred, graph_pred;
@@ -450,6 +451,7 @@ static cn_status path_open(exec_op *oper, struct exec_ctx *ctx)
                                  .selector = params.selector,
                                  .to_bound = (params.flags & PLAN_PARAM_TO_BOUND) != 0,
                                  .rdf = sem.cmp_mode == VAL_CMP_SPARQL_TERM || sem.cmp_mode == VAL_CMP_SPARQL_VALUE};
+    if (node.child_count > 1) CN_TRY(exec_inline_open(oper, &state->inl));
     CN_TRY(exec_op_slab(oper, &state->slab));
     struct path_area *area = area_of(state);
     memset(area, 0, sizeof *area);
@@ -1174,13 +1176,14 @@ static cn_status item_value(exec_op *oper, const struct step *step, bool rel, va
     return rel ? rel_value(oper, step, buf, out) : node_value(oper, step->node, buf, out);
 }
 
-/* A binding's elements, in path order: a list, or with PLAN_PATH_BIND_ONE the last of them. */
+/* A binding's elements, in path order: a list, or with PLAN_PATH_BIND_ONE the last of them; with PLAN_PATH_BIND_POS
+ * their steps' positions instead. */
 static cn_status binding_put(exec_op *oper, const struct path_view *view, uint64_t entry, struct exec_batch *batch)
 {
     struct exec_ctx *ctx = exec_op_ctx(oper);
     uint64_t idx = 0;
     CN_TRY(plan_list_get(ctx->arena, path_of(oper)->bindings, entry, &idx));
-    bool one = (idx & PLAN_PATH_BIND_ONE) != 0;
+    bool one = (idx & PLAN_PATH_BIND_ONE) != 0, pos = (idx & PLAN_PATH_BIND_POS) != 0;
     uint32_t col = (uint32_t)idx;
     struct enc_sink sizes = {{enc_write}, nullptr, 0};
     uint64_t count = 0;
@@ -1205,7 +1208,10 @@ static cn_status binding_put(exec_op *oper, const struct path_view *view, uint64
             if (status == CN_OK) status = binds(oper, &step, entry + 1, &rel, &node);
             for (uint32_t part = 0; part < 2 && status == CN_OK; part++) {
                 if (!(part == 0 ? rel : node)) continue;
-                status = item_value(oper, &step, part == 0, &last);
+                if (pos)
+                    last = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = (int64_t)i};
+                else
+                    status = item_value(oper, &step, part == 0, &last);
                 if (status != CN_OK || one) continue;
                 if (pass == 0) {
                     count++;
@@ -1240,7 +1246,8 @@ static cn_status row_fill(exec_op *oper, const struct path_view *view, struct ex
     return CN_OK;
 }
 
-/* The path predicate over the would-be output row. */
+/* The path predicate over the would-be output row. CN_CALL when one of its subqueries must run first: the search
+ * offers the same path again, which replays the test. */
 static cn_status path_test(exec_op *oper, const struct path_view *view, bool *pass)
 {
     const struct path_state *state = path_of(oper);
@@ -1255,7 +1262,10 @@ static cn_status path_test(exec_op *oper, const struct path_view *view, bool *pa
         return status;
     }
     CN_TRY(exec_batch_row_end(ctx, eval));
-    status = test_index(oper, state->path_pred, pass);
+    if (state->inl != nullptr) status = exec_inline_begin(state->inl);
+    if (status == CN_OK) status = test_index(oper, state->path_pred, pass);
+    ctx->subqueries = nullptr;
+    if (status == CN_OK && state->inl != nullptr) exec_inline_row_done(state->inl);
     eval_reset(oper);
     return status;
 }
@@ -1360,7 +1370,10 @@ static cn_status match_key(exec_op *oper, const struct path_view *view, struct k
             if (step.has_rel) break;
         }
         for (uint32_t idx = 1; idx <= state->n_bind; idx++) {
-            uint64_t count = 0;
+            uint64_t count = 0, entry = 0;
+            // Positions only tell how the groups split the match, which makes no other match.
+            CN_TRY(plan_list_get(exec_op_ctx(oper)->arena, state->bindings, idx - 1, &entry));
+            if (entry & PLAN_PATH_BIND_POS) continue;
             for (uint64_t i = pos; i < end; i++) {
                 bool rel = false, node = false;
                 CN_TRY(view_step(view, i, &step));
@@ -2084,6 +2097,8 @@ static void path_close(exec_op *oper)
         exec_op_slab_put(oper, state->eval_slab);
         state->eval_slab = (mem_slab){0};
     }
+    exec_inline_close(state->inl);
+    state->inl = nullptr;
 }
 
 const exec_vtab exec_path_vtab = {path_open, path_push, nullptr, path_park, path_unpark, exec_no_shrink, path_close};

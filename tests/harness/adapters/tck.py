@@ -702,12 +702,12 @@ class Driver:
         phase = PHASES.get(self.lib.cn_error_phase(error), "unknown")
         return {"status": "error", "error": {"code": status, "language_code": code, "phase": phase, "message": message}}
 
-    def run(self, text: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def run(self, text: str, params: dict[str, Any] | None = None, lang: int = CN_LANG_OPENCYPHER) -> dict[str, Any]:
         """One statement in autocommit: its columns and rows as JSON values, or its error."""
         error = (ctypes.c_uint64 * 99)()
         stmt = ctypes.c_uint64(0)
         data = text.encode("utf-8")
-        status = self.lib.cn_prepare(self.conn, CN_LANG_OPENCYPHER, data, len(data), 0, ctypes.byref(stmt), error)
+        status = self.lib.cn_prepare(self.conn, lang, data, len(data), 0, ctypes.byref(stmt), error)
         if status != CN_OK:
             return self._failure(error, status)
         try:

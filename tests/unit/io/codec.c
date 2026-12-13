@@ -161,6 +161,10 @@ static void sizes_body(void *arg, uint32_t, int *failed)
         g_packed[len] = 0x5A;
         CN_CHECK(refused(test, codec, UINT64_MAX, len + 1, CN_ERR_IMPORT_CORRUPT, UINT64_MAX));
     }
+    memset(g_packed, 0xff, 16);
+    CN_CHECK(refused(test, IO_CODEC_GZIP, UINT64_MAX, 16, CN_ERR_IMPORT_CORRUPT, UINT64_MAX));
+    CN_CHECK(refused(test, IO_CODEC_ZSTD, UINT64_MAX, 16, CN_ERR_IMPORT_CORRUPT, UINT64_MAX));
+    CN_CHECK(refused(test, IO_CODEC_SNAPPY, UINT64_MAX, 16, CN_ERR_IMPORT_CORRUPT, UINT64_MAX));
     // Checksums one bit off: the gzip CRC (8 bytes before the end of the first member's trailer is the CRC), the
     // zstd content checksum (the first frame's last 4 bytes), the LZ4 frame's header and content checksums.
     uint32_t len = io_test_file("p1000.gz", g_packed, VECTOR_MAX);

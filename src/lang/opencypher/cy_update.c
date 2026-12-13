@@ -11,6 +11,7 @@ struct cy_update {
     plan_ref on_create;
     plan_ref on_match;
     plan_ref targets; /* DELETE */
+    plan_ref unwound; /* DELETE: the indexes of the targets that may be paths */
     plan_ref outer;   /* MERGE: the plan before it, the match plan, the pattern's element columns */
     plan_ref match;
     plan_ref elems;
@@ -570,12 +571,45 @@ static cn_status create_finish(struct cy_bind *bind, const struct cy_update *rec
     return bind_paths(bind, rec);
 }
 
+/* A target that may be a path deletes its elements: per row, an Apply unwinds what each such target removes, so the
+ * row count after DELETE stays. */
 static cn_status delete_finish(struct cy_bind *bind, const struct cy_update *rec)
 {
     struct plan_delete record = {
         .targets = rec->targets, .graph = bind->graph, .detach = (bind->top.node.flags & CY_FLAG_DETACH) ? 1 : 0};
     CN_TRY(cy_place(bind));
-    return write_node(bind, PLAN_OP_DELETE, &record, sizeof record, &bind->ctx.plan);
+    if (rec->unwound == 0) return write_node(bind, PLAN_OP_DELETE, &record, sizeof record, &bind->ctx.plan);
+    uint64_t n_unwound = 0, n_targets = 0;
+    plan_ref saved = 0, targets = 0, inner = 0, outer = 0, apply = 0;
+    CN_TRY(plan_list_count(bind->arena, rec->unwound, &n_unwound));
+    CN_TRY(plan_list_count(bind->arena, rec->targets, &n_targets));
+    CN_TRY(cy_ctx_save(bind, &saved));
+    CN_TRY(cy_ctx_nested(bind));
+    for (uint64_t i = 0, next = 0; i < n_targets; i++) {
+        plan_ref target = 0;
+        CN_TRY(cy_get(bind, rec->targets, i, &target));
+        if (next < n_unwound) {
+            uint64_t at = 0;
+            CN_TRY(cy_get(bind, rec->unwound, next, &at));
+            if (at == i) {
+                struct plan_unwind unwind = {.out_col = bind->ctx.n_cols};
+                CN_TRY(cy_call(bind, 0, "delete:items", &target, 1, true, &unwind.list));
+                CN_TRY(cy_node(bind, PLAN_OP_UNWIND, bind->ctx.plan, &unwind, sizeof unwind, &bind->ctx.plan));
+                CN_TRY(cy_column(bind, bind->ctx.n_cols++, &target));
+                next++;
+            }
+        }
+        CN_TRY(cy_append(bind, &targets, target));
+    }
+    record.targets = targets;
+    CN_TRY(write_node(bind, PLAN_OP_DELETE, &record, sizeof record, &bind->ctx.plan));
+    struct plan_aggregate one_row = {0}; // the Apply keeps each row once
+    CN_TRY(cy_node(bind, PLAN_OP_AGGREGATE, bind->ctx.plan, &one_row, sizeof one_row, &inner));
+    CN_TRY(cy_ctx_restore(bind, saved));
+    CN_TRY(cy_source(bind, &outer));
+    CN_TRY(cy_apply(bind, outer, inner, bind->ctx.n_cols, PLAN_JOIN_INNER, PLAN_COL_NONE, &apply));
+    bind->ctx.plan = apply;
+    return CN_OK;
 }
 
 /* MERGE */
@@ -832,6 +866,12 @@ static cn_status update_absorb(struct cy_bind *bind, struct cy_bind_frame *frame
         struct plan_write_item item;
         CN_TRY(cy_read(bind, frame->keep[0], &item, sizeof item));
         item.value = got.expr;
+        // A property holds a simple value or a list of them: anything else is a TypeError when the value is known.
+        const uint32_t nested = CY_BIT(FMT_TAG_LIST) | CY_BIT(FMT_TAG_MAP);
+        bool may_nest = !cy_type_known(got.type) || (got.type.tags & CY_BIT(FMT_TAG_MAP)) ||
+                        ((got.type.tags & CY_BIT(FMT_TAG_LIST)) && (got.type.elem == 0 || (got.type.elem & nested)));
+        if (item.op == PLAN_WRITE_PROPERTY && may_nest)
+            CN_TRY(cy_call(bind, 0, "property:value", &got.expr, 1, true, &item.value));
         frame->extra++;
         return write_add(bind, rec, frame->keep[1], &item);
     }
@@ -842,6 +882,8 @@ static cn_status update_absorb(struct cy_bind *bind, struct cy_bind_frame *frame
                                                           CY_BIT(FMT_TAG_LIST) | CY_BIT(FMT_TAG_MAP))))
             return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_INVALID_ARGUMENT_TYPE, target.offset,
                            "DELETE takes a node, a relationship or a path");
+        if (!cy_type_known(got.type) || (got.type.tags & CY_BIT(FMT_TAG_PATH)))
+            CN_TRY(cy_append(bind, &rec->unwound, frame->extra));
         frame->extra++;
         return cy_append(bind, &rec->targets, got.expr);
     }

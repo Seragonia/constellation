@@ -86,14 +86,12 @@ CN_TEST(u_api_template_languages)
         const char *want;
     } built[] = {
         {CN_LANG_OPENCYPHER, "lang_opencypher", "RETURN 1 AS one", "1"},
+        {CN_LANG_GQL, "lang_gql", "FOR x IN [5] RETURN x", "5"},
         {CN_LANG_GREMLIN, "lang_gremlin", "g.inject(7)", "7"},
         {CN_LANG_SPARQL, "lang_sparql", "SELECT (1 AS ?one) WHERE {}", "1"},
         {CN_LANG_GRAPHQL, "lang_graphql", "{ __typename }", "{\"data\":{\"__typename\":\"Query\"}}"},
     };
-    static const struct {
-        uint32_t lang;
-        const char *name;
-    } unbuilt[] = {{CN_LANG_GQL, "lang_gql"}, {CN_LANG_SQLPGQ, "lang_sqlpgq"}};
+    const uint32_t no_language = 3;
     char path[MAX_PATH];
     cn_db database;
     cn_conn conn;
@@ -105,11 +103,7 @@ CN_TEST(u_api_template_languages)
         CN_CHECK(add_template(database, built[i].name, built[i].lang, built[i].text, nullptr) == CN_OK);
         CN_CHECK(template_gives(conn, built[i].name, built[i].want, 1));
     }
-    for (uint32_t i = 0; i < sizeof unbuilt / sizeof unbuilt[0]; i++) {
-        CN_CHECK(add_template(database, unbuilt[i].name, unbuilt[i].lang, "RETURN 1", nullptr) == CN_ERR_UNSUPPORTED);
-        cn_stmt stmt;
-        CN_CHECK(prepare_template(conn, unbuilt[i].name, &stmt) == CN_ERR_ARGUMENT);
-    }
+    CN_CHECK(add_template(database, "lang_no_language", no_language, "RETURN 1", nullptr) == CN_ERR_ARGUMENT);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path));

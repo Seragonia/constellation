@@ -4,7 +4,7 @@
 #include "exec.h"
 #include "io_test.h"
 
-enum : uint32_t { OUT_MAX = 32u << 20, LONG_BYTES = 5000, MANY_ROWS = 300000, N_COLS_MAX = 16 };
+enum : uint32_t { OUT_MAX = 32u << 20, LONG_BYTES = 5000, MANY_ROWS = 1000050, N_COLS_MAX = 16 };
 static uint8_t g_out[OUT_MAX];
 static char g_long[LONG_BYTES];
 
@@ -97,33 +97,59 @@ static void fixture_close(struct fixture *fix)
     exec_lobs_close(fix->ctx.lobs);
 }
 
-/* Writes rows of n_cols cells each through a batch of any-typed columns; the status of the first failing step, and
- * of close with commit when every step passed. */
+/* Appends one row of n cells, pushing the batch to the writer first when it is full. */
+static cn_status row_put(struct fixture *fix, struct io_writer *writer, struct exec_batch *batch, const val_ref *cells,
+                         uint32_t n)
+{
+    cn_status added = exec_row_append(&fix->ctx, batch, cells, n);
+    if (added != CN_PENDING) return added;
+    cn_status status = io_writer_push(writer, batch);
+    exec_batch_unref(fix->ctx.lobs, batch);
+    exec_batch_clear(batch);
+    return status != CN_OK ? status : exec_row_append(&fix->ctx, batch, cells, n);
+}
+
+/* A Parquet writer's input row, as a ParquetTranspose gives it: (group, column, row, value). */
+static cn_status cell_put(struct fixture *fix, struct io_writer *writer, struct exec_batch *batch, int64_t group,
+                          int64_t col, int64_t row, val_ref value)
+{
+    const val_ref cells[4] = {{.tag = FMT_TAG_INTEGER, .u.i = group},
+                              {.tag = FMT_TAG_INTEGER, .u.i = col},
+                              {.tag = FMT_TAG_INTEGER, .u.i = row},
+                              value};
+    return row_put(fix, writer, batch, cells, 4);
+}
+
+/* Writes rows of n_cols cells each through a batch of any-typed columns, for Parquet and Arrow transposed into one group; the
+ * status of the first failing step, and of close with commit when every step passed. */
 static cn_status write_rows(struct fixture *fix, uint8_t format, const struct io_options *options,
                             const struct table *table, const val_ref *cells, uint32_t rows, struct mem_sink *sink)
 {
     *sink = (struct mem_sink){0};
     struct io_sink io_sink = {.write = sink_write, .finish = sink_finish, .ctx = sink};
     struct io_schema schema = {.n_columns = table->n_cols, .column = table_column, .ctx = (void *)table};
+    const bool columnar = format == IO_FMT_PARQUET || format == IO_FMT_ARROW_STREAM || format == IO_FMT_ARROW_FILE;
+    const uint32_t width = columnar ? 4 : table->n_cols;
     struct exec_col_def defs[N_COLS_MAX];
-    for (uint32_t i = 0; i < table->n_cols; i++) defs[i] = (struct exec_col_def){.kind = EXEC_COL_CELL};
+    for (uint32_t i = 0; i < width; i++) defs[i] = (struct exec_col_def){.kind = EXEC_COL_CELL};
     struct exec_batch *batch = fix->in.ptr;
-    CN_ASSERT(exec_batch_init(batch, defs, table->n_cols, 0, 0) == CN_OK);
+    CN_ASSERT(exec_batch_init(batch, defs, width, 0, 0) == CN_OK);
     struct io_writer writer;
     cn_status status = io_writer_open(&writer, &fix->ctx, format, options, &io_sink, &schema);
-    for (uint32_t row = 0; status == CN_OK && row < rows;) {
-        cn_status added = exec_row_append(&fix->ctx, batch, cells + row * table->n_cols, table->n_cols);
-        if (added == CN_OK) {
-            row++;
-            continue;
+    if (columnar && status == CN_OK && rows > 0)
+        status = cell_put(fix, &writer, batch, 0, -1, rows, (val_ref){.tag = FMT_TAG_NULL});
+    for (uint32_t col = 0; columnar && col < table->n_cols; col++)
+        for (uint32_t row = 0; status == CN_OK && row < rows; row++) {
+            const val_ref *cell = cells + row * table->n_cols + col;
+            if (cell->tag != FMT_TAG_NULL) status = cell_put(fix, &writer, batch, 0, col, row, *cell);
         }
-        status = added != CN_PENDING ? added : io_writer_push(&writer, batch);
-        exec_batch_unref(fix->ctx.lobs, batch);
-        exec_batch_clear(batch);
-    }
+    for (uint32_t row = 0; !columnar && status == CN_OK && row < rows; row++)
+        status = row_put(fix, &writer, batch, cells + row * table->n_cols, table->n_cols);
     if (status == CN_OK) status = io_writer_push(&writer, batch);
     cn_status closed = io_writer_close(&writer, true);
     exec_batch_unref(fix->ctx.lobs, batch);
+    if (status != CN_OK && status != CN_ERR_EXPORT_LOSSY)
+        printf("  write: status %d %s\n", status, fix->test->base.error.message);
     return status != CN_OK ? status : closed;
 }
 
@@ -291,6 +317,10 @@ static void text_formats(struct fixture *fix, int *failed)
                     "column 's' holds a tab or a line break, which an unquoted field cannot hold") == 0);
     tsv[2] = str("");
     CN_CHECK(write_rows(fix, IO_FMT_TSV, &options, &table, tsv, 1, &sink) == CN_ERR_EXPORT_LOSSY);
+    options.null_text = base_src_slice(&(cn_slice){(const uint8_t *)g_long, LONG_BYTES});
+    tsv[2] = cells[22];
+    CN_CHECK(write_rows(fix, IO_FMT_TSV, &options, &table, tsv, 1, &sink) == CN_ERR_EXPORT_LOSSY);
+    CN_CHECK(!sink.commit);
     exec_lob_unref(fix->ctx.lobs, (const lob_loc *)(const void *)cells[22].u.raw);
 }
 
@@ -327,6 +357,11 @@ static void parquet(struct fixture *fix, int *failed)
         options.outer_codec = IO_CODEC_NONE;
         CN_CHECK(read_back(fix, IO_FMT_PARQUET, &options, &sink, cells, 13, 3));
     }
+    const struct table arrow = {.n_cols = 8, .names = names, .tags = tags};
+    for (uint8_t fmt = IO_FMT_ARROW_STREAM; fmt <= IO_FMT_ARROW_FILE; fmt++) {
+        CN_CHECK(write_rows(fix, fmt, &options, &arrow, cells, 1, &sink) == CN_OK);
+        CN_CHECK(read_back(fix, fmt, &options, &sink, cells, 8, 1));
+    }
     // A declared list has no Parquet form: refused before any byte. An any-typed column that changes type, and a
     // datetime with an offset, fail when met and the sink discards what it got.
     static const uint8_t list_tags[] = {FMT_TAG_LIST};
@@ -351,35 +386,33 @@ static void parquet_many(struct fixture *fix, int *failed)
     static const char *const names[] = {"id", "name"};
     static const uint8_t tags[] = {FMT_TAG_INTEGER, FMT_TAG_STRING};
     const struct table table = {.n_cols = 2, .names = names, .tags = tags};
-    static val_ref cells[2 * 1024];
-    static char text[1024][16];
     struct mem_sink sink = {0};
     struct io_sink io_sink = {.write = sink_write, .finish = sink_finish, .ctx = &sink};
     struct io_schema schema = {.n_columns = 2, .column = table_column, .ctx = (void *)&table};
     struct exec_batch *batch = fix->in.ptr;
-    CN_ASSERT(exec_batch_init(batch, (const struct exec_col_def[]){{.kind = EXEC_COL_CELL}, {.kind = EXEC_COL_CELL}}, 2,
-                              0, 0) == CN_OK);
+    struct exec_col_def defs[4];
+    for (uint32_t i = 0; i < 4; i++) defs[i] = (struct exec_col_def){.kind = EXEC_COL_CELL};
+    CN_ASSERT(exec_batch_init(batch, defs, 4, 0, 0) == CN_OK);
     struct io_writer writer;
     struct io_options options = {.outer_codec = IO_CODEC_SNAPPY};
     cn_status status = io_writer_open(&writer, &fix->ctx, IO_FMT_PARQUET, &options, &io_sink, &schema);
-    for (uint32_t row = 0; status == CN_OK && row < MANY_ROWS;) {
-        uint32_t n = 0;
-        for (; n < 1024 && row < MANY_ROWS; n++, row++) {
-            snprintf(text[n], sizeof text[n], "n%u", row);
-            cells[2 * n] = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = row};
-            cells[2 * n + 1] = row % 3 == 0 ? (val_ref){.tag = FMT_TAG_NULL} : str(text[n]);
-            cn_status added = exec_row_append(&fix->ctx, batch, cells + 2 * n, 2);
-            if (added == CN_PENDING) {
-                status = io_writer_push(&writer, batch);
-                exec_batch_clear(batch);
-                added = status == CN_OK ? exec_row_append(&fix->ctx, batch, cells + 2 * n, 2) : status;
-            }
-            if (added != CN_OK) status = added;
+    for (uint32_t first = 0, group = 0; status == CN_OK && first < MANY_ROWS; first += IO_PARQUET_GROUP_ROWS, group++) {
+        const uint32_t n = MANY_ROWS - first < IO_PARQUET_GROUP_ROWS ? MANY_ROWS - first : IO_PARQUET_GROUP_ROWS;
+        status = cell_put(fix, &writer, batch, group, -1, n, (val_ref){.tag = FMT_TAG_NULL});
+        for (uint32_t row = 0; status == CN_OK && row < n; row++)
+            status = cell_put(fix, &writer, batch, group, 0, row, (val_ref){.tag = FMT_TAG_INTEGER, .u.i = first + row});
+        for (uint32_t row = 0; status == CN_OK && row < n; row++) {
+            char text[16];
+            if ((first + row) % 3 == 0) continue;
+            snprintf(text, sizeof text, "n%u", first + row);
+            status = cell_put(fix, &writer, batch, group, 1, row, str(text));
         }
     }
     if (status == CN_OK) status = io_writer_push(&writer, batch);
+    const uint64_t written = io_writer_rows(&writer);
     cn_status closed = io_writer_close(&writer, true);
-    CN_CHECK(status == CN_OK && closed == CN_OK && sink.commit);
+    exec_batch_unref(fix->ctx.lobs, batch);
+    CN_CHECK(status == CN_OK && closed == CN_OK && sink.commit && written == MANY_ROWS);
     struct memory_source memory = {.len = sink.len};
     struct io_source src = {.read_at = memory_read_at, .size = memory_size, .ctx = &memory};
     struct io_reader reader;

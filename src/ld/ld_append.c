@@ -105,7 +105,9 @@ static cn_status constraint_key(struct ld_state *st, uint64_t rank)
     if (kl.node_source)
         return CN_OK;
     struct txn *txn = st->exec->txn;
-    const struct base_src name = base_src_slice(&kl.name);
+    struct val_reader reader;
+    struct base_src name;
+    CN_TRY(ld_text_src(&st->exec->run, &kl.name, &reader, &name));
     bool found = false;
     uint64_t label = 0;
     CN_TRY(store_name_find(txn, FMT_NAME_LABEL, &name, &found, &label));
@@ -242,14 +244,140 @@ cn_status ld_end_missing(struct ld_state *st, uint64_t rank, uint64_t seq, const
     CN_TRY(ld_vec_get(&st->keylabels, rank, &kl));
     const unsigned long long row = seq & (LD_ROWS_PER_SOURCE_MAX - 1), source = seq >> 48;
     char message[512];
-    if (st->append && kl.props_n == 0)
+    uint8_t head[256];
+    uint32_t shown = 0;
+    if (st->append && kl.props_n == 0) {
+        CN_TRY(ld_text_head(&st->exec->run, kl.name, head, sizeof head, &shown));
         snprintf(message, sizeof message,
                  "relationship row %llu of source %llu: its end's label %.*s has no declared key in the graph, so nodes "
                  "already in the graph cannot be matched",
-                 row, source, (int)kl.name.len, (const char *)kl.name.ptr);
-    else
+                 row, source, (int)shown, (const char *)head);
+    } else {
         snprintf(message, sizeof message, "relationship row %llu of source %llu has no %s node", row, source, end);
+    }
     return ld_fail(st, CN_ERR_CONSTRAINT, message);
+}
+
+static cn_status id_take(void *ctx, uint64_t id)
+{
+    struct ld_state *st = ctx;
+    return ld_vec_put(&st->set_ids, st->rep_n++, &id);
+}
+
+static cn_status id_at(void *ctx, uint64_t idx, uint64_t *id)
+{
+    struct ld_state *st = ctx;
+    return ld_vec_get(&st->set_ids, st->rep_at + idx, id);
+}
+
+/* The properties of the replaced node that its row does not set: the row's ids are sorted in the aux slab. */
+struct prop_keep {
+    struct ld_state *st;
+    const uint64_t *ids;
+    uint32_t n;
+};
+
+static cn_status prop_take(void *ctx, uint64_t prop, cn_slice, bool)
+{
+    const struct prop_keep *keep = ctx;
+    uint32_t low = 0, high = keep->n;
+    while (low < high) {
+        const uint32_t mid = low + (high - low) / 2;
+        if (keep->ids[mid] < prop)
+            low = mid + 1;
+        else
+            high = mid;
+    }
+    return low < keep->n && keep->ids[low] == prop ? CN_OK : id_take(keep->st, prop);
+}
+
+/* The node's existing labels, then their union with the row's (sorted in cells), into set_ids; whether it adds any. */
+static cn_status replaced_labels(struct ld_state *st, const struct store_owner *owner, bool *adds)
+{
+    st->rep_n = 0;
+    CN_TRY(store_element_labels(st->exec->txn, owner, id_take, st));
+    const uint64_t had = st->rep_n;
+    const uint64_t *row = (const uint64_t *)(const void *)st->cells.ptr;
+    uint64_t i = 0;
+    uint32_t j = 0;
+    while (i < had || j < st->nlab) {
+        uint64_t old = UINT64_MAX;
+        if (i < had)
+            CN_TRY(ld_vec_get(&st->set_ids, i, &old));
+        uint64_t id = old;
+        if (j < st->nlab && row[j] <= old) {
+            id = row[j];
+            i += row[j] == old;
+            j++;
+        } else {
+            i++;
+        }
+        CN_TRY(id_take(st, id));
+    }
+    st->rep_at = had;
+    *adds = st->rep_n - had != had;
+    return CN_OK;
+}
+
+/* The ids of the row's properties, sorted into aux, then the node's other properties into set_ids. */
+static cn_status replaced_props(struct ld_state *st, const struct store_owner *owner)
+{
+    uint64_t *ids = (uint64_t *)(void *)st->aux.ptr;
+    const uint8_t *pay = st->pay.ptr;
+    uint32_t n = 0;
+    for (uint32_t pos = LD_NODE_LABELS_AT + 8 * get_u32le(pay + 16); pos + 12 <= st->rec_len;
+         pos += 12 + get_u32le(pay + pos + 8)) {
+        struct ld_prop prop = {0};
+        CN_TRY(ld_vec_get(&st->props, get_u64le(pay + pos), &prop));
+        ids[n++] = prop.id;
+    }
+    ld_ids_sort(ids, n);
+    struct prop_keep keep = {st, ids, n};
+    st->rep_n = 0;
+    st->rep_at = 0;
+    return store_element_props(st->exec->txn, owner, prop_take, &keep);
+}
+
+/* A row that replaces a node of the graph (duplicates 'last'): the node gets the row's labels added and loses the
+ * properties the row does not set; BUILD_PROPS then sets the row's. Steps 6 to 10 of ld_append_nodes. */
+static cn_status replace_node(struct ld_state *st, uint64_t node)
+{
+    struct txn *txn = st->exec->txn;
+    const struct store_owner owner = {.kind = FMT_TAG_NODE, .graph = st->instance, .node = node};
+    if (st->sub == 6) {
+        bool adds = false;
+        CN_TRY(replaced_labels(st, &owner, &adds));
+        st->sub = adds ? 7 : 9;
+    }
+    if (st->sub == 7) {
+        if (!st->wait_armed) memset(&st->wst, 0, sizeof st->wst);
+        const cn_status status = store_intern_set_each(txn, &st->wst, &st->wait, FMT_NAME_LABEL_SET,
+                                                       st->rep_n - st->rep_at, id_at, st, &st->label_set);
+        st->wait_armed = status == CN_WAIT;
+        CN_TRY(status);
+        st->sub = 8;
+    }
+    if (st->sub == 8) {
+        if (!st->wait_armed) memset(&st->wst, 0, sizeof st->wst);
+        const cn_status status = store_node_set_labels(txn, &st->wst, &st->wait, st->instance, node, st->label_set);
+        st->wait_armed = status == CN_WAIT;
+        CN_TRY(status);
+        st->sub = 9;
+    }
+    if (st->sub == 9) {
+        CN_TRY(replaced_props(st, &owner));
+        st->sub = 10;
+    }
+    const val_ref null = {.tag = FMT_TAG_NULL};
+    for (; st->rep_at < st->rep_n; st->rep_at++) {
+        uint64_t prop = 0;
+        CN_TRY(ld_vec_get(&st->set_ids, st->rep_at, &prop));
+        if (!st->wait_armed) memset(&st->wst, 0, sizeof st->wst);
+        const cn_status status = store_prop_set(txn, &st->wst, &st->wait, &owner, prop, &null);
+        st->wait_armed = status == CN_WAIT;
+        CN_TRY(status);
+    }
+    return ld_vec_put(&st->nmap, st->cur_id, &node);
 }
 
 /* NODE_BUILD: each node of NODES, in rank order, is created by the store with its label set; nmap takes its id. The
@@ -279,7 +407,11 @@ cn_status ld_append_nodes(struct ld_state *st)
         }
         if (st->sub == 2) {
             CN_TRY(ld_node_labels(st));
-            st->sub = 5;
+            st->sub = get_u64le(pay + 8) >> 63 ? 6 : 5;
+        }
+        if (st->sub >= 6) {
+            CN_TRY(replace_node(st, get_u64le(pay + 8) & ~(1ull << 63)));
+            st->sub = 4;
         }
         if (st->sub == 5) {
             CN_TRY(ld_node_label_set(st));

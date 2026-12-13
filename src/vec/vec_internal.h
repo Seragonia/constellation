@@ -65,8 +65,13 @@ struct store_index_prep;
 struct store_wstate;
 struct sch_wait_desc;
 cn_status vec_ivf_change(struct txn *txn, const struct cat_index *index, const struct store_owner *owner,
-                         const val_ref *new_v, struct store_index_stmt *stmt, const struct run_ctx *ctx,
-                         struct store_wstate *wst, struct sch_wait_desc *wait, struct store_index_prep *prep);
+                         const val_ref *old_v, const val_ref *new_v, struct store_index_stmt *stmt,
+                         const struct run_ctx *ctx, struct store_wstate *wst, struct sch_wait_desc *wait,
+                         struct store_index_prep *prep);
+/* The flush: splits and merges of the leaves the statement's changes touched. */
+cn_status vec_ivf_flush_step(struct txn *txn, const struct cat_index *index, struct store_index_stmt *stmt,
+                             const struct run_ctx *ctx, struct store_wstate *wst, struct sch_wait_desc *wait,
+                             bool *done);
 void vec_ivf_stmt_drop(struct store_index_stmt *stmt);
 
 /* The build over existing data: validates every covered vector as vec_build does, then writes the tree and the lists
@@ -89,6 +94,8 @@ cn_status vec_probe_step(struct vec_probe *probe, bool *done);
 cn_status vec_probe_next(struct vec_probe *probe, struct store_owner *owner);
 /* Lists that held entries, and entries seen, for EXPLAIN and tests. */
 void vec_probe_counts(const struct vec_probe *probe, uint64_t *lists, uint64_t *entries);
+/* Whether the walk read every list and saw more entries than it reranks: only the exact scan then gives the top k. */
+bool vec_probe_cut(const struct vec_probe *probe);
 void vec_probe_close(struct vec_probe *probe);
 
 /* vector.search_exact and vector.search_approx. */

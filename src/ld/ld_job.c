@@ -190,6 +190,7 @@ static cn_status job_init(struct ld_state *st)
     st->batch_open = true;
     CN_TRY(ld_spec_check(st));
     st->rels_early = st->spec.missing == LD_MISSING_CREATE && st->n_rel_sources != 0;
+    st->synthetic = ld_test_synthetic.n != 0;
     return CN_OK;
 }
 
@@ -210,7 +211,9 @@ static cn_status open_phase(struct ld_state *st)
 {
     struct txn *txn = st->exec->txn;
     if (st->sub == 0) {
-        const struct base_src name = base_src_slice(&st->spec.graph);
+        struct val_reader reader;
+        struct base_src name;
+        CN_TRY(ld_text_src(&st->exec->run, &st->spec.graph, &reader, &name));
         uint64_t old = 0;
         cn_status status = store_graph_resolve(txn, &name, &old);
         if (status == CN_OK) {
@@ -271,7 +274,7 @@ cn_status ld_bulk_step(struct ld_job *job, bool *done)
         case LD_PH_BUILD_PROPS: status = st->append ? ld_append_props(st) : ld_pass_build_props(st); break;
         case LD_PH_SORT_LABELS: status = ld_pass_sort_labels(st); break;
         case LD_PH_BUILD_LABELS: status = ld_pass_build_labels(st); break;
-        case LD_PH_REL_PARSE: status = ld_pass_rel_parse(st); break;
+        case LD_PH_REL_PARSE: status = st->synthetic ? ld_synthetic_begin(st) : ld_pass_rel_parse(st); break;
         case LD_PH_NAMES_TYPE: status = ld_pass_names(st, FMT_NAME_RTYPE); break;
         case LD_PH_KEYMAP: status = ld_pass_keymap(st); break;
         case LD_PH_REL_JOIN: status = ld_pass_rel_join(st); break;
@@ -321,8 +324,13 @@ cn_status ld_bulk_step(struct ld_job *job, bool *done)
         if (st->phase == LD_PH_REL_SORT_SRC && st->keymap_used)
             st->phase = LD_PH_REL_SORT_ORDER;
         // No relationship source, or no relationship: the passes that only build relationship trees are skipped.
-        if (st->phase == LD_PH_REL_PARSE && (st->n_rel_sources == 0 || st->cut))
+        if (st->phase == LD_PH_REL_PARSE && (st->n_rel_sources == 0 || st->cut) && !st->synthetic)
             st->phase = LD_PH_STATS;
+        // Synthetic relationships come as the sorted runs: their parse, joins and sorts are not needed.
+        if (st->synthetic && ended == LD_PH_REL_PARSE)
+            st->phase = LD_PH_REL_BUILD_OUT;
+        if (st->synthetic && (st->phase == LD_PH_REL_SORT_IN || st->phase == LD_PH_REL_SORT_RTYPE))
+            st->phase++;
         if (st->phase == LD_PH_REL_BUILD_OUT && st->n_rels == 0)
             st->phase = LD_PH_STATS;
         // Append mode ends after the relationship properties, the quads and the rejects: the commit of the statement

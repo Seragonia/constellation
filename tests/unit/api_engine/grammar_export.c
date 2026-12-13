@@ -171,14 +171,17 @@ CN_TEST(u_api_grammar_export)
              strncmp(rows[0].text + first, " ::= ", 5) == 0 &&
              strncmp(rows[0].text + first + 5, rows[0].name, first) != 0);
     rows_free(rows, n);
+    CN_CHECK(export_rows(conn, CN_LANG_GQL, rows, &n) == CN_OK && n > MANY + 12 &&
+             strcmp(rows[0].kind, "production") == 0 && strcmp(rows[0].name, "gqlProgram") == 0);
+    rows_free(rows, n);
 
-    // Refusals: no out, a value that names no language, a language not built, a templates-only connection, a closed
-    // connection.
+    // Refusals: no out, a value that names no language, a templates-only connection, a closed connection.
     cn_result result;
+    const uint32_t no_language = 3;
     CN_CHECK(cn_grammar_export(conn, CN_LANG_OPENCYPHER, nullptr, nullptr) == CN_ERR_ARGUMENT);
     CN_CHECK(cn_grammar_export(conn, 0, &result, nullptr) == CN_ERR_ARGUMENT && result.v == 0);
     CN_CHECK(cn_grammar_export(conn, CN_LANG_GRAPHQL + 1, &result, nullptr) == CN_ERR_ARGUMENT);
-    CN_CHECK(cn_grammar_export(conn, CN_LANG_SQLPGQ, &result, nullptr) == CN_ERR_UNSUPPORTED);
+    CN_CHECK(cn_grammar_export(conn, no_language, &result, nullptr) == CN_ERR_ARGUMENT);
     CN_CHECK(cn_connect(database, &agent, nullptr) == CN_OK);
     CN_CHECK(cn_conn_restrict(agent, CN_CONN_TEMPLATES_ONLY) == CN_OK);
     CN_CHECK(cn_grammar_export(agent, CN_LANG_OPENCYPHER, &result, nullptr) == CN_ERR_NOT_ALLOWED);

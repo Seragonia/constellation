@@ -61,6 +61,11 @@ typedef cn_status store_vis_fn(void *ctx, uint64_t writer, uint32_t stmt, bool *
 /* The base tree as KS_TREEDIR names it now, null when it has none; a drain splice may have replaced the root. */
 typedef cn_status store_rebase_fn(void *ctx, const bt_tree **base);
 
+struct store_block {
+    struct fmt_block decoded;
+    uint8_t bytes[FMT_PAGE_SIZE];
+};
+
 /* The merged stream of 05-tree.md over one delta and one base tree, one logical key at a time. */
 struct store_merge {
     bt_cursor delta;
@@ -70,7 +75,7 @@ struct store_merge {
     const bt_tree *delta_tree;
     const bt_tree *base_tree;    /* null or rootless: no base */
     struct fmt_block *block;     /* packed base: the block being read, caller memory */
-    struct fmt_block *block_mem; /* the caller's block, for a base that appears after a drain */
+    struct store_block *block_mem; /* the caller's block, for a base that appears after a drain */
     store_rebase_fn *rebase;     /* on the current view: finds the base after each read of fold_gen */
     void *rebase_ctx;
     const struct bt_pred *pred;
@@ -100,7 +105,7 @@ struct store_merge {
 /* low must start with the base prefix (tag, graph, index); high empty means the end of that prefix. block is needed for
  * a packed base. With rebase set, base is ignored: rebase finds it after each read of fold_gen. */
 [[nodiscard]] cn_status store_merge_open(struct store_merge *merge, buf_pool *pool, struct sm *space,
-                                         const bt_tree *delta, const bt_tree *base, struct fmt_block *block,
+                                         const bt_tree *delta, const bt_tree *base, struct store_block *block,
                                          cn_slice low, cn_slice high, bool sum, const struct bt_pred *pred,
                                          store_vis_fn *vis, void *vis_ctx, const _Atomic uint64_t *fold_gen,
                                          store_rebase_fn *rebase, void *rebase_ctx);
@@ -173,9 +178,12 @@ struct store_set {
                                        bool *has);
 /* The property keys a CAT_INDEX, CAT_FT_INDEX, CAT_VEC_INDEX or CAT_CONSTRAINT descriptor names. */
 [[nodiscard]] cn_status store_cat_props(const struct cat_entry *entry, uint64_t props[CAT_PROPS_MAX], uint8_t *n);
-/* A KS_NPROP row's summary: kind 3 from the first 8 bytes of its value's Cypher key, which holds for every type. */
+/* A KS_NPROP row's summary: kind 3 from the first 8 bytes of its value's Cypher key, or kind 0, which bounds nothing,
+ * for a type Cypher does not order (bytes, a UUID, a vector, an RDF term). */
 [[nodiscard]] cn_status store_row_summary(const struct txn_env *env, const struct fmt_value_ref *ref,
                                           struct fmt_summary *out);
+extern cn_status store_drain_test_fail; /* for tests: the next drain step fails with this in place of its work */
+extern _Thread_local uint32_t store_test_install_waits; /* nonzero counts forced waits between redo and install */
 
 /* The table of a registered index kind. */
 const struct store_index_ops *store_index_ops(uint8_t index_kind);

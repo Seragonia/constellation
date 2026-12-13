@@ -135,6 +135,29 @@ CN_TEST(u_vec_boundary_ties)
     run(boundary_body, failed);
 }
 
+static void tie_stage(void *, uint32_t, int *failed)
+{
+    enum { N = 9000 };
+    for (uint32_t i = 1; i <= N; i++) set_row(i, ldexp((double)i, -80), 1);
+    set_row(N + 1, -1, 0);
+    mem_runtime *runtime = topk_test.ctx.runtime;
+    mem_account stage, rest;
+    CN_CHECK(mem_account_open(runtime, 8, 8, &stage) == CN_OK);
+    CN_CHECK(mem_account_open(runtime, 1, UINT32_MAX, &rest) == CN_OK);
+    topk_test.ctx.account = stage;
+    uint32_t got = top(VEC_COSINE, 1, 0, N + 1, N + 1);
+    topk_test.ctx.account = topk_test.account;
+    mem_account_close(runtime, rest);
+    mem_account_close(runtime, stage);
+    CN_CHECK(got == N + 1 && out_owner[N] == N + 1 && out_dist[N] == 2.0);
+    for (uint32_t i = 0; i < N; i++) CN_CHECK(out_owner[i] == N - i && out_dist[i] == 1.0);
+}
+
+CN_TEST(u_vec_tie_stage)
+{
+    run(tie_stage, failed);
+}
+
 CN_TEST(u_vec_k_large)
 {
     run(large_body, failed);

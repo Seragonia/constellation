@@ -403,16 +403,76 @@ static cn_status cell_pieces(void *ctx, io_piece_fn *piece, void *piece_ctx)
     return CN_OK;
 }
 
-/* The leaf's next cell record: its body's place in the cells stream and its head in the scratch area. */
-static cn_status cell_head(struct io_reader_state *reader, struct pq_slot *slot, uint32_t *got, uint64_t *body,
-                           uint32_t *len)
+enum : uint32_t { AHEAD_HEAD = 16 }; /* a share starts with the offset u64 and length u32 of the bytes it holds */
+
+/* The zip takes one cell of each leaf in turn, from places far apart in the cells stream, which the stream's one
+ * window would load again from disk for nearly every cell: each leaf reads ahead into its own share of one slab. */
+static cn_status ahead_open(struct io_reader_state *reader)
+{
+    struct io_read_parquet *pstate = pq_of(reader);
+    struct run_ctx *run = &reader->ctx->run;
+    uint32_t share = pstate->n_leaves < 2 ? 0 : MEM_SLAB_BYTES / pstate->n_leaves / 8 * 8;
+    if (share >= AHEAD_HEAD + 32) {
+        CN_TRY(mem_slab_get(run->runtime, run->account, &pstate->ahead));
+        memset(pstate->ahead.ptr, 0, MEM_SLAB_BYTES);
+        pstate->ahead_share = share;
+    }
+    pstate->ahead_open = true;
+    return CN_OK;
+}
+
+static void ahead_close(struct io_reader_state *reader)
+{
+    struct io_read_parquet *pstate = pq_of(reader);
+    struct run_ctx *run = &reader->ctx->run;
+    if (pstate->ahead.ptr != nullptr) mem_slab_put(run->runtime, run->account, pstate->ahead);
+    pstate->ahead = (mem_slab){0};
+    pstate->ahead_share = 0;
+    pstate->ahead_open = false;
+}
+
+/* min(cap, bytes left) of the cells stream from where, through the leaf's share when they fit in it. */
+static cn_status cells_read(struct io_reader_state *reader, uint32_t leaf, uint64_t where, uint8_t *dst, uint32_t cap,
+                            uint32_t *got)
+{
+    struct io_read_parquet *pstate = pq_of(reader);
+    struct tmp_stream *cells = &pstate->cells.live;
+    if (!pstate->ahead_open) CN_TRY(ahead_open(reader));
+    uint32_t want = cells->length - where < cap ? (uint32_t)(cells->length - where) : cap;
+    if (pstate->ahead_share == 0 || want > pstate->ahead_share - AHEAD_HEAD)
+        return tmp_stream_read_at(cells, where, dst, cap, got);
+    uint8_t *share = (uint8_t *)pstate->ahead.ptr + leaf * pstate->ahead_share;
+    uint64_t off = 0;
+    uint32_t len = 0;
+    memcpy(&off, share, sizeof off);
+    memcpy(&len, share + 8, sizeof len);
+    if (where < off || where + want > off + len) {
+        CN_TRY(tmp_stream_read_at(cells, where, share + AHEAD_HEAD, pstate->ahead_share - AHEAD_HEAD, &len));
+        off = where;
+        memcpy(share, &off, sizeof off);
+        memcpy(share + 8, &len, sizeof len);
+    }
+    memcpy(dst, share + AHEAD_HEAD + (where - off), want);
+    *got = want;
+    return CN_OK;
+}
+
+/* The leaf's next cell record: its body's place in the cells stream and its head, with an inline body, in the scratch
+ * area. */
+static cn_status cell_head(struct io_reader_state *reader, uint32_t leaf, struct pq_slot *slot, uint32_t *got,
+                           uint64_t *body, uint32_t *len)
 {
     uint8_t *scratch = pq_win(reader, PQ_WIN_WORK + PQ_WORK_SCRATCH);
     uint64_t where = slot->cursor;
-    CN_TRY(tmp_stream_read_at(&pq_of(reader)->cells.live, where, scratch, PQ_RECORD_HEAD + FMT_INLINE_VALUE_MAX, got));
+    CN_TRY(cells_read(reader, leaf, where, scratch, PQ_RECORD_HEAD, got));
     if (*got < PQ_RECORD_HEAD) return CN_ERR_CORRUPT_TEMP;
     *len = (uint32_t)scratch[1] | (uint32_t)scratch[2] << 8 | (uint32_t)scratch[3] << 16 | (uint32_t)scratch[4] << 24;
     *body = where + PQ_RECORD_HEAD;
+    if (*len <= FMT_INLINE_VALUE_MAX) {
+        uint32_t more = 0;
+        CN_TRY(cells_read(reader, leaf, *body, scratch + PQ_RECORD_HEAD, *len, &more));
+        *got += more;
+    }
     slot->cursor = *body + *len;
     return CN_OK;
 }
@@ -430,7 +490,7 @@ static cn_status zip_variant(struct io_reader_state *reader, struct exec_batch *
     for (uint32_t k = 0; k < 2; k++) {
         CN_TRY(pq_slot_get(reader, first + k, &slots[k]));
         slots[k].undo = slots[k].cursor;
-        CN_TRY(cell_head(reader, &slots[k], &got, &bodies[k], &lens[k]));
+        CN_TRY(cell_head(reader, first + k, &slots[k], &got, &bodies[k], &lens[k]));
         tags[k] = scratch[0];
         CN_TRY(pq_slot_put(reader, first + k, &slots[k]));
     }
@@ -482,7 +542,7 @@ static cn_status zip_cell(struct io_reader_state *reader, struct exec_batch *out
     struct pq_slot slot;
     CN_TRY(pq_slot_get(reader, leaf, &slot));
     slot.undo = slot.cursor;
-    CN_TRY(cell_head(reader, &slot, &got, &where, &len));
+    CN_TRY(cell_head(reader, leaf, &slot, &got, &where, &len));
     CN_TRY(pq_slot_put(reader, leaf, &slot));
     uint8_t tag = scratch[0];
     if (len > FMT_INLINE_VALUE_MAX) {
@@ -553,6 +613,7 @@ static cn_status zip(struct io_reader_state *reader, struct exec_batch *out)
     }
     if (pstate->has_nested && pstate->nested_pos != pstate->nested.live.length)
         return corrupt(reader, 0, "Parquet nested leaves hold more values than their rows");
+    ahead_close(reader);
     tmp_stream_drop(&pstate->cells.live);
     tmp_stream_drop(&pstate->nested.live);
     pstate->nested_pos = 0;
@@ -653,6 +714,7 @@ static void stream_drop(struct io_reader_state *reader, union pq_stream *stream)
 void io_parquet_close(struct io_reader_state *reader)
 {
     struct io_read_parquet *pstate = pq_of(reader);
+    ahead_close(reader);
     stream_drop(reader, &pstate->cells);
     stream_drop(reader, &pstate->nested);
     io_drop_saved(&reader->ctx->run, pstate->meta_saved);
@@ -690,6 +752,7 @@ cn_status io_parquet_park(struct io_reader_state *reader)
     struct io_read_parquet *pstate = pq_of(reader);
     if (pstate->parked) return CN_OK;
     CN_TRY(pc_array_park(&pstate->table));
+    ahead_close(reader);
     stream_save(&pstate->cells);
     stream_save(&pstate->nested);
     pstate->parked = true;

@@ -61,7 +61,8 @@ static cn_status mapped_cells(exec_op *oper, const struct exec_batch *in, uint32
 {
     struct union_state *state = union_of(oper);
     struct exec_ctx *ctx = exec_op_ctx(oper);
-    uint8_t buf[FMT_INLINE_VALUE_MAX];
+    struct exec_row_reader reader;
+    reader.open = false;
     for (uint32_t col = 0; col < state->n_out; col++) {
         plan_ref src = 0;
         val_ref value = {.tag = FMT_TAG_UNBOUND};
@@ -69,7 +70,7 @@ static cn_status mapped_cells(exec_op *oper, const struct exec_batch *in, uint32
         if (src != PLAN_COL_NONE) {
             if (src >= in->n_cols)
                 return base_error_set(ctx->run.error, CN_ERR_INTERNAL, 0, "union column past its branch");
-            CN_TRY(exec_cell_read(ctx, in, (uint32_t)src, row, buf, &value));
+            CN_TRY(exec_row_read(ctx, &reader, in, row, (uint32_t)src, &value));
         }
         CN_TRY(exec_batch_cell_set(ctx, out, col, &value));
     }

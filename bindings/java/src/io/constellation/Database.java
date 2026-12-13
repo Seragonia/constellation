@@ -15,7 +15,7 @@ public final class Database extends Handle {
     public static final int FS_NONE = 0, FS_GRANTED_ONLY = 1, FS_ALL = 2, FS_READ = 1, FS_WRITE = 2;
     public static final int OUTCOME_COMMITTED = 1, OUTCOME_NOT_COMMITTED = 2, OUTCOME_IN_PROGRESS = 3,
             OUTCOME_EXPIRED = 4;
-    public static final int LANG_OPENCYPHER = 1, LANG_GQL = 2, LANG_SQLPGQ = 3, LANG_GREMLIN = 4, LANG_SPARQL = 5,
+    public static final int LANG_OPENCYPHER = 1, LANG_GQL = 2, LANG_GREMLIN = 4, LANG_SPARQL = 5,
             LANG_GRAPHQL = 6;
 
     /** Open options; zero means the engine's default for every field. */

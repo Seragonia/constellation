@@ -113,6 +113,12 @@ static void builder_body(void *arg, uint32_t, int *failed)
     CN_CHECK(val_src_open(&src, &reader, &out, &test->ctx) == CN_OK && src.len == 5);
     CN_CHECK(src.read_at(&src, 4, piece, 4, &n) == CN_OK && n == 1 && piece[0] == 'z');
     CN_CHECK(src.read_at(&src, 5, piece, 4, &n) == CN_OK && n == 0);
+    // Kept past the turn: the value moves to the caller's bytes and the worker holds no pin.
+    static uint8_t kept[FMT_INLINE_VALUE_MAX];
+    CN_CHECK(buf_pins_held(test->ctx.pool) == 1);
+    val_builder_keep(&builder, &out, kept);
+    CN_CHECK(buf_pins_held(test->ctx.pool) == 0);
+    CN_CHECK(out.u.s.ptr == kept && out.u.s.len == 5 && memcmp(kept, "ab\xC3\xA9z", 5) == 0);
     val_builder_close(&builder);
     // A list from item encodings split across appends; its count comes from the items.
     static uint8_t items[64];
@@ -130,6 +136,26 @@ static void builder_body(void *arg, uint32_t, int *failed)
     CN_CHECK(memcmp(key, want_key, lit_key(&want, want_key, sizeof want_key)) == 0);
     CN_CHECK(val_reader_open(&reader, &out, &test->ctx) == CN_ERR_TYPE);
     val_builder_close(&builder);
+    // Both halves of a value map can outlive the window, including a container key.
+    static struct val_items rows;
+    static const uint8_t pair[] = {FMT_TAG_OBJECT_PATH, 1, 9, FMT_TAG_INTEGER, 0, 0, 0, 0, 0, 0, 0, 0, FMT_TAG_TRUE};
+    CN_CHECK(val_builder_init(&builder, &test->ctx, FMT_TAG_VALUE_MAP) == CN_OK);
+    for (uint8_t i = 0; i < 200; i++) {
+        uint8_t bytes[sizeof pair];
+        memcpy(bytes, pair, sizeof pair);
+        bytes[4] = i;
+        CN_CHECK(val_builder_append(&builder, (cn_slice){bytes, sizeof bytes}) == CN_OK);
+    }
+    CN_CHECK(val_builder_finish(&builder, &out) == CN_OK && out.tag == FMT_TAG_LOB_REF);
+    CN_CHECK(val_items_open(&rows, &out, test->ctx.pool) == CN_OK);
+    val_ref object, flag;
+    for (uint8_t i = 0; i < 200; i++) {
+        CN_CHECK(val_items_next(&rows, &object, &flag) == CN_OK && object.tag == FMT_TAG_OBJECT_PATH &&
+                 object.u.s.ptr[3] == i && flag.tag == FMT_TAG_TRUE);
+    }
+    CN_CHECK(val_items_next(&rows, &object, &flag) == CN_EOF);
+    val_builder_close(&builder);
+    lob_drop_temp(&test->ctx, (const lob_loc *)(const void *)out.u.raw);
     // Broken content, an inline value's length, other tags; the page is freed every time.
     CN_CHECK(val_builder_init(&builder, &test->ctx, FMT_TAG_STRING) == CN_OK);
     CN_CHECK(val_builder_append(&builder, (cn_slice){(const uint8_t *)"\xC3", 1}) == CN_OK);

@@ -103,11 +103,12 @@ struct mem_stats {
 /* Single owner, after every worker stopped. */
 void mem_runtime_deinit(mem_runtime *runtime);
 
-/* One open database's share of MEM_ACC_RES_COMMIT and MEM_ACC_RES_CKPT, taken at its open: the first is granted at
- * init with the floors, and each later one grows both accounts and MEM_ACC_FIXED by its share of db_fixed_bytes, all
- * or nothing and never waiting: CN_ERR_NO_GRANT while an admission waits, CN_ERR_MEMORY_LIMIT when the free slabs
- * above the admission and background floors cannot hold it. */
-enum : uint32_t { MEM_DB_RES_COMMIT_SLABS = 3, MEM_DB_RES_CKPT_SLABS = 2 };
+/* One open database's share of MEM_ACC_RES_COMMIT, MEM_ACC_RES_CKPT and MEM_ACC_RES_SYSTXN (each database runs its
+ * own system transaction), taken at its open: the first is granted at init with the floors, and each later one grows
+ * the three accounts and MEM_ACC_FIXED by its share of db_fixed_bytes, all or nothing and never waiting:
+ * CN_ERR_NO_GRANT while an admission waits, CN_ERR_MEMORY_LIMIT when the free slabs above the admission and background
+ * floors cannot hold it. */
+enum : uint32_t { MEM_DB_RES_COMMIT_SLABS = 3, MEM_DB_RES_CKPT_SLABS = 2, MEM_DB_RES_SYSTXN_SLABS = 1 };
 [[nodiscard]] cn_status mem_reserve_db_add(mem_runtime *runtime);
 /* Gives one database's share back at its close, MEM_ACC_FIXED's part included; traps when slabs of it are still in
  * use. */
@@ -136,6 +137,8 @@ bool mem_grant_grow(mem_runtime *runtime, mem_account account, uint32_t extra_sl
 uint32_t mem_grant_shrink(mem_runtime *runtime, mem_account account, uint32_t slabs);
 /* The account's grant in slabs now; never waits. */
 uint32_t mem_grant_of(mem_runtime *runtime, mem_account account);
+/* The account's slabs in use now; never waits. */
+uint32_t mem_used_of(mem_runtime *runtime, mem_account account);
 /* Slabs the scheduler asks the account to give back at its next morsel boundary. */
 uint32_t mem_grant_shrink_request(mem_runtime *runtime, mem_account account);
 /* A word bumped by every new shrink request, for a housekeeping task that parks polled on it to find idle holders

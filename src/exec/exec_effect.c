@@ -18,6 +18,7 @@ struct exec_effect {
     mem_slab slab;
     plan_ref node;
     plan_ref name;
+    uint8_t keep_null;
     /* The values so far: out while rows come, kept once cap read them; the next row copies kept into the other out. */
     struct fn_out outs[2];
     val_ref kept;
@@ -55,7 +56,11 @@ static cn_status effect_open(exec_op *oper, struct exec_ctx *ctx)
         mem_slab slab;
         CN_TRY(mem_slab_get(ctx->run.runtime, ctx->run.account, &slab));
         struct exec_effect *effect = slab.ptr;
-        *effect = (struct exec_effect){.next = ctx->effects, .slab = slab, .node = oper->node, .name = params.name};
+        *effect = (struct exec_effect){.next = ctx->effects,
+                                       .slab = slab,
+                                       .node = oper->node,
+                                       .name = params.name,
+                                       .keep_null = params.keep_null};
         ctx->effects = effect;
         priv->effect = effect;
     }
@@ -86,6 +91,9 @@ static cn_status effect_read(struct exec_ctx *ctx, struct exec_effect *effect, v
 
 static cn_status effect_add(struct exec_ctx *ctx, struct exec_effect *effect, const val_ref *value)
 {
+    // A by() that yields nothing for a traverser (a missing property) leaves the collection as it is, unless
+    // ProductiveByStrategy keeps the null.
+    if (value->tag == FMT_TAG_NULL && !effect->keep_null) return CN_OK;
     if (!effect->open) {
         // The next out starts with what cap read, so the collection keeps growing after a read.
         uint8_t next = effect->has_kept ? (uint8_t)(1 - effect->current) : effect->current;
@@ -221,6 +229,15 @@ static cn_status agg_of(struct exec_ctx *ctx, const char *name, uint32_t argc, c
     return CN_OK;
 }
 
+/* exec_func_bytes gives bytes at any address: n of them where a state may lie. */
+static cn_status state_bytes(struct exec_ctx *ctx, uint32_t n, uint8_t **out)
+{
+    const uintptr_t mask = alignof(max_align_t) - 1;
+    CN_TRY(exec_func_bytes(ctx, n + (uint32_t)mask, out));
+    *out += (0 - (uintptr_t)*out) & mask;
+    return CN_OK;
+}
+
 /* One pair's value into the reduction, or each item of it when the values are lists. */
 static cn_status reduce_step(struct exec_ctx *ctx, const struct exec_agg_vtab *reduce, uint8_t *state,
                              const val_ref *value, bool lists)
@@ -244,7 +261,7 @@ static cn_status group_map(struct exec_ctx *ctx, const val_ref *pairs, const cha
     CN_TRY(agg_of(ctx, "group", 2, &group));
     CN_TRY(agg_of(ctx, reducer, 1, &reduce));
     uint8_t *map_state = nullptr, *state = nullptr;
-    CN_TRY(exec_func_bytes(ctx, 2 * SORT_COMBINE_MAX, &map_state));
+    CN_TRY(state_bytes(ctx, 2 * SORT_COMBINE_MAX, &map_state));
     state = map_state + SORT_COMBINE_MAX;
     group->init(ctx, map_state);
     struct fn_iter outer = {0};
@@ -263,7 +280,7 @@ static cn_status group_map(struct exec_ctx *ctx, const val_ref *pairs, const cha
             if (status == CN_OK) status = pair_get(ctx, &other, &other_key, &other_value);
             int8_t ord = 0;
             uint8_t rel = 0;
-            if (status == CN_OK) status = val_compare(&key, &other_key, VAL_CMP_CYPHER, ctx->vals, &ord, &rel);
+            if (status == CN_OK) status = val_compare(&key, &other_key, VAL_CMP_GREMLIN, ctx->vals, &ord, &rel);
             seen = status == CN_OK && ord == 0;
             item_drop(ctx, &other);
         }
@@ -280,7 +297,7 @@ static cn_status group_map(struct exec_ctx *ctx, const val_ref *pairs, const cha
                 int8_t ord = 0;
                 uint8_t rel = 0;
                 status = pair_get(ctx, &other, &other_key, &other_value);
-                if (status == CN_OK) status = val_compare(&key, &other_key, VAL_CMP_CYPHER, ctx->vals, &ord, &rel);
+                if (status == CN_OK) status = val_compare(&key, &other_key, VAL_CMP_GREMLIN, ctx->vals, &ord, &rel);
                 if (status == CN_OK && ord == 0) status = reduce_step(ctx, reduce, state, &other_value, lists);
                 item_drop(ctx, &other);
             }
@@ -290,6 +307,7 @@ static cn_status group_map(struct exec_ctx *ctx, const val_ref *pairs, const cha
             if (status == CN_OK) status = reduce->finalize(ctx, state, &reduced);
             const val_ref entry[2] = {key, reduced};
             if (status == CN_OK) status = group->step(ctx, map_state, entry, 2);
+            item_drop(ctx, &reduced); /* the map holds a copy */
             if (reduce->close != nullptr) reduce->close(ctx, state);
         }
         item_drop(ctx, &pair);
@@ -304,7 +322,7 @@ static cn_status group_map(struct exec_ctx *ctx, const val_ref *pairs, const cha
 static cn_status distinct_list(struct exec_ctx *ctx, const val_ref *values, val_ref *out)
 {
     uint8_t *bytes = nullptr;
-    CN_TRY(exec_func_bytes(ctx, sizeof(struct fn_out), &bytes));
+    CN_TRY(state_bytes(ctx, sizeof(struct fn_out), &bytes));
     struct fn_out *kept = (struct fn_out *)(void *)bytes;
     fn_out_init(kept, ctx, FMT_TAG_LIST);
     struct fn_iter outer = {0};
@@ -354,7 +372,7 @@ static cn_status fn_cap(struct exec_ctx *ctx, const val_ref *args, uint32_t, val
     } else {
         // Several steps fill one name: their values, the steps in plan order.
         uint8_t *bytes = nullptr;
-        CN_TRY(exec_func_bytes(ctx, sizeof(struct fn_out), &bytes));
+        CN_TRY(state_bytes(ctx, sizeof(struct fn_out), &bytes));
         struct fn_out *all = (struct fn_out *)(void *)bytes;
         fn_out_init(all, ctx, FMT_TAG_LIST);
         cn_status status = CN_OK;
@@ -397,8 +415,10 @@ static cn_status fn_cap(struct exec_ctx *ctx, const val_ref *args, uint32_t, val
         return group_map(ctx, &values, reducer, lists, out);
     }
     if (kind.len == 8 && memcmp(kind.ptr, "subgraph", 8) == 0) return distinct_list(ctx, &values, out);
-    // A tree is a map keyed by elements, and a map's keys are strings.
-    return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0, "cap() of a tree side effect");
+    if (kind.len != 4 || memcmp(kind.ptr, "tree", 4) != 0) return CN_ERR_INTERNAL;
+    const struct func_entry *tree = nullptr;
+    CN_TRY(exec_func_find(ctx->funcs, LANG_GREMLIN, kind, 1, &tree));
+    return ((exec_func_fn *)(uintptr_t)tree->impl)(ctx, &values, 1, out);
 }
 
 static const struct func_entry rows[] = {
@@ -407,7 +427,7 @@ static const struct func_entry rows[] = {
      .name_len = 3,
      .langs = 1u << LANG_GREMLIN,
      .arg_types = {1u << FMT_TAG_STRING},
-     .result_types = 1u << FMT_TAG_LIST | 1u << FMT_TAG_MAP,
+     .result_types = 1u << FMT_TAG_LIST | 1u << FMT_TAG_MAP | 1u << FMT_TAG_VALUE_MAP,
      .argc_min = 2,
      .argc_max = 2,
      .kind = FUNC_SCALAR,

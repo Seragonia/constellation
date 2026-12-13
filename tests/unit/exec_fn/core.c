@@ -203,12 +203,12 @@ static void math_body(void *, uint32_t, int *failed)
     CN_CHECK(first.tag == FMT_TAG_FLOAT && first.u.f >= 0 && first.u.f < 1 && first.u.f != second.u.f);
     /* a replayed evaluation restores the position and draws the same values */
     double drawn[3];
-    uint64_t saved = fn_rand_save();
+    uint64_t saved = fixture.ctx.rand_state;
     for (uint32_t i = 0; i < 3; i++) {
         CN_CHECK(fn_call("rand", nullptr, 0, &first) == CN_OK);
         drawn[i] = first.u.f;
     }
-    fn_rand_restore(saved);
+    fixture.ctx.rand_state = saved;
     for (uint32_t i = 0; i < 3; i++) CN_CHECK(fn_call("rand", nullptr, 0, &first) == CN_OK && first.u.f == drawn[i]);
     CN_CHECK(drawn[0] != drawn[1] && drawn[1] != drawn[2]);
     CN_CHECK(exec_test_close(&fixture));
@@ -258,6 +258,23 @@ static cn_status list_of(const val_ref *items, uint32_t n, val_ref *out)
     return fn_in_eval(list_build, &list, out);
 }
 
+static void nested_path(const val_ref *path, int *failed)
+{
+    struct fn_out map;
+    fn_out_init(&map, &fixture.ctx, FMT_TAG_VALUE_MAP);
+    val_ref pairs, key, value;
+    CN_CHECK(fn_out_item(&map, path) == CN_OK && fn_out_item(&map, path) == CN_OK);
+    CN_CHECK(fn_out_end(&map, &pairs) == CN_OK);
+    struct fn_iter iter;
+    CN_CHECK(fn_iter_open(&iter, &fixture.ctx, &pairs) == CN_OK && iter.count == 1);
+    CN_CHECK(fn_iter_next(&iter, &key, &value) == CN_OK);
+    CN_CHECK(fn_gives("length", &key, 1, "40") && fn_gives("length", &value, 1, "40"));
+    fn_drop(&key);
+    fn_drop(&value);
+    fn_iter_close(&iter);
+    fn_drop(&pairs);
+}
+
 static void graph_body(void *, uint32_t, int *failed)
 {
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
@@ -286,6 +303,7 @@ static void graph_body(void *, uint32_t, int *failed)
     CN_CHECK(list_of(steps, 41, &elements[0]) == CN_OK);
     CN_CHECK(fn_call("path", elements, 1, &path) == CN_OK && path.tag == FMT_TAG_LOB_REF);
     CN_CHECK(fn_gives("length", &path, 1, "40"));
+    nested_path(&path, failed);
     CN_CHECK(fn_call("nodes", &path, 1, &out) == CN_OK && fn_gives("last", &out, 1, "n40"));
     fn_drop(&out);
     CN_CHECK(fn_call("relationships", &path, 1, &out) == CN_OK && fn_gives("head", &out, 1, "r100"));

@@ -6,13 +6,14 @@
  * its own control slab, followed by its operators' control blocks, its stage spools and per-operator counts, so the C
  * stack never depends on nesting. */
 enum : uint32_t {
-    CTRL_RUNNER_BYTES = 4096,
+    CTRL_RUNNER_BYTES = 3840,
     CTRL_OPS = CTRL_RUNNER_BYTES,
     CTRL_SPOOLS = CTRL_OPS + EXEC_CHAIN_MAX * EXEC_CTRL_BYTES,
     CTRL_STATS = CTRL_SPOOLS + (EXEC_STAGES_MAX - 1) * EXEC_SPOOL_BYTES,
     CTRL_FLUSH = CTRL_STATS + EXEC_CHAIN_MAX * 56, /* struct op_stats */
     STEPS_PER_TURN = 64,
-    GRANT_FIXED = 5, /* control 1, compile window 2, result credit 2 */
+    GRANT_FIXED = 5,    /* control 1, compile window 2, result credit 2 */
+    FEED_MIN_SLABS = 2, /* the feed's state and its cursor's batch */
 };
 
 struct op_stats {
@@ -41,6 +42,9 @@ struct runner {
     struct exec_spool *arg;  /* the Argument source of a sub-plan, or nullptr */
     struct exec_spool *sink; /* where a sub-plan's rows go; nullptr for the root, whose rows are the result */
     mem_slab in;             /* the current stage's input batch, read from its spool */
+    struct pc_array saved;
+    uint16_t offsets[3 * EXEC_CHAIN_MAX + 1]; /* input, outputs and two write slabs per operator */
+    uint16_t n_saved;
     struct exec_chain chain;
     mem_slab out[EXEC_CHAIN_MAX];
     uint8_t full[EXEC_CHAIN_MAX];
@@ -51,7 +55,7 @@ struct runner {
     uint8_t spool_open[EXEC_STAGES_MAX];
     uint8_t input_eof[EXEC_STAGES_MAX];
     uint32_t stage;
-    uint8_t in_full, result_ready, done, active, want;
+    uint8_t in_full, result_ready, done, active, want, starting;
     uint8_t indexes; /* the statement registered indexes, flushed before it ends */
     uint8_t flushed;
     uint8_t calling; /* a sub-plan call is pending: call_plan, call_arg, call_out */
@@ -68,13 +72,15 @@ struct stmt {
     struct runner *root;
     struct runner *top;
     uint32_t grant_slabs;
+    bool outgrown;        /* the grant could not grow for a sub-plan frame */
     uint32_t extra_out;   /* slabs of the grant handed to operators as their allowance, until their frame closes */
     uint8_t writes;       /* a write runs: the end checks are due */
     uint8_t store_open;   /* store's statement state is open */
     uint8_t eval_waiting; /* eval_ws holds a call that returned CN_WAIT */
     uint64_t blank_next;  /* the next ephemeral blank node id, from EXEC_EPHEMERAL_ID_BASE */
     cn_status failed;
-    mem_slab held; /* the held_index entries store keeps pointers to until the statement ends */
+    struct held_index *first_index; /* the root control slab holds the first registration */
+    mem_slab held;
     uint32_t n_held;
     bool deleted_open;
     struct exec_spool deleted; /* (graph, node) of each node deleted without DETACH */
@@ -220,6 +226,108 @@ cn_status exec_subplan_call(exec_op *oper, uint32_t child, struct exec_spool *ar
     return CN_CALL;
 }
 
+/* The feed: the source of a chain cut from a longer one (exec_chain_plan). It runs the rest of the chain, rooted at
+ * its node, as a sub-plan with the frame's Argument into a spool, then gives its rows. */
+struct feed_state {
+    struct exec_spool spool;
+    struct exec_cursor cur;
+    mem_slab batch; /* the cursor's batch */
+    uint8_t called, calling, parked;
+};
+static_assert(sizeof(struct feed_state) <= MEM_SLAB_BYTES);
+
+static struct feed_state *feed_of(exec_op *oper)
+{
+    return ((mem_slab *)(void *)oper->priv)->ptr;
+}
+
+static cn_status feed_open(exec_op *oper, struct exec_ctx *)
+{
+    mem_slab *priv = (mem_slab *)(void *)oper->priv;
+    CN_TRY(exec_op_slab(oper, priv));
+    struct feed_state *state = priv->ptr;
+    memset(state, 0, sizeof *state);
+    CN_TRY(exec_op_slab(oper, &state->batch));
+    state->cur.batch = state->batch.ptr;
+    return CN_OK;
+}
+
+static cn_status feed_finish(exec_op *oper)
+{
+    struct feed_state *state = feed_of(oper);
+    struct runner *self = runner_of(oper);
+    struct exec_ctx *ctx = self->ctx;
+    state->calling = 0;
+    if (!state->called) {
+        CN_TRY(exec_spool_open(&state->spool, ctx, TMP_REWINDABLE));
+        state->called = 1;
+        state->cur.spool = &state->spool;
+        if (self->arg != nullptr) CN_TRY(exec_spool_rewind(self->arg));
+        state->calling = 1;
+        self->call_plan = oper->node;
+        self->call_arg = self->arg;
+        self->call_out = &state->spool;
+        self->calling = 1;
+        return CN_CALL;
+    }
+    for (;;) {
+        uint32_t row = 0;
+        cn_status status = exec_cursor_get(&state->cur, &row);
+        if (status == CN_EOF) return CN_EOF;
+        CN_TRY(status);
+        struct exec_batch *out = exec_out(oper);
+        CN_TRY(exec_row_begin_or_emit(oper, out));
+        status = exec_copy_cells(ctx, state->cur.batch, row, out, 0);
+        if (status != CN_OK) return exec_row_fail(oper, out, status);
+        CN_TRY(exec_row_end_or_emit(oper, out));
+        exec_cursor_next(&state->cur);
+    }
+}
+
+/* Parked, the feed keeps its state slab and its spool, which its sub-plan may be writing; the cursor reads the spool
+ * again up to its row. */
+static cn_status feed_park(exec_op *oper)
+{
+    struct feed_state *state = feed_of(oper);
+    if (state->parked) return CN_OK;
+    if (state->called && !state->calling) exec_spool_park(&state->spool);
+    state->cur.stale = state->cur.stale || state->cur.loaded;
+    exec_op_slab_put(oper, state->batch);
+    state->batch = (mem_slab){0};
+    state->cur.batch = nullptr;
+    state->parked = 1;
+    return CN_OK;
+}
+
+static cn_status feed_unpark(exec_op *oper)
+{
+    struct feed_state *state = feed_of(oper);
+    if (!state->parked) return CN_OK;
+    CN_TRY(exec_op_slab(oper, &state->batch));
+    state->cur.batch = state->batch.ptr;
+    state->parked = 0;
+    return CN_OK;
+}
+
+static void feed_close(exec_op *oper)
+{
+    mem_slab *priv = (mem_slab *)(void *)oper->priv;
+    struct feed_state *state = priv->ptr;
+    if (state == nullptr) return;
+    if (state->called) exec_spool_close(&state->spool);
+    if (state->batch.ptr != nullptr) exec_op_slab_put(oper, state->batch);
+    exec_op_slab_put(oper, *priv);
+    *priv = (mem_slab){0};
+}
+
+static cn_status feed_push(exec_op *, struct exec_batch *)
+{
+    return CN_ERR_INTERNAL;
+}
+
+static const exec_vtab feed_vtab = {feed_open,   feed_push,      feed_finish, feed_park,
+                                    feed_unpark, exec_no_shrink, feed_close};
+
 /* Stage planning. */
 
 /* A Project or PathSearch with children past its input holds inline sub-plans (exec_inline_open). */
@@ -238,7 +346,8 @@ static uint32_t op_min(struct plan_arena *arena, const struct plan_node *node)
         plan_arena_unpin(arena, node->physical);
     }
     // A semi or anti HashJoin keeps its pair batch while it probes.
-    if (node->op == PLAN_OP_HASH_JOIN && (node->join_kind == PLAN_JOIN_SEMI || node->join_kind == PLAN_JOIN_ANTI)) min++;
+    if (node->op == PLAN_OP_HASH_JOIN && (node->join_kind == PLAN_JOIN_SEMI || node->join_kind == PLAN_JOIN_ANTI))
+        min++;
     return holds_inline(node) ? min + EXEC_INLINE_SLABS : min;
 }
 
@@ -251,8 +360,50 @@ static bool chain_continues(const struct plan_node *node, const struct exec_op_d
     return node->op == PLAN_OP_APPLY || node->op == PLAN_OP_REPEAT || node->op == PLAN_OP_HASH_JOIN;
 }
 
-/* A chain of operators, cut into stages greedily from the source: a stage holds operators while their minimums, one
- * slab per inner boundary and the stage overhead fit the grant's execution part. */
+/* Stages greedily from the source: a stage holds operators while their minimums, one slab per inner boundary and the
+ * stage overhead fit the grant's execution part. *overflow is the place in down where stage EXEC_STAGES_MAX would
+ * begin, or UINT32_MAX when the chain fits. */
+static cn_status stages_assign(const plan_ref *down, const uint32_t *mins, const uint32_t *parks, const bool *holds,
+                               const bool *cut_below, uint32_t n, uint32_t budget, struct exec_chain *out,
+                               uint32_t *overflow)
+{
+    uint32_t stage = 0;
+    uint32_t cost = EXEC_STAGE_OVERHEAD;
+    bool held = false; /* an operator of the current stage keeps its state while it gives output */
+    *overflow = UINT32_MAX;
+    memset(out->whole, 0, sizeof out->whole);
+    memset(out->eager, 0, sizeof out->eager);
+    out->peak = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t down_i = n - 1 - i;
+        out->node[i] = down[down_i];
+        uint32_t add = mins[down_i] + (cost > EXEC_STAGE_OVERHEAD ? 1 : 0);
+        bool eager = i > 0 && cut_below[down_i];
+        if (cost > EXEC_STAGE_OVERHEAD && (eager || cost + add > budget)) {
+            if (++stage == EXEC_STAGES_MAX) {
+                *overflow = down_i;
+                return CN_OK;
+            }
+            cost = EXEC_STAGE_OVERHEAD;
+            add = mins[down_i];
+            out->whole[stage] = eager || held;
+            out->eager[stage] = eager;
+            held = false;
+        }
+        if (cost + add > budget) return CN_ERR_MEMORY_LIMIT;
+        cost += add;
+        if (cost > out->peak) out->peak = cost;
+        out->stage[i] = (uint8_t)stage;
+        held = held || holds[down_i];
+        if (!parks[down_i] && stage > 0) out->whole[stage] = 1;
+    }
+    out->n_ops = n;
+    out->n_stages = stage + 1;
+    return CN_OK;
+}
+
+/* A chain of operators from root, cut into stages. A chain past EXEC_CHAIN_MAX operators or EXEC_STAGES_MAX stages
+ * keeps its top part, and a feed at its source runs the rest as a sub-plan, which cuts it again the same way. */
 cn_status exec_chain_plan(struct plan_arena *arena, plan_ref root, uint32_t grant_slabs, struct exec_chain *out)
 {
     memset(out, 0, sizeof *out);
@@ -263,8 +414,13 @@ cn_status exec_chain_plan(struct plan_arena *arena, plan_ref root, uint32_t gran
     bool cut_below[EXEC_CHAIN_MAX] = {0};
     uint32_t n = 0;
     for (plan_ref ref = root; ref != 0;) {
+        if (n == EXEC_CHAIN_MAX - 1) {
+            down[n] = ref;
+            n++;
+            out->feed = 1;
+            break;
+        }
         struct plan_node *node = nullptr;
-        if (n == EXEC_CHAIN_MAX) return CN_ERR_UNSUPPORTED;
         CN_TRY(plan_node_pin(arena, ref, &node));
         struct plan_node copy = *node;
         plan_node_unpin(arena, ref);
@@ -287,32 +443,19 @@ cn_status exec_chain_plan(struct plan_arena *arena, plan_ref root, uint32_t gran
         ref = 0;
         if (chain_continues(&copy, decl)) CN_TRY(plan_list_get(arena, copy.children, 0, &ref));
     }
-    uint32_t budget = grant_slabs > GRANT_FIXED ? grant_slabs - GRANT_FIXED : 0;
-    uint32_t stage = 0;
-    uint32_t cost = EXEC_STAGE_OVERHEAD;
-    bool held = false; /* an operator of the current stage keeps its state while it gives output */
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t down_i = n - 1 - i;
-        out->node[i] = down[down_i];
-        uint32_t add = mins[down_i] + (cost > EXEC_STAGE_OVERHEAD ? 1 : 0);
-        bool eager = i > 0 && cut_below[down_i];
-        if (cost > EXEC_STAGE_OVERHEAD && (eager || cost + add > budget)) {
-            if (++stage == EXEC_STAGES_MAX) return CN_ERR_UNSUPPORTED;
-            cost = EXEC_STAGE_OVERHEAD;
-            add = mins[down_i];
-            out->whole[stage] = eager || held;
-            out->eager[stage] = eager;
-            held = false;
+    const uint32_t budget = grant_slabs > GRANT_FIXED ? grant_slabs - GRANT_FIXED : 0;
+    for (;;) {
+        if (out->feed) {
+            mins[n - 1] = FEED_MIN_SLABS;
+            parks[n - 1] = 1;
+            holds[n - 1] = false;
         }
-        if (cost + add > budget) return CN_ERR_MEMORY_LIMIT;
-        cost += add;
-        out->stage[i] = (uint8_t)stage;
-        held = held || holds[down_i];
-        if (!parks[down_i] && stage > 0) out->whole[stage] = 1;
+        uint32_t overflow = 0;
+        CN_TRY(stages_assign(down, mins, parks, holds, cut_below, n, budget, out, &overflow));
+        if (overflow == UINT32_MAX) return CN_OK;
+        n = overflow + 1;
+        out->feed = 1;
     }
-    out->n_ops = n;
-    out->n_stages = stage + 1;
-    return CN_OK;
 }
 
 cn_status exec_stage_plan(struct plan_arena *arena, plan_ref physical_root, uint32_t grant_slabs, uint32_t n_workers,
@@ -322,12 +465,22 @@ cn_status exec_stage_plan(struct plan_arena *arena, plan_ref physical_root, uint
     struct exec_chain chain;
     *stage_list = 0;
     CN_TRY(exec_chain_plan(arena, physical_root, grant_slabs, &chain));
-    for (uint32_t i = 0; i < chain.n_ops; i++)
+    // A feed's node is the root of the sub-plan it runs, whose operators have no stage of this chain.
+    for (uint32_t i = 0; i + chain.feed < chain.n_ops; i++)
         CN_TRY(plan_list_append(arena, stage_list, chain.stage[chain.n_ops - 1 - i]));
     return CN_OK;
 }
 
 /* Running. */
+
+/* The minimum slabs of the chain's operator idx, and whether it takes a share of the grant. */
+static uint32_t chain_min(const struct runner *self, uint32_t idx, const struct plan_node *node, bool *grows)
+{
+    const struct exec_op_decl *decl = exec_op_decl_get(node->op);
+    const bool feed = idx == 0 && self->chain.feed;
+    *grows = !feed && decl != nullptr && (decl->flags & EXEC_OP_GROWS) != 0;
+    return feed ? FEED_MIN_SLABS : op_min(self->ctx->arena, node);
+}
 
 static cn_status out_take(struct runner *self, uint32_t idx)
 {
@@ -336,7 +489,8 @@ static cn_status out_take(struct runner *self, uint32_t idx)
     struct exec_ctx *ctx = self->ctx;
     CN_TRY(exec_out_defs(ctx, self->chain.node[idx], defs, &n));
     CN_TRY(mem_slab_get(ctx->run.runtime, ctx->run.account, &self->out[idx]));
-    cn_status status = exec_batch_init(batch_of(self->out[idx]), defs, n, 0, 0);
+    const uint64_t start = self->ctx->identity_start;
+    cn_status status = exec_batch_init(batch_of(self->out[idx]), defs, n, start, start);
     if (status != CN_OK) {
         mem_slab_put(ctx->run.runtime, ctx->run.account, self->out[idx]);
         self->out[idx] = (mem_slab){0};
@@ -359,7 +513,7 @@ static cn_status op_start(struct runner *self, uint32_t idx)
     if (self->opened[idx]) return oper->vt->unpark(oper);
     struct plan_node node;
     CN_TRY(exec_node_get(self->ctx, self->chain.node[idx], &node));
-    const exec_vtab *vtab = exec_op_vtab(node.op);
+    const exec_vtab *vtab = idx == 0 && self->chain.feed ? &feed_vtab : exec_op_vtab(node.op);
     if (vtab == nullptr)
         return base_error_set(self->ctx->run.error, CN_ERR_UNSUPPORTED, 0, "operator not run by this version");
     memset(oper, 0, sizeof *oper);
@@ -368,10 +522,15 @@ static cn_status op_start(struct runner *self, uint32_t idx)
                       .node = self->chain.node[idx],
                       .id = idx,
                       .kind = node.op};
-    oper->slabs_budget = (uint16_t)op_min(self->ctx->arena, &node);
+    bool grows = false;
+    oper->slabs_budget = (uint16_t)chain_min(self, idx, &node, &grows);
     oper->slabs_extra = self->extra[idx];
-    self->opened[idx] = 1;
-    return vtab->open(oper, self->ctx);
+    cn_status status = vtab->open(oper, self->ctx);
+    if (status == CN_OK)
+        self->opened[idx] = 1;
+    else
+        vtab->close(oper);
+    return status;
 }
 
 /* Rule 5: the grant above the fixed part, the frames' control slabs, this stage's minimums and the allowances already
@@ -385,9 +544,9 @@ static cn_status stage_shares(struct runner *self, uint32_t first, uint32_t last
     for (uint32_t i = first; i <= last; i++) {
         struct plan_node node;
         CN_TRY(exec_node_get(self->ctx, self->chain.node[i], &node));
-        const struct exec_op_decl *decl = exec_op_decl_get(node.op);
-        cost += op_min(self->ctx->arena, &node);
-        if (!self->opened[i] && decl != nullptr && (decl->flags & EXEC_OP_GROWS) != 0) n_grow++;
+        bool grows = false;
+        cost += chain_min(self, i, &node, &grows);
+        if (!self->opened[i] && grows) n_grow++;
     }
     cost += self->owner->extra_out;
     if (n_grow == 0 || self->owner->grant_slabs <= cost) return CN_OK;
@@ -396,8 +555,9 @@ static cn_status stage_shares(struct runner *self, uint32_t first, uint32_t last
     for (uint32_t i = first; i <= last; i++) {
         struct plan_node node;
         CN_TRY(exec_node_get(self->ctx, self->chain.node[i], &node));
-        const struct exec_op_decl *decl = exec_op_decl_get(node.op);
-        if (self->opened[i] || decl == nullptr || (decl->flags & EXEC_OP_GROWS) == 0) continue;
+        bool grows = false;
+        (void)chain_min(self, i, &node, &grows);
+        if (self->opened[i] || !grows) continue;
         uint32_t share = spare / n_grow + (nth++ < spare % n_grow ? 1u : 0u);
         if (share > UINT16_MAX) share = UINT16_MAX;
         self->extra[i] = (uint16_t)share;
@@ -406,19 +566,68 @@ static cn_status stage_shares(struct runner *self, uint32_t first, uint32_t last
     return CN_OK;
 }
 
+/* Save self-contained slabs only. Close can then discard the image even if a read failed on resume. */
+enum : uint32_t { IMAGE_PARTS = MEM_SLAB_BYTES / PC_ELEM_MAX };
+
+static cn_status save_slab(struct runner *self, mem_slab *slot)
+{
+    if (slot->ptr == nullptr) return CN_OK;
+    struct run_ctx *run = &self->ctx->run;
+    if (self->n_saved == 0) CN_TRY(pc_array_open(&self->saved, run, PC_ELEM_MAX, 0));
+    cn_status status = pc_array_write_run(&self->saved, self->n_saved * IMAGE_PARTS, IMAGE_PARTS, slot->ptr);
+    if (status != CN_OK) {
+        if (self->n_saved == 0) pc_array_close(&self->saved);
+        return status;
+    }
+    self->offsets[self->n_saved++] = (uint16_t)((uint8_t *)slot - (uint8_t *)self);
+    mem_slab_put(run->runtime, run->account, *slot);
+    *slot = (mem_slab){0};
+    return CN_OK;
+}
+
+cn_status exec_save_slab(exec_op *oper, mem_slab *slot)
+{
+    return save_slab(runner_of(oper), slot);
+}
+
+static cn_status resume_slabs(struct runner *self)
+{
+    struct run_ctx *run = &self->ctx->run;
+    while (self->n_saved > 0) {
+        uint32_t i = self->n_saved - 1u;
+        mem_slab slab;
+        CN_TRY(mem_slab_get(run->runtime, run->account, &slab));
+        cn_status status = pc_array_read_run(&self->saved, i * IMAGE_PARTS, IMAGE_PARTS, slab.ptr);
+        if (status != CN_OK) {
+            mem_slab_put(run->runtime, run->account, slab);
+            return status;
+        }
+        *(mem_slab *)(void *)((uint8_t *)self + self->offsets[i]) = slab;
+        if (--self->n_saved == 0) pc_array_close(&self->saved);
+    }
+    return CN_OK;
+}
+
 static cn_status stage_start(struct runner *self)
 {
+    CN_TRY(resume_slabs(self));
     uint32_t first = 0;
     uint32_t last = 0;
     stage_bounds(self, self->stage, &first, &last);
-    struct exec_ctx *ctx = self->ctx;
-    self->active = 1;
-    CN_TRY(stage_shares(self, first, last));
-    if (self->stage > 0 && self->in.ptr == nullptr) CN_TRY(mem_slab_get(ctx->run.runtime, ctx->run.account, &self->in));
-    for (uint32_t i = first; i <= last; i++) {
+    if (!self->starting) {
+        CN_TRY(stage_shares(self, first, last));
+        self->starting = (uint8_t)(first + 1);
+    }
+    if (self->stage > 0 && self->in.ptr == nullptr)
+        CN_TRY(mem_slab_get(self->ctx->run.runtime, self->ctx->run.account, &self->in));
+    // A retry resumes at the interrupted open or unpark. No push may run before the last one succeeds.
+    for (uint32_t i = self->starting - 1u; i <= last; i++) {
         if (self->out[i].ptr == nullptr) CN_TRY(out_take(self, i));
         if (!self->finished[i]) CN_TRY(op_start(self, i));
+        self->starting++;
     }
+    self->starting = 0;
+    self->active = 1;
     return CN_OK;
 }
 
@@ -448,6 +657,7 @@ static cn_status spool_ensure(struct runner *self, uint32_t stage)
 {
     if (self->spool_open[stage]) return CN_OK;
     CN_TRY(exec_spool_open(spool_at(self, stage), self->ctx, TMP_FORWARD));
+    exec_spool_hold(spool_at(self, stage));
     self->spool_open[stage] = 1;
     return CN_OK;
 }
@@ -561,6 +771,7 @@ static cn_status run_op(struct runner *self, uint32_t first, uint32_t jdx, bool 
             read = atomic_load_explicit(&obs->n[BASE_OBS_TEMP_READ], memory_order_relaxed);
         }
     }
+    if (push) CN_ASSERT(exec_batch_flat(batch));
     cn_status status = push                          ? oper->vt->push(oper, batch)
                        : oper->vt->finish != nullptr ? oper->vt->finish(oper)
                                                      : CN_EOF;
@@ -570,11 +781,13 @@ static cn_status run_op(struct runner *self, uint32_t first, uint32_t jdx, bool 
         sch_turn_waits(self->ctx->sch, &parked_after, &requests);
         counts->io_wait_ns += parked_after - parked;
         if (obs != nullptr) {
-            counts->temp_written += atomic_load_explicit(&obs->n[BASE_OBS_TEMP_WRITTEN], memory_order_relaxed) - written;
+            counts->temp_written +=
+                atomic_load_explicit(&obs->n[BASE_OBS_TEMP_WRITTEN], memory_order_relaxed) - written;
             counts->temp_read += atomic_load_explicit(&obs->n[BASE_OBS_TEMP_READ], memory_order_relaxed) - read;
         }
     }
     plan_arena_unpin_all(self->ctx->arena);
+    CN_ASSERT(buf_pins_held(self->ctx->run.pool) == 0);
     switch (status) {
     case CN_OK:
         if (push) consume(self, first, jdx, batch);
@@ -589,7 +802,7 @@ static cn_status run_op(struct runner *self, uint32_t first, uint32_t jdx, bool 
         if (!self->full[jdx]) self->owner->yield = true;
         return CN_OK;
     case CN_CALL: return self->calling ? CN_CALL : CN_ERR_INTERNAL;
-    case CN_ERR_NO_FRAME: return CN_OK; /* nothing changed: called again */
+    case CN_ERR_NO_FRAME: return status; /* drop pins and retry next turn */
     default: return status;
     }
 }
@@ -796,6 +1009,12 @@ struct held_index {
     struct cat_entry entry;
     struct cat_index index; /* its spec borrows entry */
 };
+static_assert(CTRL_FLUSH + sizeof(struct store_wstate) + sizeof(struct held_index) <= MEM_SLAB_BYTES);
+
+static struct held_index *index_slot(struct stmt *owner, uint32_t i)
+{
+    return i == 0 ? owner->first_index : (struct held_index *)owner->held.ptr + i - 1;
+}
 
 /* Registers the index a write declares, once per statement. One catalog id names one index or constraint; store keeps
  * value indexes and constraints itself, from the catalog. */
@@ -804,9 +1023,8 @@ static cn_status index_register(struct runner *self, uint64_t id)
     static const uint8_t kinds[] = {CAT_FT_INDEX, CAT_VEC_INDEX, CAT_INDEX, CAT_CONSTRAINT};
     struct stmt *owner = self->owner;
     struct exec_ctx *ctx = self->ctx;
-    struct held_index *held = owner->held.ptr;
     for (uint32_t i = 0; i < owner->n_held; i++)
-        if (held[i].index.id == id) {
+        if (index_slot(owner, i)->index.id == id) {
             self->indexes = 1;
             return CN_OK;
         }
@@ -817,12 +1035,10 @@ static cn_status index_register(struct runner *self, uint64_t id)
         status = store_catalog_get(ctx->txn, kinds[kind], id, &entry);
     CN_TRY(status);
     if (kinds[kind - 1] == CAT_CONSTRAINT) return CN_OK;
-    if (owner->n_held == MEM_SLAB_BYTES / sizeof *held) return CN_ERR_MEMORY_LIMIT;
-    if (held == nullptr) {
+    if (owner->n_held == 1 + MEM_SLAB_BYTES / sizeof(struct held_index)) return CN_ERR_MEMORY_LIMIT;
+    if (owner->n_held > 0 && owner->held.ptr == nullptr)
         CN_TRY(mem_slab_get(ctx->run.runtime, ctx->run.account, &owner->held));
-        held = owner->held.ptr;
-    }
-    struct held_index *slot = &held[owner->n_held];
+    struct held_index *slot = index_slot(owner, owner->n_held);
     slot->entry = entry;
     CN_TRY(store_cat_index_decode(&slot->entry, &slot->index));
     if (slot->index.index_kind == CAT_INDEX_VALUE) return CN_OK;
@@ -921,9 +1137,11 @@ static void runner_close(struct runner *self)
         if (self->in_full) exec_batch_unref(ctx->lobs, batch_of(self->in));
         mem_slab_put(ctx->run.runtime, ctx->run.account, self->in);
     }
+    if (self->n_saved != 0) pc_array_close(&self->saved);
     mem_slab_put(ctx->run.runtime, ctx->run.account, self->ctrl);
 }
 
+/* The slabs a parked runner keeps: its control slab, its stage input, its full batches and its operators' own. */
 /* A runner for root in a new control slab; it runs from its first stage. */
 static cn_status runner_open(struct stmt *owner, plan_ref root, struct runner *parent, struct runner **out)
 {
@@ -933,6 +1151,15 @@ static cn_status runner_open(struct stmt *owner, plan_ref root, struct runner *p
     if (status == CN_ERR_UNSUPPORTED)
         return base_error_set(ctx->run.error, status, 0, "plan shape not run by this version");
     CN_TRY(status);
+    /* Parked frames keep what their stages took, so a sub-plan frame grows the grant until its control slab, its stage
+     * input and its costliest stage fit beside the slabs in use. */
+    if (parent != nullptr) {
+        const uint32_t used = mem_used_of(ctx->run.runtime, ctx->run.account);
+        const uint32_t granted = mem_grant_of(ctx->run.runtime, ctx->run.account);
+        const uint32_t room = granted > used ? granted - used : 0;
+        const uint32_t need = 2 + chain.peak;
+        if (room < need && !mem_grant_grow(ctx->run.runtime, ctx->run.account, need - room)) owner->outgrown = true;
+    }
     mem_slab ctrl;
     CN_TRY(mem_slab_get(ctx->run.runtime, ctx->run.account, &ctrl));
     memset(ctrl.ptr, 0, MEM_SLAB_BYTES);
@@ -942,6 +1169,7 @@ static cn_status runner_open(struct stmt *owner, plan_ref root, struct runner *p
         self->arg = parent->call_arg;
         self->sink = parent->call_out;
     }
+    if (parent == nullptr) owner->first_index = (struct held_index *)(void *)(flush_state(self) + 1);
     status = indexes_register(self);
     if (status == CN_OK) status = stage_start(self);
     if (status != CN_OK) {
@@ -958,7 +1186,10 @@ static cn_status frame_push(struct stmt *self)
     struct runner *caller = self->top;
     struct runner *callee = nullptr;
     CN_TRY(stage_park(caller));
-    CN_TRY(runner_open(self, caller->call_plan, caller, &callee));
+    cn_status status = runner_open(self, caller->call_plan, caller, &callee);
+    // The opens pinned arena pages; a turn may push many frames, and the arena holds few pins.
+    plan_arena_unpin_all(self->ctx->arena);
+    CN_TRY(status);
     self->top = callee;
     return CN_OK;
 }
@@ -971,7 +1202,8 @@ static cn_status frame_stats_add(struct stmt *self, struct runner *frame)
         CN_TRY(pc_array_open(&self->frames, &self->ctx->run, sizeof(struct frame_stats), PC_HINT_GROW));
         self->frames_open = true;
     }
-    for (uint32_t i = 0; i < frame->chain.n_ops; i++) {
+    // A feed's counts are its sub-plan's, which the sub-plan's own frame adds.
+    for (uint32_t i = frame->chain.feed; i < frame->chain.n_ops; i++) {
         const exec_op *oper = op_at(frame, i);
         const struct op_stats *add = stats_at(frame, i);
         struct frame_stats entry = {0};
@@ -1014,6 +1246,7 @@ cn_status exec_stmt_open(struct exec_stmt *stmt, struct exec_ctx *ctx, plan_ref 
     memset(stmt, 0, sizeof *stmt);
     struct stmt *self = state(stmt);
     *self = (struct stmt){.ctx = ctx, .grant_slabs = grant_slabs};
+    ctx->rand_state = ctx->seed;
     cn_status status = pc_array_open(&self->compiled, &ctx->run, 2 * sizeof(uint64_t), 0);
     if (status != CN_OK) {
         self->failed = status;
@@ -1036,8 +1269,15 @@ static cn_status turn_step(struct stmt *self)
     if (top == nullptr) return CN_ERR_INTERNAL;
     cn_status status = top->active ? CN_OK : stage_start(top);
     if (status == CN_OK) status = step(top);
-    if (status == CN_CALL) return frame_push(self);
-    if (status == CN_EOF && top != self->root) return frame_pop(self);
+    if (status == CN_CALL)
+        status = frame_push(self);
+    else if (status == CN_EOF && top != self->root)
+        status = frame_pop(self);
+    // Once the grant could not grow for a frame, a refused slab (a sorter turns it into an internal error) means the
+    // nesting outgrew the memory.
+    if ((status == CN_ERR_NO_GRANT || status == CN_ERR_INTERNAL) && self->outgrown)
+        return base_error_set(self->ctx->run.error, CN_ERR_MEMORY_LIMIT, 0,
+                              "nested sub-plans need more memory than is free");
     return status;
 }
 
@@ -1084,8 +1324,26 @@ cn_status exec_stmt_park_step(struct exec_stmt *stmt, bool *done)
     struct stmt *owner = state(stmt);
     struct runner *self = owner->top;
     *done = true;
-    if (self == nullptr || !self->active || owner->root->done || owner->failed != CN_OK) return CN_OK;
-    return stage_park(self);
+    if (self == nullptr || !self->active || owner->failed != CN_OK) return CN_OK;
+    CN_TRY(stage_park(self));
+    for (uint32_t k = 1; k < self->chain.n_stages; k++) {
+        if (!self->spool_open[k]) continue;
+        CN_TRY(exec_spool_seal(spool_at(self, k)));
+        exec_spool_park(spool_at(self, k));
+    }
+    if (owner->deleted_open) exec_spool_park(&owner->deleted);
+    struct run_ctx *run = &self->ctx->run;
+    if (owner->check_ids.ptr != nullptr) mem_slab_put(run->runtime, run->account, owner->check_ids);
+    if (owner->check_iter.ptr != nullptr) mem_slab_put(run->runtime, run->account, owner->check_iter);
+    owner->check_ids = owner->check_iter = (mem_slab){0};
+    if (self->in_full && !exec_batch_has_lobs(self->in.ptr)) CN_TRY(save_slab(self, &self->in));
+    for (uint32_t i = 0; i < self->chain.n_ops; i++) {
+        if (self->opened[i] && op_at(self, i)->vt == &exec_write_vtab) CN_TRY(exec_write_save(op_at(self, i)));
+        if (self->out[i].ptr != nullptr && !(self->result_ready && i + 1 == self->chain.n_ops) &&
+            !exec_batch_has_lobs(self->out[i].ptr))
+            CN_TRY(save_slab(self, &self->out[i]));
+    }
+    return CN_OK;
 }
 
 cn_status exec_stmt_commit_prepare(struct exec_stmt *stmt)
@@ -1112,9 +1370,10 @@ cn_status exec_stmt_commit_resume(struct exec_stmt *stmt)
     if (!self->store_open) return CN_OK;
     self->store_open = 0;
     CN_TRY(stmt_store_open(self));
-    const struct held_index *held = self->held.ptr;
-    for (uint32_t i = 0; i < self->n_held; i++)
-        CN_TRY(store_index_register(ctx->txn, &ctx->run, held[i].index.index_kind, &held[i].index));
+    for (uint32_t i = 0; i < self->n_held; i++) {
+        const struct cat_index *index = &index_slot(self, i)->index;
+        CN_TRY(store_index_register(ctx->txn, &ctx->run, index->index_kind, index));
+    }
     return CN_OK;
 }
 
@@ -1135,6 +1394,7 @@ void exec_stmt_close(struct exec_stmt *stmt)
     if (self->frames_open) pc_array_close(&self->frames);
     self->ctx->compiled = nullptr;
     self->ctx->stmt = nullptr;
+    self->ctx->closed++;
     memset(stmt, 0, sizeof *stmt);
 }
 
@@ -1157,7 +1417,7 @@ cn_status exec_stmt_profile(struct exec_stmt *stmt, cn_status (*emit)(void *ctx,
 {
     struct stmt *owner = state(stmt);
     struct runner *self = owner->root;
-    for (uint32_t i = 0; self != nullptr && i < self->chain.n_ops; i++) {
+    for (uint32_t i = self != nullptr ? self->chain.feed : 0; self != nullptr && i < self->chain.n_ops; i++) {
         const struct exec_op_stats row =
             profile_row(self->chain.n_ops - 1 - i, self->chain.stage[i], op_at(self, i)->node, stats_at(self, i));
         CN_TRY(emit(emit_ctx, &row));

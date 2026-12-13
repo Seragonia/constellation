@@ -1,4 +1,5 @@
-/* Host registrations: cn_register_function, cn_register_table_function and cn_register_table_procedure, and the
+/* Host registrations: cn_register_function, cn_register_aggregate, cn_register_table_function and
+ * cn_register_table_procedure, and the
  * cn_fn_* calls a callback makes. A registration lives in a chunk of its own until the database closes; its registry
  * entry points into it. */
 #include <stddef.h>
@@ -37,6 +38,8 @@ struct api_host {
     struct api_engine *engine;
     void *user;
     cn_function_def function;     /* a scalar function */
+    cn_aggregate_def aggregate;   /* an aggregate */
+    struct exec_agg_vtab agg_vt;  /* a fixed-state aggregate's, of its state_size */
     cn_table_function_def table;  /* a table function */
     struct cell_run *cells;       /* a table procedure */
     uint64_t rows;
@@ -50,7 +53,7 @@ enum : uint32_t {
 };
 enum : uint32_t {
     CALL_LANGS = 1u << CN_LANG_OPENCYPHER | 1u << CN_LANG_GQL,
-    ALL_LANGS = CALL_LANGS | 1u << CN_LANG_SQLPGQ | 1u << CN_LANG_GREMLIN | 1u << CN_LANG_SPARQL | 1u << CN_LANG_GRAPHQL
+    ALL_LANGS = CALL_LANGS | 1u << CN_LANG_GREMLIN | 1u << CN_LANG_SPARQL | 1u << CN_LANG_GRAPHQL
 };
 
 static const struct api_host *host_of(const struct func_entry *entry)
@@ -140,6 +143,25 @@ static bool type_fits(uint32_t types, uint8_t tag)
     return (types & 1u << tag) != 0 || (tag == FMT_TAG_UNBOUND && (types & 1u << FMT_TAG_NULL) != 0);
 }
 
+/* A node or relationship as a batch lends it, the relationship's type in the union's last 8 bytes, so a host can yield
+ * an element it read. */
+static cn_status element_encode(const cn_value *value, struct val_sink *sink)
+{
+    val_ref element = {.tag = value->type == CN_TYPE_NODE ? FMT_TAG_NODE : FMT_TAG_RELATIONSHIP};
+    uint8_t *raw = element.u.raw;
+    if (value->type == CN_TYPE_NODE) {
+        memcpy(raw, &value->u.node.graph, 8);
+        memcpy(raw + 8, &value->u.node.id, 8);
+    } else {
+        memcpy(raw, &value->u.relationship.graph, 8);
+        memcpy(raw + 8, &value->u.relationship.start, 8);
+        memcpy(raw + 16, value->u.raw + 32, 8);
+        memcpy(raw + 24, &value->u.relationship.end, 8);
+        memcpy(raw + 32, &value->u.relationship.id, 8);
+    }
+    return val_encode(&element, sink);
+}
+
 /* A cell copied from the host's value into room, checked against its column's types. */
 static cn_status cell_copy(const struct room *room, const cn_value *value, uint32_t types, struct host_cell *cell,
                            struct base_error *error)
@@ -158,8 +180,17 @@ static cn_status cell_copy(const struct room *room, const cn_value *value, uint3
         tag = iri ? FMT_TAG_IRI : value->type == CN_TYPE_STRING ? FMT_TAG_STRING : FMT_TAG_BYTES;
         cell->tag = tag;
         status = bytes == nullptr && len != 0 ? CN_ERR_ARGUMENT : piece_put(&sink, bytes, len);
+    } else if (value->type == CN_TYPE_PROPERTY) {
+        const cn_slice body = {value->u.bytes.ptr, value->u.bytes.len};
+        tag = FMT_TAG_PROPERTY;
+        if (body.ptr == nullptr || body.len > FMT_INLINE_VALUE_MAX)
+            status = CN_ERR_ARGUMENT;
+        else
+            status = val_encode(&(val_ref){.tag = tag, .u.s = body}, &sink.base);
     } else {
-        status = api_value_encode(value, &sink.base);
+        status = value->type == CN_TYPE_NODE || value->type == CN_TYPE_RELATIONSHIP
+                     ? element_encode(value, &sink.base)
+                     : api_value_encode(value, &sink.base);
         tag = cell->first != nullptr ? cell->first->bytes[0] : FMT_TAG_NULL;
     }
     if (status == CN_OK && !type_fits(types, tag)) status = CN_ERR_TYPE;
@@ -314,8 +345,16 @@ struct cn_fn_ctx {
     struct exec_proc_sink *sink; /* a table function's rows go here */
     const struct room *rows;     /* and are copied into this room first */
     cn_status stopped;           /* the sink's answer that ended the batch: CN_PENDING when full */
+    bool no_result;              /* an aggregate's step or merge, which gives no value */
+    struct api_value_ctx vc;     /* what the argument readers read through */
     char message[BASE_ERROR_MESSAGE_BYTES];
 };
+
+/* The host's callback runs between these, so cn_fn_arg_reader can open readers that end with it. */
+static void call_begin(struct cn_fn_ctx *fn)
+{
+    api_fn_readers_begin(&fn->vc, fn->exec->param_ctx, fn->exec->txn);
+}
 
 /* Bytes of the running evaluation's area, as a val_sink of known room. */
 struct area_sink {
@@ -486,7 +525,7 @@ static cn_status writer_result(struct exec_ctx *ctx, struct api_writer *writer, 
 {
     const uint8_t *staged = nullptr;
     uint32_t len = 0;
-    CN_TRY(api_fn_writer_take(writer, &staged, &len));
+    CN_TRY(api_fn_writer_take(writer, ctx->param_ctx, &staged, &len));
     uint8_t *bytes = nullptr;
     cn_status status = exec_func_bytes(ctx, len, &bytes);
     if (status == CN_OK) {
@@ -505,42 +544,205 @@ static cn_status writer_result(struct exec_ctx *ctx, struct api_writer *writer, 
     return status;
 }
 
-static cn_status host_function(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
+/* The arguments as the host sees them, in the running evaluation's area. */
+static cn_status call_values(struct exec_ctx *ctx, const val_ref *args, uint32_t n, cn_value **out)
 {
-    const struct api_host *host = host_of(ctx->entry);
+    *out = nullptr;
+    if (n == 0) return CN_OK;
     // The area gives bytes at any address: the values start at the next multiple of 8.
-    cn_value *values = nullptr;
-    if (n > 0) {
-        uint8_t *area = nullptr;
-        CN_TRY(exec_func_bytes(ctx, n * (uint32_t)sizeof(cn_value) + 7, &area));
-        values = (cn_value *)(void *)(area + (-(uintptr_t)area & 7));
-    }
+    uint8_t *area = nullptr;
+    CN_TRY(exec_func_bytes(ctx, n * (uint32_t)sizeof(cn_value) + 7, &area));
+    cn_value *values = (cn_value *)(void *)(area + (-(uintptr_t)area & 7));
     for (uint32_t i = 0; i < n; i++) CN_TRY(arg_value(ctx, nullptr, &args[i], &values[i]));
-    struct cn_fn_ctx fn = {.exec = ctx, .host = host, .args = args, .n = n};
-    cn_value result = {.type = CN_TYPE_NULL};
-    cn_status status = host->function.call(&fn, values, n, &result);
-    if (fn.writer != nullptr) {
+    *out = values;
+    return CN_OK;
+}
+
+/* The value a scalar call or an aggregate's finalize gave, by whichever of its three ways, once it returned status. */
+static cn_status call_result(struct exec_ctx *ctx, struct cn_fn_ctx *fn, cn_status status, const cn_value *result,
+                             val_ref *out)
+{
+    if (fn->writer != nullptr) {
         api_fn_writer_leave();
         const bool returned = status == CN_OK;
-        if (returned) status = writer_result(ctx, fn.writer, out);
-        api_fn_writer_close(fn.writer);
+        if (returned) status = writer_result(ctx, fn->writer, out);
+        api_fn_writer_close(fn->writer);
         if (returned && status == CN_ERR_MISUSE)
             return call_error(ctx, nullptr, status, "the result writer was not finished");
-    } else if (status == CN_OK && fn.appending) {
-        status = fn_out_end(&fn.out, out);
-        fn.appending = false;
+    } else if (status == CN_OK && fn->appending) {
+        status = fn_out_end(&fn->out, out);
+        fn->appending = false;
     } else if (status == CN_OK) {
-        status = result_value(ctx, &result, out);
+        status = result_value(ctx, result, out);
         if (status != CN_OK && status != CN_WAIT)
             return call_error(ctx, nullptr, status, "the function returned a value the engine does not take");
     }
-    if (fn.appending) fn_out_close(&fn.out);
+    if (fn->appending) fn_out_close(&fn->out);
     if (status == CN_OK && !result_fits(ctx->entry->result_types, out)) {
         if (out->tag == FMT_TAG_LOB_REF) exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)out->u.raw);
         return call_error(ctx, nullptr, CN_ERR_TYPE, "the function returned a type its signature does not declare");
     }
-    return status == CN_OK || status == CN_WAIT ? status : call_error(ctx, &fn, status, nullptr);
+    return status == CN_OK || status == CN_WAIT ? status : call_error(ctx, fn, status, nullptr);
 }
+
+static cn_status host_function(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
+{
+    const struct api_host *host = host_of(ctx->entry);
+    cn_value *values = nullptr;
+    CN_TRY(call_values(ctx, args, n, &values));
+    struct cn_fn_ctx fn = {.exec = ctx, .host = host, .args = args, .n = n};
+    cn_value result = {.type = CN_TYPE_NULL};
+    call_begin(&fn);
+    cn_status status = host->function.call(&fn, values, n, &result);
+    api_fn_readers_end();
+    return call_result(ctx, &fn, status, &result, out);
+}
+
+/* Aggregates. Their callbacks run outside any expression, so each runs in an evaluation of its own, whose area holds
+ * the arguments' texts and the result until the operator copies it. */
+
+struct agg_call {
+    struct cn_fn_ctx fn;
+    uint8_t *state;
+    val_ref *out;
+};
+
+static void agg_init(struct exec_ctx *ctx, uint8_t *state)
+{
+    const struct api_host *host = host_of(ctx->entry);
+    memset(state, 0, host->aggregate.state_size);
+    if (host->aggregate.init != nullptr) host->aggregate.init(state);
+}
+
+static cn_status step_run(struct exec_ctx *ctx, void *arg)
+{
+    struct agg_call *call = arg;
+    cn_value *values = nullptr;
+    CN_TRY(call_values(ctx, call->fn.args, call->fn.n, &values));
+    call_begin(&call->fn);
+    const cn_status status = call->fn.host->aggregate.step(&call->fn, call->state, values, call->fn.n);
+    api_fn_readers_end();
+    return status == CN_OK ? CN_OK : call_error(ctx, &call->fn, status, nullptr);
+}
+
+static cn_status agg_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *args, uint32_t n)
+{
+    struct agg_call call = {
+        .fn = {.exec = ctx, .host = host_of(ctx->entry), .args = args, .n = n, .no_result = true}, .state = state};
+    return exec_scratch_run(ctx, step_run, &call);
+}
+
+static cn_status agg_merge(struct exec_ctx *ctx, uint8_t *state, const uint8_t *other)
+{
+    struct cn_fn_ctx fn = {.exec = ctx, .host = host_of(ctx->entry), .no_result = true};
+    const cn_status status = fn.host->aggregate.merge(&fn, state, other);
+    return status == CN_OK ? CN_OK : call_error(ctx, &fn, status, nullptr);
+}
+
+static cn_status final_run(struct exec_ctx *ctx, void *arg)
+{
+    struct agg_call *call = arg;
+    cn_value result = {.type = CN_TYPE_NULL};
+    call_begin(&call->fn);
+    const cn_status status = call->fn.host->aggregate.finalize(&call->fn, call->state, &result);
+    api_fn_readers_end();
+    return call_result(ctx, &call->fn, status, &result, call->out);
+}
+
+static cn_status agg_finalize(struct exec_ctx *ctx, const uint8_t *state, val_ref *out)
+{
+    struct agg_call call = {.fn = {.exec = ctx, .host = host_of(ctx->entry)}, .state = (uint8_t *)state, .out = out};
+    return exec_scratch_run(ctx, final_run, &call);
+}
+
+/* An empty group finalizes a state just initialized, in the area. */
+static cn_status empty_run(struct exec_ctx *ctx, void *arg)
+{
+    struct agg_call *call = arg;
+    uint8_t *area = nullptr;
+    CN_TRY(exec_func_bytes(ctx, call->fn.host->aggregate.state_size + 7, &area));
+    call->state = area + (-(uintptr_t)area & 7);
+    agg_init(ctx, call->state);
+    return final_run(ctx, call);
+}
+
+static cn_status agg_empty(struct exec_ctx *ctx, val_ref *out)
+{
+    struct agg_call call = {.fn = {.exec = ctx, .host = host_of(ctx->entry)}, .out = out};
+    return exec_scratch_run(ctx, empty_run, &call);
+}
+
+/* A collecting aggregate's state is its group's list: each item is the argument, or the list of the arguments when
+ * the signature takes other than one; nulls are kept. finalize reads the list as argument 0. */
+static void group_init(struct exec_ctx *, uint8_t *state)
+{
+    memset(state, 0, sizeof(struct fn_out));
+}
+
+static cn_status row_run(struct exec_ctx *ctx, void *arg)
+{
+    struct agg_call *call = arg;
+    struct fn_out row;
+    fn_out_init(&row, ctx, FMT_TAG_LIST);
+    cn_status status = CN_OK;
+    for (uint32_t i = 0; i < call->fn.n && status == CN_OK; i++) status = fn_out_item(&row, &call->fn.args[i]);
+    if (status != CN_OK) {
+        fn_out_close(&row);
+        return status;
+    }
+    val_ref value;
+    CN_TRY(fn_out_end(&row, &value));
+    status = fn_out_item((struct fn_out *)(void *)call->state, &value);
+    if (value.tag == FMT_TAG_LOB_REF) exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)value.u.raw);
+    return status;
+}
+
+static cn_status group_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *args, uint32_t n)
+{
+    struct fn_out *list = (struct fn_out *)(void *)state;
+    if (list->ctx == nullptr) fn_out_init(list, ctx, FMT_TAG_LIST);
+    if (ctx->entry->argc_max == 1 && n == 1) return fn_out_item(list, &args[0]);
+    struct agg_call call = {.fn = {.args = args, .n = n}, .state = state};
+    return exec_scratch_run(ctx, row_run, &call);
+}
+
+/* finalize over group, a list the caller owns. */
+static cn_status group_final(struct exec_ctx *ctx, const val_ref *group, val_ref *out)
+{
+    struct agg_call call = {.fn = {.exec = ctx, .host = host_of(ctx->entry), .args = group, .n = 1}, .out = out};
+    return exec_scratch_run(ctx, final_run, &call);
+}
+
+static cn_status group_finalize(struct exec_ctx *ctx, const uint8_t *state, val_ref *out)
+{
+    struct fn_out *list = (struct fn_out *)(void *)(uint8_t *)state;
+    if (list->ctx == nullptr) fn_out_init(list, ctx, FMT_TAG_LIST);
+    val_ref group;
+    CN_TRY(fn_out_keep(list, &group));
+    const cn_status status = group_final(ctx, &group, out);
+    if (group.tag == FMT_TAG_LOB_REF) exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)group.u.raw);
+    return status;
+}
+
+static void group_close(struct exec_ctx *, uint8_t *state)
+{
+    struct fn_out *list = (struct fn_out *)(void *)state;
+    if (list->ctx != nullptr) fn_out_close(list);
+}
+
+static cn_status group_empty(struct exec_ctx *ctx, val_ref *out)
+{
+    static const uint8_t no_items[2] = {0, 0};
+    const val_ref group = {.tag = FMT_TAG_LIST, .u.s = {no_items, sizeof no_items}};
+    return group_final(ctx, &group, out);
+}
+
+static const struct exec_agg_vtab group_vt = {.state_bytes = sizeof(struct fn_out),
+                                              .init = group_init,
+                                              .step = group_step,
+                                              .finalize = group_finalize,
+                                              .empty = group_empty,
+                                              .close = group_close};
 
 /* Table functions */
 
@@ -582,14 +784,18 @@ static cn_status host_table(struct exec_ctx *ctx, const val_ref *args, uint32_t 
         cn_value *values = nullptr;
         if (n > 0) CN_TRY(room_alloc(&room, n * (uint32_t)sizeof(cn_value), (void **)&values));
         for (uint32_t i = 0; i < n; i++) CN_TRY(arg_value(ctx, &room, &args[i], &values[i]));
+        call_begin(&fn);
         status = host->table.open(&fn, call->state.ptr, values, n);
+        api_fn_readers_end();
         mem_chunk_reset(&call->rows);
         if (status != CN_OK) return call_error(ctx, &fn, status, nullptr);
         call->opened = true;
     }
     for (;;) {
         uint32_t done = 0;
+        call_begin(&fn);
         status = host->table.next(&fn, call->state.ptr, &done);
+        api_fn_readers_end();
         if (fn.stopped != CN_OK) return fn.stopped;
         if (status != CN_OK) return call_error(ctx, &fn, status, nullptr);
         if (done != 0) break;
@@ -638,10 +844,17 @@ cn_status cn_fn_arg_read(cn_fn_ctx *fn, uint32_t arg, uint64_t offset, void *buf
     return CN_OK;
 }
 
+cn_status cn_fn_arg_reader(cn_fn_ctx *fn, uint32_t arg, cn_value_reader *out)
+{
+    if (out != nullptr) out->v = 0;
+    if (fn == nullptr || out == nullptr || arg >= fn->n) return CN_ERR_ARGUMENT;
+    return api_fn_reader_open(arg, &fn->args[arg], out);
+}
+
 cn_status cn_fn_result_append(cn_fn_ctx *fn, const void *bytes, uint32_t n)
 {
     if (fn == nullptr || (bytes == nullptr && n != 0)) return CN_ERR_ARGUMENT;
-    if (fn->writer != nullptr || fn->sink != nullptr) return CN_ERR_MISUSE;
+    if (fn->writer != nullptr || fn->sink != nullptr || fn->no_result) return CN_ERR_MISUSE;
     if (!fn->appending) {
         const uint32_t types = fn->exec->entry->result_types;
         const uint8_t tag = (types & 1u << FMT_TAG_STRING) != 0  ? FMT_TAG_STRING
@@ -658,7 +871,7 @@ cn_status cn_fn_result_writer(cn_fn_ctx *fn, cn_value_writer *out)
 {
     if (out != nullptr) out->v = 0;
     if (fn == nullptr || out == nullptr) return CN_ERR_ARGUMENT;
-    if (fn->appending || fn->sink != nullptr) return CN_ERR_MISUSE;
+    if (fn->appending || fn->sink != nullptr || fn->no_result) return CN_ERR_MISUSE;
     if (fn->writer == nullptr) {
         cn_status status = api_fn_writer_open(&fn->exec->run, &fn->writer);
         if (status != CN_OK) return status == CN_ERR_NO_GRANT ? CN_ERR_MEMORY_LIMIT : status;
@@ -757,13 +970,14 @@ static cn_status host_publish(struct api_engine *engine, struct api_host *host, 
                           "no memory for the registration");
 }
 
-enum : uint8_t { HOST_FUNCTION, HOST_PROCEDURE, HOST_TABLE };
+enum : uint8_t { HOST_FUNCTION, HOST_AGGREGATE, HOST_PROCEDURE, HOST_TABLE };
 
 struct host_args {
     uint8_t kind;
     const char *signature;
     uint64_t signature_len;
     const cn_function_def *function;
+    const cn_aggregate_def *aggregate;
     const cn_table_procedure_def *procedure;
     const cn_table_function_def *table;
 };
@@ -804,7 +1018,7 @@ static cn_status host_register(struct api_engine *engine, const struct host_args
     struct api_host *host = nullptr;
     CN_TRY(host_make(engine, args->signature, args->signature_len, &entry, &host, error));
     cn_status status = CN_OK;
-    if (args->kind != HOST_FUNCTION) {
+    if (args->kind == HOST_PROCEDURE || args->kind == HOST_TABLE) {
         const bool table = args->kind == HOST_TABLE;
         if (entry.result_types != 0 || (table && entry.n_outputs == 0)) {
             host_free(host);
@@ -821,7 +1035,7 @@ static cn_status host_register(struct api_engine *engine, const struct host_args
         entry.langs = CALL_LANGS;
         // NOLINTNEXTLINE(performance-no-int-to-ptr): impl holds the adapter's pointer
         entry.impl = table ? (const void *)(uintptr_t)host_table : (const void *)(uintptr_t)host_procedure;
-        entry.flags = !table || (args->table->flags & CN_FN_DETERMINISTIC) != 0 ? FUNC_DETERMINISTIC : 0;
+        entry.flags = (!table || (args->table->flags & CN_FN_DETERMINISTIC) != 0 ? FUNC_DETERMINISTIC : 0) | FUNC_HOSTED;
         entry.error_rule = FUNC_ERR_ANY;
         if (table) {
             host->table = *args->table;
@@ -832,16 +1046,33 @@ static cn_status host_register(struct api_engine *engine, const struct host_args
     } else {
         if (entry.result_types == 0 || entry.n_outputs != 0) {
             host_free(host);
-            return base_error_set(error, CN_ERR_ARGUMENT, 0, "a function's signature ends in :: and one type");
+            return base_error_set(error, CN_ERR_ARGUMENT, 0,
+                                  "a function's or aggregate's signature ends in :: and one type");
         }
-        entry.kind = FUNC_SCALAR;
         entry.langs = ALL_LANGS;
-        // NOLINTNEXTLINE(performance-no-int-to-ptr): impl holds the function's pointer
-        entry.impl = (const void *)(uintptr_t)host_function;
-        entry.flags = (args->function->flags & CN_FN_DETERMINISTIC) != 0 ? FUNC_DETERMINISTIC : 0;
         entry.error_rule = FUNC_ERR_ANY;
-        host->function = *args->function;
-        host->user = args->function->user;
+        if (args->kind == HOST_AGGREGATE) {
+            const cn_aggregate_def *def = args->aggregate;
+            const bool collecting = (def->flags & CN_AGG_COLLECTING) != 0;
+            host->aggregate = *def;
+            host->user = def->user;
+            host->agg_vt = (struct exec_agg_vtab){.state_bytes = def->state_size,
+                                                  .init = agg_init,
+                                                  .step = agg_step,
+                                                  .merge = agg_merge,
+                                                  .finalize = agg_finalize,
+                                                  .empty = agg_empty};
+            entry.kind = collecting ? FUNC_AGGREGATE_COLLECTING : FUNC_AGGREGATE;
+            entry.impl = collecting ? &group_vt : &host->agg_vt;
+            entry.flags = (def->flags & CN_FN_DETERMINISTIC) != 0 ? FUNC_DETERMINISTIC : 0;
+        } else {
+            entry.kind = FUNC_SCALAR;
+            // NOLINTNEXTLINE(performance-no-int-to-ptr): impl holds the function's pointer
+            entry.impl = (const void *)(uintptr_t)host_function;
+            entry.flags = (args->function->flags & CN_FN_DETERMINISTIC) != 0 ? FUNC_DETERMINISTIC : 0;
+            host->function = *args->function;
+            host->user = args->function->user;
+        }
     }
     if (status != CN_OK) {
         if (error->code == CN_OK) base_error_set(error, status, 0, "no memory for the registration");
@@ -899,6 +1130,25 @@ cn_status cn_register_table_function(cn_db handle, const cn_table_function_def *
     }
     const struct host_args args = {
         .kind = HOST_TABLE, .signature = def->signature, .signature_len = def->signature_len, .table = def};
+    return register_on(handle, &args, err);
+}
+
+cn_status cn_register_aggregate(cn_db handle, const cn_aggregate_def *def, cn_error *err)
+{
+    const bool collecting = def != nullptr && (def->flags & CN_AGG_COLLECTING) != 0;
+    if (def == nullptr || def->struct_size < sizeof *def || def->finalize == nullptr ||
+        (def->flags & ~(CN_FN_DETERMINISTIC | CN_AGG_COLLECTING)) != 0 ||
+        (collecting ? def->state_size != 0
+                    : def->state_size == 0 || def->state_size > SORT_COMBINE_MAX || def->step == nullptr ||
+                          def->merge == nullptr)) {
+        struct base_error error;
+        base_error_set(&error, CN_ERR_ARGUMENT, 0, "def is null, older than this header, without finalize, flagged "
+                                                   "with an unknown bit, or a fixed state without step and merge or "
+                                                   "not of 1 to 4,096 bytes, or a collecting one with a state");
+        return api_error_out(err, &error);
+    }
+    const struct host_args args = {
+        .kind = HOST_AGGREGATE, .signature = def->signature, .signature_len = def->signature_len, .aggregate = def};
     return register_on(handle, &args, err);
 }
 

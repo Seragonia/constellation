@@ -129,7 +129,7 @@ static cn_status base_step(struct store_merge *merge, cn_status status)
             // A leaf whose zone map refuses pred is passed over; the caller filters what the delta still yields.
             while (status == CN_OK && merge->pred != nullptr && bt_skip_child(&merge->base, merge->pred))
                 status = bt_next(&merge->base);
-            if (status == CN_OK) status = bt_block(&merge->base, merge->block);
+            if (status == CN_OK) status = bt_block_copy(&merge->base, merge->block, merge->block_mem->bytes);
             merge->b_row = 0;
             merge->b_block = status == CN_OK;
         }
@@ -196,14 +196,13 @@ static cn_status reseek(struct store_merge *merge)
         if (merge->fold_gen != nullptr) merge->gen = atomic_load_explicit(merge->fold_gen, memory_order_acquire);
         merge->d_has = merge->b_has = merge->d_eof = merge->b_eof = merge->b_block = merge->b_started = false;
         cn_slice bound = {merge->last, merge->last_len};
-        // A cursor that bt_block left on a packed leaf still pins it.
         bt_cursor_close(&merge->delta);
         bt_cursor_close(&merge->base);
         if (merge->rebase != nullptr) {
             CN_TRY(merge->rebase(merge->rebase_ctx, &merge->base_tree));
             const bool packed = merge->base_tree != nullptr && merge->base_tree->ref.leaf_kind == FMT_PAGE_LEAF_PACKED;
             if (packed && merge->block_mem == nullptr) return CN_ERR_CORRUPT_PAGE;
-            merge->block = packed ? merge->block_mem : nullptr;
+            merge->block = packed ? &merge->block_mem->decoded : nullptr;
         }
         CN_TRY(delta_seek(merge, bound, !merge->emitted));
         if (merge->base_tree == nullptr || merge->base_tree->ref.root.page_id == 0) {
@@ -358,7 +357,7 @@ static cn_status step(struct store_merge *merge, bool *out)
 }
 
 cn_status store_merge_open(struct store_merge *merge, buf_pool *pool, struct sm *space, const bt_tree *delta,
-                           const bt_tree *base, struct fmt_block *block, cn_slice low, cn_slice high, bool sum,
+                           const bt_tree *base, struct store_block *block, cn_slice low, cn_slice high, bool sum,
                            const struct bt_pred *pred, store_vis_fn *vis, void *vis_ctx,
                            const _Atomic uint64_t *fold_gen, store_rebase_fn *rebase, void *rebase_ctx)
 {
@@ -374,7 +373,7 @@ cn_status store_merge_open(struct store_merge *merge, buf_pool *pool, struct sm 
     merge->sm = space;
     merge->delta_tree = delta;
     merge->base_tree = base;
-    merge->block = packed ? block : nullptr;
+    merge->block = packed ? &block->decoded : nullptr;
     merge->block_mem = block;
     merge->vis = vis;
     merge->vis_ctx = vis_ctx;

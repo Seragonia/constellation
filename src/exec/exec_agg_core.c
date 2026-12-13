@@ -411,19 +411,12 @@ static cn_status best_order(struct exec_ctx *ctx, const val_ref *value, const va
     return val_compare(value, old, mode, ctx->vals, ord, &rel);
 }
 
-static cn_status best_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *value, int want, uint8_t mode)
+/* The value takes the state's place; the value it replaces gives up its temporary lob. */
+static cn_status best_put(struct exec_ctx *ctx, uint8_t *state, const val_ref *value)
 {
     val_ref old;
-    if (fn_is_null(value)) return CN_OK;
-    if (best_get(state, &old)) {
-        int8_t ord = 0;
-        int tie = 0;
-        CN_TRY(best_order(ctx, value, &old, mode, &ord));
-        if (ord == 0) CN_TRY(encoding_order(value, &old, &tie));
-        if ((ord != 0 ? ord : tie) * want <= 0) return CN_OK;
-        if (old.tag == FMT_TAG_LOB_REF && exec_lob_is_temp(&ctx->run, &old))
-            exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)old.u.raw);
-    }
+    if (best_get(state, &old) && old.tag == FMT_TAG_LOB_REF && exec_lob_is_temp(&ctx->run, &old))
+        exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)old.u.raw);
     if (value->tag == FMT_TAG_LOB_REF && exec_lob_is_temp(&ctx->run, value)) {
         cn_status status = exec_lob_ref(ctx->lobs, (const lob_loc *)(const void *)value->u.raw);
         if (status != CN_OK) {
@@ -434,6 +427,34 @@ static cn_status best_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *
     base_wcursor cur = {state + 1, state + BEST_BYTES};
     state[0] = exec_value_write(&cur, value);
     return state[0] != 0 ? CN_OK : CN_ERR_INTERNAL;
+}
+
+static cn_status best_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *value, int want, uint8_t mode)
+{
+    val_ref old;
+    if (fn_is_null(value)) return CN_OK;
+    if (best_get(state, &old)) {
+        int8_t ord = 0;
+        int tie = 0;
+        CN_TRY(best_order(ctx, value, &old, mode, &ord));
+        if (ord == 0) CN_TRY(encoding_order(value, &old, &tie));
+        if ((ord != 0 ? ord : tie) * want <= 0) return CN_OK;
+    }
+    return best_put(ctx, state, value);
+}
+
+static cn_status assign_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *args, uint32_t)
+{
+    if (fn_is_null(&args[0])) return CN_OK;
+    return best_put(ctx, state, &args[0]);
+}
+
+/* first(value): the first value given, nulls skipped; group() keeps it for a key whose remaining steps give several. */
+static cn_status first_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *args, uint32_t)
+{
+    val_ref held;
+    if (fn_is_null(&args[0]) || best_get(state, &held)) return CN_OK;
+    return best_put(ctx, state, &args[0]);
 }
 
 static cn_status min_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *args, uint32_t)
@@ -490,10 +511,12 @@ static cn_status sparql_max_step(struct exec_ctx *ctx, uint8_t *state, const val
     return best_step(ctx, state, &args[0], 1, VAL_CMP_SPARQL_VALUE);
 }
 
-static cn_status best_finalize(struct exec_ctx *, const uint8_t *state, val_ref *out)
+/* Like every finalize, hands the caller a count of its own on a temp large value; the state's goes at close. */
+static cn_status best_finalize(struct exec_ctx *ctx, const uint8_t *state, val_ref *out)
 {
     if (!best_get(state, out)) *out = (val_ref){.tag = FMT_TAG_NULL};
-    return CN_OK;
+    if (out->tag != FMT_TAG_LOB_REF || !exec_lob_is_temp(&ctx->run, out)) return CN_OK;
+    return exec_lob_ref(ctx->lobs, (const lob_loc *)(const void *)out->u.raw);
 }
 
 static void best_close(struct exec_ctx *ctx, uint8_t *state)
@@ -544,9 +567,10 @@ static cn_status sample_step(struct exec_ctx *ctx, uint8_t *state, const val_ref
     return best_get(state, &old) ? CN_OK : best_step(ctx, state, &args[0], 1, VAL_CMP_CYPHER);
 }
 
-static cn_status best_or_unbound(struct exec_ctx *, const uint8_t *state, val_ref *out)
+static cn_status best_or_unbound(struct exec_ctx *ctx, const uint8_t *state, val_ref *out)
 {
-    if (!best_get(state, out)) *out = (val_ref){.tag = FMT_TAG_UNBOUND};
+    CN_TRY(best_finalize(ctx, state, out));
+    if (out->tag == FMT_TAG_NULL) out->tag = FMT_TAG_UNBOUND;
     return CN_OK;
 }
 
@@ -870,6 +894,34 @@ static const struct exec_agg_vtab sum_vt = {sizeof(struct sum_state),
                                             nullptr,
                                             nullptr,
                                             sum_step_fixed};
+/* Gremlin's sum adds decimals too, so its state is the sp_sum one. Of values that are all null the sum is null, where
+ * sum_finalize gives 0. */
+static cn_status gremlin_sum_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *args, uint32_t n)
+{
+    uint8_t tag = fn_tag(&args[0]);
+    if (!fn_is_null(&args[0]) && tag != FMT_TAG_INTEGER && tag != FMT_TAG_FLOAT && tag != FMT_TAG_DECIMAL)
+        return fn_type_error(ctx);
+    return sp_step(ctx, state, args, n);
+}
+static cn_status gremlin_sum_finalize(struct exec_ctx *ctx, const uint8_t *state, val_ref *out)
+{
+    const struct sp_sum *sum = (const struct sp_sum *)(const void *)state;
+    if (sum->count == 0) {
+        *out = (val_ref){.tag = FMT_TAG_NULL};
+        return CN_OK;
+    }
+    return sp_finalize(ctx, state, out);
+}
+static const struct exec_agg_vtab gremlin_sum_vt = {sizeof(struct sp_sum),
+                                                    sp_init,
+                                                    gremlin_sum_step,
+                                                    sp_merge,
+                                                    gremlin_sum_finalize,
+                                                    zero_int,
+                                                    nullptr,
+                                                    nullptr,
+                                                    nullptr,
+                                                    nullptr};
 static const struct exec_agg_vtab avg_vt = {sizeof(struct sum_state),
                                             sum_init,
                                             sum_step,
@@ -884,6 +936,10 @@ static const struct exec_agg_vtab min_vt = {BEST_BYTES, best_init,  min_step, nu
                                             null_empty, best_close, nullptr,  nullptr, min_step_fixed};
 static const struct exec_agg_vtab max_vt = {BEST_BYTES, best_init,  max_step, nullptr, best_finalize,
                                             null_empty, best_close, nullptr,  nullptr, max_step_fixed};
+static const struct exec_agg_vtab assign_vt = {BEST_BYTES, best_init, assign_step, nullptr, best_finalize,
+                                               null_empty, best_close, nullptr, nullptr, nullptr};
+static const struct exec_agg_vtab first_vt = {BEST_BYTES, best_init, first_step, nullptr, best_finalize,
+                                              null_empty, best_close, nullptr, nullptr, nullptr};
 static const struct exec_agg_vtab collect_vt = {
     sizeof(struct fn_out), collect_init, collect_step, nullptr, collect_finalize, empty_list,
     collect_close,         nullptr,      nullptr,      nullptr};
@@ -975,6 +1031,12 @@ static cn_status fold_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *
     return fn_out_item(list, &args[0]);
 }
 
+static cn_status fold_by_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *args, uint32_t n)
+{
+    if (args[0].tag == FMT_TAG_NULL) return CN_OK; // a by() that yields nothing for the traverser
+    return fold_step(ctx, state, args, n);
+}
+
 static const struct exec_agg_vtab gremlin_count_vt = {
     sizeof(uint64_t), count_init, gremlin_count_step, count_merge, count_finalize, zero_int, nullptr, nullptr,
     nullptr,          nullptr};
@@ -983,6 +1045,9 @@ static const struct exec_agg_vtab row_sum_vt = {sizeof(uint64_t), count_init, ro
 static const struct exec_agg_vtab fold_vt = {
     sizeof(struct fn_out), collect_init, fold_step, nullptr, collect_finalize, empty_list,
     collect_close,         nullptr,      nullptr,   nullptr};
+static const struct exec_agg_vtab fold_by_vt = {
+    sizeof(struct fn_out), collect_init, fold_by_step, nullptr, collect_finalize, empty_list,
+    collect_close,         nullptr,      nullptr,      nullptr};
 
 /* tail(value, n): every value is kept in order, and finalize copies the last n into result. */
 struct tail_state {
@@ -1053,6 +1118,8 @@ static void group_init(struct exec_ctx *, uint8_t *state)
 static cn_status group_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *args, uint32_t)
 {
     struct group_state *group = (struct group_state *)(void *)state;
+    // A key whose reduction gave nothing (a sum of no values) is no group.
+    if (args[1].tag == FMT_TAG_NULL) return CN_OK;
     if (group->pairs.ctx == nullptr) fn_out_init(&group->pairs, ctx, FMT_TAG_LIST);
     CN_TRY(fn_out_item(&group->pairs, &args[0]));
     return fn_out_item(&group->pairs, &args[1]);
@@ -1062,12 +1129,13 @@ static cn_status group_step(struct exec_ctx *ctx, uint8_t *state, const val_ref 
 static cn_status group_key_order(struct exec_ctx *ctx, const val_ref *left, const val_ref *right, int8_t *ord)
 {
     uint8_t rel = 0;
-    return val_compare(left, right, VAL_CMP_CYPHER, ctx->vals, ord, &rel);
+    return val_compare(left, right, VAL_CMP_GREMLIN, ctx->vals, ord, &rel);
 }
 
 /* A key of any length, as exec_value_map writes it: its LEB128 length, then its bytes. */
 static cn_status group_key_add(struct fn_out *map, struct exec_ctx *ctx, const val_ref *key)
 {
+    if (map->tag == FMT_TAG_VALUE_MAP) return fn_out_item(map, key);
     if (key->tag == FMT_TAG_STRING) return fn_out_key(map, key->u.s.ptr, key->u.s.len);
     struct val_reader reader;
     uint8_t window[512];
@@ -1087,7 +1155,7 @@ enum : uint32_t {
     GROUP_ROOM = 2 * GROUP_CHUNK * (FMT_INLINE_VALUE_MAX + 16),
 };
 
-/* Finalize's working set in the expression scratch slab: one chunk of pairs, their items' bytes copied out of the
+/* Finalize's working set in a private slab: one chunk of pairs, their items' bytes copied out of the
  * reader's room, and the map of each level. */
 struct group_work {
     val_ref flat[2 * GROUP_CHUNK];
@@ -1133,7 +1201,8 @@ static cn_status group_join(struct exec_ctx *ctx, struct group_state *group, con
         fn_iter_close(&iters[0]);
         return status;
     }
-    fn_out_init(&group->map, ctx, FMT_TAG_MAP);
+    bool strings = fn_tag(lower) == FMT_TAG_MAP && fn_tag(upper) == FMT_TAG_MAP;
+    fn_out_init(&group->map, ctx, strings ? FMT_TAG_MAP : FMT_TAG_VALUE_MAP);
     for (int side = 0; side < 2 && status == CN_OK; side++) {
         ends[side] = fn_iter_next(&iters[side], &keys[side], &values[side]);
         if (ends[side] != CN_EOF) status = ends[side];
@@ -1146,6 +1215,7 @@ static cn_status group_join(struct exec_ctx *ctx, struct group_state *group, con
         if (status == CN_OK) status = fn_out_item(&group->map, &values[side]);
         for (int step = 0; step < 2 && status == CN_OK; step++) {
             if (step != side && ord != 0) continue;
+            group_drop(ctx, &keys[step]);
             group_drop(ctx, &values[step]);
             ends[step] = fn_iter_next(&iters[step], &keys[step], &values[step]);
             if (ends[step] != CN_EOF) status = ends[step];
@@ -1173,7 +1243,10 @@ static cn_status group_chunk(struct exec_ctx *ctx, struct group_state *group, va
             flat[2 * (at - 1)] = swap[0];
             flat[2 * (at - 1) + 1] = swap[1];
         }
-    fn_out_init(&group->map, ctx, FMT_TAG_MAP);
+    uint8_t tag = FMT_TAG_MAP;
+    for (uint32_t i = 0; i < n; i++)
+        if (fn_tag(&flat[2 * i]) != FMT_TAG_STRING) tag = FMT_TAG_VALUE_MAP;
+    fn_out_init(&group->map, ctx, tag);
     for (uint32_t i = 0; status == CN_OK && i < n; i++) {
         if (i + 1 < n) {
             status = group_key_order(ctx, &flat[2 * i], &flat[2 * (i + 1)], &ord);
@@ -1209,11 +1282,10 @@ static cn_status group_carry(struct exec_ctx *ctx, struct group_state *group, st
 /* exec_value_map's result is built with fn_out_end, which needs an expression's byte area; an aggregate has none, so
  * the map is kept in the state instead. The pairs are read in order, GROUP_CHUNK at a time, with each item copied out
  * of the reader's room; each chunk's map goes into the levels, and the levels are joined from the oldest at the end. */
-static cn_status group_finalize(struct exec_ctx *ctx, const uint8_t *state, val_ref *out)
+static cn_status group_finish(struct exec_ctx *ctx, const uint8_t *state, val_ref *out, struct group_work *work)
 {
     struct group_state *group = (struct group_state *)(void *)(uint8_t *)state;
     if (group->pairs.ctx == nullptr) fn_out_init(&group->pairs, ctx, FMT_TAG_LIST);
-    struct group_work *work = sch_worker_scratch(ctx->sch, SCH_SCRATCH_EXPRESSION).ptr;
     for (uint32_t k = 0; k < GROUP_LEVELS; k++) work->levels[k] = (val_ref){.tag = FMT_TAG_NULL};
     val_ref list = {.tag = FMT_TAG_NULL};
     cn_status status = fn_out_keep(&group->pairs, &list);
@@ -1272,6 +1344,16 @@ static cn_status group_finalize(struct exec_ctx *ctx, const uint8_t *state, val_
     }
     *out = acc;
     return CN_OK;
+}
+
+static cn_status group_finalize(struct exec_ctx *ctx, const uint8_t *state, val_ref *out)
+{
+    // cap() and tree() finalize groups while the surrounding expression's stack is live.
+    mem_slab slab;
+    CN_TRY(mem_slab_get(ctx->run.runtime, ctx->run.account, &slab));
+    cn_status status = group_finish(ctx, state, out, slab.ptr);
+    mem_slab_put(ctx->run.runtime, ctx->run.account, slab);
+    return status;
 }
 
 static cn_status group_empty(struct exec_ctx *, val_ref *out)
@@ -1345,13 +1427,16 @@ static const struct func_entry rows[] = {
     LAGG(SP, "MAX", sp_max_vt, 1, 1, FUNC_AGGREGATE, T_ANY, T_ANY),
     LAGG(SP, "AVG", sp_avg_vt, 1, 1, FUNC_AGGREGATE, T_ANY, T_ANY),
     LAGG(GR, "count", gremlin_count_vt, 1, 1, FUNC_AGGREGATE, T_ANY, 1u << FMT_TAG_INTEGER),
-    LAGG(GR, "sum", sum_vt, 1, 1, FUNC_AGGREGATE, T_NUM, T_NUM),
+    LAGG(GR, "sum", gremlin_sum_vt, 1, 1, FUNC_AGGREGATE, T_NUM | 1u << FMT_TAG_DECIMAL, T_NUM | 1u << FMT_TAG_DECIMAL),
     LAGG(GR, "mean", avg_vt, 1, 1, FUNC_AGGREGATE, T_NUM, 1u << FMT_TAG_FLOAT | 1u << FMT_TAG_NULL),
     LAGG(GR, "min", min_vt, 1, 1, FUNC_AGGREGATE, T_ANY, T_ANY),
     LAGG(GR, "max", max_vt, 1, 1, FUNC_AGGREGATE, T_ANY, T_ANY),
     LAGG(GR, "fold", fold_vt, 1, 1, FUNC_AGGREGATE_COLLECTING, T_ANY, 1u << FMT_TAG_LIST),
+    LAGG(GR, "fold:by", fold_by_vt, 1, 1, FUNC_AGGREGATE_COLLECTING, T_ANY, 1u << FMT_TAG_LIST),
     LAGG(GR, "tail", tail_vt, 2, 2, FUNC_AGGREGATE_COLLECTING, T_ANY, 1u << FMT_TAG_LIST),
-    LAGG(GR, "group", group_vt, 2, 2, FUNC_AGGREGATE_COLLECTING, T_ANY, 1u << FMT_TAG_MAP),
+    LAGG(GR, "group", group_vt, 2, 2, FUNC_AGGREGATE_COLLECTING, T_ANY, 1u << FMT_TAG_MAP | 1u << FMT_TAG_VALUE_MAP),
+    LAGG(GR, "assign", assign_vt, 1, 1, FUNC_AGGREGATE, T_ANY, T_ANY),
+    LAGG(GR, "first", first_vt, 1, 1, FUNC_AGGREGATE, T_ANY, T_ANY),
     /* No language names it: the optimizer puts it over an operator that gives row counts. */
     LAGG(0, "row count sum", row_sum_vt, 1, 1, FUNC_AGGREGATE, 1u << FMT_TAG_INTEGER, 1u << FMT_TAG_INTEGER),
 };

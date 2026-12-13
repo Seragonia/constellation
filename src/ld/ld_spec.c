@@ -5,15 +5,6 @@
 
 #include "ld_internal.h"
 
-static int slice_order(cn_slice a, cn_slice b)
-{
-    const size_t n = a.len < b.len ? (size_t)a.len : (size_t)b.len;
-    const int c = n == 0 ? 0 : memcmp(a.ptr, b.ptr, n);
-    if (c != 0)
-        return c;
-    return a.len < b.len ? -1 : a.len > b.len;
-}
-
 cn_status ld_keylabel_find(struct ld_state *st, cn_slice name, uint64_t *index, bool *found)
 {
     uint64_t lo = 0, hi = st->n_keylabels;
@@ -22,7 +13,8 @@ cn_status ld_keylabel_find(struct ld_state *st, cn_slice name, uint64_t *index, 
         const uint64_t mid = lo + (hi - lo) / 2;
         struct ld_keylabel entry = {0};
         CN_TRY(ld_vec_get(&st->keylabels, mid, &entry));
-        const int c = slice_order(entry.name, name);
+        int c = 0;
+        CN_TRY(ld_text_order(&st->exec->run, entry.name, name, &c));
         if (c == 0) {
             *found = true;
             *index = mid;
@@ -99,7 +91,9 @@ static cn_status check_node(struct ld_state *st, const struct ld_source *src)
     for (uint64_t i = 0; i < src->labels.n && !named; i++) {
         cn_slice name = {nullptr, 0};
         CN_TRY(src->labels.get(src->labels.ctx, i, &name));
-        named = slice_order(name, src->key_label) == 0;
+        int c = 0;
+        CN_TRY(ld_text_order(&st->exec->run, name, src->key_label, &c));
+        named = c == 0;
     }
     if (!named)
         return ld_fail(st, CN_ERR_ARGUMENT, "the key label is not one of the node source's labels");
@@ -170,8 +164,9 @@ cn_status ld_spec_check(struct ld_state *st)
         } else if (src.kind == LD_QUADS) {
             // The reader's columns are the quad's terms.
             if (src.format != IO_FMT_NTRIPLES && src.format != IO_FMT_NQUADS && src.format != IO_FMT_TURTLE &&
-                src.format != IO_FMT_TRIG)
-                return ld_fail(st, CN_ERR_ARGUMENT, "a quad source is N-Triples, N-Quads, Turtle or TriG");
+                src.format != IO_FMT_TRIG && src.format != IO_FMT_RDFXML && src.format != IO_FMT_JSONLD)
+                return ld_fail(st, CN_ERR_ARGUMENT,
+                               "a quad source is N-Triples, N-Quads, Turtle, TriG, RDF/XML or JSON-LD");
             st->n_quad_sources++;
         } else if (src.kind != LD_RELS) {
             return CN_ERR_ARGUMENT;

@@ -288,7 +288,8 @@ static cn_status procedure_step(struct cy_bind *bind, struct cy_bind_frame *fram
     } else {
         call.mode = entry != nullptr ? entry->side_effect : 0;
         CN_TRY(cy_node(bind, PLAN_OP_PROCEDURE_CALL, source, &call, sizeof call, &bind->ctx.plan));
-        CN_TRY(cy_effect(bind, bind->ctx.plan, true, PLAN_EFFECT_PROP_KEY));
+        // Only a procedure that declares writes makes the statement a writing one.
+        if (call.mode == FUNC_FX_WRITES) CN_TRY(cy_effect(bind, bind->ctx.plan, true, PLAN_EFFECT_PROP_KEY));
         if (call.mode == FUNC_FX_READS) { // so an earlier write in the statement is done before it reads
             CN_TRY(cy_effect(bind, bind->ctx.plan, false, PLAN_EFFECT_PROP_KEY));
             CN_TRY(cy_effect(bind, bind->ctx.plan, false, PLAN_EFFECT_LABEL));
@@ -363,9 +364,22 @@ static cn_status load_step(struct cy_bind *bind, struct cy_bind_frame *frame)
 
 /* COPY ... FROM: the statement's one clause. Each item's source is bound, and each value of an item's map or of
  * OPTIONS is bound on its own, so its constness, type and enumerated value are checked by key; the maps are built
- * here as MAP expressions. CopyFrom is the plan under a Result of the seven counts, which query_finish adds. */
-enum : uint8_t { CP_NEXT = 1, CP_SOURCE, CP_PAIR, CP_VALUE };
-enum : uint8_t { COPY_IN_NODE = 1, COPY_IN_REL = 2, COPY_IN_ITEM = COPY_IN_NODE | COPY_IN_REL, COPY_IN_OPTIONS = 4 };
+ * here as MAP expressions. CopyFrom is the plan under a Result of the seven counts, which query_finish adds. COPY
+ * (query) TO binds the query, then its target and map the same way: FileWrite over the query, under rows_written.
+ * COPY GRAPH [name] TO binds the graph's own query, chosen by the format literal. */
+enum : uint8_t { CP_NEXT = 1, CP_SOURCE, CP_PAIR, CP_VALUE, CP_QUERY, CP_TARGET };
+/* An export's frame->index: its format is the literal 'parquet'; for COPY GRAPH, 'graphml' or an RDF format, else
+ * CSV. */
+enum : uint32_t { EXPORT_COLUMNAR = 1, GRAPH_GRAPHML, GRAPH_RDF };
+enum : uint8_t {
+    COPY_IN_NODE = 1,
+    COPY_IN_REL = 2,
+    COPY_IN_ITEM = COPY_IN_NODE | COPY_IN_REL,
+    COPY_IN_OPTIONS = 4,
+    COPY_IN_EXPORT = 8,
+    COPY_IN_GRAPH = 16,
+    COPY_IN_TEXT = COPY_IN_ITEM | COPY_IN_EXPORT | COPY_IN_GRAPH
+};
 enum : uint8_t { COPY_STRING = 1, COPY_BOOL, COPY_INT, COPY_LIST, COPY_NAMES, COPY_MAP };
 enum : uint32_t { COPY_NAME_MAX = 64, COPY_MESSAGE_MAX = 512 };
 
@@ -373,6 +387,9 @@ static const char *const copy_formats[] = {"csv",        "tsv",     "edges",  "j
                                            "ntriples",   "nquads",  "turtle", "trig",   "arrow_c", "arrow_stream",
                                            "arrow_file", "graphml", "rdfxml", "jsonld", nullptr};
 static const char *const copy_codecs[] = {"none", "gzip", "zstd", nullptr};
+static const char *const copy_export_codecs[] = {"none", "gzip", "snappy", nullptr};
+static const char *const copy_graph_formats[] = {"csv",  "graphml", "ntriples", "nquads", "turtle",
+                                                 "trig", "rdfxml",  "jsonld",   nullptr};
 static const char *const copy_duplicates[] = {"error", "first", "last", nullptr};
 static const char *const copy_missing[] = {"error", "reject", "create", nullptr};
 static const char *const copy_on_error[] = {"stop", "skip", nullptr};
@@ -393,26 +410,28 @@ static const struct copy_key copy_keys[] = {
     {"bulk", COPY_IN_OPTIONS, COPY_BOOL, false, nullptr},
     {"columns", COPY_IN_ITEM, COPY_LIST, false, nullptr},
     {"comment", COPY_IN_ITEM, COPY_STRING, true, nullptr},
-    {"delimiter", COPY_IN_ITEM, COPY_STRING, true, nullptr},
+    {"delimiter", COPY_IN_TEXT, COPY_STRING, true, nullptr},
     {"duplicates", COPY_IN_OPTIONS, COPY_STRING, false, copy_duplicates},
     {"encoding", COPY_IN_ITEM, COPY_STRING, false, nullptr},
-    {"escape", COPY_IN_ITEM, COPY_STRING, true, nullptr},
-    {"format", COPY_IN_ITEM, COPY_STRING, false, copy_formats},
+    {"escape", COPY_IN_TEXT, COPY_STRING, true, nullptr},
+    {"format", COPY_IN_TEXT, COPY_STRING, false, copy_formats},
     {"from", COPY_IN_REL, COPY_NAMES, false, nullptr},
     {"from_label", COPY_IN_REL, COPY_STRING, false, nullptr},
     {"graph", COPY_IN_OPTIONS, COPY_STRING, false, nullptr},
-    {"header", COPY_IN_ITEM, COPY_BOOL, false, nullptr},
+    {"header", COPY_IN_TEXT, COPY_BOOL, false, nullptr},
     {"key", COPY_IN_NODE, COPY_NAMES, false, nullptr},
     {"key_label", COPY_IN_NODE, COPY_STRING, false, nullptr},
     {"label_column", COPY_IN_NODE, COPY_STRING, false, nullptr},
     {"missing", COPY_IN_OPTIONS, COPY_STRING, false, copy_missing},
-    {"null_text", COPY_IN_ITEM, COPY_STRING, false, nullptr},
+    {"null_text", COPY_IN_TEXT, COPY_STRING, false, nullptr},
     {"on_error", COPY_IN_ITEM | COPY_IN_OPTIONS, COPY_STRING, false, copy_on_error},
     {"outer_codec", COPY_IN_ITEM, COPY_STRING, false, copy_codecs},
+    {"outer_codec", COPY_IN_EXPORT | COPY_IN_GRAPH, COPY_STRING, false, copy_export_codecs},
     {"properties", COPY_IN_ITEM, COPY_MAP, false, nullptr},
-    {"quote", COPY_IN_ITEM, COPY_STRING, true, nullptr},
+    {"quote", COPY_IN_TEXT, COPY_STRING, true, nullptr},
     {"reject", COPY_IN_OPTIONS, COPY_STRING, false, nullptr},
     {"reject_limit", COPY_IN_OPTIONS, COPY_INT, false, nullptr},
+    {"relationships", COPY_IN_GRAPH, COPY_STRING, false, nullptr},
     {"skip", COPY_IN_ITEM, COPY_LIST, false, nullptr},
     {"to", COPY_IN_REL, COPY_NAMES, false, nullptr},
     {"to_label", COPY_IN_REL, COPY_STRING, false, nullptr},
@@ -488,11 +507,16 @@ static bool copy_fits(struct cy_type type, uint8_t shape)
     return true;
 }
 
-static const struct copy_key *copy_find(const struct copy_name *name)
+/* The row of the key for scope, else its first row, so a key of another place is named as such. */
+static const struct copy_key *copy_find(const struct copy_name *name, uint32_t scope)
 {
-    for (size_t i = 0; i < sizeof copy_keys / sizeof copy_keys[0]; i++)
-        if (copy_is(name, copy_keys[i].name)) return &copy_keys[i];
-    return nullptr;
+    const struct copy_key *named = nullptr;
+    for (size_t i = 0; i < sizeof copy_keys / sizeof copy_keys[0]; i++) {
+        if (!copy_is(name, copy_keys[i].name)) continue;
+        if (copy_keys[i].scope & scope) return &copy_keys[i];
+        if (named == nullptr) named = &copy_keys[i];
+    }
+    return named;
 }
 
 /* Whether the map of an item names key word. */
@@ -545,6 +569,7 @@ static cn_status copy_map_of(struct cy_bind *bind, const struct cy_bind_frame *f
 {
     plan_ref child = 0;
     struct lang_ast node;
+    if (frame->vflags == COPY_IN_EXPORT || frame->vflags == COPY_IN_GRAPH) return cy_child(bind, &frame->node, 2, map);
     CN_TRY(cy_child(bind, &frame->node, frame->index, &child));
     CN_TRY(cy_ast(bind, child, &node));
     return cy_child(bind, &node, frame->vflags == COPY_IN_OPTIONS ? 0 : 2, map);
@@ -573,7 +598,7 @@ static cn_status copy_pair_at(struct cy_bind *bind, const struct cy_bind_frame *
     CN_TRY(cy_child(bind, &map_node, at, &key));
     CN_TRY(cy_ast(bind, key, &pair->key));
     CN_TRY(copy_name_read(bind, &pair->key, &pair->name));
-    pair->entry = copy_find(&pair->name);
+    pair->entry = copy_find(&pair->name, frame->vflags);
     CN_TRY(cy_child(bind, &map_node, at + 1, &pair->value_ref));
     return cy_ast(bind, pair->value_ref, &pair->value);
 }
@@ -626,7 +651,8 @@ static cn_status copy_item_done(struct cy_bind *bind, struct cy_bind_frame *fram
 /* The statement's plan: CopyFrom, which writes the target graph and the catalog's names, under the seven counts. */
 static cn_status copy_finish(struct cy_bind *bind, struct cy_bind_frame *frame)
 {
-    struct plan_copy_from record = {.items = frame->keep[0], .options = frame->keep[1], .graph = bind->graph};
+    struct plan_copy_from record = {
+        .items = frame->keep[0], .options = frame->keep[1], .graph = bind->graph, .reject = frame->keep[2]};
     plan_ref names = 0;
     CN_TRY(cy_node(bind, PLAN_OP_COPY_FROM, 0, &record, sizeof record, &bind->ctx.plan));
     CN_TRY(plan_effect_add(bind->arena, bind->ctx.plan, true, PLAN_EFFECT_GRAPH, bind->graph));
@@ -640,6 +666,252 @@ static cn_status copy_finish(struct cy_bind *bind, struct cy_bind_frame *frame)
     return cy_done(bind);
 }
 
+static bool copy_text_is(const uint8_t *text, uint64_t len, const char *word)
+{
+    return len == strlen(word) && memcmp(text, word, len) == 0;
+}
+
+/* The export's plan: a FileWrite over the query, or for Parquet and Arrow IPC, named by a literal, a ParquetWrite over
+ * a Sort of the cells a ParquetTranspose cuts from the query, by group, column and row. */
+static cn_status export_finish(struct cy_bind *bind, const struct cy_bind_frame *frame, plan_ref map)
+{
+    static const char rows_written[] = "rows_written";
+    struct plan_file_write record = {.target = frame->keep[0], .options = map, .names = frame->keep[2]};
+    plan_ref names = 0, name = 0, input = frame->keep[1];
+    uint16_t kind = PLAN_OP_FILE_WRITE;
+    if (frame->index == EXPORT_COLUMNAR) {
+        struct plan_sort sort = {0};
+        for (uint32_t col = 0; col < 3; col++) {
+            plan_ref key = 0;
+            struct plan_sort_key record_key = {0};
+            CN_TRY(cy_column(bind, col, &record_key.expr));
+            CN_TRY(cy_new(bind, &record_key, sizeof record_key, &key));
+            CN_TRY(cy_append(bind, &sort.keys, key));
+        }
+        CN_TRY(cy_node(bind, PLAN_OP_PARQUET_TRANSPOSE, input, &record, sizeof record, &input));
+        CN_TRY(cy_node(bind, PLAN_OP_SORT, input, &sort, sizeof sort, &input));
+        kind = PLAN_OP_PARQUET_WRITE;
+    }
+    CN_TRY(cy_node(bind, kind, input, &record, sizeof record, &bind->ctx.plan));
+    CN_TRY(cy_name_bytes(bind, (const uint8_t *)rows_written, sizeof rows_written - 1, 0, &name));
+    CN_TRY(cy_append(bind, &names, name));
+    bind->value = (struct cy_val){.aux = names, .col = 1};
+    return cy_done(bind);
+}
+
+/* COPY GRAPH's query, of its own columns from 0: Scans of the graph, Projects of expressions over them, Unions. */
+
+static cn_status graph_call(struct cy_bind *bind, const char *name, plan_ref arg, plan_ref *out)
+{
+    return cy_call(bind, 0, name, &arg, 1, true, out);
+}
+
+static cn_status graph_scan(struct cy_bind *bind, uint8_t element, uint64_t graph, plan_ref *out)
+{
+    struct plan_scan scan = {.element = element, .graph = graph};
+    CN_TRY(cy_node(bind, PLAN_OP_SCAN, 0, &scan, sizeof scan, out));
+    CN_TRY(cy_effect(bind, *out, false,
+                     element == PLAN_ELEMENT_NODE ? PLAN_EFFECT_NODE_EXISTENCE : PLAN_EFFECT_REL_EXISTENCE));
+    CN_TRY(cy_effect(bind, *out, false, PLAN_EFFECT_LABEL));
+    return cy_effect(bind, *out, false, PLAN_EFFECT_PROP_KEY);
+}
+
+/* A Project of items, given by 'c' for the input's column 0, 'k' for column 1, 'n' for null, a digit for that
+ * integer, or 'x' for the next of exprs. */
+static cn_status graph_project(struct cy_bind *bind, plan_ref input, const char *items, const plan_ref *exprs,
+                               plan_ref *out)
+{
+    const val_ref null = {.tag = FMT_TAG_NULL};
+    struct plan_project record = {0};
+    for (const char *item = items; *item != '\0'; item++) {
+        plan_ref expr = 0;
+        if (*item == 'c' || *item == 'k')
+            CN_TRY(cy_column(bind, *item == 'c' ? 0 : 1, &expr));
+        else if (*item == 'n')
+            CN_TRY(cy_const(bind, 0, &null, &expr));
+        else if (*item == 'x')
+            expr = *exprs++;
+        else
+            CN_TRY(cy_int(bind, *item - '0', &expr));
+        CN_TRY(cy_append(bind, &record.items, expr));
+    }
+    return cy_node(bind, PLAN_OP_PROJECT, input, &record, sizeof record, out);
+}
+
+/* A Union of the branches in their order, each giving its columns 0 to n_cols - 1. */
+static cn_status graph_union(struct cy_bind *bind, const plan_ref *branches, uint32_t n, uint32_t n_cols, plan_ref *out)
+{
+    struct plan_set_op record = {.by_name = PLAN_UNION_BY_POSITION};
+    for (uint32_t i = 0; i < n; i++) {
+        plan_ref columns = 0;
+        for (uint32_t col = 0; col < n_cols; col++) CN_TRY(cy_append(bind, &columns, col));
+        CN_TRY(cy_append(bind, &record.columns, columns));
+    }
+    CN_TRY(cy_node(bind, PLAN_OP_UNION, branches[0], &record, sizeof record, out));
+    for (uint32_t i = 1; i < n; i++) CN_TRY(plan_node_child_add(bind->arena, *out, branches[i]));
+    return cy_node_set(bind, *out, PLAN_NODE_ORDERED_BRANCHES, 0, 0, 0);
+}
+
+/* (domain, key, value) for each property of each element of the kind: domain 1 for nodes, 2 for relationships. */
+static cn_status graph_keys(struct cy_bind *bind, uint8_t element, uint64_t graph, plan_ref *out)
+{
+    plan_ref element_col = 0, key_col = 0, value = 0;
+    struct plan_unwind unwind = {.out_col = 1};
+    CN_TRY(graph_scan(bind, element, graph, out));
+    CN_TRY(cy_column(bind, 0, &element_col));
+    CN_TRY(graph_call(bind, "keys", element_col, &unwind.list));
+    CN_TRY(cy_node(bind, PLAN_OP_UNWIND, *out, &unwind, sizeof unwind, out));
+    CN_TRY(cy_column(bind, 0, &element_col));
+    CN_TRY(cy_column(bind, 1, &key_col));
+    CN_TRY(cy_expr2(bind, PLAN_EXPR_INDEX, 0, element_col, key_col, &value));
+    return graph_project(bind, *out, element == PLAN_ELEMENT_NODE ? "1kx" : "2kx", &value, out);
+}
+
+/* The rows plan_file_write describes for graph 1: the keys sorted by domain and name, the nodes, the relationships. */
+static cn_status graph_lpg(struct cy_bind *bind, uint64_t graph, plan_ref *out)
+{
+    plan_ref parts[3] = {0}, exprs[4] = {0}, col = 0, ends[2] = {0};
+    struct plan_sort sort = {0};
+    CN_TRY(graph_keys(bind, PLAN_ELEMENT_NODE, graph, &parts[0]));
+    CN_TRY(graph_keys(bind, PLAN_ELEMENT_RELATIONSHIP, graph, &parts[1]));
+    CN_TRY(graph_union(bind, parts, 2, 3, &parts[0]));
+    for (uint32_t i = 0; i < 2; i++) {
+        plan_ref key = 0;
+        struct plan_sort_key record = {0};
+        CN_TRY(cy_column(bind, i, &record.expr));
+        CN_TRY(cy_new(bind, &record, sizeof record, &key));
+        CN_TRY(cy_append(bind, &sort.keys, key));
+    }
+    CN_TRY(cy_node(bind, PLAN_OP_SORT, parts[0], &sort, sizeof sort, &parts[0]));
+    CN_TRY(cy_column(bind, 2, &col));
+    CN_TRY(graph_project(bind, parts[0], "0cknnx", &col, &parts[0]));
+    CN_TRY(graph_scan(bind, PLAN_ELEMENT_NODE, graph, &parts[1]));
+    CN_TRY(cy_column(bind, 0, &col));
+    CN_TRY(graph_call(bind, "id", col, &exprs[0]));
+    CN_TRY(graph_call(bind, "labels", col, &exprs[1]));
+    CN_TRY(graph_call(bind, "properties", col, &exprs[2]));
+    CN_TRY(graph_project(bind, parts[1], "1xxnnx", exprs, &parts[1]));
+    CN_TRY(graph_scan(bind, PLAN_ELEMENT_RELATIONSHIP, graph, &parts[2]));
+    CN_TRY(cy_column(bind, 0, &col));
+    CN_TRY(graph_call(bind, "id", col, &exprs[0]));
+    CN_TRY(graph_call(bind, "type", col, &exprs[1]));
+    CN_TRY(graph_call(bind, "startNode", col, &ends[0]));
+    CN_TRY(graph_call(bind, "endNode", col, &ends[1]));
+    CN_TRY(graph_call(bind, "id", ends[0], &exprs[2]));
+    CN_TRY(graph_call(bind, "id", ends[1], &exprs[3]));
+    plan_ref props = 0;
+    CN_TRY(graph_call(bind, "properties", col, &props));
+    const plan_ref rel_exprs[5] = {exprs[0], exprs[1], exprs[2], exprs[3], props};
+    CN_TRY(graph_project(bind, parts[2], "2xxxxx", rel_exprs, &parts[2]));
+    return graph_union(bind, parts, 3, 6, out);
+}
+
+/* The graph's quads: its default graph's, with a null graph, then its named graphs'. */
+static cn_status graph_rdf(struct cy_bind *bind, uint64_t graph, plan_ref *out)
+{
+    plan_ref scans[2] = {0};
+    for (uint32_t i = 0; i < 2; i++) {
+        struct plan_quad quad = {0};
+        struct plan_scan scan = {.element = PLAN_ELEMENT_QUAD, .graph = graph};
+        if (i == 1) CN_TRY(cy_expr_new(bind, PLAN_EXPR_WILDCARD, 0, 0, 0, &quad.g));
+        CN_TRY(cy_new(bind, &quad, sizeof quad, &scan.quad));
+        CN_TRY(cy_node(bind, PLAN_OP_SCAN, 0, &scan, sizeof scan, &scans[i]));
+        CN_TRY(plan_effect_add(bind->arena, scans[i], false, PLAN_EFFECT_GRAPH, PLAN_ID_ANY));
+    }
+    return graph_union(bind, scans, 2, 4, out);
+}
+
+/* COPY GRAPH's FileWrite: over the quads for an RDF format, else over the rows of the graph's elements. */
+static cn_status graph_finish(struct cy_bind *bind, const struct cy_bind_frame *frame, plan_ref map)
+{
+    static const char *const rdf_names[] = {"subject", "predicate", "object", "graph"};
+    static const char *const lpg_names[] = {"kind", "id", "labels", "start", "end", "properties"};
+    static const char rows_written[] = "rows_written";
+    const bool rdf = frame->index == GRAPH_RDF;
+    struct plan_file_write record = {
+        .target = frame->keep[0], .options = map, .relationships = frame->keep[2], .graph = rdf ? 0 : 1};
+    plan_ref input = 0, names = 0, name = 0;
+    CN_TRY(rdf ? graph_rdf(bind, frame->keep[1], &input) : graph_lpg(bind, frame->keep[1], &input));
+    for (uint32_t i = 0; i < (rdf ? 4u : 6u); i++) {
+        const char *word = rdf ? rdf_names[i] : lpg_names[i];
+        CN_TRY(cy_name_bytes(bind, (const uint8_t *)word, strlen(word), 0, &name));
+        CN_TRY(cy_append(bind, &record.names, name));
+    }
+    CN_TRY(cy_node(bind, PLAN_OP_FILE_WRITE, input, &record, sizeof record, &bind->ctx.plan));
+    CN_TRY(cy_name_bytes(bind, (const uint8_t *)rows_written, sizeof rows_written - 1, 0, &name));
+    CN_TRY(cy_append(bind, &names, name));
+    bind->value = (struct cy_val){.aux = names, .col = 1};
+    return cy_done(bind);
+}
+
+static cn_status copy_pair(struct cy_bind *bind, struct cy_bind_frame *frame);
+static cn_status copy_value(struct cy_bind *bind, struct cy_bind_frame *frame);
+
+/* The bound target of COPY ... TO, a constant or a parameter; then its map, walked in scope. */
+static cn_status copy_target(struct cy_bind *bind, struct cy_bind_frame *frame, uint8_t scope)
+{
+    plan_ref child = 0;
+    struct lang_ast target;
+    CN_TRY(cy_child(bind, &frame->node, 1, &child));
+    CN_TRY(cy_ast(bind, child, &target));
+    if (!(bind->value.flags & CY_V_CONST) || !copy_fits(bind->value.type, COPY_STRING))
+        return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_INVALID_ARGUMENT_TYPE, target.offset,
+                       "COPY TO takes a path or a parameter bound to a host sink");
+    frame->keep[0] = bind->value.expr;
+    CN_TRY(cy_child(bind, &frame->node, 2, &child));
+    if (child != 0) return copy_map_start(bind, frame, child, scope);
+    return scope == COPY_IN_GRAPH ? graph_finish(bind, frame, 0) : export_finish(bind, frame, 0);
+}
+
+/* COPY (query) TO target [map]: the query in a scope of its own, then the target. */
+static cn_status export_step(struct cy_bind *bind, struct cy_bind_frame *frame)
+{
+    plan_ref child = 0;
+    if (frame->state == 0) {
+        CN_TRY(cy_child(bind, &frame->node, 0, &child));
+        CN_TRY(cy_place(bind));
+        CN_TRY(cy_ctx_save(bind, &frame->keep[0]));
+        CN_TRY(cy_ctx_nested(bind));
+        frame->state = CP_QUERY;
+        return cy_push(bind, CY_F_QUERY, child, 0);
+    }
+    if (frame->state == CP_QUERY) {
+        frame->keep[1] = bind->value.expr;
+        frame->keep[2] = bind->value.aux;
+        CN_TRY(cy_ctx_restore(bind, frame->keep[0]));
+        CN_TRY(cy_child(bind, &frame->node, 1, &child));
+        frame->state = CP_TARGET;
+        return cy_push_expr(bind, child, 0);
+    }
+    if (frame->state == CP_TARGET) return copy_target(bind, frame, COPY_IN_EXPORT);
+    if (frame->state == CP_PAIR) return copy_pair(bind, frame);
+    return copy_value(bind, frame);
+}
+
+/* COPY GRAPH [name] TO target [map]: the graph named, else the statement's, kept in keep[1]; then the target. */
+static cn_status graph_step(struct cy_bind *bind, struct cy_bind_frame *frame)
+{
+    plan_ref child = 0;
+    if (frame->state == 0) {
+        uint64_t graph = bind->graph;
+        CN_TRY(cy_child(bind, &frame->node, 0, &child));
+        if (child != 0) {
+            struct lang_ast name;
+            CN_TRY(cy_ast(bind, child, &name));
+            CN_TRY(cy_graph_resolve(bind, &name, &graph));
+        }
+        frame->keep[1] = graph;
+        frame->keep[2] = 0;
+        frame->index = 0;
+        CN_TRY(cy_child(bind, &frame->node, 1, &child));
+        frame->state = CP_TARGET;
+        return cy_push_expr(bind, child, 0);
+    }
+    if (frame->state == CP_TARGET) return copy_target(bind, frame, COPY_IN_GRAPH);
+    if (frame->state == CP_PAIR) return copy_pair(bind, frame);
+    return copy_value(bind, frame);
+}
+
 /* The next pair of the walked map: its key checked, its value bound. */
 static cn_status copy_pair(struct cy_bind *bind, struct cy_bind_frame *frame)
 {
@@ -647,6 +919,8 @@ static cn_status copy_pair(struct cy_bind *bind, struct cy_bind_frame *frame)
     bool more = false;
     CN_TRY(copy_pair_at(bind, frame, &pair, &more));
     if (!more) {
+        if (frame->vflags == COPY_IN_EXPORT) return export_finish(bind, frame, frame->out);
+        if (frame->vflags == COPY_IN_GRAPH) return graph_finish(bind, frame, frame->out);
         if (frame->vflags == COPY_IN_OPTIONS) {
             frame->keep[1] = frame->out;
             frame->index++;
@@ -677,19 +951,42 @@ static cn_status copy_value(struct cy_bind *bind, struct cy_bind_frame *frame)
     if (!copy_fits(got.type, pair.entry->shape))
         return copy_fail(bind, &pair.name, CY_DETAIL_INVALID_ARGUMENT_TYPE, pair.key.offset,
                          "has a value of another type");
-    if (pair.value.kind == LANG_AST_LITERAL && (uint16_t)(pair.value.token >> 16) == LANG_TOK_STRING) {
+    const bool literal = pair.value.kind == LANG_AST_LITERAL && (uint16_t)(pair.value.token >> 16) == LANG_TOK_STRING;
+    // COPY GRAPH's plan depends on its format.
+    const bool graph_format = frame->vflags == COPY_IN_GRAPH && copy_is(&pair.name, "format");
+    if (graph_format && !literal)
+        return copy_fail(bind, &pair.name, CY_DETAIL_INVALID_ARGUMENT_TYPE, pair.key.offset,
+                         "of COPY GRAPH must be a string literal");
+    if (literal) {
+        const char *const *values = graph_format ? copy_graph_formats : pair.entry->values;
         uint8_t text[COPY_NAME_MAX];
         uint64_t len = 0;
         CN_TRY(cy_text(bind, &pair.value, text, (uint32_t)sizeof text, &len));
+        if (frame->vflags == COPY_IN_EXPORT && copy_is(&pair.name, "format"))
+            frame->index = copy_text_is(text, len, "parquet") || copy_text_is(text, len, "arrow_stream") ||
+                                   copy_text_is(text, len, "arrow_file")
+                               ? EXPORT_COLUMNAR
+                               : 0;
         uint32_t code_point = 0;
         if (pair.entry->one_char && (len == 0 || len > 4 || base_utf8_next(text, (size_t)len, &code_point) != len))
             return copy_fail(bind, &pair.name, CY_DETAIL_INVALID_ARGUMENT_TYPE, pair.key.offset, "takes one character");
-        if (pair.entry->values != nullptr) {
-            bool listed = false;
-            for (const char *const *value = pair.entry->values; !listed && *value != nullptr; value++)
-                listed = len <= sizeof text && len == strlen(*value) && memcmp(text, *value, len) == 0;
-            if (!listed) return copy_fail_values(bind, &pair.name, pair.key.offset, pair.entry->values);
+        if (values != nullptr) {
+            uint32_t at = 0;
+            while (values[at] != nullptr &&
+                   !(len <= sizeof text && len == strlen(values[at]) && memcmp(text, values[at], len) == 0))
+                at++;
+            if (values[at] == nullptr) return copy_fail_values(bind, &pair.name, pair.key.offset, values);
+            if (graph_format) frame->index = at == 0 ? 0 : at == 1 ? GRAPH_GRAPHML : GRAPH_RDF;
         }
+    }
+    // A CSV pair's relationships file is a second target, which may be a host sink.
+    // So is a load's reject target; OPTIONS come after every item, so keep[2] is free.
+    if ((frame->vflags == COPY_IN_GRAPH && copy_is(&pair.name, "relationships")) ||
+        (frame->vflags == COPY_IN_OPTIONS && copy_is(&pair.name, "reject"))) {
+        frame->keep[2] = got.expr;
+        frame->extra++;
+        frame->state = CP_PAIR;
+        return CN_OK;
     }
     CN_TRY(cy_name(bind, &pair.key, FMT_NAME_PROPERTY, &name));
     CN_TRY(cy_expr_new(bind, PLAN_EXPR_PROP, 0, PLAN_ID_ANY, name, &entry));
@@ -704,11 +1001,19 @@ static cn_status copy_value(struct cy_bind *bind, struct cy_bind_frame *frame)
 static cn_status copy_step(struct cy_bind *bind, struct cy_bind_frame *frame)
 {
     if (frame->state == 0) {
+        plan_ref first = 0;
+        struct lang_ast node;
         if ((frame->flags & (CY_QF_TOP | CY_QF_ALONE)) != (CY_QF_TOP | CY_QF_ALONE))
             return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_INVALID_CLAUSE_COMPOSITION, frame->node.offset,
                            "COPY must be the only clause of its statement");
+        if (frame->node.flags & CY_FLAG_COPY_GRAPH) return graph_step(bind, frame);
+        CN_TRY(cy_child(bind, &frame->node, 0, &first));
+        CN_TRY(cy_ast(bind, first, &node));
+        if (node.kind == CY_AST_QUERY) return export_step(bind, frame);
         frame->state = CP_NEXT;
     }
+    if (frame->node.flags & CY_FLAG_COPY_GRAPH) return graph_step(bind, frame);
+    if (frame->state >= CP_QUERY || frame->vflags == COPY_IN_EXPORT) return export_step(bind, frame);
     if (frame->state == CP_NEXT) {
         if (frame->index >= frame->count) return copy_finish(bind, frame);
         plan_ref child = 0, source = 0, map = 0;

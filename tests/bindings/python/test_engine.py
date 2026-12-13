@@ -2,6 +2,7 @@
 
 import datetime as dt
 import decimal
+import io
 import threading
 import uuid
 
@@ -134,3 +135,37 @@ def test_cancel_from_another_thread(conn):
     timer.join()
     assert raised.value.code == cn.ERR_CANCELLED
     assert echo(conn, 1) == 1
+
+
+def test_million_digit_decimal(tmp_path):
+    # CN_TEST(x_api_roundtrip)
+    digits = ("123456789" * 111112)[:1_000_000]
+    big = decimal.Decimal("-" + digits[:-3] + "." + digits[-3:])
+    whole = int(decimal.Decimal(digits))
+    path = str(tmp_path / "decimal.cndb")
+    with cn.open(path, create=True) as db, db.connect() as conn:
+        assert echo(conn, big) == big
+        conn.execute("CREATE (:D {d: $d, i: $i})", {"d": big, "i": whole}).close()
+    with cn.open(path) as db, db.connect() as conn:
+        with conn.execute("MATCH (n:D) RETURN n.d, n.i, n.d = $d", {"d": big}) as result:
+            rows = result.fetchall()
+    assert rows == [(big, whole, True)] and rows[0][0].as_tuple() == big.as_tuple()
+
+
+def test_copy_to_a_sink_and_back(conn):
+    conn.execute("UNWIND range(1, 50) AS i CREATE (:P {id: i, name: 'n' + toString(i)})").close()
+    out = io.BytesIO()
+    with conn.prepare("COPY (MATCH (p:P) RETURN p.id AS id, p.name AS name ORDER BY id) TO $out") as stmt:
+        stmt.bind_sink("out", out)
+        with stmt.execute() as result:
+            assert result.fetchall() == [(50,)]
+    assert out.getvalue().startswith(b'"id","name"\n1,"n1"\n2,"n2"\n')
+    with conn.prepare("COPY Q FROM $src {key: 'id', header: true}") as stmt:
+        stmt.bind_source("src", io.BytesIO(out.getvalue()))
+        stmt.execute().close()
+    with conn.execute("MATCH (p:P), (q:Q {id: p.id}) WHERE q.name = p.name RETURN count(*)") as result:
+        assert result.fetchall() == [(50,)]
+    with conn.prepare("COPY (MATCH (p:P) RETURN p) TO $out") as stmt, pytest.raises(cn.Error) as raised:
+        stmt.bind_sink("out", io.BytesIO())
+        stmt.execute().close()
+    assert raised.value.code == cn.ERR_EXPORT_LOSSY

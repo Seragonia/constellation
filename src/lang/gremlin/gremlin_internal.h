@@ -75,7 +75,7 @@ enum : uint16_t {
     GREMLIN_TOK_PLUS,
 };
 
-enum : uint32_t { GREMLIN_PUNCT_COUNT = 13, GREMLIN_ERROR_COUNT = 70 };
+enum : uint32_t { GREMLIN_PUNCT_COUNT = 13, GREMLIN_ERROR_COUNT = 71 };
 extern const struct lang_punct gremlin_puncts[GREMLIN_PUNCT_COUNT];
 /* Sorted by (detail, func) with strcmp; a func of "step:variant" names one of a step's checks. */
 extern const struct lang_error_map gremlin_errors[GREMLIN_ERROR_COUNT];
@@ -114,6 +114,7 @@ enum : uint32_t {
     GREMLIN_LITERAL_NEGATIVE = 2,
     GREMLIN_LITERAL_SIGNED = 4,
     GREMLIN_CALL_NEW = 8,
+    GREMLIN_CALL_SYNTHETIC = 32, /* a step a strategy added: its nested traversals are not filtered again */
     GREMLIN_ALT_SHIFT = 16
 };
 
@@ -143,7 +144,9 @@ struct gremlin_state {
     uint8_t query_flags; /* the check phase's findings on the current query, GREMLIN_QUERY_* */
     uint8_t deferred;    /* a parameter names a label or key, and the compile has no values: wait for the execute */
     uint8_t value_keyed; /* a parameter's value named a label or key, so the plan holds for that value only */
-    uint8_t pad[3];
+    uint8_t drop_null_properties;
+    uint8_t tag_history;
+    uint8_t pad[1];
     plan_ref tree;      /* the QUERIES node */
     plan_ref frames;    /* the parse phase's open containers: a chain of gremlin_frame records */
     plan_ref pending;   /* the parse phase's last finished node */

@@ -165,6 +165,8 @@ CN_TEST(u_api_engine_bind_terms)
     CN_CHECK(cn_value_writer_begin(writer, CN_VE_LIST_BEGIN) == CN_OK && cn_value_writer_scalar(writer, &small) == CN_OK &&
              cn_value_writer_scalar(writer, &vector) == CN_OK && cn_value_writer_end(writer) == CN_OK);
 
+    cn_value zone = {.type = CN_TYPE_DATETIME, .u.temporal = {.zone = "Bad/Zone", .zone_len = 8}};
+    CN_CHECK(cn_bind_value(stmt, "d", 1, &zone) == CN_ERR_UNKNOWN_ZONE);
     cn_value bad = host_decimal("012", 0, 0);
     CN_CHECK(cn_bind_value(stmt, "d", 1, &bad) == CN_ERR_ARGUMENT);
     bad = host_decimal("12", 0, 0);
@@ -286,6 +288,7 @@ CN_TEST(u_api_engine_unbound_name)
     CN_CHECK(status == CN_ERR_SEMANTIC && cn_error_name(&err, name, sizeof name, &n) == CN_OK &&
              n == strlen("missing") && memcmp(name, "missing", n) == 0);
     CN_CHECK(strstr(cn_error_message(&err), "no bound value") != nullptr);
+    CN_CHECK(cn_error_phase(&err) == CN_PHASE_COMPILE);
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path) != 0);
@@ -534,6 +537,144 @@ CN_TEST(u_api_engine_decimal_far_scales)
     CN_CHECK(text_is(&value, CN_TEXT_PLAIN, "1E-4611686018427387904"));
     CN_CHECK(cn_batch_value(batch, 1, 0, &value) == CN_OK && decimal_is(&value, "25", -(INT64_C(1) << 62), 1));
     CN_CHECK(text_is(&value, CN_TEXT_PLAIN, "-2.5E+4611686018427387905"));
+    CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path) != 0);
+}
+
+static cn_value literal_of(const char *lexical, uint64_t len, const char *datatype, const char *lang)
+{
+    cn_value value = {.type = CN_TYPE_RDF_TERM};
+    value.u.term.kind = CN_RDF_LITERAL;
+    value.u.term.lexical = (const uint8_t *)lexical;
+    value.u.term.lexical_len = (uint32_t)len;
+    value.u.term.datatype = (const uint8_t *)datatype;
+    value.u.term.datatype_len = (uint16_t)strlen(datatype);
+    value.u.term.lang = (const uint8_t *)lang;
+    value.u.term.lang_len = (uint16_t)strlen(lang);
+    return value;
+}
+
+static bool next_is(cn_value_reader reader, cn_value_event want, cn_value *value)
+{
+    cn_value_event event = 0;
+    return cn_value_reader_next(reader, &event, value, nullptr) == CN_OK && event == want;
+}
+
+enum { MANY_LITERALS = 300 };
+
+/* The value of $v in column col: the map {a: [x, y, z], b: w} of four literals, or MANY_LITERALS of them in a list
+ * that passes an inline value, each with the datatype its index names. */
+static bool literals_read(cn_batch batch, uint32_t col, bool many)
+{
+    cn_value_reader reader;
+    cn_value value = {0};
+    char lexical[8];
+    bool ok = cn_value_reader_open(batch, col, 0, &reader, nullptr) == CN_OK;
+    if (many) {
+        ok = ok && next_is(reader, CN_VE_LIST_BEGIN, &value);
+        for (int i = 0; ok && i < MANY_LITERALS; i++) {
+            snprintf(lexical, sizeof lexical, "v%03d", i);
+            ok = next_is(reader, CN_VE_SCALAR, &value) &&
+                 term_is(&value, lexical, i % 2 ? "http://example.org/t/odd" : "http://example.org/t/even", "");
+        }
+        ok = ok && next_is(reader, CN_VE_LIST_END, &value);
+    } else {
+        ok = ok && next_is(reader, CN_VE_MAP_BEGIN, &value) && next_is(reader, CN_VE_MAP_KEY, &value) &&
+             next_is(reader, CN_VE_LIST_BEGIN, &value) && next_is(reader, CN_VE_SCALAR, &value) &&
+             term_is(&value, "1", "http://example.org/t/one", "") && next_is(reader, CN_VE_SCALAR, &value) &&
+             term_is(&value, "chat", "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString", "fr") &&
+             next_is(reader, CN_VE_SCALAR, &value) && term_is(&value, "2", "http://example.org/t/two", "") &&
+             next_is(reader, CN_VE_LIST_END, &value) && next_is(reader, CN_VE_MAP_KEY, &value) &&
+             next_is(reader, CN_VE_SCALAR, &value) && term_is(&value, "3", "http://example.org/t/one", "") &&
+             next_is(reader, CN_VE_MAP_END, &value);
+    }
+    ok = ok && next_is(reader, CN_VE_END, &value);
+    return cn_value_reader_close(reader) == CN_OK && ok;
+}
+
+static cn_status write_literals(cn_value_writer w, int count)
+{
+    cn_status status = cn_value_writer_begin(w, CN_VE_LIST_BEGIN);
+    for (int i = 0; status == CN_OK && i < count; i++) {
+        char lexical[8];
+        snprintf(lexical, sizeof lexical, "v%03d", i);
+        const cn_value item =
+            literal_of(lexical, 4, i % 2 ? "http://example.org/t/odd" : "http://example.org/t/even", "");
+        status = cn_value_writer_scalar(w, &item);
+    }
+    return status == CN_OK ? cn_value_writer_end(w) : status;
+}
+
+static cn_status host_literals(cn_fn_ctx *ctx, const cn_value *args, uint32_t, cn_value *)
+{
+    cn_value_writer w;
+    cn_status status = cn_fn_result_writer(ctx, &w);
+    if (status != CN_OK) return status;
+    return write_literals(w, args[0].u.boolean ? MANY_LITERALS : 1);
+}
+
+/* RDF literals written through cn_value_writer, inline and in a value past an inline one, and one bound by
+ * cn_bind_value whose lexical form passes an inline value: each run interns the datatypes and reads them back. */
+CN_TEST(u_api_engine_literal_writer)
+{
+    static char big[5000];
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    cn_stmt stmt;
+    cn_result result;
+    cn_batch batch;
+    cn_value_writer w;
+    cn_value value = {0};
+    cn_lob lob;
+    memset(big, 'z', sizeof big);
+    scratch_path(path, sizeof path, "literal_writer");
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    static const char sig[] = "test.terms(many :: BOOLEAN) :: LIST OF ANY";
+    const cn_function_def fn = {.struct_size = sizeof fn, .signature = sig, .signature_len = sizeof sig - 1,
+                                .call = host_literals};
+    CN_CHECK(cn_register_function(database, &fn, nullptr) == CN_OK);
+    const char *host = "RETURN test.terms(true) AS a, test.terms(false)[0] AS b";
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, host, strlen(host), 0, &stmt, nullptr) == CN_OK);
+    CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK && cn_result_next(result, &batch, nullptr) == CN_OK);
+    CN_CHECK(literals_read(batch, 0, true));
+    CN_CHECK(cn_batch_value(batch, 1, 0, &value) == CN_OK &&
+             term_is(&value, "v000", "http://example.org/t/even", ""));
+    CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
+
+    const char *text = "RETURN $m AS m, $l AS l, $g AS g";
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, &stmt, nullptr) == CN_OK);
+    const cn_value x = literal_of("1", 1, "http://example.org/t/one", "");
+    const cn_value y = literal_of("chat", 4, "", "fr");
+    const cn_value z = literal_of("2", 1, "http://example.org/t/two", "");
+    const cn_value v = literal_of("3", 1, "http://example.org/t/one", "");
+    CN_CHECK(cn_bind_value_begin(stmt, "m", 1, &w) == CN_OK && cn_value_writer_begin(w, CN_VE_MAP_BEGIN) == CN_OK);
+    CN_CHECK(cn_value_writer_begin(w, CN_VE_MAP_KEY) == CN_OK && cn_value_writer_bytes(w, "a", 1) == CN_OK &&
+             cn_value_writer_end(w) == CN_OK && cn_value_writer_begin(w, CN_VE_LIST_BEGIN) == CN_OK);
+    CN_CHECK(cn_value_writer_scalar(w, &x) == CN_OK && cn_value_writer_scalar(w, &y) == CN_OK &&
+             cn_value_writer_scalar(w, &z) == CN_OK && cn_value_writer_end(w) == CN_OK);
+    CN_CHECK(cn_value_writer_begin(w, CN_VE_MAP_KEY) == CN_OK && cn_value_writer_bytes(w, "b", 1) == CN_OK &&
+             cn_value_writer_end(w) == CN_OK && cn_value_writer_scalar(w, &v) == CN_OK);
+    // Closing the root binds the value and closes the writer.
+    CN_CHECK(cn_value_writer_end(w) == CN_OK);
+    CN_CHECK(cn_bind_value_begin(stmt, "l", 1, &w) == CN_OK && write_literals(w, MANY_LITERALS) == CN_OK);
+    const cn_value large = literal_of(big, sizeof big, "http://example.org/t/big", "");
+    CN_CHECK(cn_bind_value(stmt, "g", 1, &large) == CN_OK);
+    for (int round = 0; round < 2; round++) {
+        CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK && cn_result_next(result, &batch, nullptr) == CN_OK);
+        CN_CHECK(literals_read(batch, 0, false) && literals_read(batch, 1, true));
+        CN_CHECK(cn_batch_value(batch, 2, 0, &value) == CN_OK && value.type == CN_TYPE_RDF_TERM &&
+                 value.flags == CN_VALUE_LARGE);
+        CN_CHECK(cn_lob_open(batch, 2, 0, &lob, nullptr) == CN_OK && lob_is(lob, big, sizeof big));
+        CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK);
+    }
+    // A plain value bound again in its place carries no literal.
+    const cn_value seven = {.type = CN_TYPE_INT64, .u.i64 = 7};
+    CN_CHECK(cn_bind_value(stmt, "l", 1, &seven) == CN_OK);
+    CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK && cn_result_next(result, &batch, nullptr) == CN_OK);
+    CN_CHECK(cn_batch_value(batch, 1, 0, &value) == CN_OK && value.type == CN_TYPE_INT64 && value.u.i64 == 7);
+    CN_CHECK(literals_read(batch, 0, false));
     CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path) != 0);

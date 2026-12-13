@@ -18,7 +18,7 @@
 #define CN_PTY_USAGE_EXIT 2
 #define CN_PTY_FAILURE_EXIT 125
 #define CN_PTY_TIMEOUT_EXIT 124
-#define CN_PTY_PAUSE_BYTE 0x01
+#define CN_PTY_PAUSE_BYTE 0x1F /* Ctrl+_, which the CLI's editor does not use, so Ctrl+A to Ctrl+Z can be typed */
 #define CN_PTY_PAUSE_MS 500
 #define CN_PTY_KEY_GAP_MS 20
 #define CN_PTY_MAX_TIMEOUT 0x7fffffffu
@@ -233,6 +233,8 @@ static int start_child(struct session *s, const wchar_t *input_path, const wchar
     siex.lpAttributeList = s->attrs;
     // Without this the child inherits this program's redirected standard handles instead of the pseudo-console.
     siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    // A parent started with Ctrl+C ignored passes that on; the child must get the Ctrl+C typed into its console.
+    (void)SetConsoleCtrlHandler(nullptr, FALSE);
     if (!CreateProcessW(nullptr, cmdline_buf, nullptr, nullptr, FALSE, EXTENDED_STARTUPINFO_PRESENT, nullptr,
                         nullptr, &siex.StartupInfo, &pi))
         return fail_last("CreateProcessW");

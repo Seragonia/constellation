@@ -15,6 +15,7 @@ struct held {
     struct val_builder builder;
     val_ref value;
     bool open;
+    uint8_t bytes[FMT_INLINE_VALUE_MAX]; /* an inline value, so no page stays pinned past the turn */
 };
 
 struct list_work {
@@ -59,7 +60,10 @@ static cn_status held_begin(struct exec_ctx *ctx, struct held *held, uint8_t tag
 static cn_status held_end(struct exec_ctx *ctx, struct held *held)
 {
     CN_TRY(val_builder_finish(&held->builder, &held->value));
-    if (held->value.tag != FMT_TAG_LOB_REF) return CN_OK;
+    if (held->value.tag != FMT_TAG_LOB_REF) {
+        val_builder_keep(&held->builder, &held->value, held->bytes);
+        return CN_OK;
+    }
     const cn_status status = exec_lob_ref(ctx->lobs, (const lob_loc *)(const void *)held->value.u.raw);
     if (status != CN_OK) lob_drop_temp(&ctx->run, (const lob_loc *)(const void *)held->value.u.raw);
     if (status != CN_OK) held->value = (val_ref){.tag = FMT_TAG_NULL};
@@ -207,5 +211,5 @@ static const struct func_column listed[] = {
 cn_status vec_indexes_register(struct exec_funcs *funcs)
 {
     static const uint32_t none[1] = {0};
-    return fts_proc_register(funcs, "db.indexes", proc_indexes, listed, 6, none, 0, 0);
+    return fts_proc_register(funcs, "db.indexes", proc_indexes, listed, 6, none, 0, 0, 0);
 }

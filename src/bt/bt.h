@@ -80,6 +80,8 @@ cn_status bt_prev(bt_cursor *cur);
 cn_status bt_entry(bt_cursor *cur, cn_slice *key, cn_slice *val, bool *val_is_lob);
 /* Packed: decodes the current block into caller memory; its value bytes stay valid until the next bt_ call. */
 cn_status bt_block(bt_cursor *cur, struct fmt_block *out);
+/* Decode into caller memory. The body slices borrow from bytes, with no leaf pinned on return. */
+cn_status bt_block_copy(bt_cursor *cur, struct fmt_block *out, uint8_t bytes[FMT_PAGE_SIZE]);
 /* True if the zone map of the current leaf proves no row matches; the cursor then stands after that leaf. */
 bool bt_skip_child(bt_cursor *cur, const struct bt_pred *pred);
 void bt_cursor_close(bt_cursor *cur);
@@ -191,8 +193,9 @@ cn_status bt_build_begin(struct bt_builder *bld, const struct run_ctx *ctx, stru
                          uint32_t tree_id, bool leaves_only);
 cn_status bt_build_add(struct bt_builder *bld, cn_slice key, cn_slice val, bool val_is_lob);
 /* CN_WAIT while a freeze is pending, with part of the block taken: wait on b->wait and call again with the same block.
- * After any other error the builder only aborts. row_sums: one summary of kind 1-3 per row, computed by the caller, for
- * a keyspace with value summaries (KS_NPROP), else nullptr; the leaf's summary is their union. */
+ * After any other error the builder only aborts. row_sums: one summary of kind 1-3 per row, or of kind 0 for a value
+ * with no bounds, computed by the caller, for a keyspace with value summaries (KS_NPROP), else nullptr; the leaf's
+ * summary is their union. */
 cn_status bt_build_add_block(struct bt_builder *bld, const struct fmt_block *block, const struct fmt_summary *row_sums);
 /* leaves_only: the inner cells of sealed leaves, key and summary borrowed until the next call. */
 uint32_t bt_build_take_cells(struct bt_builder *bld, struct fmt_inner_cell *out, uint32_t max);

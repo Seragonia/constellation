@@ -41,7 +41,7 @@ static const struct runtime_case runtime_cases[] = {
     {EXEC_DETAIL_ARG_VALUE, "asBool", {"hello"}, "Can't parse hello as Boolean."},
     {EXEC_DETAIL_ARG_VALUE, "asBool", {"null"}, "Can't parse null as Boolean."},
     {EXEC_DETAIL_ARG_TYPE, "trim", {0}, "The trim() step can only take string as argument"},
-    {EXEC_DETAIL_ARG_TYPE, "lTrim:local", {0}, "The lTrim(local) step can only take string or list of strings"},
+    {EXEC_DETAIL_ARG_TYPE, "ltrim:local", {0}, "The lTrim(local) step can only take string or list of strings"},
     {EXEC_DETAIL_ARG_TYPE, "concat", {0}, "String concat() can only take string as argument"},
     {EXEC_DETAIL_ARG_TYPE,
      "product",

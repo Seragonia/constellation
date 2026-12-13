@@ -275,7 +275,7 @@ def rdf_cases(manifest_path, out_path):
     print(f"{len(lines)} rdf cases")
 
 
-RDF_FORMATS = ("Turtle", "Trig", "NTriples", "NQuads")
+RDF_FORMATS = ("Turtle", "Trig", "NTriples", "NQuads", "XML")
 
 
 def main():

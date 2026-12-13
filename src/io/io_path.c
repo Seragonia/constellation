@@ -236,8 +236,9 @@ static cn_status sink_finish(void *ctx, bool commit)
         if (status == CN_ERR_FILE_EXISTS && !published)
             status = base_error_set(sink->error, CN_ERR_FILE_ACCESS_DENIED, 0, "the file exists; it is not replaced");
     }
-    if (!commit || (status != CN_OK && !published)) (void)os_dir_remove(sink->dir, sink->staged);
+    // Closed first: Windows does not remove a file that is still open.
     os_file_close(sink->file);
+    if (!commit || (status != CN_OK && !published)) (void)os_dir_remove(sink->dir, sink->staged);
     os_dir_close(sink->dir);
     return status;
 }

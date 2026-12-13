@@ -11,6 +11,7 @@ struct job_test {
     struct alg_env env;
     struct txn *txn;
     bool resumable;
+    bool different_version;
     bool unknown; /* the commit is reported to job_after_commit as CN_COMMIT_UNKNOWN */
     uint64_t job;
     uint64_t nodes[NODES];
@@ -113,9 +114,10 @@ static void submit_body(void *arg, uint32_t, int *)
     struct store_wstate wst = {0};
     struct sch_wait_desc wait = {0};
     test->job = 0;
-    const struct alg_desc *desc = alg_find((cn_slice){(const uint8_t *)"wcc", 3});
+    struct alg_desc desc = *alg_find((cn_slice){(const uint8_t *)"wcc", 3});
+    if (test->different_version) desc.version++;
     while (status == CN_OK || status == CN_WAIT) {
-        status = job_submit(test->txn, &ctx, &test->env, desc, &args, &opts, &wst, &wait, &test->job);
+        status = job_submit(test->txn, &ctx, &test->env, &desc, &args, &opts, &wst, &wait, &test->job);
         if (status != CN_WAIT) break;
         await(test, &wait);
     }
@@ -195,6 +197,16 @@ static bool wait_end(struct job_test *test)
     return false;
 }
 
+static void resume_saved(void *arg, uint32_t, int *)
+{
+    struct job_test *test = arg;
+    struct base_error error = {0};
+    mem_account account = 0;
+    struct run_ctx ctx = ctx_open(test, &account, &error);
+    test->result = job_resume(test->txn, &ctx, &test->env, test->job, false);
+    mem_account_close(test->tst->base.runtime, account);
+}
+
 /* Worker: the open's job_resume_all. */
 static void resume_body(void *arg, uint32_t, int *)
 {
@@ -246,6 +258,15 @@ CN_TEST(u_job_table_run)
     CN_CHECK(drop(test) == CN_OK);
     CN_CHECK(statement(test, status_body, true) == CN_ERR_NOT_FOUND);
     CN_CHECK(statement(test, output_body, true) == CN_OK && test->n_found == 0);
+
+    // A saved job from another algorithm version cannot resume its state.
+    test->different_version = true;
+    test->unknown = true;
+    CN_CHECK(statement(test, submit_body, false) == CN_OK);
+    test->different_version = false;
+    test->unknown = false;
+    CN_CHECK(statement(test, resume_saved, true) == CN_ERR_JOB_VERSION);
+    CN_CHECK(drop(test) == CN_OK);
 
     // A job that is not resumable, committed under an unknown outcome and so never started, is marked failed by the
     // next open's job_resume_all and loses its pin.

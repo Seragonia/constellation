@@ -75,6 +75,7 @@ struct alg_job {
     struct store_wstate wst;
     struct val_builder builder;
     val_ref value;
+    uint8_t value_bytes[FMT_INLINE_VALUE_MAX]; /* an inline value, kept across a CN_WAIT without its page pinned */
     struct val_reader reader;
     val_ref state_value;
     struct alg_handle handle;
@@ -226,6 +227,7 @@ static cn_status put_built(struct alg_job *slot, struct sch_wait_desc *wait, cn_
 {
     if (!slot->value_built) {
         CN_TRY(val_builder_finish(&slot->builder, &slot->value));
+        val_builder_keep(&slot->builder, &slot->value, slot->value_bytes);
         slot->value_built = true;
     }
     CN_TRY(store_put(slot->txn, &slot->wst, wait, key, &slot->value));

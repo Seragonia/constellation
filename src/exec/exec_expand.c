@@ -203,6 +203,7 @@ struct expand_state {
     uint8_t adj, in_row, fast;
     uint8_t adj_filter; /* the sets hold every type: an entry is tested against the operator's list */
     uint8_t adj_into;   /* to-bound over a typed set: one bisection per listed type */
+    uint8_t loops_twice; /* PLAN_PARAM_LOOP_TWICE: an undirected self-loop is matched from both ends */
     uint8_t direction;
     uint8_t to_bound, optional, typed, matched, resume_len, iter_open, has_where;
     uint8_t has_far, far_none, far_cache, far_built;
@@ -285,7 +286,8 @@ static cn_status expand_open(exec_op *oper, struct exec_ctx *ctx)
                               .rel_col = params.rel_col,
                               .direction = params.direction,
                               .to_bound = (params.flags & PLAN_PARAM_TO_BOUND) != 0 || node.op == PLAN_OP_EXPAND_INTO,
-                              .optional = (params.flags & PLAN_PARAM_OPTIONAL) != 0};
+                              .optional = (params.flags & PLAN_PARAM_OPTIONAL) != 0,
+                              .loops_twice = (params.flags & PLAN_PARAM_LOOP_TWICE) != 0};
     if (params.flags & PLAN_PARAM_ADJACENCY) state->adj = ADJ_WANTED;
     state->adj_after =
         exec_expand_test_adj_after != 0 ? (uint64_t)(exec_expand_test_adj_after - 1) * ADJ_SEEK_COST : params.adj_after;
@@ -493,8 +495,9 @@ static cn_status entry_fits(exec_op *oper, struct expand_state *state, uint16_t 
                             const struct exec_adj_entry *entry, bool *fits)
 {
     *fits = false;
-    // An undirected self-loop is found in both directions; it is matched once, from KS_OUT.
-    if (tag == FMT_KS_IN && state->direction == PLAN_DIR_BOTH && near == entry->far_node) return CN_OK;
+    // An undirected self-loop is found in both directions: matched once from KS_OUT, or twice when the plan says so.
+    if (tag == FMT_KS_IN && state->direction == PLAN_DIR_BOTH && !state->loops_twice && near == entry->far_node)
+        return CN_OK;
     if (state->to_bound && entry->far_node != target) return CN_OK;
     if (state->adj_filter && !type_listed(state, entry->type)) return CN_OK;
     if (state->n_prog != 0 &&

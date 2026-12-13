@@ -4,11 +4,122 @@
 
 #include "ld_internal.h"
 
+cn_status ld_text_build(struct run_ctx *run, const uint8_t *bytes, struct val_items *items, bool key, uint64_t len,
+                        val_ref *value)
+{
+    struct val_builder builder;
+    uint8_t piece[512];
+    cn_status status = val_builder_init(&builder, run, FMT_TAG_STRING);
+    if (status == CN_OK && bytes != nullptr)
+        status = val_builder_append(&builder, (cn_slice){bytes, len});
+    for (uint64_t off = 0; status == CN_OK && bytes == nullptr && off < len;) {
+        uint32_t n = 0;
+        status = items == nullptr ? CN_ERR_INTERNAL
+                                  : val_items_read(items, key, off, piece,
+                                                   len - off < sizeof piece ? (uint32_t)(len - off)
+                                                                            : (uint32_t)sizeof piece,
+                                                   &n);
+        if (status == CN_OK && n == 0)
+            status = CN_ERR_INTERNAL;
+        if (status == CN_OK)
+            status = val_builder_append(&builder, (cn_slice){piece, n});
+        off += n;
+    }
+    if (status == CN_OK)
+        status = val_builder_finish(&builder, value);
+    val_builder_close(&builder);
+    CN_TRY(status);
+    if (value->tag != FMT_TAG_LOB_REF)
+        return CN_ERR_INTERNAL;
+    return CN_OK;
+}
+
+static bool text_long(cn_slice text)
+{
+    return text.len > LD_TEXT_SHORT_MAX;
+}
+
+void ld_text_value(cn_slice text, uint8_t tag, val_ref *out)
+{
+    if (!text_long(text)) {
+        *out = (val_ref){.tag = tag, .u.s = text};
+        return;
+    }
+    lob_loc loc;
+    memcpy(&loc, text.ptr, sizeof loc);
+    // A string and an IRI hold the same content bytes.
+    loc.lob.inner_tag = tag;
+    *out = (val_ref){.tag = FMT_TAG_LOB_REF};
+    memcpy(out->u.raw, &loc, sizeof loc);
+}
+
+uint8_t ld_value_tag(const val_ref *value)
+{
+    return value->tag == FMT_TAG_LOB_REF ? ((const lob_loc *)(const void *)value->u.raw)->lob.inner_tag : value->tag;
+}
+
+cn_status ld_text_src(struct run_ctx *run, const cn_slice *text, struct val_reader *reader, struct base_src *out)
+{
+    if (!text_long(*text)) {
+        *out = base_src_slice(text);
+        return CN_OK;
+    }
+    val_ref value;
+    ld_text_value(*text, FMT_TAG_STRING, &value);
+    return val_src_open(out, reader, &value, run);
+}
+
+/* want bytes of a text from off: a short one's own, a long one's through its source. */
+static cn_status text_fill(const struct base_src *src, uint64_t off, uint8_t *dst, uint32_t want)
+{
+    for (uint32_t got = 0; got < want;) {
+        uint32_t n = 0;
+        CN_TRY(src->read_at(src, off + got, dst + got, want - got, &n));
+        if (n == 0)
+            return CN_ERR_INTERNAL;
+        got += n;
+    }
+    return CN_OK;
+}
+
+cn_status ld_text_order(struct run_ctx *run, cn_slice a, cn_slice b, int *order)
+{
+    const uint64_t n = a.len < b.len ? a.len : b.len;
+    int c = 0;
+    if (!text_long(a) && !text_long(b)) {
+        c = n == 0 ? 0 : memcmp(a.ptr, b.ptr, (size_t)n);
+    } else {
+        struct val_reader ra, rb;
+        struct base_src sa, sb;
+        CN_TRY(ld_text_src(run, &a, &ra, &sa));
+        CN_TRY(ld_text_src(run, &b, &rb, &sb));
+        uint8_t pa[256], pb[256];
+        for (uint64_t off = 0; off < n && c == 0; off += sizeof pa) {
+            const uint32_t step = n - off < sizeof pa ? (uint32_t)(n - off) : (uint32_t)sizeof pa;
+            CN_TRY(text_fill(&sa, off, pa, step));
+            CN_TRY(text_fill(&sb, off, pb, step));
+            c = memcmp(pa, pb, step);
+        }
+    }
+    *order = c != 0 ? (c < 0 ? -1 : 1) : a.len < b.len ? -1 : a.len > b.len;
+    return CN_OK;
+}
+
+cn_status ld_text_head(struct run_ctx *run, cn_slice text, uint8_t *out, uint32_t cap, uint32_t *n)
+{
+    *n = text.len < cap ? (uint32_t)text.len : cap;
+    struct val_reader reader;
+    struct base_src src;
+    CN_TRY(ld_text_src(run, &text, &reader, &src));
+    return text_fill(&src, 0, out, *n);
+}
+
 cn_status ld_intern_name(struct ld_state *st, uint8_t kind, cn_slice name, uint64_t *id)
 {
     if (!st->wait_armed)
         memset(&st->wst, 0, sizeof st->wst);
-    const val_ref value = {.tag = FMT_TAG_STRING, .u.s = name};
+    val_ref value;
+    ld_text_value(name, FMT_TAG_STRING, &value);
     const cn_status status =
         store_intern_n(st->exec->txn, &st->wst, &st->wait, FMT_KS_NAMES, kind, 0, 0, &value, 1, id);
     st->wait_armed = status == CN_WAIT;

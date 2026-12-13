@@ -24,6 +24,8 @@ enum : uint32_t {
     API_DB_ACCOUNT_SLABS = API_ENGINE_ACCOUNT_WANT + STORE_INTERN_SLABS + ALG_JOB_TABLE_SLABS + 2
 };
 
+enum : uint32_t { ENGINE_PATH_MAX = 32768 };
+
 enum : uint32_t { API_TMPL_PAGES = 64, API_TMPL_PAGE_BUCKETS = 1024 };
 
 /* The statement templates of one database (api_template.c): records chained in buckets, the buckets in pages made on
@@ -69,9 +71,12 @@ struct api_engine {
     struct api_hosts hosts;
     uint32_t threads;
     uint32_t busy_timeout_ms;
+    cn_open_options options;
+    char *path_buffer; /* the open's scratch, reused for alias lookups */
     uint8_t slot; /* the file's pool slot */
     bool attached;
     bool read_only;
+    bool in_memory; /* its file is held to temp_max_bytes, and its disk full is CN_ERR_TEMP_FULL */
     bool jobs_open;
     struct engine_maint *maint; /* the maintenance task's state; null for a read-only open */
     uint8_t db_id[16];

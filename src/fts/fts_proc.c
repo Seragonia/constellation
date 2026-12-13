@@ -224,7 +224,7 @@ static const struct func_column counted[] = {{"count", 5, T_INTEGER}};
 // cppcheck-suppress constParameterPointer ; call is a function
 cn_status fts_proc_register(struct exec_funcs *funcs, const char *name, exec_proc_fn *call,
                             const struct func_column *outputs, uint16_t n_outputs, const uint32_t *arg_types,
-                            uint16_t argc_min, uint16_t argc_max)
+                            uint16_t argc_min, uint16_t argc_max, uint8_t flags)
 {
     struct func_entry entry = {
         .name = name,
@@ -237,6 +237,7 @@ cn_status fts_proc_register(struct exec_funcs *funcs, const char *name, exec_pro
         .kind = FUNC_PROCEDURE_TABLE,
         .error_rule = FUNC_ERR_ANY,
         .side_effect = FUNC_FX_READS,
+        .flags = flags,
         .outputs = outputs,
         .n_outputs = n_outputs,
     };
@@ -247,7 +248,7 @@ cn_status fts_proc_register(struct exec_funcs *funcs, const char *name, exec_pro
 cn_status fts_search_register(struct exec_funcs *funcs)
 {
     static const uint32_t searched[] = {T_STRING, T_STRING, T_INTEGER};
-    CN_TRY(fts_proc_register(funcs, "fts.search", proc_search, scored, 2, searched, 3, 3));
-    CN_TRY(fts_proc_register(funcs, "fts.query", proc_query, scored, 2, searched, 3, 3));
-    return fts_proc_register(funcs, "fts.count", proc_count, counted, 1, searched, 2, 2);
+    CN_TRY(fts_proc_register(funcs, "fts.search", proc_search, scored, 2, searched, 3, 3, 0));
+    CN_TRY(fts_proc_register(funcs, "fts.query", proc_query, scored, 2, searched, 3, 3, 0));
+    return fts_proc_register(funcs, "fts.count", proc_count, counted, 1, searched, 2, 2, 0);
 }

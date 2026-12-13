@@ -777,6 +777,197 @@ static void vec_build_body(void *, uint32_t, int *failed)
     }
 }
 
+/* ---- the approximate index's splits and merges ---- */
+
+enum : uint64_t { REBAL_INDEX = 40, REBAL_NODES = 2600, REBAL_KEPT = 100, REBAL_CENT_MAX = 64 };
+
+static struct cat_index rebal_def;
+static uint64_t rebal_nodes[REBAL_NODES];
+
+static struct txn *begin_vec_stmt(void)
+{
+    struct txn *txn = nullptr;
+    uint32_t stmt_no = 0;
+    if (txn_begin(index_test.mgr, 0, nullptr, 1, &txn) != CN_OK || txn_stmt_begin(txn, true, &stmt_no) != CN_OK)
+        return nullptr;
+    return store_index_register(txn, &index_test.b.ctx, CAT_INDEX_VEC, &rebal_def) == CN_OK ? txn : nullptr;
+}
+
+/* The rows of one of the index's keyspaces, each handed to fn with its key past the index id. */
+static bool ivf_each(struct txn *txn, uint16_t keyspace, bool (*fn)(void *, const uint8_t *, size_t), void *arg)
+{
+    uint8_t low[18];
+    base_wcursor cur = {low, low + sizeof low};
+    CN_ASSERT(base_wr_u8(&cur, (uint8_t)(keyspace >> 8)) && base_wr_u8(&cur, (uint8_t)keyspace) &&
+              base_wr_u64be(&cur, G) && base_wr_u64be(&cur, REBAL_INDEX));
+    static struct store_iter rows_iter;
+    if (store_iter_open(&rows_iter, txn, &index_test.b.ctx, keyspace, G, REBAL_INDEX, (cn_slice){low, sizeof low},
+                        (cn_slice){0}, nullptr) != CN_OK)
+        return false;
+    cn_status status = CN_OK;
+    bool ok = true;
+    while (ok && status == CN_OK) {
+        const struct store_rows *rows = nullptr;
+        status = store_iter_next_rows(&rows_iter, &rows);
+        for (uint32_t i = 0; ok && status == CN_OK && i < rows->n; i++)
+            ok = rows->row[i].key.len > 18 && fn(arg, rows->row[i].key.ptr + 18, rows->row[i].key.len - 18);
+    }
+    store_iter_close(&rows_iter);
+    return ok && status == CN_EOF;
+}
+
+static uint64_t be64(const uint8_t *bytes)
+{
+    uint64_t value = 0;
+    for (uint32_t i = 0; i < 8; i++) value = value << 8 | bytes[i];
+    return value;
+}
+
+/* Centroids by level and id. */
+struct cents {
+    uint64_t n, roots, ids[REBAL_CENT_MAX];
+};
+
+static bool cent_seen(void *arg, const uint8_t *rest, size_t len)
+{
+    struct cents *cents = arg;
+    if (len != 17 || cents->n == REBAL_CENT_MAX) return false;
+    cents->roots += rest[0] == 0;
+    cents->ids[cents->n++] = be64(rest + 9);
+    return true;
+}
+
+/* Lists: the rows, the largest list, the rows of the root's list, and whether each list's centroid exists and each
+ * member's owner row names its list. */
+struct lists {
+    struct txn *txn;
+    const struct cents *cents;
+    uint64_t rows, largest, run, run_cluster, in_root;
+    bool owners_agree;
+};
+
+static bool owner_cluster(struct txn *txn, uint64_t node_id, uint64_t *cluster)
+{
+    uint8_t key[27];
+    base_wcursor cur = {key, key + sizeof key};
+    CN_ASSERT(base_wr_u8(&cur, 0x04) && base_wr_u8(&cur, 0x13) && base_wr_u64be(&cur, G) &&
+              base_wr_u64be(&cur, REBAL_INDEX) && base_wr_u8(&cur, FMT_TAG_NODE) && base_wr_u64be(&cur, node_id));
+    uint8_t high[28];
+    memcpy(high, key, sizeof key);
+    high[27] = 0;
+    static struct store_iter owner_iter;
+    if (store_iter_open(&owner_iter, txn, &index_test.b.ctx, FMT_KS_VEC_OWNER, G, REBAL_INDEX,
+                        (cn_slice){key, sizeof key}, (cn_slice){high, sizeof high}, nullptr) != CN_OK)
+        return false;
+    const struct store_rows *rows = nullptr;
+    bool found = store_iter_next_rows(&owner_iter, &rows) == CN_OK && rows->n == 1 &&
+                 rows->row[0].value.len == FMT_VEC_OWNER_ROW_BYTES;
+    if (found) {
+        base_cursor in = {rows->row[0].value.ptr, rows->row[0].value.ptr + rows->row[0].value.len};
+        struct fmt_vec_owner_row row;
+        found = fmt_vec_owner_row_decode(&in, &row) && row.vec == node_id;
+        *cluster = row.cluster;
+    }
+    store_iter_close(&owner_iter);
+    return found;
+}
+
+static bool list_seen(void *arg, const uint8_t *rest, size_t len)
+{
+    struct lists *lists = arg;
+    if (len != 16) return false;
+    const uint64_t cluster = be64(rest), vec = be64(rest + 8);
+    bool known = false;
+    for (uint64_t i = 0; i < lists->cents->n; i++) known = known || lists->cents->ids[i] == cluster;
+    uint64_t owned = 0;
+    lists->owners_agree = lists->owners_agree && known && owner_cluster(lists->txn, vec, &owned) && owned == cluster;
+    lists->run = lists->rows != 0 && cluster == lists->run_cluster ? lists->run + 1 : 1;
+    lists->run_cluster = cluster;
+    lists->largest = lists->run > lists->largest ? lists->run : lists->largest;
+    lists->in_root += cluster == 1;
+    lists->rows++;
+    return true;
+}
+
+static bool ivf_shape(struct cents *cents, struct lists *lists)
+{
+    struct txn *txn = nullptr;
+    if (txn_begin(index_test.mgr, 0, nullptr, 1, &txn) != CN_OK) return false;
+    *cents = (struct cents){0};
+    *lists = (struct lists){.txn = txn, .cents = cents, .owners_agree = true};
+    const bool ok =
+        ivf_each(txn, FMT_KS_VEC_CENT, cent_seen, cents) && ivf_each(txn, FMT_KS_VEC_LIST, list_seen, lists);
+    txn_rollback(txn);
+    return ok;
+}
+
+static val_ref rebal_vector(uint64_t i, uint8_t *body)
+{
+    // Two far groups, the odd nodes around (1000, 1000), each a grid of distinct points.
+    const double base = (double)(i % 2) * 1000, at = (double)(i / 2);
+    const double values[2] = {base + fmod(at, 40), base + floor(at / 40)};
+    return f64_vector(values, 2, body);
+}
+
+/* An index declared empty takes 2,600 vectors in one statement: its root leaf splits at the flush, so the root's list
+ * is empty, every list is under SPLIT_AT and has its centroid, and every owner row names its list. Then all but 100 of
+ * the odd group's vectors go: their leaves fall below MERGE_AT and merge until one centroid fewer is left at least,
+ * with every vector still listed once. */
+static void rebal_body(void *, uint32_t, int *failed)
+{
+    struct store_wstate wst = {0};
+    struct sch_wait_desc wait = {0};
+    uint8_t body[64];
+    cn_status status;
+    struct txn *txn = begin_stmt();
+    CN_CHECK(txn != nullptr);
+    const uint64_t emb = intern(txn, FMT_KS_NAMES, FMT_NAME_PROPERTY, 0, "emb", 3);
+    uint64_t labels = 0;
+    while ((status = store_intern_set(txn, &wst, &wait, FMT_NAME_LABEL_SET, &def.label, 1, &labels)) == CN_WAIT)
+        spin(&wait);
+    CN_CHECK(status == CN_OK);
+    for (uint64_t i = 0; i < REBAL_NODES; i++) {
+        memset(&wst, 0, sizeof wst);
+        while ((status = store_node_create(txn, &wst, &wait, G, labels, &rebal_nodes[i])) == CN_WAIT) spin(&wait);
+        CN_CHECK(status == CN_OK);
+    }
+    CN_CHECK(end_commit(txn));
+    const struct vec_spec spec = {.dims = 2, .elem = VEC_F64, .metric = VEC_L2SQ, .flags = VEC_SPEC_APPROX};
+    static uint8_t spec_out[VEC_SPEC_BYTES];
+    CN_CHECK(vec_spec_encode(&spec, spec_out) == CN_OK);
+    rebal_def = (struct cat_index){.id = REBAL_INDEX,
+                                   .key_index = REBAL_INDEX,
+                                   .graph = G,
+                                   .label = def.label,
+                                   .props = {emb},
+                                   .spec = {spec_out, VEC_SPEC_BYTES},
+                                   .index_kind = CAT_INDEX_VEC,
+                                   .element = CAT_ELEM_NODE,
+                                   .n_props = 1};
+    txn = begin_vec_stmt();
+    CN_CHECK(txn != nullptr);
+    for (uint64_t i = 0; i < REBAL_NODES; i++) {
+        const val_ref vector = rebal_vector(i, body);
+        CN_CHECK(set_value(txn, rebal_nodes[i], emb, &vector));
+    }
+    CN_CHECK(end_commit(txn));
+    static struct cents cents;
+    static struct lists lists;
+    CN_CHECK(ivf_shape(&cents, &lists));
+    CN_CHECK(cents.roots == 1 && cents.n > 2 && lists.in_root == 0 && lists.rows == REBAL_NODES);
+    CN_CHECK(lists.largest <= 2000 && lists.owners_agree);
+    const uint64_t split_cents = cents.n;
+
+    txn = begin_vec_stmt();
+    CN_CHECK(txn != nullptr);
+    const val_ref none = {.tag = FMT_TAG_NULL};
+    for (uint64_t i = 1; i < REBAL_NODES - 2 * REBAL_KEPT; i += 2) CN_CHECK(set_value(txn, rebal_nodes[i], emb, &none));
+    CN_CHECK(end_commit(txn));
+    CN_CHECK(ivf_shape(&cents, &lists));
+    CN_CHECK(cents.roots == 1 && cents.n < split_cents && lists.in_root == 0);
+    CN_CHECK(lists.rows == REBAL_NODES / 2 + REBAL_KEPT && lists.owners_agree);
+}
+
 /* ---- the search procedures ---- */
 
 static struct exec_funcs *funcs;
@@ -1237,6 +1428,11 @@ CN_TEST(u_vec_build_check)
     run_with_index(failed, vec_build_body);
 }
 
+CN_TEST(u_vec_rebalance)
+{
+    run_with_index(failed, rebal_body);
+}
+
 CN_TEST(u_fts_label_change)
 {
     run_with_index(failed, label_body);
@@ -1255,6 +1451,20 @@ CN_TEST(u_fts_plain_query_text)
 CN_TEST(u_fts_token_window)
 {
     run_with_index(failed, window_body);
+}
+
+static void resume_body(void *arg, uint32_t worker, int *failed)
+{
+    store_test_install_waits = 1;
+    window_body(arg, worker, failed);
+    uint32_t waits = store_test_install_waits - 1;
+    store_test_install_waits = 0;
+    CN_CHECK(waits >= 20);
+}
+
+CN_TEST(u_fts_change_resume)
+{
+    run_with_index(failed, resume_body);
 }
 
 CN_TEST(u_fts_cut_term_collision)
@@ -1323,7 +1533,8 @@ static cn_status maint_until_eof(fts_maint_fn *step, uint32_t *progress)
     return status;
 }
 
-static const char *const answer_texts[ANSWER_QUERIES] = {"quick", "brown OR dog", "\"brown fox\"", "qu*", "lazy AND fox"};
+static const char *const answer_texts[ANSWER_QUERIES] = {"quick", "brown OR dog", "\"brown fox\"", "qu*",
+                                                         "lazy AND fox"};
 
 /* Each answer query on index, its hits in owner order; false when one fails or finds nothing. */
 static bool answers_of(struct txn *txn, const struct cat_index *index, struct hits *out)
@@ -1341,8 +1552,7 @@ static bool answers_equal(const struct hits *lhs, const struct hits *rhs)
     for (uint32_t q = 0; q < ANSWER_QUERIES; q++) {
         if (lhs[q].n != rhs[q].n) return false;
         for (uint32_t i = 0; i < lhs[q].n; i++)
-            if (lhs[q].owner[i] != rhs[q].owner[i] ||
-                memcmp(&lhs[q].score[i], &rhs[q].score[i], sizeof(double)) != 0)
+            if (lhs[q].owner[i] != rhs[q].owner[i] || memcmp(&lhs[q].score[i], &rhs[q].score[i], sizeof(double)) != 0)
                 return false;
     }
     return true;

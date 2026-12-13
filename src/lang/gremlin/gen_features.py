@@ -8,26 +8,37 @@ import re
 import sys
 
 ERROR = re.compile(r'Then the traversal will raise an error(?: with message containing text of "(.*)")?')
+SIDE_ID = re.compile(r'And using the side effect (\w+) defined as "v\[.*\]\.id"')
 
 
-def scenarios(path: pathlib.Path) -> list[tuple[str, str, str | None]]:
-    """(name, traversal, expected error text or None; "" for an error with no text) per scenario of one file."""
+def scenarios(path: pathlib.Path) -> list[tuple[str, str, str | None, bool]]:
+    """Name, traversal, expected error and the multi-property requirement for each scenario."""
     rows = []
     name, text, error, block, wanted = "", None, None, None, False
+    multi = pending = False
+    source = "g."
     for line in path.read_text(encoding="utf-8").splitlines():
         stripped = line.strip()
         if block is not None:
             if stripped == '"""':
                 if wanted:
                     text = " ".join(part.strip() for part in block)
+                    if text.startswith("g."):
+                        text = source + text[2:]
                 block, wanted = None, False
             else:
                 block.append(stripped)
             continue
-        if stripped.startswith("Scenario:"):
+        if stripped.startswith("@"):
+            pending |= "@MultiProperties" in stripped.split()
+        elif stripped.startswith("Scenario:"):
             if text is not None:
-                rows.append((name, text, error))
+                rows.append((name, text, error, multi))
+            multi, pending, source = pending, False, "g."
             name, text, error = stripped.split(":", 1)[1].strip(), None, None
+        elif match := SIDE_ID.fullmatch(stripped):
+            # The compile-only fixture has no graph. A numeric id supplies the same source binding.
+            source += f'withSideEffect("{match[1]}",1).'
         elif stripped == "And the traversal of":
             wanted = True
         elif stripped == '"""':
@@ -35,7 +46,7 @@ def scenarios(path: pathlib.Path) -> list[tuple[str, str, str | None]]:
         elif match := ERROR.search(stripped):
             error = match.group(1) or ""
     if text is not None:
-        rows.append((name, text, error))
+        rows.append((name, text, error, multi))
     return rows
 
 
@@ -52,10 +63,17 @@ def main() -> None:
         " * License 2.0): each scenario's traversal and the error text it expects (null for none). */",
         "static const struct gremlin_feature gremlin_features[] = {",
     ]
+    start = len(lines)
+    multi_rows = []
     for path in sorted(features.rglob("*.feature")):
-        for name, text, error in scenarios(path):
+        for name, text, error, multi in scenarios(path):
+            if multi:
+                multi_rows.append(len(lines) - start)
             expected = "nullptr" if error is None else c_string(error)
             lines.append(f"    {{{c_string(name)}, {c_string(text)}, {expected}}},")
+    lines.append("};")
+    lines.append("static const bool multi_properties[sizeof gremlin_features / sizeof gremlin_features[0]] = {")
+    lines.extend(f"    [{i}] = true," for i in multi_rows)
     lines.append("};")
     pathlib.Path(sys.argv[2]).write_text("\n".join(lines) + "\n", encoding="utf-8")
 

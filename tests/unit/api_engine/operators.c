@@ -44,7 +44,8 @@ static cn_status run(cn_conn conn, uint32_t lang, const char *text)
                     char buf[256];
                     uint32_t n = 0;
                     uint8_t done = 0;
-                    if (cn_batch_value(batch, col, row, &value) == CN_OK && value.type == CN_TYPE_NULL)
+                    if (cn_batch_value(batch, col, row, &value) == CN_OK &&
+                        (value.type == CN_TYPE_NULL || value.type == CN_TYPE_UNBOUND))
                         put("-", 1);
                     else if (cn_value_text(&value, CN_TEXT_PLAIN, 0, buf, sizeof buf, &n, &done) == CN_OK && done)
                         put(buf, n);
@@ -263,13 +264,13 @@ CN_TEST(u_exec_smallest_error)
     cn_db database;
     cn_conn conn;
     CN_CHECK(open_at("smallest_error", 16, 256ull << 20, path, &database, &conn));
-    CN_CHECK(gives(conn, "UNWIND range(1, 40000) AS i CREATE (:R {i: i})", ""));
+    CN_CHECK(gives(conn, "UNWIND range(1, 40000) AS i CREATE (:R {i: i, s: 'x'})", ""));
     for (uint32_t run_i = 0; run_i < 5; run_i++) {
         CN_CHECK(run(conn, CN_LANG_OPENCYPHER,
-                     "MATCH (n:R) RETURN CASE WHEN n.i = 7 THEN 1 / 0 WHEN n.i = 39000 THEN range(1, 2, 0) END") ==
+                     "MATCH (n:R) RETURN CASE WHEN n.i = 7 THEN 1 / 0 WHEN n.i = 39000 THEN n.s - 1 END") ==
                  CN_ERR_ARGUMENT);
         CN_CHECK(run(conn, CN_LANG_OPENCYPHER,
-                     "MATCH (n:R) RETURN CASE WHEN n.i = 39000 THEN 1 / 0 WHEN n.i = 7 THEN range(1, 2, 0) END") ==
+                     "MATCH (n:R) RETURN CASE WHEN n.i = 39000 THEN 1 / 0 WHEN n.i = 7 THEN n.s - 1 END") ==
                  CN_ERR_TYPE);
     }
     CN_CHECK(close_at(path, database, conn));
@@ -477,24 +478,28 @@ CN_TEST(u_op_aggregate_stream)
     CN_CHECK(gives(conn, "UNWIND range(1, 2000000) AS g WITH g, count(*) AS c RETURN count(*), sum(c)",
                    "2000000,2000000;"));
     CN_CHECK(temp_written(database, &bytes) && bytes == 0);
+    // Unordered groups spill from the hash table; 2,000,000 of them, 80 bytes each, would not fit 64 MiB of temp.
     CN_CHECK(gives(conn,
-                   "UNWIND range(1, 2000000) AS i WITH (i * 7919) % 2000003 AS g, count(*) AS c "
+                   "UNWIND range(1, 200000) AS i WITH (i * 7919) % 200003 AS g, count(*) AS c "
                    "RETURN count(*), sum(c)",
-                   "2000000,2000000;"));
+                   "200000,200000;"));
     CN_CHECK(temp_written(database, &bytes) && bytes > 0);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path));
 }
 
-/* Inserts the triples <x:s{i}> <x:p> <x:o{i}> for i in [from, to). */
+/* Inserts the triples <x:s{i}> <x:p> <x:o{i}> for i in [from, to), as many statements as the text needs. */
 static bool insert_pairs(cn_conn conn, uint32_t from, uint32_t to)
 {
     static char text[1u << 20];
-    size_t len = (size_t)snprintf(text, sizeof text, "PREFIX x: <http://x/> INSERT DATA { ");
-    for (uint32_t i = from; i < to && len + 64 < sizeof text; i++)
-        len += (size_t)snprintf(text + len, sizeof text - len, "x:s%u x:p x:o%u . ", i, i);
-    snprintf(text + len, sizeof text - len, "}");
-    return gives_in(conn, CN_LANG_SPARQL, text, "");
+    for (uint32_t i = from; i < to;) {
+        size_t len = (size_t)snprintf(text, sizeof text, "PREFIX x: <http://x/> INSERT DATA { ");
+        for (; i < to && len + 64 < sizeof text; i++)
+            len += (size_t)snprintf(text + len, sizeof text - len, "x:s%u x:p x:o%u . ", i, i);
+        snprintf(text + len, sizeof text - len, "}");
+        if (!gives_in(conn, CN_LANG_SPARQL, text, "")) return false;
+    }
+    return true;
 }
 
 /* DELETE/INSERT swapping subject and object leaves both triples of a pair that swap into each other. */
@@ -562,6 +567,34 @@ CN_TEST(u_op_minus_merge)
     CN_CHECK(close_at(path, database, conn));
 }
 
+CN_TEST(u_op_path_start)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    CN_CHECK(open_at("path_start", 2, 256ull << 20, path, &database, &conn));
+    CN_CHECK(gives(conn, "CREATE (:C {i: 0})-[:NEXT]->(:C {i: 1})-[:NEXT]->(:C {i: 2})-[:NEXT]->(:C {i: 3})", ""));
+    CN_CHECK(run(conn, CN_LANG_OPENCYPHER, "EXPLAIN MATCH p = (a:C {i: 0})-[:NEXT*2]->(b:C) RETURN p") == CN_OK);
+    const char *search = strstr(got, ",PathSearch,");
+    CN_CHECK(search != nullptr && strstr(search, ",Filter,") != nullptr);
+    CN_CHECK(gives(conn, "MATCH p = (a:C {i: 0})-[:NEXT*2]->(b:C) RETURN length(p), b.i", "2,2;"));
+    CN_CHECK(gives(conn, "MATCH p = (a:C)-[:NEXT*2]->(b:C) WHERE p IS NOT NULL RETURN count(*)", "2;"));
+    CN_CHECK(close_at(path, database, conn));
+}
+
+CN_TEST(u_exec_no_pin_return)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    CN_CHECK(open_at("no_pin", 4, 256ull << 20, path, &database, &conn));
+    CN_CHECK(gives(conn, "CREATE (:A {k: 1})-[:R]->()-[:R]->()-[:R]->()-[:R]->()-[:R]->()-[:R]->()"
+                         "-[:R]->()-[:R]->(:B {k: 2})", ""));
+    CN_CHECK(gives(conn, "MATCH (a:A)-[:R]->()-[:R]->()-[:R]->()-[:R]->()-[:R]->()-[:R]->()"
+                         "-[:R]->()-[:R]->(b:B) RETURN b.k ORDER BY b.k", "2;"));
+    CN_CHECK(close_at(path, database, conn));
+}
+
 /* A stage of 64 operators and a plan of 5,000 stages run within the stack bound. */
 CN_TEST(u_exec_emit_stack)
 {
@@ -613,6 +646,9 @@ CN_TEST(u_exec_lob_refcount)
                    "WITH reduce(s = toString(i), x IN range(1, 40) | s + 'abcdefghijklmnopqrstuvwxyz0123456789-_+=') AS v "
                    "RETURN count(*), sum(size(v))",
                    "200000,321088895;"));
+    CN_CHECK(cn_memory_stats(database, &stats) == CN_OK && stats.temp_bytes == 0);
+    // A string joined piece by piece: 6,000 values of 180 MB in all, of which only the last two are held.
+    CN_CHECK(gives(conn, "RETURN size(reduce(s = '', x IN range(1, 6000) | s + 'abcdefghij'))", "60000;"));
     CN_CHECK(cn_memory_stats(database, &stats) == CN_OK && stats.temp_bytes == 0);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path));

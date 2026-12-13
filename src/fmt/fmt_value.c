@@ -32,6 +32,8 @@ static const uint16_t value_heads[] = {
     [FMT_TAG_PROPERTY] = FMT_HEAD_KNOWN,
     [FMT_TAG_UNBOUND] = FMT_HEAD_KNOWN,
     [FMT_TAG_MERGE_SUM] = FMT_HEAD_KNOWN | 16,
+    [FMT_TAG_VALUE_MAP] = FMT_HEAD_KNOWN | FMT_HEAD_COUNT | FMT_HEAD_BYTE_LEN,
+    [FMT_TAG_OBJECT_PATH] = FMT_HEAD_KNOWN | FMT_HEAD_COUNT | FMT_HEAD_BYTE_LEN,
 };
 
 uint16_t fmt_value_head_layout(uint8_t tag)
@@ -141,6 +143,8 @@ bool fmt_value_body_valid(uint8_t tag, cn_slice body)
     case FMT_TAG_IRI: return rest == head.count && utf8_read(&cur, rest);
     case FMT_TAG_BYTES: return rest == head.count;
     // Each item takes at least one byte, and no items take none.
+    case FMT_TAG_VALUE_MAP:
+    case FMT_TAG_OBJECT_PATH:
     case FMT_TAG_LIST:
     case FMT_TAG_MAP:
     case FMT_TAG_SET:

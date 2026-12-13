@@ -502,6 +502,46 @@ CN_TEST(u_api_engine_arrow_more_types)
     CN_CHECK(query_close(&q));
 }
 
+/* A path of two steps as its list of node and relationship structs, and a decimal of 3,000 digits as its text. */
+CN_TEST(u_api_engine_arrow_path_decimal)
+{
+    static const char create[] = "CREATE (:A)-[:R]->(:B:X)-[:S]->(:C)";
+    static const char match[] = "MATCH p = (:A)-[:R]->()-[:S]->() RETURN p, $d AS d";
+    static char digits[3000];
+    memset(digits, '7', sizeof digits);
+    const cn_value d = {.type = CN_TYPE_DECIMAL, .u.decimal = {.digits = digits, .digits_len = sizeof digits}};
+    struct query q = {0};
+    struct ArrowSchema schema;
+    struct ArrowArray array;
+    CN_CHECK(query_prepare(&q, "arrow_path_decimal", create) && cn_execute(q.stmt, &q.result, nullptr) == CN_OK);
+    CN_CHECK(cn_result_close(q.result) == CN_OK && cn_stmt_close(q.stmt) == CN_OK);
+    CN_CHECK(cn_prepare(q.conn, CN_LANG_OPENCYPHER, match, strlen(match), 0, &q.stmt, nullptr) == CN_OK);
+    CN_CHECK(cn_bind_value(q.stmt, "d", 1, &d) == CN_OK && query_stream(&q, CN_ARROW_ERROR, nullptr));
+    CN_CHECK(said(&q, q.stream.get_schema(&q.stream, &schema)) == 0 && schema.n_children == 2);
+    const struct ArrowSchema *p = schema.children[0];
+    CN_CHECK(format_is(p, "+l") && format_is(p->children[0], "+s") && p->children[0]->n_children == 6);
+    CN_CHECK(format_is(p->children[0]->children[4], "+l") && format_is(schema.children[1], "u"));
+    schema.release(&schema);
+    CN_CHECK(said(&q, q.stream.get_next(&q.stream, &array)) == 0 && array.length == 1);
+    const struct ArrowArray *steps = array.children[0], *step = steps->children[0];
+    CN_CHECK(i32_at(steps, 1) - i32_at(steps, 0) == 5 && step->length == 5);
+    const struct ArrowArray *start = step->children[2], *end = step->children[3], *labels = step->children[4];
+    const struct ArrowArray *type = step->children[5];
+    // Nodes at 0, 2 and 4 carry labels and no ends; relationships at 1 and 3 their ends and type.
+    CN_CHECK(!is_valid(start, 0) && !is_valid(end, 2) && !is_valid(type, 4) && !is_valid(labels, 1));
+    CN_CHECK(i64_at(start, 1) == i64_at(step->children[1], 0) && i64_at(end, 1) == i64_at(step->children[1], 2));
+    CN_CHECK(i64_at(start, 3) == i64_at(step->children[1], 2) && i64_at(end, 3) == i64_at(step->children[1], 4));
+    CN_CHECK(text_is(type, 1, "R") && text_is(type, 3, "S"));
+    CN_CHECK(i32_at(labels, 3) - i32_at(labels, 2) == 2 && text_is(labels->children[0], i32_at(labels, 0), "A"));
+    CN_CHECK(text_is(labels->children[0], i32_at(labels, 4), "C"));
+    const struct ArrowArray *dec = array.children[1];
+    const int32_t *offsets = dec->buffers[1];
+    CN_CHECK(offsets[1] - offsets[0] == (int32_t)sizeof digits &&
+             memcmp((const char *)dec->buffers[2] + offsets[0], digits, sizeof digits) == 0);
+    array.release(&array);
+    CN_CHECK(query_close(&q));
+}
+
 /* A column the first batch showed as int64 meets a string in a later batch: the stream ends there with the engine's
  * message, and cn_result_next goes on from that row. */
 CN_TEST(u_api_engine_arrow_outside_schema)

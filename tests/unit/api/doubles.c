@@ -57,7 +57,6 @@ void api_engine_delta(struct api_engine *, uint64_t *bytes, uint64_t *cap, uint6
 
 void api_engine_health(struct api_engine *, struct cn_db_health *out)
 {
-    out->check_state = CN_HEALTH_CHECK_CLEAN;
     out->corruption_page = 9;
 }
 

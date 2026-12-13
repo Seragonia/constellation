@@ -66,8 +66,8 @@ enum plan_op : uint16_t {
     PLAN_OP_HASH_AGG,      /* an AggFanout and its combining Sort in one: a row per group, by hashing */
     PLAN_OP_HASH_DISTINCT, /* a Distinct on the whole row, by hashing */
     PLAN_OP_HASH_JOIN,     /* an inner keyed Join by hashing: the left input streams, the right is the table */
-    /* Physical only, registered by io. */
-    PLAN_OP_FILE_READ,
+    /* COPY (query) TO, registered by ld: a FileWrite, or for Parquet a ParquetWrite over a Sort over a
+     * ParquetTranspose, whose rows are (group, column, row, value) and (group, -1, rows in the group, null). */
     PLAN_OP_FILE_WRITE,
     PLAN_OP_PARQUET_TRANSPOSE,
     PLAN_OP_PARQUET_WRITE,
@@ -154,7 +154,8 @@ struct plan_sem {
     uint8_t cmp_mode, result_kind, path_mode, missing, bad_type_rule, null_order, int_overflow, div_zero;
     uint8_t clock, write_visibility, error_scope, union_columns, merge_rule, empty_agg;
     uint8_t path_selector;
-    uint8_t value_keyed; /* 1: the plan's shape depends on parameter values, so the plan cache keys it on their hash */
+    uint8_t value_keyed : 1; /* the plan cache keys parameter-dependent shapes on the values' hash */
+    uint8_t drop_null_properties : 1;
     uint8_t pad[16];
 };
 static_assert(sizeof(struct plan_sem) == 32);
@@ -341,13 +342,15 @@ struct plan_sort_key {
 enum plan_element : uint8_t { PLAN_ELEMENT_NODE = 1, PLAN_ELEMENT_RELATIONSHIP, PLAN_ELEMENT_QUAD };
 enum plan_direction : uint8_t { PLAN_DIR_OUT = 1, PLAN_DIR_IN, PLAN_DIR_BOTH };
 /* FAR_CACHE: the statement writes nothing, so the far label may be answered from a bitmap built once. COUNT: the
- * Expand's matches are only counted (plan_expand). */
+ * Expand's matches are only counted (plan_expand). LOOP_TWICE: a BOTH Expand reads an undirected self-loop from both
+ * of its ends, as Gremlin's both() does. */
 enum : uint8_t {
     PLAN_PARAM_TO_BOUND = 1,
     PLAN_PARAM_OPTIONAL = 2,
     PLAN_PARAM_FAR_CACHE = 4,
     PLAN_PARAM_ADJACENCY = 8,
-    PLAN_PARAM_COUNT = 16
+    PLAN_PARAM_COUNT = 16,
+    PLAN_PARAM_LOOP_TWICE = 32
 };
 enum : uint32_t { PLAN_EXPAND_UNIQUE_MAX = 16 };
 
@@ -478,7 +481,8 @@ struct plan_path_transition {
 /* PathSearch: mode is plan_path_mode, selector plan_path_selector with k for the counted ones; transitions a list of
  * plan_path_transition, accepting a list of integer states; bindings a list of integers, the output columns the
  * transitions fill: each the list of the elements its transitions took, in path order, or with PLAN_PATH_BIND_ONE the
- * last of them; predicate 0 or a test of each path reaching an accepting state, over the output row (input, to_col,
+ * last of them, or with PLAN_PATH_BIND_POS the positions of the steps that took them (the number of steps before
+ * each); predicate 0 or a test of each path reaching an accepting state, over the output row (input, to_col,
  * path_col, bindings), so that only the paths it keeps count for the selector; bound_rels a list of integer columns,
  * the relationships of uniq_scope bound below. Over quads, as in Scan:
  * graph_expr, an expression over the input row, keeps the walk to quads whose g equals it; when it is 0, dataset is a
@@ -505,6 +509,7 @@ struct plan_path_search {
     plan_ref predicate;
 };
 #define PLAN_PATH_BIND_ONE (1ull << 32)
+#define PLAN_PATH_BIND_POS (1ull << 33)
 
 /* Filter. */
 struct plan_filter {
@@ -639,7 +644,12 @@ struct plan_set_op {
 /* Repeat: the body is child 1; until, emit and times are expressions; flags say whether until and emit test before the
  * body, and PLAN_REPEAT_TIMES_FIRST whether times tests before each pass, the first included (times(n) before repeat()
  * runs no pass when n is 0; repeat().times(n) runs one pass then). */
-enum : uint8_t { PLAN_REPEAT_UNTIL_FIRST = 1, PLAN_REPEAT_EMIT_FIRST = 2, PLAN_REPEAT_TIMES_FIRST = 4 };
+enum : uint8_t {
+    PLAN_REPEAT_UNTIL_FIRST = 1,
+    PLAN_REPEAT_EMIT_FIRST = 2,
+    PLAN_REPEAT_TIMES_FIRST = 4,
+    PLAN_REPEAT_FIRST_RESULT = 8
+};
 struct plan_repeat {
     plan_ref until;
     plan_ref emit;
@@ -652,6 +662,7 @@ struct plan_repeat {
 struct plan_side_effect {
     plan_ref name;
     plan_ref expr;
+    uint8_t keep_null; /* ProductiveByStrategy: a by() with no value adds null, else adds nothing */
 };
 
 /* UniqueRels: no two of columns (a list of integers) hold the same relationship within scope. */
@@ -746,6 +757,23 @@ struct plan_copy_from {
     plan_ref items;   /* list of plan_copy_item */
     plan_ref options; /* MAP expression or 0 */
     uint64_t graph;   /* as plan_load.graph */
+    plan_ref reject;  /* OPTIONS' reject, kept out of the map: a path or a parameter bound to a host sink; 0 for none */
+};
+
+/* FileWrite and ParquetWrite: the query's columns 0 to n - 1, named by names (n name records), to target, an
+ * expression: a path or a parameter bound to a host sink; options a MAP expression or 0. The query is the child, or
+ * for ParquetWrite the child of the ParquetTranspose under its Sort. Its one output row is the rows written. graph is
+ * 1 for COPY GRAPH to CSV or GraphML, whose query gives rows (kind, a, b, c, d, e): the property keys (0, 1 for nodes
+ * or 2 for relationships, key, null, null, a value), sorted and distinct; then the nodes (1, id, labels, null, null,
+ * properties); then the relationships (2, id, type, start id, end id, properties). relationships is a CSV pair's second
+ * target, like target, else 0. */
+struct plan_file_write {
+    plan_ref target;
+    plan_ref options;
+    plan_ref names;
+    plan_ref relationships;
+    uint8_t graph;
+    uint8_t pad[7];
 };
 
 /* One source of a CopyFrom: names, a list of name constants (labels, or the relationship type); source an expression;
@@ -769,8 +797,13 @@ enum plan_catalog_op : uint16_t {
     PLAN_CATALOG_CLEAR_GRAPH,
     PLAN_CATALOG_GRAPHQL_SCHEMA,
     PLAN_CATALOG_SHOW,
-    PLAN_CATALOG_CHECK_GRAPH
+    PLAN_CATALOG_CHECK_GRAPH,
+    PLAN_CATALOG_CREATE_PROPERTY_GRAPH,
+    PLAN_CATALOG_DROP_PROPERTY_GRAPH
 };
+/* CREATE_PROPERTY_GRAPH takes [name, PLAN_GRAPH_* how, like]: a new empty LPG graph of that name, like a name (a
+ * graph that must exist) or null; DROP_PROPERTY_GRAPH takes [name, if_exists]. The default graph is never dropped. */
+enum : uint8_t { PLAN_GRAPH_NEW = 0, PLAN_GRAPH_IF_NOT_EXISTS, PLAN_GRAPH_OR_REPLACE };
 struct plan_catalog {
     plan_ref args;
     uint16_t op;
@@ -785,11 +818,13 @@ enum : uint8_t { PLAN_SCHEMA_UNIQUE = 1, PLAN_SCHEMA_NOT_NULL, PLAN_SCHEMA_KEY }
 enum : uint8_t { PLAN_SCHEMA_NODE = 1, PLAN_SCHEMA_REL };
 
 /* Result: the output columns (integers) and their names (name records). Without a column it returns no row, unless
- * empty_rows is 1: a SPARQL SELECT of no variable returns its solutions as rows of no column. */
+ * empty_rows is 1: a SPARQL SELECT of no variable returns its solutions as rows of no column. bulk is 0, or a list
+ * of one input column that holds a count of 1 or more: the row is returned that many times. */
 struct plan_result {
     plan_ref columns;
     plan_ref names;
     uint64_t empty_rows;
+    plan_ref bulk;
 };
 
 /* ConstructTree: fields, a list of plan_tree_field; a field with children is an object or a list of objects. condition

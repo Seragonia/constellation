@@ -91,6 +91,7 @@ cn_status fix_missing(struct bt_fix *fix, fmt_pref pref, uint32_t level)
         return BT_RESTART;
     }
     if (status == CN_ERR_CORRUPT_PAGE) return sm_release_gen(fix->sm) != gen ? BT_RESTART : corrupt(fix, pref);
+    if (status == CN_ERR_NO_FRAME) return status; // The descent retries once the caller drops its latches.
     // A transient error must not stop every writer: one more try once the edit changed a page.
     if (status == CN_ERR_IO && fix->edit != nullptr && fix->edit->changed && fix->io_retries++ == 0) return BT_RESTART;
     return fail_after(fix, status);
@@ -1063,7 +1064,15 @@ cn_status bt_splice(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_tre
                       .to = dst,
                       .cells = cells,
                       .n_cells = n};
-    if (tree->ref.height <= 1) return n == 0 ? CN_ERR_ARGUMENT : splice_root(&wop, cells, n);
+    if (tree->ref.height <= 1) {
+        if (n == 0) return CN_ERR_ARGUMENT;
+        cn_status status;
+        do {
+            status = splice_root(&wop, cells, n);
+            if (status == CN_ERR_NO_FRAME) status = no_frame(&wop.fx);
+        } while (status == BT_RESTART);
+        return status;
+    }
     CN_TRY(write_run(&wop, true));
     return rebalance(&wop, 1);
 }

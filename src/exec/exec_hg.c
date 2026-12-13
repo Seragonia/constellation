@@ -460,9 +460,11 @@ static cn_status hg_writers_open(struct exec_hg *hg, uint8_t shift)
     return CN_OK;
 }
 
+/* The first record slab stays: at the smallest grant the room rule would not give it back, and a table without one
+ * takes each record of a pass alone. */
 static void hg_clear_records(struct exec_hg *hg)
 {
-    hg_vec_truncate(hg, &hg->recs, 0);
+    hg_vec_truncate(hg, &hg->recs, hg->recs.count < 1 ? hg->recs.count : 1);
     hg->rec_used = 0;
     hg->n_records = 0;
 }
@@ -786,6 +788,7 @@ cn_status exec_hg_park(struct exec_hg *hg)
     hg->scanning = false;
     hg->parked = true;
     hg_clear_records(hg);
+    hg_vec_truncate(hg, &hg->recs, 0);
     hg_vec_truncate(hg, &hg->segs, 0);
     return CN_OK;
 }

@@ -44,6 +44,7 @@ enum io_format : uint8_t {
     IO_FMT_GRAPHML,
     IO_FMT_RDFXML,
     IO_FMT_JSONLD,
+    IO_FMT_CSV_PAIR, /* written only: a whole graph's nodes and relationships files */
 };
 
 /* Parquet's CompressionCodec numbers, then the codecs of other formats. */
@@ -107,8 +108,8 @@ struct io_options {
     const struct io_schema *schema; /* null: the header or the file's own schema */
     struct io_sink *reject;         /* with IO_ON_ERROR_SKIP: file, row, offset, reason, raw bytes */
     const struct io_context_map *contexts;
-    cn_slice null_text;
-    cn_slice base_iri;
+    struct base_src null_text;
+    struct base_src base_iri;
     uint64_t reject_limit;
     uint64_t xml_expansion_max;
     uint32_t xml_entities_max;
@@ -125,6 +126,7 @@ struct io_options {
     bool all_text;
     bool use_statistics;
     bool tagged_lossless;
+    bool graphml_edges; /* GraphML: the rows are the edges, else the nodes */
 };
 
 /* A byte range of a seekable source that starts at a record boundary; first_record is that record's ordinal. */
@@ -242,7 +244,9 @@ cn_status io_reader_unpark(struct io_reader *reader);
 void io_reader_close(struct io_reader *reader);
 
 /* check: CN_ERR_EXPORT_LOSSY naming the first column without an exact representation, before any byte. close with
- * commit false, or after any error, calls finish(false); a path sink then removes its staging file. */
+ * commit false, or after any error, calls finish(false); a path sink then removes its staging file. A Parquet writer
+ * takes the rows of a ParquetTranspose in (group, column, row) order (plan.h), the schema naming the query's
+ * columns. */
 cn_status io_writer_check(uint8_t format, const struct io_options *options, const struct io_schema *schema,
                           struct base_error *err);
 cn_status io_writer_open(struct io_writer *writer, struct exec_ctx *ctx, uint8_t format,
@@ -251,11 +255,12 @@ cn_status io_writer_push(struct io_writer *writer, const struct exec_batch *batc
 cn_status io_writer_park(struct io_writer *writer);
 cn_status io_writer_unpark(struct io_writer *writer);
 cn_status io_writer_close(struct io_writer *writer, bool commit);
-/* Rows pushed so far. */
+/* A CSV pair's relationships file, given after open and before the first push; close finishes it after the nodes
+ * file, keeping it only when that one was kept. */
+void io_writer_pair(struct io_writer *writer, struct io_sink *relationships);
+/* Rows written so far: the rows pushed, for Parquet the rows of the groups begun, for a whole graph its nodes and
+ * relationships. */
 uint64_t io_writer_rows(const struct io_writer *writer);
 
-/* Registers the COPY FROM, COPY TO, LOAD CSV, ParquetTranspose and ParquetWrite operators; api/modules.c, before the
- * workers start. */
-cn_status io_register(void);
 
 #endif

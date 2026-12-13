@@ -673,7 +673,7 @@ CN_TEST(u_fmt_codec_rules)
     // Value heads: the RDF triple term, tags past the table, vector element types 0 and 5, a wrong fixed length.
     uint8_t head[16] = {FMT_TAG_RDF_TRIPLE};
     CN_CHECK(decode_fails(value_head_decode, head, sizeof head));
-    head[0] = FMT_TAG_MERGE_SUM + 1;
+    head[0] = FMT_TAG_OBJECT_PATH + 1;
     CN_CHECK(decode_fails(value_head_decode, head, sizeof head));
     head[0] = FMT_TAG_VECTOR;
     CN_CHECK(decode_fails(value_head_decode, head, sizeof head));

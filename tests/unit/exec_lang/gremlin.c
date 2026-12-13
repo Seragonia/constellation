@@ -23,11 +23,48 @@ static uint8_t fake_txn;
 static const struct statement *statements;
 static uint32_t n_statements;
 
-/* Parameters by order of first appearance: 'P', 'K', null, 5. */
+struct id_sink {
+    struct val_sink base;
+    uint8_t *ptr;
+    uint32_t len;
+};
+
+static cn_status id_sink_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
+{
+    struct id_sink *out = (struct id_sink *)sink;
+    memcpy(out->ptr + out->len, bytes, n);
+    out->len += n;
+    return CN_OK;
+}
+
+/* The list of the ids 100 and 103 in out (64 bytes): its count, its byte length, then the items as val_encode writes them. */
+static val_ref ids_list(uint8_t *out)
+{
+    static const int64_t ids[] = {100, 103};
+    uint8_t items[32];
+    struct id_sink sink = {{id_sink_write}, items, 0};
+    for (uint32_t i = 0; i < 2; i++) {
+        val_ref item = {.tag = FMT_TAG_INTEGER, .u.i = ids[i]};
+        CN_ASSERT(val_encode(&item, &sink.base) == CN_OK);
+    }
+    base_wcursor cur = {out, out + 64};
+    CN_ASSERT(base_wr_leb128(&cur, 2) && base_wr_leb128(&cur, sink.len));
+    memcpy(cur.p, items, sink.len);
+    return (val_ref){.tag = FMT_TAG_LIST, .u.s = {out, (uint64_t)(cur.p - out) + sink.len}};
+}
+
+/* Parameters by order of first appearance: 'P', 'K', null, 5; list_first makes the first one the list of ids 100, 103. */
+static bool list_first;
+static uint8_t list_bytes[64];
+
 static cn_status param_value(void *, uint32_t index, val_ref *out)
 {
     static const char *const names[] = {"P", "K"};
     if (index > 3) return CN_ERR_ARGUMENT;
+    if (list_first && index == 0) {
+        *out = ids_list(list_bytes);
+        return CN_OK;
+    }
     if (index < 2)
         *out = (val_ref){.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)names[index], 1}};
     else
@@ -144,12 +181,6 @@ static bool statements_run(const struct statement *list, uint32_t n)
 #define E(text, status) {text, "", false, status}
 #define RUN(list)       CN_CHECK(statements_run(list, sizeof list / sizeof list[0]))
 
-/* Statements that fail run only when CN_E2E_PENDING is set; each says the status or the rows it gave. */
-#define RUN_PENDING(list)                                                                                              \
-    do {                                                                                                               \
-        if (getenv("CN_E2E_PENDING") != nullptr) RUN(list);                                                            \
-    } while (0)
-
 CN_TEST(u_exec_lang_gremlin_source)
 {
     static const struct statement list[] = {
@@ -167,6 +198,19 @@ CN_TEST(u_exec_lang_gremlin_source)
         S("g.V(103).label()", "Q;"),
     };
     RUN(list);
+}
+
+/* A list parameter holds ids: g.V(list) takes the vertices of its items, as TinkerPop flattens a list of ids. */
+CN_TEST(u_exec_lang_gremlin_list_param)
+{
+    static const struct statement list[] = {
+        S("g.V(L)", "n100;n103;"),
+        S("g.V().hasId(L)", "n100;n103;"),
+    };
+    list_first = true;
+    bool ran = statements_run(list, sizeof list / sizeof list[0]);
+    list_first = false;
+    CN_CHECK(ran);
 }
 
 CN_TEST(u_exec_lang_gremlin_steps)
@@ -253,8 +297,21 @@ CN_TEST(u_exec_lang_gremlin_values)
         S("g.V(100).valueMap('name')", "{name:[Ann]};"),
         S("g.V(100).properties('age').value()", "30;"),
         S("g.V(100).properties().key()", "age;name;"),
-        /* Token keys carry a leading ~ (~id, ~label, ~IN, ~OUT), so they never clash with a property named id. */
+        S("g.V(100).properties('age').element()", "n100;"),
+        /* a host service yields the element where TinkerPop yields its property */
+        S("g.V(100).element()", "n100;"),
+        S("g.E(500).element()", "r500;"),
+        /* Token keys carry a leading ~ (~id, ~label, ~in, ~out), so they never clash with a property named id. */
         S("g.V(101).elementMap('name')", "{name:Bob,~id:101,~label:P};"),
+        S("g.V(101).elementMap('name', null)", "{name:Bob,~id:101,~label:P};"),
+        S("g.V(101).valueMap(true)", "{age:[25],name:[Bob],~id:101,~label:P};"),
+        S("g.V(101).valueMap(true, 'name')", "{name:[Bob],~id:101,~label:P};"),
+        S("g.V(101).valueMap('name').with(WithOptions.tokens)", "{name:[Bob],~id:101,~label:P};"),
+        S("g.V(101).valueMap('name').with(WithOptions.tokens, WithOptions.labels)", "{name:[Bob],~label:P};"),
+        S("g.V(101).valueMap('name').by(unfold())", "{name:Bob};"),
+        S("g.V(101).valueMap('name', 'age', null)", "{age:[25],name:[Bob]};"),
+        S("g.V(101).values('name', null)", "Bob;"),
+        S("g.V(101).properties('name', null).value()", "Bob;"),
     };
     RUN(list);
 }
@@ -270,9 +327,37 @@ CN_TEST(u_exec_lang_gremlin_aggregate)
         S("g.V().values('age').max()", "35;"),
         S("g.V().values('name').order().fold()", "[Ann,Bob,Cid,Dan];"),
         S("g.V().values('age').fold().unfold()", "25;30;35;"),
+        S("g.inject(null, 1).fold()", "[-,1];"),
         S("g.E().values('w').sum()", "3;"),
         S("g.V().out().dedup()", "n101;n102;"),
+        /* Dan has no age: a by() with no key drops him from the dedup */
+        S("g.V().hasLabel('Q').dedup().by('age').values('name')", "Cid;"),
         S("g.V().out().count()", "3;"),
+        S("g.V(100).values('age').sum(local)", "30;"),
+        S("g.V(100).values('age').mean(local)", "30.0;"),
+        S("g.V(100).values('age').min(local)", "30;"),
+        S("g.V(100).values('age').range(local, 20, 30)", "30;"),
+        S("g.V(100).values('age').tail(local, 50)", "30;"),
+        S("g.V(100).values('age').inject(1000n).sum().asString()", "1030;"),
+        S("g.V(100).values('age').inject(1000n).fold().sum(local).asString()", "1030;"),
+        S("g.inject([30, 25]).all(P.gt(20))", "[30,25];"),
+        S("g.inject([30, 25]).any(P.gt(29))", "[30,25];"),
+        S("g.inject([30, 25]).none(P.gt(29))", ""),
+        S("g.V(100).values('age').all(P.gt(20))", ""),
+        S("g.V(100).values('age').any(P.gt(20))", ""),
+        S("g.V(100).values('age').none(P.gt(20))", ""),
+        O("g.V().values('age').order().tail(Scope.global, 2)", "30;35;"),
+        S("g.V(100).values('foo').fold().sum(local)", ""),
+        S("g.V(100).values('foo').fold().min(local)", ""),
+        S("g.inject([null, null]).sum(local)", "-;"),
+        S("g.inject(null, null).sum()", "-;"),
+        S("g.inject([29, 0.5]).max(local)", "29.0;"),
+        S("g.inject([27]).max(local)", "27;"),
+        S("g.V().values('age').fold().dedup(local).is(typeOf(GType.SET)).count()", "1;"),
+        S("g.V(100).aggregate('a').by('foo').cap('a').count(local)", "0;"),
+        S("g.withStrategies(ProductiveByStrategy).V(100).aggregate('a').by('foo').cap('a').count(local)", "1;"),
+        S("g.V().aggregate('x').by('age').cap('x').count(local)", "3;"),
+        S("g.V().sack(assign).by('age').sack()", "25;30;35;"),
     };
     RUN(list);
 }
@@ -282,7 +367,11 @@ CN_TEST(u_exec_lang_gremlin_order)
     static const struct statement list[] = {
         O("g.V().values('name').order()", "Ann;Bob;Cid;Dan;"),
         O("g.V().values('name').order().by(Order.desc)", "Dan;Cid;Bob;Ann;"),
+        O("g.inject(1,null,2).order().by(desc)", "2;1;-;"),
+        O("g.inject(1,null,2).order().by(asc)", "-;1;2;"),
+        S("g.inject(null,1,null).dedup().by()", "-;1;"),
         O("g.V().hasLabel('P').order().by('age').values('name')", "Bob;Ann;Cid;"),
+        O("g.V().order().by('age').values('name')", "Bob;Ann;Cid;"),
         O("g.V().hasLabel('P').order().by('age', Order.desc).values('name')", "Cid;Ann;Bob;"),
         O("g.V().values('name').order().limit(2)", "Ann;Bob;"),
         O("g.V().values('name').order().range(1, 3)", "Bob;Cid;"),
@@ -292,15 +381,25 @@ CN_TEST(u_exec_lang_gremlin_order)
         O("g.V().values('name').fold().order(local)", "[Ann,Bob,Cid,Dan];"),
         O("g.V().values('name').fold().order(local).by(desc)", "[Dan,Cid,Bob,Ann];"),
         O("g.V().hasLabel('P').fold().order(local).by('age', desc).unfold().values('name')", "Cid;Ann;Bob;"),
-        O("g.V().fold().order(Scope.local).by('age').unfold().values('name')", "Dan;Bob;Ann;Cid;"),
+        /* Dan has no age, so order(local) by('age') leaves him out */
+        O("g.V().fold().order(Scope.local).by('age').unfold().values('name')", "Bob;Ann;Cid;"),
+        O("g.V().fold().order(Scope.local).by('age', desc).unfold().values('name')", "Cid;Ann;Bob;"),
+        O("g.V(100).elementMap().order(Scope.local).by(Column.keys, Order.asc).unfold().select(Column.keys)", "[age];[~id];[~label];[name];"),
+        O("g.V(100).elementMap().order(Scope.local).by(Column.keys, Order.desc).unfold().select(Column.keys)", "[name];[~label];[~id];[age];"),
+        O("g.V(100).elementMap().order(Scope.local).by(Column.values).count(local)", "4;"),
         O("g.V().fold().order(local).by(T.label).by('name', desc).unfold().values('name')", "Bob;Ann;Cid;Dan;"),
         O("g.V(100).values('age').order(local)", "30;"),
         O("g.V().values('age').fold().order(local).by(shuffle).count(local)", "3;"),
         O("g.V(100).valueMap().order(local).by(keys).select(keys)", "[age,name];"),
-        E("g.V(100).valueMap().order(local).by(values)", CN_ERR_UNSUPPORTED),
-        O("g.V(100).repeat(out()).times(1).path().by('name').by('age')", "[Ann,25];[Ann,35];"),
-        O("g.V(100).repeat(out()).times(1).path().by(T.id).by('name')", "[100,Bob];[100,Cid];"),
+        O("g.V(100).valueMap().order(local).by(values).count(local)", "2;"),
+        O("g.V(100).repeat(out()).times(1).path().by('name').by('age')", "p[Ann,25];p[Ann,35];"),
+        O("g.V(100).repeat(out()).times(1).path().by(T.id).by('name')", "p[100,Bob];p[100,Cid];"),
         O("g.V(100).repeat(out()).times(1).path().by('name').by('nope')", ""),
+        /* two K-like edges share the weight 1: properties are equal by key and value, and order by key then value */
+        S("g.V(100).addE('M').to(V(103)).property('w', 1).iterate()", ""),
+        S("g.E().properties('w').dedup().count()", "2;"),
+        O("g.E().properties('w').order().value()", "1;1;2;"),
+        O("g.E().properties('w').order().by(desc).value()", "2;1;1;"),
     };
     RUN(list);
 }
@@ -328,6 +427,26 @@ CN_TEST(u_exec_lang_gremlin_select)
     static const struct statement list[] = {
         S("g.V().as('a').out('K').as('b').select('a', 'b')", "{a:n100,b:n101};{a:n101,b:n102};"),
         S("g.V().as('a').out('K').as('b').select('a', 'b').by('name')", "{a:Ann,b:Bob};{a:Bob,b:Cid};"),
+        S("g.V().as('a').out('K').as('b').select('a', 'b').by('name').limit(local, 1)", "{a:Ann};{a:Bob};"),
+        S("g.V().as('a').out('K').as('b').select('a', 'b').by('name').range(local, 1, 2)", "{b:Bob};{b:Cid};"),
+        S("g.V().as('a').out('K').as('b').select('a', 'b').by('name').tail(local, 1)", "{b:Bob};{b:Cid};"),
+        S("g.V(100).as('a').out('K').as('a').select(Pop.all, 'a').by(__.unfold().values('name').fold())", "[Ann,Bob];"),
+        S("g.V(100).as('a').out('K').as('a').select(Pop.mixed, 'a').by(__.unfold().values('name').fold())", "[Ann,Bob];"),
+        /* where() names a map entry, or a side effect a later step of the repeat() body adds to */
+        S("g.V().hasLabel('P').project('a', 'b').by('name').by(constant('Bob')).where('a', P.eq('b')).select('a')",
+          "Bob;"),
+        S("g.V(100).repeat(out().where(P.without('s')).aggregate('s')).emit().values('name')", "Bob;Cid;"),
+        /* a label a repeat() body binds outlives its round */
+        S("g.V(100).as('a').repeat(out('K').as('a')).times(2).select(last, 'a').values('name')", "Cid;"),
+        S("g.V(100).repeat(out('K').as('x')).times(1).select('x').values('name')", "Bob;"),
+        /* from() and to() test the part of the path between two labels */
+        S("g.V(100).as('a').out('K').as('b').in('K').as('c').cyclicPath().from('a').to('b').count()", "0;"),
+        S("g.V(100).as('a').out('K').as('b').in('K').as('c').simplePath().from('b').to('c').count()", "1;"),
+        /* a key computed per traverser names a step label, read by the pop */
+        S("g.V(100).as('a').out('K').as('a').select(Pop.all, __.constant('a'))", "[n100,n101];"),
+        S("g.V(100).as('a').out('K').as('a').select(__.constant('a'))", "n101;"),
+        S("g.V(100).as('a').out('K').as('a').select(Pop.mixed, 'a').by(__.unfold().values('name').fold()).tail(local, 1).unfold()", "Bob;"),
+        S("g.V(100).as('a').out('K').as('a').select(Pop.mixed, 'a').by(__.limit(local, 0)).tail(local, 1)", "[];"),
         S("g.V().as('a').out('K').as('b').select('a').values('name')", "Ann;Bob;"),
         S("g.V().as('a').out().as('b').where('a', P.neq('b')).select('a').values('name')", "Ann;Ann;Bob;"),
         S("g.V().as('a').out().as('b').where('a', P.gt('b')).by('age').select('a').values('name')", "Ann;"),
@@ -341,11 +460,51 @@ CN_TEST(u_exec_lang_gremlin_select)
           "Ann;Bob;"),
         S("g.V().as('a').out().as('b').where('a', P.gt('b')).by('age').by(constant(0)).select('a').values('name')",
           "Ann;Ann;Bob;"),
-        S("g.V(100).path()", "[n100];"),
-        S("g.V(100).out().out().path()", "[n100,n101,n102];"),
-        S("g.V(100).out('K').out('K').path().by('name')", "[Ann,Bob,Cid];"),
+        S("g.V().select('a')", ""),
+        S("g.V().select('a').count()", "0;"),
+        S("g.V().as('a').select('a', 'z')", ""),
+        S("g.V().valueMap().select('a')", ""),
+        S("g.inject(['a':1,'b':null]).select('a','b').count()", "1;"),
+        S("g.inject(['b':null]).select('b').count()", "1;"),
+        S("g.V().as('a').select('a').by('age')", "25;30;35;"),
+        S("g.V().as('a').select(all, 'a').count(local)", "1;1;1;1;"),
+        S("g.V().as('a').select(all, 'a')", "[n100];[n101];[n102];[n103];"),
+        /* A path has no text form in the test helper: it shows its tag, 11. */
+        S("g.V(100).path()", "p[n100];"),
+        S("g.V(100).out().out().path()", "p[n100,n101,n102];"),
+        S("g.V(100).optional(out().out()).path()", "p[n100,n101,n102];"),
+        S("g.V(100).union(out().out(), identity()).path()", "p[n100,n101,n102];p[n100];"),
+        S("g.V(100).out('K').out('K').path().by('name')", "p[Ann,Bob,Cid];"),
+        S("g.V(100).as('a','b').out('K').as('c').path().select(keys)", "[[a,b],[c]];"),
+        S("g.V(100).as('v').repeat(out('K').as('v')).times(2).select(Pop.all,'v')", "[n100,n101,n102];"),
+        S("g.V(100).repeat(out('K').as('v')).times(2).select(Pop.first,'v')", "n101;"),
+        S("g.V(100).repeat(out('K').as('v')).times(2).select(Pop.mixed,'v')", "[n101,n102];"),
+        S("g.V(100).repeat(out('K').as('v').out('K').as('v')).times(1).select(Pop.all,'v')", "[n101,n102];"),
+        S("g.V(100).out('K').as('b').out('K').as('c').path().from('b').to('c').by('name')", "p[Bob,Cid];"),
+        S("g.inject(1).constant(null).path()", "p[1,-];"),
         S("g.V().out('K').out('K').simplePath()", "n102;"),
         S("g.V().both().both().simplePath().count()", "6;"),
+        S("g.V(100).group('a').by(constant('a')).by(values('name')).select('a').select('a')", "Ann;"),
+        S("g.V().as('a', 'n').select('a', 'n').by('age').by('name')", "{a:25,n:Bob};{a:30,n:Ann};{a:35,n:Cid};"),
+        S("g.V(103).as('a').V().as('b').where('a', eq('b')).by('age').count()", "0;"),
+        S("g.V().as('a').out().as('b').where('a', gt('b').or(lt('b')).and(gt('b'))).by('age').by('age').by('name')"
+          ".by('age').select('a').values('name')",
+          "Ann;"),
+        S("g.V().as('a').out().as('b').where(__.and(__.as('a').out('K').as('b'), __.not(__.as('b').out())))"
+          ".select('a', 'b').by('name')",
+          "{a:Bob,b:Cid};"),
+        S("g.V(100).values('name').as('x').constant(1).as('x').select(first, 'x')", "Ann;"),
+        S("g.V(100).as('a').out('K').as('a').select(all, 'a', 'a')", "{a:[n100,n101]};"),
+        S("g.V(100).outE('K').inV().path().unfold().count()", "3;"),
+        S("g.V(100).project('x', 'y').by('name').by(out('K')).select('x', 'y').by().by('name')", "{x:Ann,y:Bob};"),
+        S("g.V(100).local(out('K').as('b')).select('b').values('name')", "Bob;"),
+        S("g.V().union(__.as('a'), out('K').as('b')).select('b').values('name')", "Bob;Cid;"),
+        S("g.V().choose(out().count().is(0L), __.as('a'), __.as('b')).select('a').values('name')", "Cid;Dan;"),
+        S("g.withBulk(false).withSack(1, Operator.sum).V().out().barrier().sack()", "1;2;"),
+        S("g.withSack(1, Operator.sum).V().out().barrier().sack()", "1;2;2;"),
+        S("g.withSack(1.0d, Operator.sum).V(100).local(out().barrier(Barrier.normSack)).sack()", "0.5;0.5;"),
+        S("g.withSideEffect('a', 5).inject(['a': 2]).select('a')", "2;"),
+        S("g.withSack(10n).V(100).local(out().barrier(Barrier.normSack)).sack().is(0.5).count()", "2;"),
     };
     RUN(list);
 }
@@ -365,6 +524,61 @@ CN_TEST(u_exec_lang_gremlin_loops)
         S("g.V(100).repeat(out()).emit().times(2).count()", "3;"),
         S("g.V(100).repeat(out()).times(2).loops()", "2;"),
         S("g.V(100).repeat(out('K')).emit(has('age', 25)).times(2)", "n101;n102;"),
+        S("g.V(100).repeat(values('name')).times(1)", "Ann;"),
+        S("g.V(100).repeat(loops()).times(3)", "2;"),
+        S("g.V().repeat(dedup()).times(2).count()", "0;"),
+        S("g.V().emit().repeat(dedup()).times(2).count()", "8;"),
+        S("g.V(100).emit().repeat('a', out().filter(loops('a').is(0))).values('name')", "Ann;Bob;Cid;"),
+        S("g.V(100).repeat('a', out('K').as('a').filter(loops('a').is(0))).emit().values('name')", "Bob;"),
+    };
+    RUN(list);
+}
+
+CN_TEST(u_exec_lang_gremlin_bulk)
+{
+    /* Ann, Bob and Cid are a triangle under both(): 2^n walks of n steps leave a node, which only finish when each
+     * round runs once per node with a count. From Ann, (2^n + 2) / 3 of them end at Ann for an even n. */
+    static const struct statement list[] = {
+        S("g.V(100).repeat(both()).times(40).count()", "1099511627776;"),
+        S("g.V(100).repeat(both()).times(20).repeat(both()).times(20).count()", "1099511627776;"),
+        S("g.V(100).repeat(both()).times(62).count()", "4611686018427387904;"),
+        E("g.V(100).repeat(both()).times(63).count()", CN_ERR_ARGUMENT),
+        S("g.V().repeat(both()).times(40).groupCount().by('name')",
+          "{Ann:1099511627776,Bob:1099511627776,Cid:1099511627776};"),
+        S("g.V().repeat(both()).times(40).group().by('name').by(count())",
+          "{Ann:1099511627776,Bob:1099511627776,Cid:1099511627776};"),
+        S("g.V().repeat(both()).times(40).group('m').by('name').by(count()).cap('m')",
+          "{Ann:1099511627776,Bob:1099511627776,Cid:1099511627776};"),
+        S("g.V().repeat(both()).times(40).groupCount('m').by('name').cap('m')",
+          "{Ann:1099511627776,Bob:1099511627776,Cid:1099511627776};"),
+        S("g.V(100).repeat(both()).times(40).values('age').sum()", "32985348833280;"),
+        S("g.V(100).repeat(both()).times(40).values('age').max()", "35;"),
+        S("g.V(100).repeat(both()).times(40).dedup().values('name')", "Ann;Bob;Cid;"),
+        S("g.V(100).repeat(both()).times(40).as('a').out('K').as('b').select('a', 'b').count()", "733007751851;"),
+        S("g.V(100).repeat(both()).times(40).hasLabel('Q').count()", "366503875925;"),
+        S("g.V(100).repeat(both().has('age', P.lt(35))).times(40).count()", "1;"),
+        S("g.V(100).repeat(outE().inV()).emit().count()", "3;"),
+        S("g.V(100).repeat(both()).emit().times(3).count()", "14;"),
+        S("g.V(100).emit().repeat(both()).times(3).count()", "15;"),
+        S("g.V(100).repeat(both()).until(loops().is(40)).emit(has('age', 25)).dedup().values('name')",
+          "Ann;Bob;Cid;"),
+        S("g.V(100).repeat(both()).until(loops().is(40)).emit(has('age', 25)).count()", "1466015503701;"),
+        /* a nested traversal runs for one traverser, whatever its bulk */
+        S("g.V(100).repeat(both()).times(40).dedup().by(out().count()).count()", "3;"),
+        S("g.V().repeat(both()).times(40).group().by(values('name')).by(count())",
+          "{Ann:1099511627776,Bob:1099511627776,Cid:1099511627776};"),
+        /* merged rows that reach the end of the statement come out once per unit of bulk */
+        S("g.V(100).repeat(both()).times(2)", "n100;n100;n101;n102;"),
+        S("g.V(100).repeat(both()).times(3).values('name')", "Ann;Ann;Bob;Bob;Bob;Cid;Cid;Cid;"),
+        S("g.V(100).repeat(both()).times(3).hasLabel('Q').toList()", "n102;n102;n102;"),
+        S("g.V(100).repeat(both()).emit().times(2).values('name')", "Ann;Ann;Bob;Bob;Cid;Cid;"),
+        S("g.V(100).repeat(both()).times(2).as('a').out('K').as('b').select('a', 'b').count()", "3;"),
+        S("g.V(100).repeat(both()).times(40).hasId(999)", ""),
+        S("g.V(100).repeat(both()).times(40).iterate()", ""),
+        /* rows that go on to a step that takes them one by one are not merged */
+        S("g.V(100).repeat(both()).times(2).limit(4).count()", "4;"),
+        S("g.V(100).repeat(both()).times(2).values('name').fold().count(local)", "4;"),
+        S("g.withBulk(false).V(100).repeat(both()).times(4).count()", "16;"),
     };
     RUN(list);
 }
@@ -386,12 +600,22 @@ CN_TEST(u_exec_lang_gremlin_branch)
         S("g.V(103).optional(out())", "n103;"),
         S("g.V().optional(out('L')).count()", "4;"),
         S("g.V(101).choose(values('age')).option(25, out('K')).option(Pick.none, in('K'))", "n102;"),
+        S("g.V().choose(values('age')).option(between(20, 30), constant('x')).option(between(20, 40), constant('y'))"
+          ".option(Pick.none, constant('z'))",
+          "n103;x;y;y;"),
+        S("g.V().choose(values('age')).option(gt(31), constant('old')).option(Pick.none, constant('young'))"
+          ".option(Pick.unproductive, constant('unknown'))",
+          "old;unknown;young;young;"),
+        S("g.V().choose(values('age')).option(gt(31), constant('old')).option(Pick.none, constant('young'))",
+          "n103;old;young;young;"),
         S("g.V().hasLabel('P').branch(values('age')).option(P.lt(30), constant('young'))"
           ".option(Pick.none, constant('other'))",
           "other;other;young;"),
         S("g.V().hasLabel('P').branch(identity()).option(has('age', 25), constant('b'))"
           ".option(out('L'), constant('l')).option(Pick.none, constant('n'))",
           "b;l;n;"),
+        /* optional() runs its write once; the vertex it adds stays in this group's graph, so it comes last */
+        S("g.V(100).optional(addV('Z')).V().hasLabel('Z').count()", "1;"),
     };
     RUN(list);
 }
@@ -402,13 +626,20 @@ CN_TEST(u_exec_lang_gremlin_group)
     static const struct statement list[] = {
         S("g.V().hasLabel('P').project('n', 'a').by('name').by('age')", "{a:25,n:Bob};{a:30,n:Ann};{a:35,n:Cid};"),
         S("g.V().project('n', 'd').by('name').by(out().count())", "{d:0,n:Cid};{d:0,n:Dan};{d:1,n:Bob};{d:2,n:Ann};"),
+        S("g.V(103).project('n', 'a').by('name').by('age')", "{n:Dan};"),
         S("g.V().group().by('name').by(count())", "{Ann:1,Bob:1,Cid:1,Dan:1};"),
         S("g.E().group().by(T.label).by(count())", "{K:2,L:1};"),
         S("g.E().groupCount().by(T.label)", "{K:2,L:1};"),
+        S("g.V().groupCount().by(out().count()).select(keys).unfold()", "0;1;2;"),
+        S("g.V().out().groupCount().select(values).unfold()", "1;2;"),
+        S("g.V(100).out().tree().by('name')", "{Ann:{Bob:{},Cid:{}}};"),
+        S("g.V(100).out().tree('t').cap('t').select(keys).unfold()", "n100;"),
+        S("g.V().group().by('name').by('age')", "{Ann:[30],Bob:[25],Cid:[35],Dan:[]};"),
+        S("g.V().group().by('name').by(out('K').fold())", "{Ann:[n101],Bob:[n102],Cid:[],Dan:[]};"),
         S("g.V().group('m').by('name').by(count()).cap('m')", "{Ann:1,Bob:1,Cid:1,Dan:1};"),
         S("g.V().group('m').by(label()).by('name').cap('m')", "{P:[Ann,Bob],P::Q:[Cid],Q:[Dan]};"),
         S("g.V().group('m').by('name').by(out().count()).cap('m')", "{Ann:2,Bob:1,Cid:0,Dan:0};"),
-        S("g.V().group('m').by(label()).by(out().values('name')).cap('m')", "{P:[Bob,Cid,Cid],P::Q:[],Q:[]};"),
+        S("g.V().group('m').by(label()).by(out().values('name')).cap('m')", "{P:Cid};"),
         S("g.V().group('m').by('name').by(out().count()).values('name')", "Ann;Bob;Cid;Dan;"),
         S("g.V().groupCount('m').by('name').values('age')", "25;30;35;"),
         S("g.E().groupCount('m').by(T.label).cap('m')", "{K:2,L:1};"),
@@ -419,7 +650,40 @@ CN_TEST(u_exec_lang_gremlin_group)
         S("g.V().outE().subgraph('sg').inV().outE().subgraph('sg').cap('sg').count(local)", "3;"),
         S("g.V(100).outE().subgraph('sg').cap('sg').unfold().label()", "K;L;"),
         S("g.V().outE('Z').subgraph('sg').cap('sg')", "[];"),
-        S("g.V(100).out().aggregate('x').in().aggregate('x').cap('x').count(local)", "5;"),
+        S("g.V().outE().subgraph('sg').cap('sg').is(typeOf(GType.GRAPH)).count()", "1;"),
+        S("g.V().outE().subgraph('sg').cap('sg').is(typeOf(GType.LIST)).count()", "0;"),
+        S("g.V().values('age').aggregate('x').cap('x').is(typeOf(GType.SET)).count(local)", "3;"),
+        S("g.withSideEffect('x', []).V().values('age').aggregate('x').cap('x').is(typeOf(GType.SET))", ""),        S("g.V(100).out().aggregate('x').in().aggregate('x').cap('x').count(local)", "5;"),
+        S("g.V().group().by(label()).by(values('name').fold().unfold())", "{P:Ann,P::Q:Cid,Q:Dan};"),
+        S("g.V().group().by(label()).by(out().fold().count(local).is(P.gt(0)))", "{P:3};"),
+        S("g.V().group().by(label()).by(constant(1))", "{P:1,P::Q:1,Q:1};"),
+        S("g.V().group().by(label()).by(values('age').sum())", "{P:55,P::Q:35};"),
+        S("g.V().group().by(label()).by(out().values('name').dedup().fold())", "{P:[Bob,Cid],P::Q:[],Q:[]};"),
+        S("g.V().group().by(label()).by(values('name').order().by(desc).fold())", "{P:[Bob,Ann],P::Q:[Cid],Q:[Dan]};"),
+        S("g.V().match(__.as('b').out('K').as('c'), __.as('a').out('K').as('b')).select('a', 'b', 'c').by('name')",
+          "{a:Ann,b:Bob,c:Cid};"),
+        S("g.V().as('a').out().as('b').match(__.as('a').out().count().as('c'), __.as('b').in().count().as('c'))"
+          ".select('b').values('name')",
+          "Cid;"),
+        /* an infix and() in a pattern joins its sides before their labels are read */
+        S("g.V(100).as('a').out().as('b').match(__.as('a').out().count().as('c'), __.or(__.as('a').out('K').as('b'), "
+          "__.as('b').in().count().as('c').and().as('c').is(P.gt(1)))).select('b').values('name')",
+          "Bob;Cid;"),
+        S("g.V().match(__.as('a').out().as('b'), __.not(__.as('a').out('L').as('b'))).select('a', 'b').by('name')",
+          "{a:Ann,b:Bob};{a:Bob,b:Cid};"),
+        S("g.V().group().by(label()).count(local)", "3;"),
+        /* a group() in a group() value traversal sees every traverser of the key, labels included */
+        S("g.V().hasLabel('P').values('name').as('n').constant('k').group().by().by(__.group().by(__.select('n'))"
+          ".by(count()))",
+          "{k:{Ann:1,Bob:1,Cid:1}};"),
+        S("g.V().group('a').by('name').by().select('a').count(local)", "4;4;4;4;"),
+        S("g.V(100).repeat(out('K').group('m').by('name').by(count())).times(1).cap('m')", "{Bob:1};"),
+        S("g.V().choose(hasLabel('P'), values('name').groupCount('m'), values('name').groupCount('n')).cap('m')",
+          "{Ann:1,Bob:1,Cid:1};"),
+        /* a vertex property's label is its key */
+        S("g.V().properties().groupCount().by(T.label)", "{age:3,name:4};"),
+        S("g.V().group().by(label()).by(bothE().group().by(label()).by(values('w').sum()))",
+          "{P:{K:4},P::Q:{K:2},Q:{}};"),
     };
     RUN(list);
 }
@@ -431,11 +695,24 @@ CN_TEST(u_exec_lang_gremlin_math)
         S("g.V(100).values('name').toUpper()", "ANN;"),         S("g.V(100).values('name').toLower()", "ann;"),
         S("g.V(100).values('name').substring(1, 3)", "nn;"),    S("g.V(100).values('name').length()", "3;"),
         S("g.V(100).values('name').replace('A', 'Z')", "Znn;"), S("g.V(100).values('name').reverse()", "nnA;"),
+        S("g.V(100).values('age').reverse()", "30;"),
         S("g.V(101).values('name').concat('x')", "Bobx;"),
+        S("g.V(101).values('name').concat(null, 'x')", "Bobx;"),
+        S("g.V(100).values('name').replace(null, 'Z')", "Ann;"),
         S("g.V(100).values('age').math('_ + 1')", "31.0;"),
         S("g.V(100).values('age').math('_ / 4')", "7.5;"),
         S("g.V().hasLabel('P').as('a').out('K').as('b').math('b - a').by('age')", "-5.0;10.0;"),
         S("g.V(100).id().math('_ + 1')", "101.0;"),
+        S("g.withSideEffect('x', 100).V(100).values('age').math('_ + x')", "130.0;"),
+        S("g.withSideEffect('a', 1, Operator.sum).inject(2, 3).aggregate('a').cap('a')", "6;"),
+        S("g.withSideEffect('a', true, Operator.and).inject(false).aggregate('a').cap('a')", "f;"),
+        S("g.withSideEffect('a', [1], Operator.addAll).inject(2).aggregate('a').cap('a')", "[1,2];"),
+        S("g.withSideEffect('a', [1], Operator.assign).inject(2, 3).aggregate('a').cap('a')", "[2,3];"),
+        S("g.V(100).bothE().sample(1).otherV().count()", "1;"),
+        S("g.withSideEffect('a', {1}).inject(1, 2).aggregate('a').cap('a').unfold().count()", "2;"),
+        S("g.withSideEffect('a', 5).inject(1).limit(0).aggregate('a').cap('a')", "5;"),
+        S("g.V(100).math('_ + _').by('age')", "60.0;"),
+        S("g.V().math('_ + _').by('age')", "50.0;60.0;70.0;"),
         S(long_math, "360.0;"),
     };
     /* the expression is 1,321 bytes: _ and 330 terms of " + 1" */
@@ -445,12 +722,15 @@ CN_TEST(u_exec_lang_gremlin_math)
     RUN(list);
 }
 
-/* GType tokens: every integer width is an integer, BigInteger and BigDecimal are decimals. */
+/* GType tokens: an integer is an Int and a Long, a Byte or a Short only as asNumber made it, BigInteger and BigDecimal are decimals. */
 CN_TEST(u_exec_lang_gremlin_types)
 {
     static const struct statement list[] = {
         S("g.V().values('age').is(P.typeOf(GType.INT))", "25;30;35;"),
         S("g.V().values('age').is(P.typeOf(GType.LONG)).count()", "3;"),
+        S("g.V().values('age').is(P.typeOf(GType.BYTE)).count()", "0;"),
+        S("g.V().values('age').asNumber(GType.BYTE).is(P.typeOf(GType.BYTE)).is(lt(30))", "25;"),
+        S("g.V().values('age').asNumber(GType.SHORT).is(P.typeOf(GType.INT)).count()", "0;"),
         S("g.V().values('age').is(P.typeOf(GType.STRING)).count()", "0;"),
         S("g.V().values('name').is(typeOf('String')).count()", "4;"),
         S("g.V().is(typeOf(GType.VERTEX)).count()", "4;"),
@@ -471,12 +751,35 @@ CN_TEST(u_exec_lang_gremlin_types)
         S("g.inject(1694017707000).asDate().asString()", "2023-09-06T16:28:27Z;"),
         E("g.inject(1.5).asDate()", CN_ERR_ARGUMENT),
         E("g.inject(null).asDate()", CN_ERR_ARGUMENT),
+        S("g.inject('0x5').asNumber()", "5;"),
+        S("g.inject(1596326400000).asDate().asNumber()", "1596326400000;"),
+        E("g.inject(['a']).length()", CN_ERR_TYPE),
+        S("g.V(100).properties().hasLabel(null).count()", "0;"),
+        O("g.V(100).values('age').index().unfold().unfold()", "30;0;"),
+        O("g.inject([9,7]).index().with(WithOptions.indexer, WithOptions.map).select(values)", "[9,7];"),
+        S("g.V(100).project('a','b').by(values('age')).by(constant(5)).math('a / b')", "6.0;"),
         S("g.inject(1).constant(datetime('2023-08-08T00:00:30Z')).is(typeOf(GType.DATETIME)).asString()", "2023-08-08T00:00:30Z;"),
         S("g.inject(1).constant(UUID('f47af10b-58cc-4372-a567-0f02b2f3d479')).asString()", "f47af10b-58cc-4372-a567-0f02b2f3d479;"),
         S("g.inject(1, 2).constant(UUID()).dedup().is(typeOf(GType.UUID)).count()", "2;"),
         E("g.V().fail('msg')", CN_ERR_ARGUMENT),
         S("g.V().hasLabel('Z').fail()", ""),
         S("g.V().sample(2).count()", "2;"),
+        // SeedStrategy draws as java.util.Random(999999): nextDouble 0.378, 0.794, 0.887, 0.617; nextInt(4) 1, then
+        // nextInt(3) 2; nextInt(3) 2, then nextInt(2) 0.
+        O("g.withStrategies(new SeedStrategy(seed: 999999)).V().order().by('name').coin(0.5).values('name')", "Ann;"),
+        O("g.withStrategies(SeedStrategy(seed:99999)).inject(1,2,3,4).order().by(shuffle)", "4;1;2;3;"),
+        O("g.withStrategies(SeedStrategy(seed:99999)).inject(3,1,3,2).dedup().fold()", "[3,1,2];"),
+        O("g.withStrategies(new SeedStrategy(seed: 999999)).V().values('name').order().fold().sample(local, 2)",
+          "[Bob,Dan];"),
+        O("g.withStrategies(new SeedStrategy(seed: 999999)).V().values('age').order().fold().sample(local, 2)",
+          "[35,25];"),
+        // SampleGlobalStep's passes: nextDouble 0.378 > 1/3, 0.794 > 1/2, 0.887 <= 1 takes 35; then 0.617 > 1/3 and
+        // nextDouble <= 1/2 takes 30.
+        O("g.withStrategies(new SeedStrategy(seed: 999999)).V().values('age').order().sample(2)", "35;30;"),
+        // the stream goes on from key to key in java.util.HashMap order: p (bucket 0), then a (bucket 1)
+        S("g.withStrategies(new SeedStrategy(seed: 999999)).inject('pb','ab','pa','aa').group().by(substring(0, 1))"
+          ".by(order().sample(1).fold())",
+          "{a:[ab],p:[pa]};"),
         S("g.V().sample(10).count()", "4;"),
         S("g.V().sample(0).count()", "0;"),
         S("g.V().values('name').sample(3).dedup().count()", "3;"),
@@ -509,22 +812,59 @@ CN_TEST(u_exec_lang_gremlin_types)
         E("g.inject(null).conjoin(',')", CN_ERR_ARGUMENT),
         S("g.inject([1,2,2,3]).difference([2]).is(typeOf(GType.SET)).count()", "1;"),
         S("g.inject([1,2]).intersect([2,3]).is(typeOf(GType.SET)).count()", "1;"),
-        O("g.inject([3,1,2]).fold().order(local)", "[1,2,3];"),
+        O("g.inject(3,1,2).fold().order(local)", "[1,2,3];"),
         S("g.inject('  ').lTrim()", ";"),
         S("g.inject('a b  c').split(null).unfold()", "a;b;c;"),
         S("g.inject(1, 2).asString(local)", "1;2;"),
+        S("g.inject(2.5M).asNumber().is(gt(2)).count()", "1;"),
+        E("g.inject([1]).asNumber()", CN_ERR_TYPE),
+        E("g.inject('x').asNumber()", CN_ERR_ARGUMENT),
         E("g.inject([1,null]).asString(local)", CN_ERR_ARGUMENT),
         E("g.inject(null).asString()", CN_ERR_ARGUMENT),
         E("g.inject('hello').asBool()", CN_ERR_ARGUMENT),
         S("g.E(500).asString()", "e[500][100-K->101];"),
         S("g.V(100).valueMap('name').asString()", "{name=[Ann]};"),
-        E("g.call()", CN_ERR_UNSUPPORTED),
+        S("g.inject(['a':1,'b':2]).merge(['b':3,'c':4])", "{a:1,b:3,c:4};"),
+        S("g.inject([1,2]).merge([2,3]).unfold().fold().order(local)", "[1,2,3];"),
+        S("g.call().count()", "0;"),
+        S("g.call('--list').with('service', __.constant('no.such')).count()", "0;"),
+        S("g.inject(1).call('--list', ['service': 'no.such']).count()", "0;"),
+        S("g.inject(1).call('--list', __.project('service').by(__.constant('no.such'))).count()", "0;"),
+        S("g.inject(1).call('--list', ['x': 'y'], __.project('service').by(__.constant('no.such'))).count()", "0;"),
+        E("g.call('--list', 'x')", CN_ERR_SYNTAX),
+        E("g.call('--list', ['x': 'y'], 'z')", CN_ERR_SYNTAX),
         E("g.call('no.such')", CN_ERR_SEMANTIC),
     };
     RUN(list);
 }
 
 /* union(), choose() and branch() children run over all traversers together when one keeps state across them. */
+CN_TEST(u_exec_lang_gremlin_strategy)
+{
+    static const struct statement list[] = {
+        S("g.withStrategies(SubgraphStrategy(vertices: __.has('name', within('Ann', 'Bob')))).V().values('name')",
+          "Ann;Bob;"),
+        S("g.withStrategies(SubgraphStrategy(vertices: __.has('name', within('Ann', 'Bob')))).V().out().values('name')",
+          "Bob;"),
+        S("g.withStrategies(SubgraphStrategy(edges: __.hasLabel('L'))).E().label()", "L;"),
+        S("g.withStrategies(SubgraphStrategy(edges: __.hasLabel('L'))).V().has('name', 'Ann').out().values('name')",
+          "Cid;"),
+        S("g.withStrategies(SubgraphStrategy(vertices: __.has('name', within('Ann', 'Cid')))).E().label()", "L;"),
+        S("g.withStrategies(PartitionStrategy(partitionKey: 'p', writePartition: 'a', readPartitions: ['a']))"
+          ".V().count()",
+          "0;"),
+        S("g.withStrategies(PartitionStrategy(partitionKey: 'p', writePartition: 'a', readPartitions: ['a']))"
+          ".addV('Z').values('p')",
+          "a;"),
+        S("g.withStrategies(ConnectiveStrategy).V().has('name', 'Ann').or()"
+          ".where(out('K').has('name', 'Bob')).values('name')",
+          "n100;"),
+        E("g.withStrategies(ReservedKeysVerificationStrategy(throwException: true)).addV('Z').property('id', 1)",
+          CN_ERR_ARGUMENT),
+    };
+    RUN(list);
+}
+
 CN_TEST(u_exec_lang_gremlin_together)
 {
     static const struct statement list[] = {
@@ -539,6 +879,12 @@ CN_TEST(u_exec_lang_gremlin_together)
           "6;[Cid,Dan];"),
         S("g.V().branch(label()).option('P', values('age').sum()).option(none, values('name'))", "55;Cid;Dan;"),
         S("g.V().as('a').union(out().limit(2)).select('a').values('name')", "Ann;Ann;"),
+        /* an option no traverser reaches emits no row, even a reducing one */
+        S("g.inject(1).choose(__.is(1), __.constant(10).fold(), __.constant(5).fold())", "[10];"),
+        S("g.inject(1, 2).choose(__.is(1), __.constant(10).fold(), __.constant(5).fold())", "[10];[5];"),
+        S("g.V().hasLabel('P').map(choose(values('age')).option(between(26, 30), values('name').fold())"
+          ".option(Pick.none, values('name').fold()))",
+          "[Ann];[Bob];[Cid];"),
     };
     RUN(list);
 }
@@ -555,19 +901,104 @@ CN_TEST(u_exec_lang_gremlin_write)
         S("g.V(100).properties('nick').drop().iterate()", ""),
         S("g.V(100).values('nick')", ""),
         S("g.V(100).property('nick', 'A').values('nick')", "A;"),
+        S("g.V(100).properties('nick').drop().iterate()", ""),
+        S("g.V(100).values('nick')", ""),
         /* the second mergeV finds the Gus that the first one created; Ann matches, so onMatch sets her age */
         S("g.mergeV([name: 'Gus']).values('name')", "Gus;"),
         S("g.mergeV([name: 'Gus']).values('name')", "Gus;"),
+        S("g.V().has('name', 'Gus').count()", "1;"),
         S("g.mergeV([name: 'Ann']).option(Merge.onMatch, [age: 31]).values('age')", "31;"),
         S("g.V(100).addE('M').to(V(103)).property('w', 9).values('w')", "9;"),
         S("g.V(101).drop().iterate()", ""),
         S("g.E().count()", "2;"),
-    };
-    static const struct statement pending[] = {
-        S("g.V().has('name', 'Gus').count()", "1;"), /* 901: has() over a Scan fails (as has('age', 25) does) */
-        S("g.mergeE([(T.label): 'L'])", "r502;"),    /* 901: the Merge item of an edge needs one static type and
-                                                        its endpoints (exec_write.c:254); mergeE gives neither */
+        E("g.mergeV([name: 'Ann']).option(Merge.onCreate, [age: 1]).option(Merge.onCreate, [age: 2])", CN_ERR_SEMANTIC),
+        S("g.mergeV([(T.label): 'Q', name: 'Zed']).label()", "Q;"),
+        S("g.mergeE([(T.label): 'L', (Direction.OUT): 100, (Direction.IN): 103]).label()", "L;"),
+        S("g.mergeE([(T.label): 'L', (Direction.OUT): 100, (Direction.IN): 103]).label()", "L;"),
+        S("g.E().count()", "3;"),
+        S("g.mergeE([(T.label): 'L'])", "r502;r504;"), /* a match needs no endpoints */
+        E("g.mergeE([(T.label): 'X'])", CN_ERR_ARGUMENT),
+        /* a string key in the hidden namespace is refused; T.id is not one */
+        E("g.mergeV(['~id': '1'])", CN_ERR_ARGUMENT),
+        E("g.mergeV([name: 'Ann']).option(Merge.onCreate, ['~label': 'Q'])", CN_ERR_ARGUMENT),
+        /* a label in the hidden namespace is refused */
+        E("g.mergeV([(T.label): '~vertex'])", CN_ERR_ARGUMENT),
+        /* a constant onMatch with a token key is refused even when the Merge creates */
+        E("g.mergeV([name: 'Nobody']).option(Merge.onMatch, [(T.label): 'Q'])", CN_ERR_ARGUMENT),
+        /* a constant onCreate that overrides the search is refused even when the Merge matches Zed */
+        E("g.mergeV([(T.label): 'Q', name: 'Zed']).option(Merge.onCreate, [(T.label): 'R'])", CN_ERR_ARGUMENT),
     };
     RUN(list);
-    RUN_PENDING(pending);
+}
+
+CN_TEST(u_exec_lang_gremlin_add)
+{
+    static const struct statement list[] = {
+        /* property(T.label, v) after addV() names the new vertex's label; a label from a traversal is written per row */
+        S("g.addV().property(T.label, 'Q').label()", "Q;"),
+        S("g.addV(V(100).values('name')).label()", "Ann;"),
+        /* a property key from a traversal, and a value read from the traverser addV was given */
+        S("g.withSideEffect('a', 'nick').addV('Z').property(select('a'), 'v').values('nick')", "v;"),
+        S("g.inject(5).addV('Z').property('p', identity()).values('p')", "5;"),
+        S("g.addV('Y').property('k',null).has('k',null).count()", "1;"),
+        S("g.with('gremlin.tinkergraph.allowNullPropertyValues',false).addV('Y').property('k',null).hasNot('k').count()",
+          "1;"),
+        /* property(set, null) and an empty map write nothing; a set-valued value is a multi-property, refused */
+        S("g.addV('Y').property(set, null).count()", "1;"),
+        E("g.addV('Y').property(set, 'k', 'v')", CN_ERR_UNSUPPORTED),
+        /* to(direction, labels) walks out or in; the addE() modulator to(vertex) is not this step */
+        S("g.V(100).to(Direction.OUT, 'K').values('name')", "Bob;"),
+        S("g.V(100).to(Direction.IN).count()", "0;"),
+        /* a self-loop is found from both of its ends, as bothE() counts it */
+        S("g.addV('L2').as('s').addE('X').from('s').to('s').iterate()", ""),
+        S("g.V().hasLabel('L2').bothE().count()", "2;"),
+        /* a relationship type from a traversal, and a side-effect end named by its label */
+        S("g.V(100).addE(V(101).label()).to(V(103)).label()", "P;"),
+        S("g.withSideEffect('b', 101).V(100).addE('K').to('b').count()", "1;"),
+        E("g.V(100).addE('M').to(V(101).outE())", CN_ERR_ARGUMENT),
+        /* an infix or() joins the steps around it; without ConnectiveStrategy it is a filter over no traversal */
+        S("g.V(100).has('name', 'Zed').or().has('name', 'Ann')", "n100;"),
+        S("g.withoutStrategies(ConnectiveStrategy).V(100).has('name', 'Ann').or().has('name', 'Ann').count()", "0;"),
+        /* from() and to() after property() still modulate addE */
+        S("g.V(100).as('a').V(103).addE('N').property('w', 1).from('a').outV().values('name')", "Ann;"),
+    };
+    RUN(list);
+}
+
+CN_TEST(u_exec_lang_gremlin_user_ids)
+{
+    static const struct statement list[] = {
+        /* a user-supplied id is the element's id; "7" names the long 7, as in TinkerGraph */
+        S("g.addV('U').property(T.id, 7).property('name', 'Uma').id()", "7;"),
+        S("g.V(7).values('name')", "Uma;"),
+        S("g.V('7').values('name')", "Uma;"),
+        S("g.V().hasId('7').values('name')", "Uma;"),
+        S("g.V().has(T.id, within(7, 8)).values('name')", "Uma;"),
+        S("g.V(7).valueMap()", "{name:[Uma]};"),
+        S("g.V(7).asString()", "v[7];"),
+        E("g.addV('U').property(T.id, 7)", CN_ERR_CONSTRAINT),
+        /* a mergeE end and a mergeV match by the user id; the created vertex keeps the given id */
+        S("g.mergeE([(T.label): 'W', (Direction.OUT): 7, (Direction.IN): 100]).outV().values('name')", "Uma;"),
+        S("g.mergeV([(T.id): 9, name: 'Ida']).id()", "9;"),
+        S("g.mergeV([(T.id): 9]).values('name')", "Ida;"),
+        /* an onMatch traversal starts from the matched element and runs only on a match */
+        S("g.mergeV([name: 'Uma']).option(Merge.onMatch, sideEffect(property('seen', 1)).constant([:])).values('seen')",
+          "1;"),
+        S("g.mergeV([name: 'New']).option(Merge.onMatch, sideEffect(property('seen', 1)).constant([:])).values('seen')",
+          ""),
+        S("g.mergeV([name: 'Uma']).option(Merge.onMatch, values('seen').project('seen2')).values('seen2')", "1;"),
+        /* the second traverser matches what the first created */
+        S("g.inject([name: 'Two'], [name: 'Two']).mergeV().option(Merge.onMatch, sideEffect(property('hit', 1))"
+          ".constant([:])).iterate()",
+          ""),
+        S("g.V().has('name', 'Two').values('hit')", "1;"),
+        /* each traverser's onMatch reads what the earlier traverser's onMatch wrote */
+        S("g.inject([name: 'Two'], [name: 'Two'], [name: 'Two']).mergeV().option(Merge.onMatch, "
+          "project('hit').by(V().has('name', 'Two').values('hit').math('_ + 1'))).iterate()",
+          ""),
+        S("g.V().has('name', 'Two').values('hit')", "4.0;"),
+        /* an element without one keeps the id the store gave it */
+        S("g.V(100).id()", "100;"),
+    };
+    RUN(list);
 }

@@ -62,7 +62,7 @@ CN_TEST(u_api_bind_source_lifetime)
 }
 
 /* A sink bound to a parameter and the statement closed without a run: no callback is called and the database closes
- * with nothing open. No statement consumes a sink yet, so this covers the bind and its lifetime only. */
+ * with nothing open. */
 CN_TEST(u_api_bind_sink_lifetime)
 {
     char path[MAX_PATH];
@@ -409,5 +409,52 @@ CN_TEST(u_api_copy_batch_rows)
     CN_CHECK(row_int(conn, "MATCH (n:Person) WHERE n.id > 7000 RETURN count(*)", 0, &count) && count == 0);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path));
+}
+
+/* A list and a map above an inline value, as node and relationship properties, load from JSON Lines through the bulk
+ * path and read back whole. */
+CN_TEST(u_api_copy_large_list)
+{
+    enum { ITEMS = 200 };
+    static char nodes_text[8192], rels_text[8192];
+    static const char text[] = "COPY P FROM $nodes {key: 'id', format: 'jsonl'}, "
+                               "R FROM [$rels] {from: 'a', to: 'b', from_label: 'P', to_label: 'P', format: 'jsonl'}";
+    uint32_t at = (uint32_t)snprintf(nodes_text, sizeof nodes_text, "{\"id\": 1, \"l\": [");
+    for (uint32_t i = 0; i < ITEMS; i++)
+        at += (uint32_t)snprintf(nodes_text + at, sizeof nodes_text - at, "%s\"item-%05u\"", i ? ", " : "", i);
+    at += (uint32_t)snprintf(nodes_text + at, sizeof nodes_text - at, "], \"m\": {");
+    for (uint32_t i = 0; i < ITEMS / 2; i++)
+        at += (uint32_t)snprintf(nodes_text + at, sizeof nodes_text - at, "%s\"k%03u\": \"v%07u\"", i ? ", " : "", i, i);
+    at += (uint32_t)snprintf(nodes_text + at, sizeof nodes_text - at, "}}\n{\"id\": 2}\n");
+    uint32_t rel_at = (uint32_t)snprintf(rels_text, sizeof rels_text, "{\"a\": 1, \"b\": 2, \"l\": [");
+    for (uint32_t i = 0; i < ITEMS; i++)
+        rel_at += (uint32_t)snprintf(rels_text + rel_at, sizeof rels_text - rel_at, "%s%u", i ? ", " : "", 100000 + i);
+    rel_at += (uint32_t)snprintf(rels_text + rel_at, sizeof rels_text - rel_at, "]}\n");
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    cn_stmt stmt;
+    cn_result result;
+    cn_batch batch;
+    struct text_source nodes = {.text = nodes_text, .len = at, .piece = 997};
+    struct text_source rels = {.text = rels_text, .len = rel_at, .piece = 997};
+    cn_source node_source = {.struct_size = sizeof node_source, .read = text_read, .ctx = &nodes};
+    cn_source rel_source = {.struct_size = sizeof rel_source, .read = text_read, .ctx = &rels};
+    int64_t count = 0;
+    scratch_path(path, sizeof path, "src_copy_large_list");
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, &stmt, nullptr) == CN_OK);
+    CN_CHECK(cn_bind_source(stmt, "nodes", 5, &node_source) == CN_OK);
+    CN_CHECK(cn_bind_source(stmt, "rels", 4, &rel_source) == CN_OK);
+    CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK && cn_result_next(result, &batch, nullptr) == CN_OK);
+    CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
+    CN_CHECK(row_int(conn, "MATCH (p:P {id: 1}) RETURN size(p.l)", 0, &count) && count == ITEMS);
+    CN_CHECK(row_int(conn, "MATCH (p:P) WHERE p.l[199] = 'item-00199' AND p.m.k099 = 'v0000099' RETURN count(*)", 0,
+                     &count) && count == 1);
+    CN_CHECK(row_int(conn, "MATCH (p:P {id: 1}) RETURN size(keys(p.m))", 0, &count) && count == ITEMS / 2);
+    CN_CHECK(row_int(conn, "MATCH ()-[r:R]->() RETURN r.l[0] + r.l[199] + size(r.l)", 0, &count) &&
+             count == 100000 + 100199 + ITEMS);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path));
 }

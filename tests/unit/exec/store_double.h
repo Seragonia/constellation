@@ -75,6 +75,7 @@ struct sd_catalog {
     uint8_t val[FMT_INLINE_VALUE_MAX + 16];
 };
 
+enum : uint32_t { SD_LPG_NAMES = 8 };
 struct store_double {
     struct sd_node node[SD_NODES];
     struct sd_rel rel[SD_RELS];
@@ -116,6 +117,12 @@ struct store_double {
     uint32_t n_graphs;
     struct sd_catalog catalog[SD_CATALOGS];
     uint32_t n_catalogs;
+    struct {
+        char name[32];
+        uint32_t len;
+        uint64_t instance;
+    } lpg[SD_LPG_NAMES]; /* store_graph_replace's names; "default" is SD_DEFAULT_GRAPH without a row */
+    uint32_t n_lpg;
 };
 extern struct store_double store_dbl;
 

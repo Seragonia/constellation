@@ -613,6 +613,53 @@ CN_TEST(u_exec_write_new_names)
     CN_CHECK(ok);
 }
 
+static void park_writes(void *, uint32_t, int *failed)
+{
+    sd_reset();
+    store_dbl.index_id = INDEX;
+    store_dbl.constraint_id = CONSTRAINT;
+    store_dbl.fts_id = FTS;
+    store_dbl.wait = true;
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    fixture.ctx.txn = (struct txn *)(void *)&fake_txn;
+    plan_ref root = plan();
+    struct run_ctx *run_ctx = &fixture.ctx.run;
+    struct exec_stmt stmt;
+    const uint32_t start = mem_used_of(run_ctx->runtime, run_ctx->account);
+    CN_CHECK(exec_stmt_open(&stmt, &fixture.ctx, root, 40) == CN_OK);
+    uint32_t turns = 0, rows = 0, peak = 0;
+    cn_status status = CN_OK;
+    while (status == CN_OK || status == CN_WAIT) {
+        status = exec_stmt_turn(&stmt);
+        if (status == CN_PENDING) {
+            mem_slab slab;
+            status = exec_result_take(&stmt, &slab);
+            CN_CHECK(status == CN_OK);
+            rows += ((struct exec_batch *)slab.ptr)->rows;
+            exec_batch_unref(fixture.ctx.lobs, slab.ptr);
+            mem_slab_put(run_ctx->runtime, run_ctx->account, slab);
+        }
+        bool done = false;
+        while (!done) CN_CHECK(exec_stmt_park_step(&stmt, &done) == CN_OK);
+        const uint32_t held = mem_used_of(run_ctx->runtime, run_ctx->account) - start;
+        if (held > peak) peak = held;
+        turns++;
+    }
+    exec_stmt_close(&stmt);
+    CN_CHECK(status == CN_EOF && turns > 2 && rows == 2);
+    check_store(failed);
+    CN_CHECK(exec_test_close(&fixture));
+    CN_CHECK(peak <= 1);
+}
+
+CN_TEST(u_exec_segmented_spool)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, park_writes);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
 CN_TEST(u_exec_write_ops)
 {
     CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);

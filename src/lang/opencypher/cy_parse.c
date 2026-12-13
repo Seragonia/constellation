@@ -29,8 +29,11 @@ enum : uint16_t {
     FF_GROUP = 4,  /* F_PATH: ends at ')' (a parenthesized path or shortestPath's argument) */
     FF_REL = 8,    /* F_ELEM: a relationship */
     FF_STAR = 16,  /* F_QUERY projection: '*' may start the items */
-    FF_PATTERN_COMPREHENSION = 32
+    FF_PATTERN_COMPREHENSION = 32,
+    FF_PAREN = 64 /* F_SUBQ: GQL's EXISTS ( ... ), closed by ')' */
 };
+/* F_PATH pad bit: a GQL edge written without brackets, whose end is '-' alone or '->' after '<-'. */
+enum : uint16_t { PAD_ABBREVIATED = 256 };
 /* What a frame step decided: run the top frame again, parse an expression, or end the frame. */
 enum : uint8_t { V_AGAIN = 1, V_EXPR, V_DONE };
 
@@ -93,6 +96,29 @@ static bool is_word(struct cy *cyp, const struct lang_token *tok, const char *wo
     for (size_t i = 0; i < n; i++)
         if ((text[i] | 0x20) != (word[i] | 0x20)) return false;
     return true;
+}
+
+/* A GQL form the engine does not offer, refused by name at the lookahead token. */
+static cn_status refuse(struct cy *cyp, const char *message)
+{
+    const cn_status status = lang_parser_error(cyp->p, message);
+    if (status != CN_ERR_SYNTAX) return status;
+    struct base_error *error = cyp->p->scanner->ctx->error;
+    if (error != nullptr) {
+        error->code = CN_ERR_UNSUPPORTED;
+        error->diag_kind = CN_DIAG_UNSUPPORTED;
+    }
+    return CN_ERR_UNSUPPORTED;
+}
+
+/* GQL's path mode word at tok: its PLAN_PATH_* value, 0 for another token. */
+static uint8_t path_mode_word(struct cy *cyp, const struct lang_token *tok)
+{
+    return is_word(cyp, tok, "WALK")      ? PLAN_PATH_WALK
+           : is_word(cyp, tok, "TRAIL")   ? PLAN_PATH_TRAIL
+           : is_word(cyp, tok, "SIMPLE")  ? PLAN_PATH_SIMPLE
+           : is_word(cyp, tok, "ACYCLIC") ? PLAN_PATH_ACYCLIC
+                                          : 0;
 }
 
 static cn_status new_node(struct cy *cyp, uint16_t kind, uint16_t oper, plan_ref *out)
@@ -349,14 +375,16 @@ static cn_status label_expr(struct cy *cyp, bool in_expression, plan_ref *out)
     return CN_OK;
 }
 
-/* Quantifier of a group or relationship: {m,n}, {n}, + or *, as a range node; 0 when none follows. */
+/* Quantifier of a group or relationship: {m,n}, {n}, + or *, and GQL's ? (at most once), as a range node; 0 when none
+ * follows. */
 static cn_status quantifier(struct cy *cyp, plan_ref *out)
 {
     const struct lang_token *tok = nullptr;
     *out = 0;
     CN_TRY(peek(cyp, &tok));
     uint16_t kind = tok->kind;
-    if (kind != CY_P_LBRACE && kind != CY_P_PLUS && kind != CY_P_STAR) return CN_OK;
+    bool question = cyp->st->gql && kind == CY_P_QUESTION;
+    if (kind != CY_P_LBRACE && kind != CY_P_PLUS && kind != CY_P_STAR && !question) return CN_OK;
     CN_TRY(take_node(cyp, CY_AST_RANGE, kind, out));
     if (kind != CY_P_LBRACE) return add_zeros(cyp, *out, 2);
     plan_ref lower = 0, upper = 0;
@@ -366,6 +394,7 @@ static cn_status quantifier(struct cy *cyp, plan_ref *out)
     CN_TRY(accept(cyp, CY_P_COMMA, &comma));
     CN_TRY(peek(cyp, &tok));
     if (comma && tok->kind == LANG_TOK_INTEGER) CN_TRY(take_node(cyp, LANG_AST_LITERAL, 0, &upper));
+    if (!comma && lower == 0) return lang_parser_error(cyp->p, "expected a count or a ',' in the quantifier");
     if (!comma) upper = lower;
     CN_TRY(add(cyp, *out, lower));
     CN_TRY(add(cyp, *out, upper));
@@ -433,7 +462,10 @@ enum : uint8_t {
     Q_COPY_QUERY,
     Q_COPY_TARGET,
     Q_COPY_TO_MAP,
-    Q_SCHEMA_OPTIONS
+    Q_SCHEMA_OPTIONS,
+    Q_GQL_FOR,
+    Q_GQL_FILTER,
+    Q_GQL_LET
 };
 
 /* A clause part (WHERE, SKIP, LIMIT): a clause node of the part's keyword under the current clause. */
@@ -537,14 +569,72 @@ static cn_status yield_items(struct cy *cyp)
     return CN_OK;
 }
 
-/* After the projection items: ORDER BY, SKIP or OFFSET, LIMIT, and WHERE for WITH. */
+/* Whether the source text of [a, a + n) equals that of [b, b + m). */
+static cn_status same_text(struct cy *cyp, uint64_t a, uint64_t n, uint64_t b, uint64_t m, bool *same)
+{
+    uint8_t x[128], y[128];
+    *same = n == m;
+    for (uint64_t off = 0; *same && off < n;) {
+        const uint32_t want = n - off < sizeof x ? (uint32_t)(n - off) : (uint32_t)sizeof x;
+        uint32_t got_x = 0, got_y = 0;
+        CN_TRY(lang_scan_read(cyp->p->scanner, a + off, x, want, &got_x));
+        CN_TRY(lang_scan_read(cyp->p->scanner, b + off, y, want, &got_y));
+        if (got_x != want || got_y != want) return CN_ERR_INTERNAL;
+        *same = memcmp(x, y, want) == 0;
+        off += want;
+    }
+    return CN_OK;
+}
+
+/* GQL's RETURN ... GROUP BY at GROUP: each name must be a return item's (its alias, or the variable it is). The grouping
+ * is the implicit one of the items without an aggregate; GROUP BY () is the empty grouping set. */
+static cn_status group_by(struct cy *cyp)
+{
+    const struct cy_frame *frame = &cyp->st->top;
+    struct lang_ast clause;
+    uint64_t count = 0;
+    bool more = false;
+    CN_TRY(lang_parser_advance(cyp->p));
+    CN_TRY(expect(cyp, CY_KW_BY, "expected BY after GROUP"));
+    CN_TRY(accept(cyp, CY_P_LPAREN, &more));
+    if (more) return expect(cyp, CY_P_RPAREN, "expected ')' after GROUP BY (");
+    CN_TRY(ast_read(cyp, frame->cur, &clause));
+    CN_TRY(plan_list_count(cyp->p->arena, clause.children, &count));
+    do {
+        const struct lang_token *tok = nullptr;
+        bool found = false;
+        CN_TRY(peek(cyp, &tok));
+        if (!is_symbol(tok)) return lang_parser_error(cyp->p, "expected a return item's name in GROUP BY");
+        for (uint64_t i = 0; i < count && !found; i++) {
+            plan_ref item_ref = 0, name_ref = 0;
+            struct lang_ast item, name;
+            CN_TRY(plan_list_get(cyp->p->arena, clause.children, i, &item_ref));
+            CN_TRY(ast_read(cyp, item_ref, &item));
+            if (item.kind != CY_AST_ITEM || item.op == CY_P_STAR) continue;
+            CN_TRY(child_at(cyp, item_ref, 1, &name_ref));
+            if (name_ref == 0) CN_TRY(child_at(cyp, item_ref, 0, &name_ref));
+            CN_TRY(ast_read(cyp, name_ref, &name));
+            if (name.kind == LANG_AST_VARIABLE)
+                CN_TRY(same_text(cyp, name.offset, name.len, tok->offset, tok->len, &found));
+        }
+        if (!found) return lang_parser_error(cyp->p, "GROUP BY names a return item");
+        CN_TRY(lang_parser_advance(cyp->p));
+        CN_TRY(accept(cyp, CY_P_COMMA, &more));
+    } while (more);
+    return CN_OK;
+}
+
+/* After the projection items: ORDER BY, SKIP or OFFSET, LIMIT, and WHERE for WITH; GQL's GROUP BY for RETURN. */
 static cn_status projection_tail(struct cy *cyp, uint8_t *verdict)
 {
     struct cy_frame *frame = &cyp->st->top;
+    const struct lang_token *tok = nullptr;
     uint16_t next = 0;
     struct lang_ast clause;
-    CN_TRY(look_kind(cyp, &next));
+    CN_TRY(peek(cyp, &tok));
     CN_TRY(ast_read(cyp, frame->cur, &clause));
+    if (cyp->st->gql && clause.op == CY_KW_RETURN && is_word(cyp, tok, "GROUP")) CN_TRY(group_by(cyp));
+    CN_TRY(look_kind(cyp, &next));
     frame->state = Q_NEXT;
     if (next == CY_KW_ORDER) {
         CN_TRY(lang_parser_advance(cyp->p));
@@ -552,7 +642,7 @@ static cn_status projection_tail(struct cy *cyp, uint8_t *verdict)
         frame->state = Q_ORDER_DONE;
         *verdict = V_EXPR;
     } else if (next == CY_KW_SKIP || next == CY_KW_OFFSET || next == CY_KW_LIMIT ||
-               (next == CY_KW_WHERE && clause.op == CY_KW_WITH)) {
+               (next == CY_KW_WHERE && clause.op == CY_KW_WITH && !(clause.flags & CY_FLAG_GQL_STAR))) {
         CN_TRY(lang_parser_advance(cyp->p));
         frame->pad = next == CY_KW_OFFSET ? CY_KW_SKIP : next;
         frame->state = Q_PART_DONE;
@@ -715,12 +805,218 @@ static cn_status schema_start(struct cy *cyp, bool create, bool *started, uint8_
     return *started ? schema_command(cyp, create, index, search, verdict) : CN_OK;
 }
 
+/* GQL statements */
+
+/* A WITH * clause at the lookahead token, which it leaves: the tree of FILTER, LET and of the ORDER BY, OFFSET and
+ * LIMIT statements. */
+static cn_status star_with(struct cy *cyp, uint32_t flags)
+{
+    struct cy_frame *frame = &cyp->st->top;
+    plan_ref star = 0;
+    CN_TRY(new_node(cyp, CY_AST_CLAUSE, CY_KW_WITH, &frame->cur));
+    CN_TRY(set_flags(cyp, frame->cur, flags));
+    CN_TRY(add(cyp, frame->node, frame->cur));
+    CN_TRY(new_node(cyp, CY_AST_ITEM, CY_P_STAR, &star));
+    return add(cyp, frame->cur, star);
+}
+
+/* One LET definition, x = value, as WITH *, value AS x; the variable waits in mark for the value. */
+static cn_status let_definition(struct cy *cyp, uint8_t *verdict)
+{
+    struct cy_frame *frame = &cyp->st->top;
+    plan_ref var = 0;
+    CN_TRY(star_with(cyp, CY_FLAG_GQL_NO_AGG));
+    CN_TRY(take_name(cyp, LANG_AST_VARIABLE, true, "expected a variable in LET", &var));
+    CN_TRY(expect(cyp, CY_P_EQ, "expected '=' after the LET variable"));
+    frame->mark = var;
+    frame->state = Q_GQL_LET;
+    *verdict = V_EXPR;
+    return CN_OK;
+}
+
+static cn_status let_value(struct cy *cyp, plan_ref got, uint8_t *verdict)
+{
+    struct cy_frame *frame = &cyp->st->top;
+    plan_ref item = 0;
+    bool more = false;
+    CN_TRY(lang_ast_new(cyp->p, CY_AST_ITEM, 0, nullptr, &item));
+    CN_TRY(add(cyp, item, got));
+    CN_TRY(add(cyp, item, frame->mark));
+    CN_TRY(add(cyp, frame->cur, item));
+    CN_TRY(accept(cyp, CY_P_COMMA, &more));
+    frame->state = Q_NEXT;
+    return more ? let_definition(cyp, verdict) : CN_OK;
+}
+
+/* s NEXT [YIELD a [AS b], ...] s2: the RETURN that ends s hands its columns on as a WITH, and YIELD keeps some of them;
+ * a composite s runs as CALL { s }. */
+static cn_status next_statement(struct cy *cyp)
+{
+    struct cy_frame *frame = &cyp->st->top;
+    struct lang_ast query, clause;
+    uint64_t count = 0;
+    bool composite = false, more = false;
+    plan_ref last = 0, with = 0;
+    if (frame->state == Q_START) return lang_parser_error(cyp->p, "expected a statement before NEXT");
+    CN_TRY(ast_read(cyp, frame->node, &query));
+    CN_TRY(plan_list_count(cyp->p->arena, query.children, &count));
+    for (uint64_t i = 0; i < count && !composite; i++) {
+        CN_TRY(child_at(cyp, frame->node, i, &last));
+        CN_TRY(ast_read(cyp, last, &clause));
+        composite = clause.kind == CY_AST_UNION;
+    }
+    if (composite) {
+        plan_ref call = 0, outer = 0;
+        CN_TRY(new_node(cyp, CY_AST_CLAUSE, CY_KW_CALL, &call));
+        CN_TRY(add(cyp, call, frame->node));
+        CN_TRY(new_node(cyp, CY_AST_QUERY, 0, &outer));
+        CN_TRY(add(cyp, outer, call));
+        frame->node = outer;
+    } else if (clause.kind == CY_AST_CLAUSE && clause.op == CY_KW_RETURN) {
+        CN_TRY(set_kind(cyp, last, CY_AST_CLAUSE, CY_KW_WITH));
+    }
+    CN_TRY(lang_parser_advance(cyp->p));
+    frame->state = Q_START;
+    CN_TRY(accept(cyp, CY_KW_YIELD, &more));
+    if (!more) return CN_OK;
+    CN_TRY(new_node(cyp, CY_AST_CLAUSE, CY_KW_WITH, &with));
+    CN_TRY(add(cyp, frame->node, with));
+    frame->cur = with;
+    do {
+        plan_ref item = 0, var = 0, alias = 0;
+        bool as = false;
+        CN_TRY(new_node(cyp, CY_AST_ITEM, 0, &item));
+        CN_TRY(take_name(cyp, LANG_AST_VARIABLE, true, "expected a variable after YIELD", &var));
+        CN_TRY(accept(cyp, CY_KW_AS, &as));
+        if (as) CN_TRY(take_name(cyp, LANG_AST_VARIABLE, true, "expected a variable after AS", &alias));
+        CN_TRY(add(cyp, item, var));
+        CN_TRY(add(cyp, item, alias));
+        CN_TRY(add(cyp, with, item));
+        CN_TRY(accept(cyp, CY_P_COMMA, &more));
+    } while (more);
+    frame->state = Q_NEXT;
+    return CN_OK;
+}
+
+/* GQL's match mode after MATCH: REPEATABLE ELEMENT [BINDINGS] or ELEMENTS, or DIFFERENT EDGE [BINDINGS] or EDGES
+ * (RELATIONSHIP for EDGE), which is the default. */
+static cn_status match_mode(struct cy *cyp)
+{
+    const struct lang_token *tok = nullptr;
+    CN_TRY(peek(cyp, &tok));
+    const bool repeatable = is_word(cyp, tok, "REPEATABLE");
+    if (!repeatable && !is_word(cyp, tok, "DIFFERENT")) return CN_OK;
+    CN_TRY(lang_parser_advance(cyp->p));
+    CN_TRY(peek(cyp, &tok));
+    const bool plural = repeatable ? is_word(cyp, tok, "ELEMENTS")
+                                   : is_word(cyp, tok, "EDGES") || is_word(cyp, tok, "RELATIONSHIPS");
+    const bool single = repeatable ? is_word(cyp, tok, "ELEMENT")
+                                   : is_word(cyp, tok, "EDGE") || is_word(cyp, tok, "RELATIONSHIP");
+    if (!plural && !single)
+        return lang_parser_error(cyp->p, repeatable ? "expected ELEMENTS after REPEATABLE" : "expected EDGES after DIFFERENT");
+    CN_TRY(lang_parser_advance(cyp->p));
+    CN_TRY(peek(cyp, &tok));
+    if (single && is_word(cyp, tok, "BINDINGS")) CN_TRY(lang_parser_advance(cyp->p));
+    return repeatable ? set_flags(cyp, cyp->st->top.cur, CY_FLAG_REPEATABLE) : CN_OK;
+}
+
+/* The GQL statements and the openCypher clauses GQL does not have; *handled false leaves the token to query_clause. */
+static cn_status gql_clause(struct cy *cyp, uint16_t next, uint8_t *verdict, bool *handled)
+{
+    struct cy_frame *frame = &cyp->st->top;
+    const struct lang_token *tok = nullptr;
+    plan_ref node = 0;
+    bool taken = false;
+    *handled = true;
+    switch (next) {
+    case CY_KW_WITH:
+    case CY_KW_UNWIND:
+    case CY_KW_MERGE:
+    case CY_KW_CREATE:
+    case CY_KW_FOREACH:
+    case CY_KW_LOAD:
+    case CY_KW_COPY:
+    case CY_KW_DROP:
+    case CY_KW_MANDATORY: return lang_parser_error(cyp->p, "this openCypher clause is not GQL");
+    case CY_KW_FOR:
+        CN_TRY(start_clause(cyp, CY_KW_UNWIND, 0));
+        CN_TRY(take_name(cyp, LANG_AST_VARIABLE, true, "expected a variable after FOR", &node));
+        CN_TRY(expect(cyp, CY_KW_IN, "expected IN"));
+        frame->mark = node;
+        frame->state = Q_GQL_FOR;
+        *verdict = V_EXPR;
+        return CN_OK;
+    case CY_KW_ORDER:
+    case CY_KW_SKIP:
+    case CY_KW_OFFSET:
+    case CY_KW_LIMIT: CN_TRY(star_with(cyp, CY_FLAG_GQL_STAR)); return projection_tail(cyp, verdict);
+    default: break;
+    }
+    CN_TRY(peek(cyp, &tok));
+    const uint16_t conjunction = next == CY_KW_UNION                 ? 0
+                                 : is_word(cyp, tok, "EXCEPT")       ? CY_GQL_EXCEPT
+                                 : is_word(cyp, tok, "INTERSECT")    ? CY_GQL_INTERSECT
+                                 : is_word(cyp, tok, "OTHERWISE")    ? CY_GQL_OTHERWISE
+                                                                     : UINT16_MAX;
+    if (conjunction != UINT16_MAX) {
+        if (frame->state == Q_START) return lang_parser_error(cyp->p, "expected a statement before the conjunction");
+        if (conjunction == CY_GQL_OTHERWISE) return refuse(cyp, "OTHERWISE (GQ02) is not supported");
+        CN_TRY(take_node(cyp, CY_AST_UNION, conjunction, &node));
+        CN_TRY(accept(cyp, CY_KW_ALL, &taken));
+        if (taken) CN_TRY(set_flags(cyp, node, CY_FLAG_ALL));
+        if (!taken) CN_TRY(accept(cyp, CY_KW_DISTINCT, &taken));
+        CN_TRY(add(cyp, frame->node, node));
+        frame->state = Q_START;
+        return CN_OK;
+    }
+    if (is_word(cyp, tok, "INSERT")) {
+        CN_TRY(start_clause(cyp, CY_KW_CREATE, 0));
+        frame->state = Q_PATTERN_DONE;
+        return push_pattern(cyp, 0);
+    }
+    if (is_word(cyp, tok, "NODETACH")) {
+        CN_TRY(start_clause(cyp, CY_KW_DELETE, 0));
+        CN_TRY(expect(cyp, CY_KW_DELETE, "expected DELETE after NODETACH"));
+        frame->state = Q_LIST_DONE;
+        *verdict = V_EXPR;
+        return CN_OK;
+    }
+    if (is_word(cyp, tok, "FILTER")) {
+        CN_TRY(star_with(cyp, CY_FLAG_GQL_NO_AGG));
+        CN_TRY(lang_parser_advance(cyp->p));
+        CN_TRY(accept(cyp, CY_KW_WHERE, &taken));
+        frame->state = Q_GQL_FILTER;
+        *verdict = V_EXPR;
+        return CN_OK;
+    }
+    if (is_word(cyp, tok, "LET")) {
+        CN_TRY(lang_parser_advance(cyp->p));
+        return let_definition(cyp, verdict);
+    }
+    if (is_word(cyp, tok, "NEXT")) return next_statement(cyp);
+    if (is_word(cyp, tok, "FINISH")) {
+        CN_TRY(take_node(cyp, CY_AST_CLAUSE, CY_GQL_FINISH, &node));
+        CN_TRY(add(cyp, frame->node, node));
+        frame->state = Q_NEXT;
+        return CN_OK;
+    }
+    *handled = false;
+    return CN_OK;
+}
+
+static cn_status copy_graph(struct cy *cyp, plan_ref word, uint8_t *verdict);
+
 static cn_status query_clause(struct cy *cyp, uint8_t *verdict)
 {
     struct cy_frame *frame = &cyp->st->top;
+    const struct lang_token *tok = nullptr;
     uint16_t next = 0;
     bool taken = false;
     CN_TRY(look_kind(cyp, &next));
+    if (cyp->st->gql) {
+        CN_TRY(gql_clause(cyp, next, verdict, &taken));
+        if (taken) return CN_OK;
+    }
     switch (next) {
     case CY_KW_OPTIONAL:
     case CY_KW_MANDATORY: {
@@ -729,11 +1025,13 @@ static cn_status query_clause(struct cy *cyp, uint8_t *verdict)
         CN_TRY(look_kind(cyp, &next));
         if (next != CY_KW_MATCH) return lang_parser_error(cyp->p, "expected MATCH");
         CN_TRY(start_clause(cyp, CY_KW_MATCH, flag));
+        if (cyp->st->gql) CN_TRY(match_mode(cyp));
         frame->state = Q_MATCH_WHERE;
         return push_pattern(cyp, 0);
     }
     case CY_KW_MATCH:
         CN_TRY(start_clause(cyp, next, 0));
+        if (cyp->st->gql) CN_TRY(match_mode(cyp));
         frame->state = Q_MATCH_WHERE;
         return push_pattern(cyp, 0);
     case CY_KW_CREATE:
@@ -792,15 +1090,22 @@ static cn_status query_clause(struct cy *cyp, uint8_t *verdict)
         CN_TRY(start_clause(cyp, next, 0));
         CN_TRY(schema_start(cyp, false, &taken, verdict));
         return taken ? CN_OK : lang_parser_error(cyp->p, "expected INDEX or CONSTRAINT after DROP");
-    case CY_KW_COPY:
+    case CY_KW_COPY: {
         CN_TRY(start_clause(cyp, next, 0));
         CN_TRY(accept(cyp, CY_P_LPAREN, &taken));
         if (taken) {
             frame->state = Q_COPY_QUERY;
             return push_query(cyp, 0, CY_P_RPAREN);
         }
+        CN_TRY(peek(cyp, &tok));
+        if (is_word(cyp, tok, "GRAPH")) {
+            plan_ref word = 0;
+            CN_TRY(take_node(cyp, LANG_AST_NAME, 0, &word));
+            return copy_graph(cyp, word, verdict);
+        }
         frame->state = Q_COPY_ITEM;
         return CN_OK;
+    }
     case CY_KW_LOAD:
         CN_TRY(start_clause(cyp, next, 0));
         CN_TRY(expect(cyp, CY_KW_CSV, "expected CSV after LOAD"));
@@ -825,10 +1130,14 @@ static cn_status query_clause(struct cy *cyp, uint8_t *verdict)
     }
     default: break;
     }
-    bool end = next == frame->term || (frame->term == LANG_TOK_END && next == CY_P_SEMICOLON);
+    // A GQL statement ends where COMMIT, ROLLBACK or SESSION CLOSE follows; the GQL front end reads those words.
+    CN_TRY(peek(cyp, &tok));
+    const bool txn_end = cyp->st->gql && (is_word(cyp, tok, "COMMIT") || is_word(cyp, tok, "ROLLBACK") ||
+                                          is_word(cyp, tok, "SESSION"));
+    bool end = next == frame->term || (frame->term == LANG_TOK_END && (next == CY_P_SEMICOLON || txn_end));
     if (!end || frame->state == Q_START) return lang_parser_error(cyp->p, "expected a clause");
     *verdict = V_DONE;
-    return next == LANG_TOK_END || next == CY_P_SEMICOLON ? CN_OK : lang_parser_advance(cyp->p);
+    return next == LANG_TOK_END || next == CY_P_SEMICOLON || txn_end ? CN_OK : lang_parser_advance(cyp->p);
 }
 
 /* After a SET item: another after ',', else the next clause, or the next ON action of a MERGE. */
@@ -997,19 +1306,21 @@ static cn_status alias_step(struct cy *cyp, plan_ref got)
     return add(cyp, frame->cur, separator);
 }
 
-/* COPY's item: its names, a list of names, then FROM and the source expression. */
-static cn_status copy_item(struct cy *cyp, uint8_t *verdict)
+/* COPY's item: its names, a list of names, then FROM and the source expression. first is its first name when the
+ * parser took it already, else 0. */
+static cn_status copy_item(struct cy *cyp, plan_ref first, uint8_t *verdict)
 {
     struct cy_frame *frame = &cyp->st->top;
-    plan_ref item = 0, names = 0, name = 0;
+    plan_ref item = 0, names = 0, name = first;
     bool taken = false;
     CN_TRY(new_node(cyp, CY_AST_COPY_ITEM, 0, &item));
     CN_TRY(add(cyp, frame->cur, item));
     CN_TRY(new_node(cyp, LANG_AST_LIST, 0, &names));
     CN_TRY(add(cyp, item, names));
     do {
-        CN_TRY(take_name(cyp, LANG_AST_NAME, false, "expected a name in COPY", &name));
+        if (name == 0) CN_TRY(take_name(cyp, LANG_AST_NAME, false, "expected a name in COPY", &name));
         CN_TRY(add(cyp, names, name));
+        name = 0;
         CN_TRY(accept(cyp, CY_P_COLON, &taken));
     } while (taken);
     CN_TRY(expect(cyp, CY_KW_FROM, "expected FROM after the names in COPY"));
@@ -1053,6 +1364,28 @@ static cn_status copy_next(struct cy *cyp, uint8_t *verdict)
     return CN_OK;
 }
 
+/* COPY GRAPH [name] TO target [map]: the graph's name or 0, the target, then the map or 0. GRAPH followed by FROM or
+ * a colon is the label of an item instead. */
+static cn_status copy_graph(struct cy *cyp, plan_ref word, uint8_t *verdict)
+{
+    struct cy_frame *frame = &cyp->st->top;
+    const struct lang_token *tok = nullptr;
+    uint16_t next = 0;
+    plan_ref name = 0;
+    CN_TRY(look_kind(cyp, &next));
+    if (next == CY_KW_FROM || next == CY_P_COLON) return copy_item(cyp, word, verdict);
+    CN_TRY(set_flags(cyp, frame->cur, CY_FLAG_COPY_GRAPH));
+    CN_TRY(peek(cyp, &tok));
+    if (!is_word(cyp, tok, "TO")) CN_TRY(take_name(cyp, LANG_AST_NAME, false, "expected a graph name or TO", &name));
+    CN_TRY(add(cyp, frame->cur, name));
+    CN_TRY(peek(cyp, &tok));
+    if (!is_word(cyp, tok, "TO")) return lang_parser_error(cyp->p, "expected TO after COPY GRAPH");
+    CN_TRY(lang_parser_advance(cyp->p));
+    frame->state = Q_COPY_TARGET;
+    *verdict = V_EXPR;
+    return CN_OK;
+}
+
 /* COPY (query) TO target [map]: after the query, TO and the target expression; the map, or 0, is the third child. */
 static cn_status copy_to(struct cy *cyp, plan_ref got, uint8_t *verdict)
 {
@@ -1092,7 +1425,7 @@ static cn_status query_step(struct cy *cyp, uint8_t *verdict)
     case Q_PART_DONE: return projection_step(cyp, got, verdict);
     case Q_UNWIND_DONE:
     case Q_LOAD_URL: return alias_step(cyp, got);
-    case Q_COPY_ITEM: return copy_item(cyp, verdict);
+    case Q_COPY_ITEM: return copy_item(cyp, 0, verdict);
     case Q_COPY_SOURCE: return copy_source(cyp, got, verdict);
     case Q_COPY_MAP: {
         plan_ref item = 0;
@@ -1138,6 +1471,17 @@ static cn_status query_step(struct cy *cyp, uint8_t *verdict)
         CN_TRY(expect(cyp, CY_P_BAR, "expected '|' in FOREACH"));
         frame->state = Q_SUBQUERY_DONE;
         return push_query(cyp, 0, CY_P_RPAREN);
+    case Q_GQL_FOR: {
+        uint16_t next = 0;
+        CN_TRY(add(cyp, frame->cur, got));
+        CN_TRY(add(cyp, frame->cur, frame->mark));
+        frame->state = Q_NEXT;
+        CN_TRY(look_kind(cyp, &next));
+        return next == CY_KW_WITH ? refuse(cyp, "FOR ... WITH ORDINALITY (GQ11) and WITH OFFSET (GQ24) are not supported")
+                                  : CN_OK;
+    }
+    case Q_GQL_FILTER: frame->state = Q_NEXT; return clause_part(cyp, CY_KW_WHERE, got);
+    case Q_GQL_LET: return let_value(cyp, got, verdict);
     default: return lang_parser_error(cyp->p, "internal parser state");
     }
 }
@@ -1182,6 +1526,44 @@ static cn_status path_selector(struct cy *cyp, plan_ref path)
     return add(cyp, path, sel);
 }
 
+/* GQL's path prefix: a selector, a path mode or both, then PATH or PATHS, with SHORTEST [k] ... GROUP(S) taking GROUP
+ * after them too; adds 0 for none. The mode rides on the selector node, under ALL when no selector is written. */
+static cn_status gql_path_prefix(struct cy *cyp, plan_ref path)
+{
+    const struct lang_token *tok = nullptr;
+    plan_ref sel = 0, count = 0;
+    uint32_t flags = 0;
+    bool shortest = false, word = false;
+    CN_TRY(peek(cyp, &tok));
+    const uint16_t keyword = tok->kind == CY_KW_ANY || tok->kind == CY_KW_SHORTEST ? tok->kind : CY_KW_ALL;
+    const bool selector = tok->kind == CY_KW_ANY || tok->kind == CY_KW_ALL || tok->kind == CY_KW_SHORTEST;
+    if (selector) {
+        shortest = keyword == CY_KW_SHORTEST;
+        CN_TRY(lang_parser_advance(cyp->p));
+        if (!shortest) CN_TRY(accept(cyp, CY_KW_SHORTEST, &shortest));
+        CN_TRY(peek(cyp, &tok));
+        // A count follows ANY and SHORTEST, never ALL nor ANY SHORTEST.
+        if (tok->kind == LANG_TOK_INTEGER && (keyword == CY_KW_SHORTEST || (keyword == CY_KW_ANY && !shortest)))
+            CN_TRY(take_node(cyp, LANG_AST_LITERAL, 0, &count));
+    }
+    CN_TRY(peek(cyp, &tok));
+    const uint8_t mode = path_mode_word(cyp, tok);
+    if (!selector && mode == 0) return add(cyp, path, 0);
+    if (mode != 0) CN_TRY(lang_parser_advance(cyp->p));
+    CN_TRY(accept(cyp, CY_KW_PATH, &word));
+    if (!word) CN_TRY(accept(cyp, CY_KW_PATHS, &word));
+    CN_TRY(peek(cyp, &tok));
+    if (keyword == CY_KW_SHORTEST && (is_word(cyp, tok, "GROUP") || is_word(cyp, tok, "GROUPS"))) {
+        CN_TRY(lang_parser_advance(cyp->p));
+        flags |= CY_SEL_GROUP;
+    }
+    if (keyword == CY_KW_SHORTEST && count == 0 && !(flags & CY_SEL_GROUP))
+        return lang_parser_error(cyp->p, "expected a count after SHORTEST");
+    flags |= (uint32_t)mode << CY_SEL_MODE_SHIFT;
+    CN_TRY(selector_node(cyp, keyword, flags | (shortest ? CY_SEL_SHORTEST : 0), count, &sel));
+    return add(cyp, path, sel);
+}
+
 static bool is_shortest_function(struct cy *cyp, const struct lang_token *tok)
 {
     return is_word(cyp, tok, "shortestPath") || is_word(cyp, tok, "allShortestPaths");
@@ -1218,7 +1600,8 @@ static cn_status pattern_step(struct cy *cyp, uint8_t *verdict)
     const struct lang_token *tok = nullptr;
     CN_TRY(new_node(cyp, CY_AST_PATH, 0, &path));
     CN_TRY(peek(cyp, &tok));
-    if (!is_shortest_function(cyp, tok) && is_symbol(tok) && tok->kind != CY_KW_ANY && tok->kind != CY_KW_SHORTEST) {
+    if (!is_shortest_function(cyp, tok) && is_symbol(tok) && tok->kind != CY_KW_ANY && tok->kind != CY_KW_SHORTEST &&
+        !(cyp->st->gql && path_mode_word(cyp, tok) != 0)) {
         CN_TRY(take_node(cyp, LANG_AST_VARIABLE, 0, &var));
         CN_TRY(expect(cyp, CY_P_EQ, "expected '=' after the path variable"));
     }
@@ -1228,7 +1611,7 @@ static cn_status pattern_step(struct cy *cyp, uint8_t *verdict)
         CN_TRY(shortest_function(cyp, path));
         return push(cyp, F_PATH, FF_GROUP, path);
     }
-    CN_TRY(path_selector(cyp, path));
+    CN_TRY(cyp->st->gql ? gql_path_prefix(cyp, path) : path_selector(cyp, path));
     return push(cyp, F_PATH, 0, path);
 }
 
@@ -1254,13 +1637,18 @@ static cn_status path_continue(struct cy *cyp, bool after_group, uint8_t *verdic
     const struct lang_token *tok = nullptr;
     bool taken = false;
     CN_TRY(peek(cyp, &tok));
+    if (cyp->st->gql && tok->kind == CY_P_TILDE) return refuse(cyp, "undirected edge patterns (GH02) are not supported");
     if (tok->kind == CY_P_LT || tok->kind == CY_P_MINUS) {
         struct lang_token start = *tok;
         bool left = tok->kind == CY_P_LT;
         CN_TRY(lang_parser_advance(cyp->p));
+        CN_TRY(peek(cyp, &tok));
+        if (left && cyp->st->gql && tok->kind == CY_P_TILDE)
+            return refuse(cyp, "undirected edge patterns (GH02) are not supported");
         if (left) CN_TRY(expect(cyp, CY_P_MINUS, "expected '-' after '<'"));
         CN_TRY(accept(cyp, CY_P_LBRACKET, &taken));
-        frame->pad = left ? CY_DIR_LEFT : 0;
+        // GQL writes an edge without brackets as one dash: '-', '->', '<-' or '<->'.
+        frame->pad = (uint16_t)((left ? CY_DIR_LEFT : 0) | (cyp->st->gql && !taken ? PAD_ABBREVIATED : 0));
         frame->state = H_AFTER_REL;
         if (taken) return push_elem(cyp, CY_AST_REL, &start, FF_REL);
         CN_TRY(lang_ast_new(cyp->p, CY_AST_REL, 0, &start, &cyp->st->delivered));
@@ -1331,9 +1719,11 @@ static cn_status path_step(struct cy *cyp, uint8_t *verdict)
     }
     case H_AFTER_REL: {
         bool right = false;
-        CN_TRY(expect(cyp, CY_P_MINUS, "expected '-' to close the relationship pattern"));
+        const bool abbreviated = frame->pad & PAD_ABBREVIATED;
+        if (!abbreviated) CN_TRY(expect(cyp, CY_P_MINUS, "expected '-' to close the relationship pattern"));
         CN_TRY(accept(cyp, CY_P_GT, &right));
-        CN_TRY(set_kind(cyp, got, CY_AST_REL, (uint16_t)(frame->pad | (right ? CY_DIR_RIGHT : 0))));
+        const uint16_t direction = (uint16_t)((frame->pad & ~PAD_ABBREVIATED) | (right ? CY_DIR_RIGHT : 0));
+        CN_TRY(set_kind(cyp, got, CY_AST_REL, direction));
         CN_TRY(quantifier(cyp, &range));
         if (range != 0) {
             plan_ref group = 0;
@@ -1728,7 +2118,7 @@ static cn_status subq_step(struct cy *cyp, uint8_t *verdict)
         bool pattern = tok->kind == CY_P_LPAREN || tok->kind == LANG_TOK_NAME || tok->kind == LANG_TOK_QUOTED_NAME ||
                        tok->kind == CY_KW_ANY || tok->kind == CY_KW_SHORTEST;
         frame->state = pattern ? S_PATTERN_DONE : S_QUERY_DONE;
-        return pattern ? push_pattern(cyp, 0) : push_query(cyp, 0, CY_P_RBRACE);
+        return pattern ? push_pattern(cyp, 0) : push_query(cyp, 0, (frame->flags & FF_PAREN) ? CY_P_RPAREN : CY_P_RBRACE);
     }
     case S_PATTERN_DONE:
         CN_TRY(add(cyp, frame->node, cyp->st->delivered));
@@ -1739,6 +2129,11 @@ static cn_status subq_step(struct cy *cyp, uint8_t *verdict)
         return CN_OK;
     case S_WHERE_DONE:
         CN_TRY(add(cyp, frame->node, cyp->st->delivered));
+        if (frame->flags & FF_PAREN) {
+            CN_TRY(expect(cyp, CY_P_RPAREN, "expected ')' to close EXISTS"));
+            *verdict = V_DONE;
+            return CN_OK;
+        }
         CN_TRY(expect(cyp, CY_P_RBRACE, "expected '}' to close the subquery"));
         *verdict = V_DONE;
         return CN_OK;
@@ -1895,6 +2290,12 @@ static cn_status keyword_form(struct cy *cyp, const struct lang_token *keyword, 
         CN_TRY(lang_ast_new(cyp->p, CY_AST_SUBQUERY, keyword->kind, keyword, &node));
         return start(cyp, F_SUBQ, node, false, out);
     }
+    if (cyp->st->gql && keyword->kind == CY_KW_EXISTS && tok->kind == CY_P_LPAREN) { // EXISTS (MATCH ...) or (pattern)
+        CN_TRY(lang_parser_advance(cyp->p));
+        CN_TRY(lang_ast_new(cyp->p, CY_AST_SUBQUERY, keyword->kind, keyword, &node));
+        CN_TRY(push(cyp, F_SUBQ, FF_ROOTED | FF_PAREN, node));
+        return run(cyp, out);
+    }
     if (tok->kind == CY_P_LPAREN) {
         CN_TRY(lang_parser_advance(cyp->p));
         uint16_t kind = is_quantifier ? (uint16_t)CY_AST_QUANTIFIER : (uint16_t)LANG_AST_CALL;
@@ -1913,6 +2314,18 @@ static cn_status name_form(struct cy *cyp, struct lang_expr_action *out)
     plan_ref node = 0, path = 0;
     CN_TRY(peek(cyp, &tok));
     struct lang_token name = *tok;
+    if (cyp->st->gql && (is_word(cyp, tok, "DATE") || is_word(cyp, tok, "TIME") || is_word(cyp, tok, "TIMESTAMP") ||
+                         is_word(cyp, tok, "DATETIME") || is_word(cyp, tok, "DURATION"))) {
+        // GQL's DATE 'text' and the other temporal literals: the call of the function of that name on the text.
+        plan_ref text = 0;
+        CN_TRY(lang_parser_advance(cyp->p));
+        CN_TRY(peek(cyp, &tok));
+        out->step = LANG_EXPR_LEAF;
+        if (tok->kind != LANG_TOK_STRING) return lang_ast_new(cyp->p, LANG_AST_VARIABLE, 0, &name, &out->ast);
+        CN_TRY(lang_ast_new(cyp->p, LANG_AST_CALL, 0, &name, &out->ast));
+        CN_TRY(take_node(cyp, LANG_AST_LITERAL, 0, &text));
+        return add(cyp, out->ast, text);
+    }
     if (is_shortest_function(cyp, tok)) {
         CN_TRY(lang_ast_new(cyp->p, CY_AST_SUBQUERY, 0, &name, &node));
         CN_TRY(push(cyp, F_PATPRED, FF_ROOTED, node));
@@ -2028,6 +2441,54 @@ static cn_status callee_span(struct cy *cyp, plan_ref operand, struct lang_ast *
     return CN_OK;
 }
 
+/* GQL's x IS [NOT] TRUE, FALSE or UNKNOWN, x IS [NOT] LABELED labels, and x IS labels (SET and REMOVE). A truth test
+ * is CASE x WHEN v THEN true ELSE false END, its two results swapped under NOT; UNKNOWN is IS [NOT] NULL. */
+static cn_status gql_is(struct cy *cyp, plan_ref operand, struct lang_expr_action *out)
+{
+    const struct lang_token *tok = nullptr;
+    plan_ref node = 0, labels = 0;
+    bool negated = false;
+    CN_TRY(peek(cyp, &tok));
+    const struct lang_token is = *tok;
+    CN_TRY(lang_parser_advance(cyp->p));
+    CN_TRY(accept(cyp, CY_KW_NOT, &negated));
+    CN_TRY(peek(cyp, &tok));
+    out->step = LANG_EXPR_LEAF;
+    if (is_word(cyp, tok, "UNKNOWN")) {
+        CN_TRY(take_node(cyp, LANG_AST_UNARY, negated ? CY_KW_IS_NOT_NULL : CY_KW_IS_NULL, &out->ast));
+        CN_TRY(set_flags(cyp, out->ast, LANG_AST_POSTFIX));
+        return add(cyp, out->ast, operand);
+    }
+    if (tok->kind == CY_KW_TRUE || tok->kind == CY_KW_FALSE) {
+        plan_ref when = 0, then = 0, otherwise = 0;
+        const struct lang_token value = *tok;
+        CN_TRY(lang_ast_new(cyp->p, CY_AST_CASE, 0, &is, &out->ast));
+        CN_TRY(take_node(cyp, LANG_AST_LITERAL, value.kind, &when));
+        CN_TRY(lang_ast_new(cyp->p, LANG_AST_LITERAL, negated ? CY_KW_FALSE : CY_KW_TRUE, &value, &then));
+        CN_TRY(lang_ast_new(cyp->p, LANG_AST_LITERAL, negated ? CY_KW_TRUE : CY_KW_FALSE, &value, &otherwise));
+        CN_TRY(add(cyp, out->ast, operand));
+        CN_TRY(add(cyp, out->ast, when));
+        CN_TRY(add(cyp, out->ast, then));
+        return add(cyp, out->ast, otherwise);
+    }
+    const bool labeled = is_word(cyp, tok, "LABELED");
+    if (is_word(cyp, tok, "TYPED") || is_word(cyp, tok, "DIRECTED") || is_word(cyp, tok, "SOURCE") ||
+        is_word(cyp, tok, "DESTINATION") || is_word(cyp, tok, "NORMALIZED"))
+        return refuse(cyp, "the IS TYPED, DIRECTED, SOURCE OF, DESTINATION OF and NORMALIZED predicates are not supported");
+    if (negated && !labeled) return lang_parser_error(cyp->p, "expected TRUE, FALSE, UNKNOWN or LABELED after IS NOT");
+    if (labeled) CN_TRY(lang_parser_advance(cyp->p));
+    CN_TRY(label_expr(cyp, true, &labels));
+    CN_TRY(lang_ast_new(cyp->p, CY_AST_LABEL_TEST, 0, &is, &node));
+    CN_TRY(add(cyp, node, operand));
+    CN_TRY(add(cyp, node, labels));
+    if (!negated) {
+        out->ast = node;
+        return CN_OK;
+    }
+    CN_TRY(lang_ast_new(cyp->p, LANG_AST_UNARY, CY_KW_NOT, &is, &out->ast));
+    return add(cyp, out->ast, node);
+}
+
 static cn_status hook_postfix(struct lang_parser *parser, void *ctx, plan_ref operand, struct lang_expr_action *out)
 {
     struct cy context = {parser, ctx};
@@ -2037,6 +2498,7 @@ static cn_status hook_postfix(struct lang_parser *parser, void *ctx, plan_ref op
     plan_ref node = 0, key = 0;
     CN_TRY(peek(cyp, &tok));
     struct lang_token first = *tok;
+    if (cyp->st->gql && first.kind == CY_KW_IS) return gql_is(cyp, operand, out);
     switch (first.kind) {
     case CY_P_DOT:
         CN_TRY(lang_parser_advance(parser));
@@ -2096,7 +2558,8 @@ cn_status cy_parse_step(struct lang_parser *parser, struct cy_state *state, plan
     *done = false;
     CN_TRY(lang_expr_parse(parser, &optable, &hooks, ast));
     CN_TRY(accept(&context, CY_P_SEMICOLON, &semicolon));
-    CN_TRY(expect(&context, LANG_TOK_END, "expected the end of the statement"));
+    // GQL's front end reads what follows: COMMIT or ROLLBACK, then the end.
+    if (!state->gql) CN_TRY(expect(&context, LANG_TOK_END, "expected the end of the statement"));
     *done = true;
     return CN_OK;
 }

@@ -21,6 +21,8 @@ static bool encode_into(const val_ref *value, base_wcursor *cur)
     case FMT_TAG_IRI:
         head.count = value->u.s.len;
         return fmt_value_head_encode(&head, cur) && base_wr_bytes(cur, value->u.s.ptr, value->u.s.len);
+    case FMT_TAG_VALUE_MAP:
+    case FMT_TAG_OBJECT_PATH:
     case FMT_TAG_LIST:
     case FMT_TAG_SET:
     case FMT_TAG_MAP:
@@ -46,7 +48,7 @@ static bool content_tag(uint8_t tag)
 
 static bool body_tag(uint8_t tag)
 {
-    return tag == FMT_TAG_LIST || tag == FMT_TAG_SET || tag == FMT_TAG_MAP || tag == FMT_TAG_PATH ||
+    return val_is_container(tag) ||
            tag == FMT_TAG_DECIMAL || tag == FMT_TAG_VECTOR || tag == FMT_TAG_RDF_LITERAL || tag == FMT_TAG_PROPERTY;
 }
 
@@ -109,7 +111,7 @@ static cn_status builder_open(struct val_builder *builder, struct run_ctx *ctx)
 cn_status val_builder_init(struct val_builder *builder, struct run_ctx *ctx, uint8_t tag)
 {
     *builder = (struct val_builder){.ctx = ctx, .tag = tag};
-    if (!content_tag(tag) && tag != FMT_TAG_LIST && tag != FMT_TAG_MAP) return CN_ERR_TYPE;
+    if (!content_tag(tag) && (!val_is_container(tag) || tag == FMT_TAG_PATH || tag == FMT_TAG_SET)) return CN_ERR_TYPE;
     return builder_open(builder, ctx);
 }
 
@@ -218,11 +220,12 @@ static bool big_valid(const struct val_item *item)
 }
 
 /* Walks the whole large value as a reader would, checking its long items as val_decode checks short ones. */
-[[gnu::noinline]] static cn_status large_walk(struct val_large *large, const val_ref *value)
+[[gnu::noinline]] static cn_status large_walk(struct val_large *large, const val_ref *value, struct pc_stack *spill)
 {
     struct val_walk walk;
     struct val_item item;
     val_walk_init(&walk, value, large);
+    walk.spill = spill;
     do {
         if (!val_walk_next(&walk, &item)) return val_walk_error(&walk);
         if (item.span.large != nullptr && item.ev != VAL_EV_BEGIN && !big_valid(&item))
@@ -231,11 +234,42 @@ static bool big_valid(const struct val_item *item)
     return CN_OK;
 }
 
-static cn_status large_check(struct buf_pool *pool, const val_ref *value)
+[[gnu::noinline]] static cn_status property_items(struct val_large *large, const val_ref *value)
+{
+    struct val_walk walk;
+    struct val_item item;
+    val_walk_init(&walk, value, large);
+    do {
+        if (!val_walk_next(&walk, &item)) return val_walk_error(&walk);
+        if (item.ev == VAL_EV_BEGIN && (item.v.tag == FMT_TAG_VALUE_MAP || item.v.tag == FMT_TAG_OBJECT_PATH))
+            return CN_ERR_TYPE;
+    } while (item.ev != VAL_EV_DONE);
+    return CN_OK;
+}
+
+cn_status val_check_property(struct buf_pool *pool, const val_ref *value)
 {
     struct val_large large;
-    val_large_init(&large, pool, value);
-    cn_status status = large_walk(&large, value);
+    uint8_t tag = value->tag;
+    if (tag == FMT_TAG_LOB_REF) {
+        val_large_init(&large, pool, value);
+        tag = large.loc.lob.inner_tag;
+    }
+    if (tag == FMT_TAG_VALUE_MAP || tag == FMT_TAG_OBJECT_PATH) return CN_ERR_TYPE;
+    if (tag != FMT_TAG_LIST && tag != FMT_TAG_MAP && tag != FMT_TAG_SET) return CN_OK;
+    return property_items(value->tag == FMT_TAG_LOB_REF ? &large : nullptr, value);
+}
+
+/* A value nested deeper than the walk keeps frames is checked in one pass, its outer frames in a spill. */
+static cn_status large_check(struct run_ctx *ctx, const val_ref *value)
+{
+    struct val_large large;
+    struct pc_stack spill;
+    val_large_init(&large, ctx->pool, value);
+    cn_status status = pc_stack_open(&spill, ctx, sizeof(struct val_deep));
+    if (status != CN_OK) return status;
+    status = large_walk(&large, value, &spill);
+    pc_stack_close(&spill);
     return status == CN_ERR_CORRUPT_PAGE ? CN_ERR_ARGUMENT : status;
 }
 
@@ -257,16 +291,23 @@ static cn_status body_copy(struct val_builder *builder, const val_ref *items, lo
         count = large.loc.lob.len;
     else
         CN_TRY(items_count(&large, builder->tag == FMT_TAG_MAP, &count));
+    if (builder->tag == FMT_TAG_VALUE_MAP) {
+        if (count % 2 != 0) return CN_ERR_ARGUMENT;
+        count /= 2;
+    }
     struct fmt_value_head head = {.count = count, .byte_len = large.loc.lob.len, .tag = builder->tag};
     uint8_t bytes[HEAD_ROOM];
     base_wcursor cur = {bytes, bytes + sizeof bytes};
     if (!fmt_value_head_encode(&head, &cur)) return CN_ERR_ARGUMENT;
     cn_status status = lob_write_begin(&builder->lob, &(struct lob_target){.ctx = builder->ctx}, builder->tag);
     if (status == CN_OK) status = lob_write(&builder->lob, (cn_slice){bytes + 1, (uint64_t)(cur.p - bytes - 1)});
+    // The copy of a value of any size ends when its statement is cancelled, as its appends do.
+    const _Atomic uint32_t *cancel = builder->ctx->cancel;
     for (uint64_t off = 0; status == CN_OK && off < large.loc.lob.len;) {
         uint32_t n = 0;
         status = lob_read(builder->ctx->pool, nullptr, &large.loc, off, large.window, VAL_WINDOW, &n);
         if (status == CN_OK) status = lob_write(&builder->lob, (cn_slice){large.window, n});
+        if (status == CN_OK && cancel != nullptr && atomic_load(cancel) != 0) status = CN_ERR_CANCELLED;
         off += n;
     }
     return status == CN_OK ? lob_write_end(&builder->lob, out) : status;
@@ -285,7 +326,7 @@ static cn_status finish_large(struct val_builder *builder, val_ref *out)
         lob_drop_temp(ctx, &body);
         if (status != CN_OK) return status;
     }
-    status = large_check(ctx->pool, &value);
+    status = large_check(ctx, &value);
     if (status != CN_OK) {
         lob_drop_temp(ctx, loc);
         return status;
@@ -332,6 +373,10 @@ cn_status val_builder_finish(struct val_builder *builder, val_ref *out)
     struct fmt_value_head head = {.count = len, .byte_len = len, .tag = builder->tag};
     bool ok = content_tag(builder->tag) || body_items(body, len, builder->tag == FMT_TAG_MAP, &head.count);
     uint8_t bytes[HEAD_ROOM];
+    if (builder->tag == FMT_TAG_VALUE_MAP) {
+        ok = ok && head.count % 2 == 0;
+        head.count /= 2;
+    }
     base_wcursor head_cur = {bytes, bytes + sizeof bytes};
     ok = ok && fmt_value_head_encode(&head, &head_cur);
     uint32_t head_len = (uint32_t)(head_cur.p - bytes);
@@ -351,6 +396,33 @@ cn_status val_builder_finish(struct val_builder *builder, val_ref *out)
         return builder->status = CN_ERR_ARGUMENT;
     }
     return CN_OK;
+}
+
+void val_builder_keep(struct val_builder *builder, val_ref *value, uint8_t bytes[FMT_INLINE_VALUE_MAX])
+{
+    if (builder->frame == nullptr) return;
+    switch (value->tag) {
+    case FMT_TAG_STRING:
+    case FMT_TAG_BYTES:
+    case FMT_TAG_IRI:
+    case FMT_TAG_VALUE_MAP:
+    case FMT_TAG_OBJECT_PATH:
+    case FMT_TAG_LIST:
+    case FMT_TAG_SET:
+    case FMT_TAG_MAP:
+    case FMT_TAG_PATH:
+    case FMT_TAG_DECIMAL:
+    case FMT_TAG_VECTOR:
+    case FMT_TAG_RDF_LITERAL:
+    case FMT_TAG_PROPERTY:
+        CN_ASSERT(value->u.s.len <= FMT_INLINE_VALUE_MAX);
+        if (value->u.s.len != 0) memcpy(bytes, value->u.s.ptr, value->u.s.len);
+        value->u.s.ptr = bytes;
+        break;
+    default: break;
+    }
+    buf_unfix(builder->ctx->pool, builder->frame, BUF_PIN);
+    builder->frame = nullptr;
 }
 
 void val_builder_close(struct val_builder *builder)

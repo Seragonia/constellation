@@ -282,6 +282,9 @@ static cn_status narrow_next(cn_fn_ctx *ctx, void *state, uint32_t *done)
 {
     (void)state, (void)done;
     const cn_value one = int_cell(1);
+    cn_value_writer writer;
+    if (cn_fn_result_append(ctx, "x", 1) != CN_ERR_MISUSE || cn_fn_result_writer(ctx, &writer) != CN_ERR_MISUSE)
+        return CN_ERR_INTERNAL;
     return cn_fn_row(ctx, &one, 1);
 }
 
@@ -350,6 +353,9 @@ CN_TEST(u_api_engine_host_table_function)
                        narrow_next) == CN_OK);
     CN_CHECK(rows_text(conn, "CALL test.narrow(1) YIELD a RETURN a", out, sizeof out) == CN_ERR_ARGUMENT);
     CN_CHECK(opens == 7 && closes == 7);
+    CN_CHECK(add_table(database, "test.badtype(n :: INTEGER) :: (a :: STRING)", sizeof(struct series),
+                       narrow_next) == CN_OK);
+    CN_CHECK(rows_text(conn, "CALL test.badtype(1) YIELD a RETURN a", out, sizeof out) == CN_ERR_TYPE);
     CN_CHECK(add_function(database, "test.rowfn() :: INTEGER", row_in_scalar, nullptr) == CN_OK);
     CN_CHECK(rows_text(conn, "RETURN test.rowfn() AS r", out, sizeof out) == CN_ERR_MISUSE);
 

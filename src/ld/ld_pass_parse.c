@@ -17,65 +17,68 @@ struct encode_sink {
     struct val_sink sink;
     uint8_t *ptr;
     uint32_t len, cap;
+    bool full;
 };
 
 static cn_status encode_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
 {
     struct encode_sink *out = (struct encode_sink *)(void *)sink;
-    if (n > out->cap - out->len)
-        return CN_ERR_UNSUPPORTED;
-    memcpy(out->ptr + out->len, bytes, n);
-    out->len += n;
+    // Past the buffer only the length counts, to tell a large value from a record that is full.
+    if (out->full || n > out->cap - out->len)
+        out->full = true;
+    else
+        memcpy(out->ptr + out->len, bytes, n);
+    out->len = n > UINT32_MAX - out->len ? UINT32_MAX : out->len + n;
     return CN_OK;
 }
 
-/* A string or bytes value above FMT_INLINE_VALUE_MAX encoded bytes: its content goes into a temp large value of the
+/* A value encoding after its tag, into a builder of that tag. */
+struct lob_sink {
+    struct val_sink sink;
+    struct val_builder *builder;
+    bool tag_seen;
+};
+
+static cn_status lob_sink_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
+{
+    struct lob_sink *out = (struct lob_sink *)(void *)sink;
+    if (!out->tag_seen && n > 0) {
+        out->tag_seen = true;
+        bytes++;
+        n--;
+    }
+    return n == 0 ? CN_OK : val_builder_append(out->builder, (cn_slice){bytes, n});
+}
+
+/* A value of any type above FMT_INLINE_VALUE_MAX encoded bytes: its content goes into a temp large value of the
  * loader's own, and the encoding is the large-value tag and the value's lob locator. The record carries the reference;
  * the tree build copies the content into the database and releases the temp value. */
 static cn_status encode_lob(struct ld_state *st, const val_ref *value, uint8_t *dst, uint32_t cap, uint32_t *len)
 {
-    uint8_t inner = FMT_TAG_STRING;
-    if (value->tag == FMT_TAG_LOB_REF) {
-        const lob_loc *loc = (const lob_loc *)(const void *)value->u.raw;
-        inner = loc->lob.inner_tag;
-    } else if (value->tag == FMT_TAG_BYTES) {
-        inner = FMT_TAG_BYTES;
-    } else if (value->tag != FMT_TAG_STRING) {
-        return ld_fail(st, CN_ERR_UNSUPPORTED, "a value of this type above 1,000 bytes is not available yet");
-    }
-    if (inner != FMT_TAG_STRING && inner != FMT_TAG_BYTES)
-        return ld_fail(st, CN_ERR_UNSUPPORTED, "a value of this type above 1,000 bytes is not available yet");
     if (cap < 1 + sizeof(lob_loc))
         return CN_ERR_INTERNAL;
-    struct val_builder builder;
-    CN_TRY(val_builder_init(&builder, &st->exec->run, inner));
-    cn_status status = CN_OK;
+    lob_loc loc;
     if (value->tag == FMT_TAG_LOB_REF) {
-        struct val_reader reader;
-        status = val_reader_open(&reader, value, &st->exec->run);
-        uint8_t piece[2048];
-        for (; status == CN_OK;) {
-            uint32_t got = 0;
-            status = val_reader_read(&reader, piece, sizeof piece, &got);
-            if (status == CN_EOF) {
-                status = CN_OK;
-                break;
-            }
-            if (status == CN_OK)
-                status = val_builder_append(&builder, (cn_slice){piece, got});
-        }
+        CN_TRY(ld_lob_copy(st, value, &loc));
     } else {
-        status = val_builder_append(&builder, value->u.s);
+        const bool text = value->tag == FMT_TAG_STRING || value->tag == FMT_TAG_BYTES;
+        struct val_builder builder;
+        cn_status status = text ? val_builder_init(&builder, &st->exec->run, value->tag)
+                                : val_builder_init_encoded(&builder, &st->exec->run, value->tag);
+        struct lob_sink sink = {{lob_sink_write}, &builder, false};
+        if (status == CN_OK)
+            status = text ? val_builder_append(&builder, value->u.s) : val_encode(value, &sink.sink);
+        val_ref out = {0};
+        if (status == CN_OK)
+            status = val_builder_finish(&builder, &out);
+        val_builder_close(&builder);
+        CN_TRY(status);
+        if (out.tag != FMT_TAG_LOB_REF)
+            return CN_ERR_INTERNAL;
+        memcpy(&loc, out.u.raw, sizeof loc);
     }
-    val_ref out = {0};
-    if (status == CN_OK)
-        status = val_builder_finish(&builder, &out);
-    val_builder_close(&builder);
-    CN_TRY(status);
-    if (out.tag != FMT_TAG_LOB_REF)
-        return CN_ERR_INTERNAL;
     dst[0] = FMT_TAG_LOB_REF;
-    memcpy(dst + 1, out.u.raw, sizeof(lob_loc));
+    memcpy(dst + 1, &loc, sizeof loc);
     *len = 1 + sizeof(lob_loc);
     return CN_OK;
 }
@@ -86,10 +89,12 @@ cn_status ld_encode_value(struct ld_state *st, const val_ref *value, uint8_t *ds
 {
     if (value->tag == FMT_TAG_LOB_REF)
         return encode_lob(st, value, dst, cap, len);
-    struct encode_sink sink = {{encode_write}, dst, 0, cap};
+    struct encode_sink sink = {{encode_write}, dst, 0, cap, false};
     CN_TRY(val_encode(value, &sink.sink));
     if (sink.len > FMT_INLINE_VALUE_MAX)
         return encode_lob(st, value, dst, cap, len);
+    if (sink.full)
+        return CN_ERR_UNSUPPORTED;
     *len = sink.len;
     return CN_OK;
 }
@@ -98,8 +103,8 @@ cn_status ld_encode_value(struct ld_state *st, const val_ref *value, uint8_t *ds
  * several key columns, one after the other, order as the columns do. */
 cn_status ld_encode_key(struct ld_state *st, const val_ref *value, uint8_t *dst, uint32_t cap, uint32_t *len)
 {
-    struct encode_sink sink = {{encode_write}, dst, 0, cap};
-    if (val_key(value, VAL_CMP_CYPHER, st->exec->run.pool, &sink.sink) != CN_OK)
+    struct encode_sink sink = {{encode_write}, dst, 0, cap, false};
+    if (val_key(value, VAL_CMP_CYPHER, st->exec->run.pool, &sink.sink) != CN_OK || sink.full)
         return ld_fail(st, CN_ERR_UNSUPPORTED, "a key longer than the sorter takes is not available yet");
     *len = sink.len;
     return CN_OK;
@@ -183,8 +188,10 @@ static cn_status parse_row(struct ld_state *st, const struct exec_batch *batch, 
         put_u64le(pay + LD_NODE_LABELS_AT + 8 * (uint64_t)i, index);
     }
     uint32_t pos = LD_NODE_LABELS_AT + 8 * st->n_labels;
-    // Each name in a label column goes to the names sorter, with the row's sequence and the column's slot; an empty cell
-    // adds no label.
+    // Each name in a label column goes to the names sorter, with its place: the row's sequence and its rank in the row.
+    // A cell holds labels joined by ';', as Neo4j's import header :LABEL and our CSV pair export write them; an empty
+    // part adds none.
+    uint32_t slot = 0;
     for (uint32_t j = 0; j < st->n_dcols; j++) {
         uint32_t column = 0;
         CN_TRY(ld_vec_get(&st->labcols, j, &column));
@@ -194,10 +201,18 @@ static cn_status parse_row(struct ld_state *st, const struct exec_batch *batch, 
             continue;
         if (value.tag != FMT_TAG_STRING)
             return ld_fail(st, CN_ERR_TYPE, "a label column holds strings");
-        uint8_t place[12];
-        put_u64le(place, seq);
-        put_u32le(place + 8, j);
-        CN_TRY(ld_sort_add(st, value.u.s.ptr, (uint32_t)value.u.s.len, seq, place, sizeof place));
+        const uint8_t *text = value.u.s.ptr;
+        for (uint64_t at = 0, end = 0; at < value.u.s.len; at = end + 1) {
+            end = at;
+            while (end < value.u.s.len && text[end] != ';')
+                end++;
+            if (end == at)
+                continue;
+            uint8_t place[12];
+            put_u64le(place, seq);
+            put_u32le(place + 8, slot++);
+            CN_TRY(ld_sort_add(st, text + at, (uint32_t)(end - at), st->label_occ++, place, sizeof place));
+        }
     }
     // The columns come in runs, one paged read each.
     struct ld_col *chunk = (struct ld_col *)(void *)((uint8_t *)st->cells.ptr + CELLS_CHUNK_AT);

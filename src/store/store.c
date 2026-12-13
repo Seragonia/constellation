@@ -12,7 +12,7 @@ struct iter {
     struct txn *txn;
     mem_runtime *runtime;
     mem_slab slab;
-    struct fmt_block *block;
+    struct store_block *block;
     struct store_rows *rows;
     uint8_t *bytes;
     uint32_t cap;
@@ -25,7 +25,7 @@ struct iter {
     uint64_t block_rows; /* rows next_block took whole from base blocks */
 };
 static_assert(sizeof(struct iter) <= STORE_ITER_BYTES);
-static_assert(sizeof(struct fmt_block) + sizeof(struct store_rows) + FMT_KEY_MAX + STORE_DVAL_MAX <= MEM_SLAB_BYTES);
+static_assert(sizeof(struct store_block) + sizeof(struct store_rows) + FMT_KEY_MAX + STORE_DVAL_MAX <= MEM_SLAB_BYTES);
 
 uint64_t store_fixed_bytes(uint32_t claim_slots, uint32_t cat_entries)
 {
@@ -143,6 +143,18 @@ static cn_status vis_d(void *ctx, uint64_t writer, uint32_t stmt, bool *visible,
 static cn_status iter_rebase(void *ctx, const bt_tree **base)
 {
     struct iter *iter = ctx;
+    // A read-only transaction's view that a freeze passed keeps the trees of its snapshot, while the live ones may
+    // since fold versions above it: the scan goes on in the frozen trees.
+    const struct txn_env *env = txn_env(iter->txn);
+    sch_gate_shared(env->gate);
+    const struct view *view = txn_view(iter->txn);
+    if (view->frozen) {
+        iter->m.delta_tree = view->delta;
+        iter->meta = view->meta;
+        iter->m.fold_gen = nullptr;
+        iter->m.rebase = nullptr;
+    }
+    sch_gate_release(env->gate);
     bool found = false;
     CN_TRY(base_lookup(iter->txn, iter->meta, &iter->m.base, iter->tag, iter->graph, iter->index, &iter->base, &found));
     *base = found ? &iter->base : nullptr;
@@ -150,7 +162,7 @@ static cn_status iter_rebase(void *ctx, const bt_tree **base)
 }
 
 static cn_status iter_start(struct iter *iter, struct txn *txn, uint16_t tag, uint64_t graph, uint64_t index,
-                            cn_slice low, cn_slice high, struct fmt_block *block, const struct bt_pred *pred)
+                            cn_slice low, cn_slice high, struct store_block *block, const struct bt_pred *pred)
 {
     const struct fmt_keyspace_info *info = fmt_keyspace(tag);
     if (info == nullptr || info->ks_class == FMT_KS_CLASS_M) return CN_ERR_ARGUMENT;
@@ -174,8 +186,8 @@ static cn_status iter_start(struct iter *iter, struct txn *txn, uint16_t tag, ui
     const bt_tree *delta = view->delta;
     iter->meta = view->meta;
     sch_gate_release(env->gate);
-    // On the current view a base read before fold_gen could be one a drain has since replaced and trimmed. The delta
-    // kept stays the live tree after a freeze, so its base comes from the live meta too, not the view's frozen copy.
+    // On the current view a base read before fold_gen could be one a drain has since replaced and trimmed. A read-write
+    // transaction keeps the live delta after a freeze, so its base comes from the live meta too (iter_rebase).
     if (frozen) CN_TRY(base_lookup(txn, iter->meta, &iter->m.base, tag, graph, index, &iter->base, &found));
     CN_TRY(store_merge_open(&iter->m, env->pool, env->sm, delta, found ? &iter->base : nullptr, block, low, high,
                             info->merge_sum, pred, vis_d, iter, frozen ? nullptr : env->fold_gen,
@@ -195,8 +207,8 @@ cn_status store_iter_open(struct store_iter *iter, struct txn *txn, const struct
     uint8_t *ptr = state->slab.ptr;
     const struct fmt_keyspace_info *info = fmt_keyspace(keyspace);
     if (info != nullptr && info->leaf_kind == FMT_PAGE_LEAF_PACKED) {
-        state->block = (struct fmt_block *)ptr;
-        ptr += sizeof(struct fmt_block);
+        state->block = (struct store_block *)ptr;
+        ptr += sizeof(struct store_block);
     }
     state->rows = (struct store_rows *)ptr;
     ptr += sizeof(struct store_rows);
@@ -395,7 +407,7 @@ void store_iter_close(struct store_iter *iter)
 /* A point read in the worker's decode scratch slab: the visible value of key, copied to val (STORE_DVAL_MAX). */
 struct point {
     struct iter it;
-    struct fmt_block block;
+    struct store_block block;
 };
 static_assert(sizeof(struct point) <= MEM_SLAB_BYTES - STORE_WORK_BYTES);
 

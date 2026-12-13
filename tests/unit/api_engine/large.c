@@ -750,6 +750,16 @@ CN_TEST(u_api_engine_sparql_long_iris)
     uint64_t size = 0;
     char piece[1024];
     CN_CHECK(open_big("sparql_long_iris", path, sizeof path, &database, &conn));
+    CN_CHECK(sparql_int(conn, "SELECT (STRLEN(STR(STRLANG('%s','EN'))) AS ?n) WHERE {}", NAME));
+    CN_CHECK(sparql_int(conn, "SELECT (STRLEN(STR('%s'@en)) AS ?n) WHERE {}", NAME));
+    CN_CHECK(sparql_int(conn, "BASE <http://p/%s/> SELECT (STRLEN(STR(IRI('q'))) AS ?n) WHERE {}", NAME + 11));
+    char *decimal = malloc(5100);
+    CN_CHECK(decimal != nullptr);
+    int start = snprintf(decimal, 100, "SELECT (STRLEN(STR(");
+    memset(decimal + start, '3', 5000);
+    (void)snprintf(decimal + start + 5000, 100 - (size_t)start, ".5)) AS ?n) WHERE {}");
+    CN_CHECK(sparql_int(conn, decimal, 5002));
+    free(decimal);
     CN_CHECK(sparql_write(conn, "INSERT DATA { <http://e/a> <http://p/q> \"x\" }"));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
     CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
@@ -1083,4 +1093,5 @@ CN_TEST(u_api_engine_limit_stops)
     CN_CHECK(cn_commit(conn, nullptr, nullptr) == CN_OK);
     CN_CHECK(cypher_int(conn, "MATCH (n:L) RETURN count(n)", 51));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path) != 0);
 }

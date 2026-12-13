@@ -15,6 +15,7 @@ struct check_op {
     uint64_t graph, from;
     uint32_t level;
     bool pages_done, graph_on, own_done, done;
+    bool errors_only; /* no information row: the background check of an open counts its rows as problems */
 };
 
 static const char *const check_kinds[] = {
@@ -36,6 +37,7 @@ static cn_status check_row(void *ctx, const struct store_check_problem *problem)
 {
     struct check_op *op = ctx;
     if (problem->kind == STORE_CHECK_INEXACT) {
+        if (op->errors_only) return CN_OK;
         const val_ref row[] = {
             {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)"information", 11}},
             {.tag = FMT_TAG_STRING,
@@ -70,14 +72,17 @@ static cn_status check_row(void *ctx, const struct store_check_problem *problem)
 static cn_status check_plan(struct alg_run *run, struct alg_estimate *out)
 {
     struct alg_core *core = alg_core_of(run);
-    static const char *const names[] = {"level"};
-    CN_TRY(alg_opts_check(core, names, 1));
+    static const char *const names[] = {"level", "errors_only"};
+    CN_TRY(alg_opts_check(core, names, 2));
     uint64_t level = 0;
     CN_TRY(alg_opt_u64(core, "level", 0, &level));
     if (level != CHECK_LEVEL_PAGES && level != CHECK_LEVEL_FULL)
         return alg_fail(core, CN_ERR_ARGUMENT, "the check level must be CN_CHECK_PAGES or CN_CHECK_FULL");
-    // The run drops its options after the plan: the level is kept here.
+    uint64_t errors_only = 0;
+    CN_TRY(alg_opt_u64(core, "errors_only", 0, &errors_only));
+    // The run drops its options after the plan: they are kept here.
     ((struct check_op *)alg_self(run))->level = (uint32_t)level;
+    ((struct check_op *)alg_self(run))->errors_only = errors_only != 0;
     out->state_bytes = sizeof(struct check_op);
     out->passes = 1;
     out->resumable_mid_run = true;

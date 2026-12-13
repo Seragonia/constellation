@@ -111,7 +111,8 @@ bool exec_batch_room(const struct exec_batch *batch)
 {
     uint32_t fixed = exec_row_fixed_bytes(batch);
     uint32_t need = fixed < EXEC_ROW_BYTES_MAX ? EXEC_ROW_BYTES_MAX - fixed : 0;
-    return batch->rows < batch->capacity && MEM_SLAB_BYTES - batch->heap_start - batch->heap_used >= need;
+    return batch->rows < batch->capacity && batch->temps < EXEC_BATCH_TEMPS &&
+           MEM_SLAB_BYTES - batch->heap_start - batch->heap_used >= need;
 }
 
 /* The first n physical cells of row. */
@@ -290,7 +291,15 @@ static cn_status argument_finish(exec_op *oper)
     return CN_EOF;
 }
 
-static const exec_vtab argument_vtab = {argument_open, push_none,      argument_finish, exec_no_park,
+/* Parked, the caller's spool gives back its reader's slab; the next read picks up at the same row. */
+static cn_status argument_park(exec_op *oper)
+{
+    struct exec_spool *arg = exec_op_arg(oper);
+    if (arg != nullptr) exec_spool_park(arg);
+    return CN_OK;
+}
+
+static const exec_vtab argument_vtab = {argument_open, push_none,      argument_finish, argument_park,
                                         exec_no_park,  exec_no_shrink, exec_no_close};
 
 /* Values: rows of constant expressions, made in order. */
@@ -774,11 +783,15 @@ static cn_status project_row(exec_op *oper, struct exec_batch *batch, uint32_t r
     CN_TRY(exec_row_begin_or_emit(oper, out));
     cn_status status = state->inl != nullptr ? exec_inline_begin(state->inl) : CN_OK;
     if (status == CN_OK && state->keep_input) status = exec_copy_cells(ctx, batch, row, out, 0);
+    const uint64_t made = exec_lobs_mark(ctx->lobs);
     for (uint32_t i = 0; i < state->n_items && status == CN_OK; i++) {
         val_ref value;
         status = exec_exprs_eval(ctx, state->items, i, batch, row, &value);
         if (status == CN_OK) status = exec_batch_cell_set(ctx, out, first + i, &value);
     }
+    // The row holds its own count of each large value the items made: the evaluations' counts go back before the
+    // row moves on, so a stream of computed values keeps only the batches' worth of temp.
+    exec_lobs_made_drop(ctx->lobs, made, nullptr, 0);
     ctx->subqueries = nullptr;
     if (status != CN_OK) return exec_row_fail(oper, out, status);
     CN_TRY(exec_row_end_or_emit(oper, out));
@@ -1109,6 +1122,8 @@ struct heap_key {
 };
 static_assert(sizeof(struct heap_key) == 8);
 enum : uint8_t { SORT_INPUT, SORT_FINISHING, SORT_OUTPUT, SORT_DONE };
+
+uint64_t exec_sort_test_input_parks = 0;
 enum : uint8_t { COMBINE_SIDE = 1, COMBINE_STATE = 2 };
 enum : uint32_t { COMBINE_HEAD = 3, COMBINE_REF = 12, SIDE_BUF = 4096 };
 static_assert(sizeof(struct tmp_stream) <= SIDE_BUF && SIDE_BUF + EXEC_ROW_ENC_MAX <= MEM_SLAB_BYTES);
@@ -2022,6 +2037,9 @@ static cn_status sort_finish_op(exec_op *oper)
 static cn_status sort_park_op(exec_op *oper)
 {
     struct sort_state *state = PRIV(struct sort_state, oper);
+    // A sorter cannot park while it takes rows: it keeps its slabs, which the stage plan counts; at the smallest
+    // grant no switch asks it to, which a test counts.
+    if (oper->phase == SORT_INPUT) exec_sort_test_input_parks++;
     if (oper->phase == SORT_INPUT || oper->phase == SORT_DONE || state->parked) return CN_OK;
     heap_release(oper);
     CN_TRY(sort_park(&state->sorter));
@@ -2061,10 +2079,12 @@ static void sort_close_op(exec_op *oper)
 static const exec_vtab sort_vtab = {sort_open_op,   sort_push_op,   sort_finish_op, sort_park_op,
                                     sort_unpark_op, exec_no_shrink, sort_close_op};
 
-/* Result: the listed input columns, in order. */
+/* Result: the listed input columns, in order, each row as many times as its bulk column says. */
 struct result_state {
     plan_ref columns;
+    uint64_t left; /* copies of the row at pos still to give; 0 before the row starts */
     uint32_t pos;
+    uint32_t bulk_col;
     uint8_t empty_rows;
 };
 
@@ -2076,6 +2096,12 @@ static cn_status result_open(exec_op *oper, struct exec_ctx *ctx)
     CN_TRY(exec_object_get(ctx, node.params, &params, sizeof params));
     PRIV(struct result_state, oper)->columns = params.columns;
     PRIV(struct result_state, oper)->empty_rows = params.empty_rows != 0;
+    PRIV(struct result_state, oper)->bulk_col = PLAN_COL_NONE;
+    if (params.bulk != 0) {
+        plan_ref col = 0;
+        CN_TRY(plan_list_get(ctx->arena, params.bulk, 0, &col));
+        PRIV(struct result_state, oper)->bulk_col = (uint32_t)col;
+    }
     return CN_OK;
 }
 
@@ -2085,23 +2111,38 @@ static cn_status result_push(exec_op *oper, struct exec_batch *batch)
     struct exec_ctx *ctx = exec_op_ctx(oper);
     struct exec_batch *out = exec_out(oper);
     if (out->n_cols == 0 && !state->empty_rows) return CN_OK; /* a statement that returns no column gives no row */
+    struct exec_row_reader reader;
     for (; state->pos < exec_live_count(batch); state->pos++) {
         uint32_t row = exec_live_row(batch, state->pos);
-        CN_TRY(exec_row_begin_or_emit(oper, out));
-        cn_status status = CN_OK;
-        for (uint32_t col = 0; col < out->n_cols && status == CN_OK; col++) {
-            plan_ref from = 0;
-            status = plan_list_get(ctx->arena, state->columns, col, &from);
-            if (status == CN_OK && from >= batch->n_cols) status = CN_ERR_INTERNAL;
-            if (status == CN_OK) {
-                val_ref value;
-                uint8_t buf[FMT_INLINE_VALUE_MAX];
-                status = exec_cell_read(ctx, batch, (uint32_t)from, row, buf, &value);
-                if (status == CN_OK) status = exec_batch_cell_set(ctx, out, col, &value);
+        if (state->left == 0) {
+            state->left = 1;
+            if (state->bulk_col != PLAN_COL_NONE) {
+                val_ref count;
+                reader.open = false;
+                if (state->bulk_col >= batch->n_cols) return CN_ERR_INTERNAL;
+                CN_TRY(exec_row_read(ctx, &reader, batch, row, state->bulk_col, &count));
+                if (count.tag != FMT_TAG_INTEGER || count.u.i < 1) return CN_ERR_INTERNAL;
+                state->left = (uint64_t)count.u.i;
             }
         }
-        if (status != CN_OK) return exec_row_fail(oper, out, status);
-        CN_TRY(exec_row_end_or_emit(oper, out));
+        // A copy is written when the batch has room, so a bulk of any size holds no more than the batch.
+        for (; state->left > 0; state->left--) {
+            CN_TRY(exec_row_begin_or_emit(oper, out));
+            cn_status status = CN_OK;
+            reader.open = false;
+            for (uint32_t col = 0; col < out->n_cols && status == CN_OK; col++) {
+                plan_ref from = 0;
+                status = plan_list_get(ctx->arena, state->columns, col, &from);
+                if (status == CN_OK && from >= batch->n_cols) status = CN_ERR_INTERNAL;
+                if (status == CN_OK) {
+                    val_ref value;
+                    status = exec_row_read(ctx, &reader, batch, row, (uint32_t)from, &value);
+                    if (status == CN_OK) status = exec_batch_cell_set(ctx, out, col, &value);
+                }
+            }
+            if (status != CN_OK) return exec_row_fail(oper, out, status);
+            CN_TRY(exec_row_end_or_emit(oper, out));
+        }
     }
     state->pos = 0;
     return CN_OK;
@@ -2186,7 +2227,7 @@ static struct exec_op_decl decls[PLAN_OP_COUNT] = {
     [PLAN_OP_UNION] = DECL(2, SUB),
     [PLAN_OP_INTERSECT] = DECL(6, SUB),
     [PLAN_OP_EXCEPT] = DECL(6, SUB),
-    [PLAN_OP_MINUS] = DECL(10, SUB),
+    [PLAN_OP_MINUS] = DECL(9, SUB),
     [PLAN_OP_AGGREGATE] = DECL(3, EXEC_OP_PARK_INPUT),
     [PLAN_OP_EAGER] = DECL(2, BLOCK_PARK),
     [PLAN_OP_REPEAT] = DECL(4, SUB),
@@ -2218,10 +2259,9 @@ static struct exec_op_decl decls[PLAN_OP_COUNT] = {
     [PLAN_OP_HASH_AGG] = DECL(9, BLOCK | EXEC_OP_GROWS),
     [PLAN_OP_HASH_DISTINCT] = DECL(9, BLOCK | EXEC_OP_GROWS),
     [PLAN_OP_HASH_JOIN] = DECL(9, EXEC_OP_SUBPLANS | EXEC_OP_GROWS | EXEC_OP_HOLDS),
-    [PLAN_OP_FILE_READ] = DECL(2, EXEC_OP_PARK_INPUT),
-    [PLAN_OP_FILE_WRITE] = DECL(2, EXEC_OP_PARK_INPUT),
-    [PLAN_OP_PARQUET_TRANSPOSE] = DECL(4, BLOCK),
-    [PLAN_OP_PARQUET_WRITE] = DECL(6, EXEC_OP_PARK_INPUT),
+    [PLAN_OP_FILE_WRITE] = DECL(5, EXEC_OP_WRITES | BLOCK),
+    [PLAN_OP_PARQUET_TRANSPOSE] = DECL(1, EXEC_OP_KEEPS_ORDER | EXEC_OP_PARK_INPUT), /* one instance: it numbers groups */
+    [PLAN_OP_PARQUET_WRITE] = DECL(8, EXEC_OP_WRITES | BLOCK),
 };
 
 const exec_vtab *exec_op_vtab(uint16_t kind)

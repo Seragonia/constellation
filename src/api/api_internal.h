@@ -10,6 +10,8 @@ cn_status api_db_pages(cn_db handle, uint64_t *file_pages, uint64_t *free_pages)
 cn_status api_db_maint_busy(cn_db handle, bool *busy);
 /* Test hook: the function registry of an open database, where a test adds a procedure that statements then call. */
 cn_status api_db_funcs(cn_db handle, struct exec_funcs **out);
+/* Test hook: the checkpoint layer of an open database. */
+cn_status api_db_ckpt(cn_db handle, struct ckpt **out);
 #include "base.h"
 #include "constellation.h"
 #include "mem.h"
@@ -42,10 +44,16 @@ struct api_open {
 };
 
 struct api_db {
+    struct api_db *next;
+    uint32_t handles;
     struct api_engine *engine;
     uint32_t busy_timeout_ms;
     uint32_t file_access;
     struct cn_recovery_info recovery;
+    _Atomic uint64_t check_job; /* the background check's algo job while it runs, else 0 */
+    _Atomic uint64_t check_problems;
+    _Atomic uint32_t check_state; /* CN_HEALTH_CHECK_* */
+    uint64_t check_mark;          /* the corruption record's mark when the check was submitted */
 };
 
 /* cancel: call_seq << 2 | running << 1 | cancelled. */
@@ -62,8 +70,11 @@ struct api_conn {
     _Atomic uint64_t call_start_ns;
     struct txn *txn;    /* the transaction cn_begin opened, or null: autocommit */
     uint64_t txn_seq;   /* counts cn_begin's transactions: a batch knows whether its own is still open */
+    uint64_t snapshot_deadline_ns;
     bool txn_read_only; /* that transaction's */
     bool dead;          /* a commit ended CN_COMMIT_UNKNOWN: only cn_disconnect is left */
+    uint8_t gql_graph_len; /* GQL's session graph: the name SESSION SET GRAPH gave, empty for the default graph */
+    uint8_t gql_graph[255];
 };
 
 struct api_runtime {
@@ -74,6 +85,7 @@ struct api_runtime {
     uint32_t threads;
     uint32_t scope;
     uint32_t db_count;
+    struct api_db *files; /* under the open lock */
     uint64_t limit;
     mem_account cli_account; /* the CLI's account, 0 unless the CLI enabled it (api_cli.h) */
     uint32_t cli_extra;      /* slabs the CLI's account grew beyond its initial grant */
@@ -115,6 +127,10 @@ static inline uint32_t api_slot_of(uint64_t handle)
 cn_status api_handle_close(uint64_t handle, uint8_t kind, void (*on_close)(struct api_runtime *runtime, void *object));
 /* api_builder.c: a statement or template builder, freed with its handle. */
 void api_builder_destroy(struct api_runtime *runtime, void *object);
+/* api_health.c: at the end of a read-write open whose root records corruption, the full check submitted as an algo
+ * job; and the check's fields of cn_db_health, read from the job, which is dropped once it ends. */
+void api_health_start(cn_db handle, struct api_db *database);
+void api_health_read(cn_db handle, struct api_db *database, struct cn_db_health *out);
 /* The runtime calls may use, null when none is open. */
 struct api_runtime *api_runtime_live(void);
 struct api_slot *api_slot_at(struct api_runtime *runtime, uint32_t slot);

@@ -328,14 +328,13 @@ static cn_slice value_body(const struct fmt_value_ref *value, uint8_t scalar[8])
     return (cn_slice){scalar, 8};
 }
 
-/* A stored value is never null or unbound; those exist only in result rows. A large value it names is a database one.
- */
+/* A stored value is never unbound. A large value it names is a database one. */
 static bool value_valid(const struct fmt_value_ref *value)
 {
     uint8_t bytes[8];
     base_cursor lob_bytes = {value->body.ptr, value->body.ptr + value->body.len};
     struct fmt_lob lob;
-    return value->tag != FMT_TAG_NULL && value->tag != FMT_TAG_UNBOUND &&
+    return value->tag != FMT_TAG_UNBOUND &&
            fmt_value_body_valid(value->tag, value_body(value, bytes)) &&
            (value->tag != FMT_TAG_LOB_REF || fmt_lob_decode(&lob_bytes, &lob));
 }
@@ -375,7 +374,7 @@ static struct payload_form payload_form(uint16_t keyspace)
 {
     enum : uint32_t {
         ALL_VENCS = (2u << FMT_VENC_DICT) - (1u << FMT_VENC_INT_FOR),
-        NOT_PROPERTY = (1u << FMT_TAG_NULL) | (1u << FMT_TAG_RDF_TRIPLE) | (1u << FMT_TAG_LOB_REF) |
+        NOT_PROPERTY = (1u << FMT_TAG_RDF_TRIPLE) | (1u << FMT_TAG_LOB_REF) |
             (1u << FMT_TAG_UNBOUND) | (1u << FMT_TAG_MERGE_SUM),
         PROPERTY_TAGS = ((2u << FMT_TAG_MERGE_SUM) - 1) & ~NOT_PROPERTY,
         TERM_TAGS = (1u << FMT_TAG_IRI) | (1u << FMT_TAG_BLANK_NODE) | (1u << FMT_TAG_RDF_LITERAL),

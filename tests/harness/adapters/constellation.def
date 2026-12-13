@@ -87,11 +87,13 @@ EXPORTS
     cn_txn_token
     cn_fn_user
     cn_fn_arg_read
+    cn_fn_arg_reader
     cn_fn_result_append
     cn_fn_result_writer
     cn_fn_row
     cn_fn_error
     cn_register_function
+    cn_register_aggregate
     cn_register_table_function
     cn_register_table_procedure
     cn_result_arrow_stream

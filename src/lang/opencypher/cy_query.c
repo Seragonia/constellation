@@ -6,7 +6,8 @@
 
 /* Query frame: states, and what the single query under way has done. */
 enum : uint8_t { Q_ENTER = 0, Q_NEXT, Q_CLAUSE };
-enum : uint32_t { Q_RETURNED = 1, Q_UPDATED = 2, Q_UNION = 4, Q_UNION_ALL = 8, Q_ENDABLE = 16 };
+enum : uint32_t { Q_RETURNED = 1, Q_UPDATED = 2, Q_UNION = 4, Q_UNION_ALL = 8, Q_ENDABLE = 16, Q_FINISHED = 32,
+                 Q_EXCEPT = 64, Q_INTERSECT = 128, Q_CONJUNCTION = Q_EXCEPT | Q_INTERSECT };
 
 /* Projection frame states, in order. */
 enum : uint8_t { P_ENTER = 0, P_ITEM, P_SORT, P_SKIP, P_LIMIT, P_BUILT, P_WHERE, P_WHERE_KEPT };
@@ -70,39 +71,46 @@ static cn_status branch_end(struct cy_bind *bind, struct cy_bind_frame *frame)
     return CN_OK;
 }
 
-/* Each branch's names must be the first's; the Union maps the output columns to each branch's by name. */
-static cn_status union_plan(struct cy_bind *bind, const struct cy_bind_frame *frame, uint64_t n_branches, plan_ref *out)
+/* Each branch's names must be the first's; *maps gets per branch the list of its columns in the first's name order. */
+cn_status cy_union_maps(struct cy_bind *bind, plan_ref branch_names, uint64_t n_branches, uint64_t pos, plan_ref *maps)
 {
-    plan_ref first_names = 0, union_node = 0;
+    plan_ref first_names = 0;
     uint64_t n_names = 0;
-    struct plan_set_op record = {.by_name = PLAN_UNION_BY_NAME};
-    CN_TRY(cy_get(bind, frame->keep[1], 0, &first_names));
+    CN_TRY(cy_get(bind, branch_names, 0, &first_names));
     CN_TRY(plan_list_count(bind->arena, first_names, &n_names));
     for (uint64_t branch = 0; branch < n_branches; branch++) {
         plan_ref names = 0, map = 0;
         uint64_t count = 0;
-        CN_TRY(cy_get(bind, frame->keep[1], branch, &names));
+        CN_TRY(cy_get(bind, branch_names, branch, &names));
         CN_TRY(plan_list_count(bind->arena, names, &count));
         if (count != n_names)
-            return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_DIFFERENT_COLUMNS_IN_UNION, frame->node.offset,
+            return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_DIFFERENT_COLUMNS_IN_UNION, pos,
                            "all parts of a UNION return the same columns");
         for (uint64_t j = 0; j < n_names; j++) {
             plan_ref want = 0;
-            uint64_t pos = 0;
+            uint64_t at = 0;
             CN_TRY(cy_get(bind, first_names, j, &want));
-            for (; pos < count; pos++) {
+            for (; at < count; at++) {
                 plan_ref have = 0;
-                CN_TRY(cy_get(bind, names, pos, &have));
+                CN_TRY(cy_get(bind, names, at, &have));
                 if (cy_name_equal(bind, want, have)) break;
             }
-            if (pos == count)
-                return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_DIFFERENT_COLUMNS_IN_UNION, frame->node.offset,
+            if (at == count)
+                return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_DIFFERENT_COLUMNS_IN_UNION, pos,
                                "all parts of a UNION return the same columns");
-            CN_TRY(cy_append(bind, &map, pos));
+            CN_TRY(cy_append(bind, &map, at));
         }
-        CN_TRY(cy_append(bind, &record.columns, map));
+        CN_TRY(cy_append(bind, maps, map));
     }
-    plan_ref branch = 0;
+    return CN_OK;
+}
+
+/* The Union maps the output columns to each branch's by name. */
+static cn_status union_plan(struct cy_bind *bind, const struct cy_bind_frame *frame, uint64_t n_branches, plan_ref *out)
+{
+    plan_ref union_node = 0, branch = 0;
+    struct plan_set_op record = {.by_name = PLAN_UNION_BY_NAME};
+    CN_TRY(cy_union_maps(bind, frame->keep[1], n_branches, frame->node.offset, &record.columns));
     CN_TRY(cy_get(bind, frame->keep[0], 0, &branch));
     CN_TRY(cy_node(bind, PLAN_OP_UNION, branch, &record, sizeof record, &union_node));
     for (uint64_t branch_at = 1; branch_at < n_branches; branch_at++) {
@@ -123,7 +131,10 @@ static cn_status query_finish(struct cy_bind *bind, struct cy_bind_frame *frame)
     CN_TRY(plan_list_count(bind->arena, frame->keep[0], &n_branches));
     CN_TRY(cy_get(bind, frame->keep[1], 0, &names));
     CN_TRY(plan_list_count(bind->arena, names, &n_names));
-    if (n_branches > 1)
+    if (n_branches > 1 && (frame->extra & Q_CONJUNCTION))
+        CN_TRY(cy_gql_conjunction(bind, frame->keep[0], frame->keep[1], (frame->extra & Q_INTERSECT) != 0,
+                                  (frame->extra & Q_UNION_ALL) != 0, frame->node.offset, &plan));
+    else if (n_branches > 1)
         CN_TRY(union_plan(bind, frame, n_branches, &plan));
     else
         CN_TRY(cy_get(bind, frame->keep[0], 0, &plan));
@@ -143,7 +154,11 @@ static cn_status query_union(struct cy_bind *bind, struct cy_bind_frame *frame, 
     uint32_t kind = (node->flags & CY_FLAG_ALL) ? Q_UNION_ALL : Q_UNION;
     if ((frame->extra & (Q_UNION | Q_UNION_ALL)) & ~kind)
         return composition(bind, node->offset, "UNION and UNION ALL cannot be mixed");
-    frame->extra |= kind;
+    /* GQL's EXCEPT and INTERSECT: one kind of conjunction between every two branches. */
+    uint32_t conjunction = node->op == CY_GQL_EXCEPT ? Q_EXCEPT : node->op == CY_GQL_INTERSECT ? Q_INTERSECT : 0;
+    if ((frame->extra & (Q_UNION | Q_UNION_ALL)) && (frame->extra & Q_CONJUNCTION) != conjunction)
+        return composition(bind, node->offset, "one composite query takes one kind of conjunction");
+    frame->extra |= kind | conjunction;
     CN_TRY(branch_end(bind, frame));
     CN_TRY(cy_ctx_restore(bind, frame->keep[2]));
     CN_TRY(bind_scope_pop(bind->binder));
@@ -173,6 +188,11 @@ cn_status cy_query_step(struct cy_bind *bind)
     if (node.kind == CY_AST_SCHEMA)
         return composition(bind, node.offset, "an index or constraint command is a query of its own");
     if (frame->extra & Q_RETURNED) return composition(bind, node.offset, "RETURN can only be the last clause");
+    if (frame->extra & Q_FINISHED) return composition(bind, node.offset, "FINISH can only be the last statement");
+    if (node.kind == CY_AST_CLAUSE && node.op == CY_GQL_FINISH) {
+        frame->extra |= Q_FINISHED | Q_ENDABLE;
+        return CN_OK;
+    }
     uint8_t kind = clause_frame(node.op);
     bool update = kind == CY_F_CREATE || kind == CY_F_MERGE || kind == CY_F_SET || kind == CY_F_REMOVE ||
                   kind == CY_F_DELETE || kind == CY_F_FOREACH || kind == CY_F_COPY;
@@ -323,6 +343,9 @@ static cn_status proj_open(struct cy_bind *bind, struct cy_bind_frame *frame)
         return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_COLUMN_NAME_CONFLICT, frame->node.offset,
                        "two columns have the same name");
     CN_TRY(proj_classify(bind, &proj));
+    if (proj.aggregating && (frame->node.flags & CY_FLAG_GQL_NO_AGG))
+        return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_INVALID_AGGREGATION, frame->node.offset,
+                       "FILTER and LET take no aggregate");
     CN_TRY(cy_new(bind, &proj, sizeof proj, &frame->out));
     bind->ctx.proj = frame->out;
     frame->index = 0;

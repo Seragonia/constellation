@@ -63,6 +63,7 @@ cn_status sparql_syntax_error(struct lang_scanner *scanner, uint32_t detail, uin
 
 /* A symbol: a variable, blank node label or prefix, with its name bytes after the record; a name above SPARQL_NAME_MAX
  * is a temp large value instead, and the record holds its lob_loc after it. */
+/* SPARQL_SYM_BNODE: the columns of a BNODE(string) site. */
 enum : uint8_t { SPARQL_SYM_VAR = 1, SPARQL_SYM_LABEL, SPARQL_SYM_PREFIX, SPARQL_SYM_BNODE, SPARQL_SYM_TEMPLATE_LABEL };
 enum : uint32_t { SPARQL_NAME_MAX = 1000 };
 struct sparql_sym {
@@ -76,6 +77,7 @@ struct sparql_sym {
     uint64_t group; /* variable: serial of the last SELECT that groups by it */
     uint64_t proj;  /* variable: serial of the last SELECT that projects it */
     plan_ref value; /* prefix: its namespace IRI record */
+    uint64_t iri_at, iri_len; /* prefix: where its declared IRI's text is, for the check's function lookup */
 };
 
 /* The scope log: one entry per variable occurrence that binds, undone back to a mark when a scope ends. A variable's
@@ -160,6 +162,8 @@ struct sparql_check_frame {
 struct sparql_check {
     struct sparql_parse *parse;
     struct sparql_syms *syms;
+    struct binder *binder;
+    plan_ref prefix; /* the prefix of the PrefixDecl being checked */
     struct pc_stack frames;
     struct pc_stack scratch; /* the walks inside a SELECT clause */
     struct sparql_check_frame cur;
@@ -170,7 +174,8 @@ struct sparql_check {
     uint8_t name[SPARQL_NAME_MAX + 8];
 };
 
-void sparql_check_open(struct sparql_check *check, struct sparql_parse *parse, struct sparql_syms *syms);
+void sparql_check_open(struct sparql_check *check, struct sparql_parse *parse, struct sparql_syms *syms,
+                       struct binder *binder);
 /* One bounded turn: LANG_YIELD after SPARQL_TURN_NODES nodes, CN_OK when the whole tree passed. */
 [[nodiscard]] cn_status sparql_check_step(struct sparql_check *check);
 void sparql_check_close(struct sparql_check *check);

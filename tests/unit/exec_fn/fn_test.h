@@ -149,11 +149,11 @@ static inline cn_status fn_render_value(struct fn_render *render, const val_ref 
         fn_put(render, small);
         return CN_OK;
     }
-    if (tag == FMT_TAG_LIST || tag == FMT_TAG_MAP) {
+    if (tag == FMT_TAG_LIST || tag == FMT_TAG_SET || tag == FMT_TAG_MAP) {
         struct fn_iter iter;
         val_ref key, item;
         cn_status status = fn_iter_open(&iter, &fixture.ctx, value);
-        fn_put(render, tag == FMT_TAG_LIST ? "[" : "{");
+        fn_put(render, tag == FMT_TAG_MAP ? "{" : "[");
         for (uint32_t i = 0; status == CN_OK && (status = fn_iter_next(&iter, &key, &item)) == CN_OK; i++) {
             if (i > 0) fn_put(render, ", ");
             if (tag == FMT_TAG_MAP) {
@@ -163,7 +163,7 @@ static inline cn_status fn_render_value(struct fn_render *render, const val_ref 
             status = fn_render_value(render, &item);
         }
         fn_iter_close(&iter);
-        fn_put(render, tag == FMT_TAG_LIST ? "]" : "}");
+        fn_put(render, tag == FMT_TAG_MAP ? "}" : "]");
         return status == CN_EOF ? CN_OK : status;
     }
     if (value->tag == FMT_TAG_UNBOUND) {

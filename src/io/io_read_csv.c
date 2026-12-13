@@ -1,13 +1,28 @@
 /* The CSV, TSV and edge-list reader: a prelude from the source's start for the header and the sampled types, then the
  * rows of its range, each checked whole before its first cell goes into the batch. */
+#include "io_conv.h"
+#include "io_json.h"
 #include "io_read.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
+cn_status io_conv_base(const struct base_src *src, struct tmp_stream *pool)
+{
+    uint8_t buf[1024];
+    for (uint64_t off = 0; off < src->len;) {
+        uint32_t got = 0;
+        CN_TRY(src->read_at(src, off, buf, sizeof buf, &got));
+        if (got == 0) return CN_ERR_INTERNAL;
+        CN_TRY(tmp_stream_append(pool, (cn_slice){buf, got}));
+        off += got;
+    }
+    return CN_OK;
+}
+
 /* The window slab: the codec, column types and batch layout, header names, one unescaped value, compressed input,
- * decompressed input before transcoding, then the UTF-8 input. */
+ * decompressed input before transcoding, JSON Lines work, then the UTF-8 input. */
 enum : uint32_t {
     CSV_COLS_MAX = EXEC_SCHEMA_COLS_MAX - 1, /* column 0 is the input sequence */
     WIN_CODEC = 0,
@@ -22,12 +37,15 @@ enum : uint32_t {
     PACKED_BYTES = 8192,
     WIN_ENCODED = WIN_PACKED + PACKED_BYTES,
     ENCODED_BYTES = 4096,
-    WIN_INPUT = WIN_ENCODED + ENCODED_BYTES,
+    WIN_JSON = WIN_ENCODED + ENCODED_BYTES,
+    JSON_BYTES = 1536,
+    WIN_INPUT = WIN_JSON + JSON_BYTES,
     INPUT_BYTES = MEM_SLAB_BYTES - WIN_INPUT,
     FLOAT_TEXT_MAX = 63,
     META_BYTES = WIN_DEFS - WIN_TAGS,
 };
-static_assert(sizeof(struct io_codec) <= WIN_TAGS - WIN_CODEC && FMT_INLINE_VALUE_MAX < SCRATCH_BYTES);
+static_assert(sizeof(struct io_codec) <= WIN_TAGS - WIN_CODEC && IO_JSON_SCRATCH <= SCRATCH_BYTES);
+static_assert(sizeof(struct io_jsonl) <= JSON_BYTES && WIN_JSON % 8 == 0);
 
 enum csv_phase : uint8_t { CSV_STAGE, CSV_SAMPLE, CSV_ROWS, CSV_END };
 enum : uint8_t { TAG_SAMPLED = 0x80 }; /* a column whose type sampling decides */
@@ -48,17 +66,42 @@ static bool is_ttl(const struct io_reader_state *reader)
     return reader->format == IO_FMT_TURTLE || reader->format == IO_FMT_TRIG;
 }
 
+/* A document read whole and staged as the text format it converts to: N-Quads, or JSON Lines. */
+static bool is_doc(const struct io_reader_state *reader)
+{
+    return reader->format == IO_FMT_JSON || reader->format == IO_FMT_GRAPHML || reader->format == IO_FMT_RDFXML ||
+           reader->format == IO_FMT_JSONLD;
+}
+
+/* N-Quads, or an RDF document read as the N-Quads it is staged into. */
+static bool is_nquads(const struct io_reader_state *reader)
+{
+    return reader->format == IO_FMT_NQUADS || reader->format == IO_FMT_RDFXML || reader->format == IO_FMT_JSONLD;
+}
+
 static bool is_rdf(const struct io_reader_state *reader)
 {
-    return reader->format == IO_FMT_NTRIPLES || reader->format == IO_FMT_NQUADS || is_ttl(reader);
+    return reader->format == IO_FMT_NTRIPLES || is_nquads(reader) || is_ttl(reader);
+}
+
+/* JSON Lines, or a JSON or GraphML document read as the JSON Lines it is staged into. */
+static bool is_jsonl(const struct io_reader_state *reader)
+{
+    return reader->format == IO_FMT_JSONL || reader->format == IO_FMT_JSON || reader->format == IO_FMT_GRAPHML;
+}
+
+/* The text is read from the staged stream: a zstd source decompressed, or a document converted. */
+static bool from_staged(const struct io_reader_state *reader)
+{
+    return reader->u.csv.codec == IO_CODEC_ZSTD || reader->u.csv.doc_staged;
 }
 
 /* The row number of the record at ordinal record, the same in the messages, the reject records and the batch's sequence:
- * the first data row is 1; a header record, when there is one, is row 0 and counts in no data row. An N-Triples row is
- * its line. */
+ * the first data row is 1; a header record, when there is one, is row 0 and counts in no data row. An N-Triples or JSON
+ * Lines row is its line. */
 static uint64_t row_of(const struct io_reader_state *reader, uint64_t record)
 {
-    return reader->options->header && !is_rdf(reader) ? record : record + 1;
+    return reader->options->header && !is_rdf(reader) && !is_jsonl(reader) ? record : record + 1;
 }
 
 static struct io_codec *codec_of(struct io_reader_state *reader)
@@ -187,6 +230,42 @@ cn_status io_csv_names_read(struct io_reader_state *reader, uint64_t off, uint32
     return CN_OK;
 }
 
+struct io_jsonl *io_csv_jsonl(struct io_reader_state *reader)
+{
+    return (struct io_jsonl *)window_at(reader, WIN_JSON);
+}
+
+uint32_t io_csv_n_cols(const struct io_reader_state *reader)
+{
+    return reader->u.csv.n_cols;
+}
+
+cn_status io_csv_col_tag(struct io_reader_state *reader, uint32_t col, uint8_t *tag)
+{
+    return tag_get(reader, col, tag);
+}
+
+cn_status io_csv_col_span(struct io_reader_state *reader, uint32_t col, uint64_t *begin, uint32_t *len)
+{
+    struct csv_col entry = {0};
+    struct csv_col previous = {0};
+    CN_TRY(col_get(reader, col, &entry));
+    if (col > 0) CN_TRY(col_get(reader, col - 1, &previous));
+    *begin = previous.name_end;
+    *len = entry.name_end - previous.name_end;
+    return CN_OK;
+}
+
+cn_status io_csv_col_push(struct io_reader_state *reader)
+{
+    struct io_read_csv *csv = csv_of(reader);
+    const struct csv_col entry = {.name_end = csv->names_len};
+    CN_TRY(col_set(reader, csv->n_cols, &entry));
+    csv->n_cols++;
+    csv->has_names = true;
+    return CN_OK;
+}
+
 static uint64_t newlines(const uint8_t *bytes, uint32_t len)
 {
     uint64_t n = 0;
@@ -206,7 +285,8 @@ static cn_status raw_read(struct io_reader_state *reader, uint8_t *dst, uint32_t
     struct io_source *src = reader->src;
     cn_status status =
         src->read_at != nullptr ? src->read_at(src->ctx, csv->src_pos, dst, cap, n) : src->read(src->ctx, dst, cap, n);
-    if (status == CN_EOF) {
+    // No byte for a non-empty request is the end too, so a source that never says CN_EOF cannot spin the reader.
+    if (status == CN_EOF || (status == CN_OK && *n == 0 && cap > 0)) {
         csv->raw_eof = true;
         *n = 0;
         return CN_OK;
@@ -236,10 +316,11 @@ static cn_status start_pass(struct io_reader_state *reader, uint64_t begin, uint
     csv->in_len = csv->rec_off = csv->packed_off = csv->packed_len = csv->enc_off = csv->enc_len = 0;
     csv->raw_eof = csv->dec_eof = csv->in_eof = csv->window_full = false;
     csv->bom_checked = begin != 0;
-    csv->header_left = begin == 0 && reader->options->header && !is_rdf(reader);
+    csv->header_left = begin == 0 && reader->options->header && !is_rdf(reader) && !is_jsonl(reader);
     if (csv->codec != IO_CODEC_GZIP) return CN_OK;
     if (csv->codec_open) io_codec_close(codec_of(reader));
     csv->codec_open = false;
+    if (csv->doc_staged) return CN_OK;
     CN_TRY(io_codec_open(codec_of(reader), &reader->ctx->run, IO_CODEC_GZIP, true, UINT64_MAX));
     csv->codec_open = true;
     return CN_OK;
@@ -269,12 +350,152 @@ static cn_status stage(struct io_reader_state *reader)
     return CN_OK;
 }
 
+/* The JSON document's conversion to JSON Lines: an array's elements, one per line, or the one object. */
+struct json_doc {
+    uint64_t depth;
+    uint8_t top; /* 0 before the value, '[' or '{' */
+    bool in_string;
+    bool escape;
+    bool element; /* the array element being written has a byte */
+    bool comma;   /* the last byte at the array's own level was a comma */
+    bool done;
+};
+
+/* One byte of the document: what goes to the lines into out, n bytes; a reason for a document that is not one value. */
+static const char *json_doc_byte(struct json_doc *doc, uint8_t c, uint8_t *out, uint32_t *n)
+{
+    const bool ws = c == ' ' || c == '\t' || c == '\n' || c == '\r';
+    // A line end inside a string stays a control character the line's check refuses, without ending the line.
+    const uint8_t keep = c == '\n' || c == '\r' ? (doc->in_string ? 0x01 : ' ') : c;
+    *n = 0;
+    if (doc->done) return ws ? nullptr : "text after the JSON document";
+    if (doc->in_string) {
+        out[(*n)++] = keep;
+        doc->in_string = doc->escape || c != '"';
+        doc->escape = !doc->escape && c == '\\';
+        return nullptr;
+    }
+    if (doc->top == 0) {
+        if (ws) return nullptr;
+        if (c != '[' && c != '{') return "a JSON document is an array or an object";
+        doc->top = c;
+        doc->depth = 1;
+        if (c == '{') out[(*n)++] = c;
+        return nullptr;
+    }
+    if (doc->top == '[' && doc->depth == 1) {
+        if (ws) return nullptr;
+        if (c == ',' || c == ']') {
+            if (!doc->element && (c == ',' || doc->comma)) return "a value expected in the array";
+            if (doc->element) out[(*n)++] = '\n';
+            doc->element = false;
+            doc->comma = c == ',';
+            doc->done = c == ']';
+            return nullptr;
+        }
+        doc->element = true;
+    }
+    out[(*n)++] = keep;
+    doc->in_string = c == '"';
+    if (c == '[' || c == '{') doc->depth++;
+    // A close at the array's own level is the element's: its line's check refuses it.
+    if ((c == ']' || c == '}') && (doc->depth > 1 || doc->top == '{')) doc->depth--;
+    if (doc->top == '{' && doc->depth == 0) {
+        out[(*n)++] = '\n';
+        doc->done = true;
+    }
+    return nullptr;
+}
+
+static cn_status pull(struct io_reader_state *reader);
+
+/* A document's bytes as the input gives them, for a converter. */
+static cn_status stage_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *got)
+{
+    struct io_reader_state *reader = ctx;
+    struct io_read_csv *csv = csv_of(reader);
+    *got = 0;
+    while (csv->rec_off == csv->in_len) {
+        if (csv->in_eof) return CN_OK;
+        CN_TRY(pull(reader));
+    }
+    const uint32_t n = cap < csv->in_len - csv->rec_off ? cap : csv->in_len - csv->rec_off;
+    memcpy(dst, window_at(reader, WIN_INPUT) + csv->rec_off, n);
+    csv->rec_off += n;
+    *got = n;
+    return CN_OK;
+}
+
+/* The JSON document as JSON Lines, out through the scratch area. */
+static cn_status json_convert(struct io_reader_state *reader, struct io_conv_in *in, struct tmp_stream *lines,
+                              struct io_conv_error *err)
+{
+    struct json_doc doc = {0};
+    uint8_t *out = window_at(reader, WIN_SCRATCH);
+    uint8_t piece[512];
+    uint32_t used = 0;
+    uint64_t at = 0;
+    for (;;) {
+        uint32_t got = 0;
+        CN_TRY(in->read(in->ctx, piece, sizeof piece, &got));
+        if (got == 0) break;
+        uint32_t i = at == 0 && got >= 3 && memcmp(piece, "\xEF\xBB\xBF", 3) == 0 ? 3 : 0;
+        for (; i < got; i++) {
+            uint32_t n = 0;
+            err->reason = json_doc_byte(&doc, piece[i], out + used, &n);
+            if (err->reason != nullptr) {
+                err->offset = at + i;
+                return CN_ERR_IMPORT_CORRUPT;
+            }
+            used += n;
+            if (used + 2 > SCRATCH_BYTES) {
+                CN_TRY(tmp_stream_append(lines, (cn_slice){out, used}));
+                used = 0;
+            }
+        }
+        at += got;
+    }
+    if (doc.top != 0 && !doc.done) {
+        *err = (struct io_conv_error){at, "the JSON document ends inside a value"};
+        return CN_ERR_IMPORT_CORRUPT;
+    }
+    return used > 0 ? tmp_stream_append(lines, (cn_slice){out, used}) : CN_OK;
+}
+
+/* The document converted whole into a new temp stream, which becomes the staged one. */
+static cn_status doc_stage(struct io_reader_state *reader)
+{
+    struct io_read_csv *csv = csv_of(reader);
+    const struct io_options *options = reader->options;
+    struct run_ctx *run = &reader->ctx->run;
+    struct tmp_stream lines;
+    struct io_conv_in in = {.read = stage_read, .ctx = reader};
+    struct io_conv_error err = {0};
+    CN_TRY(start_pass(reader, 0, 0));
+    CN_TRY(tmp_stream_create(run, TMP_REWINDABLE, &lines));
+    cn_status status = reader->format == IO_FMT_JSON ? json_convert(reader, &in, &lines, &err)
+                       : reader->format == IO_FMT_GRAPHML
+                           ? io_conv_graphml(run, options, options->graphml_edges, &in, &lines, &err)
+                       : reader->format == IO_FMT_RDFXML ? io_conv_rdfxml(run, options, &in, &lines, &err)
+                                                         : io_conv_jsonld(run, options, &in, &lines, &err);
+    if (status != CN_OK && err.reason != nullptr) status = io_source_error(reader, status, err.offset, err.reason);
+    if (status == CN_OK) status = tmp_stream_seal(&lines);
+    if (status != CN_OK) {
+        tmp_stream_drop(&lines);
+        return status;
+    }
+    tmp_stream_drop(&csv->staged);
+    csv->staged = lines;
+    csv->doc_staged = true;
+    return CN_OK;
+}
+
 /* Decompressed source bytes, before transcoding: from the staged zstd file, the inflater or the source. */
 static cn_status produce(struct io_reader_state *reader, uint8_t *dst, uint32_t cap, uint32_t *got)
 {
     struct io_read_csv *csv = csv_of(reader);
     *got = 0;
-    if (csv->codec == IO_CODEC_ZSTD) {
+    if (from_staged(reader)) {
         cn_status status = tmp_stream_read_at(&csv->staged, csv->dec_pos, dst, cap, got);
         if (status != CN_EOF) CN_TRY(status);
         csv->dec_eof = *got == 0;
@@ -400,7 +621,8 @@ static cn_status pull(struct io_reader_state *reader)
         return CN_OK;
     }
     uint32_t got = 0;
-    if (reader->options->encoding == IO_ENC_UTF8)
+    // A staged document was transcoded once, on its way in.
+    if (reader->options->encoding == IO_ENC_UTF8 || csv->doc_staged)
         CN_TRY(produce(reader, input + csv->in_len, room, &got));
     else
         CN_TRY(transcode(reader, input + csv->in_len, room, &got));
@@ -497,19 +719,24 @@ static bool parse_bool(cn_slice text, bool *out)
     return *out || same_word(text, "false");
 }
 
-/* A field's text, unescaped into the scratch area when it has escapes; false for a null. */
-static bool field_text(struct io_reader_state *reader, cn_slice raw, uint32_t decoded_len, bool quoted, cn_slice *out)
+/* A null has no bytes. Quoted empty strings retain their non-null pointer. */
+static cn_status field_text(struct io_reader_state *reader, cn_slice raw, uint32_t decoded_len, bool quoted, cn_slice *out)
 {
-    const struct io_options *options = reader->options;
-    if (!quoted && (raw.len == 0 || (options->null_text.len == raw.len && options->null_text.len > 0 &&
-                                     memcmp(raw.ptr, options->null_text.ptr, raw.len) == 0)))
-        return false;
+    const struct base_src *marker = &reader->options->null_text;
+    if (!quoted && (raw.len == 0 || (raw.ptr != nullptr && raw.len == marker->len))) {
+        bool same;
+        CN_TRY(io_csv_match(marker, 0, raw, &same));
+        if (same) {
+            *out = (cn_slice){0};
+            return CN_OK;
+        }
+    }
     *out = raw;
     if (quoted && decoded_len != raw.len && decoded_len <= FMT_INLINE_VALUE_MAX) {
         io_csv_unescape(&csv_of(reader)->dialect, raw, window_at(reader, WIN_SCRATCH));
         *out = (cn_slice){window_at(reader, WIN_SCRATCH), decoded_len};
     }
-    return true;
+    return CN_OK;
 }
 
 /* The length of bytes without a UTF-8 sequence cut at its end. */
@@ -601,10 +828,10 @@ static cn_status set_long(struct io_reader_state *reader, struct exec_batch *bat
     return io_set_long(reader, batch, col, FMT_TAG_STRING, long_pieces, &walk);
 }
 
-/* The reason a field's text does not fit a column of type tag. */
-static const char *type_reason(uint8_t tag)
+const char *io_type_reason(uint8_t tag)
 {
     switch (tag) {
+    case FMT_TAG_STRING: return "not a string";
     case FMT_TAG_INTEGER: return "not an integer";
     case FMT_TAG_FLOAT: return "not a float";
     case FMT_TAG_DATE: return "not a date";
@@ -639,7 +866,7 @@ static cn_status temporal_field(uint8_t tag, cn_slice text, val_ref *out, const 
     struct temporal_sink sink = {{temporal_write}, encoded, 0, sizeof(encoded)};
     cn_status status = val_temporal_parse(tag, text, &sink.base);
     if (status == CN_ERR_ARGUMENT) {
-        *reason = type_reason(tag);
+        *reason = io_type_reason(tag);
         return CN_ERR_IMPORT_CORRUPT;
     }
     CN_TRY(status);
@@ -682,25 +909,26 @@ static cn_status field_value(struct io_reader_state *reader, uint8_t tag, cn_sli
 {
     cn_slice text;
     *out = (val_ref){.tag = FMT_TAG_NULL};
-    if (!field_text(reader, raw, decoded_len, quoted, &text)) return CN_OK;
+    CN_TRY(field_text(reader, raw, decoded_len, quoted, &text));
+    if (text.ptr == nullptr) return CN_OK;
     bool flag = false;
     switch (tag) {
     case FMT_TAG_INTEGER:
         out->tag = FMT_TAG_INTEGER;
         if (parse_int(text, &out->u.i)) return CN_OK;
-        *reason = type_reason(tag);
+        *reason = io_type_reason(tag);
         return CN_ERR_IMPORT_CORRUPT;
     case FMT_TAG_FLOAT:
         out->tag = FMT_TAG_FLOAT;
         if (parse_float(text, &out->u.f)) return CN_OK;
-        *reason = type_reason(tag);
+        *reason = io_type_reason(tag);
         return CN_ERR_IMPORT_CORRUPT;
     case FMT_TAG_TRUE:
         if (parse_bool(text, &flag)) {
             out->tag = flag ? FMT_TAG_TRUE : FMT_TAG_FALSE;
             return CN_OK;
         }
-        *reason = type_reason(tag);
+        *reason = io_type_reason(tag);
         return CN_ERR_IMPORT_CORRUPT;
     case FMT_TAG_DATE:
     case FMT_TAG_LOCAL_TIME:
@@ -748,8 +976,12 @@ static cn_status sample_value(struct io_reader_state *reader, uint32_t col, cn_s
     cn_slice text;
     CN_TRY(tag_get(reader, col, &tag));
     uint8_t before = tag;
-    if ((tag & TAG_SAMPLED) != 0 && decoded_len > FMT_INLINE_VALUE_MAX) tag = TAG_SAMPLED | FMT_TAG_STRING;
-    if ((tag & TAG_SAMPLED) != 0 && field_text(reader, raw, decoded_len, quoted, &text)) {
+    if ((tag & TAG_SAMPLED) == 0) return CN_OK;
+    CN_TRY(field_text(reader, raw, decoded_len, quoted, &text));
+    if (text.len == 0 && !quoted) return CN_OK;
+    if (decoded_len > FMT_INLINE_VALUE_MAX) {
+        tag = TAG_SAMPLED | FMT_TAG_STRING;
+    } else {
         int64_t integer = 0;
         double real = 0;
         bool flag = false;
@@ -799,11 +1031,36 @@ static cn_status name_field(void *ctx, cn_slice raw, uint32_t decoded_len, bool 
     return CN_OK;
 }
 
+/* A JSON Lines line of the sample: its new keys become columns. */
+static cn_status jsonl_sample(struct io_reader_state *reader, struct io_nt_line *line, uint64_t start, cn_slice raw)
+{
+    struct io_read_csv *csv = csv_of(reader);
+    bool sampled = false;
+    uint64_t at = 0;
+    const char *reason = nullptr;
+    cn_status status = io_jsonl_sample(reader, line, &sampled, &at, &reason);
+    if (status != CN_OK)
+        return reason == nullptr ? status : io_row_error(reader, status, row_of(reader, csv->record), 0, start + at, reason, raw);
+    csv->sampled += sampled ? 1 : 0;
+    return CN_OK;
+}
+
+/* A line's text without its line end. */
+static uint32_t line_text(const uint8_t *bytes, uint32_t len)
+{
+    while (len > 0 && (bytes[len - 1] == '\n' || bytes[len - 1] == '\r')) len--;
+    return len;
+}
+
 /* The prelude's record: the header's names, the column count, or a sampled row. */
 static cn_status sample_record(struct io_reader_state *reader, const uint8_t *bytes, uint32_t len)
 {
     struct io_read_csv *csv = csv_of(reader);
     struct field_walk walk = {.reader = reader};
+    if (is_jsonl(reader)) {
+        struct io_nt_line line = {.mem = bytes, .len = line_text(bytes, len)};
+        return jsonl_sample(reader, &line, csv->in_base + csv->rec_off, (cn_slice){bytes, len});
+    }
     if (csv->header_left) {
         csv->header_left = false;
         if (reader->options->schema != nullptr) return CN_OK;
@@ -957,13 +1214,25 @@ static cn_status long_field(struct long_record *rec, uint32_t index, uint64_t *o
     CN_TRY(long_len_get(rec, index, &stored));
     uint32_t len = stored & ~LONG_QUOTED;
     *quoted = (stored & LONG_QUOTED) != 0;
-    *text = (cn_slice){window_at(rec->reader, WIN_SCRATCH), len};
+    *text = (cn_slice){len <= FMT_INLINE_VALUE_MAX ? window_at(rec->reader, WIN_SCRATCH) : nullptr, len};
     if (len <= FMT_INLINE_VALUE_MAX) {
         for (uint32_t done = 0, got = 0; done < len; done += got) {
             CN_TRY(tmp_stream_read_at(&rec->fields, *off + done, window_at(rec->reader, WIN_SCRATCH) + done, len - done,
                                       &got));
             if (got == 0) return CN_ERR_CORRUPT_TEMP;
         }
+    } else if (!*quoted && len == rec->reader->options->null_text.len) {
+        bool same = true;
+        for (uint32_t done = 0; same && done < len;) {
+            uint32_t got = 0;
+            uint8_t *buf = window_at(rec->reader, WIN_SCRATCH);
+            CN_TRY(tmp_stream_read_at(&rec->fields, *off + done, buf,
+                                      len - done < SCRATCH_BYTES ? len - done : SCRATCH_BYTES, &got));
+            if (got == 0) return CN_ERR_CORRUPT_TEMP;
+            CN_TRY(io_csv_match(&rec->reader->options->null_text, done, (cn_slice){buf, got}, &same));
+            done += got;
+        }
+        if (same) text->len = 0;
     }
     *off += len;
     return CN_OK;
@@ -1006,6 +1275,14 @@ static cn_status long_header(struct io_reader_state *reader, struct long_record 
 static cn_status long_sample(struct io_reader_state *reader, struct long_record *rec)
 {
     struct io_read_csv *csv = csv_of(reader);
+    if (is_jsonl(reader)) {
+        // A 0xFF byte split the line: not UTF-8, so the rows pass refuses it.
+        if (rec->n_fields != 1) return CN_OK;
+        uint32_t stored = 0;
+        CN_TRY(long_len_get(rec, 0, &stored));
+        struct io_nt_line line = {.stream = &rec->fields, .len = stored & ~LONG_QUOTED};
+        return jsonl_sample(reader, &line, rec->start, (cn_slice){nullptr, 0});
+    }
     if (csv->header_left) return reader->options->schema != nullptr ? CN_OK : long_header(reader, rec);
     if (csv->n_cols == 0 && !csv->has_names) {
         if (rec->n_fields > CSV_COLS_MAX)
@@ -1042,7 +1319,7 @@ static cn_status long_value_of(struct long_record *rec, uint32_t index, uint64_t
         return field_value(reader, tag, text, (uint32_t)text.len, quoted, value, reason);
     *value = (val_ref){.tag = FMT_TAG_STRING};
     if (tag != FMT_TAG_STRING) {
-        *reason = type_reason(tag);
+        *reason = io_type_reason(tag);
         return CN_ERR_IMPORT_CORRUPT;
     }
     if (temp_pieces(reader, &rec->fields, start, text.len, utf8_piece, nullptr) == CN_OK) return CN_OK;
@@ -1085,7 +1362,7 @@ static cn_status nt_row(struct io_reader_state *reader, struct exec_batch *out, 
     struct io_nt_statement statement;
     uint32_t column = 0;
     const char *reason = nullptr;
-    cn_status status = io_nt_parse(line, reader->format == IO_FMT_NQUADS, &statement, &column, &reason);
+    cn_status status = io_nt_parse(line, is_nquads(reader), &statement, &column, &reason);
     if (status == CN_ERR_UNSUPPORTED_RDF12) return io_row_error(reader, status, row, column, start, reason, raw);
     if (status != CN_OK) {
         if (reason == nullptr) return status;
@@ -1122,6 +1399,55 @@ static cn_status nt_long(struct io_reader_state *reader, struct long_record *rec
     CN_TRY(long_len_get(rec, 0, &stored));
     struct io_nt_line line = {.stream = &rec->fields, .len = stored & ~LONG_QUOTED};
     return nt_row(reader, out, &line, (cn_slice){nullptr, 0}, rec);
+}
+
+/* A JSON Lines line: its object into out, checked whole first; a blank line skipped. raw is the line in the window,
+ * or rec the one staged in temp; CN_PENDING when the batch is full, as for a CSV row. */
+static cn_status jsonl_row(struct io_reader_state *reader, struct exec_batch *out, struct io_nt_line *line, cn_slice raw,
+                           struct long_record *rec)
+{
+    struct io_read_csv *csv = csv_of(reader);
+    uint64_t row = row_of(reader, csv->record);
+    uint64_t start = rec != nullptr ? rec->start : csv->in_base + csv->rec_off;
+    uint32_t column = 0;
+    uint64_t at = 0;
+    const char *reason = nullptr;
+    bool empty = false;
+    cn_status status = io_jsonl_check(reader, line, &column, &at, &reason, &empty);
+    if (status != CN_OK) {
+        if (reason == nullptr) return status;
+        CN_TRY(rec != nullptr ? long_reject(rec, status, row, column, reason)
+                              : io_row_reject(reader, status, row, column, start + at, reason, raw));
+        reader->counts.rows_read++;
+        return CN_OK;
+    }
+    if (empty) return CN_OK;
+    status = exec_batch_row_begin(out);
+    if (status == CN_PENDING && rec != nullptr) return CN_ERR_INTERNAL; /* the batch was emptied first */
+    CN_TRY(status);
+    val_ref sequence = {.tag = FMT_TAG_INTEGER, .u.i = (int64_t)row};
+    CN_TRY(exec_batch_cell_set(reader->ctx, out, 0, &sequence));
+    CN_TRY(io_jsonl_set(reader, out, line));
+    status = exec_batch_row_end(reader->ctx, out);
+    if (status == CN_PENDING && out->rows == 0)
+        return io_row_error(reader, CN_ERR_IMPORT_LIMIT, row, 0, start, "row larger than a batch", raw);
+    CN_TRY(status);
+    reader->counts.rows_read++;
+    reader->counts.rows_emitted++;
+    return CN_OK;
+}
+
+static cn_status jsonl_long(struct io_reader_state *reader, struct long_record *rec, struct exec_batch *out)
+{
+    if (rec->n_fields != 1) {
+        CN_TRY(long_reject(rec, CN_ERR_IMPORT_CORRUPT, row_of(reader, csv_of(reader)->record), 0, "invalid UTF-8"));
+        reader->counts.rows_read++;
+        return CN_OK;
+    }
+    uint32_t stored = 0;
+    CN_TRY(long_len_get(rec, 0, &stored));
+    struct io_nt_line line = {.stream = &rec->fields, .len = stored & ~LONG_QUOTED};
+    return jsonl_row(reader, out, &line, (cn_slice){nullptr, 0}, rec);
 }
 
 /* A Turtle or TriG record, in the window or rec's staged one; CN_PENDING when the batch is full. */
@@ -1176,6 +1502,7 @@ static cn_status long_row(struct io_reader_state *reader, struct long_record *re
     struct io_read_csv *csv = csv_of(reader);
     if (is_ttl(reader)) return ttl_long(reader, rec, out);
     if (is_rdf(reader)) return nt_long(reader, rec, out);
+    if (is_jsonl(reader)) return jsonl_long(reader, rec, out);
     const char *reason = rec->n_fields > csv->n_cols   ? "more fields than columns"
                          : rec->n_fields < csv->n_cols ? "fewer fields than columns"
                                                        : nullptr;
@@ -1312,11 +1639,10 @@ static cn_status add_row(struct io_reader_state *reader, struct exec_batch *out,
         struct io_nt_line line = {.mem = bytes, .len = len};
         return ttl_row(reader, out, &line, (cn_slice){bytes, len}, nullptr);
     }
-    if (is_rdf(reader)) {
-        uint32_t text = len;
-        while (text > 0 && (bytes[text - 1] == '\n' || bytes[text - 1] == '\r')) text--;
-        struct io_nt_line line = {.mem = bytes, .len = text};
-        return nt_row(reader, out, &line, (cn_slice){bytes, len}, nullptr);
+    if (is_rdf(reader) || is_jsonl(reader)) {
+        struct io_nt_line line = {.mem = bytes, .len = line_text(bytes, len)};
+        return is_jsonl(reader) ? jsonl_row(reader, out, &line, (cn_slice){bytes, len}, nullptr)
+                                : nt_row(reader, out, &line, (cn_slice){bytes, len}, nullptr);
     }
     struct field_walk walk = {.reader = reader, .batch = out};
     cn_status status = io_csv_fields(&csv->dialect, bytes, len, check_field, &walk);
@@ -1374,11 +1700,20 @@ static cn_status declared_types(struct io_reader_state *reader)
         struct io_column column;
         CN_TRY(schema->column(schema->ctx, i, &column));
         uint8_t tag = column.tag == FMT_TAG_FALSE ? FMT_TAG_TRUE : column.tag;
+        // An undeclared JSON Lines column takes each value as its JSON type; its keys are looked up by name.
         if (tag == FMT_TAG_NULL)
-            tag = reader->options->all_text ? FMT_TAG_STRING : TAG_SAMPLED;
+            tag = is_jsonl(reader) ? 0 : reader->options->all_text ? FMT_TAG_STRING : TAG_SAMPLED;
         else if (!declarable(tag))
             return base_error_set(reader->ctx->run.error, CN_ERR_UNSUPPORTED, 0,
                                   "column type is not available for CSV in this build");
+        if (is_jsonl(reader)) {
+            if (column.name.len > NAMES_BYTES)
+                return base_error_set(reader->ctx->run.error, CN_ERR_IMPORT_LIMIT, 0,
+                                      "column name longer than 8192 bytes");
+            CN_TRY(io_csv_names_add(reader, column.name.ptr, (uint32_t)column.name.len));
+            CN_TRY(col_set(reader, i, &(struct csv_col){.name_end = csv->names_len, .tag = tag}));
+            continue;
+        }
         CN_TRY(tag_set(reader, i, tag));
     }
     return CN_OK;
@@ -1387,8 +1722,9 @@ static cn_status declared_types(struct io_reader_state *reader)
 static cn_status needs_sample(struct io_reader_state *reader, bool *out)
 {
     const struct io_read_csv *csv = &reader->u.csv;
-    *out = !is_rdf(reader);
-    if (reader->options->schema == nullptr || is_rdf(reader)) return CN_OK;
+    // JSON Lines samples only for its column names.
+    *out = is_jsonl(reader) ? reader->options->schema == nullptr : !is_rdf(reader);
+    if (reader->options->schema == nullptr || is_rdf(reader) || is_jsonl(reader)) return CN_OK;
     for (uint32_t i = 0; i < csv->n_cols; i++) {
         uint8_t tag = 0;
         CN_TRY(tag_get(reader, i, &tag));
@@ -1417,6 +1753,8 @@ cn_status io_csv_open(struct io_reader_state *reader)
             csv->cols_open = true;
             CN_TRY(io_ttl_open(reader));
         }
+    } else if (is_jsonl(reader)) {
+        csv->dialect = (struct io_csv_dialect){.delimiter = 0xFF};
     } else {
         CN_TRY(io_csv_dialect_from(&dialect_options, reader->format != IO_FMT_CSV, &csv->dialect, error));
     }
@@ -1427,12 +1765,16 @@ cn_status io_csv_open(struct io_reader_state *reader)
     bool ranged = reader->range.begin != 0 || reader->range.end != UINT64_MAX;
     if (ranged && (csv->codec != IO_CODEC_NONE || reader->src->read_at == nullptr))
         return base_error_set(error, CN_ERR_ARGUMENT, 0, "a range needs an uncompressed seekable source");
+    if (ranged && is_doc(reader))
+        return base_error_set(error, CN_ERR_ARGUMENT, 0, "a document is read whole, not by range");
     if (options->schema != nullptr) CN_TRY(declared_types(reader));
     bool sampling = false;
     CN_TRY(needs_sample(reader, &sampling));
-    if (sampling && csv->codec != IO_CODEC_ZSTD && reader->src->read_at == nullptr)
+    // A zstd source and a document are staged in temp first, so the sample and the rows read them again.
+    const bool staging = csv->codec == IO_CODEC_ZSTD || is_doc(reader);
+    if (sampling && !staging && reader->src->read_at == nullptr)
         return base_error_set(error, CN_ERR_ARGUMENT, 0, "sampling a stream source needs it staged as seekable first");
-    csv->phase = csv->codec == IO_CODEC_ZSTD ? CSV_STAGE : sampling ? CSV_SAMPLE : CSV_ROWS;
+    csv->phase = staging ? CSV_STAGE : sampling ? CSV_SAMPLE : CSV_ROWS;
     if (csv->phase == CSV_ROWS) return start_pass(reader, reader->range.begin, reader->range.first_record);
     return csv->phase == CSV_SAMPLE ? start_pass(reader, 0, 0) : CN_OK;
 }
@@ -1442,7 +1784,8 @@ static cn_status prelude(struct io_reader_state *reader)
 {
     struct io_read_csv *csv = csv_of(reader);
     if (csv->phase == CSV_STAGE) {
-        CN_TRY(stage(reader));
+        if (csv->codec == IO_CODEC_ZSTD) CN_TRY(stage(reader));
+        if (is_doc(reader)) CN_TRY(doc_stage(reader));
         bool sampling = false;
         CN_TRY(needs_sample(reader, &sampling));
         csv->phase = sampling ? CSV_SAMPLE : CSV_ROWS;
@@ -1456,7 +1799,7 @@ static cn_status prelude(struct io_reader_state *reader)
     return CN_OK;
 }
 
-cn_status io_csv_next(struct io_reader_state *reader, struct exec_batch *out)
+static cn_status csv_next(struct io_reader_state *reader, struct exec_batch *out)
 {
     struct io_read_csv *csv = csv_of(reader);
     CN_TRY(prelude(reader));
@@ -1508,6 +1851,15 @@ cn_status io_csv_next(struct io_reader_state *reader, struct exec_batch *out)
     if (out->rows == 0) return CN_EOF;
     reader->batch_no++;
     return CN_OK;
+}
+
+cn_status io_csv_next(struct io_reader_state *reader, struct exec_batch *out)
+{
+    if (!is_jsonl(reader)) return csv_next(reader, out);
+    CN_TRY(io_jsonl_open(reader));
+    cn_status status = csv_next(reader, out);
+    io_jsonl_close(reader);
+    return status;
 }
 
 static cn_status csv_column(void *ctx, uint64_t index, struct io_column *out)
@@ -1588,7 +1940,7 @@ cn_status io_csv_park(struct io_reader_state *reader)
 {
     struct io_read_csv *csv = csv_of(reader);
     // A stream cannot be read again from the resume point; a staged zstd source can.
-    if (reader->src->read_at == nullptr && (csv->codec != IO_CODEC_ZSTD || csv->phase < CSV_ROWS))
+    if (reader->src->read_at == nullptr && (!from_staged(reader) || csv->phase < CSV_ROWS))
         return base_error_set(reader->ctx->run.error, CN_ERR_ARGUMENT, 0,
                               "a stream source must be made seekable before it can be parked");
     if (csv->codec_open) io_codec_close(codec_of(reader));
@@ -1606,7 +1958,7 @@ cn_status io_csv_park(struct io_reader_state *reader)
     if (status == CN_OK) status = tmp_stream_append(&meta, (cn_slice){window_at(reader, WIN_TAGS), META_BYTES});
     if (status == CN_OK && !csv->names_open)
         status = tmp_stream_append(&meta, (cn_slice){window_at(reader, WIN_NAMES), csv->names_len});
-    if (status == CN_OK && csv->codec == IO_CODEC_ZSTD) {
+    if (status == CN_OK && from_staged(reader)) {
         uint8_t staged[TMP_SAVED_BYTES];
         tmp_stream_save(&csv->staged, staged);
         status = tmp_stream_append(&meta, (cn_slice){staged, TMP_SAVED_BYTES});
@@ -1630,7 +1982,7 @@ static cn_status resume_rows(struct io_reader_state *reader)
     uint64_t record = csv->record;
     bool header_left = csv->header_left;
     bool bom_checked = csv->bom_checked;
-    bool direct = reader->options->encoding == IO_ENC_UTF8 && csv->codec != IO_CODEC_GZIP;
+    bool direct = csv->doc_staged || (reader->options->encoding == IO_ENC_UTF8 && csv->codec != IO_CODEC_GZIP);
     CN_TRY(start_pass(reader, direct ? target : reader->range.begin, record));
     while (csv->in_base + csv->in_len < target) {
         if (csv->in_eof) return CN_ERR_INTERNAL;
@@ -1668,10 +2020,10 @@ cn_status io_csv_unpark(struct io_reader_state *reader)
         status = read_all(&meta, off, window_at(reader, WIN_NAMES), csv->names_len);
         off += csv->names_len;
     }
-    if (status == CN_OK && csv->codec == IO_CODEC_ZSTD) status = read_all(&meta, off, staged, TMP_SAVED_BYTES);
+    if (status == CN_OK && from_staged(reader)) status = read_all(&meta, off, staged, TMP_SAVED_BYTES);
     tmp_stream_drop(&meta);
     CN_TRY(status);
-    if (csv->codec == IO_CODEC_ZSTD) CN_TRY(tmp_stream_load(&reader->ctx->run, staged, &csv->staged));
+    if (from_staged(reader)) CN_TRY(tmp_stream_load(&reader->ctx->run, staged, &csv->staged));
     if (csv->phase != CSV_ROWS) return CN_OK;
     if (csv->cols_open) CN_TRY(pc_array_unpark(&csv->cols, 2));
     if (csv->names_open) CN_TRY(pc_array_unpark(&csv->names, 2));

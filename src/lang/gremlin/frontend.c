@@ -18,6 +18,7 @@ static cn_status gremlin_step(struct lang_compile *compile, bool *done)
     }
     struct plan_sem sem = lang_gremlin_frontend.sem;
     sem.value_keyed = state->value_keyed;
+    sem.drop_null_properties = state->drop_null_properties;
     CN_TRY(lang_compile_set_result(compile, state->plan, &sem));
     *done = true;
     return CN_OK;

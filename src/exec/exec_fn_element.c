@@ -32,23 +32,54 @@ static cn_status element_gone(struct exec_ctx *ctx, cn_status status)
                : status;
 }
 
+/* The last short name a worker read in a statement: a label or key repeats from row to row, and a name id keeps its
+ * name for the statement, so a repeat skips the store's lookup. */
+enum : uint32_t { NAME_KEPT_MAX = 64 };
+static _Thread_local struct {
+    const struct exec_ctx *ctx;
+    uint64_t closed, id;
+    uint32_t len; /* UINT32_MAX: nothing kept */
+    uint8_t kind;
+    uint8_t bytes[NAME_KEPT_MAX];
+} kept_name = {.len = UINT32_MAX};
+
 struct name_sink {
     struct val_sink base;
     struct fn_out *text;
+    uint32_t len;
 };
 
 static cn_status name_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
 {
-    return fn_out_add(((struct name_sink *)(void *)sink)->text, bytes, n);
+    struct name_sink *name = (struct name_sink *)(void *)sink;
+    bool fits = name->len != UINT32_MAX && n <= NAME_KEPT_MAX - name->len;
+    if (fits) memcpy(kept_name.bytes + name->len, bytes, n);
+    name->len = fits ? name->len + n : UINT32_MAX;
+    return fn_out_add(name->text, bytes, n);
 }
 
 cn_status fn_element_name(struct exec_ctx *ctx, uint8_t kind, uint64_t id, val_ref *out)
 {
     struct fn_out text;
-    struct name_sink sink = {{name_write}, &text};
     fn_out_init(&text, ctx, FMT_TAG_STRING);
+    if (kept_name.ctx == ctx && kept_name.closed == ctx->closed && kept_name.kind == kind && kept_name.id == id &&
+        kept_name.len != UINT32_MAX) {
+        cn_status status = fn_out_add(&text, kept_name.bytes, kept_name.len);
+        if (status == CN_OK) return fn_out_end(&text, out);
+        fn_out_close(&text);
+        return status;
+    }
+    struct name_sink sink = {{name_write}, &text, 0};
+    kept_name.len = UINT32_MAX; // the read below overwrites the kept bytes
     cn_status status = store_name_get(ctx->txn, kind, id, &sink.base);
-    if (status == CN_OK) return fn_out_end(&text, out);
+    if (status == CN_OK) {
+        kept_name.ctx = ctx;
+        kept_name.closed = ctx->closed;
+        kept_name.kind = kind;
+        kept_name.id = id;
+        kept_name.len = sink.len;
+        return fn_out_end(&text, out);
+    }
     fn_out_close(&text);
     return status;
 }
@@ -138,16 +169,18 @@ struct prop_walk {
     uint64_t last_prop, last_ordinal;
 };
 
-static cn_status prop_count(void *arg, uint64_t, cn_slice, bool)
+/* The user-supplied id (@id, 06-model.md) is the element's id, read through Gremlin's id(), not one of its entries. */
+static cn_status prop_count(void *arg, uint64_t prop, cn_slice, bool)
 {
     uint64_t *count = arg;
-    (*count)++;
+    if (prop != FMT_PROP_USERID) (*count)++;
     return CN_OK;
 }
 
 static cn_status prop_fill(void *arg, uint64_t prop, cn_slice enc, bool is_lob)
 {
     struct prop_walk *walk = arg;
+    if (prop == FMT_PROP_USERID) return CN_OK;
     if (walk->at == walk->n) return CN_ERR_CORRUPT_PAGE;
     val_ref *pair = walk->pairs + 2 * walk->at;
     CN_TRY(fn_element_name(walk->ctx, FMT_NAME_PROPERTY, prop, &pair[0]));

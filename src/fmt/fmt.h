@@ -254,6 +254,8 @@ enum fmt_value_tag : uint8_t {
     FMT_TAG_PROPERTY = 0x1B,
     FMT_TAG_UNBOUND = 0x1C,
     FMT_TAG_MERGE_SUM = 0x1D,
+    FMT_TAG_VALUE_MAP = 0x1E,
+    FMT_TAG_OBJECT_PATH = 0x1F,
 };
 
 enum fmt_vector_elem : uint8_t { FMT_VEC_F16 = 1, FMT_VEC_F32 = 2, FMT_VEC_F64 = 3, FMT_VEC_I8 = 4 };

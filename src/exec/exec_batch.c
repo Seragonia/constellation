@@ -31,6 +31,14 @@ static struct row_state *row_state(struct exec_batch *batch)
     return (struct row_state *)(void *)batch->reserved;
 }
 
+/* A row's count of a temp large value; temps only ever makes the batch full early, so an aborted row leaves it. */
+static cn_status temp_ref(struct exec_ctx *ctx, struct exec_batch *batch, const val_ref *value)
+{
+    CN_TRY(exec_lob_ref(ctx->lobs, (const lob_loc *)(const void *)value->u.raw));
+    if (batch->temps < UINT16_MAX) batch->temps++;
+    return CN_OK;
+}
+
 static struct lob_writer *ov_writer(struct exec_batch *batch)
 {
     return (struct lob_writer *)(void *)((uint8_t *)batch + MEM_SLAB_BYTES - OV_WRITER_BYTES);
@@ -44,6 +52,8 @@ enum exec_body exec_tag_body(uint8_t tag)
     case FMT_TAG_STRING:
     case FMT_TAG_BYTES:
     case FMT_TAG_LIST:
+    case FMT_TAG_VALUE_MAP:
+    case FMT_TAG_OBJECT_PATH:
     case FMT_TAG_MAP:
     case FMT_TAG_PATH:
     case FMT_TAG_DECIMAL:
@@ -63,7 +73,7 @@ enum exec_body exec_tag_body(uint8_t tag)
 
 bool exec_tag_known(uint8_t tag)
 {
-    return tag <= FMT_TAG_MERGE_SUM;
+    return tag <= FMT_TAG_OBJECT_PATH;
 }
 
 bool exec_value_write(base_wcursor *cursor, const val_ref *value)
@@ -275,6 +285,7 @@ void exec_batch_clear(struct exec_batch *batch)
     batch->n_sel = 0;
     batch->has_sel = 0;
     batch->heap_used = 0;
+    batch->temps = 0;
     memset(batch->reserved, 0, sizeof batch->reserved);
     uint32_t words = (batch->capacity + BITS_WORD - 1u) / BITS_WORD;
     for (uint32_t i = 0; i < n_phys(batch); i++) {
@@ -358,6 +369,36 @@ uint16_t *exec_batch_sel(struct exec_batch *batch)
 uint32_t exec_batch_bytes(const struct exec_batch *batch)
 {
     return batch->heap_start + batch->heap_used;
+}
+
+bool exec_batch_span(const struct exec_batch *batch, uint32_t i, uint32_t *off, uint32_t *len)
+{
+    const uint32_t phys = n_phys(batch);
+    const uint32_t words = (batch->capacity + BITS_WORD - 1u) / BITS_WORD;
+    if (i < 2) {
+        *off = i == 0 ? 0 : EXEC_BATCH_HDR_BYTES;
+        *len = i == 0 ? EXEC_BATCH_HDR_BYTES : first_vector(phys) - EXEC_BATCH_HDR_BYTES;
+        return true;
+    }
+    i -= 2;
+    if (i < 2 * phys) {
+        const struct exec_col *column = &dir(batch)[i / 2];
+        const uint32_t width = col_width(column->kind);
+        *off = column->offset + (i % 2 == 0 ? 0 : width * batch->capacity);
+        *len = i % 2 == 0 ? width * batch->rows : 8 * words * (1u + (column->flags & EXEC_COL_BOUND_BITMAP));
+        return true;
+    }
+    i -= 2 * phys;
+    *off = i == 0 ? batch->sel_off : batch->heap_start;
+    *len = i == 0 ? 2u * batch->n_sel : batch->heap_used;
+    return i < 2;
+}
+
+bool exec_batch_flat(const struct exec_batch *batch)
+{
+    for (uint32_t i = 0; i < EXEC_COLS_MAX / 64; i++)
+        if (batch->unflat[i] != 0) return false;
+    return true;
 }
 
 void exec_batch_assert_flat(const struct exec_batch *batch, uint32_t group)
@@ -540,6 +581,32 @@ cn_status exec_ov_next(struct exec_ov_iter *iter, uint32_t *col, val_ref *out)
     return status == CN_EOF ? CN_EOF : ov_corrupt(iter->ctx, status);
 }
 
+cn_status exec_row_read(struct exec_ctx *ctx, struct exec_row_reader *reader, const struct exec_batch *batch,
+                        uint32_t row, uint32_t col, val_ref *out)
+{
+    if (col < exec_batch_direct(batch)) {
+        exec_cell_get(batch, col, row, out);
+        return CN_OK;
+    }
+    CN_ASSERT(col < batch->n_cols);
+    if (!reader->open || col < reader->last) {
+        CN_TRY(exec_ov_open(ctx, batch, row, &reader->iter));
+        reader->open = true;
+        reader->ahead = false;
+    }
+    reader->last = col;
+    while (!reader->ahead || reader->at < col) {
+        cn_status status = exec_ov_next(&reader->iter, &reader->at, &reader->value);
+        if (status == CN_EOF)
+            reader->at = UINT32_MAX;
+        else
+            CN_TRY(status);
+        reader->ahead = true;
+    }
+    *out = reader->at == col ? reader->value : (val_ref){.tag = FMT_TAG_NULL};
+    return CN_OK;
+}
+
 /* Adds or gives back one reference on each temp large value a body names, also when it is itself a large value whose
  * own references the table walks at its drop. */
 static cn_status body_refs(struct exec_lobs *lobs, const struct run_ctx *run, const val_ref *body, uint32_t n_cols,
@@ -602,7 +669,7 @@ cn_status exec_batch_row_begin(struct exec_batch *batch)
 {
     struct row_state *rstate = row_state(batch);
     CN_ASSERT(!rstate->open);
-    if (batch->rows == batch->capacity) return CN_PENDING;
+    if (batch->rows == batch->capacity || batch->temps >= EXEC_BATCH_TEMPS) return CN_PENDING;
     row_reset(batch, batch->rows, true);
     *rstate = (struct row_state){.heap_start = batch->heap_used, .ov_next = OV_COL, .open = 1};
     return CN_OK;
@@ -749,7 +816,7 @@ static cn_status ov_set(struct exec_ctx *ctx, struct exec_batch *batch, uint32_t
     }
     /* The reference is taken before the entry is stored, so a dropped row never gives back one it did not take. */
     bool temp = exec_lob_is_temp(&ctx->run, value);
-    if (temp) CN_TRY(exec_lob_ref(ctx->lobs, (const lob_loc *)(const void *)value->u.raw));
+    if (temp) CN_TRY(temp_ref(ctx, batch, value));
     cn_status status = CN_OK;
     if (rstate->streaming) {
         status = lob_write(ov_writer(batch), (cn_slice){entry, len});
@@ -816,7 +883,7 @@ cn_status exec_batch_cell_set(struct exec_ctx *ctx, struct exec_batch *batch, ui
         } else {
             memcpy(cell->u.raw, stored.u.raw, sizeof cell->u.raw);
             if (stored.tag == FMT_TAG_LOB_REF && value->tag == FMT_TAG_LOB_REF && exec_lob_is_temp(&ctx->run, value))
-                CN_TRY(exec_lob_ref(ctx->lobs, (const lob_loc *)(const void *)value->u.raw));
+                CN_TRY(temp_ref(ctx, batch, value));
         }
     }
     bit_put(valid_words(batch, col), row, true);
@@ -1213,8 +1280,8 @@ cn_status exec_batch_check(const struct exec_batch *batch, uint32_t len, struct 
     if (len < EXEC_BATCH_HDR_BYTES || len > MEM_SLAB_BYTES) return corrupt(err, "temp batch length");
     if (batch->capacity == 0 || batch->capacity > EXEC_BATCH_ROWS_MAX || batch->rows > batch->capacity ||
         batch->n_sel > batch->rows || batch->has_sel > 1 || (batch->has_sel == 0 && batch->n_sel != 0) ||
-        !zero(batch->pad, sizeof batch->pad) || !zero(batch->reserved, sizeof batch->reserved) ||
-        !zero((const uint8_t *)batch->unflat, sizeof batch->unflat))
+        batch->pad != 0 || !zero(batch->reserved, sizeof batch->reserved) ||
+        !exec_batch_flat(batch))
         return corrupt(err, "temp batch header");
     uint32_t phys = n_phys(batch);
     if (len < align8(EXEC_BATCH_HDR_BYTES + 8u * phys)) return corrupt(err, "temp batch directory");

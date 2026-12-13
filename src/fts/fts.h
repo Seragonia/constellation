@@ -144,10 +144,10 @@ extern const struct exec_index_kind fts_index_kind;
  * names, its spec borrowing entry; CN_ERR_ARGUMENT naming it when there is none. */
 cn_status fts_index_find(struct exec_ctx *ctx, uint8_t cat_kind, const val_ref *name, struct cat_entry *entry,
                          struct cat_index *out);
-/* One reading table procedure for CALL, argument types arg_types[0..argc_max). */
+/* One reading table procedure for CALL, argument types arg_types[0..argc_max), flags FUNC_* of struct func_entry. */
 cn_status fts_proc_register(struct exec_funcs *funcs, const char *name,
                             cn_status (*call)(struct exec_ctx *, const val_ref *, uint32_t, struct exec_proc_sink *),
                             const struct func_column *outputs, uint16_t n_outputs, const uint32_t *arg_types,
-                            uint16_t argc_min, uint16_t argc_max);
+                            uint16_t argc_min, uint16_t argc_max, uint8_t flags);
 
 #endif

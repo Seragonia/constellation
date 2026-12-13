@@ -65,15 +65,21 @@ static void spool_body(void *, uint32_t, int *failed)
     reads(&spool, batch, 2, 5, failed);
     CN_CHECK(exec_spool_read(&spool, batch) == CN_EOF);
     exec_spool_park(&spool);
-    uint8_t head[4];
-    uint32_t n = 0;
-    CN_CHECK(fill(batch, 0) == CN_OK);
-    uint32_t first_len = exec_batch_bytes(batch);
-    CN_CHECK(exec_spool_read_at(&spool, 0, head, 4, &n) == CN_OK && n == 4);
-    CN_CHECK(((uint32_t)head[0] | (uint32_t)head[1] << 8 | (uint32_t)head[2] << 16 | (uint32_t)head[3] << 24) ==
-             first_len);
-    CN_CHECK(exec_spool_read_at(&spool, 4, (uint8_t *)batch + MEM_SLAB_BYTES / 2, 8, &n) == CN_OK && n == 8);
-    CN_CHECK(memcmp((uint8_t *)batch + MEM_SLAB_BYTES / 2, batch, 8) == 0);
+    CN_CHECK(exec_spool_first(&spool, batch) == CN_OK && holds(batch, 0));
+    exec_spool_close(&spool);
+    CN_CHECK(tmp_test_balanced(&fixture.base, 0));
+
+    /* A batch of one row takes its row's bytes, not its capacity's: 2,000 of them stay within 64 extents where whole batches would take 300. */
+    CN_CHECK(exec_spool_open(&spool, &fixture.ctx, TMP_FORWARD) == CN_OK);
+    for (uint32_t k = 0; k < 2000; k++) {
+        CN_CHECK(fill(batch, 0) == CN_OK && exec_spool_write(&spool, batch) == CN_OK);
+    }
+    CN_CHECK(exec_batch_bytes(batch) > 8192);
+    CN_CHECK(exec_spool_seal(&spool) == CN_OK && tmp_test_stats(&fixture.base).extents_used <= 64);
+    for (uint32_t k = 0; k < 2000; k++) {
+        CN_CHECK(exec_spool_read(&spool, batch) == CN_OK && holds(batch, 0));
+    }
+    CN_CHECK(exec_spool_read(&spool, batch) == CN_EOF);
     exec_spool_close(&spool);
     CN_CHECK(tmp_test_balanced(&fixture.base, 0));
 

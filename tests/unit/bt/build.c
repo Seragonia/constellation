@@ -313,7 +313,7 @@ static void value_summary_body(void *arg, uint32_t, int *failed)
     static struct fmt_summary sums[FMT_BLOCK_ROWS_MAX];
     const uint64_t n = 60000;
     uint64_t owner = bt_test_owner(test);
-    // The caller's summaries are required for KS_NPROP, refused elsewhere, and must be kinds 1 to 3 that encode.
+    // The caller's summaries are required for KS_NPROP, refused elsewhere, and must be kinds 0 to 3 that encode.
     for (uint32_t bad = 0; bad < 4; bad++) {
         uint16_t keyspace = bad == 1 ? FMT_KS_LABEL : FMT_KS_NPROP;
         CN_CHECK(bt_build_begin(&bld, &test->ctx, &test->meta, test->s.sm, owner, keyspace, FMT_PAGE_LEAF_PACKED, 2, 2,

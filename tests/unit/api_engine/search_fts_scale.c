@@ -2,69 +2,7 @@
  * corpus checked against a scan in C (18-search.md, Tests). */
 #include <stdlib.h>
 
-#include "engine_test.h"
-
-/* The rows of one statement as text, as search.c writes them: cells joined by '|', each row ended by ';'. */
-static cn_status scale_rows_text(cn_conn conn, const char *text, const cn_value *param, char *out, size_t cap)
-{
-    cn_stmt stmt;
-    cn_result result;
-    cn_batch batch;
-    size_t used = 0;
-    out[0] = 0;
-    cn_status status = cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, &stmt, nullptr);
-    if (status != CN_OK) return status;
-    if (param != nullptr) status = cn_bind_value(stmt, "p", 1, param);
-    if (status == CN_OK) status = cn_execute(stmt, &result, nullptr);
-    if (status == CN_OK) {
-        uint32_t cols = 0;
-        status = cn_result_column_count(result, &cols);
-        while (status == CN_OK && (status = cn_result_next(result, &batch, nullptr)) == CN_OK) {
-            uint32_t rows = 0;
-            status = cn_batch_rows(batch, &rows);
-            for (uint32_t row = 0; status == CN_OK && row < rows; row++)
-                for (uint32_t col = 0; status == CN_OK && col < cols; col++) {
-                    cn_value v;
-                    status = cn_batch_value(batch, col, row, &v);
-                    if (status != CN_OK) break;
-                    const char *end = col + 1 == cols ? ";" : "|";
-                    int n = 0;
-                    if (v.type == CN_TYPE_STRING)
-                        n = snprintf(out + used, cap - used, "%.*s%s", (int)v.u.bytes.len, (const char *)v.u.bytes.ptr,
-                                     end);
-                    else if (v.type == CN_TYPE_INT64)
-                        n = snprintf(out + used, cap - used, "%lld%s", (long long)v.u.i64, end);
-                    else if (v.type == CN_TYPE_FLOAT64)
-                        n = snprintf(out + used, cap - used, "%.6g%s", v.u.f64, end);
-                    else if (v.type == CN_TYPE_BOOL)
-                        n = snprintf(out + used, cap - used, "%s%s", v.u.boolean ? "true" : "false", end);
-                    else if (v.type == CN_TYPE_NULL)
-                        n = snprintf(out + used, cap - used, "null%s", end);
-                    else
-                        n = snprintf(out + used, cap - used, "#%llu%s", (unsigned long long)v.u.container.count, end);
-                    if (n < 0 || (size_t)n >= cap - used)
-                        status = CN_ERR_INTERNAL;
-                    else
-                        used += (size_t)n;
-                }
-            cn_batch_release(batch);
-        }
-        if (status == CN_EOF) status = CN_OK;
-        if (cn_result_close(result) != CN_OK && status == CN_OK) status = CN_ERR_INTERNAL;
-    }
-    if (cn_stmt_close(stmt) != CN_OK && status == CN_OK) status = CN_ERR_INTERNAL;
-    return status;
-}
-
-/* Whether a statement's rows equal expected; the buffer is static so the frame stays small. */
-static bool scale_expect(cn_conn conn, const char *text, const cn_value *param, const char *expected)
-{
-    static char got[1 << 16];
-    const cn_status status = scale_rows_text(conn, text, param, got, sizeof got);
-    if (status == CN_OK && strcmp(got, expected) == 0) return true;
-    fprintf(stderr, "%.200s\n  status %u, rows [%.200s], expected [%.200s]\n", text, status, got, expected);
-    return false;
-}
+#include "search_test.h"
 
 static cn_value scale_str(const char *s, size_t len)
 {
@@ -90,17 +28,17 @@ CN_TEST(s_fts_stmt_tokens)
     cn_conn conn;
     static char words[4096];
     scratch_path(path, sizeof path, "fts_stmt_tokens");
-    CN_CHECK(db_open_at(path, &database) == CN_OK);
+    CN_CHECK(db_open_limit(path, 32ull << 20, &database) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     CN_CHECK(exec_text(conn, "CREATE FULLTEXT INDEX idx FOR (n:D) ON EACH [n.t]") == CN_OK);
     const size_t used = fill_words(words, sizeof words, 200);
     const cn_value text = scale_str(words, used);
-    CN_CHECK(scale_expect(conn,
-                          "UNWIND range(1, 1000) AS i CREATE (:D {k: i, t: $p}) WITH 1 AS one "
-                          "CALL fts.count('idx', 'common') YIELD count RETURN count",
-                          &text, "1000;"));
-    CN_CHECK(scale_expect(conn, "CALL fts.count('idx', 'w7') YIELD count RETURN count", nullptr, "1000;"));
-    CN_CHECK(scale_expect(conn, "CALL fts.search('idx', 'common', 3) YIELD node RETURN count(*)", nullptr, "3;"));
+    CN_CHECK(search_rows_are(conn,
+                             "UNWIND range(1, 1000) AS i CREATE (:D {k: i, t: $p}) WITH count(*) AS made "
+                             "CALL fts.count('idx', 'common') YIELD count RETURN made, count",
+                             &text, "1000|1000;"));
+    CN_CHECK(search_rows_are(conn, "CALL fts.count('idx', 'w7') YIELD count RETURN count", nullptr, "1000;"));
+    CN_CHECK(search_rows_are(conn, "CALL fts.search('idx', 'common', 3) YIELD node RETURN count(*)", nullptr, "3;"));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path));
@@ -115,38 +53,44 @@ CN_TEST(s_fts_big_doc)
     static char body[(3u << 20) + 64];
     size_t len = 0;
     scratch_path(path, sizeof path, "fts_big_doc");
-    CN_CHECK(db_open_at(path, &database) == CN_OK);
+    CN_CHECK(db_open_limit(path, 32ull << 20, &database) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     CN_CHECK(exec_text(conn, "CREATE FULLTEXT INDEX idx FOR (n:Big) ON EACH [n.t]") == CN_OK);
     for (uint32_t i = 0; i < (3u << 20) / 6; i++, len += 6) memcpy(body + len, "alpha ", 6);
     memcpy(body + len, "omega", 5);
     len += 5;
     const cn_value text = scale_str(body, len);
-    CN_CHECK(scale_expect(conn, "CREATE (:Big {k: 1, t: $p})", &text, ""));
-    CN_CHECK(scale_expect(conn, "CALL fts.search('idx', 'alpha', 10) YIELD node RETURN node.k", nullptr, "1;"));
-    CN_CHECK(scale_expect(conn, "CALL fts.count('idx', 'alpha') YIELD count RETURN count", nullptr, "1;"));
-    CN_CHECK(scale_expect(conn, "CALL fts.search('idx', 'omega', 10) YIELD node RETURN node.k", nullptr, "1;"));
-    CN_CHECK(scale_expect(conn, "CALL fts.search('idx', 'missing', 10) YIELD node RETURN node.k", nullptr, ""));
+    CN_CHECK(search_rows_are(conn, "CREATE (:Big {k: 1, t: $p})", &text, ""));
+    CN_CHECK(search_rows_are(conn, "CALL fts.search('idx', 'alpha', 10) YIELD node RETURN node.k", nullptr, "1;"));
+    CN_CHECK(search_rows_are(conn, "CALL fts.count('idx', 'alpha') YIELD count RETURN count", nullptr, "1;"));
+    CN_CHECK(search_rows_are(conn, "CALL fts.search('idx', 'omega', 10) YIELD node RETURN node.k", nullptr, "1;"));
+    CN_CHECK(search_rows_are(conn, "CALL fts.search('idx', 'missing', 10) YIELD node RETURN node.k", nullptr, ""));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path));
 }
 
-/* A query string of about 1 MB, one term repeated, is compiled and answered: only the node holding the term. */
+/* A 1 MiB token, stored in one node's text, is the whole query of fts.search and of fts.query: both compile it and
+ * find that node only; one byte less finds nothing. */
 CN_TEST(s_fts_query_big)
 {
     char path[MAX_PATH];
     cn_db database;
     cn_conn conn;
-    static char query[1000000];
+    static char word[1u << 20], text_body[(1u << 20) + 16];
     scratch_path(path, sizeof path, "fts_query_big");
-    CN_CHECK(db_open_at(path, &database) == CN_OK);
+    CN_CHECK(db_open_limit(path, 32ull << 20, &database) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     CN_CHECK(exec_text(conn, "CREATE FULLTEXT INDEX idx FOR (n:Q) ON EACH [n.t]") == CN_OK);
-    CN_CHECK(exec_text(conn, "CREATE (:Q {k: 1, t: 'zeta filler'}), (:Q {k: 2, t: 'eta filler'})") == CN_OK);
-    for (uint32_t i = 0; i < 200000; i++) memcpy(query + 5 * i, "zeta ", 5);
-    const cn_value text = scale_str(query, sizeof query);
-    CN_CHECK(scale_expect(conn, "CALL fts.search('idx', $p, 5) YIELD node RETURN node.k", &text, "1;"));
+    memset(word, 'z', sizeof word);
+    memcpy(text_body, word, sizeof word);
+    memcpy(text_body + sizeof word, " filler", 7);
+    const cn_value stored = scale_str(text_body, sizeof word + 7);
+    CN_CHECK(search_rows_are(conn, "CREATE (:Q {k: 1, t: $p}), (:Q {k: 2, t: 'eta filler'})", &stored, ""));
+    const cn_value text = scale_str(word, sizeof word), shorter = scale_str(word, sizeof word - 1);
+    CN_CHECK(search_rows_are(conn, "CALL fts.search('idx', $p, 5) YIELD node RETURN node.k", &text, "1;"));
+    CN_CHECK(search_rows_are(conn, "CALL fts.query('idx', $p, 5) YIELD node RETURN node.k", &text, "1;"));
+    CN_CHECK(search_rows_are(conn, "CALL fts.search('idx', $p, 5) YIELD node RETURN node.k", &shorter, ""));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path));
@@ -222,7 +166,7 @@ CN_TEST(x_fts_equals_scan)
             if ((mask[k] & qmask) == qmask) at += (size_t)snprintf(expected + at, sizeof expected - at, "%u;", k);
         snprintf(stmt, sizeof stmt, "CALL fts.query('idx', '%s', 1000) YIELD node RETURN node.k ORDER BY node.k",
                  query);
-        CN_CHECK(scale_expect(conn, stmt, nullptr, expected));
+        CN_CHECK(search_rows_are(conn, stmt, nullptr, expected));
     }
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
@@ -241,11 +185,11 @@ CN_TEST(u_fts_scale_long_posting)
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     CN_CHECK(exec_text(conn, "CREATE FULLTEXT INDEX idx FOR (n:P) ON EACH [n.t]") == CN_OK);
     CN_CHECK(exec_text(conn, "UNWIND range(1, 20000) AS i CREATE (:P {k: i, t: 'common n' + toString(i)})") == CN_OK);
-    CN_CHECK(scale_expect(conn, "CALL fts.count('idx', 'common') YIELD count RETURN count", nullptr, "20000;"));
-    CN_CHECK(scale_expect(conn, "CALL fts.search('idx', 'common', 5) YIELD node RETURN count(*)", nullptr, "5;"));
+    CN_CHECK(search_rows_are(conn, "CALL fts.count('idx', 'common') YIELD count RETURN count", nullptr, "20000;"));
+    CN_CHECK(search_rows_are(conn, "CALL fts.search('idx', 'common', 5) YIELD node RETURN count(*)", nullptr, "5;"));
     CN_CHECK(exec_text(conn, "MATCH (n:P) WHERE n.k % 2 = 0 DETACH DELETE n") == CN_OK);
-    CN_CHECK(scale_expect(conn, "CALL fts.count('idx', 'common') YIELD count RETURN count", nullptr, "10000;"));
-    CN_CHECK(scale_expect(conn, "CALL fts.search('idx', 'common', 5) YIELD node RETURN count(*)", nullptr, "5;"));
+    CN_CHECK(search_rows_are(conn, "CALL fts.count('idx', 'common') YIELD count RETURN count", nullptr, "10000;"));
+    CN_CHECK(search_rows_are(conn, "CALL fts.search('idx', 'common', 5) YIELD node RETURN count(*)", nullptr, "5;"));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path));
@@ -276,9 +220,9 @@ CN_TEST(u_fts_scale_many_terms)
     size_t at = 0;
     for (uint32_t k = 1; k <= 20; k++) at += (size_t)snprintf(expected + at, sizeof expected - at, "%u;", k);
     const cn_value text = scale_str(query, used);
-    CN_CHECK(scale_expect(conn, "CALL fts.query('idx', $p, 100) YIELD node RETURN node.k ORDER BY node.k", &text,
-                          expected));
-    CN_CHECK(scale_expect(conn, "CALL fts.count('idx', $p) YIELD count RETURN count", &text, "20;"));
+    CN_CHECK(search_rows_are(conn, "CALL fts.query('idx', $p, 100) YIELD node RETURN node.k ORDER BY node.k", &text,
+                             expected));
+    CN_CHECK(search_rows_are(conn, "CALL fts.count('idx', $p) YIELD count RETURN count", &text, "20;"));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path));

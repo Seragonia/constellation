@@ -43,11 +43,10 @@ void fn_out_init(struct fn_out *out, struct exec_ctx *ctx, uint8_t tag)
     out->lob = (struct lob_writer){0};
 }
 
-/* A path's, vector's or RDF literal's body has no item head, and val_builder does not take it: large ones go to a lob
- * writer. */
+/* Values whose whole body is copied, including its type-specific head. */
 static bool raw_body(uint8_t tag)
 {
-    return tag == FMT_TAG_PATH || tag == FMT_TAG_VECTOR || tag == FMT_TAG_RDF_LITERAL;
+    return tag == FMT_TAG_PATH || tag == FMT_TAG_VECTOR || tag == FMT_TAG_RDF_LITERAL || tag == FMT_TAG_DECIMAL;
 }
 
 cn_status fn_out_add(struct fn_out *out, const uint8_t *bytes, uint64_t n)
@@ -57,6 +56,10 @@ cn_status fn_out_add(struct fn_out *out, const uint8_t *bytes, uint64_t n)
         out->len += (uint32_t)n;
         return CN_OK;
     }
+    // A large value may be of any size (range, a string doubled in a loop): its build ends when the statement is
+    // cancelled.
+    const struct run_ctx *run = &out->ctx->run;
+    if (run->cancel != nullptr && atomic_load(run->cancel) != 0) return CN_ERR_CANCELLED;
     bool path = raw_body(out->tag);
     if (!out->large) {
         out->large = true;
@@ -64,7 +67,9 @@ cn_status fn_out_add(struct fn_out *out, const uint8_t *bytes, uint64_t n)
             CN_TRY(lob_write_begin(&out->lob, &(struct lob_target){.ctx = &out->ctx->run}, out->tag));
             CN_TRY(lob_write(&out->lob, (cn_slice){out->buf, out->len}));
         } else {
-            CN_TRY(val_builder_init(&out->builder, &out->ctx->run, out->tag));
+            // val_builder takes no set; a set's body is a list's, so it is built as one and retagged at the end.
+            uint8_t tag = out->tag == FMT_TAG_SET ? FMT_TAG_LIST : out->tag;
+            CN_TRY(val_builder_init(&out->builder, &out->ctx->run, tag));
             CN_TRY(val_builder_append(&out->builder, (cn_slice){out->buf, out->len}));
         }
     }
@@ -80,7 +85,7 @@ static cn_status out_sink_write(struct val_sink *sink, const uint8_t *bytes, uin
 static cn_status lob_copy(struct fn_out *out, const val_ref *value)
 {
     const lob_loc *loc = (const lob_loc *)(const void *)value->u.raw;
-    uint8_t window[512];
+    uint8_t window[2048];
     CN_TRY(fn_out_add(out, &loc->lob.inner_tag, 1));
     for (uint64_t off = 0; off < loc->lob.len;) {
         uint32_t got = 0;
@@ -94,9 +99,7 @@ static cn_status lob_copy(struct fn_out *out, const val_ref *value)
 
 cn_status fn_out_item(struct fn_out *out, const val_ref *value)
 {
-    // A value built item by item may be of any size (range): the build ends when the statement is cancelled.
-    const struct run_ctx *run = &out->ctx->run;
-    if (++out->count % 4096 == 0 && run->cancel != nullptr && atomic_load(run->cancel) != 0) return CN_ERR_CANCELLED;
+    out->count++;
     if (value->tag == FMT_TAG_LOB_REF) return lob_copy(out, value);
     struct {
         struct val_sink sink;
@@ -141,7 +144,12 @@ static cn_status out_end(struct fn_out *out, val_ref *result, bool keep)
         uint8_t head_bytes[24] = {0};
         if (!content_tag(out->tag) && !raw_body(out->tag)) {
             base_wcursor cur = {head_bytes, head_bytes + sizeof head_bytes};
-            if (!base_wr_leb128(&cur, out->count) || !base_wr_leb128(&cur, out->len)) return CN_ERR_INTERNAL;
+            uint64_t count = out->count;
+            if (out->tag == FMT_TAG_VALUE_MAP) {
+                if (count % 2 != 0) return CN_ERR_ARGUMENT;
+                count /= 2;
+            }
+            if (!base_wr_leb128(&cur, count) || !base_wr_leb128(&cur, out->len)) return CN_ERR_INTERNAL;
             head = (uint32_t)(cur.p - head_bytes);
         }
         if (keep) {
@@ -165,10 +173,19 @@ static cn_status out_end(struct fn_out *out, val_ref *result, bool keep)
         memcpy(built.u.raw, &loc, sizeof loc);
     } else {
         status = val_builder_finish(&out->builder, &built);
+        if (status == CN_OK && out->tag == FMT_TAG_SET) {
+            if (built.tag == FMT_TAG_LOB_REF)
+                ((lob_loc *)(void *)built.u.raw)->lob.inner_tag = FMT_TAG_SET;
+            else
+                built.tag = FMT_TAG_SET;
+        }
     }
     if (status == CN_OK && built.tag == FMT_TAG_LOB_REF) {
         status = exec_lob_ref(ctx->lobs, (const lob_loc *)(const void *)built.u.raw);
         if (status != CN_OK) lob_drop_temp(&ctx->run, (const lob_loc *)(const void *)built.u.raw);
+        // A kept value belongs to a state that outlives the evaluation; any other is the evaluation's to give back.
+        if (status == CN_OK && !keep && exec_expr_running(ctx))
+            exec_lob_made(ctx->lobs, (const lob_loc *)(const void *)built.u.raw);
         *result = built;
     } else if (status == CN_OK) {
         bytes = out->buf;
@@ -208,7 +225,8 @@ cn_status fn_string(struct exec_ctx *ctx, const uint8_t *bytes, uint64_t n, val_
 cn_status fn_iter_open(struct fn_iter *iter, struct exec_ctx *ctx, const val_ref *value)
 {
     *iter = (struct fn_iter){.ctx = ctx, .tag = fn_tag(value)};
-    if (iter->tag != FMT_TAG_LIST && iter->tag != FMT_TAG_MAP && iter->tag != FMT_TAG_SET) return CN_ERR_TYPE;
+    if (iter->tag != FMT_TAG_LIST && iter->tag != FMT_TAG_MAP && iter->tag != FMT_TAG_SET &&
+        iter->tag != FMT_TAG_VALUE_MAP && iter->tag != FMT_TAG_OBJECT_PATH) return CN_ERR_TYPE;
     if (value->tag != FMT_TAG_LOB_REF) {
         base_cursor cur = {value->u.s.ptr, value->u.s.ptr + value->u.s.len};
         uint64_t byte_len = 0;
@@ -247,14 +265,13 @@ static cn_status long_item(struct fn_iter *iter, bool key, val_ref *item)
     }
     struct fn_out out;
     fn_out_init(&out, iter->ctx, item->tag);
-    if (item->tag == FMT_TAG_LIST || item->tag == FMT_TAG_MAP) {
+    if (item->tag == FMT_TAG_LIST || item->tag == FMT_TAG_SET || item->tag == FMT_TAG_MAP ||
+        item->tag == FMT_TAG_VALUE_MAP || item->tag == FMT_TAG_OBJECT_PATH) {
         uint64_t byte_len = 0;
         CN_TRY(val_items_read(iter->items, key, 0, room, 20, &got));
         base_cursor cur = {room, room + got};
         if (!base_rd_leb128(&cur, &out.count) || !base_rd_leb128(&cur, &byte_len)) return CN_ERR_CORRUPT_TEMP;
         off = (uint64_t)(cur.p - room);
-    } else if (!content_tag(item->tag)) {
-        return base_error_set(iter->ctx->run.error, CN_ERR_UNSUPPORTED, 0, "a long path, decimal or vector item");
     }
     cn_status status = CN_OK;
     while (status == CN_OK && off < len) {
@@ -273,12 +290,13 @@ cn_status fn_iter_next(struct fn_iter *iter, val_ref *key, val_ref *value)
     *key = (val_ref){.tag = FMT_TAG_NULL};
     if (iter->items != nullptr) {
         CN_TRY(val_items_next(iter->items, key, value));
-        if (key->tag != FMT_TAG_NULL && key->u.s.ptr == nullptr) CN_TRY(long_item(iter, true, key));
+        if (exec_tag_body(key->tag) == EXEC_BODY_BYTES && key->u.s.ptr == nullptr) CN_TRY(long_item(iter, true, key));
         bool long_value = exec_tag_body(value->tag) == EXEC_BODY_BYTES && value->u.s.ptr == nullptr;
         if (long_value) CN_TRY(long_item(iter, false, value));
         return CN_OK;
     }
     if (iter->cur.p == iter->cur.end) return CN_EOF;
+    if (iter->tag == FMT_TAG_VALUE_MAP && !val_decode(&iter->cur, key)) return CN_ERR_INTERNAL;
     if (iter->tag == FMT_TAG_MAP) {
         uint64_t len = 0;
         const uint8_t *bytes = nullptr;
@@ -337,7 +355,7 @@ cn_status fn_text_at(const struct fn_text *text, uint64_t off, uint8_t *dst, uin
 
 cn_status fn_text_copy(struct fn_out *out, const struct fn_text *text, uint64_t from, uint64_t upto)
 {
-    uint8_t window[256];
+    uint8_t window[2048];
     while (from < upto) {
         uint32_t n = upto - from < sizeof window ? (uint32_t)(upto - from) : (uint32_t)sizeof window;
         CN_TRY(fn_text_at(text, from, window, n));

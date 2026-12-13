@@ -25,7 +25,7 @@ enum : uint32_t {
     OS_SIM_SECTOR = 512,
     OS_SIM_RESERVATIONS = 256, /* a test-only bound that traps when passed */
     OS_SIM_STD_BYTES = 65536,
-    OS_SIM_RANKS = 12,
+    OS_SIM_RANKS = OS_RANK_IO_POOL,
     OS_SIM_CLEAR_DEPTH = 32, /* subdirectory levels os_dir_clear empties, as the real layer */
     OS_SIM_NONE = UINT32_MAX,
 };

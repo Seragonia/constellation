@@ -55,6 +55,7 @@ CN_TEST(u_cli_line_edit)
 CN_TEST(u_cli_history_private)
 {
     static struct cli_history history;
+    (void)remove("history"); // an earlier run's file
     CN_CHECK(cli_history_open(&history, ".") == CN_OK);
     CN_CHECK(cli_history_older(&history, UINT32_MAX) == 0);
     static char text[CLI_HISTORY_ENTRY_MAX + 2];
@@ -84,4 +85,5 @@ CN_TEST(u_cli_history_private)
     CN_CHECK(count == CLI_HISTORY_SLOTS - 1);
     CN_CHECK(cli_history_newer(&history, seq) == cli_history_older(&history, UINT32_MAX));
     cli_history_close(&history);
+    (void)remove("history");
 }

@@ -966,7 +966,6 @@ static void search_tests_body(void *arg, uint32_t, int *failed)
     struct exec_funcs *funcs = nullptr;
     plan_ref root = 0, value = 0;
     struct plan_path_search search = {0};
-    struct plan_path_transition step = {0};
     struct plan_expr sub = {0}, got = {0};
     struct plan_filter filter;
     uint64_t n = 0;
@@ -978,18 +977,14 @@ static void search_tests_body(void *arg, uint32_t, int *failed)
     (compile_text(test, funcs, text, &root) == CN_OK &&                                                                \
      params_of(test, root, PLAN_OP_PATH_SEARCH, &search, sizeof search) &&                                             \
      plan_list_count(&test->arena, search.transitions, &n) == CN_OK)
-    // The EXISTS of the group tests y on r's move: a shorter path that fails it is not selected.
+    // The EXISTS of the group tests y of every repetition in the search: a shorter path that fails it is not selected.
     const char *text =
         "MATCH p = ANY SHORTEST (s:S)-->((x)-[r]->(y) WHERE NOT EXISTS { (y)-->(:Bad) })+-->(e:E) RETURN p";
-    bool on_move = false;
-    if (SEARCH_OF(text))
-        for (uint64_t i = 0; i < n && transition_at(test, &search, i, &step) && !on_move; i++)
-            on_move = sub_under(test, step.row_predicate, &sub) && sub.arg == 1 && sub.aux == search.from_col + 1 &&
-                      plan_list_get(&test->arena, sub.children, 0, &value) == CN_OK &&
-                      read_obj(test, value, &got, sizeof got) && got.kind == PLAN_EXPR_COLUMN &&
-                      got.arg == PLAN_PATH_COL_TO;
-    if (!on_move || !shape_of(test, funcs, text, "0Result 1Project 2PathSearch 3Scan 3Filter 4Expand 5Argument")) {
-        printf("  %s: the EXISTS is not on r's move in the search\n", text);
+    bool in_search = SEARCH_OF(text) && sub_under(test, search.predicate, &sub) && sub.arg == 1 &&
+                     sub.aux == search.from_col + 1 && plan_list_get(&test->arena, sub.children, 0, &value) == CN_OK &&
+                     read_obj(test, value, &got, sizeof got) && got.kind == PLAN_EXPR_INDEX;
+    if (!in_search || !shape_of(test, funcs, text, "0Result 1Project 2PathSearch 3Scan 3Filter 4Expand 5Argument")) {
+        printf("  %s: the EXISTS is not a test of every repetition in the search\n", text);
         *failed = 1;
     }
     // Over two relationships: at the end, for every repetition, the subquery reading the elements at i.
@@ -1122,6 +1117,29 @@ static void search_where_body(void *arg, uint32_t, int *failed)
         printf("  %s: %s\n", text, test->base.error.message);
         *failed = 1;
     }
+    // A group test whose subquery reads a later search filters after both, the later element given as a value.
+    text = "MATCH (a)-->((x)-->(y) WHERE EXISTS { (y)-->(f) })+-->(b), (e)-->+(f WHERE f.k = b.k) RETURN a";
+    if (!SEARCH_OF(text) || !params_of(test, root, PLAN_OP_FILTER, &filter, sizeof filter)) {
+        printf("  %s: %s\n", text, test->base.error.message);
+        *failed = 1;
+    }
+    // A test reading a group nested in its own or around it, and a group holding only another group, tell the
+    // repetitions apart by where each starts: both groups take their positions, and the test is the search's.
+    static const char *const nested[] = {"MATCH ((a)-[r]->((b)-[s]->(c) WHERE c.k = a.k)+)+ RETURN a",
+                                         "MATCH ANY SHORTEST (s)-->((()-->())+ WHERE e.k = 1){0,2}-->(e) RETURN e"};
+    for (size_t i = 0; i < sizeof nested / sizeof nested[0]; i++) {
+        uint64_t count = 0, entry = 0, marks = 0;
+        bool ok = SEARCH_OF(nested[i]) && search.predicate != 0 &&
+                  plan_list_count(&test->arena, search.bindings, &count) == CN_OK;
+        for (uint64_t j = 0; ok && j < count; j++)
+            if (plan_list_get(&test->arena, search.bindings, j, &entry) == CN_OK && (entry & PLAN_PATH_BIND_POS) != 0)
+                marks++;
+        if (!ok || marks != 2) {
+            printf("  %s: %llu position bindings, %s\n", nested[i], (unsigned long long)marks,
+                   test->base.error.message);
+            *failed = 1;
+        }
+    }
 #undef SEARCH_OF
     static const struct {
         const char *text;
@@ -1130,13 +1148,7 @@ static void search_where_body(void *arg, uint32_t, int *failed)
     } refused[] = {
         {"MATCH ANY SHORTEST (a)-->+(b WHERE b.k = d.k), ANY SHORTEST (c)-->+(d WHERE d.k = b.k) RETURN b",
          CN_ERR_SEMANTIC, "path searches with a selector whose tests read each other select nothing defined"},
-        {"MATCH ((a)-[r]->((b)-[s]->(c) WHERE c.k = a.k)+)+ RETURN a", CN_ERR_UNSUPPORTED,
-         "nested in it, or around it"},
         {"MATCH (a)(b) RETURN a", CN_ERR_SYNTAX, "expected '-' or '<' between two node patterns"},
-        {"MATCH ANY SHORTEST (s)-->((()-->())+ WHERE e.k = 1){0,2}-->(e) RETURN e", CN_ERR_UNSUPPORTED,
-         "holds only another group"},
-        {"MATCH (a)-->((x)-->(y) WHERE EXISTS { (y)-->(f) })+-->(b), (e)-->+(f WHERE f.k = b.k) RETURN a",
-         CN_ERR_UNSUPPORTED, "runs a subquery and reads a path search matched after it"},
     };
     for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
         if (compile_text(test, funcs, refused[i].text, &root) != refused[i].code ||

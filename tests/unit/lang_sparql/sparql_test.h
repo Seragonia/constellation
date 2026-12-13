@@ -33,7 +33,7 @@ static inline cn_status sparql_test_parse_n(struct plan_test *test, const char *
         struct sparql_syms syms;
         static struct sparql_check check;
         status = sparql_syms_open(&syms, &test->arena, &test->base.ctx, key);
-        sparql_check_open(&check, &parse, &syms);
+        sparql_check_open(&check, &parse, &syms, nullptr);
         while (status == CN_OK || status == LANG_YIELD) {
             status = sparql_check_step(&check);
             plan_arena_unpin_all(&test->arena);

@@ -53,18 +53,18 @@ static void convert_body(void *, uint32_t, int *failed)
     CN_CHECK(gr_gives("asString", (val_ref[]){fn_i(7)}, 1, "'7'"));
     CN_CHECK(gr_gives("asString", (val_ref[]){fn_s("ok")}, 1, "'ok'"));
     CN_CHECK(gr_gives("asString", (val_ref[]){yes}, 1, "'true'"));
-    CN_CHECK(gr_gives("asString", (val_ref[]){null}, 1, "null"));
+    CN_CHECK(gr_fails("asString", (val_ref[]){null}, 1, CN_ERR_ARGUMENT));
     list_value = gr_list((val_ref[]){fn_i(1), fn_i(2)}, 2);
-    CN_CHECK(gr_fails("asString", &list_value, 1, CN_ERR_TYPE));
+    CN_CHECK(gr_gives("asString", &list_value, 1, "'[1, 2]'"));
     CN_CHECK(gr_gives("asBool", (val_ref[]){fn_i(-1)}, 1, "true"));
     CN_CHECK(gr_gives("asBool", (val_ref[]){fn_i(0)}, 1, "false"));
     CN_CHECK(gr_gives("asBool", (val_ref[]){fn_f(0.0)}, 1, "false"));
     CN_CHECK(gr_gives("asBool", &nan_value, 1, "false"));
     CN_CHECK(gr_gives("asBool", (val_ref[]){fn_s("tRUe")}, 1, "true"));
-    CN_CHECK(gr_gives("asBool", (val_ref[]){fn_s("hello")}, 1, "false"));
+    CN_CHECK(gr_fails("asBool", (val_ref[]){fn_s("hello")}, 1, CN_ERR_ARGUMENT));
     CN_CHECK(gr_gives("asBool", (val_ref[]){nay}, 1, "false"));
-    CN_CHECK(gr_gives("asBool", (val_ref[]){null}, 1, "null"));
-    CN_CHECK(gr_fails("asBool", &list_value, 1, CN_ERR_TYPE));
+    CN_CHECK(gr_fails("asBool", (val_ref[]){null}, 1, CN_ERR_ARGUMENT));
+    CN_CHECK(gr_fails("asBool", &list_value, 1, CN_ERR_ARGUMENT));
     CN_CHECK(gr_gives("asNumber", (val_ref[]){fn_s("42")}, 1, "42"));
     CN_CHECK(gr_gives("asNumber", (val_ref[]){fn_s("-4.5")}, 1, "-4.5"));
     CN_CHECK(gr_gives("asNumber", (val_ref[]){fn_f(2.5)}, 1, "2.5"));
@@ -85,13 +85,13 @@ static void text_body(void *, uint32_t, int *failed)
     CN_CHECK(gr_gives("concat", (val_ref[]){fn_s("a"), fn_s("bc")}, 2, "'abc'"));
     CN_CHECK(gr_gives("concat", (val_ref[]){fn_i(1), fn_s("a")}, 2, "'1a'"));
     CN_CHECK(gr_gives("concat", (val_ref[]){fn_s("x")}, 1, "'x'"));
-    CN_CHECK(gr_gives("concat", (val_ref[]){fn_s("x"), null}, 2, "null"));
+    CN_CHECK(gr_gives("concat", (val_ref[]){fn_s("x"), null}, 2, "'x'"));
     val_ref items[] = {fn_s("a"), null, fn_s("b")}, mixed[] = {fn_i(3), fn_s("three")};
     val_ref list = gr_list(items, 3), mixed_list = gr_list(mixed, 2), none = gr_list(nullptr, 0);
     CN_CHECK(gr_gives("conjoin", (val_ref[]){list, fn_s("xyz")}, 2, "'axyzb'"));
     CN_CHECK(gr_gives("conjoin", (val_ref[]){mixed_list, fn_s(";")}, 2, "'3;three'"));
     CN_CHECK(gr_gives("conjoin", (val_ref[]){none, fn_s(";")}, 2, "''"));
-    CN_CHECK(gr_gives("conjoin", (val_ref[]){null, fn_s(";")}, 2, "null"));
+    CN_CHECK(gr_fails("conjoin", (val_ref[]){null, fn_s(";")}, 2, CN_ERR_ARGUMENT));
     CN_CHECK(gr_fails("conjoin", (val_ref[]){fn_s("ab"), fn_s(";")}, 2, CN_ERR_TYPE));
     val_ref big_text, big_items[2];
     CN_CHECK(fn_long_string("ab", 3000, &big_text) == CN_OK);
@@ -192,37 +192,16 @@ static void collection_body(void *, uint32_t, int *failed)
 {
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
     const val_ref null = {.tag = FMT_TAG_NULL};
-    val_ref a_b[2] = {fn_s("a"), fn_s("b")}, ab_null[3] = {fn_s("a"), null, fn_s("b")};
-    val_ref a_c[2] = {fn_s("a"), fn_s("c")}, a_null_c[3] = {fn_s("a"), null, fn_s("c")};
-    val_ref ints[2] = {fn_i(1), fn_i(2)}, one_one_two[3] = {fn_i(1), fn_i(1), fn_i(2)};
-    val_ref list_ab = gr_list(a_b, 2), list_ab_null = gr_list(ab_null, 3), list_ac = gr_list(a_c, 2);
-    val_ref list_a_null_c = gr_list(a_null_c, 3), list_ints = gr_list(ints, 2), list_112 = gr_list(one_one_two, 3);
-    val_ref three = fn_i(3), three_f = fn_f(3.0), list_three = gr_list(&three, 1), list_three_f = gr_list(&three_f, 1);
-    val_ref none = gr_list(nullptr, 0), list_one = gr_list(ints, 1);
+    val_ref a_b[2] = {fn_s("a"), fn_s("b")}, ints[2] = {fn_i(1), fn_i(2)};
+    val_ref list_ab = gr_list(a_b, 2), list_ints = gr_list(ints, 2), none = gr_list(nullptr, 0), list_one = gr_list(ints, 1);
     CN_CHECK(gr_gives("index", &list_ab, 1, "[['a', 0], ['b', 1]]"));
     CN_CHECK(gr_gives("index", &none, 1, "[]"));
     CN_CHECK(gr_gives("index", &null, 1, "null"));
-    CN_CHECK(gr_fails("index", (val_ref[]){fn_i(1)}, 1, CN_ERR_TYPE));
-    CN_CHECK(gr_gives("combine", (val_ref[]){list_ints, list_one}, 2, "[1, 2, 1]"));
-    CN_CHECK(gr_gives("combine", (val_ref[]){none, list_ints}, 2, "[1, 2]"));
-    CN_CHECK(gr_gives("combine", (val_ref[]){list_ab, null}, 2, "null"));
-    CN_CHECK(gr_fails("combine", (val_ref[]){fn_i(1), list_ints}, 2, CN_ERR_TYPE));
-    CN_CHECK(gr_gives("difference", (val_ref[]){list_ab_null, list_ac}, 2, "[null, 'b']"));
-    CN_CHECK(gr_gives("difference", (val_ref[]){list_ab_null, list_a_null_c}, 2, "['b']"));
-    val_ref list_two = gr_list(&ints[1], 1);
-    CN_CHECK(gr_gives("difference", (val_ref[]){list_112, list_two}, 2, "[1]"));
-    CN_CHECK(gr_gives("difference", (val_ref[]){list_112, list_ints}, 2, "[]"));
-    CN_CHECK(gr_gives("difference", (val_ref[]){none, list_ac}, 2, "[]"));
-    CN_CHECK(gr_gives("intersect", (val_ref[]){list_ab_null, list_a_null_c}, 2, "['a', null]"));
-    CN_CHECK(gr_gives("intersect", (val_ref[]){list_ab, list_ac}, 2, "['a']"));
-    CN_CHECK(gr_gives("disjunct", (val_ref[]){list_ab_null, list_ac}, 2, "[null, 'b', 'c']"));
-    CN_CHECK(gr_gives("disjunct", (val_ref[]){list_three, list_three_f}, 2, "[]"));
-    CN_CHECK(gr_gives("merge", (val_ref[]){list_ab_null, list_ac}, 2, "['a', null, 'b', 'c']"));
-    CN_CHECK(gr_gives("merge", (val_ref[]){list_three, list_three_f}, 2, "[3]"));
-    CN_CHECK(gr_gives("merge", (val_ref[]){none, none}, 2, "[]"));
-    CN_CHECK(gr_fails("intersect", (val_ref[]){list_ab, fn_s("a")}, 2, CN_ERR_TYPE));
-    CN_CHECK(gr_gives("product", (val_ref[]){list_ab, list_ints}, 2, "[['a', 1], ['a', 2], ['b', 1], ['b', 2]]"));
-    CN_CHECK(gr_gives("product", (val_ref[]){list_ab, none}, 2, "[]"));
+    CN_CHECK(gr_gives("index", (val_ref[]){fn_i(1)}, 1, "[[1, 0]]"));
+    CN_CHECK(gr_gives("combine", (val_ref[]){list_ints, list_one, fn_i(0)}, 3, "[1, 2, 1]"));
+    CN_CHECK(gr_gives("combine", (val_ref[]){none, list_ints, fn_i(0)}, 3, "[1, 2]"));
+    CN_CHECK(gr_fails("combine", (val_ref[]){list_ab, null, fn_i(0)}, 3, CN_ERR_ARGUMENT));
+    CN_CHECK(gr_fails("combine", (val_ref[]){fn_i(1), list_ints, fn_i(0)}, 3, CN_ERR_TYPE));
     CN_CHECK(gr_gives("unfold", &list_ints, 1, "[1, 2]"));
     CN_CHECK(gr_gives("unfold", (val_ref[]){fn_i(5)}, 1, "[5]"));
     CN_CHECK(gr_gives("unfold", (val_ref[]){null}, 1, "[null]"));
@@ -238,12 +217,12 @@ static void collection_body(void *, uint32_t, int *failed)
     CN_CHECK(fn_call_in(GREMLIN, "index", &big, 1, &indexed) == CN_OK && gr_length(&indexed) == 3000);
     fn_drop(&indexed);
     val_ref merged;
-    val_ref merge_args[2] = {big, big_second};
-    CN_CHECK(fn_call_in(GREMLIN, "merge", merge_args, 2, &merged) == CN_OK && gr_length(&merged) == 3000);
+    val_ref merge_args[3] = {big, big_second, fn_i(0)};
+    CN_CHECK(fn_call_in(GREMLIN, "merge", merge_args, 3, &merged) == CN_OK && gr_length(&merged) == 3000);
     fn_drop(&merged);
     val_ref pairs;
-    val_ref product_args[2] = {big, big_second};
-    CN_CHECK(fn_call_in(GREMLIN, "product", product_args, 2, &pairs) == CN_OK && gr_length(&pairs) == 6000);
+    val_ref product_args[3] = {big, big_second, fn_i(0)};
+    CN_CHECK(fn_call_in(GREMLIN, "product", product_args, 3, &pairs) == CN_OK && gr_length(&pairs) == 6000);
     fn_drop(&pairs);
     fn_drop(&big);
     fn_drop(&big_second);
@@ -254,6 +233,41 @@ static void collection_body(void *, uint32_t, int *failed)
 CN_TEST(u_fn_gremlin_collection)
 {
     CN_CHECK(fn_run(collection_body));
+}
+
+static void set_ops_body(void *, uint32_t, int *failed)
+{
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    const val_ref null = {.tag = FMT_TAG_NULL};
+    val_ref a_b[2] = {fn_s("a"), fn_s("b")}, ab_null[3] = {fn_s("a"), null, fn_s("b")};
+    val_ref a_c[2] = {fn_s("a"), fn_s("c")}, a_null_c[3] = {fn_s("a"), null, fn_s("c")};
+    val_ref ints[2] = {fn_i(1), fn_i(2)}, one_one_two[3] = {fn_i(1), fn_i(1), fn_i(2)};
+    val_ref list_ab = gr_list(a_b, 2), list_ab_null = gr_list(ab_null, 3), list_ac = gr_list(a_c, 2);
+    val_ref list_a_null_c = gr_list(a_null_c, 3), list_ints = gr_list(ints, 2), list_112 = gr_list(one_one_two, 3);
+    val_ref three = fn_i(3), three_f = fn_f(3.0), list_three = gr_list(&three, 1), list_three_f = gr_list(&three_f, 1);
+    val_ref none = gr_list(nullptr, 0);
+    CN_CHECK(gr_gives("difference", (val_ref[]){list_ab_null, list_ac, fn_i(0)}, 3, "[null, 'b']"));
+    CN_CHECK(gr_gives("difference", (val_ref[]){list_ab_null, list_a_null_c, fn_i(0)}, 3, "['b']"));
+    val_ref list_two = gr_list(&ints[1], 1);
+    CN_CHECK(gr_gives("difference", (val_ref[]){list_112, list_two, fn_i(0)}, 3, "[1]"));
+    CN_CHECK(gr_gives("difference", (val_ref[]){list_112, list_ints, fn_i(0)}, 3, "[]"));
+    CN_CHECK(gr_gives("difference", (val_ref[]){none, list_ac, fn_i(0)}, 3, "[]"));
+    CN_CHECK(gr_gives("intersect", (val_ref[]){list_ab_null, list_a_null_c, fn_i(0)}, 3, "['a', null]"));
+    CN_CHECK(gr_gives("intersect", (val_ref[]){list_ab, list_ac, fn_i(0)}, 3, "['a']"));
+    CN_CHECK(gr_gives("disjunct", (val_ref[]){list_ab_null, list_ac, fn_i(0)}, 3, "[null, 'b', 'c']"));
+    CN_CHECK(gr_gives("disjunct", (val_ref[]){list_three, list_three_f, fn_i(0)}, 3, "[]"));
+    CN_CHECK(gr_gives("merge", (val_ref[]){list_ab_null, list_ac, fn_i(0)}, 3, "['a', null, 'b', 'c']"));
+    CN_CHECK(gr_gives("merge", (val_ref[]){list_three, list_three_f, fn_i(0)}, 3, "[3]"));
+    CN_CHECK(gr_gives("merge", (val_ref[]){none, none, fn_i(0)}, 3, "[]"));
+    CN_CHECK(gr_fails("intersect", (val_ref[]){list_ab, fn_s("a"), fn_i(0)}, 3, CN_ERR_TYPE));
+    CN_CHECK(gr_gives("product", (val_ref[]){list_ab, list_ints, fn_i(0)}, 3, "[['a', 1], ['a', 2], ['b', 1], ['b', 2]]"));
+    CN_CHECK(gr_gives("product", (val_ref[]){list_ab, none, fn_i(0)}, 3, "[]"));
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_fn_gremlin_set_ops)
+{
+    CN_CHECK(fn_run(set_ops_body));
 }
 
 static void local_body(void *, uint32_t, int *failed)
@@ -272,10 +286,10 @@ static void local_body(void *, uint32_t, int *failed)
     CN_CHECK(gr_gives("count:local", &list_ones, 1, "3"));
     CN_CHECK(gr_gives("count:local", &none, 1, "0"));
     CN_CHECK(gr_gives("count:local", &null, 1, "null"));
-    CN_CHECK(gr_fails("count:local", (val_ref[]){fn_i(5)}, 1, CN_ERR_TYPE));
+    CN_CHECK(gr_gives("count:local", (val_ref[]){fn_i(5)}, 1, "1"));
     CN_CHECK(gr_gives("sum:local", &list_ones, 1, "3"));
     CN_CHECK(gr_gives("sum:local", &list_halves, 1, "3.5"));
-    CN_CHECK(gr_gives("sum:local", &none, 1, "0"));
+    CN_CHECK(gr_gives("sum:local", &none, 1, "null"));
     CN_CHECK(gr_fails("sum:local", &list_bad, 1, CN_ERR_TYPE));
     CN_CHECK(gr_gives("mean:local", &list_ones, 1, "1.5"));
     CN_CHECK(gr_gives("mean:local", &none, 1, "null"));
@@ -596,7 +610,7 @@ static void large_text_body(void *, uint32_t, int *failed)
     val_ref text;
     CN_CHECK(fn_long_string("ab", 3000, &text) == CN_OK);
     CN_CHECK(gr_gives("asString", &text, 1, "<3000 bytes>"));
-    CN_CHECK(gr_gives("asBool", &text, 1, "false"));
+    CN_CHECK(gr_fails("asBool", &text, 1, CN_ERR_ARGUMENT));
     val_ref joined, join_args[2] = {text, fn_s("x")};
     CN_CHECK(fn_call_in(GREMLIN, "concat", join_args, 2, &joined) == CN_OK && fn_is(&joined, "<3001 bytes>"));
     fn_drop(&joined);
@@ -616,13 +630,13 @@ static void large_list_body(void *, uint32_t, int *failed)
 {
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
     val_ref big = gr_counting(3000), second = gr_counting(2);
-    val_ref pair[2] = {big, second};
+    val_ref pair[3] = {big, second, fn_i(0)};
     val_ref unfolded;
     CN_CHECK(fn_call_in(GREMLIN, "unfold", &big, 1, &unfolded) == CN_OK && gr_length(&unfolded) == 3000);
-    CN_CHECK(gr_size("combine", pair, 2, 3002));
-    CN_CHECK(gr_size("difference", pair, 2, 2998));
-    CN_CHECK(gr_size("intersect", pair, 2, 2));
-    CN_CHECK(gr_size("disjunct", pair, 2, 2998));
+    CN_CHECK(gr_size("combine", pair, 3, 3002));
+    CN_CHECK(gr_size("difference", pair, 3, 2998));
+    CN_CHECK(gr_size("intersect", pair, 3, 2));
+    CN_CHECK(gr_size("disjunct", pair, 3, 2998));
     CN_CHECK(gr_gives("min:local", &big, 1, "0"));
     CN_CHECK(gr_gives("max:local", &big, 1, "2999"));
     CN_CHECK(gr_gives("mean:local", &big, 1, "1499.5"));
@@ -676,12 +690,12 @@ static void merge_map_body(void *, uint32_t, int *failed)
 {
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
     val_ref left = gr_map2("a", fn_i(1), "b", fn_i(2)), right = gr_map2("b", fn_i(3), "c", fn_i(4));
-    val_ref pair[2] = {left, right};
+    val_ref pair[3] = {left, right, fn_i(0)};
     /* merge over maps: the second map's value wins a key both have; the keys come in key order */
-    CN_CHECK(gr_gives("merge", pair, 2, "{a: 1, b: 3, c: 4}"));
-    val_ref empty[2] = {gr_map2("x", fn_i(0), "y", fn_i(0)), gr_map2("x", fn_i(5), "y", fn_i(6))};
-    CN_CHECK(gr_gives("merge", empty, 2, "{x: 5, y: 6}"));
-    CN_CHECK(gr_fails("merge", (val_ref[]){left, fn_i(1)}, 2, CN_ERR_TYPE));
+    CN_CHECK(gr_gives("merge", pair, 3, "{a: 1, b: 3, c: 4}"));
+    val_ref empty[3] = {gr_map2("x", fn_i(0), "y", fn_i(0)), gr_map2("x", fn_i(5), "y", fn_i(6)), fn_i(0)};
+    CN_CHECK(gr_gives("merge", empty, 3, "{x: 5, y: 6}"));
+    CN_CHECK(gr_fails("merge", (val_ref[]){left, fn_i(1), fn_i(0)}, 3, CN_ERR_TYPE));
     CN_CHECK(exec_test_close(&fixture));
 }
 
@@ -696,7 +710,7 @@ static void local_forms_body(void *, uint32_t, int *failed)
     val_ref hi[2] = {fn_s("ab"), null}, list_hi = gr_list(hi, 2);
     val_ref zeros[2] = {fn_i(0), fn_s("true")}, list_bools = gr_list(zeros, 2);
     /* each :local form applies the scalar to every item, a null item staying null */
-    CN_CHECK(gr_gives("asString:local", &list_nums, 1, "['1', null, '2']"));
+    CN_CHECK(gr_fails("asString:local", &list_nums, 1, CN_ERR_ARGUMENT));
     CN_CHECK(gr_gives("substring:local", (val_ref[]){list_texts, fn_i(1), fn_i(3)}, 3, "['es', 'el']"));
     CN_CHECK(gr_gives("length:local", &list_texts, 1, "[4, 5]"));
     CN_CHECK(gr_gives("split:local", (val_ref[]){list_dash, fn_s("-")}, 2, "[['a', 'b']]"));

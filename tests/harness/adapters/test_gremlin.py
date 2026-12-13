@@ -67,7 +67,7 @@ class ValueGrammar(unittest.TestCase):
 
     def test_tokens_and_text(self) -> None:
         self.assertEqual(self.parse("t[id]"), Value("string", "~id"))
-        self.assertEqual(self.parse("D[OUT]"), Value("string", "~OUT"))
+        self.assertEqual(self.parse("D[OUT]"), Value("string", "~out"))
         self.assertEqual(self.parse("str[ marko]"), Value("string", " marko"))
         self.assertEqual(self.parse("null"), Value("null"))
         self.assertEqual(self.parse("true"), Value("bool", True))
@@ -98,8 +98,11 @@ class Scenarios(unittest.TestCase):
         features = gremlin.discover()
         self.assertEqual(gremlin.check_counts(features), (159, 2095))
         excluded = [s for f in features for s in gremlin.scenarios(f) if s.excluded]
-        self.assertTrue(all(s.excluded for s in excluded))
-        self.assertLess(len(excluded), 100)
+        # Each exclusion cites an excluding tag, a step 16-languages.md refuses by name, or an upstream unsupported test.
+        reasons = [f"{tag}: {why}" for tag, why in gremlin.EXCLUDED_TAGS.items()]
+        reasons += [citation for _, citation in gremlin.REFUSED_STEPS] + ["an upstream unsupported test"]
+        self.assertTrue(all(s.excluded in reasons for s in excluded))
+        self.assertEqual(len(excluded), 106)
 
     def test_judging(self) -> None:
         index = modern_index()
@@ -117,11 +120,53 @@ class Scenarios(unittest.TestCase):
         self.assertEqual(gremlin.judge(error, failed, index), [])
         self.assertTrue(gremlin.message_matches("starting with", "Not", "Not a"))
         self.assertFalse(gremlin.message_matches("ending with", "Not", "Not a"))
-        tree = gremlin.Scenario("x", (), expect="tree", tree="|--marko\n   |--josh\n   |--lop")
+        tree = gremlin.Scenario("x", (), expect="tree", tree="|--v[marko]\n   |--v[josh]\n   |--v[lop]")
         leaf = Value("map", ())
         inner = Value("map", tuple(sorted((gremlin.map_key(Value("node", (i, (), ()))), leaf) for i in (4, 3))))
         rows = {"status": "ok", "rows": [Value("map", ((gremlin.map_key(Value("node", (1, (), ()))), inner),))]}
         self.assertEqual(gremlin.judge(tree, rows, index), [])
+        tree.tree = "|--marko\n   |--josh\n   |--lop"
+        self.assertEqual(gremlin.judge(tree, rows, index), ["the tree differs"])
+        inner = Value("map", (("josh", leaf), ("lop", leaf)))
+        self.assertEqual(gremlin.judge(tree, {"status": "ok", "rows": [Value("map", (("marko", inner),))]}, index), [])
+
+
+class Parameters(unittest.TestCase):
+    def test_elements_bind_as_their_ids(self) -> None:
+        self.assertEqual(gremlin.as_id_param(Value("node", (1, (), ()))), Value("int", 1))
+        self.assertEqual(gremlin.as_id_param(Value("rel", (7, "", ()))), Value("int", 7))
+        listed = Value("list", (Value("rel", (7, "", ())), Value("int", 2)))
+        self.assertEqual(gremlin.as_id_param(listed), Value("list", (Value("int", 7), Value("int", 2))))
+        self.assertEqual(gremlin.as_id_param(Value("string", "x")), Value("string", "x"))
+
+    def test_a_statement_gets_only_the_names_it_uses(self) -> None:
+        params = {"vid1": Value("int", 1), "vid10": Value("int", 2)}
+        self.assertEqual(gremlin.used_params("g.V(vid1).out()", params), {"vid1": Value("int", 1)})
+        self.assertEqual(gremlin.used_params("g.V().count()", params), {})
+
+
+class ServiceRows(unittest.TestCase):
+    def setUp(self) -> None:
+        self.graph = gremlin.load_graphson(gremlin.DATA / "tinkerpop-modern.json")
+        ids = {"marko": 1, "vadas": 2, "lop": 3, "josh": 4, "ripple": 5, "peter": 6}
+        self.index = gremlin.Index(vertices=dict(ids), names={ident: name for name, ident in ids.items()})
+        self.index.edges = {"marko-knows->vadas": 7, "marko-knows->josh": 8, "marko-created->lop": 9}
+
+    def test_degree_in_each_direction(self) -> None:
+        rows = {row[0]: row[1:] for row in gremlin.degree_rows(self.graph, self.index) if row[1] is None}
+        self.assertEqual(rows[1], [None, 0])
+        self.assertEqual(rows[3], [None, 3])
+        self.assertIn([1, "BOTH", 3], gremlin.degree_rows(self.graph, self.index))
+        self.assertIn([1, "OUT", 3], gremlin.degree_rows(self.graph, self.index))
+
+    def test_search_holds_every_term_of_a_value(self) -> None:
+        rows = gremlin.search_rows(self.graph, self.index)
+        marko, created = Value("node", (1, (), ())), Value("rel", (9, "", ()))
+        self.assertIn(["mar", None, None, marko], rows)
+        self.assertIn(["mar", None, "Vertex", marko], rows)
+        self.assertIn(["0.4", None, "Edge", created], rows)
+        self.assertFalse([row for row in rows if row[2] == "VertexProperty"])
+        self.assertIn(["", None, None, marko], rows)
 
 
 class GraphSON(unittest.TestCase):
@@ -133,16 +178,33 @@ class GraphSON(unittest.TestCase):
         weights = sorted(edge[4]["weight"] for edge in graph.edges)
         self.assertEqual(weights, [0.2, 0.4, 0.4, 0.5, 1.0, 1.0])
         self.assertIn((7, "knows", 1, 2, {"weight": 0.5}), graph.edges)
-        statements = list(gremlin.load_statements(graph))
-        self.assertEqual(len(statements), 13)
-        self.assertEqual(statements[0][1]["p"]["_tid"], 1)
-        self.assertTrue(statements[-1][0].startswith("MATCH (n) REMOVE"))
+        self.assertEqual([eid for eid, _, _, v, _ in graph.edges if v == 3], [9, 11, 12])
+        ids = {vertex[0]: 100 + vertex[0] for vertex in graph.vertices}
+        statements = list(gremlin.load_statements(graph, ids))
+        # 6 vertices, then one statement per label: the 4 created edges, the 2 knows edges
+        self.assertEqual(len(statements), 8)
+        self.assertTrue(statements[0][0].endswith("RETURN id(n)"))
+        self.assertEqual(len(statements[6][1]["rows"]), 4)
+        self.assertEqual([row[:2] for row in statements[7][1]["rows"]], [[101, 102], [101, 104]])
+        with_ids = list(gremlin.load_statements(graph, ids, edge_ids=True))
+        self.assertEqual(with_ids[6][1]["rows"][0][2]["@id"], graph.edges[0][0])
+
+    def test_sink_has_self_loops(self) -> None:
+        graph = gremlin.load_graphson(gremlin.DATA / "tinkerpop-sink.json")
+        self.assertEqual(sorted(label for _, label, _ in graph.vertices), ["loops", "message", "message"])
+        self.assertEqual(sorted((edge[2], edge[3]) for edge in graph.edges), [(1000, 1000), (2000, 2000), (2000, 2001)])
+        statements = list(gremlin.load_statements(graph, {vertex[0]: vertex[0] for vertex in graph.vertices}))
+        self.assertEqual(len(statements), 5)
+        self.assertIn("sink", gremlin.GRAPHS)
 
     def test_crew_and_grateful(self) -> None:
         crew = gremlin.load_graphson(gremlin.DATA / "tinkerpop-crew.json")
         self.assertTrue(any(isinstance(value, list) for _, _, props in crew.vertices for value in props.values()))
         grateful = gremlin.load_graphson(gremlin.DATA / "grateful-dead.json")
         self.assertEqual((len(grateful.vertices), len(grateful.edges)), (808, 8049))
+        names = {vid: props["name"] for vid, _, props in grateful.vertices}
+        songs = [names[u] for _, label, u, v, _ in grateful.edges if label == "sungBy" and names[v] == "Bob_Dylan"]
+        self.assertEqual(songs[:3], ["DEAD MAN DEAD MAN", "TOMORROW IS A LONG TIME", "I WANT YOU"])
 
 
 if __name__ == "__main__":

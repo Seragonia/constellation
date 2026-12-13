@@ -65,16 +65,20 @@ static inline void *api_table_at(const struct api_table *table, uint32_t i)
 /* A parameter: its name from the compile, and the encoding of the value bound last, value null while unbound. A host
  * source or sink bound by cn_bind_source or cn_bind_sink is kept in host, copied with the parameter, while value is
  * null. A stream bound by cn_bind_arrow_source moves to the run that executes next: release is null once it moved. */
+struct api_lit_apply;
 enum : uint8_t { API_HOST_NONE, API_HOST_SOURCE, API_HOST_SINK, API_HOST_ARROW };
 struct api_param {
     struct api_pieces name;
     uint8_t *value;
     uint32_t value_len;
     struct api_writer *writer; /* the writer of this parameter, open or last used; null until one is made */
-    /* An RDF literal: its datatype IRI, interned when the statement runs, and where its id goes in value (0: none). */
-    uint8_t *datatype;
-    uint32_t datatype_len, datatype_cap, datatype_at;
-    bool datatype_done; /* a run's copy: the id is in place */
+    /* The RDF literals of value, n_literals of them: a temp large value of records, each the u64 offset of a datatype
+     * id in the encoding (in the large value's content for a large one), the u16 length of its IRI and the IRI. Each
+     * run interns the IRIs in its transaction and writes the ids into its own copy. */
+    lob_loc literals;
+    uint64_t n_literals;
+    struct api_lit_apply *apply; /* a run's copy: the writing in progress, kept across CN_WAIT */
+    bool literals_done;          /* a run's copy: every id is in place */
     uint8_t host_kind;
     union {
         cn_source source;
@@ -123,6 +127,7 @@ struct api_stmt {
     uint64_t timeout_ms;  /* CN_STMT_TIMEOUT_MS, 0 for none */
     uint32_t explain_grant_slabs; /* CN_STMT_EXPLAIN_GRANT_BYTES in slabs, 0 for the admission preview */
     struct api_lob *lobs; /* temp large values of the parameters bound by writers, given back at destroy */
+    struct lang_actions gql; /* a GQL program's transaction and session commands, from its prepare */
 };
 
 struct api_column {
@@ -218,7 +223,7 @@ struct api_reader {
     val_ref key, item; /* the last key and value of the innermost long level, borrowed to its next item */
     struct run_ctx ctx;
     struct base_error error;
-    struct pc_stack saved; /* the long levels below the two resident ones, 512-byte pieces */
+    struct pc_stack saved; /* the long levels below the two resident ones, each where its items stand */
     struct api_cell_lob lob;
     struct api_cell_lob path;     /* a large path being walked in READER_PATH */
     uint64_t path_off, path_left; /* the next step's offset in the path's content, and the items left */
@@ -304,6 +309,14 @@ struct api_host_read {
     bool asked, ended;
 };
 
+/* A host sink being written: started once the statement took it, finished once its finish ran on the host. */
+struct api_host_sink {
+    struct api_run *run;
+    uint32_t index;
+    cn_status failed; /* the host's write or finish error, which the statement fails with */
+    bool asked, finishing, commit, started, finished;
+};
+
 /* One execution, and the compile of a prepare: its account, its plan, its transaction's statement and its rows. The
  * result handle owns it; batches keep it alive until the last is released. Only the holder of busy touches it. */
 struct api_run {
@@ -321,6 +334,7 @@ struct api_run {
     bool end_emitted;           /* its STMT_END event is in the ring */
     uint64_t start_ns;          /* when the run began, for its STMT_END event */
     struct base_obs obs;        /* pages read and temp bytes its turns caused */    uint64_t deadline_ns;       /* cn_execute's start plus the statement's timeout, 0 for none */
+    uint64_t snapshot_deadline_ns;
     uint64_t host_poll_ns;      /* when the host's poll is next due */
     _Atomic uint32_t released_lock;
     struct api_batch *released; /* batches the host released, until a task gives their slabs back */
@@ -329,6 +343,7 @@ struct api_run {
     struct api_batch *resumed; /* under released_lock: the next batch cn_result_next hands out, from its first row */
     uint32_t outstanding;
     uint32_t credit;
+    bool retired; /* its result closed with batches out: the account then closes itself at its last put */
     struct base_error error;
     struct plan_arena arena;
     struct exec_ctx ctx;
@@ -347,6 +362,8 @@ struct api_run {
     struct api_table cols;   /* struct api_column */
     struct sch_handoff handoff; /* holds a slab only while a parameter is a host source */
     struct api_host_read host;
+    struct api_host_sink sink[2]; /* a CSV pair writes two */
+    uint8_t sink_at;              /* the sink the handoff slab is for */
     struct api_arrow_in *arrow_in; /* the Arrow stream being read, on the host thread */
     uint32_t n_params;
     uint32_t n_cols;
@@ -426,7 +443,7 @@ void batch_unlock(struct api_batch *batch);
 struct api_writer;
 [[nodiscard]] cn_status api_fn_writer_open(const struct run_ctx *ctx, struct api_writer **out);
 void api_fn_writer_leave(void);
-[[nodiscard]] cn_status api_fn_writer_take(struct api_writer *w, const uint8_t **bytes, uint32_t *len);
+[[nodiscard]] cn_status api_fn_writer_take(struct api_writer *w, struct api_run *run, const uint8_t **bytes, uint32_t *len);
 void api_fn_writer_close(struct api_writer *w);
 
 /* api_stmt.c: the statement's runtime and memory account, for host-thread work on its behalf. */
@@ -461,6 +478,14 @@ bool api_value_lent(const val_ref *value);
  * nodes. CN_ERR_ARGUMENT for a value no bind takes (flags, a decimal digit string with a leading zero or a non-digit);
  * CN_ERR_UNSUPPORTED for an RDF literal and a vector past an inline value. */
 [[nodiscard]] cn_status api_value_encode(const cn_value *value, struct val_sink *sink);
+/* An RDF literal a bind or a writer takes: check gives where its datatype id goes in its encoding and the datatype IRI
+ * it names (the host's, else rdf:langString with a language and xsd:string without), CN_ERR_ARGUMENT for a null pointer
+ * with a length, both a datatype and a language, flags or a nonzero pad; encode writes it with datatype id 0. */
+[[nodiscard]] cn_status api_literal_check(const cn_value *value, uint64_t *id_at, cn_slice *datatype);
+[[nodiscard]] cn_status api_literal_encode(const cn_value *value, struct val_sink *sink);
+/* api_value_w.c: the datatype ids of param's RDF literals written into the run's copy of its value, param being the
+ * run's own; CN_WAIT while an IRI is interned, called again to go on. */
+[[nodiscard]] cn_status api_literals_apply(struct api_run *run, struct api_param *param);
 /* The pads of a decimal or RDF term are zero, as cn_batch_value leaves them. */
 bool api_value_pads_zero(const cn_value *value);
 /* A decimal, blank node or RDF literal cn_value as text, in the forms val_text gives. */

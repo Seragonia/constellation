@@ -174,6 +174,14 @@ static const struct lower_case lower_cases[] = {
      "person*@0(name@0)"},
     {"query Q { person { ...F name @skip(if: true) } } fragment F on Person { age name }",
      "0ConstructTree 1Apply 2Values 2Scan", "person*@0(age@0 name@0)"},
+    {"{ person { ...A } } fragment A on Person { ...B ...B ...B ...B ...B ...B ...B ...B ...B ...B } "
+     "fragment B on Person { ...C ...C ...C ...C ...C ...C ...C ...C ...C ...C } "
+     "fragment C on Person { ...D ...D ...D ...D ...D ...D ...D ...D ...D ...D } "
+     "fragment D on Person { ...E ...E ...E ...E ...E ...E ...E ...E ...E ...E } "
+     "fragment E on Person { name name name name name name name name name name }",
+     "0ConstructTree 1Apply 2Values 2Scan", "person*@0(name@0)"},
+    {"query($v: Boolean!) { person { ...F @include(if: $v) ...F } } fragment F on Person { age }",
+     "0ConstructTree 1Apply 2Values 2Scan", "person*@0(age@0)"},
     {"{ person { knows { name } knows { age } } }",
      "0ConstructTree 1Apply 2Values 2Apply 3Scan 3Filter 4Expand 5Argument", "person*@0(knows*@2(name@2 age@2))"},
     {"query($v: Boolean!, $w: Boolean = true) { person { name @include(if: $v) age @skip(if: $w) age } }",
@@ -550,12 +558,18 @@ static const struct lower_case abstract_cases[] = {
      "0ConstructTree 1Apply 2Values 2Apply 3Scan 3Filter 4Expand 5Argument", "person*@0(named*@2(name@2 barks~))"},
     {"{ dog { ... on Named { name } ... on Pet { barks } } }", "0ConstructTree 1Apply 2Values 2Scan",
      "dog*@0(name@0 barks@0)"},
+    {"{ person(where: {named: {some: {name: {eq: \"Ann\"}}}, pets: {none: {}}}) { name } }",
+     "0ConstructTree 1Apply 2Values 2Filter 3Apply 4Apply 5Scan 5Filter 6Filter 7Expand 8Argument 4Filter 5Expand "
+     "6Argument",
+     "person*@0(name@0)"},
 };
 
 static const struct refusal abstract_refusals[] = {
     {"{ dog { ... on Person { name } } }", CN_ERR_SEMANTIC, "can never be of type \"Person\""},
     {"{ person { pets { name } } }", CN_ERR_SEMANTIC, "Cannot query field \"name\" on type \"Pet\"."},
     {"{ person { named { barks } } }", CN_ERR_SEMANTIC, "Cannot query field \"barks\" on type \"Named\"."},
+    {"{ person(where: {named: {some: {barks: {eq: true}}}}) { name } }", CN_ERR_SEMANTIC,
+     "Field \"barks\" is not defined by the filter of type \"Named\"."},
 };
 
 static void abstract_body(void *arg, uint32_t, int *failed)
@@ -871,6 +885,8 @@ static const struct refusal refusals[] = {
     {"{ person }", CN_ERR_SEMANTIC, "must have a selection of subfields"},
     {"{ person { ...G } } fragment G on Person { ...G }", CN_ERR_SEMANTIC,
      "Cannot spread fragment \"G\" within itself."},
+    {"{ person { ...G } } fragment G on Person { knows { ...H } } fragment H on Person { ...G }",
+     CN_ERR_SEMANTIC, "Cannot spread fragment \"G\" within itself."},
     {"{ person { ...H } }", CN_ERR_SEMANTIC, "Unknown fragment \"H\"."},
     {"{ person { ... on Movie { title } } }", CN_ERR_SEMANTIC, "can never be of type \"Movie\""},
     {"{ person(after: \"x\") { name } }", CN_ERR_UNSUPPORTED, "needs the function id"},

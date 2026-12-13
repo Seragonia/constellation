@@ -13,6 +13,7 @@ struct cli_out {
     cn_status (*flush)(void *ctx, const uint8_t *bytes, uint32_t n);
     void *ctx;
     cn_status status;
+    uint64_t flushes; /* buffers handed to flush, so a caller can tell whether bytes it wrote are still in buf */
 };
 void cli_out_bytes(struct cli_out *out, const void *bytes, uint64_t n);
 cn_status cli_out_flush(struct cli_out *out);
@@ -26,14 +27,16 @@ void cli_out_json_body(struct cli_out *out, const uint8_t *text, uint64_t n);
 void cli_out_csv_body(struct cli_out *out, const uint8_t *text, uint64_t n);
 
 /* The text of a value, read in pieces. The modes: the bytes as they are, terminal-safe, a JSON string with its quotes,
- * or a CSV or TSV field (quoted when its text needs it, found by reading the piece twice). */
-enum : uint32_t { CLI_OUT_RAW = 1, CLI_OUT_TERMINAL, CLI_OUT_JSON, CLI_OUT_CSV, CLI_OUT_TSV };
+ * a CSV or TSV field (quoted when its text needs it, found by reading the piece twice), or JSON text the engine wrote,
+ * as it is (escaped with JSON's escapes under escape). */
+enum : uint32_t { CLI_OUT_RAW = 1, CLI_OUT_TERMINAL, CLI_OUT_JSON, CLI_OUT_CSV, CLI_OUT_TSV, CLI_OUT_JSON_TEXT };
 /* Copies the bytes from offset into dst, at most cap, and sets *n to the count: 0 at the end. */
 typedef cn_status (*cli_read_fn)(void *ctx, uint64_t offset, uint8_t *dst, uint32_t cap, uint32_t *n);
 struct cli_piece {
     cli_read_fn read;
     void *ctx;
     bool hex;       /* the bytes are written as hex digits */
+    bool escape;    /* --escape-controls: controls become terminal escapes before the format's own encoding */
     uint32_t mode;  /* CLI_OUT_* */
     uint32_t cut;   /* 0: all; else only the first cut characters are written, the rest is counted */
     uint64_t total; /* out: the bytes read */
@@ -43,7 +46,7 @@ struct cli_piece {
  * output is the same whatever the read sizes. */
 cn_status cli_out_piece(struct cli_out *out, struct cli_piece *piece, uint8_t *buf, uint32_t cap);
 
-/* Statement ends. ';' outside strings, names and comments for openCypher, GQL and SQL/PGQ; a blank line outside a
+/* Statement ends. ';' outside strings, names and comments for openCypher and GQL; a blank line outside a
  * triple-quoted string for Gremlin, GraphQL and SPARQL, where ';' is inside one request. */
 struct cli_split {
     uint32_t lang;

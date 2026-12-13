@@ -41,33 +41,65 @@ cn_status io_write_lossy(struct io_write_state *w, const char *why)
     return lossy(w->ctx->run.error, w->schema, w->col, why);
 }
 
+static bool format_arrow(uint8_t format)
+{
+    return format == IO_FMT_ARROW_STREAM || format == IO_FMT_ARROW_FILE;
+}
+
+/* Parquet and Arrow IPC take the rows of a ParquetTranspose, column-major. */
+static bool format_columnar(uint8_t format)
+{
+    return format == IO_FMT_PARQUET || format_arrow(format);
+}
+
+static bool format_json(uint8_t format)
+{
+    return format == IO_FMT_JSONL || format == IO_FMT_JSON;
+}
+
 static uint32_t format_tags(uint8_t format)
 {
+    if (format_json(format)) return io_write_json_tags();
+    if (format_arrow(format)) return io_write_arrow_tags();
     return format == IO_FMT_PARQUET ? io_write_pq_tags() : io_write_text_tags(format);
+}
+
+static bool format_rdf(uint8_t format)
+{
+    return format == IO_FMT_NTRIPLES || format == IO_FMT_NQUADS || format == IO_FMT_TURTLE || format == IO_FMT_TRIG ||
+           format == IO_FMT_RDFXML || format == IO_FMT_JSONLD;
+}
+
+static bool format_graph(uint8_t format)
+{
+    return format == IO_FMT_GRAPHML || format == IO_FMT_CSV_PAIR;
 }
 
 static bool format_written(uint8_t format)
 {
-    return format == IO_FMT_CSV || format == IO_FMT_TSV || format == IO_FMT_NTRIPLES || format == IO_FMT_NQUADS ||
-           format == IO_FMT_PARQUET;
+    return format == IO_FMT_CSV || format == IO_FMT_TSV || format == IO_FMT_PARQUET || format_arrow(format) ||
+           format_json(format) ||
+           format_rdf(format) || format_graph(format);
 }
 
 cn_status io_writer_check(uint8_t format, const struct io_options *options, const struct io_schema *schema,
                           struct base_error *err)
 {
-    if (!format_written(format)) return base_error_set(err, CN_ERR_UNSUPPORTED, 0, "this export format is not available yet");
+    if (!format_written(format))
+        return base_error_set(err, CN_ERR_UNSUPPORTED, 0, "this format is only read, by COPY ... FROM");
     uint8_t codec = options->outer_codec;
-    bool text = format != IO_FMT_PARQUET;
-    if (text ? codec != IO_CODEC_NONE && codec != IO_CODEC_GZIP
-             : codec != IO_CODEC_NONE && codec != IO_CODEC_SNAPPY && codec != IO_CODEC_GZIP)
+    if (format == IO_FMT_PARQUET ? codec != IO_CODEC_NONE && codec != IO_CODEC_SNAPPY && codec != IO_CODEC_GZIP
+        : format_columnar(format) ? codec != IO_CODEC_NONE
+                                  : codec != IO_CODEC_NONE && codec != IO_CODEC_GZIP)
         return base_error_set(err, CN_ERR_UNSUPPORTED, 0,
-                              text ? "a text export is compressed with gzip only"
-                                   : "a Parquet export is compressed with snappy or gzip only");
-    uint64_t want = format == IO_FMT_NTRIPLES ? 3 : format == IO_FMT_NQUADS ? 4 : 0;
-    if (want != 0 && schema->n_columns != want)
+                              format == IO_FMT_PARQUET ? "a Parquet export is compressed with snappy or gzip only"
+                              : format_columnar(format) ? "an Arrow export is not compressed"
+                                                        : "a text export is compressed with gzip only");
+    if (format_rdf(format) && schema->n_columns != 3 && schema->n_columns != 4)
         return base_error_set(err, CN_ERR_EXPORT_LOSSY, 0,
-                              want == 3 ? "N-Triples takes three columns: subject, predicate and object"
-                                        : "N-Quads takes four columns: subject, predicate, object and graph");
+                              "an RDF export takes three or four columns: subject, predicate, object and graph");
+    // A whole graph's rows hold lists and maps, which the writer checks value by value.
+    if (format_graph(format)) return schema->n_columns == 6 ? CN_OK : CN_ERR_INTERNAL;
     if (schema->n_columns == 0) return base_error_set(err, CN_ERR_EXPORT_LOSSY, 0, "an export needs a column");
     const uint32_t allowed = format_tags(format) | 1u << FMT_TAG_NULL;
     for (uint64_t i = 0; i < schema->n_columns; i++) {
@@ -85,15 +117,16 @@ static cn_status writer_start(struct io_write_state *w, const struct io_options 
     CN_TRY(io_writer_check(format, options, w->schema, ctx->run.error));
     CN_TRY(mem_slab_get(ctx->run.runtime, ctx->run.account, &w->work));
     if (format == IO_FMT_PARQUET) return io_write_pq_open(w, options->outer_codec);
+    if (format_arrow(format)) return io_write_arrow_open(w);
     w->codec = options->outer_codec;
     if (w->codec != IO_CODEC_NONE) {
         CN_TRY(mem_slab_get(ctx->run.runtime, ctx->run.account, &w->zout));
         CN_TRY(io_codec_open((struct io_codec *)w->work.ptr, &ctx->run, w->codec, false, UINT64_MAX));
         w->codec_open = true;
     }
-    if (format == IO_FMT_CSV || format == IO_FMT_TSV)
+    if (format == IO_FMT_CSV || format == IO_FMT_TSV || format == IO_FMT_CSV_PAIR)
         CN_TRY(io_csv_dialect_from(options, format == IO_FMT_TSV, &w->dialect, ctx->run.error));
-    return io_write_text_open(w);
+    return format_json(format) ? io_write_json_open(w) : io_write_text_open(w);
 }
 
 cn_status io_writer_open(struct io_writer *writer, struct exec_ctx *ctx, uint8_t format,
@@ -102,6 +135,7 @@ cn_status io_writer_open(struct io_writer *writer, struct exec_ctx *ctx, uint8_t
     struct io_write_state *w = state_of(writer);
     *w = (struct io_write_state){.ctx = ctx,
                                  .sink = sink,
+                                 .first = sink,
                                  .schema = schema,
                                  .n_cols = (uint32_t)schema->n_columns,
                                  .null_text = options->null_text,
@@ -110,6 +144,24 @@ cn_status io_writer_open(struct io_writer *writer, struct exec_ctx *ctx, uint8_t
     cn_status status = writer_start(w, options);
     w->failed = status != CN_OK;
     return status;
+}
+
+void io_writer_pair(struct io_writer *writer, struct io_sink *relationships)
+{
+    state_of(writer)->second = relationships;
+}
+
+cn_status io_write_switch(struct io_write_state *w)
+{
+    if (w->second == nullptr) return CN_ERR_INTERNAL;
+    CN_TRY(io_write_flush(w, true));
+    w->sink = w->second;
+    if (!w->codec_open) return CN_OK;
+    io_codec_close((struct io_codec *)w->work.ptr);
+    w->codec_open = false;
+    CN_TRY(io_codec_open((struct io_codec *)w->work.ptr, &w->ctx->run, w->codec, false, UINT64_MAX));
+    w->codec_open = true;
+    return CN_OK;
 }
 
 /* The buffer through the codec: every input byte taken, and at the end every output byte given. */
@@ -162,8 +214,17 @@ cn_status io_writer_push(struct io_writer *writer, const struct exec_batch *batc
     cn_status status = CN_OK;
     for (uint32_t i = 0; i < n && status == CN_OK; i++) {
         uint32_t row = sel != nullptr ? sel[i] : i;
-        status = w->format == IO_FMT_PARQUET ? io_write_pq_row(w, batch, row) : io_write_text_row(w, batch, row);
-        if (status == CN_OK) w->rows++;
+        if (w->format == IO_FMT_PARQUET) {
+            status = io_write_pq_row(w, batch, row); /* counts the rows of each group it starts */
+        } else if (format_arrow(w->format)) {
+            status = io_write_arrow_row(w, batch, row); /* the same */
+        } else if (format_json(w->format)) {
+            status = io_write_json_row(w, batch, row);
+            if (status == CN_OK) w->rows++;
+        } else {
+            status = io_write_text_row(w, batch, row); /* a whole graph counts its nodes and relationships */
+            if (status == CN_OK && !format_graph(w->format)) w->rows++;
+        }
     }
     if (status == CN_OK && w->ctx->run.cancel != nullptr && atomic_load(w->ctx->run.cancel) != 0)
         status = CN_ERR_CANCELLED;
@@ -192,13 +253,26 @@ cn_status io_writer_close(struct io_writer *writer, bool commit)
     if (w->ctx == nullptr) return CN_OK;
     const bool keep = commit && !w->failed;
     cn_status status = CN_OK;
-    if (keep) status = w->format == IO_FMT_PARQUET ? io_write_pq_finish(w) : io_write_flush(w, true);
+    const bool columnar = format_columnar(w->format);
+    if (keep && !columnar) status = format_json(w->format) ? io_write_json_finish(w) : io_write_text_finish(w);
+    if (keep && status == CN_OK)
+        status = w->format == IO_FMT_PARQUET ? io_write_pq_finish(w)
+                 : columnar                  ? io_write_arrow_finish(w)
+                                             : io_write_flush(w, true);
     if (w->format == IO_FMT_PARQUET) io_write_pq_close(w);
+    if (format_arrow(w->format)) io_write_arrow_close(w);
+    if (format_json(w->format)) io_write_json_close(w);
+    io_write_graph_close(w);
     if (w->codec_open) io_codec_close((struct io_codec *)w->work.ptr);
     struct run_ctx *run = &w->ctx->run;
     if (w->zout.ptr != nullptr) mem_slab_put(run->runtime, run->account, w->zout);
     if (w->work.ptr != nullptr) mem_slab_put(run->runtime, run->account, w->work);
-    cn_status finished = w->sink->finish(w->sink->ctx, keep && status == CN_OK);
+    // A CSV pair's relationships file is kept only when its nodes file was.
+    cn_status finished = w->first->finish(w->first->ctx, keep && status == CN_OK);
+    if (w->second != nullptr) {
+        const cn_status second = w->second->finish(w->second->ctx, keep && status == CN_OK && finished == CN_OK);
+        if (finished == CN_OK) finished = second;
+    }
     *w = (struct io_write_state){0};
     if (!keep) return CN_OK;
     return status != CN_OK ? status : finished;

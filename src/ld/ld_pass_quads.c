@@ -60,14 +60,9 @@ static cn_status term_write(struct val_sink *sink, const uint8_t *bytes, uint32_
     return CN_OK;
 }
 
-static uint8_t tag_of(const val_ref *value)
-{
-    return value->tag == FMT_TAG_LOB_REF ? ((const lob_loc *)(const void *)value->u.raw)->lob.inner_tag : value->tag;
-}
-
 /* A copy the loader owns of a large value: the reader's live only as long as their batch, a function's as long as the
  * statement step. The loader drops it once the term is interned. */
-static cn_status lob_copy(struct ld_state *st, const val_ref *value, lob_loc *out)
+cn_status ld_lob_copy(struct ld_state *st, const val_ref *value, lob_loc *out)
 {
     lob_loc from;
     memcpy(&from, value->u.raw, sizeof from);
@@ -102,7 +97,7 @@ static cn_status long_part(struct ld_state *st, const val_ref *value, uint8_t *k
     uint32_t n = 0;
     if (value->tag == FMT_TAG_LOB_REF) {
         lob_loc loc;
-        CN_TRY(lob_copy(st, value, &loc));
+        CN_TRY(ld_lob_copy(st, value, &loc));
         at[0] = FMT_TAG_LOB_REF;
         memcpy(at + 1, &loc, sizeof loc);
         n = 1 + sizeof loc;
@@ -197,10 +192,10 @@ static cn_status quad_row(struct ld_state *st, const struct exec_batch *batch, u
         val_ref value = {0};
         CN_TRY(ld_cell(st, batch, columns[slot], row, &value));
         if (value.tag == FMT_TAG_NULL && slot == 3 && st->src.rdf_graph.len != 0)
-            value = (val_ref){.tag = FMT_TAG_IRI, .u.s = st->src.rdf_graph};
+            ld_text_value(st->src.rdf_graph, FMT_TAG_IRI, &value);
         if (value.tag == FMT_TAG_NULL)
             continue;
-        const uint8_t kind = tag_of(&value);
+        const uint8_t kind = ld_value_tag(&value);
         bool long_term = value.tag == FMT_TAG_LOB_REF && kind != FMT_TAG_BYTES;
         if (kind == FMT_TAG_STRING && !long_term) {
             val_ref part = {0};
@@ -307,7 +302,7 @@ static cn_status long_value(struct ld_state *st, val_ref *out)
 {
     val_ref parts[3];
     CN_TRY(long_parts(st->aux.ptr, st->ulen, parts));
-    if (tag_of(&parts[0]) == FMT_TAG_IRI) {
+    if (ld_value_tag(&parts[0]) == FMT_TAG_IRI) {
         *out = parts[0];
         return CN_OK;
     }
@@ -380,7 +375,7 @@ static cn_status termv_put(struct ld_state *st, const val_ref *value)
         memcpy(&loc, value->u.raw, sizeof loc);
         if (!same_lob(value, &parts[0])) {
             // A function's large result: the statement's lob table counts it until the copy is made.
-            CN_TRY(lob_copy(st, value, &loc));
+            CN_TRY(ld_lob_copy(st, value, &loc));
             exec_lob_unref(st->exec->lobs, (const lob_loc *)(const void *)value->u.raw);
             st->long_terms = true;
         }

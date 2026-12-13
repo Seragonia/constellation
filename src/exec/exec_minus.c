@@ -26,9 +26,8 @@ enum : uint8_t {
 };
 enum : uint32_t { SPOOL_LEFT, SPOOL_RIGHT, SPOOL_SMALL, N_SPOOLS };
 /* The batch slabs are shared by phases that never run together: LEFT is the left cursor and the small spool's writer
- * (split right), RIGHT is the right cursor and the small spool's cursor (split left). RECORD holds the sorter record
- * being built: the worker's decode scratch is the store's, and a cell read of a term goes through the store. */
-enum : uint32_t { SLAB_LEFT, SLAB_RIGHT, SLAB_RECORD, N_SLABS };
+ * (split right), RIGHT is the right cursor and the small spool's cursor (split left). */
+enum : uint32_t { SLAB_LEFT, SLAB_RIGHT, N_SLABS };
 enum : uint8_t { SIDE_RIGHT, SIDE_LEFT };
 enum : uint32_t { KEY_ROOM = EXEC_KEY_WINDOW + 8, PAYLOAD_ROOM = MEM_SLAB_BYTES - KEY_ROOM };
 
@@ -257,16 +256,16 @@ static cn_status sorted_add(exec_op *oper, const uint8_t *key, uint32_t key_len,
     return CN_OK;
 }
 
-static uint8_t *record_room(exec_op *oper)
+static uint8_t *worker_scratch(exec_op *oper)
 {
-    return minus_of(oper)->slabs[SLAB_RECORD].ptr;
+    return sch_worker_scratch(exec_op_ctx(oper)->sch, SCH_SCRATCH_DECODE).ptr;
 }
 
 /* Right rows: the bound ones into the sorter, the others into the small spool. */
 static cn_status split_right(exec_op *oper)
 {
     struct minus_state *state = minus_of(oper);
-    uint8_t *scratch = record_room(oper);
+    uint8_t *scratch = worker_scratch(oper);
     for (;;) {
         uint32_t row = 0;
         cn_status status = exec_cursor_get(&state->right, &row);
@@ -291,7 +290,7 @@ static cn_status split_right(exec_op *oper)
 static cn_status split_left(exec_op *oper)
 {
     struct minus_state *state = minus_of(oper);
-    uint8_t *scratch = record_room(oper);
+    uint8_t *scratch = worker_scratch(oper);
     for (;;) {
         uint32_t row = 0;
         cn_status status = exec_cursor_get(&state->left, &row);
@@ -346,7 +345,7 @@ static cn_status unbound_rows(exec_op *oper)
 {
     struct minus_state *state = minus_of(oper);
     struct exec_ctx *ctx = exec_op_ctx(oper);
-    uint8_t *scratch = record_room(oper);
+    uint8_t *scratch = worker_scratch(oper);
     for (;;) {
         uint32_t row = 0;
         cn_status status = exec_cursor_get(&state->left, &row);

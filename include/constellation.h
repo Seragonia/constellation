@@ -314,7 +314,6 @@ CN_API cn_status cn_progress(cn_conn, struct cn_progress *out); /* any thread */
 /* Statements */
 #define CN_LANG_OPENCYPHER 1u
 #define CN_LANG_GQL        2u
-#define CN_LANG_SQLPGQ     3u
 #define CN_LANG_GREMLIN    4u
 #define CN_LANG_SPARQL     5u
 #define CN_LANG_GRAPHQL    6u
@@ -369,6 +368,7 @@ CN_API cn_status cn_stmt_set_u64(cn_stmt, uint32_t option, uint64_t value);
 #define CN_TYPE_RDF_TRIPLE     23u
 #define CN_TYPE_UNBOUND        24u
 #define CN_TYPE_JSON           25u /* cn_bind_text only: a JSON list or map */
+#define CN_TYPE_PROPERTY       26u /* u.bytes: opaque property identity lent by the batch or reader */
 
 #define CN_VALUE_LARGE 1u /* above 1,000 encoded bytes: read through cn_lob */
 

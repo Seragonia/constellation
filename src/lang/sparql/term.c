@@ -205,9 +205,40 @@ cn_status sparql_const(struct sparql_lower *lower, const val_ref *value, plan_re
     return const_of(lower, encode_value, value, out);
 }
 
-static cn_status encode_decimal(const void *ctx, struct val_sink *sink)
+static cn_status decimal_expr(struct sparql_lower *lower, const struct base_src *src, plan_ref *out)
 {
-    return val_dec_parse(ctx, sink);
+    struct val_dec_stream stream;
+    uint64_t len = 0;
+    CN_TRY(val_dec_stream_open(&stream, src, &len));
+    plan_ref held = 0;
+    uint8_t bytes[FMT_INLINE_VALUE_MAX];
+    uint32_t n = 0;
+    CN_TRY(val_dec_stream_next(&stream, bytes, sizeof bytes, &n));
+    if (len <= sizeof bytes) {
+        CN_TRY(sparql_rec_new(lower, bytes, n, &held));
+        return sparql_expr(lower, PLAN_EXPR_CONST, 0, held, n, out);
+    }
+    if (lower->lobs == nullptr) return CN_ERR_UNSUPPORTED;
+    struct run_ctx *ctx = lower->parse->ctx;
+    struct lob_writer writer;
+    lob_loc loc;
+    CN_TRY(lob_write_begin(&writer, &(struct lob_target){.ctx = ctx}, FMT_TAG_DECIMAL));
+    // The large value's tag lives in its locator.
+    cn_status status = lob_write(&writer, (cn_slice){bytes + 1, n - 1});
+    for (uint64_t used = n; status == CN_OK && used < len; used += n) {
+        status = val_dec_stream_next(&stream, bytes, sizeof bytes, &n);
+        if (status == CN_OK) status = lob_write(&writer, (cn_slice){bytes, n});
+    }
+    if (status == CN_OK) status = lob_write_end(&writer, &loc);
+    if (status != CN_OK) {
+        lob_write_abort(&writer);
+        return status;
+    }
+    status = exec_lob_ref(lower->lobs, &loc);
+    if (status != CN_OK) lob_drop_temp(ctx, &loc);
+    CN_TRY(status);
+    CN_TRY(sparql_rec_new(lower, &loc, sizeof loc, &held));
+    return sparql_lob_const(lower, held, loc.lob.len, out);
 }
 
 /* Bytes into a fresh arena object. */
@@ -291,6 +322,20 @@ cn_status sparql_call_ref(struct sparql_lower *lower, uint64_t pos, plan_ref nam
         CN_TRY(sparql_list_get(lower, args, i, &arg));
         CN_TRY(sparql_expr_child(lower, *out, arg));
     }
+    return CN_OK;
+}
+
+cn_status sparql_is_aggregate(struct sparql_lower *lower, plan_ref name, uint32_t len, uint64_t argc, bool *out)
+{
+    *out = false;
+    if (lower->binder == nullptr || lower->binder->funcs == nullptr) return CN_OK;
+    const struct func_entry *entry = nullptr;
+    uint32_t id = 0;
+    struct lang_name lookup = {.len = len, .u.inline_bytes = name};
+    cn_status status = bind_func_lookup(lower->binder, CN_LANG_SPARQL, &lookup, (uint32_t)argc, &entry, &id);
+    if (status == CN_ERR_NOT_FOUND) return CN_OK;
+    CN_TRY(status);
+    *out = entry->kind == FUNC_AGGREGATE || entry->kind == FUNC_AGGREGATE_COLLECTING;
     return CN_OK;
 }
 
@@ -524,8 +569,11 @@ static cn_status number_term(struct sparql_lower *lower, const struct sparql_ite
             return sparql_fail(lower, CN_ERR_SYNTAX, LANG_DETAIL_FLOATING_POINT_OVERFLOW, token->offset,
                                "the number is outside the range of xsd:double");
         CN_TRY(sparql_const(lower, &value, &expr));
-    } else if (const_of(lower, encode_decimal, &src, &expr) != CN_OK) {
-        return sparql_unsupported(lower, token->offset, "this decimal is outside the supported range");
+    } else {
+        cn_status status = decimal_expr(lower, &src, &expr);
+        if (status == CN_ERR_ARGUMENT)
+            return sparql_unsupported(lower, token->offset, "this decimal is outside the supported range");
+        CN_TRY(status);
     }
     return const_term(lower, expr, out);
 }

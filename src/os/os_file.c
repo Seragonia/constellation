@@ -51,7 +51,8 @@ cn_status os_file_adopt(os_file *file, HANDLE handle, uint32_t flags, bool direc
         align = storage.PhysicalBytesPerSectorForAtomicity > OS_ALIGN_MIN ? storage.PhysicalBytesPerSectorForAtomicity
                                                                           : OS_ALIGN_MIN;
     }
-    *file = (struct os_file){.handle = handle, .align = align, .direct = direct, .overlapped = overlapped};
+    *file = (struct os_file){
+        .handle = handle, .align = align, .direct = direct, .overlapped = overlapped, .temp = (flags & OS_TEMP) != 0};
     *out = file;
     return CN_OK;
 }
@@ -173,6 +174,7 @@ cn_status os_file_resize(os_file *file, uint64_t new_size)
 
 cn_status os_file_sync(os_file *file)
 {
+    if (file->temp) return CN_OK;
     os_count(OS_CALL_SYNC);
     if (os_fault(OS_FAULT_SYNC)) return CN_ERR_IO;
     if (!FlushFileBuffers(file->handle)) return os_io_status(GetLastError());

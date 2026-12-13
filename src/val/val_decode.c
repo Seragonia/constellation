@@ -79,6 +79,8 @@ static bool body_read(base_cursor *cur, const struct fmt_value_head *head, bool 
     case FMT_TAG_STRING:
     case FMT_TAG_IRI: return utf8_read(cur, head->count, &out->u.s);
     case FMT_TAG_BYTES: return slice_read(cur, head->count, &out->u.s);
+    case FMT_TAG_VALUE_MAP:
+    case FMT_TAG_OBJECT_PATH:
     case FMT_TAG_LIST:
     case FMT_TAG_SET:
     case FMT_TAG_MAP:
@@ -122,6 +124,8 @@ bool val_value_read(base_cursor *cur, bool nested, val_ref *out)
         return false;
     }
     switch (head.tag) {
+    case FMT_TAG_VALUE_MAP:
+    case FMT_TAG_OBJECT_PATH:
     case FMT_TAG_LIST:
     case FMT_TAG_SET:
     case FMT_TAG_MAP:
@@ -142,9 +146,7 @@ bool val_decode(base_cursor *input, val_ref *out)
     struct val_walk walk;
     struct val_item item = {0};
     bool ok = val_value_read(&cur, false, out) && (uint64_t)(cur.p - input->p) <= FMT_INLINE_VALUE_MAX;
-    bool container =
-        out->tag == FMT_TAG_LIST || out->tag == FMT_TAG_SET || out->tag == FMT_TAG_MAP || out->tag == FMT_TAG_PATH;
-    if (ok && container) {
+    if (ok && val_is_container(out->tag)) {
         val_walk_init(&walk, out, nullptr);
         while (ok && item.ev != VAL_EV_DONE) ok = val_walk_next(&walk, &item);
     }

@@ -13,6 +13,9 @@
 #ifdef CN_FRONTEND_GRAPHQL
 #include "graphql.h"
 #endif
+#ifdef CN_FRONTEND_GQL
+#include "gql.h"
+#endif
 
 static const struct lang_frontend *const frontends[] = {
 #ifdef CN_FRONTEND_OPENCYPHER
@@ -26,6 +29,9 @@ static const struct lang_frontend *const frontends[] = {
 #endif
 #ifdef CN_FRONTEND_GRAPHQL
     &lang_graphql_frontend,
+#endif
+#ifdef CN_FRONTEND_GQL
+    &lang_gql_frontend,
 #endif
     nullptr,
 };

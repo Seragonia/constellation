@@ -9,6 +9,7 @@ import io.constellation.RdfTerm;
 import io.constellation.Relationship;
 import io.constellation.Result;
 import io.constellation.Statement;
+import io.constellation.ValueReader;
 import io.constellation.ValueTooLargeException;
 import java.io.IOException;
 import java.io.InputStream;
@@ -55,9 +56,65 @@ public final class EngineTest {
                 Result r = conn.execute("MATCH (t:T) RETURN t.v"); Batch b = r.next()) {
             Check.equal(2L, b.getObject(0, 0));
         }
+        try (Database db = Database.open(file.toString(), mustExist); Connection conn = db.connect();
+                Result r = conn.execute("MATCH (n:D) RETURN n.d"); Batch b = r.next()) {
+            Check.equal(millionDigits(), b.getObject(0, 0));
+        }
         Files.delete(file);
+        largeMapKey(dir.resolve("key.cndb"));
         Files.delete(dir);
         System.out.println("ok");
+    }
+
+    private static final int KEY_BYTES = 64 << 20;
+
+    /** Byte i of the 64 MiB key: the alphabet over and over. */
+    private static final class KeyStream extends InputStream {
+        private int pos;
+
+        @Override
+        public int read() { return pos < KEY_BYTES ? 'a' + pos++ % 26 : -1; }
+
+        @Override
+        public int read(byte[] b, int off, int len) {
+            if (pos == KEY_BYTES) return -1;
+            int n = Math.min(len, KEY_BYTES - pos);
+            for (int i = 0; i < n; i++) b[off + i] = (byte) ('a' + pos++ % 26);
+            return n;
+        }
+    }
+
+    // CN_TEST(s_api_large_map_key)
+    private static void largeMapKey(Path file) throws IOException {
+        Database.Options limited = new Database.Options().flags(Database.OPEN_CREATE).memoryLimit(32L << 20);
+        try (Database db = Database.open(file.toString(), limited); Connection conn = db.connect()) {
+            try (Statement stmt = conn.prepare("CREATE (:K {m: $m})")) {
+                stmt.bindWriter("m").beginMap().keyStream(new KeyStream()).scalar(1L).end();
+                stmt.execute().close();
+            }
+            try (Result r = conn.execute("MATCH (k:K) RETURN k.m"); Batch b = r.next();
+                    ValueReader reader = b.openReader(0, 0)) {
+                Check.equal(ValueReader.MAP_BEGIN, reader.next());
+                Check.equal(ValueReader.MAP_KEY, reader.next());
+                Check.that(reader.isLarge(), "large key");
+                try (InputStream in = reader.openStream()) {
+                    InputStream want = new KeyStream();
+                    byte[] got = new byte[1 << 16], expected = new byte[1 << 16];
+                    long total = 0;
+                    for (int n = in.read(got); n > 0; n = in.read(got)) {
+                        Check.equal(n, want.readNBytes(expected, 0, n));
+                        Check.that(Arrays.equals(got, 0, n, expected, 0, n), "key bytes at " + total);
+                        total += n;
+                    }
+                    Check.equal((long) KEY_BYTES, total);
+                }
+                Check.equal(ValueReader.SCALAR, reader.next());
+                Check.equal(1L, reader.value());
+                Check.equal(ValueReader.MAP_END, reader.next());
+                Check.equal(ValueReader.END, reader.next());
+            }
+        }
+        Files.delete(file);
     }
 
     private static Object echo(Connection conn, Object value) {
@@ -100,6 +157,18 @@ public final class EngineTest {
                 Check.equal(big, new String(in.readAllBytes(), StandardCharsets.UTF_8));
             }
         }
+        // CN_TEST(x_api_roundtrip)
+        BigDecimal wide = millionDigits();
+        Check.equal(wide, echo(conn, wide));
+        Check.equal(Arrays.asList(wide), echo(conn, Arrays.asList(wide)));
+        conn.execute("CREATE (:D {d: $d})", Collections.singletonMap("d", wide)).close();
+    }
+
+    /** A negative decimal of 1,000,000 digits, 3 of them after the point. */
+    private static BigDecimal millionDigits() {
+        StringBuilder digits = new StringBuilder("-");
+        for (int i = 0; i < 1_000_000; i++) digits.append((char) ('1' + i % 9));
+        return new BigDecimal(digits.toString()).movePointLeft(3);
     }
 
     private static void elements(Connection conn) {

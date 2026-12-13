@@ -584,6 +584,14 @@ static cn_status chain_rule(struct lang_parser *parser, struct gremlin_state *st
         keyword == GREMLIN_KW_TREE || keyword == GREMLIN_KW_OTHERV)
         state->query_flags |= GREMLIN_QUERY_PATH;
     if (keyword == GREMLIN_KW_LOOPS) state->query_flags |= GREMLIN_QUERY_LOOPS;
+    if (keyword == GREMLIN_KW_SELECT) {
+        plan_ref first = 0;
+        struct lang_ast arg;
+        CN_TRY(node_child(parser->arena, call, 1, &first));
+        CN_TRY(gremlin_ast_get(parser->arena, first, &arg));
+        if (arg.op == GREMLIN_KW_ALL || arg.op == GREMLIN_KW_MIXED || arg.op == GREMLIN_KW_FIRST)
+            state->tag_history = 1;
+    }
     if (is_vertex_step(keyword)) {
         uint64_t count = 0;
         CN_TRY(node_count(parser->arena, call, &count));
@@ -678,6 +686,8 @@ static cn_status note_strategies(struct lang_parser *parser, struct gremlin_stat
         if (strcmp(name, "ReadOnlyStrategy") == 0) state->query_flags |= GREMLIN_QUERY_READ_ONLY;
         if (strcmp(name, "VertexProgramRestrictionStrategy") == 0) state->query_flags |= GREMLIN_QUERY_NO_COMPUTER;
         if (strcmp(name, "VertexProgramStrategy") == 0) state->query_flags |= GREMLIN_QUERY_COMPUTER;
+        // SubgraphStrategy may walk both() edges as otherV(), which needs the path.
+        if (strcmp(name, "SubgraphStrategy") == 0) state->query_flags |= GREMLIN_QUERY_PATH;
         if (strcmp(name, "EdgeLabelVerificationStrategy") != 0) continue;
         uint64_t configs = 0;
         CN_TRY(node_count(parser->arena, &strategy, &configs));

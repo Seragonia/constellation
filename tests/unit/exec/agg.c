@@ -671,6 +671,67 @@ static void col_args_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_test_close(&fixture));
 }
 
+static struct exec_test_sink reference;
+
+static void identity_body(void *, uint32_t, int *failed)
+{
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    fixture.ctx.seed = 827;
+    plan_ref two = exec_test_int(&fixture, 2);
+    plan_ref random = exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, builtin("rand", 0), 0, 0);
+    plan_ref cells[] = {exec_test_int(&fixture, 1), cell_float(1.0), two,
+                        exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_ADD, 0, 0, 2, two, random)};
+    plan_ref root = col_plan(cells, 4, true, true);
+    plan_ref zero = exec_test_int(&fixture, 0);
+    plan_ref bad[] = {exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_DIV, 0, 0, 2, cells[0], zero),
+                      exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_SUB, 0, 0, 2, exec_test_str(&fixture, "x"), zero)};
+    const uint32_t tags[] = {UINT32_MAX};
+    plan_ref error = exec_test_result(&fixture, exec_test_values(&fixture, 2, 1, bad, tags), 1, tags);
+    const uint64_t starts[] = {0, (1ull << 32) - 2, (1ull << 63) - 2};
+    for (uint32_t j = 0; j < 3; j++) {
+        fixture.ctx.identity_start = starts[j];
+        for (uint32_t grant = 16; grant <= 40; grant++) {
+            struct exec_stmt stmt;
+            CN_CHECK(exec_stmt_open(&stmt, &fixture.ctx, root, grant) == CN_OK);
+            cn_status status = CN_OK;
+            while (status == CN_OK) status = exec_stmt_turn(&stmt);
+            CN_CHECK(status == CN_PENDING);
+            mem_slab slab;
+            CN_CHECK(exec_result_take(&stmt, &slab) == CN_OK);
+            struct exec_batch *batch = slab.ptr;
+            CN_CHECK(batch->rows == 1 && batch->morsel == starts[j] && batch->batch == starts[j]);
+            struct exec_test_sink got = {.base = {exec_test_sink_write}};
+            for (uint32_t i = 0; i < batch->n_cols; i++) {
+                val_ref value;
+                exec_cell_get(batch, i, 0, &value);
+                if (i == 3) CN_CHECK(value.tag == FMT_TAG_INTEGER && value.u.i == 1);
+                if (i == 5) CN_CHECK(value.tag == FMT_TAG_LIST);
+                CN_CHECK(val_encode(&value, &got.base) == CN_OK);
+            }
+            if (reference.len == 0) reference = got;
+            CN_CHECK(got.len == reference.len && memcmp(got.buf, reference.buf, got.len) == 0);
+            exec_batch_unref(fixture.ctx.lobs, batch);
+            mem_slab_put(fixture.ctx.run.runtime, fixture.ctx.run.account, slab);
+            exec_stmt_close(&stmt);
+            char text[32];
+            uint32_t batches = 0;
+            CN_CHECK(exec_test_rows(&fixture, error, grant, text, sizeof text, &batches) == CN_ERR_ARGUMENT);
+        }
+    }
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_exec_identity_any_n)
+{
+    reference.len = 0;
+    for (uint32_t n = 1; n <= 16; n *= 4) {
+        CN_CHECK(exec_test_start_n(&fixture, 0, n) == CN_OK);
+        bool ok = exec_test_run(&fixture, identity_body);
+        exec_test_stop(&fixture);
+        CN_CHECK(ok);
+    }
+}
+
 CN_TEST(u_exec_agg_column_args)
 {
     CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);

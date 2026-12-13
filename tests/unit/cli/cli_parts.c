@@ -61,7 +61,7 @@ CN_TEST(u_cli_statement_end)
     CN_CHECK(cli_test_split_is(CN_LANG_OPENCYPHER, "RETURN 'it''s;';", "RETURN 'it''s;'|"));
     CN_CHECK(cli_test_split_is(CN_LANG_OPENCYPHER, "RETURN 8/2; RETURN 1 /*/; */;", "RETURN 8/2|RETURN 1 /*/; */|"));
     CN_CHECK(cli_test_split_is(CN_LANG_OPENCYPHER, "RETURN 1\n\nRETURN 2", "RETURN 1\n\nRETURN 2$"));
-    CN_CHECK(cli_test_split_is(CN_LANG_SQLPGQ, "SELECT 1 -- ;\n;", "SELECT 1 -- ;|"));
+    CN_CHECK(cli_test_split_is(CN_LANG_GQL, "SELECT 1 -- ;\n;", "SELECT 1 -- ;|"));
     CN_CHECK(cli_test_split_is(CN_LANG_OPENCYPHER, "RETURN 1 -- ;\n;", "RETURN 1 --||"));
     CN_CHECK(cli_test_split_is(CN_LANG_GREMLIN, "g.V().count();\ng.E()\n\n\n\ng.V()", "g.V().count();\ng.E()|g.V()$"));
     CN_CHECK(cli_test_split_is(CN_LANG_GRAPHQL, "{ a(x: \"\"\"\n\n\"\"\") }\r\n\r\n", "{ a(x: \"\"\"\n\n\"\"\") }|"));
@@ -132,7 +132,7 @@ CN_TEST(u_cli_options)
         {{"c", "-t", "65", "db"}, 4, "a thread count from 1 to 64", "65"},
         {{"c", "--bogus", "db"}, 3, "unknown option", "--bogus"},
         {{"c", "db", "-m"}, 3, "the option needs a value", "-m"},
-        {{"c", "-l", "cypher", "db"}, 4, "opencypher, gql, sqlpgq, gremlin, sparql or graphql", "cypher"},
+        {{"c", "-l", "cypher", "db"}, 4, "opencypher, gql, gremlin, sparql or graphql", "cypher"},
         {{"c", "--accept-log-loss", "-1", "db"}, 4, "the log block a refused open printed", "-1"},
         {{"c", "--create", "--must-exist", "db"}, 4, "--create with --must-exist", nullptr},
         {{"c", "a", "b", "c"}, 4, "unexpected argument after DB and STATEMENT", "c"},
@@ -222,6 +222,8 @@ static cn_status cli_test_read(void *ctx, uint64_t offset, uint8_t *dst, uint32_
     return CN_OK;
 }
 
+static bool cli_test_escape; /* the pieces are written as under --escape-controls */
+
 /* The piece written in mode, with cut and hex, read in reads of every size and written 3 bytes at a flush: every split
  * gives the same text. */
 static bool cli_test_piece_is(uint32_t mode, bool hex, uint32_t cut, const char *text, uint64_t n, const char *expected)
@@ -231,7 +233,8 @@ static bool cli_test_piece_is(uint32_t mode, bool hex, uint32_t cut, const char 
         uint8_t stage[3];
         struct cli_out out = {.buf = stage, .cap = sizeof stage, .flush = cli_test_flush};
         struct cli_test_src src = {.text = (const uint8_t *)text, .n = n, .step = step};
-        struct cli_piece piece = {.read = cli_test_read, .ctx = &src, .hex = hex, .mode = mode, .cut = cut};
+        struct cli_piece piece = {
+            .read = cli_test_read, .ctx = &src, .hex = hex, .escape = cli_test_escape, .mode = mode, .cut = cut};
         cli_test_sink_len = 0;
         cn_status status = cli_out_piece(&out, &piece, buf, sizeof buf);
         cli_out_flush(&out);
@@ -272,6 +275,17 @@ CN_TEST(u_cli_output_text)
     CN_CHECK(cli_test_piece_is(CLI_OUT_JSON, false, 0, "q\"\\\n\x01\xe2\x80\xae\xff", 9,
                                "\"q\\\"\\\\\\n\\u0001\xe2\x80\xae\\uFFFD\""));
     CN_CHECK(cli_test_piece_is(CLI_OUT_JSON, false, 0, "", 0, "\"\""));
+    // Under --escape-controls the escapes come first and the format then encodes them; JSON text keeps JSON's escapes.
+    // NOLINTBEGIN(misc-misleading-bidirectional): as above
+    cli_test_escape = true;
+    CN_CHECK(cli_test_piece_is(CLI_OUT_CSV, false, 0, "a\x1b" "b", 3, "a\\u{1B}b"));
+    CN_CHECK(cli_test_piece_is(CLI_OUT_CSV, false, 0, "x\ny", 3, "\"x\\u{0A}y\""));
+    CN_CHECK(cli_test_piece_is(CLI_OUT_JSON, false, 0, "\x1b\xe2\x80\xae", 4, "\"\\\\u{1B}\\\\u{202E}\""));
+    CN_CHECK(cli_test_piece_is(CLI_OUT_JSON_TEXT, false, 0, "[\"\xe2\x80\xae\xff\"]", 8, "[\"\\u202e\\ufffd\"]"));
+    CN_CHECK(cli_test_piece_is(CLI_OUT_JSON_TEXT, false, 0, "[1]", 3, "[1]"));
+    cli_test_escape = false;
+    CN_CHECK(cli_test_piece_is(CLI_OUT_JSON_TEXT, false, 0, "[\"\xe2\x80\xae\"]", 7, "[\"\xe2\x80\xae\"]"));
+    // NOLINTEND(misc-misleading-bidirectional)
     // Bytes are written as hex digits; the quotes and the CSV rule apply to the digits.
     const uint8_t bytes[] = {0x00, 0xff, 0x41};
     CN_CHECK(cli_test_piece_is(CLI_OUT_RAW, true, 0, (const char *)bytes, 3, "00ff41"));

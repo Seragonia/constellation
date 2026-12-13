@@ -2,6 +2,7 @@
 #ifndef CN_VAL_INTERNAL_H
 #define CN_VAL_INTERNAL_H
 
+#include "pc.h"
 #include "val.h"
 
 enum : uint32_t {
@@ -67,7 +68,8 @@ bool val_large_fail(struct val_large *large);
 
 static inline bool val_is_container(uint8_t tag)
 {
-    return tag == FMT_TAG_LIST || tag == FMT_TAG_SET || tag == FMT_TAG_MAP || tag == FMT_TAG_PATH;
+    return tag == FMT_TAG_LIST || tag == FMT_TAG_SET || tag == FMT_TAG_MAP || tag == FMT_TAG_PATH ||
+           tag == FMT_TAG_VALUE_MAP || tag == FMT_TAG_OBJECT_PATH;
 }
 
 /* n bytes at pos, in place or read into buf; nullptr after a read error. */
@@ -93,7 +95,7 @@ struct val_deep {
     uint64_t left;
     uint64_t key_at;
     uint64_t key_len;
-    bool map;
+    uint8_t tag;
 };
 
 /* Walks a value depth first with an explicit stack, checking every item as a whole value. A frame packs the
@@ -123,6 +125,7 @@ struct val_walk {
     bool path_deep;
     uint32_t frames[VAL_WALK_DEPTH];
     struct val_deep deep[VAL_DEEP_FRAMES];
+    struct pc_stack *spill; /* set after init: the older deep frames wait here instead of being found again */
 };
 
 /* large reads v when it is a LOB_REF, and is nullptr otherwise. */

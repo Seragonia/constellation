@@ -188,9 +188,14 @@ uint64_t store_fixed_bytes(uint32_t claim_slots, uint32_t cat_entries);
                                           uint64_t graph, uint64_t node, bool detach);
 [[nodiscard]] cn_status store_node_set_labels(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
                                               uint64_t graph, uint64_t node, uint64_t label_set);
-/* null deletes */
-[[nodiscard]] cn_status store_prop_set(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+/* Only a missing value deletes. A Gremlin property can hold a null. */
+[[nodiscard]] cn_status store_prop_put(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
                                        const struct store_owner *owner, uint64_t prop, const val_ref *value);
+static inline cn_status store_prop_set(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                       const struct store_owner *owner, uint64_t prop, const val_ref *value)
+{
+    return store_prop_put(txn, wst, wait, owner, prop, value != nullptr && value->tag == FMT_TAG_NULL ? nullptr : value);
+}
 [[nodiscard]] cn_status store_rel_create(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
                                          uint64_t graph, uint64_t src, uint64_t type, uint64_t dst, uint64_t *rel_id);
 [[nodiscard]] cn_status store_rel_delete(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,

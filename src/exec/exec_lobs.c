@@ -5,21 +5,25 @@
 /* One counted value, indexed by its first temp page. */
 struct lob_count {
     uint32_t count;
-    uint32_t body; /* an overflow body holding references of its own, given back at its drop */
+    uint32_t flags;
     lob_loc loc;
 };
 static_assert(sizeof(struct lob_count) == 48);
 
-enum : uint32_t { LOB_FOREIGN = UINT32_MAX };
+enum : uint32_t {
+    LOB_FOREIGN = UINT32_MAX,
+    LOB_BODY = 1, /* an overflow body holding references of its own, given back at its drop */
+    LOB_MADE = 2, /* one count is its maker's, an expression evaluation: exec_lobs_made_drop gives it back */
+};
 
-/* In one slab of the statement's account; list names every page ever counted, so close finds what failed updates
- * left behind. */
+/* In one slab of the statement's account. made lists the first pages of the values marked made that no sweep has
+ * settled yet, in the order they were made; an entry whose value lost the mark is skipped. */
 struct exec_lobs {
     struct run_ctx run;
     mem_slab slab;
     struct pc_array counts;
-    struct pc_array list;
-    uint64_t listed;
+    struct pc_array made;
+    uint64_t made_n;
     uint64_t live; /* values with a count above zero */
 };
 static_assert(sizeof(struct exec_lobs) <= MEM_SLAB_BYTES);
@@ -34,7 +38,7 @@ cn_status exec_lobs_open(struct exec_lobs **out, struct run_ctx *ctx)
     lobs->run = *ctx;
     lobs->slab = slab;
     cn_status status = pc_array_open(&lobs->counts, &lobs->run, sizeof(struct lob_count), 0);
-    if (status == CN_OK) status = pc_array_open(&lobs->list, &lobs->run, sizeof(uint64_t), 0);
+    if (status == CN_OK) status = pc_array_open(&lobs->made, &lobs->run, sizeof(uint64_t), 0);
     if (status != CN_OK) {
         exec_lobs_close(lobs);
         return status;
@@ -54,11 +58,7 @@ cn_status exec_lob_ref(struct exec_lobs *lobs, const lob_loc *loc)
     CN_TRY(pc_array_get(&lobs->counts, key_of(loc), &entry));
     if (entry.count == LOB_FOREIGN) return CN_OK;
     if (entry.count >= LOB_FOREIGN - 1) return CN_ERR_INTERNAL;
-    if (entry.count == 0) {
-        CN_TRY(pc_array_set(&lobs->list, lobs->listed, &(uint64_t){key_of(loc)}));
-        lobs->listed++;
-        entry = (struct lob_count){.loc = *loc};
-    }
+    if (entry.count == 0) entry = (struct lob_count){.loc = *loc};
     entry.count++;
     CN_TRY(pc_array_set(&lobs->counts, key_of(loc), &entry));
     if (entry.count == 1) lobs->live++;
@@ -71,12 +71,14 @@ void exec_lob_unref(struct exec_lobs *lobs, const lob_loc *loc)
     if (pc_array_get(&lobs->counts, key_of(loc), &entry) != CN_OK || entry.count == 0 || entry.count == LOB_FOREIGN)
         return;
     if (--entry.count > 0) {
+        // Whoever gives a count back may be the maker's owner: no sweep gives that one back again.
+        entry.flags &= ~LOB_MADE;
         (void)pc_array_set(&lobs->counts, key_of(loc), &entry); /* on failure the value waits for close */
         return;
     }
     if (pc_array_set(&lobs->counts, key_of(loc), &(struct lob_count){0}) != CN_OK) return;
     lobs->live--;
-    if (entry.body) exec_ov_body_drop(lobs, &lobs->run, &entry.loc);
+    if (entry.flags & LOB_BODY) exec_ov_body_drop(lobs, &lobs->run, &entry.loc);
     lob_drop_temp(&lobs->run, &entry.loc);
 }
 
@@ -95,8 +97,46 @@ cn_status exec_lob_mark_body(struct exec_lobs *lobs, const lob_loc *loc)
     struct lob_count entry;
     CN_TRY(pc_array_get(&lobs->counts, key_of(loc), &entry));
     if (entry.count == 0) return CN_ERR_INTERNAL;
-    entry.body = 1;
+    entry.flags |= LOB_BODY;
     return pc_array_set(&lobs->counts, key_of(loc), &entry);
+}
+
+void exec_lob_made(struct exec_lobs *lobs, const lob_loc *loc)
+{
+    struct lob_count entry;
+    if (pc_array_get(&lobs->counts, key_of(loc), &entry) != CN_OK || entry.count != 1) return;
+    /* A value that cannot be listed or marked waits for close. */
+    if (pc_array_set(&lobs->made, lobs->made_n, &(uint64_t){key_of(loc)}) != CN_OK) return;
+    lobs->made_n++;
+    entry.flags |= LOB_MADE;
+    (void)pc_array_set(&lobs->counts, key_of(loc), &entry);
+}
+
+uint64_t exec_lobs_mark(const struct exec_lobs *lobs)
+{
+    return lobs == nullptr ? 0 : lobs->made_n;
+}
+
+void exec_lobs_made_drop(struct exec_lobs *lobs, uint64_t from, const val_ref *keep, uint32_t n_keep)
+{
+    if (lobs == nullptr || from >= lobs->made_n) return;
+    uint64_t left = from;
+    for (uint64_t i = from; i < lobs->made_n; i++) {
+        uint64_t key = 0;
+        struct lob_count entry = {0};
+        if (pc_array_get(&lobs->made, i, &key) != CN_OK || pc_array_get(&lobs->counts, key, &entry) != CN_OK) continue;
+        if (entry.count == 0 || entry.count == LOB_FOREIGN || (entry.flags & LOB_MADE) == 0) continue;
+        bool kept = false;
+        for (uint32_t k = 0; k < n_keep && !kept; k++) {
+            const lob_loc *loc = (const lob_loc *)(const void *)keep[k].u.raw;
+            kept = exec_lob_is_temp(&lobs->run, &keep[k]) && key_of(loc) == key;
+        }
+        if (!kept)
+            exec_lob_unref(lobs, &entry.loc);
+        else if (pc_array_set(&lobs->made, left, &key) == CN_OK) /* else it waits for close */
+            left++;
+    }
+    lobs->made_n = left;
 }
 
 const struct run_ctx *exec_lobs_run(const struct exec_lobs *lobs)
@@ -112,15 +152,14 @@ uint64_t exec_lobs_live(const struct exec_lobs *lobs)
 void exec_lobs_close(struct exec_lobs *lobs)
 {
     if (lobs == nullptr) return;
-    for (uint64_t i = 0; i < lobs->listed; i++) {
-        uint64_t key = 0;
+    /* The table is indexed by temp page, so its size is at most the statement's peak of temp pages. */
+    for (uint64_t key = 0, size = pc_array_size(&lobs->counts); key < size; key++) {
         struct lob_count entry = {0};
-        if (pc_array_get(&lobs->list, i, &key) != CN_OK || pc_array_get(&lobs->counts, key, &entry) != CN_OK) continue;
+        if (pc_array_get(&lobs->counts, key, &entry) != CN_OK) continue;
         if (entry.count == 0 || entry.count == LOB_FOREIGN) continue;
         lob_drop_temp(&lobs->run, &entry.loc);
-        (void)pc_array_set(&lobs->counts, key, &(struct lob_count){0});
     }
-    pc_array_close(&lobs->list);
+    pc_array_close(&lobs->made);
     pc_array_close(&lobs->counts);
     mem_slab_put(lobs->run.runtime, lobs->run.account, lobs->slab);
 }

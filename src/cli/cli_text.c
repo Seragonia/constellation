@@ -19,6 +19,7 @@ void cli_out_bytes(struct cli_out *out, const void *bytes, uint64_t n)
 cn_status cli_out_flush(struct cli_out *out)
 {
     if (out->status == CN_OK && out->len > 0) out->status = out->flush(out->ctx, out->buf, out->len);
+    if (out->len > 0) out->flushes++;
     out->len = 0;
     return out->status;
 }
@@ -28,10 +29,10 @@ static void cli_out_byte(struct cli_out *out, uint8_t byte)
     cli_out_bytes(out, &byte, 1);
 }
 
-static void cli_out_hex_escape(struct cli_out *out, const char *open, uint32_t value)
+/* The escape text into text (16 bytes): its length. */
+static uint32_t cli_hex_escape(char *text, const char *open, uint32_t value)
 {
     static const char digits[] = "0123456789ABCDEF";
-    char text[16];
     uint32_t n = 0;
     for (const char *ch = open; *ch != '\0'; ch++) text[n++] = *ch;
     uint32_t shift = 28;
@@ -41,7 +42,7 @@ static void cli_out_hex_escape(struct cli_out *out, const char *open, uint32_t v
         if (shift == 0) break;
     }
     text[n++] = '}';
-    cli_out_bytes(out, text, n);
+    return n;
 }
 
 /* The length of the UTF-8 sequence a lead byte starts, 0 when no sequence starts with it. */
@@ -91,7 +92,16 @@ static bool cli_hidden(uint32_t code)
            (code >= 0x2028 && code <= 0x202E) || (code >= 0x2060 && code <= 0x2069) || code == 0xFEFF;
 }
 
-void cli_out_terminal(struct cli_out *out, const uint8_t *text, uint64_t n)
+typedef void cli_body_fn(struct cli_out *out, const uint8_t *text, uint64_t n);
+
+static void cli_raw_body(struct cli_out *out, const uint8_t *text, uint64_t n)
+{
+    cli_out_bytes(out, text, n);
+}
+
+/* The text with each hidden character or ill-formed byte replaced by its visible escape, every run then written by
+ * body. In JSON text (json) the escape is JSON's own, \uXXXX or �, as every hidden character is in the BMP. */
+static void cli_escape_runs(struct cli_out *out, const uint8_t *text, uint64_t n, cli_body_fn *body, bool json)
 {
     uint64_t start = 0, i = 0;
     while (i < n) {
@@ -101,15 +111,29 @@ void cli_out_terminal(struct cli_out *out, const uint8_t *text, uint64_t n)
             i += len;
             continue;
         }
-        cli_out_bytes(out, text + start, i - start);
-        if (len == 0)
-            cli_out_hex_escape(out, "\\x{", text[i]);
-        else
-            cli_out_hex_escape(out, "\\u{", code);
+        body(out, text + start, i - start);
+        char escape[16];
+        uint32_t k = 0;
+        if (json) {
+            static const char digits[] = "0123456789abcdef";
+            const uint32_t value = len == 0 ? 0xFFFD : code;
+            const char json_escape[6] = {'\\', 'u', digits[value >> 12 & 15], digits[value >> 8 & 15],
+                                         digits[value >> 4 & 15], digits[value & 15]};
+            memcpy(escape, json_escape, sizeof json_escape);
+            k = sizeof json_escape;
+        } else {
+            k = len == 0 ? cli_hex_escape(escape, "\\x{", text[i]) : cli_hex_escape(escape, "\\u{", code);
+        }
+        body(out, (const uint8_t *)escape, k);
         i += len == 0 ? 1 : len;
         start = i;
     }
-    cli_out_bytes(out, text + start, n - start);
+    body(out, text + start, n - start);
+}
+
+void cli_out_terminal(struct cli_out *out, const uint8_t *text, uint64_t n)
+{
+    cli_escape_runs(out, text, n, cli_raw_body, false);
 }
 
 void cli_out_csv_body(struct cli_out *out, const uint8_t *text, uint64_t n)
@@ -157,6 +181,7 @@ void cli_out_json_body(struct cli_out *out, const uint8_t *text, uint64_t n)
 /* The writer of one piece: what each run of decided text does, or (scan) whether it holds a CSV special byte. */
 struct piece_out {
     struct cli_out *out;
+    bool escape;
     uint32_t mode;
     uint32_t cut;  /* 0: no cut */
     uint32_t left; /* characters still to write */
@@ -184,13 +209,13 @@ static void piece_emit(struct piece_out *w, const uint8_t *text, uint32_t n)
         }
         if (k < n) w->cut_made = true;
     }
-    switch (w->mode) {
-    case CLI_OUT_TERMINAL: cli_out_terminal(w->out, text, k); break;
-    case CLI_OUT_JSON: cli_out_json_body(w->out, text, k); break;
-    case CLI_OUT_CSV:
-    case CLI_OUT_TSV: cli_out_csv_body(w->out, text, k); break;
-    default: cli_out_bytes(w->out, text, k); break;
-    }
+    cli_body_fn *body = w->mode == CLI_OUT_JSON                             ? cli_out_json_body
+                        : w->mode == CLI_OUT_CSV || w->mode == CLI_OUT_TSV ? cli_out_csv_body
+                                                                           : cli_raw_body;
+    if (w->mode == CLI_OUT_TERMINAL || w->escape)
+        cli_escape_runs(w->out, text, k, body, w->mode == CLI_OUT_JSON_TEXT);
+    else
+        body(w->out, text, k);
 }
 
 static void hex_encode(const uint8_t *src, uint32_t n, uint8_t *dst)
@@ -238,8 +263,11 @@ static cn_status piece_run(struct cli_piece *piece, uint8_t *buf, uint32_t cap, 
 
 cn_status cli_out_piece(struct cli_out *out, struct cli_piece *piece, uint8_t *buf, uint32_t cap)
 {
-    struct piece_out w = {
-        .out = out, .mode = piece->mode, .cut = piece->cut, .left = piece->cut != 0 ? piece->cut : UINT32_MAX};
+    struct piece_out w = {.out = out,
+                          .escape = piece->escape,
+                          .mode = piece->mode,
+                          .cut = piece->cut,
+                          .left = piece->cut != 0 ? piece->cut : UINT32_MAX};
     piece->cut_made = false;
     if (cap < 32) return CN_ERR_ARGUMENT;
     if (piece->mode == CLI_OUT_CSV || piece->mode == CLI_OUT_TSV) {

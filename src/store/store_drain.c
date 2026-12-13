@@ -26,6 +26,8 @@ enum : uint8_t { U_DELTA, U_TREE };
 enum : uint8_t { G_TREE, G_ROWS, G_INSTANCE };
 enum : uint8_t { GATE_CLEAR, GATE_WAIT, GATE_FULL };
 
+cn_status store_drain_test_fail = CN_OK;
+
 /* A row as the delta holds it: a logical key and the value without its flag byte. */
 struct row {
     uint16_t key_len, val_len;
@@ -245,7 +247,13 @@ cn_status store_row_summary(const struct txn_env *env, const struct fmt_value_re
         if (!val_decode(&cur, &value) || cur.p != cur.end) return CN_ERR_ARGUMENT;
     }
     struct head_sink sink = {{head_write}, 0, 0};
-    CN_TRY(val_key(&value, VAL_CMP_CYPHER, env->pool, &sink.sink));
+    const cn_status keyed = val_key(&value, VAL_CMP_CYPHER, env->pool, &sink.sink);
+    if (keyed == CN_ERR_TYPE) {
+        // A type Cypher does not order (bytes, a UUID, a vector, an RDF term) has no bounds: kind 0, which never skips.
+        *out = (struct fmt_summary){.type_mask = value_class(store_value_tag(&value))};
+        return CN_OK;
+    }
+    CN_TRY(keyed);
     *out = (struct fmt_summary){.min = sink.head,
                                 .max = sink.head,
                                 .type_mask = value_class(store_value_tag(&value)),
@@ -353,8 +361,10 @@ static cn_status freeze(struct work *work, struct sch_wait_desc *wait)
         if (!txn_view(work->ro)->frozen) {
             const uint8_t slot = sm_slot(work->env->sm);
             buf_epoch_advance(work->env->pool, slot);
-            txn_view_publish(work->store->mgr, buf_epoch(work->env->pool, slot));
+            // M first: a transaction that begins on the new view, read-only ones included, has a snapshot at or above
+            // it, whatever commits publish between the two holds.
             work->horizon = txn_merge_horizon(work->store->mgr);
+            txn_view_publish(work->store->mgr, buf_epoch(work->env->pool, slot));
             work->view = txn_view(work->ro);
             sch_gate_release(work->env->gate);
             return CN_OK;
@@ -542,8 +552,28 @@ static void drain_key(struct store_key *key, uint16_t tag, uint64_t graph, uint6
 
 /* ---- deletions: trim, and the purge's delta ranges ---- */
 
+static void bytes_reverse(uint8_t *p, uint32_t n)
+{
+    for (uint32_t i = 0; i < n / 2; i++) {
+        const uint8_t t = p[i];
+        p[i] = p[n - 1 - i];
+        p[n - 1 - i] = t;
+    }
+}
+
+/* The list's record at off moves behind the records after it. */
+static void rec_to_end(struct work *work, uint32_t off)
+{
+    const uint32_t size = 10 + (uint32_t)(work->list[off] << 8 | work->list[off + 1]), all = work->list_used - off;
+    bytes_reverse(work->list + off, size);
+    bytes_reverse(work->list + off + size, all - size);
+    bytes_reverse(work->list + off, all);
+}
+
 /* Up to 64 leaves of [lo, hi) from the task's position: the entries a trim may remove (aborted, or committed at or
- * below the horizon), or every entry for a purge. The position moves only once their edits are done. */
+ * below the horizon), or every entry for a purge. The position moves only once their edits are done. A reader of the
+ * live delta takes a key's newest visible version, so a key's newest committed candidate is deleted after its older
+ * ones; a step that stops inside the key keeps it, and the next step starts at it. */
 static cn_status delete_read(struct task *task, bool trim)
 {
     struct work *work = task->w;
@@ -554,7 +584,10 @@ static cn_status delete_read(struct task *task, bool trim)
                                      : bt_seek(&work->dc, work->env->pool, work->env->sm, work->live,
                                                store_key_slice(&work->lo), BT_GE);
     uint64_t leaf = 0;
-    uint32_t leaves = 0;
+    uint32_t leaves = 0, head = UINT32_MAX;
+    uint8_t group[FMT_KEY_MAX], before[STORE_DKEY_MAX];
+    uint16_t group_len = 0, before_len = 0;
+    bool in_group = false, before_set = false;
     for (; status == CN_OK; status = bt_next(&work->dc)) {
         cn_slice key, val, logical;
         bool lob = false;
@@ -567,22 +600,44 @@ static cn_status delete_read(struct task *task, bool trim)
             break;
         }
         if (store_key_cmp(logical, store_key_slice(&work->hi)) >= 0) break;
+        const bool same = in_group && store_key_cmp(logical, (cn_slice){group, group_len}) == 0;
+        if (!same) {
+            if (head != UINT32_MAX) rec_to_end(work, head);
+            head = UINT32_MAX;
+            memcpy(group, logical.ptr, logical.len);
+            group_len = (uint16_t)logical.len;
+            in_group = true;
+        }
         const uint64_t here = bt_cursor_leaf(&work->dc);
         if ((here != leaf && ++leaves > LEAVES_MAX) || work->list_used + 10 + key.len > MEM_SLAB_BYTES) {
             bt_cursor_close(&work->dc);
+            if (head != UINT32_MAX) {
+                const uint32_t size = 10 + (uint32_t)(work->list[head] << 8 | work->list[head + 1]);
+                memmove(work->list + head, work->list + head + size, work->list_used - head - size);
+                work->list_used -= size;
+                memcpy(work->resume, before, before_len);
+                work->resume_len = before_len;
+                work->resume_set = before_set;
+            }
             return CN_OK;
         }
         leaf = here;
-        memcpy(work->resume, key.ptr, key.len);
-        work->resume_len = (uint16_t)key.len;
-        work->resume_set = true;
         bool pick = !trim;
         if (trim) {
             struct txn_status state;
             status = status_of(work, writer, &state);
             if (status != CN_OK) break;
             pick = state.state == TXN_ABORTED || (state.state == TXN_COMMITTED && state.csn <= work->horizon);
+            if (pick && state.state == TXN_COMMITTED && head == UINT32_MAX) {
+                head = work->list_used;
+                memcpy(before, work->resume, work->resume_len);
+                before_len = work->resume_len;
+                before_set = work->resume_set;
+            }
         }
+        memcpy(work->resume, key.ptr, key.len);
+        work->resume_len = (uint16_t)key.len;
+        work->resume_set = true;
         if (pick) {
             uint8_t *rec = work->list + work->list_used;
             rec[0] = (uint8_t)(work->resume_len >> 8);
@@ -594,6 +649,7 @@ static cn_status delete_read(struct task *task, bool trim)
     }
     bt_cursor_close(&work->dc);
     if (status != CN_OK && status != CN_EOF) return status;
+    if (head != UINT32_MAX) rec_to_end(work, head);
     work->range_end = true;
     return CN_OK;
 }
@@ -1585,23 +1641,21 @@ void store_delta_size(struct store *store, uint64_t *bytes, uint64_t *cap)
     *cap = onep > MIB4 ? onep : MIB4;
 }
 
-/* Above twice the cap, new writers wait for drain, or fail while the last step found the disk full; the gate opens
- * again below the cap, or once nothing can fold. */
-static void gate_update(struct work *work, cn_status status)
+/* A failed step ends its task even between the two thresholds. Wake waiting writers with the disk error or let
+ * them begin so the next commit can start a new drain. */
+static void gate_update(struct store *store, cn_status status)
 {
-    if (work->live == nullptr) return;
     uint64_t bytes = 0, cap = 0;
-    store_delta_size(work->store, &bytes, &cap);
-    uint8_t want = atomic_load_explicit(&work->store->delta_gate, memory_order_relaxed);
-    if (status == CN_ERR_DISK_FULL && bytes > 2 * cap)
+    store_delta_size(store, &bytes, &cap);
+    uint8_t want = atomic_load_explicit(&store->delta_gate, memory_order_relaxed);
+    if (status == CN_ERR_DISK_FULL && (want != GATE_CLEAR || bytes > 2 * cap))
         want = GATE_FULL;
-    else if (status == CN_EOF || (status == CN_OK && bytes < cap))
+    else if (status != CN_OK || bytes < cap)
         want = GATE_CLEAR;
-    else if (status == CN_OK && bytes > 2 * cap)
+    else if (want == GATE_FULL || bytes > 2 * cap)
         want = GATE_WAIT;
-    if (atomic_exchange_explicit(&work->store->delta_gate, want, memory_order_relaxed) == want) return;
-    txn_begin_gate_set(work->store->mgr, TXN_GATE_DELTA, want != GATE_CLEAR,
-                       want == GATE_FULL ? CN_ERR_DISK_FULL : CN_OK);
+    if (atomic_exchange_explicit(&store->delta_gate, want, memory_order_relaxed) == want) return;
+    txn_begin_gate_set(store->mgr, TXN_GATE_DELTA, want != GATE_CLEAR, want == GATE_FULL ? CN_ERR_DISK_FULL : CN_OK);
 }
 
 /* ---- purge ---- */
@@ -1895,9 +1949,18 @@ cn_status store_drain_step(struct store *store, const struct run_ctx *ctx, struc
                            struct sch_wait_desc *wait)
 {
     struct task *task = task_of(maint);
-    CN_TRY(step_open(task, store, ctx, KIND_DRAIN));
+    cn_status status = step_open(task, store, ctx, KIND_DRAIN);
+    if (status == CN_OK && store_drain_test_fail != CN_OK) {
+        status = store_drain_test_fail;
+        store_drain_test_fail = CN_OK;
+        work_close(task);
+    }
+    if (status != CN_OK) {
+        gate_update(store, status);
+        return status;
+    }
     struct work *work = task->w;
-    cn_status status = CN_EOF;
+    status = CN_EOF;
     // KS_DRAIN rows are trimmed before more is drained, so a row is never overwritten; one whose tree another step
     // holds waits for that step, and the drain passes that tree.
     if (work->phase < D_BEGIN) status = trim_run(task, wait);
@@ -1907,7 +1970,7 @@ cn_status store_drain_step(struct store *store, const struct run_ctx *ctx, struc
         status = drain_run(task, wait);
     }
     if (status == CN_WAIT) return status;
-    gate_update(work, status);
+    if (work->live != nullptr || status != CN_OK) gate_update(store, status);
     work_close(task);
     return status;
 }

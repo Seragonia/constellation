@@ -319,6 +319,67 @@ static int real_text(double value, bool single, char *text, size_t cap)
     return snprintf(text, cap, "%s%sE%ld", digits, strchr(digits, '.') != nullptr ? "" : ".0", power);
 }
 
+static cn_status decimal_zeros(struct fn_out *out, uint64_t n)
+{
+    uint8_t zeros[128];
+    memset(zeros, '0', sizeof zeros);
+    while (n > 0) {
+        uint64_t take = n < sizeof zeros ? n : sizeof zeros;
+        CN_TRY(fn_out_add(out, zeros, take));
+        n -= take;
+    }
+    return CN_OK;
+}
+
+/* Large decimals store the least significant limb first. Read backwards in blocks for STR. */
+static cn_status decimal_large(struct exec_ctx *ctx, const val_ref *value, struct fn_out *out)
+{
+    struct fn_text body = {.ctx = ctx, .large = true};
+    memcpy(&body.loc, value->u.raw, sizeof body.loc);
+    body.len = body.loc.lob.len;
+    uint8_t bytes[1024];
+    uint32_t n = body.len < 19 ? (uint32_t)body.len : 19;
+    CN_TRY(fn_text_at(&body, 0, bytes, n));
+    base_cursor head = {bytes, bytes + n};
+    uint8_t sign = 0;
+    uint64_t scale = 0, limbs = 0;
+    if (!base_rd_u8(&head, &sign) || !base_rd_u64le(&head, &scale) || !base_rd_leb128(&head, &limbs))
+        return CN_ERR_CORRUPT_TEMP;
+    uint64_t start = (uint64_t)(head.p - bytes);
+    if ((body.len - start) % 4 || limbs != (body.len - start) / 4) return CN_ERR_CORRUPT_TEMP;
+    if (sign) CN_TRY(fn_out_add(out, (const uint8_t *)"-", 1));
+    bool first = true;
+    uint64_t fraction = (int64_t)scale > 0 ? scale : 0;
+    while (limbs) {
+        uint32_t count = limbs < sizeof bytes / 4 ? (uint32_t)limbs : sizeof bytes / 4;
+        CN_TRY(fn_text_at(&body, start + 4 * (limbs - count), bytes, 4 * count));
+        while (count) {
+            uint32_t limb = 0;
+            memcpy(&limb, bytes + 4 * --count, 4);
+            char digits[12];
+            uint32_t width = (uint32_t)snprintf(digits, sizeof digits, first ? "%u" : "%09u", limb);
+            uint64_t right = 9 * --limbs;
+            if (first && fraction >= right + width) {
+                CN_TRY(fn_out_add(out, (const uint8_t *)"0.", 2));
+                CN_TRY(decimal_zeros(out, fraction - right - width));
+            }
+            first = false;
+            if (fraction > right && fraction < right + width) {
+                uint64_t split = right + width - fraction;
+                CN_TRY(fn_out_add(out, (const uint8_t *)digits, split));
+                CN_TRY(fn_out_add(out, (const uint8_t *)".", 1));
+                CN_TRY(fn_out_add(out, (const uint8_t *)digits + split, width - split));
+            } else {
+                CN_TRY(fn_out_add(out, (const uint8_t *)digits, width));
+                if (right && fraction == right) CN_TRY(fn_out_add(out, (const uint8_t *)".", 1));
+            }
+        }
+    }
+    if (fraction) return CN_OK;
+    CN_TRY(decimal_zeros(out, 0 - scale));
+    return fn_out_add(out, (const uint8_t *)".0", 2);
+}
+
 /* The lexical form of a value that is a literal, an IRI's text; *okay false for a blank node. */
 static cn_status lexical(struct exec_ctx *ctx, const val_ref *value, val_ref *out, bool *okay)
 {
@@ -341,10 +402,12 @@ static cn_status lexical(struct exec_ctx *ctx, const val_ref *value, val_ref *ou
     struct fn_out result;
     struct sink_out sink = {{sink_write}, &result};
     fn_out_init(&result, ctx, FMT_TAG_STRING);
-    cn_status status =
-        tag == FMT_TAG_DECIMAL ? val_dec_text(value, &sink.base) : val_text(value, VAL_TEXT_PLAIN, &sink.base);
+    bool large_decimal = tag == FMT_TAG_DECIMAL && value->tag == FMT_TAG_LOB_REF;
+    cn_status status = large_decimal           ? decimal_large(ctx, value, &result)
+                       : tag == FMT_TAG_DECIMAL ? val_dec_text(value, &sink.base)
+                                                : val_text(value, VAL_TEXT_PLAIN, &sink.base);
     // xsd:decimal's canonical form always has a point
-    if (status == CN_OK && tag == FMT_TAG_DECIMAL) {
+    if (status == CN_OK && tag == FMT_TAG_DECIMAL && !large_decimal) {
         struct fn_text text = {.ctx = ctx, .bytes = result.buf, .len = result.len};
         const struct fn_text point = {.ctx = ctx, .bytes = (const uint8_t *)".", .len = 1};
         uint64_t pos = 0;
@@ -374,52 +437,42 @@ static cn_status fn_lang(struct exec_ctx *ctx, const val_ref *args, uint32_t, va
     return lit_piece(ctx, &(struct lit){0}, &lit.lang, 0, lit.lang.len, out);
 }
 
-/* The resolver's pieces, in the expression area: at most two per '/' of either IRI, plus scheme, authority, query,
- * fragment and the merge's "/". */
+static cn_status text_read_at(const struct base_src *src, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n);
+
 struct iri_stack {
-    uint8_t *at;
-    uint32_t n, cap;
+    struct pc_array pieces;
+    uint64_t n;
 };
 
 static cn_status iri_push(void *ctx, const struct base_iri_piece *piece)
 {
     struct iri_stack *stack = ctx;
-    if (stack->n == stack->cap) return CN_ERR_INTERNAL;
-    memcpy(stack->at + sizeof *piece * stack->n++, piece, sizeof *piece);
-    return CN_OK;
+    return pc_array_set(&stack->pieces, stack->n++, piece);
 }
 
 static cn_status iri_pop(void *ctx, struct base_iri_piece *piece)
 {
     struct iri_stack *stack = ctx;
     if (stack->n == 0) return CN_ERR_INTERNAL;
-    memcpy(piece, stack->at + sizeof *piece * --stack->n, sizeof *piece);
-    return CN_OK;
+    return pc_array_get(&stack->pieces, --stack->n, piece);
 }
 
-/* RFC 3986 5.2.2 (base_iri_resolve): ref resolved against base, written to out. */
-static cn_status iri_resolve(struct exec_ctx *ctx, const uint8_t *ref, uint32_t ref_len, const uint8_t *base,
-                             uint32_t base_len, struct fn_out *out)
+static cn_status iri_resolve(struct exec_ctx *ctx, struct fn_text *texts, struct fn_out *out)
 {
-    uint64_t slashes = 8;
-    for (uint32_t i = 0; i < ref_len; i++) slashes += ref[i] == '/';
-    for (uint32_t i = 0; i < base_len; i++) slashes += base[i] == '/';
-    const uint64_t bytes = 2 * slashes * sizeof(struct base_iri_piece);
-    if (bytes > UINT32_MAX) return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0, "IRIs past 4 GB");
-    uint8_t *area = nullptr;
-    CN_TRY(exec_func_bytes(ctx, (uint32_t)bytes, &area));
-    struct iri_stack stack = {area, 0, (uint32_t)(2 * slashes)};
-    const cn_slice texts[3] = {{ref, ref_len}, {base, base_len}, {(const uint8_t *)"/", 1}};
-    const struct base_src ref_src = base_src_slice(&texts[0]), base_src = base_src_slice(&texts[1]);
+    struct iri_stack stack = {0};
+    const struct base_src ref = {texts[0].len, text_read_at, &texts[0]};
+    const struct base_src base = {texts[1].len, text_read_at, &texts[1]};
     const struct base_iri_stack ops = {iri_push, iri_pop, &stack};
     uint64_t len = 0;
-    CN_TRY(base_iri_resolve(&ref_src, &base_src, &ops, &len));
-    for (uint32_t i = 0; i < stack.n; i++) {
+    CN_TRY(pc_array_open(&stack.pieces, &ctx->run, sizeof(struct base_iri_piece), PC_HINT_GROW));
+    cn_status status = base_iri_resolve(&ref, &base, &ops, &len);
+    for (uint64_t i = 0; status == CN_OK && i < stack.n; i++) {
         struct base_iri_piece piece;
-        memcpy(&piece, stack.at + sizeof piece * i, sizeof piece);
-        CN_TRY(fn_out_add(out, texts[piece.from].ptr + piece.start, piece.end - piece.start));
+        status = pc_array_get(&stack.pieces, i, &piece);
+        if (status == CN_OK) status = fn_text_copy(out, &texts[piece.from], piece.start, piece.end);
     }
-    return CN_OK;
+    pc_array_close(&stack.pieces);
+    return status;
 }
 
 /* A text value's bytes in the expression area. */
@@ -451,14 +504,12 @@ static cn_status fn_iri(struct exec_ctx *ctx, const val_ref *args, uint32_t n, v
         return CN_OK;
     }
     if (n == 2 && fn_tag(&args[1]) != FMT_TAG_IRI && fn_tag(&args[1]) != FMT_TAG_STRING) return error_value(out);
-    const uint8_t *ref = nullptr, *base = nullptr;
-    uint32_t ref_len = 0, base_len = 0;
+    struct fn_text texts[3] = {[BASE_IRI_SLASH] = {.bytes = (const uint8_t *)"/", .len = 1}};
+    CN_TRY(fn_text_open(&texts[0], ctx, args));
+    if (n == 2) CN_TRY(fn_text_open(&texts[1], ctx, args + 1));
     struct fn_out result;
-    CN_TRY(text_bytes(ctx, &args[0], &ref, &ref_len));
-    if (n == 2) CN_TRY(text_bytes(ctx, &args[1], &base, &base_len));
     fn_out_init(&result, ctx, FMT_TAG_IRI);
-    cn_status status =
-        n == 2 ? iri_resolve(ctx, ref, ref_len, base, base_len, &result) : fn_out_add(&result, ref, ref_len);
+    cn_status status = n == 2 ? iri_resolve(ctx, texts, &result) : fn_text_copy(&result, texts, 0, texts[0].len);
     if (status == CN_OK) return fn_out_end(&result, out);
     fn_out_close(&result);
     return status;
@@ -1033,7 +1084,7 @@ static cn_status fn_tz(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_
 
 /* Identifiers and hashes */
 
-static void uuid_text(const struct exec_ctx *ctx, char *text)
+static void uuid_text(struct exec_ctx *ctx, char *text)
 {
     uint8_t bytes[16];
     put_le(bytes, fn_rand_u64(ctx), 8);
@@ -1692,22 +1743,29 @@ static cn_status fn_strlang(struct exec_ctx *ctx, const val_ref *args, uint32_t,
 {
     static const val_ref lang_string = {.tag = FMT_TAG_IRI,
                                         .u.s = {(const uint8_t *)RDF_LANG_STRING, sizeof RDF_LANG_STRING - 1}};
-    const uint8_t *lex = nullptr, *tag = nullptr;
-    uint32_t lex_len = 0, tag_len = 0;
-    if (fn_tag(&args[0]) != FMT_TAG_STRING || fn_tag(&args[1]) != FMT_TAG_STRING) return error_value(out);
-    CN_TRY(text_bytes(ctx, &args[0], &lex, &lex_len));
-    CN_TRY(text_bytes(ctx, &args[1], &tag, &tag_len));
-    if (tag_len == 0) return error_value(out);
-    uint8_t *lower = nullptr;
-    CN_TRY(exec_func_bytes(ctx, tag_len, &lower));
-    for (uint32_t i = 0; i < tag_len; i++) {
-        uint8_t byte = tag[i];
-        bool tag_byte =
-            (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '-';
-        if (!tag_byte) return error_value(out);
-        lower[i] = lower_ascii(byte);
+    if (fn_tag(args) != FMT_TAG_STRING || fn_tag(args + 1) != FMT_TAG_STRING) return error_value(out);
+    struct lit lit = {.tagged = true};
+    CN_TRY(fn_text_open(&lit.lex, ctx, args));
+    CN_TRY(fn_text_open(&lit.lang, ctx, args + 1));
+    if (lit.lang.len == 0) return error_value(out);
+    uint8_t bytes[256];
+    bool upper = false;
+    for (uint64_t off = 0; off < lit.lang.len;) {
+        uint32_t take = lit.lang.len - off < sizeof bytes ? (uint32_t)(lit.lang.len - off) : sizeof bytes;
+        CN_TRY(fn_text_at(&lit.lang, off, bytes, take));
+        for (uint32_t i = 0; i < take; i++) {
+            uint8_t c = lower_ascii(bytes[i]);
+            if (!(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-') return error_value(out);
+            upper |= c != bytes[i];
+        }
+        off += take;
     }
-    return fn_literal_out(ctx, &lang_string, lex, lex_len, lower, tag_len, out);
+    CN_TRY(exec_eval_term_id(ctx, 0, &lang_string, &lit.datatype));
+    if (!upper) return lit_piece(ctx, &lit, &lit.lex, 0, lit.lex.len, out);
+    val_ref lower;
+    CN_TRY(case_of(ctx, args + 1, false, &lower));
+    CN_TRY(fn_text_open(&lit.lang, ctx, &lower));
+    return lit_piece(ctx, &lit, &lit.lex, 0, lit.lex.len, out);
 }
 
 struct literal_args {

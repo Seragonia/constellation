@@ -221,7 +221,9 @@ cn_status ld_pass_publish(struct ld_state *st)
         return CN_OK;
     struct txn *txn = st->exec->txn;
     if (st->sub == 0) {
-        const struct base_src name = base_src_slice(&st->spec.graph);
+        struct val_reader reader;
+        struct base_src name;
+        CN_TRY(ld_text_src(&st->exec->run, &st->spec.graph, &reader, &name));
         if (!st->wait_armed)
             memset(&st->wst, 0, sizeof st->wst);
         const cn_status status = store_graph_replace(txn, &st->wst, &st->wait, &name, st->instance);

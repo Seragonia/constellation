@@ -8,9 +8,9 @@ enum : uint32_t { FRAME_END_BITS = 11, FRAME_LEFT_BITS = 12, FRAME_LEFT_MAX = (1
 static_assert(FMT_INLINE_VALUE_MAX < 1u << FRAME_END_BITS && 2 * FMT_INLINE_VALUE_MAX <= FRAME_LEFT_MAX);
 static_assert(FMT_INLINE_VALUE_MAX < VAL_WINDOW && VAL_WINDOW < 1u << FRAME_END_BITS);
 
-static uint32_t frame_make(uint32_t end, uint32_t left, bool map)
+static uint32_t frame_make(uint32_t end, uint32_t left, uint8_t tag)
 {
-    return end | left << FRAME_END_BITS | (uint32_t)map << (FRAME_END_BITS + FRAME_LEFT_BITS);
+    return end | left << FRAME_END_BITS | (uint32_t)tag << (FRAME_END_BITS + FRAME_LEFT_BITS);
 }
 static uint32_t frame_end(uint32_t frame)
 {
@@ -20,9 +20,14 @@ static uint32_t frame_left(uint32_t frame)
 {
     return frame >> FRAME_END_BITS & FRAME_LEFT_MAX;
 }
-static bool frame_map(uint32_t frame)
+static uint8_t frame_tag(uint32_t frame)
 {
-    return frame >> (FRAME_END_BITS + FRAME_LEFT_BITS) != 0;
+    return (uint8_t)(frame >> (FRAME_END_BITS + FRAME_LEFT_BITS));
+}
+
+static uint8_t inside(uint8_t tag, uint64_t left)
+{
+    return tag == FMT_TAG_MAP || (tag == FMT_TAG_VALUE_MAP && left % 2 != 0) ? VAL_IN_MAP : VAL_IN_LIST;
 }
 
 void val_walk_init(struct val_walk *walk, const val_ref *value, struct val_large *large)
@@ -56,9 +61,12 @@ static struct val_deep *deep_top(struct val_walk *walk)
 /* The container holding the next item: the innermost frame's kind, or none. */
 static uint8_t walk_in(struct val_walk *walk)
 {
-    if (walk->depth > 0) return frame_map(walk->frames[walk->depth - 1]) ? VAL_IN_MAP : VAL_IN_LIST;
+    if (walk->depth > 0) {
+        uint32_t frame = walk->frames[walk->depth - 1];
+        return inside(frame_tag(frame), frame_left(frame));
+    }
     if (walk->large == nullptr || walk->n_deep == 0) return VAL_IN_NONE;
-    return deep_top(walk)->map ? VAL_IN_MAP : VAL_IN_LIST;
+    return inside(deep_top(walk)->tag, deep_top(walk)->left);
 }
 
 static void restore_end(struct val_walk *walk)
@@ -116,11 +124,12 @@ static bool container_open(struct val_walk *walk, const val_ref *value)
         return true;
     }
     bool map = value->tag == FMT_TAG_MAP;
-    uint64_t left = map ? 2 * count : count;
+    if (count > FRAME_LEFT_MAX) return false;
+    uint64_t left = map || value->tag == FMT_TAG_VALUE_MAP ? 2 * count : count;
     if (!base_rd_leb128(&body, &byte_len) || byte_len != base_cursor_remaining(&body) || left > FRAME_LEFT_MAX ||
         walk->depth == VAL_WALK_DEPTH || (map && !map_keys_sorted(body, count)))
         return false;
-    walk->frames[walk->depth++] = frame_make((uint32_t)(body.end - walk->base), (uint32_t)left, map);
+    walk->frames[walk->depth++] = frame_make((uint32_t)(body.end - walk->base), (uint32_t)left, value->tag);
     walk->cur = body;
     return true;
 }
@@ -257,6 +266,8 @@ static bool value_extent(struct val_walk *walk, uint64_t start, struct fmt_value
     case FMT_TAG_IRI: body = head->count; break;
     case FMT_TAG_LIST:
     case FMT_TAG_SET:
+    case FMT_TAG_OBJECT_PATH:
+    case FMT_TAG_VALUE_MAP:
     case FMT_TAG_MAP: body = head->byte_len; break;
     case FMT_TAG_PATH:
         if (ckd_mul(&body, head->count, (uint64_t)VAL_PATH_STEP_BYTES) ||
@@ -276,11 +287,18 @@ static bool value_extent(struct val_walk *walk, uint64_t start, struct fmt_value
     return !ckd_add(len, head_len, body);
 }
 
-static bool deep_push(struct val_walk *walk, bool map, uint64_t count, uint64_t end)
+static bool deep_push(struct val_walk *walk, uint8_t tag, uint64_t count, uint64_t end)
 {
     struct val_deep *frame = &walk->deep[walk->n_deep % VAL_DEEP_FRAMES];
-    *frame = (struct val_deep){.end = end, .key_at = UINT64_MAX, .map = map};
-    if (ckd_mul(&frame->left, count, map ? 2u : 1u)) return false;
+    if (walk->spill != nullptr && walk->n_known == VAL_DEEP_FRAMES) {
+        cn_status status = pc_stack_push(walk->spill, frame);
+        if (status != CN_OK) {
+            walk->large->status = status;
+            return false;
+        }
+    }
+    *frame = (struct val_deep){.end = end, .key_at = UINT64_MAX, .tag = tag};
+    if (ckd_mul(&frame->left, count, tag == FMT_TAG_MAP || tag == FMT_TAG_VALUE_MAP ? 2u : 1u)) return false;
     walk->n_deep++;
     if (walk->n_known < VAL_DEEP_FRAMES) walk->n_known++;
     return true;
@@ -320,7 +338,7 @@ static bool large_open(struct val_walk *walk)
                !ckd_add(&bytes, bytes, (uint64_t)VAL_NODE_BYTES) && bytes == walk->stop - walk_pos(walk);
     }
     if (!base_rd_leb128(&walk->cur, &byte_len) || byte_len != walk->stop - walk_pos(walk)) return false;
-    return deep_push(walk, walk->top.tag == FMT_TAG_MAP, count, walk->stop);
+    return deep_push(walk, walk->top.tag, count, walk->stop);
 }
 
 /* Steps the innermost deep frame onto its next item at *start: a key, which it keeps as the map's last and steps over,
@@ -330,7 +348,7 @@ static bool deep_step(struct val_walk *walk, bool *key, struct fmt_value_head *h
     struct val_deep *frame = deep_top(walk);
     if (frame->left == 0 || !large_fill(walk)) return false;
     *start = walk_pos(walk);
-    *key = frame->map && frame->left % 2 == 0;
+    *key = frame->tag == FMT_TAG_MAP && frame->left % 2 == 0;
     frame->left--;
     if (!*key) return value_extent(walk, *start, head, len) && *len <= frame->end - *start;
     base_cursor cur = walk->cur;
@@ -345,7 +363,7 @@ static bool deep_step(struct val_walk *walk, bool *key, struct fmt_value_head *h
 /* Shortcut: only the last VAL_DEEP_FRAMES deep frames are kept. When the walk climbs above them, they are found again
  * by reading the value from its start up to the cursor, stepping over every item before the path down, so a value d
  * levels deep is read at most 1 + (d - 1) / 32 times. Values both wide and deep pay that again for each 32 levels they
- * climb; keep the frames in a temp stream if such values become common. */
+ * climb; a walk over a whole value that may be that deep gives a spill instead. */
 static bool rescan(struct val_walk *walk)
 {
     uint64_t target = walk_pos(walk);
@@ -368,7 +386,7 @@ static bool rescan(struct val_walk *walk)
             continue;
         }
         large_seek(walk, start + len - head.byte_len);
-        if (!deep_push(walk, head.tag == FMT_TAG_MAP, head.count, start + len)) return false;
+        if (!deep_push(walk, head.tag, head.count, start + len)) return false;
     }
     return true;
 }
@@ -385,6 +403,8 @@ static bool big_open(struct val_walk *walk, const struct fmt_value_head *head, u
     case FMT_TAG_IRI: body = head->count; break;
     case FMT_TAG_LIST:
     case FMT_TAG_SET:
+    case FMT_TAG_OBJECT_PATH:
+    case FMT_TAG_VALUE_MAP:
     case FMT_TAG_MAP: body = head->byte_len; break;
     case FMT_TAG_PATH: body = head->count * VAL_PATH_STEP_BYTES + VAL_NODE_BYTES; break;
     default: break;
@@ -397,8 +417,21 @@ static bool big_open(struct val_walk *walk, const struct fmt_value_head *head, u
         return true;
     }
     large_seek(walk, start + len - body);
-    if (head->tag != FMT_TAG_PATH) return deep_push(walk, head->tag == FMT_TAG_MAP, head->count, start + len);
+    if (head->tag != FMT_TAG_PATH) return deep_push(walk, head->tag, head->count, start + len);
     path_open_deep(walk, head->count, start + len);
+    return true;
+}
+
+/* The frame of level n_deep, back from the spill, or found again. */
+static bool unspill(struct val_walk *walk)
+{
+    if (walk->spill == nullptr) return rescan(walk);
+    cn_status status = pc_stack_pop(walk->spill, deep_top(walk));
+    if (status != CN_OK) {
+        walk->large->status = status == CN_EOF ? CN_ERR_INTERNAL : status;
+        return false;
+    }
+    walk->n_known = 1;
     return true;
 }
 
@@ -406,10 +439,10 @@ static bool deep_close(struct val_walk *walk, struct val_item *item)
 {
     if (walk_pos(walk) != deep_top(walk)->end) return false;
     item->ev = VAL_EV_END;
-    item->v.tag = deep_top(walk)->map ? FMT_TAG_MAP : FMT_TAG_LIST;
+    item->v.tag = deep_top(walk)->tag;
     walk->n_deep--;
     walk->n_known--;
-    if (walk->n_deep > 0 && walk->n_known == 0 && !rescan(walk)) return false;
+    if (walk->n_deep > 0 && walk->n_known == 0 && !unspill(walk)) return false;
     item->in = walk_in(walk);
     return true;
 }
@@ -425,7 +458,7 @@ static bool deep_next(struct val_walk *walk, struct val_item *item)
     uint64_t start = 0;
     uint64_t len = 0;
     bool key = false;
-    item->in = frame->map ? VAL_IN_MAP : VAL_IN_LIST;
+    item->in = inside(frame->tag, frame->left);
     if (frame->left == 0) return deep_close(walk, item);
     if (!deep_step(walk, &key, &head, &start, &len)) return false;
     if (!key) {
@@ -460,7 +493,7 @@ static bool deep_skip(struct val_walk *walk, bool *map_null)
     uint64_t start = 0;
     uint64_t len = 0;
     bool key = false;
-    if (!frame->map) {
+    if (frame->tag != FMT_TAG_MAP) {
         large_seek(walk, frame->end);
         frame->left = 0;
         return true;
@@ -481,7 +514,7 @@ bool val_walk_count(struct val_walk *walk, struct val_large *large, bool map, ui
     bool key = false;
     val_walk_init_at(walk, large, map ? FMT_TAG_MAP : FMT_TAG_LIST, 0, len);
     *count = 0;
-    if (!deep_push(walk, map, UINT64_MAX / 2, len)) return false;
+    if (!deep_push(walk, walk->top.tag, UINT64_MAX / 2, len)) return false;
     for (; walk_pos(walk) < len; (*count)++) {
         if (!deep_step(walk, &key, &head, &start, &item_len)) return false;
         if (!key) large_seek(walk, start + item_len);
@@ -524,19 +557,19 @@ static bool frame_next(struct val_walk *walk, struct val_item *item)
 {
     uint32_t frame = walk->frames[walk->depth - 1];
     uint32_t left = frame_left(frame);
-    bool map = frame_map(frame);
-    item->in = map ? VAL_IN_MAP : VAL_IN_LIST;
+    uint8_t tag = frame_tag(frame);
+    item->in = inside(tag, left);
     if (left == 0) {
         if (walk->cur.p != walk->base + frame_end(frame)) return false;
         walk->depth--;
         restore_end(walk);
         item->ev = VAL_EV_END;
-        item->v.tag = map ? FMT_TAG_MAP : FMT_TAG_LIST;
+        item->v.tag = tag;
         item->in = walk_in(walk);
         return true;
     }
-    walk->frames[walk->depth - 1] = frame_make(frame_end(frame), left - 1, map);
-    if (map && left % 2 == 0) return map_key_read(walk, item);
+    walk->frames[walk->depth - 1] = frame_make(frame_end(frame), left - 1, tag);
+    if (tag == FMT_TAG_MAP && left % 2 == 0) return map_key_read(walk, item);
     if (!val_value_read(&walk->cur, true, &item->v)) return false;
     item->ev = VAL_EV_SCALAR;
     if (!val_is_container(item->v.tag)) return true;
@@ -594,7 +627,7 @@ static_assert(sizeof(struct items_state) <= sizeof(((struct val_items *)nullptr)
 static cn_status items_begin(struct items_state *state, uint8_t tag)
 {
     struct val_item begin;
-    if (tag != FMT_TAG_LIST && tag != FMT_TAG_SET && tag != FMT_TAG_MAP) return CN_ERR_TYPE;
+    if (!val_is_container(tag) || tag == FMT_TAG_PATH) return CN_ERR_TYPE;
     state->key = (val_ref){0};
     state->value = (val_ref){0};
     state->key_span = (struct val_span){0};
@@ -613,7 +646,7 @@ cn_status val_items_open(struct val_items *items, const val_ref *value, struct b
         val_large_init(large, pool, value);
         tag = large->loc.lob.inner_tag;
     }
-    if (tag != FMT_TAG_LIST && tag != FMT_TAG_SET && tag != FMT_TAG_MAP) return CN_ERR_TYPE;
+    if (!val_is_container(tag) || tag == FMT_TAG_PATH) return CN_ERR_TYPE;
     val_walk_init(&state->walk, value, large);
     return items_begin(state, tag);
 }
@@ -628,32 +661,70 @@ cn_status val_items_open_item(struct val_items *child, const struct val_items *p
     return items_begin(state, from->value.tag);
 }
 
+struct items_mark {
+    struct val_deep deep;
+    uint64_t at, stop, pos;
+    uint8_t tag;
+};
+static_assert(sizeof(struct items_mark) <= sizeof(((struct val_items_mark *)nullptr)->state));
+
+bool val_items_mark(const struct val_items *items, struct val_items_mark *mark)
+{
+    const struct items_state *state = (const struct items_state *)(const void *)items->state;
+    const struct val_walk *walk = &state->walk;
+    if (walk->large == nullptr || walk->state != WALK_RUN || walk->depth != 0 || walk->n_deep != 1 ||
+        walk->n_known != 1 || walk->path_phase != PATH_NONE)
+        return false;
+    *(struct items_mark *)(void *)mark->state = (struct items_mark){
+        .deep = walk->deep[0], .at = walk->at, .stop = walk->stop, .pos = walk_pos(walk), .tag = walk->top.tag};
+    return true;
+}
+
+void val_items_resume(struct val_items *items, const struct val_items_mark *mark)
+{
+    const struct items_mark *from = (const struct items_mark *)(const void *)mark->state;
+    struct items_state *state = (struct items_state *)(void *)items->state;
+    struct val_walk *walk = &state->walk;
+    val_walk_init_at(walk, &state->large, from->tag, from->at, from->stop - from->at);
+    state->large.cache_n = 0;
+    walk->state = WALK_RUN;
+    walk->deep[0] = from->deep;
+    walk->n_deep = walk->n_known = 1;
+    large_seek(walk, from->pos);
+    state->key = state->value = (val_ref){0};
+    state->key_span = state->value_span = (struct val_span){0};
+}
+
 cn_status val_items_next(struct val_items *items, val_ref *key, val_ref *value)
 {
     struct items_state *state = (struct items_state *)(void *)items->state;
     struct val_walk *walk = &state->walk;
     struct val_item item;
     bool map_null = false;
-    *key = (val_ref){0};
+    if (key != nullptr) *key = (val_ref){0};
     *value = (val_ref){0};
     state->key = (val_ref){0};
     state->key_span = (struct val_span){0};
     if (!val_walk_next(walk, &item)) return val_walk_error(walk);
     if (item.ev == VAL_EV_END || item.ev == VAL_EV_DONE) return CN_EOF;
-    if (item.ev == VAL_EV_KEY) {
+    if (item.ev == VAL_EV_KEY || (key != nullptr && walk->top.tag == FMT_TAG_VALUE_MAP)) {
         state->key = item.v;
         state->key_span = item.span;
-        if (walk->large != nullptr && item.v.u.s.ptr != nullptr) {
+        if (walk->large != nullptr && item.span.large == nullptr &&
+            ((fmt_value_head_layout(item.v.tag) & FMT_HEAD_COUNT) != 0 || item.v.tag == FMT_TAG_VECTOR ||
+             item.v.tag == FMT_TAG_PROPERTY)) {
             memcpy(state->key_copy, item.v.u.s.ptr, item.v.u.s.len);
             state->key.u.s.ptr = state->key_copy;
         }
+        if (item.ev == VAL_EV_BEGIN && (!val_walk_skip_rest(walk, &map_null) || !val_walk_next(walk, &item)))
+            return val_walk_error(walk);
         if (!val_walk_next(walk, &item)) return val_walk_error(walk);
     }
     state->value = item.v;
     state->value_span = item.span;
     if (item.ev == VAL_EV_BEGIN && (!val_walk_skip_rest(walk, &map_null) || !val_walk_next(walk, &item)))
         return val_walk_error(walk);
-    *key = state->key;
+    if (key != nullptr) *key = state->key;
     *value = state->value;
     return CN_OK;
 }
@@ -671,6 +742,8 @@ cn_status val_items_read(const struct val_items *items, bool key, uint64_t off, 
     case FMT_TAG_LIST:
     case FMT_TAG_SET:
     case FMT_TAG_MAP:
+    case FMT_TAG_VALUE_MAP:
+    case FMT_TAG_OBJECT_PATH:
     case FMT_TAG_PATH:
     case FMT_TAG_DECIMAL:
     case FMT_TAG_VECTOR:
@@ -710,8 +783,8 @@ bool val_walk_skip_rest(struct val_walk *walk, bool *map_null)
     }
     if (walk->depth == 0) return checked(walk, deep_skip(walk, map_null));
     uint32_t frame = walk->frames[walk->depth - 1];
-    walk->frames[walk->depth - 1] = frame_make(frame_end(frame), 0, frame_map(frame));
-    if (!frame_map(frame)) {
+    walk->frames[walk->depth - 1] = frame_make(frame_end(frame), 0, frame_tag(frame));
+    if (frame_tag(frame) != FMT_TAG_MAP) {
         walk->cur.p = walk->base + frame_end(frame);
         return true;
     }

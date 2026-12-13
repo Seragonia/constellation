@@ -59,6 +59,7 @@ struct scan_state {
     uint8_t count;                          /* plan_scan.count */
     uint8_t columns;                        /* 0 undecided, 1 the column path, 2 the row path */
     uint8_t kinds_set, row_mode;            /* the properties' kinds are decided; the batches go row by row */
+    uint8_t userids;                        /* a Gremlin node Seek: a key is a user-supplied id first */
     uint16_t n_props_read;                  /* plan_scan.props: a slab each, listed in prop_slab */
     mem_slab prop_slab;
 };
@@ -377,6 +378,9 @@ static cn_status seek_open(exec_op *oper, struct exec_ctx *ctx)
     CN_TRY(exec_op_slab(oper, &state->slab));
     CN_TRY(exec_exprs_open(ctx, params.keys, &state->keys, &state->n_keys));
     if (state->each && state->n_keys != 1) return CN_ERR_INTERNAL;
+    struct plan_sem sem;
+    CN_TRY(plan_sem_get(ctx->arena, &sem));
+    state->userids = sem.cmp_mode == VAL_CMP_GREMLIN && params.keyspace == FMT_KS_NODE && params.index == 0;
     if (params.index == 0) {
         static const uint8_t cols[] = {[0] = 0,
                                        [FMT_KS_NODE & 0xFF] = 1,
@@ -477,6 +481,21 @@ static bool key_id(const val_ref *value, uint64_t *id)
         return true;
     }
     return false;
+}
+
+/* A Seek's node id from a key value; a Gremlin key names the node whose user-supplied id it is first (06-model.md). */
+static cn_status seek_id(struct exec_ctx *ctx, const struct scan_state *state, const val_ref *value, uint64_t *id,
+                         bool *usable)
+{
+    if (state->userids && value->tag != FMT_TAG_NODE && value->tag != FMT_TAG_RELATIONSHIP &&
+        value->tag != FMT_TAG_NULL) {
+        struct store_owner owner;
+        CN_TRY(store_userid_find(ctx->txn, state->graph, FMT_TAG_NODE, value, usable, &owner));
+        *id = owner.node;
+        if (*usable) return CN_OK;
+    }
+    *usable = key_id(value, id);
+    return CN_OK;
 }
 
 struct probe_sink {
@@ -624,10 +643,12 @@ static cn_status range_next(exec_op *oper, struct scan_state *state, const struc
     }
     case SRC_SEEK: {
         uint64_t cols[EXEC_KEY_COLS_MAX] = {0};
+        bool usable = false;
         for (bool have = true; state->each; state->range++) {
             CN_TRY(each_item(ctx, state, batch, row, &have));
             if (!have) return CN_OK;
-            if (!key_id(&area->probe[0], &cols[0])) continue;
+            CN_TRY(seek_id(ctx, state, &area->probe[0], &cols[0], &usable));
+            if (!usable) continue;
             range_prefix(state, state->tag, cols, 1);
             *more = true;
             return CN_OK;
@@ -636,7 +657,8 @@ static cn_status range_next(exec_op *oper, struct scan_state *state, const struc
         for (uint32_t i = 0; i < state->n_keys; i++) {
             val_ref value;
             CN_TRY(exec_exprs_eval(ctx, state->keys, i, batch, row, &value));
-            if (!key_id(&value, &cols[i])) return CN_OK;
+            CN_TRY(seek_id(ctx, state, &value, &cols[i], &usable));
+            if (!usable) return CN_OK;
         }
         range_prefix(state, state->tag, cols, state->n_keys);
         *more = true;

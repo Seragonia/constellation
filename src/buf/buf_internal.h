@@ -237,6 +237,7 @@ void buf_slot_free(buf_pool *pool, uint8_t file);
 
 /* I/O: completions, cleaning and the waits. */
 void buf_read_done(os_io *req);
+bool buf_read_extent(buf_pool *pool, struct buf_request **batch, uint32_t n);
 /* Submits n requests; a refused batch runs each completion with the error, as a failed transfer would. */
 void buf_submit(struct buf_request **reqs, uint32_t n);
 /* Holding no latch: one cleaning batch, then a wait until no cleaning write is in flight. Returns the frames the batch

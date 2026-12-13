@@ -652,7 +652,7 @@ static const char tmpl_list_text[] = "UNWIND $t AS r RETURN r[0] AS name, r[1] A
 
 static const char *tmpl_lang_name(uint32_t lang)
 {
-    static const char *const names[] = {"", "opencypher", "gql", "sqlpgq", "gremlin", "sparql", "graphql"};
+    static const char *const names[] = {"", "opencypher", "gql", "", "gremlin", "sparql", "graphql"};
     return lang < sizeof names / sizeof names[0] ? names[lang] : "";
 }
 

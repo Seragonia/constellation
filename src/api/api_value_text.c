@@ -412,6 +412,47 @@ bool api_value_pads_zero(const cn_value *value)
     return true;
 }
 
+#define LITERAL_LANG_STRING "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString"
+#define LITERAL_XSD_STRING "http://www.w3.org/2001/XMLSchema#string"
+
+cn_status api_literal_check(const cn_value *value, uint64_t *id_at, cn_slice *datatype)
+{
+    const struct cn_value *v = value;
+    if (v->flags != 0 || (v->u.term.lexical == nullptr && v->u.term.lexical_len != 0) ||
+        (v->u.term.datatype == nullptr && v->u.term.datatype_len != 0) ||
+        (v->u.term.lang == nullptr && v->u.term.lang_len != 0) || (v->u.term.datatype_len != 0 && v->u.term.lang_len != 0) ||
+        !api_value_pads_zero(v))
+        return CN_ERR_ARGUMENT;
+    *datatype = (cn_slice){v->u.term.datatype, v->u.term.datatype_len};
+    if (datatype->len == 0) {
+        const char *iri = v->u.term.lang_len != 0 ? LITERAL_LANG_STRING : LITERAL_XSD_STRING;
+        *datatype = (cn_slice){(const uint8_t *)iri, strlen(iri)};
+    }
+    *id_at = 1 + base_leb128_size(v->u.term.lexical_len) + v->u.term.lexical_len;
+    return CN_OK;
+}
+
+cn_status api_literal_encode(const cn_value *value, struct val_sink *sink)
+{
+    const struct cn_value *v = value;
+    const uint8_t zero[8] = {0};
+    uint8_t head[11] = {FMT_TAG_RDF_LITERAL};
+    base_wcursor cur = {head + 1, head + sizeof head};
+    if (!base_wr_leb128(&cur, v->u.term.lexical_len)) return CN_ERR_INTERNAL;
+    CN_TRY(sink->write(sink, head, (uint32_t)(cur.p - head)));
+    for (uint64_t off = 0; off < v->u.term.lexical_len;) {
+        const uint64_t left = v->u.term.lexical_len - off;
+        const uint32_t part = left < UINT32_MAX ? (uint32_t)left : UINT32_MAX;
+        CN_TRY(sink->write(sink, v->u.term.lexical + off, part));
+        off += part;
+    }
+    cur = (base_wcursor){head, head + sizeof head};
+    if (!base_wr_bytes(&cur, zero, sizeof zero) || !base_wr_leb128(&cur, v->u.term.lang_len)) return CN_ERR_INTERNAL;
+    CN_TRY(sink->write(sink, head, (uint32_t)(cur.p - head)));
+    if (v->u.term.lang_len != 0) CN_TRY(sink->write(sink, v->u.term.lang, v->u.term.lang_len));
+    return sink->write(sink, &v->u.term.direction, 1);
+}
+
 cn_status api_value_encode(const cn_value *value, struct val_sink *sink)
 {
     val_ref scalar = {.tag = FMT_TAG_NULL};

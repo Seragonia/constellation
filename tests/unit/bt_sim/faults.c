@@ -80,7 +80,7 @@ static void tree_fill(struct bt_test *test, bt_tree *tree, int *failed)
 }
 
 /* One edit puts key first, then key second, whose leaf is not resident and whose read fails once or twice. */
-static cn_status edit_two_puts(struct bt_test *test, bt_tree *tree, uint64_t first, uint64_t second, bool twice)
+static cn_status edit_two_puts(struct bt_test *test, bt_tree *tree, uint64_t first, uint64_t second, cn_status error, bool twice)
 {
     static uint8_t key_first[KEY_BYTES], key_second[KEY_BYTES], vbuf[400];
     cn_slice key_b = bt_test_key(key_second, second, 300, 0);
@@ -89,7 +89,10 @@ static cn_status edit_two_puts(struct bt_test *test, bt_tree *tree, uint64_t fir
     CN_TRY(bt_test_begin(test, edit, tree, 2));
     cn_status status = bt_put(bt_test_pool(test), test->s.sm, edit, tree, bt_test_key(key_first, first, 300, 0),
                               bt_test_val(vbuf, first, 1, 400), BT_PUT_UPSERT, nullptr);
-    read_fails(twice);
+    if (error == CN_ERR_IO)
+        read_fails(twice);
+    else
+        os_sim_fail_nth(OS_SIM_CALL_READ, os_sim_calls(OS_SIM_CALL_READ) + 1, OS_SIM_FAIL, error, false);
     if (status == CN_OK)
         status = bt_put(bt_test_pool(test), test->s.sm, edit, tree, key_b, bt_test_val(vbuf, second, 1, 400),
                         BT_PUT_UPSERT, nullptr);
@@ -103,14 +106,17 @@ static void read_retry_body(void *arg, uint32_t, int *failed)
     bt_tree tree;
     tree_fill(test, &tree, failed);
     if (*failed) return;
+    // A frame shortage restarts the descent, even after the first page change.
+    CN_CHECK(edit_two_puts(test, &tree, 5, 350, CN_ERR_NO_FRAME, false) == CN_OK);
+    CN_CHECK(value_is(test, &tree, bt_test_key(kbuf, 350, 300, 0), bt_test_val(vbuf, 350, 1, 400)));
     // Once: the edit reads the leaf again and completes; writes go on.
-    CN_CHECK(edit_two_puts(test, &tree, 10, 300, false) == CN_OK);
+    CN_CHECK(edit_two_puts(test, &tree, 10, 300, CN_ERR_IO, false) == CN_OK);
     CN_CHECK(value_is(test, &tree, bt_test_key(kbuf, 300, 300, 0), bt_test_val(vbuf, 300, 1, 400)));
     bt_test_publish(test);
     CN_CHECK(buf_flush_gen(bt_test_pool(test), test->s.file.slot,
                            buf_epoch(bt_test_pool(test), test->s.file.slot) - 1) == CN_OK);
     // Twice: the edit fails after its first change and halts writes of the file with the read's status.
-    CN_CHECK(edit_two_puts(test, &tree, 20, 200, true) == CN_ERR_IO);
+    CN_CHECK(edit_two_puts(test, &tree, 20, 200, CN_ERR_IO, true) == CN_ERR_IO);
     bt_test_publish(test);
     CN_CHECK(buf_flush_gen(bt_test_pool(test), test->s.file.slot,
                            buf_epoch(bt_test_pool(test), test->s.file.slot) - 1) == CN_ERR_IO);
@@ -120,6 +126,39 @@ CN_TEST(f_edit_read_retry)
 {
     CN_CHECK(faults_start());
     CN_CHECK(buf_test_run(&faults_test.s.base, 1, read_retry_body, &faults_test));
+    bt_test_stop(&faults_test);
+}
+
+/* Only dirty frames are left when the first splice needs its root under the tree latch. */
+static void splice_frame_body(void *arg, uint32_t, int *failed)
+{
+    struct bt_test *test = arg;
+    static buf_frame *held[4096];
+    buf_pool *pool = bt_test_pool(test);
+    bt_tree tree;
+    bt_tree_init(&tree, &(struct fmt_tree_ref){.leaf_kind = FMT_PAGE_LEAF_SLOTTED}, TREE_ID, 0);
+    uint8_t byte = 1;
+    cn_slice key = {&byte, 1};
+    CN_CHECK(bt_test_put(test, &tree, key, key, BT_PUT_UPSERT) == CN_OK);
+    struct fmt_inner_cell cell = {.child = tree.ref.root, .rows = 1};
+    struct sm_edit *edit = &test->s.edit;
+    CN_CHECK(bt_test_begin(test, edit, &tree, 1) == CN_OK);
+    mem_account ballast = 0;
+    CN_CHECK(mem_account_open(test->s.base.runtime, 1, UINT32_MAX, &ballast) == CN_OK);
+    uint32_t n = 0;
+    while (n < 4096 && buf_frame_take(pool, false, BUF_LIST_CACHE, &held[n]) == CN_OK) n++;
+    cn_status status = bt_splice(pool, test->s.sm, edit, &tree, (cn_slice){0}, (cn_slice){0}, &cell, 1);
+    uint32_t taken = n;
+    while (n > 0) buf_frame_free(pool, held[--n]);
+    mem_account_close(test->s.base.runtime, ballast);
+    CN_CHECK(bt_test_end(test, edit, status) == CN_OK && taken < 4096);
+    CN_CHECK(tree.ref.height == 2 && value_is(test, &tree, key, key));
+}
+
+CN_TEST(f_splice_root_frame)
+{
+    CN_CHECK(faults_start());
+    CN_CHECK(buf_test_run(&faults_test.s.base, 1, splice_frame_body, &faults_test));
     bt_test_stop(&faults_test);
 }
 

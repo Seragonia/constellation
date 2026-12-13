@@ -2,11 +2,9 @@
  * INDEX, DROP INDEX and db.indexes (15-opencypher.md, 18-search.md). */
 #include <stdlib.h>
 
-#include "engine_test.h"
+#include "search_test.h"
 
-/* The rows of one statement as text: cells joined by '|', each row ended by ';'; strings as their bytes, numbers in
- * decimal (floats as %.6g), booleans and null by name, lists and maps by item count. */
-static cn_status rows_text(cn_conn conn, const char *text, const cn_value *param, char *out, size_t cap)
+cn_status search_rows(cn_conn conn, const char *text, const cn_value *param, char *out, size_t cap)
 {
     cn_stmt stmt;
     cn_result result;
@@ -57,13 +55,19 @@ static cn_status rows_text(cn_conn conn, const char *text, const cn_value *param
     return status;
 }
 
+// The buffer is static so the frame stays small.
+bool search_rows_are(cn_conn conn, const char *text, const cn_value *param, const char *expected)
+{
+    static char got[1 << 16];
+    const cn_status status = search_rows(conn, text, param, got, sizeof got);
+    if (status == CN_OK && strcmp(got, expected) == 0) return true;
+    fprintf(stderr, "%.300s\n  status %u, rows [%.300s], expected [%.300s]\n", text, status, got, expected);
+    return false;
+}
+
 static bool rows_are(cn_conn conn, const char *text, const char *expected)
 {
-    char got[2048];
-    const cn_status status = rows_text(conn, text, nullptr, got, sizeof got);
-    if (status == CN_OK && strcmp(got, expected) == 0) return true;
-    fprintf(stderr, "%s\n  status %u, rows [%s], expected [%s]\n", text, status, got, expected);
-    return false;
+    return search_rows_are(conn, text, nullptr, expected);
 }
 
 /* Whether a statement fails with status and a message holding part, naming name, with no suggestion. */
@@ -92,7 +96,7 @@ static bool fails_with(cn_conn conn, const char *text, cn_status want, const cha
     return ok;
 }
 
-static cn_status reopen(const char *path, cn_db *database, cn_conn *conn)
+cn_status search_reopen(const char *path, cn_db *database, cn_conn *conn)
 {
     cn_status status = cn_disconnect(*conn);
     if (status == CN_OK) status = cn_close(*database);
@@ -122,6 +126,10 @@ CN_TEST(u_api_engine_search_fulltext)
     CN_CHECK(rows_are(conn, "CALL fts.query('docs', '\"brown fox\"', 10) YIELD node RETURN node.k", "1;"));
     CN_CHECK(rows_are(conn, "CALL fts.count('docs', 'quick OR dog') YIELD count AS c RETURN c", "3;"));
     CN_CHECK(rows_are(conn, "CALL fts.search('docs', 'quick fox', 1) YIELD node RETURN node.k", "3;"));
+    // A search writes nothing, so it runs in a read-only transaction.
+    CN_CHECK(cn_begin(conn, CN_TXN_READ_ONLY, nullptr) == CN_OK);
+    CN_CHECK(rows_are(conn, "CALL fts.search('docs', 'quick fox', 1) YIELD node RETURN node.k", "3;"));
+    CN_CHECK(cn_commit(conn, nullptr, nullptr) == CN_OK);
 
     // Writes keep it: a new node, a changed text, a removed node, a label taken away.
     CN_CHECK(exec_text(conn, "CREATE (:Doc {k: 5, t: 'fox fox fox'})") == CN_OK);
@@ -137,7 +145,7 @@ CN_TEST(u_api_engine_search_fulltext)
                       "CALL fts.search('docs', 'fox', 10) YIELD node RETURN node.k",
                       "6;"));
 
-    CN_CHECK(reopen(path, &database, &conn) == CN_OK);
+    CN_CHECK(search_reopen(path, &database, &conn) == CN_OK);
     CN_CHECK(rows_are(conn, "CALL fts.search('docs', 'fox bear', 10) YIELD node RETURN node.k", "6;1;"));
     CN_CHECK(rows_are(conn, "CALL fts.count('docs', 'dog') YIELD count AS c RETURN c", "1;"));
 
@@ -212,7 +220,7 @@ CN_TEST(u_api_engine_search_vector)
     CN_CHECK(exec_text(conn, "MATCH (n:V {k: 2}) SET n.v = vector([2.0, 0.0])") == CN_OK);
     CN_CHECK(rows_are(conn, nearest, "1|0;7|0.02;2|1;"));
 
-    CN_CHECK(reopen(path, &database, &conn) == CN_OK);
+    CN_CHECK(search_reopen(path, &database, &conn) == CN_OK);
     CN_CHECK(rows_are(conn, nearest, "1|0;7|0.02;2|1;"));
     CN_CHECK(exec_text(conn, "CREATE (:V {k: 8, v: vector([1.0])})") == CN_ERR_ARGUMENT);
     CN_CHECK(exec_text(conn, "CALL vector.search_approx('vecs', [1.0, 0.0, 0.0], 1) YIELD node RETURN node") ==
@@ -239,10 +247,10 @@ static bool approx_is_exact(cn_conn conn, const char *index, const char *query, 
     snprintf(text, sizeof text,
              "CALL vector.search_approx('%s', %s, %u, {nprobe: %u}) YIELD node, distance RETURN node.k, distance",
              index, query, k, nprobe);
-    if (rows_text(conn, text, nullptr, approx, sizeof approx) != CN_OK) return false;
+    if (search_rows(conn, text, nullptr, approx, sizeof approx) != CN_OK) return false;
     snprintf(text, sizeof text,
              "CALL vector.search_exact('A', 'v', %s, %u, 'l2') YIELD node, distance RETURN node.k, distance", query, k);
-    if (rows_text(conn, text, nullptr, exact, sizeof exact) != CN_OK) return false;
+    if (search_rows(conn, text, nullptr, exact, sizeof exact) != CN_OK) return false;
     if (strcmp(approx, exact) == 0 && approx[0] != 0) return true;
     fprintf(stderr, "%s\n  approx [%s]\n  exact  [%s]\n", query, approx, exact);
     return false;
@@ -276,7 +284,7 @@ CN_TEST(u_api_engine_search_approx)
     static const char *const queries[] = {"[100.0, 99.0, 100.0, 100.0]", "[-49.0, -50.0, -50.0, -50.0]",
                                           "[1.0, 1.0, 1.0, 1.0]", "[3.0, 3.0, 3.0, 3.0]"};
     for (uint32_t i = 0; i < 4; i++) CN_CHECK(approx_is_exact(conn, "near", queries[i], 3, 10000));
-    CN_CHECK(reopen(path, &database, &conn) == CN_OK);
+    CN_CHECK(search_reopen(path, &database, &conn) == CN_OK);
     for (uint32_t i = 0; i < 4; i++) CN_CHECK(approx_is_exact(conn, "near", queries[i], 3, 10000));
     CN_CHECK(rows_are(conn,
                       "CALL vector.search_approx('near', [100.0, 100.0, 100.0, 100.0], 1) YIELD node "
@@ -311,6 +319,50 @@ CN_TEST(u_api_engine_search_approx)
     CN_CHECK(exec_text(conn, "DROP INDEX near") == CN_OK);
     CN_CHECK(exec_text(conn, "CALL vector.search_approx('near', [1.0, 0.0, 0.0, 0.0], 1) YIELD node RETURN node") ==
              CN_ERR_ARGUMENT);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path));
+}
+
+/* Whether the rows of text hold part. */
+static bool rows_hold(cn_conn conn, const char *text, const cn_value *param, const char *part)
+{
+    static char got[4096];
+    const cn_status status = search_rows(conn, text, param, got, sizeof got);
+    if (status == CN_OK && strstr(got, part) != nullptr) return true;
+    fprintf(stderr, "%s\n  status %u, rows [%s], expected a part [%s]\n", text, status, got, part);
+    return false;
+}
+
+/* EXPLAIN and PROFILE end each row with a detail: vector.search_approx names the approximate index and its nprobe, or
+ * the exact scan of a plain index; an index unknown before the run leaves it null. */
+CN_TEST(u_api_engine_search_explain)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    scratch_path(path, sizeof path, "search_explain");
+    CN_CHECK(db_open_at(path, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(exec_text(conn, "UNWIND range(1, 5) AS i CREATE (:E {k: i, v: vector([toFloat(i), 0.0])})") == CN_OK);
+    CN_CHECK(exec_text(conn, "CREATE VECTOR INDEX near FOR (n:E) ON n.v OPTIONS {indexConfig: {`vector.dimensions`: 2, "
+                             "`vector.similarity_function`: 'l2', `vector.approximate`: true}}") == CN_OK);
+    CN_CHECK(exec_text(conn, "CREATE VECTOR INDEX flat FOR (n:F) ON n.v OPTIONS {indexConfig: {`vector.dimensions`: 2, "
+                             "`vector.similarity_function`: 'l2'}}") == CN_OK);
+    CN_CHECK(rows_hold(conn, "EXPLAIN CALL vector.search_approx('near', [1.0, 0.0], 3) YIELD node RETURN node.k",
+                       nullptr, "|approximate index near, nprobe 32;"));
+    CN_CHECK(rows_hold(conn,
+                       "PROFILE CALL vector.search_approx('near', [1.0, 0.0], 3, {nprobe: 5}) YIELD node RETURN node.k",
+                       nullptr, "|approximate index near, nprobe 5;"));
+    CN_CHECK(rows_hold(conn, "EXPLAIN CALL vector.search_approx('flat', [1.0, 0.0], 3) YIELD node RETURN node.k",
+                       nullptr, "|exact scan, index flat;"));
+    const cn_value name = {.type = CN_TYPE_STRING, .u.bytes = {(const uint8_t *)"near", 4}};
+    CN_CHECK(rows_hold(conn, "EXPLAIN CALL vector.search_approx($p, [1.0, 0.0], 3) YIELD node RETURN node.k", &name,
+                       "|approximate index near, nprobe 32;"));
+    static char got[4096];
+    CN_CHECK(search_rows(conn, "EXPLAIN CALL vector.search_approx('none', [1.0, 0.0], 3) YIELD node RETURN node.k",
+                         nullptr, got, sizeof got) == CN_OK);
+    CN_CHECK(strstr(got, "|ProcedureCall|") != nullptr && strstr(got, "index none") == nullptr);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path));
@@ -395,7 +447,7 @@ CN_TEST(x_vec_recall)
                 used += snprintf(text + used, sizeof text - (size_t)used, "%s%.9g", j ? ", " : "", queries[q][j]);
             snprintf(text + used, sizeof text - (size_t)used, "], %u, {nprobe: %u}) YIELD node RETURN node.k", RECALL_K,
                      probes[p]);
-            CN_CHECK(rows_text(conn, text, nullptr, got, sizeof got) == CN_OK);
+            CN_CHECK(search_rows(conn, text, nullptr, got, sizeof got) == CN_OK);
             for (const char *row = got; *row != 0; row = strchr(row, ';') + 1) {
                 const uint32_t k = (uint32_t)strtoul(row, nullptr, 10);
                 for (uint32_t i = 0; i < RECALL_K; i++) found += truth[q][i] == k;
@@ -464,11 +516,11 @@ CN_TEST(u_api_engine_search_in_transaction)
                       "2|-2;1|-0.5;3|0;"));
 
     static char plan[4096];
-    CN_CHECK(rows_text(conn, "EXPLAIN CALL vector.search_approx('vecs', [1.0, 0.0], 2) YIELD node RETURN node.k",
-                       nullptr, plan, sizeof plan) == CN_OK);
+    CN_CHECK(search_rows(conn, "EXPLAIN CALL vector.search_approx('vecs', [1.0, 0.0], 2) YIELD node RETURN node.k",
+                         nullptr, plan, sizeof plan) == CN_OK);
     CN_CHECK(strstr(plan, "|ProcedureCall|") != nullptr && strstr(plan, "|Argument|") != nullptr);
-    CN_CHECK(rows_text(conn, "EXPLAIN MATCH (n:Doc) SET n.t = 'x' WITH n MATCH (m:Doc) RETURN m.k", nullptr, plan,
-                       sizeof plan) == CN_OK);
+    CN_CHECK(search_rows(conn, "EXPLAIN MATCH (n:Doc) SET n.t = 'x' WITH n MATCH (m:Doc) RETURN m.k", nullptr, plan,
+                         sizeof plan) == CN_OK);
     CN_CHECK(strstr(plan, "|SetProperty|") != nullptr && strstr(plan, "|Eager|") != nullptr);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
@@ -523,9 +575,9 @@ CN_TEST(u_api_engine_search_refusals)
     // A setting from a parameter is read when the command runs.
     const cn_value dims = {.type = CN_TYPE_INT64, .u.i64 = 3};
     char got[256];
-    CN_CHECK(rows_text(conn,
-                       "CREATE VECTOR INDEX v FOR (n:Doc) ON n.v OPTIONS {indexConfig: {`vector.dimensions`: $p}}",
-                       &dims, got, sizeof got) == CN_OK);
+    CN_CHECK(search_rows(conn,
+                         "CREATE VECTOR INDEX v FOR (n:Doc) ON n.v OPTIONS {indexConfig: {`vector.dimensions`: $p}}",
+                         &dims, got, sizeof got) == CN_OK);
     CN_CHECK(rows_are(conn, "CALL db.indexes() YIELD name, type RETURN name, type", "docs|FULLTEXT;v|VECTOR;"));
     // Tokenizer options fill the catalog entry's body; ones past it are refused.
     static char text[2400], chars[2001];
@@ -576,7 +628,7 @@ CN_TEST(u_api_engine_search_list)
                                    "notes|FULLTEXT|RELATIONSHIP|R|1|t|-_|2|null|null;"
                                    "vecs|VECTOR|NODE|Doc|1|v|null|null|384|ip;";
     CN_CHECK(rows_are(conn, listed, expected));
-    CN_CHECK(reopen(path, &database, &conn) == CN_OK);
+    CN_CHECK(search_reopen(path, &database, &conn) == CN_OK);
     CN_CHECK(rows_are(conn, listed, expected));
     CN_CHECK(exec_text(conn, "DROP INDEX notes") == CN_OK);
     CN_CHECK(rows_are(conn, "CALL db.indexes() YIELD name RETURN name", "index_Doc_a_b;vecs;"));

@@ -120,7 +120,7 @@ static void refusals_body(void *arg, uint32_t, int *failed)
         {"g.V().shortestPath()", CN_ERR_UNSUPPORTED, "shortestPath() needs a GraphComputer"},
         {"g.io('data.json').read()", CN_ERR_NOT_ALLOWED, "io() reads and writes files"},
         {"g.tx().commit()", CN_ERR_UNSUPPORTED, "tx() does not return traversal results"},
-        {"g.call('tinker.search')", CN_ERR_UNSUPPORTED, "call() runs a provider service"},
+        {"g.call('tinker.search')", CN_ERR_SEMANTIC, "call() names no procedure with these parameters"},
         {"g.V(); g.E()", CN_ERR_UNSUPPORTED, "several Gremlin queries"},
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
@@ -407,17 +407,10 @@ static void branch_columns_body(void *arg, uint32_t, int *failed)
          "5Filter 6Argument"},
         {"g.V(101).choose(values('age')).option(25, out('K')).option(Pick.none, in('K'))",
          "0Result 1Apply 2Apply 3Filter 4Scan 3Limit 4Union 5Project 6Filter 7Project 8Argument 5Values 2Union "
-         "3Project "
-         "4Expand 5Filter 6Argument 3Project 4Expand 5Filter 6Argument"},
-        {"g.V(100).optional(out('K'))",
-         "0Result 1Apply 2Apply 3Filter 4Scan 3Project 4Expand 5Argument 2Union 3Project 4Expand 5Argument 3Project "
-         "4Filter 5Argument"},
-        {"g.V(103).optional(out())",
-         "0Result 1Apply 2Apply 3Filter 4Scan 3Project 4Expand 5Argument 2Union 3Project 4Expand 5Argument 3Project "
-         "4Filter 5Argument"},
-        {"g.V().optional(out('L')).count()",
-         "0Result 1Aggregate 2Apply 3Apply 4Scan 4Project 5Expand 6Argument 3Union 4Project 5Expand 6Argument 4Project "
-         "5Filter 6Argument"},
+         "3Project 4Expand 5Filter 6Argument 3Project 4Expand 5Filter 6Argument 3Project 4Filter 5Argument"},
+        {"g.V(100).optional(out('K'))", "0Result 1Project 2Apply 3Filter 4Scan 3Project 4Expand 5Argument"},
+        {"g.V(103).optional(out())", "0Result 1Project 2Apply 3Filter 4Scan 3Project 4Expand 5Argument"},
+        {"g.V().optional(out('L')).count()", "0Result 1Aggregate 2Project 3Apply 4Scan 4Project 5Expand 6Argument"},
         {"g.V().V()", "0Result 1Join 2Scan 2Scan"},
         {"g.V(100).addE('M').to(V(103)).property('w', 9).values('w')",
          "0Result 1Filter 2Project 3SetProperty 4Create 5Project 6Apply 7Filter 8Scan 7Limit 8Union 9Project 10Filter "

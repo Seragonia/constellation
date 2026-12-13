@@ -1,4 +1,4 @@
-set(LD_SOURCES ld_append.c ld_job.c ld_keymap.c ld_names.c ld_op.c ld_pass_nodes.c ld_pass_parse.c ld_pass_quads.c ld_pass_rels.c ld_publish.c ld_sort.c ld_spec.c ld_stream.c)
+set(LD_SOURCES ld_append.c ld_export.c ld_job.c ld_keymap.c ld_names.c ld_op.c ld_pass_nodes.c ld_pass_parse.c ld_pass_quads.c ld_pass_rels.c ld_publish.c ld_sort.c ld_spec.c ld_stream.c)
 add_library(ld STATIC ${LD_SOURCES})
 target_include_directories(ld PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(ld PUBLIC io store txn sort tmp exec val)

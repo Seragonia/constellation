@@ -59,7 +59,7 @@ static void fuzz_body(void *arg, uint32_t, int *)
                                  .reject_limit = 5,
                                  .escape = (call->pick & 8) != 0 ? (uint32_t)'\\' : 0,
                                  .comment = (call->pick & 16) != 0 ? '#' : 0,
-                                 .null_text = {(const uint8_t *)"NA", 2}};
+                                 .null_text = base_src_slice(&(cn_slice){(const uint8_t *)"NA", 2})};
     uint8_t format = (call->pick & 32) != 0 ? IO_FMT_TSV : IO_FMT_CSV;
     struct io_source src = {.read_at = fuzz_read_at, .ctx = call};
     mem_slab batch;

@@ -257,6 +257,35 @@ lob_loc lob_loc_of(buf_pool *pool, const struct sm *map, const struct fmt_lob *l
     return (lob_loc){.lob = *lob, .file = map->slot, .lease = buf_file_lease(pool, map->slot)};
 }
 
+/* Asks buf for the data pages after kid that its level-1 page lists, at most BUF_PREFETCH_MAX, so a long read waits on
+ * one batch of reads rather than one read per page. Only a hint: a failure leaves it to the reads. */
+static void lob_read_ahead(const struct walk *walk, const struct fmt_lob *lob, fmt_pref index, uint64_t kid)
+{
+    uint64_t end = kid - kid % FANOUT + FANOUT, n_data = data_pages(lob->len);
+    end = end < n_data ? end : n_data;
+    buf_frame *frame = nullptr;
+    uint64_t first = kid + 1;
+    if (walk->sm == nullptr) {
+        first = kid;
+        uint64_t next = kid - kid % TMP_EXTENT_PAGES + TMP_EXTENT_PAGES;
+        if (end > next) end = next;
+    }
+    if (first >= end || walk_fix(walk, index, FMT_PAGE_LOB_INDEX, &frame) != CN_OK) return;
+    const uint8_t *page = buf_data(frame);
+    fmt_pref ahead[BUF_PREFETCH_MAX];
+    uint32_t count = 0;
+    for (uint64_t k = first; k < end && count < BUF_PREFETCH_MAX && k % FANOUT < pg_n(page); k++) {
+        const uint8_t *pos = page + FMT_PAGE_HDR_BYTES + (k % FANOUT) * 16;
+        fmt_pref pref = {pg_u64(pos), pg_u64(pos + 8)};
+        if (pref.page_id == 0 && walk->sm != nullptr) break;
+        uint32_t slot = count++;
+        for (; slot > 0 && ahead[slot - 1].page_id > pref.page_id; slot--) ahead[slot] = ahead[slot - 1];
+        ahead[slot] = pref;
+    }
+    buf_unfix(walk->pool, frame, BUF_SHARED);
+    if (count != 0) buf_prefetch(walk->pool, walk->file, ahead, count);
+}
+
 cn_status lob_read(buf_pool *pool, struct sm *map, const lob_loc *loc, uint64_t off, uint8_t *dst, uint32_t cap,
                    uint32_t *n)
 {
@@ -268,9 +297,16 @@ cn_status lob_read(buf_pool *pool, struct sm *map, const lob_loc *loc, uint64_t 
                         false};
     fmt_pref path[FMT_LOB_DEPTH_MAX + 1];
     uint64_t n_data = data_pages(lob->len);
+    const uint64_t first_kid = off / DATA_BYTES;
     while (*n < cap && off < lob->len) {
         uint64_t kid = off / DATA_BYTES;
         CN_TRY(lob_path(&walk, lob, kid, path));
+        const uint64_t at = off - kid * DATA_BYTES;
+        const bool boundary = walk.sm == nullptr ? kid % TMP_EXTENT_PAGES == 0 || kid % FANOUT == 0
+                                                 : kid % (BUF_PREFETCH_MAX / 2) == 0;
+        if (lob->depth > 0 && ((kid == first_kid && at + (cap - *n) > DATA_BYTES) ||
+                               (at == 0 && boundary)))
+            lob_read_ahead(&walk, lob, path[lob->depth - 1], kid);
         buf_frame *frame = nullptr;
         CN_TRY(walk_fix(&walk, path[lob->depth], FMT_PAGE_LOB_DATA, &frame));
         const uint8_t *page = buf_data(frame);
@@ -280,9 +316,9 @@ cn_status lob_read(buf_pool *pool, struct sm *map, const lob_loc *loc, uint64_t 
             if (walk.sm != nullptr) sm_corruption_seen(map, path[lob->depth].page_id);
             return CN_ERR_CORRUPT_PAGE;
         }
-        uint64_t pos = off - kid * DATA_BYTES, take = used - pos;
+        uint64_t take = used - at;
         take = take < cap - *n ? take : cap - *n;
-        memcpy(dst + *n, page + FMT_PAGE_HDR_BYTES + pos, take);
+        memcpy(dst + *n, page + FMT_PAGE_HDR_BYTES + at, take);
         buf_unfix(pool, frame, BUF_SHARED);
         *n += (uint32_t)take;
         off += take;

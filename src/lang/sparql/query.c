@@ -124,11 +124,9 @@ static cn_status agg_func(struct sparql_lower *lower, uint64_t pos, plan_ref nam
 {
     struct plan_name name;
     CN_TRY(sparql_rec_read(lower, name_ref, &name, sizeof name));
-    char text[32] = {0};
-    CN_TRY(sparql_rec_read(lower, name.bytes, text, (uint32_t)name.len));
     plan_ref args = 0, call = 0;
     for (uint32_t i = 0; i < argc; i++) CN_TRY(plan_list_append(lower->arena, &args, 0));
-    CN_TRY(sparql_call(lower, pos, text, (uint32_t)name.len, args, &call));
+    CN_TRY(sparql_call_ref(lower, pos, name.bytes, (uint32_t)name.len, args, &call));
     struct plan_expr node;
     CN_TRY(sparql_expr_read(lower, call, &node));
     *id = (uint32_t)node.arg;
@@ -610,17 +608,18 @@ static cn_status option(struct sparql_lower *lower, plan_ref map, const char *ke
 static cn_status load_format(struct sparql_lower *lower, const struct sparql_item *iri, bool silent, plan_ref *out)
 {
     static const char *const formats[][2] = {
-        {".nt", "ntriples"}, {".nq", "nquads"}, {".ttl", "turtle"}, {".trig", "trig"}};
+        {".nt", "ntriples"}, {".nq", "nquads"}, {".ttl", "turtle"}, {".trig", "trig"},
+        {".rdf", "rdfxml"}, {".jsonld", "jsonld"}};
     struct sparql_term term;
     struct sparql_term_text text;
     struct base_src src;
-    uint8_t head[5], tail[5];
+    uint8_t head[5], tail[7];
     uint32_t got = 0, head_got = 0;
     *out = 0;
     CN_TRY(sparql_rec_read(lower, iri->a, &term, sizeof term));
     CN_TRY(sparql_term_src(lower, &term, &text, &src));
     const uint32_t n = src.len < sizeof tail ? (uint32_t)src.len : (uint32_t)sizeof tail;
-    CN_TRY(src.read_at(&src, 0, head, n, &head_got));
+    CN_TRY(src.read_at(&src, 0, head, n < sizeof head ? n : sizeof head, &head_got));
     bool file = head_got == 5;
     for (uint32_t k = 0; file && k < 5; k++) file = (head[k] | 0x20) == (uint8_t)"file:"[k];
     if (!file) {
@@ -637,8 +636,7 @@ static cn_status load_format(struct sparql_lower *lower, const struct sparql_ite
         return sparql_const(lower, &value, out);
     }
     if (silent) return CN_OK;
-    return sparql_unsupported(lower, iri->offset,
-                              "LOAD of a document other than .nt, .nq, .ttl or .trig is not available yet");
+    return sparql_unsupported(lower, iri->offset, "LOAD expects .nt, .nq, .ttl, .trig, .rdf or .jsonld");
 }
 
 /* LOAD as a COPY of one RDF item named _: INTO names the graph of its triples, SILENT a document that cannot be read. */
@@ -662,7 +660,7 @@ static cn_status load(struct sparql_lower *lower, uint64_t base, bool silent, st
                 return CN_OK;
             }
             CN_TRY(option(lower, copy.options, "format", format));
-            // Relative IRIs in a Turtle or TriG document resolve against the document's own IRI.
+            // Relative IRIs resolve against the document's own IRI.
             plan_ref document = 0;
             CN_TRY(sparql_term_expr(lower, term.a, false, &document));
             CN_TRY(option(lower, copy.options, "base_iri", document));

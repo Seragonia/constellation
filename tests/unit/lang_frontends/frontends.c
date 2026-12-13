@@ -54,16 +54,19 @@ static uint64_t sample(cn_lang lang, bool long_token, char *text, uint64_t cap)
 {
     static const char *const heads[][2] = {
         [CN_LANG_OPENCYPHER] = {"RETURN 0", "RETURN '"},
+        [CN_LANG_GQL] = {"RETURN 0", "RETURN '"},
         [CN_LANG_GREMLIN] = {"g.V()", "g.V('"},
         [CN_LANG_SPARQL] = {"SELECT * { ?s ?p ?o", "SELECT * { ?s ?p \""},
         [CN_LANG_GRAPHQL] = {"{ a", "{ a(x: \""},
     };
     static const char *const units[] = {[CN_LANG_OPENCYPHER] = "+0",
+                                        [CN_LANG_GQL] = "+0",
                                         [CN_LANG_GREMLIN] = ".out()",
                                         [CN_LANG_SPARQL] = " . ?s ?p ?o",
                                         [CN_LANG_GRAPHQL] = " a"};
     static const char *const tails[][2] = {
         [CN_LANG_OPENCYPHER] = {"", "'"},
+        [CN_LANG_GQL] = {"", "'"},
         [CN_LANG_GREMLIN] = {"", "')"},
         [CN_LANG_SPARQL] = {" }", "\" }"},
         [CN_LANG_GRAPHQL] = {" }", "\") }"},

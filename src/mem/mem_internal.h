@@ -88,6 +88,7 @@ struct mem_runtime {
     uint32_t admitted_total;
     uint32_t background_granted;
     uint32_t txn_granted; /* slabs of MEM_ACCOUNT_TXN accounts */
+    uint32_t retired_granted; /* slabs of retired accounts, which only the host's batch releases give back */
     uint32_t shrink_outstanding;
     uint32_t waiting;
     uint32_t account_high;

@@ -57,7 +57,6 @@ static const char *const plan_op_names[PLAN_OP_COUNT] = {
     [PLAN_OP_HASH_AGG] = "HashAggregate",
     [PLAN_OP_HASH_DISTINCT] = "HashDistinct",
     [PLAN_OP_HASH_JOIN] = "HashJoin",
-    [PLAN_OP_FILE_READ] = "FileRead",
     [PLAN_OP_FILE_WRITE] = "FileWrite",
     [PLAN_OP_PARQUET_TRANSPOSE] = "ParquetTranspose",
     [PLAN_OP_PARQUET_WRITE] = "ParquetWrite",

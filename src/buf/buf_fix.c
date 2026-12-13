@@ -247,6 +247,11 @@ bool buf_fix_lost(buf_pool *pool, uint8_t file, uint64_t page_id, buf_frame **ou
     return true;
 }
 
+uint32_t buf_pins_held(buf_pool *pool)
+{
+    return atomic_load_explicit(&buf_worker(pool)->pins, memory_order_relaxed);
+}
+
 void buf_unfix(buf_pool *pool, buf_frame *frame, enum buf_mode mode)
 {
     struct buf_worker *worker = buf_worker(pool);
@@ -509,5 +514,7 @@ void buf_prefetch(buf_pool *pool, uint8_t file, const fmt_pref *prefs, uint32_t 
         buf_unpin(frame);
         batch[count++] = req;
     }
+    if (atomic_load_explicit(&slot->kind, memory_order_relaxed) == BUF_FILE_TEMP && buf_read_extent(pool, batch, count))
+        return;
     buf_submit(batch, count);
 }

@@ -42,6 +42,27 @@ static void item_drop(struct exec_ctx *ctx, const val_ref *item)
     if (item->tag == FMT_TAG_LOB_REF) exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)item->u.raw);
 }
 
+/* The key or the value of a single-entry map. A token key sorts by its name, as TinkerPop's T.id and T.label do. */
+cn_status fn_entry_part(struct exec_ctx *ctx, const val_ref *entry, bool keys, bool token, val_ref *out)
+{
+    struct fn_iter iter = {0};
+    val_ref key, value;
+    CN_TRY(fn_iter_open(&iter, ctx, entry));
+    cn_status status = fn_iter_next(&iter, &key, &value);
+    if (status == CN_OK && !keys) {
+        status = item_keep(ctx, &value, false, out);
+    } else if (status == CN_OK && token && (word_is(&key, "~id") || word_is(&key, "~label"))) {
+        const char *name = word_is(&key, "~id") ? "id" : "label";
+        *out = (val_ref){.tag = FMT_TAG_STRING, .u.s = {.ptr = (const uint8_t *)name, .len = strlen(name)}};
+    } else if (status == CN_OK) {
+        status = item_keep(ctx, &key, false, out);
+    }
+    if (!keys || status != CN_OK) item_drop(ctx, &key);
+    if (keys || status != CN_OK) item_drop(ctx, &value);
+    fn_iter_close(&iter);
+    return status == CN_EOF ? CN_OK : status;
+}
+
 /* The value selector picks from item; null when the item has none. */
 static cn_status item_key(struct exec_ctx *ctx, const val_ref *item, const val_ref *selector, val_ref *out)
 {
@@ -56,6 +77,10 @@ static cn_status item_key(struct exec_ctx *ctx, const val_ref *item, const val_r
     if (word_is(selector, "~label")) return element ? call_entry(ctx, "label", item, 1, out) : CN_OK;
     if (word_is(selector, "~key")) return tag == FMT_TAG_PROPERTY ? call_entry(ctx, "key", item, 1, out) : CN_OK;
     if (word_is(selector, "~value")) return tag == FMT_TAG_PROPERTY ? call_entry(ctx, "value", item, 1, out) : CN_OK;
+    if (tag == FMT_TAG_MAP || tag == FMT_TAG_VALUE_MAP) {
+        if (word_is(selector, "~keys")) return fn_entry_part(ctx, item, true, true, out);
+        if (word_is(selector, "~values")) return fn_entry_part(ctx, item, false, true, out);
+    }
     if (!element && tag != FMT_TAG_MAP) return CN_OK;
     val_ref found = {.tag = FMT_TAG_NULL};
     if (element) {
@@ -93,27 +118,39 @@ static cn_status item_key(struct exec_ctx *ctx, const val_ref *item, const val_r
     return status == CN_EOF ? CN_OK : status;
 }
 
-/* order:local(list, selector, order, ...): the list's items in the order of their keys, ties in list order. A map's
- * keys are always in key order, so a map is kept as it is when its order is by keys ascending. */
+static cn_status order_sequence(struct exec_ctx *ctx, const val_ref *source, const val_ref *args, uint32_t n,
+                                val_ref *out);
+
+/* A map is stored in canonical key order. Preserve iteration order separately for steps that consume entries. */
+static cn_status fn_order_entries(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
+{
+    uint8_t tag = fn_tag(&args[0]);
+    if (tag == FMT_TAG_MAP || tag == FMT_TAG_VALUE_MAP) {
+        val_ref entries;
+        CN_TRY(call_entry(ctx, "unfold", args, 1, &entries));
+        return order_sequence(ctx, &entries, args, n, out);
+    }
+    if (tag == FMT_TAG_LIST || tag == FMT_TAG_SET) return order_sequence(ctx, &args[0], args, n, out);
+    *out = args[0];
+    return CN_OK;
+}
+
 static cn_status fn_order_local(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
 {
+    if (fn_tag(&args[0]) == FMT_TAG_MAP || fn_tag(&args[0]) == FMT_TAG_VALUE_MAP) {
+        *out = args[0];
+        return CN_OK;
+    }
+    return fn_order_entries(ctx, args, n, out);
+}
+
+static cn_status order_sequence(struct exec_ctx *ctx, const val_ref *source, const val_ref *args, uint32_t n,
+                                val_ref *out)
+{
     const uint32_t k = (n - 1) / 2;
-    uint8_t tag = fn_tag(&args[0]);
-    if (tag == FMT_TAG_MAP) {
-        for (uint32_t j = 0; j < k; j++)
-            if (!word_is(&args[1 + 2 * j], "~keys") || !word_is(&args[2 + 2 * j], "asc"))
-                return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0,
-                                      "a map keeps its keys in order: order(local) of a map other than by keys");
-        *out = args[0];
-        return CN_OK;
-    }
-    if (tag != FMT_TAG_LIST && tag != FMT_TAG_SET) {
-        *out = args[0];
-        return CN_OK;
-    }
     struct fn_iter iter = {0};
     val_ref unused, item;
-    CN_TRY(fn_iter_open(&iter, ctx, &args[0]));
+    CN_TRY(fn_iter_open(&iter, ctx, source));
     const uint64_t count = iter.count;
     const uint64_t want = count * (1 + k) * sizeof(val_ref) + alignof(val_ref);
     uint8_t *raw = nullptr;
@@ -124,18 +161,27 @@ static cn_status fn_order_local(struct exec_ctx *ctx, const val_ref *args, uint3
     }
     val_ref *items = (val_ref *)(void *)(raw + (alignof(val_ref) - (uintptr_t)raw % alignof(val_ref)) % alignof(val_ref));
     val_ref *keys = items + count;
-    const bool borrowed = args[0].tag != FMT_TAG_LOB_REF;
+    const bool borrowed = source->tag != FMT_TAG_LOB_REF;
     uint64_t filled = 0;
     while (status == CN_OK && filled < count && (status = fn_iter_next(&iter, &unused, &item)) == CN_OK) {
         status = item_keep(ctx, &item, borrowed, &items[filled]);
+        // An item whose by() key is missing is left out, as TinkerPop's order(local) drops it.
+        bool absent = false;
         for (uint32_t j = 0; status == CN_OK && j < k; j++) {
             val_ref *key = &keys[filled * k + j];
             if (word_is(&args[2 + 2 * j], "shuffle"))
                 *key = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = (int64_t)(fn_rand_u64(ctx) >> 1)};
             else
                 status = item_key(ctx, &items[filled], &args[1 + 2 * j], key);
+            absent = absent || (status == CN_OK && fn_is_null(key) && !word_is(&args[1 + 2 * j], ""));
         }
-        if (status == CN_OK) filled++;
+        if (status == CN_OK && absent) {
+            if (!borrowed) item_drop(ctx, &items[filled]);
+            for (uint32_t j = 0; j < k; j++)
+                if (!word_is(&args[1 + 2 * j], "")) item_drop(ctx, &keys[filled * k + j]);
+        } else if (status == CN_OK) {
+            filled++;
+        }
     }
     fn_iter_close(&iter);
     if (status == CN_EOF) status = CN_OK;
@@ -173,7 +219,7 @@ static cn_status fn_order_local(struct exec_ctx *ctx, const val_ref *args, uint3
 
 /* path:by(path, selector, ...): each item through the selectors in turn; null when an item has no such value, which
  * the lowering filters out, as TinkerPop drops a traverser whose by() yields nothing. */
-static cn_status fn_path_by(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
+static cn_status project_path(struct exec_ctx *ctx, const val_ref *args, uint32_t n, bool tree, val_ref *out)
 {
     struct fn_iter iter = {0};
     val_ref unused, item;
@@ -188,6 +234,7 @@ static cn_status fn_path_by(struct exec_ctx *ctx, const val_ref *args, uint32_t 
         status = item_key(ctx, &item, selector, &key);
         missing = status == CN_OK && fn_is_null(&key) && !fn_is_null(&item);
         if (status == CN_OK && !missing) status = fn_out_item(&result, &key);
+        if (tree) missing = false;
         if (status == CN_OK && !word_is(selector, "")) item_drop(ctx, &key);
         item_drop(ctx, &item);
     }
@@ -199,6 +246,16 @@ static cn_status fn_path_by(struct exec_ctx *ctx, const val_ref *args, uint32_t 
         return status;
     }
     return fn_out_end(&result, out);
+}
+
+static cn_status fn_path_by(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
+{
+    return project_path(ctx, args, n, false, out);
+}
+
+static cn_status fn_tree_by(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
+{
+    return project_path(ctx, args, n, true, out);
 }
 
 struct out_sink {
@@ -290,9 +347,11 @@ static cn_status fn_format(struct exec_ctx *ctx, const val_ref *args, uint32_t n
 
 static const struct func_entry rows[] = {
     ROW("order:local", fn_order_local, 1, PLAN_TYPE_ANY_TAGS, PLAN_TYPE_ANY_TAGS, FUNC_NULL_IN_NULL_OUT),
+    ROW("order:entries", fn_order_entries, 1, PLAN_TYPE_ANY_TAGS, PLAN_TYPE_ANY_TAGS, FUNC_NULL_IN_NULL_OUT),
     ROW("format", fn_format, 3, PLAN_TYPE_ANY_TAGS, 1u << FMT_TAG_STRING, FUNC_DETERMINISTIC),
     ROW("path:by", fn_path_by, 2, 1u << FMT_TAG_LIST | 1u << FMT_TAG_PATH, 1u << FMT_TAG_LIST,
         FUNC_DETERMINISTIC | FUNC_NULL_IN_NULL_OUT),
+    ROW("tree:by", fn_tree_by, 2, 1u << FMT_TAG_LIST, 1u << FMT_TAG_LIST, FUNC_DETERMINISTIC | FUNC_NULL_IN_NULL_OUT),
 };
 
 const struct func_entry *exec_fn_gby_rows(uint32_t *n)

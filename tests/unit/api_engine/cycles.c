@@ -1,9 +1,14 @@
-/* Open, fail, read and close cycles from two threads over the real engine, watched for leaks. */
+/* Open, fail, read and close cycles from two threads over the real engine, watched for leaks. A cycle takes about
+ * 70 ms in debug, so the default run does 1,000 per thread and CN_API_CYCLES_FULL the 50,000 of the spec. */
 #include "engine_test.h"
 
+#include <stdlib.h>
+
 // Another thread's open database moves the handle count between two samples of this thread: hence the slack.
-enum : uint32_t { CYCLES_PER_THREAD = 50000, SAMPLE_CYCLE = 1000, WORKER_COUNT = 2, HANDLE_SLACK = 16 };
+enum : uint32_t { CYCLES_SHORT = 1000, CYCLES_FULL = 50000, SAMPLE_CYCLE = 100, WORKER_COUNT = 2, HANDLE_SLACK = 16 };
 enum : uint64_t { PRIVATE_SLACK = 16ull << 20 };
+
+static uint32_t cycles_per_thread;
 
 struct leak_sample {
     DWORD handles;
@@ -13,6 +18,9 @@ struct leak_sample {
 struct cycle_worker {
     char path[MAX_PATH];
     uint32_t failed_cycle; /* 0 while the thread runs clean, else the cycle whose check failed */
+    const char *failed_step;
+    cn_status failed_status;
+    cn_error error; /* the open's or the create's */
     struct leak_sample at_sample;
     struct leak_sample at_last;
 };
@@ -58,15 +66,35 @@ static bool sample_process(struct leak_sample *out, cn_db database)
     return true;
 }
 
+static bool failed(struct cycle_worker *worker, const char *step, cn_status status)
+{
+    worker->failed_step = step;
+    worker->failed_status = status;
+    return false;
+}
+
 static bool cycle_checks(struct cycle_worker *worker, uint32_t cycle, cn_db database, cn_conn conn)
 {
-    if (!syntax_error_refused(conn)) return false;
-    if (exec_text(conn, "UNWIND [1, 0] AS x RETURN 1 / x") == CN_OK) return false;
-    if (count_of(conn, "RETURN 41 + 1") != 42) return false;
-    if (cycle == 1 && exec_text(conn, "CREATE (:C)") != CN_OK) return false;
-    if (count_of(conn, "MATCH (c:C) RETURN count(c)") != 1) return false;
-    if (cycle == SAMPLE_CYCLE && !sample_process(&worker->at_sample, database)) return false;
-    if (cycle == CYCLES_PER_THREAD && !sample_process(&worker->at_last, database)) return false;
+    if (!syntax_error_refused(conn)) return failed(worker, "syntax error", CN_OK);
+    if (exec_text(conn, "UNWIND [1, 0] AS x RETURN 1 / x") == CN_OK) return failed(worker, "division", CN_OK);
+    if (count_of(conn, "RETURN 41 + 1") != 42) return failed(worker, "read", CN_OK);
+    if (cycle == 1) {
+        cn_stmt stmt;
+        cn_result result;
+        cn_batch batch;
+        cn_status status = cn_prepare(conn, CN_LANG_OPENCYPHER, "CREATE (:C)", 11, 0, &stmt, &worker->error);
+        if (status != CN_OK) return failed(worker, "create", status);
+        status = cn_execute(stmt, &result, &worker->error);
+        if (status == CN_OK) {
+            while ((status = cn_result_next(result, &batch, &worker->error)) == CN_OK) cn_batch_release(batch);
+            cn_result_close(result);
+        }
+        cn_stmt_close(stmt);
+        if (status != CN_EOF) return failed(worker, "create", status);
+    }
+    if (count_of(conn, "MATCH (c:C) RETURN count(c)") != 1) return failed(worker, "count", CN_OK);
+    if (cycle == SAMPLE_CYCLE && !sample_process(&worker->at_sample, database)) return failed(worker, "sample", CN_OK);
+    if (cycle == cycles_per_thread && !sample_process(&worker->at_last, database)) return failed(worker, "sample", CN_OK);
     return true;
 }
 
@@ -74,22 +102,27 @@ static bool run_cycle(struct cycle_worker *worker, uint32_t cycle)
 {
     cn_db database;
     cn_conn conn;
-    if (db_open_at(worker->path, &database) != CN_OK) return false;
-    if (cn_connect(database, &conn, nullptr) != CN_OK) {
+    cn_open_options options = {.struct_size = sizeof options, .memory_limit = 256ull << 20, .threads = 2};
+    cn_status status = cn_open(worker->path, strlen(worker->path), &options, &database, &worker->error);
+    if (status != CN_OK) return failed(worker, "open", status);
+    status = cn_connect(database, &conn, nullptr);
+    if (status != CN_OK) {
         cn_close(database);
-        return false;
+        return failed(worker, "connect", status);
     }
     bool ok = cycle_checks(worker, cycle, database, conn);
     /* The connection holds a handle until it is disconnected, so the handle check comes after the disconnect. */
     bool handles_clear = cn_disconnect(conn) == CN_OK && all_closed(database);
-    bool closed = cn_close(database) == CN_OK;
-    return ok && handles_clear && closed;
+    status = cn_close(database);
+    if (ok && !handles_clear) return failed(worker, "handles left", CN_OK);
+    if (ok && status != CN_OK) return failed(worker, "close", status);
+    return ok;
 }
 
 static DWORD WINAPI cycle_worker_run(LPVOID arg)
 {
     struct cycle_worker *worker = arg;
-    for (uint32_t cycle = 1; cycle <= CYCLES_PER_THREAD; cycle++) {
+    for (uint32_t cycle = 1; cycle <= cycles_per_thread; cycle++) {
         if (!run_cycle(worker, cycle)) {
             worker->failed_cycle = cycle;
             break;
@@ -101,7 +134,8 @@ static DWORD WINAPI cycle_worker_run(LPVOID arg)
 static bool worker_clean(const struct cycle_worker *worker)
 {
     if (worker->failed_cycle == 0) return true;
-    printf("  %s: cycle %u failed\n", worker->path, worker->failed_cycle);
+    printf("  %s: cycle %u failed at %s, status %u: %s\n", worker->path, worker->failed_cycle, worker->failed_step,
+           (unsigned)worker->failed_status, cn_error_message(&worker->error));
     return false;
 }
 
@@ -119,10 +153,11 @@ static bool reopens_clean(const char *path)
     return cn_close(database) == CN_OK && closed;
 }
 
-/* Two threads each run 50,000 open, fail, read, close cycles on their own file: no thread fails, the process's
- * handle count and private bytes at the last cycle stay within slack of cycle 1,000, and both files reopen clean. */
+/* Two threads each run open, fail, read, close cycles on their own file: no thread fails, the process's handle count
+ * and private bytes at the last cycle stay within slack of cycle 100, and both files reopen clean. */
 CN_TEST(x_api_cycles)
 {
+    cycles_per_thread = getenv("CN_API_CYCLES_FULL") != nullptr ? CYCLES_FULL : CYCLES_SHORT;
     memset(workers, 0, sizeof workers);
     scratch_path(workers[0].path, sizeof workers[0].path, "cycles_a");
     scratch_path(workers[1].path, sizeof workers[1].path, "cycles_b");

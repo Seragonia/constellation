@@ -26,16 +26,19 @@ static cn_status buf_verify(buf_pool *pool, buf_frame *frame)
     return CN_OK;
 }
 
-void buf_read_done(os_io *req)
+static void buf_read_settle(buf_pool *pool, buf_frame *frame, cn_status result)
 {
-    buf_frame *frame = buf_request_of(req)->frame;
-    buf_pool *pool = req->owner;
-    cn_status status = req->status == CN_OK ? buf_verify(pool, frame) : req->status;
+    cn_status status = result == CN_OK ? buf_verify(pool, frame) : result;
     if (status == CN_OK)
         atomic_fetch_add_explicit(&pool->pages_read, 1, memory_order_relaxed);
     else
         atomic_store_explicit(&frame->error, status, memory_order_relaxed);
     buf_settle(frame, status == CN_OK ? BUF_VALID : BUF_DOOMED);
+}
+
+void buf_read_done(os_io *req)
+{
+    buf_read_settle(req->owner, buf_request_of(req)->frame, req->status);
 }
 
 /* The first status wins; later halts keep it. */
@@ -114,6 +117,43 @@ static bool buf_requests_idle(const struct buf_request *reqs, uint32_t n)
     for (uint32_t i = 0; i < n; i++)
         if ((atomic_load_explicit(&reqs[i].io.done, memory_order_acquire) & 1) == 0) return false;
     return true;
+}
+
+static void buf_extent_done(os_io *req)
+{
+    buf_pool *pool = req->owner;
+    for (uint32_t i = 0; i < req->len / FMT_PAGE_SIZE; i++) {
+        buf_frame *frame = pool->clean_reqs[i].frame;
+        if (req->status == CN_OK) memcpy(frame->data, pool->copies + i * FMT_PAGE_SIZE, FMT_PAGE_SIZE);
+        buf_read_settle(pool, frame, req->status);
+    }
+}
+
+/* The cleaner's idle copy slab is contiguous. Its first request protects it until every frame has settled. */
+bool buf_read_extent(buf_pool *pool, struct buf_request **batch, uint32_t n)
+{
+    if (n < 2 || n > BUF_BATCH) return false;
+    for (uint32_t i = 1; i < n; i++)
+        if (batch[i]->io.offset != batch[0]->io.offset + i * FMT_PAGE_SIZE) return false;
+    os_mutex_lock(&pool->clean_lock);
+    bool idle = buf_requests_idle(pool->clean_reqs, BUF_BATCH);
+    if (idle) {
+        struct buf_request *req = pool->clean_reqs;
+        req->io.file = batch[0]->io.file;
+        req->io.offset = batch[0]->io.offset;
+        req->io.buf = pool->copies;
+        req->io.len = n * FMT_PAGE_SIZE;
+        req->io.op = OS_IO_READ;
+        req->io.complete = buf_extent_done;
+        req->io.owner = pool;
+        for (uint32_t i = 0; i < n; i++) {
+            pool->clean_reqs[i].frame = batch[i]->frame;
+            atomic_store_explicit(&batch[i]->io.done, 1, memory_order_release);
+        }
+        buf_submit(&req, 1);
+    }
+    os_mutex_unlock(&pool->clean_lock);
+    return idle;
 }
 
 /* The one transition that starts a write, under the frame's latch: DIRTY without IO becomes IO without DIRTY. */

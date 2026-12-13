@@ -70,6 +70,7 @@ CN_TEST(u_api_open_flags)
     CN_CHECK(!api_double.last_in_memory && api_double.last_options.accept_log_loss_block == 12);
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(cn_open(nullptr, 3, &opts, &database, &error) == CN_ERR_ARGUMENT);
+    CN_CHECK(cn_open("a\0b", 3, &opts, &database, &error) == CN_ERR_ARGUMENT && !database.v);
     CN_CHECK(cn_open(nullptr, 0, &opts, nullptr, &error) == CN_ERR_ARGUMENT);
 }
 
@@ -121,9 +122,12 @@ CN_TEST(u_api_struct_size)
     out.info.struct_size = 2;
     CN_CHECK(cn_db_recovery_info(database, &out.info) == CN_ERR_ARGUMENT);
     CN_CHECK(cn_db_recovery_info(database, nullptr) == CN_ERR_ARGUMENT);
+    CN_CHECK(cn_db_health(database, nullptr) == CN_ERR_ARGUMENT);
+    CN_CHECK(cn_memory_stats(database, nullptr) == CN_ERR_ARGUMENT);
+    CN_CHECK(cn_db_open_handles(database, nullptr, 1) == CN_ERR_ARGUMENT);
     struct cn_db_health health = {.struct_size = sizeof health};
     CN_CHECK(cn_db_health(database, &health) == CN_OK);
-    CN_CHECK(health.check_state == CN_HEALTH_CHECK_CLEAN && health.corruption_page == 9);
+    CN_CHECK(health.check_state == CN_HEALTH_CHECK_NONE && health.corruption_page == 9);
     struct cn_memory_stats stats = {.struct_size = sizeof stats};
     CN_CHECK(cn_memory_stats(database, &stats) == CN_OK);
     CN_CHECK(stats.limit == 64ull << 20 && stats.scope == CN_LIMIT_ENGINE && stats.arena_bytes > 0);
@@ -147,8 +151,26 @@ CN_TEST(u_api_runtime_life)
     api_double.engine_fail = CN_ERR_IO;
     CN_CHECK(api_test_open(&third) == CN_ERR_IO);
     opts = api_test_options();
-    CN_CHECK(cn_open("db", 2, &opts, &third, &error) == CN_ERR_IO);
-    CN_CHECK(cn_error_phase(&error) == CN_PHASE_OPEN && cn_error_position(&error) == 77);
+    const cn_status refusals[] = {CN_ERR_IO,
+                                  CN_ERR_LOCKED,
+                                  CN_ERR_NOT_LOCAL,
+                                  CN_ERR_FS_UNVERIFIED,
+                                  CN_ERR_SECTOR_SIZE,
+                                  CN_ERR_UNSUPPORTED_DEVICE,
+                                  CN_ERR_FORMAT_VERSION,
+                                  CN_ERR_FORMAT_FEATURE,
+                                  CN_ERR_CORRUPT_LOG,
+                                  CN_ERR_CORRUPT_TRUNCATED,
+                                  CN_ERR_RECOVERY_REQUIRED,
+                                  CN_ERR_OS_COMMIT,
+                                  CN_ERR_NO_ENTROPY,
+                                  CN_ERR_DISK_FULL};
+    for (size_t i = 0; i < sizeof refusals / sizeof refusals[0]; i++) {
+        api_double.engine_fail = refusals[i];
+        CN_CHECK(cn_open("db", 2, &opts, &third, &error) == refusals[i] && third.v == 0);
+        CN_CHECK(cn_error_code(&error) == refusals[i] && cn_error_phase(&error) == CN_PHASE_OPEN &&
+                 cn_error_position(&error) == 77);
+    }
     api_double.engine_fail = CN_OK;
     CN_CHECK(api_double.engines_open == 2);
     CN_CHECK(cn_close(first) == CN_OK);
@@ -177,7 +199,12 @@ CN_TEST(u_api_error_copy)
     CN_CHECK(strcmp(cn_error_message(error), "page_size must be 0 or 4096") == 0);
     CN_CHECK(strcmp(cn_error_language_code(error), "") == 0 && cn_error_kind(error) == 0);
     uint8_t token[32];
+    CN_CHECK(cn_error_token(error, nullptr) == CN_ERR_ARGUMENT);
     CN_CHECK(cn_error_token(error, token) == CN_ERR_MISUSE);
+    CN_CHECK(cn_error_code(nullptr) == CN_OK && cn_error_position(nullptr) == UINT64_MAX);
+    CN_CHECK(cn_error_detail(nullptr) == 0 && cn_error_phase(nullptr) == 0 && cn_error_os(nullptr) == 0);
+    CN_CHECK(cn_error_kind(nullptr) == 0 && cn_error_retryable(nullptr) == 0);
+    CN_CHECK(cn_error_message(nullptr)[0] == 0 && cn_error_language_code(nullptr)[0] == 0);
     char name[64];
     uint32_t n = 9;
     CN_CHECK(cn_error_name(error, name, sizeof name, &n) == CN_OK && n == 0);
@@ -193,6 +220,7 @@ CN_TEST(u_api_error_copy)
     CN_CHECK(cn_error_kind(error) == CN_DIAG_UNKNOWN_NAME);
     CN_CHECK(cn_error_name(error, name, sizeof name, &n) == CN_OK && n == 6 && memcmp(name, "lenght", 6) == 0);
     CN_CHECK(cn_error_name(error, name, 5, &n) == CN_ERR_ARGUMENT && n == 6);
+    CN_CHECK(cn_error_suggestion(error, 0, name, 5, &n) == CN_ERR_ARGUMENT && n == 6);
     CN_CHECK(cn_error_suggestion(error, 0, name, sizeof name, &n) == CN_OK && memcmp(name, "length", n) == 0);
     CN_CHECK(cn_error_suggestion(error, 1, name, sizeof name, &n) == CN_OK && n == 4);
     CN_CHECK(cn_error_suggestion(error, 2, name, sizeof name, &n) == CN_EOF);

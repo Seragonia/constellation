@@ -726,3 +726,49 @@ cn_status ld_pass_rel_build_rtype(struct ld_state *st)
 {
     return ld_build_tree(st, LD_S_RTYPE_SORTED, FMT_KS_RTYPE, 24, false, 6);
 }
+
+struct ld_synthetic ld_test_synthetic;
+
+cn_status ld_synthetic_begin(struct ld_state *st)
+{
+    const uint64_t nodes = st->result.nodes_loaded + st->result.nodes_created;
+    if (st->append || ld_test_synthetic.src >= nodes || ld_test_synthetic.dst >= nodes)
+        return CN_ERR_ARGUMENT;
+    CN_TRY(ld_intern_name(st, FMT_NAME_RTYPE, ld_test_synthetic.type, &st->synth_type));
+    uint32_t t = 0;
+    CN_TRY(find_or_add(&st->rtypes, &st->rel_types, st->synth_type, &t));
+    st->n_rels = ld_test_synthetic.n;
+    st->rows_read += ld_test_synthetic.n;
+    return CN_OK;
+}
+
+bool ld_synthetic_stream(const struct ld_state *st, uint32_t which)
+{
+    return st->synthetic && (which == LD_S_END2_SORTED || which == LD_S_IN || which == LD_S_IN_SORTED ||
+                             which == LD_S_RTYPE || which == LD_S_RTYPE_SORTED);
+}
+
+/* Between one pair, the relationship order (source, type, target, sequence) is also the reverse order and the type order
+ * once numbered, so each run is the same rows: record i is relationship rel_base + i. */
+uint32_t ld_synthetic_record(const struct ld_state *st, uint32_t which, uint64_t i, uint8_t *key)
+{
+    const uint64_t src = st->base_id + ld_test_synthetic.src, dst = st->base_id + ld_test_synthetic.dst;
+    if (which == LD_S_END2_SORTED) {
+        put_u64be(key, src);
+        put_u64be(key + 8, st->synth_type);
+        put_u64be(key + 16, dst);
+        put_u64be(key + 24, i);
+        return 32;
+    }
+    if (which == LD_S_IN || which == LD_S_IN_SORTED) {
+        put_u64be(key, dst);
+        put_u64be(key + 8, st->synth_type);
+        put_u64be(key + 16, src);
+        put_u64be(key + 24, st->rel_base + i);
+        return 32;
+    }
+    put_u64be(key, st->synth_type);
+    put_u64be(key + 8, src);
+    put_u64be(key + 16, st->rel_base + i);
+    return 24;
+}

@@ -47,7 +47,7 @@ expect("param" 0 "n.name\r\nAnn\r\n")
 # --explain prints the plan the statement would run, as rows, and runs nothing.
 run(${common} --format csv --explain ${db} "MATCH (n) WHERE id(n) = 1 RETURN n.name")
 expect("explain" 0 "-")
-if(NOT run_out MATCHES "^id,parent,operator,rows,pages,temp_bytes,min_slabs,eager,stage,grant_bytes\n0,[^\n]*,Result," OR
+if(NOT run_out MATCHES "^id,parent,operator,rows,pages,temp_bytes,min_slabs,eager,stage,grant_bytes,detail\n0,[^\n]*,Result," OR
    NOT run_out MATCHES ",Seek,")
   message(SEND_ERROR "explain: no plan rows in [${run_out}]")
 endif()

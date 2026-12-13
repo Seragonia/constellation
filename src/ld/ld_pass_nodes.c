@@ -47,10 +47,11 @@ static cn_status emit_candidate(struct ld_state *st)
         CN_TRY(ld_put_var(st, LD_S_KEYS, st->aux.ptr, st->rec_len, id_bytes, 8));
     } else {
         const uint64_t id = st->base_id + st->result.nodes_loaded + st->result.nodes_created;
-        put_u64le(id_bytes, id);
+        // A row replacing a node of the graph keeps the rank its properties are staged under; its ends are that node.
+        put_u64le(id_bytes, st->group_ex != 0 ? st->group_ex : id);
         CN_TRY(ld_put_var(st, LD_S_KEYS, st->aux.ptr, st->rec_len, id_bytes, 8));
+        put_u64le((uint8_t *)st->pay.ptr + 8, st->group_ex);
         if (st->group_created) {
-            put_u64le((uint8_t *)st->pay.ptr + 8, 0);
             st->result.nodes_created++;
         } else {
             st->result.nodes_loaded++;
@@ -71,6 +72,7 @@ static void hold(struct ld_state *st, cn_slice key, cn_slice payload, uint64_t s
     st->group_existing = existing;
     st->group_created = created;
     st->group_load = !existing && !created;
+    st->group_ex = 0;
     if (st->group_load)
         st->group_seq = seq;
 }
@@ -121,7 +123,7 @@ cn_status ld_pass_node_ids(struct ld_state *st)
             const uint64_t seq = existing ? 0 : get_u64le(payload.ptr);
             // A group is the adjacent records of one key, in input order. Two existing nodes of one key are not grouped.
             const bool same = st->rec_len != 0 && key.len == st->rec_len && memcmp(key.ptr, aux, key.len) == 0 &&
-                              !(existing && st->group_existing);
+                              !(existing && (st->group_existing || st->group_ex != 0));
             if (!same) {
                 if (st->rec_len != 0)
                     CN_TRY(emit_candidate(st));
@@ -141,13 +143,18 @@ cn_status ld_pass_node_ids(struct ld_state *st)
             if (st->spec.duplicates == LD_DUP_ERROR)
                 return duplicate_error(st, seq, existing);
             if (st->spec.duplicates == LD_DUP_LAST) {
-                // The later row replaces the held one; an existing node of the key is not available for it.
-                if (existing || st->group_existing)
-                    return ld_fail(st, CN_ERR_UNSUPPORTED, "duplicates: 'last' against a key that already exists in the "
-                                                           "graph is not available yet");
-                release_lobs(st, st->pay.ptr, st->cand_len);
-                st->result.duplicates_dropped++;
+                // The later row replaces the held one; the key's node in the graph stays, and takes the last row.
+                if (existing) {
+                    st->group_ex = get_u64le(payload.ptr) | 1ull << 63;
+                    continue;
+                }
+                const uint64_t ex = st->group_existing ? get_u64le(st->pay.ptr) | 1ull << 63 : st->group_ex;
+                if (!st->group_existing) {
+                    release_lobs(st, st->pay.ptr, st->cand_len);
+                    st->result.duplicates_dropped++;
+                }
                 hold(st, key, payload, seq, false, false);
+                st->group_ex = ex;
             } else if (existing) {
                 // FIRST: the existing node was there first, so it replaces the held load row, which is dropped.
                 release_lobs(st, st->pay.ptr, st->cand_len);

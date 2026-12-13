@@ -1,4 +1,5 @@
-/* Host sources over the real engine: which thread runs each callback, and a load from several bound sources. */
+/* Host sources and sinks over the real engine: which thread runs each callback, and a load from several bound
+ * sources. */
 #include "engine_test.h"
 
 #include "cn_arrow_abi.h"
@@ -25,6 +26,32 @@ static cn_status text_read(void *ctx, uint8_t *dst, uint32_t cap, uint32_t *n)
     memcpy(dst, src->text + src->pos, take);
     src->pos += take;
     *n = take;
+    return CN_OK;
+}
+
+/* A sink that counts its bytes and calls and notes a call on another thread than host. */
+struct thread_sink {
+    uint64_t bytes;
+    uint32_t calls, finishes;
+    DWORD host;
+    bool foreign;
+};
+
+static cn_status thread_sink_write(void *ctx, const uint8_t *src, uint32_t n)
+{
+    struct thread_sink *sink = ctx;
+    (void)src;
+    sink->calls++;
+    sink->bytes += n;
+    if (GetCurrentThreadId() != sink->host) sink->foreign = true;
+    return CN_OK;
+}
+
+static cn_status thread_sink_finish(void *ctx, uint32_t commit)
+{
+    struct thread_sink *sink = ctx;
+    sink->finishes += commit == 1;
+    if (GetCurrentThreadId() != sink->host) sink->foreign = true;
     return CN_OK;
 }
 
@@ -131,7 +158,8 @@ static cn_status run_copy(cn_stmt stmt)
     return status == CN_EOF ? CN_OK : status;
 }
 
-/* An Arrow source stream and a bound source each see every callback on the thread that called cn_execute. */
+/* An Arrow source stream, a bound source and a bound sink each see every callback on the thread that called
+ * cn_execute. */
 CN_TEST(u_api_provider_thread)
 {
     char path[MAX_PATH];
@@ -165,6 +193,15 @@ CN_TEST(u_api_provider_thread)
     CN_CHECK(run_copy(stmt) == CN_OK && cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(count_of(conn, "MATCH (b:B) RETURN count(b)") == 3);
     CN_CHECK(nodes.calls > 3 && !nodes.foreign);
+
+    // 200,000 rows are some megabytes of CSV: the sink takes them in several slabs.
+    struct thread_sink out = {.host = GetCurrentThreadId()};
+    cn_sink sink = {.struct_size = sizeof sink, .write = thread_sink_write, .finish = thread_sink_finish, .ctx = &out};
+    static const char export_text[] = "COPY (UNWIND range(1, 200000) AS i RETURN i, 'row' + toString(i) AS s) TO $out";
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, export_text, strlen(export_text), 0, &stmt, nullptr) == CN_OK);
+    CN_CHECK(cn_bind_sink(stmt, "out", 3, &sink) == CN_OK);
+    CN_CHECK(run_copy(stmt) == CN_OK && cn_stmt_close(stmt) == CN_OK);
+    CN_CHECK(out.calls > 3 && out.bytes > 2000000 && out.finishes == 1 && !out.foreign);
 
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
     DeleteFileA(path);

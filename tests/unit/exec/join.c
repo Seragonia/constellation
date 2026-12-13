@@ -402,12 +402,12 @@ static const exec_vtab probe_vtab = {probe_open,   probe_push,     probe_finish,
 static void subplan_park_body(void *, uint32_t, int *failed)
 {
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
-    CN_CHECK(exec_op_register(PLAN_OP_FILE_READ, &probe_vtab,
+    CN_CHECK(exec_op_register(PLAN_OP_FILE_WRITE, &probe_vtab,
                               &(struct exec_op_decl){.min_slabs = 1, .want_slabs = 1}) == CN_OK);
     const uint32_t tags[] = {INT_TAGS, INT_TAGS, INT_TAGS};
     char text[256];
     uint32_t batches = 0;
-    plan_ref probe = exec_test_node(&fixture, PLAN_OP_FILE_READ, 0, nullptr, 0, 1, tags);
+    plan_ref probe = exec_test_node(&fixture, PLAN_OP_FILE_WRITE, 0, nullptr, 0, 1, tags);
     CN_CHECK(exec_test_rows(&fixture, exec_test_result(&fixture, probe, 1, tags), 40, text, sizeof text, &batches) ==
              CN_OK);
     uint32_t alone = probe_slabs;
@@ -417,7 +417,7 @@ static void subplan_park_body(void *, uint32_t, int *failed)
                                .missing_rule = PLAN_NULL_NEVER_EQUAL};
     const uint32_t row[] = {1, 5};
     plan_ref node =
-        exec_test_node(&fixture, PLAN_OP_JOIN, exec_test_node(&fixture, PLAN_OP_FILE_READ, 0, nullptr, 0, 1, tags),
+        exec_test_node(&fixture, PLAN_OP_JOIN, exec_test_node(&fixture, PLAN_OP_FILE_WRITE, 0, nullptr, 0, 1, tags),
                        &params, sizeof params, 3, tags);
     struct plan_node *pinned = nullptr;
     CN_CHECK(plan_node_child_add(&fixture.arena, node, side(1, row, false)) == CN_OK);

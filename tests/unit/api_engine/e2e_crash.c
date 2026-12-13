@@ -4,7 +4,6 @@
  * clean; the database then takes a new write and reads it back. */
 #include "engine_test.h"
 
-#include <stdatomic.h>
 #include <stdlib.h>
 
 enum : uint32_t {
@@ -118,12 +117,12 @@ static uint32_t env_u32(const char *name)
 }
 
 static uint32_t timed_ms;
-static _Atomic uint32_t committed;
+static HANDLE fifth_commit;
 
 /* Ends the child from a second thread, timed_ms after the fifth acknowledged commit, while the next one may run. */
 static DWORD WINAPI kill_mid_commit(void *)
 {
-    while (atomic_load(&committed) < 5) Sleep(1);
+    WaitForSingleObject(fifth_commit, INFINITE);
     Sleep(timed_ms);
     child_exit(CRASH_EXIT);
 }
@@ -142,6 +141,8 @@ static DWORD WINAPI kill_mid_commit(void *)
     HANDLE file = CreateFileA(done, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) child_exit(CHILD_ERROR_EXIT);
     if (timed_ms != 0) {
+        fifth_commit = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+        if (fifth_commit == nullptr) child_exit(CHILD_ERROR_EXIT);
         HANDLE thread = CreateThread(nullptr, 0, kill_mid_commit, nullptr, 0, nullptr);
         if (thread == nullptr) child_exit(CHILD_ERROR_EXIT);
         CloseHandle(thread);
@@ -157,7 +158,7 @@ static DWORD WINAPI kill_mid_commit(void *)
         DWORD put_bytes = 0;
         if (!WriteFile(file, line, (DWORD)n, &put_bytes, nullptr) || put_bytes != (DWORD)n || !FlushFileBuffers(file))
             child_exit(CHILD_ERROR_EXIT);
-        atomic_store(&committed, k);
+        if (k == 5 && fifth_commit != nullptr) SetEvent(fifth_commit);
         if (kill_after != 0 && k == kill_after) child_exit(CRASH_EXIT);
     }
 }

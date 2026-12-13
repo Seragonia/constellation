@@ -15,6 +15,7 @@ enum : uint32_t {
     TEXT_MAX = 1u << 20,
     GRANT = 40,
     GRANT_SMALL = 32,
+    GRANT_MIN = 20,
     GRANT_LARGE = 96,
 };
 enum : uint64_t { SEED = 0x9E3779B97F4A7C15ull };
@@ -326,6 +327,29 @@ static void grant_body(void *, uint32_t, int *failed)
                             &batches) == CN_OK);
     CN_CHECK(exec_hg_test_spilled == before);
     exec_hg_test_fixed = false;
+    CN_CHECK(bag_equal(want, got));
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+/* At the smallest grant a partition read back fills the table as the input did, so it splits only when it is larger:
+ * 6,000 groups end in a few partitions, not one per group. */
+static void pass_body(void *, uint32_t, int *failed)
+{
+    uint32_t batches = 0;
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    const uint32_t count_star = builtin("count", 0);
+    CN_CHECK(count_star != UINT32_MAX);
+    const plan_ref key = exec_test_col(&fixture, 0);
+    const plan_ref items[] = {item(count_star, 0, nullptr)};
+    const plan_ref keys[] = {key};
+    exec_hg_test_fixed = true;
+    const uint64_t before = exec_hg_test_spilled;
+    const cn_status status =
+        exec_test_rows(&fixture, hash_group(big_input(false), 1, keys, 1, items), GRANT_MIN, got, sizeof got, &batches);
+    exec_hg_test_fixed = false;
+    CN_CHECK(status == CN_OK && exec_hg_test_spilled - before <= 64);
+    CN_CHECK(exec_test_rows(&fixture, hash_group(big_input(false), 1, keys, 1, items), GRANT_LARGE, want, sizeof want,
+                            &batches) == CN_OK);
     CN_CHECK(bag_equal(want, got));
     CN_CHECK(exec_test_close(&fixture));
 }
@@ -856,6 +880,14 @@ CN_TEST(u_exec_hagg_grant)
     bool ok = exec_test_run(&fixture, grant_body);
     exec_test_stop(&fixture);
     exec_hg_test_fixed = false;
+    CN_CHECK(ok);
+}
+
+CN_TEST(u_exec_hagg_pass)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, pass_body);
+    exec_test_stop(&fixture);
     CN_CHECK(ok);
 }
 

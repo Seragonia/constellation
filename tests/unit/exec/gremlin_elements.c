@@ -49,6 +49,7 @@ static plan_ref gcall(const char *name, uint32_t argc, const plan_ref *args)
     if (exec_func_find(funcs, 4, (cn_slice){(const uint8_t *)name, strlen(name)}, argc, &entry) != CN_OK) return 0;
     const uint64_t id = exec_func_id(funcs, entry);
     if (argc == 1) return exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, id, 0, 1, args[0]);
+    if (argc == 3) return exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, id, 0, 3, args[0], args[1], args[2]);
     return exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, id, 0, 2, args[0], args[1]);
 }
 
@@ -62,6 +63,13 @@ static plan_ref g2(const char *name, plan_ref a, plan_ref b)
 {
     const plan_ref args[2] = {a, b};
     return gcall(name, 2, args);
+}
+
+/* valueMap takes its tokens and unfold bits before the keys: no tokens, no unfold. */
+static plan_ref g_value_map(plan_ref element)
+{
+    const plan_ref args[3] = {element, exec_test_int(&fixture, 0), exec_test_int(&fixture, 0)};
+    return gcall("valueMap", 3, args);
 }
 
 static plan_ref index_of(plan_ref subject, plan_ref index)
@@ -181,7 +189,8 @@ static void elements(int *failed)
     CN_CHECK(gives(g1("key", nothing), "-"));
     CN_CHECK(fails(g1("key", node_c), CN_ERR_TYPE, EXEC_DETAIL_ARG_TYPE));
     CN_CHECK(fails(g1("value", exec_test_int(&fixture, 1)), CN_ERR_TYPE, EXEC_DETAIL_ARG_TYPE));
-    CN_CHECK(fails(g1("element", node_c), CN_ERR_TYPE, EXEC_DETAIL_ARG_TYPE));
+    CN_CHECK(gives(g1("label", g1("element", node_c)), "Admin::Person::Ghost"));
+    CN_CHECK(fails(g1("element", exec_test_int(&fixture, 1)), CN_ERR_TYPE, EXEC_DETAIL_ARG_TYPE));
 
     /* values: the values in name order, or the named ones only */
     CN_CHECK(gives(index_of(g1("values", node_c), exec_test_int(&fixture, 0)), "41"));
@@ -197,17 +206,17 @@ static void elements(int *failed)
     CN_CHECK(fails(g1("properties", node_d), CN_ERR_ENTITY_NOT_FOUND, EXEC_DETAIL_DELETED_ENTITY));
 
     /* valueMap: each name maps to the list of its values */
-    CN_CHECK(gives(index_of(index_of(g1("valueMap", node_c), exec_test_str(&fixture, "age")), exec_test_int(&fixture, 0)), "41"));
-    CN_CHECK(gives(index_of(index_of(g1("valueMap", node_c), exec_test_str(&fixture, "name")), exec_test_int(&fixture, 0)), "Ann"));
-    CN_CHECK(gives(index_of(g1("valueMap", node_c), exec_test_str(&fixture, "nope")), "-"));
-    CN_CHECK(gives(index_of(index_of(g1("valueMap", rel_r), exec_test_str(&fixture, "since")), exec_test_int(&fixture, 0)), "1999"));
-    CN_CHECK(fails(g1("valueMap", node_d), CN_ERR_ENTITY_NOT_FOUND, EXEC_DETAIL_DELETED_ENTITY));
+    CN_CHECK(gives(index_of(index_of(g_value_map(node_c), exec_test_str(&fixture, "age")), exec_test_int(&fixture, 0)), "41"));
+    CN_CHECK(gives(index_of(index_of(g_value_map(node_c), exec_test_str(&fixture, "name")), exec_test_int(&fixture, 0)), "Ann"));
+    CN_CHECK(gives(index_of(g_value_map(node_c), exec_test_str(&fixture, "nope")), "-"));
+    CN_CHECK(gives(index_of(index_of(g_value_map(rel_r), exec_test_str(&fixture, "since")), exec_test_int(&fixture, 0)), "1999"));
+    CN_CHECK(fails(g_value_map(node_d), CN_ERR_ENTITY_NOT_FOUND, EXEC_DETAIL_DELETED_ENTITY));
 
     /* propertyMap: each name maps to the list of its items */
     CN_CHECK(gives(g1("key", index_of(index_of(g1("propertyMap", node_c), exec_test_str(&fixture, "age")), exec_test_int(&fixture, 0))), "age"));
     CN_CHECK(gives(g1("value", index_of(index_of(g1("propertyMap", node_c), exec_test_str(&fixture, "name")), exec_test_int(&fixture, 0))), "Ann"));
 
-    /* elementMap: the id and the label as ~id and ~label, the properties one value each; an edge also ~IN and ~OUT */
+    /* elementMap: the id and the label as ~id and ~label, the properties one value each; an edge also ~in and ~out */
     CN_CHECK(gives(index_of(g1("elementMap", node_c), exec_test_str(&fixture, "~id")), "3"));
     CN_CHECK(gives(index_of(g1("elementMap", node_c), exec_test_str(&fixture, "~label")), "Admin::Person::Ghost"));
     CN_CHECK(gives(index_of(g1("elementMap", node_c), exec_test_str(&fixture, "name")), "Ann"));
@@ -215,10 +224,10 @@ static void elements(int *failed)
     CN_CHECK(gives(index_of(g1("elementMap", node_a), exec_test_str(&fixture, "~label")), ""));
     CN_CHECK(gives(index_of(g1("elementMap", rel_r), exec_test_str(&fixture, "~label")), "KNOWS"));
     CN_CHECK(gives(index_of(g1("elementMap", rel_r), exec_test_str(&fixture, "since")), "1999"));
-    CN_CHECK(gives(index_of(index_of(g1("elementMap", rel_r), exec_test_str(&fixture, "~IN")), exec_test_str(&fixture, "~label")), "Admin::Person::Ghost"));
-    CN_CHECK(gives(index_of(index_of(g1("elementMap", rel_r), exec_test_str(&fixture, "~IN")), exec_test_str(&fixture, "~id")), "3"));
-    CN_CHECK(gives(index_of(index_of(g1("elementMap", rel_r), exec_test_str(&fixture, "~OUT")), exec_test_str(&fixture, "~label")), "Person"));
-    CN_CHECK(gives(index_of(index_of(g1("elementMap", rel_r), exec_test_str(&fixture, "~OUT")), exec_test_str(&fixture, "~id")), "2"));
+    CN_CHECK(gives(index_of(index_of(g1("elementMap", rel_r), exec_test_str(&fixture, "~in")), exec_test_str(&fixture, "~label")), "Admin::Person::Ghost"));
+    CN_CHECK(gives(index_of(index_of(g1("elementMap", rel_r), exec_test_str(&fixture, "~in")), exec_test_str(&fixture, "~id")), "3"));
+    CN_CHECK(gives(index_of(index_of(g1("elementMap", rel_r), exec_test_str(&fixture, "~out")), exec_test_str(&fixture, "~label")), "Person"));
+    CN_CHECK(gives(index_of(index_of(g1("elementMap", rel_r), exec_test_str(&fixture, "~out")), exec_test_str(&fixture, "~id")), "2"));
     CN_CHECK(fails(g1("elementMap", node_d), CN_ERR_ENTITY_NOT_FOUND, EXEC_DETAIL_DELETED_ENTITY));
     CN_CHECK(gives(g1("elementMap", nothing), "-"));
 

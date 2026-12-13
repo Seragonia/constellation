@@ -5,11 +5,13 @@ the consumer. The binding always opens with the engine scope (CN_LIMIT_ENGINE). 
 and starts no thread.
 """
 
+import decimal
 import io
 import os
 
 from . import _constellation as _c
 from ._values import BYTES as _BYTES
+from ._values import DECIMAL as _DECIMAL
 from ._values import (
     CONTAINERS,
     LARGE,
@@ -113,7 +115,7 @@ CODE_NAMES = {v: "CN_" + k for k, v in dict(globals()).items() if k.startswith((
 OPEN_READ_ONLY, OPEN_CREATE, OPEN_MUST_EXIST, OPEN_REQUIRE_SERIALIZABLE = 0x01, 0x02, 0x04, 0x08
 OPEN_ALLOW_UNVERIFIED_FS, OPEN_ACCEPT_LOG_LOSS, OPEN_IMAGE_ONLY = 0x10, 0x20, 0x40
 FS_NONE, FS_GRANTED_ONLY, FS_ALL = 0, 1, 2
-OPENCYPHER, GQL, SQLPGQ, GREMLIN, SPARQL, GRAPHQL = 1, 2, 3, 4, 5, 6
+OPENCYPHER, GQL, GREMLIN, SPARQL, GRAPHQL = 1, 2, 4, 5, 6
 CONN_READ_ONLY, CONN_TEMPLATES_ONLY = 1, 2
 CHECK_PAGES, CHECK_FULL = 1, 2
 OPT_RESULT_CREDIT_BYTES, OPT_PRIORITY, OPT_TIMEOUT_MS, OPT_EXPLAIN_GRANT_BYTES = 1, 2, 3, 4
@@ -465,6 +467,11 @@ def _large(lob, kind, budget):
         return data.decode()
     if kind == _BYTES:
         return data
+    if kind == _DECIMAL:
+        # The lob is the decimal's text; without a point or an exponent its scale is 0, which a small cell gives as int.
+        text = data.decode("ascii")
+        value = decimal.Decimal(text)
+        return value if "." in text or "E" in text else int(value)
     raise Error("large value has no Python object; read it with open()", code=ERR_TYPE_UNREPRESENTABLE)
 
 

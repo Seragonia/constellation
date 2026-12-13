@@ -353,7 +353,15 @@ static cn_status search_step(struct exec_ctx *ctx, struct search_work *work, str
     case PH_PROBE: {
         bool done = false;
         CN_TRY(vec_probe_step(&work->probe, &done));
-        if (done) work->phase = PH_RERANK;
+        if (!done) break;
+        work->phase = PH_RERANK;
+        if (vec_probe_cut(&work->probe)) {
+            vec_probe_close(&work->probe);
+            work->probe_open = false;
+            CN_TRY(fts_owners_open(&work->owners, work->txn, work->run, &work->index));
+            work->owners_open = true;
+            work->phase = PH_SCAN;
+        }
         break;
     }
     case PH_RERANK: CN_TRY(rerank_step(work)); break;
@@ -407,10 +415,44 @@ static cn_status nprobe_of(struct exec_ctx *ctx, struct search_work *work, const
     return status == CN_EOF ? CN_OK : status;
 }
 
+/* EXPLAIN's detail: the approximate index probed and its nprobe, or the exact scan of a plain index. */
+static cn_status approx_detail(struct exec_ctx *ctx, const val_ref *args, uint32_t argc, struct exec_proc_sink *sink)
+{
+    struct search_work *work = nullptr;
+    struct vec_spec spec;
+    uint64_t nprobe = NPROBE_DEFAULT;
+    const bool probe_known = argc <= 3 || args[3].tag != FMT_TAG_UNBOUND;
+    if (args[0].tag != FMT_TAG_STRING) return CN_OK;
+    CN_TRY(work_open(ctx, sink, 0, &work));
+    cn_status status = probe_known && argc > 3 ? nprobe_of(ctx, work, &args[3], &nprobe) : CN_OK;
+    if (status == CN_OK) status = fts_index_find(ctx, CAT_VEC_INDEX, &args[0], &work->entry, &work->index);
+    if (status == CN_OK) status = vec_spec_decode(work->index.spec, &spec);
+    work_free(ctx, sink->state);
+    if (status == CN_ERR_CANCELLED) return status;
+    // An unknown index or a wrong option fails the run, not EXPLAIN.
+    if (status != CN_OK) {
+        base_error_set(ctx->run.error, CN_OK, 0, nullptr);
+        return CN_OK;
+    }
+    const int len = (int)args[0].u.s.len;
+    const char *name = (const char *)args[0].u.s.ptr;
+    int n = 0;
+    if (!(spec.flags & VEC_SPEC_APPROX))
+        n = snprintf(sink->detail, sink->detail_cap, "exact scan, index %.*s", len, name);
+    else if (probe_known)
+        n = snprintf(sink->detail, sink->detail_cap, "approximate index %.*s, nprobe %llu", len, name,
+                     (unsigned long long)nprobe);
+    else
+        n = snprintf(sink->detail, sink->detail_cap, "approximate index %.*s", len, name);
+    sink->detail_len = n < 0 ? 0 : (uint32_t)n;
+    return CN_OK;
+}
+
 /* vector.search_approx(index, query, k, {nprobe}): an approximate index's probe, else the index's property scanned
  * exactly. */
 static cn_status proc_approx(struct exec_ctx *ctx, const val_ref *args, uint32_t argc, struct exec_proc_sink *sink)
 {
+    if (sink->detail != nullptr) return approx_detail(ctx, args, argc, sink);
     struct search_work *work = *work_slot(sink->state);
     if (work != nullptr) return search_step(ctx, work, sink);
     uint64_t limit = 0;
@@ -447,6 +489,6 @@ cn_status vec_search_register(struct exec_funcs *funcs)
                                                  {"distance", 8, 1u << FMT_TAG_FLOAT}};
     static const uint32_t exact[] = {T_STRING, T_STRING, T_VECTOR, T_INTEGER, T_STRING};
     static const uint32_t approx[] = {T_STRING, T_VECTOR, T_INTEGER, T_MAP};
-    CN_TRY(fts_proc_register(funcs, "vector.search_exact", proc_exact, nearest, 2, exact, 5, 5));
-    return fts_proc_register(funcs, "vector.search_approx", proc_approx, nearest, 2, approx, 3, 4);
+    CN_TRY(fts_proc_register(funcs, "vector.search_exact", proc_exact, nearest, 2, exact, 5, 5, 0));
+    return fts_proc_register(funcs, "vector.search_approx", proc_approx, nearest, 2, approx, 3, 4, FUNC_EXPLAINS);
 }

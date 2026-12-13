@@ -45,9 +45,44 @@ static cn_status fn_coalesce(struct exec_ctx *, const val_ref *args, uint32_t n,
      .error_rule = FUNC_ERR_ON_ARGUMENT,                                                                               \
      .flags = FUNC_DETERMINISTIC | FUNC_FOLDABLE | (extra)}
 
+/* CALL --list(service): the procedures the host registered (FUNC_HOSTED), by name; service keeps the one of that name.
+ * The sink's state holds the registry id the next row is read from, zeroed before each input row. */
+static cn_status proc_list(struct exec_ctx *ctx, const val_ref *args, uint32_t n, struct exec_proc_sink *sink)
+{
+    (void)n;
+    uint32_t *next = (uint32_t *)(void *)sink->state;
+    for (;; (*next)++) {
+        const struct func_entry *entry = exec_func_get(ctx->funcs, *next);
+        if (entry == nullptr) return CN_OK;
+        if (entry->kind != FUNC_PROCEDURE_TABLE || (entry->flags & FUNC_HOSTED) == 0) continue;
+        if (args[0].tag == FMT_TAG_STRING &&
+            (args[0].u.s.len != entry->name_len || memcmp(args[0].u.s.ptr, entry->name, entry->name_len) != 0))
+            continue;
+        val_ref name = {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)entry->name, entry->name_len}};
+        CN_TRY(sink->row(sink, &name, 1)); // CN_PENDING: the row is not taken, and *next still names it
+    }
+}
+
+static const struct func_column list_args[] = {{"service", 7, 1u << FMT_TAG_STRING | 1u << FMT_TAG_NULL}};
+static const struct func_column list_outputs[] = {{"name", 4, 1u << FMT_TAG_STRING}};
+
 static const struct func_entry builtins[] = {
     SCALAR("abs", fn_abs, 1, 1, NUMBERS | 1u, NUMBERS | 1u, FUNC_NULL_IN_NULL_OUT),
     SCALAR("coalesce", fn_coalesce, 1, UINT16_MAX, PLAN_TYPE_ANY_TAGS, PLAN_TYPE_ANY_TAGS, 0),
+    /* CALL --list(service): the procedure names of the host, the Gremlin call() that names no service. */
+    {.name = "--list",
+     // NOLINTNEXTLINE(performance-no-int-to-ptr): impl holds the procedure's pointer
+     .impl = (const void *)(uintptr_t)proc_list,
+     .name_len = sizeof "--list" - 1,
+     .langs = CALL_LANGS,
+     .arg_types = {1u << FMT_TAG_STRING | 1u << FMT_TAG_NULL},
+     .argc_max = 1,
+     .kind = FUNC_PROCEDURE_TABLE,
+     .error_rule = FUNC_ERR_ANY,
+     .side_effect = FUNC_FX_READS,
+     .outputs = list_outputs,
+     .n_outputs = 1,
+     .args = list_args},
     /* CALL db.analyze(): no arguments, no output, writes KS_HIST in the calling transaction. */
     {.name = "db.analyze",
      .name_len = sizeof "db.analyze" - 1,

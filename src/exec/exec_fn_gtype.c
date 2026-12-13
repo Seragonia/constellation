@@ -108,7 +108,7 @@ static bool gtype_matches(uint8_t type, uint8_t tag)
     case G_NULL: return tag == FMT_TAG_NULL || tag == FMT_TAG_UNBOUND;
     case G_BOOLEAN: return tag == FMT_TAG_TRUE || tag == FMT_TAG_FALSE;
     case G_BYTE:
-    case G_SHORT:
+    case G_SHORT: return false; // no stored integer is narrower than an Int
     case G_INT:
     case G_LONG: return tag == FMT_TAG_INTEGER;
     case G_FLOAT:
@@ -123,23 +123,26 @@ static bool gtype_matches(uint8_t type, uint8_t tag)
     case G_UUID: return tag == FMT_TAG_UUID;
     case G_LIST: return tag == FMT_TAG_LIST;
     case G_SET: return tag == FMT_TAG_SET;
-    case G_MAP: return tag == FMT_TAG_MAP;
+    case G_MAP: return tag == FMT_TAG_MAP || tag == FMT_TAG_VALUE_MAP;
     case G_VERTEX: return tag == FMT_TAG_NODE;
     case G_EDGE: return tag == FMT_TAG_RELATIONSHIP;
-    case G_PATH: return tag == FMT_TAG_PATH;
+    case G_PATH: return tag == FMT_TAG_PATH || tag == FMT_TAG_OBJECT_PATH;
     case G_PROPERTY:
     case G_VPROPERTY: return tag == FMT_TAG_PROPERTY;
     default: return false; // no value is a char, a graph or a tree
     }
 }
 
-/* typeOf(value, type) */
-static cn_status fn_type_of(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+/* typeOf(value, type[, declared]): declared is the GType the step that made the value gives it, which the value format
+ * does not keep: the integer width of asNumber(width), or GRAPH for the list subgraph() makes. */
+static cn_status fn_type_of(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
 {
     uint32_t index = 0;
     uint8_t type = gtype_of(&args[1], &index);
     if (type == G_NONE) return fn_value_error(ctx);
-    *out = (val_ref){.tag = gtype_matches(type, fn_tag(&args[0])) ? FMT_TAG_TRUE : FMT_TAG_FALSE};
+    bool match = gtype_matches(type, fn_tag(&args[0]));
+    if (n > 2 && !fn_is_null(&args[0])) match = type == gtype_of(&args[2], &index) || (type == G_NUMBER && match);
+    *out = (val_ref){.tag = match ? FMT_TAG_TRUE : FMT_TAG_FALSE};
     return CN_OK;
 }
 
@@ -444,7 +447,7 @@ enum : uint8_t {
 };
 
 static const struct func_entry rows[] = {
-    ROW("typeOf", fn_type_of, 2, 2, PLAN_TYPE_ANY_TAGS, T_BOOL, DET),
+    ROW("typeOf", fn_type_of, 2, 3, PLAN_TYPE_ANY_TAGS, T_BOOL, DET),
     ROW("asNumber", fn_as_number_typed, 2, 2, PLAN_TYPE_ANY_TAGS, T_NUM, DET | NN),
     ROW("asDate", fn_as_date, 1, 1, PLAN_TYPE_ANY_TAGS, T_DT, DET),
     ROW("datetime", fn_datetime, 1, 1, 1u << FMT_TAG_STRING, T_DT, FUNC_DETERMINISTIC | FUNC_READS_CLOCK),

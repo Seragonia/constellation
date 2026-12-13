@@ -62,11 +62,7 @@ public final class ValueReader extends Handle {
 
     private Object large(long max) {
         try (Lob lob = openChannel()) {
-            byte[] b = lob.readAll(max);
-            int type = Values.type(record);
-            if (type == CnType.BYTES) return b;
-            if (type == CnType.STRING) return Values.utf8(b);
-            throw Values.unrepresentable("large value of type " + type + " has no Java object; use openStream()");
+            return Values.large(Values.type(record), lob.readAll(max));
         }
     }
 

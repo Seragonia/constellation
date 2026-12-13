@@ -258,14 +258,12 @@ static void shapes_body(void *arg, uint32_t, int *failed)
         plan_ref through = node(pass[i], zeroes, sizeof zeroes, kept, 0);
         CN_CHECK(fill(through) == CN_OK && width(through) == 3 && is(through, 1, PLAN_COL_NODE, TAG(FMT_TAG_NODE), 1));
     }
-    // The optimizer's and io's operators have no place in a lowered plan.
-    static const uint16_t physical[] = {PLAN_OP_EXPAND_INTO,       PLAN_OP_MULTIWAY_EXPAND, PLAN_OP_SPOOL,
-                                        PLAN_OP_AGG_FANOUT,        PLAN_OP_FILE_READ,       PLAN_OP_FILE_WRITE,
-                                        PLAN_OP_PARQUET_TRANSPOSE, PLAN_OP_PARQUET_WRITE};
+    // The optimizer's operators have no place in a lowered plan.
+    static const uint16_t physical[] = {PLAN_OP_EXPAND_INTO, PLAN_OP_MULTIWAY_EXPAND, PLAN_OP_SPOOL, PLAN_OP_AGG_FANOUT};
     for (uint32_t i = 0; i < sizeof physical / sizeof physical[0]; i++) {
         fixture->base.error.message[0] = 0;
         CN_CHECK(fill(node(physical[i], zeroes, sizeof zeroes, 0, 0)) == CN_ERR_INTERNAL &&
-                 strstr(fixture->base.error.message, "optimizer or io") != nullptr);
+                 strstr(fixture->base.error.message, "the optimizer makes") != nullptr);
     }
 }
 

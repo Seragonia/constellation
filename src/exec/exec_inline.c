@@ -126,14 +126,15 @@ static cn_status arg_write(struct exec_inline *inl, const struct exec_batch *bat
     CN_TRY(exec_batch_init(arg, defs, n_cols, 0, 0));
     CN_TRY(exec_batch_row_begin(arg));
     cn_status status = CN_OK;
+    struct exec_row_reader reader;
+    reader.open = false;
     for (uint32_t col = 0; col < n_cols && status == CN_OK; col++) {
         if (col >= n_input) {
             status = exec_batch_cell_set(ctx, arg, col, &args[col - n_input]);
             continue;
         }
-        uint8_t buf[FMT_INLINE_VALUE_MAX];
         val_ref value;
-        status = exec_cell_read(ctx, batch, col, row, buf, &value);
+        status = exec_row_read(ctx, &reader, batch, row, col, &value);
         if (status == CN_OK) status = exec_batch_cell_set(ctx, arg, col, &value);
     }
     if (status == CN_OK) status = exec_batch_row_end(ctx, arg);
@@ -202,9 +203,9 @@ cn_status exec_inline_begin(struct exec_inline *inl)
         spools_close(inl);
     }
     if (inl->started)
-        fn_rand_restore(inl->rand);
+        ctx->rand_state = inl->rand;
     else
-        inl->rand = fn_rand_save();
+        inl->rand = ctx->rand_state;
     inl->started = 1;
     inl->read_off = 0;
     ctx->subqueries = inl;

@@ -318,9 +318,8 @@ struct gql_check {
     uint8_t pad[7];
 };
 cn_status gql_check_step(struct gql_names *names, struct gql_parser *query, struct gql_check *check, bool *done);
-/* The fragment definition named name (0 when none) and how many the document has. */
-cn_status gql_fragment_named(struct gql_names *names, struct gql_parser *query, struct gql_span name, plan_ref *out,
-                             uint64_t *count);
+/* The fragment definition named name (0 when none). */
+cn_status gql_fragment_named(struct gql_names *names, struct gql_parser *query, struct gql_span name, plan_ref *out);
 /* The operation's definition of the variable named name (0 when none) and its index, the parameter index. */
 cn_status gql_variable_definition(struct gql_names *names, struct gql_parser *query, plan_ref operation,
                                   struct gql_span name, plan_ref *out, uint64_t *index);
@@ -388,7 +387,6 @@ struct gql_lower {
     uint64_t graph;    /* the statement's bound graph: the instance every data record reads and writes */
     plan_ref frames;   /* the stack of open selection sets */
     plan_ref root;     /* the finished plan */
-    uint64_t expanded; /* fields collected, for the size cap */
     /* Parameter values, null at prepare: a variable of input object type is then left for the execute's compile. */
     cn_status (*param)(void *param_ctx, uint32_t index, val_ref *out);
     void *param_ctx;

@@ -63,7 +63,8 @@ static uint32_t mem_model_available(const mem_runtime *runtime, bool background)
 static uint64_t mem_model_releasable(mem_runtime *runtime, bool background)
 {
     uint64_t releasable =
-        (uint64_t)mem_test_free(runtime) + runtime->admitted_total + mem_test_granted(runtime, MEM_ACC_PLANCACHE);
+        (uint64_t)mem_test_free(runtime) + runtime->admitted_total - runtime->retired_granted +
+        mem_test_granted(runtime, MEM_ACC_PLANCACHE);
     uint32_t cache = mem_test_granted(runtime, MEM_ACC_CACHE), floor = runtime->accounts[MEM_ACC_CACHE].floor;
     releasable += cache > floor ? cache - floor : 0;
     if (!background) releasable = releasable > MEM_BACKGROUND_MIN_SLABS ? releasable - MEM_BACKGROUND_MIN_SLABS : 0;

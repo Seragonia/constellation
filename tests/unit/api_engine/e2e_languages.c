@@ -148,3 +148,34 @@ CN_TEST(u_api_e2e_cross_language)
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path));
 }
+
+/* BNODE(string) is one node per distinct string in a solution, also across expressions and inside an OPTIONAL's
+ * FILTER; a solution has nodes of its own, and a string that is not a simple literal gives none. */
+CN_TEST(u_api_e2e_sparql_bnode_strings)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    scratch_path(path, sizeof path, "e2e_bnode");
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(gives_in(conn, CN_LANG_SPARQL,
+                      "PREFIX e: <http://e/> INSERT DATA { e:a e:str 'x' . e:b e:str 'x' . e:c e:str 'y' . e:d e:str 1 }",
+                      ""));
+    CN_CHECK(gives_in(conn, CN_LANG_SPARQL,
+                      "PREFIX e: <http://e/> SELECT (COUNT(DISTINCT ?b) AS ?n) WHERE { ?s e:str ?v BIND(BNODE(?v) AS ?b) }",
+                      "3;"));
+    CN_CHECK(gives_in(conn, CN_LANG_SPARQL,
+                      "PREFIX e: <http://e/> SELECT ?v ?w WHERE { ?s e:str ?v . ?t e:str ?w FILTER(?s != ?t) "
+                      "BIND(BNODE(?v) AS ?b1) BIND(BNODE(?w) AS ?b2) FILTER(sameTerm(?b1, ?b2)) }",
+                      "x,x;x,x;"));
+    CN_CHECK(gives_in(conn, CN_LANG_SPARQL,
+                      "PREFIX e: <http://e/> SELECT (sameTerm(BNODE(?v), BNODE('x')) AS ?same) (isBlank(BNODE(?v)) AS ?blank) "
+                      "WHERE { e:a e:str ?v }",
+                      "true,true;"));
+    CN_CHECK(gives_in(conn, CN_LANG_SPARQL,
+                      "PREFIX e: <http://e/> SELECT ?v ?w WHERE { ?s e:str ?v OPTIONAL { ?t e:str ?w "
+                      "FILTER(?t != ?s && sameTerm(BNODE(?w), BNODE(?v))) } } ORDER BY ?s",
+                      "x,x;x,x;y,null;1,null;"));
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path));
+}

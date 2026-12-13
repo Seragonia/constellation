@@ -18,6 +18,7 @@ struct seen_problem {
 static struct seen_problem seen[CHECK_SEEN];
 static uint32_t n_seen, n_visit;
 static bool pause_sink;
+static uint16_t walk_keyspace; /* the packed keyspace of the walked tree, 0 for a slotted one */
 
 static cn_status check_sink(void *ctx, const struct bt_check_problem *problem)
 {
@@ -51,8 +52,8 @@ static cn_status walk(struct bt_test *test, const struct fmt_tree_ref *ref, uint
     bool done = false;
     cn_status status = CN_OK;
     while (!done && (status == CN_OK || status == CN_PENDING))
-        status = bt_check_tree(bt_test_pool(test), test->s.sm, ref, CHECK_TREE_ID, 0, budget, &walk_state, check_visit,
-                               check_sink, nullptr, &done);
+        status = bt_check_tree(bt_test_pool(test), test->s.sm, ref, CHECK_TREE_ID, walk_keyspace, budget, &walk_state,
+                               check_visit, check_sink, nullptr, &done);
     return status;
 }
 
@@ -329,5 +330,58 @@ CN_TEST(u_bt_check_lobs)
     struct bt_test *test = &check_test;
     CN_CHECK(bt_test_start(test, 1, 0) == CN_OK);
     CN_CHECK(buf_test_run(&test->s.base, 1, lobs_body, test));
+    bt_test_stop(test);
+}
+
+/* A packed tree of 300 rows whose rows 5 and 150 are references, to a large value of depth 1 and to one of depth 0. */
+static void packed_lobs_body(void *arg, uint32_t, int *failed)
+{
+    struct bt_test *test = arg;
+    static struct bt_builder bld;
+    static struct fmt_block block;
+    const uint64_t owner = bt_test_owner(test);
+    lob_loc deep, flat;
+    CN_CHECK(write_value(test, owner, 6000, &deep) == CN_OK && deep.lob.depth == 1);
+    CN_CHECK(write_value(test, owner, 3000, &flat) == CN_OK && flat.lob.depth == 0);
+    uint8_t refs[2][32];
+    base_wcursor out = {refs[0], refs[0] + 32};
+    CN_CHECK(fmt_lob_encode(&deep.lob, &out));
+    out = (base_wcursor){refs[1], refs[1] + 32};
+    CN_CHECK(fmt_lob_encode(&flat.lob, &out));
+    CN_CHECK(bt_build_begin(&bld, &test->ctx, &test->meta, test->s.sm, owner, FMT_KS_EPROP, FMT_PAGE_LEAF_PACKED, 2, 2,
+                            CHECK_TREE_ID, false) == CN_OK);
+    for (uint32_t first = 0; first < 300; first += 100) {
+        memset(&block, 0, sizeof block);
+        block.n_rows = 100;
+        block.keyspace = FMT_KS_EPROP;
+        block.arity = block.key_cols = 2;
+        block.has_value = true;
+        for (uint32_t row = 0; row < 100; row++) {
+            const uint32_t id = first + row;
+            block.columns[1][row] = id;
+            const bool large = id == 5 || id == 150;
+            block.values[row] = large ? (struct fmt_value_ref){{refs[id == 150], 32}, 0, FMT_TAG_LOB_REF}
+                                      : (struct fmt_value_ref){{nullptr, 0}, id, FMT_TAG_INTEGER};
+        }
+        CN_CHECK(bt_build_add_block(&bld, &block, nullptr) == CN_OK);
+    }
+    bt_tree tree;
+    CN_CHECK(bt_build_end(&bld, &tree) == CN_OK && tree.ref.n_entries == 300);
+    struct fmt_tree_ref ref = bt_tree_ref(&tree);
+    walk_keyspace = FMT_KS_EPROP;
+    CN_CHECK(walk(test, &ref, 1) == CN_OK && n_seen == 0);
+    CN_CHECK(n_visit == ref.n_pages + 3 + 1);
+    CN_CHECK(edit_page(test, deep.lob.root.page_id, false, flip_body_byte));
+    CN_CHECK(walk(test, &ref, 4) == CN_OK && n_seen == 1 && seen_is(0, BT_CHECK_CORRUPT, deep.lob.root.page_id));
+    CN_CHECK(edit_page(test, flat.lob.root.page_id, false, flip_body_byte));
+    CN_CHECK(walk(test, &ref, 4) == CN_OK && n_seen == 2 && seen_is(1, BT_CHECK_CORRUPT, flat.lob.root.page_id));
+    walk_keyspace = 0;
+}
+
+CN_TEST(u_bt_check_packed_lobs)
+{
+    struct bt_test *test = &check_test;
+    CN_CHECK(bt_test_start(test, 1, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test->s.base, 1, packed_lobs_body, test));
     bt_test_stop(test);
 }

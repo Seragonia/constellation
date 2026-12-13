@@ -9,12 +9,11 @@
 #include "plan.h"
 
 /* lang.h — layer 13. Runs as a compile task on a worker. */
-/* Language ids are the public constants CN_LANG_OPENCYPHER = 1, CN_LANG_GQL, CN_LANG_SQLPGQ, CN_LANG_GREMLIN,
+/* Language ids are the public constants CN_LANG_OPENCYPHER = 1, CN_LANG_GQL, CN_LANG_GREMLIN,
  * CN_LANG_SPARQL, CN_LANG_GRAPHQL (uint32_t). */
 typedef uint32_t cn_lang;
 #define CN_LANG_OPENCYPHER 1u
 #define CN_LANG_GQL        2u
-#define CN_LANG_SQLPGQ     3u
 #define CN_LANG_GREMLIN    4u
 #define CN_LANG_SPARQL     5u
 #define CN_LANG_GRAPHQL    6u
@@ -161,7 +160,23 @@ struct lang_frontend {
     uint32_t error_count;
     uint32_t production_count;
     const struct lang_production *grammar;
+    /* The language code of an error no row of errors names, such as GQL's GQLSTATUS; may be null. */
+    const char *(*status_code)(cn_status code);
 };
+
+/* The session and transaction actions of a statement, in its plan_sem.pad (GQL's program): begin a transaction
+ * (LANG_TXN_READ_ONLY or LANG_TXN_READ_WRITE) before the body, end it (LANG_TXN_COMMIT or LANG_TXN_ROLLBACK) after,
+ * change the session graph (to the name of name_len bytes at name_off in the text, or back to the default), and the
+ * graph instance the plan reads and writes. */
+enum : uint8_t { LANG_TXN_READ_ONLY = 1, LANG_TXN_READ_WRITE };
+enum : uint8_t { LANG_TXN_COMMIT = 1, LANG_TXN_ROLLBACK };
+enum : uint8_t { LANG_SESSION_SET_GRAPH = 1, LANG_SESSION_RESET_GRAPH, LANG_SESSION_CLOSE };
+struct lang_actions {
+    uint8_t begin, end, session, name_len;
+    uint32_t name_off;
+    uint64_t graph;
+};
+static_assert(sizeof(struct lang_actions) == sizeof(((struct plan_sem *)nullptr)->pad));
 
 /* Null when the language's front end is not built. Any thread. */
 const struct lang_frontend *lang_frontend_find(cn_lang lang);
@@ -531,6 +546,9 @@ struct lang_compile {
     /* CN_STMT_GRAPHQL_OPERATION, or empty: zeroed by lang_compile_open; the api sets it after the open and again at
      * every resume, since it points into the caller's statement options. */
     cn_slice graphql_operation;
+    /* GQL's session graph name, or empty for the default graph: the api sets it after the open; the connection holds
+     * the bytes while the statement runs. */
+    cn_slice gql_graph;
     struct binder binder;
     struct lang_parser parser;
     struct lang_scanner scanner;

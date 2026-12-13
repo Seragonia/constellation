@@ -92,6 +92,7 @@ struct cli {
     bool bad_param;
     bool reported; /* a failed cell has been reported on standard error */
     bool terminal;
+    bool err_terminal; /* standard error is a terminal */
     bool json_first; /* no result row printed yet in the json array */
     bool rows_only;  /* print_rows continues the previous result's rows: no column header */
     bool timer, quit, cap_set, argv_params_done;
@@ -117,6 +118,34 @@ static void err_text(const char *text)
     (void)os_std_write(2, text, (uint32_t)strlen(text));
 }
 
+static cn_status err_flush(void *, const uint8_t *bytes, uint32_t n)
+{
+    return os_std_write(2, bytes, n);
+}
+
+/* Text from data, the engine or the user (a message, a name, a path): escaped when standard error is a terminal. */
+static void err_bytes(const void *bytes, uint64_t n)
+{
+    if (!cli.err_terminal) {
+        for (const uint8_t *at = bytes; n > 0;) {
+            const uint32_t k = n < UINT32_MAX ? (uint32_t)n : UINT32_MAX;
+            (void)os_std_write(2, at, k);
+            at += k;
+            n -= k;
+        }
+        return;
+    }
+    uint8_t buf[256];
+    struct cli_out out = {.buf = buf, .cap = sizeof buf, .flush = err_flush};
+    cli_out_terminal(&out, bytes, n);
+    (void)cli_out_flush(&out);
+}
+
+static void err_data(const char *text)
+{
+    err_bytes(text, strlen(text));
+}
+
 static void err_number(uint64_t value)
 {
     char digits[24];
@@ -130,11 +159,11 @@ static void err_number(uint64_t value)
 static void err_report(const char *what, cn_status status, const cn_error *error)
 {
     if (cli.out_lost) return;
-    err_text(what);
+    err_data(what);
     err_text(": error ");
     err_number(status);
     err_text(": ");
-    err_text(cn_error_message(error));
+    err_data(cn_error_message(error));
     if (cn_error_position(error) != UINT64_MAX) {
         err_text(cn_error_phase(error) == CN_PHASE_OPEN ? " (log block " : " (at byte ");
         err_number(cn_error_position(error));
@@ -147,13 +176,13 @@ static void err_report(const char *what, cn_status status, const cn_error *error
     if (cn_error_name(error, name, sizeof name - 1, &n) == CN_OK && n != 0) {
         name[n] = 0;
         err_text("  near: ");
-        err_text(name);
+        err_data(name);
         err_text("\n");
     }
     for (uint32_t i = 0; cn_error_suggestion(error, i, name, sizeof name - 1, &n) == CN_OK; i++) {
         name[n] = 0;
         err_text(i == 0 ? "  did you mean: " : ", ");
-        err_text(name);
+        err_data(name);
         if (cn_error_suggestion(error, i + 1, name, sizeof name - 1, &n) != CN_OK) err_text("\n");
     }
 }
@@ -192,7 +221,7 @@ static void err_cell(cn_status status, const char *message)
     err_number(status);
     if (message != nullptr && message[0] != '\0') {
         err_text(": ");
-        err_text(message);
+        err_data(message);
     }
     err_text("\n");
 }
@@ -290,7 +319,8 @@ static uint32_t cell_cut(uint32_t format)
 
 static cn_status put_piece(struct cli_out *out, uint32_t mode, uint32_t cut, bool hex, cli_read_fn read, void *ctx)
 {
-    struct cli_piece piece = {.read = read, .ctx = ctx, .hex = hex, .mode = mode, .cut = cut};
+    struct cli_piece piece = {
+        .read = read, .ctx = ctx, .hex = hex, .escape = cli.opts.escape_controls, .mode = mode, .cut = cut};
     cn_status status = cli_out_piece(out, &piece, piece_buf, sizeof piece_buf);
     if (status != CN_OK) return status;
     if (piece.cut_made) {
@@ -379,7 +409,7 @@ static cn_status put_large(struct cli_out *out, uint32_t format, uint32_t type, 
         src.element = head[0];
         memcpy(&src.dim, head + 1, 4);
         src.size = src.element == CN_VEC_F64 ? 8 : src.element == CN_VEC_F32 ? 4 : src.element == CN_VEC_F16 ? 2 : 1;
-        return put_piece(out, json ? CLI_OUT_RAW : text_mode(format), cell_cut(format), false, read_vector, &src);
+        return put_piece(out, json ? CLI_OUT_JSON_TEXT : text_mode(format), cell_cut(format), false, read_vector, &src);
     }
     // A large decimal's lob is its text, a large RDF literal's its lexical form.
     struct lob_src src = {.lob = lob};
@@ -444,7 +474,7 @@ static cn_status put_json_scalar(struct cli_out *out, const cn_value *value)
         return status;
     }
     struct text_src src = {.value = value, .style = CN_TEXT_JSON};
-    return put_piece(out, CLI_OUT_RAW, 0, false, read_text, &src);
+    return put_piece(out, CLI_OUT_JSON_TEXT, 0, false, read_text, &src);
 }
 
 static bool is_container(const cn_value *value)
@@ -582,6 +612,115 @@ static void put_separator(uint32_t format, bool last)
 /* Whether print_rows prints a row; ctx is the caller's. */
 typedef bool row_filter(cn_batch batch, uint32_t row, const void *ctx);
 
+/* ---- The table format: widths from the first batch, wider cells wrapped onto further lines ---- */
+
+static cn_status list_at(struct slab_list *list, uint32_t index, uint32_t size, void **out);
+static void list_free(struct slab_list *list);
+
+/* A cell's text seen through a window: the characters from `from` to `to` go to dst, all are counted. */
+struct cell_window {
+    struct cli_out *dst;
+    uint64_t from, to;
+    uint64_t chars, shown;
+};
+
+static cn_status window_flush(void *ctx, const uint8_t *bytes, uint32_t n)
+{
+    struct cell_window *w = ctx;
+    uint32_t run = 0;
+    bool taking = false;
+    for (uint32_t i = 0; i < n; i++) {
+        // A continuation byte belongs to the character before it.
+        if ((bytes[i] & 0xC0) != 0x80) {
+            bool take = w->chars >= w->from && w->chars < w->to;
+            w->chars++;
+            w->shown += take;
+            if (take != taking) {
+                if (taking) cli_out_bytes(w->dst, bytes + run, i - run);
+                run = i;
+                taking = take;
+            }
+        }
+    }
+    if (taking) cli_out_bytes(w->dst, bytes + run, n - run);
+    return CN_OK;
+}
+
+/* The row a table line comes from: the column names when batch is null. */
+struct table_row {
+    cn_result result;
+    cn_batch batch;
+    uint32_t row;
+};
+
+static cn_status table_render(const struct table_row *src, uint32_t col, struct cell_window *w)
+{
+    uint8_t stage[256];
+    struct cli_out view = {.buf = stage, .cap = sizeof stage, .flush = window_flush, .ctx = w};
+    cn_status status = CN_OK;
+    if (src->batch.v == 0) {
+        status = put_column(&view, src->result, col, CLI_FORMAT_TABLE);
+    } else {
+        cn_value value;
+        status = cn_batch_value(src->batch, col, src->row, &value);
+        if (status == CN_OK) status = put_cell(&view, CLI_FORMAT_TABLE, src->batch, col, src->row, &value);
+    }
+    return status == CN_OK ? cli_out_flush(&view) : status;
+}
+
+static uint32_t *width_at(struct slab_list *widths, uint32_t col)
+{
+    void *at = nullptr;
+    (void)list_at(widths, col, sizeof(uint32_t), &at); // table_layout took every slab
+    return at;
+}
+
+/* One row in as many lines as its widest cell needs: line k shows characters k * width to (k + 1) * width of each. */
+static cn_status table_print(const struct table_row *src, uint32_t n_cols, struct slab_list *widths)
+{
+    uint64_t lines = 1;
+    for (uint64_t line = 0; line < lines; line++) {
+        for (uint32_t col = 0; col < n_cols; col++) {
+            uint32_t width = *width_at(widths, col);
+            struct cell_window w = {.dst = &cli.out, .from = line * width, .to = (line + 1) * width};
+            CN_TRY(table_render(src, col, &w));
+            if (line == 0 && (w.chars + width - 1) / width > lines) lines = (w.chars + width - 1) / width;
+            if (col + 1 == n_cols) {
+                put(&cli.out, "\n");
+                break;
+            }
+            for (uint64_t pad = w.shown; pad < width; pad++) put(&cli.out, " ");
+            put(&cli.out, " | ");
+        }
+    }
+    return CN_OK;
+}
+
+/* Each column's width is the widest of its name and its cells in the batch's printed rows, at least 1; then the
+ * column names are printed at those widths. Row 0 stands for the names. */
+static cn_status table_layout(cn_result result, cn_batch batch, uint32_t n_cols, row_filter *keep, const void *ctx,
+                              struct slab_list *widths)
+{
+    uint32_t rows = 0;
+    if (batch.v != 0) CN_TRY(cn_batch_rows(batch, &rows));
+    for (uint32_t col = 0; col < n_cols; col++) {
+        void *at = nullptr;
+        CN_TRY(list_at(widths, col, sizeof(uint32_t), &at));
+        uint32_t width = 1;
+        for (uint32_t row = 0; row <= rows; row++) {
+            if (row != 0 && keep != nullptr && !keep(batch, row - 1, ctx)) continue;
+            struct table_row src = {.result = result, .batch = row == 0 ? (cn_batch){0} : batch, .row = row - 1};
+            struct cell_window w = {.dst = &cli.out};
+            CN_TRY(table_render(&src, col, &w));
+            if (w.chars > width) width = w.chars > UINT32_MAX ? UINT32_MAX : (uint32_t)w.chars;
+        }
+        memcpy(at, &width, sizeof width);
+    }
+    if (cli.rows_only) return CN_OK;
+    struct table_row names = {.result = result};
+    return table_print(&names, n_cols, widths);
+}
+
 static cn_status print_rows(cn_result result, uint32_t format, row_filter *keep, const void *ctx)
 {
     cn_batch batch;
@@ -589,15 +728,27 @@ static cn_status print_rows(cn_result result, uint32_t format, row_filter *keep,
     uint32_t n_cols = 0;
     struct cli_out *out = &cli.out;
     bool json = format == CLI_FORMAT_JSON || format == CLI_FORMAT_JSONL;
+    bool table = format == CLI_FORMAT_TABLE, laid = false;
+    struct slab_list widths = {0};
     bool next_failed = false;
     cli.reported = false;
     cn_status status = cn_result_column_count(result, &n_cols);
-    for (uint32_t col = 0; status == CN_OK && !json && !cli.rows_only && col < n_cols; col++) {
+    for (uint32_t col = 0; status == CN_OK && !json && !table && !cli.rows_only && col < n_cols; col++) {
         status = put_column(out, result, col, format);
         if (status == CN_OK) put_separator(format, col + 1 == n_cols);
     }
     while (status == CN_OK) {
         status = cn_result_next(result, &batch, &error);
+        if (table && !laid && (status == CN_OK || status == CN_EOF)) {
+            laid = true;
+            cn_status made =
+                table_layout(result, status == CN_OK ? batch : (cn_batch){0}, n_cols, keep, ctx, &widths);
+            if (made != CN_OK) {
+                if (status == CN_OK) (void)cn_batch_release(batch);
+                status = made;
+                break;
+            }
+        }
         if (status != CN_OK) {
             next_failed = true;
             break;
@@ -606,10 +757,18 @@ static cn_status print_rows(cn_result result, uint32_t format, row_filter *keep,
         status = cn_batch_rows(batch, &rows);
         for (uint32_t row = 0; status == CN_OK && row < rows; row++) {
             if (keep != nullptr && !keep(batch, row, ctx)) continue;
+            // A row whose cell fails is taken back while its bytes are still in the buffer.
+            const uint32_t row_at = out->len;
+            const uint64_t row_flushes = out->flushes;
+            const bool row_first = cli.json_first;
             if (format == CLI_FORMAT_JSON) put(out, cli.json_first ? "" : ",\n");
             cli.json_first = false;
             if (json) put(out, "{");
-            for (uint32_t col = 0; status == CN_OK && col < n_cols; col++) {
+            if (table) {
+                struct table_row src = {.result = result, .batch = batch, .row = row};
+                status = table_print(&src, n_cols, &widths);
+            }
+            for (uint32_t col = 0; status == CN_OK && !table && col < n_cols; col++) {
                 cn_value value;
                 status = cn_batch_value(batch, col, row, &value);
                 if (status != CN_OK) break;
@@ -623,12 +782,17 @@ static cn_status print_rows(cn_result result, uint32_t format, row_filter *keep,
                     if (status == CN_OK) put_separator(format, col + 1 == n_cols);
                 }
             }
-            if (json) put(out, format == CLI_FORMAT_JSONL ? "}\n" : "}");
+            if (status == CN_OK && json) put(out, format == CLI_FORMAT_JSONL ? "}\n" : "}");
+            if (status != CN_OK && out->flushes == row_flushes) {
+                out->len = row_at;
+                cli.json_first = row_first;
+            }
         }
         (void)cn_batch_release(batch);
         // Rows leave as they arrive, one batch at a time.
         if (status == CN_OK) status = cli_out_flush(out);
     }
+    list_free(&widths);
     if (status == CN_EOF) return CN_OK;
     if (!cli.reported) {
         if (next_failed)
@@ -1036,7 +1200,7 @@ static cn_status template_add_file(const char *spec, cn_error *error)
     cn_status read = file_blocks(path, template_take, &feed);
     if (read != CN_OK) {
         (void)cn_stmt_builder_abort(builder);
-        err_text(spec);
+        err_data(spec);
         err_text(": error ");
         err_number(read);
         err_text(": the template file could not be read\n");
@@ -1082,7 +1246,7 @@ static void err_param(const struct cli_param *param)
         const uint8_t *piece = nullptr;
         uint32_t k = param_piece(param, at, &piece);
         if (k > param->name_len - at) k = (uint32_t)(param->name_len - at);
-        (void)os_std_write(2, piece, k);
+        err_bytes(piece, k);
         at += k;
     }
 }
@@ -1296,7 +1460,7 @@ static cn_status dot_grammar(bool schema, const char *arg)
 {
     uint32_t lang = cli.opts.lang;
     if (!schema && *arg != '\0' && (lang = cli_lang_parse(arg)) == 0) {
-        err_text(".grammar takes opencypher, gql, sqlpgq, gremlin, sparql or graphql\n");
+        err_text(".grammar takes opencypher, gql, gremlin, sparql or graphql\n");
         return CN_ERR_ARGUMENT;
     }
     uint32_t format = cli.opts.format != 0 ? cli.opts.format : cli.terminal ? CLI_FORMAT_TABLE : CLI_FORMAT_JSONL;
@@ -1754,10 +1918,12 @@ static cn_status run_dot(const struct cli_dot *dot, struct feed *feed)
     case CLI_DOT_LANGUAGE: {
         uint32_t lang = cli_lang_parse(arg);
         if (lang == 0) {
-            err_text(".language takes opencypher, gql, sqlpgq, gremlin, sparql or graphql\n");
+            err_text(".language takes opencypher, gql, gremlin, sparql or graphql\n");
             return CN_ERR_ARGUMENT;
         }
         cli.opts.lang = lang;
+        // No statement is pending at a dot line, so the next one is scanned by the new language's rule.
+        cli_split_init(&feed->split, lang);
         return CN_OK;
     }
     case CLI_DOT_TIMER:
@@ -1777,7 +1943,7 @@ static cn_status run_dot(const struct cli_dot *dot, struct feed *feed)
     case CLI_DOT_GRAMMAR: return dot_grammar(false, arg);
     default:
         err_text(".");
-        err_text(dot->word);
+        err_data(dot->word);
         err_text(": unknown dot command, see .help\n");
         return CN_ERR_ARGUMENT;
     }
@@ -2181,6 +2347,11 @@ int main(int argc, char **argv)
     const char *message = nullptr, *bad = nullptr;
     cn_error error;
     (void)os_cli_init(&cli.interrupts);
+#ifdef CN_CLI_TEST_ASSERT
+    // u_cli_no_dialog's build of the program: an assertion that fails right after the process set-up.
+    CN_ASSERT(argc < 0);
+#endif
+    cli.err_terminal = os_std_is_terminal(2);
     cli.out = (struct cli_out){.buf = out_buf, .cap = sizeof out_buf, .flush = out_flush};
     cli.json_first = true;
     cn_status status =
@@ -2189,7 +2360,7 @@ int main(int argc, char **argv)
         err_text(status != CN_OK ? message : "--param takes name=type:value");
         if (bad != nullptr) {
             err_text(": ");
-            err_text(bad);
+            err_data(bad);
         }
         err_text("\n");
         return CLI_EXIT_USAGE;

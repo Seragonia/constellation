@@ -20,16 +20,21 @@ struct exec_test {
     bool open; /* between exec_test_open and exec_test_close */
 };
 
-static inline cn_status exec_test_start(struct exec_test *t, uint64_t temp_max_bytes)
+static inline cn_status exec_test_start_n(struct exec_test *t, uint64_t temp_max_bytes, uint32_t workers)
 {
     memset(t, 0, sizeof *t);
-    CN_TRY(tmp_test_start(&t->base, 1, temp_max_bytes));
+    CN_TRY(tmp_test_start(&t->base, workers, temp_max_bytes));
     t->base.ctx.runtime = t->base.base.runtime;
     t->base.ctx.cancel = &t->cancel;
     t->vals.zones = val_tz_table();
     t->ctx = (struct exec_ctx){.run = t->base.ctx, .sch = t->base.base.sch, .arena = &t->arena, .vals = &t->vals};
     t->vals.pool = t->ctx.run.pool;
     return CN_OK;
+}
+
+static inline cn_status exec_test_start(struct exec_test *t, uint64_t temp_max_bytes)
+{
+    return exec_test_start_n(t, temp_max_bytes, 1);
 }
 
 /* Worker: the arena, the large-value table and the registry. */
@@ -223,13 +228,13 @@ static inline void exec_test_value(struct exec_ctx *ctx, const val_ref *v, uint3
         exec_test_put(out, cap, len, "-");
     else if (v->tag == FMT_TAG_TRUE || v->tag == FMT_TAG_FALSE)
         exec_test_put(out, cap, len, "%s", v->tag == FMT_TAG_TRUE ? "t" : "f");
-    else if ((v->tag == FMT_TAG_LIST || v->tag == FMT_TAG_MAP) && depth < 4) {
+    else if ((v->tag == FMT_TAG_LIST || v->tag == FMT_TAG_SET || v->tag == FMT_TAG_MAP || v->tag == FMT_TAG_OBJECT_PATH) && depth < 4) {
         struct val_items *items = &nest[depth];
         val_ref key, item;
         bool map = v->tag == FMT_TAG_MAP, first = true;
         cn_status status =
             depth > 0 ? val_items_open_item(items, &nest[depth - 1]) : val_items_open(items, v, ctx->run.pool);
-        exec_test_put(out, cap, len, map ? "{" : "[");
+        exec_test_put(out, cap, len, map ? "{" : v->tag == FMT_TAG_OBJECT_PATH ? "p[" : "[");
         while (status == CN_OK && (status = val_items_next(items, &key, &item)) == CN_OK) {
             if (!first) exec_test_put(out, cap, len, ",");
             first = false;

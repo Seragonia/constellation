@@ -161,7 +161,8 @@ cn_status exec_value_get(struct exec_ctx *ctx, const val_ref *map, const val_ref
     cn_status status = fn_iter_open(&iter, ctx, map);
     if (status != CN_OK) return status == CN_ERR_TYPE ? type_error(ctx, EXEC_DETAIL_OPERAND_TYPE) : status;
     while ((status = fn_iter_next(&iter, &name, &value)) == CN_OK) {
-        status = val_equal(&name, key, VAL_CMP_CYPHER, ctx->vals, &tri);
+        status = val_equal(&name, key, iter.tag == FMT_TAG_VALUE_MAP ? VAL_CMP_GREMLIN : VAL_CMP_CYPHER,
+                           ctx->vals, &tri);
         if (status != CN_OK || tri == 1) break;
     }
     if (status == CN_OK) status = keep(ctx, &value);
@@ -329,6 +330,7 @@ static cn_status items_count(struct exec_ctx *ctx, const struct fn_iter *iter, c
 
 cn_status exec_value_index(struct exec_ctx *ctx, const val_ref *subject, const val_ref *index, val_ref *out)
 {
+    if (fn_tag(subject) == FMT_TAG_VALUE_MAP) return exec_value_get(ctx, subject, index, out);
     if (fn_is_null(subject) || fn_is_null(index)) return null_out(out);
     uint8_t tag = fn_tag(subject);
     if (tag == FMT_TAG_MAP || tag == FMT_TAG_NODE || tag == FMT_TAG_RELATIONSHIP) {

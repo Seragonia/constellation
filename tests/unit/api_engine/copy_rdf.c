@@ -292,14 +292,28 @@ CN_TEST(u_api_sparql_load)
     CN_CHECK(sparql_run(conn, text) == CN_OK);
     snprintf(text, sizeof text, "LOAD <file:///%s/missing.nt>", dir);
     CN_CHECK(sparql_run(conn, text) == CN_ERR_IO);
-    snprintf(text, sizeof text, "LOAD <file:///%s/f.rdf>", dir);
+    snprintf(text, sizeof text, "LOAD <file:///%s/f.unknown>", dir);
     CN_CHECK(sparql_run(conn, text) == CN_ERR_UNSUPPORTED);
     CN_CHECK(sparql_run(conn, "LOAD <http://ex/f.nt>") == CN_ERR_SEMANTIC);
     CN_CHECK(sparql_run(conn, "LOAD SILENT <http://ex/f.nt>") == CN_OK);
-    snprintf(text, sizeof text, "LOAD SILENT <file:///%s/f.rdf>", dir);
+    snprintf(text, sizeof text, "LOAD SILENT <file:///%s/f.unknown>", dir);
     CN_CHECK(sparql_run(conn, text) == CN_OK);
     CN_CHECK(sparql_rows(conn, "SELECT * WHERE { GRAPH ?g { ?s ?p ?o } }") == 2);
     CN_CHECK(sparql_rows(conn, "SELECT * WHERE { ?s ?p ?o }") == 2);
+    char rdf[MAX_PATH], jsonld[MAX_PATH];
+    snprintf(rdf, sizeof rdf, "%s/f.rdf", dir);
+    snprintf(jsonld, sizeof jsonld, "%s/f.jsonld", dir);
+    CN_CHECK(file_write(rdf, "<rdf:Description xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" "
+                             "xmlns:e=\"http://ex/\" rdf:about=\"subject\"><e:p>xml</e:p></rdf:Description>"));
+    CN_CHECK(file_write(jsonld, "{\"@id\":\"subject\",\"http://ex/p\":\"json\"}"));
+    snprintf(text, sizeof text, "LOAD <file:///%s>", rdf);
+    CN_CHECK(sparql_run(conn, text) == CN_OK);
+    snprintf(text, sizeof text, "LOAD <file:///%s> INTO GRAPH <http://ex/h>", jsonld);
+    CN_CHECK(sparql_run(conn, text) == CN_OK);
+    snprintf(text, sizeof text, "SELECT ?s WHERE { ?s <http://ex/p> \"xml\" . "
+                                "GRAPH <http://ex/h> { ?s <http://ex/p> \"json\" } }");
+    CN_CHECK(sparql_rows(conn, text) == 1);
+    CN_CHECK(DeleteFileA(rdf) && DeleteFileA(jsonld));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path) && DeleteFileA(good) && DeleteFileA(bad) && RemoveDirectoryA(dir));

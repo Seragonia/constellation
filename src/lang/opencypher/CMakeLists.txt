@@ -1,5 +1,5 @@
 add_library(lang_opencypher STATIC cy_names.c cy_parse.c cy_frontend.c cy_bind.c cy_expr.c cy_scope.c cy_query.c
-                                   cy_clause.c cy_match.c cy_update.c)
+                                   cy_clause.c cy_match.c cy_update.c cy_gql.c)
 target_include_directories(lang_opencypher PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src/exec
                                                   ${CMAKE_SOURCE_DIR}/src/store ${CMAKE_SOURCE_DIR}/src/txn)
 target_link_libraries(lang_opencypher PUBLIC lang val exec store)

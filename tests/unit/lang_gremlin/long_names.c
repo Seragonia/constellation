@@ -30,6 +30,8 @@ static char *expand(const char *templ, char fill)
 static void long_names_body(void *arg, uint32_t, int *failed)
 {
     struct plan_test *test = arg;
+    struct exec_funcs *funcs = nullptr;
+    CN_CHECK(exec_funcs_open(&funcs, test->base.ctx.runtime, test->base.ctx.account) == CN_OK);
     static const char *const templates[] = {
         "g.addV('@')",        "g.V().hasLabel('@')",  "g.V().has('@', 1).values('@')", "g.V().as('@').select('@')",
         "g.inject(['@': 1])", "g.V().has('name', @)",
@@ -42,7 +44,7 @@ static void long_names_body(void *arg, uint32_t, int *failed)
         }
         struct gremlin_state state;
         cn_status status = exec_lobs_open(&gremlin_test_lobs, &test->base.ctx);
-        if (status == CN_OK) status = gremlin_test_run(test, text, true, &state);
+        if (status == CN_OK) status = gremlin_test_run_funcs(test, funcs, text, true, &state);
         struct base_error error;
         bool valid = status == CN_OK && plan_place_eager(&test->arena, state.plan) == CN_OK &&
                      lang_columns(&test->arena, &test->base.ctx, state.plan) == CN_OK &&
@@ -65,6 +67,7 @@ static void long_names_body(void *arg, uint32_t, int *failed)
         gremlin_test_lobs = nullptr;
         free(text);
     }
+    exec_funcs_close(funcs);
 }
 
 CN_TEST(u_gremlin_long_names)

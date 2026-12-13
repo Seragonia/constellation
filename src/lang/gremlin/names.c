@@ -82,6 +82,7 @@ const struct lang_error_map gremlin_errors[] = {
     COLLECTION_NULL_ROWS("intersect"),
     COLLECTION_NULL_ROWS("merge"),
     {EXEC_DETAIL_ARG_VALUE, CN_ERR_ARGUMENT, "mergeE:id", "", "Vertex id could not be resolved from mergeE: %1"},
+    {EXEC_DETAIL_ARG_VALUE, CN_ERR_ARGUMENT, "mergeE:inV", "", "In Vertex not specified"},
     {EXEC_DETAIL_ARG_VALUE, CN_ERR_ARGUMENT, "mergeE:outV", "", "Out Vertex not specified"},
     {EXEC_DETAIL_ARG_VALUE, CN_ERR_ARGUMENT, "mergeE:vertex", "",
      "%1 must resolve to a Vertex or the ID of a Vertex present in the graph"},

@@ -262,12 +262,11 @@ def test_elements_are_not_parameters(conn, value):
 
 
 def test_literal_parameter(conn):
-    # 20-c-api.md: an RDF literal binds alone; a value writer refuses it.
+    # 20-c-api.md: an RDF literal binds alone and inside a list.
     back = echo(conn, cn.RdfTerm(3, "chat", "", "fr"))
     assert (back.kind, back.lexical, back.language) == (3, "chat", "fr")
-    with pytest.raises(cn.Error) as raised:
-        echo(conn, [cn.RdfTerm(3, "chat", "", "fr")])
-    assert raised.value.code == cn.ERR_UNSUPPORTED
+    [item] = echo(conn, [cn.RdfTerm(3, "chat", "", "fr")])
+    assert (item.kind, item.lexical, item.language) == (3, "chat", "fr")
 
 
 def test_transactions(conn):

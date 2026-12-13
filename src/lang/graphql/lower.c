@@ -11,16 +11,15 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum : uint64_t { FIELDS_MAX = 100000 };
 enum : uint8_t { ARGS_DONE = 0, ARGS_READ, ARGS_WHERE, ARGS_REST, ARGS_INPUT, ARGS_LINK_WHERE };
 /* gql_frame.mode: a query field, the mutation root, or one mutation field. */
 enum : uint8_t { MODE_QUERY = 0, MODE_MUTATION, MODE_CREATE, MODE_UPDATE, MODE_DELETE };
 enum : uint8_t { LINK_CONNECT = 1, LINK_DISCONNECT };
 
-/* One selection set source still being read, and how many fragment spreads led to it. */
+/* One selection set still being read. Named spreads also link to earlier spreads in this frame. */
 struct gql_walk {
     plan_ref below, next, condition, row_type;
-    uint64_t depth;
+    plan_ref fragment, previous;
 };
 
 /* The fields of a frame by response key; sets holds the selection sets of every field merged under the key. */
@@ -33,7 +32,7 @@ struct gql_cfield {
  * the element in elem_col; finished children's plans and widths wait for the Apply. The arguments of its field
  * (field_node) are read in arg_stage once its fields are collected, the where filter a step at a time. */
 struct gql_frame {
-    plan_ref below, type, sets, walk, cfields, plan, children, widths, tree_fields, tree_field;
+    plan_ref below, type, sets, walk, fragments, cfields, plan, children, widths, tree_fields, tree_field;
     plan_ref field_node, where_top, where_value, order_value, first_value, after_value;
     plan_ref input_value, input_next, entry_next, write_field, saved_plan, saved_type, projections;
     uint64_t n_cfields, next, n_children;
@@ -86,11 +85,6 @@ static cn_status spans_equal(struct gql_lower *lower, struct gql_span lhs, struc
 {
     struct gql_source left = span_src(lower, lhs), right = span_src(lower, rhs);
     return gql_same(&lower->names, &left, &right, equal);
-}
-
-static cn_status unsupported(struct gql_lower *lower, uint64_t pos, const char *message)
-{
-    return gql_error(scanner_of(lower)->ctx, CN_ERR_UNSUPPORTED, CN_DIAG_UNSUPPORTED, pos, message);
 }
 
 static cn_status node_new(struct plan_arena *arena, uint16_t oper, plan_ref input, const void *record, uint32_t bytes,
@@ -1024,11 +1018,9 @@ static cn_status where_field(struct gql_lower *lower, plan_ref *top, plan_ref se
     }
     if (value.kind != GQL_OBJECT)
         return gql_error(scanner->ctx, CN_ERR_SEMANTIC, CN_DIAG_TYPE, value.offset, "expected a filter object");
-    if (field.scalar == GQL_SC_ABSTRACT)
-        return unsupported(lower, item->offset, "filters on interface or union fields are not supported yet");
     for (plan_ref ref = value.first; ref != 0; ref = op_node.next) {
         CN_TRY(gql_node_get(arena, ref, &op_node));
-        if (field.scalar != GQL_SC_OBJECT) {
+        if (field.scalar < GQL_SC_OBJECT) {
             plan_ref predicate = 0, self_acc = 0;
             CN_TRY(scalar_op(lower, &field, entry->elem, &op_node, &predicate));
             struct gql_went current;
@@ -1489,8 +1481,6 @@ static cn_status add_field(struct gql_lower *lower, struct gql_frame *frame, pla
     CN_TRY(gql_node_get(arena, field_ref, &field));
     struct gql_span key_span = field.aux.len != 0 ? field.aux : field.name;
     struct gql_source key = span_src(lower, key_span);
-    if (++lower->expanded > FIELDS_MAX)
-        return unsupported(lower, field.offset, "a GraphQL query of more than 100,000 fields is not supported");
     plan_ref set = 0;
     CN_TRY(find_child(arena, field.first, GQL_SELECTION_SET, &set));
     for (uint64_t i = 0; i < frame->n_cfields; i++) {
@@ -1529,14 +1519,23 @@ static cn_status add_field(struct gql_lower *lower, struct gql_frame *frame, pla
     return CN_OK;
 }
 
-static cn_status walk_push(struct plan_arena *arena, struct gql_frame *frame, plan_ref set, uint64_t depth,
+static cn_status walk_push(struct plan_arena *arena, struct gql_frame *frame, plan_ref set, plan_ref fragment,
                            plan_ref condition, plan_ref row_type)
 {
+    for (plan_ref at = fragment ? frame->fragments : 0; at != 0;) {
+        struct gql_walk seen;
+        CN_TRY(gql_rec_get(arena, at, &seen, sizeof seen));
+        if (seen.fragment == fragment && seen.row_type == row_type && (!seen.condition || seen.condition == condition))
+            return CN_OK;
+        at = seen.previous;
+    }
     struct gql_node node;
     CN_TRY(gql_node_get(arena, set, &node));
-    struct gql_walk walk = {
-        .below = frame->walk, .next = node.first, .condition = condition, .row_type = row_type, .depth = depth};
-    return gql_rec_new(arena, &walk, sizeof walk, &frame->walk);
+    struct gql_walk walk = {.below = frame->walk, .next = node.first, .condition = condition, .row_type = row_type,
+                            .fragment = fragment, .previous = frame->fragments};
+    CN_TRY(gql_rec_new(arena, &walk, sizeof walk, &frame->walk));
+    if (fragment) frame->fragments = frame->walk;
+    return CN_OK;
 }
 
 /* Reads one selection of the frame's selection sets, following fragments. */
@@ -1561,27 +1560,20 @@ static cn_status collect_step(struct gql_lower *lower, struct gql_frame *frame)
     if (!keep) return CN_OK;
     CN_TRY(both(arena, walk.condition, condition, &condition));
     if (node.kind == GQL_FIELD) return add_field(lower, frame, selection, condition, walk.row_type);
-    plan_ref type_condition = 0, set = 0;
-    uint64_t depth = walk.depth;
+    plan_ref type_condition = 0, set = 0, def = 0;
     if (node.kind == GQL_FRAGMENT_SPREAD) {
         struct gql_source name = span_src(lower, node.name);
-        plan_ref def = 0;
-        uint64_t count = 0;
-        CN_TRY(gql_fragment_named(&lower->names, lower->query, node.name, &def, &count));
+        CN_TRY(gql_fragment_named(&lower->names, lower->query, node.name, &def));
         if (def == 0)
             return fail(lower, CN_ERR_SEMANTIC, CN_DIAG_UNKNOWN_NAME, node.offset, "Unknown fragment \"%s\".", &name,
                         nullptr);
-        // A path of more spreads than there are fragments repeats one.
-        if (++depth > count)
-            return fail(lower, CN_ERR_SEMANTIC, CN_DIAG_OTHER, node.offset,
-                        "Cannot spread fragment \"%s\" within itself.", &name, nullptr);
         CN_TRY(gql_node_get(arena, def, &node));
     }
     CN_TRY(find_child(arena, node.first, GQL_NAMED_TYPE, &type_condition));
     CN_TRY(find_child(arena, node.first, GQL_SELECTION_SET, &set));
     plan_ref row_type = walk.row_type;
     CN_TRY(condition_holds(lower, frame, type_condition, &row_type));
-    return walk_push(arena, frame, set, depth, condition, row_type);
+    return walk_push(arena, frame, set, def, condition, row_type);
 }
 
 /* The root field named name: a node type's list field or its by-id field. */

@@ -10,26 +10,25 @@ static struct api_runtime g_runtime;
 static bool g_cli_mode; /* set by api_runtime_cli_enable; the runtime then has the CLI's account */
 static _Atomic(struct api_runtime *) g_live;
 static _Atomic uint32_t g_calls;
-static _Atomic uint32_t g_open_lock;
+static _Atomic uint32_t g_open_lock, g_open_next; /* the ticket served, the next ticket */
 uint64_t api_gen_floor;
 static thread_local bool t_ends_runtime;
 thread_local uint32_t api_t_callback_depth;
 
 enum : uint32_t { API_BUSY_DEFAULT_MS = 30000, API_THREADS_MAX = 64 };
 
+/* A ticket lock: a thread that closes and reopens in a loop holds the lock nearly always, so a lock taken by whoever
+ * wakes first kept another thread's open waiting for good. */
 static void api_open_lock(void)
 {
-    uint32_t expected = 0;
-    while (!atomic_compare_exchange_weak_explicit(&g_open_lock, &expected, 1, memory_order_acquire,
-                                                  memory_order_relaxed)) {
-        if (expected != 0) os_park(&g_open_lock, expected, 10);
-        expected = 0;
-    }
+    uint32_t mine = atomic_fetch_add_explicit(&g_open_next, 1, memory_order_relaxed);
+    for (uint32_t serving; (serving = atomic_load_explicit(&g_open_lock, memory_order_acquire)) != mine;)
+        os_park(&g_open_lock, serving, 10);
 }
 
 static void api_open_unlock(void)
 {
-    atomic_store_explicit(&g_open_lock, 0, memory_order_release);
+    atomic_fetch_add_explicit(&g_open_lock, 1, memory_order_release);
     os_unpark_all(&g_open_lock);
 }
 
@@ -295,8 +294,44 @@ static cn_status api_runtime_start(const cn_open_options *options, struct base_e
     return CN_OK;
 }
 
+/* The open lock keeps the files and the first engine's path buffer live through the lookup. */
+static cn_status open_alias(struct api_runtime *runtime, const char *path, uint64_t len, const cn_open_options *opts,
+                            cn_db *out, struct base_error *error)
+{
+    char *name = runtime->files->engine->path_buffer;
+    memcpy(name, path, len);
+    name[len] = 0;
+    os_file_id id;
+    cn_status status = os_path_identity(name, &id);
+    if (status == CN_ERR_NOT_FOUND) return CN_OK;
+    if (status != CN_OK) return base_error_set(error, status, 0, "cannot identify the database file");
+    for (struct api_db *db = runtime->files; db != nullptr; db = db->next) {
+        struct api_engine *engine = db->engine;
+        if (memcmp(&id, &engine->fs.db_id, sizeof id) != 0) continue;
+        os_file_id held;
+        status = os_file_identity(engine->file, &held);
+        if (status != CN_OK || memcmp(&id, &held, sizeof id) != 0)
+            return base_error_set(error, status == CN_OK ? CN_ERR_BUSY : status, 0, "database file identity changed");
+        const cn_open_options *first = &engine->options;
+        const uint32_t modes = CN_OPEN_READ_ONLY | CN_OPEN_IMAGE_ONLY | CN_OPEN_REQUIRE_SERIALIZABLE;
+        if (((first->flags ^ opts->flags) & modes) || (opts->flags & CN_OPEN_ACCEPT_LOG_LOSS) ||
+            first->durability != opts->durability || first->file_access != opts->file_access ||
+            first->busy_timeout_ms != opts->busy_timeout_ms ||
+            first->max_snapshot_age_ms != opts->max_snapshot_age_ms || first->max_txn_age_ms != opts->max_txn_age_ms ||
+            first->max_file_bytes != opts->max_file_bytes || first->temp_max_bytes != opts->temp_max_bytes ||
+            first->temp_dir_len != opts->temp_dir_len ||
+            (opts->temp_dir_len && memcmp(first->temp_dir, opts->temp_dir, opts->temp_dir_len) != 0))
+            return base_error_set(error, CN_ERR_ALREADY_OPEN, 0, "the database is open with different options");
+        status = api_handle_new(runtime, CN_KIND_DB, db, UINT32_MAX, &out->v);
+        if (status != CN_OK) return base_error_set(error, status, 0, "the handle table is full");
+        db->handles++;
+        break;
+    }
+    return CN_OK;
+}
+
 static cn_status api_open_locked(const char *path, uint64_t path_len, const cn_open_options *options, cn_db *out,
-                                 struct base_error *error)
+                                 bool *alias, struct base_error *error)
 {
     struct api_runtime *runtime = atomic_load_explicit(&g_live, memory_order_relaxed);
     bool first = runtime == nullptr;
@@ -307,6 +342,16 @@ static cn_status api_open_locked(const char *path, uint64_t path_len, const cn_o
                runtime->scope != options->limit_scope) {
         return base_error_set(error, CN_ERR_RUNTIME_MISMATCH, 0,
                               "memory_limit, threads and limit_scope must match the databases already open");
+    } else if (path != nullptr && !(options->flags & CN_OPEN_CREATE) && runtime->files != nullptr) {
+        cn_status status = open_alias(runtime, path, path_len, options, out, error);
+        if (status != CN_OK) {
+            error->phase = CN_PHASE_OPEN;
+            return status;
+        }
+        if (out->v != 0) {
+            *alias = true;
+            return CN_OK;
+        }
     }
     cn_status status = CN_OK;
     os_mutex_lock(&runtime->lock);
@@ -338,10 +383,18 @@ static cn_status api_open_locked(const char *path, uint64_t path_len, const cn_o
         if (first) api_runtime_end(runtime);
         return status;
     }
+    database->handles = 1;
+    if (path != nullptr && database->engine->file != nullptr) {
+        database->next = runtime->files;
+        runtime->files = database;
+    }
     runtime->db_count++;
     if (first) atomic_store_explicit(&g_live, runtime, memory_order_seq_cst);
     return CN_OK;
 }
+
+static cn_status api_db_begin(cn_db handle, struct api_runtime **runtime, struct api_db **database);
+static void api_db_end(struct api_runtime *runtime, cn_db handle);
 
 cn_status cn_open(const char *path, uint64_t path_len, const cn_open_options *options, cn_db *out, cn_error *err)
 {
@@ -363,16 +416,37 @@ cn_status cn_open(const char *path, uint64_t path_len, const cn_open_options *op
         return api_error_out(err, &error);
     }
     bool in_memory = path == nullptr || path_len == 0 || (path_len == 8 && memcmp(path, ":memory:", 8) == 0);
+    if (path_len >= ENGINE_PATH_MAX - 8 || (path_len && memchr(path, 0, path_len))) {
+        base_error_set(&error, CN_ERR_ARGUMENT, 0, "invalid database path");
+        return api_error_out(err, &error);
+    }
     cn_open_options resolved;
     status = api_options_resolve(options, in_memory, &resolved, &error);
-    if (status == CN_OK) {
+    // A shortage while other databases are open can end when their statements do, so the open retries until the busy
+    // timeout, outside the lock so that they can close meanwhile.
+    uint64_t deadline = os_now_monotonic_ns() + (uint64_t)resolved.busy_timeout_ms * 1000000;
+    bool alias = false;
+    while (status == CN_OK) {
         api_open_lock();
         const struct api_runtime *runtime = atomic_load_explicit(&g_live, memory_order_relaxed);
         if (runtime != nullptr && runtime->pid != os_process_id())
             base_error_set(&error, CN_ERR_FORKED, 0, "the engine was started before a fork");
         else
-            api_open_locked(in_memory ? nullptr : path, in_memory ? 0 : path_len, &resolved, out, &error);
+            api_open_locked(in_memory ? nullptr : path, in_memory ? 0 : path_len, &resolved, out, &alias, &error);
+        bool others = runtime != nullptr && runtime->db_count != 0;
         api_open_unlock();
+        if (error.code != CN_ERR_MEMORY_LIMIT || !others ||
+            (resolved.busy_timeout_ms != UINT32_MAX && os_now_monotonic_ns() >= deadline))
+            break;
+        _Atomic uint32_t never = 0;
+        os_park(&never, 0, 1);
+        base_error_set(&error, CN_OK, 0, nullptr);
+    }
+    struct api_runtime *runtime = nullptr;
+    struct api_db *database = nullptr;
+    if (!alias && error.code == CN_OK && api_db_begin(*out, &runtime, &database) == CN_OK) {
+        api_health_start(*out, database);
+        api_db_end(runtime, *out);
     }
     return api_error_out(err, &error);
 }
@@ -384,8 +458,17 @@ cn_status cn_close(cn_db database)
 
 void api_db_destroy(struct api_runtime *runtime, struct api_db *database)
 {
-    api_engine_close(database->engine);
     api_open_lock();
+    if (--database->handles != 0) {
+        api_open_unlock();
+        return;
+    }
+    if (database->engine->file != nullptr && !database->engine->in_memory) {
+        struct api_db **at = &runtime->files;
+        while (*at != database) at = &(*at)->next;
+        *at = database->next;
+    }
+    api_engine_close(database->engine);
     os_mutex_lock(&runtime->lock);
     mem_pool_put(&runtime->dbs, database);
     os_mutex_unlock(&runtime->lock);
@@ -436,6 +519,7 @@ cn_status cn_db_health(cn_db handle, struct cn_db_health *out)
     CN_TRY(api_db_begin(handle, &runtime, &database));
     struct cn_db_health health = {.struct_size = sizeof health};
     api_engine_health(database->engine, &health);
+    api_health_read(handle, database, &health);
     cn_status status = api_out_copy(out, &health, sizeof health);
     api_db_end(runtime, handle);
     return status;
@@ -485,6 +569,16 @@ cn_status api_db_funcs(cn_db handle, struct exec_funcs **out)
     struct api_db *database = nullptr;
     CN_TRY(api_db_begin(handle, &runtime, &database));
     *out = database->engine->funcs;
+    api_db_end(runtime, handle);
+    return CN_OK;
+}
+
+cn_status api_db_ckpt(cn_db handle, struct ckpt **out)
+{
+    struct api_runtime *runtime = nullptr;
+    struct api_db *database = nullptr;
+    CN_TRY(api_db_begin(handle, &runtime, &database));
+    *out = database->engine->ckpt;
     api_db_end(runtime, handle);
     return CN_OK;
 }

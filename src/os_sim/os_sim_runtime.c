@@ -100,6 +100,12 @@ void os_sim_fail_nth(uint32_t call_class, uint64_t nth, enum os_sim_fault fault,
         .call_class = call_class, .nth = nth, .fault = fault, .status = status, .and_later = and_later});
 }
 
+void os_sim_fail_clear(void)
+{
+    os_sim_enter();
+    for (uint32_t i = 0; i < OS_SIM_FAULTS; i++) os_sim.faults[i].armed = false;
+}
+
 void os_sim_crash_at(uint32_t call_class, uint64_t nth, uint32_t policy, uint64_t choice)
 {
     os_sim_arm(&(struct os_sim_fault_slot){
@@ -283,6 +289,13 @@ void os_runtime_release(void)
 void os_sim_runtime_claimed_elsewhere(void)
 {
     os_sim.claimed_elsewhere = true;
+}
+
+void os_sim_fork_child(bool child)
+{
+    os_sim_enter();
+    // A parent's id is below 61,000; its child's is the same id with the top bit set.
+    if (((os_sim.pid >> 31) != 0) != child) os_sim.pid ^= 1u << 31;
 }
 
 cn_status os_process_cap_get(uint64_t *bytes)

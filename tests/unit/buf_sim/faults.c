@@ -75,6 +75,38 @@ CN_TEST(f_buf_read_fail)
     buf_test_stop(&run.test);
 }
 
+static void extent_body(void *arg, uint32_t, int *failed)
+{
+    struct fault_run *run = arg;
+    struct buf_test *test = &run->test;
+    fmt_pref pages[BUF_BATCH];
+    for (uint32_t i = 0; i < BUF_BATCH; i++) {
+        pages[i] = (fmt_pref){i, 0};
+        CN_CHECK(buf_test_put(test, &run->temp, i, 0, (uint8_t)i) == CN_OK);
+    }
+    uint64_t before = os_sim_calls(OS_SIM_CALL_READ);
+    buf_prefetch(test->pool, run->temp.slot, pages, BUF_BATCH);
+    for (uint32_t i = 0; i < BUF_BATCH; i++) {
+        buf_frame *frame = nullptr;
+        CN_CHECK(buf_test_fix(test, &run->temp, i, 0, BUF_SHARED, &frame) == CN_OK);
+        CN_CHECK(buf_data(frame)[BUF_TEST_FILL_AT] == i);
+        buf_unfix(test->pool, frame, BUF_SHARED);
+    }
+    CN_CHECK(os_sim_calls(OS_SIM_CALL_READ) == before + 1);
+    buf_discard_file(test->pool, run->temp.slot);
+}
+
+CN_TEST(u_buf_temp_extent)
+{
+    static struct fault_run run;
+    os_sim_reset(1);
+    CN_CHECK(buf_test_start(&run.test, 1, 64ull << 20) == CN_OK);
+    CN_CHECK(buf_test_file_open(&run.test, &run.temp, "extent", true, BUF_TEST_SEED));
+    CN_CHECK(buf_test_run(&run.test, 1, extent_body, &run));
+    buf_test_file_close(&run.temp);
+    buf_test_stop(&run.test);
+}
+
 static void write_fail_body(void *arg, uint32_t, int *failed)
 {
     struct fault_run *run = arg;

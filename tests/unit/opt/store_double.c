@@ -153,7 +153,7 @@ cn_status store_catalog_get(struct txn *, uint8_t, uint64_t, struct cat_entry *o
     *out = (struct cat_entry){0};
     return CN_ERR_INTERNAL;
 }
-cn_status store_prop_set(struct txn *, struct store_wstate *, struct sch_wait_desc *, const struct store_owner *,
+cn_status store_prop_put(struct txn *, struct store_wstate *, struct sch_wait_desc *, const struct store_owner *,
                          uint64_t, const val_ref *)
 {
     return CN_ERR_INTERNAL;
@@ -269,6 +269,23 @@ cn_status store_named_graph_op(struct txn *, struct store_wstate *, struct sch_w
                                bool)
 {
     return CN_ERR_INTERNAL;
+}
+
+cn_status store_graph_resolve(struct txn *, const struct base_src *, uint64_t *)
+{
+    return CN_ERR_ENTITY_NOT_FOUND;
+}
+
+cn_status store_graph_replace(struct txn *, struct store_wstate *, struct sch_wait_desc *, const struct base_src *,
+                              uint64_t)
+{
+    return CN_ERR_INTERNAL;
+}
+
+cn_status store_userid_find(struct txn *, uint64_t, uint8_t, const val_ref *, bool *found, struct store_owner *)
+{
+    *found = false;
+    return CN_OK;
 }
 
 cn_status store_catalog_read(struct txn *, uint8_t, uint64_t, uint8_t *, uint32_t, uint32_t *, bool *)

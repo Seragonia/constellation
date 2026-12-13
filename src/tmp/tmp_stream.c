@@ -216,6 +216,12 @@ cn_status tmp_stream_read(struct tmp_reader *reader, uint8_t *dst, uint32_t cap,
     return want == 0 && ended ? CN_EOF : CN_OK;
 }
 
+void tmp_reader_skip_to(struct tmp_reader *reader, uint64_t pos)
+{
+    CN_ASSERT(pos >= reader->pos && pos <= reader->stream->length);
+    reader->pos = pos;
+}
+
 cn_status tmp_stream_read_at(struct tmp_stream *stream, uint64_t offset, uint8_t *dst, uint32_t cap, uint32_t *n)
 {
     *n = 0;

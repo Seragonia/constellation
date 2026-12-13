@@ -27,6 +27,7 @@ struct bt_cur {
     bool forward;
     bool has_bound; /* forward: the next leaf starts at bound; backward: the previous one ends below it */
     bool val_lob;
+    bool decoded; /* the caller still has this block, pinned or copied */
     bool guard;
     bool resume_bound; /* bt_skip_child left the leaf: the next step starts at the bound */
     bool last_child;   /* the leaf is its level-1 parent's last child, or the root */
@@ -62,6 +63,7 @@ static void cur_release(struct bt_cur *cur)
 {
     if (cur->held != nullptr) buf_unfix(cur->pool, cur->held, BUF_PIN);
     cur->held = nullptr;
+    cur->decoded = false;
 }
 
 static bool packed(const struct bt_cur *cur)
@@ -292,7 +294,7 @@ static bool cur_seek_leaf(struct bt_cur *cur, cn_slice key, uint8_t mode, bool *
     bool ok = frame_valid(frame, page_type_at(cur->tree, 0), cur->tree->tree_id, 0) && pg_n(leaf) > 0 &&
               leaf_key(cur, leaf, 0, buf, &first) && key_cmp(first, key) <= 0 &&
               leaf_position(cur, leaf, key, mode, &pos) && pos >= 0 && pos < (int64_t)pg_n(leaf);
-    bool same = ok && cur->held != nullptr && pos == cur->pos;
+    bool same = ok && cur->decoded && pos == cur->pos;
     if (ok && !same) {
         cur_release(cur);
         ok = cur_take(cur, leaf, (uint32_t)pos);
@@ -376,6 +378,11 @@ cn_status bt_entry(bt_cursor *cursor, cn_slice *key, cn_slice *val, bool *val_is
 
 cn_status bt_block(bt_cursor *cursor, struct fmt_block *out)
 {
+    return bt_block_copy(cursor, out, nullptr);
+}
+
+cn_status bt_block_copy(bt_cursor *cursor, struct fmt_block *out, uint8_t copy[FMT_PAGE_SIZE])
+{
     struct bt_cur *cur = cur_of(cursor);
     cur_release(cur);
     if (cur->state != CUR_ON || !packed(cur)) return cur->state == CUR_EOF ? CN_EOF : CN_ERR_ARGUMENT;
@@ -399,7 +406,9 @@ cn_status bt_block(bt_cursor *cursor, struct fmt_block *out)
         bool ok = frame_valid(frame, FMT_PAGE_LEAF_PACKED, cur->tree->tree_id, 0) &&
                   packed_block(leaf, cur->pos, &off, &rows, &len);
         const struct packed_form *form = packed_form_of(cur->tree->keyspace);
-        const base_cursor bytes = {leaf + off, leaf + off + len};
+        const uint8_t *body = leaf + off;
+        if (ok && copy != nullptr) body = memcpy(copy, body, len);
+        const base_cursor bytes = {body, body + len};
         // A packed leaf never changes in place: a block checked once since the frame's load is not checked again. The
         // first BUF_BLOCK_MARKS - 1 blocks have a mark each; the last mark stands for all the others, checked together
         // when one of them is first read.
@@ -430,7 +439,11 @@ cn_status bt_block(bt_cursor *cursor, struct fmt_block *out)
             sm_corruption_seen(cur->sm, cur->leaf.page_id);
             return CN_ERR_CORRUPT_PAGE;
         }
-        cur->held = frame;
+        cur->decoded = true;
+        if (copy == nullptr)
+            cur->held = frame;
+        else
+            buf_unfix(cur->pool, frame, BUF_PIN);
         return CN_OK;
     }
 }

@@ -1427,6 +1427,7 @@ static cn_status hgroup_choose(struct exec_ctx *ctx, const struct agg_item *item
     ctx->entry = item->entry;
     cn_status status = item->vt->finalize(ctx, next, &value);
     if (status == CN_OK) status = item->vt->step(ctx, acc, &value, 1);
+    if (status == CN_OK) handed_drop(ctx, &value);
     item->vt->close(ctx, next);
     return status;
 }
@@ -1629,6 +1630,7 @@ static cn_status hgroup_fanout(exec_op *oper, struct exec_batch *out, uint8_t *b
             val_ref value;
             ctx->entry = item.entry;
             CN_TRY(item.vt->finalize(ctx, body + off, &value));
+            item.vt->close(ctx, body + off); /* the row carries the count finalize handed over */
             if (!exec_value_write(&chosen, &value)) return CN_ERR_INTERNAL;
         }
         off = state_next(off, item.vt->state_bytes);

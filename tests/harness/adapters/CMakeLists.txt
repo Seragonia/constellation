@@ -39,8 +39,30 @@ if(CN_TCK)
   endforeach()
 endif()
 
-# c_gremlin_features waits on the engine: the C API library that runs statements is not built yet. With
-# -DCN_GREMLIN_FEATURES=ON it runs one ctest per TinkerPop feature file.
+# The openGQL TCK in downloads/opengql-tck-d5f9e882: with -DCN_GQL_TCK=ON, one ctest per feature file, named by its
+# folder and file, as two files share a name.
+option(CN_GQL_TCK "Register one ctest per openGQL TCK feature file" OFF)
+if(CN_GQL_TCK)
+  execute_process(COMMAND ${Python3_EXECUTABLE} -I ${CN_ADAPTERS}/gql_tck.py --list
+                  OUTPUT_VARIABLE gql_list COMMAND_ERROR_IS_FATAL ANY)
+  string(REPLACE "\n" ";" gql_list "${gql_list}")
+  foreach(entry IN LISTS gql_list)
+    if(entry)
+      string(REPLACE "|" ";" fields "${entry}")
+      list(GET fields 0 feature)
+      list(GET fields 1 cases)
+      get_filename_component(name ${feature} NAME_WE)
+      get_filename_component(folder ${feature} DIRECTORY)
+      get_filename_component(folder ${folder} NAME)
+      string(REPLACE "-" "_" folder ${folder})
+      cn_add_test(c_gql_tck_${folder}_${name} COMMAND ${Python3_EXECUTABLE} -I ${CN_ADAPTERS}/gql_tck.py --feature ${feature})
+      math(EXPR timeout "${cases} * 10")
+      set_tests_properties(c_gql_tck_${folder}_${name} PROPERTIES TIMEOUT ${timeout} LABELS gql_tck
+                           ENVIRONMENT "CN_SANITIZER_DLL_DIR=${CN_SANITIZER_DLL_DIR}")
+    endif()
+  endforeach()
+endif()
+
 option(CN_GREMLIN_FEATURES "Register one ctest per TinkerPop Gremlin feature file" OFF)
 if(CN_GREMLIN_FEATURES)
   execute_process(COMMAND ${Python3_EXECUTABLE} -I ${CN_ADAPTERS}/gremlin.py --list
@@ -53,9 +75,11 @@ if(CN_GREMLIN_FEATURES)
       list(GET fields 0 feature)
       list(GET fields 1 cases)
       get_filename_component(name ${feature} NAME_WE)
-      cn_add_test(c_gremlin_features_${name} COMMAND ${Python3_EXECUTABLE} -I ${CN_ADAPTERS}/gremlin.py --feature ${feature})
-      math(EXPR timeout "${cases} * 10")
-      set_tests_properties(c_gremlin_features_${name} PROPERTIES TIMEOUT ${timeout} LABELS gremlin
+      get_filename_component(folder ${feature} DIRECTORY)
+      get_filename_component(folder ${folder} NAME)
+      cn_add_test(c_gremlin_features_${folder}_${name} COMMAND ${Python3_EXECUTABLE} -I ${CN_ADAPTERS}/gremlin.py --feature ${feature})
+      math(EXPR timeout "300 + ${cases} * 10")
+      set_tests_properties(c_gremlin_features_${folder}_${name} PROPERTIES TIMEOUT ${timeout} LABELS gremlin
                            ENVIRONMENT "CN_SANITIZER_DLL_DIR=${CN_SANITIZER_DLL_DIR}")
     endif()
   endforeach()

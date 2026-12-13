@@ -28,7 +28,7 @@ static bool cli_blank(uint8_t byte)
     return byte == ' ' || byte == '\t' || byte == '\r';
 }
 
-/* openCypher, GQL and SQL/PGQ: strings in ' and ", names in `, comments // and slash-star; SQL/PGQ also --. Pairs are
+/* openCypher and GQL: strings in ' and ", names in `, comments // and slash-star; GQL also --. Pairs are
  * found by the previous character, so a block may end between the two. */
 static bool cli_scan_semicolon(struct cli_split *split, const uint8_t *bytes, uint64_t len, uint64_t *body,
                                uint64_t *used)
@@ -52,7 +52,7 @@ static bool cli_scan_semicolon(struct cli_split *split, const uint8_t *bytes, ui
             } else if (prev == '/' && (byte == '/' || byte == '*')) {
                 split->state = byte == '/' ? CLI_SCAN_LINE_COMMENT : CLI_SCAN_BLOCK_COMMENT;
                 split->prev = 0;
-            } else if (prev == '-' && byte == '-' && split->lang == CN_LANG_SQLPGQ) {
+            } else if (prev == '-' && byte == '-' && split->lang == CN_LANG_GQL) {
                 split->state = CLI_SCAN_LINE_COMMENT;
             }
             if (!cli_blank(byte) && byte != '\n') split->statement_text = true;

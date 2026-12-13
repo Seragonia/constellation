@@ -884,8 +884,9 @@ CN_TEST(u_sch_wait_frame)
 /* A word that changes without sch_wake, as the admission word does, still wakes a polled wait within milliseconds. */
 struct polled_run {
     _Atomic uint32_t word;
+    _Atomic uint32_t armed;
     _Atomic uint32_t done;
-    bool polled;
+    uint64_t resumed;
 };
 
 static enum sch_turn_result polled_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
@@ -893,9 +894,10 @@ static enum sch_turn_result polled_turn(void *state, struct sch_wait_desc *wait,
     struct polled_run *run = state;
     if (atomic_load_explicit(&run->word, memory_order_acquire) == 0) {
         sch_wait_arm_polled(wait, &run->word, 0);
-        run->polled = wait->polled;
+        atomic_store_explicit(&run->armed, wait->polled, memory_order_release);
         return SCH_WAIT;
     }
+    run->resumed = os_now_monotonic_ns();
     atomic_store_explicit(&run->done, 1, memory_order_release);
     *status = CN_OK;
     return SCH_DONE;
@@ -911,11 +913,11 @@ CN_TEST(u_sch_polled_wait)
     CN_CHECK(sch_test_start(&test, 2) == CN_OK);
     CN_CHECK(sch_owner_open(test.sch, SCH_TICKETS_DEFAULT, nullptr, &owner) == CN_OK);
     CN_CHECK(sch_task_spawn(test.sch, owner, SCH_CLASS_STATEMENT, polled_turn, &run, &task) == CN_OK);
-    sch_test_sleep(20);
+    CN_CHECK(sch_test_wait_count(&run.armed, 1));
     uint64_t changed = os_now_monotonic_ns();
     atomic_store_explicit(&run.word, 1, memory_order_release);
     CN_CHECK(sch_test_wait_count(&run.done, 1));
-    CN_CHECK(run.polled && os_now_monotonic_ns() - changed < 200000000);
+    CN_CHECK(run.resumed - changed < 200000000);
     sch_owner_close(test.sch, owner);
     sch_test_stop(&test);
 }

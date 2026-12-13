@@ -52,6 +52,8 @@ static cn_status spool_start(exec_op *oper, uint32_t idx, enum tmp_mode mode)
     struct apply_state *state = apply_of(oper);
     spool_drop(state, idx);
     CN_TRY(exec_spool_open(&state->spools[idx], exec_op_ctx(oper), mode));
+    // A chunk of a few rows stays in a slab: a call per outer row then opens no temp stream.
+    exec_spool_hold(&state->spools[idx]);
     state->spool_open[idx] = 1;
     return CN_OK;
 }
@@ -75,7 +77,7 @@ static cn_status arg_row(exec_op *oper, struct exec_batch *input, uint32_t live,
     CN_TRY(exec_batch_row_begin(arg));
     cn_status status = CN_OK;
     if (state->tagged) {
-        val_ref id = {.tag = FMT_TAG_INTEGER, .u.i = live - state->first};
+        val_ref id = {.tag = FMT_TAG_INTEGER, .u.i = (int64_t)(ctx->identity_start + (live - state->first))};
         status = exec_batch_cell_set(ctx, arg, 0, &id);
     }
     for (uint32_t k = 0; k < state->n_args && status == CN_OK; k++) {
@@ -211,10 +213,9 @@ static cn_status inner_id(exec_op *oper, uint32_t row, uint64_t *id)
     if (!state->tagged) return CN_OK;
     val_ref value;
     exec_cell_get(state->inner.batch, 0, row, &value);
-    if (value.tag != FMT_TAG_INTEGER || value.u.i < (int64_t)(state->outer - state->first) ||
-        value.u.i >= (int64_t)(state->end - state->first))
+    *id = (uint64_t)value.u.i - exec_op_ctx(oper)->identity_start;
+    if (value.tag != FMT_TAG_INTEGER || *id < state->outer - state->first || *id >= state->end - state->first)
         return base_error_set(exec_op_ctx(oper)->run.error, CN_ERR_INTERNAL, 0, "inner row out of outer-row order");
-    *id = (uint64_t)value.u.i;
     return CN_OK;
 }
 

@@ -11,10 +11,17 @@
 enum : uint32_t { IO_WRITE_BUF_AT = IO_HANDLE_BYTES, IO_WRITE_BUF_BYTES = MEM_SLAB_BYTES - IO_HANDLE_BYTES };
 
 struct io_pq_write;
+struct io_graph_write;
+struct io_arrow_write;
+struct io_json_write;
 
 struct io_write_state {
     struct exec_ctx *ctx;
-    struct io_sink *sink;
+    struct io_sink *sink;   /* the sink being written */
+    struct io_sink *first;  /* the sink given at open */
+    struct io_sink *second; /* a CSV pair's relationships file */
+    struct io_graph_write *graph; /* GraphML and CSV pairs: in graph_slab */
+    mem_slab graph_slab;
     const struct io_schema *schema;
     mem_slab work; /* the codec handle, then the buffer */
     mem_slab zout; /* compressed bytes on their way to the sink */
@@ -23,8 +30,10 @@ struct io_write_state {
     uint32_t len; /* bytes in the buffer */
     uint32_t col; /* the column being written, named in errors */
     struct io_csv_dialect dialect;
-    cn_slice null_text;
-    struct io_pq_write *pq; /* Parquet: its own slab */
+    struct base_src null_text;
+    struct io_pq_write *pq;       /* Parquet: its own slab */
+    struct io_arrow_write *arrow; /* Arrow IPC: its own slab */
+    struct io_json_write *json;   /* JSON Lines and JSON: its own slab */
     uint8_t format;
     uint8_t codec; /* the outer codec of a text format */
     bool header;
@@ -45,10 +54,35 @@ void io_write_column_name(const struct io_schema *schema, uint64_t index, char *
 /* The tag mask a column's declared tag stands for: one tag, with TRUE standing for both booleans; 0 for any. */
 uint32_t io_write_tags(uint8_t tag);
 
-/* Text formats: CSV and TSV rows, N-Triples and N-Quads statements. */
+/* Ends the first sink's bytes, the codec's included, and writes the second sink from then on. */
+cn_status io_write_switch(struct io_write_state *w);
+
+/* Text formats: CSV and TSV rows; N-Triples, N-Quads, Turtle, TriG, RDF/XML and JSON-LD statements; GraphML and CSV
+ * pairs. finish writes what closes the document. */
 uint32_t io_write_text_tags(uint8_t format);
 cn_status io_write_text_open(struct io_write_state *w);
 cn_status io_write_text_row(struct io_write_state *w, const struct exec_batch *batch, uint32_t row);
+cn_status io_write_text_finish(struct io_write_state *w);
+cn_status io_write_graph_open(struct io_write_state *w);
+void io_write_graph_close(struct io_write_state *w);
+
+/* String bytes escaped for a JSON string; a string, an IRI or their large form as a JSON string, quotes included. */
+cn_status io_write_json_bytes(struct io_write_state *w, const uint8_t *bytes, uint32_t n);
+cn_status io_write_json_string(struct io_write_state *w, const val_ref *v);
+
+/* JSON Lines and JSON: an object per row, keyed by the column names. */
+uint32_t io_write_json_tags(void);
+cn_status io_write_json_open(struct io_write_state *w);
+cn_status io_write_json_row(struct io_write_state *w, const struct exec_batch *batch, uint32_t row);
+cn_status io_write_json_finish(struct io_write_state *w);
+void io_write_json_close(struct io_write_state *w);
+
+/* Arrow IPC stream and file, over the same rows as Parquet: a record batch per group. */
+uint32_t io_write_arrow_tags(void);
+cn_status io_write_arrow_open(struct io_write_state *w);
+cn_status io_write_arrow_row(struct io_write_state *w, const struct exec_batch *batch, uint32_t row);
+cn_status io_write_arrow_finish(struct io_write_state *w);
+void io_write_arrow_close(struct io_write_state *w);
 
 /* Parquet. */
 uint32_t io_write_pq_tags(void);

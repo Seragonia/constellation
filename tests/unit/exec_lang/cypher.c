@@ -565,6 +565,15 @@ CN_TEST(u_exec_lang_delete)
         S("MATCH (n:D) DETACH DELETE n", ""),
         S("MATCH (n) RETURN count(n)", "1;"),
         S("CREATE (a:D)-[:T]->(b:D)", ""),
+        S("MATCH p = (:D)-->(:D) DELETE p RETURN count(*)", "1;"),
+        S("MATCH (n:D) RETURN count(n)", "0;"),
+        S("CREATE (a:D)-[:T]->(b:D)", ""),
+        S("MATCH p = (:D)-->(:D) WITH [p] AS ps UNWIND ps AS q DELETE q", ""),
+        S("MATCH (n:D) RETURN count(n)", "0;"),
+        E("MATCH (n {name: 'Bob'}) SET n.k = [{a: 1}]", CN_ERR_TYPE),
+        E("MATCH (n {name: 'Bob'}) SET n.k = {a: 1}", CN_ERR_TYPE),
+        S("MATCH (n {name: 'Bob'}) SET n.k = [[1], [2, 3]] RETURN n.k[1][0]", "2;"),
+        S("CREATE (a:D)-[:T]->(b:D)", ""),
         E("MATCH (a:D)-->() DELETE a", CN_ERR_CONSTRAINT),
     };
     RUN(list, GRAPH_PEOPLE);
@@ -633,8 +642,64 @@ CN_TEST(u_exec_lang_paths)
         S("MATCH p = allShortestPaths((a)-[*]->(b)) WHERE id(a) = 1 AND id(b) = 6 RETURN length(p)", "2;"),
         S("MATCH (a)-[r*2]->(b) WHERE id(a) = 1 RETURN [x IN r | id(x)]", "[500,501];[500,505];[503,504];"),
         S("MATCH (a)-[*]->(b) WHERE id(b) = 4 RETURN DISTINCT a", "n1;n2;n5;"),
+        S("MATCH (a)((x)-->(y) WHERE EXISTS { (y)-->() }){1,2}(b) WHERE id(a) = 1 RETURN b", "n2;n3;n4;n5;"),
+        S("MATCH (a)-->{1,2}(b WHERE COUNT { (b)-->() } = 0) WHERE id(a) = 1 RETURN b", "n6;"),
+        /* A subquery in a test of a search with a selector holds before the selector picks the paths. */
+        S("MATCH (a) WHERE id(a) = 1 RETURN [p = (a)-->+(b WHERE EXISTS { (b)-->(x) WHERE id(x) = 5 }) | id(b)]",
+          "[2];"),
+        S("MATCH (a) WHERE id(a) = 1 RETURN [p = (a)((x)-->(y) WHERE EXISTS { (y)-->(z) WHERE id(z) = 5 })+(b) "
+          "| id(b)]", "[2];"),
+        S("MATCH (a) WHERE id(a) = 1 RETURN [m IN [a] | COUNT { MATCH p = ANY SHORTEST "
+          "(m)-->+(b WHERE EXISTS { (b)-->(x) WHERE id(x) = 6 }) RETURN p }]", "[2];"),
+        S("MATCH p = ANY SHORTEST (a)-->+(m)-->(b) WHERE id(a) = 1 AND id(b) = 6 AND "
+          "EXISTS { (m)<--(x) WHERE id(x) = 2 } RETURN [n IN nodes(p) | id(n)]",
+          "[1,2,3,6];"),
+        S("MATCH p = ANY SHORTEST (a)((x)-->(y) WHERE COUNT { (y)<--() } = 1 OR id(y) = 6)+(b) WHERE id(a) = 1 AND "
+          "id(b) = 6 RETURN [n IN nodes(p) | id(n)]",
+          "[1,2,3,6];"),
+        S("MATCH p = ANY SHORTEST (a)-->+(b) WHERE id(a) = 1 AND EXISTS { (b)-->(c) WHERE id(c) = 6 } "
+          "RETURN [n IN nodes(p) | id(n)]",
+          "[1,2,3];[1,4];"),
+        S("MATCH p = SHORTEST 1 GROUPS (a)-->+(m WHERE EXISTS { (m)-->(c) WHERE id(c) = 5 })-->+(b) "
+          "WHERE id(a) = 1 AND id(b) = 6 RETURN [n IN nodes(p) | id(n)]",
+          "[1,2,3,6];"),
+        /* A group test whose subquery reads a later search, after both. */
+        S("MATCH (a)-->((x)-->(y) WHERE EXISTS { (y)-->(f) })+-->(b), (e)-->+(f WHERE id(f) = id(b)) WHERE id(a) = 1 "
+          "RETURN id(b), id(e)",
+          "4,1;6,1;6,2;6,4;6,5;"),
+        /* Nested groups: a test reads the group around it at its repetition, or the group nested in it as the list of
+         * that repetition; a group of groups that may repeat zero times holds vacuously then. */
+        S("MATCH p = (a)((x)-->((y)-->(z) WHERE id(z) > id(x) + 2)+)+(b) WHERE id(a) = 1 AND id(b) = 6 "
+          "RETURN [n IN nodes(p) | id(n)]",
+          "[1,2,5,4,6];[1,4,6];"),
+        S("MATCH p = (a)((x)-->((y)-->(z))+ WHERE size(z) > 1)+(b) WHERE id(a) = 1 AND id(b) = 6 "
+          "RETURN [n IN nodes(p) | id(n)]",
+          "[1,2,3,6];[1,2,5,4,6];"),
+        S("MATCH p = (a)((()-->())+ WHERE id(b) = 6){0,2}(b) WHERE id(a) = 1 RETURN [n IN nodes(p) | id(n)]",
+          "[1,2,3,6];[1,2,5,4,6];[1,4,6];[1];"),
+        /* Group lists stay right when hidden columns of the search sit between them. */
+        S("MATCH p = ANY SHORTEST (a)((u)-[r]->(v))+(b) WHERE id(a) = 1 AND id(b) = 6 AND all(x IN nodes(p) WHERE "
+          "id(x) > 0) RETURN [x IN u | id(x)], [x IN v | id(x)]",
+          "[1,4],[4,6];"),
     };
     RUN(list, GRAPH_CHAIN);
+}
+
+/* Nested groups on a line of seven: a group reads a sibling group of the same repetition around both. */
+CN_TEST(u_exec_lang_nested_groups)
+{
+    static const struct statement list[] = {
+        S("CREATE (:L {k: 1})-[:R]->(:L {k: 2})-[:R]->(:L {k: 3})-[:R]->(:L {k: 4})-[:R]->(:L {k: 5})-[:R]->"
+          "(:L {k: 6})-[:R]->(:L {k: 7})",
+          ""),
+        S("MATCH (a)(((x)-->(y))+ -->((u)-->(v) WHERE size(y) = 1)+ WHERE size(v) = 1)+(b) WHERE a.k = 1 AND b.k = 7 "
+          "RETURN [n IN y | n.k]",
+          "[2,5];"),
+        S("MATCH ANY SHORTEST (a)((x)-->((y)-->(z) WHERE EXISTS { (z)<--(w) WHERE w.k = x.k + 1 })+)+(b) WHERE a.k = 1 "
+          "AND b.k = 7 RETURN [n IN x | n.k]",
+          "[1,3,5];"),
+    };
+    RUN(list, GRAPH_EMPTY);
 }
 
 /* all and none test each element on its move; a null test drops the path, as false does. */

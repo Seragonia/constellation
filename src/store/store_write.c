@@ -133,6 +133,8 @@ static cn_status node_check(struct txn *txn, struct scratch *scr)
 
 static cn_status group_check(struct txn *txn, struct scratch *scr);
 
+_Thread_local uint32_t store_test_install_waits;
+
 /* Runs step idx, built in scr->step, from where state says it stopped. A step is appended once, then installed or
  * checked inside one edit under its key's guard; a miss releases everything, reads the page and runs the step again. */
 static cn_status step_run(struct txn *txn, struct wstate *state, struct sch_wait_desc *wait, struct scratch *scr,
@@ -159,6 +161,12 @@ static cn_status step_run(struct txn *txn, struct wstate *state, struct sch_wait
         // Its publication raises the catalog version, so no cached entry of the old version is read again.
         if (key.ptr[0] == FMT_KS_CATALOG >> 8 && key.ptr[1] == (FMT_KS_CATALOG & 0xFF)) txn_catalog_set(txn);
         state->appended = idx + 1;
+        if (store_test_install_waits != 0 && wait != nullptr) {
+            static _Atomic uint32_t ready = 1;
+            *wait = (struct sch_wait_desc){.word = &ready, .value = 0};
+            store_test_install_waits++;
+            return CN_WAIT;
+        }
     }
     memset(&scr->pos, 0, sizeof scr->pos);
     for (;;) {
@@ -2399,7 +2407,7 @@ cn_status store_check_row(struct txn *txn, const struct store_owner *owner, cons
         if (!presence && con.kind != CAT_CONSTRAINT_TYPE) continue;
         for (uint32_t j = 0; j < con.n_props; j++) {
             CN_TRY(image_find(after_image, con.props[j], &found, &tag));
-            if (presence && !found) return constraint_fail(txn, err, con.id);
+            if (presence && (!found || tag == FMT_TAG_NULL)) return constraint_fail(txn, err, con.id);
             if (con.kind == CAT_CONSTRAINT_TYPE && found && (con.spec.len < 1 || tag != con.spec.ptr[0]))
                 return constraint_fail(txn, err, con.id);
         }
@@ -2743,11 +2751,11 @@ static cn_status edit_read(const struct base_src *src, uint64_t off, uint8_t *ds
     return CN_OK;
 }
 
-cn_status store_prop_set(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+cn_status store_prop_put(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
                          const struct store_owner *owner, uint64_t prop, const val_ref *value)
 {
     if (owner->kind != FMT_TAG_NODE && owner->kind != FMT_TAG_RELATIONSHIP) return CN_ERR_ARGUMENT;
-    if (value != nullptr && value->tag == FMT_TAG_NULL) value = nullptr;
+    if (prop == FMT_PROP_USERID && value != nullptr && value->tag == FMT_TAG_NULL) return CN_ERR_TYPE;
     struct wstate *state = (struct wstate *)wst->opaque;
     struct store_stmt *stmt = *txn_stmt_state(txn);
     const bool rel = owner->kind == FMT_TAG_RELATIONSHIP;
@@ -2760,6 +2768,7 @@ cn_status store_prop_set(struct txn *txn, struct store_wstate *wst, struct sch_w
     struct store_set *labels_set = &node_work(txn)->b;
     bool covered = false;
     if (!state->started) {
+        if (value != nullptr) CN_TRY(val_check_property(txn_env(txn)->pool, value));
         // Everything read here is read again on a re-call until the first install, so state holds nothing of it yet;
         // the interning of a new property set is the only wait, and it keeps its own state in wst.
         uint64_t props = 0, labels = 0;

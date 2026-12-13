@@ -769,8 +769,7 @@ static bool punct_in(const char *punct, const char *const *set)
     return false;
 }
 
-/* After a ')': a pattern continues with an edge, '-' or '~' then '[', '-', '~' or '>', or '<' then '-' or '~'; joined
- * spellings count the same. */
+/* After a ')' a pattern continues with an edge or a juxtaposed path group starting with '(('. */
 static cn_status paren_decision(struct lang_scanner *scan, uint8_t *decision)
 {
     static const char *const dash[] = {"-", "~", nullptr};
@@ -785,7 +784,8 @@ static cn_status paren_decision(struct lang_scanner *scan, uint8_t *decision)
     scan->work = work;
     bool edge = (punct_in(punct[0], dash) && punct_in(punct[1], dash_next)) || punct_in(punct[0], joined) ||
                 (punct_is(punct[0], "<") && punct_in(punct[1], lt_next));
-    *decision = edge ? LANG_PAREN_PATTERN : LANG_PAREN_EXPRESSION;
+    bool group = punct_is(punct[0], "(") && punct_is(punct[1], "(");
+    *decision = edge || group ? LANG_PAREN_PATTERN : LANG_PAREN_EXPRESSION;
     return CN_OK;
 }
 

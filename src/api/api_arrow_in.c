@@ -87,7 +87,7 @@ struct ai_items {
     int64_t start, count;
 };
 
-enum : uint8_t { F_BYTES, F_LIST, F_MAP, F_STRUCT };
+enum : uint8_t { F_BYTES, F_LIST, F_MAP, F_STRUCT, F_DECIMAL };
 
 /* A value being written: a run of bytes, or a container's items. */
 struct ai_frame {
@@ -97,6 +97,9 @@ struct ai_frame {
     uint64_t left;
     int64_t next;
     struct ai_vec order; /* a map's entries in key order; also measure's at this depth */
+    struct val_dec_stream dec; /* a decimal text's encoding, written in pieces from src over text */
+    struct base_src src;
+    cn_slice text;
     uint8_t type;
     bool key; /* a map's or struct's key is next */
 };
@@ -826,7 +829,7 @@ static cn_status small(struct api_arrow_in *ai, const struct ai_node *n, const s
                        uint8_t *dst, uint32_t *len)
 {
     // The struct forms read their children; the others, but booleans and decimal text, buffer 1.
-    const bool plain = n->kind < AI_S_TIME && n->kind != AI_BOOL && n->kind != AI_DECIMAL_TEXT;
+    const bool plain = n->kind < AI_S_TIME && n->kind != AI_BOOL;
     const void *data = plain ? buffer(ai, a, 1) : nullptr;
     if (plain && data == nullptr) return ai->status;
     switch ((enum ai_kind)n->kind) {
@@ -863,20 +866,6 @@ static cn_status small(struct api_arrow_in *ai, const struct ai_node *n, const s
         struct buf_sink sink = {.base.write = buf_write, .bytes = dst, .cap = AI_SCRATCH};
         if (api_value_encode(&value, &sink.base) != CN_OK)
             return fail(ai, false, CN_ERR_IMPORT_CORRUPT, "a bad decimal");
-        *len = sink.len;
-        return CN_OK;
-    }
-    case AI_DECIMAL_TEXT: {
-        const uint8_t *ptr = nullptr;
-        uint64_t text_len = 0;
-        CN_TRY(text_of(ai, n, a, p, &ptr, &text_len));
-        const cn_slice text = {ptr, text_len};
-        const struct base_src src = base_src_slice(&text);
-        struct buf_sink sink = {.base.write = buf_write, .bytes = dst, .cap = FMT_INLINE_VALUE_MAX};
-        const cn_status status = val_dec_parse(&src, &sink.base);
-        if (status == CN_ERR_IMPORT_LIMIT)
-            return fail(ai, false, CN_ERR_IMPORT_LIMIT, "a decimal above %u bytes", FMT_INLINE_VALUE_MAX);
-        if (status != CN_OK) return fail(ai, false, CN_ERR_IMPORT_CORRUPT, "a decimal column holds '%.40s'", ptr);
         *len = sink.len;
         return CN_OK;
     }
@@ -976,7 +965,7 @@ static cn_status small(struct api_arrow_in *ai, const struct ai_node *n, const s
 
 /* Measuring and checking */
 
-enum : uint8_t { SHAPE_SMALL, SHAPE_TEXT, SHAPE_VECTOR, SHAPE_LIST, SHAPE_MAP, SHAPE_STRUCT };
+enum : uint8_t { SHAPE_SMALL, SHAPE_TEXT, SHAPE_VECTOR, SHAPE_LIST, SHAPE_MAP, SHAPE_STRUCT, SHAPE_DECIMAL };
 
 static uint8_t shape_of(uint8_t kind)
 {
@@ -986,6 +975,7 @@ static uint8_t shape_of(uint8_t kind)
     case AI_FIXED_BYTES:
     case AI_S_RDF: return SHAPE_TEXT;
     case AI_VECTOR: return SHAPE_VECTOR;
+    case AI_DECIMAL_TEXT: return SHAPE_DECIMAL;
     case AI_LIST:
     case AI_LIST_VIEW:
     case AI_FIXED_LIST: return SHAPE_LIST;
@@ -1165,6 +1155,20 @@ static cn_status vector_of(struct api_arrow_in *ai, const struct ai_node *n, str
     return CN_OK;
 }
 
+/* A decimal text cell opened as the encoding it gives, of any length, and that encoding's size. */
+static cn_status decimal_open(struct api_arrow_in *ai, const struct ai_node *n, struct ai_at at,
+                              struct val_dec_stream *dec, struct base_src *src, cn_slice *text, uint64_t *size)
+{
+    const uint8_t *ptr = nullptr;
+    uint64_t len = 0;
+    CN_TRY(text_of(ai, n, at.arr, at.arr->offset + at.i, &ptr, &len));
+    *text = (cn_slice){ptr, len};
+    *src = base_src_slice(text);
+    if (val_dec_stream_open(dec, src, size) != CN_OK)
+        return fail(ai, false, CN_ERR_IMPORT_CORRUPT, "a decimal column holds '%.*s'", (int)(len < 40 ? len : 40), ptr);
+    return CN_OK;
+}
+
 static cn_status measure(struct api_arrow_in *ai, struct ai_at at, uint32_t depth, uint64_t *size)
 {
     bool null = false;
@@ -1201,6 +1205,12 @@ static cn_status measure(struct api_arrow_in *ai, struct ai_at at, uint32_t dept
         CN_TRY(vector_of(ai, n, at, &ptr, &len));
         *size = 6 + len;
         return CN_OK;
+    }
+    case SHAPE_DECIMAL: {
+        struct val_dec_stream dec;
+        struct base_src src;
+        cn_slice text;
+        return decimal_open(ai, n, at, &dec, &src, &text, size);
     }
     default: {
         uint64_t count = 0, byte_len = 0;
@@ -1287,6 +1297,18 @@ static cn_status start(struct api_arrow_in *ai, struct ai_at at, uint32_t depth)
         pend_u32(ai, n->width);
         return push_bytes(ai, ptr, len);
     }
+    case SHAPE_DECIMAL: {
+        // The head goes to pend, where a large cell's tag is taken from; the limbs follow in pieces.
+        struct ai_frame *frame = nullptr;
+        uint64_t size = 0;
+        uint32_t got = 0;
+        CN_TRY(push(ai, &frame));
+        frame->type = F_DECIMAL;
+        CN_TRY(decimal_open(ai, n, at, &frame->dec, &frame->src, &frame->text, &size));
+        CN_TRY(val_dec_stream_next(&frame->dec, ai->pend + ai->pend_len, frame->dec.head_len, &got));
+        ai->pend_len += got;
+        return CN_OK;
+    }
     default: {
         uint64_t count = 0, byte_len = 0;
         CN_TRY(content(ai, n, at, depth, &count, &byte_len));
@@ -1342,6 +1364,14 @@ static cn_status pump(struct api_arrow_in *ai, bool *done)
             ai->len += n;
             f->bytes += n;
             f->left -= n;
+            continue;
+        }
+        if (f->type == F_DECIMAL) {
+            if (room == 0) return CN_OK;
+            uint32_t n = 0;
+            CN_TRY(val_dec_stream_next(&f->dec, ai->out + ai->len, room, &n));
+            ai->len += n;
+            if (n < room) ai->top--;
             continue;
         }
         if (f->next == f->items.count) {

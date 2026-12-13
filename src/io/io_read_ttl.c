@@ -402,7 +402,9 @@ static cn_status resolve(struct ttl *t, const struct io_nt_term *ref, struct ttl
     CN_TRY(io_nt_decode(t->cur.line, ref, buf, sizeof buf, work_push, t));
     struct range_src ref_range = {t, ref_off, false}, base_range = {t, t->st->base_off, true};
     const struct base_src ref_src = {t->top - ref_off, range_read, &ref_range};
-    const struct base_src base_src = {t->st->base_len, range_read, &base_range};
+    const struct base_src base_src = t->st->base_off == UINT64_MAX
+                                         ? t->reader->options->base_iri
+                                         : (struct base_src){t->st->base_len, range_read, &base_range};
     const struct base_iri_stack stack = {piece_push, piece_pop, t};
     uint64_t pieces_off = t->top;
     uint64_t len = 0;
@@ -418,10 +420,9 @@ static cn_status resolve(struct ttl *t, const struct io_nt_term *ref, struct ttl
         }
         for (uint64_t done = 0; done < n;) {
             uint32_t chunk = n - done < sizeof buf ? (uint32_t)(n - done) : (uint32_t)sizeof buf;
-            if (piece.from == BASE_IRI_BASE)
-                CN_TRY(io_csv_names_read(t->reader, t->st->base_off + piece.start + done, chunk, buf));
-            else
-                CN_TRY(work_read(t, ref_off + piece.start + done, buf, chunk));
+            const struct base_src *src = piece.from == BASE_IRI_BASE ? &base_src : &ref_src;
+            CN_TRY(src->read_at(src, piece.start + done, buf, chunk, &chunk));
+            if (chunk == 0) return CN_ERR_INTERNAL;
             CN_TRY(work_push(t, (cn_slice){buf, chunk}));
             done += chunk;
         }
@@ -1059,19 +1060,25 @@ cn_status io_ttl_open(struct io_reader_state *reader)
 {
     struct io_ttl_state *st = io_csv_ttl(reader);
     *st = (struct io_ttl_state){.line = 1, .graph_tag = FMT_TAG_NULL};
-    cn_slice base = reader->options->base_iri;
-    if (base.len == 0) return CN_OK;
-    struct io_nt_line line = {.mem = base.ptr, .len = base.len};
-    uint32_t i = 0;
-    while (i < base.len && base.ptr[i] != ':' && base.ptr[i] != '/' && base.ptr[i] != '?' && base.ptr[i] != '#') i++;
-    if (i == 0 || i == base.len || base.ptr[i] != ':' || base.len > UINT32_MAX || io_nt_at(&line, 0) < 0)
-        return base_error_set(reader->ctx->run.error, CN_ERR_ARGUMENT, 0, "base_iri is not an absolute IRI");
-    uint32_t head[2] = {ENTRY_BASE, (uint32_t)base.len};
-    CN_TRY(io_csv_names_add(reader, (const uint8_t *)head, sizeof head));
-    st->base_off = io_csv_names_len(reader);
-    st->base_len = base.len;
-    st->has_base = true;
-    return io_csv_names_add(reader, base.ptr, (uint32_t)base.len);
+    const struct base_src *base = &reader->options->base_iri;
+    if (base->len == 0) return CN_OK;
+    uint8_t buf[512];
+    for (uint64_t off = 0; off < base->len;) {
+        uint32_t got = 0;
+        CN_TRY(base->read_at(base, off, buf, sizeof buf, &got));
+        if (got == 0) return CN_ERR_INTERNAL;
+        for (uint32_t i = 0; i < got; i++) {
+            if (buf[i] == ':' && off + i > 0) {
+                st->base_off = UINT64_MAX;
+                st->has_base = true;
+                return CN_OK;
+            }
+            if (buf[i] == ':' || buf[i] == '/' || buf[i] == '?' || buf[i] == '#') goto invalid;
+        }
+        off += got;
+    }
+invalid:
+    return base_error_set(reader->ctx->run.error, CN_ERR_ARGUMENT, 0, "base_iri is not an absolute IRI");
 }
 
 static cn_status finish(struct io_ttl_state *st, bool closes)

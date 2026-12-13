@@ -416,8 +416,7 @@ cn_status bt_build_add_block(struct bt_builder *bld, const struct fmt_block *blo
     for (uint32_t row = 0; row_sums != nullptr && row < block->n_rows; row++) {
         uint8_t bytes[FMT_INNER_SUMMARY_MAX];
         base_wcursor out = {bytes, bytes + sizeof bytes};
-        if (row_sums[row].kind < FMT_SUMMARY_INT || row_sums[row].kind > FMT_SUMMARY_PREFIX ||
-            !fmt_summary_encode(&row_sums[row], &out))
+        if (row_sums[row].kind > FMT_SUMMARY_PREFIX || !fmt_summary_encode(&row_sums[row], &out))
             return CN_ERR_ARGUMENT;
     }
     uint8_t first[8 * FMT_ARITY_MAX], last[8 * FMT_ARITY_MAX];

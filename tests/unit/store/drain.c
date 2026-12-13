@@ -840,6 +840,7 @@ static void scan_body(void *arg, uint32_t, int *failed)
         steps += stepped == CN_OK;
         const struct store_rows *rows = nullptr;
         status = store_iter_next_rows(&iter, &rows);
+        CN_CHECK(buf_pins_held(test->b.ctx.pool) == 0);
         if (status != CN_OK) break;
         for (uint32_t i = 0; i < rows->n; i++, next++) {
             const struct store_key want = prop_key(next);
@@ -940,6 +941,72 @@ CN_TEST(u_store_read_during_drain)
     stop(test);
 }
 
+/* ---- a key's versions trimmed over several steps ---- */
+
+enum : uint32_t { HOT_VERSIONS = 1000, HOT_PAD = 400, HOT_ID = 7 };
+
+static void hot_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    CN_CHECK(make_graph(test, G, "g") && drain_all() == CN_EOF);
+    for (int64_t version = 1; version <= HOT_VERSIONS; version++)
+        CN_CHECK(write_ids(test, G, HOT_ID, HOT_ID + 1, 1, HOT_PAD, version));
+    CN_CHECK(step(store_drain_step, 0) == CN_OK && meta_rows(test, FMT_KS_DRAIN, FMT_KS_HIST, G) == 1);
+    uint64_t steps = 0;
+    for (;;) {
+        const cn_status stepped = step(store_trim_step, 0);
+        CN_CHECK(stepped == CN_OK || stepped == CN_EOF);
+        CN_CHECK(reads(test, G, HOT_ID, HOT_ID + 1, HOT_PAD, HOT_VERSIONS, 0, 0));
+        if (stepped == CN_EOF) break;
+        steps++;
+    }
+    CN_CHECK(steps > 2 && delta_rows(test, FMT_KS_HIST, G) == 0);
+}
+
+/* One key with 1,000 committed versions of 400-byte keys, folded by one drain step and trimmed in many steps: a read on
+ * the current view after each step reads the newest version. */
+CN_TEST(u_store_trim_newest_last)
+{
+    struct txn_test *test = &drain_test;
+    CN_CHECK(start(test, 2));
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, hot_body, test));
+    stop(test);
+}
+
+/* ---- a read-only scan whose view a drain froze under it ---- */
+
+static void past_freeze_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    static struct store_iter iter;
+    const struct store_key low = row_key(G, 0, 0);
+    const uint8_t none = 0;
+    CN_CHECK(make_graph(test, G, "g") && write_ids(test, G, 0, DURING_N, 1, 0, 1) && drain_all() == CN_EOF);
+    CN_CHECK(write_ids(test, G, 0, DURING_N, 1, 0, 2));
+    struct txn *txn = begin_ro(test);
+    CN_CHECK(txn != nullptr && store_iter_open(&iter, txn, &test->b.ctx, FMT_KS_HIST, G, 0, store_key_slice(&low),
+                                               (cn_slice){&none, 0}, nullptr) == CN_OK);
+    uint64_t next = 0;
+    cn_status status = CN_OK;
+    CN_CHECK(batch_is(&iter, &next, 2, &status) && status == CN_OK);
+    CN_CHECK(write_ids(test, G, 0, DURING_N, 1, 0, 3) && drain_all() == CN_EOF && delta_rows(test, 0, G) == 0);
+    while (status == CN_OK) CN_CHECK(batch_is(&iter, &next, 2, &status));
+    store_iter_close(&iter);
+    CN_CHECK(next == DURING_N && ids_are(txn, G, 0, DURING_N, 0, 2, 0, 0));
+    txn_rollback(txn);
+    CN_CHECK(reads(test, G, 0, DURING_N, 0, 3, 0, 0));
+}
+
+/* A read-only scan opened on the current view at S, then a commit above S folded and trimmed by a drain: the rest of
+ * the scan, and point reads in the same transaction, read the rows as of S. */
+CN_TEST(u_store_ro_scan_past_freeze)
+{
+    struct txn_test *test = &drain_test;
+    CN_CHECK(start(test, 2));
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, past_freeze_body, test));
+    stop(test);
+}
+
 /* Every row of a KS_NPROP scan through store_iter_next_block, checked against values, and the rows it took whole. */
 static bool block_scan(struct txn_test *test, uint64_t moved, uint64_t added, uint64_t *whole)
 {
@@ -955,6 +1022,7 @@ static bool block_scan(struct txn_test *test, uint64_t moved, uint64_t added, ui
     bool ok = true, extra = false;
     cn_status status = CN_OK;
     while (ok && (status = store_iter_next_block(&iter, &block)) == CN_OK) {
+        ok = buf_pins_held(test->b.ctx.pool) == 0;
         for (uint32_t i = 0; ok && i < block.n_rows; i++, seen++) {
             const bool is_added = !extra && next == added + 1 && block.columns[1][i] == 6;
             const int64_t want = is_added ? 9 : block.columns[0][i] == moved ? 7 : 0;
@@ -1561,9 +1629,24 @@ static void gate_body(void *arg, uint32_t, int *failed)
     CN_CHECK(writer_begins(test, nullptr) == CN_WAIT && reader_begins(test));
     const _Atomic uint32_t cancel = 1;
     CN_CHECK(writer_begins(test, &cancel) == CN_ERR_CANCELLED);
+    // A failed step ends the task that would have reopened the gate, so it reopens it; the next good step shuts it.
+    store_drain_test_fail = CN_ERR_IO;
+    CN_CHECK(step(store_drain_step, 0) == CN_ERR_IO && atomic_load(&drain_store->delta_gate) == 0);
+    CN_CHECK(writer_begins(test, nullptr) == CN_OK);
+    CN_CHECK(step(store_drain_step, 0) == CN_OK && writer_begins(test, nullptr) == CN_WAIT);
     uint32_t steps = 0;
     cn_status status = CN_OK;
-    for (; status == CN_OK && writer_begins(test, nullptr) == CN_WAIT; steps++) status = step(store_drain_step, 0);
+    bool disk_full = false;
+    for (; status == CN_OK && writer_begins(test, nullptr) == CN_WAIT; steps++) {
+        if (!disk_full && delta_bytes(test) <= 2 * (4u << 20)) {
+            store_drain_test_fail = CN_ERR_DISK_FULL;
+            CN_CHECK(step(store_drain_step, 0) == CN_ERR_DISK_FULL);
+            CN_CHECK(writer_begins(test, nullptr) == CN_ERR_DISK_FULL && reader_begins(test));
+            disk_full = true;
+        }
+        status = step(store_drain_step, 0);
+    }
+    CN_CHECK(disk_full);
     CN_CHECK(status == CN_OK || status == CN_EOF);
     CN_CHECK(steps > 2 && delta_bytes(test) < 2 * (4u << 20) && drain_all() == CN_EOF);
     CN_CHECK(writer_begins(test, nullptr) == CN_OK && delta_rows(test, 0, G) == 0 &&
@@ -1572,7 +1655,8 @@ static void gate_body(void *arg, uint32_t, int *failed)
 
 /* The delta passes twice the cap while a read-write transaction holds the horizon: drain finds nothing to fold and a
  * new writer begins. Once the holder ends, the first drain step sets the gate: a new writer waits, a reader does not,
- * a cancelled one stops; the gate opens again once drain brings the delta below the cap. */
+ * a cancelled one stops; a step that fails opens the gate, and the next one that works shuts it again; the gate opens
+ * for good once drain brings the delta below the cap. */
 CN_TEST(u_drain_begin_wait)
 {
     struct txn_test *test = &drain_test;
@@ -2026,5 +2110,48 @@ CN_TEST(u_store_drain_wide_values)
     struct txn_test *test = &drain_test;
     CN_CHECK(start(test, 2));
     CN_CHECK(buf_test_run(&test->b.s.base, 1, wide_body, test));
+    stop(test);
+}
+
+/* Properties of 40 nodes, bytes on the odd ones and strings on the even ones: the drain builds leaves whose rows have
+ * no bounds, and every value reads back. */
+static void unordered_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    CN_CHECK(make_graph(test, G, "g"));
+    struct txn *txn = begin_stmt(test);
+    CN_CHECK(txn != nullptr);
+    for (uint64_t node = 1; node <= 40; node++) {
+        const uint8_t body[4] = {0xFF, 0x00, (uint8_t)node, 'x'};
+        const val_ref value = {.tag = node % 2 == 1 ? FMT_TAG_BYTES : FMT_TAG_STRING, .u.s = {body + 3, 1}};
+        const val_ref bytes = {.tag = FMT_TAG_BYTES, .u.s = {body, 3}};
+        const struct store_key key = prop_key(node);
+        CN_CHECK(put_at(txn, store_key_slice(&key), node % 2 == 1 ? &bytes : &value) == CN_OK);
+    }
+    CN_CHECK(end_commit(test, txn) && drain_all() == CN_EOF && delta_rows(test, FMT_KS_NPROP, G) == 0);
+    struct txn *ro = begin_ro(test);
+    CN_CHECK(ro != nullptr);
+    for (uint64_t node = 1; node <= 40; node++) {
+        const struct store_key key = prop_key(node);
+        uint8_t val[STORE_DVAL_MAX];
+        uint32_t len = 0;
+        bool lob = false, found = false;
+        CN_CHECK(store_point_read(ro, FMT_KS_NPROP, G, 0, store_key_slice(&key), val, &len, &lob, &found) == CN_OK);
+        val_ref got;
+        base_cursor cur = {val, val + len};
+        CN_CHECK(found && !lob && val_decode(&cur, &got));
+        if (node % 2 == 1)
+            CN_CHECK(got.tag == FMT_TAG_BYTES && got.u.s.len == 3 && got.u.s.ptr[2] == (uint8_t)node);
+        else
+            CN_CHECK(got.tag == FMT_TAG_STRING && got.u.s.len == 1 && got.u.s.ptr[0] == 'x');
+    }
+    txn_rollback(ro);
+}
+
+CN_TEST(u_store_drain_unordered_values)
+{
+    struct txn_test *test = &drain_test;
+    CN_CHECK(start(test, 2));
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, unordered_body, test));
     stop(test);
 }

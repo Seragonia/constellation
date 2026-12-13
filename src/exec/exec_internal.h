@@ -16,6 +16,17 @@ bool exec_lob_is_temp(const struct run_ctx *run, const val_ref *src_value);
 const struct run_ctx *exec_lobs_run(const struct exec_lobs *lobs);
 /* Marks a counted overflow body whose own references the table gives back when it drops the body. */
 cn_status exec_lob_mark_body(struct exec_lobs *lobs, const lob_loc *loc);
+/* The values an expression evaluation makes (fn_out_end) are marked made: their one count is the evaluation's.
+ * exec_lobs_mark is a position in the order they were made; exec_lobs_made_drop gives back the count of every value
+ * marked made since from, but those the keep values name, which stay listed from from on. An evaluation does it at its
+ * end for all but its results, and a loop at each item for all but its accumulator; the caller of an evaluation does
+ * it once it stored the results (cell set takes its own count). Marks nest: a drop is made before any older mark's.
+ * A value any count of which was given back is no longer marked. lobs may be nullptr. */
+void exec_lob_made(struct exec_lobs *lobs, const lob_loc *loc);
+uint64_t exec_lobs_mark(const struct exec_lobs *lobs);
+void exec_lobs_made_drop(struct exec_lobs *lobs, uint64_t from, const val_ref *keep, uint32_t n_keep);
+/* Whether an expression program is running on ctx, not only a function with the scratch of exec_scratch_run. */
+bool exec_expr_running(const struct exec_ctx *ctx);
 void exec_ov_body_drop(struct exec_lobs *lobs, const struct run_ctx *run, const lob_loc *loc);
 
 /* One value as bytes: its tag, then 8 bytes of a scalar, the 40 raw bytes, or a u16 length and the content. Read
@@ -134,6 +145,17 @@ cn_status exec_ov_open_body(struct exec_ctx *ctx, const val_ref *body, uint32_t 
 /* Adds or gives back the references a body holds on temp large values, as its row does. */
 cn_status exec_body_refs(struct exec_ctx *ctx, const val_ref *body, uint32_t n_cols, bool add);
 cn_status exec_ov_next(struct exec_ov_iter *iter, uint32_t *col, val_ref *out); /* CN_EOF after the last */
+/* exec_cell_read for several columns of one row: a column at or after the last one read costs only the overflow
+ * entries between the two, so a wide row read in column order is one pass over its body. open is false before a row's
+ * first read; out borrows the batch or the reader until the next read. */
+struct exec_row_reader {
+    struct exec_ov_iter iter;
+    val_ref value; /* the entry read ahead, of column at; at is UINT32_MAX after the last entry */
+    uint32_t at, last;
+    bool open, ahead;
+};
+cn_status exec_row_read(struct exec_ctx *ctx, struct exec_row_reader *reader, const struct exec_batch *batch,
+                        uint32_t row, uint32_t col, val_ref *out);
 
 /* Writes a value's bytes to a new temp large value and returns its LOB_REF, counted once in lobs. */
 cn_status exec_lob_spill(struct exec_ctx *ctx, const val_ref *src_value, val_ref *out);
@@ -377,6 +399,7 @@ uint64_t exec_hg_hash(const uint8_t *key, uint32_t len);
 extern uint64_t exec_hg_test_mask;
 extern bool exec_hg_test_fixed;       /* for tests: mem_grant_grow is never asked: min_slabs and extra_slabs are all */
 extern uint64_t exec_hg_test_spilled; /* for tests: partition streams written by every table so far */
+extern uint64_t exec_sort_test_input_parks; /* for tests: parks asked of a Sort that was still taking rows */
 extern uint64_t exec_hg_test_moved;   /* for tests: slots moved right by every placement so far */
 uint64_t exec_hg_spills(const struct exec_hg *hg);
 /* A multi table. Its build records go in with exec_hg_insert. exec_hg_built ends the build: *spilled
@@ -478,6 +501,8 @@ extern const exec_vtab exec_seek_vtab;
 
 /* The write operators: Create, SetProperty, SetLabels, RemoveProperty, RemoveLabels, Delete, Merge. */
 extern const exec_vtab exec_write_vtab;
+cn_status exec_write_save(exec_op *oper);
+cn_status exec_save_slab(exec_op *oper, mem_slab *slot);
 extern const exec_vtab exec_join_vtab;
 extern const exec_vtab exec_apply_vtab;
 extern const exec_vtab exec_union_vtab;
@@ -526,7 +551,7 @@ cn_status exec_agg_merge(struct exec_ctx *ctx, plan_ref items, uint32_t n_items,
 /* The built-in operator kinds' vtables, nullptr for a kind this version does not run. */
 const exec_vtab *exec_op_vtab(uint16_t kind);
 
-/* Ops and stages of one statement; the stage plan is a chain of at most this many. */
+/* Ops and stages of one frame. A longer chain keeps its top part and reads the rest through a feed. */
 enum : uint32_t { EXEC_CHAIN_MAX = EXEC_STAGE_OPS_MAX, EXEC_STAGES_MAX = 32 };
 struct exec_chain {
     plan_ref node[EXEC_CHAIN_MAX]; /* upstream first */
@@ -535,6 +560,8 @@ struct exec_chain {
     uint8_t eager[EXEC_STAGES_MAX]; /* and an Eager cut it: index postings are flushed first */
     uint32_t n_ops;
     uint32_t n_stages;
+    uint32_t peak; /* slabs of the costliest stage */
+    uint8_t feed; /* node[0] is the rest of a longer chain, run as a sub-plan whose rows the chain reads */
 };
 cn_status exec_chain_plan(struct plan_arena *arena, plan_ref root, uint32_t grant_slabs, struct exec_chain *out);
 
@@ -550,6 +577,7 @@ const struct func_entry *exec_agg_core_rows(uint32_t *n);
 const struct func_entry *exec_effect_rows(uint32_t *n);
 const struct func_entry *exec_fn_gtype_rows(uint32_t *n);
 const struct func_entry *exec_fn_gby_rows(uint32_t *n);
+cn_status fn_entry_part(struct exec_ctx *ctx, const val_ref *entry, bool keys, bool token, val_ref *out);
 const struct func_entry *exec_agg_gremlin_rows(uint32_t *n);
 void exec_effects_close(struct exec_ctx *ctx);
 
@@ -562,10 +590,10 @@ cn_status fn_temporal_sub(struct exec_ctx *ctx, const val_ref *left, const val_r
 cn_status fn_duration_mul(struct exec_ctx *ctx, const val_ref *left, const val_ref *right, val_ref *out);
 cn_status fn_duration_div(struct exec_ctx *ctx, const val_ref *left, const val_ref *right, val_ref *out);
 
-/* The worker's rand() position, so a replayed evaluation draws the same values again. */
-uint64_t fn_rand_save(void);
-void fn_rand_restore(uint64_t state);
-uint64_t fn_rand_u64(const struct exec_ctx *ctx); /* the next draw of that sequence */
+uint64_t fn_rand_u64(struct exec_ctx *ctx);
+/* nextDouble() of the java.util.Random stream of a seeded Gremlin step (seed, number), as coin() draws it. */
+cn_status fn_seeded_double(struct exec_ctx *ctx, const val_ref *seed, const val_ref *number, double *out);
+bool exec_batch_flat(const struct exec_batch *batch);
 cn_status fn_type_error(struct exec_ctx *ctx);    /* CN_ERR_TYPE, EXEC_DETAIL_ARG_TYPE */
 cn_status fn_value_error(struct exec_ctx *ctx);   /* CN_ERR_ARGUMENT, EXEC_DETAIL_ARG_VALUE */
 bool fn_is_null(const val_ref *value);            /* null or unbound */

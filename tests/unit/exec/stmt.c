@@ -295,6 +295,149 @@ CN_TEST(u_exec_push_yield)
     CN_CHECK(ok);
 }
 
+
+static struct {
+    struct exec_stmt stmt;
+    struct sch_owner *owner;
+    _Atomic uint32_t gate, system;
+    unsigned waits, wakes, rows;
+    cn_status result;
+    bool started;
+} blocked;
+
+static enum sch_turn_result wake_step(void *state, struct sch_wait_desc *, cn_status *status)
+{
+    _Atomic uint32_t *word = state;
+    blocked.wakes++;
+    atomic_store(word, 1);
+    sch_wake(fixture.ctx.sch, word);
+    *status = CN_OK;
+    return SCH_DONE;
+}
+
+static cn_status blocked_push(exec_op *oper, struct exec_batch *input)
+{
+    if (oper->phase < 2) {
+        _Atomic uint32_t *word = oper->phase == 0 ? &blocked.gate : &blocked.system;
+        if (atomic_load(word) == 0) {
+            struct sch_task *task = nullptr;
+            CN_TRY(sch_task_spawn(fixture.ctx.sch, blocked.owner, SCH_CLASS_TREE_MAINTENANCE, wake_step, word, &task));
+            sch_wait_arm(fixture.ctx.wait, word, 0);
+            return CN_WAIT;
+        }
+        oper->phase++;
+        if (oper->phase == 1) return CN_PENDING;
+    }
+    if (!exec_pass_ok(oper, input)) return CN_ERR_INTERNAL;
+    exec_pass(oper);
+    return CN_OK;
+}
+
+static cn_status blocked_open(void)
+{
+    static const exec_vtab vt = {yield_open, blocked_push, nullptr, exec_no_park, exec_no_park, exec_no_shrink,
+                                 exec_no_close};
+    const struct exec_op_decl decl = {.min_slabs = 1, .want_slabs = 1, .flags = EXEC_OP_KEEPS_ORDER};
+    CN_TRY(exec_test_open(&fixture));
+    CN_TRY(exec_op_register(PLAN_OP_SIDE_EFFECT, &vt, &decl));
+    plan_ref cell = exec_test_int(&fixture, 7);
+    plan_ref root = exec_test_values(&fixture, 1, 1, &cell, row_tags);
+    root = exec_test_node(&fixture, PLAN_OP_SIDE_EFFECT, root, nullptr, 0, 1, row_tags);
+    root = exec_test_result(&fixture, root, 1, row_tags);
+    return exec_stmt_open(&blocked.stmt, &fixture.ctx, root, 16);
+}
+
+static enum sch_turn_result blocked_turn(void *, struct sch_wait_desc *wait, cn_status *status)
+{
+    fixture.ctx.wait = wait;
+    cn_status rc = blocked.started ? CN_OK : blocked_open();
+    blocked.started = true;
+    if (rc == CN_OK) rc = exec_stmt_turn(&blocked.stmt);
+    if (rc == CN_WAIT) {
+        if (wait->word == (blocked.waits == 0 ? &blocked.gate : &blocked.system) && wait->value == 0 &&
+            blocked.wakes == blocked.waits && blocked.waits < 2) {
+            blocked.waits++;
+            return SCH_WAIT;
+        }
+        rc = CN_ERR_INTERNAL;
+    }
+    if (rc == CN_PENDING) {
+        mem_slab slab;
+        rc = exec_result_take(&blocked.stmt, &slab);
+        if (rc == CN_OK) {
+            struct exec_batch *batch = slab.ptr;
+            blocked.rows += batch->rows;
+            exec_batch_unref(fixture.ctx.lobs, batch);
+            mem_slab_put(fixture.ctx.run.runtime, fixture.ctx.run.account, slab);
+        }
+    }
+    if (rc == CN_OK) return SCH_AGAIN;
+    exec_stmt_close(&blocked.stmt);
+    *status = blocked.result = exec_test_close(&fixture) ? rc : CN_ERR_INTERNAL;
+    return SCH_DONE;
+}
+
+CN_TEST(u_exec_wait_descriptor)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    memset(&blocked, 0, sizeof blocked);
+    struct sch_task *task = nullptr;
+    CN_CHECK(sch_owner_open(fixture.ctx.sch, SCH_TICKETS_DEFAULT, nullptr, &blocked.owner) == CN_OK);
+    CN_CHECK(sch_task_spawn(fixture.ctx.sch, blocked.owner, SCH_CLASS_STATEMENT, blocked_turn, nullptr, &task) == CN_OK);
+    sch_owner_close(fixture.ctx.sch, blocked.owner);
+    exec_test_stop(&fixture);
+    CN_CHECK(blocked.result == CN_EOF && blocked.rows == 1 && blocked.waits == 2 && blocked.wakes == 2);
+}
+
+static unsigned opens, pushes, finishes;
+
+static cn_status retry_open(exec_op *, struct exec_ctx *)
+{
+    return opens++ == 0 ? CN_ERR_NO_FRAME : CN_OK;
+}
+
+static cn_status retry_push(exec_op *oper, struct exec_batch *input)
+{
+    if (opens != 2) return CN_ERR_INTERNAL;
+    if (pushes++ == 0) return CN_ERR_NO_FRAME;
+    if (!exec_pass_ok(oper, input)) return CN_ERR_INTERNAL;
+    exec_pass(oper);
+    return CN_OK;
+}
+
+static cn_status retry_finish(exec_op *)
+{
+    return finishes++ == 0 ? CN_ERR_NO_FRAME : CN_EOF;
+}
+
+static void retry_body(void *, uint32_t, int *failed)
+{
+    static const exec_vtab vt = {retry_open, retry_push, retry_finish, exec_no_park, exec_no_park, exec_no_shrink,
+                                 exec_no_close};
+    const struct exec_op_decl decl = {.min_slabs = 1, .want_slabs = 1, .flags = EXEC_OP_KEEPS_ORDER};
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    CN_CHECK(exec_op_register(PLAN_OP_SIDE_EFFECT, &vt, &decl) == CN_OK);
+    plan_ref cell = exec_test_int(&fixture, 7);
+    plan_ref root = exec_test_values(&fixture, 1, 1, &cell, row_tags);
+    root = exec_test_node(&fixture, PLAN_OP_EAGER, root, nullptr, 0, 1, row_tags);
+    root = exec_test_node(&fixture, PLAN_OP_SIDE_EFFECT, root, nullptr, 0, 1, row_tags);
+    root = exec_test_result(&fixture, root, 1, row_tags);
+    char got[32];
+    uint32_t batches = 0;
+    opens = pushes = finishes = 0;
+    CN_CHECK(exec_test_rows(&fixture, root, 16, got, sizeof got, &batches) == CN_OK);
+    CN_CHECK(strcmp(got, "7;") == 0 && batches == 1 && opens == 2 && pushes == 2 && finishes == 2);
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_exec_no_frame_retry)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, retry_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
 /* Rows without columns: the one row of an Argument with no caller, and 1,500 from a Values, through a Sort, a
  * Limit and the stage cuts of the minimum grant; a Project gives each its only column. */
 static void empty_row_body(void *, uint32_t, int *failed)
@@ -337,6 +480,55 @@ CN_TEST(u_exec_empty_row)
 {
     CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
     bool ok = exec_test_run(&fixture, empty_row_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
+/* A chain of 300 operators, Filter and Sort in turn over Values: past EXEC_CHAIN_MAX operators and EXEC_STAGES_MAX
+ * stages, so the top part reads the rest through a feed that cuts it again. */
+static void long_chain_body(void *, uint32_t, int *failed)
+{
+    enum : uint32_t { PAIRS = 150 };
+    static char got[1u << 14], want[1u << 14];
+    static plan_ref cells[2 * ROWS];
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    for (uint32_t i = 0; i < ROWS; i++) {
+        char str[8];
+        label_of(i, str);
+        cells[(size_t)2 * i] = exec_test_int(&fixture, i);
+        cells[2 * i + 1] = exec_test_str(&fixture, str);
+    }
+    plan_ref root = exec_test_values(&fixture, ROWS, 2, cells, row_tags);
+    for (uint32_t k = 0; k < PAIRS; k++) {
+        struct plan_filter filter = {
+            two(PLAN_EXPR_COMPARE, PLAN_CMP_NE,
+                two(PLAN_EXPR_ARITH, PLAN_ARITH_MOD, exec_test_col(&fixture, 0), exec_test_int(&fixture, 3)),
+                exec_test_int(&fixture, 0))};
+        root = exec_test_node(&fixture, PLAN_OP_FILTER, root, &filter, sizeof filter, 2, row_tags);
+        struct plan_sort_key key = {.expr = exec_test_col(&fixture, 0), .descending = (uint8_t)(k % 2 == 0)};
+        plan_ref key_ref = exec_test_object(&fixture, &key, sizeof key);
+        struct plan_sort sort = {.keys = exec_test_list(&fixture, 1, &key_ref)};
+        root = exec_test_node(&fixture, PLAN_OP_SORT, root, &sort, sizeof sort, 2, row_tags);
+    }
+    root = exec_test_result(&fixture, root, 2, row_tags);
+    struct exec_chain chain;
+    CN_CHECK(exec_chain_plan(&fixture.arena, root, 40, &chain) == CN_OK && chain.feed == 1 &&
+             chain.n_ops <= EXEC_CHAIN_MAX && chain.n_stages <= EXEC_STAGES_MAX);
+    size_t len = 0;
+    for (uint32_t i = 0; i < ROWS; i++) {
+        char str[8];
+        label_of(i, str);
+        if (i % 3 != 0) len += (size_t)snprintf(want + len, sizeof want - len, "%u,%s;", i, str);
+    }
+    uint32_t batches = 0;
+    CN_CHECK(exec_test_rows(&fixture, root, 40, got, sizeof got, &batches) == CN_OK && strcmp(got, want) == 0);
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_exec_long_chain)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, long_chain_body);
     exec_test_stop(&fixture);
     CN_CHECK(ok);
 }

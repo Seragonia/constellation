@@ -233,7 +233,8 @@ CN_TEST(u_opt_fanout_constant_args)
     CN_CHECK(ot_run(fanout_constant_args_body));
 }
 
-/* A 600-column Project over a Scan, a Filter reading columns 550 (twice) and 599, a Result returning 599, 550 and 3. */
+/* A 600-column Project over a Scan, a Filter reading columns 550 (twice) and 599, a Result returning 599, 550 and 3
+ * with its bulk in 7. */
 static plan_ref wide_plan(struct plan_test *test)
 {
     plan_ref items = 0;
@@ -248,6 +249,7 @@ static plan_ref wide_plan(struct plan_test *test)
     const uint64_t returned[3] = {599, 550, 3};
     for (uint32_t i = 0; i < 3; i++)
         if (plan_list_append(&test->arena, &result.columns, returned[i]) != CN_OK) return 0;
+    if (plan_list_append(&test->arena, &result.bulk, 7) != CN_OK) return 0;
     plan_ref root = plan_test_node(test, PLAN_OP_RESULT, 1, 0, filter);
     return with_columns(test, ot_set(test, root, OT_PARAMS(test, result), 0, 0), 3);
 }
@@ -261,10 +263,10 @@ static void wide_body(void *arg, uint32_t, int *failed)
     CN_CHECK(ot_compile(test, wide_plan(test), 0, &out, nullptr) == CN_OK);
     CN_CHECK(down(test, out, 0, &root) && down(test, out, 1, &filter) && down(test, out, 2, &project));
     CN_CHECK(root.op == PLAN_OP_RESULT && filter.op == PLAN_OP_FILTER && project.op == PLAN_OP_PROJECT);
-    // 550 read three times, 599 twice, 3 once, then the rest in column order.
+    // 550 read three times, 599 twice, 3 and 7 once, then the rest in column order.
     struct plan_project items;
     struct plan_expr item;
-    const uint64_t first[5] = {550, 599, 3, 0, 1};
+    const uint64_t first[5] = {550, 599, 3, 7, 0};
     CN_CHECK(opt_read(&test->arena, project.params, &items, sizeof items) == CN_OK);
     for (uint32_t i = 0; i < 5; i++) {
         CN_CHECK(plan_list_get(&test->arena, items.items, i, &ref) == CN_OK &&
@@ -284,6 +286,8 @@ static void wide_body(void *arg, uint32_t, int *failed)
         uint64_t got = 0;
         CN_CHECK(plan_list_get(&test->arena, result.columns, i, &got) == CN_OK && got == returned[i]);
     }
+    uint64_t bulk = 0;
+    CN_CHECK(plan_list_get(&test->arena, result.bulk, 0, &bulk) == CN_OK && bulk == 3);
     plan_arena_unpin_all(&test->arena);
 }
 

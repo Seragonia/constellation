@@ -1,6 +1,6 @@
 /* Handle ownership over the real engine: a handle closed under its parent, closed twice, closed from two threads,
  * cancelled during a batch and during a large sort, and an Arrow struct released before and after its stream. Each
- * case ends with no open handle and no result or statement bytes. */
+ * case ends with no open handle, no result bytes and the statement bytes of the database and connection alone. */
 #include "engine_test.h"
 
 #include <stdatomic.h>
@@ -23,7 +23,11 @@ struct closer {
     cn_status result_status, stmt_status;
 };
 
-/* Every handle except the database and the connection is closed, and no result or statement bytes remain. */
+/* The statement bytes of the open database and connection alone, which every case returns to. */
+static uint64_t base_statement_bytes;
+
+/* Every handle except the database and the connection is closed, no result bytes remain, and the statement bytes are
+ * back to the base. */
 static bool settled(cn_db database)
 {
     uint32_t counts[CN_KINDS];
@@ -32,7 +36,7 @@ static bool settled(cn_db database)
         if (counts[kind] != 0) return false;
     struct cn_memory_stats stats = {.struct_size = sizeof stats};
     if (cn_memory_stats(database, &stats) != CN_OK) return false;
-    return stats.result_bytes == 0 && stats.statement_bytes == 0;
+    return stats.result_bytes == 0 && stats.statement_bytes == base_statement_bytes;
 }
 
 static DWORD WINAPI cancel_later(LPVOID ctx)
@@ -54,12 +58,6 @@ static DWORD WINAPI close_pair(LPVOID ctx)
     return 0;
 }
 
-/* Of two closes of one handle, exactly one succeeds and the other reports a closed handle. */
-static bool one_ok(cn_status a, cn_status b)
-{
-    bool a_ok = a == CN_OK, b_ok = b == CN_OK;
-    return a_ok != b_ok && (a_ok || a == CN_ERR_HANDLE_CLOSED) && (b_ok || b == CN_ERR_HANDLE_CLOSED);
-}
 
 static bool arrow_first(cn_result result, struct ArrowArrayStream *stream, struct ArrowSchema *schema,
                         struct ArrowArray *array)
@@ -94,6 +92,9 @@ CN_TEST(x_api_ownership)
     cn_conn conn;
     CN_CHECK(db_open_at(path, &database) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    struct cn_memory_stats base = {.struct_size = sizeof base};
+    CN_CHECK(cn_memory_stats(database, &base) == CN_OK);
+    base_statement_bytes = base.statement_bytes;
 
     static const char wide[] = "UNWIND range(1, 5000) AS i RETURN i";
     static const char narrow[] = "UNWIND range(1, 5) AS i RETURN i";
@@ -102,30 +103,29 @@ CN_TEST(x_api_ownership)
     cn_batch batch;
     cn_batch later;
 
-    // The statement closes under its live result and batch; the later calls report success or a closed handle.
+    // The statement closes under its live result and batch; the later release and close succeed.
     CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, wide, strlen(wide), 0, &stmt, nullptr) == CN_OK);
     CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK);
     CN_CHECK(cn_result_next(result, &batch, nullptr) == CN_OK);
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     cn_status released = cn_batch_release(batch);
     cn_status closed = cn_result_close(result);
-    CN_CHECK(released == CN_OK || released == CN_ERR_HANDLE_CLOSED);
-    CN_CHECK(closed == CN_OK || closed == CN_ERR_HANDLE_CLOSED);
+    CN_CHECK(released == CN_OK && closed == CN_OK);
     CN_CHECK(settled(database));
 
-    // The second close of each handle reports a closed handle.
+    // Closing is idempotent: the second close of each handle succeeds too.
     CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, narrow, strlen(narrow), 0, &stmt, nullptr) == CN_OK);
     CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK);
     CN_CHECK(cn_result_next(result, &batch, nullptr) == CN_OK);
     CN_CHECK(cn_batch_release(batch) == CN_OK);
-    CN_CHECK(cn_batch_release(batch) == CN_ERR_HANDLE_CLOSED);
+    CN_CHECK(cn_batch_release(batch) == CN_OK);
     CN_CHECK(cn_result_close(result) == CN_OK);
-    CN_CHECK(cn_result_close(result) == CN_ERR_HANDLE_CLOSED);
+    CN_CHECK(cn_result_close(result) == CN_OK);
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
-    CN_CHECK(cn_stmt_close(stmt) == CN_ERR_HANDLE_CLOSED);
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(settled(database));
 
-    // Two threads close the same result and statement at once, 200 times: one close of each pair succeeds.
+    // Two threads close the same result and statement at once, 200 times: every close succeeds.
     for (uint32_t iteration = 0; iteration < 200; iteration++) {
         CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, narrow, strlen(narrow), 0, &stmt, nullptr) == CN_OK);
         CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK);
@@ -139,8 +139,8 @@ CN_TEST(x_api_ownership)
             CloseHandle(threads[t]);
         }
         CN_CHECK(threads[0] != nullptr && threads[1] != nullptr);
-        CN_CHECK(one_ok(pair[0].result_status, pair[1].result_status));
-        CN_CHECK(one_ok(pair[0].stmt_status, pair[1].stmt_status));
+        CN_CHECK(pair[0].result_status == CN_OK && pair[1].result_status == CN_OK);
+        CN_CHECK(pair[0].stmt_status == CN_OK && pair[1].stmt_status == CN_OK);
         CN_CHECK(settled(database));
     }
 

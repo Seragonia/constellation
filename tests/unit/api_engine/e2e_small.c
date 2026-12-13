@@ -127,41 +127,49 @@ static const struct step workload[] = {
     {CN_LANG_GREMLIN, "g.V().hasLabel('P').count()", "19000;"},
 };
 
-/* The workload on A at the smallest limit and on B at 256 MiB, both at N workers; each step must agree. */
+enum : uint32_t { STEPS = sizeof workload / sizeof workload[0] };
+
+static char rows_at[2][STEPS][TEXT_MAX];
+static char msg_at[2][STEPS][256];
+static cn_status status_at[2][STEPS];
+
+/* The whole workload on a fresh database at this limit; each step's status, message and rows go to slot side. */
+static bool run_workload(uint32_t side, uint32_t threads, uint64_t limit)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    if (!open_capped(side == 0 ? "e2e_small_a" : "e2e_small_b", threads, limit, path, &database, &conn)) return false;
+    for (uint32_t i = 0; i < STEPS; i++) {
+        status_at[side][i] = run(conn, workload[i].lang, workload[i].text);
+        snprintf(msg_at[side][i], sizeof msg_at[side][i], "%s",
+                 status_at[side][i] != CN_OK ? cn_error_message(&error) : "");
+        snprintf(rows_at[side][i], sizeof rows_at[side][i], "%s", got);
+    }
+    return close_at(path, database, conn);
+}
+
+/* The workload at the smallest limit, then at 256 MiB, both at N workers; each step must agree. One process holds
+ * databases of one limit at a time, so the two run one after the other. */
 static bool compare_at(uint32_t threads)
 {
-    char path_a[MAX_PATH], path_b[MAX_PATH];
-    static char rows_a[TEXT_MAX], msg_a[256];
-    cn_db db_a, db_b;
-    cn_conn conn_a, conn_b;
-    // smallest_limit opens a database of its own, so it is read before A and B exist.
     const uint64_t small = smallest_limit(threads);
     if (small == 0) {
         printf("  no smallest limit at N=%u\n", threads);
         return false;
     }
-    if (!open_capped("e2e_small_a", threads, small, path_a, &db_a, &conn_a)) return false;
-    if (!open_capped("e2e_small_b", threads, 256ull << 20, path_b, &db_b, &conn_b)) {
-        close_at(path_a, db_a, conn_a);
-        return false;
-    }
-    bool ok = true;
-    for (uint32_t i = 0; i < sizeof workload / sizeof workload[0]; i++) {
+    bool ok = run_workload(0, threads, small);
+    ok &= run_workload(1, threads, 256ull << 20);
+    for (uint32_t i = 0; i < STEPS; i++) {
         const struct step *s = &workload[i];
-        const cn_status status_a = run(conn_a, s->lang, s->text);
-        snprintf(msg_a, sizeof msg_a, "%s", status_a != CN_OK ? cn_error_message(&error) : "");
-        snprintf(rows_a, sizeof rows_a, "%s", got);
-        const cn_status status_b = run(conn_b, s->lang, s->text);
-        const char *msg_b = status_b != CN_OK ? cn_error_message(&error) : "";
-        const bool same = status_a == CN_OK && status_b == CN_OK && strcmp(rows_a, got) == 0;
-        if (same && (s->rows == nullptr || strcmp(got, s->rows) == 0)) continue;
+        const bool same = status_at[0][i] == CN_OK && status_at[1][i] == CN_OK && strcmp(rows_at[0][i], rows_at[1][i]) == 0;
+        if (same && (s->rows == nullptr || strcmp(rows_at[1][i], s->rows) == 0)) continue;
         ok = false;
         printf("  N=%u: %.300s\n  at the smallest limit: status %u %s\n  rows %s\n  at 256 MiB: status %u %s\n  rows %s\n",
-               threads, s->text, status_a, msg_a, rows_a, status_b, msg_b, got);
+               threads, s->text, status_at[0][i], msg_at[0][i], rows_at[0][i], status_at[1][i], msg_at[1][i],
+               rows_at[1][i]);
         if (s->rows != nullptr) printf("  want %s\n", s->rows);
     }
-    ok &= close_at(path_a, db_a, conn_a);
-    ok &= close_at(path_b, db_b, conn_b);
     return ok;
 }
 

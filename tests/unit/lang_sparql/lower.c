@@ -10,7 +10,7 @@
  * resolves against the one before it as RFC 3986 5.4's examples show.
  * u_sparql_bound_graph: the Scan, PathSearch and UpdateQuads of a statement carry its bound graph.
  * u_sparql_bnode_template: a template's blank node labels and BNODE strings read one column each, placed below their
- * operator; a BNODE of a value that is not constant and a blank node in a DELETE template are refused.
+ * operator; BNODE of a value reads the node of its string per solution; a blank node in a DELETE template is refused.
  * u_sparql_long_names: variables, prefixes and blank node labels above 1,000 bytes compile as short ones do. */
 #include "sparql_test.h"
 
@@ -533,8 +533,11 @@ static void bnode_body(void *arg, uint32_t, int *failed)
         {"CONSTRUCT { _:x <e:p> ?o . _:y <e:q> ?s } WHERE { ?s <e:p> ?o }",
          "0Result 1Distinct 2ConstructGraph 3Project 4Scan"},
         {"SELECT (BNODE(\"a\") AS ?x) (BNODE(\"a\") AS ?y) (BNODE(\"b\") AS ?z) WHERE {}",
-         "0Result 1Project 2Project 3Project 4Project 5Project 6Project 7Values"},
+         "0Result 1Project 2Project 3Project 4Project 5Project 6Project 7Project 8Values"},
         {"SELECT (BNODE() AS ?x) WHERE {}", "0Result 1Project 2Project 3Values"},
+        {"SELECT (BNODE(?o) AS ?x) WHERE { ?s <e:p> ?o }", "0Result 1Project 2Project 3Project 4Scan"},
+        {"SELECT ?s WHERE { ?s <e:p> ?o OPTIONAL { ?s <e:q> ?v FILTER(BNODE(?v) != BNODE(?o)) } }",
+         "0Result 1Project 2Project 3Join 4Scan 4Project 5Project 6Scan"},
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         plan_ref root = 0;
@@ -549,8 +552,6 @@ static void bnode_body(void *arg, uint32_t, int *failed)
         const char *text;
         const char *message; /* a part of the error message */
     } refused[] = {
-        {"SELECT (BNODE(?o) AS ?x) WHERE { ?s <e:p> ?o }",
-         "BNODE with a non-constant argument is not supported yet"},
         {"DELETE { _:x <e:p> ?o } WHERE { ?s <e:p> ?o }", "cannot appear in a DELETE"},
         {"DELETE DATA { _:x <e:p> <e:o> }", "cannot appear in a DELETE"},
     };

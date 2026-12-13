@@ -197,7 +197,7 @@ public final class ApiTest {
 
     /**
      * 20-c-api.md: a node and a relationship are refused at the bind, alone and in a list; an RDF literal binds
-     * alone and is refused in a list.
+     * alone and in a list.
      */
     private static void elements(Connection conn) {
         Object[] refused = {new Node(1, 9), new Relationship(1, 2, 3, 4)};
@@ -208,7 +208,8 @@ public final class ApiTest {
         RdfTerm literal = new RdfTerm(RdfTerm.LITERAL, "chat", "", "fr", RdfTerm.DIR_NONE);
         RdfTerm back = (RdfTerm) echo(conn, literal);
         Check.that(back.lexical().equals("chat") && back.language().equals("fr"), "the literal reads back");
-        Check.fails(ConstellationException.ERR_UNSUPPORTED, () -> echo(conn, Arrays.asList(literal)));
+        RdfTerm item = (RdfTerm) ((List<?>) echo(conn, Arrays.asList(literal))).get(0);
+        Check.that(item.lexical().equals("chat") && item.language().equals("fr"), "the literal in a list reads back");
     }
 
     private static void transactions(Database db, Connection conn) {

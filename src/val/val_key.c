@@ -1,7 +1,7 @@
 /* Normalized keys: a rank byte per value, then its order-preserving component, both chosen by the mode. */
 #include "val_internal.h"
 
-enum : uint8_t { ITEM_MARK = 0x01, END_MARK = 0x00, ESCAPE = 0xFF, TAG_COUNT = FMT_TAG_MERGE_SUM + 1 };
+enum : uint8_t { ITEM_MARK = 0x01, END_MARK = 0x00, ESCAPE = 0xFF, TAG_COUNT = FMT_TAG_OBJECT_PATH + 1 };
 
 /* Ranks of the other modes; Cypher's are fmt's. A rank of 0 marks a type the mode does not order. */
 static const uint8_t cypher_ranks[TAG_COUNT] = {
@@ -42,6 +42,7 @@ static const uint8_t gremlin_ranks[TAG_COUNT] = {
     [FMT_TAG_LOCAL_DATETIME] = 0x16, [FMT_TAG_DATETIME] = 0x17,   [FMT_TAG_DURATION] = 0x18,
     [FMT_TAG_STRING] = 0x19,         [FMT_TAG_UUID] = 0x1A,       [FMT_TAG_NODE] = 0x1B,
     [FMT_TAG_RELATIONSHIP] = 0x1C,   [FMT_TAG_PROPERTY] = 0x1D,   [FMT_TAG_PATH] = 0x1E,
+    [FMT_TAG_VALUE_MAP] = 0x20,      [FMT_TAG_OBJECT_PATH] = 0x1E,
     [FMT_TAG_LIST] = 0x1F,           [FMT_TAG_MAP] = 0x20,        [FMT_TAG_BYTES] = 0x21,
 };
 
@@ -310,6 +311,7 @@ static void put_big(struct val_out *out, uint8_t mode, const struct val_item *it
         case VAL_EV_KEY: {
             struct val_span text = val_item_bytes(&item);
             val_out_byte(out, ITEM_MARK);
+            if (mode == VAL_CMP_GREMLIN) val_out_byte(out, val_rank(mode, FMT_TAG_STRING));
             put_span(out, &text);
             break;
         }

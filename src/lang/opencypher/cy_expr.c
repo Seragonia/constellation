@@ -444,6 +444,11 @@ static cn_status callee(struct cy_bind *bind, const struct lang_ast *call, char 
     uint64_t want = call->len < cap - 1 ? call->len : cap - 1;
     CN_TRY(lang_scan_read(bind->parser->scanner, call->offset, (uint8_t *)text, (uint32_t)want, &n));
     text[n] = 0;
+    const char *alias = bind->gql ? cy_gql_alias(text, n) : nullptr;
+    if (alias != nullptr && strlen(alias) < cap) {
+        n = (uint32_t)strlen(alias);
+        memcpy(text, alias, n + 1);
+    }
     for (uint32_t i = 0; lower && i < n; i++)
         if (text[i] >= 'A' && text[i] <= 'Z') text[i] = (char)(text[i] + 32);
     *len = n;
@@ -463,6 +468,31 @@ static cn_status agg_allowed(struct cy_bind *bind, uint64_t pos)
     return CN_OK;
 }
 
+/* Whether the call is an aggregate: a built-in one by its lowered name, else a registered one of its name and argument
+ * count (a host aggregate). */
+static cn_status call_aggregates(struct cy_bind *bind, const struct lang_ast *call, const struct known_func *known,
+                                 bool *out)
+{
+    *out = known != nullptr && known->aggregate;
+    if (known != nullptr || bind->binder->funcs == nullptr) return CN_OK;
+    char name[CALLEE_MAX];
+    uint32_t len = 0;
+    uint64_t argc = 0;
+    plan_ref copy = 0;
+    CN_TRY(callee(bind, call, name, sizeof name, false, &len));
+    CN_TRY(cy_count(bind, call, &argc));
+    CN_TRY(plan_arena_alloc(bind->arena, len == 0 ? 1 : len, &copy));
+    CN_TRY(cy_write(bind, copy, name, len));
+    const struct lang_name key = {.len = len, .u.inline_bytes = copy};
+    const struct func_entry *entry = nullptr;
+    uint32_t id = 0;
+    const cn_status status = bind_func_lookup(bind->binder, CN_LANG_OPENCYPHER, &key, (uint32_t)argc, &entry, &id);
+    if (status == CN_ERR_NOT_FOUND) return CN_OK;
+    CN_TRY(status);
+    *out = entry->kind == FUNC_AGGREGATE || entry->kind == FUNC_AGGREGATE_COLLECTING;
+    return CN_OK;
+}
+
 static cn_status call_enter(struct cy_bind *bind, struct cy_bind_frame *frame)
 {
     char name[CALLEE_MAX];
@@ -477,7 +507,9 @@ static cn_status call_enter(struct cy_bind *bind, struct cy_bind_frame *frame)
     frame->extra = known != nullptr ? (uint32_t)(known - known_funcs) + 1 : 0;
     frame->vflags = CY_V_CONST;
     frame->type = type_of(CY_ANY, 0);
-    if (known != nullptr && known->aggregate) {
+    bool aggregate = false;
+    CN_TRY(call_aggregates(bind, &frame->node, known, &aggregate));
+    if (aggregate) {
         CN_TRY(agg_allowed(bind, frame->node.offset));
         bind->ctx.in_agg++;
         frame->flags |= X_AGGREGATE;
@@ -538,8 +570,8 @@ static cn_status agg_done(struct cy_bind *bind, struct cy_bind_frame *frame, uin
     }
     CN_TRY(cy_write(bind, bind->ctx.proj, &proj, sizeof proj));
     CN_TRY(cy_column(bind, col, &out));
-    const struct known_func *known = &known_funcs[frame->extra - 1];
-    return deliver(bind, out, type_of(known->result, 0), CY_V_AGG);
+    const uint32_t result = frame->extra != 0 ? known_funcs[frame->extra - 1].result : CY_ANY;
+    return deliver(bind, out, type_of(result, 0), CY_V_AGG);
 }
 
 static cn_status call_done(struct cy_bind *bind, struct cy_bind_frame *frame)
@@ -840,7 +872,9 @@ static cn_status imports_of(struct cy_bind *bind, plan_ref root)
         bool found = false, seen = false;
         status = cy_ast(bind, ref, &node);
         if (status == CN_OK && node.kind == LANG_AST_VARIABLE) status = cy_lookup(bind, &node, &var, &found);
-        found = found && (var.flags & CY_VAR_LOCAL) && var.ctx_id == bind->ctx.id;
+        // In a search's tests the row ends before the search: a later search's variable comes in as a value too.
+        found = found && var.ctx_id == bind->ctx.id &&
+                ((var.flags & CY_VAR_LOCAL) || (bind->ctx.search_tests && var.col >= bind->ctx.n_cols));
         uint64_t n_imports = 0;
         if (status == CN_OK && found) status = plan_list_count(bind->arena, bind->imports, &n_imports);
         for (uint64_t i = 1; status == CN_OK && found && i < n_imports && !seen; i += 2) {
@@ -1082,8 +1116,9 @@ static cn_status expr_walk(struct cy_bind *bind, plan_ref expr, bool skip_aggreg
             char name[CALLEE_MAX];
             uint32_t len = 0;
             status = callee(bind, &node, name, sizeof name, true, &len);
-            const struct known_func *known = status == CN_OK ? known_find(name) : nullptr;
-            if (known != nullptr && known->aggregate) {
+            bool found = false;
+            if (status == CN_OK) status = call_aggregates(bind, &node, known_find(name), &found);
+            if (found) {
                 *aggregate = true;
                 if (skip_aggregates) continue;
             }

@@ -1,6 +1,7 @@
 /* End-to-end check of very wide and very deep values: a 50 KB string, a 20,000-element list, a list 200 levels deep, a
- * 50-key map and a map of the wide list and string each pass through scan, sort, distinct, grouping, join, collect,
- * set and delete unchanged, and read back the same after a close and reopen of the file. */
+ * 50-key map and a map of the wide list and string each pass through scan, sort, join, collect, set and delete
+ * unchanged, and read back the same after a close and reopen of the file. Distinct and grouping pass the values whose
+ * key fits in 32,000 bytes and refuse the others; SET refuses the two maps, as openCypher does. */
 #include "engine_test.h"
 
 enum : uint32_t { TEXT_MAX = 1u << 12, VALUES = 5, EXPR_MAX = 1024, STMT_MAX = 1024 };
@@ -103,7 +104,24 @@ static const char *const fingerprints[VALUES] = {
     "size(n.v.l) = 20000 AND n.v.l[19999] = 20000 AND size(n.v.s) = 50000 AND substring(n.v.s, 49990) = 'abcdefghij'",
 };
 
+/* Values whose grouping key passes 32,000 bytes: 10-operators.md has grouping and DISTINCT refuse them. */
+static const bool long_key[VALUES] = {true, true, false, false, true};
+
+/* Maps: openCypher's SET refuses them as a property value (InvalidPropertyType, 06-model.md). */
+static const bool is_map[VALUES] = {false, false, false, true, true};
+
 static char exprs[VALUES][EXPR_MAX];
+
+/* The statement fails with CN_ERR_UNSUPPORTED for a key longer than 32,000 bytes. */
+static bool refused_long(cn_conn conn, const char *text)
+{
+    const cn_status status = run(conn, CN_LANG_OPENCYPHER, text);
+    if (status == CN_ERR_UNSUPPORTED && strstr(cn_error_message(&error), "longer than 32,000 bytes") != nullptr)
+        return true;
+    printf("  %.300s\n  status %u %s\n  rows %s\n  want the long-key refusal\n", text, status,
+           status ? cn_error_message(&error) : "", got);
+    return false;
+}
 
 /* The openCypher text of each value; the map's 50 keys are written here, into the statement text. */
 static void build_exprs(void)
@@ -126,31 +144,37 @@ static bool check_value(cn_conn conn, uint32_t i)
     const char *expr = exprs[i];
     bool ok = true;
 
-    snprintf(text, sizeof text, "UNWIND range(1, 50) AS i CREATE (:%s {i: i, v: %s})", label, expr);
+    // The value is built once per statement (WITH ... AS w): built per row, the 5,000-step string join dominates.
+    snprintf(text, sizeof text, "WITH %s AS w UNWIND range(1, 50) AS i CREATE (:%s {i: i, v: w})", expr, label);
     ok &= gives(conn, text, "");
 
-    snprintf(text, sizeof text, "MATCH (n:%s) RETURN count(*), min(toString(n.v) = toString(%s))", label, expr);
+    snprintf(text, sizeof text,
+             "WITH %s AS w MATCH (n:%s) RETURN count(*), min(n.v = w)", expr, label);
     ok &= gives(conn, text, "50,true;");
     snprintf(text, sizeof text, "MATCH (n:%s) RETURN count(*), min(%s)", label, fingerprints[i]);
     ok &= gives(conn, text, "50,true;");
     snprintf(text, sizeof text,
-             "MATCH (n:%s) WITH n ORDER BY n.i DESC RETURN collect(toString(n.v) = toString(%s))[0]", label, expr);
+             "WITH %s AS w MATCH (n:%s) WITH w, n ORDER BY n.i DESC RETURN collect(n.v = w)[0]",
+             expr, label);
     ok &= gives(conn, text, "true;");
     snprintf(text, sizeof text,
-             "MATCH (n:%s) WITH n.v AS v ORDER BY v RETURN toString(v) = toString(%s) LIMIT 1", label, expr);
+             "WITH %s AS w MATCH (n:%s) WITH w, n.v AS v ORDER BY v RETURN v = w LIMIT 1", expr,
+             label);
     ok &= gives(conn, text, "true;");
     snprintf(text, sizeof text, "MATCH (n:%s) WITH DISTINCT n.v AS v RETURN count(*)", label);
-    ok &= gives(conn, text, "1;");
+    ok &= long_key[i] ? refused_long(conn, text) : gives(conn, text, "1;");
     snprintf(text, sizeof text, "MATCH (n:%s) WITH n.v AS v, count(*) AS c RETURN c", label);
-    ok &= gives(conn, text, "50;");
+    ok &= long_key[i] ? refused_long(conn, text) : gives(conn, text, "50;");
     snprintf(text, sizeof text, "MATCH (a:%s), (b:%s) WHERE a.v = b.v AND a.i = 1 RETURN count(*)", label, label);
     ok &= gives(conn, text, "50;");
     snprintf(text, sizeof text,
-             "MATCH (n:%s) WITH collect(n.v) AS l UNWIND l AS v RETURN count(*), min(toString(v) = toString(%s))", label,
-             expr);
+             "MATCH (n:%s) WITH collect(n.v) AS l WITH %s AS w, l UNWIND l AS v "
+             "RETURN count(*), min(v = w)",
+             label, expr);
     ok &= gives(conn, text, "50,true;");
-    snprintf(text, sizeof text, "MATCH (n:%s {i: 1}) SET n.u = n.v RETURN toString(n.u) = toString(%s)", label, expr);
-    ok &= gives(conn, text, "true;");
+    snprintf(text, sizeof text,
+             "WITH %s AS w MATCH (n:%s {i: 1}) SET n.u = n.v RETURN n.u = w", expr, label);
+    ok &= is_map[i] ? run(conn, CN_LANG_OPENCYPHER, text) == CN_ERR_TYPE : gives(conn, text, "true;");
 
     snprintf(text, sizeof text, "MATCH (n:%s) WHERE n.i > 25 DELETE n", label);
     ok &= gives(conn, text, "");
@@ -175,8 +199,8 @@ CN_TEST(u_api_e2e_wide_deep_values)
     CN_CHECK(cn_open(path, strlen(path), &options, &database, &error) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     for (uint32_t i = 0; i < VALUES; i++) {
-        snprintf(text, sizeof text, "MATCH (n:%s) RETURN count(*), min(toString(n.v) = toString(%s))", labels[i],
-                 exprs[i]);
+        snprintf(text, sizeof text, "WITH %s AS w MATCH (n:%s) RETURN count(*), min(n.v = w)",
+                 exprs[i], labels[i]);
         CN_CHECK(gives(conn, text, "25,true;"));
     }
     CN_CHECK(close_at(path, database, conn));

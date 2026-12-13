@@ -9,7 +9,7 @@
 #include "pc.h"
 
 struct io_read_csv {
-    struct tmp_stream staged; /* a zstd source, decompressed whole */
+    struct tmp_stream staged; /* a zstd source, decompressed whole, or a document converted */
     uint64_t src_pos;         /* next raw byte of the source */
     uint64_t src_end;         /* UINT64_MAX: up to the source's end */
     uint64_t dec_pos;         /* next byte of the decompressed source, before transcoding */
@@ -39,6 +39,7 @@ struct io_read_csv {
     bool restart;     /* parked inside the stage or the sample, which run again */
     bool cols_open;
     bool names_open;
+    bool doc_staged; /* a JSON, GraphML, RDF/XML or JSON-LD document, staged whole as JSON Lines or N-Quads */
     struct pc_array cols;
     struct pc_array names;
     uint8_t meta_saved[TMP_SAVED_BYTES];
@@ -52,6 +53,9 @@ union pq_stream {
 
 struct io_read_parquet {
     union pq_stream cells;  /* the decoded cells of the row group being zipped */
+    mem_slab ahead;         /* each leaf's next cells, in a share of the slab */
+    uint32_t ahead_share;   /* bytes per leaf; 0 reads the stream directly */
+    bool ahead_open;
     union pq_stream nested; /* its nested records in document order */
     struct pc_array table;  /* one entry per leaf, then the nodes of nested columns */
     uint64_t n_groups;
@@ -72,7 +76,8 @@ struct io_read_parquet {
     uint8_t meta_saved[TMP_SAVED_BYTES]; /* per row group its rows and column chunks */
 };
 
-/* The arrow_c reader: pos is the next record, the buffer holds buf_len bytes from buf_off. */
+/* The arrow reader: pos is the next record, the buffer holds buf_len bytes from buf_off. An Arrow IPC source is read
+ * through its arrow_c byte form, converted into stream at open; over reads that, and saved while parked. */
 struct io_read_arrow {
     uint64_t pos;
     uint64_t record;
@@ -80,6 +85,12 @@ struct io_read_arrow {
     uint32_t buf_len;
     uint32_t n_cols;
     bool ended;
+    bool converted;   /* the source is the converted stream, read through over */
+    bool stream_open; /* stream holds the converted bytes until close */
+    bool parked;      /* stream is in saved */
+    struct tmp_stream stream;
+    struct io_source over;
+    uint8_t saved[TMP_SAVED_BYTES];
 };
 
 struct io_reader_state {
@@ -120,6 +131,8 @@ typedef cn_status io_pieces_fn(void *ctx, io_piece_fn *piece, void *piece_ctx);
  * a list's or map's items without its head. A large result is a temp large value the batch takes a reference to. */
 cn_status io_set_long(struct io_reader_state *reader, struct exec_batch *batch, uint32_t col, uint8_t tag,
                       io_pieces_fn *pieces, void *ctx);
+/* A value into column col; the batch takes a reference to a temp large value (FMT_TAG_LOB_REF), dropped on a failure. */
+cn_status io_set_value(struct io_reader_state *reader, struct exec_batch *batch, uint32_t col, const val_ref *value);
 /* io_row_reject for a row whose bytes come in pieces; sample is the start of them, for the error. */
 cn_status io_row_reject_pieces(struct io_reader_state *reader, cn_status code, uint64_t row, uint32_t column,
                                uint64_t offset, const char *reason, io_pieces_fn *raw, void *raw_ctx, cn_slice sample);
@@ -241,6 +254,31 @@ cn_status io_csv_names_add(struct io_reader_state *reader, const uint8_t *bytes,
 cn_status io_csv_names_read(struct io_reader_state *reader, uint64_t off, uint32_t len, uint8_t *dst);
 uint64_t io_csv_names_len(const struct io_reader_state *reader);
 
+/* JSON Lines on the CSV reader's framing and columns (io_read_jsonl.c). A column's name is its span of the names. */
+struct io_jsonl;
+struct io_jsonl *io_csv_jsonl(struct io_reader_state *reader);
+uint32_t io_csv_n_cols(const struct io_reader_state *reader);
+cn_status io_csv_col_tag(struct io_reader_state *reader, uint32_t col, uint8_t *tag);
+cn_status io_csv_col_span(struct io_reader_state *reader, uint32_t col, uint64_t *begin, uint32_t *len);
+/* A new column of any type, named by the names added since the last column. */
+cn_status io_csv_col_push(struct io_reader_state *reader);
+/* The reason a value does not fit a column of type tag. */
+const char *io_type_reason(uint8_t tag);
+
+/* The window's JSON work, open for one call of io_csv_next; the name index is built again from the columns. */
+cn_status io_jsonl_open(struct io_reader_state *reader);
+void io_jsonl_close(struct io_reader_state *reader);
+/* The keys of an object line not yet columns become columns, in order; *sampled when the line is an object. Other
+ * lines are left to the rows pass. A name too long is CN_ERR_IMPORT_LIMIT with *reason and *at its byte. */
+cn_status io_jsonl_sample(struct io_reader_state *reader, struct io_nt_line *line, bool *sampled, uint64_t *at,
+                          const char **reason);
+/* The line checked whole: CN_ERR_IMPORT_CORRUPT with *reason, *column (from 1, 0 for the line) and *at (its byte)
+ * for a line that is not one object of known keys with values that fit their columns; *empty for a blank line. */
+cn_status io_jsonl_check(struct io_reader_state *reader, struct io_nt_line *line, uint32_t *column, uint64_t *at,
+                         const char **reason, bool *empty);
+/* The checked line's cells into the row begun in out. */
+cn_status io_jsonl_set(struct io_reader_state *reader, struct exec_batch *out, struct io_nt_line *line);
+
 cn_status io_ttl_open(struct io_reader_state *reader);
 /* The record on line, which starts at start in the text: its triples into out after the skipped ones; CN_PENDING
  * when out fills. A record that is not well formed is CN_ERR_IMPORT_CORRUPT, RDF 1.2 syntax CN_ERR_UNSUPPORTED_RDF12,
@@ -260,5 +298,6 @@ cn_status io_arrow_next(struct io_reader_state *reader, struct exec_batch *out);
 cn_status io_arrow_schema(struct io_reader_state *reader, struct io_schema *out);
 cn_status io_arrow_park(struct io_reader_state *reader);
 cn_status io_arrow_unpark(struct io_reader_state *reader);
+void io_arrow_close(struct io_reader_state *reader);
 
 #endif

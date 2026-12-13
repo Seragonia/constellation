@@ -3,6 +3,8 @@
  * trailing VALUES before the query, so that every scope is known when the clause that depends on it is reached. */
 #include "sparql_internal.h"
 
+#include "exec.h"
+
 #include <stdio.h>
 #include <string.h>
 
@@ -94,6 +96,79 @@ static cn_status child_of_kind(struct sparql_check *check, plan_ref node, uint16
     return CN_OK;
 }
 
+/* The text of a call's IRI as written, a prefixed name with its prefix's declared IRI, into check->name; false when
+ * it does not fit. A relative IRI is not resolved against BASE: lowering looks the resolved one up. */
+static cn_status call_iri(struct sparql_check *check, const struct lang_ast *leaf, uint32_t *len, bool *fits)
+{
+    uint64_t at = leaf->offset, n = leaf->len, head = 0;
+    *fits = false;
+    if (terminal(leaf) == LANG_TOK_IRI) {
+        at++;
+        n -= 2;
+    } else {
+        plan_ref ref = 0;
+        struct sparql_sym *sym = nullptr;
+        CN_TRY(leaf_sym(check, leaf, SPARQL_SYM_PREFIX, 0, true, &ref));
+        CN_TRY(sym_pin(check, ref, &sym));
+        const uint64_t prefix_at = sym->iri_at, prefix_len = sym->iri_len, colon = sym->len + 1;
+        plan_arena_unpin(check->parse->arena, ref);
+        if (prefix_len > SPARQL_NAME_MAX || colon > n) return CN_OK;
+        uint32_t got = 0;
+        CN_TRY(lang_scan_read(check->parse->scanner, prefix_at, check->name, (uint32_t)prefix_len, &got));
+        head = got;
+        at += colon;
+        n -= colon;
+    }
+    if (head + n > SPARQL_NAME_MAX) return CN_OK;
+    uint32_t got = 0;
+    CN_TRY(lang_scan_read(check->parse->scanner, at, check->name + head, (uint32_t)n, &got));
+    *len = (uint32_t)(head + got);
+    *fits = true;
+    return CN_OK;
+}
+
+/* Whether the node is an aggregate: Aggregate, or a call by IRI of a registered aggregate (a host aggregate). */
+static cn_status is_aggregate(struct sparql_check *check, plan_ref ref, const struct lang_ast *ast, bool *out)
+{
+    *out = ast->kind == SPARQL_P_AGGREGATE;
+    if (*out || (ast->kind != SPARQL_P_FUNCTIONCALL && ast->kind != SPARQL_P_IRIORFUNCTION) ||
+        check->binder == nullptr || check->binder->funcs == nullptr)
+        return CN_OK;
+    plan_ref iri = 0, args = 0, child = 0;
+    CN_TRY(child_of_kind(check, ref, SPARQL_P_ARGLIST, &args));
+    CN_TRY(child_of_kind(check, ref, SPARQL_P_IRI, &iri));
+    if (args == 0 || iri == 0) return CN_OK;
+    struct lang_ast node, leaf;
+    CN_TRY(node_read(check, iri, &node));
+    CN_TRY(child_read(check, node.children, 0, &child, &leaf));
+    uint32_t argc = 0, len = 0;
+    uint64_t count = 0;
+    CN_TRY(node_read(check, args, &node));
+    CN_TRY(plan_list_count(check->parse->arena, node.children, &count));
+    for (uint64_t i = 0; i < count; i++) {
+        struct lang_ast arg;
+        CN_TRY(child_read(check, node.children, i, &child, &arg));
+        argc += arg.kind != LANG_AST_LITERAL;
+    }
+    bool fits = false;
+    CN_TRY(call_iri(check, &leaf, &len, &fits));
+    if (!fits) return CN_OK;
+    plan_ref bytes = 0;
+    void *ptr = nullptr;
+    CN_TRY(plan_arena_alloc(check->parse->arena, len == 0 ? 1 : len, &bytes));
+    CN_TRY(plan_arena_pin(check->parse->arena, bytes, &ptr));
+    memcpy(ptr, check->name, len);
+    plan_arena_unpin(check->parse->arena, bytes);
+    const struct lang_name name = {.len = len, .u.inline_bytes = bytes};
+    const struct func_entry *entry = nullptr;
+    uint32_t id = 0;
+    const cn_status status = bind_func_lookup(check->binder, CN_LANG_SPARQL, &name, argc, &entry, &id);
+    if (status == CN_ERR_NOT_FOUND) return CN_OK;
+    CN_TRY(status);
+    *out = entry->kind == FUNC_AGGREGATE || entry->kind == FUNC_AGGREGATE_COLLECTING;
+    return CN_OK;
+}
+
 enum subtree_mode : uint8_t { FIND_AGGREGATE, CHECK_GROUPED, MARK_GROUPED };
 
 /* Walks the tree under root without entering nested groups (EXISTS) or aggregates. Finds an aggregate, checks that
@@ -108,7 +183,10 @@ static cn_status subtree(struct sparql_check *check, plan_ref root, enum subtree
         struct lang_ast ast;
         status = node_read(check, ref, &ast);
         if (status != CN_OK || ast.kind == SPARQL_P_GROUPGRAPHPATTERN) continue;
-        if (ast.kind == SPARQL_P_AGGREGATE) {
+        bool aggregate = false;
+        status = is_aggregate(check, ref, &ast, &aggregate);
+        if (status != CN_OK) break;
+        if (aggregate) {
             if (mode == FIND_AGGREGATE) *found = true;
             continue;
         }
@@ -311,12 +389,20 @@ static cn_status leaf_check(struct sparql_check *check, const struct sparql_chec
     } else if (token_kind == SPARQL_T_PNAME_NS || token_kind == SPARQL_T_PNAME_LN) {
         CN_TRY(leaf_sym(check, leaf, SPARQL_SYM_PREFIX, 0, true, &ref));
         CN_TRY(sym_pin(check, ref, &sym));
-        if (frame->kind == SPARQL_P_PREFIXDECL) sym->scope = 1;
+        if (frame->kind == SPARQL_P_PREFIXDECL) {
+            sym->scope = 1;
+            check->prefix = ref;
+        }
         bool declared = sym->scope != 0;
         plan_arena_unpin(check->parse->arena, ref);
         if (!declared)
             return fail(check, SPARQL_DETAIL_UNKNOWN_PREFIX, CN_DIAG_UNKNOWN_NAME, leaf,
                         "the prefix of %.*s is not declared");
+    } else if (token_kind == LANG_TOK_IRI && frame->kind == SPARQL_P_PREFIXDECL && check->prefix != 0) {
+        CN_TRY(sym_pin(check, check->prefix, &sym));
+        sym->iri_at = leaf->offset + 1;
+        sym->iri_len = leaf->len - 2;
+        plan_arena_unpin(check->parse->arena, check->prefix);
     }
     return CN_OK;
 }
@@ -376,12 +462,18 @@ static cn_status enter(struct sparql_check *check, struct sparql_check_frame *pa
     case SPARQL_P_SELECTCLAUSE: CN_TRY(select_check(check, parent, frame->node)); [[fallthrough]];
     case SPARQL_P_HAVINGCLAUSE:
     case SPARQL_P_ORDERCLAUSE: frame->flags = (uint16_t)((frame->flags & ~IN_PATTERN) | AGG_OK); break;
-    case SPARQL_P_AGGREGATE:
+    case SPARQL_P_FUNCTIONCALL:
+    case SPARQL_P_IRIORFUNCTION:
+    case SPARQL_P_AGGREGATE: {
+        bool aggregate = false;
+        CN_TRY(is_aggregate(check, frame->node, ast, &aggregate));
+        if (!aggregate) break;
         if (!(frame->flags & AGG_OK) || (frame->flags & IN_AGG))
             return fail(check, SPARQL_DETAIL_AGGREGATE_PLACE, CN_DIAG_NOT_ALLOWED, ast,
                         "aggregate %.*s is not allowed here");
         frame->flags |= IN_AGG;
         break;
+    }
     case SPARQL_P_MINUSGRAPHPATTERN: frame->flags |= EXCLUDED; break;
     case SPARQL_P_SELECTQUERY:
         frame->mark = 0; /* the request's trailing VALUES is in the query's scope */
@@ -411,9 +503,10 @@ static uint64_t visit_index(uint16_t kind, uint64_t count, uint64_t index)
     return index;
 }
 
-void sparql_check_open(struct sparql_check *check, struct sparql_parse *parse, struct sparql_syms *syms)
+void sparql_check_open(struct sparql_check *check, struct sparql_parse *parse, struct sparql_syms *syms,
+                       struct binder *binder)
 {
-    *check = (struct sparql_check){.parse = parse, .syms = syms};
+    *check = (struct sparql_check){.parse = parse, .syms = syms, .binder = binder};
 }
 
 void sparql_check_close(struct sparql_check *check)

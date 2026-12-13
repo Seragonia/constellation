@@ -39,6 +39,7 @@ static bool lob_valid(const struct fmt_lob *lob, enum fmt_lob_place place)
 {
     uint32_t depth = lob_depth(lob->len);
     bool freed = place == FMT_LOB_FREED;
+    if (place != FMT_LOB_HEAD && lob->inner_tag >= FMT_TAG_VALUE_MAP) return false;
     return lob->len != 0 && (place == FMT_LOB_HEAD || lob->root.page_id != 0) &&
            (place != FMT_LOB_DB || lob->len >= FMT_INLINE_VALUE_MAX) &&
            (freed ? lob->depth >= depth && lob->depth <= lob_depth(UINT64_MAX) : lob->depth == depth) &&

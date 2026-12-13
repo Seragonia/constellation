@@ -122,6 +122,27 @@ static cn_status list_end(struct exec_ctx *ctx, const val_ref *list, bool last, 
     return status;
 }
 
+/* openCypher's SET of a property: a map, or a list holding a map, is an InvalidPropertyType. Nested lists are stored,
+ * as CREATE stores them. */
+static cn_status fn_property_value(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+{
+    const uint8_t tag = fn_tag(&args[0]);
+    bool storable = tag != FMT_TAG_MAP;
+    if (tag == FMT_TAG_LIST) {
+        struct fn_iter iter;
+        val_ref key, item;
+        CN_TRY(fn_iter_open(&iter, ctx, &args[0]));
+        cn_status status = CN_OK;
+        while (storable && (status = fn_iter_next(&iter, &key, &item)) == CN_OK)
+            storable = fn_tag(&item) != FMT_TAG_MAP;
+        fn_iter_close(&iter);
+        if (status != CN_OK && status != CN_EOF) return status;
+    }
+    if (!storable) return exec_error(ctx, CN_ERR_TYPE, EXEC_DETAIL_PROPERTY_TYPE, nullptr, 0);
+    *out = args[0];
+    return CN_OK;
+}
+
 static cn_status fn_head(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
     return list_end(ctx, &args[0], false, out);
@@ -211,6 +232,23 @@ static cn_status fn_reverse(struct exec_ctx *ctx, const val_ref *args, uint32_t,
     if (tag == FMT_TAG_LIST) return list_reverse(ctx, &args[0], out);
     if (tag == FMT_TAG_STRING) return string_reverse(ctx, &args[0], out);
     return fn_type_error(ctx);
+}
+
+/* Gremlin's length() takes a string only; a list is an error. */
+static cn_status gr_length(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
+{
+    if (fn_tag(&args[0]) != FMT_TAG_STRING) return fn_type_error(ctx);
+    return fn_size(ctx, args, n, out);
+}
+
+/* Gremlin's reverse() leaves any other value as it is. */
+static cn_status gr_reverse(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
+{
+    uint8_t tag = fn_tag(&args[0]);
+    if (tag == FMT_TAG_OBJECT_PATH) return list_reverse(ctx, args, out);
+    if (tag == FMT_TAG_LIST || tag == FMT_TAG_STRING) return fn_reverse(ctx, args, n, out);
+    *out = args[0];
+    return CN_OK;
 }
 
 cn_status fn_range(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
@@ -836,26 +874,9 @@ static uint64_t splitmix(uint64_t *state)
     return mix ^ (mix >> 31);
 }
 
-/* Each worker draws its own sequence from the statement's seed. */
-static _Thread_local uint64_t rand_seed, rand_state;
-
-uint64_t fn_rand_save(void)
+uint64_t fn_rand_u64(struct exec_ctx *ctx)
 {
-    return rand_state;
-}
-
-void fn_rand_restore(uint64_t state)
-{
-    rand_state = state;
-}
-
-uint64_t fn_rand_u64(const struct exec_ctx *ctx)
-{
-    if (rand_seed != ctx->seed || rand_state == 0) {
-        rand_seed = ctx->seed;
-        rand_state = ctx->seed ^ (uint64_t)(uintptr_t)&rand_state;
-    }
-    return splitmix(&rand_state);
+    return splitmix(&ctx->rand_state);
 }
 
 // cppcheck-suppress constParameterCallback ; the exec_func_fn signature
@@ -947,21 +968,94 @@ static cn_status path_at(const struct path_reader *reader, uint64_t off, uint8_t
 }
 
 /* nodes(p) or relationships(p). */
-static cn_status path_list(struct exec_ctx *ctx, const val_ref *path, bool nodes, val_ref *out)
+/* Appends the path's nodes, or its relationships, to result. */
+static cn_status path_items(struct exec_ctx *ctx, const val_ref *path, bool nodes, struct fn_out *result)
 {
     struct path_reader reader;
     CN_TRY(path_open(&reader, ctx, path));
-    struct fn_out result;
-    fn_out_init(&result, ctx, FMT_TAG_LIST);
     cn_status status = CN_OK;
     val_ref item = {.tag = FMT_TAG_NODE};
     if (nodes) status = path_at(&reader, 0, item.u.raw, NODE_BYTES);
-    if (status == CN_OK && nodes) status = fn_out_item(&result, &item);
+    if (status == CN_OK && nodes) status = fn_out_item(result, &item);
     for (uint64_t i = 0; i < reader.steps && status == CN_OK; i++) {
         uint64_t step = NODE_BYTES + i * STEP_BYTES;
         item = (val_ref){.tag = nodes ? FMT_TAG_NODE : FMT_TAG_RELATIONSHIP};
         status = nodes ? path_at(&reader, step + REL_BYTES + 1, item.u.raw, NODE_BYTES)
                        : path_at(&reader, step, item.u.raw, REL_BYTES);
+        if (status == CN_OK) status = fn_out_item(result, &item);
+    }
+    return status;
+}
+
+static cn_status path_list(struct exec_ctx *ctx, const val_ref *path, bool nodes, val_ref *out)
+{
+    struct fn_out result;
+    fn_out_init(&result, ctx, FMT_TAG_LIST);
+    cn_status status = path_items(ctx, path, nodes, &result);
+    if (status == CN_OK) return fn_out_end(&result, out);
+    fn_out_close(&result);
+    return status;
+}
+
+/* What DELETE removes for a value: a path's relationships, then its nodes; any other value alone. */
+static cn_status fn_delete_items(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+{
+    struct fn_out result;
+    fn_out_init(&result, ctx, FMT_TAG_LIST);
+    cn_status status = CN_OK;
+    if (fn_tag(&args[0]) == FMT_TAG_PATH) {
+        status = path_items(ctx, &args[0], false, &result);
+        if (status == CN_OK) status = path_items(ctx, &args[0], true, &result);
+    } else {
+        status = fn_out_item(&result, &args[0]);
+    }
+    if (status == CN_OK) return fn_out_end(&result, out);
+    fn_out_close(&result);
+    return status;
+}
+
+/* Lists and object paths have identical bodies. */
+static void path_retag(const val_ref *value, uint8_t tag, val_ref *out)
+{
+    *out = *value;
+    if (out->tag == FMT_TAG_LOB_REF)
+        ((lob_loc *)(void *)out->u.raw)->lob.inner_tag = tag;
+    else
+        out->tag = tag;
+}
+
+static cn_status fn_object_path(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+{
+    if (fn_tag(args) != FMT_TAG_LIST) return fn_type_error(ctx);
+    path_retag(args, FMT_TAG_OBJECT_PATH, out);
+    return CN_OK;
+}
+
+/* Gremlin's unfold() of a path: the traversed objects in order. */
+static cn_status fn_path_elements(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+{
+    if (fn_tag(args) == FMT_TAG_OBJECT_PATH) {
+        path_retag(args, FMT_TAG_LIST, out);
+        return CN_OK;
+    }
+    if (fn_tag(&args[0]) != FMT_TAG_PATH) {
+        *out = args[0];
+        return CN_OK;
+    }
+    struct path_reader reader;
+    CN_TRY(path_open(&reader, ctx, &args[0]));
+    struct fn_out result;
+    fn_out_init(&result, ctx, FMT_TAG_LIST);
+    val_ref item = {.tag = FMT_TAG_NODE};
+    cn_status status = path_at(&reader, 0, item.u.raw, NODE_BYTES);
+    if (status == CN_OK) status = fn_out_item(&result, &item);
+    for (uint64_t i = 0; i < reader.steps && status == CN_OK; i++) {
+        uint64_t step = NODE_BYTES + i * STEP_BYTES;
+        item = (val_ref){.tag = FMT_TAG_RELATIONSHIP};
+        status = path_at(&reader, step, item.u.raw, REL_BYTES);
+        if (status == CN_OK) status = fn_out_item(&result, &item);
+        item = (val_ref){.tag = FMT_TAG_NODE};
+        if (status == CN_OK) status = path_at(&reader, step + REL_BYTES + 1, item.u.raw, NODE_BYTES);
         if (status == CN_OK) status = fn_out_item(&result, &item);
     }
     if (status == CN_OK) return fn_out_end(&result, out);
@@ -1225,6 +1319,16 @@ static cn_status fn_vector(struct exec_ctx *ctx, const val_ref *args, uint32_t n
 
 enum : uint8_t { NN = FUNC_NULL_IN_NULL_OUT };
 
+/* Gremlin's replace() keeps the text when the search or the replacement is null, as Java's StringUtils does. */
+static cn_status fn_replace_g(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
+{
+    if (fn_is_null(&args[0]) || fn_is_null(&args[1]) || fn_is_null(&args[2])) {
+        *out = args[0];
+        return CN_OK;
+    }
+    return fn_replace(ctx, args, n, out);
+}
+
 static const struct func_entry rows[] = {
     ROW("size", fn_size, 1, 1, T_LIST | T_STR, T_INT, NN),
     ROW("length", fn_length, 1, 1, T_PATH | T_LIST | T_STR, T_INT, NN),
@@ -1283,13 +1387,14 @@ static const struct func_entry rows[] = {
      .flags = FUNC_READS_RANDOM},
     ROW("id", fn_id, 1, 1, T_NODE | T_REL, T_INT, NN),
     /* Gremlin's steps of the same meaning */
-    LROW(GR, "id", fn_id, 1, 1, T_NODE | T_REL, T_INT, NN),
-    LROW(GR, "length", fn_length, 1, 1, T_PATH | T_LIST | T_STR, T_INT, NN),
-    LROW(GR, "reverse", fn_reverse, 1, 1, T_LIST | T_STR, T_LIST | T_STR, NN),
+    LROW(GR, "path", fn_object_path, 1, 1, T_LIST, 1u << FMT_TAG_OBJECT_PATH, NN),
+    LROW(GR, "path:elements", fn_path_elements, 1, 1, T_ANY, T_ANY, NN),
+    LROW(GR, "length", gr_length, 1, 1, T_STR, T_INT, NN),
+    LROW(GR, "reverse", gr_reverse, 1, 1, T_ANY, T_ANY, NN),
     LROW(GR, "trim", fn_trim, 1, 1, T_STR, T_STR, NN),
     LROW(GR, "ltrim", fn_ltrim, 1, 1, T_STR, T_STR, NN),
     LROW(GR, "rtrim", fn_rtrim, 1, 1, T_STR, T_STR, NN),
-    LROW(GR, "replace", fn_replace, 3, 3, T_STR, T_STR, NN),
+    LROW(GR, "replace", fn_replace_g, 3, 3, T_STR, T_STR, 0),
     LROW(GR, "toUpper", fn_to_upper, 1, 1, T_STR, T_STR, NN),
     LROW(GR, "toLower", fn_to_lower, 1, 1, T_STR, T_STR, NN),
     LROW(GR, "split", fn_split_gremlin, 2, 2, T_STR, T_LIST, 0),
@@ -1304,6 +1409,8 @@ static const struct func_entry rows[] = {
     ROW("nodes", fn_nodes, 1, 1, T_PATH, T_LIST, NN),
     ROW("relationships", fn_relationships, 1, 1, T_PATH, T_LIST, NN),
     ROW("path", fn_path, 1, 1, T_LIST, T_PATH, NN),
+    ROW("delete:items", fn_delete_items, 1, 1, T_ANY, T_LIST, 0),
+    ROW("property:value", fn_property_value, 1, 1, T_ANY, T_ANY, NN),
 };
 
 const struct func_entry *exec_fn_core_rows(uint32_t *n)

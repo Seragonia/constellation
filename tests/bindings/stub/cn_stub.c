@@ -759,12 +759,6 @@ static bool unbindable(const cn_value *v)
     return v->type == CN_TYPE_NODE || v->type == CN_TYPE_RELATIONSHIP || cn_rec_is_count(v->type);
 }
 
-/* An RDF literal binds alone but not inside a value writer. */
-static bool literal(const cn_value *v)
-{
-    return v->type == CN_TYPE_RDF_TERM && v->u.term.kind == CN_RDF_LITERAL;
-}
-
 cn_status cn_bind_value(cn_stmt h, const char *name, uint64_t name_len, const cn_value *v)
 {
     GET_PARAM(h, name, name_len);
@@ -856,7 +850,7 @@ cn_status cn_value_writer_scalar(cn_value_writer h, const cn_value *v)
     // cn_value_writer_bytes; any other scalar is whole at once.
     bool large = v->flags == CN_VALUE_LARGE && (v->type == CN_TYPE_STRING || v->type == CN_TYPE_BYTES);
     if ((v->flags && !large) || cn_rec_is_count(v->type) || !cn_record_valid(v)) return CN_ERR_ARGUMENT;
-    if (unbindable(v) || literal(v)) return CN_ERR_UNSUPPORTED;
+    if (unbindable(v)) return CN_ERR_UNSUPPORTED;
     if (obj->has_pending && obj->pending_ev == CN_VE_MAP_KEY) {
         if (v->type != CN_TYPE_STRING || large) return CN_ERR_TYPE;
         writer_append(obj, v->u.bytes.ptr, v->u.bytes.len);
