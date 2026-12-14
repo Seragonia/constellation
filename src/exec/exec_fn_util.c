@@ -1,7 +1,6 @@
 #include "exec_internal.h"
 
 #include <stdio.h>
-#include <stdlib.h>
 
 /* Shared pieces of the builtin library: result values that grow past an inline value, item walks over inline and
  * large lists and maps, and the argument checks every function makes. */
@@ -200,13 +199,130 @@ static cn_status out_end(struct fn_out *out, val_ref *result, bool keep)
     return status;
 }
 
+/* Keep just the last output and the next smallest member, even for a spilled set. */
+static cn_status set_order(struct fn_out *dest, val_ref source)
+{
+    struct exec_ctx *ctx = dest->ctx;
+    val_ref saved[2] = {0};
+    uint8_t bytes[2][FMT_INLINE_VALUE_MAX];
+    cn_status status = CN_OK;
+    unsigned next = 0;
+    while (status == CN_OK) {
+        struct fn_iter iter;
+        status = fn_iter_open(&iter, ctx, &source);
+        bool found = false;
+        val_ref key, item;
+        while (status == CN_OK && (status = fn_iter_next(&iter, &key, &item)) == CN_OK) {
+            int8_t above = 1, below = -1;
+            uint8_t rel;
+            if (dest->count)
+                status = val_compare(&item, &saved[1 - next], VAL_CMP_GREMLIN, ctx->vals, &above, &rel);
+            if (status == CN_OK && above > 0 && found)
+                status = val_compare(&item, &saved[next], VAL_CMP_GREMLIN, ctx->vals, &below, &rel);
+            if (status == CN_OK && above > 0 && below < 0) {
+                if (found && saved[next].tag == FMT_TAG_LOB_REF)
+                    exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)saved[next].u.raw);
+                saved[next] = item;
+                if (exec_tag_body(item.tag) == EXEC_BODY_BYTES) {
+                    if (item.u.s.len) memcpy(bytes[next], item.u.s.ptr, item.u.s.len);
+                    saved[next].u.s.ptr = bytes[next];
+                }
+                found = true;
+            } else if (item.tag == FMT_TAG_LOB_REF) {
+                exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)item.u.raw);
+            }
+        }
+        fn_iter_close(&iter);
+        if (status == CN_EOF) status = CN_OK;
+        if (!found || status != CN_OK) break;
+        status = fn_out_item(dest, &saved[next]);
+        next = 1 - next;
+        if (saved[next].tag == FMT_TAG_LOB_REF)
+            exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)saved[next].u.raw);
+        saved[next].tag = FMT_TAG_NULL;
+    }
+    for (unsigned i = 0; i < 2; i++)
+        if (saved[i].tag == FMT_TAG_LOB_REF)
+            exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)saved[i].u.raw);
+    return status;
+}
+
+/* Sorted input, such as a range or a subset of a set, needs only one pass. */
+static cn_status set_sorted(struct exec_ctx *ctx, const val_ref *source, bool *ordered)
+{
+    struct fn_iter iter;
+    CN_TRY(fn_iter_open(&iter, ctx, source));
+    val_ref previous = {0}, key, item;
+    bool have_previous = false;
+    uint8_t bytes[FMT_INLINE_VALUE_MAX];
+    cn_status status;
+    while ((status = fn_iter_next(&iter, &key, &item)) == CN_OK) {
+        if (item.tag == FMT_TAG_LOB_REF) {
+            exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)item.u.raw);
+            break;
+        }
+        if (have_previous) {
+            int8_t ord = 0;
+            uint8_t rel;
+            status = val_compare(&previous, &item, VAL_CMP_GREMLIN, ctx->vals, &ord, &rel);
+            if (status != CN_OK || ord >= 0) break;
+        }
+        previous = item;
+        have_previous = true;
+        if (exec_tag_body(item.tag) == EXEC_BODY_BYTES) {
+            if (item.u.s.len) memcpy(bytes, item.u.s.ptr, item.u.s.len);
+            previous.u.s.ptr = bytes;
+        }
+    }
+    fn_iter_close(&iter);
+    *ordered = status == CN_EOF;
+    return *ordered ? CN_OK : status;
+}
+
+static cn_status set_end(struct fn_out *out, val_ref *result, bool keep)
+{
+    struct exec_ctx *ctx = out->ctx;
+    struct fn_out sorted;
+    val_ref source;
+    CN_TRY(out_end(out, &source, true));
+    if (source.tag == FMT_TAG_LOB_REF) {
+        bool ordered = false;
+        cn_status checked = set_sorted(ctx, &source, &ordered);
+        const lob_loc *loc = (const lob_loc *)(const void *)source.u.raw;
+        if (checked != CN_OK) {
+            exec_lob_unref(ctx->lobs, loc);
+            return checked;
+        }
+        if (ordered) {
+            if (!keep && exec_expr_running(ctx)) exec_lob_made(ctx->lobs, loc);
+            *result = source;
+            return CN_OK;
+        }
+    }
+    fn_out_init(&sorted, ctx, FMT_TAG_SET);
+    cn_status status = set_order(&sorted, source);
+    if (source.tag == FMT_TAG_LOB_REF) exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)source.u.raw);
+    if (status != CN_OK) {
+        fn_out_close(&sorted);
+        return status;
+    }
+    CN_TRY(out_end(&sorted, result, keep));
+    if (keep && result->tag == FMT_TAG_SET) {
+        memcpy(out->buf, result->u.s.ptr, result->u.s.len);
+        result->u.s.ptr = out->buf;
+    }
+    return CN_OK;
+}
+
 cn_status fn_out_end(struct fn_out *out, val_ref *result)
 {
+    if (out->tag == FMT_TAG_SET && out->count > 1) return set_end(out, result, false);
     return out_end(out, result, false);
 }
 
 cn_status fn_out_keep(struct fn_out *out, val_ref *result)
 {
+    if (out->tag == FMT_TAG_SET && out->count > 1) return set_end(out, result, true);
     return out_end(out, result, true);
 }
 
@@ -280,7 +396,7 @@ static cn_status long_item(struct fn_iter *iter, bool key, val_ref *item)
         if (status == CN_OK) status = fn_out_add(&out, room, got);
         off += got;
     }
-    if (status == CN_OK) return fn_out_end(&out, item);
+    if (status == CN_OK) return out_end(&out, item, false);
     fn_out_close(&out);
     return status;
 }
@@ -403,16 +519,10 @@ bool fn_number(const val_ref *value, double *out)
     return true;
 }
 
-/* A numeric value as a double; a decimal through its text. */
-bool fn_number_of(const val_ref *value, double *out)
+bool fn_number_of(struct exec_ctx *ctx, const val_ref *value, double *out)
 {
-    if (value->tag == FMT_TAG_INTEGER || value->tag == FMT_TAG_FLOAT) return fn_number(value, out);
-    if (value->tag != FMT_TAG_DECIMAL) return false;
-    struct fn_enc_sink text = {{fn_enc_write}, 0, {0}};
-    if (val_dec_text(value, &text.base) != CN_OK || text.len == sizeof text.bytes) return false;
-    text.bytes[text.len] = 0;
-    *out = strtod((const char *)text.bytes, nullptr);
-    return true;
+    if (fn_number(value, out)) return true;
+    return fn_tag(value) == FMT_TAG_DECIMAL && val_dec_double(ctx->run.pool, value, out) == CN_OK;
 }
 
 cn_status fn_enc_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
@@ -424,11 +534,76 @@ cn_status fn_enc_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
     return CN_OK;
 }
 
-/* A decimal past the inline encodings is not supported yet: the statement's error says so. */
+struct decimal_sink {
+    struct val_sink base;
+    struct fn_out result;
+    bool started;
+};
+
+static cn_status decimal_write(struct val_sink *base, const uint8_t *bytes, uint32_t n)
+{
+    struct decimal_sink *sink = (struct decimal_sink *)(void *)base;
+    if (!sink->started && n) {
+        CN_ASSERT(*bytes == FMT_TAG_DECIMAL);
+        bytes++;
+        n--;
+        sink->started = true;
+    }
+    return fn_out_add(&sink->result, bytes, n);
+}
+
+cn_status fn_decimal(struct exec_ctx *ctx, uint8_t op, const val_ref *left, const val_ref *right, int64_t scale,
+                     uint8_t rounding, val_ref *out)
+{
+    struct decimal_sink sink = {.base = {decimal_write}};
+    fn_out_init(&sink.result, ctx, FMT_TAG_DECIMAL);
+    cn_status status = val_dec_eval(&ctx->run, op, left, right, scale, rounding, &sink.base);
+    if (status == CN_OK) return fn_out_end(&sink.result, out);
+    fn_out_close(&sink.result);
+    return status;
+}
+
+val_ref fn_total_get(const struct fn_dec_total *total)
+{
+    val_ref value;
+    base_cursor cur = {total->bytes, total->bytes + sizeof total->bytes};
+    bool ok = exec_value_read(&cur, &value);
+    CN_ASSERT(ok);
+    return value;
+}
+
+void fn_total_close(struct exec_ctx *ctx, struct fn_dec_total *total)
+{
+    if (total->bytes[0] == FMT_TAG_LOB_REF) {
+        val_ref old = fn_total_get(total);
+        exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)old.u.raw);
+    }
+    total->bytes[0] = 0;
+}
+
+cn_status fn_total_calc(struct exec_ctx *ctx, struct fn_dec_total *total, uint8_t op, const val_ref *a,
+                        const val_ref *b, int64_t scale)
+{
+    struct decimal_sink sink = {.base = {decimal_write}};
+    fn_out_init(&sink.result, ctx, FMT_TAG_DECIMAL);
+    cn_status status = val_dec_eval(&ctx->run, op, a, b, scale, VAL_ROUND_HALF_EVEN, &sink.base);
+    if (status != CN_OK) {
+        fn_out_close(&sink.result);
+        return status;
+    }
+    val_ref value;
+    CN_TRY(fn_out_keep(&sink.result, &value));
+    fn_total_close(ctx, total);
+    base_wcursor cur = {total->bytes, total->bytes + sizeof total->bytes};
+    bool ok = exec_value_write(&cur, &value);
+    CN_ASSERT(ok);
+    return CN_OK;
+}
+
 cn_status fn_dec_status(struct exec_ctx *ctx, cn_status status)
 {
     if (status == CN_ERR_UNSUPPORTED)
-        return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0, "decimals past 1,000 bytes are not supported yet");
+        return base_error_set(ctx->run.error, status, 0, "decimal conversion exceeds the inline buffer");
     return status;
 }
 

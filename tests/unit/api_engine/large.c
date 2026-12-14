@@ -681,6 +681,44 @@ CN_TEST(u_api_engine_large_literals)
         }
         CN_CHECK(query_close(&q));
     }
+    memcpy(text, "g.inject(", 9);
+    memset(text + 9, '7', 5000);
+    strcpy(text + 5009, ".5m)");
+    CN_CHECK(cn_prepare(conn, CN_LANG_GREMLIN, text, strlen(text), 0, &q.stmt, nullptr) == CN_OK);
+    CN_CHECK(cn_execute(q.stmt, &q.result, nullptr) == CN_OK && cn_result_next(q.result, &q.batch, nullptr) == CN_OK);
+    CN_CHECK(cn_batch_value(q.batch, 0, 0, &scalar) == CN_OK && scalar.type == CN_TYPE_DECIMAL &&
+             (scalar.flags & CN_VALUE_LARGE) != 0);
+    CN_CHECK(query_close(&q));
+    // Each operation must preserve all digits, including the fractional limb.
+    const char *ops[] = {"sum", "minus", "mult", "div"};
+    for (uint32_t i = 0; i < 4; i++) {
+        const char *unit = i < 2 ? "0" : "1";
+        int pos = snprintf(text, NAME, "g.withSack(");
+        memset(text + pos, '7', 5000);
+        pos += 5000;
+        pos += snprintf(text + pos, NAME - (size_t)pos, ".5m).inject(%s).sack(%s).sack().is(P.eq(", unit, ops[i]);
+        memset(text + pos, '7', 5000);
+        strcpy(text + pos + 5000, ".5m)).count()");
+        CN_CHECK(cn_prepare(conn, CN_LANG_GREMLIN, text, strlen(text), 0, &q.stmt, nullptr) == CN_OK);
+        CN_CHECK(cn_execute(q.stmt, &q.result, nullptr) == CN_OK);
+        CN_CHECK(cn_result_next(q.result, &q.batch, nullptr) == CN_OK);
+        CN_CHECK(cn_batch_value(q.batch, 0, 0, &scalar) == CN_OK && scalar.type == CN_TYPE_INT64 && scalar.u.i64 == 1);
+        CN_CHECK(query_close(&q));
+    }
+    const char *checks[] = {"g.V().hasLabel('G').fold().order(local).by('p').count(local)",
+                            ("g.addV('Tags').property(list,'k',1,'m',7).property(list,'k',2,'m',8).iterate();"
+                            "g.V().hasLabel('Tags').properties('k').values('m').sum()"),
+                            "g.V().hasLabel('Tags').property(set,'k',2).values('k').count()",
+                            "g.V().hasLabel('Tags').property(single,'k',3).values('k').count()"};
+    const int64_t expected[] = {1, 15, 2, 1};
+    for (uint32_t i = 0; i < 4; i++) {
+        CN_CHECK(cn_prepare(conn, CN_LANG_GREMLIN, checks[i], strlen(checks[i]), 0, &q.stmt, nullptr) == CN_OK);
+        CN_CHECK(cn_execute(q.stmt, &q.result, nullptr) == CN_OK);
+        CN_CHECK(cn_result_next(q.result, &q.batch, nullptr) == CN_OK);
+        CN_CHECK(cn_batch_value(q.batch, 0, 0, &scalar) == CN_OK && scalar.type == CN_TYPE_INT64 &&
+                 scalar.u.i64 == expected[i]);
+        CN_CHECK(query_close(&q));
+    }
     // A 2,000-byte literal: past the inline limit, below the size the arena holds.
     memcpy(text, "g.inject('", 10);
     memset(text + 10, 'i', 2000);

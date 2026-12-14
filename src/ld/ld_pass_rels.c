@@ -12,16 +12,6 @@
 /* The relationship source's phases inside the pass: its first batch, its type, its properties, its rows. */
 enum : uint32_t { R_BATCH = 2, R_TYPE, R_PROPS, R_ROWS };
 
-/* Compares two keys as the sorters order them: bytes, then length. */
-static int key_order(const uint8_t *a, uint32_t alen, const uint8_t *b, uint32_t blen)
-{
-    const uint32_t n = alen < blen ? alen : blen;
-    const int c = n == 0 ? 0 : memcmp(a, b, n);
-    if (c != 0)
-        return c;
-    return alen < blen ? -1 : alen > blen;
-}
-
 /* The current KEYS record: its key at the aux slab and its node id. */
 static cn_status keys_advance(struct ld_state *st)
 {
@@ -43,11 +33,15 @@ static cn_status keys_advance(struct ld_state *st)
 static cn_status keys_find(struct ld_state *st, const uint8_t *key, uint32_t len, bool *found, uint64_t *id)
 {
     *found = false;
-    while (st->have_k && key_order(st->aux.ptr, st->kcur_len, key, len) < 0)
+    while (st->have_k) {
+        int order;
+        CN_TRY(ld_key_order(st, (cn_slice){st->aux.ptr, st->kcur_len}, (cn_slice){key, len}, &order));
+        if (order >= 0) {
+            *found = order == 0;
+            *id = st->kcur_id;
+            break;
+        }
         CN_TRY(keys_advance(st));
-    if (st->have_k && key_order(st->aux.ptr, st->kcur_len, key, len) == 0) {
-        *found = true;
-        *id = st->kcur_id;
     }
     return CN_OK;
 }
@@ -90,7 +84,7 @@ static cn_status end_cast(struct ld_state *st, uint64_t rank, uint32_t k, uint64
     uint8_t want = 0;
     CN_TRY(ld_key_tag_at(st, rank, k, &at));
     CN_TRY(ld_vec_get(&st->keytags, at, &want));
-    const uint8_t have = value->tag == FMT_TAG_FALSE ? FMT_TAG_TRUE : value->tag;
+    const uint8_t have = value->tag == FMT_TAG_FALSE ? FMT_TAG_TRUE : ld_value_tag(value);
     if (want == 0 || have == want)
         return CN_OK;
     cn_slice text = {nullptr, 0};
@@ -120,8 +114,7 @@ static cn_status end_key(struct ld_state *st, const struct exec_batch *batch, ui
                          struct ld_vec *columns, uint32_t count, bool second, uint64_t rank, uint8_t *dst, uint32_t *len)
 {
     uint8_t *vals = st->pay.ptr;
-    uint32_t at = 4;
-    put_u32le(vals, count);
+    put_u64le(vals, st->side_len);
     put_u64be(dst, rank);
     uint32_t n = 8;
     for (uint32_t k = 0; k < count; k++) {
@@ -136,23 +129,16 @@ static cn_status end_key(struct ld_state *st, const struct exec_batch *batch, ui
         }
         char buf[32];
         CN_TRY(end_cast(st, rank, k, ordinal, &value, buf));
-        uint32_t part = 0;
-        CN_TRY(ld_encode_key(st, &value, dst + n, SORT_RECORD_MAX - n, &part));
-        n += part;
-        if (st->rels_early) {
-            if (at + 4 > LD_PAYLOAD_MAX)
-                return ld_fail(st, CN_ERR_UNSUPPORTED, "a relationship end above the loader's record limit");
-            CN_TRY(ld_encode_value(st, &value, vals + at + 4, LD_PAYLOAD_MAX - at - 4, &part));
-            put_u32le(vals + at, part);
-            at += 4 + part;
-        }
+        CN_TRY(ld_encode_key(st, &value, dst, &n));
+        if (st->rels_early) CN_TRY(ld_stage_field(st, k, &value));
     }
     *len = n;
-    return st->rels_early ? ld_put_var(st, LD_S_ENDS, dst, n, vals, at) : CN_OK;
+    put_u64le(vals + 8, st->side_len);
+    return st->rels_early ? ld_put_var(st, LD_S_ENDS, dst, n, vals, 16) : CN_OK;
 }
 
 /* One relationship row into the source sorter. Payload: the sequence, the target key's length and key, the type's id,
- * then each property as (property, length, encoding). */
+ * then the properties' side range. */
 static cn_status parse_rel_row(struct ld_state *st, const struct exec_batch *batch, uint32_t row)
 {
     uint8_t *work = st->work.ptr;
@@ -160,9 +146,10 @@ static cn_status parse_rel_row(struct ld_state *st, const struct exec_batch *bat
     uint8_t *aux = st->aux.ptr;
     val_ref ordinal = {0};
     CN_TRY(ld_cell(st, batch, 0, row, &ordinal));
-    if (ordinal.tag != FMT_TAG_INTEGER || (uint64_t)ordinal.u.i >= LD_ROWS_PER_SOURCE_MAX)
-        return ld_fail(st, CN_ERR_UNSUPPORTED, "a relationship source has more rows than the loader numbers");
-    const uint64_t seq = ld_seq(st->src_index, (uint64_t)ordinal.u.i);
+    if (ordinal.tag != FMT_TAG_INTEGER)
+        return ld_fail(st, CN_ERR_INTERNAL, "the reader gave a row without its ordinal");
+    uint64_t seq = 0;
+    CN_TRY(ld_seq(st, (uint64_t)ordinal.u.i, &seq));
     uint32_t src_len = 0, dst_len = 0;
     CN_TRY(end_key(st, batch, row, (uint64_t)ordinal.u.i, &st->keycols, st->n_keycols, false, st->src_rank, work + WORK_KEY_AT,
                    &src_len));
@@ -194,7 +181,8 @@ static cn_status parse_rel_row(struct ld_state *st, const struct exec_batch *bat
         CN_TRY(ld_sort_add(st, name.u.s.ptr, (uint32_t)name.u.s.len, seq, place, sizeof place));
     }
     put_u64le(payload + 12 + dst_len, type_id);
-    uint32_t pos = 20 + dst_len;
+    const uint32_t pos = 20 + dst_len;
+    put_u64le(payload + pos, st->side_len);
     for (uint32_t k = 0; k < st->rel_cols; k++) {
         struct ld_rcol col = {0};
         CN_TRY(ld_vec_get(&st->rcols, k, &col));
@@ -202,16 +190,10 @@ static cn_status parse_rel_row(struct ld_state *st, const struct exec_batch *bat
         CN_TRY(ld_cell(st, batch, col.column + 1, row, &value));
         if (value.tag == FMT_TAG_NULL)
             continue;
-        if (pos + 12 > LD_PAYLOAD_MAX)
-            return ld_fail(st, CN_ERR_UNSUPPORTED, "a relationship row above the loader's record limit is not available yet");
-        // The property's index in rprops: the id is looked up once, where the record is written.
-        put_u64le(payload + pos, col.prop);
-        uint32_t enc_len = 0;
-        CN_TRY(ld_encode_value(st, &value, payload + pos + 12, LD_PAYLOAD_MAX - pos - 12, &enc_len));
-        put_u32le(payload + pos + 8, enc_len);
-        pos += 12 + enc_len;
+        CN_TRY(ld_stage_field(st, col.prop, &value));
     }
-    return ld_put_var(st, LD_S_RROWS, work + WORK_KEY_AT, src_len, payload, pos);
+    put_u64le(payload + pos + 8, st->side_len);
+    return ld_put_var(st, LD_S_RROWS, work + WORK_KEY_AT, src_len, payload, pos + 16);
 }
 
 cn_status ld_pass_rel_parse(struct ld_state *st)
@@ -378,7 +360,7 @@ cn_status ld_pass_rel_join(struct ld_state *st)
             CN_TRY(ld_stream_open(st, LD_S_END2));
             st->n_rels = 0;
         } else {
-            CN_TRY(ld_sort_open(st, SORT_RECORD_MAX));
+            CN_TRY(ld_key_sort_open(st));
         }
         CN_TRY(ld_ids_advance(st));
         st->sub = 1;
@@ -549,8 +531,10 @@ cn_status ld_pass_rel_sort_order(struct ld_state *st)
 cn_status ld_miss(struct ld_state *st, uint64_t seq, uint8_t end)
 {
     char line[128];
-    const int n = snprintf(line, sizeof line, "%u,%llu,,\"%s\",\"\"\n", (unsigned)(seq >> 48),
-                           (unsigned long long)(seq & (LD_ROWS_PER_SOURCE_MAX - 1)),
+    uint8_t pos[12];
+    CN_TRY(ld_vec_get(&st->positions, seq, pos));
+    const int n = snprintf(line, sizeof line, "%u,%llu,,\"%s\",\"\"\n", (unsigned)(get_u64be(pos) >> 32),
+                           (unsigned long long)get_u64be(pos + 4),
                            end == LD_END_TARGET ? "no target node" : "no source node");
     st->missed++;
     return ld_reject_text(st, (const uint8_t *)line, (uint32_t)n);
@@ -587,16 +571,18 @@ cn_status ld_pass_rel_build_out(struct ld_state *st)
         const uint8_t *payload = pay;
         if (st->sub == 2) {
             // The property ids in ascending order; no properties is the set 0.
-            uint32_t n = 0, pos = 0;
-            while (pos < st->rec_len) {
+            uint32_t n = 0;
+            uint64_t pos = get_u64le(payload), end = get_u64le(payload + 8);
+            while (pos < end) {
+                struct ld_field field;
+                CN_TRY(ld_next_field(st, &pos, end, &field));
                 struct ld_count prop = {0};
-                CN_TRY(ld_vec_get(&st->rprops, get_u64le(payload + pos), &prop));
-                CN_TRY(ld_vec_put(&st->set_ids, n++, &prop.id));
-                pos += 12 + get_u32le(payload + pos + 8);
+                CN_TRY(ld_vec_get(&st->rprops, field.index, &prop));
+                CN_TRY(ld_vec_put(&st->prop_ids, n++, &prop.id));
             }
-            CN_TRY(ld_set_read(st, n));
-            uint64_t *ids = ld_ids(st);
-            ld_ids_sort(ids, n);
+            CN_TRY(ld_ids_sort(&st->prop_ids, n));
+            uint64_t *ids = st->aux.ptr;
+            if (n <= LD_SET_CACHE_MAX) CN_TRY(ld_vec_read(&st->prop_ids, 0, n, ids));
             st->rel_set_len = n;
             if (n == 0) {
                 st->rel_set_id = 0;
@@ -635,17 +621,18 @@ cn_status ld_pass_rel_build_out(struct ld_state *st)
             const uint8_t *type_at = work + WORK_KEY_AT + 8;
             const uint64_t type = get_u64be(type_at);
             CN_TRY(bump(&st->rtypes, st->rel_types, type));
-            uint32_t pos = 0;
-            while (pos < st->rec_len) {
+            uint64_t pos = get_u64le(pay), end = get_u64le(pay + 8);
+            while (pos < end) {
+                struct ld_field field;
+                CN_TRY(ld_next_field(st, &pos, end, &field));
                 struct ld_count prop = {0};
-                CN_TRY(ld_vec_get(&st->rprops, get_u64le(payload + pos), &prop));
-                CN_TRY(ld_count_at(&st->rprops, get_u64le(payload + pos)));
-                const uint32_t enc_len = get_u32le(payload + pos + 8);
+                CN_TRY(ld_vec_get(&st->rprops, field.index, &prop));
+                CN_TRY(ld_count_at(&st->rprops, field.index));
+                const uint32_t enc_len = field.len;
                 uint8_t key[16];
                 put_u64be(key, prop.id);
                 put_u64be(key + 8, st->cur_id);
-                CN_TRY(ld_put_var(st, LD_S_EPROPS, key, sizeof key, payload + pos + 12, enc_len));
-                pos += 12 + enc_len;
+                CN_TRY(ld_put_var(st, LD_S_EPROPS, key, sizeof key, field.bytes, enc_len));
             }
             st->rec_loaded = false;
             st->sub = 2;

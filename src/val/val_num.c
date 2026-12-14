@@ -5,7 +5,7 @@ static const uint32_t pow10[10] = {1, 10, 100, 1000, 10000, 100000, 1000000, 100
 
 /* A large decimal's limbs come through its cache, centred on the missed index as digits are read either way. A read
  * error gives 0 and stays in the large value's status. */
-static uint32_t large_limb(const struct val_num *num, uint64_t index)
+uint32_t val_large_limb(const struct val_num *num, uint64_t index)
 {
     struct val_large *large = num->large;
     CN_ASSERT(index < num->n_limbs);
@@ -22,7 +22,7 @@ static uint32_t large_limb(const struct val_num *num, uint64_t index)
 
 static uint32_t limb_at(const struct val_num *num, uint64_t index)
 {
-    if (num->large != nullptr) return large_limb(num, index);
+    if (num->large != nullptr) return val_large_limb(num, index);
     return num->limb_bytes ? val_rd_u32(num->limb_bytes + 4 * index) : num->own[index];
 }
 
@@ -166,6 +166,20 @@ bool val_num_from_span(const struct val_span *body, struct val_num *num)
     if (scale == INT64_MIN || num->n_limbs == 0 || limb_at(num, num->n_limbs - 1) == 0) return val_large_fail(large);
     num_finish(num, head[0] != 0, 0 - scale);
     return large->status == CN_OK;
+}
+
+cn_status val_dec_double(struct buf_pool *pool, const val_ref *value, double *out)
+{
+    struct val_num num;
+    struct val_large large;
+    if (value->tag == FMT_TAG_LOB_REF) {
+        val_large_init(&large, pool, value);
+        if (large.loc.lob.inner_tag != FMT_TAG_DECIMAL) return CN_ERR_TYPE;
+        struct val_span body = {.large = &large, .len = large.loc.lob.len};
+        if (!val_num_from_span(&body, &num)) return large.status;
+    } else if (!val_num_from_ref(value, &num)) return CN_ERR_TYPE;
+    *out = val_num_to_double(&num);
+    return num.large ? large.status : CN_OK;
 }
 
 /* 128-bit two's complement as two words, enough for months x 2,629,746 x 10^9 plus the rest. */

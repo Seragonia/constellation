@@ -262,8 +262,9 @@ static cn_status graph_step(struct exec_ctx *ctx, struct catalog_state *st)
 
 static cn_status lpg_exists(struct exec_ctx *ctx, const val_ref *name, bool *exists)
 {
-    const cn_slice bytes = {name->u.s.ptr, name->u.s.len};
-    const struct base_src src = base_src_slice(&bytes);
+    struct val_reader reader;
+    struct base_src src;
+    CN_TRY(val_src_open(&src, &reader, name, &ctx->run));
     uint64_t instance = 0;
     const cn_status status = store_graph_resolve(ctx->txn, &src, &instance);
     *exists = status == CN_OK;
@@ -280,10 +281,11 @@ static cn_status lpg_fail(struct exec_ctx *ctx, cn_status code, const char *mess
 static cn_status lpg_step(struct exec_ctx *ctx, struct catalog_state *st)
 {
     const val_ref *name = &st->vals[0];
-    if (name->tag != FMT_TAG_STRING) return CN_ERR_TYPE;
+    if (name->tag != FMT_TAG_STRING && name->tag != FMT_TAG_LOB_REF) return CN_ERR_TYPE;
     if (word_is(name, "default")) return lpg_fail(ctx, CN_ERR_SEMANTIC, "the default graph is never created or dropped");
-    const cn_slice bytes = {name->u.s.ptr, name->u.s.len};
-    const struct base_src src = base_src_slice(&bytes);
+    struct val_reader reader;
+    struct base_src src;
+    CN_TRY(val_src_open(&src, &reader, name, &ctx->run));
     if (st->step == STEP_START) {
         bool exists = false;
         CN_TRY(lpg_exists(ctx, name, &exists));
@@ -297,7 +299,7 @@ static cn_status lpg_step(struct exec_ctx *ctx, struct catalog_state *st)
             const int64_t how = st->vals[1].u.i;
             if (exists && how == PLAN_GRAPH_IF_NOT_EXISTS) return CN_OK;
             if (exists && how == PLAN_GRAPH_NEW) return lpg_fail(ctx, CN_ERR_SEMANTIC, "a graph has this name");
-            if (st->vals[2].tag == FMT_TAG_STRING) {
+            if (st->vals[2].tag != FMT_TAG_NULL) {
                 bool like = false;
                 CN_TRY(lpg_exists(ctx, &st->vals[2], &like));
                 if (!like) return lpg_fail(ctx, CN_ERR_ENTITY_NOT_FOUND, "LIKE names no graph");

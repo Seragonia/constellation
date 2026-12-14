@@ -258,6 +258,7 @@ static cn_status engine_open(struct api_engine *engine, const char *path, uint64
         memcpy(scratch, path, path_len);
         scratch[path_len] = '\0';
         CN_TRY(engine_file_open(engine, scratch, path, path_len, options->flags, &created, error));
+        if (!created) engine->creation_unverified = os_file_created_since_boot(engine->file);
     }
     if (created)
         CN_TRY(os_random(db_id, sizeof db_id));
@@ -296,15 +297,7 @@ static cn_status engine_open(struct api_engine *engine, const char *path, uint64
                              .accept_log_loss_block = (options->flags & CN_OPEN_ACCEPT_LOG_LOSS)
                                                           ? options->accept_log_loss_block
                                                           : LOG_SCAN_ACCEPT_NONE};
-    // An in-memory database's file lives in the temp directory, so the temp limit holds it too: one budget for the file
-    // and the temp streams where the storage layer shares it, else the file alone is held to the limit.
-#ifdef CKPT_TEMP_SHARES_FILE
     deps.temp_shares_file = in_memory;
-#else
-    if (in_memory && options->temp_max_bytes != 0 &&
-        (deps.max_file_bytes == 0 || options->temp_max_bytes < deps.max_file_bytes))
-        deps.max_file_bytes = options->temp_max_bytes;
-#endif
     step.deps = &deps;
     CN_TRY(engine_attach(engine, seed, error));
     deps.db_slot = engine->slot;
@@ -320,6 +313,10 @@ static cn_status engine_open(struct api_engine *engine, const char *path, uint64
             memcpy(scratch, path, path_len);
             scratch[path_len] = '\0';
             CN_TRY(os_file_create_durable(engine->file, scratch, &verified));
+            engine->creation_unverified = !verified;
+            if (!verified && !(options->flags & CN_OPEN_ALLOW_UNVERIFIED_FS))
+                return base_error_set(error, CN_ERR_FS_UNVERIFIED, 0,
+                                      "durable file creation is unverified on this file system and OS build");
         }
         // Recovery starts from a slot with no frame of the creation left.
         CN_TRY(engine_run(engine, &step, ENGINE_DISCARD));

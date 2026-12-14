@@ -125,7 +125,7 @@ static uint32_t arity(uint8_t kind, uint8_t oper, uint32_t child_count)
     case PLAN_EXPR_CALL:
     case PLAN_EXPR_LIST:
     case PLAN_EXPR_MAP: return child_count;
-    case PLAN_EXPR_PROP: return child_count == 1 ? 1 : UINT32_MAX;
+    case PLAN_EXPR_PROP: return child_count == (oper == PLAN_PROP_PAIR ? 2u : 1u) ? child_count : UINT32_MAX;
     case PLAN_EXPR_IN:
     case PLAN_EXPR_INDEX:
     case PLAN_EXPR_HAS_LABELS: return child_count == 2 ? 2 : UINT32_MAX;
@@ -278,6 +278,7 @@ static cn_status finish(struct expr *prog, struct insn *insns, struct walk_frame
     struct insn insn = {node->kind, node->op, node->flags, node->child_count, node->arg, node->aux, 0};
     switch (node->kind) {
     case PLAN_EXPR_PROP:
+        if (node->op == PLAN_PROP_PAIR) return frame->parent_kind == PLAN_EXPR_MAP ? CN_OK : CN_ERR_INTERNAL;
         if (frame->parent_kind == PLAN_EXPR_MAP) insn.kind = X_MAP_KEY;
         break;
     case PLAN_EXPR_LIST:
@@ -718,6 +719,21 @@ static cn_status do_arith(struct expr *prog, uint8_t oper, const val_ref *args, 
     if (is_null(src_value) || is_null(value)) {
         *out = (val_ref){.tag = FMT_TAG_NULL};
         return CN_OK;
+    }
+    if (fn_tag(src_value) == FMT_TAG_DECIMAL || fn_tag(value) == FMT_TAG_DECIMAL) {
+        static const val_ref zero = {.tag = FMT_TAG_INTEGER};
+        if (oper == PLAN_ARITH_NEG) return fn_decimal(prog->ctx, VAL_DEC_SUB, &zero, value, 0, 0, out);
+        if (src_value->tag == FMT_TAG_FLOAT || value->tag == FMT_TAG_FLOAT) {
+            double a, b;
+            if (!fn_number_of(prog->ctx, src_value, &a) || !fn_number_of(prog->ctx, value, &b))
+                return operand_type(prog->ctx);
+            return do_float(prog, oper, a, b, out);
+        }
+        if (oper >= PLAN_ARITH_ADD && oper <= PLAN_ARITH_DIV) {
+            static const uint8_t ops[] = {VAL_DEC_ADD, VAL_DEC_SUB, VAL_DEC_MUL, VAL_DEC_DIV};
+            int64_t scale = prog->mode == VAL_CMP_GREMLIN ? 34 : 18;
+            return fn_decimal(prog->ctx, ops[oper - PLAN_ARITH_ADD], src_value, value, scale, VAL_ROUND_HALF_EVEN, out);
+        }
     }
     if (!numeric(src_value) || !numeric(value))
         return argc == 2 ? do_typed(prog, oper, src_value, value, out) : operand_type(prog->ctx);

@@ -175,6 +175,7 @@ static int property_order(cn_slice left, cn_slice right)
     const uint8_t *left_owner = left.ptr + 1;
     const uint8_t *right_owner = right.ptr + 1;
     int order = val_sign(left.ptr[0], right.ptr[0]);
+    if (order == 0 && left.ptr[0] == FMT_TAG_PROPERTY) return ids_order(left_owner + 1, right_owner + 1, 6);
     if (order != 0 || left.ptr[0] == FMT_TAG_NODE) return order != 0 ? order : ids_order(left_owner, right_owner, 4);
     order = relationship_order(left_owner, right_owner);
     return order != 0 ? order : ids_order(left_owner + VAL_REL_BYTES, right_owner + VAL_REL_BYTES, 2);
@@ -514,7 +515,7 @@ static bool pair_is_key(uint8_t mode, uint8_t left, uint8_t right)
         [VAL_CMP_CYPHER] = 1u << FMT_TAG_LIST | 1u << FMT_TAG_MAP,
         [VAL_CMP_SQL] = 1u << FMT_TAG_LIST,
         [VAL_CMP_GREMLIN] = 1u << FMT_TAG_LIST | 1u << FMT_TAG_MAP | 1u << FMT_TAG_VALUE_MAP |
-                            1u << FMT_TAG_OBJECT_PATH,
+                            1u << FMT_TAG_OBJECT_PATH | 1u << FMT_TAG_SET,
         [VAL_CMP_SPARQL_TERM] = 0,
         [VAL_CMP_SPARQL_VALUE] = 0,
     };

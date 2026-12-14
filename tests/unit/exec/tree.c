@@ -124,6 +124,23 @@ static void flat_and_order(int *failed)
     }
 }
 
+static void deep_object(int *failed)
+{
+    plan_ref value = exec_test_int(&fixture, 1);
+    plan_ref in = exec_test_values(&fixture, 1, 1, &value, any1);
+    plan_ref item = field("v", value, 0, 0, 0, 0);
+    plan_ref key = key_of(1, (uint32_t[]){0});
+    size_t len = (size_t)snprintf(want, sizeof want, "{\"data\":{");
+    for (uint32_t i = 0; i < 128; i++) {
+        item = field("p", value, 0, exec_test_list(&fixture, 1, &item), key, 0);
+        len += (size_t)snprintf(want + len, sizeof want - len, "\"p\":{");
+    }
+    len += (size_t)snprintf(want + len, sizeof want - len, "\"v\":1");
+    memset(want + len, '}', 130);
+    want[len + 130] = 0;
+    CN_CHECK(runs(tree(in, 1, &item), 16, want));
+}
+
 static void parallel_relationships(int *failed)
 {
     /* Person 1 knows person 2 twice (two relationships) and person 3 once. */
@@ -295,6 +312,7 @@ static void tree_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
     uint32_t slabs = tmp_test_slabs(&fixture.base);
     flat_and_order(failed);
+    deep_object(failed);
     parallel_relationships(failed);
     null_propagation(failed);
     escaping_and_floats(failed);

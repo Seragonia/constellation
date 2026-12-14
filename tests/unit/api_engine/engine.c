@@ -36,7 +36,7 @@ static const char *scratch_path(const char *name)
 static cn_status db_open(const char *path, uint32_t flags, cn_db *out)
 {
     cn_open_options options = {
-        .struct_size = sizeof options, .flags = flags, .memory_limit = 64ull << 20, .threads = 2};
+        .struct_size = sizeof options, .flags = flags | CN_OPEN_ALLOW_UNVERIFIED_FS, .memory_limit = 64ull << 20, .threads = 2};
     cn_status status = cn_open(path, path == nullptr ? 0 : strlen(path), &options, out, &last_error);
     if (status != CN_OK) printf("  open: %u %s\n", status, cn_error_message(&last_error));
     return status;
@@ -376,7 +376,12 @@ CN_TEST(u_api_engine_open_rules)
     CN_CHECK(GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES);
     options.temp_dir = nullptr;
     options.temp_dir_len = 0;
+    CN_CHECK(cn_open(path, strlen(path), &options, &database, &last_error) == CN_ERR_FS_UNVERIFIED);
+    CN_CHECK(database.v == 0 && GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES);
+    options.flags = CN_OPEN_ALLOW_UNVERIFIED_FS;
     CN_CHECK(cn_open(path, strlen(path), &options, &database, &last_error) == CN_OK);
+    struct cn_memory_stats stats = {.struct_size = sizeof stats};
+    CN_CHECK(cn_memory_stats(database, &stats) == CN_OK && stats.creation_unverified);
     char link[MAX_PATH];
     snprintf(link, sizeof link, "%s.alias", path);
     CN_CHECK(CreateHardLinkA(link, path, nullptr));
@@ -877,8 +882,16 @@ CN_TEST(u_api_engine_schema)
     F(conn, "CREATE (:P {name: 'Fay', age: 35})", CN_ERR_CONSTRAINT, "p_age");
     F(conn, "MATCH (n:P {name: 'Bob'}) SET n.age = 31", CN_ERR_CONSTRAINT, "p_age");
     S(conn, "CREATE (:P {name: 'Fay'})", "");
-    F(conn, "CREATE CONSTRAINT p_age_set FOR (n:P) REQUIRE n.age IS NOT NULL", CN_ERR_UNSUPPORTED, nullptr);
-    F(conn, "CREATE CONSTRAINT p_key FOR (n:P) REQUIRE (n.name, n.age) IS NODE KEY", CN_ERR_UNSUPPORTED, nullptr);
+    F(conn, "CREATE CONSTRAINT p_age_set FOR (n:P) REQUIRE n.age IS NOT NULL", CN_ERR_CONSTRAINT, "p_age_set");
+    F(conn, "CREATE CONSTRAINT p_key FOR (n:P) REQUIRE (n.name, n.age) IS NODE KEY", CN_ERR_CONSTRAINT, "p_key");
+    S(conn, "MATCH (n:P {name: 'Fay'}) SET n.age = 36", "");
+    S(conn, "CREATE CONSTRAINT p_age_set FOR (n:P) REQUIRE n.age IS NOT NULL", "");
+    F(conn, "CREATE (:P)", CN_ERR_CONSTRAINT, "p_age_set");
+    F(conn, "MATCH (n:P {name: 'Bob'}) REMOVE n.age", CN_ERR_CONSTRAINT, "p_age_set");
+    S(conn, "DROP CONSTRAINT p_age_set", "");
+    S(conn, "CREATE CONSTRAINT p_key FOR (n:P) REQUIRE (n.name, n.age) IS NODE KEY", "");
+    F(conn, "CREATE (:P {age: 90})", CN_ERR_CONSTRAINT, "p_key");
+    S(conn, "DROP CONSTRAINT p_key", "");
     S(conn, "DROP CONSTRAINT p_age", "");
     S(conn, "CREATE (:P {name: 'Gus', age: 35})", "");
     S(conn, "MATCH (n:P) WHERE n.age = 35 RETURN n.name", "Cid;Gus;");
@@ -893,6 +906,8 @@ CN_TEST(u_api_engine_schema)
       "k_w_unique");
     S(conn, "MATCH (a {name: 'Gus', age: 36}), (b {name: 'Ann'}) CREATE (a)-[:K {w: 3}]->(b)", "");
     S(conn, "MATCH ()-[r:K]->() RETURN r.w", "1;2;3;");
+    S(conn, "CREATE CONSTRAINT k_req FOR ()-[r:K]->() REQUIRE r.w IS NOT NULL", "");
+    F(conn, "CREATE ()-[:K]->()", CN_ERR_CONSTRAINT, "k_req");
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(db_path));
@@ -1506,6 +1521,7 @@ static char granted_dir[MAX_PATH], outside_dir[MAX_PATH], copy_text[TEXT_MAX];
 static cn_status db_open_granted(const char *path, cn_db *out)
 {
     cn_open_options options = {
+        .flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
         .struct_size = sizeof options, .memory_limit = 64ull << 20, .threads = 2, .file_access = CN_FS_GRANTED_ONLY};
     return cn_open(path, strlen(path), &options, out, &last_error);
 }
@@ -1752,7 +1768,8 @@ CN_TEST(u_api_copy_name_columns)
 
 static cn_status open_1gib(const char *path, cn_db *out)
 {
-    cn_open_options options = {.struct_size = sizeof options, .memory_limit = 1ull << 30, .threads = 2};
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options, .memory_limit = 1ull << 30, .threads = 2};
     return cn_open(path, strlen(path), &options, out, &last_error);
 }
 
@@ -1804,7 +1821,8 @@ CN_TEST(u_api_engine_many_databases)
 {
     enum { HELD = 32 };
     static cn_conn held[HELD];
-    const cn_open_options options = {.struct_size = sizeof options};
+    const cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                                     .struct_size = sizeof options};
     // Closed databases a connection still holds keep their files, two each in the buffer pool's 64.
     uint32_t opened = 0;
     for (cn_db db; opened < HELD && cn_open(nullptr, 0, &options, &db, &last_error) == CN_OK; opened++) {

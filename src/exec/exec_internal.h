@@ -599,7 +599,15 @@ cn_status fn_value_error(struct exec_ctx *ctx);   /* CN_ERR_ARGUMENT, EXEC_DETAI
 bool fn_is_null(const val_ref *value);            /* null or unbound */
 uint8_t fn_tag(const val_ref *value);             /* a large value's inner tag */
 bool fn_number(const val_ref *value, double *out);
-bool fn_number_of(const val_ref *value, double *out); /* a decimal through its text */
+bool fn_number_of(struct exec_ctx *ctx, const val_ref *value, double *out);
+
+struct fn_dec_total {
+    uint8_t bytes[FMT_INLINE_VALUE_MAX + 3];
+};
+val_ref fn_total_get(const struct fn_dec_total *total);
+void fn_total_close(struct exec_ctx *ctx, struct fn_dec_total *total);
+cn_status fn_total_calc(struct exec_ctx *ctx, struct fn_dec_total *total, uint8_t op, const val_ref *a,
+                        const val_ref *b, int64_t scale);
 
 /* The value encoding of a decimal or integer result, in a fixed buffer; fn_enc_write fails with CN_ERR_UNSUPPORTED past
  * it, and fn_dec_status names that limit in the statement's error. */
@@ -609,6 +617,8 @@ struct fn_enc_sink {
     uint8_t bytes[FMT_INLINE_VALUE_MAX + 16];
 };
 cn_status fn_enc_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n);
+cn_status fn_decimal(struct exec_ctx *ctx, uint8_t op, const val_ref *left, const val_ref *right, int64_t scale,
+                     uint8_t rounding, val_ref *out);
 cn_status fn_dec_status(struct exec_ctx *ctx, cn_status status);
 uint32_t fn_int128_text(uint64_t lo, int64_t hi, char *text); /* 41 bytes of text */
 /* An RDF literal of datatype type (an IRI value, interned in graph 0 when missing; CN_WAIT passes on), lang "" for
@@ -623,6 +633,7 @@ cn_status fn_element_name(struct exec_ctx *ctx, uint8_t kind, uint64_t id, val_r
 cn_status fn_element_labels(struct exec_ctx *ctx, const val_ref *element, cn_status (*label)(void *arg, uint64_t label),
                             void *arg);
 cn_status fn_element_entries(struct exec_ctx *ctx, const val_ref *element, uint8_t mode, uint32_t *n, val_ref **pairs);
+cn_status fn_item_field(struct exec_ctx *ctx, const val_ref *item, uint64_t meta, val_ref *out);
 cn_status fn_item_value(struct exec_ctx *ctx, const val_ref *item, val_ref *out);
 cn_status fn_element_props(struct exec_ctx *ctx, const val_ref *element, bool values, val_ref *out);
 

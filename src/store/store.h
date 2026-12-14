@@ -136,7 +136,8 @@ struct store_index_ops {
  * account, through which writes report a constraint by name in ctx->error. store_index_register opens it too. */
 [[nodiscard]] cn_status store_stmt_open(struct txn *txn, const struct run_ctx *ctx);
 /* The operator that opens a writing statement, for each index its writes may cover: the statement's state takes one
- * entry, in a slab of ctx's account at the first call; CN_ERR_MEMORY_LIMIT past STORE_STMT_INDEXES. */
+ * entry, in a slab of ctx's account at the first call; CN_ERR_MEMORY_LIMIT past STORE_STMT_INDEXES. Registering
+ * the same id and kind after a park replaces the borrowed pointer and keeps the maintenance state. */
 [[nodiscard]] cn_status store_index_register(struct txn *txn, const struct run_ctx *ctx, uint8_t index_kind,
                                              const struct cat_index *index);
 /* The element whose @id is id, kind FMT_TAG_NODE or FMT_TAG_RELATIONSHIP, at the snapshot (Gremlin g.V(id), imports
@@ -272,6 +273,14 @@ typedef cn_status store_id_fn(void *ctx, uint64_t idx, uint64_t *id);
                                       cn_slice logical_key, cn_slice bytes);
 [[nodiscard]] cn_status store_del(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
                                   cn_slice logical_key);
+/* Seek within an owner's (property, ordinal, meta) range, inclusive on the first call. */
+struct store_pmeta {
+    uint64_t prop, ordinal, meta;
+    bool after, lob;
+    uint32_t len;
+    uint8_t bytes[FMT_INLINE_VALUE_MAX + 1];
+};
+[[nodiscard]] cn_status store_pmeta_next(struct txn *txn, const struct store_owner *owner, struct store_pmeta *row);
 /* A Gremlin multi-property value (ordinal >= 1, meta 0) or meta-property meta of the value at ordinal, KS_PMETA,
  * written together with the owner's record key unchanged (06-model.md); CN_ERR_ENTITY_NOT_FOUND for an owner the
  * writer does not see. A LOB_REF value needs the statement state, as store_put. */

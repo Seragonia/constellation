@@ -8,7 +8,7 @@
 
 enum : uint32_t {
     ALG_TURN_WORK = 4096,    /* edge visits or element updates per turn */
-    ALG_LIST_MAX = 128,      /* an inline list holds at most 111 ids */
+    ALG_LOCAL_IDS = 16,
     ALG_HOMES = 2,           /* store iterators open at once */
     ALG_BLOCK_IDS = 2048,    /* ids per rank-map block */
     ALG_BLOCK_BYTES = 264,   /* a 256-byte bitmap and the rank of the block's first present id */
@@ -93,6 +93,12 @@ struct alg_image_io {
 };
 
 /* The head of the control slab; the store iterator homes and the algorithm's block follow it. */
+struct alg_ids {
+    uint64_t local[ALG_LOCAL_IDS];
+    struct pc_array pages;
+    bool paged;
+};
+
 struct alg_core {
     const struct alg_desc *desc;
     struct alg_args args;
@@ -112,7 +118,7 @@ struct alg_core {
     uint64_t build_at;
     uint64_t build_rank;
     uint32_t budget, held, work, n_regs;
-    uint32_t n_types, n_labels, label_at;
+    uint64_t n_types, n_labels, label_at;
     cn_status status; /* sticky once a run call failed */
     uint8_t phase;
     bool dense;
@@ -135,12 +141,9 @@ struct alg_core {
     struct alg_edge_iter build_it;
     struct alg_reg regs[ALG_STATE_MAX];
     val_ref options; /* borrowed while plan runs, null after */
-    uint64_t sources[ALG_LIST_MAX];
-    uint32_t n_sources;
+    struct alg_ids sources, types, labels, targets;
+    uint64_t n_sources;
     bool all_sources;
-    uint8_t pad2[3];
-    uint64_t types[ALG_LIST_MAX];
-    uint64_t labels[ALG_LIST_MAX];
     uint8_t block[ALG_BLOCK_BYTES];
     uint8_t text[ALG_TEXT_BYTES];
     uint64_t cache_clock;
@@ -213,11 +216,10 @@ val_ref alg_float_value(double val);
 val_ref alg_null_value(void);
 val_ref alg_rel_value(const struct alg_core *core, const uint64_t ids[4]);
 
-/* Lists of ids: *all when the list is null; CN_ERR_TYPE for another value, CN_ERR_UNSUPPORTED for a large one. */
-cn_status alg_list_ids(struct alg_core *core, const val_ref *list, uint64_t *out, uint32_t *n, bool *all);
-/* The source ids as sorted distinct ranks, at most ALG_LIST_MAX; CN_ERR_ARGUMENT naming a node outside the view. The
- * caller takes every rank when core->all_sources. */
-cn_status alg_sources(struct alg_core *core, uint64_t *ranks, uint32_t *n);
+cn_status alg_list_ids(struct alg_core *core, const val_ref *list, struct alg_ids *out, uint64_t *n, bool *all);
+cn_status alg_id_at(struct alg_ids *list, uint64_t i, uint64_t *id);
+cn_status alg_source_rank(struct alg_core *core, uint64_t i, uint64_t *rank);
+cn_status alg_sources(struct alg_run *run, struct pc_array *ranks, uint64_t *n);
 cn_status alg_core_rank(struct alg_core *core, uint64_t node, uint64_t *rank); /* CN_ERR_NOT_FOUND */
 cn_status alg_core_id(struct alg_core *core, uint64_t rank, uint64_t *node);
 /* Options: every key must be one of names; values read by name with a default. */
@@ -225,8 +227,7 @@ cn_status alg_opts_check(struct alg_core *core, const char *const *names, uint32
 cn_status alg_opt_f64(struct alg_core *core, const char *name, double def, double *out);
 cn_status alg_opt_u64(struct alg_core *core, const char *name, uint64_t def, uint64_t *out);
 cn_status alg_opt_str(struct alg_core *core, const char *name, cn_slice *out); /* empty when absent */
-/* An id or a list of ids, at most ALG_LIST_MAX; *n 0 when absent. */
-cn_status alg_opt_ids(struct alg_core *core, const char *name, uint64_t *out, uint32_t *n);
+cn_status alg_opt_ids(struct alg_core *core, const char *name, uint64_t *n);
 
 /* The SipHash-2-4 word of the little-endian words (first, second), keyed by the seed in both key halves. */
 uint64_t alg_rng(uint64_t seed, uint64_t first, uint64_t second);

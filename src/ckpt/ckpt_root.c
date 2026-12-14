@@ -63,6 +63,7 @@ static cn_status create_layout(const struct ckpt_deps *deps, const struct ckpt_c
     };
     memcpy(root->prologue.db_id, opts->db_id, sizeof root->prologue.db_id);
     // Zero pages of the run hold no block of any epoch; a file that keeps an older run is replaced only by api.
+    if (deps->temp_shares_file) return tmp_database_resize(deps->temp, deps->file, file_pages * FMT_PAGE_SIZE);
     return os_file_resize(deps->file, file_pages * FMT_PAGE_SIZE);
 }
 

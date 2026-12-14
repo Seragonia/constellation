@@ -5,7 +5,7 @@
 #include <string.h>
 
 enum : uint32_t {
-    TREE_DEPTH_MAX = 64,
+    TREE_LEVELS = 30,
     TREE_KEY_MAX = 2,
     TREE_CHUNK = 128,
     TREE_COPY = 512,
@@ -29,11 +29,18 @@ struct tree_frame {
     uint64_t scan_pos, scan_base, scan_len;
     uint32_t chunk_len, chunk_pos;
     uint8_t chunk[TREE_CHUNK];
+    uint8_t text[FMT_INLINE_VALUE_MAX];
+};
+
+struct tree_page {
+    struct tree_page *below, *above;
+    mem_slab self;
+    struct tree_frame frames[TREE_LEVELS];
 };
 
 struct tree_state {
-    struct tree_frame frames[TREE_DEPTH_MAX];
-    mem_slab texts; /* one inline scalar string per open frame */
+    struct tree_page first;
+    struct tree_page *top;
     struct val_builder errors, final;
     val_ref result;
     uint64_t n_errors;
@@ -42,7 +49,20 @@ struct tree_state {
     uint8_t cell[FMT_INLINE_VALUE_MAX];
 };
 static_assert(sizeof(struct tree_state) <= MEM_SLAB_BYTES);
-static_assert(TREE_DEPTH_MAX * FMT_INLINE_VALUE_MAX <= MEM_SLAB_BYTES);
+
+static struct tree_frame *top_frame(struct tree_state *st)
+{
+    return &st->top->frames[(st->depth - 1) % TREE_LEVELS];
+}
+
+static void frame_pop(struct exec_ctx *ctx, struct tree_state *st)
+{
+    if (--st->depth == 0 || st->depth % TREE_LEVELS != 0) return;
+    struct tree_page *page = st->top;
+    st->top = page->below;
+    st->top->above = nullptr;
+    mem_slab_put(ctx->run.runtime, ctx->run.account, page->self);
+}
 
 struct tree_priv {
     mem_slab state;
@@ -365,14 +385,17 @@ static cn_status error_add(struct exec_ctx *ctx, struct tree_state *st, const ch
     CN_TRY(put_text(out, message));
     CN_TRY(put_text(out, "\",\"path\":["));
     bool first = true;
+    struct tree_page *page = &st->first;
     for (uint32_t i = 1; i < st->depth; i++) {
+        if (i % TREE_LEVELS == 0) page = page->above;
+        struct tree_frame *f = &page->frames[i % TREE_LEVELS];
         struct plan_tree_field item;
-        CN_TRY(exec_object_get(ctx, st->frames[i].field, &item, sizeof item));
+        CN_TRY(exec_object_get(ctx, f->field, &item, sizeof item));
         CN_TRY(path_sep(out, &first));
         CN_TRY(put_name_string(ctx, out, item.name));
         if ((item.flags & PLAN_TREE_FIELD_LIST) != 0) {
             CN_TRY(path_sep(out, &first));
-            CN_TRY(put_u64(out, st->frames[i].index));
+            CN_TRY(put_u64(out, f->index));
         }
     }
     if (name != 0) {
@@ -391,8 +414,8 @@ static cn_status row_key(struct exec_ctx *ctx, struct tree_state *st, const stru
     *present = false;
     *n_key = 0;
     CN_TRY(plan_list_count(ctx->arena, fld->item_key, &n));
-    if (n == 0) return CN_ERR_INTERNAL;
-    if (n > TREE_KEY_MAX) return CN_ERR_UNSUPPORTED;
+    /* The mapping emits one element or ordinal, plus the relationship for parallel edges. */
+    if (n == 0 || n > TREE_KEY_MAX) return CN_ERR_INTERNAL;
     for (uint64_t i = 0; i < n; i++) {
         plan_ref col = 0;
         val_ref value = {0};
@@ -400,7 +423,7 @@ static cn_status row_key(struct exec_ctx *ctx, struct tree_state *st, const stru
         CN_TRY(exec_cell_read(ctx, batch, (uint32_t)col, row, st->cell, &value));
         if (value.tag == FMT_TAG_NULL || value.tag == FMT_TAG_UNBOUND) return CN_OK;
         if (value.tag != FMT_TAG_NODE && value.tag != FMT_TAG_RELATIONSHIP && value.tag != FMT_TAG_INTEGER)
-            return CN_ERR_UNSUPPORTED;
+            return CN_ERR_INTERNAL;
         key[i] = value;
         *n_key = (uint8_t)(i + 1);
     }
@@ -423,7 +446,7 @@ static bool key_equal(const val_ref *a, const val_ref *b)
 static cn_status owns(struct exec_ctx *ctx, struct tree_state *st, const struct exec_batch *batch, uint32_t row,
                       bool *yes)
 {
-    struct tree_frame *f = &st->frames[st->depth - 1];
+    struct tree_frame *f = top_frame(st);
     struct plan_tree_field fld;
     val_ref key[TREE_KEY_MAX] = {0};
     uint8_t n = 0;
@@ -438,24 +461,30 @@ static cn_status owns(struct exec_ctx *ctx, struct tree_state *st, const struct 
 static cn_status frame_open(struct exec_ctx *ctx, struct tree_state *st, plan_ref field, plan_ref fields,
                             const val_ref *key, uint8_t n_key, uint64_t index)
 {
-    if (st->depth == TREE_DEPTH_MAX) return CN_ERR_UNSUPPORTED;
-    struct tree_frame *f = &st->frames[st->depth];
+    uint64_t n_fields = 0;
+    CN_TRY(plan_list_count(ctx->arena, fields, &n_fields));
+    if (st->depth != 0 && st->depth % TREE_LEVELS == 0) {
+        mem_slab slab;
+        CN_TRY(mem_slab_get(ctx->run.runtime, ctx->run.account, &slab));
+        struct tree_page *page = slab.ptr;
+        page->self = slab;
+        page->below = st->top;
+        page->above = nullptr;
+        st->top->above = page;
+        st->top = page;
+    }
+    st->depth++;
+    struct tree_frame *f = top_frame(st);
     memset(f, 0, sizeof *f);
     f->field = field;
     f->fields = fields;
     f->index = index;
     f->n_key = n_key;
-    CN_TRY(plan_list_count(ctx->arena, fields, &f->n_fields));
+    f->n_fields = n_fields;
     for (uint8_t i = 0; i < n_key; i++) f->key[i] = key[i];
-    cn_status status = val_builder_init(&f->out, &ctx->run, FMT_TAG_STRING);
-    if (status == CN_OK) status = val_builder_init(&f->scalars, &ctx->run, FMT_TAG_STRING);
-    if (status == CN_OK) status = put_char(&f->out, '{');
-    if (status != CN_OK) {
-        frame_release(ctx, f);
-        return status;
-    }
-    st->depth++;
-    return CN_OK;
+    CN_TRY(val_builder_init(&f->out, &ctx->run, FMT_TAG_STRING));
+    CN_TRY(val_builder_init(&f->scalars, &ctx->run, FMT_TAG_STRING));
+    return put_char(&f->out, '{');
 }
 
 static cn_status scalar_entry(struct exec_ctx *ctx, struct tree_state *st, struct tree_frame *f,
@@ -499,7 +528,7 @@ static cn_status scalar_entry(struct exec_ctx *ctx, struct tree_state *st, struc
 
 static cn_status frame_start(struct exec_ctx *ctx, struct tree_state *st, const struct exec_batch *batch, uint32_t row)
 {
-    struct tree_frame *f = &st->frames[st->depth - 1];
+    struct tree_frame *f = top_frame(st);
     f->started = 1;
     for (uint64_t i = 0; i < f->n_fields; i++) {
         plan_ref ref = 0;
@@ -508,8 +537,7 @@ static cn_status frame_start(struct exec_ctx *ctx, struct tree_state *st, const 
         if (!is_object(&fld)) CN_TRY(scalar_entry(ctx, st, f, &fld, batch, row));
     }
     CN_TRY(val_builder_finish(&f->scalars, &f->scalar_text));
-    val_builder_keep(&f->scalars, &f->scalar_text,
-                     (uint8_t *)st->texts.ptr + (st->depth - 1) * FMT_INLINE_VALUE_MAX);
+    val_builder_keep(&f->scalars, &f->scalar_text, f->text);
     return text_span(ctx, &f->scalar_text, &f->scan_base, &f->scan_len);
 }
 
@@ -607,8 +635,8 @@ static cn_status frame_finish(struct exec_ctx *ctx, struct tree_state *st, struc
 
 static cn_status frame_close(struct exec_ctx *ctx, struct tree_state *st)
 {
-    struct tree_frame *f = &st->frames[st->depth - 1];
-    struct tree_frame *parent = &st->frames[st->depth - 2];
+    struct tree_frame *f = top_frame(st);
+    struct tree_frame *parent = f == st->top->frames ? &st->top->below->frames[TREE_LEVELS - 1] : f - 1;
     struct plan_tree_field fld;
     CN_TRY(exec_object_get(ctx, f->field, &fld, sizeof fld));
     bool list = (fld.flags & PLAN_TREE_FIELD_LIST) != 0;
@@ -628,14 +656,14 @@ static cn_status frame_close(struct exec_ctx *ctx, struct tree_state *st)
         CN_TRY(status);
     }
     frame_release(ctx, f);
-    st->depth--;
+    frame_pop(ctx, st);
     return CN_OK;
 }
 
 static cn_status walk(struct exec_ctx *ctx, struct tree_state *st, const struct exec_batch *batch, uint32_t row)
 {
     for (;;) {
-        struct tree_frame *f = &st->frames[st->depth - 1];
+        struct tree_frame *f = top_frame(st);
         if (!f->started) CN_TRY(frame_start(ctx, st, batch, row));
         if (f->pos == f->n_fields) return CN_OK;
         plan_ref ref = 0;
@@ -706,12 +734,12 @@ static cn_status consume(struct exec_ctx *ctx, struct tree_state *st, const stru
 static cn_status tree_build(struct exec_ctx *ctx, struct tree_state *st)
 {
     while (st->depth > 1) CN_TRY(frame_close(ctx, st));
-    struct tree_frame *root = &st->frames[0];
+    struct tree_frame *root = &st->first.frames[0];
     CN_TRY(frame_finish(ctx, st, root));
     CN_TRY(put_char(&root->out, '}'));
     val_ref root_text = {0}, errors_text = {0};
     CN_TRY(val_builder_finish(&root->out, &root_text));
-    val_builder_keep(&root->out, &root_text, st->texts.ptr);
+    val_builder_keep(&root->out, &root_text, root->text);
     if (st->n_errors > 0) {
         CN_TRY(val_builder_finish(&st->errors, &errors_text));
         val_builder_keep(&st->errors, &errors_text, st->cell);
@@ -750,7 +778,7 @@ static cn_status tree_open(exec_op *oper, struct exec_ctx *ctx)
     CN_TRY(exec_op_slab(oper, &priv->state));
     struct tree_state *st = priv->state.ptr;
     memset(st, 0, sizeof *st);
-    CN_TRY(exec_op_slab(oper, &st->texts));
+    st->top = &st->first;
     return frame_open(ctx, st, 0, params.fields, nullptr, 0, 0);
 }
 
@@ -771,7 +799,7 @@ static cn_status tree_finish(exec_op *oper)
     struct tree_state *st = tree_of(oper);
     if (st->phase == TREE_DONE) return CN_EOF;
     if (st->phase == TREE_BUILD) {
-        if (!st->frames[0].started) return CN_ERR_INTERNAL;
+        if (!st->first.frames[0].started) return CN_ERR_INTERNAL;
         CN_TRY(tree_build(ctx, st));
         st->phase = TREE_EMIT;
     }
@@ -793,11 +821,13 @@ static void tree_close(exec_op *oper)
     struct tree_state *st = priv->state.ptr;
     if (st == nullptr) return;
     struct exec_ctx *ctx = exec_op_ctx(oper);
-    for (uint32_t i = 0; i < st->depth; i++) frame_release(ctx, &st->frames[i]);
+    while (st->depth != 0) {
+        frame_release(ctx, top_frame(st));
+        frame_pop(ctx, st);
+    }
     if (st->errors_open) val_builder_close(&st->errors);
     if (st->final_open) val_builder_close(&st->final);
     if (st->phase == TREE_EMIT) text_release(ctx, &st->result);
-    if (st->texts.ptr != nullptr) exec_op_slab_put(oper, st->texts);
     exec_op_slab_put(oper, priv->state);
     priv->state = (mem_slab){0};
 }

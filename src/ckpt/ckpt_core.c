@@ -90,6 +90,16 @@ cn_status ckpt_halted(const struct ckpt *ckp)
     return atomic_load(&ckp->halted);
 }
 
+uint64_t ckpt_corruption_mark(struct ckpt *ckp)
+{
+    return sm_corruption_mark(ckp->sm);
+}
+
+void ckpt_corruption_clear(struct ckpt *ckp, uint64_t mark)
+{
+    sm_corruption_clear(ckp->sm, mark);
+}
+
 uint64_t ckpt_corruption_page(const struct ckpt *ckp)
 {
     return ckp->sm == nullptr ? 0 : sm_corruption_page(ckp->sm);

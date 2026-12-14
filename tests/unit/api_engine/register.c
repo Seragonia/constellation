@@ -417,7 +417,8 @@ CN_TEST(u_api_register)
     char want[64];
     cn_error err;
     scratch_path(path, sizeof path, "register");
-    cn_open_options options = {.struct_size = sizeof options, .memory_limit = 32ull << 20, .threads = 2};
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options, .memory_limit = 32ull << 20, .threads = 2};
     CN_CHECK(cn_open(path, strlen(path), &options, &database, nullptr) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
 

@@ -159,6 +159,7 @@ static bool word_is(const val_ref *value, const char *word)
 
 static cn_status label_into(struct exec_ctx *ctx, const val_ref *element, struct fn_out *out);
 
+static cn_status fn_key(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out);
 static cn_status as_text_into(struct exec_ctx *ctx, struct fn_out *out, const val_ref *value);
 
 static cn_status literal_into(struct fn_out *out, const char *text)
@@ -193,6 +194,11 @@ static val_ref id_value_of(const val_ref *value)
 
 static cn_status fn_gr_id(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
+    if (args[0].tag == FMT_TAG_PROPERTY) {
+        CN_TRY(fn_item_field(ctx, args, FMT_PROP_USERID, out));
+        if (out->tag == FMT_TAG_NULL) *out = args[0];
+        return CN_OK;
+    }
     if (args[0].tag != FMT_TAG_NODE && args[0].tag != FMT_TAG_RELATIONSHIP) return fn_type_error(ctx);
     return element_id(ctx, &args[0], out);
 }
@@ -256,6 +262,16 @@ static cn_status as_text_into(struct exec_ctx *ctx, struct fn_out *out, const va
     switch (fn_tag(value)) {
     case FMT_TAG_NODE:
     case FMT_TAG_RELATIONSHIP: return element_into(ctx, value, out);
+    case FMT_TAG_PROPERTY: {
+        val_ref key = {0}, item = {0};
+        CN_TRY(fn_key(ctx, value, 1, &key));
+        CN_TRY(fn_item_value(ctx, value, &item));
+        CN_TRY(literal_into(out, value->u.s.ptr[0] == FMT_TAG_NODE ? "vp[" : "p["));
+        CN_TRY(as_text_into(ctx, out, &key));
+        CN_TRY(literal_into(out, "->"));
+        CN_TRY(as_text_into(ctx, out, &item));
+        return literal_into(out, "]");
+    }
     case FMT_TAG_LIST:
     case FMT_TAG_SET:
     case FMT_TAG_MAP: return items_into(ctx, value, out);
@@ -1128,29 +1144,15 @@ static cn_status fn_cyclic_path(struct exec_ctx *ctx, const val_ref *args, uint3
 
 enum arith { ARITH_SUM, ARITH_MINUS, ARITH_MULT, ARITH_DIV, ARITH_MIN, ARITH_MAX };
 
-/* BigDecimal arithmetic, a quotient to Java's DECIMAL128 precision of 34 digits. */
-static cn_status dec_arith(struct exec_ctx *ctx, enum arith op, const val_ref *left, const val_ref *right,
-                           val_ref *out)
-{
-    struct fn_enc_sink enc = {{fn_enc_write}, 0, {0}};
-    cn_status status = op == ARITH_SUM     ? val_dec_add(left, right, &enc.base)
-                       : op == ARITH_MINUS ? val_dec_sub(left, right, &enc.base)
-                       : op == ARITH_MULT  ? val_dec_mul(left, right, &enc.base)
-                                           : val_dec_div(left, right, 34, VAL_ROUND_HALF_EVEN, &enc.base);
-    CN_TRY(fn_dec_status(ctx, status));
-    uint8_t *bytes = nullptr;
-    CN_TRY(exec_func_bytes(ctx, enc.len, &bytes));
-    memcpy(bytes, enc.bytes, enc.len);
-    base_cursor cur = {bytes, bytes + enc.len};
-    return val_decode(&cur, out) ? CN_OK : CN_ERR_INTERNAL;
-}
-
 static cn_status arith(struct exec_ctx *ctx, enum arith op, const val_ref *sack, const val_ref *value, val_ref *out)
 {
-    bool exact = (sack->tag == FMT_TAG_DECIMAL || sack->tag == FMT_TAG_INTEGER) &&
-                 (value->tag == FMT_TAG_DECIMAL || value->tag == FMT_TAG_INTEGER);
-    if (exact && (sack->tag == FMT_TAG_DECIMAL || value->tag == FMT_TAG_DECIMAL) && op <= ARITH_DIV)
-        return dec_arith(ctx, op, sack, value, out);
+    uint8_t a_tag = fn_tag(sack), b_tag = fn_tag(value);
+    bool exact = (a_tag == FMT_TAG_DECIMAL || a_tag == FMT_TAG_INTEGER) &&
+                 (b_tag == FMT_TAG_DECIMAL || b_tag == FMT_TAG_INTEGER);
+    if (exact && (a_tag == FMT_TAG_DECIMAL || b_tag == FMT_TAG_DECIMAL) && op <= ARITH_DIV) {
+        static const uint8_t ops[] = {VAL_DEC_ADD, VAL_DEC_SUB, VAL_DEC_MUL, VAL_DEC_DIV};
+        return fn_decimal(ctx, ops[op], sack, value, 34, VAL_ROUND_HALF_EVEN, out);
+    }
     if (sack->tag == FMT_TAG_INTEGER && value->tag == FMT_TAG_INTEGER) {
         int64_t a = sack->u.i, b = value->u.i, r = 0;
         bool overflow = false;
@@ -1627,7 +1629,7 @@ static cn_status math_variable(struct math_src *src, double *out, bool *found)
             status = fn_text_equal_at(src->text, src->word_at, &name, &same);
         if (status == CN_OK && same) {
             *found = true;
-            numeric = fn_number_of(&value, out);
+            numeric = fn_number_of(src->ctx, &value, out);
         }
         item_release(src->ctx, &value);
         item_release(src->ctx, &key);
@@ -1880,7 +1882,7 @@ struct number_sum {
     uint64_t count;
     bool floats;
     bool decimal; /* once a decimal came, integers and decimals add exactly into exact, a decimal encoded */
-    struct fn_enc_sink exact;
+    struct fn_dec_total exact;
 };
 
 static cn_status sum_double(struct exec_ctx *ctx, const struct number_sum *sum, double *out)
@@ -1893,22 +1895,14 @@ static cn_status sum_double(struct exec_ctx *ctx, const struct number_sum *sum, 
         *out = (double)sum->whole;
         return CN_OK;
     }
-    val_ref exact = {.tag = FMT_TAG_NULL};
-    base_cursor cur = {sum->exact.bytes, sum->exact.bytes + sum->exact.len};
-    if (!val_decode(&cur, &exact)) return CN_ERR_INTERNAL;
-    return fn_number_of(&exact, out) ? CN_OK : fn_type_error(ctx);
+    val_ref exact = fn_total_get(&sum->exact);
+    return val_dec_double(ctx->run.pool, &exact, out);
 }
 
 static cn_status add_exact(struct exec_ctx *ctx, struct number_sum *sum, const val_ref *item)
 {
-    val_ref total = {.tag = FMT_TAG_INTEGER, .u.i = sum->whole};
-    if (sum->decimal) {
-        base_cursor cur = {sum->exact.bytes, sum->exact.bytes + sum->exact.len};
-        if (!val_decode(&cur, &total)) return CN_ERR_INTERNAL;
-    }
-    struct fn_enc_sink next = {{fn_enc_write}, 0, {0}};
-    CN_TRY(fn_dec_status(ctx, val_dec_add(&total, item, &next.base)));
-    sum->exact = next;
+    val_ref total = sum->decimal ? fn_total_get(&sum->exact) : int_value(sum->whole);
+    CN_TRY(fn_total_calc(ctx, &sum->exact, VAL_DEC_ADD, &total, item, 0));
     sum->decimal = true;
     sum->whole = 0;
     return CN_OK;
@@ -1917,13 +1911,13 @@ static cn_status add_exact(struct exec_ctx *ctx, struct number_sum *sum, const v
 static cn_status add_number(struct exec_ctx *ctx, struct number_sum *sum, const val_ref *item)
 {
     if (fn_is_null(item)) return CN_OK;
-    if (!sum->floats && (item->tag == FMT_TAG_DECIMAL || (item->tag == FMT_TAG_INTEGER && sum->decimal))) {
+    if (!sum->floats && (fn_tag(item) == FMT_TAG_DECIMAL || (item->tag == FMT_TAG_INTEGER && sum->decimal))) {
         CN_TRY(add_exact(ctx, sum, item));
     } else if (!sum->floats && item->tag == FMT_TAG_INTEGER) {
         if (ckd_add(&sum->whole, sum->whole, item->u.i)) return fn_value_error(ctx);
     } else {
         double value = 0;
-        if (!fn_number_of(item, &value)) return fn_type_error(ctx);
+        if (!fn_number_of(ctx, item, &value)) return fn_type_error(ctx);
         if (!sum->floats) {
             CN_TRY(sum_double(ctx, sum, &sum->part));
             sum->floats = true;
@@ -1932,16 +1926,6 @@ static cn_status add_number(struct exec_ctx *ctx, struct number_sum *sum, const 
     }
     sum->count++;
     return CN_OK;
-}
-
-/* The exact total as a decimal value in a result of its own, which lives past this function. */
-static cn_status exact_out(struct exec_ctx *ctx, const struct number_sum *sum, val_ref *out)
-{
-    uint8_t *bytes = nullptr;
-    CN_TRY(exec_func_bytes(ctx, sum->exact.len, &bytes));
-    memcpy(bytes, sum->exact.bytes, sum->exact.len);
-    base_cursor cur = {bytes, bytes + sum->exact.len};
-    return val_decode(&cur, out) ? CN_OK : CN_ERR_INTERNAL;
 }
 
 static cn_status sum_list(struct exec_ctx *ctx, const val_ref *list, struct number_sum *sum)
@@ -1955,6 +1939,7 @@ static cn_status sum_list(struct exec_ctx *ctx, const val_ref *list, struct numb
         item_release(ctx, &item);
     }
     fn_iter_close(&iter);
+    if (status != CN_EOF) fn_total_close(ctx, &sum->exact);
     return status == CN_EOF ? CN_OK : status;
 }
 
@@ -1969,10 +1954,22 @@ static cn_status fn_sum_local(struct exec_ctx *ctx, const val_ref *args, uint32_
         return CN_OK;
     }
     if (sum.floats) {
+        fn_total_close(ctx, &sum.exact);
         *out = float_value(sum.part);
         return CN_OK;
     }
-    if (sum.decimal) return exact_out(ctx, &sum, out);
+    if (sum.decimal) {
+        *out = fn_total_get(&sum.exact);
+        if (out->tag == FMT_TAG_LOB_REF) {
+            if (exec_expr_running(ctx)) exec_lob_made(ctx->lobs, (const lob_loc *)(const void *)out->u.raw);
+        } else {
+            uint8_t *bytes;
+            CN_TRY(exec_func_bytes(ctx, (uint32_t)out->u.s.len, &bytes));
+            memcpy(bytes, out->u.s.ptr, out->u.s.len);
+            out->u.s.ptr = bytes;
+        }
+        return CN_OK;
+    }
     *out = int_value(sum.whole);
     return CN_OK;
 }
@@ -1988,7 +1985,9 @@ static cn_status fn_mean_local(struct exec_ctx *ctx, const val_ref *args, uint32
         return CN_OK;
     }
     double total = 0;
-    CN_TRY(sum_double(ctx, &sum, &total));
+    cn_status status = sum_double(ctx, &sum, &total);
+    fn_total_close(ctx, &sum.exact);
+    CN_TRY(status);
     *out = float_value(total / (double)sum.count);
     return CN_OK;
 }
@@ -2471,6 +2470,7 @@ static cn_status label_string(struct exec_ctx *ctx, const val_ref *element, val_
 
 static uint32_t owner_size(const val_ref *item)
 {
+    if (item->u.s.ptr[0] == FMT_TAG_PROPERTY) return 33;
     return item->u.s.ptr[0] == FMT_TAG_RELATIONSHIP ? 40 : 16;
 }
 
@@ -2495,14 +2495,14 @@ static cn_status fn_value(struct exec_ctx *ctx, const val_ref *args, uint32_t, v
     return fn_item_value(ctx, &args[0], out);
 }
 
-/* The key that orders and dedups a value: a relationship's property is its key then its value, so two equal ones are one,
- * as TinkerPop compares them; a vertex property and any other value is its own key. */
+/* Vertex properties have ids. Edge and meta properties compare by key and value. */
 static cn_status fn_value_key(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
-    if (args[0].tag != FMT_TAG_PROPERTY || args[0].u.s.ptr[0] != FMT_TAG_RELATIONSHIP) {
+    if (args[0].tag != FMT_TAG_PROPERTY) {
         *out = args[0];
         return CN_OK;
     }
+    if (args[0].u.s.ptr[0] == FMT_TAG_NODE) return fn_gr_id(ctx, args, 1, out);
     val_ref key = {0}, value = {0};
     CN_TRY(fn_key(ctx, args, 1, &key));
     CN_TRY(fn_value(ctx, args, 1, &value));
@@ -2525,7 +2525,8 @@ static cn_status fn_element_of(struct exec_ctx *ctx, const val_ref *args, uint32
     const uint8_t *body = args[0].u.s.ptr;
     const uint32_t owner = owner_size(&args[0]);
     *out = (val_ref){.tag = body[0]};
-    memcpy(out->u.raw, body + 1, owner);
+    if (body[0] == FMT_TAG_PROPERTY) out->u.s = (cn_slice){body + 1, owner};
+    else memcpy(out->u.raw, body + 1, owner);
     return CN_OK;
 }
 
@@ -2557,7 +2558,7 @@ static cn_status name_wanted(struct exec_ctx *ctx, const val_ref *name, const va
 static cn_status element_values(struct exec_ctx *ctx, const val_ref *args, uint32_t n, uint8_t mode, val_ref *out)
 {
     if (fn_is_null(&args[0])) return null_result(out);
-    if (args[0].tag != FMT_TAG_NODE && args[0].tag != FMT_TAG_RELATIONSHIP) return fn_type_error(ctx);
+    if (args[0].tag != FMT_TAG_PROPERTY && args[0].tag != FMT_TAG_NODE && args[0].tag != FMT_TAG_RELATIONSHIP) return fn_type_error(ctx);
     uint32_t count = 0;
     val_ref *pairs = nullptr;
     CN_TRY(fn_element_entries(ctx, &args[0], mode, &count, &pairs));
@@ -2624,7 +2625,7 @@ static cn_status grouped_map(struct exec_ctx *ctx, const val_ref *pairs, uint32_
             if (status == CN_OK && same) to++;
         }
         if (status == CN_OK) status = name_wanted(ctx, &pairs[2 * from], names, n_names, &wanted);
-        if (status == CN_OK && wanted && opts->unfold && to - from == 1) {
+        if (status == CN_OK && wanted && (opts->unfold || opts->element->tag != FMT_TAG_NODE) && to - from == 1) {
             status = key_out(ctx, &map, &pairs[2 * from]);
             if (status == CN_OK) status = fn_out_item(&map, &pairs[2 * from + 1]);
         } else if (status == CN_OK && wanted) {
@@ -3204,30 +3205,6 @@ static cn_status fn_property_label(struct exec_ctx *ctx, const val_ref *args, ui
     return CN_OK;
 }
 
-/* property:set(map) or property:set(key, value): a null value or an empty map writes nothing. Any other value would
- * be a multi-property, which the write does not take yet. */
-static cn_status fn_property_set(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
-{
-    const val_ref *value = &args[n - 1];
-    if (value->tag != FMT_TAG_NULL) {
-        struct fn_iter iter = {0};
-        val_ref key, item;
-        bool empty = false;
-        if (n == 2 && value->tag == FMT_TAG_MAP) {
-            CN_TRY(fn_iter_open(&iter, ctx, value));
-            cn_status status = fn_iter_next(&iter, &key, &item);
-            fn_iter_close(&iter);
-            if (status == CN_OK) item_release(ctx, &item);
-            if (status != CN_OK && status != CN_EOF) return status;
-            empty = status == CN_EOF;
-        }
-        if (!empty)
-            return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0,
-                                  "a set-valued property with a value is a multi-property, which is not supported yet");
-    }
-    *out = *value;
-    return CN_OK;
-}
 
 /* Each :local row binds this wrapper to a registry scalar of Gremlin, applied to every item in order. */
 /* The scalar function on one item; the step's other arguments are passed as they are. */
@@ -3325,15 +3302,15 @@ static const struct func_entry rows[] = {
     ROW("inV", fn_in_v, 1, 1, T_REL, T_NODE, FUNC_ERR_ON_ARGUMENT, DET | NN),
     ROW("bothV", fn_both_v, 1, 1, T_REL, T_LIST, FUNC_ERR_ON_ARGUMENT, DET | NN),
     ROW("otherV", fn_other_v, 2, 2, T_REL, T_NODE, FUNC_ERR_ON_ARGUMENT, DET | NN),
-    ROW("id", fn_gr_id, 1, 1, T_NODE | T_REL, T_ANY, FUNC_ERR_ON_ARGUMENT, NN),
+    ROW("id", fn_gr_id, 1, 1, T_PROP | T_NODE | T_REL, T_ANY, FUNC_ERR_ON_ARGUMENT, NN),
     ROW("id:given", fn_id_given, 1, 1, T_ANY, T_ANY, FUNC_ERR_NEVER, DET | NN),
     ROW("label", fn_label, 1, 1, T_NODE | T_REL | T_PROP, T_STR, FUNC_ERR_ON_ARGUMENT, DET | NN),
     ROW("key", fn_key, 1, 1, T_PROP, T_STR, FUNC_ERR_ON_ARGUMENT, DET | NN),
     ROW("value", fn_value, 1, 1, T_PROP, T_ANY, FUNC_ERR_ON_ARGUMENT, DET | NN),
     ROW("value:key", fn_value_key, 1, 1, T_ANY, T_ANY, FUNC_ERR_ON_ARGUMENT, DET | NN),
-    ROW("element", fn_element_of, 1, 1, T_PROP | T_NODE | T_REL, T_NODE | T_REL, FUNC_ERR_ON_ARGUMENT, DET | NN),
-    ROW("values", fn_values, 1, UINT16_MAX, T_NODE | T_REL, T_LIST, FUNC_ERR_ON_ARGUMENT, DET),
-    ROW("properties", fn_properties_of, 1, UINT16_MAX, T_NODE | T_REL, T_LIST, FUNC_ERR_ON_ARGUMENT, DET),
+    ROW("element", fn_element_of, 1, 1, T_PROP | T_NODE | T_REL, T_PROP | T_NODE | T_REL, FUNC_ERR_ON_ARGUMENT, DET | NN),
+    ROW("values", fn_values, 1, UINT16_MAX, T_PROP | T_NODE | T_REL, T_LIST, FUNC_ERR_ON_ARGUMENT, DET),
+    ROW("properties", fn_properties_of, 1, UINT16_MAX, T_PROP | T_NODE | T_REL, T_LIST, FUNC_ERR_ON_ARGUMENT, DET),
     ROW("valueMap", fn_value_map, 3, UINT16_MAX, T_NODE | T_REL, T_MAP, FUNC_ERR_ON_ARGUMENT, DET),
     ROW("propertyMap", fn_property_map, 1, UINT16_MAX, T_NODE | T_REL, T_MAP, FUNC_ERR_ON_ARGUMENT, DET),
     ROW("elementMap", fn_element_map, 1, UINT16_MAX, T_NODE | T_REL, T_MAP, FUNC_ERR_ON_ARGUMENT, DET),
@@ -3351,7 +3328,6 @@ static const struct func_entry rows[] = {
     ROW("merge:props", fn_merge_props, 1, 1, T_ANY, T_MAP, FUNC_ERR_ON_ARGUMENT, DET),
     ROW("property:hidden", fn_property_hidden, 1, 1, T_ANY, T_MAP, FUNC_ERR_ON_ARGUMENT, DET),
     ROW("property:label", fn_property_label, 1, 1, T_STR, T_STR, FUNC_ERR_ON_ARGUMENT, DET),
-    ROW("property:set", fn_property_set, 2, 3, T_ANY, T_ANY, FUNC_ERR_ON_ARGUMENT, DET),
     ROW("asString:local", local_as_string, 1, 1, T_ANY, T_LIST, FUNC_ERR_ON_ARGUMENT, DET),
     ROW("asBool:local", local_as_bool, 1, 1, T_ANY, T_LIST, FUNC_ERR_ON_ARGUMENT, DET | NN),
     ROW("asNumber:local", local_as_number, 1, 1, T_LIST, T_LIST, FUNC_ERR_ON_ARGUMENT, DET | NN),

@@ -327,6 +327,21 @@ static void budget_body(void *arg, uint32_t, int *failed)
     struct alg_args args = alg_test_args();
     CN_CHECK(alg_test_run(test, "harmonic", &args) == CN_OK);
     CN_CHECK(test->n_rows == 10000);
+    struct val_builder builder = {0};
+    struct run_ctx *ctx = &test->base.base.ctx;
+    CN_CHECK(val_builder_init(&builder, ctx, FMT_TAG_LIST) == CN_OK);
+    for (uint32_t i = 0; i < 2048; i++) {
+        uint8_t bytes[16];
+        struct alg_test_buf buf = {{alg_test_buf_write}, bytes, 0, sizeof bytes};
+        val_ref id = alg_test_int(1 + i % 200);
+        CN_CHECK(val_encode(&id, &buf.base) == CN_OK);
+        CN_CHECK(val_builder_append(&builder, (cn_slice){bytes, buf.len}) == CN_OK);
+    }
+    CN_CHECK(val_builder_finish(&builder, &args.sources) == CN_OK && args.sources.tag == FMT_TAG_LOB_REF);
+    val_builder_close(&builder);
+    CN_CHECK(alg_test_run(test, "harmonic", &args) == CN_OK);
+    CN_CHECK(test->n_rows == 200 && test->rows[0].i[0] == 1 && test->rows[199].i[0] == 200);
+    lob_drop_temp(ctx, (const lob_loc *)(const void *)args.sources.u.raw);
     CN_CHECK(test->max_slabs <= test->base_slabs + ALG_SLABS_MIN);
     CN_CHECK(tmp_test_slabs(&test->base.base) == test->base_slabs);
 }
@@ -422,8 +437,8 @@ static void simple_body(void *arg, uint32_t, int *failed)
     CN_CHECK(test->rows[0].i[1] == 0 && test->rows[1].i[1] == 0);
     const uint64_t lhs[1] = {1}, rhs[1] = {2};
     args.sources = alg_test_list(test->list_buf[0], 1024, lhs, 1);
-    static const char *const keys[2] = {"targets", "metric"};
-    const val_ref values[2] = {alg_test_list(test->list_buf[1], 1024, rhs, 1), alg_test_str("preferential_attachment")};
+    static const char *const keys[2] = {"metric", "targets"};
+    const val_ref values[2] = {alg_test_str("preferential_attachment"), alg_test_list(test->list_buf[1], 1024, rhs, 1)};
     args.options = alg_test_map(test->list_buf[2], 1024, keys, values, 2);
     CN_CHECK(alg_test_run(test, "similarity", &args) == CN_OK);
     CN_CHECK(test->n_rows == 1 && test->rows[0].f[2] == 1.0);

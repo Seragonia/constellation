@@ -56,6 +56,12 @@ struct api_db {
     uint64_t check_mark;          /* the corruption record's mark when the check was submitted */
 };
 
+struct api_graph_name {
+    mem_chunk chunk;
+    uint8_t **pieces;
+    uint64_t len;
+};
+
 /* cancel: call_seq << 2 | running << 1 | cancelled. */
 enum : uint32_t { API_CANCELLED = 1, API_RUNNING = 2, API_SEQ_SHIFT = 2 };
 struct api_conn {
@@ -73,8 +79,7 @@ struct api_conn {
     uint64_t snapshot_deadline_ns;
     bool txn_read_only; /* that transaction's */
     bool dead;          /* a commit ended CN_COMMIT_UNKNOWN: only cn_disconnect is left */
-    uint8_t gql_graph_len; /* GQL's session graph: the name SESSION SET GRAPH gave, empty for the default graph */
-    uint8_t gql_graph[255];
+    struct api_graph_name gql_graph;
 };
 
 struct api_runtime {
@@ -145,6 +150,7 @@ uint32_t api_connections_max(uint32_t arena_slabs);
 /* Per-kind destruction, run by the thread that drops the last reference. */
 void api_db_destroy(struct api_runtime *runtime, struct api_db *database);
 void api_conn_destroy(struct api_runtime *runtime, struct api_conn *conn);
+void api_graph_clear(struct api_runtime *runtime, struct api_graph_name *name);
 /* Rolls back the transaction a closing connection left open. */
 void api_conn_txn_drop(struct api_runtime *runtime, struct api_conn *conn);
 void api_stmt_destroy(struct api_runtime *runtime, void *stmt);

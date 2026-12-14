@@ -4,6 +4,11 @@
 
 #include "base.h"
 
+#ifdef MEM_TEST_FAULTS
+void mem_test_fail_nth(uint64_t nth);
+uint64_t mem_test_calls(void);
+#endif
+
 enum : uint32_t {
     MEM_SLAB_BYTES = 65536,
     MEM_CHUNK_ALLOC_MAX = 65472,

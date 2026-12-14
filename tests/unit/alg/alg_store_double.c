@@ -269,6 +269,13 @@ cn_status store_element_props(struct txn *, const struct store_owner *owner,
     return CN_ERR_ENTITY_NOT_FOUND;
 }
 
+cn_status store_row_lob(const struct txn *, cn_slice value, lob_loc *out)
+{
+    base_cursor cur = {value.ptr, value.ptr + value.len};
+    *out = (lob_loc){0};
+    return fmt_lob_decode(&cur, &out->lob) && cur.p == cur.end ? CN_OK : CN_ERR_CORRUPT_PAGE;
+}
+
 cn_status store_stat_read(struct txn *, uint64_t graph, uint8_t stat, const uint64_t subject[3], int64_t *value)
 {
     (void)subject;

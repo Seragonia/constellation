@@ -64,7 +64,7 @@ CN_TEST(u_gremlin_feature_syntax)
 }
 
 /* The compile-only registry has no host services, graph computer or file grants. */
-static bool expected_refusal(const char *text, bool multi, cn_status status, const char *message)
+static bool expected_refusal(const char *text, cn_status status, const char *message)
 {
     if (status == CN_ERR_NOT_ALLOWED && strstr(text, ".io("))
         return strstr(message, "io() reads and writes files") != nullptr;
@@ -74,8 +74,7 @@ static bool expected_refusal(const char *text, bool multi, cn_status status, con
     if (strstr(message, "needs a GraphComputer"))
         return strstr(text, "shortestPath(") || strstr(text, "pageRank(") || strstr(text, "connectedComponent(") ||
                strstr(text, "peerPressure(");
-    return multi && (strstr(message, "registry function property:list") ||
-                     (strstr(text, "Cardinality.") && strstr(message, "this Gremlin value is not supported")));
+    return false;
 }
 
 static void features_lower_body(void *arg, uint32_t, int *failed)
@@ -94,7 +93,7 @@ static void features_lower_body(void *arg, uint32_t, int *failed)
             continue;
         }
         if (row->error != nullptr && strstr(test->base.error.message, row->error) != nullptr) continue;
-        if (expected_refusal(row->text, multi_properties[i], status, test->base.error.message)) continue;
+        if (expected_refusal(row->text, status, test->base.error.message)) continue;
         if (refused++ < 1000)
             printf("  %s: status %u '%s': %s\n", row->name, status, test->base.error.message, row->text);
     }

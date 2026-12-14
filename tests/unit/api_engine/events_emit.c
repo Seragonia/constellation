@@ -50,7 +50,8 @@ CN_TEST(u_api_engine_events_grant_wait)
     uint32_t n = 0;
     uint64_t lost = 0;
     scratch_path(path, sizeof path, "events_grant_wait");
-    cn_open_options options = {.struct_size = sizeof options, .memory_limit = 32ull << 20, .threads = 2};
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options, .memory_limit = 32ull << 20, .threads = 2};
     CN_CHECK(cn_open(path, strlen(path), &options, &h.database, nullptr) == CN_OK);
     CN_CHECK(cn_events_read(h.database, events, RING, &n, &lost) == CN_OK);
     HANDLE thread = CreateThread(nullptr, 0, hold, &h, 0, nullptr);
@@ -90,7 +91,8 @@ CN_TEST(u_api_engine_events_spill)
     uint32_t n = 0;
     uint64_t lost = 0;
     scratch_path(path, sizeof path, "events_spill");
-    cn_open_options options = {.struct_size = sizeof options, .memory_limit = 32ull << 20, .threads = 2};
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options, .memory_limit = 32ull << 20, .threads = 2};
     CN_CHECK(cn_open(path, strlen(path), &options, &database, nullptr) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     CN_CHECK(cn_events_read(database, events, RING, &n, &lost) == CN_OK);
@@ -123,7 +125,8 @@ CN_TEST(u_api_engine_events_checkpoint)
     uint32_t n = 0;
     uint64_t lost = 0;
     scratch_path(path, sizeof path, "events_checkpoint");
-    cn_open_options options = {.struct_size = sizeof options, .memory_limit = 256ull << 20, .threads = 2,
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options, .memory_limit = 256ull << 20, .threads = 2,
                                .log_bytes = 262144};
     static cn_error error;
     cn_status opened = cn_open(path, strlen(path), &options, &database, &error);

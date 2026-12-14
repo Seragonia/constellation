@@ -485,7 +485,8 @@ static void enqueue(struct ckpt *ckp, struct ckpt_commit *rec)
     ckpt_queue_kick(ckp);
 }
 
-cn_status ckpt_commit(struct ckpt *ckp, struct txn *txn, struct sch_wait_desc *wait, struct cn_commit_info *out)
+cn_status ckpt_commit_owned(struct ckpt *ckp, struct txn *txn, struct sch_wait_desc *wait, struct cn_commit_info *out,
+                            const struct sch_owner *owner)
 {
     if (out != nullptr) {
         *out = (struct cn_commit_info){.struct_size = sizeof *out};
@@ -497,6 +498,8 @@ cn_status ckpt_commit(struct ckpt *ckp, struct txn *txn, struct sch_wait_desc *w
     CN_ASSERT(wait != nullptr);
     if (ckp->ring == nullptr || txn_id(txn) == 0) return CN_ERR_MISUSE;
     struct ckpt_commit *rec = commit_of(ckp, txn);
+    if (rec->phase != PHASE_NEW && rec->phase != PHASE_QUEUED && owner != nullptr && sch_cancelled(owner))
+        return commit_end(ckp, rec, CN_ERR_CANCELLED, out);
     for (uint32_t step = 0; rec->phase <= PHASE_REPAIR && step < 2; step++) {
         if (rec->phase == PHASE_REPAIR) CN_TRY(await(&ckp->ended, rec->ticket, wait));
         cn_status status = ckpt_halted(ckp) != CN_OK ? CN_ERR_IO_HALTED : choose_path(ckp, rec);
@@ -518,6 +521,11 @@ cn_status ckpt_commit(struct ckpt *ckp, struct txn *txn, struct sch_wait_desc *w
     }
     CN_TRY(await(&rec->done, 1, wait));
     return commit_end(ckp, rec, rec->status, out);
+}
+
+cn_status ckpt_commit(struct ckpt *ckp, struct txn *txn, struct sch_wait_desc *wait, struct cn_commit_info *out)
+{
+    return ckpt_commit_owned(ckp, txn, wait, out, nullptr);
 }
 
 cn_status ckpt_env_commit(struct ckpt *ckp, struct txn *txn, struct sch_wait_desc *wait)

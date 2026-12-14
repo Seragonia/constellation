@@ -79,7 +79,8 @@ static bool open_at(const char *name, uint32_t threads, uint64_t limit, char *pa
     char tagged[64];
     snprintf(tagged, sizeof tagged, "%s_%u_%llu", name, threads, (unsigned long long)(limit >> 20));
     scratch_path(path, MAX_PATH, tagged);
-    cn_open_options options = {.struct_size = sizeof options, .memory_limit = limit, .threads = threads};
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options, .memory_limit = limit, .threads = threads};
     cn_status status = cn_open(path, strlen(path), &options, database, &error);
     if (status != CN_OK) {
         printf("  open %s at N=%u: %u %s\n", tagged, threads, status, cn_error_message(&error));
@@ -195,7 +196,8 @@ CN_TEST(u_api_e2e_wide_deep_values)
     for (uint32_t i = 0; i < VALUES; i++) CN_CHECK(check_value(conn, i));
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
 
-    cn_open_options options = {.struct_size = sizeof options, .memory_limit = 256ull << 20, .threads = 4};
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options, .memory_limit = 256ull << 20, .threads = 4};
     CN_CHECK(cn_open(path, strlen(path), &options, &database, &error) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     for (uint32_t i = 0; i < VALUES; i++) {

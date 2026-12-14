@@ -148,10 +148,13 @@ static cn_status graph_touch(struct exec_ctx *ctx, struct exec_schema *st)
     uint32_t len = 0;
     bool is_lob = false;
     CN_TRY(store_catalog_read(ctx->txn, CAT_GRAPH, st->catalog_id, st->value, sizeof st->value, &len, &is_lob));
-    if (is_lob) return CN_ERR_UNSUPPORTED;
-    base_cursor cur = {st->value, st->value + len};
-    val_ref body;
-    if (!val_decode(&cur, &body) || cur.p != cur.end) return CN_ERR_CORRUPT_PAGE;
+    val_ref body = {.tag = FMT_TAG_LOB_REF};
+    if (is_lob) {
+        CN_TRY(store_row_lob(ctx->txn, (cn_slice){st->value, len}, (lob_loc *)(void *)body.u.raw));
+    } else {
+        base_cursor cur = {st->value, st->value + len};
+        if (!val_decode(&cur, &body) || cur.p != cur.end) return CN_ERR_CORRUPT_PAGE;
+    }
     uint8_t key[KEY_CATALOG];
     catalog_key(key, CAT_GRAPH, st->catalog_id);
     return store_put(ctx->txn, &st->ws, ctx->wait, (cn_slice){key, sizeof key}, &body);
@@ -188,9 +191,17 @@ static void owner_text(const struct store_owner *owner, char *out, size_t cap)
 static cn_status scan_owner(struct exec_ctx *ctx, struct exec_schema *st, const struct store_owner *owner)
 {
     bool present = false, cut = false;
+    if (st->cat == CAT_CONSTRAINT && st->kind == CAT_CONSTRAINT_NOT_NULL) {
+        bool lob = false;
+        uint32_t len = 0;
+        uint8_t bytes[VALUE_BUF];
+        CN_TRY(store_element_prop(ctx->txn, owner, st->props[0], bytes, &len, &lob, &present));
+        return present && (lob || (len && bytes[0] != FMT_TAG_NULL)) ? CN_OK : CN_ERR_CONSTRAINT;
+    }
     CN_TRY(store_key_entry(ctx->txn, st->key_index, st->props, st->n_props, owner, st->entry, &st->entry_len, &present,
                            &cut));
-    if (!present) return CN_OK;
+    if (!present)
+        return st->cat == CAT_CONSTRAINT && st->kind == CAT_CONSTRAINT_NODE_KEY ? CN_ERR_CONSTRAINT : CN_OK;
     st->n_cut += cut;
     for (;;) {
         bool stored = false;
@@ -384,15 +395,11 @@ static cn_status create_step(struct exec_ctx *ctx, struct exec_schema *st, const
                 n_args--;
                 if (st->kind == CAT_INDEX_VEC && n_args != 6) return CN_ERR_INTERNAL;
             }
-            // shortcut: presence rules wait for row writes to call store_check_row (06-model.md).
-            if (st->cat == CAT_CONSTRAINT && st->kind != CAT_CONSTRAINT_UNIQUE)
-                return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0,
-                                      "NOT NULL and KEY constraints need row writes to check presence: not yet");
             st->element = (uint8_t)args[3].u.i;
             st->n_props = n_args - 5;
             if (st->n_props > CAT_PROPS_MAX) return CN_ERR_INTERNAL;
             const bool index = st->cat != CAT_CONSTRAINT;
-            st->unique = !index;
+            st->unique = !index && st->kind != CAT_CONSTRAINT_NOT_NULL;
             if (search_kind(st)) status = search_spec(ctx, st, &args[n_args]);
             break;
         }
@@ -412,6 +419,7 @@ static cn_status create_step(struct exec_ctx *ctx, struct exec_schema *st, const
         case ST_GRAPH: status = graph_touch(ctx, st); break;
         case ST_SETTLE: status = txn_build_settle(ctx->txn, &st->mark, ctx->wait); break;
         case ST_KEY_INDEX:
+            if (st->cat == CAT_CONSTRAINT && st->kind == CAT_CONSTRAINT_NOT_NULL) break;
             // Full-text and approximate vector indexes key their trees by this id, new for each creation.
             status = txn_seq_take(ctx->txn, FMT_SEQ_CATALOG, 0, 1, ctx->wait, &st->key_index);
             break;
@@ -423,7 +431,15 @@ static cn_status create_step(struct exec_ctx *ctx, struct exec_schema *st, const
                 continue;
             }
             break;
-        case ST_SCAN: status = scan(ctx, st); break;
+        case ST_SCAN:
+            status = scan(ctx, st);
+            if (status == CN_ERR_CONSTRAINT)
+                return named_error(ctx, status, 0, "an element lacks a required property", &args[0]);
+            if (status == CN_OK && st->cat == CAT_CONSTRAINT && st->kind == CAT_CONSTRAINT_NOT_NULL) {
+                st->step = ST_PUT;
+                continue;
+            }
+            break;
         case ST_SORTED:
             for (bool ready = false; status == CN_OK && !ready;) status = sort_finish_step(&st->sorter, &ready);
             break;

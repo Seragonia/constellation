@@ -4,6 +4,7 @@
 
 #include "ckpt.h"
 #include "store.h"
+#include "tmp.h"
 
 /* One (seq, graph) of the sequence table; moved: next changed since the last checkpoint wrote it. */
 struct ckpt_seq {
@@ -123,6 +124,7 @@ struct ckpt {
     bool closing;
     uint8_t newest_slot; /* while repair_pending, the slot that holds root */
     uint8_t ckpt_phase;
+    bool hold;
 };
 
 /* The slot transfer size of the file: max(4,096, physical sector), CN_ERR_UNSUPPORTED_DEVICE above 65,536. */

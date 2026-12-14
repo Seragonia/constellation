@@ -199,7 +199,7 @@ struct sp_sum {
     bool error;
     bool decimal;
     uint64_t count;
-    struct fn_enc_sink total;
+    struct fn_dec_total total;
 };
 static_assert(sizeof(struct sp_sum) <= SORT_COMBINE_MAX);
 
@@ -218,19 +218,17 @@ static bool sp_fits(const struct sp_sum *sum)
     return sum->decimal || int_fits(&sum->num);
 }
 
-static cn_status sp_decode(const struct fn_enc_sink *enc, val_ref *out)
+static void sp_close(struct exec_ctx *ctx, uint8_t *state)
 {
-    base_cursor cur = {enc->bytes, enc->bytes + enc->len};
-    return val_decode(&cur, out) ? CN_OK : CN_ERR_INTERNAL;
+    struct sp_sum *sum = (struct sp_sum *)(void *)state;
+    fn_total_close(ctx, &sum->total);
 }
 
-static cn_status sp_add_decimal(struct sp_sum *sum, const val_ref *value)
+static cn_status sp_add_decimal(struct exec_ctx *ctx, struct sp_sum *sum, const val_ref *value)
 {
     val_ref total = {.tag = FMT_TAG_INTEGER, .u.i = (int64_t)sum->num.lo};
-    if (sum->decimal) CN_TRY(sp_decode(&sum->total, &total));
-    struct fn_enc_sink next = {{fn_enc_write}, 0, {0}};
-    CN_TRY(val_dec_add(&total, value, &next.base));
-    sum->total = next;
+    if (sum->decimal) total = fn_total_get(&sum->total);
+    CN_TRY(fn_total_calc(ctx, &sum->total, VAL_DEC_ADD, &total, value, 0));
     sum->decimal = true;
     sum->num.lo = 0;
     sum->num.hi = 0;
@@ -240,7 +238,7 @@ static cn_status sp_add_decimal(struct sp_sum *sum, const val_ref *value)
 static cn_status sp_decimal(struct exec_ctx *ctx, struct sp_sum *sum, const val_ref *value)
 {
     if (!sp_fits(sum)) return exec_error(ctx, CN_ERR_ARGUMENT, EXEC_DETAIL_INT_OVERFLOW, nullptr, 0);
-    return fn_dec_status(ctx, sp_add_decimal(sum, value));
+    return sp_add_decimal(ctx, sum, value);
 }
 
 static cn_status sp_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *args, uint32_t)
@@ -248,8 +246,8 @@ static cn_status sp_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *ar
     struct sp_sum *sum = (struct sp_sum *)(void *)state;
     const val_ref *value = &args[0];
     if (fn_is_null(value)) return CN_OK;
-    if (value->tag == FMT_TAG_INTEGER || value->tag == FMT_TAG_DECIMAL || value->tag == FMT_TAG_FLOAT) sum->count++;
-    switch (value->tag) {
+    if (value->tag == FMT_TAG_INTEGER || fn_tag(value) == FMT_TAG_DECIMAL || value->tag == FMT_TAG_FLOAT) sum->count++;
+    switch (fn_tag(value)) {
     case FMT_TAG_INTEGER:
         if (!sum->decimal) {
             sum_add_int(&sum->num, value->u.i);
@@ -274,13 +272,13 @@ static cn_status sp_merge(struct exec_ctx *ctx, uint8_t *state, const uint8_t *o
     sum->error = sum->error || other->error;
     if (other->decimal) {
         val_ref value = {.tag = FMT_TAG_INTEGER};
-        CN_TRY(sp_decode(&other->total, &value));
+        value = fn_total_get(&other->total);
         if (!sp_fits(sum)) return CN_ERR_ARGUMENT;
-        CN_TRY(sp_add_decimal(sum, &value));
+        CN_TRY(sp_add_decimal(ctx, sum, &value));
     } else if (sum->decimal && (rest.lo != 0 || rest.hi != 0)) {
         if (!int_fits(&rest)) return CN_ERR_ARGUMENT;
         val_ref value = {.tag = FMT_TAG_INTEGER, .u.i = (int64_t)rest.lo};
-        CN_TRY(sp_add_decimal(sum, &value));
+        CN_TRY(sp_add_decimal(ctx, sum, &value));
         rest.lo = 0;
         rest.hi = 0;
     }
@@ -298,8 +296,8 @@ static cn_status sp_finalize(struct exec_ctx *ctx, const uint8_t *state, val_ref
         double part = 0;
         if (sum->decimal) {
             val_ref value = {.tag = FMT_TAG_INTEGER};
-            CN_TRY(sp_decode(&sum->total, &value));
-            if (!fn_number_of(&value, &part)) return fn_dec_status(ctx, CN_ERR_UNSUPPORTED);
+            value = fn_total_get(&sum->total);
+            CN_TRY(val_dec_double(ctx->run.pool, &value, &part));
         }
         *out = (val_ref){.tag = FMT_TAG_FLOAT, .u.f = sum_total(&sum->num) + part};
         return CN_OK;
@@ -310,7 +308,9 @@ static cn_status sp_finalize(struct exec_ctx *ctx, const uint8_t *state, val_ref
         uint32_t n = fn_int128_text(sum->num.lo, sum->num.hi, digits);
         return fn_xsd_out(ctx, "integer", (const uint8_t *)digits, n, out);
     }
-    return sp_decode(&sum->total, out);
+    *out = fn_total_get(&sum->total);
+    if (out->tag == FMT_TAG_LOB_REF) return exec_lob_ref(ctx->lobs, (const lob_loc *)(const void *)out->u.raw);
+    return CN_OK;
 }
 static cn_status sp_avg_finalize(struct exec_ctx *ctx, const uint8_t *state, val_ref *out)
 {
@@ -327,8 +327,8 @@ static cn_status sp_avg_finalize(struct exec_ctx *ctx, const uint8_t *state, val
         double part = 0;
         if (sum->decimal) {
             val_ref value = {.tag = FMT_TAG_INTEGER};
-            CN_TRY(sp_decode(&sum->total, &value));
-            if (!fn_number_of(&value, &part)) return fn_dec_status(ctx, CN_ERR_UNSUPPORTED);
+            value = fn_total_get(&sum->total);
+            CN_TRY(val_dec_double(ctx->run.pool, &value, &part));
         }
         *out = (val_ref){.tag = FMT_TAG_FLOAT, .u.f = (sum_total(&sum->num) + part) / (double)sum->count};
         return CN_OK;
@@ -336,7 +336,7 @@ static cn_status sp_avg_finalize(struct exec_ctx *ctx, const uint8_t *state, val
     val_ref total = {.tag = FMT_TAG_INTEGER};
     struct fn_enc_sink held = {{fn_enc_write}, 0, {0}};
     if (sum->decimal) {
-        CN_TRY(sp_decode(&sum->total, &total));
+        total = fn_total_get(&sum->total);
     } else {
         char digits[41];
         uint32_t n = fn_int128_text(sum->num.lo, sum->num.hi, digits);
@@ -347,12 +347,14 @@ static cn_status sp_avg_finalize(struct exec_ctx *ctx, const uint8_t *state, val
         if (!val_decode(&cur, &total)) return CN_ERR_INTERNAL;
     }
     const val_ref count = {.tag = FMT_TAG_INTEGER, .u.i = (int64_t)sum->count};
-    struct fn_enc_sink quotient = {{fn_enc_write}, 0, {0}}, text = {{fn_enc_write}, 0, {0}};
-    CN_TRY(fn_dec_status(ctx, val_dec_div(&total, &count, 24, VAL_ROUND_HALF_EVEN, &quotient.base)));
-    val_ref quotient_value = {.tag = FMT_TAG_INTEGER};
-    base_cursor qcur = {quotient.bytes, quotient.bytes + quotient.len};
-    if (!val_decode(&qcur, &quotient_value)) return CN_ERR_INTERNAL;
-    CN_TRY(fn_dec_status(ctx, val_dec_text(&quotient_value, &text.base)));
+    CN_TRY(fn_total_calc(ctx, &sum->total, VAL_DEC_DIV, &total, &count, 24));
+    sum->decimal = true;
+    val_ref quotient = fn_total_get(&sum->total);
+    if (quotient.tag == FMT_TAG_LOB_REF) return sp_finalize(ctx, state, out);
+    struct fn_enc_sink text = {{fn_enc_write}, 0, {0}};
+    cn_status status = val_dec_text(&quotient, &text.base);
+    if (status == CN_ERR_UNSUPPORTED) return sp_finalize(ctx, state, out);
+    CN_TRY(status);
     uint32_t len = text.len;
     while (text.bytes[len - 1] == '0') len--;
     if (text.bytes[len - 1] == '.') len--;
@@ -360,9 +362,12 @@ static cn_status sp_avg_finalize(struct exec_ctx *ctx, const uint8_t *state, val
     const cn_slice kept = {text.bytes, len};
     struct base_src src = base_src_slice(&kept);
     CN_TRY(fn_dec_status(ctx, val_dec_parse(&src, &held.base)));
-    sum->total = held;
-    sum->decimal = true;
-    return sp_decode(&sum->total, out);
+    base_cursor cur = {held.bytes, held.bytes + held.len};
+    val_ref result;
+    if (!val_decode(&cur, &result)) return CN_ERR_INTERNAL;
+    base_wcursor encoded = {sum->total.bytes, sum->total.bytes + sizeof sum->total.bytes};
+    if (!exec_value_write(&encoded, &result)) return CN_ERR_INTERNAL;
+    return sp_finalize(ctx, state, out);
 }
 
 static cn_status null_empty(struct exec_ctx *, val_ref *out)
@@ -918,7 +923,7 @@ static const struct exec_agg_vtab gremlin_sum_vt = {sizeof(struct sp_sum),
                                                     sp_merge,
                                                     gremlin_sum_finalize,
                                                     zero_int,
-                                                    nullptr,
+                                                    sp_close,
                                                     nullptr,
                                                     nullptr,
                                                     nullptr};
@@ -997,9 +1002,9 @@ static const struct exec_agg_vtab concat_vt = {sizeof(struct concat_state),
                                                nullptr};
 
 static const struct exec_agg_vtab sp_sum_vt = {
-    sizeof(struct sp_sum), sp_init, sp_step, sp_merge, sp_finalize, zero_int, nullptr, nullptr, nullptr, nullptr};
+    sizeof(struct sp_sum), sp_init, sp_step, sp_merge, sp_finalize, zero_int, sp_close, nullptr, nullptr, nullptr};
 static const struct exec_agg_vtab sp_avg_vt = {
-    sizeof(struct sp_sum), sp_init, sp_step, sp_merge, sp_avg_finalize, zero_int, nullptr, nullptr, nullptr, nullptr};
+    sizeof(struct sp_sum), sp_init, sp_step, sp_merge, sp_avg_finalize, zero_int, sp_close, nullptr, nullptr, nullptr};
 static const struct exec_agg_vtab sp_min_vt = {BEST_BYTES,    best_init,  sparql_min_step, nullptr, best_or_unbound,
                                                unbound_empty, best_close, nullptr,         nullptr, nullptr};
 static const struct exec_agg_vtab sp_max_vt = {BEST_BYTES,    best_init,  sparql_max_step, nullptr, best_or_unbound,

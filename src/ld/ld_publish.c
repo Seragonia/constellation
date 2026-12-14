@@ -12,7 +12,7 @@ cn_status ld_sort_stream(struct ld_state *st, uint32_t from, uint32_t to, uint32
     uint8_t *work = st->work.ptr;
     uint8_t *pay = st->pay.ptr;
     CN_TRY(ld_reader_open(st, 0, from));
-    CN_TRY(ld_sort_open(st, key_len != 0 ? key_len : SORT_RECORD_MAX));
+    CN_TRY(key_len ? ld_sort_open(st, key_len) : ld_key_sort_open(st));
     CN_TRY(ld_stream_open(st, to));
     for (;;) {
         uint32_t klen = 0, plen = 0;
@@ -306,8 +306,8 @@ static cn_status rej_byte(struct ld_state *st, uint8_t c, uint64_t at)
             return CN_OK;
         }
         if (c == '\n') {
-            uint8_t key[8], place[16];
-            put_u64be(key, ld_seq((uint32_t)st->rej_num[0], st->rej_num[1]));
+            uint8_t key[12], place[16];
+            ld_position(key, (uint32_t)st->rej_num[0], st->rej_num[1]);
             put_u64le(place, st->rej_start);
             put_u64le(place + 8, at + 1 - st->rej_start);
             st->rej_open = false;
@@ -372,9 +372,9 @@ cn_status ld_pass_rejects(struct ld_state *st)
     CN_TRY(ld_stream_seal(st, LD_S_REJ_TEXT));
     CN_TRY(ld_stream_seal(st, LD_S_REJ));
     CN_TRY(ld_reader_open(st, 0, LD_S_REJ));
-    CN_TRY(ld_sort_open(st, 8));
+    CN_TRY(ld_sort_open(st, 12));
     for (;;) {
-        uint8_t key[8], place[16];
+        uint8_t key[12], place[16];
         uint32_t klen = 0, plen = 0;
         const cn_status status = ld_read_var(st, 0, key, &klen, place, &plen, sizeof key, sizeof place);
         if (status == CN_EOF)
@@ -394,10 +394,9 @@ cn_status ld_pass_rejects(struct ld_state *st)
             break;
         count++;
         if (count > st->spec.reject_limit) {
-            const uint64_t seq = get_u64be(key.ptr);
             char message[160];
             snprintf(message, sizeof message, "more rejected rows than the limit, first past it: source %llu row %llu",
-                     (unsigned long long)(seq >> 48), (unsigned long long)(seq & (LD_ROWS_PER_SOURCE_MAX - 1)));
+                     (unsigned long long)(get_u64be(key.ptr) >> 32), (unsigned long long)get_u64be(key.ptr + 4));
             return ld_fail(st, CN_ERR_IMPORT_LIMIT, message);
         }
         if (st->spec.reject != nullptr)

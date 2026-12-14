@@ -20,6 +20,7 @@ struct tmp_stats {
     uint64_t extents_peak;
     uint64_t extents_free;
     uint64_t file_extents;
+    uint64_t database_bytes, max_bytes;
 };
 
 /* One slab holding one extent of a stream. */
@@ -64,6 +65,7 @@ uint8_t tmp_space_slot(const struct tmp_space *space);
 /* A fresh id from the counter of stream ids, for the tree id of temp pages. */
 uint64_t tmp_space_new_id(struct tmp_space *space);
 void tmp_space_stats(struct tmp_space *space, struct tmp_stats *out);
+[[nodiscard]] cn_status tmp_database_resize(struct tmp_space *space, os_file *file, uint64_t bytes);
 
 /* Errors of every stream call: CN_ERR_TEMP_FULL, CN_ERR_CORRUPT_TEMP, the I/O errors, CN_ERR_NO_FRAME, and slab errors
  * of mem_slab_get; ctx->error holds the message. Once an extent write failed or the space was full, every later call

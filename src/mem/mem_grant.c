@@ -118,6 +118,7 @@ static cn_status mem_account_take(mem_runtime *runtime, uint32_t floor, uint32_t
 cn_status mem_account_open(mem_runtime *runtime, uint32_t min_slabs, uint32_t want_slabs, mem_account *out)
 {
     *out = 0;
+    if (mem_test_fail()) return CN_ERR_NO_GRANT;
     if (min_slabs > want_slabs) return CN_ERR_ARGUMENT;
     os_mutex_lock(&runtime->budget_lock);
     uint32_t available = mem_grow_available(runtime);
@@ -223,6 +224,7 @@ void mem_account_retire(mem_runtime *runtime, mem_account account)
 
 bool mem_grant_grow(mem_runtime *runtime, mem_account account, uint32_t extra_slabs)
 {
+    if (mem_test_fail()) return false;
     os_mutex_lock(&runtime->budget_lock);
     struct mem_account_entry *entry = mem_account_entry(runtime, account);
     uint32_t granted = mem_word_granted(atomic_load_explicit(&entry->grant_used, memory_order_relaxed));

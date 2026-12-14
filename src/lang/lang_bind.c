@@ -279,6 +279,34 @@ cn_status lang_name_lob(struct exec_lobs *lobs, struct run_ctx *ctx, const struc
     return lang_text_lob(lobs, ctx, FMT_TAG_STRING, src, loc);
 }
 
+cn_status lang_decimal_bytes(struct exec_lobs *lobs, struct run_ctx *ctx, const struct base_src *src,
+                             uint8_t bytes[FMT_INLINE_VALUE_MAX], uint32_t *n, lob_loc *loc)
+{
+    struct val_dec_stream stream;
+    uint64_t len = 0;
+    CN_TRY(val_dec_stream_open(&stream, src, &len));
+    CN_TRY(val_dec_stream_next(&stream, bytes, FMT_INLINE_VALUE_MAX, n));
+    if (len <= FMT_INLINE_VALUE_MAX) return CN_OK;
+    if (lobs == nullptr) return CN_ERR_UNSUPPORTED;
+    struct lob_writer writer;
+    CN_TRY(lob_write_begin(&writer, &(struct lob_target){.ctx = ctx}, FMT_TAG_DECIMAL));
+    // The large value's tag lives in its locator.
+    cn_status status = lob_write(&writer, (cn_slice){bytes + 1, *n - 1});
+    for (uint64_t used = *n; status == CN_OK && used < len; used += *n) {
+        status = val_dec_stream_next(&stream, bytes, FMT_INLINE_VALUE_MAX, n);
+        if (status == CN_OK) status = lob_write(&writer, (cn_slice){bytes, *n});
+    }
+    if (status == CN_OK) status = lob_write_end(&writer, loc);
+    if (status != CN_OK) {
+        lob_write_abort(&writer);
+        return status;
+    }
+    *n = 0;
+    status = exec_lob_ref(lobs, loc);
+    if (status != CN_OK) lob_drop_temp(ctx, loc);
+    return status;
+}
+
 cn_status lang_text_lob(struct exec_lobs *lobs, struct run_ctx *ctx, uint8_t tag, const struct base_src *src,
                         lob_loc *loc)
 {
@@ -736,6 +764,49 @@ static cn_status overflow(struct lang_scanner *scan, const struct lang_token *to
         base_error_set_diag(error, CN_DIAG_SYNTAX, (cn_slice){nullptr, 0});
     }
     return CN_ERR_SYNTAX;
+}
+
+static cn_status lang_digits_read(const struct base_src *src, uint64_t pos, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    const struct lang_digits *text = src->ctx;
+    *n = 0;
+    if (text->negative && pos == 0 && cap > 0) {
+        dst[(*n)++] = '-';
+        pos++;
+    }
+    // pos counts kept bytes; the scan walks the token from its start, skipping '_'.
+    uint64_t kept = text->negative ? 1 : 0;
+    uint8_t piece[256];
+    for (uint64_t at = 0; at < text->len && *n < cap;) {
+        uint32_t got = 0;
+        uint64_t left = text->len - at;
+        CN_TRY(lang_scan_read(text->scanner, text->offset + at, piece,
+                              left < sizeof piece ? (uint32_t)left : (uint32_t)sizeof piece, &got));
+        if (got == 0) return CN_ERR_INTERNAL;
+        for (uint32_t i = 0; i < got && *n < cap; i++) {
+            if (piece[i] == '_') continue;
+            if (kept++ >= pos) dst[(*n)++] = piece[i];
+        }
+        at += got;
+    }
+    return CN_OK;
+}
+
+cn_status bind_digits(struct lang_scanner *scan, const struct lang_token *token, bool negative,
+                      struct lang_digits *text, struct base_src *out)
+{
+    *text = (struct lang_digits){scan, token->offset, token->len - !!(token->flags & LANG_NUM_SUFFIX), negative};
+    *out = (struct base_src){.read_at = lang_digits_read, .ctx = text, .len = negative};
+    uint8_t bytes[256];
+    for (uint64_t at = 0; at < text->len;) {
+        uint32_t n = 0;
+        uint64_t left = text->len - at;
+        CN_TRY(lang_scan_read(scan, text->offset + at, bytes, left < sizeof bytes ? (uint32_t)left : sizeof bytes, &n));
+        if (n == 0) return CN_ERR_INTERNAL;
+        for (uint32_t i = 0; i < n; i++) out->len += bytes[i] != '_';
+        at += n;
+    }
+    return CN_OK;
 }
 
 cn_status bind_integer(struct lang_scanner *scan, const struct lang_token *token, bool negative, int64_t *out)

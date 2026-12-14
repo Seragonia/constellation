@@ -247,6 +247,7 @@ struct cn_memory_stats {
     uint64_t process_private_bytes, process_peak_bytes;
     uint64_t temp_bytes, temp_max_bytes;
     uint64_t oldest_view_age_ms, oldest_view_held_bytes, oldest_txn_age_ms, durable_pins;
+    uint32_t creation_unverified;
 };
 CN_API cn_status cn_memory_stats(cn_db, struct cn_memory_stats *out);
 

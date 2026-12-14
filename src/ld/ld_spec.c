@@ -149,9 +149,6 @@ cn_status ld_spec_check(struct ld_state *st)
     const struct ld_spec *spec = &st->spec;
     if (spec->n_sources == 0 || spec->source == nullptr)
         return CN_ERR_ARGUMENT;
-    // A row's sequence holds its source's index in 16 bits (ld_seq).
-    if (spec->n_sources > LD_SOURCES_MAX)
-        return ld_fail(st, CN_ERR_UNSUPPORTED, "a load of more sources than the loader numbers is not available yet");
     for (uint32_t i = 0; i < spec->n_sources; i++) {
         struct ld_source src = {0};
         CN_TRY(spec->source(spec->ctx, i, &src));

@@ -82,7 +82,8 @@ static bool open_at(const char *name, uint32_t threads, uint64_t limit, char *pa
     char tagged[64];
     snprintf(tagged, sizeof tagged, "%s_%u_%llu", name, threads, (unsigned long long)(limit >> 20));
     scratch_path(path, MAX_PATH, tagged);
-    cn_open_options options = {.struct_size = sizeof options, .memory_limit = limit, .threads = threads};
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options, .memory_limit = limit, .threads = threads};
     cn_status status = cn_open(path, strlen(path), &options, database, &error);
     if (status != CN_OK) {
         printf("  open %s at N=%u: %u %s\n", tagged, threads, status, cn_error_message(&error));

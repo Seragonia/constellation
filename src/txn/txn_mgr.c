@@ -798,6 +798,8 @@ void txn_system_end(struct txn *txn)
     CN_ASSERT(txn->rw != nullptr && txn->rw->system);
     if (txn->state == TXN_COMMITTED)
         txn_end(txn);
+    else if (txn->state == TXN_COMMITTING)
+        txn_abandon(txn);
     else
         txn_rollback(txn);
 }

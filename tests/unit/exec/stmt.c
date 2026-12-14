@@ -315,36 +315,35 @@ static enum sch_turn_result wake_step(void *state, struct sch_wait_desc *, cn_st
     return SCH_DONE;
 }
 
-static cn_status blocked_push(exec_op *oper, struct exec_batch *input)
+static cn_status blocked_create(struct sch_wait_desc *wait)
 {
-    if (oper->phase < 2) {
-        _Atomic uint32_t *word = oper->phase == 0 ? &blocked.gate : &blocked.system;
+    for (unsigned i = 0; i < 2; i++) {
+        _Atomic uint32_t *word = i == 0 ? &blocked.gate : &blocked.system;
         if (atomic_load(word) == 0) {
             struct sch_task *task = nullptr;
             CN_TRY(sch_task_spawn(fixture.ctx.sch, blocked.owner, SCH_CLASS_TREE_MAINTENANCE, wake_step, word, &task));
-            sch_wait_arm(fixture.ctx.wait, word, 0);
+            sch_wait_arm(wait, word, 0);
             return CN_WAIT;
         }
-        oper->phase++;
-        if (oper->phase == 1) return CN_PENDING;
     }
-    if (!exec_pass_ok(oper, input)) return CN_ERR_INTERNAL;
-    exec_pass(oper);
     return CN_OK;
 }
 
 static cn_status blocked_open(void)
 {
-    static const exec_vtab vt = {yield_open, blocked_push, nullptr, exec_no_park, exec_no_park, exec_no_shrink,
-                                 exec_no_close};
-    const struct exec_op_decl decl = {.min_slabs = 1, .want_slabs = 1, .flags = EXEC_OP_KEEPS_ORDER};
+    sd_reset();
+    store_dbl.before_create = blocked_create;
     CN_TRY(exec_test_open(&fixture));
-    CN_TRY(exec_op_register(PLAN_OP_SIDE_EFFECT, &vt, &decl));
+    fixture.ctx.txn = (struct txn *)(void *)&blocked;
+    const uint32_t tags[] = {1u << FMT_TAG_INTEGER, 1u << FMT_TAG_NODE};
     plan_ref cell = exec_test_int(&fixture, 7);
-    plan_ref root = exec_test_values(&fixture, 1, 1, &cell, row_tags);
-    root = exec_test_node(&fixture, PLAN_OP_SIDE_EFFECT, root, nullptr, 0, 1, row_tags);
-    root = exec_test_result(&fixture, root, 1, row_tags);
-    return exec_stmt_open(&blocked.stmt, &fixture.ctx, root, 16);
+    plan_ref root = exec_test_values(&fixture, 1, 1, &cell, tags);
+    struct plan_create_item create = {.element = PLAN_ELEMENT_NODE, .out_col = 1};
+    plan_ref item = exec_test_object(&fixture, &create, sizeof create);
+    struct plan_writes writes = {.items = exec_test_list(&fixture, 1, &item), .graph = 3};
+    root = exec_test_node(&fixture, PLAN_OP_CREATE, root, &writes, sizeof writes, 2, tags);
+    root = exec_test_result(&fixture, root, 2, tags);
+    return exec_stmt_open(&blocked.stmt, &fixture.ctx, root, 40);
 }
 
 static enum sch_turn_result blocked_turn(void *, struct sch_wait_desc *wait, cn_status *status)
@@ -386,6 +385,8 @@ CN_TEST(u_exec_wait_descriptor)
     CN_CHECK(sch_task_spawn(fixture.ctx.sch, blocked.owner, SCH_CLASS_STATEMENT, blocked_turn, nullptr, &task) == CN_OK);
     sch_owner_close(fixture.ctx.sch, blocked.owner);
     exec_test_stop(&fixture);
+    store_dbl.before_create = nullptr;
+    CN_CHECK(store_dbl.n_nodes == 1);
     CN_CHECK(blocked.result == CN_EOF && blocked.rows == 1 && blocked.waits == 2 && blocked.wakes == 2);
 }
 
@@ -465,6 +466,7 @@ static void empty_row_body(void *, uint32_t, int *failed)
     plan_ref key_ref = exec_test_object(&fixture, &key, sizeof key);
     struct plan_sort sort = {.keys = exec_test_list(&fixture, 1, &key_ref)};
     root = exec_test_node(&fixture, PLAN_OP_SORT, root, &sort, sizeof sort, 0, nullptr);
+    plan_ref ordered = root;
     struct plan_limit limit = {.limit = exec_test_int(&fixture, KEPT)};
     root = exec_test_node(&fixture, PLAN_OP_LIMIT, root, &limit, sizeof limit, 0, nullptr);
     root = exec_test_node(&fixture, PLAN_OP_PROJECT, root, &project, sizeof project, 1, row_tags);
@@ -473,6 +475,23 @@ static void empty_row_body(void *, uint32_t, int *failed)
     for (uint32_t i = 0; i < KEPT; i++) len += (size_t)snprintf(want + len, sizeof want - len, "7;");
     for (uint32_t grant = 16; grant <= 40; grant += 24)
         CN_CHECK(exec_test_rows(&fixture, root, grant, got, sizeof got, &batches) == CN_OK && strcmp(got, want) == 0);
+    limit.ties = 1;
+    root = exec_test_node(&fixture, PLAN_OP_LIMIT, ordered, &limit, sizeof limit, 0, nullptr);
+    root = exec_test_node(&fixture, PLAN_OP_PROJECT, root, &project, sizeof project, 1, row_tags);
+    root = exec_test_result(&fixture, root, 1, row_tags);
+    for (uint32_t i = KEPT; i < EMPTY_ROWS; i++) len += (size_t)snprintf(want + len, sizeof want - len, "7;");
+    CN_CHECK(exec_test_rows(&fixture, root, 16, got, sizeof got, &batches) == CN_OK && strcmp(got, want) == 0);
+
+    const plan_ref cells[] = {exec_test_int(&fixture, 3), seven, exec_test_int(&fixture, 2), exec_test_int(&fixture, 3)};
+    root = exec_test_values(&fixture, 4, 1, cells, row_tags);
+    key.expr = exec_test_col(&fixture, 0);
+    key_ref = exec_test_object(&fixture, &key, sizeof key);
+    sort.keys = exec_test_list(&fixture, 1, &key_ref);
+    root = exec_test_node(&fixture, PLAN_OP_SORT, root, &sort, sizeof sort, 1, row_tags);
+    limit.skip = limit.limit = exec_test_int(&fixture, 1);
+    root = exec_test_node(&fixture, PLAN_OP_LIMIT, root, &limit, sizeof limit, 1, row_tags);
+    root = exec_test_result(&fixture, root, 1, row_tags);
+    CN_CHECK(exec_test_rows(&fixture, root, 16, got, sizeof got, &batches) == CN_OK && strcmp(got, "3;3;") == 0);
     CN_CHECK(exec_test_close(&fixture));
 }
 

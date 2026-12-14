@@ -166,14 +166,13 @@ struct lang_frontend {
 
 /* The session and transaction actions of a statement, in its plan_sem.pad (GQL's program): begin a transaction
  * (LANG_TXN_READ_ONLY or LANG_TXN_READ_WRITE) before the body, end it (LANG_TXN_COMMIT or LANG_TXN_ROLLBACK) after,
- * change the session graph (to the name of name_len bytes at name_off in the text, or back to the default), and the
+ * change the session graph (to gql_set or back to the default), and the
  * graph instance the plan reads and writes. */
 enum : uint8_t { LANG_TXN_READ_ONLY = 1, LANG_TXN_READ_WRITE };
 enum : uint8_t { LANG_TXN_COMMIT = 1, LANG_TXN_ROLLBACK };
 enum : uint8_t { LANG_SESSION_SET_GRAPH = 1, LANG_SESSION_RESET_GRAPH, LANG_SESSION_CLOSE };
 struct lang_actions {
-    uint8_t begin, end, session, name_len;
-    uint32_t name_off;
+    uint8_t begin, end, session, pad[5];
     uint64_t graph;
 };
 static_assert(sizeof(struct lang_actions) == sizeof(((struct plan_sem *)nullptr)->pad));
@@ -470,6 +469,8 @@ cn_status bind_name_src(struct binder *binder, const struct base_src *src, plan_
 /* A temp large value holding a name's LEB128 length, then its bytes read from src, counted in lobs so a plan holding
  * it is not kept past its execution: the large form of a name record. */
 cn_status lang_name_lob(struct exec_lobs *lobs, struct run_ctx *ctx, const struct base_src *src, lob_loc *loc);
+cn_status lang_decimal_bytes(struct exec_lobs *lobs, struct run_ctx *ctx, const struct base_src *src,
+                             uint8_t bytes[FMT_INLINE_VALUE_MAX], uint32_t *n, lob_loc *loc);
 /* The same for a value of tag STRING or IRI. */
 cn_status lang_text_lob(struct exec_lobs *lobs, struct run_ctx *ctx, uint8_t tag, const struct base_src *src,
                         lob_loc *loc);
@@ -530,6 +531,15 @@ cn_status lang_distinct_unions(struct plan_arena *, struct run_ctx *, plan_ref r
  * LANG_DETAIL_INTEGER_OVERFLOW beyond the int64 range, at the token. */
 cn_status bind_integer(struct lang_scanner *scan, const struct lang_token *token, bool negative, int64_t *out);
 
+struct lang_digits {
+    struct lang_scanner *scanner;
+    uint64_t offset;
+    uint64_t len; /* the token's bytes before the suffix */
+    bool negative;
+};
+cn_status bind_digits(struct lang_scanner *scan, const struct lang_token *token, bool negative,
+                      struct lang_digits *text, struct base_src *out);
+
 /* One statement's compile, in the compile window the caller holds; its fields belong to lang. ctx->arena is open. */
 enum : uint32_t { LANG_TURN_STEPS = 4096 };
 struct lang_compile {
@@ -548,7 +558,8 @@ struct lang_compile {
     cn_slice graphql_operation;
     /* GQL's session graph name, or empty for the default graph: the api sets it after the open; the connection holds
      * the bytes while the statement runs. */
-    cn_slice gql_graph;
+    struct base_src gql_graph;
+    struct lang_token gql_set;
     struct binder binder;
     struct lang_parser parser;
     struct lang_scanner scanner;

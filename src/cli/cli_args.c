@@ -127,6 +127,7 @@ enum : uint32_t {
     CLI_OPT_FLAGS = 64, /* options without a value from here */
     CLI_OPT_READ_ONLY,
     CLI_OPT_CREATE,
+    CLI_OPT_ALLOW_UNVERIFIED_FS,
     CLI_OPT_MUST_EXIST,
     CLI_OPT_IMAGE_ONLY,
     CLI_OPT_COMMIT_MEMORY,
@@ -166,6 +167,7 @@ static const struct cli_name cli_options_table[] = {
     {"--accept-log-loss", CLI_OPT_ACCEPT},
     {"--read-only", CLI_OPT_READ_ONLY},
     {"--create", CLI_OPT_CREATE},
+    {"--allow-unverified-fs", CLI_OPT_ALLOW_UNVERIFIED_FS},
     {"--must-exist", CLI_OPT_MUST_EXIST},
     {"--image-only", CLI_OPT_IMAGE_ONLY},
     {"--commit-memory", CLI_OPT_COMMIT_MEMORY},
@@ -243,6 +245,7 @@ static void cli_option_flag(struct cli_options *opts, uint32_t option)
     switch (option) {
     case CLI_OPT_READ_ONLY: opts->open_flags |= CN_OPEN_READ_ONLY; break;
     case CLI_OPT_CREATE: opts->open_flags |= CN_OPEN_CREATE; break;
+    case CLI_OPT_ALLOW_UNVERIFIED_FS: opts->open_flags |= CN_OPEN_ALLOW_UNVERIFIED_FS; break;
     case CLI_OPT_MUST_EXIST: opts->open_flags |= CN_OPEN_MUST_EXIST; break;
     case CLI_OPT_IMAGE_ONLY: opts->open_flags |= CN_OPEN_IMAGE_ONLY | CN_OPEN_READ_ONLY; break;
     case CLI_OPT_COMMIT_MEMORY: opts->open_flags |= CN_OPEN_COMMIT_ARENA; break;

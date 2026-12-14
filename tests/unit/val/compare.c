@@ -255,6 +255,15 @@ CN_TEST(u_val_gremlin_containers)
     CN_CHECK(lhs.len == rhs.len && memcmp(a, b, lhs.len) == 0);
     CN_CHECK(val_key(&map, VAL_CMP_CYPHER, nullptr, &lhs.sink) == CN_ERR_TYPE);
     CN_CHECK(val_key(&path, VAL_CMP_SQL, nullptr, &lhs.sink) == CN_ERR_TYPE);
+    static const uint8_t nested[] = {FMT_TAG_VALUE_MAP, 1, 8, FMT_TAG_SET, 1, 4, FMT_TAG_SET, 1, 1,
+                                     FMT_TAG_TRUE, FMT_TAG_NULL};
+    val_ref keyed = raw_value(nested, sizeof nested);
+    CN_CHECK(val_items_open(&items, &keyed, nullptr) == CN_OK);
+    CN_CHECK(val_items_next(&items, &key, &value) == CN_OK && key.tag == FMT_TAG_SET);
+    CN_CHECK(val_compare(&path, &key, VAL_CMP_GREMLIN, &ctx, &ord, &rel) == CN_OK && ord < 0);
+    val_ref list = lit("[]");
+    CN_CHECK(val_compare(&key, &list, VAL_CMP_GREMLIN, &ctx, &ord, &rel) == CN_OK && ord < 0);
+    CN_CHECK(val_key(&keyed, VAL_CMP_GREMLIN, nullptr, &lhs.sink) == CN_OK);
 }
 
 static cn_status refusing_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)

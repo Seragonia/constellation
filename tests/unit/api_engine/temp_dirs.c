@@ -4,7 +4,8 @@
 
 static cn_status open_with_temp(const char *path, const char *temp, cn_db *out)
 {
-    cn_open_options options = {.struct_size = sizeof options,
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options,
                                .memory_limit = 256ull << 20,
                                .threads = 2,
                                .temp_dir = temp,

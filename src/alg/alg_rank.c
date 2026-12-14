@@ -10,17 +10,21 @@ static uint8_t flip_dir(uint8_t dir)
     return dir == ALG_DIR_OUT ? ALG_DIR_IN : dir == ALG_DIR_IN ? ALG_DIR_OUT : ALG_DIR_BOTH;
 }
 
-static bool rank_listed(const uint64_t *ranks, uint32_t n, uint64_t rank)
+static cn_status rank_listed(struct pc_array *ranks, uint64_t n, uint64_t rank, bool *found)
 {
-    uint32_t low = 0, high = n;
+    uint64_t low = 0, high = n;
+    *found = false;
     while (low < high) {
-        uint32_t mid = (low + high) / 2;
-        if (ranks[mid] < rank)
-            low = mid + 1;
-        else
-            high = mid;
+        uint64_t mid = low + (high - low) / 2, id;
+        CN_TRY(alg_get_u64(ranks, mid, &id));
+        if (id == rank) {
+            *found = true;
+            break;
+        }
+        if (id < rank) low = mid + 1;
+        else high = mid;
     }
-    return low < n && ranks[low] == rank;
+    return CN_OK;
 }
 
 /* pagerank: power iteration, each node pulling its in-neighbours' shares; one round per unit. */
@@ -34,8 +38,8 @@ struct pagerank {
     struct val_xacc36 sum, change, dangling, next_dangling;
     double damping, tolerance;
     uint64_t max_rounds, round, at;
-    uint64_t ranks[ALG_LIST_MAX];
-    uint32_t n_ranks;
+    struct pc_array ranks;
+    uint64_t n_ranks;
     uint8_t cur, phase;
     bool it_open;
 };
@@ -68,16 +72,18 @@ static cn_status pagerank_start(struct alg_run *run)
     CN_TRY(alg_state_array(run, &pagerank->score[0], n, 8, true));
     CN_TRY(alg_state_array(run, &pagerank->score[1], n, 8, true));
     CN_TRY(alg_state_array(run, &pagerank->out, n, 8, true));
-    if (!core->all_sources) CN_TRY(alg_sources(core, pagerank->ranks, &pagerank->n_ranks));
+    if (!core->all_sources) CN_TRY(alg_sources(run, &pagerank->ranks, &pagerank->n_ranks));
     return CN_OK;
 }
 
 /* The share no in-neighbour gives: the teleport term. */
-static double pagerank_base(const struct alg_core *core, const struct pagerank *pagerank, uint64_t rank)
+static cn_status pagerank_base(struct alg_core *core, struct pagerank *pagerank, uint64_t rank, double *out)
 {
-    if (core->all_sources) return (1.0 - pagerank->damping) / (double)core->n_nodes;
-    return rank_listed(pagerank->ranks, pagerank->n_ranks, rank) ? (1.0 - pagerank->damping) / (double)pagerank->n_ranks
-                                                                 : 0.0;
+    bool found = core->all_sources;
+    if (!found) CN_TRY(rank_listed(&pagerank->ranks, pagerank->n_ranks, rank, &found));
+    uint64_t n = core->all_sources ? core->n_nodes : pagerank->n_ranks;
+    *out = found ? (1.0 - pagerank->damping) / (double)n : 0.0;
+    return CN_OK;
 }
 
 /* Out-weights and the uniform start vector, one node per call. */
@@ -144,7 +150,9 @@ static cn_status pagerank_pull(struct alg_run *run, struct pagerank *pagerank, s
         alg_edges_close(&pagerank->it);
         pagerank->it_open = false;
         double n = (double)core->n_nodes;
-        double next = pagerank_base(core, pagerank, pagerank->at) +
+        double base;
+        CN_TRY(pagerank_base(core, pagerank, pagerank->at, &base));
+        double next = base +
                       pagerank->damping * (val_xacc_round(&pagerank->sum) + val_xacc_round(&pagerank->dangling) / n);
         double prev = 0, out = 0;
         CN_TRY(alg_get_f64(&pagerank->score[pagerank->cur], pagerank->at, &prev));
@@ -192,7 +200,7 @@ static cn_status pagerank_step(struct alg_run *run, struct sch_wait_desc *wait, 
 static const struct func_column score_cols[] = {ALG_COL("node", FMT_TAG_NODE, false),
                                                 ALG_COL("score", FMT_TAG_FLOAT, false)};
 const struct alg_desc alg_pagerank = {
-    "pagerank", 1, ALG_EXACT, score_cols, 2, sizeof(struct pagerank), pagerank_plan, pagerank_start, pagerank_step};
+    "pagerank", 2, ALG_EXACT, score_cols, 2, sizeof(struct pagerank), pagerank_plan, pagerank_start, pagerank_step};
 
 /* label_propagation: synchronous rounds on the simple view; the most frequent neighbour label, the smallest on ties.
  * A node's labels are sorted in the control block while they fit, else through the sorter. */
@@ -411,8 +419,8 @@ enum : uint8_t { RW_START, RW_COUNT, RW_PICK };
 struct random_walk {
     struct alg_edge_iter it;
     uint64_t length, per_node, walker, source_at, cur, step, degree, pick, seen;
-    uint64_t ranks[ALG_LIST_MAX];
-    uint32_t n_ranks;
+    struct pc_array ranks;
+    uint64_t n_ranks;
     uint8_t phase;
     bool it_open;
 };
@@ -440,7 +448,7 @@ static cn_status random_walk_start(struct alg_run *run)
 {
     struct alg_core *core = alg_core_of(run);
     struct random_walk *walk = alg_self(run);
-    if (!core->all_sources) CN_TRY(alg_sources(core, walk->ranks, &walk->n_ranks));
+    if (!core->all_sources) CN_TRY(alg_sources(run, &walk->ranks, &walk->n_ranks));
     return CN_OK;
 }
 
@@ -463,7 +471,8 @@ static cn_status random_walk_phase(struct alg_run *run, struct random_walk *walk
             *done = true;
             return CN_OK;
         }
-        walk->cur = core->all_sources ? pos : walk->ranks[pos];
+        walk->cur = pos;
+        if (!core->all_sources) CN_TRY(alg_get_u64(&walk->ranks, pos, &walk->cur));
         walk->step = 0;
         walk->phase = RW_COUNT;
         return walk_emit(run, walk);
@@ -521,7 +530,7 @@ static const struct func_column walk_cols[] = {ALG_COL("walker", FMT_TAG_INTEGER
                                                ALG_COL("step", FMT_TAG_INTEGER, false),
                                                ALG_COL("node", FMT_TAG_NODE, false)};
 const struct alg_desc alg_random_walk = {
-    "random_walk",   1, ALG_EXACT, walk_cols, 3, sizeof(struct random_walk), random_walk_plan, random_walk_start,
+    "random_walk",   2, ALG_EXACT, walk_cols, 3, sizeof(struct random_walk), random_walk_plan, random_walk_start,
     random_walk_step};
 
 /* similarity on the simple view: for the pairs (sources[i], targets[i]), or the top k of each source among the nodes
@@ -530,7 +539,6 @@ const struct alg_desc alg_random_walk = {
 
 enum : uint8_t { SIM_COMMON = 1, SIM_JACCARD, SIM_ADAMIC_ADAR, SIM_RESOURCE, SIM_PREFERENTIAL };
 enum : uint8_t { SIM_PAIRS, SIM_SPREAD, SIM_SCORE, SIM_TOP };
-enum : uint32_t { SIM_PAIRS_MAX = ALG_LIST_MAX };
 
 struct sim_elem {
     uint64_t stamp; /* source ordinal + 1 */
@@ -543,10 +551,9 @@ struct similarity {
     struct pc_array touched; /* candidates of the current source */
     struct pc_pq top;
     uint64_t k, at, source, n_touched, i, j, v_hi, emitted;
-    uint64_t ids[ALG_LIST_MAX];
-    uint64_t targets[SIM_PAIRS_MAX];
-    uint64_t ranks[ALG_LIST_MAX];
-    uint32_t n_ids, n_targets, n_ranks;
+    struct pc_array targets;
+    struct pc_array ranks;
+    uint64_t n_ids, n_targets, n_ranks;
     uint8_t metric, phase;
     bool in_source, pq_open;
 };
@@ -560,7 +567,7 @@ static cn_status similarity_plan(struct alg_run *run, struct alg_estimate *out)
                                           "preferential_attachment"};
     CN_TRY(alg_opts_check(core, names, 3));
     CN_TRY(alg_opt_u64(core, "k", 10, &sim->k));
-    CN_TRY(alg_opt_ids(core, "targets", sim->targets, &sim->n_targets));
+    CN_TRY(alg_opt_ids(core, "targets", &sim->n_targets));
     cn_slice metric;
     CN_TRY(alg_opt_str(core, "metric", &metric));
     sim->metric = SIM_JACCARD;
@@ -590,19 +597,25 @@ static cn_status similarity_start(struct alg_run *run)
     struct similarity *sim = alg_self(run);
     if (sim->n_targets > 0) {
         // Pairs keep the caller's order, so the ids are ranked one by one.
-        for (uint32_t i = 0; i < sim->n_targets; i++) {
-            cn_status lhs = alg_core_rank(core, core->sources[i], &sim->ids[i]);
-            cn_status rhs = alg_core_rank(core, sim->targets[i], &sim->targets[i]);
-            if (lhs == CN_ERR_NOT_FOUND || rhs == CN_ERR_NOT_FOUND)
-                return alg_fail(core, CN_ERR_ARGUMENT, "similarity pair %u has a node outside the graph view", i);
-            CN_TRY(lhs);
-            CN_TRY(rhs);
+        CN_TRY(alg_state_array(run, &sim->ranks, sim->n_targets, 8, true));
+        CN_TRY(alg_state_array(run, &sim->targets, sim->n_targets, 8, true));
+        for (uint64_t i = 0; i < sim->n_targets; i++) {
+            uint64_t left, right, id;
+            CN_TRY(alg_source_rank(core, i, &left));
+            CN_TRY(alg_id_at(&core->targets, i, &id));
+            cn_status status = alg_core_rank(core, id, &right);
+            if (status == CN_ERR_NOT_FOUND)
+                return alg_fail(core, CN_ERR_ARGUMENT, "similarity pair %llu has a node outside the graph view",
+                                (unsigned long long)i);
+            CN_TRY(status);
+            CN_TRY(alg_set_u64(&sim->ranks, i, left));
+            CN_TRY(alg_set_u64(&sim->targets, i, right));
         }
         sim->n_ids = sim->n_targets;
         sim->phase = SIM_PAIRS;
         return CN_OK;
     }
-    if (!core->all_sources) CN_TRY(alg_sources(core, sim->ranks, &sim->n_ranks));
+    if (!core->all_sources) CN_TRY(alg_sources(run, &sim->ranks, &sim->n_ranks));
     CN_TRY(alg_state_array(run, &sim->cand, core->n_nodes, sizeof(struct sim_elem), false));
     CN_TRY(alg_state_array(run, &sim->touched, core->n_nodes, 8, false));
     sim->phase = SIM_SPREAD;
@@ -650,7 +663,9 @@ static cn_status sim_pair(struct alg_run *run, struct similarity *sim, bool *don
         *done = true;
         return CN_OK;
     }
-    uint64_t first = sim->ids[sim->at], second = sim->targets[sim->at];
+    uint64_t first, second;
+    CN_TRY(alg_get_u64(&sim->ranks, sim->at, &first));
+    CN_TRY(alg_get_u64(&sim->targets, sim->at, &second));
     uint64_t alo = 0, ahi = 0, blo = 0, bhi = 0;
     CN_TRY(sim_range(core, first, &alo, &ahi));
     CN_TRY(sim_range(core, second, &blo, &bhi));
@@ -732,7 +747,8 @@ static cn_status sim_source(struct alg_run *run, struct similarity *sim, bool *d
         *done = true;
         return CN_OK;
     }
-    sim->source = core->all_sources ? sim->emitted : sim->ranks[sim->emitted];
+    sim->source = sim->emitted;
+    if (!core->all_sources) CN_TRY(alg_get_u64(&sim->ranks, sim->emitted, &sim->source));
     uint64_t low = 0, high = 0;
     CN_TRY(sim_range(core, sim->source, &low, &high));
     sim->i = low;
@@ -795,7 +811,7 @@ static const struct func_column sim_cols[] = {ALG_COL("node1", FMT_TAG_NODE, fal
                                               ALG_COL("node2", FMT_TAG_NODE, false),
                                               ALG_COL("score", FMT_TAG_FLOAT, false)};
 const struct alg_desc alg_similarity = {"similarity",
-                                        1,
+                                        2,
                                         ALG_EXACT | ALG_SIMPLE_VIEW,
                                         sim_cols,
                                         3,

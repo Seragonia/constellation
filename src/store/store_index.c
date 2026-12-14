@@ -37,11 +37,15 @@ cn_status store_index_register(struct txn *txn, const struct run_ctx *ctx, uint8
     CN_TRY(store_stmt_open(txn, ctx));
     struct store_stmt *stmt = *txn_stmt_state(txn);
     for (uint32_t i = 0; i < stmt->n; i++)
-        if (stmt->entries[i].index == index) return CN_OK;
+        if (stmt->entries[i].id == index->id && stmt->entries[i].kind == index_kind) {
+            stmt->entries[i].index = index;
+            return CN_OK;
+        }
     if (stmt->n == STORE_STMT_INDEXES) return CN_ERR_MEMORY_LIMIT;
     struct store_stmt_index *ent = &stmt->entries[stmt->n++];
     memset(ent, 0, sizeof *ent);
     ent->index = index;
+    ent->id = index->id;
     ent->kind = index_kind;
     return CN_OK;
 }

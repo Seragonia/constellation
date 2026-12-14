@@ -23,6 +23,8 @@ foreach(obj IN LISTS objects)
   endforeach()
 endforeach()
 
+set(options --memory 32m --threads 2 --allow-unverified-fs --format csv)
+
 # A 200 MiB script of 200 statements, each a comment line of 1,048,576 bytes then a short RETURN. The CLI holds one
 # statement at a time, so one 200 MiB statement would not fit in 32 MiB.
 set(big_script ${SCRATCH}/cli_${tag}_big.cy)
@@ -35,7 +37,7 @@ endforeach()
 file(APPEND ${big_script} "RETURN 42 AS answer;\n")
 string(REPEAT "z\n0\n" 200 big_want)
 string(APPEND big_want "answer\n42\n")
-execute_process(COMMAND ${CLI} --memory 32m --threads 2 --format csv -f ${big_script} ${db}
+execute_process(COMMAND ${CLI} ${options} -f ${big_script} ${db}
                 RESULT_VARIABLE code OUTPUT_VARIABLE out ERROR_VARIABLE err)
 string(REPLACE "\r" "" out "${out}")
 if(NOT "${code}" STREQUAL "0")
@@ -80,7 +82,7 @@ macro(pty_run keys timeout)
   string(REGEX REPLACE "${esc}\\][^${bel}]*${bel}" "" pty_text "${pty_text}")
 endmacro()
 
-pty_run("${keys}" 3600000 ${cli_native} --memory 32m --threads 2 --format csv ${db})
+pty_run("${keys}" 3600000 ${cli_native} ${options} ${db})
 if(NOT "${pty_code}" STREQUAL "0")
   message(SEND_ERROR "1,500 history entries: pty exit code ${pty_code}\nstderr: ${pty_err}")
 endif()
@@ -103,7 +105,7 @@ string(REPEAT "y" 1000 ys)
 set(huge_csv ${SCRATCH}/cli_${tag}_big.csv)
 file(REMOVE ${huge_csv})
 set(huge_q "UNWIND range(1, 1100000) AS i RETURN i, '${ys}' AS s")
-execute_process(COMMAND ${CLI} --memory 32m --threads 2 --format csv -o ${huge_csv} ${db} "${huge_q}"
+execute_process(COMMAND ${CLI} ${options} -o ${huge_csv} ${db} "${huge_q}"
                 RESULT_VARIABLE code ERROR_VARIABLE err)
 if(NOT "${code}" STREQUAL "0")
   message(SEND_ERROR "1 GiB result as csv: exit code ${code}\nstderr: ${err}")

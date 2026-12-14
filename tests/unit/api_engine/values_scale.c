@@ -85,7 +85,8 @@ static uint64_t minimum_limit(void)
     char path[MAX_PATH];
     cn_db database;
     scratch_path(path, sizeof path, "values_scale_min");
-    cn_open_options options = {.struct_size = sizeof options, .memory_limit = 1u << 20, .threads = 2};
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options, .memory_limit = 1u << 20, .threads = 2};
     if (cn_open(path, strlen(path), &options, &database, &error) != CN_ERR_LIMIT_TOO_SMALL) return 0;
     const char *digits = strpbrk(cn_error_message(&error), "0123456789");
     DeleteFileA(path);
@@ -94,7 +95,8 @@ static uint64_t minimum_limit(void)
 
 static bool open_file(const char *path, uint64_t limit, cn_db *database, cn_conn *conn)
 {
-    cn_open_options options = {.struct_size = sizeof options, .memory_limit = limit, .threads = 2};
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options, .memory_limit = limit, .threads = 2};
     return cn_open(path, strlen(path), &options, database, nullptr) == CN_OK &&
            cn_connect(*database, conn, nullptr) == CN_OK;
 }

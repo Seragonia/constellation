@@ -130,13 +130,13 @@ static void roster_simple_view(struct alg_test *test, int *failed)
 
     const uint64_t pair_a[1] = {1}, pair_b[1] = {2};
     args.sources = alg_test_list(test->list_buf[0], 1024, pair_a, 1);
-    const char *const keys[2] = {"targets", "metric"};
-    const val_ref values[2] = {alg_test_list(test->list_buf[1], 1024, pair_b, 1), alg_test_str("jaccard")};
+    const char *const keys[2] = {"metric", "targets"};
+    const val_ref values[2] = {alg_test_str("jaccard"), alg_test_list(test->list_buf[1], 1024, pair_b, 1)};
     args.options = alg_test_map(test->list_buf[2], 1024, keys, values, 2);
     CN_CHECK(alg_test_run(test, "similarity", &args) == CN_OK);
     // N(1) = {2, 3, 4}, N(2) = {1, 3, 4}: 2 common of 4.
     CN_CHECK(test->n_rows == 1 && test->rows[0].f[2] == 0.5);
-    args.options = alg_test_map(test->list_buf[2], 1024, keys + 1, values + 1, 1);
+    args.options = alg_test_map(test->list_buf[2], 1024, keys, values, 1);
     CN_CHECK(alg_test_run(test, "similarity", &args) == CN_OK);
     // Top k from 1: 2 and 3 score 2 / 4, 4 scores 2 / 5 and 5 scores 1 / 6.
     CN_CHECK(test->n_rows == 4 && test->rows[0].i[1] == 2 && test->rows[3].i[1] == 5);

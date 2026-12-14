@@ -36,6 +36,7 @@ struct tmp_space {
     buf_pool *pool;
     os_file *file;
     uint64_t limit;
+    uint64_t database_bytes, max_bytes;
     uint64_t used;
     uint64_t peak;
     uint64_t high_water;

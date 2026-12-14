@@ -65,7 +65,7 @@ struct val_ctx {
 
 /* The value encoding of value, checked with val_decode before the sink sees a byte, so it is exactly what the decoder
  * reads back. CN_ERR_ARGUMENT for a value the decoder would refuse; CN_ERR_UNSUPPORTED for a large value (LOB_REF) or
- * one whose encoding passes FMT_INLINE_VALUE_MAX until lob lands; sink errors pass through. */
+ * one whose encoding passes FMT_INLINE_VALUE_MAX. Use lob_read for large values; sink errors pass through. */
 [[nodiscard]] cn_status val_encode(const val_ref *value, struct val_sink *sink);
 
 /* Reject row-only containers anywhere in a property. */
@@ -201,10 +201,8 @@ struct val_dec_stream {
  * The text has no length limit; it stops at the sink's first error, so a sink that checks cancel bounds it. */
 [[nodiscard]] cn_status val_dec_text(const val_ref *value, struct val_sink *sink);
 
-/* Exact decimal arithmetic on decimals and integers, writing the result's value encoding. Sum and difference take the
- * larger scale, the product the sum of scales. CN_ERR_TYPE for another type, CN_ERR_UNSUPPORTED for a large value
- * (LOB_REF) until lob lands, CN_ERR_ARGUMENT for a scale out of range or a sum over 2^32 limbs. Work before the first
- * write is bounded by the operands' limbs, so a long result also stops at the sink's first error. */
+/* Exact arithmetic on inline operands. Sum and difference take the larger scale, the product the sum of scales.
+ * Use val_dec_eval with a worker context for large operands and division workspace. */
 [[nodiscard]] cn_status val_dec_add(const val_ref *left, const val_ref *right, struct val_sink *sink);
 [[nodiscard]] cn_status val_dec_sub(const val_ref *left, const val_ref *right, struct val_sink *sink);
 [[nodiscard]] cn_status val_dec_mul(const val_ref *left, const val_ref *right, struct val_sink *sink);
@@ -213,10 +211,15 @@ struct val_dec_stream {
 enum val_round : uint8_t { VAL_ROUND_DOWN, VAL_ROUND_HALF_UP, VAL_ROUND_HALF_EVEN };
 
 /* left / right with scale fractional digits, the scale the language picks. CN_ERR_ARGUMENT for a zero divisor, the
- * scale -2^63 or another rounding; CN_ERR_UNSUPPORTED for a quotient over 248 limbs (2,232 digits), which needs paged
- * arrays; CN_ERR_TYPE as add. */
+ * scale -2^63 or another rounding; CN_ERR_UNSUPPORTED for a quotient over 248 limbs (2,232 digits), without a worker
+ * context; CN_ERR_TYPE as add. */
 [[nodiscard]] cn_status val_dec_div(const val_ref *left, const val_ref *right, int64_t scale, uint8_t rounding,
                                     struct val_sink *sink);
+
+[[nodiscard]] cn_status val_dec_double(struct buf_pool *pool, const val_ref *value, double *out);
+enum val_dec_op : uint8_t { VAL_DEC_ADD, VAL_DEC_SUB, VAL_DEC_MUL, VAL_DEC_DIV };
+[[nodiscard]] cn_status val_dec_eval(struct run_ctx *ctx, uint8_t op, const val_ref *left, const val_ref *right,
+                                     int64_t scale, uint8_t rounding, struct val_sink *sink);
 
 /* Float text [+-](digits[.[digits]]|.digits)[(e|E)[+-]digits], or NaN, [+-]INF and [+-]Infinity, read in pieces,
  * rounded half to even to the nearest double whatever its length. CN_ERR_ARGUMENT for other text, and for a finite

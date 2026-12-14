@@ -86,6 +86,17 @@ CN_TEST(u_api_engine_gql_graphs)
     CN_CHECK(gql_run(conn, &kept, nullptr, &got, code) == CN_OK && got == 2);
     CN_CHECK(cn_stmt_close(kept) == CN_OK);
     CN_CHECK(gives(conn, "CREATE GRAPH h LIKE g", -1));
+    static char name[40001], query[40100];
+    memset(name, 'x', sizeof name - 1);
+    snprintf(query, sizeof query, "CREATE GRAPH %s ANY", name);
+    CN_CHECK(gives(conn, query, -1));
+    snprintf(query, sizeof query, "USE %s INSERT (:Tall)", name);
+    CN_CHECK(gives(conn, query, -1));
+    snprintf(query, sizeof query, "SESSION SET GRAPH %s", name);
+    CN_CHECK(gives(conn, query, -1));
+    CN_CHECK(gives(conn, "MATCH (n:Tall) RETURN count(*) AS c", 1));
+    CN_CHECK(gives(conn, "SESSION RESET", -1));
+    CN_CHECK(gives(conn, "MATCH (n:Tall) RETURN count(*) AS c", 0));
     CN_CHECK(gives(conn, "USE h MATCH (n) RETURN count(*) AS c", 0));
     CN_CHECK(gives(conn, "DROP GRAPH g DROP GRAPH h", -1));
     CN_CHECK(fails(conn, "USE g MATCH (n) RETURN n", CN_ERR_ENTITY_NOT_FOUND, "42000"));

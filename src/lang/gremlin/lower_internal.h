@@ -198,6 +198,7 @@ cn_status gr_cstring(struct lower_ctx *ctx, const char *text, plan_ref *out);
 /* A number or string literal node as a constant, of any length. */
 cn_status gr_literal(struct lower_ctx *ctx, const struct lang_ast *ast, plan_ref *out);
 cn_status gr_name(struct lower_ctx *ctx, const uint8_t *bytes, uint32_t len, uint8_t kind, plan_ref *out);
+cn_status gr_map_key(struct lower_ctx *ctx, plan_ref key, plan_ref *name);
 cn_status gr_name_of(struct lower_ctx *ctx, plan_ref ref, uint8_t kind, plan_ref *out);
 cn_status gr_name_or_null(struct lower_ctx *ctx, plan_ref ref, uint8_t kind, plan_ref *out);
 /* The parameter's index in the statement's list, added on first use, and its name record. */

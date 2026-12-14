@@ -464,9 +464,20 @@ void sch_runtime_stop(struct sch *sch)
     mem_slab_put(runtime, MEM_ACC_FIXED, slab);
 }
 
+#ifdef SCH_TEST_FAULTS
+static _Atomic uint64_t calls, fail_at;
+
+void sch_test_fail_nth(uint64_t nth) { atomic_store(&fail_at, nth); }
+uint64_t sch_test_calls(void) { return atomic_load(&calls); }
+static bool sch_test_fail(void) { return atomic_fetch_add(&calls, 1) + 1 == atomic_load(&fail_at); }
+#else
+static inline bool sch_test_fail(void) { return false; }
+#endif
+
 cn_status sch_owner_open(struct sch *sch, uint32_t tickets, _Atomic uint32_t *cancel, struct sch_owner **out)
 {
     *out = nullptr;
+    if (sch_test_fail()) return CN_ERR_BUSY;
     if (tickets < SCH_TICKETS_MIN || tickets > SCH_TICKETS_MAX) return CN_ERR_ARGUMENT;
     os_mutex_lock(&sch->run_lock);
     struct sch_owner *owner = mem_pool_get(&sch->owner_pool);
@@ -557,6 +568,7 @@ cn_status sch_request_run(struct sch *sch, struct sch_request *request, uint32_t
 {
     CN_ASSERT(os_thread_slot() == OS_THREAD_HOST);
     struct sch_handoff *slot = request->handoff;
+    if (sch_test_fail()) return CN_ERR_BUSY;
     _Atomic uint32_t *cancel = request->owner->cancel;
     CN_ASSERT(cancel != nullptr || (poll == nullptr && slot == nullptr));
     request->status = CN_OK;

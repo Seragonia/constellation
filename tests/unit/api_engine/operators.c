@@ -83,7 +83,8 @@ static bool open_at(const char *name, uint32_t threads, uint64_t limit, char *pa
     char tagged[64];
     snprintf(tagged, sizeof tagged, "%s_%u_%llu", name, threads, (unsigned long long)(limit >> 20));
     scratch_path(path, MAX_PATH, tagged);
-    cn_open_options options = {.struct_size = sizeof options, .memory_limit = limit, .threads = threads};
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options, .memory_limit = limit, .threads = threads};
     cn_status status = cn_open(path, strlen(path), &options, database, &error);
     if (status != CN_OK) {
         printf("  open %s at N=%u: %u %s\n", tagged, threads, status, cn_error_message(&error));
@@ -103,7 +104,8 @@ static uint64_t smallest_limit(uint32_t threads)
     char path[MAX_PATH];
     cn_db database;
     scratch_path(path, sizeof path, "operators_smallest");
-    cn_open_options options = {.struct_size = sizeof options, .memory_limit = 1u << 20, .threads = threads};
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options, .memory_limit = 1u << 20, .threads = threads};
     if (cn_open(path, strlen(path), &options, &database, &error) != CN_ERR_LIMIT_TOO_SMALL) return 0;
     const char *digits = strpbrk(cn_error_message(&error), "0123456789");
     DeleteFileA(path);
@@ -469,6 +471,7 @@ CN_TEST(u_op_aggregate_stream)
     uint64_t bytes = 1;
     scratch_path(path, sizeof path, "aggregate_stream");
     cn_open_options options = {
+        .flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
         .struct_size = sizeof options, .memory_limit = smallest_limit(2), .threads = 2, .temp_max_bytes = 64ull << 20};
     CN_CHECK(options.memory_limit != 0 && cn_open(path, strlen(path), &options, &database, &error) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
@@ -518,7 +521,8 @@ CN_TEST(u_op_update_quads_swap)
             // Rows past the smallest grant make the solution spool go to temp.
             CN_CHECK(insert_pairs(conn, 0, 5000));
             // The update runs at the smallest limit, so its spool goes to temp, and at 256 MiB.
-            cn_open_options options = {.struct_size = sizeof options, .memory_limit = limit, .threads = every_n[i]};
+            cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                                       .struct_size = sizeof options, .memory_limit = limit, .threads = every_n[i]};
             CN_CHECK(limit != 0 && cn_disconnect(conn) == CN_OK && cn_close(database) == CN_OK);
             CN_CHECK(cn_open(path, strlen(path), &options, &database, &error) == CN_OK &&
                      cn_connect(database, &conn, nullptr) == CN_OK);
@@ -628,6 +632,7 @@ CN_TEST(u_exec_lob_refcount)
     cn_conn conn;
     scratch_path(path, sizeof path, "lob_refcount");
     cn_open_options options = {
+        .flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
         .struct_size = sizeof options, .memory_limit = 256ull << 20, .threads = 4, .temp_max_bytes = 16ull << 20};
     CN_CHECK(cn_open(path, strlen(path), &options, &database, &error) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);

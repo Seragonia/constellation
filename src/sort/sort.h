@@ -33,6 +33,9 @@ struct sort_spec {
     bool one_run;            /* merge down to one sealed run */
     sort_combine_fn combine; /* nullptr for none */
     void *combine_ctx;
+    /* Referenced keys preserve the first 16 bytes of order. Plain sorts only. */
+    cn_status (*compare)(void *ctx, cn_slice a, cn_slice b, int *order);
+    void *compare_ctx;
 };
 
 /* The sorter's state, private to sort.c: zeroed is closed, and a control block of at most 320 bytes. */

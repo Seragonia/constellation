@@ -79,7 +79,8 @@ static void file_path(char *out, const char *name)
 static bool open_granted(const char *name, char *path, cn_db *database, cn_conn *conn)
 {
     scratch_path(path, MAX_PATH, name);
-    cn_open_options options = {.struct_size = sizeof options,
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options,
                                .memory_limit = 256ull << 20,
                                .threads = 2,
                                .file_access = CN_FS_GRANTED_ONLY};

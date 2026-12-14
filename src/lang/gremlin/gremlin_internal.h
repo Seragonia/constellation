@@ -152,6 +152,7 @@ struct gremlin_state {
     plan_ref pending;   /* the parse phase's last finished node */
     plan_ref work;      /* the check and lower phases' work stack: a chain of gremlin_work records */
     plan_ref plan;      /* the lowered root */
+    plan_ref branches;  /* preceding queries of a query list */
     uint64_t budget;    /* units left in this turn: tokens when parsing, tree nodes after */
     uint64_t query_pos; /* offset of the current query */
     plan_ref params;    /* the query's parameter names, plan_name records in order of first use */

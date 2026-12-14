@@ -96,6 +96,7 @@ static plan_ref plan(void)
                   tags);
     root = index_write(index_write(root, 0, FTS), 1, PLAN_ID_ANY); /* every index: names none to register */
     root = writes(PLAN_OP_SET_LABELS, root, write_item(PLAN_WRITE_LABEL, 3, L_SET, 0), 5, tags);
+    if (store_dbl.second_fts_id) root = index_write(root, 0, store_dbl.second_fts_id);
     root = writes(PLAN_OP_REMOVE_LABELS, root, write_item(PLAN_WRITE_LABEL, 3, L_A, 0), 5, tags);
     root = index_write(writes(PLAN_OP_REMOVE_PROPERTY, root, write_item(PLAN_WRITE_PROPERTY, 2, K_NAME, 0), 5, tags), 0,
                        FTS);
@@ -129,7 +130,7 @@ static void check_store(int *failed)
         CN_CHECK(store_dbl.rel[row].src == node_a->id && store_dbl.rel[row].dst == node->id &&
                  store_dbl.rel[row].type == T_R);
     }
-    CN_CHECK(store_dbl.registered == 1 && store_dbl.flushed == 2 && store_dbl.stmt_opens == 1);
+    CN_CHECK(store_dbl.registered == (store_dbl.second_fts_id ? 2u : 1u) && store_dbl.flushed == 2 && store_dbl.stmt_opens == 1);
     CN_CHECK(store_dbl.stmt_checks == 1);
 }
 
@@ -619,6 +620,7 @@ static void park_writes(void *, uint32_t, int *failed)
     store_dbl.index_id = INDEX;
     store_dbl.constraint_id = CONSTRAINT;
     store_dbl.fts_id = FTS;
+    store_dbl.second_fts_id = FTS + 1;
     store_dbl.wait = true;
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
     fixture.ctx.txn = (struct txn *)(void *)&fake_txn;

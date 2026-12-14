@@ -665,7 +665,14 @@ cn_status cn_memory_stats(cn_db handle, struct cn_memory_stats *out)
         .commit_failures = stats.commit_failures,
         .os_cap_hits = stats.os_cap_hits,
         .admissions_waiting = stats.admissions_waiting,
+        .creation_unverified = database->engine->creation_unverified,
     };
+    if (database->engine->temp != nullptr) {
+        struct tmp_stats temp;
+        tmp_space_stats(database->engine->temp, &temp);
+        filled.temp_bytes = temp.extents_used * TMP_EXTENT_BYTES + temp.database_bytes;
+        filled.temp_max_bytes = temp.max_bytes;
+    }
     for (mem_account account = MEM_ACC_RES_COMMIT; account < MEM_ACC_PLANCACHE; account++)
         filled.reserve_bytes += (uint64_t)stats.used_slabs[account] * MEM_SLAB_BYTES;
     if (os_process_memory(&filled.process_private_bytes, &filled.process_peak_bytes) != CN_OK)

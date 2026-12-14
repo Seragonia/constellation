@@ -331,6 +331,7 @@ struct store_dict_lob {
  * registered index, freed by store_stmt_clear. */
 struct store_stmt_index {
     const struct cat_index *index;
+    uint64_t id;
     uint8_t kind;
     uint8_t pad[7];
     struct store_index_stmt state;

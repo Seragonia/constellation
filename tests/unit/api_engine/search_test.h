@@ -14,7 +14,8 @@ cn_status search_reopen(const char *path, cn_db *database, cn_conn *conn);
 /* An open at a memory limit, for the bounded forms of the scale tests. */
 static inline cn_status db_open_limit(const char *path, uint64_t limit, cn_db *out)
 {
-    cn_open_options options = {.struct_size = sizeof options, .memory_limit = limit, .threads = 2};
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options, .memory_limit = limit, .threads = 2};
     return cn_open(path, strlen(path), &options, out, nullptr);
 }
 

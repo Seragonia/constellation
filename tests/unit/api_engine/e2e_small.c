@@ -66,6 +66,7 @@ static bool open_capped(const char *name, uint32_t threads, uint64_t limit, char
     snprintf(tagged, sizeof tagged, "%s_%u_%llu", name, threads, (unsigned long long)(limit >> 20));
     scratch_path(path, MAX_PATH, tagged);
     cn_open_options options = {
+        .flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
         .struct_size = sizeof options, .memory_limit = limit, .threads = threads, .temp_max_bytes = 16ull << 20};
     if (cn_open(path, strlen(path), &options, database, &error) != CN_OK) {
         printf("  open %s at N=%u: %s\n", tagged, threads, cn_error_message(&error));
@@ -88,7 +89,8 @@ static uint64_t smallest_limit(uint32_t threads)
     char path[MAX_PATH];
     cn_db database;
     scratch_path(path, sizeof path, "operators_smallest");
-    cn_open_options options = {.struct_size = sizeof options, .memory_limit = 1u << 20, .threads = threads};
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options, .memory_limit = 1u << 20, .threads = threads};
     if (cn_open(path, strlen(path), &options, &database, &error) != CN_ERR_LIMIT_TOO_SMALL) return 0;
     const char *digits = strpbrk(cn_error_message(&error), "0123456789");
     DeleteFileA(path);

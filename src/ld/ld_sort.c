@@ -1,5 +1,44 @@
 /* The sorter of one pass at a time: a record that does not fit the area spills first, looped here. */
+#include <string.h>
+
 #include "ld_internal.h"
+
+cn_status ld_key_order(void *ctx, cn_slice a, cn_slice b, int *order)
+{
+    struct ld_state *st = ctx;
+    const uint64_t common = a.len < b.len ? a.len : b.len;
+    *order = memcmp(a.ptr, b.ptr, common < LD_KEY_PREFIX ? common : LD_KEY_PREFIX);
+    if (*order) return CN_OK;
+    if (common <= LD_KEY_PREFIX) {
+        *order = a.len < b.len ? -1 : a.len > b.len;
+        return CN_OK;
+    }
+    if (a.len != SORT_PREFIX_MAX || b.len != SORT_PREFIX_MAX) return CN_ERR_CORRUPT_TEMP;
+    uint64_t x = get_u64le(a.ptr + LD_KEY_PREFIX), y = get_u64le(b.ptr + LD_KEY_PREFIX);
+    const uint64_t end_x = get_u64le(a.ptr + LD_KEY_PREFIX + 8), end_y = get_u64le(b.ptr + LD_KEY_PREFIX + 8);
+    while (x < end_x && y < end_y) {
+        uint8_t left[512], right[512];
+        uint64_t n = end_x - x < end_y - y ? end_x - x : end_y - y;
+        if (n > sizeof left) n = sizeof left;
+        CN_TRY(ld_vec_read(&st->tails, x, n, left));
+        CN_TRY(ld_vec_read(&st->tails, y, n, right));
+        *order = memcmp(left, right, n);
+        if (*order) return CN_OK;
+        x += n;
+        y += n;
+    }
+    *order = x < end_x ? 1 : y < end_y ? -1 : 0;
+    return CN_OK;
+}
+
+cn_status ld_key_sort_open(struct ld_state *st)
+{
+    const struct sort_spec spec = {.slabs = SORT_SLABS_LONG_MIN, .prefix_len = SORT_PREFIX_MAX, .limit = UINT64_MAX,
+                                   .compare = ld_key_order, .compare_ctx = st};
+    CN_TRY(sort_open(&st->sorter, &st->exec->run, &spec));
+    st->sorter_open = true;
+    return CN_OK;
+}
 
 cn_status ld_sort_open(struct ld_state *st, uint32_t prefix_len)
 {
@@ -16,9 +55,7 @@ cn_status ld_sort_open(struct ld_state *st, uint32_t prefix_len)
 cn_status ld_sort_add(struct ld_state *st, const uint8_t *key, uint32_t key_len, uint64_t seq, const uint8_t *payload,
                       uint32_t payload_len)
 {
-    // shortcut: the sorter's record contract: key, payload and sequence together in SORT_RECORD_MAX.
-    if ((uint64_t)key_len + payload_len + 16 > SORT_RECORD_MAX)
-        return ld_fail(st, CN_ERR_UNSUPPORTED, "a sort record above the sorter's record limit is not available yet");
+    CN_ASSERT((uint64_t)key_len + payload_len + 16 <= SORT_RECORD_MAX);
     bool stored = false;
     CN_TRY(sort_add(&st->sorter, key, key_len, seq, payload, payload_len, &stored));
     while (!stored) {

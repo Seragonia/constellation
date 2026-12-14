@@ -153,6 +153,23 @@ cn_status store_catalog_get(struct txn *, uint8_t, uint64_t, struct cat_entry *o
     *out = (struct cat_entry){0};
     return CN_ERR_INTERNAL;
 }
+cn_status store_pmeta_next(struct txn *, const struct store_owner *, struct store_pmeta *)
+{
+    return CN_EOF;
+}
+
+cn_status store_pmeta_put(struct txn *, struct store_wstate *, struct sch_wait_desc *, const struct store_owner *,
+                          uint64_t, uint64_t, uint64_t, const val_ref *)
+{
+    return CN_ERR_INTERNAL;
+}
+
+cn_status store_pmeta_del(struct txn *, struct store_wstate *, struct sch_wait_desc *, const struct store_owner *,
+                          uint64_t, uint64_t, uint64_t)
+{
+    return CN_ERR_INTERNAL;
+}
+
 cn_status store_prop_put(struct txn *, struct store_wstate *, struct sch_wait_desc *, const struct store_owner *,
                          uint64_t, const val_ref *)
 {

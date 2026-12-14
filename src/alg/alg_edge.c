@@ -154,12 +154,15 @@ void alg_edges_close(struct alg_edge_iter *iter)
     memset(iter, 0, sizeof *iter);
 }
 
-static bool type_wanted(const struct alg_core *core, uint64_t type)
+static cn_status type_wanted(struct alg_core *core, uint64_t type, bool *wanted)
 {
-    if (core->all_types) return true;
-    for (uint32_t i = 0; i < core->n_types; i++)
-        if (core->types[i] == type) return true;
-    return false;
+    *wanted = core->all_types;
+    for (uint64_t i = 0; !*wanted && i < core->n_types; i++) {
+        uint64_t id;
+        CN_TRY(alg_id_at(&core->types, i, &id));
+        *wanted = id == type;
+    }
+    return CN_OK;
 }
 
 struct weight_find {
@@ -173,7 +176,7 @@ static cn_status weight_prop(void *ctx, uint64_t prop, cn_slice value_enc, bool 
     if (prop != find->e->core->args.weight_prop) return CN_OK;
     find->found = true;
     find->lob = is_lob;
-    if (!is_lob && value_enc.len <= FMT_INLINE_VALUE_MAX) {
+    if (value_enc.len <= FMT_INLINE_VALUE_MAX) {
         memcpy(find->e->wbuf, value_enc.ptr, value_enc.len);
         find->e->wlen = (uint32_t)value_enc.len;
     }
@@ -195,9 +198,16 @@ static cn_status edge_weight(struct edge_it *edges, uint64_t prop_set, struct al
     }
     if (!find.found)
         return alg_fail(core, CN_ERR_ARGUMENT, "relationship %llu has no weight", (unsigned long long)edges->last[3]);
-    if (find.lob)
-        return alg_fail(core, CN_ERR_UNSUPPORTED, "relationship %llu has a large weight",
-                        (unsigned long long)edges->last[3]);
+    if (find.lob) {
+        lob_loc loc;
+        CN_TRY(store_row_lob(core->view, (cn_slice){edges->wbuf, edges->wlen}, &loc));
+        if (loc.lob.inner_tag != FMT_TAG_DECIMAL)
+            return alg_fail(core, CN_ERR_ARGUMENT, "relationship %llu: weight is not a number",
+                            (unsigned long long)edges->last[3]);
+        out->weight = (val_ref){.tag = FMT_TAG_LOB_REF};
+        memcpy(out->weight.u.raw, &loc, sizeof loc);
+        return CN_OK;
+    }
     base_cursor cur = {edges->wbuf, edges->wbuf + edges->wlen};
     if (!val_decode(&cur, &out->weight) || cur.p != cur.end)
         return alg_fail(core, CN_ERR_CORRUPT_PAGE, "relationship %llu: weight value",
@@ -223,7 +233,9 @@ static cn_status raw_next(struct edge_it *edges, struct alg_edge *out)
         CN_TRY(status);
         uint64_t col[4];
         for (uint32_t cnt = 0; cnt < 4; cnt++) col[cnt] = alg_key_u64(key, cnt);
-        if (!type_wanted(core, col[1])) continue;
+        bool wanted;
+        CN_TRY(type_wanted(core, col[1], &wanted));
+        if (!wanted) continue;
         // KS_IN keys are (dst, type, src, rel_id).
         bool is_in = edges->scan.keyspace == FMT_KS_IN;
         edges->last[0] = is_in ? col[2] : col[0];
@@ -308,21 +320,6 @@ void alg_edges_rel(const struct alg_edge_iter *iter, uint64_t ids[4])
 
 /* Weights. */
 
-struct text_sink {
-    struct val_sink base;
-    struct alg_core *core;
-    uint32_t len;
-};
-
-static cn_status text_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
-{
-    struct text_sink *text = (struct text_sink *)sink;
-    if (n > ALG_TEXT_BYTES - text->len) return CN_ERR_ARGUMENT;
-    memcpy(text->core->text + text->len, bytes, n);
-    text->len += n;
-    return CN_OK;
-}
-
 cn_status alg_weight(struct alg_core *core, const struct alg_edge *edge, double *out)
 {
     const val_ref *wgt = &edge->weight;
@@ -332,17 +329,7 @@ cn_status alg_weight(struct alg_core *core, const struct alg_edge *edge, double 
     case FMT_TAG_FLOAT: *out = wgt->u.f; return CN_OK;
     default: break;
     }
-    struct text_sink text = {.base = {.write = text_write}, .core = core};
-    cn_status status = val_dec_text(wgt, &text.base);
-    if (status == CN_OK) {
-        const cn_slice bytes = {core->text, text.len};
-        const struct base_src src = base_src_slice(&bytes);
-        status = val_float_parse(&src, out);
-    }
-    if (status != CN_OK)
-        return alg_fail(core, CN_ERR_ARGUMENT, "relationship %llu: weight out of the float64 range",
-                        (unsigned long long)edge->rel_id);
-    return CN_OK;
+    return val_dec_double(core->ctx->pool, wgt, out);
 }
 
 cn_status alg_weight_checked(struct alg_core *core, const struct alg_edge *edge, uint8_t check, double *out)
@@ -397,82 +384,131 @@ val_ref alg_rel_value(const struct alg_core *core, const uint64_t ids[4])
 
 /* Lists and options. */
 
-static cn_status container_open(struct alg_core *core, const val_ref *val, uint8_t tag, base_cursor *cur,
-                                uint64_t *count, const char *what)
+/* Argument lists and the containing options map are read before any scan opens its iterator. */
+static struct val_items *items_of(struct alg_core *core, uint32_t i)
 {
-    if (val->tag == FMT_TAG_LOB_REF)
-        return alg_fail(core, CN_ERR_UNSUPPORTED, "a large %s waits for large-value reads", what);
-    if (val->tag != tag && !(tag == FMT_TAG_LIST && val->tag == FMT_TAG_SET))
-        return alg_fail(core, CN_ERR_TYPE, "the %s has the wrong type", what);
-    *cur = (base_cursor){val->u.s.ptr, val->u.s.ptr + val->u.s.len};
-    uint64_t bytes = 0;
-    if (!base_rd_leb128(cur, count) || !base_rd_leb128(cur, &bytes) || bytes != base_cursor_remaining(cur))
-        return alg_fail(core, CN_ERR_ARGUMENT, "the %s is not a whole value", what);
+    static_assert(sizeof(struct val_items) <= sizeof(struct store_iter));
+    return (struct val_items *)(void *)&core->homes[i];
+}
+
+static cn_status add_id(struct alg_core *core, struct alg_ids *list, uint64_t i, uint64_t id)
+{
+    if (i < ALG_LOCAL_IDS) {
+        list->local[i] = id;
+        return CN_OK;
+    }
+    if (i == ALG_LOCAL_IDS) {
+        CN_TRY(pc_array_open(&list->pages, core->ctx, sizeof id, 0));
+        list->paged = true;
+    }
+    return alg_set_u64(&list->pages, i - ALG_LOCAL_IDS, id);
+}
+
+cn_status alg_id_at(struct alg_ids *list, uint64_t i, uint64_t *id)
+{
+    if (i >= ALG_LOCAL_IDS) return alg_get_u64(&list->pages, i - ALG_LOCAL_IDS, id);
+    *id = list->local[i];
     return CN_OK;
 }
 
-cn_status alg_list_ids(struct alg_core *core, const val_ref *list, uint64_t *out, uint32_t *n, bool *all)
+cn_status alg_list_ids(struct alg_core *core, const val_ref *list, struct alg_ids *out, uint64_t *n, bool *all)
 {
     *n = 0;
     *all = list->tag == FMT_TAG_NULL;
     if (*all) return CN_OK;
-    base_cursor cur;
-    uint64_t count = 0;
-    CN_TRY(container_open(core, list, FMT_TAG_LIST, &cur, &count, "id list"));
-    if (count > ALG_LIST_MAX) return alg_fail(core, CN_ERR_UNSUPPORTED, "an id list above %u items", ALG_LIST_MAX);
-    for (uint64_t i = 0; i < count; i++) {
-        val_ref item;
-        if (!val_decode(&cur, &item))
-            return alg_fail(core, CN_ERR_ARGUMENT, "id list item %llu", (unsigned long long)i);
-        if (item.tag == FMT_TAG_INTEGER && item.u.i >= 0) {
-            out[i] = (uint64_t)item.u.i;
-        } else if (item.tag == FMT_TAG_NODE) {
-            memcpy(&out[i], item.u.raw + 8, 8);
-        } else {
-            return alg_fail(core, CN_ERR_TYPE, "id list item %llu is not an id", (unsigned long long)i);
-        }
+    struct val_items *items = items_of(core, 1);
+    uint8_t tag = list->tag == FMT_TAG_LOB_REF ? ((const lob_loc *)(const void *)list->u.raw)->lob.inner_tag : list->tag;
+    if (tag != FMT_TAG_LIST && tag != FMT_TAG_SET) return alg_fail(core, CN_ERR_TYPE, "expected an id list");
+    base_cursor legacy = {0};
+    uint64_t remaining = 0;
+    if (list->tag != FMT_TAG_LOB_REF && list->u.s.ptr == nullptr) {
+        CN_TRY(val_items_open_item(items, items_of(core, 0)));
+    } else if (list->tag != FMT_TAG_LOB_REF && list->u.s.len > FMT_INLINE_VALUE_MAX) {
+        // Older job rows can carry a list body larger than an inline value.
+        legacy = (base_cursor){list->u.s.ptr, list->u.s.ptr + list->u.s.len};
+        uint64_t len;
+        if (!base_rd_leb128(&legacy, &remaining) || !base_rd_leb128(&legacy, &len) ||
+            base_cursor_remaining(&legacy) != len) return CN_ERR_CORRUPT_PAGE;
+    } else {
+        CN_TRY(val_items_open(items, list, core->ctx->pool));
     }
-    *n = (uint32_t)count;
-    return CN_OK;
+    for (;;) {
+        val_ref item, key;
+        if (legacy.p != nullptr) {
+            if (!remaining) return legacy.p == legacy.end ? CN_OK : CN_ERR_CORRUPT_PAGE;
+            if (!val_decode(&legacy, &item)) return CN_ERR_CORRUPT_PAGE;
+            remaining--;
+        } else {
+            cn_status status = val_items_next(items, &key, &item);
+            if (status == CN_EOF) return CN_OK;
+            CN_TRY(status);
+        }
+        uint64_t id;
+        if (item.tag == FMT_TAG_INTEGER && item.u.i >= 0)
+            id = (uint64_t)item.u.i;
+        else if (item.tag == FMT_TAG_NODE)
+            memcpy(&id, item.u.raw + 8, 8);
+        else
+            return alg_fail(core, CN_ERR_TYPE, "id list item %llu is not an id", (unsigned long long)*n);
+        CN_TRY(add_id(core, out, *n, id));
+        (*n)++;
+    }
 }
 
-cn_status alg_sources(struct alg_core *core, uint64_t *ranks, uint32_t *n)
+cn_status alg_source_rank(struct alg_core *core, uint64_t i, uint64_t *rank)
 {
+    uint64_t id;
+    CN_TRY(alg_id_at(&core->sources, i, &id));
+    cn_status status = alg_core_rank(core, id, rank);
+    if (status == CN_ERR_NOT_FOUND)
+        return alg_fail(core, CN_ERR_ARGUMENT, "node %llu is not in the graph view", (unsigned long long)id);
+    return status;
+}
+
+cn_status alg_sources(struct alg_run *run, struct pc_array *ranks, uint64_t *n)
+{
+    struct alg_core *core = alg_core_of(run);
     *n = 0;
-    for (uint32_t i = 0; i < core->n_sources; i++) {
-        uint64_t rank = 0;
-        cn_status status = alg_core_rank(core, core->sources[i], &rank);
-        if (status == CN_ERR_NOT_FOUND)
-            return alg_fail(core, CN_ERR_ARGUMENT, "node %llu is not in the graph view",
-                            (unsigned long long)core->sources[i]);
-        CN_TRY(status);
-        uint32_t pos = *n;
-        while (pos > 0 && ranks[pos - 1] > rank) pos--;
-        if (pos > 0 && ranks[pos - 1] == rank) continue;
-        memmove(ranks + pos + 1, ranks + pos, (*n - pos) * sizeof *ranks);
-        ranks[pos] = rank;
+    CN_TRY(alg_state_array(run, ranks, core->n_sources, sizeof(uint64_t), true));
+    for (uint64_t i = 0; i < core->n_sources; i++) {
+        uint64_t rank = 0, prev = 0;
+        CN_TRY(alg_source_rank(core, i, &rank));
+        uint64_t pos = *n;
+        while (pos) {
+            CN_TRY(alg_get_u64(ranks, pos - 1, &prev));
+            if (prev <= rank) break;
+            pos--;
+        }
+        if (pos && prev == rank) continue;
+        for (uint64_t j = *n; j > pos; j--) {
+            CN_TRY(alg_get_u64(ranks, j - 1, &prev));
+            CN_TRY(alg_set_u64(ranks, j, prev));
+        }
+        CN_TRY(alg_set_u64(ranks, pos, rank));
         (*n)++;
     }
     return CN_OK;
 }
 
-/* Calls each(ctx, key, value) for every entry of the options map. */
 static cn_status opts_walk(struct alg_core *core, cn_status (*each)(void *, cn_slice, const val_ref *), void *ctx)
 {
     const val_ref *options = &core->options;
     if (options->tag == FMT_TAG_NULL) return CN_OK;
-    base_cursor cur;
-    uint64_t count = 0;
-    CN_TRY(container_open(core, options, FMT_TAG_MAP, &cur, &count, "options map"));
-    for (uint64_t i = 0; i < count; i++) {
-        uint64_t len = 0;
-        const uint8_t *name = nullptr;
-        val_ref value;
-        if (!base_rd_leb128(&cur, &len) || !base_rd_bytes(&cur, len, &name) || !val_decode(&cur, &value))
-            return alg_fail(core, CN_ERR_ARGUMENT, "the options map is not a whole value");
-        CN_TRY(each(ctx, (cn_slice){name, len}, &value));
+    uint8_t tag = options->tag == FMT_TAG_LOB_REF ? ((const lob_loc *)(const void *)options->u.raw)->lob.inner_tag
+                                                  : options->tag;
+    if (tag != FMT_TAG_MAP) return alg_fail(core, CN_ERR_TYPE, "expected an options map");
+    struct val_items *items = items_of(core, 0);
+    CN_TRY(val_items_open(items, options, core->ctx->pool));
+    for (;;) {
+        val_ref key, value;
+        cn_status status = val_items_next(items, &key, &value);
+        if (status == CN_EOF) return CN_OK;
+        CN_TRY(status);
+        if (!key.u.s.ptr) return alg_fail(core, CN_ERR_ARGUMENT, "unknown option name");
+        status = each(ctx, key.u.s, &value);
+        if (status == CN_EOF) return CN_OK;
+        CN_TRY(status);
     }
-    return CN_OK;
 }
 
 static bool name_is(cn_slice key, const char *name)
@@ -515,6 +551,7 @@ static cn_status opt_match(void *ctx, cn_slice key, const val_ref *value)
     if (name_is(key, find->name)) {
         find->value = *value;
         find->found = true;
+        return CN_EOF;
     }
     return CN_OK;
 }
@@ -552,19 +589,19 @@ cn_status alg_opt_str(struct alg_core *core, const char *name, cn_slice *out)
     CN_TRY(opts_walk(core, opt_match, &find));
     *out = (cn_slice){nullptr, 0};
     if (!find.found) return CN_OK;
-    if (find.value.tag != FMT_TAG_STRING) return alg_fail(core, CN_ERR_ARGUMENT, "option %s must be a string", name);
+    if (find.value.tag != FMT_TAG_STRING || !find.value.u.s.ptr) return alg_fail(core, CN_ERR_ARGUMENT, "option %s must be a string", name);
     *out = find.value.u.s;
     return CN_OK;
 }
 
-cn_status alg_opt_ids(struct alg_core *core, const char *name, uint64_t *out, uint32_t *n)
+cn_status alg_opt_ids(struct alg_core *core, const char *name, uint64_t *n)
 {
     struct opt_find find = {.name = name};
     CN_TRY(opts_walk(core, opt_match, &find));
     *n = 0;
     if (!find.found) return CN_OK;
     if (find.value.tag == FMT_TAG_INTEGER || find.value.tag == FMT_TAG_NODE) {
-        // One id stands for a list of one.
+        uint64_t *out = core->targets.local;
         if (find.value.tag == FMT_TAG_NODE)
             memcpy(out, find.value.u.raw + 8, 8);
         else if (find.value.u.i >= 0)
@@ -575,5 +612,5 @@ cn_status alg_opt_ids(struct alg_core *core, const char *name, uint64_t *out, ui
         return CN_OK;
     }
     bool all = false;
-    return alg_list_ids(core, &find.value, out, n, &all);
+    return alg_list_ids(core, &find.value, &core->targets, n, &all);
 }

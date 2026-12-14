@@ -97,12 +97,13 @@ CN_TEST(u_api_interrupt)
  * transaction is rolled back, and once checkpoints run again the next commit succeeds. */
 CN_TEST(u_api_interrupt_p1)
 {
-    char path[MAX_PATH], text[96];
+    char path[MAX_PATH], text[1024];
     scratch_path(path, sizeof path, "interrupt_p1");
     cn_db database;
     cn_conn conn;
     struct ckpt *ckp = nullptr;
     const cn_open_options options = {
+        .flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
         .struct_size = sizeof options, .memory_limit = 256ull << 20, .threads = 2, .log_bytes = 1ull << 20};
     CN_CHECK(cn_open(path, strlen(path), &options, &database, nullptr) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK && api_db_ckpt(database, &ckp) == CN_OK);

@@ -174,6 +174,7 @@ cn_status exec_value_get(struct exec_ctx *ctx, const val_ref *map, const val_ref
 /* A key of any length: its LEB128 length, then its bytes. */
 static cn_status key_add(struct fn_out *map, struct exec_ctx *ctx, const val_ref *key)
 {
+    if (map->tag == FMT_TAG_VALUE_MAP) return fn_out_item(map, key);
     if (key->tag == FMT_TAG_STRING) return fn_out_key(map, key->u.s.ptr, key->u.s.len);
     struct val_reader reader;
     uint8_t window[512];
@@ -190,7 +191,8 @@ static cn_status key_add(struct fn_out *map, struct exec_ctx *ctx, const val_ref
 static cn_status key_order(struct exec_ctx *ctx, const val_ref *left, const val_ref *right, int8_t *ord)
 {
     uint8_t rel = 0;
-    return val_compare(left, right, VAL_CMP_CYPHER, ctx->vals, ord, &rel);
+    bool strings = fn_tag(left) == FMT_TAG_STRING && fn_tag(right) == FMT_TAG_STRING;
+    return val_compare(left, right, strings ? VAL_CMP_CYPHER : VAL_CMP_GREMLIN, ctx->vals, ord, &rel);
 }
 
 cn_status exec_value_map(struct exec_ctx *ctx, val_ref *pairs, uint32_t n, val_ref *out)
@@ -208,7 +210,10 @@ cn_status exec_value_map(struct exec_ctx *ctx, val_ref *pairs, uint32_t n, val_r
             pairs[at - 1] = swap[1];
         }
     struct fn_out map;
-    fn_out_init(&map, ctx, FMT_TAG_MAP);
+    uint8_t tag = FMT_TAG_MAP;
+    for (size_t i = 0; i < n; i++)
+        if (fn_tag(&pairs[2 * i]) != FMT_TAG_STRING) tag = FMT_TAG_VALUE_MAP;
+    fn_out_init(&map, ctx, tag);
     cn_status status = CN_OK;
     for (size_t at = 0; at < 2 * (size_t)n && status == CN_OK; at += 2) {
         if (at + 2 < 2 * (size_t)n) {
@@ -236,7 +241,8 @@ cn_status exec_value_map_join(struct exec_ctx *ctx, const val_ref *lower, const 
         fn_iter_close(&iters[0]);
         return status;
     }
-    fn_out_init(&map, ctx, FMT_TAG_MAP);
+    bool typed = fn_tag(lower) == FMT_TAG_VALUE_MAP || fn_tag(upper) == FMT_TAG_VALUE_MAP;
+    fn_out_init(&map, ctx, typed ? FMT_TAG_VALUE_MAP : FMT_TAG_MAP);
     for (int side = 0; side < 2 && status == CN_OK; side++) {
         ends[side] = fn_iter_next(&iters[side], &keys[side], &values[side]);
         if (ends[side] != CN_EOF) status = ends[side];

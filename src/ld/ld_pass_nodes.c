@@ -7,12 +7,6 @@
 
 #include "ld_internal.h"
 
-/* The node record's property area starts after its labels. */
-static uint32_t props_at(const uint8_t *payload)
-{
-    return LD_NODE_LABELS_AT + 8 * get_u32le(payload + 16);
-}
-
 /* One node into NODES: its id, the payload's length, the payload. */
 static cn_status node_record(struct ld_state *st, uint64_t id, cn_slice payload)
 {
@@ -24,18 +18,21 @@ static cn_status node_record(struct ld_state *st, uint64_t id, cn_slice payload)
 }
 
 /* The lob refs of a node record's properties: a row that is not kept releases its temp large values here. */
-static void release_lobs(struct ld_state *st, const uint8_t *payload, uint32_t len)
+static cn_status release_lobs(struct ld_state *st, const uint8_t *payload, uint32_t len)
 {
-    uint32_t pos = props_at(payload);
-    while (pos + 12 <= len) {
-        const uint32_t enc_len = get_u32le(payload + pos + 8);
-        if (enc_len > 0 && payload[pos + 12] == FMT_TAG_LOB_REF) {
+    if (len == 8) return CN_OK;
+    uint64_t pos = get_u64le(payload + LD_NODE_PROPS_AT);
+    const uint64_t end = get_u64le(payload + LD_NODE_PROPS_AT + 8);
+    while (pos < end) {
+        struct ld_field field;
+        CN_TRY(ld_next_field(st, &pos, end, &field));
+        if (field.bytes[0] == FMT_TAG_LOB_REF) {
             lob_loc loc;
-            memcpy(&loc, payload + pos + 13, sizeof loc);
+            memcpy(&loc, field.bytes + 1, sizeof loc);
             lob_drop_temp(&st->exec->run, &loc);
         }
-        pos += 12 + enc_len;
     }
+    return CN_OK;
 }
 
 /* The candidate of a key is the row kept so far: its key in aux, its payload in pay. Emitted when the next key comes. */
@@ -81,16 +78,17 @@ static void hold(struct ld_state *st, cn_slice key, cn_slice payload, uint64_t s
 static cn_status duplicate_error(struct ld_state *st, uint64_t seq, bool existing)
 {
     char message[160];
+    uint8_t pos[12];
+    CN_TRY(ld_vec_get(&st->positions, existing ? st->group_seq : seq, pos));
+    const unsigned long long row = get_u64be(pos + 4), source = get_u64be(pos) >> 32;
     if (!existing && st->group_load) {
+        CN_TRY(ld_vec_get(&st->positions, st->prev_seq, pos));
         snprintf(message, sizeof message, "duplicate key: row %llu of source %llu repeats row %llu of source %llu",
-                 (unsigned long long)(seq & (LD_ROWS_PER_SOURCE_MAX - 1)), (unsigned long long)(seq >> 48),
-                 (unsigned long long)(st->prev_seq & (LD_ROWS_PER_SOURCE_MAX - 1)),
-                 (unsigned long long)(st->prev_seq >> 48));
-        return ld_fail(st, CN_ERR_CONSTRAINT, message);
+                 row, source, (unsigned long long)get_u64be(pos + 4), (unsigned long long)(get_u64be(pos) >> 32));
+    } else {
+        snprintf(message, sizeof message, "duplicate key: row %llu of source %llu: the key already exists in the graph",
+                 row, source);
     }
-    const uint64_t row = existing ? st->group_seq : seq;
-    snprintf(message, sizeof message, "duplicate key: row %llu of source %llu: the key already exists in the graph",
-             (unsigned long long)(row & (LD_ROWS_PER_SOURCE_MAX - 1)), (unsigned long long)(row >> 48));
     return ld_fail(st, CN_ERR_CONSTRAINT, message);
 }
 
@@ -122,8 +120,9 @@ cn_status ld_pass_node_ids(struct ld_state *st)
             const bool created = !existing && get_u64le(payload.ptr + 8) == LD_CANDIDATE;
             const uint64_t seq = existing ? 0 : get_u64le(payload.ptr);
             // A group is the adjacent records of one key, in input order. Two existing nodes of one key are not grouped.
-            const bool same = st->rec_len != 0 && key.len == st->rec_len && memcmp(key.ptr, aux, key.len) == 0 &&
-                              !(existing && (st->group_existing || st->group_ex != 0));
+            int order = 1;
+            if (st->rec_len) CN_TRY(ld_key_order(st, key, (cn_slice){aux, st->rec_len}, &order));
+            const bool same = !order && !(existing && (st->group_existing || st->group_ex != 0));
             if (!same) {
                 if (st->rec_len != 0)
                     CN_TRY(emit_candidate(st));
@@ -132,11 +131,11 @@ cn_status ld_pass_node_ids(struct ld_state *st)
             }
             // A created end is a node only where nothing else holds its key: it is no duplicate, and is dropped.
             if (created) {
-                release_lobs(st, payload.ptr, (uint32_t)payload.len);
+                CN_TRY(release_lobs(st, payload.ptr, (uint32_t)payload.len));
                 continue;
             }
             if (st->group_created) {
-                release_lobs(st, st->pay.ptr, st->cand_len);
+                CN_TRY(release_lobs(st, st->pay.ptr, st->cand_len));
                 hold(st, key, payload, seq, existing, false);
                 continue;
             }
@@ -150,18 +149,18 @@ cn_status ld_pass_node_ids(struct ld_state *st)
                 }
                 const uint64_t ex = st->group_existing ? get_u64le(st->pay.ptr) | 1ull << 63 : st->group_ex;
                 if (!st->group_existing) {
-                    release_lobs(st, st->pay.ptr, st->cand_len);
+                    CN_TRY(release_lobs(st, st->pay.ptr, st->cand_len));
                     st->result.duplicates_dropped++;
                 }
                 hold(st, key, payload, seq, false, false);
                 st->group_ex = ex;
             } else if (existing) {
                 // FIRST: the existing node was there first, so it replaces the held load row, which is dropped.
-                release_lobs(st, st->pay.ptr, st->cand_len);
+                CN_TRY(release_lobs(st, st->pay.ptr, st->cand_len));
                 st->result.duplicates_dropped++;
                 hold(st, key, payload, seq, true, false);
             } else {
-                release_lobs(st, payload.ptr, (uint32_t)payload.len);
+                CN_TRY(release_lobs(st, payload.ptr, (uint32_t)payload.len));
                 st->result.duplicates_dropped++;
             }
         }
@@ -201,51 +200,55 @@ cn_status ld_pass_node_ids(struct ld_state *st)
     return CN_OK;
 }
 
-/* The current node's distinct label ids, sorted, into the cells slab: the constant labels and the data labels, which the
- * join appended to the payload. */
 cn_status ld_node_labels(struct ld_state *st)
 {
-    uint64_t *ids = (uint64_t *)(void *)st->cells.ptr;
     const uint8_t *payload = st->pay.ptr;
-    const uint32_t n = get_u32le(payload + 16);
-    for (uint32_t i = 0; i < n; i++) {
-        struct ld_count lab = {0};
-        CN_TRY(ld_vec_get(&st->labels, get_u64le(payload + LD_NODE_LABELS_AT + 8 * (uint64_t)i), &lab));
-        ids[i] = lab.id;
+    uint32_t n = 0;
+    for (uint32_t off = LD_NODE_LABELS_AT; off <= LD_NODE_DATA_AT; off += 32) {
+        const uint64_t end = get_u64le(payload + off + 8);
+        for (uint64_t at = get_u64le(payload + off); at < end; at += 8) {
+            uint64_t index;
+            struct ld_count lab;
+            CN_TRY(ld_vec_read(&st->side, at, sizeof index, &index));
+            CN_TRY(ld_vec_get(&st->labels, index, &lab));
+            CN_TRY(ld_vec_put(&st->label_ids, n++, &lab.id));
+        }
     }
-    ld_ids_sort(ids, n);
-    uint32_t distinct = 0;
-    for (uint32_t i = 0; i < n; i++)
-        if (distinct == 0 || ids[distinct - 1] != ids[i])
-            ids[distinct++] = ids[i];
-    st->nlab = distinct;
+    CN_TRY(ld_ids_sort(&st->label_ids, n));
+    uint64_t last = 0;
+    st->nlab = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t id;
+        CN_TRY(ld_vec_get(&st->label_ids, i, &id));
+        if (i && last == id) continue;
+        last = id;
+        if (i != st->nlab) CN_TRY(ld_vec_put(&st->label_ids, st->nlab, &id));
+        st->nlab++;
+    }
     return CN_OK;
 }
 
-/* The current node's property ids, sorted, into the aux slab: the payload's properties after its labels. The ids are staged
- * in set_ids (any count); the aux copy is one record's worth, so it always fits the slab. */
-static cn_status node_set(struct ld_state *st)
+cn_status ld_node_set(struct ld_state *st)
 {
-    const uint8_t *payload = (uint8_t *)st->pay.ptr;
-    uint32_t n = 0, pos = props_at(payload);
-    while (pos < st->rec_len) {
-        if (pos + 12 > st->rec_len)
-            return CN_ERR_CORRUPT_TEMP;
-        struct ld_prop prop = {0};
-        CN_TRY(ld_vec_get(&st->props, get_u64le(payload + pos), &prop));
-        CN_TRY(ld_vec_put(&st->set_ids, n++, &prop.id));
-        pos += 12 + get_u32le(payload + pos + 8);
+    const uint8_t *payload = st->pay.ptr;
+    uint64_t pos = get_u64le(payload + LD_NODE_PROPS_AT);
+    const uint64_t end = get_u64le(payload + LD_NODE_PROPS_AT + 8);
+    st->set_len = 0;
+    while (pos < end) {
+        struct ld_field field;
+        struct ld_prop prop;
+        CN_TRY(ld_next_field(st, &pos, end, &field));
+        CN_TRY(ld_vec_get(&st->props, field.index, &prop));
+        CN_TRY(ld_vec_put(&st->prop_ids, st->set_len++, &prop.id));
     }
-    st->set_len = n;
-    CN_TRY(ld_set_read(st, n));
-    ld_ids_sort(ld_ids(st), n);
-    return CN_OK;
+    return ld_ids_sort(&st->prop_ids, st->set_len);
 }
 
 /* The current node's label set, interned once per distinct set, as the property sets are. Waits like ld_intern_set. */
 cn_status ld_node_label_set(struct ld_state *st)
 {
-    const uint64_t *ids = (const uint64_t *)(const void *)st->cells.ptr;
+    uint64_t *ids = st->cells.ptr;
+    if (st->nlab <= LD_SET_CACHE_MAX) CN_TRY(ld_vec_read(&st->label_ids, 0, st->nlab, ids));
     bool same = st->lab_cached && st->nlab == st->lab_cache_len;
     for (uint32_t i = 0; same && i < st->nlab; i++)
         same = ids[i] == st->lab_cache[i];
@@ -266,19 +269,19 @@ cn_status ld_node_label_set(struct ld_state *st)
 cn_status ld_node_props(struct ld_state *st)
 {
     const uint8_t *pay = st->pay.ptr;
-    uint32_t pos = props_at(pay);
-    while (pos < st->rec_len) {
-        const uint64_t k = get_u64le(pay + pos);
-        const uint32_t enc_len = get_u32le(pay + pos + 8);
+    uint64_t pos = get_u64le(pay + LD_NODE_PROPS_AT);
+    const uint64_t end = get_u64le(pay + LD_NODE_PROPS_AT + 8);
+    while (pos < end) {
+        struct ld_field field;
+        CN_TRY(ld_next_field(st, &pos, end, &field));
         struct ld_prop prop = {0};
-        CN_TRY(ld_vec_get(&st->props, k, &prop));
+        CN_TRY(ld_vec_get(&st->props, field.index, &prop));
         prop.count++;
-        CN_TRY(ld_vec_put(&st->props, k, &prop));
+        CN_TRY(ld_vec_put(&st->props, field.index, &prop));
         uint8_t key[16];
         put_u64be(key, prop.id);
         put_u64be(key + 8, st->cur_id);
-        CN_TRY(ld_put_var(st, LD_S_PROPS, key, sizeof key, pay + pos + 12, enc_len));
-        pos += 12 + enc_len;
+        CN_TRY(ld_put_var(st, LD_S_PROPS, key, sizeof key, field.bytes, field.len));
     }
     return CN_OK;
 }
@@ -313,9 +316,10 @@ cn_status ld_pass_node_build(struct ld_state *st)
         }
         if (st->sub == 2) {
             CN_TRY(ld_node_labels(st));
-            CN_TRY(node_set(st));
+            CN_TRY(ld_node_set(st));
             // The last set's ids are the cache: a node whose set equals it reuses its id, with no store read.
-            const uint64_t *ids = ld_ids(st);
+            uint64_t *ids = st->aux.ptr;
+            if (st->set_len <= LD_SET_CACHE_MAX) CN_TRY(ld_vec_read(&st->prop_ids, 0, st->set_len, ids));
             bool same = st->set_cached && st->set_len == st->cache_len;
             for (uint32_t i = 0; same && i < st->set_len; i++)
                 same = ids[i] == st->set_cache[i];
@@ -351,12 +355,12 @@ cn_status ld_pass_node_build(struct ld_state *st)
         if (st->sub == 4) {
             CN_TRY(ld_node_props(st));
             // Label records: (label, node).
-            const uint64_t *ids = (const uint64_t *)(const void *)st->cells.ptr;
             for (uint32_t i = 0; i < st->nlab; i++) {
-                uint64_t index = 0;
-                CN_TRY(ld_label_index(st, ids[i], &index));
+                uint64_t id, index;
+                CN_TRY(ld_vec_get(&st->label_ids, i, &id));
+                CN_TRY(ld_label_index(st, id, &index));
                 uint8_t key[16];
-                put_u64be(key, ids[i]);
+                put_u64be(key, id);
                 put_u64be(key + 8, st->cur_id);
                 CN_TRY(ld_put_var(st, LD_S_LABELS, key, sizeof key, pay, 0));
                 CN_TRY(ld_count_at(&st->labels, index));
@@ -371,20 +375,6 @@ cn_status ld_pass_node_build(struct ld_state *st)
     CN_TRY(ld_stream_seal(st, LD_S_PROPS));
     CN_TRY(ld_stream_seal(st, LD_S_LABELS));
     return CN_OK;
-}
-
-/* The temp large values of an ENDS record's values, which no created node keeps. */
-static void release_end_lobs(struct ld_state *st, const uint8_t *vals, uint32_t len)
-{
-    for (uint32_t pos = 4; pos + 4 <= len;) {
-        const uint32_t enc_len = get_u32le(vals + pos);
-        if (enc_len > 0 && vals[pos + 4] == FMT_TAG_LOB_REF) {
-            lob_loc loc;
-            memcpy(&loc, vals + pos + 5, sizeof loc);
-            lob_drop_temp(&st->exec->run, &loc);
-        }
-        pos += 4 + enc_len;
-    }
 }
 
 /* missing 'create': each relationship end joins the node sorter as a candidate, a node row of its key label holding the
@@ -418,43 +408,39 @@ static cn_status end_candidates(struct ld_state *st)
         if (status == CN_EOF)
             break;
         CN_TRY(status);
-        if (klen < 8 || vlen < 4)
-            return CN_ERR_CORRUPT_TEMP;
+        if (klen < 8 || vlen != 16) return CN_ERR_CORRUPT_TEMP;
         struct ld_keylabel kl = {0};
         CN_TRY(ld_vec_get(&st->keylabels, get_u64be(work), &kl));
-        if (st->append && kl.props_n == 0) {
-            release_end_lobs(st, vals, vlen);
-            continue;
-        }
-        // Ends of one key, as both ends of a loop, are distinct sorter records: a candidate's sequence is its own, above
-        // every row's, since a row's names a source below LD_SOURCES_MAX in its top 16 bits.
+        const bool skip = st->append && kl.props_n == 0;
         const uint64_t seq = LD_CANDIDATE - st->n_cands++;
         put_u64le(out, seq);
         put_u64le(out + 8, LD_CANDIDATE);
-        put_u32le(out + 16, 1);
-        put_u64le(out + LD_NODE_LABELS_AT, kl.label_index);
-        uint32_t pos = LD_NODE_LABELS_AT + 8, at = 4;
-        for (uint64_t k = 0; k < get_u32le(vals); k++) {
-            if (at + 4 > vlen)
-                return CN_ERR_CORRUPT_TEMP;
-            const uint32_t enc_len = get_u32le(vals + at);
+        put_u64le(out + LD_NODE_LABELS_AT, st->side_len);
+        CN_TRY(ld_append_bytes(st, &kl.label_index, sizeof kl.label_index));
+        put_u64le(out + LD_NODE_LABELS_AT + 8, st->side_len);
+        memcpy(out + LD_NODE_PROPS_AT, vals, 16);
+        memset(out + LD_NODE_DATA_AT, 0, 16);
+        uint64_t at = get_u64le(vals), end = get_u64le(vals + 8);
+        for (uint64_t k = 0; at < end; k++) {
+            struct ld_field field;
+            uint64_t start = at;
+            CN_TRY(ld_next_field(st, &at, end, &field));
             if (k < kl.props_n) {
-                if (pos + 12 + enc_len > LD_PAYLOAD_MAX)
-                    return ld_fail(st, CN_ERR_UNSUPPORTED, "a node row does not fit one sorter record");
-                uint64_t index = 0;
+                uint64_t index;
+                uint8_t bytes[8];
                 CN_TRY(ld_vec_get(&st->kpidx, kl.props_at + k, &index));
-                put_u64le(out + pos, index);
-                put_u32le(out + pos + 8, enc_len);
-                memcpy(out + pos + 12, vals + at + 4, enc_len);
-                pos += 12 + enc_len;
-            } else if (enc_len > 0 && vals[at + 4] == FMT_TAG_LOB_REF) {
-                lob_loc loc;
-                memcpy(&loc, vals + at + 5, sizeof loc);
-                lob_drop_temp(&st->exec->run, &loc);
+                put_u64le(bytes, index);
+                CN_TRY(pc_array_write_run(&st->side.arr, start, 8, bytes));
+            } else {
+                if (k == kl.props_n) put_u64le(out + LD_NODE_PROPS_AT + 8, start);
+                if (field.bytes[0] == FMT_TAG_LOB_REF) {
+                    lob_loc loc;
+                    memcpy(&loc, field.bytes + 1, sizeof loc);
+                    lob_drop_temp(&st->exec->run, &loc);
+                }
             }
-            at += 4 + enc_len;
         }
-        CN_TRY(ld_sort_add(st, work, klen, seq, out, pos));
+        if (!skip) CN_TRY(ld_sort_add(st, work, klen, seq, out, LD_NODE_SIZE));
     }
     ld_reader_close(st, 0);
     ld_stream_drop(st, LD_S_ENDS);
@@ -471,7 +457,7 @@ cn_status ld_pass_node_join(struct ld_state *st)
     if (st->sub == 0) {
         CN_TRY(ld_reader_open(st, 0, LD_S_NROWS));
         CN_TRY(ld_reader_open(st, 1, LD_S_IDS_SORTED));
-        CN_TRY(ld_sort_open(st, SORT_RECORD_MAX));
+        CN_TRY(ld_key_sort_open(st));
         CN_TRY(ld_stream_open(st, LD_S_NOKEY));
         CN_TRY(ld_ids_advance(st));
         st->sub = 1;
@@ -484,29 +470,18 @@ cn_status ld_pass_node_join(struct ld_state *st)
                 break;
             CN_TRY(status);
             const uint64_t seq = get_u64le(pay);
-            const uint32_t n = get_u32le(pay + 16);
-            const uint32_t props = LD_NODE_LABELS_AT + 8 * n;
-            if (props > plen)
-                return CN_ERR_CORRUPT_TEMP;
-            memcpy(out, pay, props);
-            uint32_t total = n;
-            if (st->have_ids && st->ids_seq < seq)
-                return CN_ERR_CORRUPT_TEMP;
+            if (plen != LD_NODE_DATA_AT) return CN_ERR_CORRUPT_TEMP;
+            memcpy(out, pay, plen);
+            put_u64le(out + LD_NODE_DATA_AT, st->side_len);
+            if (st->have_ids && st->ids_seq < seq) return CN_ERR_CORRUPT_TEMP;
             while (st->have_ids && st->ids_seq == seq) {
-                uint64_t index = 0;
+                uint64_t index;
                 CN_TRY(ld_label_index(st, st->ids_id, &index));
-                if (LD_NODE_LABELS_AT + 8 * (uint64_t)total + 8 > LD_PAYLOAD_MAX)
-                    return ld_fail(st, CN_ERR_UNSUPPORTED, "a node row does not fit one sorter record");
-                put_u64le(out + LD_NODE_LABELS_AT + 8 * (uint64_t)total, index);
-                total++;
+                CN_TRY(ld_append_bytes(st, &index, sizeof index));
                 CN_TRY(ld_ids_advance(st));
             }
-            put_u32le(out + 16, total);
-            const uint32_t out_props = LD_NODE_LABELS_AT + 8 * total;
-            if (out_props + (plen - props) > LD_PAYLOAD_MAX)
-                return ld_fail(st, CN_ERR_UNSUPPORTED, "a node row does not fit one sorter record");
-            memcpy(out + out_props, pay + props, plen - props);
-            const uint32_t out_len = out_props + (plen - props);
+            put_u64le(out + LD_NODE_DATA_AT + 8, st->side_len);
+            const uint32_t out_len = LD_NODE_SIZE;
             if (klen != 0)
                 CN_TRY(ld_sort_add(st, work, klen, seq, out, out_len));
             else

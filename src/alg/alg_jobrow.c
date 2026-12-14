@@ -15,7 +15,7 @@ void alg_job_key(uint8_t out[ALG_JOB_KEY_BYTES], uint64_t job)
 static bool put_value(base_wcursor *cur, const val_ref *value)
 {
     if (!base_wr_u8(cur, value->tag)) return false;
-    if (value->tag == FMT_TAG_NULL) return true;
+    if (value->tag == FMT_TAG_NULL || value->tag == FMT_TAG_LOB_REF) return true;
     return base_wr_leb128(cur, value->u.s.len) && base_wr_bytes(cur, value->u.s.ptr, value->u.s.len);
 }
 
@@ -25,7 +25,7 @@ static bool get_value(base_cursor *cur, uint8_t want, val_ref *out)
     const uint8_t *bytes = nullptr;
     *out = (val_ref){.tag = FMT_TAG_NULL};
     if (!base_rd_u8(cur, &out->tag)) return false;
-    if (out->tag == FMT_TAG_NULL) return true;
+    if (out->tag == FMT_TAG_NULL || out->tag == FMT_TAG_LOB_REF) return true;
     if (out->tag != want || !base_rd_leb128(cur, &len) || !base_rd_bytes(cur, len, &bytes)) return false;
     out->u.s = (cn_slice){bytes, len};
     return true;

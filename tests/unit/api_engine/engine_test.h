@@ -22,7 +22,8 @@ static inline void scratch_path(char *out, size_t cap, const char *name)
 
 static inline cn_status db_open_at(const char *path, cn_db *out)
 {
-    cn_open_options options = {.struct_size = sizeof options, .memory_limit = 256ull << 20, .threads = 2};
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options, .memory_limit = 256ull << 20, .threads = 2};
     return cn_open(path, strlen(path), &options, out, nullptr);
 }
 

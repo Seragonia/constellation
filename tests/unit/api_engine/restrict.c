@@ -47,6 +47,7 @@ CN_TEST(u_api_restrict)
     FILE *file = fopen(csv, "wb");
     CN_CHECK(file != nullptr && fputs("id\n7\n8\n", file) >= 0 && fclose(file) == 0);
     cn_open_options options = {
+        .flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
         .struct_size = sizeof options, .memory_limit = 256ull << 20, .threads = 2, .file_access = CN_FS_ALL};
     CN_CHECK(cn_open(path, strlen(path), &options, &database, nullptr) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK && cn_connect(database, &other, nullptr) == CN_OK);

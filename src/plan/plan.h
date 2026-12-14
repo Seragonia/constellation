@@ -292,6 +292,8 @@ enum : uint16_t { PLAN_CASE_UNBOUND_ON_MISS = 1 };
  * is_lob 1 has in bytes, not a plan_name), of a temp large value counted in exec_lobs; the value is FMT_TAG_LOB_REF at
  * that loc, whose inner tag gives its type; aux is the value's length. */
 enum : uint16_t { PLAN_EXPR_CONST_LOB = 2 };
+/* A PROP inside MAP with its key and value as children, instead of a name in aux. */
+enum : uint8_t { PLAN_PROP_PAIR = 1 };
 /* The top 8 bits of plan_expr.flags are the front end's own lowering markers; validate, opt and exec ignore them. The
  * low 8 bits are the plan's, each named above. */
 enum : uint16_t { PLAN_EXPR_FLAGS_FRONTEND = 0xff00 };
@@ -694,9 +696,11 @@ enum plan_write_op : uint8_t {
     PLAN_WRITE_PROPS_MERGE,
     PLAN_WRITE_LABEL
 };
+enum : uint8_t { PLAN_PROP_SINGLE, PLAN_PROP_LIST, PLAN_PROP_SET, PLAN_PROP_META };
 struct plan_write_item {
     uint8_t op;
-    uint8_t pad[3];
+    uint8_t cardinality;
+    uint8_t pad[2];
     uint32_t target_col;
     uint64_t key;
     plan_ref name;
@@ -971,6 +975,7 @@ void plan_arena_image_get(const struct plan_arena *, struct plan_arena_image *ou
 cn_status plan_arena_page_save(struct plan_arena *, uint64_t index, uint8_t *out);
 cn_status plan_arena_page_load(struct plan_arena *, const uint8_t *bytes); /* appends the arena's next page */
 void plan_arena_image_set(struct plan_arena *, const struct plan_arena_image *image);
+cn_status plan_list_set(struct plan_arena *arena, plan_ref list, uint64_t index, plan_ref item);
 cn_status plan_list_append(struct plan_arena *, plan_ref *list,
                            plan_ref item); /* chained blocks of references, any length */
 cn_status plan_list_get(struct plan_arena *, plan_ref list, uint64_t index, plan_ref *out);

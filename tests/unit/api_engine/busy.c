@@ -8,7 +8,8 @@ CN_TEST(u_api_busy_default)
 {
     char path[MAX_PATH];
     scratch_path(path, sizeof path, "busy_default");
-    cn_open_options options = {.struct_size = sizeof options};
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options};
     cn_db database;
     cn_conn conn;
     CN_CHECK(cn_open(path, strlen(path), &options, &database, nullptr) == CN_OK);

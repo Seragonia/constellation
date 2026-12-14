@@ -104,29 +104,6 @@ static cn_status graph_expression(struct gq *g, uint8_t *which, plan_ref *leaf)
     return catalog_name(g, leaf);
 }
 
-/* The session graph name for the api: the bytes of the name in the text, without the backticks of a quoted name. */
-static cn_status session_name(struct gq *g, plan_ref leaf)
-{
-    struct lang_ast *node = nullptr;
-    CN_TRY(plan_arena_pin(g->p->arena, leaf, (void **)&node));
-    const struct lang_ast name = *node;
-    plan_arena_unpin(g->p->arena, leaf);
-    const uint64_t kind = name.token >> 16;
-    uint64_t off = name.offset, len = name.len;
-    if (kind == LANG_TOK_QUOTED_NAME) {
-        const struct lang_token tok = {.kind = LANG_TOK_QUOTED_NAME, .offset = name.offset, .len = name.len};
-        uint64_t unquoted = 0;
-        CN_TRY(lang_token_text(g->p->scanner, &tok, nullptr, 0, &unquoted));
-        if (unquoted + 2 != len) return refuse(g, "a session graph name with a backtick in it is not supported");
-        off++;
-        len -= 2;
-    }
-    if (len > UINT8_MAX || off > UINT32_MAX) return refuse(g, "a session graph name above 255 bytes is not supported");
-    g->prog->actions.name_off = (uint32_t)off;
-    g->prog->actions.name_len = (uint8_t)len;
-    return CN_OK;
-}
-
 /* SESSION SET ..., SESSION RESET ..., SESSION CLOSE: their last effect on the session graph is the program's. */
 static cn_status session(struct gq *g)
 {
@@ -164,7 +141,7 @@ static cn_status session(struct gq *g)
                 g->prog->actions.session = LANG_SESSION_SET_GRAPH;
                 g->prog->use = GQ_GRAPH_NAMED;
                 g->prog->root = leaf;
-                CN_TRY(session_name(g, leaf));
+                g->prog->session_leaf = leaf;
             }
             continue;
         }

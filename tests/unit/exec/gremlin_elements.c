@@ -205,11 +205,11 @@ static void elements(int *failed)
     CN_CHECK(gives(g1("key", index_of(g2("properties", node_c, exec_test_str(&fixture, "name")), exec_test_int(&fixture, 0))), "name"));
     CN_CHECK(fails(g1("properties", node_d), CN_ERR_ENTITY_NOT_FOUND, EXEC_DETAIL_DELETED_ENTITY));
 
-    /* valueMap: each name maps to the list of its values */
+    /* valueMap groups vertex values and returns a single value per edge property. */
     CN_CHECK(gives(index_of(index_of(g_value_map(node_c), exec_test_str(&fixture, "age")), exec_test_int(&fixture, 0)), "41"));
     CN_CHECK(gives(index_of(index_of(g_value_map(node_c), exec_test_str(&fixture, "name")), exec_test_int(&fixture, 0)), "Ann"));
     CN_CHECK(gives(index_of(g_value_map(node_c), exec_test_str(&fixture, "nope")), "-"));
-    CN_CHECK(gives(index_of(index_of(g_value_map(rel_r), exec_test_str(&fixture, "since")), exec_test_int(&fixture, 0)), "1999"));
+    CN_CHECK(gives(index_of(g_value_map(rel_r), exec_test_str(&fixture, "since")), "1999"));
     CN_CHECK(fails(g_value_map(node_d), CN_ERR_ENTITY_NOT_FOUND, EXEC_DETAIL_DELETED_ENTITY));
 
     /* propertyMap: each name maps to the list of its items */

@@ -29,9 +29,10 @@ cn_status gr_const(struct lower_ctx *ctx, uint64_t pos, const val_ref *value, pl
 {
     struct plan_arena *arena = ctx->arena;
     struct copy_sink sink = {{copy_write}, nullptr, 0};
-    if (val_encode(value, &sink.sink) != CN_OK)
-        return gremlin_error(ctx->parser, CN_ERR_UNSUPPORTED, GREMLIN_DETAIL_NOT_SUPPORTED, CN_DIAG_UNSUPPORTED, pos,
-                             "constants above 4,000 bytes are not supported yet");
+    cn_status encoded = val_encode(value, &sink.sink);
+    if (encoded != CN_OK)
+        return gremlin_error(ctx->parser, encoded, GREMLIN_DETAIL_ARGUMENTS, CN_DIAG_OTHER, pos,
+                             "invalid inline constant");
     uint32_t len = sink.len;
     plan_ref ref = 0;
     CN_TRY(plan_arena_alloc(arena, len == 0 ? 1 : len, &ref));
@@ -111,40 +112,6 @@ static cn_status large_string(struct lower_ctx *ctx, uint64_t pos, const struct 
     return gr_write(ctx->arena, *out, &expr, sizeof expr);
 }
 
-/* The digits of a decimal literal as text, read in pieces: a sign, then the token without '_' and its suffix. */
-struct dec_text {
-    struct lang_scanner *scanner;
-    uint64_t offset;
-    uint64_t len; /* the token's bytes before the suffix */
-    bool negative;
-};
-
-static cn_status dec_text_read(const struct base_src *src, uint64_t pos, uint8_t *dst, uint32_t cap, uint32_t *n)
-{
-    const struct dec_text *text = src->ctx;
-    *n = 0;
-    if (text->negative && pos == 0 && cap > 0) {
-        dst[(*n)++] = '-';
-        pos++;
-    }
-    // pos counts kept bytes; the scan walks the token from its start, skipping '_'.
-    uint64_t kept = text->negative ? 1 : 0;
-    uint8_t piece[256];
-    for (uint64_t at = 0; at < text->len && *n < cap;) {
-        uint32_t got = 0;
-        uint64_t left = text->len - at;
-        CN_TRY(lang_scan_read(text->scanner, text->offset + at, piece,
-                              left < sizeof piece ? (uint32_t)left : (uint32_t)sizeof piece, &got));
-        if (got == 0) return CN_ERR_INTERNAL;
-        for (uint32_t i = 0; i < got && *n < cap; i++) {
-            if (piece[i] == '_') continue;
-            if (kept++ >= pos) dst[(*n)++] = piece[i];
-        }
-        at += got;
-    }
-    return CN_OK;
-}
-
 /* A BigInteger or BigDecimal literal, a decimal as Gremlin's section says; a hex or octal BigInteger reads as an
  * integer first. */
 static cn_status big_literal(struct lower_ctx *ctx, const struct lang_ast *ast, const struct lang_token *token,
@@ -152,37 +119,35 @@ static cn_status big_literal(struct lower_ctx *ctx, const struct lang_ast *ast, 
 {
     char small[24];
     cn_slice digits = {0};
-    struct dec_text text = {ctx->parser->scanner, token->offset, token->len - 1, negative};
-    struct base_src src = {.read_at = dec_text_read, .ctx = &text};
+    struct lang_digits text;
+    struct base_src src;
     if (token->flags & (LANG_NUM_HEX | LANG_NUM_OCTAL)) {
         int64_t number = 0;
         CN_TRY(bind_integer(ctx->parser->scanner, token, negative, &number));
         digits = (cn_slice){(const uint8_t *)small, (size_t)snprintf(small, sizeof small, "%lld", (long long)number)};
         src = base_src_slice(&digits);
     } else {
-        uint32_t n = 0;
-        uint8_t byte = 0;
-        for (uint64_t at = 0; at < text.len; at++) {
-            CN_TRY(lang_scan_read(text.scanner, text.offset + at, &byte, 1, &n));
-            src.len += byte != '_';
-        }
-        src.len += negative;
+        CN_TRY(bind_digits(ctx->parser->scanner, token, negative, &text, &src));
     }
-    struct copy_sink sink = {{copy_write}, nullptr, 0};
-    cn_status status = val_dec_parse(&src, &sink.sink);
-    if (status == CN_ERR_ARGUMENT || status == CN_ERR_UNSUPPORTED)
-        return gremlin_error(ctx->parser, CN_ERR_ARGUMENT, GREMLIN_DETAIL_ARGUMENTS, CN_DIAG_OTHER, ast->offset,
+    uint8_t bytes[FMT_INLINE_VALUE_MAX];
+    uint32_t n = 0;
+    lob_loc loc;
+    struct binder *binder = ctx->binder;
+    cn_status status = lang_decimal_bytes(binder ? binder->lobs : nullptr, binder ? binder->ctx : nullptr,
+                                          &src, bytes, &n, &loc);
+    if (status == CN_ERR_ARGUMENT)
+        return gremlin_error(ctx->parser, status, GREMLIN_DETAIL_ARGUMENTS, CN_DIAG_OTHER, ast->offset,
                              "this BigDecimal is outside the range of a decimal");
     CN_TRY(status);
-    uint32_t len = sink.len;
     plan_ref ref = 0;
-    CN_TRY(plan_arena_alloc(ctx->arena, len == 0 ? 1 : len, &ref));
-    struct copy_sink copy = {{copy_write}, nullptr, 0};
-    CN_TRY(plan_arena_pin(ctx->arena, ref, (void **)&copy.bytes));
-    status = val_dec_parse(&src, &copy.sink);
-    plan_arena_unpin(ctx->arena, ref);
-    CN_TRY(status);
-    return gr_expr(ctx->arena, PLAN_EXPR_CONST, 0, ref, len, out);
+    if (n) {
+        CN_TRY(gr_new(ctx->arena, bytes, n, &ref));
+        return gr_expr(ctx->arena, PLAN_EXPR_CONST, 0, ref, n, out);
+    }
+    CN_TRY(gr_new(ctx->arena, &loc, sizeof loc, &ref));
+    struct plan_expr expr = {.kind = PLAN_EXPR_CONST, .arg = ref, .aux = loc.lob.len, .flags = PLAN_EXPR_CONST_LOB,
+                             .type = {.tags = PLAN_TYPE_ANY_TAGS, .flags = PLAN_TYPE_NULLABLE}};
+    return gr_new(ctx->arena, &expr, sizeof expr, out);
 }
 
 /* A number or string literal. */
@@ -210,29 +175,20 @@ cn_status gr_literal(struct lower_ctx *ctx, const struct lang_ast *ast, plan_ref
         plan_arena_unpin(arena, text);
         return status;
     }
-    uint8_t text[64];
     uint32_t n = 0;
     uint8_t suffix = 0;
     if (token.flags & LANG_NUM_SUFFIX)
         CN_TRY(lang_scan_read(ctx->parser->scanner, token.offset + token.len - 1, &suffix, 1, &n));
     if (suffix == 'n' || suffix == 'N' || suffix == 'm' || suffix == 'M')
         return big_literal(ctx, ast, &token, negative, out);
-    if (token.len >= 64)
-        return refuse_at(ctx, ast->offset, "number literals above 63 characters are not supported yet");
     if (token.kind == LANG_TOK_INTEGER) {
         int64_t number = 0;
         CN_TRY(bind_integer(ctx->parser->scanner, &token, negative, &number));
         return gr_int(ctx, number, out);
     }
-    uint32_t len = 0;
-    if (negative) text[len++] = '-';
-    CN_TRY(lang_scan_read(ctx->parser->scanner, token.offset, text + len, (uint32_t)token.len, &n));
-    uint32_t end = len + n;
-    for (uint32_t i = len; i < end; i++)
-        if (text[i] != '_') text[len++] = text[i];
-    if (suffix != 0) len--;
-    cn_slice digits = {text, len};
-    struct base_src src = base_src_slice(&digits);
+    struct lang_digits text;
+    struct base_src src;
+    CN_TRY(bind_digits(ctx->parser->scanner, &token, negative, &text, &src));
     value.tag = FMT_TAG_FLOAT;
     CN_TRY(val_float_parse(&src, &value.u.f));
     return gr_const(ctx, ast->offset, &value, out);
@@ -299,7 +255,7 @@ cn_status gr_list_param(struct lower_ctx *ctx, plan_ref ref, plan_ref *out)
 }
 
 /* A map key's name record: a string, or a T or Direction token as ~id, ~label, ~key, ~value, ~out, ~in. */
-static cn_status map_key(struct lower_ctx *ctx, plan_ref key, plan_ref *name)
+cn_status gr_map_key(struct lower_ctx *ctx, plan_ref key, plan_ref *name)
 {
     struct lang_ast ast;
     CN_TRY(gremlin_ast_get(ctx->arena, key, &ast));
@@ -319,8 +275,10 @@ static cn_status map_key(struct lower_ctx *ctx, plan_ref key, plan_ref *name)
     uint16_t member = 0;
     CN_TRY(gr_enum(ctx->arena, key, GREMLIN_ENUM_T, &member));
     if (member == 0) CN_TRY(gr_enum(ctx->arena, key, GREMLIN_ENUM_DIRECTION, &member));
-    if (member == 0)
-        return refuse_at(ctx, ast.offset, "map keys other than strings, T and Direction are not supported yet");
+    if (member == 0) {
+        *name = 0;
+        return CN_OK;
+    }
     char word[24];
     CN_TRY(gremlin_text(ctx->parser, ast.offset, ast.len, word, sizeof word));
     const char *dot = strrchr(word, '.');
@@ -337,6 +295,7 @@ struct value_work {
     plan_ref node;
     plan_ref parent;
     plan_ref key; /* for a map entry: the key's name record */
+    plan_ref key_node; /* a key expression when the key is not a name */
 };
 
 /* A leaf value, or a collection's empty container whose items are queued. */
@@ -384,14 +343,22 @@ static cn_status value_one(struct step_ctx *step, plan_ref ref, uint32_t role, u
                     return refuse_at(ctx, entry.offset, "a map mixes entries and values");
                 CN_TRY(plan_list_get(arena, entry.children, 0, &key));
                 CN_TRY(plan_list_get(arena, entry.children, 1, &work.node));
-                CN_TRY(map_key(ctx, key, &work.key));
+                CN_TRY(gr_map_key(ctx, key, &work.key));
+                if (!work.key) work.key_node = key;
             }
             CN_TRY(gr_new(arena, &work, sizeof work, queue));
         }
         return CN_OK;
     }
-    case GREMLIN_AST_CALL: break;
-    default: return refuse_at(ctx, ast.offset, "this Gremlin value is not supported here yet");
+    case GREMLIN_AST_CALL:
+        if ((ast.flags & GREMLIN_CALL_PARENS) &&
+            (ast.op == GREMLIN_KW_SINGLE || ast.op == GREMLIN_KW_LIST || ast.op == GREMLIN_KW_SET)) {
+            plan_ref inner = 0;
+            CN_TRY(gr_arg(arena, &ast, 0, &inner));
+            return value_one(step, inner, role, start, subs, out, queue);
+        }
+        break;
+    default: return CN_ERR_INTERNAL;
     }
     switch (ast.op) {
     case GREMLIN_KW_TRUE: return gr_bool(ctx, true, out);
@@ -445,7 +412,7 @@ static cn_status value_one(struct step_ctx *step, plan_ref ref, uint32_t role, u
             }
             return gr_call_expr(ctx, &ast, ast.op == GREMLIN_KW_UUID ? "uuid" : "datetime", &text, 1, out);
         }
-        return refuse_at(ctx, ast.offset, "this Gremlin value is not supported here yet");
+        return gr_unsupported(ctx, &ast);
     }
     return word_expr(ctx, &ast, out);
 }
@@ -467,9 +434,14 @@ cn_status gr_value_from(struct step_ctx *step, plan_ref ref, uint32_t role, uint
         queue = work.below;
         plan_ref item = 0;
         CN_TRY(value_one(step, work.node, role, start, subs, &item, &queue));
-        if (work.key != 0) {
+        if (work.key || work.key_node) {
             plan_ref entry = 0;
-            CN_TRY(gr_expr(arena, PLAN_EXPR_PROP, 0, PLAN_ID_ANY, work.key, &entry));
+            CN_TRY(gr_expr(arena, PLAN_EXPR_PROP, work.key_node ? PLAN_PROP_PAIR : 0, PLAN_ID_ANY, work.key, &entry));
+            if (work.key_node) {
+                plan_ref key = 0;
+                CN_TRY(value_one(step, work.key_node, role, start, subs, &key, &queue));
+                CN_TRY(gr_expr_child(arena, entry, key));
+            }
             CN_TRY(gr_expr_child(arena, entry, item));
             item = entry;
         }
@@ -645,7 +617,7 @@ static cn_status base_predicate(struct step_ctx *step, plan_ref value, const str
         return gr_call_expr(ctx, call, name, call_args, declared ? 3 : 2, out);
     }
     }
-    return gr_refuse(ctx, CN_ERR_UNSUPPORTED, call, "the Gremlin predicate %s() is not supported yet");
+    return CN_ERR_INTERNAL;
 }
 
 /* One predicate chain: [P. | TextP.] name(args), then .and(p), .or(p), .negate(); nested predicates are queued. */
@@ -687,7 +659,7 @@ static cn_status predicate_chain(struct step_ctx *step, plan_ref value, plan_ref
             continue;
         }
         if (call.op != GREMLIN_KW_AND && call.op != GREMLIN_KW_OR)
-            return gr_refuse(step->ctx, CN_ERR_UNSUPPORTED, &call, "the Gremlin predicate %s() is not supported yet");
+            return CN_ERR_INTERNAL;
         CN_TRY(gr_expr2(arena, call.op == GREMLIN_KW_AND ? PLAN_EXPR_AND : PLAN_EXPR_OR, 0, *out, 0, out));
         struct pred_work work = {.below = mine, .parent = *out};
         CN_TRY(gr_arg(arena, &call, 0, &work.node));

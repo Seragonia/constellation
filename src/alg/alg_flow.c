@@ -272,8 +272,8 @@ static cn_status flow_plan_common(struct alg_run *run, struct alg_estimate *out,
     flow->cut = cut;
     static const char *const names[] = {"target"};
     CN_TRY(alg_opts_check(core, names, 1));
-    uint32_t n = 0;
-    CN_TRY(alg_opt_ids(core, "target", &flow->target_id, &n));
+    uint64_t n = 0;
+    CN_TRY(alg_opt_ids(core, "target", &n));
     if (n != 1 || core->all_sources || core->n_sources != 1)
         return alg_fail(core, CN_ERR_ARGUMENT, "%s needs one source and one target", core->desc->name);
     if (core->args.dir != ALG_DIR_OUT)
@@ -301,8 +301,8 @@ static cn_status max_flow_start(struct alg_run *run)
 {
     struct alg_core *core = alg_core_of(run);
     struct max_flow *flow = alg_self(run);
-    uint32_t n = 0;
-    CN_TRY(alg_sources(core, &flow->source, &n));
+    CN_TRY(alg_source_rank(core, 0, &flow->source));
+    CN_TRY(alg_id_at(&core->targets, 0, &flow->target_id));
     cn_status status = alg_core_rank(core, flow->target_id, &flow->target);
     if (status == CN_ERR_NOT_FOUND)
         return alg_fail(core, CN_ERR_ARGUMENT, "node %llu is not in the graph view",

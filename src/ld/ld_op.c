@@ -224,13 +224,13 @@ static int text_shown(struct copy_state *st, cn_slice text, uint8_t *out)
     return ld_text_head(&st->ctx->run, text, out, COPY_NAME_SHOWN, &n) == CN_OK ? (int)n : 0;
 }
 
-/* CN_ERR_UNSUPPORTED naming a key, or a value of one, that the loader does not take yet. */
+/* CN_ERR_UNSUPPORTED naming a key, or a value of one, outside the loader syntax. */
 static cn_status copy_unsupported(struct copy_state *st, cn_slice name, const char *what)
 {
     char message[COPY_MESSAGE_MAX];
     uint8_t head[COPY_NAME_SHOWN];
     const int shown = text_shown(st, name, head);
-    (void)snprintf(message, sizeof message, "COPY %s '%.*s' is not available yet", what, shown, (const char *)head);
+    (void)snprintf(message, sizeof message, "COPY does not accept %s '%.*s'", what, shown, (const char *)head);
     return base_error_set(st->ctx->run.error, CN_ERR_UNSUPPORTED, 0, message);
 }
 
@@ -957,8 +957,8 @@ static cn_status source_paths(struct copy_state *st, struct copy_item *it, const
         CN_TRY(file_iri_path(st, iri, &path));
         return source_new(st, it, path);
     }
-    if (value->tag != FMT_TAG_LIST)
-        return copy_fail(st, CN_ERR_UNSUPPORTED, "host sources in COPY are not available yet");
+    if (tag != FMT_TAG_LIST)
+        return copy_fail(st, CN_ERR_TYPE, "COPY expects a path, file IRI, list of paths or bound source");
     CN_TRY(val_items_open(&st->maps[2], value, st->ctx->run.pool));
     for (;;) {
         val_ref unused_key, element;
@@ -967,7 +967,7 @@ static cn_status source_paths(struct copy_state *st, struct copy_item *it, const
             return CN_OK;
         CN_TRY(status);
         if (element.tag != FMT_TAG_STRING)
-            return copy_fail(st, CN_ERR_UNSUPPORTED, "host sources in COPY are not available yet");
+            return copy_fail(st, CN_ERR_TYPE, "COPY expects a string in a list of paths");
         CN_TRY(path_text(st, &st->maps[2], &element, &path));
         CN_TRY(source_new(st, it, path));
     }

@@ -584,6 +584,7 @@ static cn_status chain_rule(struct lang_parser *parser, struct gremlin_state *st
         keyword == GREMLIN_KW_TREE || keyword == GREMLIN_KW_OTHERV)
         state->query_flags |= GREMLIN_QUERY_PATH;
     if (keyword == GREMLIN_KW_LOOPS) state->query_flags |= GREMLIN_QUERY_LOOPS;
+    if (keyword == GREMLIN_KW_WHERE) state->tag_history = 1;
     if (keyword == GREMLIN_KW_SELECT) {
         plan_ref first = 0;
         struct lang_ast arg;

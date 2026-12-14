@@ -2,6 +2,33 @@
 
 #include "store_internal.h"
 
+cn_status store_pmeta_next(struct txn *txn, const struct store_owner *owner, struct store_pmeta *row)
+{
+    struct store_key low, found;
+    store_key_tag(&low, FMT_KS_PMETA);
+    store_key_u64(&low, owner->graph);
+    store_key_u8(&low, owner->kind);
+    store_key_u64(&low, owner->kind == FMT_TAG_NODE ? owner->node : owner->rel_id);
+    struct store_key high = low;
+    while (high.b[high.len - 1] == 0xff) high.len--;
+    high.b[high.len - 1]++;
+    const uint16_t prefix = low.len;
+    store_key_u64(&low, row->prop);
+    store_key_u64(&low, row->ordinal);
+    store_key_u64(&low, row->meta);
+    if (row->after) store_key_u8(&low, 0);
+    bool more = false;
+    CN_TRY(store_first_row(txn, FMT_KS_PMETA, owner->graph, 0, store_key_slice(&low), store_key_slice(&high),
+                           &found, row->bytes, &row->len, &row->lob, &more));
+    if (!more) return CN_EOF;
+    if (found.len != prefix + 24) return CN_ERR_CORRUPT_PAGE;
+    base_cursor cur = {found.b + prefix, found.b + found.len};
+    if (!base_rd_u64be(&cur, &row->prop) || !base_rd_u64be(&cur, &row->ordinal) || !base_rd_u64be(&cur, &row->meta))
+        return CN_ERR_CORRUPT_PAGE;
+    row->after = true;
+    return CN_OK;
+}
+
 cn_status store_set_open(struct txn *txn, uint8_t kind, uint64_t set_id, struct store_set *set)
 {
     *set = (struct store_set){0};

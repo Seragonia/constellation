@@ -248,6 +248,14 @@ static bool needs_cycle(const struct ckpt *ckp)
     return ckp->log.next_block > 0 && os_now_monotonic_ns() - ckp->last_ckpt_ns >= TIMER_NS;
 }
 
+void ckpt_test_hold(struct ckpt *ckp, bool hold)
+{
+    os_mutex_lock(&ckp->queue_mutex);
+    ckp->hold = hold;
+    os_mutex_unlock(&ckp->queue_mutex);
+    if (!hold) ckpt_queue_kick(ckp);
+}
+
 enum sch_turn_result ckpt_task_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
 {
     struct ckpt *ckp = state;
@@ -257,8 +265,8 @@ enum sch_turn_result ckpt_task_turn(void *state, struct sch_wait_desc *wait, cn_
             os_mutex_lock(&ckp->queue_mutex);
             uint32_t seen = atomic_load_explicit(&ckp->queue_word, memory_order_acquire);
             bool closing = ckp->closing;
-            ckp->ckpt_reasons = ckp->requested;
-            if (!closing && ckp->requested != 0) {
+            ckp->ckpt_reasons = ckp->hold ? 0 : ckp->requested;
+            if (!closing && ckp->ckpt_reasons != 0) {
                 ckp->requested = 0;
                 ckp->started++;
             }

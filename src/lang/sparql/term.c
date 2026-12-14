@@ -207,36 +207,15 @@ cn_status sparql_const(struct sparql_lower *lower, const val_ref *value, plan_re
 
 static cn_status decimal_expr(struct sparql_lower *lower, const struct base_src *src, plan_ref *out)
 {
-    struct val_dec_stream stream;
-    uint64_t len = 0;
-    CN_TRY(val_dec_stream_open(&stream, src, &len));
     plan_ref held = 0;
     uint8_t bytes[FMT_INLINE_VALUE_MAX];
     uint32_t n = 0;
-    CN_TRY(val_dec_stream_next(&stream, bytes, sizeof bytes, &n));
-    if (len <= sizeof bytes) {
+    lob_loc loc;
+    CN_TRY(lang_decimal_bytes(lower->lobs, lower->parse->ctx, src, bytes, &n, &loc));
+    if (n != 0) {
         CN_TRY(sparql_rec_new(lower, bytes, n, &held));
         return sparql_expr(lower, PLAN_EXPR_CONST, 0, held, n, out);
     }
-    if (lower->lobs == nullptr) return CN_ERR_UNSUPPORTED;
-    struct run_ctx *ctx = lower->parse->ctx;
-    struct lob_writer writer;
-    lob_loc loc;
-    CN_TRY(lob_write_begin(&writer, &(struct lob_target){.ctx = ctx}, FMT_TAG_DECIMAL));
-    // The large value's tag lives in its locator.
-    cn_status status = lob_write(&writer, (cn_slice){bytes + 1, n - 1});
-    for (uint64_t used = n; status == CN_OK && used < len; used += n) {
-        status = val_dec_stream_next(&stream, bytes, sizeof bytes, &n);
-        if (status == CN_OK) status = lob_write(&writer, (cn_slice){bytes, n});
-    }
-    if (status == CN_OK) status = lob_write_end(&writer, &loc);
-    if (status != CN_OK) {
-        lob_write_abort(&writer);
-        return status;
-    }
-    status = exec_lob_ref(lower->lobs, &loc);
-    if (status != CN_OK) lob_drop_temp(ctx, &loc);
-    CN_TRY(status);
     CN_TRY(sparql_rec_new(lower, &loc, sizeof loc, &held));
     return sparql_lob_const(lower, held, loc.lob.len, out);
 }
@@ -310,7 +289,7 @@ cn_status sparql_call_ref(struct sparql_lower *lower, uint64_t pos, plan_ref nam
         char message[160];
         const char *bytes = nullptr;
         CN_TRY(plan_arena_pin(lower->arena, name, (void **)&bytes));
-        (void)snprintf(message, sizeof message, "the SPARQL function %.*s with %u arguments is not supported yet",
+        (void)snprintf(message, sizeof message, "no SPARQL function %.*s is registered with %u arguments",
                        (int)(len < 100 ? len : 100), bytes, (unsigned)argc);
         plan_arena_unpin(lower->arena, name);
         return sparql_unsupported(lower, pos, message);

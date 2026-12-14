@@ -270,6 +270,7 @@ CN_TEST(u_api_sparql_load)
     CN_CHECK(file_write(good, "<http://ex/x> <http://ex/p> \"v\" .\n_:a <http://ex/p> \"w\" .\n"));
     CN_CHECK(file_write(bad, "<http://ex/x> <http://ex/p> \"v\" .\n<http://ex/x> <http://ex/p> bad .\n"));
     cn_open_options options = {
+        .flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
         .struct_size = sizeof options, .memory_limit = 256ull << 20, .threads = 2, .file_access = CN_FS_GRANTED_ONLY};
     CN_CHECK(cn_open(path, strlen(path), &options, &database, nullptr) == CN_OK);
     CN_CHECK(cn_fs_grant(database, dir, strlen(dir), CN_FS_READ, nullptr) == CN_OK);
@@ -343,6 +344,7 @@ CN_TEST(u_api_copy_turtle)
     snprintf(file, sizeof file, "%s/doc.ttl", dir);
     CN_CHECK(file_write(file, "@prefix ex: <http://ex/> .\n<#me> ex:name \"Me\" .\n"));
     cn_open_options options = {
+        .flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
         .struct_size = sizeof options, .memory_limit = 256ull << 20, .threads = 2, .file_access = CN_FS_GRANTED_ONLY};
     CN_CHECK(cn_open(path, strlen(path), &options, &database, nullptr) == CN_OK);
     CN_CHECK(cn_fs_grant(database, dir, strlen(dir), CN_FS_READ, nullptr) == CN_OK);
@@ -413,7 +415,8 @@ CN_TEST(u_sparql_silent_scope)
     CreateDirectoryA(dir, nullptr);
     snprintf(big, sizeof big, "%s/big.nt", dir);
     CN_CHECK(triples_write(big, 50000));
-    cn_open_options options = {.struct_size = sizeof options,
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options,
                                .memory_limit = 256ull << 20,
                                .threads = 2,
                                .file_access = CN_FS_GRANTED_ONLY};

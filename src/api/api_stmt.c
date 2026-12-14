@@ -41,14 +41,14 @@ static uint32_t text_prefix_flag(uint8_t *text, uint64_t len)
 /* The statement text, piece by piece. */
 static cn_status text_read(const struct base_src *src, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
 {
-    const struct api_stmt *stmt = src->ctx;
-    uint64_t left = stmt->text_len - off;
+    uint8_t *const *pieces = src->ctx;
+    uint64_t left = src->len - off;
     uint32_t take = left < cap ? (uint32_t)left : cap;
     for (uint32_t done = 0; done < take;) {
         uint64_t at = off + done;
         uint32_t in_piece = API_TEXT_PIECE - (uint32_t)(at % API_TEXT_PIECE);
         uint32_t part = take - done < in_piece ? take - done : in_piece;
-        memcpy(dst + done, stmt->pieces[at / API_TEXT_PIECE] + at % API_TEXT_PIECE, part);
+        memcpy(dst + done, pieces[at / API_TEXT_PIECE] + at % API_TEXT_PIECE, part);
         done += part;
     }
     *n = take;
@@ -549,7 +549,7 @@ static cn_status run_plan_load(struct api_run *run, bool *loaded)
     cn_status status = store_graph_default(run->txn, &run->graph, &catalog_id);
     if (status != CN_OK && status != CN_ERR_ENTITY_NOT_FOUND) return status;
     // A GQL plan kept on the default graph does not serve a session that set another graph since.
-    if (run->stmt->lang == CN_LANG_GQL && run->conn->gql_graph_len != 0) return CN_OK;
+    if (run->stmt->lang == CN_LANG_GQL && (run->conn->gql_graph.len || run->stmt->gql.session == LANG_SESSION_SET_GRAPH)) return CN_OK;
     // A transaction that changed the catalog sees a catalog no version names: it compiles, and keeps nothing.
     if (!plan->valid || txn_catalog_changed(run->txn) || plan->catalog_version != txn_catalog_version(run->txn) ||
         plan->graph != run->graph || plan->key != run_plan_key(run, plan->value_keyed))
@@ -663,11 +663,11 @@ static cn_status phase_open(struct api_run *run)
         CN_TRY(mem_chunk_alloc(&run->chunk, sizeof(struct lang_compile), 16, &compile));
         run->compile = compile;
     }
-    const struct base_src text = {.len = run->stmt->text_len, .read_at = text_read, .ctx = run->stmt};
+    const struct base_src text = {.len = run->stmt->text_len, .read_at = text_read, .ctx = run->stmt->pieces};
     if (run->op == API_OP_PREPARE) run->ctx.param = nullptr; // a prepare has no values: front ends that need them defer
     CN_TRY(lang_compile_open(run->compile, &run->ctx, run->stmt->lang, &text,
                              run->op == API_OP_EXECUTE ? &run->types : nullptr, run->stmt->flags));
-    run->compile->gql_graph = (cn_slice){run->conn->gql_graph, run->conn->gql_graph_len};
+    run->compile->gql_graph = (struct base_src){run->conn->gql_graph.len, text_read, run->conn->gql_graph.pieces};
     run->compile_open = true;
     run->phase = PH_LANG;
     return CN_OK;
@@ -696,6 +696,36 @@ static cn_status run_access(struct api_run *run, bool read_only)
     return CN_OK;
 }
 
+static cn_status gql_save_name(struct api_run *run)
+{
+    struct api_graph_name *name = &run->gql_set;
+    struct lang_scanner *scan = lang_compile_scanner(run->compile);
+    const struct lang_token *token = &run->compile->gql_set;
+    CN_TRY(lang_token_text(scan, token, nullptr, 0, &name->len));
+    const uint32_t count = (uint32_t)((name->len + API_TEXT_PIECE - 1) / API_TEXT_PIECE);
+    mem_account account;
+    CN_TRY(api_account_open(run->runtime, 1, count + 1, &account));
+    mem_runtime *mem = run->runtime->mem;
+    cn_status status = mem_chunk_init(mem, account, &name->chunk);
+    if (status != CN_OK) {
+        mem_account_close(mem, account);
+        return status;
+    }
+    void *ptr;
+    CN_TRY(api_chunk_alloc(mem, &name->chunk, (uint32_t)(count * sizeof *name->pieces), &ptr));
+    name->pieces = ptr;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint64_t off = (uint64_t)i * API_TEXT_PIECE;
+        const uint32_t len = name->len - off < API_TEXT_PIECE ? (uint32_t)(name->len - off) : API_TEXT_PIECE;
+        uint32_t got;
+        CN_TRY(api_chunk_alloc(mem, &name->chunk, len, &ptr));
+        CN_TRY(lang_token_text_at(scan, token, off, ptr, len, &got));
+        if (got != len) return CN_ERR_INTERNAL;
+        name->pieces[i] = ptr;
+    }
+    return CN_OK;
+}
+
 static cn_status phase_lang(struct api_run *run, bool *done)
 {
     bool compiled = false;
@@ -708,7 +738,10 @@ static cn_status phase_lang(struct api_run *run, bool *done)
         struct plan_sem sem;
         CN_TRY(plan_sem_get(&run->arena, &sem));
         memcpy(&run->stmt->gql, sem.pad, sizeof run->stmt->gql);
-        if (run->op == API_OP_EXECUTE) run->graph = run->stmt->gql.graph;
+        if (run->op == API_OP_EXECUTE) {
+            run->graph = run->stmt->gql.graph;
+            if (run->stmt->gql.session == LANG_SESSION_SET_GRAPH) CN_TRY(gql_save_name(run));
+        }
     }
     // EXPLAIN runs only the rows that describe the plan.
     bool read_only =
@@ -1116,7 +1149,7 @@ static void commit_event(struct base_events *events, cn_status status, const str
 
 static cn_status phase_commit(struct api_run *run, bool *done)
 {
-    cn_status status = ckpt_commit(run->engine->ckpt, run->txn, run->ctx.wait, &run->commit);
+    cn_status status = ckpt_commit_owned(run->engine->ckpt, run->txn, run->ctx.wait, &run->commit, run->owner);
     if (status == CN_WAIT) return status;
     commit_event(run->engine->events, status, &run->commit);
     job_after_commit(&run->engine->alg, run->txn, status == CN_OK);
@@ -1153,7 +1186,7 @@ static cn_status run_commit_point(void *ctx)
         run->stmt_begun = false;
         CN_TRY(txn_stmt_end(run->txn, CN_OK));
     }
-    cn_status status = ckpt_commit(run->engine->ckpt, run->txn, run->ctx.wait, &run->commit);
+    cn_status status = ckpt_commit_owned(run->engine->ckpt, run->txn, run->ctx.wait, &run->commit, run->owner);
     run->commit_waiting = status == CN_WAIT;
     if (status == CN_WAIT) return status;
     commit_event(run->engine->events, status, &run->commit);
@@ -1380,6 +1413,11 @@ static cn_status run_task(struct api_run *run, uint8_t op, bool interruptible)
     cn_status status = interruptible && period != 0
                            ? sch_request_run(run->runtime->sch, &request, period, run_poll, run)
                            : sch_request_run(run->runtime->sch, &request, 0, nullptr, nullptr);
+    // Cleanup must run even when task admission was temporarily full.
+    while (!interruptible && status == CN_ERR_BUSY && atomic_load(&request.host_word) == 0)
+        status = sch_request_run(run->runtime->sch, &request, 0, nullptr, nullptr);
+    if (status == CN_ERR_BUSY && atomic_load(&request.host_word) == 0)
+        base_error_set(&run->error, status, 0, "no scheduler slot for the statement");
     if (status == CN_ERR_CANCELLED && run->timed_out)
         base_error_set(&run->error, CN_ERR_CANCELLED, 0, "the statement ran past its CN_STMT_TIMEOUT_MS");
     // A failed host read cancels the task; the statement fails with the host's error.
@@ -1449,6 +1487,7 @@ static void run_free(struct api_run *run)
     mem_account account = run->account;
     mem_chunk chunk = run->chunk;
     const bool retired = run->retired;
+    api_graph_clear(runtime, &run->gql_set);
     api_arrow_in_close(run);
     run_sink_abandon(run);
     if (run->owner != nullptr) sch_owner_close(runtime->sch, run->owner);
@@ -2132,14 +2171,10 @@ static cn_status gql_end(struct api_runtime *runtime, struct api_conn *conn, str
             (void)txn_begin(ckpt_txn_mgr(run->engine->ckpt), TXN_READ_ONLY, nullptr, run->engine->busy_timeout_ms,
                             &run->view);
     }
+    if (act->session != 0) api_graph_clear(runtime, &conn->gql_graph);
     if (act->session == LANG_SESSION_SET_GRAPH) {
-        for (uint32_t i = 0; i < act->name_len; i++) {
-            const uint64_t at = (uint64_t)act->name_off + i;
-            conn->gql_graph[i] = stmt->pieces[at / API_TEXT_PIECE][at % API_TEXT_PIECE];
-        }
-        conn->gql_graph_len = act->name_len;
-    } else if (act->session != 0) {
-        conn->gql_graph_len = 0;
+        conn->gql_graph = run->gql_set;
+        run->gql_set = (struct api_graph_name){0};
     }
     if (act->session == LANG_SESSION_CLOSE && conn->txn != nullptr) (void)conn_txn_end(runtime, conn, false, nullptr);
     return CN_OK;
@@ -2427,6 +2462,7 @@ cn_status cn_result_summary(cn_result handle, cn_summary *out)
 /* Transactions. */
 struct txn_end {
     struct api_engine *engine;
+    struct sch_owner *owner;
     struct txn *txn;
     struct cn_commit_info info;
     bool commit;
@@ -2440,7 +2476,7 @@ static enum sch_turn_result txn_end_turn(void *state, struct sch_wait_desc *wait
         *status = CN_OK;
         return SCH_DONE;
     }
-    *status = ckpt_commit(end->engine->ckpt, end->txn, wait, &end->info);
+    *status = ckpt_commit_owned(end->engine->ckpt, end->txn, wait, &end->info, end->owner);
     if (*status == CN_WAIT) return SCH_WAIT;
     commit_event(end->engine->events, *status, &end->info);
     if (*status == CN_OK) api_engine_maintain(end->engine);
@@ -2464,8 +2500,9 @@ static cn_status conn_txn_end(struct api_runtime *runtime, struct api_conn *conn
                           .txn = conn->txn,
                           .commit = commit && !conn->txn_read_only && txn_id(conn->txn) != 0};
     struct sch_request request = {.turn = txn_end_turn, .state = &end};
-    conn->txn = nullptr;
     CN_TRY(sch_owner_open(runtime->sch, SCH_TICKETS_DEFAULT, commit ? &conn->cancel : nullptr, &request.owner));
+    end.owner = request.owner;
+    conn->txn = nullptr;
     cn_status status = end.commit && conn->poll != nullptr
                            ? sch_request_run(runtime->sch, &request, conn->interrupt_ms, conn_poll, conn)
                            : sch_request_run(runtime->sch, &request, 0, nullptr, nullptr);

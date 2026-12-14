@@ -12,8 +12,8 @@ struct bfs {
     struct pc_array order; /* ranks in visit order */
     struct alg_edge_iter it;
     uint64_t max_level, n_order, lo, hi, at, level_no;
-    uint64_t seeds[ALG_LIST_MAX];
-    uint32_t n_seeds;
+    struct pc_array seeds;
+    uint64_t n_seeds;
     uint8_t phase;
     bool it_open;
 };
@@ -50,7 +50,7 @@ static cn_status bfs_start(struct alg_run *run)
     uint64_t n = core->n_nodes;
     CN_TRY(alg_state_array(run, &bfs->level, n, 8, true));
     CN_TRY(alg_state_array(run, &bfs->order, n, 8, true));
-    if (!core->all_sources) CN_TRY(alg_sources(core, bfs->seeds, &bfs->n_seeds));
+    if (!core->all_sources) CN_TRY(alg_sources(run, &bfs->seeds, &bfs->n_seeds));
     bfs->phase = BFS_SEED;
     return CN_OK;
 }
@@ -70,7 +70,9 @@ static cn_status bfs_step(struct alg_run *run, struct sch_wait_desc *wait, bool 
         switch (bfs->phase) {
         case BFS_SEED:
             if (core->all_sources ? bfs->at < core->n_nodes : bfs->at < bfs->n_seeds) {
-                CN_TRY(bfs_visit(bfs, core->all_sources ? bfs->at : bfs->seeds[bfs->at], 0));
+                uint64_t seed = bfs->at;
+                if (!core->all_sources) CN_TRY(alg_get_u64(&bfs->seeds, bfs->at, &seed));
+                CN_TRY(bfs_visit(bfs, seed, 0));
                 bfs->at++;
                 continue;
             }
@@ -133,8 +135,8 @@ static cn_status bfs_step(struct alg_run *run, struct sch_wait_desc *wait, bool 
 static const struct func_column level_cols[] = {ALG_COL("node", FMT_TAG_NODE, false),
                                                 ALG_COL("level", FMT_TAG_INTEGER, false)};
 
-const struct alg_desc alg_bfs = {"bfs", 1, ALG_EXACT, level_cols, 2, sizeof(struct bfs), bfs_plan, bfs_start, bfs_step};
-const struct alg_desc alg_khop = {"khop",    1,         ALG_EXACT, level_cols, 2, sizeof(struct bfs),
+const struct alg_desc alg_bfs = {"bfs", 2, ALG_EXACT, level_cols, 2, sizeof(struct bfs), bfs_plan, bfs_start, bfs_step};
+const struct alg_desc alg_khop = {"khop",    2,         ALG_EXACT, level_cols, 2, sizeof(struct bfs),
                                   khop_plan, bfs_start, bfs_step};
 
 /* A Dijkstra queue entry: the non-negative distance's bits and the rank, big-endian, so memcmp is the order. */
@@ -190,8 +192,7 @@ static cn_status sssp_start(struct alg_run *run)
 {
     struct alg_core *core = alg_core_of(run);
     struct sssp *sssp = alg_self(run);
-    uint32_t n = 0;
-    CN_TRY(alg_sources(core, &sssp->source, &n));
+    CN_TRY(alg_source_rank(core, 0, &sssp->source));
     CN_TRY(alg_state_array(run, &sssp->dist, core->n_nodes, sizeof(struct sssp_elem), false));
     const struct sssp_elem src = {0.0, UINT64_MAX};
     CN_TRY(alg_set(&sssp->dist, sssp->source, &src));
@@ -513,8 +514,8 @@ struct central {
     struct trav trav;
     struct sorter sort;
     struct val_xacc36 sum;
-    uint64_t ranks[ALG_LIST_MAX];
-    uint32_t n_ranks;
+    struct pc_array ranks;
+    uint64_t n_ranks;
     uint64_t at, reached, source;
     uint32_t kind;
     bool in_source, emitting;
@@ -558,7 +559,7 @@ static cn_status central_start(struct alg_run *run)
 {
     struct alg_core *core = alg_core_of(run);
     struct central *cen = alg_self(run);
-    if (!core->all_sources) CN_TRY(alg_sources(core, cen->ranks, &cen->n_ranks));
+    if (!core->all_sources) CN_TRY(alg_sources(run, &cen->ranks, &cen->n_ranks));
     return trav_open(run, &cen->trav);
 }
 
@@ -635,7 +636,8 @@ static cn_status central_step(struct alg_run *run, struct sch_wait_desc *, bool 
                 *done = true;
                 return CN_OK;
             }
-            cen->source = core->all_sources ? cen->at : cen->ranks[cen->at];
+            cen->source = cen->at;
+            if (!core->all_sources) CN_TRY(alg_get_u64(&cen->ranks, cen->at, &cen->source));
             cen->at++;
             cen->reached = 0;
             cen->sum = (struct val_xacc36){0};
@@ -670,8 +672,8 @@ static const struct func_column apsp_cols[] = {ALG_COL("source", FMT_TAG_NODE, f
                                                ALG_COL("distance", FMT_TAG_FLOAT, false)};
 
 const struct alg_desc alg_closeness = {
-    "closeness", 1, ALG_EXACT, score_cols, 2, sizeof(struct central), closeness_plan, central_start, central_step};
+    "closeness", 2, ALG_EXACT, score_cols, 2, sizeof(struct central), closeness_plan, central_start, central_step};
 const struct alg_desc alg_harmonic = {
-    "harmonic", 1, ALG_EXACT, score_cols, 2, sizeof(struct central), harmonic_plan, central_start, central_step};
+    "harmonic", 2, ALG_EXACT, score_cols, 2, sizeof(struct central), harmonic_plan, central_start, central_step};
 const struct alg_desc alg_apsp = {
-    "apsp", 1, ALG_EXACT, apsp_cols, 3, sizeof(struct central), apsp_plan, central_start, central_step};
+    "apsp", 2, ALG_EXACT, apsp_cols, 3, sizeof(struct central), apsp_plan, central_start, central_step};

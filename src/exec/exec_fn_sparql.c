@@ -692,7 +692,7 @@ static cn_status fn_substr(struct exec_ctx *ctx, const val_ref *args, uint32_t n
     bool okay = false;
     double start = 0, length = INFINITY;
     CN_TRY(str_arg(ctx, &args[0], &lit, &okay));
-    if (!okay || !fn_number_of(&args[1], &start) || (n == 3 && !fn_number_of(&args[2], &length)))
+    if (!okay || !fn_number_of(ctx, &args[1], &start) || (n == 3 && !fn_number_of(ctx, &args[2], &length)))
         return error_value(out);
     double first = xpath_round(start), last = n == 3 ? first + xpath_round(length) : INFINITY;
     uint64_t from = 0, upto = 0;
@@ -841,7 +841,6 @@ enum : uint8_t { R_ABS, R_CEIL, R_FLOOR, R_ROUND };
 static cn_status dec_round(struct exec_ctx *ctx, const val_ref *value, uint8_t how, val_ref *out)
 {
     static const val_ref one = {.tag = FMT_TAG_INTEGER, .u.i = 1}, zero = {.tag = FMT_TAG_INTEGER};
-    struct fn_enc_sink enc = {{fn_enc_write}, 0, {0}};
     int8_t sign = 0;
     CN_TRY(sign_of(ctx, value, &sign));
     if (how == R_ABS) {
@@ -849,8 +848,7 @@ static cn_status dec_round(struct exec_ctx *ctx, const val_ref *value, uint8_t h
             *out = *value;
             return CN_OK;
         }
-        CN_TRY(fn_dec_status(ctx, val_dec_sub(&zero, value, &enc.base)));
-        return enc_value(ctx, &enc, out);
+        return fn_decimal(ctx, VAL_DEC_SUB, &zero, value, 0, 0, out);
     }
     val_ref base = *value, cut;
     if (how == R_ROUND) {
@@ -862,13 +860,10 @@ static cn_status dec_round(struct exec_ctx *ctx, const val_ref *value, uint8_t h
         CN_TRY(val_dec_parse(&src, &half.base));
         base_cursor cur = {half.bytes, half.bytes + half.len};
         if (!val_decode(&cur, &half_value)) return CN_ERR_INTERNAL;
-        CN_TRY(fn_dec_status(ctx, val_dec_add(value, &half_value, &enc.base)));
-        CN_TRY(enc_value(ctx, &enc, &base));
+        CN_TRY(fn_decimal(ctx, VAL_DEC_ADD, value, &half_value, 0, 0, &base));
         CN_TRY(sign_of(ctx, &base, &sign));
-        enc.len = 0;
     }
-    CN_TRY(fn_dec_status(ctx, val_dec_div(&base, &one, 0, VAL_ROUND_DOWN, &enc.base)));
-    CN_TRY(enc_value(ctx, &enc, &cut));
+    CN_TRY(fn_decimal(ctx, VAL_DEC_DIV, &base, &one, 0, VAL_ROUND_DOWN, &cut));
     int8_t tri = 0;
     CN_TRY(val_equal(&cut, &base, VAL_CMP_SPARQL_VALUE, ctx->vals, &tri));
     bool down = how != R_CEIL && sign < 0, raise = how == R_CEIL && sign > 0;
@@ -876,14 +871,12 @@ static cn_status dec_round(struct exec_ctx *ctx, const val_ref *value, uint8_t h
         *out = cut;
         return CN_OK;
     }
-    enc.len = 0;
-    CN_TRY(fn_dec_status(ctx, (down ? val_dec_sub : val_dec_add)(&cut, &one, &enc.base)));
-    return enc_value(ctx, &enc, out);
+    return fn_decimal(ctx, down ? VAL_DEC_SUB : VAL_DEC_ADD, &cut, &one, 0, 0, out);
 }
 
 static cn_status rounding(struct exec_ctx *ctx, const val_ref *value, uint8_t how, val_ref *out)
 {
-    if (value->tag == FMT_TAG_DECIMAL) return dec_round(ctx, value, how, out);
+    if (fn_tag(value) == FMT_TAG_DECIMAL) return dec_round(ctx, value, how, out);
     if (value->tag == FMT_TAG_INTEGER) {
         if (how == R_ABS && value->u.i == INT64_MIN) {
             static const char digits[] = "9223372036854775808";
@@ -1526,7 +1519,7 @@ static cn_status cast_float(struct exec_ctx *ctx, const val_ref *args, uint32_t,
 {
     const val_ref *value = &args[0];
     double num = 0;
-    bool okay = fn_number_of(value, &num);
+    bool okay = fn_number_of(ctx, value, &num);
     if (value->tag == FMT_TAG_TRUE || value->tag == FMT_TAG_FALSE) {
         num = value->tag == FMT_TAG_TRUE;
         okay = true;
@@ -1545,7 +1538,7 @@ static cn_status cast_double(struct exec_ctx *ctx, const val_ref *args, uint32_t
 {
     const val_ref *value = &args[0];
     double num = 0;
-    bool okay = fn_number_of(value, &num);
+    bool okay = fn_number_of(ctx, value, &num);
     if (value->tag == FMT_TAG_TRUE || value->tag == FMT_TAG_FALSE) {
         num = value->tag == FMT_TAG_TRUE;
         okay = true;
@@ -1567,7 +1560,7 @@ static cn_status cast_boolean(struct exec_ctx *ctx, const val_ref *args, uint32_
         *out = *value;
         return CN_OK;
     }
-    if (fn_number_of(value, &num)) return boolean(num != 0 && !isnan(num), out);
+    if (fn_number_of(ctx, value, &num)) return boolean(num != 0 && !isnan(num), out);
     if (fn_tag(value) != FMT_TAG_STRING) return error_value(out);
     struct fn_text text = {0};
     uint8_t chars[5] = {0};

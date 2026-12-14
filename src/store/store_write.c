@@ -488,6 +488,29 @@ static cn_status node_labels(struct txn *txn, uint64_t graph, uint64_t node, boo
 static cn_status endpoint_ruled(struct txn *txn, uint64_t graph, uint64_t type, bool *ruled);
 static cn_status stmt_defer(struct txn *txn, uint64_t fk_id, const struct store_key *group);
 
+/* A later property write can complete a newly created or relabelled element. Check the final image. */
+static cn_status defer_presence(struct txn *txn, const struct store_owner *owner)
+{
+    if (*txn_stmt_state(txn) == nullptr) return CN_OK;
+    const bool rel = owner->kind == FMT_TAG_RELATIONSHIP;
+    struct store_cat_cursor cur;
+    struct cat_entry entry;
+    store_constraints_open(txn, owner->graph, &cur);
+    cn_status status;
+    while ((status = store_constraints_next(txn, &cur, &entry)) == CN_OK) {
+        if (entry.kind != CAT_CONSTRAINT) continue;
+        struct cat_constraint con;
+        CN_TRY(store_cat_constraint_decode(&entry, &con));
+        if (con.kind != CAT_CONSTRAINT_NOT_NULL && con.kind != CAT_CONSTRAINT_NODE_KEY) continue;
+        if (con.element != (rel ? CAT_ELEM_REL : CAT_ELEM_NODE) || (rel && con.label != owner->type)) continue;
+        struct store_key key;
+        const uint64_t ids[] = {owner->graph, owner->node, owner->type, owner->dst, owner->rel_id};
+        store_key_ids(&key, rel ? FMT_KS_OUT : FMT_KS_NODE, ids, rel ? 5 : 2);
+        return stmt_defer(txn, 0, &key);
+    }
+    return status == CN_EOF ? CN_OK : status;
+}
+
 cn_status store_rel_create(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait, uint64_t graph,
                            uint64_t src, uint64_t type, uint64_t dst, uint64_t *rel_id)
 {
@@ -507,6 +530,10 @@ cn_status store_rel_create(struct txn *txn, struct store_wstate *wst, struct sch
             struct store_key key;
             store_key_ids(&key, FMT_KS_OUT, (const uint64_t[]){graph, src, type, dst, state->v[0]}, 5);
             CN_TRY(stmt_defer(txn, 0, &key));
+        } else {
+            const struct store_owner owner = {.kind = FMT_TAG_RELATIONSHIP, .graph = graph, .node = src,
+                                              .type = type, .dst = dst, .rel_id = state->v[0]};
+            CN_TRY(defer_presence(txn, &owner));
         }
         state->started = true;
     }
@@ -808,6 +835,8 @@ cn_status store_node_create(struct txn *txn, struct store_wstate *wst, struct sc
     if (!state->started) {
         CN_TRY(graph_start(txn, state, graph));
         CN_TRY(txn_seq_take(txn, FMT_SEQ_NODE, graph, 1, wait, &state->v[0]));
+        if (label_set != 0)
+            CN_TRY(defer_presence(txn, &(struct store_owner){.kind = FMT_TAG_NODE, .graph = graph, .node = state->v[0]}));
         state->started = true;
     }
     struct node_work *work = node_work(txn);
@@ -1557,6 +1586,34 @@ static cn_status endpoint_end(struct txn *txn, const struct store_key *key, uint
     struct endpoint_rule rule;
     cn_status status;
     store_constraints_open(txn, graph, &cur);
+    struct store_owner owner = owner_like(graph, rel ? CAT_ELEM_REL : CAT_ELEM_NODE);
+    owner.node = node;
+    if (rel) {
+        owner.type = type;
+        owner.dst = be64(key->b + 26);
+        owner.rel_id = be64(key->b + 34);
+    }
+    struct cat_entry entry;
+    while ((status = store_constraints_next(txn, &cur, &entry)) == CN_OK) {
+        if (entry.kind != CAT_CONSTRAINT) continue;
+        struct cat_constraint con;
+        CN_TRY(store_cat_constraint_decode(&entry, &con));
+        if (con.kind != CAT_CONSTRAINT_NOT_NULL && con.kind != CAT_CONSTRAINT_NODE_KEY) continue;
+        if (con.element != (rel ? CAT_ELEM_REL : CAT_ELEM_NODE)) continue;
+        bool covered = type == con.label;
+        if (!rel) CN_TRY(label_covers(txn, labels[0], con.label, &covered));
+        if (!covered) continue;
+        for (uint32_t i = 0; i < con.n_props; i++) {
+            val_ref value;
+            CN_TRY(owner_value(txn, &owner, con.props[i], work->scan[0].val, &value, &found));
+            if (!found || value.tag == FMT_TAG_NULL) {
+                *broken = con.id;
+                return CN_OK;
+            }
+        }
+    }
+    if (status != CN_EOF) return status;
+    store_constraints_open(txn, graph, &cur);
     while ((status = endpoint_next(txn, &cur, &rule)) == CN_OK)
         for (uint32_t end = 0; end < 2 && (!rel || rule.type == type); end++) {
             bool covered = rule.label[end] == 0;
@@ -1929,7 +1986,8 @@ cn_status store_node_set_labels(struct txn *txn, struct store_wstate *wst, struc
     CN_TRY(coverage_notify(txn, state, wait, &owner, state->v[0], label_set, NOTIFY_SLOT));
     const struct key_change chg_keys = {.owner = &owner, .before = state->v[0], .after = label_set};
     CN_TRY(keys_change(txn, state, wait, &chg_keys, KEYS_SLOT));
-    return endpoint_drop_check(txn, wait, graph, node, state->v[0], label_set);
+    CN_TRY(endpoint_drop_check(txn, wait, graph, node, state->v[0], label_set));
+    return defer_presence(txn, &owner);
 }
 
 /* v[0] the label set, v[1] the property set; flag: a detach is deleting relationship v[2..5], its change state in
@@ -2855,7 +2913,7 @@ cn_status store_prop_put(struct txn *txn, struct store_wstate *wst, struct sch_w
                                                      &ent->state, stmt->ctx, &ent->change, wait, &ent->prep));
         memset(&ent->change, 0, sizeof ent->change);
     }
-    return CN_OK;
+    return value == nullptr || value->tag == FMT_TAG_NULL ? defer_presence(txn, owner) : CN_OK;
 }
 
 /* v[0] the name id, v[2] the model, v[3] its key's disambiguator, v[5] the stage: 0 the name's dictionary entries, 1

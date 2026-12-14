@@ -162,6 +162,18 @@ int sort_compare(struct sort_state *sst, const uint8_t *key_a, uint32_t a_len, u
                  uint32_t b_len, uint64_t b_seq)
 {
     uint32_t prefix = sst->spec.prefix_len;
+    if (sst->spec.compare != nullptr) {
+        int order = 0;
+        cn_status status = sst->spec.compare(sst->spec.compare_ctx, (cn_slice){key_a, a_len},
+                                            (cn_slice){key_b, b_len}, &order);
+        if (status != CN_OK) {
+            sort_fail(sst, status);
+            return 0;
+        }
+        if (order) return order;
+        CN_ASSERT(a_seq != b_seq);
+        return a_seq < b_seq ? -1 : 1;
+    }
     uint32_t common = a_len < b_len ? a_len : b_len;
     if (common > prefix) common = prefix;
     int cmp = memcmp(key_a, key_b, common);
@@ -508,6 +520,7 @@ cn_status sort_open(struct sorter *sst, struct run_ctx *ctx, const struct sort_s
     CN_ASSERT(spec->slabs >= (spec->long_keys ? SORT_SLABS_LONG_MIN : SORT_SLABS_MIN));
     CN_ASSERT(spec->prefix_len >= 1 && spec->prefix_len <= SORT_PREFIX_MAX);
     CN_ASSERT(!(spec->unique && spec->combine != nullptr));
+    CN_ASSERT(!spec->compare || (!spec->unique && !spec->combine && !spec->long_keys && spec->prefix_len >= 16));
     CN_ASSERT(ctx->cancel != nullptr);
     struct sort_state *state = (struct sort_state *)sst->state;
     memset(state, 0, sizeof(*state));

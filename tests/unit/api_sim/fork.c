@@ -22,7 +22,8 @@ static cn_status run(cn_stmt stmt)
 CN_TEST(u_api_fork)
 {
     os_sim_reset(7);
-    const cn_open_options options = {.struct_size = sizeof options, .memory_limit = 32ull << 20, .threads = 2};
+    const cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                                     .struct_size = sizeof options, .memory_limit = 32ull << 20, .threads = 2};
     const char path[] = "C:\\fork.cndb", other[] = "C:\\other.cndb", text[] = "CREATE (:A {i: 1})";
     cn_db db, db2;
     cn_conn conn, conn2;

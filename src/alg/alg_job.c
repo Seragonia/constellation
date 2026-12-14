@@ -395,6 +395,8 @@ static cn_status read_ack(struct store_iter *iter, struct txn *txn, struct run_c
 }
 
 /* The KS_JOB row, the "ack" position and whether a state is stored, from the open transaction. */
+static const char *const arg_names[] = {"labels", "types", "sources", "options"};
+
 static cn_status read_row(struct alg_job *slot)
 {
     struct job_work *work = slot->work.ptr;
@@ -404,6 +406,14 @@ static cn_status read_row(struct alg_job *slot)
     CN_TRY(
         read_value(&work->iter, slot->txn, &slot->ctx, slice(key, ALG_JOB_KEY_BYTES), work->row, JOB_ROW_BYTES, &len));
     CN_TRY(alg_job_row_decode(slice(work->row, len), &slot->row));
+    struct alg_args *args = &slot->row.args;
+    val_ref *values[] = {&args->labels, &args->types, &args->sources, &args->options};
+    for (uint32_t i = 0; i < 4; i++) {
+        if (values[i]->tag != FMT_TAG_LOB_REF) continue;
+        cn_slice arg_key = slice(key, key_state(key, slot->id, arg_names[i]));
+        CN_TRY(find_value(&work->iter, slot->txn, &slot->ctx, arg_key, work->state, sizeof work->state, values[i]));
+        if (values[i]->tag != FMT_TAG_LOB_REF) return CN_ERR_CORRUPT_PAGE;
+    }
     CN_TRY(read_ack(&work->iter, slot->txn, &slot->ctx, slot->id, &slot->row.status.acked));
     cn_status status = find_value(&work->iter, slot->txn, &slot->ctx, slice(key, key_state(key, slot->id, "state")),
                                   work->state, sizeof work->state, &slot->state_value);
@@ -594,9 +604,10 @@ static cn_status drop_del(struct alg_job *slot, struct sch_wait_desc *wait)
     // The job's own rows, then its pin when it still has one.
     static const char *const names[2] = {"state", "ack"};
     uint8_t key[JOB_KEY_BYTES];
-    for (; slot->end_step < 3; slot->end_step++) {
+    for (; slot->end_step < 7; slot->end_step++) {
         uint32_t len = slot->end_step == 0 ? (alg_job_key(key, slot->id), ALG_JOB_KEY_BYTES)
-                                           : key_state(key, slot->id, names[slot->end_step - 1]);
+                                           : key_state(key, slot->id, slot->end_step < 3 ? names[slot->end_step - 1]
+                                                                                     : arg_names[slot->end_step - 3]);
         CN_TRY(store_del(slot->txn, &slot->wst, wait, slice(key, len)));
         slot->wst = (struct store_wstate){0};
     }
@@ -789,11 +800,11 @@ static cn_status spawn(const struct alg_env *env, uint64_t job, uint8_t mode, bo
 }
 
 /* The slot txn reserved for the submission in progress, else a free one reserved now. */
-static struct alg_job *reserve(const struct alg_env *env, const struct txn *txn)
+static struct alg_job *reserve(const struct alg_env *env, const struct txn *txn, uint64_t job)
 {
     for (uint32_t i = 0; i < JOB_SLOTS; i++) {
         struct alg_job *slot = &env->jobs->slots[i];
-        if (slot_reserved(slot) && slot->reserver == txn && slot->id == 0) return slot;
+        if (slot_reserved(slot) && slot->reserver == txn && slot->id == job) return slot;
     }
     for (uint32_t i = 0; i < JOB_SLOTS; i++) {
         struct alg_job *slot = &env->jobs->slots[i];
@@ -803,6 +814,7 @@ static struct alg_job *reserve(const struct alg_env *env, const struct txn *txn)
             continue;
         slot->id = 0;
         slot->reserver = txn;
+        slot->end_step = 0;
         return slot;
     }
     return nullptr;
@@ -868,12 +880,20 @@ cn_status job_submit(struct txn *txn, struct run_ctx *ctx, const struct alg_env 
     if (opts->mode < ALG_MODE_TABLE || opts->mode > ALG_MODE_STREAM) return CN_ERR_ARGUMENT;
     if (opts->mode == ALG_MODE_PROPERTY && (desc->n_cols < 2 || desc->cols[0].types != 1u << FMT_TAG_NODE))
         return CN_ERR_ARGUMENT;
+    struct alg_job *slot = reserve(env, txn, *job);
+    if (slot == nullptr) return CN_ERR_BUSY;
     if (*job == 0) {
-        // The task's slot is taken now, so a committed submission always has one to start in.
-        struct alg_job *slot = reserve(env, txn);
-        if (slot == nullptr) return CN_ERR_BUSY;
         CN_TRY(txn_seq_take(txn, FMT_SEQ_JOB, 0, 1, wait, job));
         slot->id = *job;
+    }
+    const val_ref *values[] = {&args->labels, &args->types, &args->sources, &args->options};
+    for (; slot->end_step < 4; slot->end_step++) {
+        const val_ref *arg = values[slot->end_step];
+        if (arg->tag != FMT_TAG_LOB_REF) continue;
+        uint8_t arg_key[JOB_KEY_BYTES];
+        uint32_t n = key_state(arg_key, *job, arg_names[slot->end_step]);
+        CN_TRY(store_put(txn, wst, wait, slice(arg_key, n), arg));
+        *wst = (struct store_wstate){0};
     }
     const struct alg_job_row row = {
         .name = {(const uint8_t *)desc->name, strlen(desc->name)},

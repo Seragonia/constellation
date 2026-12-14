@@ -11,10 +11,8 @@ struct exec_ctx;
 struct sch_wait_desc;
 
 enum : uint32_t {
-    LD_SOURCES_MAX = 65535,
-    LD_JOB_BYTES = 17920,
+    LD_JOB_BYTES = 18944,
 };
-enum : uint64_t { LD_ROWS_PER_SOURCE_MAX = 1ull << 48 };
 
 /* The names and texts of a spec are short or long. A long one, of more than LD_TEXT_SHORT_MAX bytes, is a temp large
  * value of text: its cn_slice has the text's length and points at the value's lob_loc. Paths are always short. */

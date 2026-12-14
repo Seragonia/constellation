@@ -121,7 +121,6 @@ static void refusals_body(void *arg, uint32_t, int *failed)
         {"g.io('data.json').read()", CN_ERR_NOT_ALLOWED, "io() reads and writes files"},
         {"g.tx().commit()", CN_ERR_UNSUPPORTED, "tx() does not return traversal results"},
         {"g.call('tinker.search')", CN_ERR_SEMANTIC, "call() names no procedure with these parameters"},
-        {"g.V(); g.E()", CN_ERR_UNSUPPORTED, "several Gremlin queries"},
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         cn_status status = gremlin_test_run(test, cases[i].text, true, &state);
@@ -148,7 +147,9 @@ CN_TEST(u_gremlin_refusals)
 static cn_status compile_text(struct plan_test *test, const char *text, plan_ref *root, uint32_t *turns)
 {
     static struct lang_compile compile; // holds the scanner and parser, larger than a test frame may be
-    struct exec_ctx ctx = {.run = test->base.ctx, .arena = &test->arena};
+    struct exec_funcs *funcs = nullptr;
+    CN_TRY(exec_funcs_open(&funcs, test->base.ctx.runtime, test->base.ctx.account));
+    struct exec_ctx ctx = {.run = test->base.ctx, .arena = &test->arena, .funcs = funcs};
     cn_slice bytes = {(const uint8_t *)text, strlen(text)};
     struct base_src src = base_src_slice(&bytes);
     cn_status status = lang_compile_open(&compile, &ctx, CN_LANG_GREMLIN, &src, nullptr, 0);
@@ -160,6 +161,7 @@ static cn_status compile_text(struct plan_test *test, const char *text, plan_ref
     }
     *root = lang_compile_result(&compile);
     lang_compile_close(&compile);
+    exec_funcs_close(funcs);
     return status;
 }
 
@@ -170,7 +172,7 @@ static void frontend_body(void *arg, uint32_t, int *failed)
     plan_ref root = 0;
     uint32_t turns = 0;
     CN_CHECK(compile_text(test, "g.V().out('knows').values('name')", &root, &turns) == CN_OK);
-    CN_CHECK(plan_test_shape_is(test, root, "0Result 1Filter 2Project 3Expand 4Scan"));
+    CN_CHECK(plan_test_shape_is(test, root, "0Result 1Unwind 2Expand 3Scan"));
     static char long_text[64 * 1024];
     size_t n = (size_t)snprintf(long_text, sizeof long_text, "g.V()");
     for (uint32_t i = 0; i < 3000; i++) n += (size_t)snprintf(long_text + n, sizeof long_text - n, ".out()");
@@ -271,14 +273,13 @@ static void has_semantics_body(void *arg, uint32_t, int *failed)
         {"g.V().has(T.label, P.within('Q', 'X'))", "0Result 1Filter 2Scan"},
         {"g.V().hasLabel(P.eq('Q'))", "0Result 1Filter 2Scan"},
         {"g.V().choose(hasLabel('Q'), values('name'), values('age'))",
-         "0Result 1Apply 2Apply 3Scan 3Project 4Filter 5Argument 2Union 3Project 4Filter 5Project 6Filter 7Argument "
-         "3Project 4Filter 5Project 6Filter 7Argument"},
+         "0Result 1Apply 2Apply 3Scan 3Project 4Filter 5Argument 2Union 3Project 4Unwind 5Filter 6Argument "
+         "3Project 4Unwind 5Filter 6Argument"},
         {"g.V().choose(values('age').is(gt(26)), values('name'), values('age'))",
-         "0Result 1Apply 2Apply 3Scan 3Project 4Filter 5Filter 6Project 7Argument 2Union 3Project 4Filter 5Project "
-         "6Filter "
-         "7Argument 3Project 4Filter 5Project 6Filter 7Argument"},
+         "0Result 1Apply 2Apply 3Scan 3Project 4Filter 5Unwind 6Argument 2Union 3Project 4Unwind 5Filter "
+         "6Argument 3Project 4Unwind 5Filter 6Argument"},
         {"g.V().choose(hasLabel('Q'), values('name'))",
-         "0Result 1Apply 2Apply 3Scan 3Project 4Filter 5Argument 2Union 3Project 4Filter 5Project 6Filter 7Argument "
+         "0Result 1Apply 2Apply 3Scan 3Project 4Filter 5Argument 2Union 3Project 4Unwind 5Filter 6Argument "
          "3Project 4Filter 5Argument"},
     };
     uint32_t stand_ins = 0;
@@ -406,17 +407,17 @@ static void branch_columns_body(void *arg, uint32_t, int *failed)
          "0Result 1Apply 2Apply 3Scan 3Project 4Expand 5Argument 2Union 3Project 4Expand 5Argument 3Project 4Expand "
          "5Filter 6Argument"},
         {"g.V(101).choose(values('age')).option(25, out('K')).option(Pick.none, in('K'))",
-         "0Result 1Apply 2Apply 3Filter 4Scan 3Limit 4Union 5Project 6Filter 7Project 8Argument 5Values 2Union "
+         "0Result 1Apply 2Apply 3Filter 4Scan 3Limit 4Union 5Project 6Unwind 7Argument 5Values 2Union "
          "3Project 4Expand 5Filter 6Argument 3Project 4Expand 5Filter 6Argument 3Project 4Filter 5Argument"},
         {"g.V(100).optional(out('K'))", "0Result 1Project 2Apply 3Filter 4Scan 3Project 4Expand 5Argument"},
         {"g.V(103).optional(out())", "0Result 1Project 2Apply 3Filter 4Scan 3Project 4Expand 5Argument"},
         {"g.V().optional(out('L')).count()", "0Result 1Aggregate 2Project 3Apply 4Scan 4Project 5Expand 6Argument"},
         {"g.V().V()", "0Result 1Join 2Scan 2Scan"},
         {"g.V(100).addE('M').to(V(103)).property('w', 9).values('w')",
-         "0Result 1Filter 2Project 3SetProperty 4Create 5Project 6Apply 7Filter 8Scan 7Limit 8Union 9Project 10Filter "
-         "11Join 12Argument 12Scan 9Values"},
+         "0Result 1Unwind 2SetProperty 3Create 4Project 5Apply 6Filter 7Scan 6Limit 7Union 8Project 9Filter "
+         "10Join 11Argument 11Scan 8Values"},
         {"g.V().values('age').choose(gt(26), constant('old'), constant('young'))",
-         "0Result 1Apply 2Project 3Filter 4Project 5Scan 2Union 3Project 4Project 5Filter 6Argument 3Project 4Project "
+         "0Result 1Apply 2Project 3Unwind 4Scan 2Union 3Project 4Project 5Filter 6Argument 3Project 4Project "
          "5Filter 6Argument"},
     };
     uint32_t stand_ins = 0;
@@ -607,6 +608,7 @@ static void big_literals_body(void *arg, uint32_t, int *failed)
     CN_CHECK(exec_funcs_open(&funcs, test->base.ctx.runtime, test->base.ctx.account) == CN_OK);
     static const char *const lowered[] = {
         "g.V().has('a', 25n)",       "g.V().has('a', -0x19N)",  "g.V().has('a', 1_000.25m)",
+        "g.V().has('a', -1.0000000000000000000000000000000000000000000000000000000000000000000001d)",
         "g.V().has('a', 1.5e-3M)",   "g.V().has('a', 017n)",
         "g.V().has('a', 123456789012345678901234567890123456789012345678901234567890123456789n)",
     };

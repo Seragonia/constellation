@@ -93,6 +93,7 @@ static bool close_at(const char *path, cn_db database, cn_conn conn)
 static cn_status open_db(const char *path, uint64_t log_bytes, cn_db *database)
 {
     cn_open_options options = {
+        .flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
         .struct_size = sizeof options, .memory_limit = 128ull << 20, .threads = 2, .log_bytes = log_bytes};
     return cn_open(path, strlen(path), &options, database, &error);
 }

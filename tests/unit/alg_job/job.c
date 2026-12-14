@@ -104,7 +104,7 @@ static void submit_body(void *arg, uint32_t, int *)
     uint32_t stmt = 0;
     cn_status status = txn_stmt_begin(test->txn, true, &stmt);
     if (status == CN_OK) status = store_stmt_open(test->txn, &ctx);
-    const struct alg_args args = {.labels = {.tag = FMT_TAG_NULL},
+    struct alg_args args = {.labels = {.tag = FMT_TAG_NULL},
                                   .types = {.tag = FMT_TAG_NULL},
                                   .sources = {.tag = FMT_TAG_NULL},
                                   .options = {.tag = FMT_TAG_NULL},
@@ -116,11 +116,20 @@ static void submit_body(void *arg, uint32_t, int *)
     test->job = 0;
     struct alg_desc desc = *alg_find((cn_slice){(const uint8_t *)"wcc", 3});
     if (test->different_version) desc.version++;
+    struct val_builder types = {0};
+    if (status == CN_OK) status = val_builder_init(&types, &ctx, FMT_TAG_LIST);
+    for (uint32_t i = 0; status == CN_OK && i < 1024; i++) {
+        const uint8_t id[9] = {FMT_TAG_INTEGER, 9};
+        status = val_builder_append(&types, (cn_slice){id, sizeof id});
+    }
+    if (status == CN_OK) status = val_builder_finish(&types, &args.types);
+    val_builder_close(&types);
     while (status == CN_OK || status == CN_WAIT) {
         status = job_submit(test->txn, &ctx, &test->env, &desc, &args, &opts, &wst, &wait, &test->job);
         if (status != CN_WAIT) break;
         await(test, &wait);
     }
+    if (args.types.tag == FMT_TAG_LOB_REF) lob_drop_temp(&ctx, (const lob_loc *)(const void *)args.types.u.raw);
     test->result = txn_stmt_end(test->txn, status);
     mem_account_close(test->tst->base.runtime, account);
 }

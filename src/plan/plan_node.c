@@ -389,14 +389,20 @@ static cn_status plan_eager_sites(struct plan_arena *arena, struct plan_walk *wa
 
     // Rules 1, 3 for Apply, 4 and 5: walk up until a barrier separates the write from what runs after it.
     struct plan_walk_rec child = rec;
-    bool above_done = false;
+    bool above_done = false, blocked = false;
     while (child.parent_plus1 != 0) {
         uint64_t parent_at = child.parent_plus1 - 1;
         struct plan_walk_rec parent_rec;
         CN_TRY(plan_walk_get(walk, parent_at, &parent_rec));
         struct plan_node parent;
         CN_TRY(plan_node_read(arena, parent_rec.ref, &parent));
-        if (plan_is_barrier(parent.op)) break;
+        if (parent.op == PLAN_OP_EAGER || parent.op == PLAN_OP_BARRIER) break;
+        // A blocking operator consumes all input but does not publish buffered index changes.
+        if (plan_is_barrier(parent.op)) blocked = true;
+        if (blocked && parent.op != PLAN_OP_PROCEDURE_CALL) {
+            child = parent_rec;
+            continue;
+        }
         if (parent.op == PLAN_OP_APPLY) {
             // The other side runs interleaved with this one: an Eager on the outer input separates them.
             uint64_t other = 0;

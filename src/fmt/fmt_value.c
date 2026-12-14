@@ -120,11 +120,14 @@ static bool rdf_literal_valid(const struct fmt_value_head *head, base_cursor *cu
            (direction == FMT_DIR_NONE || lang_len != 0) && base_cursor_remaining(cur) == 0;
 }
 
-/* The owner is a node or a relationship value, then key u64 and ordinal u64. */
+/* A meta-property's owner is itself a vertex property. */
 static bool property_valid(base_cursor *cur)
 {
     uint8_t owner = 0;
-    return base_rd_u8(cur, &owner) && (owner == FMT_TAG_NODE || owner == FMT_TAG_RELATIONSHIP) &&
+    if (!base_rd_u8(cur, &owner)) return false;
+    if (owner == FMT_TAG_PROPERTY)
+        return base_cursor_remaining(cur) == 49 && *cur->p == FMT_TAG_NODE;
+    return (owner == FMT_TAG_NODE || owner == FMT_TAG_RELATIONSHIP) &&
            base_cursor_remaining(cur) ==
                (uint64_t)(fmt_value_head_layout(owner) & FMT_HEAD_FIXED_MASK) + 2 * sizeof(uint64_t);
 }

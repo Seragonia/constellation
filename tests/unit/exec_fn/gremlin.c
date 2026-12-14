@@ -252,11 +252,12 @@ static void set_ops_body(void *, uint32_t, int *failed)
     CN_CHECK(gr_gives("difference", (val_ref[]){list_112, list_two, fn_i(0)}, 3, "[1]"));
     CN_CHECK(gr_gives("difference", (val_ref[]){list_112, list_ints, fn_i(0)}, 3, "[]"));
     CN_CHECK(gr_gives("difference", (val_ref[]){none, list_ac, fn_i(0)}, 3, "[]"));
-    CN_CHECK(gr_gives("intersect", (val_ref[]){list_ab_null, list_a_null_c, fn_i(0)}, 3, "['a', null]"));
+    CN_CHECK(gr_gives("intersect", (val_ref[]){list_ab_null, list_a_null_c, fn_i(0)}, 3, "[null, 'a']"));
     CN_CHECK(gr_gives("intersect", (val_ref[]){list_ab, list_ac, fn_i(0)}, 3, "['a']"));
     CN_CHECK(gr_gives("disjunct", (val_ref[]){list_ab_null, list_ac, fn_i(0)}, 3, "[null, 'b', 'c']"));
     CN_CHECK(gr_gives("disjunct", (val_ref[]){list_three, list_three_f, fn_i(0)}, 3, "[]"));
-    CN_CHECK(gr_gives("merge", (val_ref[]){list_ab_null, list_ac, fn_i(0)}, 3, "['a', null, 'b', 'c']"));
+    CN_CHECK(gr_gives("merge", (val_ref[]){list_ab_null, list_ac, fn_i(0)}, 3, "[null, 'a', 'b', 'c']"));
+    CN_CHECK(gr_gives("merge", (val_ref[]){list_ac, list_ab_null, fn_i(0)}, 3, "[null, 'a', 'b', 'c']"));
     CN_CHECK(gr_gives("merge", (val_ref[]){list_three, list_three_f, fn_i(0)}, 3, "[3]"));
     CN_CHECK(gr_gives("merge", (val_ref[]){none, none, fn_i(0)}, 3, "[]"));
     CN_CHECK(gr_fails("intersect", (val_ref[]){list_ab, fn_s("a"), fn_i(0)}, 3, CN_ERR_TYPE));
@@ -298,7 +299,7 @@ static void local_body(void *, uint32_t, int *failed)
     CN_CHECK(gr_gives("min:local", &list_letters, 1, "'a'"));
     CN_CHECK(gr_gives("min:local", &list_one_two_null, 1, "1"));
     CN_CHECK(gr_gives("max:local", &none, 1, "null"));
-    CN_CHECK(gr_gives("dedup:local", &list_dup, 1, "[1, 2, null]"));
+    CN_CHECK(gr_gives("dedup:local", &list_dup, 1, "[null, 1, 2]"));
     CN_CHECK(gr_gives("limit:local", (val_ref[]){list_seq, fn_i(2)}, 2, "[1, 2]"));
     CN_CHECK(gr_gives("limit:local", (val_ref[]){list_seq, fn_i(0)}, 2, "[]"));
     CN_CHECK(gr_fails("limit:local", (val_ref[]){list_seq, fn_i(-1)}, 2, CN_ERR_ARGUMENT));

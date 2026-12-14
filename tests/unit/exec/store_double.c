@@ -194,10 +194,11 @@ cn_status store_intern_set(struct txn *, struct store_wstate *wstate, struct sch
     return CN_OK;
 }
 
-cn_status store_node_create(struct txn *, struct store_wstate *wstate, struct sch_wait_desc *, uint64_t graph,
+cn_status store_node_create(struct txn *, struct store_wstate *wstate, struct sch_wait_desc *wait, uint64_t graph,
                             uint64_t label_set, uint64_t *node)
 {
     scratch_overwrite();
+    if (store_dbl.before_create != nullptr) CN_TRY(store_dbl.before_create(wait));
     if (label_set > store_dbl.n_sets || store_dbl.n_nodes == SD_NODES) return CN_ERR_INTERNAL;
     if (waits(wstate)) return CN_WAIT;
     *node = 100 + store_dbl.n_nodes;
@@ -256,6 +257,23 @@ cn_status store_rel_delete(struct txn *, struct store_wstate *wstate, struct sch
         return CN_OK;
     }
     return CN_ERR_ENTITY_NOT_FOUND;
+}
+
+cn_status store_pmeta_next(struct txn *, const struct store_owner *, struct store_pmeta *)
+{
+    return CN_EOF;
+}
+
+cn_status store_pmeta_put(struct txn *, struct store_wstate *, struct sch_wait_desc *, const struct store_owner *,
+                          uint64_t, uint64_t, uint64_t, const val_ref *)
+{
+    return CN_ERR_INTERNAL;
+}
+
+cn_status store_pmeta_del(struct txn *, struct store_wstate *, struct sch_wait_desc *, const struct store_owner *,
+                          uint64_t, uint64_t, uint64_t)
+{
+    return CN_ERR_INTERNAL;
 }
 
 cn_status store_prop_put(struct txn *, struct store_wstate *wstate, struct sch_wait_desc *,
@@ -318,6 +336,7 @@ cn_status store_catalog_get(struct txn *, uint8_t kind, uint64_t id, struct cat_
                      : kind == CAT_CONSTRAINT ? store_dbl.constraint_id
                      : kind == CAT_FT_INDEX   ? store_dbl.fts_id
                                               : 0;
+    if (kind == CAT_FT_INDEX && id == store_dbl.second_fts_id) known = id;
     if (id == 0 || id != known) return CN_ERR_ENTITY_NOT_FOUND;
     *out = (struct cat_entry){.id = id, .kind = kind};
     return CN_OK;
@@ -348,9 +367,13 @@ cn_status store_cat_index_decode(const struct cat_entry *entry, struct cat_index
 
 cn_status store_index_register(struct txn *, const struct run_ctx *, uint8_t index_kind, const struct cat_index *index)
 {
-    if (index_kind != CAT_INDEX_FTS || index->id != store_dbl.fts_id || store_dbl.registered == 4)
+    if (index_kind != CAT_INDEX_FTS || (index->id != store_dbl.fts_id && index->id != store_dbl.second_fts_id))
         return CN_ERR_INTERNAL;
-    store_dbl.held[store_dbl.registered++] = index;
+    uint32_t i = 0;
+    while (i < store_dbl.registered && store_dbl.held_id[i] != index->id) i++;
+    if (i == 4) return CN_ERR_INTERNAL;
+    if (i == store_dbl.registered) store_dbl.held_id[store_dbl.registered++] = index->id;
+    store_dbl.held[i] = index;
     return CN_OK;
 }
 
@@ -359,7 +382,7 @@ cn_status store_index_flush(struct txn *, struct store_wstate *wstate, struct sc
     scratch_overwrite();
     if (waits(wstate)) return CN_WAIT;
     for (uint32_t i = 0; i < store_dbl.registered; i++)
-        if (store_dbl.held[i]->id != store_dbl.fts_id || store_dbl.held[i]->index_kind != CAT_INDEX_FTS)
+        if (store_dbl.held[i]->id != store_dbl.held_id[i] || store_dbl.held[i]->index_kind != CAT_INDEX_FTS)
             return CN_ERR_INTERNAL;
     store_dbl.flushed++;
     return CN_OK;

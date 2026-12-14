@@ -210,8 +210,20 @@ static uint8_t mem_slab_state_of(mem_account account)
     return account == MEM_ACC_CACHE ? MEM_SLAB_FRAMES : MEM_SLAB_OWNED;
 }
 
+#ifdef MEM_TEST_FAULTS
+static _Atomic uint64_t calls, fail_at;
+
+void mem_test_fail_nth(uint64_t nth) { atomic_store(&fail_at, nth); }
+uint64_t mem_test_calls(void) { return atomic_load(&calls); }
+bool mem_test_fail(void) { return atomic_fetch_add(&calls, 1) + 1 == atomic_load(&fail_at); }
+#endif
+
 cn_status mem_slab_get(mem_runtime *runtime, mem_account account, mem_slab *out)
 {
+    if (mem_test_fail()) {
+        *out = (mem_slab){0};
+        return CN_ERR_NO_GRANT;
+    }
     return mem_slab_take(runtime, account, mem_slab_state_of(account), out);
 }
 

@@ -55,6 +55,7 @@ static void u32_put(uint8_t *p, uint32_t v)
 [[noreturn]] static void write_and_die(const char *file)
 {
     cn_open_options options = {
+        .flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
         .struct_size = sizeof options, .memory_limit = 64ull << 20, .threads = 2, .log_bytes = 262144};
     cn_db database;
     cn_conn conn;

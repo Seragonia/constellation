@@ -258,7 +258,8 @@ static void commit(void)
 static cn_db open_db(const char *path, uint64_t memory_mib, uint32_t threads)
 {
     cn_db database;
-    cn_open_options options = {.struct_size = sizeof options,
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options,
                                .memory_limit = memory_mib << 20,
                                .threads = threads,
                                .limit_scope = CN_LIMIT_ENGINE,

@@ -183,9 +183,8 @@ static cn_status quad_row(struct ld_state *st, const struct exec_batch *batch, u
     CN_TRY(ld_cell(st, batch, 0, row, &ordinal));
     if (ordinal.tag != FMT_TAG_INTEGER)
         return ld_fail(st, CN_ERR_INTERNAL, "the reader gave a row without its ordinal");
-    if ((uint64_t)ordinal.u.i >= LD_ROWS_PER_SOURCE_MAX)
-        return ld_fail(st, CN_ERR_UNSUPPORTED, "a source has more rows than the loader numbers");
-    const uint64_t seq = ld_seq(st->src_index, (uint64_t)ordinal.u.i);
+    uint64_t seq = 0;
+    CN_TRY(ld_seq(st, (uint64_t)ordinal.u.i, &seq));
     static const uint32_t columns[4] = {1, 2, 3, 6};
     uint8_t *key = st->work.ptr;
     for (uint32_t slot = 0; slot < 4; slot++) {
@@ -253,7 +252,7 @@ static cn_status quad_row(struct ld_state *st, const struct exec_batch *batch, u
         uint8_t place[12];
         put_u64le(place, seq);
         put_u32le(place + 8, slot);
-        CN_TRY(ld_sort_add(st, key, len, seq, place, sizeof place));
+        CN_TRY(ld_sort_add(st, key, len, st->label_occ++, place, sizeof place));
     }
     return CN_OK;
 }

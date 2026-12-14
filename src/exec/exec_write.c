@@ -6,6 +6,7 @@ struct wstep {
     uint8_t kind;
     uint8_t detach;
     uint8_t replace; /* PROPS: SET n = value; otherwise n += value */
+    uint8_t cardinality;
     uint32_t col;    /* NODE, REL: the output column (or PLAN_COL_NONE); PROP, LABEL: the target column */
     uint32_t from_col;
     uint32_t to_col;
@@ -58,6 +59,8 @@ struct write_state {
     uint64_t graph;
     uint64_t set_id; /* the label set interned for the current step, kept across a wait */
     uint64_t key_id; /* the property key a row names, kept across a wait */
+    uint64_t parent_key, ordinal;
+    bool gremlin, selected;
     plan_ref names[NAME_KINDS];
     plan_ref name_ids[NAME_KINDS];
     uint32_t n_names[NAME_KINDS];
@@ -307,7 +310,7 @@ static cn_status open_items(struct exec_ctx *ctx, struct write_state *state, pla
         struct plan_write_item item;
         CN_TRY(plan_list_get(ctx->arena, items, i, &ref));
         CN_TRY(exec_object_get(ctx, ref, &item, sizeof item));
-        struct wstep step_def = {.col = item.target_col, .key = item.key};
+        struct wstep step_def = {.col = item.target_col, .key = item.key, .cardinality = item.cardinality};
         if (item.op == PLAN_WRITE_PROPERTY) {
             step_def.kind = W_PROP;
             if (item.key == PLAN_ID_ANY && item.key_expr != 0)
@@ -413,6 +416,7 @@ static cn_status write_open(exec_op *oper, struct exec_ctx *ctx)
     struct plan_sem sem;
     CN_TRY(plan_sem_get(ctx->arena, &sem));
     state->keep_null = sem.cmp_mode == VAL_CMP_GREMLIN && !sem.drop_null_properties;
+    state->gremlin = sem.cmp_mode == VAL_CMP_GREMLIN;
     struct write_plan plan;
     bool found = false;
     CN_TRY(exec_compiled_load(ctx, oper->node, &plan, sizeof plan, &found));
@@ -798,10 +802,96 @@ static cn_status rel_step(exec_op *oper, struct write_state *state, const struct
     return props_step(oper, state, step_def, batch, row, &owner, create + 1);
 }
 
-/* drop() of a property: its element loses the key, as a null value sets it. */
+static cn_status clear_extra(struct exec_ctx *ctx, struct write_state *state, const struct store_owner *owner,
+                             uint64_t key, uint64_t ordinal, bool all)
+{
+    struct store_pmeta row = {.prop = key, .ordinal = ordinal};
+    cn_status status;
+    while ((status = store_pmeta_next(ctx->txn, owner, &row)) == CN_OK) {
+        if (row.prop != key || (!all && row.ordinal != ordinal)) break;
+        CN_TRY(store_pmeta_del(ctx->txn, &state->ws, ctx->wait, owner, key, row.ordinal, row.meta));
+        memset(&state->ws, 0, sizeof state->ws);
+    }
+    return status == CN_EOF ? CN_OK : status;
+}
+
+static cn_status same_value(struct exec_ctx *ctx, struct store_pmeta *row, const val_ref *value, bool *same)
+{
+    val_ref old;
+    if (row->lob) {
+        lob_loc loc;
+        CN_TRY(store_row_lob(ctx->txn, (cn_slice){row->bytes, row->len}, &loc));
+        old = (val_ref){.tag = FMT_TAG_LOB_REF};
+        memcpy(old.u.raw, &loc, sizeof loc);
+    } else {
+        base_cursor cur = {row->bytes, row->bytes + row->len};
+        if (!val_decode(&cur, &old)) return CN_ERR_CORRUPT_PAGE;
+    }
+    int8_t equal = 0;
+    CN_TRY(val_equal(&old, value, VAL_CMP_GREMLIN, ctx->vals, &equal));
+    *same = equal == 1;
+    return CN_OK;
+}
+
+static cn_status choose_ordinal(struct exec_ctx *ctx, struct write_state *state, const struct store_owner *owner,
+                                uint64_t key, uint8_t card, const val_ref *value, bool *existing)
+{
+    state->parent_key = key;
+    state->ordinal = 0;
+    if (card == PLAN_PROP_SINGLE) return clear_extra(ctx, state, owner, key, 0, true);
+    struct store_pmeta row = {.prop = key};
+    bool found = false;
+    CN_TRY(store_element_prop(ctx->txn, owner, key, row.bytes, &row.len, &row.lob, &found));
+    if (found && card == PLAN_PROP_SET) {
+        CN_TRY(same_value(ctx, &row, value, existing));
+        if (*existing) return CN_OK;
+    }
+    uint64_t last = 0;
+    cn_status status;
+    while ((status = store_pmeta_next(ctx->txn, owner, &row)) == CN_OK && row.prop == key) {
+        if (row.meta != 0) continue;
+        last = row.ordinal;
+        if (card == PLAN_PROP_SET) {
+            CN_TRY(same_value(ctx, &row, value, existing));
+            if (*existing) {
+                state->ordinal = last;
+                return CN_OK;
+            }
+        }
+    }
+    if (status != CN_EOF) CN_TRY(status);
+    if (last == UINT64_MAX) return CN_ERR_ID_SPACE;
+    if (found || last) state->ordinal = last + 1;
+    return CN_OK;
+}
+
+static cn_status vertex_put(struct exec_ctx *ctx, struct write_state *state, const struct store_owner *owner,
+                            uint64_t key, uint8_t card, const val_ref *value)
+{
+    if (card == PLAN_PROP_META) {
+        if (!state->parent_key) return CN_OK;
+        if (!value) return store_pmeta_del(ctx->txn, &state->ws, ctx->wait, owner, state->parent_key, state->ordinal, key);
+        return store_pmeta_put(ctx->txn, &state->ws, ctx->wait, owner, state->parent_key, state->ordinal, key, value);
+    }
+    if (!value && card != PLAN_PROP_SINGLE) {
+        state->parent_key = 0;
+        return CN_OK;
+    }
+    if (!state->selected) {
+        bool existing = false;
+        CN_TRY(choose_ordinal(ctx, state, owner, key, card, value, &existing));
+        if (existing) return CN_OK;
+        state->selected = true;
+    }
+    if (!state->ordinal) return store_prop_put(ctx->txn, &state->ws, ctx->wait, owner, key, value);
+    return store_pmeta_put(ctx->txn, &state->ws, ctx->wait, owner, key, state->ordinal, 0, value);
+}
+
 static cn_status delete_property(struct exec_ctx *ctx, struct write_state *state, const val_ref *prop)
 {
     const uint8_t *body = prop->u.s.ptr;
+    bool meta = body[0] == FMT_TAG_PROPERTY;
+    if (meta) body++;
     const uint32_t owner_len = body[0] == FMT_TAG_RELATIONSHIP ? 40 : 16;
     val_ref element = {.tag = body[0]};
     memcpy(element.u.raw, body + 1, owner_len);
@@ -809,8 +899,12 @@ static cn_status delete_property(struct exec_ctx *ctx, struct write_state *state
     bool present = false;
     CN_TRY(owner_of(ctx, state, &element, false, &owner, &present));
     if (!present) return CN_OK;
-    const val_ref none = {.tag = FMT_TAG_NULL};
-    return store_prop_set(ctx->txn, &state->ws, ctx->wait, &owner, exec_u64_at(body + 1 + owner_len, 0), &none);
+    uint64_t key = exec_u64_at(body + 1 + owner_len, 0), ordinal = exec_u64_at(body + 1 + owner_len, 1);
+    if (meta)
+        return store_pmeta_del(ctx->txn, &state->ws, ctx->wait, &owner, key, ordinal, exec_u64_at(body + 33, 0));
+    if (owner.kind == FMT_TAG_NODE) CN_TRY(clear_extra(ctx, state, &owner, key, ordinal, false));
+    if (ordinal) return CN_OK;
+    return store_prop_put(ctx->txn, &state->ws, ctx->wait, &owner, key, nullptr);
 }
 
 static cn_status delete_step(exec_op *oper, struct write_state *state, const struct wstep *step_def,
@@ -911,7 +1005,7 @@ static cn_status props_clear(exec_op *oper, struct write_state *state, const str
 
 /* A map's entries from the one at phase on: each key is interned, then its value set. */
 static cn_status props_from_map(exec_op *oper, struct write_state *state, const struct store_owner *owner,
-                                const val_ref *map)
+                                const val_ref *map, uint8_t cardinality)
 {
     struct exec_ctx *ctx = exec_op_ctx(oper);
     struct fn_iter iter;
@@ -929,7 +1023,16 @@ static cn_status props_from_map(exec_op *oper, struct write_state *state, const 
             state->phase |= PH_KEY;
         }
         if (value.tag == FMT_TAG_UNBOUND) value = null_value();
-        status = prop_put(oper, state, owner, state->key_id, &value);
+        if (state->gremlin && owner->kind == FMT_TAG_NODE && state->key_id != FMT_PROP_USERID) {
+            bool remove = value.tag == FMT_TAG_NULL && !state->keep_null;
+            status = vertex_put(ctx, state, owner, state->key_id, cardinality, remove ? nullptr : &value);
+            if (status == CN_OK) {
+                state->selected = false;
+                memset(&state->ws, 0, sizeof state->ws);
+            }
+        } else {
+            status = prop_put(oper, state, owner, state->key_id, &value);
+        }
         if (status != CN_OK) break;
         state->phase = (state->phase & ~PH_KEY) + 1;
     }
@@ -1016,7 +1119,7 @@ static cn_status props_step_all(exec_op *oper, struct write_state *state, const 
     if (state->phase < PH_SET && step_def->replace) CN_TRY(props_clear(oper, state, owner));
     state->phase |= PH_SET;
     if (element) return props_from_element(oper, state, owner, &source);
-    return fn_tag(&value) == FMT_TAG_MAP ? props_from_map(oper, state, owner, &value) : CN_OK;
+    return fn_tag(&value) == FMT_TAG_MAP ? props_from_map(oper, state, owner, &value, step_def->cardinality) : CN_OK;
 }
 
 static cn_status step_run(exec_op *oper, struct write_state *state, const struct exec_batch *batch, uint32_t row)
@@ -1066,6 +1169,10 @@ static cn_status step_run(exec_op *oper, struct write_state *state, const struct
         CN_TRY(id_of(ctx, state, step_def.key, &key));
     val_ref value = {.tag = FMT_TAG_NULL};
     if (step_def.values != 0) CN_TRY(exec_exprs_eval(ctx, step_def.values, 0, batch, row, &value));
+    if (state->gremlin && owner.kind == FMT_TAG_NODE && (key != FMT_PROP_USERID || step_def.cardinality == PLAN_PROP_META)) {
+        bool remove = value.tag == FMT_TAG_UNBOUND || (value.tag == FMT_TAG_NULL && !state->keep_null);
+        return vertex_put(ctx, state, &owner, key, step_def.cardinality, remove ? nullptr : &value);
+    }
     if (state->keep_null && step_def.values != 0 && value.tag == FMT_TAG_NULL)
         return store_prop_put(ctx->txn, &state->ws, ctx->wait, &owner, key, &value);
     if (value.tag == FMT_TAG_UNBOUND) value.tag = FMT_TAG_NULL;
@@ -1122,6 +1229,7 @@ static cn_status row_write(exec_op *oper, struct write_state *self, const struct
     CN_TRY(names_resolve(oper, self));
     for (; !self->emitting && self->step < self->end; self->step++) {
         CN_TRY(step_run(oper, self, batch, row));
+        self->selected = false;
         memset(&self->ws, 0, sizeof self->ws);
         self->phase = 0;
     }

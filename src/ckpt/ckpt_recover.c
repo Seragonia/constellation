@@ -301,6 +301,10 @@ static cn_status recover_open(struct recovery *rcv, uint32_t flags, bool fresh, 
     cn_status status = sm_open(ckp->deps.mem, ckp->deps.buf, ckp->deps.sch, &ckp->gate, ckp->deps.db_slot,
                                ckp->deps.file, prev_root, ckp->deps.max_file_bytes, &ckp->sm);
     if (status != CN_OK) return fail(rcv->err, status, "ckpt: the space map could not be opened");
+    if (ckp->deps.temp_shares_file) {
+        ckp->sm->temp = ckp->deps.temp;
+        ckp->sm->resize_temp = tmp_database_resize;
+    }
     bt_meta_init(&ckp->meta, ckp->sm, &prev_root->meta, prev_root->freed_runs);
     bt_tree_init(&ckp->delta, &prev_root->delta, BT_TREE_ID_DELTA, 0);
     uint64_t floor = 0;

@@ -42,6 +42,7 @@ cn_status os_file_io_geometry(os_file *file, uint32_t *logical_sector, uint32_t 
 cn_status os_file_overwrite_ok(os_file *file, bool *safe);
 /* Makes the new name durable; see "Durability rules". CN_ERR_ARGUMENT if utf8_path does not name file. */
 cn_status os_file_create_durable(os_file *file, const char *utf8_path, bool *verified);
+bool os_file_created_since_boot(os_file *file);
 /* Synchronous positioned I/O on a buffered file, at most 65,536 bytes per call: the CLI's own files only. A transfer
  * that would reach past 2^44 - 64 KiB, the largest NTFS file, fails with CN_ERR_IO, also a submitted one. */
 cn_status os_file_read_at(os_file *file, uint64_t offset, void *buf, uint32_t len, uint32_t *done);

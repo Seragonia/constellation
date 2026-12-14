@@ -5,9 +5,9 @@ string(RANDOM LENGTH 8 tag)
 set(db ${SCRATCH}/cli_${tag}.cndb)
 # With -DCAPPED=1 (f_mem_process_cap) every run is under the CLI's own process cap instead of the engine bound.
 if(CAPPED)
-  set(common --memory 64m --threads 2)
+  set(common --memory 64m --threads 2 --allow-unverified-fs)
 else()
-  set(common --memory-scope engine --memory 64m --threads 2)
+  set(common --memory-scope engine --memory 64m --threads 2 --allow-unverified-fs)
 endif()
 
 # execute_process gives the output without its carriage returns, so CSV's line ends are compared as newlines.

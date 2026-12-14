@@ -58,6 +58,7 @@ cn_status mem_chunk_init(mem_runtime *runtime, mem_account account, mem_chunk *c
 cn_status mem_chunk_alloc(mem_chunk *chunk, uint32_t size, uint32_t align, void **out)
 {
     *out = nullptr;
+    if (mem_test_fail()) return CN_ERR_NO_GRANT;
     if (size > MEM_CHUNK_ALLOC_MAX || align == 0 || align > MEM_CHUNK_ALIGN_MAX || (align & (align - 1)) != 0)
         return CN_ERR_ARGUMENT;
     CN_ASSERT(chunk->current != nullptr);
@@ -176,6 +177,10 @@ cn_status mem_pool_init(mem_runtime *runtime, mem_account account, uint32_t obje
 
 void *mem_pool_get(mem_pool *pool)
 {
+    /* Host handle admission can fail. The worker pools include reserved task slots. */
+#ifdef MEM_TEST_FAULTS
+    if (os_thread_slot() == OS_THREAD_HOST && mem_test_fail()) return nullptr;
+#endif
     void *object = pool->free_objects;
     if (object == nullptr) return nullptr;
     pool->free_objects = mem_link_read(object);

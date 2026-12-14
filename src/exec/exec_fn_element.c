@@ -149,11 +149,11 @@ static void put_u64(uint8_t *dst, uint64_t value)
 
 static cn_status prop_item(struct exec_ctx *ctx, const val_ref *element, uint64_t key, uint64_t ordinal, val_ref *out)
 {
-    const uint32_t owner = element->tag == FMT_TAG_RELATIONSHIP ? REL_BYTES : NODE_BYTES;
+    const uint32_t owner = element->tag == FMT_TAG_PROPERTY ? 33 : element->tag == FMT_TAG_RELATIONSHIP ? REL_BYTES : NODE_BYTES;
     uint8_t *body = nullptr;
     CN_TRY(exec_func_bytes(ctx, 1 + owner + 2 * sizeof(uint64_t), &body));
     body[0] = element->tag;
-    memcpy(body + 1, element->u.raw, owner);
+    memcpy(body + 1, element->tag == FMT_TAG_PROPERTY ? element->u.s.ptr : element->u.raw, owner);
     put_u64(body + 1 + owner, key);
     put_u64(body + 9 + owner, ordinal);
     *out = (val_ref){.tag = FMT_TAG_PROPERTY, .u.s = {body, 1 + owner + 2 * sizeof(uint64_t)}};
@@ -166,7 +166,7 @@ struct prop_walk {
     uint32_t n, at;
     val_ref *pairs;
     uint8_t mode;
-    uint64_t last_prop, last_ordinal;
+    uint64_t ordinal;
 };
 
 /* The user-supplied id (@id, 06-model.md) is the element's id, read through Gremlin's id(), not one of its entries. */
@@ -185,11 +185,8 @@ static cn_status prop_fill(void *arg, uint64_t prop, cn_slice enc, bool is_lob)
     val_ref *pair = walk->pairs + 2 * walk->at;
     CN_TRY(fn_element_name(walk->ctx, FMT_NAME_PROPERTY, prop, &pair[0]));
     pair[1] = (val_ref){.tag = FMT_TAG_NULL};
-    const uint64_t ordinal = walk->at > 0 && prop == walk->last_prop ? walk->last_ordinal + 1 : 0;
     if (walk->mode == FN_ENTRY_VALUE) CN_TRY(prop_value(walk->ctx, enc, is_lob, &pair[1]));
-    if (walk->mode == FN_ENTRY_ITEM) CN_TRY(prop_item(walk->ctx, walk->element, prop, ordinal, &pair[1]));
-    walk->last_prop = prop;
-    walk->last_ordinal = ordinal;
+    if (walk->mode == FN_ENTRY_ITEM) CN_TRY(prop_item(walk->ctx, walk->element, prop, walk->ordinal, &pair[1]));
     walk->at++;
     return CN_OK;
 }
@@ -211,11 +208,45 @@ static cn_status sort_pairs(struct exec_ctx *ctx, val_ref *pairs, uint32_t n)
     return CN_OK;
 }
 
-cn_status fn_element_entries(struct exec_ctx *ctx, const val_ref *element, uint8_t mode, uint32_t *n, val_ref **pairs)
+static cn_status extras(struct exec_ctx *ctx, const val_ref *element, uint64_t *count, struct prop_walk *walk)
+{
+    const bool meta = element->tag == FMT_TAG_PROPERTY;
+    val_ref vertex = *element;
+    uint64_t prop = 0, ordinal = 0;
+    if (meta) {
+        const uint8_t *body = element->u.s.ptr;
+        if (body[0] != FMT_TAG_NODE) return CN_OK;
+        vertex.tag = FMT_TAG_NODE;
+        memcpy(vertex.u.raw, body + 1, NODE_BYTES);
+        prop = exec_u64_at(body + 17, 0);
+        ordinal = exec_u64_at(body + 17, 1);
+    }
+    if (vertex.tag != FMT_TAG_NODE) return CN_OK;
+    const struct store_owner owner = owner_of(&vertex);
+    struct store_pmeta row = {.prop = prop, .ordinal = ordinal};
+    cn_status status;
+    while ((status = store_pmeta_next(ctx->txn, &owner, &row)) == CN_OK) {
+        if (meta && (row.prop != prop || row.ordinal != ordinal)) break;
+        if (meta != (row.meta != 0)) continue;
+        uint64_t key = meta ? row.meta : row.prop;
+        if (walk == nullptr) {
+            CN_TRY(prop_count(count, key, (cn_slice){0}, false));
+        } else {
+            walk->ordinal = meta ? 0 : row.ordinal;
+            CN_TRY(prop_fill(walk, key, (cn_slice){row.bytes, row.len}, row.lob));
+        }
+    }
+    return status == CN_EOF ? CN_OK : status;
+}
+
+static cn_status entries(struct exec_ctx *ctx, const val_ref *element, uint8_t mode, uint32_t *n, val_ref **pairs,
+                         bool multi)
 {
     const struct store_owner owner = owner_of(element);
     uint64_t count = 0;
-    cn_status status = store_element_props(ctx->txn, &owner, prop_count, &count);
+    cn_status status = CN_OK;
+    if (element->tag != FMT_TAG_PROPERTY) status = store_element_props(ctx->txn, &owner, prop_count, &count);
+    if (multi && status == CN_OK) status = extras(ctx, element, &count, nullptr);
     if (status != CN_OK) return element_gone(ctx, status);
     const uint64_t want = count * 2 * sizeof(val_ref) + alignof(val_ref);
     if (want > UINT32_MAX)
@@ -228,7 +259,8 @@ cn_status fn_element_entries(struct exec_ctx *ctx, const val_ref *element, uint8
                              .n = (uint32_t)count,
                              .pairs = (val_ref *)(void *)(raw + skip),
                              .mode = mode};
-    status = store_element_props(ctx->txn, &owner, prop_fill, &walk);
+    if (element->tag != FMT_TAG_PROPERTY) status = store_element_props(ctx->txn, &owner, prop_fill, &walk);
+    if (multi && status == CN_OK) status = extras(ctx, element, nullptr, &walk);
     if (status == CN_OK && walk.at != walk.n) status = CN_ERR_CORRUPT_PAGE;
     if (status != CN_OK) return element_gone(ctx, status);
     CN_TRY(sort_pairs(ctx, walk.pairs, walk.n));
@@ -237,43 +269,49 @@ cn_status fn_element_entries(struct exec_ctx *ctx, const val_ref *element, uint8
     return CN_OK;
 }
 
+cn_status fn_element_entries(struct exec_ctx *ctx, const val_ref *element, uint8_t mode, uint32_t *n, val_ref **pairs)
+{
+    return entries(ctx, element, mode, n, pairs, true);
+}
+
 cn_status fn_element_props(struct exec_ctx *ctx, const val_ref *element, bool values, val_ref *out)
 {
     uint32_t n = 0;
     val_ref *pairs = nullptr;
-    CN_TRY(fn_element_entries(ctx, element, values ? FN_ENTRY_VALUE : FN_ENTRY_KEY, &n, &pairs));
+    CN_TRY(entries(ctx, element, values ? FN_ENTRY_VALUE : FN_ENTRY_KEY, &n, &pairs, false));
     return exec_value_map(ctx, pairs, n, out);
 }
 
-struct item_find {
-    struct exec_ctx *ctx;
-    uint64_t key, ordinal, seen;
-    val_ref *out;
-    bool found;
-};
-
-static cn_status item_find_prop(void *arg, uint64_t prop, cn_slice enc, bool is_lob)
-{
-    struct item_find *find = arg;
-    if (find->found || prop != find->key) return CN_OK;
-    if (find->seen == find->ordinal) {
-        CN_TRY(prop_value(find->ctx, enc, is_lob, find->out));
-        find->found = true;
-    }
-    find->seen++;
-    return CN_OK;
-}
-
-cn_status fn_item_value(struct exec_ctx *ctx, const val_ref *item, val_ref *out)
+cn_status fn_item_field(struct exec_ctx *ctx, const val_ref *item, uint64_t meta, val_ref *out)
 {
     const uint8_t *body = item->u.s.ptr;
+    if (body[0] == FMT_TAG_PROPERTY) {
+        meta = exec_u64_at(body + 34, 0);
+        body++;
+    }
     const uint32_t owner = body[0] == FMT_TAG_RELATIONSHIP ? REL_BYTES : NODE_BYTES;
     val_ref element = {.tag = body[0]};
     memcpy(element.u.raw, body + 1, owner);
     const struct store_owner store = owner_of(&element);
-    struct item_find find = {ctx, exec_u64_at(body + 1 + owner, 0), exec_u64_at(body + 1 + owner, 1), 0, out, false};
+    const uint64_t prop = exec_u64_at(body + 1 + owner, 0), ordinal = exec_u64_at(body + 1 + owner, 1);
+    struct store_pmeta row = {.prop = prop, .ordinal = ordinal, .meta = meta};
     *out = (val_ref){.tag = FMT_TAG_NULL};
-    return element_gone(ctx, store_element_props(ctx->txn, &store, item_find_prop, &find));
+    if (ordinal || meta) {
+        cn_status status = store_pmeta_next(ctx->txn, &store, &row);
+        if (status == CN_EOF) return CN_OK;
+        CN_TRY(status);
+        if (row.prop != prop || row.ordinal != ordinal || row.meta != meta) return CN_OK;
+    } else {
+        bool found = false;
+        CN_TRY(element_gone(ctx, store_element_prop(ctx->txn, &store, prop, row.bytes, &row.len, &row.lob, &found)));
+        if (!found) return CN_OK;
+    }
+    return prop_value(ctx, (cn_slice){row.bytes, row.len}, row.lob, out);
+}
+
+cn_status fn_item_value(struct exec_ctx *ctx, const val_ref *item, val_ref *out)
+{
+    return fn_item_field(ctx, item, 0, out);
 }
 
 static cn_status fn_properties(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)

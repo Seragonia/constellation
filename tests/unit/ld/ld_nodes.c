@@ -747,12 +747,33 @@ static void key2000_body(void *, uint32_t, int *failed)
     CN_CHECK(node_prop(txn, graph, 0, prop_id(txn, "name"), &read) && name_is(read.value, "Ann"));
     CN_CHECK(node_prop(txn, graph, 0, prop_id(txn, "id"), &read) && read.lob && lob_is(txn, read.value, 'k', 2000));
     txn_rollback(txn);
+    CN_CHECK(load_text(text, len, "longkey", 1, ld_test.b.ctx.account, &result) == CN_ERR_CONSTRAINT);
+    CN_CHECK(strstr(ld_test.b.ctx.error->message, "already exists") != nullptr);
+
+    static char people[200100], rel[200100];
+    size_t n = (size_t)snprintf(people, sizeof people, "id,name,age\n");
+    size_t r = (size_t)snprintf(rel, sizeof rel, "src,dst,since\n");
+    for (unsigned i = 0; i < 2; i++) {
+        memset(people + n, 'k', 100000);
+        memset(rel + r, 'k', 100000);
+        n += 100000;
+        r += 100000;
+        n += (size_t)snprintf(people + n, sizeof people - n, "%s", i ? "a,A,1\n" : "b,B,2\n");
+        r += (size_t)snprintf(rel + r, sizeof rel - r, "%s", i ? "b,2026\n" : "a,");
+    }
+    CN_CHECK(load_full(people, n, rel, r, "tails", 0, ld_test.b.ctx.account, &result) == CN_OK);
+    CN_CHECK(result.nodes_loaded == 2 && result.rels_loaded == 1);
+    CN_CHECK(read_begin(&txn) == CN_OK);
+    uint64_t tails = graph_of(txn, "tails", &found);
+    CN_CHECK(found && node_prop(txn, tails, 0, prop_id(txn, "name"), &read) && name_is(read.value, "A"));
+    CN_CHECK(rel_prop(txn, tails, 0, rel_type_id(txn), 1, 0, prop_id(txn, "since"), &read));
+    txn_rollback(txn);
 }
 
-#define WIDE_RELS 3000u
+#define WIDE_RELS 3200u
 static char csv_wide[WIDE_RELS * 24 + 64];
 
-/* 3,000 relationship properties on one relationship source: each its own property, each counted. */
+/* 3,200 relationship properties on one relationship source: each its own property, each counted. */
 static void wide_rel_body(void *, uint32_t, int *failed)
 {
     static const char persons[] = "id,name,age\n1,Ann,34\n2,Bob,41\n";
@@ -777,6 +798,7 @@ static void wide_rel_body(void *, uint32_t, int *failed)
     CN_CHECK(found);
     const uint64_t type = rel_type_id(txn);
     CN_CHECK(stat_of(txn, graph, STAT_PROP_VALUES, prop_id(txn, "p2999"), 2) == 1);
+    CN_CHECK(stat_of(txn, graph, STAT_PROP_VALUES, prop_id(txn, "p3199"), 2) == 1);
     CN_CHECK(stat_of(txn, graph, STAT_PROP_VALUES, prop_id(txn, "p0"), 2) == 1);
     struct prop_read read;
     int64_t value = 0;
@@ -838,6 +860,10 @@ CN_TEST(u_ld_huge_values)
 
 CN_TEST(u_ld_long_key)
 {
+    uint8_t key[12], next[12];
+    ld_position(key, 65536, UINT64_MAX);
+    ld_position(next, 65537, 0);
+    CN_CHECK(get_u64be(key) >> 32 == 65536 && get_u64be(key + 4) == UINT64_MAX && memcmp(key, next, 12) < 0);
     run_fixture(failed, key2000_body);
 }
 

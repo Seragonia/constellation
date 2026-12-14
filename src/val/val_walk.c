@@ -240,7 +240,12 @@ static bool body_peek(struct val_walk *walk, const struct fmt_value_head *head, 
     uint64_t lang = 0;
     if (head->tag == FMT_TAG_PROPERTY) {
         n = 1;
-        if (!large_peek(walk, off, buf, &n) || (buf[0] != FMT_TAG_NODE && buf[0] != FMT_TAG_RELATIONSHIP)) return false;
+        if (!large_peek(walk, off, buf, &n)) return false;
+        if (buf[0] == FMT_TAG_PROPERTY) {
+            *body = 50;
+            return large_peek(walk, off + 1, buf, &n) && buf[0] == FMT_TAG_NODE;
+        }
+        if (buf[0] != FMT_TAG_NODE && buf[0] != FMT_TAG_RELATIONSHIP) return false;
         *body = 1 + (buf[0] == FMT_TAG_NODE ? VAL_NODE_BYTES : VAL_REL_BYTES) + 2 * sizeof(uint64_t);
         return true;
     }

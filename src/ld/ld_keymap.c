@@ -125,7 +125,7 @@ static cn_status km_build(struct ld_state *st, bool *fits)
 
 cn_status ld_pass_keymap(struct ld_state *st)
 {
-    if (st->n_keys == 0) return CN_OK;
+    if (st->n_keys == 0 || pc_array_size(&st->tails.arr)) return CN_OK;
     CN_TRY(ld_vec_open(st, &st->keymap, sizeof(mem_slab)));
     bool fits = true;
     CN_TRY(km_build(st, &fits));

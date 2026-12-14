@@ -106,7 +106,9 @@ if(CN_API_SIM_TESTS AND TARGET os_sim)
   target_include_directories(unit_api_sim PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit ${CMAKE_CURRENT_SOURCE_DIR}
                                                   ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src/mem
                                                   ${CMAKE_SOURCE_DIR}/src/sch)
-  target_compile_definitions(unit_api_sim PRIVATE CN_BUILDING)
+  target_compile_definitions(mem_on_sim PRIVATE MEM_TEST_FAULTS)
+  target_compile_definitions(sch_on_sim PRIVATE SCH_TEST_FAULTS)
+  target_compile_definitions(unit_api_sim PRIVATE CN_BUILDING MEM_TEST_FAULTS SCH_TEST_FAULTS)
   target_link_libraries(unit_api_sim PRIVATE ${sim_plain} os_sim)
   cn_add_test(unit_api_sim)
 endif()

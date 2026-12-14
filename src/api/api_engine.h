@@ -76,6 +76,7 @@ struct api_engine {
     uint8_t slot; /* the file's pool slot */
     bool attached;
     bool read_only;
+    bool creation_unverified;
     bool in_memory; /* its file is held to temp_max_bytes, and its disk full is CN_ERR_TEMP_FULL */
     bool jobs_open;
     struct engine_maint *maint; /* the maintenance task's state; null for a read-only open */

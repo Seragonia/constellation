@@ -2521,8 +2521,8 @@ static cn_status pattern_value(struct cy_bind *bind, struct cy_bind_frame *frame
     if (pending.kind == PEND_SEARCH_WHERE || pending.kind == PEND_SEARCH_PATH_WHERE)
         return search_test(bind, frame, &pending, node.offset, got.expr);
     if (node.kind != LANG_AST_MAP) {
-        frame->extra = 1;
-        return cy_refuse(bind, node.offset, "properties given as one map value are not supported yet");
+        CN_TRY(props_check(bind, pending.ast));
+        return CN_ERR_INTERNAL;
     }
     plan_ref key_ref = 0, name = 0;
     CN_TRY(cy_child(bind, &node, 2 * (uint64_t)frame->extra, &key_ref));

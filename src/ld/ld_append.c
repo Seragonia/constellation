@@ -159,15 +159,15 @@ static cn_status existing_key(struct ld_state *st, const struct ld_keylabel *kl,
         CN_TRY(store_element_prop(st->exec->txn, &owner, prop, val, &len, &is_lob, &found));
         if (!found)
             return CN_OK;
-        if (is_lob)
-            return ld_fail(st, CN_ERR_UNSUPPORTED, "a key property above 1,000 bytes of a node in the graph is not available yet");
-        base_cursor cur = {val, val + len};
         val_ref value = {0};
-        if (!val_decode(&cur, &value))
-            return CN_ERR_CORRUPT_PAGE;
-        uint32_t part = 0;
-        CN_TRY(ld_encode_key(st, &value, work + key_len, SORT_RECORD_MAX - key_len, &part));
-        key_len += part;
+        if (is_lob) {
+            value.tag = FMT_TAG_LOB_REF;
+            CN_TRY(store_row_lob(st->exec->txn, (cn_slice){val, len}, (lob_loc *)(void *)value.u.raw));
+        } else {
+            base_cursor cur = {val, val + len};
+            if (!val_decode(&cur, &value) || cur.p != cur.end) return CN_ERR_CORRUPT_PAGE;
+        }
+        CN_TRY(ld_encode_key(st, &value, work, &key_len));
     }
     uint8_t id[8];
     put_u64le(id, node);
@@ -242,7 +242,9 @@ cn_status ld_end_missing(struct ld_state *st, uint64_t rank, uint64_t seq, const
 {
     struct ld_keylabel kl = {0};
     CN_TRY(ld_vec_get(&st->keylabels, rank, &kl));
-    const unsigned long long row = seq & (LD_ROWS_PER_SOURCE_MAX - 1), source = seq >> 48;
+    uint8_t pos[12];
+    CN_TRY(ld_vec_get(&st->positions, seq, pos));
+    const unsigned long long row = get_u64be(pos + 4), source = get_u64be(pos) >> 32;
     char message[512];
     uint8_t head[256];
     uint32_t shown = 0;
@@ -270,34 +272,27 @@ static cn_status id_at(void *ctx, uint64_t idx, uint64_t *id)
     return ld_vec_get(&st->set_ids, st->rep_at + idx, id);
 }
 
-/* The properties of the replaced node that its row does not set: the row's ids are sorted in the aux slab. */
-struct prop_keep {
-    struct ld_state *st;
-    const uint64_t *ids;
-    uint32_t n;
-};
-
 static cn_status prop_take(void *ctx, uint64_t prop, cn_slice, bool)
 {
-    const struct prop_keep *keep = ctx;
-    uint32_t low = 0, high = keep->n;
+    struct ld_state *st = ctx;
+    uint32_t low = 0, high = st->set_len;
     while (low < high) {
         const uint32_t mid = low + (high - low) / 2;
-        if (keep->ids[mid] < prop)
-            low = mid + 1;
-        else
-            high = mid;
+        uint64_t id;
+        CN_TRY(ld_vec_get(&st->prop_ids, mid, &id));
+        if (id == prop) return CN_OK;
+        if (id < prop) low = mid + 1;
+        else high = mid;
     }
-    return low < keep->n && keep->ids[low] == prop ? CN_OK : id_take(keep->st, prop);
+    return id_take(st, prop);
 }
 
-/* The node's existing labels, then their union with the row's (sorted in cells), into set_ids; whether it adds any. */
+/* The node's existing labels, then their union with the row's, into set_ids. */
 static cn_status replaced_labels(struct ld_state *st, const struct store_owner *owner, bool *adds)
 {
     st->rep_n = 0;
     CN_TRY(store_element_labels(st->exec->txn, owner, id_take, st));
     const uint64_t had = st->rep_n;
-    const uint64_t *row = (const uint64_t *)(const void *)st->cells.ptr;
     uint64_t i = 0;
     uint32_t j = 0;
     while (i < had || j < st->nlab) {
@@ -305,9 +300,11 @@ static cn_status replaced_labels(struct ld_state *st, const struct store_owner *
         if (i < had)
             CN_TRY(ld_vec_get(&st->set_ids, i, &old));
         uint64_t id = old;
-        if (j < st->nlab && row[j] <= old) {
-            id = row[j];
-            i += row[j] == old;
+        uint64_t next = 0;
+        if (j < st->nlab) CN_TRY(ld_vec_get(&st->label_ids, j, &next));
+        if (j < st->nlab && next <= old) {
+            id = next;
+            i += next == old;
             j++;
         } else {
             i++;
@@ -319,23 +316,12 @@ static cn_status replaced_labels(struct ld_state *st, const struct store_owner *
     return CN_OK;
 }
 
-/* The ids of the row's properties, sorted into aux, then the node's other properties into set_ids. */
 static cn_status replaced_props(struct ld_state *st, const struct store_owner *owner)
 {
-    uint64_t *ids = (uint64_t *)(void *)st->aux.ptr;
-    const uint8_t *pay = st->pay.ptr;
-    uint32_t n = 0;
-    for (uint32_t pos = LD_NODE_LABELS_AT + 8 * get_u32le(pay + 16); pos + 12 <= st->rec_len;
-         pos += 12 + get_u32le(pay + pos + 8)) {
-        struct ld_prop prop = {0};
-        CN_TRY(ld_vec_get(&st->props, get_u64le(pay + pos), &prop));
-        ids[n++] = prop.id;
-    }
-    ld_ids_sort(ids, n);
-    struct prop_keep keep = {st, ids, n};
+    CN_TRY(ld_node_set(st));
     st->rep_n = 0;
     st->rep_at = 0;
-    return store_element_props(st->exec->txn, owner, prop_take, &keep);
+    return store_element_props(st->exec->txn, owner, prop_take, st);
 }
 
 /* A row that replaces a node of the graph (duplicates 'last'): the node gets the row's labels added and loses the
@@ -509,20 +495,21 @@ cn_status ld_append_rels(struct ld_state *st)
             CN_TRY(ld_append_node(st, get_u64be(work + WORK_KEY_AT), &src));
             CN_TRY(ld_append_node(st, get_u64be(work + WORK_KEY_AT + 16), &dst));
             const uint64_t type = get_u64be(work + WORK_KEY_AT + 8);
-            uint32_t pos = 0;
-            while (pos < st->rec_len) {
+            uint64_t pos = get_u64le(pay), end = get_u64le(pay + 8);
+            while (pos < end) {
+                struct ld_field field;
+                CN_TRY(ld_next_field(st, &pos, end, &field));
                 struct ld_count prop = {0};
-                CN_TRY(ld_vec_get(&st->rprops, get_u64le(pay + pos), &prop));
-                const uint32_t enc_len = get_u32le(pay + pos + 8);
+                CN_TRY(ld_vec_get(&st->rprops, field.index, &prop));
+                const uint32_t enc_len = field.len;
                 uint8_t key[16];
                 put_u64be(key, prop.id);
                 put_u64be(key + 8, st->cur_id);
                 put_u64le(aux, src);
                 put_u64le(aux + 8, type);
                 put_u64le(aux + 16, dst);
-                memcpy(aux + 24, pay + pos + 12, enc_len);
+                memcpy(aux + 24, field.bytes, enc_len);
                 CN_TRY(ld_put_var(st, LD_S_EPROPS, key, sizeof key, aux, 24 + enc_len));
-                pos += 12 + enc_len;
             }
             st->rec_loaded = false;
             st->sub = 1;

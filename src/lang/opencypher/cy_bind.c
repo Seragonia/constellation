@@ -742,9 +742,8 @@ static cn_status copy_write(struct val_sink *sink, const uint8_t *bytes, uint32_
 cn_status cy_const(struct cy_bind *bind, uint64_t pos, const val_ref *value, plan_ref *out)
 {
     struct copy_sink sink = {{copy_write}, nullptr, 0};
-    if (val_encode(value, &sink.sink) != CN_OK)
-        return cy_fail(bind, CN_ERR_UNSUPPORTED, CY_DETAIL_NOT_SUPPORTED, pos,
-                       "constants above 4,000 bytes are not supported yet");
+    cn_status encoded = val_encode(value, &sink.sink);
+    if (encoded != CN_OK) return cy_fail(bind, encoded, CY_DETAIL_NOT_SUPPORTED, pos, "invalid inline constant");
     plan_ref ref = 0;
     CN_TRY(plan_arena_alloc(bind->arena, sink.len == 0 ? 1 : sink.len, &ref));
     struct copy_sink copy = {{copy_write}, nullptr, 0};

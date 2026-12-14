@@ -32,6 +32,7 @@ enum : uint8_t { GQ_BODY_NONE = 0, GQ_BODY_QUERY, GQ_BODY_CATALOG };
 enum : uint8_t { GQ_GRAPH_SESSION = 0, GQ_GRAPH_HOME, GQ_GRAPH_NAMED };
 struct gq_program {
     struct lang_actions actions;
+    plan_ref session_leaf;
     uint64_t use_off; /* USE's graph name in the text, when use is GQ_GRAPH_NAMED */
     uint64_t use_len;
     plan_ref root; /* the query, or a QUERY node of the catalog statements */

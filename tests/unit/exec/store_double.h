@@ -90,10 +90,12 @@ struct store_double {
     uint32_t n_terms, n_quads;
     uint32_t n_nodes, n_rels, n_props, n_sets;
     bool wait;
+    cn_status (*before_create)(struct sch_wait_desc *);
     uint32_t waits;
     uint64_t index_id;               /* the one CAT_INDEX the catalog holds */
     uint64_t constraint_id;          /* the one CAT_CONSTRAINT, unique, over the same property */
-    uint64_t fts_id;                 /* the one CAT_FT_INDEX */
+    uint64_t fts_id, second_fts_id;
+    uint64_t held_id[4];
     const struct cat_index *held[4]; /* what store_index_register keeps, read again at each flush */
     uint32_t registered, flushed;
     uint32_t name_finds, prop_reads; /* store_name_find and store_element_props calls */

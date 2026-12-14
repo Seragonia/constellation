@@ -37,6 +37,8 @@ struct sm {
     struct sch *sch;       /* read by bt */
     struct sch_gate *gate; /* read by bt */
     os_file *file;
+    struct tmp_space *temp;
+    cn_status (*resize_temp)(struct tmp_space *, os_file *, uint64_t);
     uint8_t slot; /* the pool slot of the database file; read by bt */
     /* One space-map copy, growth or hint change at a time: every SM_INDEX write and every leaf copy happens under it.
      */

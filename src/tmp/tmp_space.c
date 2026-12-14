@@ -19,6 +19,7 @@ cn_status tmp_space_open(mem_runtime *runtime, mem_account account, struct sch *
     memset(space, 0, sizeof(*space));
     uint64_t limit = temp_max_bytes / TMP_EXTENT_BYTES;
     space->limit = temp_max_bytes == 0 || limit > TMP_FILE_EXTENTS_MAX ? TMP_FILE_EXTENTS_MAX : limit;
+    space->max_bytes = temp_max_bytes;
     space->runtime = runtime;
     space->sch = sch;
     space->pool = pool;
@@ -60,10 +61,31 @@ void tmp_space_stats(struct tmp_space *space, struct tmp_stats *out)
 {
     os_mutex_lock(&space->lock);
     *out = (struct tmp_stats){.extents_used = space->used,
+                              .database_bytes = space->database_bytes,
+                              .max_bytes = space->max_bytes,
                               .extents_peak = space->peak,
                               .extents_free = space->ram_count + space->disk_free,
                               .file_extents = space->high_water};
     os_mutex_unlock(&space->lock);
+}
+
+/* Only creation and the serialized space-map grower resize the private database. */
+cn_status tmp_database_resize(struct tmp_space *space, os_file *file, uint64_t bytes)
+{
+    os_mutex_lock(&space->lock);
+    uint64_t old = space->database_bytes;
+    uint64_t max = space->max_bytes;
+    if (max && (bytes > max || space->used > (max - bytes) / TMP_EXTENT_BYTES)) {
+        os_mutex_unlock(&space->lock);
+        return CN_ERR_TEMP_FULL;
+    }
+    if (bytes > old) space->database_bytes = bytes;
+    os_mutex_unlock(&space->lock);
+    cn_status status = os_file_resize(file, bytes);
+    os_mutex_lock(&space->lock);
+    space->database_bytes = status == CN_OK ? bytes : old;
+    os_mutex_unlock(&space->lock);
+    return status;
 }
 
 cn_status tmp_extent_io(struct tmp_space *space, struct base_error *error, uint8_t direction, uint64_t extent,
@@ -202,7 +224,8 @@ cn_status tmp_extent_take(struct tmp_space *space, struct base_error *error, uin
             return base_error_set(error, loaded, 0, "temp read failed");
         }
         if (state == TMP_TRUNK_DONE) continue;
-        if (space->used >= space->limit) {
+        if (space->used >= space->limit || (space->max_bytes &&
+            space->used >= (space->max_bytes - space->database_bytes) / TMP_EXTENT_BYTES)) {
             os_mutex_unlock(&space->lock);
             return base_error_set(error, CN_ERR_TEMP_FULL, 0, "temp space limit reached");
         }

@@ -324,6 +324,7 @@ struct api_run {
     struct api_engine *engine;
     struct api_conn *conn;
     struct api_stmt *stmt;
+    struct api_graph_name gql_set;
     struct sch_owner *owner;
     mem_account account;
     uint32_t grant;

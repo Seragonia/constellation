@@ -1044,8 +1044,27 @@ static void project_close(exec_op *oper)
 static const exec_vtab project_vtab = {project_open, project_push,   nullptr,      exec_no_park,
                                        exec_no_park, exec_no_shrink, project_close};
 
-/* Limit: SKIP and LIMIT evaluated once at open; later rows are read and dropped. */
+static cn_status order_exprs(struct exec_ctx *ctx, plan_ref specs, plan_ref *compiled, uint32_t *count)
+{
+    uint64_t n = 0;
+    plan_ref exprs = 0;
+    CN_TRY(plan_list_count(ctx->arena, specs, &n));
+    for (uint64_t i = 0; i < n; i++) {
+        plan_ref ref = 0;
+        struct plan_sort_key key;
+        CN_TRY(plan_list_get(ctx->arena, specs, i, &ref));
+        CN_TRY(exec_object_get(ctx, ref, &key, sizeof key));
+        CN_TRY(plan_list_append(ctx->arena, &exprs, key.expr));
+    }
+    return exec_exprs_open(ctx, exprs, compiled, count);
+}
+
+/* Only the last requested row and its possible ties need an order key. */
 struct limit_state {
+    struct pc_array boundary;
+    plan_ref keys;
+    uint32_t n_keys;
+    uint8_t mode;
     uint64_t skip;
     uint64_t limit;
     uint64_t seen;
@@ -1072,9 +1091,72 @@ static cn_status limit_open(exec_op *oper, struct exec_ctx *ctx)
     struct plan_limit params;
     CN_TRY(exec_node_get(ctx, oper->node, &node));
     CN_TRY(exec_object_get(ctx, node.params, &params, sizeof params));
-    if (params.ties) return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0, "LIMIT WITH TIES");
+    if (params.ties) {
+        struct plan_sem sem;
+        struct plan_sort sort;
+        plan_ref child;
+        CN_TRY(plan_list_get(ctx->arena, node.children, 0, &child));
+        CN_TRY(exec_node_get(ctx, child, &node));
+        if (node.op != PLAN_OP_SORT) return CN_ERR_INTERNAL;
+        CN_TRY(exec_object_get(ctx, node.params, &sort, sizeof sort));
+        CN_TRY(order_exprs(ctx, sort.keys, &state->keys, &state->n_keys));
+        CN_TRY(plan_sem_get(ctx->arena, &sem));
+        state->mode = sem.cmp_mode ? sem.cmp_mode : VAL_CMP_CYPHER;
+        CN_TRY(pc_array_open(&state->boundary, &ctx->run, 1, 0));
+    }
     CN_TRY(row_count(ctx, params.skip, 0, &state->skip));
     return row_count(ctx, params.limit, UINT64_MAX, &state->limit);
+}
+
+struct tie_sink {
+    struct val_sink base;
+    struct pc_array *key;
+    uint64_t pos;
+    bool save, different;
+};
+
+static cn_status tie_write(struct val_sink *base, const uint8_t *bytes, uint32_t n)
+{
+    struct tie_sink *sink = (struct tie_sink *)(void *)base;
+    if (sink->save) {
+        CN_TRY(pc_array_write_run(sink->key, sink->pos, n, bytes));
+        sink->pos += n;
+        return CN_OK;
+    }
+    while (n && !sink->different) {
+        uint8_t part[256];
+        uint32_t take = n < sizeof part ? n : sizeof part;
+        if (take > pc_array_size(sink->key) - sink->pos) {
+            sink->different = true;
+            break;
+        }
+        CN_TRY(pc_array_read_run(sink->key, sink->pos, take, part));
+        sink->different = memcmp(bytes, part, take) != 0;
+        sink->pos += take;
+        n -= take;
+        bytes += take;
+    }
+    return CN_OK;
+}
+
+static cn_status limit_tie(exec_op *oper, struct exec_batch *batch, bool save, bool *keep)
+{
+    struct limit_state *state = PRIV(struct limit_state, oper);
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    struct tie_sink sink = {.base = {tie_write}, .key = &state->boundary, .save = save};
+    for (uint32_t i = 0; i < state->n_keys && !sink.different; i++) {
+        val_ref value;
+        CN_TRY(exec_exprs_eval(ctx, state->keys, i, batch, exec_live_row(batch, state->pos), &value));
+        exec_mode_value(state->mode, &value);
+        CN_TRY(val_key(&value, state->mode, ctx->run.pool, &sink.base));
+    }
+    *keep = !sink.different && sink.pos == pc_array_size(sink.key);
+    return CN_OK;
+}
+
+static void limit_close(exec_op *oper)
+{
+    pc_array_close(&PRIV(struct limit_state, oper)->boundary);
 }
 
 static cn_status limit_push(exec_op *oper, struct exec_batch *batch)
@@ -1082,11 +1164,15 @@ static cn_status limit_push(exec_op *oper, struct exec_batch *batch)
     struct limit_state *state = PRIV(struct limit_state, oper);
     struct exec_batch *out = exec_out(oper);
     for (; state->pos < exec_live_count(batch); state->pos++, state->seen++) {
-        if (state->seen >= state->skip && state->seen - state->skip >= state->limit) {
+        if (state->seen < state->skip) continue;
+        const uint64_t index = state->seen - state->skip;
+        bool keep = index < state->limit;
+        if (state->mode && state->limit && index >= state->limit - 1)
+            CN_TRY(limit_tie(oper, batch, keep, &keep));
+        if (!keep) {
             exec_input_done(oper);
             break;
         }
-        if (state->seen < state->skip) continue;
         CN_TRY(exec_row_begin_or_emit(oper, out));
         cn_status status = exec_copy_cells(exec_op_ctx(oper), batch, exec_live_row(batch, state->pos), out, 0);
         if (status != CN_OK) return exec_row_fail(oper, out, status);
@@ -1097,7 +1183,7 @@ static cn_status limit_push(exec_op *oper, struct exec_batch *batch)
 }
 
 static const exec_vtab limit_vtab = {limit_open,   limit_push,     nullptr,      exec_no_park,
-                                     exec_no_park, exec_no_shrink, exec_no_close};
+                                     exec_no_park, exec_no_shrink, limit_close};
 
 /* Sort and TopK: one sorter keyed by the keys' normalized values; the payload is the row. A combining Sort's payload
  * is a flags byte, the u16 length of the AggFanout state, the state, then the other columns' encoding, or when that
@@ -1349,19 +1435,8 @@ static cn_status sort_open_op(exec_op *oper, struct exec_ctx *ctx)
     uint64_t limit = UINT64_MAX;
     if (node.flags & PLAN_NODE_SORT_LIMIT || node.op == PLAN_OP_TOP_K)
         CN_TRY(row_count(ctx, params.limit, UINT64_MAX, &limit));
-    uint64_t n = 0;
-    CN_TRY(plan_list_count(ctx->arena, params.keys, &n));
-    state->n_keys = (uint32_t)n;
-    plan_ref exprs = 0;
-    for (uint64_t i = 0; i < n; i++) {
-        plan_ref ref = 0;
-        struct plan_sort_key key;
-        CN_TRY(plan_list_get(ctx->arena, params.keys, i, &ref));
-        CN_TRY(exec_object_get(ctx, ref, &key, sizeof key));
-        CN_TRY(plan_list_append(ctx->arena, &exprs, key.expr));
-    }
-    uint32_t n_keys = 0;
-    CN_TRY(exec_exprs_open(ctx, exprs, &state->keys, &n_keys));
+    CN_TRY(order_exprs(ctx, params.keys, &state->keys, &state->n_keys));
+    const uint32_t n_keys = state->n_keys;
     state->order_key = UINT32_MAX;
     if (state->combine) {
         if (n_keys < PLAN_FANOUT_STATE) return CN_ERR_INTERNAL;

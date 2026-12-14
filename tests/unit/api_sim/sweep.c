@@ -25,7 +25,8 @@ struct run {
     bool opened[2], connected, prepared, executed;
 };
 
-static const cn_open_options options = {.struct_size = sizeof options, .memory_limit = 32ull << 20, .threads = 2};
+static const cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                                        .struct_size = sizeof options, .memory_limit = 32ull << 20, .threads = 2};
 
 static uint64_t calls_of(uint32_t call_class)
 {
@@ -102,23 +103,6 @@ static cn_status call(enum phase phase, struct run *run)
     }
 }
 
-/* The label and key the statement writes, interned before the swept calls. */
-static cn_status warm_up(struct run *run)
-{
-    const char text[] = "CREATE (:N {i: 0})";
-    cn_stmt stmt;
-    cn_result result;
-    cn_status status = cn_prepare(run->conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, &stmt, nullptr);
-    if (status != CN_OK) return status;
-    status = cn_execute(stmt, &result, nullptr);
-    if (status == CN_OK) {
-        status = drain(result);
-        (void)cn_result_close(result);
-    }
-    (void)cn_stmt_close(stmt);
-    return status;
-}
-
 /* What a failed call must leave as it found: open files and directories, and after a failed first open the committed
  * memory, the runtime's threads and the process marker. */
 struct held {
@@ -184,7 +168,6 @@ static void sweep(enum phase phase, uint32_t *fired, int *failed)
             for (enum phase p = FIRST_OPEN; p < phase; p++) {
                 if (p == LATER_OPEN && phase > LATER_OPEN) continue;
                 CN_CHECK(call(p, &run) == CN_OK);
-                if (p == CONNECT) CN_CHECK(warm_up(&run) == CN_OK);
             }
             const struct held before = held_now();
             uint64_t base = calls_of(call_class);

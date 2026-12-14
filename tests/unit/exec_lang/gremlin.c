@@ -328,6 +328,11 @@ CN_TEST(u_exec_lang_gremlin_aggregate)
         S("g.V().values('name').order().fold()", "[Ann,Bob,Cid,Dan];"),
         S("g.V().values('age').fold().unfold()", "25;30;35;"),
         S("g.inject(null, 1).fold()", "[-,1];"),
+        S("g.inject([1:'one',2:'two']).select(keys).unfold().sum()", "3;"),
+        S("g.inject(1); g.inject(2, 3)", "2;3;"),
+        S("g.V(100).values('a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p','name')", "Ann;"),
+        S("g.V(100).valueMap('a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p','name')"
+          ".select('name').unfold()", "Ann;"),
         S("g.E().values('w').sum()", "3;"),
         S("g.V().out().dedup()", "n101;n102;"),
         /* Dan has no age: a by() with no key drops him from the dedup */
@@ -516,6 +521,8 @@ CN_TEST(u_exec_lang_gremlin_loops)
         S("g.V(100).times(0).repeat(out('K'))", "n100;"),
         S("g.V(100).repeat(out('K')).times(0)", "n101;"),
         S("g.V(100).repeat(out('K')).times(2)", "n102;"),
+        S("g.V(100).repeat(out('K').as('a')).times(2).where(neq('a')).by(values('name')).select(last,'a')",
+          "n102;"),
         S("g.V(100).repeat(out()).times(2)", "n102;"),
         S("g.V(100).repeat(out('K')).emit()", "n101;n102;"),
         S("g.V(100).emit().repeat(out('K')).times(2)", "n100;n101;n102;"),
@@ -943,9 +950,9 @@ CN_TEST(u_exec_lang_gremlin_add)
         S("g.addV('Y').property('k',null).has('k',null).count()", "1;"),
         S("g.with('gremlin.tinkergraph.allowNullPropertyValues',false).addV('Y').property('k',null).hasNot('k').count()",
           "1;"),
-        /* property(set, null) and an empty map write nothing; a set-valued value is a multi-property, refused */
+        /* Set cardinality keeps a value once. */
         S("g.addV('Y').property(set, null).count()", "1;"),
-        E("g.addV('Y').property(set, 'k', 'v')", CN_ERR_UNSUPPORTED),
+        S("g.addV('Y').property(set, 'k', 'v').property(set, 'k', 'v').values('k')", "v;"),
         /* to(direction, labels) walks out or in; the addE() modulator to(vertex) is not this step */
         S("g.V(100).to(Direction.OUT, 'K').values('name')", "Bob;"),
         S("g.V(100).to(Direction.IN).count()", "0;"),

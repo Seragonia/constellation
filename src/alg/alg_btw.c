@@ -34,8 +34,8 @@ struct btw {
     struct alg_edge_iter it;
     struct val_xacc36 acc;
     uint64_t at, stamp, source, cur, n_order, heap_top;
-    uint64_t ranks[ALG_LIST_MAX];
-    uint32_t n_ranks;
+    struct pc_array ranks;
+    uint64_t n_ranks;
     uint8_t phase;
     bool weighted, it_open;
     double delta_sum;
@@ -64,7 +64,7 @@ static cn_status btw_start(struct alg_run *run)
     struct btw *btw = alg_self(run);
     uint64_t n = core->n_nodes;
     btw->weighted = core->args.weight_prop != 0;
-    if (!core->all_sources) CN_TRY(alg_sources(core, btw->ranks, &btw->n_ranks));
+    if (!core->all_sources) CN_TRY(alg_sources(run, &btw->ranks, &btw->n_ranks));
     CN_TRY(alg_state_array(run, &btw->node, n, sizeof(struct btw_node), false));
     if (btw->weighted) CN_TRY(alg_state_array(run, &btw->dist, n, BTW_DIST, false));
     CN_TRY(alg_state_array(run, &btw->order, n, 8, false));
@@ -291,7 +291,8 @@ static cn_status btw_source(struct alg_run *run, struct btw *btw)
         btw->phase = BTW_EMIT;
         return CN_OK;
     }
-    btw->source = core->all_sources ? btw->at : btw->ranks[btw->at];
+    btw->source = btw->at;
+    if (!core->all_sources) CN_TRY(alg_get_u64(&btw->ranks, btw->at, &btw->source));
     btw->at++;
     btw->stamp++;
     btw->n_order = btw->heap_top = 0;
@@ -493,5 +494,5 @@ static cn_status btw_step(struct alg_run *run, struct sch_wait_desc *wait, bool 
 
 static const struct func_column btw_cols[] = {ALG_COL("node", FMT_TAG_NODE, false),
                                               ALG_COL("score", FMT_TAG_FLOAT, false)};
-const struct alg_desc alg_betweenness = {"betweenness",      1,        ALG_EXACT, btw_cols, 2,
+const struct alg_desc alg_betweenness = {"betweenness",      2,        ALG_EXACT, btw_cols, 2,
                                          sizeof(struct btw), btw_plan, btw_start, btw_step};

@@ -86,18 +86,13 @@ static cn_status item_key(struct exec_ctx *ctx, const val_ref *item, const val_r
     if (element) {
         const val_ref call[2] = {*item, *selector};
         CN_TRY(call_entry(ctx, "values", call, 2, &found));
-        if (found.tag == FMT_TAG_LOB_REF) {
-            item_drop(ctx, &found);
-            return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0, "a by() key whose values pass 1,000 bytes");
-        }
     } else {
         found = *item;
     }
     // A map's entry or a property list's first value; a large map's entries are read in its own window.
     struct fn_iter iter = {0};
     val_ref key, value;
-    CN_TRY(fn_iter_open(&iter, ctx, &found));
-    cn_status status = CN_OK;
+    cn_status status = fn_iter_open(&iter, ctx, &found);
     bool large = found.tag == FMT_TAG_LOB_REF;
     while (status == CN_OK && (status = fn_iter_next(&iter, &key, &value)) == CN_OK) {
         int8_t ord = 0;
@@ -115,6 +110,7 @@ static cn_status item_key(struct exec_ctx *ctx, const val_ref *item, const val_r
         item_drop(ctx, &value);
     }
     fn_iter_close(&iter);
+    if (element) item_drop(ctx, &found);
     return status == CN_EOF ? CN_OK : status;
 }
 

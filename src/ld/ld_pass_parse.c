@@ -1,7 +1,5 @@
 /* The parse pass: each row of each node source, into NROWS in input order, keyed by the rank of its key label and the
- * encodings of its key columns in column order (empty for an unkeyed row). The payload: the sequence, the label set (0 until
- * the node join), the label count and the constant labels (indexes into the load's labels), then each stored property as
- * its index in the load's properties, the length of its value encoding, and that encoding. The names of the label
+ * encodings of its key columns in column order (empty for an unkeyed row). Side ranges point to the labels and stored properties. The names of the label
  * columns go to the names sorter with the row's place. */
 #include <stdio.h>
 #include <string.h>
@@ -93,19 +91,74 @@ cn_status ld_encode_value(struct ld_state *st, const val_ref *value, uint8_t *ds
     CN_TRY(val_encode(value, &sink.sink));
     if (sink.len > FMT_INLINE_VALUE_MAX)
         return encode_lob(st, value, dst, cap, len);
-    if (sink.full)
-        return CN_ERR_UNSUPPORTED;
+    CN_ASSERT(!sink.full);
     *len = sink.len;
     return CN_OK;
 }
 
-/* A key's value encoding, the order the sorters and the merges compare by. Encodings are prefix-free, so the encodings of
- * several key columns, one after the other, order as the columns do. */
-cn_status ld_encode_key(struct ld_state *st, const val_ref *value, uint8_t *dst, uint32_t cap, uint32_t *len)
+cn_status ld_append_bytes(struct ld_state *st, const void *bytes, uint32_t n)
 {
-    struct encode_sink sink = {{encode_write}, dst, 0, cap, false};
-    if (val_key(value, VAL_CMP_CYPHER, st->exec->run.pool, &sink.sink) != CN_OK || sink.full)
-        return ld_fail(st, CN_ERR_UNSUPPORTED, "a key longer than the sorter takes is not available yet");
+    CN_TRY(pc_array_write_run(&st->side.arr, st->side_len, n, bytes));
+    st->side_len += n;
+    return CN_OK;
+}
+
+cn_status ld_stage_field(struct ld_state *st, uint64_t index, const val_ref *value)
+{
+    uint8_t buf[12 + FMT_INLINE_VALUE_MAX];
+    uint32_t len;
+    CN_TRY(ld_encode_value(st, value, buf + 12, FMT_INLINE_VALUE_MAX, &len));
+    put_u64le(buf, index);
+    put_u32le(buf + 8, len);
+    return ld_append_bytes(st, buf, 12 + len);
+}
+
+cn_status ld_next_field(struct ld_state *st, uint64_t *at, uint64_t end, struct ld_field *field)
+{
+    uint8_t head[12];
+    if (*at > end || end - *at < sizeof head) return CN_ERR_CORRUPT_TEMP;
+    CN_TRY(ld_vec_read(&st->side, *at, sizeof head, head));
+    *at += sizeof head;
+    field->index = get_u64le(head);
+    field->len = get_u32le(head + 8);
+    if (!field->len || field->len > sizeof field->bytes || field->len > end - *at) return CN_ERR_CORRUPT_TEMP;
+    CN_TRY(ld_vec_read(&st->side, *at, field->len, field->bytes));
+    *at += field->len;
+    return CN_OK;
+}
+
+struct key_sink {
+    struct val_sink sink;
+    struct ld_state *st;
+    uint8_t *dst;
+    uint32_t len;
+};
+
+static cn_status key_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
+{
+    struct key_sink *out = (struct key_sink *)(void *)sink;
+    if (out->len < LD_KEY_PREFIX) {
+        uint32_t take = LD_KEY_PREFIX - out->len;
+        if (take > n) take = n;
+        memcpy(out->dst + out->len, bytes, take);
+        out->len += take;
+        n -= take;
+        bytes += take;
+    }
+    if (!n) return CN_OK;
+    struct pc_array *tails = &out->st->tails.arr;
+    uint64_t start = pc_array_size(tails);
+    if (out->len == LD_KEY_PREFIX) put_u64le(out->dst + LD_KEY_PREFIX, start);
+    CN_TRY(pc_array_write_run(tails, start, n, bytes));
+    put_u64le(out->dst + LD_KEY_PREFIX + 8, start + n);
+    out->len = SORT_PREFIX_MAX;
+    return CN_OK;
+}
+
+cn_status ld_encode_key(struct ld_state *st, const val_ref *value, uint8_t *dst, uint32_t *len)
+{
+    struct key_sink sink = {{key_write}, st, dst, *len};
+    CN_TRY(val_key(value, VAL_CMP_CYPHER, st->exec->run.pool, &sink.sink));
     *len = sink.len;
     return CN_OK;
 }
@@ -143,9 +196,8 @@ static cn_status parse_row(struct ld_state *st, const struct exec_batch *batch, 
     CN_TRY(ld_cell(st, batch, 0, row, &ordinal));
     if (ordinal.tag != FMT_TAG_INTEGER)
         return ld_fail(st, CN_ERR_INTERNAL, "the reader gave a row without its ordinal");
-    if ((uint64_t)ordinal.u.i >= LD_ROWS_PER_SOURCE_MAX)
-        return ld_fail(st, CN_ERR_UNSUPPORTED, "a source has more rows than the loader numbers");
-    const uint64_t seq = ld_seq(st->src_index, (uint64_t)ordinal.u.i);
+    uint64_t seq = 0;
+    CN_TRY(ld_seq(st, (uint64_t)ordinal.u.i, &seq));
     uint8_t *work = st->work.ptr;
     uint8_t *pay = st->pay.ptr;
     uint32_t key_len = 0;
@@ -168,26 +220,21 @@ static cn_status parse_row(struct ld_state *st, const struct exec_batch *batch, 
             CN_TRY(ld_key_tag_at(st, st->key_rank, k, &at));
             CN_TRY(ld_vec_get(&st->keytags, at, &tag));
             if (tag == 0) {
-                tag = key.tag == FMT_TAG_FALSE ? FMT_TAG_TRUE : key.tag;
+                tag = key.tag == FMT_TAG_FALSE ? FMT_TAG_TRUE : ld_value_tag(&key);
                 CN_TRY(ld_vec_put(&st->keytags, at, &tag));
             }
-            uint32_t len = 0;
-            CN_TRY(ld_encode_key(st, &key, work + key_len, SORT_RECORD_MAX - key_len, &len));
-            key_len += len;
+            CN_TRY(ld_encode_key(st, &key, work, &key_len));
         }
     }
-    // The payload: the sequence, the label set (made by the node build), the constant labels, then each stored property.
-    if (LD_NODE_LABELS_AT + 8 * (uint64_t)st->n_labels > LD_PAYLOAD_MAX)
-        return ld_fail(st, CN_ERR_UNSUPPORTED, "a node row does not fit one sorter record");
     put_u64le(pay, seq);
     put_u64le(pay + 8, 0);
-    put_u32le(pay + 16, st->n_labels);
+    put_u64le(pay + LD_NODE_LABELS_AT, st->side_len);
     for (uint32_t i = 0; i < st->n_labels; i++) {
         uint64_t index = 0;
         CN_TRY(ld_vec_get(&st->src_labels, i, &index));
-        put_u64le(pay + LD_NODE_LABELS_AT + 8 * (uint64_t)i, index);
+        CN_TRY(ld_append_bytes(st, &index, sizeof index));
     }
-    uint32_t pos = LD_NODE_LABELS_AT + 8 * st->n_labels;
+    put_u64le(pay + LD_NODE_LABELS_AT + 8, st->side_len);
     // Each name in a label column goes to the names sorter, with its place: the row's sequence and its rank in the row.
     // A cell holds labels joined by ';', as Neo4j's import header :LABEL and our CSV pair export write them; an empty
     // part adds none.
@@ -214,7 +261,7 @@ static cn_status parse_row(struct ld_state *st, const struct exec_batch *batch, 
             CN_TRY(ld_sort_add(st, text + at, (uint32_t)(end - at), st->label_occ++, place, sizeof place));
         }
     }
-    // The columns come in runs, one paged read each.
+    put_u64le(pay + LD_NODE_PROPS_AT, st->side_len);
     struct ld_col *chunk = (struct ld_col *)(void *)((uint8_t *)st->cells.ptr + CELLS_CHUNK_AT);
     for (uint32_t first = 0; first < st->n_cols; first += LD_COLS_CHUNK) {
         const uint32_t n = st->n_cols - first < LD_COLS_CHUNK ? st->n_cols - first : LD_COLS_CHUNK;
@@ -224,16 +271,11 @@ static cn_status parse_row(struct ld_state *st, const struct exec_batch *batch, 
             CN_TRY(ld_cell(st, batch, chunk[j].column + 1, row, &value));
             if (value.tag == FMT_TAG_NULL)
                 continue;
-            if (pos + 12 > LD_PAYLOAD_MAX)
-                return ld_fail(st, CN_ERR_UNSUPPORTED, "a node row does not fit one sorter record");
-            put_u64le(pay + pos, chunk[j].prop);
-            uint32_t enc_len = 0;
-            CN_TRY(ld_encode_value(st, &value, pay + pos + 12, LD_PAYLOAD_MAX - pos - 12, &enc_len));
-            put_u32le(pay + pos + 8, enc_len);
-            pos += 12 + enc_len;
+            CN_TRY(ld_stage_field(st, chunk[j].prop, &value));
         }
     }
-    CN_TRY(ld_put_var(st, LD_S_NROWS, work, key_len, pay, pos));
+    put_u64le(pay + LD_NODE_PROPS_AT + 8, st->side_len);
+    CN_TRY(ld_put_var(st, LD_S_NROWS, work, key_len, pay, LD_NODE_DATA_AT));
     st->n_nodes++;
     return CN_OK;
 }

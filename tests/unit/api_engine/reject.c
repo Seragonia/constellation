@@ -51,7 +51,8 @@ static void rej_files_remove(void)
 
 static cn_status rej_open(const char *path, cn_db *out)
 {
-    cn_open_options options = {.struct_size = sizeof options,
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options,
                                .memory_limit = 64ull << 20,
                                .threads = 2,
                                .file_access = CN_FS_GRANTED_ONLY};

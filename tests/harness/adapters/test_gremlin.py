@@ -102,7 +102,7 @@ class Scenarios(unittest.TestCase):
         reasons = [f"{tag}: {why}" for tag, why in gremlin.EXCLUDED_TAGS.items()]
         reasons += [citation for _, citation in gremlin.REFUSED_STEPS] + ["an upstream unsupported test"]
         self.assertTrue(all(s.excluded in reasons for s in excluded))
-        self.assertEqual(len(excluded), 106)
+        self.assertEqual(len(excluded), 51)
 
     def test_judging(self) -> None:
         index = modern_index()

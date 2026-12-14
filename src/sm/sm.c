@@ -959,7 +959,8 @@ static cn_status sm_grow(struct sm *map, struct sm_edit *edit, uint32_t need)
                                       map->max_pages * FMT_PAGE_SIZE);
         }
         if (status == CN_OK && target * FMT_PAGE_SIZE > bytes) {
-            status = os_file_resize(map->file, target * FMT_PAGE_SIZE);
+            status = map->resize_temp != nullptr ? map->resize_temp(map->temp, map->file, target * FMT_PAGE_SIZE)
+                                                 : os_file_resize(map->file, target * FMT_PAGE_SIZE);
             if (status != CN_OK)
                 status = grow_refused(edit, status, "growing the database file failed at", target * FMT_PAGE_SIZE);
         }

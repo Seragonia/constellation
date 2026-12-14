@@ -236,7 +236,7 @@ static cn_status fn_as_number_typed(struct exec_ctx *ctx, const val_ref *args, u
     uint32_t target = 0;
     uint8_t type = gtype_of(&args[1], &target);
     val_ref number = args[0];
-    if (number.tag != FMT_TAG_DECIMAL) CN_TRY(call_entry(ctx, LANG_GREMLIN, "asNumber", &args[0], 1, &number));
+    if (fn_tag(&number) != FMT_TAG_DECIMAL) CN_TRY(call_entry(ctx, LANG_GREMLIN, "asNumber", &args[0], 1, &number));
     double real = 0;
     char text[400];
     switch (type) {
@@ -249,13 +249,13 @@ static cn_status fn_as_number_typed(struct exec_ctx *ctx, const val_ref *args, u
     case G_DOUBLE:
         if (number.tag == FMT_TAG_INTEGER) real = (double)number.u.i;
         else if (number.tag == FMT_TAG_FLOAT) real = number.u.f;
-        else if (!fn_number_of(&number, &real)) return fn_value_error(ctx);
+        else if (!fn_number_of(ctx, &number, &real)) return fn_value_error(ctx);
         if (type == G_FLOAT && isfinite(real) && fabs(real) > FLT_MAX) return overflow(ctx, &number, target);
         *out = (val_ref){.tag = FMT_TAG_FLOAT, .u.f = real};
         return CN_OK;
     case G_BIGINT:
     case G_BIGDECIMAL:
-        if (number.tag == FMT_TAG_DECIMAL) {
+        if (fn_tag(&number) == FMT_TAG_DECIMAL) {
             if (type == G_BIGINT) return dec_trunc(ctx, &number, out);
             *out = number;
             return CN_OK;

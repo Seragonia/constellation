@@ -58,7 +58,8 @@ static bool open_granted(const char *name, uint32_t threads, char *path, cn_db *
     char tagged[64];
     snprintf(tagged, sizeof tagged, "%s_%u", name, threads);
     scratch_path(path, MAX_PATH, tagged);
-    cn_open_options options = {.struct_size = sizeof options,
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options,
                                .memory_limit = 256ull << 20,
                                .threads = threads,
                                .file_access = CN_FS_GRANTED_ONLY};
@@ -304,7 +305,8 @@ static bool write_more_parquet(void)
     cn_conn conn;
     char path[MAX_PATH], query[512];
     scratch_path(path, MAX_PATH, "ld_multi_pq");
-    cn_open_options options = {.struct_size = sizeof options,
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options,
                                .memory_limit = 128ull << 20,
                                .threads = 1,
                                .file_access = CN_FS_GRANTED_ONLY};
@@ -417,7 +419,8 @@ static bool close_keep(cn_db database, cn_conn conn)
 /* Opens the database at path with read access to the scratch directory, and connects. */
 static bool open_path(const char *path, uint32_t threads, cn_db *database, cn_conn *conn)
 {
-    cn_open_options options = {.struct_size = sizeof options,
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options,
                                .memory_limit = 256ull << 20,
                                .threads = threads,
                                .file_access = CN_FS_GRANTED_ONLY};

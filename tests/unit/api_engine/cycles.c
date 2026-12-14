@@ -102,7 +102,8 @@ static bool run_cycle(struct cycle_worker *worker, uint32_t cycle)
 {
     cn_db database;
     cn_conn conn;
-    cn_open_options options = {.struct_size = sizeof options, .memory_limit = 256ull << 20, .threads = 2};
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options, .memory_limit = 256ull << 20, .threads = 2};
     cn_status status = cn_open(worker->path, strlen(worker->path), &options, &database, &worker->error);
     if (status != CN_OK) return failed(worker, "open", status);
     status = cn_connect(database, &conn, nullptr);

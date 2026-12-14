@@ -18,17 +18,17 @@ enum : uint32_t {
     LD_PAYLOAD_MAX = SORT_RECORD_MAX,
     LD_SET_CACHE_MAX = 64, /* property sets this long or shorter are cached, longer ones are interned each time */
     LD_KEY_BYTES = 16,     /* (property or label, node) keys of the node sorts */
-    /* A node record: sequence (8), label set (8), label count (4), then the labels (8 each). A record of a node already in the
-     * graph (append mode, the node sorter) is its real id alone, 8 bytes; a load's node record is never that short. In
-     * NODES, the label set field of a row that replaces a node of the graph (duplicates 'last') is that node's id with bit
-     * 63 set. */
-    LD_NODE_LABELS_AT = 20,
+    /* Sequence, label set or replacement id, and side ranges for constant labels, properties and data labels. */
+    LD_NODE_LABELS_AT = 16,
+    LD_NODE_PROPS_AT = 32,
+    LD_NODE_DATA_AT = 48,
+    LD_NODE_SIZE = 64,
+    LD_KEY_PREFIX = SORT_PREFIX_MAX - 16,
 };
 /* The label set of a created candidate's node record (missing 'create') until the ids pass keeps it. */
 static constexpr uint64_t LD_CANDIDATE = UINT64_MAX;
 
-/* Byte offsets. The work slab holds one key at 0; the aux slab the other key at 0 and, between two keys, the ids of a set
- * (ld_set_read). The cells slab holds the two cells read from the batch and the stream record head. The pay slab holds a
+/* Byte offsets. The work and aux slabs hold a key each. The cells slab holds the two cells read from the batch and the stream record head. The pay slab holds a
  * payload at 0. */
 enum : uint32_t {
     WORK_KEY_AT = 0,
@@ -191,6 +191,8 @@ struct ld_state {
     struct store_tree_build build;
     struct store_tree_ref refs[8]; /* KS_NODE, KS_NPROP, KS_LABEL, KS_STATDELTA, KS_OUT, KS_IN, KS_RTYPE, KS_EPROP */
     struct store_wstate wst;
+    struct ld_vec positions;
+    uint64_t n_positions;
     struct ld_vec keylabels;  /* the key labels of the load, sorted by name */
     struct ld_vec keytags;    /* the tag of each key column of each key label, as its node sources read it */
     struct ld_vec labels;     /* the labels of the load: id and node count */
@@ -206,7 +208,12 @@ struct ld_state {
     struct ld_vec rcols;      /* the current relationship source's property columns */
     struct ld_vec rtypes;     /* the relationship types, with their counts */
     struct ld_vec rprops;     /* the relationship properties, with their counts */
-    struct ld_vec set_ids;    /* the property ids of the current row's set, in order: any count */
+    struct ld_vec set_ids;
+    struct ld_vec label_ids;
+    struct ld_vec prop_ids;
+    struct ld_vec side;
+    struct ld_vec tails;
+    uint64_t side_len;
     struct ld_vec nmap;       /* append mode: the id the store gave each node, by its rank */
     struct ld_vec keymap;     /* the key map's slabs: the table's first (slot i in slab i / KM_SLOTS_PER_SLAB), then the key slabs */
     struct val_ref lob; /* a property's temp large value, held until its row is in the build */
@@ -342,18 +349,26 @@ cn_status ld_batch_cut(struct ld_state *st, uint8_t stream);
 cn_status ld_batch_resume(struct ld_state *st, uint8_t kind);
 cn_status ld_cell(struct ld_state *st, const struct exec_batch *batch, uint32_t col, uint32_t row, val_ref *out);
 cn_status ld_cell2(struct ld_state *st, const struct exec_batch *batch, uint32_t col, uint32_t row, val_ref *out);
-uint64_t ld_seq(uint32_t source, uint64_t row);
+void ld_position(uint8_t key[12], uint32_t source, uint64_t row);
+cn_status ld_seq(struct ld_state *st, uint64_t row, uint64_t *seq);
 cn_status ld_encode_value(struct ld_state *st, const val_ref *value, uint8_t *dst, uint32_t cap, uint32_t *len);
 /* A temp copy the loader owns of a large value of any type, which it drops once the value is stored. */
 cn_status ld_lob_copy(struct ld_state *st, const val_ref *value, lob_loc *out);
-cn_status ld_encode_key(struct ld_state *st, const val_ref *value, uint8_t *dst, uint32_t cap, uint32_t *len);
+cn_status ld_encode_key(struct ld_state *st, const val_ref *value, uint8_t *dst, uint32_t *len);
+cn_status ld_key_order(void *ctx, cn_slice a, cn_slice b, int *order);
+cn_status ld_key_sort_open(struct ld_state *st);
 uint64_t get_u64le(const uint8_t *at);
 uint64_t get_u64be(const uint8_t *at);
-uint64_t *ld_ids(struct ld_state *st);
-/* Copies the first n ids of set_ids into the aux slab as one array (ld_ids); n is at most one record's properties. */
-cn_status ld_set_read(struct ld_state *st, uint64_t n);
-/* Sorts n ids ascending, in place; n log n. */
-void ld_ids_sort(uint64_t *ids, uint64_t n);
+cn_status ld_ids_sort(struct ld_vec *ids, uint32_t n);
+struct ld_field {
+    uint64_t index;
+    uint32_t len;
+    uint8_t bytes[FMT_INLINE_VALUE_MAX];
+};
+cn_status ld_append_bytes(struct ld_state *st, const void *bytes, uint32_t n);
+cn_status ld_stage_field(struct ld_state *st, uint64_t index, const val_ref *value);
+cn_status ld_next_field(struct ld_state *st, uint64_t *at, uint64_t end, struct ld_field *field);
+cn_status ld_node_set(struct ld_state *st);
 /* Counts one more in the vector of counts at index. */
 cn_status ld_count_at(struct ld_vec *v, uint64_t index);
 uint32_t get_u32le(const uint8_t *at);

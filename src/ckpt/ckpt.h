@@ -9,6 +9,10 @@
 #include "log.h"
 #include "txn.h"
 
+#define CKPT_CORRUPTION_CLEAR 1
+#define CKPT_TEST_HOLD 1
+#define CKPT_TEMP_SHARES_FILE 1
+
 enum : uint32_t {
     CKPT_DIRTY_MAX = 256,
     CKPT_SEQ_ENTRY_BYTES = 32,
@@ -45,7 +49,8 @@ struct ckpt_deps {
     struct sch *sch;
     buf_pool *buf;
     uint8_t db_slot;
-    uint8_t pad[7];
+    bool temp_shares_file;
+    uint8_t pad[6];
     os_file *file;
     struct tmp_space *temp;
     uint64_t arena_bytes;
@@ -58,6 +63,11 @@ struct ckpt_deps {
 };
 
 struct ckpt;
+void ckpt_test_hold(struct ckpt *ckp, bool hold);
+uint64_t ckpt_corruption_mark(struct ckpt *ckp);
+void ckpt_corruption_clear(struct ckpt *ckp, uint64_t mark);
+[[nodiscard]] cn_status ckpt_commit_owned(struct ckpt *ckp, struct txn *txn, struct sch_wait_desc *wait,
+                                          struct cn_commit_info *out, const struct sch_owner *owner);
 
 /* Bytes of the fixed state at this arena, for 01-memory.md's T. */
 uint64_t ckpt_fixed_bytes(uint64_t arena_bytes);

@@ -34,7 +34,7 @@ static const uint8_t sql_ranks[TAG_COUNT] = {
     [FMT_TAG_RELATIONSHIP] = 0x1C, [FMT_TAG_NULL] = 0x2F,
 };
 
-/* TinkerPop's type order: null, boolean, number, date, string, UUID, vertex, edge, property, path, list, map. */
+/* TinkerPop's type order: null, boolean, number, date, string, UUID, vertex, edge, property, path, set, list, map. */
 static const uint8_t gremlin_ranks[TAG_COUNT] = {
     [FMT_TAG_NULL] = 0x10,           [FMT_TAG_FALSE] = 0x11,      [FMT_TAG_TRUE] = 0x11,
     [FMT_TAG_INTEGER] = 0x12,        [FMT_TAG_FLOAT] = 0x12,      [FMT_TAG_DECIMAL] = 0x12,
@@ -42,8 +42,8 @@ static const uint8_t gremlin_ranks[TAG_COUNT] = {
     [FMT_TAG_LOCAL_DATETIME] = 0x16, [FMT_TAG_DATETIME] = 0x17,   [FMT_TAG_DURATION] = 0x18,
     [FMT_TAG_STRING] = 0x19,         [FMT_TAG_UUID] = 0x1A,       [FMT_TAG_NODE] = 0x1B,
     [FMT_TAG_RELATIONSHIP] = 0x1C,   [FMT_TAG_PROPERTY] = 0x1D,   [FMT_TAG_PATH] = 0x1E,
-    [FMT_TAG_VALUE_MAP] = 0x20,      [FMT_TAG_OBJECT_PATH] = 0x1E,
-    [FMT_TAG_LIST] = 0x1F,           [FMT_TAG_MAP] = 0x20,        [FMT_TAG_BYTES] = 0x21,
+    [FMT_TAG_VALUE_MAP] = 0x21,      [FMT_TAG_OBJECT_PATH] = 0x1E, [FMT_TAG_SET] = 0x1F,
+    [FMT_TAG_LIST] = 0x20,           [FMT_TAG_MAP] = 0x21,        [FMT_TAG_BYTES] = 0x22,
 };
 
 /* SPARQL's ORDER BY: unbound, blank nodes, IRIs, then literals; a dateTime or time with or without zone share a rank.
@@ -212,6 +212,10 @@ static void put_property(struct val_out *out, cn_slice body)
 {
     const uint8_t *owner = body.ptr + 1;
     val_out_byte(out, body.ptr[0]);
+    if (body.ptr[0] == FMT_TAG_PROPERTY) {
+        put_ids(out, owner + 1, 6);
+        return;
+    }
     if (body.ptr[0] == FMT_TAG_NODE) {
         put_ids(out, owner, 4);
         return;

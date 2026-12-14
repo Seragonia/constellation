@@ -51,9 +51,6 @@ WINDOWS_ERROR_MODE = 0x0001 | 0x0002 | 0x8000
 # Tags whose scenarios need what the engine does not have; each is listed and counted as not passing.
 EXCLUDED_TAGS = {
     "@GraphComputerOnly": "needs a GraphComputer (16-languages.md, X25)",
-    "@MultiProperties": "a vertex property with several values",
-    "@MetaProperties": "properties on vertex properties",
-    "@UserSuppliedVertexPropertyIds": "vertex property identities",
     "@WithVertexProgramStrategy": "needs a GraphComputer (16-languages.md, X25)",
 }
 # Steps 16-languages.md's Gremlin "Refused by name" row names: a scenario using one is excluded with that citation.
@@ -555,7 +552,7 @@ class CnError(ctypes.Structure):
 CN_TYPE = {
     "NULL": 1, "BOOL": 2, "INT64": 3, "FLOAT64": 4, "DECIMAL": 5, "STRING": 6, "BYTES": 7, "DATE": 8,
     "LOCAL_TIME": 9, "TIME": 10, "LOCAL_DATETIME": 11, "DATETIME": 12, "DURATION": 13, "UUID": 14, "VECTOR": 15,
-    "NODE": 16, "RELATIONSHIP": 17, "PATH": 18, "LIST": 19, "SET": 20, "MAP": 21, "JSON": 25,
+    "NODE": 16, "RELATIONSHIP": 17, "PATH": 18, "LIST": 19, "SET": 20, "MAP": 21, "JSON": 25, "PROPERTY": 26,
 }  # fmt: skip
 VE_SCALAR, VE_LARGE, VE_MAP_KEY, VE_PATH_NODE, VE_PATH_REL, VE_END = 1, 2, 6, 9, 10, 12
 BEGIN_EVENTS = {3: "list", 5: "map", 8: "path"}
@@ -606,6 +603,7 @@ class Driver:
         if missing:
             raise CaseError(f"the library lacks the C API: {', '.join(missing)}")
         self.lib = lib
+        self.properties: dict[bytes, Value] = {}
         lib.cn_error_message.restype = ctypes.c_char_p
         self.error = CnError()
         self.db, self.conn = Handle(), Handle()
@@ -635,6 +633,9 @@ class Driver:
         return out.decode("utf-8")
 
     def scalar(self, value: CnValue) -> Value:
+        if value.type == CN_TYPE["PROPERTY"]:
+            identity = ctypes.string_at(value.word(0), value.word(1))
+            return self.properties.get(identity, Value("property", identity))
         convert = SCALARS.get(value.type)
         if convert is not None:
             return convert(self, value)
@@ -859,7 +860,7 @@ def json_of(canonical: list[Any]) -> Any:
     return None if kind == "null" else body
 
 
-def load_graph(driver: Driver, name: str, edge_ids: bool = False) -> None:
+def load_graph(driver: Driver, name: str, edge_ids: bool = False, property_ids: bool = False) -> None:
     if name not in GRAPHS:
         raise CaseError(f"no loader for the {name} graph")
     graph = load_graphson(DATA / GRAPHS[name])
@@ -870,6 +871,26 @@ def load_graph(driver: Driver, name: str, edge_ids: bool = False) -> None:
         rows = driver.run(CN_LANG_OPENCYPHER, text, values)
         if rows:
             ids[next(vertices)[0]] = rows[0][0].payload
+    if name != "crew" and not property_ids:
+        return
+    # GraphSON keeps a vertex property's identity and metadata alongside each individual value.
+    for line in (DATA / GRAPHS[name]).read_text(encoding="utf-8").splitlines():
+        vertex = graphson_value(json.loads(line))
+        props = vertex.get("properties", {})
+        start = f"g.V({ids[vertex['id']]})"
+        for key, entries in props.items():
+            text = start
+            for i, entry in enumerate(entries):
+                args = ["list" if i else "single", json.dumps(key), json.dumps(entry["value"]),
+                        "T.id", json.dumps(entry["id"])]
+                for field, value in entry.get("properties", {}).items():
+                    args.extend([json.dumps(field), json.dumps(value)])
+                text += f".property({', '.join(args)})"
+            rows = driver.run(CN_LANG_GREMLIN, text + f".properties({json.dumps(key)})", {})
+            for (identity,), entry in zip(rows, entries, strict=True):
+                owner = props["name"][0]["value"]
+                value = _map_value(entry["value"], Index())
+                driver.properties[identity.payload] = Value("property", [f"{owner}-{key}", value.canonical()])
 
 
 def as_id_param(value: Value) -> Value:
@@ -973,7 +994,8 @@ def register_service(driver: Driver, signature: str, rows: list[list[Any]], inde
 def run_scenario(driver: Driver, scenario: Scenario) -> list[str]:
     graph = Graph()
     if scenario.graph is not None:
-        load_graph(driver, scenario.graph, "@UserSuppliedEdgeIds" in scenario.tags)
+        load_graph(driver, scenario.graph, "@UserSuppliedEdgeIds" in scenario.tags,
+                   "@UserSuppliedVertexPropertyIds" in scenario.tags)
         graph = load_graphson(DATA / GRAPHS[scenario.graph])
     if scenario.initializer:
         driver.run(CN_LANG_GREMLIN, scenario.initializer, {})

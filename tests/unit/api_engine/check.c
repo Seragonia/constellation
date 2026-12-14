@@ -182,6 +182,7 @@ CN_TEST(u_api_check_after_copy)
     CN_CHECK(fclose(file) == 0);
     scratch_path(db_file, sizeof db_file, "check_copy");
     cn_open_options options = {
+        .flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
         .struct_size = sizeof options, .memory_limit = 64ull << 20, .threads = 2, .file_access = CN_FS_GRANTED_ONLY};
     CN_CHECK(cn_open(db_file, strlen(db_file), &options, &database, &error) == CN_OK);
     CN_CHECK(cn_fs_grant(database, dir, strlen(dir), CN_FS_READ, &error) == CN_OK);

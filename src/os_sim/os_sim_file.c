@@ -275,6 +275,11 @@ cn_status os_file_overwrite_ok(os_file *file, bool *safe)
     return CN_OK;
 }
 
+bool os_file_created_since_boot(os_file *)
+{
+    return true;
+}
+
 cn_status os_file_create_durable(os_file *file, const char *utf8_path, bool *verified)
 {
     *verified = false;

@@ -51,7 +51,9 @@ static bool property_read(base_cursor *cur)
 {
     uint8_t owner = 0;
     const uint8_t *rest = nullptr;
-    if (!base_rd_u8(cur, &owner) || (owner != FMT_TAG_NODE && owner != FMT_TAG_RELATIONSHIP)) return false;
+    if (!base_rd_u8(cur, &owner)) return false;
+    if (owner == FMT_TAG_PROPERTY) return base_rd_bytes(cur, 49, &rest) && rest[0] == FMT_TAG_NODE;
+    if (owner != FMT_TAG_NODE && owner != FMT_TAG_RELATIONSHIP) return false;
     return base_rd_bytes(cur, (owner == FMT_TAG_NODE ? VAL_NODE_BYTES : VAL_REL_BYTES) + 2 * sizeof(uint64_t), &rest);
 }
 

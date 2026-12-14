@@ -220,8 +220,18 @@ cn_status os_file_create_durable(os_file *file, const char *utf8_path, bool *ver
     CN_TRY(os_path_identity(utf8_path, &named));
     CN_TRY(os_handle_identity(file->handle, &opened));
     if (memcmp(&named, &opened, sizeof(named)) != 0) return CN_ERR_ARGUMENT;
-    // shortcut: no (file system, Windows build) pair is verified yet; add the pairs x_os_powercut_create passes
+    // No Windows build has a recorded x_os_powercut_create pass.
     return os_file_sync(file);
+}
+
+bool os_file_created_since_boot(os_file *file)
+{
+    FILE_BASIC_INFO info;
+    if (!GetFileInformationByHandleEx(file->handle, FileBasicInfo, &info, sizeof info)) return true;
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    uint64_t ticks = ((uint64_t)now.dwHighDateTime << 32) | now.dwLowDateTime;
+    return (uint64_t)info.CreationTime.QuadPart >= ticks - 10000 * GetTickCount64();
 }
 
 cn_status os_file_read_at(os_file *file, uint64_t offset, void *buf, uint32_t len, uint32_t *done)

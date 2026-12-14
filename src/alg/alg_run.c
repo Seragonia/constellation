@@ -361,6 +361,14 @@ static cn_status phase_nodes(struct alg_core *core, struct alg_run *run)
     return CN_OK;
 }
 
+static cn_status scan_label(struct alg_core *core)
+{
+    uint64_t id;
+    CN_TRY(alg_id_at(&core->labels, core->label_at, &id));
+    alg_scan_init(core, &core->build_scan, FMT_KS_LABEL, &id, 1);
+    return CN_OK;
+}
+
 static cn_status phase_label_sort(struct alg_core *core, struct alg_run *run)
 {
     if (core->build_rank == 0) {
@@ -368,7 +376,7 @@ static cn_status phase_label_sort(struct alg_core *core, struct alg_run *run)
         core->label_at = 0;
         const struct sort_spec spec = {.slabs = ALG_SORT_SLABS, .prefix_len = 8, .limit = UINT64_MAX, .unique = true};
         CN_TRY(alg_state_sorter(run, &core->build_sort, &spec));
-        if (core->n_labels > 0) alg_scan_init(core, &core->build_scan, FMT_KS_LABEL, &core->labels[0], 1);
+        if (core->n_labels > 0) CN_TRY(scan_label(core));
     }
     while (core->label_at < core->n_labels) {
         if (alg_tick(core)) return CN_OK;
@@ -376,8 +384,7 @@ static cn_status phase_label_sort(struct alg_core *core, struct alg_run *run)
         cn_status status = alg_scan_next(core, &core->build_scan, &key, &value);
         if (status == CN_EOF) {
             alg_scan_suspend(core, &core->build_scan);
-            if (++core->label_at < core->n_labels)
-                alg_scan_init(core, &core->build_scan, FMT_KS_LABEL, &core->labels[core->label_at], 1);
+            if (++core->label_at < core->n_labels) CN_TRY(scan_label(core));
             continue;
         }
         CN_TRY(status);
@@ -499,9 +506,9 @@ static cn_status core_open(struct alg_run *run, const struct alg_desc *desc, con
     CN_TRY(store_stat_read(input->view, args->graph, STAT_RELS, subject, &rels));
     core->est_nodes = nodes > 0 ? (uint64_t)nodes : 0;
     core->est_rels = rels > 0 ? (uint64_t)rels : 0;
-    CN_TRY(alg_list_ids(core, &args->types, core->types, &core->n_types, &core->all_types));
-    CN_TRY(alg_list_ids(core, &args->labels, core->labels, &core->n_labels, &core->all_labels));
-    CN_TRY(alg_list_ids(core, &args->sources, core->sources, &core->n_sources, &core->all_sources));
+    CN_TRY(alg_list_ids(core, &args->types, &core->types, &core->n_types, &core->all_types));
+    CN_TRY(alg_list_ids(core, &args->labels, &core->labels, &core->n_labels, &core->all_labels));
+    CN_TRY(alg_list_ids(core, &args->sources, &core->sources, &core->n_sources, &core->all_sources));
     // The lists and the options are borrowed for this call only: plan reads the options, nothing reads them later.
     core->options = args->options;
     core->args.labels = core->args.types = core->args.sources = core->args.options = alg_null_value();
@@ -877,6 +884,9 @@ void alg_run_close(struct alg_run *run)
     if (core == nullptr) return;
     alg_scans_suspend(core);
     while (core->n_regs > 0) reg_close(core, &core->regs[--core->n_regs]);
+    struct alg_ids *lists[] = {&core->sources, &core->types, &core->labels, &core->targets};
+    for (uint32_t i = 0; i < 4; i++)
+        if (lists[i]->paged) pc_array_close(&lists[i]->pages);
     mem_slab_put(core->ctx->runtime, core->ctx->account, core->control);
     memset(run, 0, sizeof *run);
 }

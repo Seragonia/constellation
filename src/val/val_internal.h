@@ -180,6 +180,7 @@ uint32_t val_num_decimal_digits(const struct val_num *num, uint8_t *dst, uint32_
 double val_num_to_double(const struct val_num *num);
 /* false when v is not an integer, float or decimal. */
 [[nodiscard]] bool val_num_from_ref(const val_ref *v, struct val_num *num);
+uint32_t val_large_limb(const struct val_num *num, uint64_t index);
 /* A decimal's bytes after its tag in a large value, whose limbs are read through its cache; false after a read error
  * or for a broken layout. */
 [[nodiscard]] bool val_num_from_span(const struct val_span *body, struct val_num *num);

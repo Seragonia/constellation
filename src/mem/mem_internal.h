@@ -5,6 +5,12 @@
 #include "mem.h"
 #include "os.h"
 
+#ifdef MEM_TEST_FAULTS
+bool mem_test_fail(void);
+#else
+static inline bool mem_test_fail(void) { return false; }
+#endif
+
 #ifdef __SANITIZE_ADDRESS__
 #include <sanitizer/asan_interface.h>
 #define MEM_ASAN 1

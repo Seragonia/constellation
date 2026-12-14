@@ -6,7 +6,6 @@
 
 enum : uint32_t {
     OP_ARGS_MAX = 7,
-    OP_LIST_BYTES = 1408, /* ALG_LIST_MAX integers of at most 10 bytes, and the two lengths */
     OP_CALL_LANGS = 1u << 1 | 1u << 2,
 };
 
@@ -14,8 +13,7 @@ enum : uint32_t {
 struct op_args {
     struct val_items items;
     struct val_items map_items; /* a procedure's args map, around the lists read with items */
-    uint8_t items_bytes[OP_LIST_BYTES];
-    uint8_t lists[3][OP_LIST_BYTES];
+    uint8_t lists[3][FMT_INLINE_VALUE_MAX];
     uint8_t options[FMT_INLINE_VALUE_MAX];
 };
 static_assert(sizeof(struct op_args) <= MEM_SLAB_BYTES);
@@ -66,21 +64,34 @@ static cn_status op_type_error(struct exec_ctx *ctx)
     return exec_error(ctx, CN_ERR_TYPE, EXEC_DETAIL_ARG_TYPE, nullptr, 0);
 }
 
-static cn_status op_name_id(struct exec_ctx *ctx, uint8_t kind, const val_ref *name, uint64_t *id)
+static cn_status name_read(const struct base_src *src, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
 {
-    if (name->tag != FMT_TAG_STRING) return op_type_error(ctx);
-    // A name past an inline value is longer than any stored name.
-    if (name->u.s.ptr == nullptr) return exec_error(ctx, CN_ERR_ARGUMENT, EXEC_DETAIL_ARG_VALUE, nullptr, 0);
-    struct base_src src = base_src_slice(&name->u.s);
+    return val_items_read(src->ctx, false, off, dst, cap, n);
+}
+
+static cn_status op_name_id(struct exec_ctx *ctx, uint8_t kind, const val_ref *name, struct val_items *items,
+                            uint64_t *id)
+{
+    if (fn_tag(name) != FMT_TAG_STRING) return op_type_error(ctx);
+    struct base_src src;
+    struct val_reader reader;
+    if (name->tag == FMT_TAG_LOB_REF)
+        CN_TRY(val_src_open(&src, &reader, name, &ctx->run));
+    else if (!name->u.s.ptr)
+        src = (struct base_src){name->u.s.len, name_read, items};
+    else
+        src = base_src_slice(&name->u.s);
     bool found = false;
     CN_TRY(store_name_find(ctx->txn, kind, &src, &found, id));
-    return found ? CN_OK : exec_error(ctx, CN_ERR_ARGUMENT, EXEC_DETAIL_ARG_VALUE, &name->u.s, 1);
+    if (found) return CN_OK;
+    bool local = name->tag == FMT_TAG_STRING && name->u.s.ptr;
+    return exec_error(ctx, CN_ERR_ARGUMENT, EXEC_DETAIL_ARG_VALUE, local ? &name->u.s : nullptr, local ? 1 : 0);
 }
 
 /* A list of names (kind) or of nodes and ids (kind 0) as the integer id list alg_args takes. A list too long to come
  * inline out of a procedure's args map is read through parent. */
 static cn_status op_list(struct exec_ctx *ctx, struct op_args *work, uint32_t slot, uint8_t kind, const val_ref *list,
-                         const struct val_items *parent, val_ref *out)
+                         const struct val_items *parent, val_ref *out, struct val_builder *builder)
 {
     *out = (val_ref){.tag = FMT_TAG_NULL};
     if (list->tag == FMT_TAG_NULL) return CN_OK;
@@ -89,17 +100,15 @@ static cn_status op_list(struct exec_ctx *ctx, struct op_args *work, uint32_t sl
                            : val_items_open(&work->items, list, ctx->run.pool);
     if (status == CN_ERR_TYPE) return op_type_error(ctx);
     CN_TRY(status);
-    struct op_buf buf = {{op_buf_write}, work->items_bytes, 0, OP_LIST_BYTES};
-    uint64_t count = 0;
+    CN_TRY(val_builder_init(builder, &ctx->run, FMT_TAG_LIST));
     for (;;) {
         val_ref key, item;
         status = val_items_next(&work->items, &key, &item);
         if (status == CN_EOF) break;
         CN_TRY(status);
-        if (++count > ALG_LIST_MAX) return exec_error(ctx, CN_ERR_UNSUPPORTED, EXEC_DETAIL_ARG_VALUE, nullptr, 0);
         uint64_t id = 0;
         if (kind != 0)
-            CN_TRY(op_name_id(ctx, kind, &item, &id));
+            CN_TRY(op_name_id(ctx, kind, &item, &work->items, &id));
         else if (item.tag == FMT_TAG_INTEGER && item.u.i >= 0)
             id = (uint64_t)item.u.i;
         else if (item.tag == FMT_TAG_NODE)
@@ -107,15 +116,49 @@ static cn_status op_list(struct exec_ctx *ctx, struct op_args *work, uint32_t sl
         else
             return op_type_error(ctx);
         const val_ref encoded = {.tag = FMT_TAG_INTEGER, .u.i = (int64_t)id};
+        uint8_t bytes[16];
+        struct op_buf buf = {{op_buf_write}, bytes, 0, sizeof bytes};
         CN_TRY(val_encode(&encoded, &buf.base));
+        CN_TRY(val_builder_append(builder, (cn_slice){bytes, buf.len}));
     }
-    uint8_t *dest = work->lists[slot];
-    base_wcursor cur = {dest, dest + OP_LIST_BYTES};
-    if (!base_wr_leb128(&cur, count) || !base_wr_leb128(&cur, buf.len) || buf.len > base_wcursor_remaining(&cur))
-        return CN_ERR_INTERNAL;
-    memcpy(cur.p, buf.bytes, buf.len);
-    *out = (val_ref){.tag = FMT_TAG_LIST, .u.s = {dest, (uint64_t)(cur.p - dest) + buf.len}};
+    CN_TRY(val_builder_finish(builder, out));
+    val_builder_keep(builder, out, work->lists[slot]);
     return CN_OK;
+}
+
+static cn_status op_options(struct exec_ctx *ctx, struct op_args *work, const val_ref *value,
+                            const struct val_items *parent, val_ref *out, struct val_builder *builder)
+{
+    if (fn_tag(value) != FMT_TAG_MAP) return op_type_error(ctx);
+    if (value->tag == FMT_TAG_MAP && value->u.s.ptr) {
+        memcpy(work->options, value->u.s.ptr, value->u.s.len);
+        *out = (val_ref){.tag = FMT_TAG_MAP, .u.s = {work->options, value->u.s.len}};
+        return CN_OK;
+    }
+    CN_TRY(val_builder_init_encoded(builder, &ctx->run, FMT_TAG_MAP));
+    uint8_t bytes[1024];
+    for (uint64_t off = 0;;) {
+        uint32_t n = 0;
+        if (parent)
+            CN_TRY(val_items_read(parent, false, off, bytes, sizeof bytes, &n));
+        else
+            CN_TRY(lob_read(ctx->run.pool, nullptr, (const lob_loc *)(const void *)value->u.raw, off, bytes,
+                            sizeof bytes, &n));
+        if (!n) break;
+        CN_TRY(val_builder_append(builder, (cn_slice){bytes, n}));
+        off += n;
+    }
+    CN_TRY(val_builder_finish(builder, out));
+    val_builder_keep(builder, out, work->options);
+    return CN_OK;
+}
+
+static void args_drop(struct exec_ctx *ctx, const struct alg_args *args)
+{
+    const val_ref *values[] = {&args->labels, &args->types, &args->sources, &args->options};
+    for (uint32_t i = 0; i < 4; i++)
+        if (values[i]->tag == FMT_TAG_LOB_REF)
+            lob_drop_temp(&ctx->run, (const lob_loc *)(const void *)values[i]->u.raw);
 }
 
 static bool op_text_is(const val_ref *value, const char *text)
@@ -130,25 +173,18 @@ static cn_status op_convert(struct exec_ctx *ctx, struct op_args *work, uint32_t
                             const struct val_items *parent, struct alg_args *args)
 {
     static const uint8_t list_kinds[3] = {FMT_NAME_LABEL, FMT_NAME_RTYPE, 0};
-    if (index < 3) {
-        val_ref *lists[3] = {&args->labels, &args->types, &args->sources};
-        return op_list(ctx, work, index, list_kinds[index], value, parent, lists[index]);
-    }
     if (value->tag == FMT_TAG_NULL) return CN_OK;
+    if (index <= 3) {
+        val_ref *lists[3] = {&args->labels, &args->types, &args->sources};
+        struct val_builder builder = {0};
+        cn_status status = index < 3
+            ? op_list(ctx, work, index, list_kinds[index], value, parent, lists[index], &builder)
+            : op_options(ctx, work, value, parent, &args->options, &builder);
+        val_builder_close(&builder);
+        return status;
+    }
     switch (index) {
-    case 3:
-        if (value->tag == FMT_TAG_LOB_REF) {
-            args->options = *value; /* the run refuses a large map by name */
-        } else if (value->tag == FMT_TAG_MAP && value->u.s.ptr == nullptr) {
-            return exec_error(ctx, CN_ERR_UNSUPPORTED, EXEC_DETAIL_ARG_VALUE, nullptr, 0);
-        } else if (value->tag == FMT_TAG_MAP) {
-            memcpy(work->options, value->u.s.ptr, value->u.s.len);
-            args->options = (val_ref){.tag = FMT_TAG_MAP, .u.s = {work->options, value->u.s.len}};
-        } else {
-            return op_type_error(ctx);
-        }
-        return CN_OK;
-    case 4: return op_name_id(ctx, FMT_NAME_PROPERTY, value, &args->weight_prop);
+    case 4: return op_name_id(ctx, FMT_NAME_PROPERTY, value, &work->map_items, &args->weight_prop);
     case 5:
         if (value->tag != FMT_TAG_INTEGER) return op_type_error(ctx);
         args->seed = (uint64_t)value->u.i;
@@ -219,6 +255,7 @@ static cn_status op_start(exec_op *oper)
             self->running = true;
         }
     }
+    args_drop(ctx, &args);
     exec_op_slab_put(oper, slab);
     return status;
 }
@@ -470,11 +507,12 @@ static cn_status proc_submit(struct exec_ctx *ctx, const val_ref *argv, uint32_t
     }
     if (status == CN_OK) state->stage = 1;
     opts.property = state->property;
-    struct alg_args args;
+    struct alg_args args = {0};
     if (status == CN_OK) status = proc_args(ctx, slab.ptr, proc_arg(argv, n, 1), sink->graph, &args);
     if (status == CN_OK)
         status = proc_result(
             ctx, job_submit(ctx->txn, &ctx->run, env, desc, &args, &opts, &state->wst, ctx->wait, &state->job));
+    args_drop(ctx, &args);
     proc_slab_put(ctx, slab);
     if (status != CN_OK) return status;
     state->stage = 2;
@@ -613,6 +651,7 @@ static cn_status proc_estimate(struct exec_ctx *ctx, const val_ref *argv, uint32
     cn_status status = proc_args(ctx, slab.ptr, proc_arg(argv, n, 1), sink->graph, &args);
     const struct alg_input input = {.view = ctx->txn, .ctx = &ctx->run, .budget_slabs = ALG_SLABS_MIN};
     if (status == CN_OK) status = alg_estimate(desc, &args, &input, &est);
+    args_drop(ctx, &args);
     proc_slab_put(ctx, slab);
     CN_TRY(status);
     const val_ref row[8] = {

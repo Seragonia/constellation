@@ -198,7 +198,7 @@ cn_status gr_refuse(struct lower_ctx *ctx, cn_status code, const struct lang_ast
 
 cn_status gr_unsupported(struct lower_ctx *ctx, const struct lang_ast *call)
 {
-    return gr_refuse(ctx, CN_ERR_UNSUPPORTED, call, "this form of the Gremlin step %s() is not supported yet");
+    return gr_refuse(ctx, CN_ERR_UNSUPPORTED, call, "unsupported arguments or modulators for %s()");
 }
 
 cn_status gr_func_id(struct lower_ctx *ctx, const struct lang_ast *site, const char *name, uint32_t argc, uint32_t *id)
@@ -214,7 +214,7 @@ cn_status gr_func_id(struct lower_ctx *ctx, const struct lang_ast *site, const c
     }
     char message[192];
     (void)snprintf(message, sizeof message,
-                   "the Gremlin step needs the registry function %s with %u arguments, which is not registered yet",
+                   "the Gremlin step needs the registry function %s with %u arguments, which is not registered",
                    name, argc);
     return gremlin_error(ctx->parser, CN_ERR_UNSUPPORTED, GREMLIN_DETAIL_NOT_SUPPORTED, CN_DIAG_UNSUPPORTED,
                          site->offset, message);
@@ -405,7 +405,7 @@ cn_status gr_name_src(struct lower_ctx *ctx, const struct base_src *src, uint8_t
     }
     if (ctx->binder == nullptr)
         return gremlin_error(ctx->parser, CN_ERR_UNSUPPORTED, GREMLIN_DETAIL_NOT_SUPPORTED, CN_DIAG_UNSUPPORTED, pos,
-                             "names above 1,000 bytes are not supported yet");
+                             "a large name needs a statement binder");
     CN_TRY(bind_name_src(ctx->binder, src, out));
     struct plan_name name;
     CN_TRY(gr_read(ctx->arena, *out, &name, sizeof name));
@@ -1143,8 +1143,9 @@ cn_status gr_expand(struct lower_ctx *ctx, plan_ref subgraph, plan_ref partition
                     uint64_t *end)
 {
     struct plan_arena *arena = ctx->arena;
-    plan_ref vertices = 0, edges = 0, check = 0, key = 0, write = 0, read = 0;
+    plan_ref properties = 0, vertices = 0, edges = 0, check = 0, key = 0, write = 0, read = 0;
     if (subgraph != 0) {
+        CN_TRY(gr_strategy_arg(ctx, subgraph, "vertexProperties", &properties));
         CN_TRY(gr_strategy_arg(ctx, subgraph, "vertices", &vertices));
         CN_TRY(gr_strategy_arg(ctx, subgraph, "edges", &edges));
         CN_TRY(gr_strategy_arg(ctx, subgraph, "checkAdjacentVertices", &check));
@@ -1168,6 +1169,7 @@ cn_status gr_expand(struct lower_ctx *ctx, plan_ref subgraph, plan_ref partition
         CN_TRY(plan_list_get(arena, *list, i, &ref));
         CN_TRY(plan_list_append(arena, &out, ref));
     }
+    bool on_edge = false;
     for (uint64_t i = from, stop = i; i < n; i = stop) {
         plan_ref ref = 0;
         struct lang_ast call;
@@ -1180,6 +1182,22 @@ cn_status gr_expand(struct lower_ctx *ctx, plan_ref subgraph, plan_ref partition
                          call.op == GREMLIN_KW_BOTHE;
         bool add = call.op == GREMLIN_KW_ADDV || call.op == GREMLIN_KW_ADDE;
         stop = i + 1;
+        if (vertex_step || edge_step || add) on_edge = edge_step || call.op == GREMLIN_KW_ADDE;
+        if (properties && !on_edge && (call.op == GREMLIN_KW_VALUES || call.op == GREMLIN_KW_PROPERTIES)) {
+            struct lang_ast props = call;
+            props.op = GREMLIN_KW_PROPERTIES;
+            plan_ref items = 0, kids[2] = {0, properties}, test = 0;
+            CN_TRY(gr_new(arena, &props, sizeof props, &items));
+            CN_TRY(plan_list_append(arena, &out, items));
+            CN_TRY(synth_call(ctx, &call, GREMLIN_KW_FILTER, kids, 2, &test));
+            CN_TRY(plan_list_append(arena, &out, test));
+            if (call.op == GREMLIN_KW_VALUES) {
+                plan_ref value = 0;
+                CN_TRY(synth_call(ctx, &call, GREMLIN_KW_VALUE, kids, 1, &value));
+                CN_TRY(plan_list_append(arena, &out, value));
+            }
+            continue;
+        }
         if (add) stop = gr_step_end(arena, *list, i, n, call.op);
         if (!vertex_step && !edge_step && !add) {
             CN_TRY(plan_list_append(arena, &out, ref));
@@ -1567,27 +1585,14 @@ cn_status gremlin_lower(struct lang_parser *parser, struct binder *binder, struc
         CN_TRY(gremlin_ast_get(arena, state->tree, &tree));
         uint64_t count = 0;
         CN_TRY(plan_list_count(arena, tree.children, &count));
-        plan_ref query = 0;
-        CN_TRY(plan_list_get(arena, tree.children, 0, &query));
-        if (count > 1) {
-            plan_ref second = 0;
-            struct lang_ast ast;
-            CN_TRY(plan_list_get(arena, tree.children, 1, &second));
-            CN_TRY(gremlin_ast_get(arena, second, &ast));
-            return gremlin_error(parser, CN_ERR_UNSUPPORTED, GREMLIN_DETAIL_NOT_SUPPORTED, CN_DIAG_UNSUPPORTED,
-                                 ast.offset, "several Gremlin queries in one statement are not supported yet");
+        for (uint64_t i = count; i > 0; i--) {
+            plan_ref query = 0;
+            struct lower_frame root;
+            bool empty = false;
+            CN_TRY(plan_list_get(arena, tree.children, i - 1, &query));
+            CN_TRY(root_frame(&ctx, query, &root, &empty));
+            if (!empty || i == count) CN_TRY(frame_push(arena, &state->work, &root));
         }
-        struct lower_frame root;
-        bool empty = false;
-        CN_TRY(root_frame(&ctx, query, &root, &empty));
-        if (empty) {
-            struct plan_values none = {0};
-            struct plan_result result = {0};
-            plan_ref values = 0;
-            CN_TRY(gr_node(arena, PLAN_OP_VALUES, 0, sizeof none, &none, &values));
-            return gr_node(arena, PLAN_OP_RESULT, values, sizeof result, &result, &state->plan);
-        }
-        CN_TRY(frame_push(arena, &state->work, &root));
     }
     while (state->work != 0) {
         if (state->budget == 0) return LANG_YIELD;
@@ -1649,6 +1654,35 @@ cn_status gremlin_lower(struct lang_parser *parser, struct binder *binder, struc
             iterate = step.call.op == GREMLIN_KW_ITERATE;
             CN_TRY(gr_terminal(&ctx, &frame, &step.call));
         }
+        if (frame.current == 0) {
+            struct plan_values none = {0};
+            CN_TRY(gr_node(arena, PLAN_OP_VALUES, 0, sizeof none, &none, &frame.current));
+        }
+        // A query list drains its traversals in order and returns only the final traversal's rows.
+        if (state->work || state->branches) {
+            plan_ref item = 0, bulk = 0;
+            if (state->work || iterate || frame.row.cur_col == PLAN_COL_NONE) {
+                struct plan_filter discard = {0};
+                CN_TRY(gr_bool(&ctx, false, &discard.predicate));
+                CN_TRY(gr_node(arena, PLAN_OP_FILTER, frame.current, sizeof discard, &discard, &frame.current));
+                CN_TRY(gr_int(&ctx, 0, &item));
+            } else {
+                CN_TRY(gr_cur(&ctx, &frame, &item));
+            }
+            if (frame.row.bulk)
+                CN_TRY(gr_column(arena, frame.row.bulk_col, &bulk));
+            else
+                CN_TRY(gr_int(&ctx, 1, &bulk));
+            struct plan_project project = {0};
+            CN_TRY(plan_list_append(arena, &project.items, item));
+            CN_TRY(plan_list_append(arena, &project.items, bulk));
+            CN_TRY(gr_node(arena, PLAN_OP_PROJECT, frame.current, sizeof project, &project, &frame.current));
+            CN_TRY(plan_list_append(arena, &state->branches, frame.current));
+            if (state->work) continue;
+            CN_TRY(gr_union(&ctx, state->branches, 2, &frame.current));
+            if (frame.row.cur_col != PLAN_COL_NONE) frame.row.cur_col = 0;
+            frame.row.bulk_col = 1;
+        }
         struct plan_result record = {0};
         if (!iterate && frame.current != 0 && frame.row.cur_col != PLAN_COL_NONE) {
             plan_ref name = 0;
@@ -1656,10 +1690,6 @@ cn_status gremlin_lower(struct lang_parser *parser, struct binder *binder, struc
             CN_TRY(plan_list_append(arena, &record.columns, frame.row.cur_col));
             CN_TRY(plan_list_append(arena, &record.names, name));
             if (frame.row.bulk) CN_TRY(plan_list_append(arena, &record.bulk, frame.row.bulk_col));
-        }
-        if (frame.current == 0) {
-            struct plan_values none = {0};
-            CN_TRY(gr_node(arena, PLAN_OP_VALUES, 0, sizeof none, &none, &frame.current));
         }
         return gr_node(arena, PLAN_OP_RESULT, frame.current, sizeof record, &record, &state->plan);
     }

@@ -24,26 +24,37 @@ static cn_status compile_code(struct base_error *err, cn_status status)
     return status;
 }
 
-/* The instance a graph name leaf names; with no transaction (a prepare) the default graph stands in. */
-static cn_status resolve(struct lang_compile *compile, plan_ref leaf, cn_slice session, uint64_t *graph)
+static cn_status graph_token(struct lang_compile *compile, plan_ref leaf, struct lang_token *tok)
 {
-    uint8_t text[256];
-    uint64_t len = 0;
-    cn_slice name = session;
+    struct lang_ast *node;
+    CN_TRY(plan_arena_pin(lang_compile_arena(compile), leaf, (void **)&node));
+    *tok = (struct lang_token){.kind = (uint16_t)(node->token >> 16), .flags = (uint16_t)node->token,
+                               .offset = node->offset, .len = node->len};
+    plan_arena_unpin(lang_compile_arena(compile), leaf);
+    return CN_OK;
+}
+
+struct graph_text {
+    struct lang_scanner *scan;
+    struct lang_token token;
+};
+
+static cn_status graph_read(const struct base_src *src, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    struct graph_text *name = src->ctx;
+    return lang_token_text_at(name->scan, &name->token, off, dst, cap, n);
+}
+
+static cn_status resolve(struct lang_compile *compile, plan_ref leaf, uint64_t *graph)
+{
     if (compile->ctx->txn == nullptr) return lang_bound_graph(compile, graph);
+    struct graph_text name = {.scan = lang_compile_scanner(compile)};
+    struct base_src src = compile->gql_graph;
     if (leaf != 0) {
-        struct lang_ast *pinned = nullptr;
-        CN_TRY(plan_arena_pin(lang_compile_arena(compile), leaf, (void **)&pinned));
-        const struct lang_ast node = *pinned;
-        plan_arena_unpin(lang_compile_arena(compile), leaf);
-        const struct lang_token tok = {
-            .kind = (uint16_t)(node.token >> 16), .flags = (uint16_t)node.token, .offset = node.offset, .len = node.len};
-        CN_TRY(lang_token_text(lang_compile_scanner(compile), &tok, text, sizeof text, &len));
-        if (len > sizeof text)
-            return base_error_set(compile->ctx->run.error, CN_ERR_UNSUPPORTED, 0, "a graph name above 256 bytes");
-        name = (cn_slice){text, len};
+        CN_TRY(graph_token(compile, leaf, &name.token));
+        src = (struct base_src){.read_at = graph_read, .ctx = &name};
+        CN_TRY(lang_token_text(name.scan, &name.token, nullptr, 0, &src.len));
     }
-    const struct base_src src = base_src_slice(&name);
     const cn_status status = store_graph_resolve(compile->ctx->txn, &src, graph);
     if (status == CN_ERR_ENTITY_NOT_FOUND)
         return base_error_set(compile->ctx->run.error, CN_ERR_ENTITY_NOT_FOUND, 0,
@@ -53,9 +64,11 @@ static cn_status resolve(struct lang_compile *compile, plan_ref leaf, cn_slice s
 
 static cn_status bound_graph(struct lang_compile *compile, const struct gq_program *program, uint64_t *graph)
 {
-    if (program->use == GQ_GRAPH_NAMED) return resolve(compile, program->root, (cn_slice){0}, graph);
+    if (program->actions.session == LANG_SESSION_SET_GRAPH)
+        CN_TRY(graph_token(compile, program->session_leaf, &compile->gql_set));
+    if (program->use == GQ_GRAPH_NAMED) return resolve(compile, program->root, graph);
     if (program->use == GQ_GRAPH_SESSION && compile->gql_graph.len != 0)
-        return resolve(compile, 0, compile->gql_graph, graph);
+        return resolve(compile, 0, graph);
     return lang_bound_graph(compile, graph);
 }
 

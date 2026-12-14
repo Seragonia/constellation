@@ -126,11 +126,19 @@ cn_status ld_intern_name(struct ld_state *st, uint8_t kind, cn_slice name, uint6
     return status;
 }
 
+static cn_status read_id(void *ctx, uint64_t index, uint64_t *id)
+{
+    return ld_vec_get(ctx, index, id);
+}
+
 cn_status ld_intern_set(struct ld_state *st, uint8_t kind, const uint64_t *ids, uint32_t n, uint64_t *set)
 {
     if (!st->wait_armed)
         memset(&st->wst, 0, sizeof st->wst);
-    const cn_status status = store_intern_set(st->exec->txn, &st->wst, &st->wait, kind, ids, n, set);
+    struct ld_vec *v = kind == FMT_NAME_LABEL_SET ? &st->label_ids : &st->prop_ids;
+    const cn_status status = n <= LD_SET_CACHE_MAX
+        ? store_intern_set(st->exec->txn, &st->wst, &st->wait, kind, ids, n, set)
+        : store_intern_set_each(st->exec->txn, &st->wst, &st->wait, kind, n, read_id, v, set);
     st->wait_armed = status == CN_WAIT;
     return status;
 }

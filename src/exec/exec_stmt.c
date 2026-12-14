@@ -43,7 +43,7 @@ struct runner {
     struct exec_spool *sink; /* where a sub-plan's rows go; nullptr for the root, whose rows are the result */
     mem_slab in;             /* the current stage's input batch, read from its spool */
     struct pc_array saved;
-    uint16_t offsets[3 * EXEC_CHAIN_MAX + 1]; /* input, outputs and two write slabs per operator */
+    uint16_t offsets[3 * EXEC_CHAIN_MAX + 2]; /* input, outputs, two write slabs per operator and registrations */
     uint16_t n_saved;
     struct exec_chain chain;
     mem_slab out[EXEC_CHAIN_MAX];
@@ -579,7 +579,8 @@ static cn_status save_slab(struct runner *self, mem_slab *slot)
         if (self->n_saved == 0) pc_array_close(&self->saved);
         return status;
     }
-    self->offsets[self->n_saved++] = (uint16_t)((uint8_t *)slot - (uint8_t *)self);
+    self->offsets[self->n_saved++] =
+        slot == &self->owner->held ? UINT16_MAX : (uint16_t)((uint8_t *)slot - (uint8_t *)self);
     mem_slab_put(run->runtime, run->account, *slot);
     *slot = (mem_slab){0};
     return CN_OK;
@@ -589,6 +590,8 @@ cn_status exec_save_slab(exec_op *oper, mem_slab *slot)
 {
     return save_slab(runner_of(oper), slot);
 }
+
+static cn_status resume_indexes(struct stmt *owner, mem_slab slab);
 
 static cn_status resume_slabs(struct runner *self)
 {
@@ -602,7 +605,11 @@ static cn_status resume_slabs(struct runner *self)
             mem_slab_put(run->runtime, run->account, slab);
             return status;
         }
-        *(mem_slab *)(void *)((uint8_t *)self + self->offsets[i]) = slab;
+        if (self->offsets[i] == UINT16_MAX) {
+            CN_TRY(resume_indexes(self->owner, slab));
+        } else {
+            *(mem_slab *)(void *)((uint8_t *)self + self->offsets[i]) = slab;
+        }
         if (--self->n_saved == 0) pc_array_close(&self->saved);
     }
     return CN_OK;
@@ -1016,6 +1023,18 @@ static struct held_index *index_slot(struct stmt *owner, uint32_t i)
     return i == 0 ? owner->first_index : (struct held_index *)owner->held.ptr + i - 1;
 }
 
+/* The decoded spec borrows its catalog entry, and the store borrows the decoded index. */
+static cn_status resume_indexes(struct stmt *owner, mem_slab slab)
+{
+    owner->held = slab;
+    for (uint32_t i = 1; i < owner->n_held; i++) {
+        struct held_index *slot = index_slot(owner, i);
+        CN_TRY(store_cat_index_decode(&slot->entry, &slot->index));
+        CN_TRY(store_index_register(owner->ctx->txn, &owner->ctx->run, slot->index.index_kind, &slot->index));
+    }
+    return CN_OK;
+}
+
 /* Registers the index a write declares, once per statement. One catalog id names one index or constraint; store keeps
  * value indexes and constraints itself, from the catalog. */
 static cn_status index_register(struct runner *self, uint64_t id)
@@ -1343,13 +1362,14 @@ cn_status exec_stmt_park_step(struct exec_stmt *stmt, bool *done)
             !exec_batch_has_lobs(self->out[i].ptr))
             CN_TRY(save_slab(self, &self->out[i]));
     }
-    return CN_OK;
+    return save_slab(self, &owner->held);
 }
 
 cn_status exec_stmt_commit_prepare(struct exec_stmt *stmt)
 {
     struct stmt *self = state(stmt);
     struct exec_ctx *ctx = self->ctx;
+    if (self->n_held > 1 && !self->held.ptr) CN_TRY(resume_slabs(self->top));
     if (!self->commit_flushed && self->n_held != 0) {
         CN_TRY(store_index_flush(ctx->txn, &self->commit_ws, ctx->wait, &ctx->run));
         memset(&self->commit_ws, 0, sizeof self->commit_ws);

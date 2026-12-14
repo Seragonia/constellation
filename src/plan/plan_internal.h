@@ -58,6 +58,5 @@ static inline struct plan_arena_state *plan_state(struct plan_arena *arena)
 
 /* Test hook: leaves n extent ordinals unused, so the next pages sit past them in the reference space. */
 void plan_arena_skip_extents(struct plan_arena *arena, uint64_t n);
-cn_status plan_list_set(struct plan_arena *arena, plan_ref list, uint64_t index, plan_ref item);
 
 #endif

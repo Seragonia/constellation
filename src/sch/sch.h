@@ -6,6 +6,11 @@
 #include "mem.h"
 #include "os.h"
 
+#ifdef SCH_TEST_FAULTS
+void sch_test_fail_nth(uint64_t nth);
+uint64_t sch_test_calls(void);
+#endif
+
 /* Latch word: bit 31 exclusive held, bit 30 waiters parked, bit 29 a writer waits, bits 0-28 shared count. */
 enum : uint32_t {
     SCH_LATCH_EXCLUSIVE = 1u << 31,

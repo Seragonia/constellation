@@ -42,9 +42,19 @@ cn_status cn_connect(cn_db database, cn_conn *out, cn_error *err)
     return api_error_out(err, &error);
 }
 
+void api_graph_clear(struct api_runtime *runtime, struct api_graph_name *name)
+{
+    if (!name->chunk.first) return;
+    mem_account account = name->chunk.account;
+    mem_chunk_deinit(&name->chunk);
+    mem_account_close(runtime->mem, account);
+    *name = (struct api_graph_name){0};
+}
+
 void api_conn_destroy(struct api_runtime *runtime, struct api_conn *conn)
 {
     api_conn_txn_drop(runtime, conn);
+    api_graph_clear(runtime, &conn->gql_graph);
     os_mutex_lock(&runtime->lock);
     mem_pool_put(&runtime->conns, conn);
     os_mutex_unlock(&runtime->lock);

@@ -174,25 +174,11 @@ static cn_status string_const(struct cy_bind *bind, const struct lang_ast *node,
 static cn_status float_const(struct cy_bind *bind, const struct lang_ast *node, bool negative, plan_ref *out)
 {
     struct lang_token token = literal_token(node);
-    if (token.len + 1 > PLAN_OBJECT_MAX)
-        return cy_fail(bind, CN_ERR_UNSUPPORTED, CY_DETAIL_NOT_SUPPORTED, node->offset,
-                       "number literals above 4,000 characters are not supported yet");
-    plan_ref buffer = 0;
-    uint8_t *text = nullptr;
-    uint32_t n = 0, len = 0;
-    CN_TRY(plan_arena_alloc(bind->arena, (uint32_t)token.len + 1, &buffer));
-    CN_TRY(plan_arena_pin(bind->arena, buffer, (void **)&text));
-    if (negative) text[len++] = '-';
-    cn_status status = lang_scan_read(bind->parser->scanner, token.offset, text + len, (uint32_t)token.len, &n);
-    uint32_t end = len + n;
-    for (uint32_t i = len; i < end; i++)
-        if (text[i] != '_') text[len++] = text[i];
-    if (token.flags & LANG_NUM_SUFFIX) len--;
-    cn_slice digits = {text, len};
-    struct base_src src = base_src_slice(&digits);
+    struct lang_digits text;
+    struct base_src src;
+    CN_TRY(bind_digits(bind->parser->scanner, &token, negative, &text, &src));
     val_ref value = {.tag = FMT_TAG_FLOAT};
-    if (status == CN_OK) status = val_float_parse(&src, &value.u.f);
-    plan_arena_unpin(bind->arena, buffer);
+    cn_status status = val_float_parse(&src, &value.u.f);
     if (status == CN_ERR_ARGUMENT)
         return cy_fail(bind, CN_ERR_SYNTAX, LANG_DETAIL_FLOATING_POINT_OVERFLOW, node->offset,
                        "floating point literal out of range");

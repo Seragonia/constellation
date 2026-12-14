@@ -547,7 +547,7 @@ static cn_status lower_has(struct step_ctx *step)
     struct lower_frame *frame = step->frame;
     uint64_t args = arg_count(step);
     struct lower_subs subs = {0};
-    plan_ref first = 0, cur = 0, subject = 0, test = 0, label_test = 0, present = 0;
+    plan_ref first = 0, cur = 0, subject = 0, test = 0, label_test = 0, present = 0, values = 0;
     CN_TRY(arg_of(step, 0, &first));
     uint64_t value_index = 1;
     CN_TRY(gr_cur(ctx, frame, &cur));
@@ -588,7 +588,8 @@ static cn_status lower_has(struct step_ctx *step)
             // A stored null is a property too. Test for the property independently of its value.
             plan_ref lookup[2] = {cur, 0}, props = 0, size = 0, zero = 0;
             CN_TRY(gr_value(step, key, 0, &subs, &lookup[1]));
-            CN_TRY(gr_call_expr(ctx, &step->call, "properties", lookup, 2, &props));
+            CN_TRY(gr_call_expr(ctx, &step->call, "values", lookup, 2, &props));
+            values = props;
             CN_TRY(call1(step, "count:local", props, &size));
             CN_TRY(gr_int(ctx, 0, &zero));
             CN_TRY(gr_expr2(arena, PLAN_EXPR_COMPARE, PLAN_CMP_GT, size, zero, &present));
@@ -612,10 +613,12 @@ static cn_status lower_has(struct step_ctx *step)
             BUILDING(step);
             CN_TRY(gr_sub(arena, &subs, plan, PLAN_SUBQUERY_EXISTS, &test));
         } else {
+            if (values) CN_TRY(gr_expr(arena, PLAN_EXPR_LOCAL, 0, 0, 0, &subject));
             step->id_values = member == GREMLIN_KW_ID;
             cn_status status = gr_predicate(step, subject, pred_arg, &subs, &test);
             step->id_values = false;
             CN_TRY(status);
+            if (values) CN_TRY(gr_expr2(arena, PLAN_EXPR_QUANTIFIER, PLAN_QUANT_ANY, values, test, &test));
         }
     }
     if (member == 0 && args > 1) CN_TRY(gr_expr2(arena, PLAN_EXPR_AND, 0, present, test, &test));
@@ -809,6 +812,18 @@ static cn_status scope_value(struct step_ctx *step, plan_ref arg, struct lower_s
     return gr_expr_child(ctx->arena, *out, effect);
 }
 
+static cn_status select_bindings(struct step_ctx *step, plan_ref name, uint16_t pop, uint32_t *col, plan_ref *out,
+                                 bool *listed);
+
+/* A projected where() comparison anchors its label at the first binding along the path. */
+static cn_status where_subject(struct step_ctx *step, plan_ref arg, uint32_t *col, plan_ref *out)
+{
+    plan_ref name = 0;
+    bool listed = false;
+    CN_TRY(gr_name_of(step->ctx, arg, 0, &name));
+    return select_bindings(step, name, GREMLIN_KW_FIRST, col, out, &listed);
+}
+
 /* A where() predicate's argument: the value of the step label it names through the next by(), else the side-effect
  * collection of that name. */
 static cn_status where_arg(struct step_ctx *step, plan_ref arg, struct lower_subs *subs, plan_ref *out,
@@ -836,6 +851,7 @@ static cn_status where_arg(struct step_ctx *step, plan_ref arg, struct lower_sub
     const struct lang_ast *by_mod = nullptr;
     bool descending = false;
     CN_TRY(by_at(step, nth, &by_ast, &by_mod));
+    if (by_mod != nullptr) CN_TRY(where_subject(step, arg, &col, out));
     CN_TRY(by_value(step, by_mod, ROLE_BY + nth, col, subs, out, &descending, nullptr));
     return by_mod == nullptr || step->frame->productive ? CN_OK : by_present_and(step, *out);
 }
@@ -858,11 +874,12 @@ static cn_status lower_where_predicate(struct step_ctx *step)
         CN_TRY(label_col(step, label, &left_col));
         if (left_col == PLAN_COL_NONE && by_mod != nullptr) return unknown_label(step, label);
         if (left_col == PLAN_COL_NONE) CN_TRY(scope_value(step, label, &subs, &left));
+        else if (by_mod != nullptr) CN_TRY(where_subject(step, label, &left_col, &left));
         CN_TRY(arg_of(step, 1, &pred));
     } else {
         CN_TRY(arg_of(step, 0, &pred));
     }
-    if (left == 0) CN_TRY(by_value(step, by_mod, ROLE_BY, left_col, &subs, &left, &descending, nullptr));
+    if (left == 0 || by_mod != nullptr) CN_TRY(by_value(step, by_mod, ROLE_BY, left_col, &subs, &left, &descending, nullptr));
     step->by_present = 0;
     if (by_mod != nullptr && !frame->productive) CN_TRY(by_present_and(step, left));
     step->pred_args = 0;
@@ -1237,22 +1254,25 @@ static cn_status lower_function(struct step_ctx *step, const char *name_override
     bool local = has_scope_local(step);
     uint64_t args = arg_count(step), first = local ? 1 : 0;
     struct lower_subs subs = {0};
-    plan_ref call_args[16] = {0};
-    if (args - first + 2 > 16) return gr_unsupported(ctx, &step->call);
-    uint32_t argc = 0;
+    plan_ref call_args = 0, expr = 0;
     bool traversal_arg = false;
-    CN_TRY(gr_cur(ctx, frame, &call_args[argc++]));
+    CN_TRY(gr_cur(ctx, frame, &expr));
+    CN_TRY(plan_list_append(ctx->arena, &call_args, expr));
     for (uint64_t i = first; i < args; i++) {
         plan_ref arg = 0;
         CN_TRY(arg_of(step, i, &arg));
         if (i == first) traversal_arg = gr_is_traversal(ctx->arena, arg);
-        CN_TRY(gr_value(step, arg, (uint32_t)i, &subs, &call_args[argc++]));
+        CN_TRY(gr_value(step, arg, (uint32_t)i, &subs, &expr));
+        CN_TRY(plan_list_append(ctx->arena, &call_args, expr));
     }
-    if (takes_traversal_flag(step->call.op)) CN_TRY(gr_int(ctx, traversal_arg ? 1 : 0, &call_args[argc++]));
+    if (takes_traversal_flag(step->call.op)) {
+        CN_TRY(gr_int(ctx, traversal_arg ? 1 : 0, &expr));
+        CN_TRY(plan_list_append(ctx->arena, &call_args, expr));
+    }
     // with() modulators pass their key and value: valueMap().with(WithOptions.tokens).
     uint32_t withs = 0;
     CN_TRY(count_modulators(step, GREMLIN_KW_WITH, &withs));
-    for (uint32_t with_index = 0; with_index < withs && argc + 2 <= 16; with_index++) {
+    for (uint32_t with_index = 0; with_index < withs; with_index++) {
         plan_ref ref = 0;
         struct lang_ast with;
         bool found = false;
@@ -1262,11 +1282,17 @@ static cn_status lower_function(struct step_ctx *step, const char *name_override
         for (uint64_t i = 0; i < with_args && i < 2; i++) {
             plan_ref arg = 0;
             CN_TRY(gr_arg(ctx->arena, &with, i, &arg));
-            CN_TRY(gr_value(step, arg, ROLE_OPTION + with_index * 2 + (uint32_t)i, &subs, &call_args[argc++]));
+            CN_TRY(gr_value(step, arg, ROLE_OPTION + with_index * 2 + (uint32_t)i, &subs, &expr));
+            CN_TRY(plan_list_append(ctx->arena, &call_args, expr));
         }
     }
     BUILDING(step);
-    if (step->call.op == GREMLIN_KW_SAMPLE) CN_TRY(seed_args(step, call_args, &argc));
+    if (step->call.op == GREMLIN_KW_SAMPLE) {
+        plan_ref seed[2];
+        uint32_t n = 0;
+        CN_TRY(seed_args(step, seed, &n));
+        for (uint32_t i = 0; i < n; i++) CN_TRY(plan_list_append(ctx->arena, &call_args, seed[i]));
+    }
     char name[40];
     if (name_override != nullptr) {
         (void)snprintf(name, sizeof name, "%s", name_override);
@@ -1275,7 +1301,7 @@ static cn_status lower_function(struct step_ctx *step, const char *name_override
         if (local) memcpy(name + strlen(name), ":local", sizeof ":local");
     }
     plan_ref value = 0;
-    CN_TRY(gr_call_expr(ctx, &step->call, name, call_args, argc, &value));
+    CN_TRY(gr_call_list(ctx, &step->call, name, call_args, &value));
     if (flat) {
         CN_TRY(gr_unwind(ctx, frame, value, &subs));
         frame->row.cur_kind = kind;
@@ -4461,7 +4487,50 @@ static cn_status lower_add(struct step_ctx *step)
 
 static cn_status reserved_key(struct step_ctx *step, plan_ref key);
 
-/* property([cardinality,] key, value, [key, value]...) or property(map): SetProperty items on the element. */
+static uint8_t cardinality(uint16_t card)
+{
+    return card == GREMLIN_KW_LIST ? PLAN_PROP_LIST : card == GREMLIN_KW_SET ? PLAN_PROP_SET : PLAN_PROP_SINGLE;
+}
+
+static cn_status property_map(struct lower_ctx *ctx, plan_ref literal, plan_ref map, uint32_t col, uint16_t card,
+                              plan_ref *items)
+{
+    struct lang_ast ast = {0};
+    struct plan_arena *arena = ctx->arena;
+    if (literal) CN_TRY(gremlin_ast_get(arena, literal, &ast));
+    uint64_t count = 0;
+    if (ast.kind == GREMLIN_AST_LIST && ast.children) CN_TRY(plan_list_count(arena, ast.children, &count));
+    for (uint64_t i = 0; i < count; i++) {
+        struct lang_ast entry, val;
+        plan_ref ref = 0, key = 0, value = 0;
+        CN_TRY(plan_list_get(arena, ast.children, i, &ref));
+        CN_TRY(gremlin_ast_get(arena, ref, &entry));
+        if (entry.kind != GREMLIN_AST_ENTRY) return gr_unsupported(ctx, &ast);
+        CN_TRY(plan_list_get(arena, entry.children, 0, &key));
+        CN_TRY(plan_list_get(arena, entry.children, 1, &value));
+        CN_TRY(gremlin_ast_get(arena, value, &val));
+        uint16_t mode = card;
+        if (val.kind == GREMLIN_AST_CALL && (val.flags & GREMLIN_CALL_PARENS) &&
+            (val.op == GREMLIN_KW_SINGLE || val.op == GREMLIN_KW_LIST || val.op == GREMLIN_KW_SET)) mode = val.op;
+        struct plan_write_item item = {.op = PLAN_WRITE_PROPERTY, .target_col = col, .key = PLAN_ID_ANY,
+                                       .cardinality = cardinality(mode)};
+        CN_TRY(gr_map_key(ctx, key, &item.name));
+        if (!item.name)
+            return gremlin_error(ctx->parser, CN_ERR_TYPE, GREMLIN_DETAIL_ARGUMENTS, CN_DIAG_OTHER, val.offset,
+                                 "a property key must be a string or token");
+        CN_TRY(prop_of(ctx, map, item.name, &item.value));
+        CN_TRY(gr_new(arena, &item, sizeof item, &ref));
+        CN_TRY(plan_list_append(arena, items, ref));
+    }
+    if (count) return CN_OK;
+    struct plan_write_item item = {.op = PLAN_WRITE_PROPS_MERGE, .target_col = col, .value = map,
+                                   .cardinality = cardinality(card)};
+    plan_ref ref = 0;
+    CN_TRY(gr_new(arena, &item, sizeof item, &ref));
+    return plan_list_append(arena, items, ref);
+}
+
+/* property([cardinality,] key, value, [key, value]...) or property(map). */
 static cn_status lower_property(struct step_ctx *step)
 {
     struct lower_ctx *ctx = step->ctx;
@@ -4476,27 +4545,18 @@ static cn_status lower_property(struct step_ctx *step)
         CN_TRY(gr_enum(arena, arg, GREMLIN_ENUM_CARDINALITY, &card));
         first = 1;
     }
-    /* list and set keep every value, so the new value is the registry's merge of the old one and the argument. */
-    const char *multi = card == GREMLIN_KW_LIST ? "property:list" : card == GREMLIN_KW_SET ? "property:set" : nullptr;
-    plan_ref cur = 0;
-    CN_TRY(gr_cur(ctx, frame, &cur));
     struct plan_writes record = {.graph = ctx->graph};
     if (args - first == 1) {
         plan_ref arg = 0, map = 0;
         CN_TRY(arg_of(step, first, &arg));
         CN_TRY(gr_value(step, arg, 0, &subs, &map));
-        if (multi != nullptr) {
-            const plan_ref call_args[2] = {cur, map};
-            CN_TRY(gr_call_expr(ctx, &step->call, multi, call_args, 2, &map));
-        }
-        struct plan_write_item item = {.op = PLAN_WRITE_PROPS_MERGE, .target_col = frame->row.cur_col, .value = map};
-        plan_ref item_ref = 0;
-        CN_TRY(gr_new(arena, &item, sizeof item, &item_ref));
-        CN_TRY(plan_list_append(arena, &record.items, item_ref));
+        CN_TRY(property_map(ctx, arg, map, frame->row.cur_col, card, &record.items));
     }
     for (uint64_t i = first; i + 1 < args; i += 2) {
         plan_ref key = 0, value_arg = 0, value = 0, name = 0, key_value = 0;
+        bool meta = i != first;
         CN_TRY(arg_of(step, i, &key));
+        CN_TRY(arg_of(step, i + 1, &value_arg));
         CN_TRY(reserved_key(step, key));
         uint16_t member = 0;
         CN_TRY(gr_enum(arena, key, GREMLIN_ENUM_T, &member));
@@ -4505,19 +4565,14 @@ static cn_status lower_property(struct step_ctx *step)
             if (!after_add(step)) return gr_unsupported(ctx, &step->call);
             continue;
         }
-        CN_TRY(arg_of(step, i + 1, &value_arg));
         // A value after addV() is read from the traverser addV was given: the new vertex is not its input.
         if (after_add(step))
             CN_TRY(gr_value_from(step, value_arg, (uint32_t)i, frame->add_col, &subs, &value));
         else
             CN_TRY(gr_value(step, value_arg, (uint32_t)i, &subs, &value));
         bool computed = member == 0 && gr_is_traversal(arena, key);
-        if (multi != nullptr || computed) CN_TRY(gr_value(step, key, (uint32_t)i, &subs, &key_value));
-        if (multi != nullptr) {
-            const plan_ref call_args[3] = {cur, key_value, value};
-            CN_TRY(gr_call_expr(ctx, &step->call, multi, call_args, 3, &value));
-        }
-        if (member == GREMLIN_KW_ID && after_add(step)) {
+        if (computed) CN_TRY(gr_value(step, key, (uint32_t)i, &subs, &key_value));
+        if (member == GREMLIN_KW_ID && (meta || after_add(step))) {
             // The new vertex's user-supplied id (06-model.md): the store keeps it unique.
             CN_TRY(gr_name(ctx, (const uint8_t *)"@id", 3, FMT_NAME_PROPERTY, &name));
             CN_TRY(gr_id_given(step, &value));
@@ -4528,6 +4583,7 @@ static cn_status lower_property(struct step_ctx *step)
             CN_TRY(gr_name_of(ctx, key, FMT_NAME_PROPERTY, &name));
         }
         struct plan_write_item item = {.op = PLAN_WRITE_PROPERTY,
+                                       .cardinality = meta ? PLAN_PROP_META : !card && after_add(step) ? PLAN_PROP_LIST : cardinality(card),
                                        .target_col = frame->row.cur_col,
                                        .key = PLAN_ID_ANY,
                                        .name = name,
@@ -4780,7 +4836,8 @@ static cn_status lower_merge(struct step_ctx *step)
     bool edge = step->call.op == GREMLIN_KW_MERGEE;
     struct lower_subs subs = {0};
     enum : uint32_t { M_SEARCH, M_CREATE, M_MATCH, M_OUTV, M_INV, M_COUNT };
-    plan_ref values[M_COUNT] = {0};
+    plan_ref values[M_COUNT] = {0}, match_literal = 0;
+    uint16_t match_card = 0;
     bool constant[M_COUNT] = {false}; /* an option's map is a literal or parameter, not a traversal */
     bool match_later = false;         /* onMatch is a traversal, run from the matched element in the next round */
     if (frame->stage == 1) return merge_on_match(step);
@@ -4812,6 +4869,14 @@ static cn_status lower_merge(struct step_ctx *step)
                         : member == GREMLIN_KW_INV   ? M_INV
                                                      : M_CREATE;
         CN_TRY(merge_hidden_literal(step, value));
+        if (slot == M_MATCH && !edge) {
+            match_literal = value;
+            if (option_args == 3) {
+                plan_ref arg = 0;
+                CN_TRY(gr_arg(arena, &option, 2, &arg));
+                CN_TRY(gr_enum(arena, arg, GREMLIN_ENUM_CARDINALITY, &match_card));
+            }
+        }
         if (slot == M_MATCH && gr_is_traversal(arena, value)) {
             match_later = true;
             continue;
@@ -4896,11 +4961,8 @@ static cn_status lower_merge(struct step_ctx *step)
             .op = PLAN_WRITE_LABEL, .target_col = frame->row.n_cols, .key = PLAN_ID_ANY, .key_expr = label};
         CN_TRY(merge_write(arena, &write, &record.on_create));
     }
-    if (on_match != 0) {
-        const struct plan_write_item write = {
-            .op = PLAN_WRITE_PROPS_MERGE, .target_col = frame->row.n_cols, .value = on_match};
-        CN_TRY(merge_write(arena, &write, &record.on_match));
-    }
+    if (on_match != 0)
+        CN_TRY(property_map(ctx, match_literal, on_match, frame->row.n_cols, match_card, &record.on_match));
     if (partition_map != 0) {
         const struct plan_write_item write = {
             .op = PLAN_WRITE_PROPS_MERGE, .target_col = frame->row.n_cols, .value = partition_map};
@@ -5421,8 +5483,12 @@ static cn_status lower_value_map(struct step_ctx *step)
     struct lower_frame *frame = step->frame;
     struct lower_subs subs = {0};
     uint64_t args = arg_count(step);
-    uint32_t tokens = 0, unfold = 0, nkeys = 0;
-    plan_ref keys[16] = {0};
+    uint32_t tokens = 0, unfold = 0;
+    plan_ref keys = 0, expr = 0;
+    CN_TRY(gr_cur(ctx, frame, &expr));
+    CN_TRY(plan_list_append(ctx->arena, &keys, expr));
+    CN_TRY(plan_list_append(ctx->arena, &keys, 0));
+    CN_TRY(plan_list_append(ctx->arena, &keys, 0));
     if (has_scope_local(step)) return gr_unsupported(ctx, &step->call);
     for (uint64_t i = 0; i < args; i++) {
         plan_ref arg = 0;
@@ -5435,8 +5501,8 @@ static cn_status lower_value_map(struct step_ctx *step)
                 continue;
             }
         }
-        if (nkeys == 16) return gr_unsupported(ctx, &step->call);
-        CN_TRY(gr_value(step, arg, (uint32_t)i, &subs, &keys[nkeys++]));
+        CN_TRY(gr_value(step, arg, (uint32_t)i, &subs, &expr));
+        CN_TRY(plan_list_append(ctx->arena, &keys, expr));
     }
     uint32_t withs = 0;
     CN_TRY(count_modulators(step, GREMLIN_KW_WITH, &withs));
@@ -5475,31 +5541,18 @@ static cn_status lower_value_map(struct step_ctx *step)
         unfold = 1;
     }
     BUILDING(step);
-    plan_ref call_args[19] = {0}, value = 0;
-    uint32_t argc = 0;
-    CN_TRY(gr_cur(ctx, frame, &call_args[argc++]));
-    CN_TRY(gr_int(ctx, tokens, &call_args[argc++]));
-    CN_TRY(gr_int(ctx, unfold, &call_args[argc++]));
-    for (uint32_t k = 0; k < nkeys; k++) call_args[argc++] = keys[k];
-    CN_TRY(gr_call_expr(ctx, &step->call, "valueMap", call_args, argc, &value));
+    plan_ref value = 0;
+    CN_TRY(gr_int(ctx, tokens, &expr));
+    CN_TRY(plan_list_set(ctx->arena, keys, 1, expr));
+    CN_TRY(gr_int(ctx, unfold, &expr));
+    CN_TRY(plan_list_set(ctx->arena, keys, 2, expr));
+    CN_TRY(gr_call_list(ctx, &step->call, "valueMap", keys, &value));
     return gr_project(ctx, frame, value, &subs, CUR_VALUE);
 }
 
 static cn_status lower_values(struct step_ctx *step)
 {
-    struct lower_ctx *ctx = step->ctx;
-    struct lower_frame *frame = step->frame;
-    if (arg_count(step) != 1) return lower_function(step, nullptr, CUR_VALUE, true);
-    BUILDING(step);
-    plan_ref key = 0, prop = 0;
-    CN_TRY(arg_of(step, 0, &key));
-    CN_TRY(col_prop(ctx, frame->row.cur_col, key, &prop));
-    CN_TRY(gr_project(ctx, frame, prop, nullptr, CUR_VALUE));
-    // A missing property gives no traverser.
-    plan_ref cur = 0, present = 0;
-    CN_TRY(gr_cur(ctx, frame, &cur));
-    CN_TRY(gr_expr2(ctx->arena, PLAN_EXPR_IS_NULL, 1, cur, 0, &present));
-    return gr_filter(ctx, frame, present, nullptr);
+    return lower_function(step, nullptr, CUR_VALUE, true);
 }
 
 static cn_status lower_unfold(struct step_ctx *step)
@@ -5683,7 +5736,7 @@ static cn_status lower_mapping(struct step_ctx *step)
     case GREMLIN_KW_CONSTANT: return lower_constant(step);
     case GREMLIN_KW_IDENTITY: return CN_OK;
     case GREMLIN_KW_VALUES: return lower_values(step);
-    case GREMLIN_KW_PROPERTIES: return lower_function(step, nullptr, CUR_VALUE, true);
+    case GREMLIN_KW_PROPERTIES: return lower_function(step, "properties", CUR_VALUE, true);
     case GREMLIN_KW_UNFOLD: return lower_unfold(step);
     case GREMLIN_KW_PATH:
         CN_TRY(lower_path(step));
@@ -5770,7 +5823,7 @@ static cn_status lower_mapping(struct step_ctx *step)
     case GREMLIN_KW_OPTION:
     case GREMLIN_KW_READ:
     case GREMLIN_KW_WRITE: return CN_OK;
-    default: return gr_refuse(ctx, CN_ERR_UNSUPPORTED, &step->call, "the Gremlin step %s() is not supported yet");
+    default: return gr_unsupported(ctx, &step->call);
     }
 }
 
@@ -5794,7 +5847,7 @@ cn_status gr_step(struct step_ctx *step)
     if (keyword == GREMLIN_KW_VALUEMAP) return lower_value_map(step);
     if (is_function_step(keyword)) {
         uint8_t kind = keyword == GREMLIN_KW_ELEMENT ? CUR_NODE : CUR_VALUE;
-        CN_TRY(lower_function(step, nullptr, kind, false));
+        CN_TRY(lower_function(step, keyword == GREMLIN_KW_VALUE ? "value" : nullptr, kind, false));
         if (keyword == GREMLIN_KW_ASNUMBER && arg_count(step) == 1 && !step->planning) {
             plan_ref arg = 0;
             uint16_t gtype = 0;
@@ -5856,6 +5909,6 @@ cn_status gr_terminal(struct lower_ctx *ctx, struct lower_frame *frame, const st
         return gr_node(arena, PLAN_OP_DISTINCT, frame->current, sizeof record, &record, &frame->current);
     }
     case GREMLIN_KW_EXPLAIN: return gr_node(arena, PLAN_OP_EXPLAIN, frame->current, 0, nullptr, &frame->current);
-    default: return gr_refuse(ctx, CN_ERR_UNSUPPORTED, call, "the terminal method %s() is not supported yet");
+    default: return CN_ERR_INTERNAL;
     }
 }

@@ -8,9 +8,20 @@ static struct ld_state *state_of(struct ld_job *job)
     return (struct ld_state *)(void *)job->state;
 }
 
-uint64_t ld_seq(uint32_t source, uint64_t row)
+void ld_position(uint8_t key[12], uint32_t source, uint64_t row)
 {
-    return (uint64_t)source << 48 | row;
+    put_u64be(key, (uint64_t)source << 32);
+    put_u64be(key + 4, row);
+}
+
+/* The dense index preserves input order within each pass. Diagnostics recover the full pair. */
+cn_status ld_seq(struct ld_state *st, uint64_t row, uint64_t *seq)
+{
+    uint8_t key[12];
+    ld_position(key, st->src_index, row);
+    CN_TRY(ld_vec_put(&st->positions, st->n_positions, key));
+    *seq = st->n_positions++;
+    return CN_OK;
 }
 
 uint64_t get_u64le(const uint8_t *at)
@@ -52,43 +63,41 @@ void put_u32le(uint8_t *at, uint32_t value)
         at[i] = (uint8_t)(value >> (8 * i));
 }
 
-uint64_t *ld_ids(struct ld_state *st)
+static cn_status sift_down(struct ld_vec *ids, uint32_t at, uint32_t n)
 {
-    return st->aux.ptr;
-}
-
-cn_status ld_set_read(struct ld_state *st, uint64_t n)
-{
-    return pc_array_read_run(&st->set_ids.arr, 0, n, st->aux.ptr);
-}
-
-static void sift_down(uint64_t *ids, uint64_t at, uint64_t n)
-{
-    for (;;) {
-        uint64_t child = 2 * at + 1;
-        if (child >= n)
-            return;
-        if (child + 1 < n && ids[child + 1] > ids[child])
-            child++;
-        if (ids[at] >= ids[child])
-            return;
-        const uint64_t tmp = ids[at];
-        ids[at] = ids[child];
-        ids[child] = tmp;
+    uint64_t value;
+    CN_TRY(ld_vec_get(ids, at, &value));
+    while (at < n / 2) {
+        uint32_t child = 2 * at + 1;
+        uint64_t left, right;
+        CN_TRY(ld_vec_get(ids, child, &left));
+        if (child + 1 < n) {
+            CN_TRY(ld_vec_get(ids, child + 1, &right));
+            if (right > left) {
+                child++;
+                left = right;
+            }
+        }
+        if (value >= left) break;
+        CN_TRY(ld_vec_put(ids, at, &left));
         at = child;
     }
+    return ld_vec_put(ids, at, &value);
 }
 
-void ld_ids_sort(uint64_t *ids, uint64_t n)
+cn_status ld_ids_sort(struct ld_vec *ids, uint32_t n)
 {
-    for (uint64_t at = n / 2; at-- > 0;)
-        sift_down(ids, at, n);
-    for (uint64_t end = n; end > 1; end--) {
-        const uint64_t tmp = ids[0];
-        ids[0] = ids[end - 1];
-        ids[end - 1] = tmp;
-        sift_down(ids, 0, end - 1);
+    for (uint32_t at = n / 2; at-- > 0;)
+        CN_TRY(sift_down(ids, at, n));
+    for (uint32_t end = n; end > 1; end--) {
+        uint64_t first, last;
+        CN_TRY(ld_vec_get(ids, 0, &first));
+        CN_TRY(ld_vec_get(ids, end - 1, &last));
+        CN_TRY(ld_vec_put(ids, 0, &last));
+        CN_TRY(ld_vec_put(ids, end - 1, &first));
+        CN_TRY(sift_down(ids, 0, end - 1));
     }
+    return CN_OK;
 }
 
 cn_status ld_count_at(struct ld_vec *v, uint64_t index)
@@ -167,6 +176,8 @@ static cn_status job_init(struct ld_state *st)
     st->rej_sink = ld_reject_sink(st);
     CN_TRY(ld_vec_open(st, &st->keylabels, sizeof(struct ld_keylabel)));
     CN_TRY(ld_vec_open(st, &st->keytags, sizeof(uint8_t)));
+    st->n_positions = 1; // Existing nodes sort at sequence zero.
+    CN_TRY(ld_vec_open(st, &st->positions, 12));
     CN_TRY(ld_vec_open(st, &st->labels, sizeof(struct ld_count)));
     CN_TRY(ld_vec_open(st, &st->props, sizeof(struct ld_prop)));
     CN_TRY(ld_vec_open(st, &st->cols, sizeof(struct ld_col)));
@@ -179,6 +190,10 @@ static cn_status job_init(struct ld_state *st)
     CN_TRY(ld_vec_open(st, &st->rtypes, sizeof(struct ld_count)));
     CN_TRY(ld_vec_open(st, &st->rprops, sizeof(struct ld_count)));
     CN_TRY(ld_vec_open(st, &st->set_ids, sizeof(uint64_t)));
+    CN_TRY(ld_vec_open(st, &st->label_ids, sizeof(uint64_t)));
+    CN_TRY(ld_vec_open(st, &st->prop_ids, sizeof(uint64_t)));
+    CN_TRY(ld_vec_open(st, &st->side, 1));
+    CN_TRY(ld_vec_open(st, &st->tails, 1));
     CN_TRY(ld_vec_open(st, &st->kprops, sizeof(uint64_t)));
     CN_TRY(ld_vec_open(st, &st->kpidx, sizeof(uint64_t)));
     CN_TRY(mem_slab_get(st->exec->run.runtime, st->exec->run.account, &st->work));
@@ -405,6 +420,7 @@ static void job_release(struct ld_state *st, bool keep_input)
         ld_vec_close(&st->keytags);
         ld_vec_close(&st->kprops);
     }
+    ld_vec_close(&st->positions);
     ld_vec_close(&st->labels);
     ld_vec_close(&st->props);
     ld_vec_close(&st->cols);
@@ -417,6 +433,10 @@ static void job_release(struct ld_state *st, bool keep_input)
     ld_vec_close(&st->rtypes);
     ld_vec_close(&st->rprops);
     ld_vec_close(&st->set_ids);
+    ld_vec_close(&st->label_ids);
+    ld_vec_close(&st->prop_ids);
+    ld_vec_close(&st->side);
+    ld_vec_close(&st->tails);
     ld_vec_close(&st->kpidx);
     ld_vec_close(&st->nmap);
 }

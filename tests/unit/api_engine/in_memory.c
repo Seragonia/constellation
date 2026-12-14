@@ -72,7 +72,8 @@ CN_TEST(u_api_in_memory)
     snprintf(dir, sizeof dir, "%s/inmem_%lu", CN_SCRATCH_DIR, GetCurrentProcessId());
     CreateDirectoryA(CN_SCRATCH_DIR, nullptr);
     CreateDirectoryA(dir, nullptr);
-    cn_open_options options = {.struct_size = sizeof options,
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options,
                                .memory_limit = 32ull << 20,
                                .threads = 2,
                                .temp_dir = dir,
