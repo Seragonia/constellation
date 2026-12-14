@@ -607,6 +607,8 @@ static void multi_body(void *, uint32_t, int *failed)
 enum count_case {
     CASE_KEYS,
     CASE_INT_PRED,
+    CASE_PREFIX,
+    CASE_SUFFIX,
     CASE_CONST_PRED,
     CASE_NOT_VECTOR,
     CASE_LOOSE,
@@ -706,6 +708,18 @@ static plan_ref count_join(enum count_case c, bool count)
         left = count_int_side(COUNT_SMALL, LEFT_SEED, COUNT_KEYS);
         right = count_int_side(COUNT_MEDIUM, RIGHT_SEED, COUNT_KEYS);
         predicate = cmp(PLAN_CMP_LT, exec_test_col(&fixture, 2), exec_test_col(&fixture, 5));
+        break;
+    case CASE_PREFIX:
+    case CASE_SUFFIX:
+        left = count_int_side(COUNT_SMALL, LEFT_SEED, COUNT_KEYS);
+        for (uint32_t r = 0; r < COUNT_MEDIUM; r++) {
+            case_cells[3 * r] = exec_test_int(&fixture, r % COUNT_KEYS);
+            case_cells[3 * r + 1] = exec_test_int(&fixture, 0);
+            case_cells[3 * r + 2] = exec_test_int(&fixture, r / 10);
+        }
+        right = exec_test_values(&fixture, COUNT_MEDIUM, 3, case_cells, three_ints);
+        predicate = cmp(c == CASE_PREFIX ? PLAN_CMP_GE : PLAN_CMP_LT, exec_test_col(&fixture, 1),
+                        exec_test_col(&fixture, 5));
         break;
     case CASE_CONST_PRED:
         left = count_int_side(COUNT_SMALL, LEFT_SEED, COUNT_KEYS);

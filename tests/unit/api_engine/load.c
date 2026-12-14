@@ -82,6 +82,43 @@ static void dir_make(const char *name)
 
 static const uint32_t every_n[] = {1, 4, 16};
 
+CN_TEST(u_ld_empty_source)
+{
+    char path[MAX_PATH], text[512];
+    cn_db database;
+    cn_conn conn;
+    int64_t rows = -1;
+    dir_make("ld_empty");
+    CN_CHECK(write_file("empty.csv", "", 0));
+    CN_CHECK(open_granted("empty", 1, path, &database, &conn));
+    snprintf(text, sizeof text, "COPY N FROM '%s/empty.csv' {header: true}", dir);
+    CN_CHECK(one_int(conn, text, &rows) && rows == 0);
+    snprintf(text, sizeof text, "COPY N FROM '%s/empty.csv' {format: 'jsonl'} OPTIONS {bulk: false}", dir);
+    CN_CHECK(one_int(conn, text, &rows) && rows == 0);
+    CN_CHECK(one_int(conn, "MATCH (n) RETURN count(n)", &rows) && rows == 0);
+    CN_CHECK(close_granted(path, database, conn));
+    remove_file("empty.csv");
+    CN_CHECK(RemoveDirectoryA(dir));
+}
+
+CN_TEST(u_ld_string_header)
+{
+    char path[MAX_PATH], text[512], csv[1002] = "v\n";
+    cn_db database;
+    cn_conn conn;
+    int64_t n = 0;
+    dir_make("ld_header");
+    memset(csv + 2, 'x', sizeof csv - 2);
+    CN_CHECK(write_file("header.csv", csv, sizeof csv));
+    CN_CHECK(open_granted("header", 1, path, &database, &conn));
+    snprintf(text, sizeof text, "COPY N FROM '%s/header.csv' {header: true}", dir);
+    CN_CHECK(one_int(conn, text, &n) && n == 1);
+    CN_CHECK(one_int(conn, "MATCH (n:N) RETURN size(n.v)", &n) && n == 1000);
+    CN_CHECK(close_granted(path, database, conn));
+    remove_file("header.csv");
+    CN_CHECK(RemoveDirectoryA(dir));
+}
+
 enum : uint32_t { DUP_KEYS = 1000, DUP_ROWS = 60000 };
 
 /* Rows whose keys repeat across the whole file: first keeps each key's first row and last its last, at every N. */

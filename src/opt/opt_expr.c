@@ -38,7 +38,48 @@ static uint8_t opt_kind_flags(const struct plan_expr *expr)
     }
 }
 
-cn_status opt_expr_scan(struct plan_arena *arena, plan_ref root, plan_ref *cols, uint8_t *flags)
+struct date_sink {
+    struct val_sink sink;
+    uint8_t bytes[9];
+    uint32_t n;
+};
+
+static cn_status date_write(struct val_sink *base, const uint8_t *bytes, uint32_t n)
+{
+    struct date_sink *sink = (struct date_sink *)base;
+    CN_ASSERT(n <= sizeof sink->bytes - sink->n);
+    memcpy(sink->bytes + sink->n, bytes, n);
+    sink->n += n;
+    return CN_OK;
+}
+
+/* Only a valid calendar literal is independent of the clock and unable to fail. Leave errors at their evaluation site. */
+static cn_status fold_date(struct opt_state *state, plan_ref ref, struct plan_expr *call)
+{
+    if (state->funcs == nullptr || call->child_count != 1 || call->arg > UINT32_MAX) return CN_OK;
+    const struct func_entry *entry = exec_func_get(state->funcs, (uint32_t)call->arg);
+    if (!entry || entry->kind != FUNC_SCALAR || entry->name_len != 4 || memcmp(entry->name, "date", 4)) return CN_OK;
+    struct plan_expr arg;
+    plan_ref child = 0;
+    CN_TRY(plan_list_get(state->arena, call->children, 0, &child));
+    CN_TRY(opt_read(state->arena, child, &arg, sizeof arg));
+    uint8_t text[12];
+    if (arg.kind != PLAN_EXPR_CONST || arg.aux != sizeof text || (arg.flags & PLAN_EXPR_CONST_LOB)) return CN_OK;
+    CN_TRY(opt_read(state->arena, arg.arg, text, sizeof text));
+    base_cursor input = {text, text + sizeof text};
+    val_ref value;
+    struct date_sink sink = {.sink = {date_write}};
+    if (!val_decode(&input, &value) || input.p != input.end || value.tag != FMT_TAG_STRING ||
+        val_temporal_parse(FMT_TAG_DATE, value.u.s, &sink.sink) != CN_OK)
+        return CN_OK;
+    plan_ref date = 0;
+    CN_TRY(opt_new(state->arena, sink.bytes, sink.n, &date));
+    *call = (struct plan_expr){.kind = PLAN_EXPR_CONST, .type = call->type, .arg = date, .aux = sink.n};
+    return opt_write(state->arena, ref, call, sizeof *call);
+}
+
+static cn_status expr_scan(struct plan_arena *arena, plan_ref root, plan_ref *cols, uint8_t *flags,
+                           struct opt_state *state)
 {
     plan_ref queue = 0;
     uint64_t n = 1;
@@ -48,6 +89,7 @@ cn_status opt_expr_scan(struct plan_arena *arena, plan_ref root, plan_ref *cols,
         struct plan_expr expr;
         CN_TRY(plan_list_get(arena, queue, index, &ref));
         CN_TRY(opt_read(arena, ref, &expr, sizeof expr));
+        if (state && expr.kind == PLAN_EXPR_CALL) CN_TRY(fold_date(state, ref, &expr));
         *flags |= opt_kind_flags(&expr);
         if (expr.kind == PLAN_EXPR_COLUMN) {
             cn_status status = CN_OK;
@@ -65,6 +107,16 @@ cn_status opt_expr_scan(struct plan_arena *arena, plan_ref root, plan_ref *cols,
         }
     }
     return CN_OK;
+}
+
+cn_status opt_expr_scan(struct plan_arena *arena, plan_ref root, plan_ref *cols, uint8_t *flags)
+{
+    return expr_scan(arena, root, cols, flags, nullptr);
+}
+
+cn_status opt_pred_scan(struct opt_state *state, plan_ref root, plan_ref *cols, uint8_t *flags)
+{
+    return expr_scan(state->arena, root, cols, flags, state);
 }
 
 struct opt_copy_pair {

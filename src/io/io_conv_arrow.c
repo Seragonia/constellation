@@ -1179,11 +1179,16 @@ static cn_status header_write(conv *c)
     return CN_OK;
 }
 
-static cn_status schema_build(conv *c, const struct cv_msg *m)
+static cn_status schema_endian(conv *c, uint64_t schema)
 {
     int64_t endian = 0;
-    CN_TRY(fb_scalar(c, m->header, 0, 2, &endian, 0));
-    if (endian != 0) return unsupported(c, "a big-endian Arrow schema");
+    CN_TRY(fb_scalar(c, schema, 0, 2, &endian, 0));
+    return endian == 0 ? CN_OK : unsupported(c, "a big-endian Arrow schema");
+}
+
+static cn_status schema_build(conv *c, const struct cv_msg *m)
+{
+    CN_TRY(schema_endian(c, m->header));
     uint64_t elems = 0, count = 0;
     CN_TRY(fb_vector(c, m->header, 1, 4, &elems, &count));
     if (count > UINT32_MAX) return corrupt(c, m->header, "an Arrow schema with too many columns");
@@ -1807,6 +1812,7 @@ static cn_status items_of(conv *c, const struct cv_node *n, const struct cv_view
     }
     if (out->count < 0 || out->start > child.length - out->count)
         return fatal_row(c, "an Arrow list outside its child");
+    if (n->kind == CV_MAP && child.nulls != 0) return fatal_row(c, "an Arrow map with a null entry");
     return CN_OK;
 }
 
@@ -2831,6 +2837,7 @@ static cn_status convert(conv *c, bool file)
         uint64_t schema, columns;
         CN_TRY(fb_ref(c, footer + root, 1, &schema));
         if (schema == 0) return corrupt(c, footer, "an Arrow footer without a schema");
+        CN_TRY(schema_endian(c, schema));
         CN_TRY(fb_vector(c, schema, 1, 4, &columns, &fields));
         for (uint32_t i = 0; i < 2; i++)
             CN_TRY(fb_vector(c, footer + root, 2 + i, 24, &blocks[i], &left[i]));

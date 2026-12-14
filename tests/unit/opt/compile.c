@@ -754,6 +754,22 @@ static plan_ref hash_agg_plan(struct plan_test *test, uint32_t func, uint32_t ar
     return with_columns(test, ot_set(test, root, OT_PARAMS(test, result), 0, 0), 2);
 }
 
+static plan_ref hash_count_distinct_plan(struct plan_test *test, uint32_t func)
+{
+    struct plan_aggregate params = {0};
+    struct plan_agg_item item = {.func = func, .distinct = 1};
+    struct plan_result result = {0};
+    if (plan_list_append(&test->arena, &item.args, col(test, 0)) != CN_OK ||
+        plan_list_append(&test->arena, &params.functions, OT_PARAMS(test, item)) != CN_OK ||
+        plan_list_append(&test->arena, &result.columns, 0) != CN_OK)
+        return 0;
+    plan_ref input = with_columns(test, ot_scan(test, 0, 0), 1);
+    plan_ref agg = plan_test_node(test, PLAN_OP_AGGREGATE, 1, 0, input);
+    agg = with_columns(test, ot_set(test, agg, OT_PARAMS(test, params), 0, 0), 1);
+    plan_ref root = plan_test_node(test, PLAN_OP_RESULT, 1, 0, agg);
+    return with_columns(test, ot_set(test, root, OT_PARAMS(test, result), 0, 0), 1);
+}
+
 static plan_ref hash_distinct_plan(struct plan_test *test)
 {
     plan_ref input = with_columns(test, ot_scan(test, 0, 0), 1);
@@ -840,6 +856,9 @@ static void hash_group_body(void *arg, uint32_t, int *failed)
     CN_CHECK(count_rows_op(&rows, PLAN_OP_HASH_DISTINCT) == 1 && count_rows_op(&rows, PLAN_OP_DISTINCT) == 0);
     CN_CHECK(hash_rows(test, funcs, hash_distinct_plan(test), OPT_REWRITES_OFF, &rows));
     CN_CHECK(count_rows_op(&rows, PLAN_OP_DISTINCT) == 1 && count_rows_op(&rows, PLAN_OP_HASH_DISTINCT) == 0);
+    CN_CHECK(hash_rows(test, funcs, hash_count_distinct_plan(test, hash_func(funcs, "count", 1)), 0, &rows));
+    CN_CHECK(count_rows_op(&rows, PLAN_OP_HASH_DISTINCT) == 1 && count_rows_op(&rows, PLAN_OP_AGGREGATE) == 1 &&
+             count_rows_op(&rows, PLAN_OP_SORT) == 0 && count_rows_op(&rows, PLAN_OP_AGG_FANOUT) == 0);
     CN_CHECK(hash_rows(test, funcs, hash_apply_plan(test, count_id), 0, &rows));
     CN_CHECK(count_rows_op(&rows, PLAN_OP_APPLY) == 1 && count_rows_op(&rows, PLAN_OP_HASH_AGG) == 0 &&
              count_rows_op(&rows, PLAN_OP_SORT) == 1);

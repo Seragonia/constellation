@@ -19,6 +19,7 @@ enum : uint32_t {
     HJ_LONG = 1u << 8,     /* a record's flag: its key is longer than the bytes kept */
     HJ_NOFIX = 1u << 9,    /* a record's flag: its fixed values do not stand for its row's cells */
     HJ_MATCHED = 1u << 10, /* a probe record's flag: an earlier pass kept a pair of its row */
+    HJ_ORDERED = 1u << 11, /* run head: one key, with a monotone test for any fixed probe */
     HJ_FIX_VALUES = 2 * EXEC_VEC_TERMS,
     HJ_DENSE_BYTES = 2816, /* of dense entries read at once */
     HJ_LEADERS = 8,        /* distinct keys of one hash that get a group; more are tested as records */
@@ -434,6 +435,9 @@ static cn_status hj_dense_build(exec_op *oper)
             continue;
         }
         const uint64_t run = exec_hg_run(state->hg, first);
+        bool ordered = !state->has_predicate || (state->vec.n == 1 && state->vec.op[0] >= PLAN_CMP_LT);
+        int64_t previous = INT64_MIN;
+        uint64_t valid = 0;
         for (uint64_t slot = first; slot < first + run; slot++) {
             struct exec_hg_rec *rec = exec_hg_slot(state->hg, slot);
             struct hj_dense entry = {.group = UINT64_MAX, .run = slot == first ? run : 0};
@@ -455,8 +459,16 @@ static cn_status hj_dense_build(exec_op *oper)
                     entry.group = slot;
                 }
             }
+            if (entry.group != first) ordered = false;
+            if (ordered && state->has_predicate) {
+                if (slot == first) valid = entry.valid;
+                int64_t value = entry.values[valid == 2];
+                ordered = (valid == 1 || valid == 2) && valid == entry.valid && value >= previous;
+                previous = value;
+            }
             CN_TRY(pc_array_set(&state->dense, slot, &entry));
         }
+        if (ordered) exec_hg_slot(state->hg, first)->flags |= HJ_ORDERED;
         first += run;
     }
     return CN_OK;
@@ -473,6 +485,33 @@ static cn_status hj_count_run(exec_op *oper, struct exec_batch *batch, uint32_t 
     const bool direct = (state->left_fix || !state->has_predicate) && state->key_len == state->key_total &&
                         !(state->loose && state->rule != PLAN_SQL_NOT_DISTINCT);
     const bool passes = !state->has_predicate;
+    if (direct && state->at < state->run_end) {
+        struct exec_hg_rec *head = exec_hg_slot(state->hg, state->at);
+        if (head->flags & HJ_ORDERED) {
+            if (head->key_len != state->key_len || memcmp(exec_hg_key(head), state->key, state->key_len) != 0)
+                return CN_OK;
+            if (passes) {
+                state->total += state->run_end - state->at;
+                return CN_OK;
+            }
+            if (state->vrow.never) return CN_OK;
+            // The comparison switches truth at most once. Count its prefix or suffix, including ties.
+            struct hj_dense entry;
+            uint64_t low = state->at, high = state->run_end;
+            CN_TRY(pc_array_get(&state->dense, low, &entry));
+            bool initial = exec_vec_row_test(&state->vrow, entry.values, entry.valid);
+            while (low < high) {
+                uint64_t mid = low + (high - low) / 2;
+                CN_TRY(pc_array_get(&state->dense, mid, &entry));
+                if (exec_vec_row_test(&state->vrow, entry.values, entry.valid) == initial)
+                    low = mid + 1;
+                else
+                    high = mid;
+            }
+            state->total += initial ? low - state->at : state->run_end - low;
+            return CN_OK;
+        }
+    }
     uint64_t group = UINT64_MAX;
     bool same = false;
     while (state->at < state->run_end) {

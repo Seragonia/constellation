@@ -157,7 +157,7 @@ final class Values {
         }
     }
 
-    /** The record of a scalar Java value, or null when value is a container (List or Map). */
+    /** The record of a scalar Java value, or null when value is a container. */
     static byte[] encode(Object v) {
         Rec r = new Rec();
         if (v == null) return r.head(CnType.NULL).done();
@@ -225,7 +225,7 @@ final class Values {
             return r.head(CnType.RDF_TERM).u8(t.kind()).u8(t.direction()).i32(lexical.length).i16(datatype.length)
                     .i16(lang.length).raw(lexical).raw(datatype).raw(lang).done();
         }
-        if (v instanceof java.util.List || v instanceof java.util.Map) return null;
+        if (v instanceof java.util.Collection || v instanceof java.util.Map || v.getClass().isArray()) return null;
         throw new IllegalArgumentException("no Constellation type for " + v.getClass().getName());
     }
 

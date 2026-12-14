@@ -974,9 +974,22 @@ cn_status api_lob_foreign(const struct api_stmt *stmt, struct exec_lobs *lobs, c
     return CN_ERR_INTERNAL;
 }
 
+/* A writer encodes the LOB header only. Restore the owning database's temp file and lease on read. */
+cn_status api_writer_decode(const struct run_ctx *ctx, base_cursor *cur, val_ref *out)
+{
+    if (!val_decode(cur, out)) return CN_ERR_INTERNAL;
+    if (out->tag == FMT_TAG_LOB_REF) {
+        lob_loc loc = {0};
+        memcpy(&loc.lob, out->u.raw, sizeof loc.lob);
+        loc.file = tmp_space_slot(ctx->temp);
+        loc.lease = buf_file_lease(ctx->pool, loc.file);
+        memcpy(out->u.raw, &loc, sizeof loc);
+    }
+    return CN_OK;
+}
+
 /* Test hook: the content of a bound string or bytes parameter from off, inline or temp large, and its length. */
 struct read_job {
-    const struct api_stmt *stmt;
     const struct api_param *param;
     struct run_ctx ctx;
     uint64_t off;
@@ -993,15 +1006,7 @@ static enum sch_turn_result read_turn(void *state, struct sch_wait_desc *wait, c
     base_cursor cur = {job->param->value, job->param->value + job->param->value_len};
     val_ref value = {0};
     struct val_reader reader;
-    *status = val_decode(&cur, &value) ? CN_OK : CN_ERR_INTERNAL;
-    if (*status == CN_OK && value.tag == FMT_TAG_LOB_REF) {
-        lob_loc loc = {0};
-        memcpy(&loc.lob, value.u.raw, sizeof loc.lob);
-        loc.file = tmp_space_slot(job->stmt->engine->temp);
-        loc.lease = buf_file_lease(job->stmt->engine->pool, loc.file);
-        value = (val_ref){.tag = FMT_TAG_LOB_REF};
-        memcpy(value.u.raw, &loc, sizeof loc);
-    }
+    *status = api_writer_decode(&job->ctx, &cur, &value);
     if (*status == CN_OK) *status = val_reader_open(&reader, &value, &job->ctx);
     if (*status == CN_OK) {
         job->len = reader.len;
@@ -1035,8 +1040,7 @@ cn_status api_stmt_param_read(cn_stmt handle, const char *name, uint64_t name_le
                 _Atomic uint32_t cancel = 0;
                 struct base_error error;
                 base_error_set(&error, CN_OK, 0, nullptr);
-                struct read_job job = {.stmt = stmt,
-                                       .param = &API_PARAM(stmt, i),
+                struct read_job job = {.param = &API_PARAM(stmt, i),
                                        .ctx = {.runtime = runtime->mem,
                                                .account = stmt->account,
                                                .temp = stmt->engine->temp,

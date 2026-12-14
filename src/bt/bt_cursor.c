@@ -347,9 +347,9 @@ static cn_status cur_step(struct bt_cur *cur, bool forward)
         if (inside && ok) return CN_OK;
     }
     // The cursor leaves its leaf: a forward walk reads ahead from the second leaf it leaves in a row.
-    cur->ahead = !forward || cur->walked + 1 < AHEAD_AFTER ? AHEAD_NONE
-                 : cur->walked < AHEAD_AFTER               ? AHEAD_NOW
-                                                           : AHEAD_STEPS;
+    cur->ahead = cur->guard || !forward || cur->walked + 1 < AHEAD_AFTER ? AHEAD_NONE
+                 : cur->walked < AHEAD_AFTER                             ? AHEAD_NOW
+                                                                         : AHEAD_STEPS;
     cur->walked = forward ? (uint8_t)(cur->walked + (cur->walked < AHEAD_AFTER)) : 0;
     cn_status status = cur_seek(cur, last, forward ? BT_GT : BT_LT);
     cur->ahead = AHEAD_NONE;

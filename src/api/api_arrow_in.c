@@ -680,6 +680,15 @@ static cn_status items_of(struct api_arrow_in *ai, const struct ai_node *n, cons
     }
     if (out->start < 0 || out->count < 0 || out->start > child->length - out->count) return broken(ai);
     if (n->kind == AI_MAP && (kid(ai, child, 0) == nullptr || kid(ai, child, 1) == nullptr)) return ai->status;
+    if (n->kind == AI_MAP && child->null_count != 0) {
+        if (child->null_count > 0) return fail(ai, false, CN_ERR_IMPORT_CORRUPT, "a map with a null entry");
+        for (int64_t k = 0; k < out->count; k++) {
+            struct ai_at entry = {out->node, child, out->start + k};
+            bool null = false;
+            CN_TRY(resolve(ai, &entry, &null));
+            if (null) return fail(ai, false, CN_ERR_IMPORT_CORRUPT, "a map with a null entry");
+        }
+    }
     return CN_OK;
 }
 

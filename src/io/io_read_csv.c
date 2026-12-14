@@ -662,8 +662,10 @@ static cn_status next_record(struct io_reader_state *reader, uint8_t *found, uin
     }
 }
 
-static bool is_blank(const uint8_t *bytes, uint32_t len)
+static bool is_blank(const struct io_reader_state *reader, const uint8_t *bytes, uint32_t len)
 {
+    // A one-column export writes a null as an empty record.
+    if ((reader->format == IO_FMT_CSV || reader->format == IO_FMT_TSV) && io_csv_n_cols(reader) == 1) return false;
     for (uint32_t i = 0; i < len; i++)
         if (bytes[i] != '\n' && bytes[i] != '\r') return false;
     return true;
@@ -864,6 +866,15 @@ static cn_status temporal_field(uint8_t tag, cn_slice text, val_ref *out, const 
 {
     uint8_t encoded[FMT_INLINE_VALUE_MAX];
     struct temporal_sink sink = {{temporal_write}, encoded, 0, sizeof(encoded)};
+    uint8_t normalized[FMT_INLINE_VALUE_MAX];
+    if ((tag == FMT_TAG_DATETIME || tag == FMT_TAG_LOCAL_DATETIME) && text.len <= sizeof normalized) {
+        const uint8_t *space = memchr(text.ptr, ' ', text.len);
+        if (space != nullptr) {
+            memcpy(normalized, text.ptr, text.len);
+            normalized[space - text.ptr] = 'T';
+            text.ptr = normalized;
+        }
+    }
     cn_status status = val_temporal_parse(tag, text, &sink.base);
     if (status == CN_ERR_ARGUMENT) {
         *reason = io_type_reason(tag);
@@ -985,10 +996,12 @@ static cn_status sample_value(struct io_reader_state *reader, uint32_t col, cn_s
         int64_t integer = 0;
         double real = 0;
         bool flag = false;
-        uint8_t kind = parse_bool(text, &flag)     ? FMT_TAG_TRUE
-                       : parse_int(text, &integer) ? FMT_TAG_INTEGER
-                       : parse_float(text, &real)  ? FMT_TAG_FLOAT
-                                                   : FMT_TAG_STRING;
+        uint8_t kind = FMT_TAG_STRING;
+        if (parse_bool(text, &flag)) kind = FMT_TAG_TRUE;
+        else if (parse_int(text, &integer)) kind = FMT_TAG_INTEGER;
+        else if (parse_float(text, &real) &&
+                 (memchr(text.ptr, '.', text.len) || memchr(text.ptr, 'E', text.len) || memchr(text.ptr, 'e', text.len)))
+            kind = FMT_TAG_FLOAT;
         tag = TAG_SAMPLED | widen(tag & (uint8_t)~TAG_SAMPLED, kind);
     }
     return tag == before ? CN_OK : tag_set(reader, col, tag);
@@ -1583,7 +1596,7 @@ static cn_status sample(struct io_reader_state *reader)
         if (found == IO_CSV_BAD)
             return io_row_error(reader, CN_ERR_IMPORT_CORRUPT, row_of(reader, csv->record), 0, csv->in_base + csv->rec_off + len,
                                 reason, (cn_slice){bytes, len});
-        if (found == IO_CSV_RECORD && (csv->header_left || !is_blank(bytes, len)))
+        if (found == IO_CSV_RECORD && (csv->header_left || !is_blank(reader, bytes, len)))
             CN_TRY(sample_record(reader, bytes, len));
         csv->record += found == IO_CSV_RECORD ? 1 : 0;
         csv->rec_off += len;
@@ -1836,7 +1849,7 @@ static cn_status csv_next(struct io_reader_state *reader, struct exec_batch *out
         if (found == IO_CSV_BAD)
             return io_row_error(reader, CN_ERR_IMPORT_CORRUPT, row_of(reader, csv->record), 0, csv->in_base + csv->rec_off + len,
                                 reason, (cn_slice){bytes, len});
-        if (found == IO_CSV_RECORD && !csv->header_left && !is_blank(bytes, len)) {
+        if (found == IO_CSV_RECORD && !csv->header_left && !is_blank(reader, bytes, len)) {
             status = add_row(reader, out, bytes, len);
             if (status == CN_PENDING) break;
             CN_TRY(status);

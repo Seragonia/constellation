@@ -1045,8 +1045,10 @@ static void trail_bfs_body(void *, uint32_t, int *failed)
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
     fixture.ctx.txn = (struct txn *)(void *)&fake_txn;
     struct automaton aut = chain(2, 6, PLAN_DIR_OUT, 0);
+    const uint32_t before = store_dbl.iter_ranges;
     CN_CHECK(run(search_to(1, 64, &aut, PLAN_PATH_TRAIL, PLAN_SELECT_ANY_SHORTEST, 0, 0), 40, true) == CN_OK);
     CN_CHECK(res.n == 1 && hops_of(res.text + res.at[0]) == 5);
+    CN_CHECK(store_dbl.iter_ranges - before < 60);
     CN_CHECK(run(search_to(1, 64, &aut, PLAN_PATH_TRAIL, PLAN_SELECT_ALL_SHORTEST, 0, 0), 40, true) == CN_OK);
     CN_CHECK(res.n >= 1);
     CN_CHECK(exec_test_close(&fixture));

@@ -63,9 +63,21 @@ static cn_status run_error(struct api_run *run, cn_status status, uint32_t phase
     if (status == CN_ERR_NO_GRANT || status == CN_ERR_NO_FRAME) status = CN_ERR_MEMORY_LIMIT;
     if (status == CN_ERR_DISK_FULL && run->engine->in_memory) status = CN_ERR_TEMP_FULL;
     if (status != raw && run->error.code == raw) run->error.code = status;
-    if (run->error.code != status)
-        base_error_set(&run->error, status, 0,
-                       status == CN_ERR_CANCELLED ? "the statement was cancelled" : "the statement failed");
+    if (run->error.code != status) {
+        const char *message;
+        switch (status) {
+        case CN_ERR_CANCELLED: message = "the statement was cancelled"; break;
+        case CN_ERR_CONFLICT: message = "transaction conflict with another writer"; break;
+        case CN_ERR_ENTITY_NOT_FOUND: message = "the node or relationship no longer exists"; break;
+        case CN_ERR_MEMORY_LIMIT: message = "memory limit reached"; break;
+        case CN_ERR_TEMP_FULL: message = "temp space limit reached"; break;
+        case CN_ERR_CORRUPT_PAGE: message = "a database page is corrupt"; break;
+        case CN_ERR_CORRUPT_LOG: message = "the database log is corrupt"; break;
+        case CN_ERR_TYPE: message = "a value has the wrong type"; break;
+        default: message = "the statement failed"; break;
+        }
+        base_error_set(&run->error, status, 0, message);
+    }
     if (run->error.phase == 0) run->error.phase = phase;
     return status;
 }
@@ -166,7 +178,7 @@ static cn_status run_param(void *ctx, uint32_t index, val_ref *out)
     if (param->n_literals != 0 && !param->literals_done && run->ctx.stmt != nullptr)
         CN_TRY(api_literals_apply(run, param));
     base_cursor cur = {param->value, param->value + param->value_len};
-    return val_decode(&cur, out) ? CN_OK : CN_ERR_INTERNAL;
+    return api_writer_decode(&run->ctx.run, &cur, out);
 }
 
 /* Host thread: the handoff slab filled from the host source being read, *len 0 at its end; or given to the host sink
@@ -2019,6 +2031,19 @@ static cn_status bind_text_encode(void *ctx, struct val_sink *sink)
         CN_TRY(val_float_parse(&src, &value.u.f));
         break;
     case CN_TYPE_DECIMAL: return val_dec_parse(&src, sink);
+    case CN_TYPE_UUID: {
+        if (bind->text.len != 36) return CN_ERR_ARGUMENT;
+        const uint8_t *p = bind->text.ptr;
+        for (unsigned i = 0; i < 16; i++) {
+            if ((i == 4 || i == 6 || i == 8 || i == 10) && *p++ != '-') return CN_ERR_ARGUMENT;
+            int hi = api_hex_digit(p[0]), lo = api_hex_digit(p[1]);
+            if (hi < 0 || lo < 0) return CN_ERR_ARGUMENT;
+            value.u.raw[i] = (uint8_t)(hi * 16 + lo);
+            p += 2;
+        }
+        value.tag = FMT_TAG_UUID;
+        break;
+    }
     case CN_TYPE_DATE: return val_temporal_parse(FMT_TAG_DATE, bind->text, sink);
     case CN_TYPE_LOCAL_TIME: return val_temporal_parse(FMT_TAG_LOCAL_TIME, bind->text, sink);
     case CN_TYPE_TIME: return val_temporal_parse(FMT_TAG_TIME, bind->text, sink);
@@ -2045,6 +2070,7 @@ static cn_status bind_text_at(cn_stmt handle, const char *name, uint64_t name_le
                            : stmt_bind(handle, name, name_len, index, nullptr, bind_text_encode, &bind);
     base_error_set(&error, status, 0,
                    status == CN_OK ? nullptr
+                   : status == CN_ERR_HANDLE_CLOSED ? "the statement handle is closed or invalid"
                    : status == CN_ERR_UNSUPPORTED
                        ? "this type or a value this long cannot be bound yet"
                        : "the text is not a value of that type, or no parameter has the name");

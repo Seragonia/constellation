@@ -145,7 +145,14 @@ static cn_status sample_pass(struct exec_ctx *ctx, struct sample_state *sample, 
         return status;
     }
     item_drop(ctx, pairs);
-    return fn_out_keep(&next, pairs);
+    *pairs = (val_ref){.tag = FMT_TAG_NULL};
+    CN_TRY(fn_out_keep(&next, pairs));
+    if (pairs->tag == FMT_TAG_LIST) {
+        // The next draw outlives the inline buffer in next.
+        memcpy(sample->pairs.buf, pairs->u.s.ptr, pairs->u.s.len);
+        pairs->u.s.ptr = sample->pairs.buf;
+    }
+    return CN_OK;
 }
 
 /* SampleGlobalStep's draws: no more values than wanted are all kept in order, else passes run until enough are taken,

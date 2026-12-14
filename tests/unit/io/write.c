@@ -158,7 +158,7 @@ static bool content_is(struct fixture *fix, const val_ref *value, const char *wa
 {
     struct val_reader reader;
     if (val_reader_open(&reader, value, &fix->ctx.run) != CN_OK || reader.len != len) return false;
-    char piece[2048];
+    char piece[1024];
     for (uint64_t at = 0;;) {
         uint32_t got = 0;
         cn_status status = val_reader_read(&reader, (uint8_t *)piece, sizeof piece, &got);

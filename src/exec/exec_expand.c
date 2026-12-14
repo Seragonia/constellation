@@ -574,7 +574,7 @@ static cn_status pass_side(exec_op *oper, struct expand_state *state, uint32_t s
             for (uint64_t pos = 0; pos < spans[i].count;) {
                 const uint64_t rest = spans[i].count - pos;
                 const uint32_t held = rest < ADJ_CHUNK ? (uint32_t)rest : ADJ_CHUNK;
-                CN_TRY(pc_array_read_run(&area->adj[side]->entries, spans[i].start + pos, held, chunk));
+                CN_TRY(exec_adj_read(area->adj[side], spans[i].start + pos, held, chunk));
                 for (uint32_t k = 0; k < held; k++) {
                     bool fits = false;
                     CN_TRY(entry_fits(oper, state, tag, first + i, 0, &chunk[k], &fits));
@@ -702,7 +702,7 @@ static cn_status adj_run(exec_op *oper, struct expand_state *state, const struct
     while (base + state->adj_pos < span.count) {
         const uint64_t left = span.count - base - state->adj_pos;
         const uint32_t n = left < ADJ_CHUNK ? (uint32_t)left : ADJ_CHUNK;
-        CN_TRY(pc_array_read_run(&adj->entries, span.start + base + state->adj_pos, n, chunk));
+        CN_TRY(exec_adj_read(adj, span.start + base + state->adj_pos, n, chunk));
         if (state->fast) {
             CN_TRY(adj_rows(oper, state, batch, row, side, near, chunk, n));
             continue;
@@ -838,20 +838,23 @@ struct multi_range {
     uint8_t pad[2];
 };
 
-enum : uint32_t { MULTI_RANGES_MAX = 64 };
+enum : uint32_t { MULTI_RANGES_MAX = 64, MULTI_CHUNK = 16 };
 
 struct multi_area {
     struct store_iter iter[RANGES_MAX];
     struct store_iter probe;
     struct multi_range ranges[MULTI_RANGES_MAX];
+    struct fmt_block block;
+    struct exec_adj *adj[RANGES_MAX];
+    struct exec_adj_entry entries[RANGES_MAX][MULTI_CHUNK];
 };
 static_assert(sizeof(struct multi_area) <= MEM_SLAB_BYTES);
 
 struct multi_cursor {
     const struct store_rows *rows;
+    struct exec_adj_span left;
     uint32_t at;
-    uint8_t open, eof;
-    uint8_t pad[2];
+    uint8_t open, eof, held;
 };
 
 struct multi_state {
@@ -863,7 +866,7 @@ struct multi_state {
     uint32_t to_col;
     uint32_t n_ranges;
     uint32_t pos;
-    uint8_t started;
+    uint64_t adj_min_rows;
 };
 static_assert(sizeof(struct multi_state) <= sizeof(((exec_op *)nullptr)->priv));
 
@@ -889,8 +892,10 @@ static cn_status multi_open(exec_op *oper, struct exec_ctx *ctx)
     CN_TRY(plan_list_count(ctx->arena, params.ranges, &count));
     if (count < 2 || count > MULTI_RANGES_MAX) return CN_ERR_INTERNAL;
     *state = (struct multi_state){.graph = params.graph, .to_col = params.to_col, .n_ranges = (uint32_t)count};
+    state->adj_min_rows = params.adj_min_rows;
     CN_TRY(exec_op_slab(oper, &state->slab));
     struct multi_area *area = multi_area_of(state);
+    memset(area->adj, 0, sizeof area->adj);
     for (uint32_t i = 0; i < state->n_ranges; i++) {
         plan_ref ref = 0;
         struct plan_expand range;
@@ -921,6 +926,8 @@ static cn_status cursor_open(struct exec_ctx *ctx, struct multi_state *state, ui
 {
     struct multi_area *area = multi_area_of(state);
     const struct multi_range *range = &area->ranges[idx];
+    if (area->adj[idx] != nullptr)
+        return exec_adj_span_of(area->adj[idx], state->node[idx], &state->cursor[idx].left);
     uint8_t low[KEY_BYTES];
     uint8_t high[KEY_BYTES];
     uint32_t len = exec_key_make(low, range->tag, state->graph,
@@ -936,6 +943,30 @@ static cn_status cursor_open(struct exec_ctx *ctx, struct multi_state *state, ui
 static cn_status cursor_seek(struct multi_state *state, uint32_t idx, uint64_t *neighbour)
 {
     struct multi_cursor *cursor = &state->cursor[idx];
+    struct multi_area *area = multi_area_of(state);
+    if (area->adj[idx] != nullptr) {
+        struct exec_adj_span *left = &cursor->left;
+        for (;;) {
+            while (cursor->at < cursor->held) {
+                uint64_t far = area->entries[idx][cursor->at].far_node;
+                if (far >= state->candidate) {
+                    *neighbour = far;
+                    return CN_OK;
+                }
+                cursor->at++;
+            }
+            if (left->count == 0) {
+                cursor->eof = 1;
+                return CN_OK;
+            }
+            uint8_t n = left->count < MULTI_CHUNK ? (uint8_t)left->count : MULTI_CHUNK;
+            CN_TRY(exec_adj_read(area->adj[idx], left->start, n, area->entries[idx]));
+            left->start += n;
+            left->count -= n;
+            cursor->at = 0;
+            cursor->held = n;
+        }
+    }
     for (;;) {
         while (cursor->rows != nullptr && cursor->at < cursor->rows->n) {
             cn_slice key = cursor->rows->row[cursor->at].key;
@@ -1034,10 +1065,19 @@ static cn_status multi_push(exec_op *oper, struct exec_batch *batch)
 {
     struct multi_state *state = multi_of(oper);
     for (; state->pos < exec_live_count(batch); state->pos++) {
+        if (state->adj_min_rows == 1) {
+            struct multi_area *area = multi_area_of(state);
+            for (uint32_t i = 0; i < state->n_ranges && i < RANGES_MAX; i++) {
+                const struct multi_range *range = &area->ranges[i];
+                CN_TRY(exec_adj_get(exec_op_ctx(oper), state->graph, range->tag == FMT_KS_IN, &range->type, 1,
+                                    &area->probe, &area->block, &area->adj[i]));
+            }
+        }
         cn_status status = multi_row(oper, state, batch, exec_live_row(batch, state->pos));
         // Cursors are reopened at the kept candidate after a full batch, so no pin outlives the call.
         multi_iters_end(state);
         CN_TRY(status);
+        if (state->adj_min_rows != 0) state->adj_min_rows--;
         state->candidate = 0;
     }
     state->pos = 0;

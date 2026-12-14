@@ -315,7 +315,9 @@ class Connection(_c.Connection, _Closing):
 class Statement(_c.Statement, _Closing):
     def bind(self, name, value):
         """Binds by Python type: int (int64, else decimal), float, str, bytes, None, bool, Decimal, the datetime
-        types, uuid.UUID, the value types of this package, list or tuple, and dict with str keys."""
+        types, uuid.UUID, the value types of this package, list, tuple, array, and dict with str keys."""
+        if hasattr(value, "__array_interface__") and hasattr(value, "tolist"):
+            value = value.tolist()
         if self._bind(name, value):
             return
         if isinstance(value, list | tuple | dict) and not hasattr(value, "_fields"):
@@ -338,7 +340,13 @@ class Statement(_c.Statement, _Closing):
 
     def execute(self, params=None):
         for name, value in (params or {}).items():
-            self.bind(name, value)
+            try:
+                self.bind(name, value)
+            except Error as error:
+                if error.code == ERR_ARGUMENT and not error.name:
+                    error.name = name
+                    error.args = (f"{error} while binding parameter {name!r}",)
+                raise
         return self._execute()
 
 

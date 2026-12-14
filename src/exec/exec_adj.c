@@ -18,20 +18,29 @@ static bool type_held(const struct exec_adj *adj, uint64_t type)
     return adj->n_types == 0;
 }
 
+struct small_entry {
+    uint32_t far_node, rel_id;
+};
+
 struct fill {
     struct exec_adj *adj;
-    struct exec_adj_entry entries[CHUNK];
+    union {
+        struct exec_adj_entry entries[CHUNK];
+        struct small_entry small[CHUNK];
+    };
     struct exec_adj_span spans[CHUNK];
     uint64_t total;      /* entries taken so far */
     uint64_t span_first; /* the node of spans[0] */
     uint32_t n_entries, n_spans;
+    bool wide;
 };
 
 static cn_status entries_flush(struct fill *fill)
 {
     const uint32_t held = fill->n_entries;
     fill->n_entries = 0;
-    return held == 0 ? CN_OK : pc_array_write_run(&fill->adj->entries, fill->total - held, held, fill->entries);
+    const void *entries = fill->adj->compact ? (const void *)fill->small : (const void *)fill->entries;
+    return held == 0 ? CN_OK : pc_array_write_run(&fill->adj->entries, fill->total - held, held, entries);
 }
 
 static cn_status spans_flush(struct fill *fill)
@@ -56,7 +65,16 @@ static cn_status fill_block(struct fill *fill, const struct fmt_block *block)
             fill->adj->last = near[i];
         }
         fill->spans[fill->n_spans - 1].count++;
-        fill->entries[fill->n_entries++] = (struct exec_adj_entry){type[i], block->columns[2][i], block->columns[3][i]};
+        const uint64_t far = block->columns[2][i], rel = block->columns[3][i];
+        if (fill->adj->compact) {
+            if (far > UINT32_MAX || rel > UINT32_MAX) {
+                fill->wide = true;
+                return CN_OK;
+            }
+            fill->small[fill->n_entries++] = (struct small_entry){(uint32_t)far, (uint32_t)rel};
+        } else {
+            fill->entries[fill->n_entries++] = (struct exec_adj_entry){type[i], far, rel};
+        }
         fill->total++;
         if (fill->n_entries == CHUNK) CN_TRY(entries_flush(fill));
     }
@@ -64,7 +82,8 @@ static cn_status fill_block(struct fill *fill, const struct fmt_block *block)
 }
 
 /* One ordered scan of the side's keyspace, a decoded block at a time. */
-static cn_status set_fill(struct exec_ctx *ctx, struct exec_adj *adj, struct store_iter *iter, struct fmt_block *block)
+static cn_status set_fill(struct exec_ctx *ctx, struct exec_adj *adj, struct store_iter *iter, struct fmt_block *block,
+                          bool *wide)
 {
     struct fill fill = {.adj = adj};
     uint8_t low[EXEC_KEY_HEAD];
@@ -73,7 +92,7 @@ static cn_status set_fill(struct exec_ctx *ctx, struct exec_adj *adj, struct sto
     CN_TRY(store_iter_open(iter, ctx->txn, &ctx->run, tag, adj->graph, 0, (cn_slice){low, len}, (cn_slice){low, 0},
                            nullptr));
     cn_status status = CN_OK;
-    while (status == CN_OK) {
+    while (status == CN_OK && !fill.wide) {
         if (ctx->run.cancel != nullptr && atomic_load(ctx->run.cancel) != 0) {
             status = CN_ERR_CANCELLED;
             break;
@@ -84,6 +103,7 @@ static cn_status set_fill(struct exec_ctx *ctx, struct exec_adj *adj, struct sto
         if (status == CN_OK) status = fill_block(&fill, block);
     }
     store_iter_close(iter);
+    *wide = fill.wide;
     if (status != CN_EOF) return status;
     CN_TRY(entries_flush(&fill));
     CN_TRY(spans_flush(&fill));
@@ -119,16 +139,21 @@ cn_status exec_adj_get(struct exec_ctx *ctx, uint64_t graph, uint32_t side, cons
     struct exec_adj *adj = &sets[idx];
     *adj = (struct exec_adj){.graph = graph, .side = (uint8_t)side, .n_types = n_types};
     for (uint32_t i = 0; i < n_types; i++) adj->types[i] = types[i];
-    CN_TRY(pc_array_open(&adj->spans, &ctx->run, sizeof(struct exec_adj_span), PC_HINT_GROW));
-    cn_status status = pc_array_open(&adj->entries, &ctx->run, sizeof(struct exec_adj_entry), PC_HINT_GROW);
-    if (status == CN_OK) {
-        status = set_fill(ctx, adj, iter, block);
-        if (status != CN_OK) pc_array_close(&adj->entries);
-    }
-    if (status != CN_OK) {
+    // A single type is implicit. On the first wide id restart the snapshot scan with full entries.
+    adj->compact = n_types == 1;
+    for (;;) {
+        bool wide = false;
+        uint32_t size = adj->compact ? sizeof(struct small_entry) : sizeof(struct exec_adj_entry);
+        CN_TRY(pc_array_open(&adj->spans, &ctx->run, sizeof(struct exec_adj_span), PC_HINT_GROW));
+        cn_status status = pc_array_open(&adj->entries, &ctx->run, size, PC_HINT_GROW);
+        if (status == CN_OK) {
+            status = set_fill(ctx, adj, iter, block, &wide);
+            if (status == CN_OK && !wide) break;
+            pc_array_close(&adj->entries);
+        }
         pc_array_close(&adj->spans);
-        memset(adj, 0, sizeof *adj);
-        return status;
+        CN_TRY(status);
+        adj->compact = false;
     }
     adj->built = 1;
     *out = adj;
@@ -141,6 +166,21 @@ cn_status exec_adj_span_of(struct exec_adj *adj, uint64_t node, struct exec_adj_
     return adj->any && node <= adj->last ? pc_array_get(&adj->spans, node, span) : CN_OK;
 }
 
+cn_status exec_adj_read(struct exec_adj *adj, uint64_t start, uint32_t n, struct exec_adj_entry *out)
+{
+    CN_TRY(pc_array_read_run(&adj->entries, start, n, out));
+    if (adj->compact) {
+        // Widen backwards in the caller's buffer so unread entries stay intact.
+        while (n > 0) {
+            struct small_entry entry;
+            n--;
+            memcpy(&entry, (const uint8_t *)out + n * sizeof entry, sizeof entry);
+            out[n] = (struct exec_adj_entry){adj->types[0], entry.far_node, entry.rel_id};
+        }
+    }
+    return CN_OK;
+}
+
 cn_status exec_adj_seek(struct exec_adj *adj, const struct exec_adj_span *span, uint64_t type, uint64_t far_node,
                         uint64_t *pos)
 {
@@ -148,7 +188,7 @@ cn_status exec_adj_seek(struct exec_adj *adj, const struct exec_adj_span *span, 
     while (low < high) {
         const uint64_t mid = low + (high - low) / 2;
         struct exec_adj_entry entry;
-        CN_TRY(pc_array_get(&adj->entries, span->start + mid, &entry));
+        CN_TRY(exec_adj_read(adj, span->start + mid, 1, &entry));
         if (entry.type < type || (entry.type == type && entry.far_node < far_node))
             low = mid + 1;
         else

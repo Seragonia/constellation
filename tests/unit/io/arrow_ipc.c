@@ -389,6 +389,10 @@ static void errors_body(void *arg, uint32_t, int *failed)
     CN_CHECK(refused(&fix, IO_FMT_ARROW_STREAM, len, CN_ERR_UNKNOWN_ZONE));
     len = io_test_file("arrow_bigendian.arrow", g_file, FILE_MAX);
     CN_CHECK(refused(&fix, IO_FMT_ARROW_STREAM, len, CN_ERR_UNSUPPORTED));
+    len = io_test_file("arrow_bigendian_footer.arrow", g_file, FILE_MAX);
+    CN_CHECK(refused(&fix, IO_FMT_ARROW_FILE, len, CN_ERR_UNSUPPORTED));
+    len = io_test_file("arrow_null_entry.arrow", g_file, FILE_MAX);
+    CN_CHECK(refused(&fix, IO_FMT_ARROW_STREAM, len, CN_ERR_IMPORT_CORRUPT));
     len = io_test_file("arrow_unknown_codec.arrow", g_file, FILE_MAX);
     CN_CHECK(refused(&fix, IO_FMT_ARROW_STREAM, len, CN_ERR_UNSUPPORTED));
     len = io_test_file("arrow_good_stream.arrow", g_file, FILE_MAX);

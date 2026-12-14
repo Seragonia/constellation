@@ -183,7 +183,7 @@ CN_TEST(u_api_engine_arrow_copy_types)
     CN_CHECK(DeleteFileA(path));
 }
 
-/* A producer whose second get_next fails, a column of an Arrow type the engine has no form for, and an array shorter
+/* A producer whose schema or next batch fails, a column of an Arrow type the engine has no form for, and an array shorter
  * than its rows: each fails the COPY with its message, loads nothing, and releases the stream. */
 CN_TEST(u_api_engine_arrow_copy_failures)
 {
@@ -198,10 +198,21 @@ CN_TEST(u_api_engine_arrow_copy_failures)
     scratch_path(path, sizeof path, "arrow_copy_failures");
     CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
 
-    CN_CHECK(exported(conn, text, nullptr, 0, &replay) && replay.n == 1);
-    replay.fail_at = 1;
+    replay = (struct replay){0};
     struct ArrowArrayStream stream = replay_stream(&replay);
     CN_CHECK(copy_arrow(conn, &stream, cells, &error) == CN_ERR_IO && stream.release == nullptr);
+    CN_CHECK(strstr(cn_error_message(&error), "the producer lost its file") != nullptr);
+    CN_CHECK(all_true(conn, count, nullptr, 0));
+
+    struct replay second;
+    CN_CHECK(exported(conn, text, nullptr, 0, &replay) && replay.n == 1);
+    CN_CHECK(exported(conn, "RETURN 4 AS id, '4' AS s", nullptr, 0, &second) && second.n == 1);
+    second.schema.release(&second.schema);
+    replay.arrays[replay.n++] = second.arrays[0];
+    replay.fail_at = 2;
+    stream = replay_stream(&replay);
+    CN_CHECK(copy_arrow(conn, &stream, cells, &error) == CN_ERR_IO && stream.release == nullptr);
+    CN_CHECK(replay.next == 2);
     CN_CHECK(strstr(cn_error_message(&error), "the producer lost its file") != nullptr);
     CN_CHECK(all_true(conn, count, nullptr, 0));
 
@@ -218,6 +229,19 @@ CN_TEST(u_api_engine_arrow_copy_failures)
     CN_CHECK(copy_arrow(conn, &stream, cells, &error) == CN_ERR_IMPORT_CORRUPT && stream.release == nullptr);
     CN_CHECK(strstr(cn_error_message(&error), "column 2 is shorter than its rows") != nullptr);
     CN_CHECK(all_true(conn, count, nullptr, 0));
+
+    for (int64_t nulls = -1; nulls <= 1; nulls += 2) {
+        CN_CHECK(exported(conn, "RETURN 1 AS id, {a:1} AS m", nullptr, 0, &replay) && replay.n == 1);
+        CN_CHECK(strcmp(replay.schema.children[1]->format, "+m") == 0);
+        struct ArrowArray *entries = replay.arrays[0].children[1]->children[0];
+        const uint8_t validity = 0;
+        entries->buffers[0] = &validity;
+        entries->null_count = nulls;
+        stream = replay_stream(&replay);
+        CN_CHECK(copy_arrow(conn, &stream, cells, &error) == CN_ERR_IMPORT_CORRUPT && stream.release == nullptr);
+        CN_CHECK(strstr(cn_error_message(&error), "a map with a null entry") != nullptr);
+        CN_CHECK(all_true(conn, count, nullptr, 0));
+    }
 
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path));

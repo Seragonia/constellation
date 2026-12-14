@@ -81,7 +81,7 @@ public final class ValueWriter extends Handle {
         }
     }
 
-    /** Writes a scalar, a Collection as a list or a Map with string keys. */
+    /** Writes a scalar, a collection or array as a list, or a map with string keys. byte[] is a scalar. */
     public ValueWriter value(Object v) {
         if (v instanceof Map) {
             TreeMap<byte[], Object> sorted = new TreeMap<>(Arrays::compareUnsigned);
@@ -98,6 +98,12 @@ public final class ValueWriter extends Handle {
         if (v instanceof Collection) {
             beginList();
             for (Object item : (Collection<?>) v) value(item);
+            return end();
+        }
+        if (v != null && v.getClass().isArray() && !(v instanceof byte[])) {
+            beginList();
+            int n = java.lang.reflect.Array.getLength(v);
+            for (int i = 0; i < n; i++) value(java.lang.reflect.Array.get(v, i));
             return end();
         }
         return scalar(v);

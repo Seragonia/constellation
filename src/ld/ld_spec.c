@@ -152,7 +152,7 @@ cn_status ld_spec_check(struct ld_state *st)
     for (uint32_t i = 0; i < spec->n_sources; i++) {
         struct ld_source src = {0};
         CN_TRY(spec->source(spec->ctx, i, &src));
-        if (src.options == nullptr || (src.kind != LD_QUADS && (src.column == nullptr || src.n_columns == 0)))
+        if (src.options == nullptr || (src.kind != LD_QUADS && src.column == nullptr))
             return CN_ERR_ARGUMENT;
         if (src.input == nullptr && src.path.len == 0)
             return CN_ERR_ARGUMENT;

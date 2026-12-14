@@ -688,14 +688,17 @@ static cn_status put_from_dict(struct decoder *dec, uint32_t index)
         return corrupt(dec->reader, dec->page->offset, "Parquet dictionary page missing");
     if (index >= dict->n) return corrupt(dec->reader, dec->values.pos, "Parquet dictionary index past its end");
     uint8_t *small = work(dec, PQ_WORK_SMALL);
-    uint64_t where = 0;
+    uint64_t where = dict->n * 8 + index * dict->stride;
     uint32_t got = 0;
-    CN_TRY(tmp_stream_read_at(dict->stream, (uint64_t)index * 8, small, 8, &got));
-    if (got != 8) return CN_ERR_CORRUPT_TEMP;
-    where = dict->n * 8 + read_le(small, 8);
-    CN_TRY(tmp_stream_read_at(dict->stream, where, small, PQ_RECORD_HEAD, &got));
-    if (got != PQ_RECORD_HEAD) return CN_ERR_CORRUPT_TEMP;
-    uint64_t left = PQ_RECORD_HEAD + read_le(small + 1, 4);
+    uint64_t left = dict->stride;
+    if (left == 0) {
+        CN_TRY(tmp_stream_read_at(dict->stream, (uint64_t)index * 8, small, 8, &got));
+        if (got != 8) return CN_ERR_CORRUPT_TEMP;
+        where += read_le(small, 8);
+        CN_TRY(tmp_stream_read_at(dict->stream, where, small, PQ_RECORD_HEAD, &got));
+        if (got != PQ_RECORD_HEAD) return CN_ERR_CORRUPT_TEMP;
+        left = PQ_RECORD_HEAD + read_le(small + 1, 4);
+    }
     while (left > 0) {
         uint32_t want = left < PQ_SMALL_BYTES ? (uint32_t)left : PQ_SMALL_BYTES;
         CN_TRY(tmp_stream_read_at(dict->stream, where, small, want, &got));
@@ -960,10 +963,16 @@ cn_status pq_decode_page(struct io_reader_state *reader, const struct pq_leaf *l
             put_le(head + 4, repeat, 4);
             CN_TRY(sink_put(sink, head, sizeof(head)));
         }
+        const uint64_t before = sink->length;
         if (def < leaf->max_def)
             CN_TRY(sink_record(&dec, FMT_TAG_NULL, nullptr, 0));
         else
             CN_TRY(next_value(&dec));
+        if (sink->count_only) {
+            const uint64_t len = sink->length - before;
+            if (i == 0) sink->stride = len;
+            else if (sink->stride != len) sink->stride = 0;
+        }
     }
     return CN_OK;
 }

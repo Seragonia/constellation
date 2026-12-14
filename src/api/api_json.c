@@ -64,17 +64,12 @@ struct jstr {
     uint8_t n, at;
 };
 
-static int hex(uint8_t c)
-{
-    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
-}
-
 static bool hex4(struct json *j, uint64_t pos, uint32_t *out)
 {
     *out = 0;
     if (j->len - pos < 4) return false;
     for (int i = 0; i < 4; i++) {
-        int d = hex(at(j, pos + (uint64_t)i));
+        int d = api_hex_digit(at(j, pos + (uint64_t)i));
         if (d < 0) return false;
         *out = *out << 4 | (uint32_t)d;
     }

@@ -65,7 +65,6 @@ enum ld_phase : uint8_t {
     LD_PH_REL_BUILD_OUT, /* KS_OUT with the relationship ids, the properties, the counts */
     LD_PH_REL_SORT_EPROPS,
     LD_PH_REL_BUILD_EPROPS,
-    LD_PH_REL_STREAMS,   /* the reverse and the type streams */
     LD_PH_REL_SORT_IN,
     LD_PH_REL_BUILD_IN,
     LD_PH_REL_SORT_RTYPE,
@@ -186,6 +185,7 @@ struct ld_state {
     struct io_source source; /* the source the reader reads */
     struct io_reader reader;
     struct sorter sorter;
+    uint32_t sort_grant;
     struct tmp_stream streams[LD_S_COUNT];
     struct ld_reader readers[2];
     struct store_tree_build build;
@@ -292,6 +292,8 @@ struct ld_state {
     bool stream_open[LD_S_COUNT], wait_armed, rec_loaded, set_cached, rel_cached, lob_held;
     bool have_k;
     bool keymap_on;   /* the key map is built and the relationship ends are looked up in it */
+    bool out_ordered;
+    uint8_t last_out[24];
     bool keymap_used; /* every relationship end was resolved through the map: the source and target sorts are skipped */
     bool append; /* the graph holds nodes: the rows are written through the store, with the ids it gives */
     uint32_t kcur_len; /* the current key of KEYS, at WORK_PREV_AT */
@@ -468,7 +470,7 @@ cn_status ld_pass_rel_sort_order(struct ld_state *st);
 cn_status ld_pass_rel_build_out(struct ld_state *st);
 cn_status ld_pass_rel_sort_eprops(struct ld_state *st);
 cn_status ld_pass_rel_build_eprops(struct ld_state *st);
-cn_status ld_pass_rel_streams(struct ld_state *st);
+cn_status ld_build_next(struct ld_state *st, uint32_t key_len);
 cn_status ld_pass_rel_sort_in(struct ld_state *st);
 cn_status ld_pass_rel_build_in(struct ld_state *st);
 cn_status ld_pass_rel_sort_rtype(struct ld_state *st);

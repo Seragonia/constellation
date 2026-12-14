@@ -173,6 +173,9 @@ CN_TEST(u_api_copy_rdf_long)
     text_add(text, &n, " <http://ex/p> \"1\" .\n_:");
     text_run(text, &n, 'b', 2000);
     text_add(text, &n, " <http://ex/q> \"2\" .\n");
+    text_add(text, &n, "<http://ex/a> <http://ex/boundary> \"");
+    text_run(text, &n, 'x', 998);
+    text_add(text, &n, "\" .\n");
 
     char path[MAX_PATH];
     cn_db database;
@@ -181,7 +184,7 @@ CN_TEST(u_api_copy_rdf_long)
     scratch_path(path, sizeof path, "copy_rdf_long");
     CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
     CN_CHECK(copy_run(conn, "COPY _ FROM $data {format: 'ntriples'}", text, cells) == CN_OK);
-    CN_CHECK(cells[0] == 7 && cells[3] == 6 && cells[5] == 1);
+    CN_CHECK(cells[0] == 8 && cells[3] == 7 && cells[5] == 1);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
 
     CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
@@ -194,6 +197,7 @@ CN_TEST(u_api_copy_rdf_long)
     CN_CHECK(sparql_rows(conn, "SELECT ?o WHERE { ?s <http://ex/longtype> ?o FILTER(STRLEN(STR(DATATYPE(?o))) = "
                                "1510) }") == 1);
     CN_CHECK(sparql_rows(conn, "SELECT ?b WHERE { ?b <http://ex/p> \"1\" . ?b <http://ex/q> \"2\" }") == 1);
+    CN_CHECK(sparql_rows(conn, "SELECT ?o WHERE { ?s <http://ex/boundary> ?o FILTER(STRLEN(?o) = 998) }") == 1);
 
     // The same terms from Turtle, after a prefix, are the terms already held.
     char *ttl = text + n + 1;
@@ -207,7 +211,7 @@ CN_TEST(u_api_copy_rdf_long)
     text_add(ttl, &m, "'@en .\n");
     CN_CHECK(copy_run(conn, "COPY _ FROM $data {format: 'turtle'}", ttl, cells) == CN_OK);
     CN_CHECK(cells[0] == 2 && cells[3] == 0 && cells[5] == 2);
-    CN_CHECK(sparql_rows(conn, "SELECT * WHERE { ?s ?p ?o }") == 6);
+    CN_CHECK(sparql_rows(conn, "SELECT * WHERE { ?s ?p ?o }") == 7);
 
     // Blank node labels past the sorter's record: two that share their first 69,999 bytes stay two nodes.
     static char labels[3 * 70100];

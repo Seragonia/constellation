@@ -369,7 +369,7 @@ static cn_status opt_pushdown(struct opt_state *state, plan_ref ref, const struc
     if (params.element == PLAN_ELEMENT_QUAD || filter.predicate == 0) return CN_OK;
     plan_ref cols = 0;
     uint8_t flags = 0;
-    CN_TRY(opt_expr_scan(state->arena, filter.predicate, &cols, &flags));
+    CN_TRY(opt_pred_scan(state, filter.predicate, &cols, &flags));
     uint64_t n = 0;
     CN_TRY(plan_list_count(state->arena, cols, &n));
     for (uint64_t index = 0; index < n; index++) {
@@ -571,7 +571,7 @@ cn_status opt_id_eq(struct opt_state *state, plan_ref ref, uint64_t *col, plan_r
 }
 
 /* The conjuncts of pred, through nested ANDs, as a list. */
-static cn_status opt_conjuncts(struct opt_state *state, plan_ref pred, plan_ref *out)
+cn_status opt_conjuncts(struct opt_state *state, plan_ref pred, plan_ref *out)
 {
     plan_ref queue = 0;
     uint64_t n = 1;
@@ -964,18 +964,27 @@ cn_status opt_adjacency(struct opt_state *state, plan_ref ref)
     struct plan_physical below;
     bool writes = false;
     CN_TRY(opt_node_read(state->arena, ref, &node));
-    if ((node.op != PLAN_OP_EXPAND && node.op != PLAN_OP_EXPAND_INTO) || node.child_count != 1) return CN_OK;
-    CN_TRY(opt_read(state->arena, node.params, &params, sizeof params));
-    if (params.flags & PLAN_PARAM_ADJACENCY) return CN_OK;
+    bool multi = node.op == PLAN_OP_MULTIWAY_EXPAND;
+    if ((!multi && node.op != PLAN_OP_EXPAND && node.op != PLAN_OP_EXPAND_INTO) || node.child_count != 1) return CN_OK;
     CN_TRY(opt_child_node(state, &node, 0, &child_ref, &child));
     if (child.physical == 0) return CN_OK;
     CN_TRY(opt_read(state->arena, child.physical, &below, sizeof below));
     if (below.card.est * (double)OPT_ADJ_SEEKS < (double)state->rels_all) return CN_OK;
     CN_TRY(opt_subtree_find(state->arena, state->root, opt_writes, &writes));
     if (writes) return CN_OK;
-    params.flags |= PLAN_PARAM_ADJACENCY;
-    params.adj_after = (uint64_t)state->rels_all / OPT_ADJ_SHARE;
-    CN_TRY(opt_new(state->arena, &params, sizeof params, &params_ref));
+    uint64_t after = (uint64_t)state->rels_all / OPT_ADJ_SHARE;
+    if (multi) {
+        struct plan_multiway_expand ranges;
+        CN_TRY(opt_read(state->arena, node.params, &ranges, sizeof ranges));
+        ranges.adj_min_rows = 1 + after / OPT_ADJ_SEEKS;
+        CN_TRY(opt_new(state->arena, &ranges, sizeof ranges, &params_ref));
+    } else {
+        CN_TRY(opt_read(state->arena, node.params, &params, sizeof params));
+        if (params.flags & PLAN_PARAM_ADJACENCY) return CN_OK;
+        params.flags |= PLAN_PARAM_ADJACENCY;
+        params.adj_after = after;
+        CN_TRY(opt_new(state->arena, &params, sizeof params, &params_ref));
+    }
     CN_TRY(plan_node_pin(state->arena, ref, &pinned));
     pinned->params = params_ref;
     plan_node_unpin(state->arena, ref);

@@ -266,13 +266,19 @@ static bool is_close_paren(const struct lang_parser *parser, uint16_t kind)
 static cn_status operator_step(struct lang_parser *parser, const struct lang_optable *ops,
                                const struct lang_expr_hooks *hooks, plan_ref *result, bool *done)
 {
+    bool separator = false;
     if (hooks != nullptr && hooks->postfix != nullptr) {
         struct expr_operand top = {0};
         CN_TRY(pop_operand(parser, &top));
         CN_TRY(push_operand(parser, top.ast, top.chain_prec));
         struct lang_expr_action act = {0};
         EXPR_HOOK(parser, hooks->postfix(parser, hooks->ctx, top.ast, &act));
-        if (act.step != LANG_EXPR_NONE) {
+        if (act.step == LANG_EXPR_SEPARATOR) {
+            struct expr_op op;
+            bool have = false;
+            CN_TRY(top_op(parser, &op, &have));
+            separator = have && op.kind == OPK_FRAME;
+        } else if (act.step != LANG_EXPR_NONE) {
             CN_TRY(pop_operand(parser, &top));
             if (act.step == LANG_EXPR_LEAF) return push_operand(parser, act.ast, 0);
             struct expr_op frame = {.node = act.ast, .kind = OPK_FRAME};
@@ -282,7 +288,7 @@ static cn_status operator_step(struct lang_parser *parser, const struct lang_opt
     }
     const struct lang_token *token = nullptr;
     CN_TRY(lang_parser_peek(parser, &token));
-    const struct lang_op *oper = find_op(ops, token->kind, 1u << 2 | 1u << 3);
+    const struct lang_op *oper = separator ? nullptr : find_op(ops, token->kind, 1u << 2 | 1u << 3);
     if (oper != nullptr) {
         CN_TRY(reduce_until(parser, oper->precedence, oper->right_assoc != 0, false));
         struct expr_op item = {.offset = token->offset,

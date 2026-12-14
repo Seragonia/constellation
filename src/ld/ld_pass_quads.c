@@ -43,23 +43,6 @@ static uint32_t put_text(uint8_t *at, cn_slice text)
     return (uint32_t)text.len;
 }
 
-/* The value encoding of a value into a buffer of cap bytes. */
-struct term_sink {
-    struct val_sink sink;
-    uint8_t *ptr;
-    uint32_t len, cap;
-};
-
-static cn_status term_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
-{
-    struct term_sink *out = (struct term_sink *)(void *)sink;
-    if (n > out->cap - out->len)
-        return CN_ERR_INTERNAL;
-    memcpy(out->ptr + out->len, bytes, n);
-    out->len += n;
-    return CN_OK;
-}
-
 /* A copy the loader owns of a large value: the reader's live only as long as their batch, a function's as long as the
  * statement step. The loader drops it once the term is interned. */
 cn_status ld_lob_copy(struct ld_state *st, const val_ref *value, lob_loc *out)
@@ -95,17 +78,9 @@ static cn_status long_part(struct ld_state *st, const val_ref *value, uint8_t *k
 {
     uint8_t *at = key + *len + 4;
     uint32_t n = 0;
-    if (value->tag == FMT_TAG_LOB_REF) {
-        lob_loc loc;
-        CN_TRY(ld_lob_copy(st, value, &loc));
-        at[0] = FMT_TAG_LOB_REF;
-        memcpy(at + 1, &loc, sizeof loc);
-        n = 1 + sizeof loc;
-        st->long_terms = true;
-    } else if (value->tag != FMT_TAG_NULL) {
-        struct term_sink sink = {{term_write}, at, 0, FMT_INLINE_VALUE_MAX};
-        CN_TRY(val_encode(value, &sink.sink));
-        n = sink.len;
+    if (value->tag != FMT_TAG_NULL) {
+        CN_TRY(ld_encode_value(st, value, at, FMT_INLINE_VALUE_MAX, &n));
+        if (at[0] == FMT_TAG_LOB_REF) st->long_terms = true;
     }
     put_be32(key + *len, n);
     *len += 4 + n;
@@ -382,9 +357,8 @@ static cn_status termv_put(struct ld_state *st, const val_ref *value)
         memcpy(entry + 1, &loc, sizeof loc);
         n = 1 + sizeof loc;
     } else {
-        struct term_sink sink = {{term_write}, entry, 0, SORT_RECORD_MAX};
-        CN_TRY(val_encode(value, &sink.sink));
-        n = sink.len;
+        CN_TRY(ld_encode_value(st, value, entry, SORT_RECORD_MAX, &n));
+        if (entry[0] == FMT_TAG_LOB_REF) st->long_terms = true;
     }
     CN_TRY(ld_put_var(st, LD_S_TERMV, entry, n, st->pay.ptr, 0));
     for (uint32_t i = 0; i < 3; i++)

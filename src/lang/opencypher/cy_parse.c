@@ -1156,15 +1156,15 @@ static cn_status set_next(struct cy *cyp, uint8_t *verdict)
     return clause.op == CY_KW_ON ? last_child(cyp, frame->node, &frame->cur) : CN_OK;
 }
 
-/* SET items arrive whole (n.p = v, n = m, n:L), except n += m, whose target ends at '+='. */
+/* Parse the value as a fresh expression so comparisons and boolean operators bind inside it. */
 static cn_status set_item(struct cy *cyp, plan_ref got, uint8_t *verdict)
 {
     struct cy_frame *frame = &cyp->st->top;
-    bool taken = false;
-    CN_TRY(accept(cyp, CY_P_PLUS_EQ, &taken));
-    if (taken) {
+    uint16_t op = 0;
+    CN_TRY(look_kind(cyp, &op));
+    if (op == CY_P_EQ || op == CY_P_PLUS_EQ) {
         plan_ref item = 0;
-        CN_TRY(lang_ast_new(cyp->p, CY_AST_SET_ITEM, CY_P_PLUS_EQ, nullptr, &item));
+        CN_TRY(take_node(cyp, CY_AST_SET_ITEM, op, &item));
         CN_TRY(add(cyp, item, got));
         CN_TRY(add(cyp, frame->cur, item));
         frame->state = Q_SET_VALUE_DONE;
@@ -2499,6 +2499,13 @@ static cn_status hook_postfix(struct lang_parser *parser, void *ctx, plan_ref op
     CN_TRY(peek(cyp, &tok));
     struct lang_token first = *tok;
     if (cyp->st->gql && first.kind == CY_KW_IS) return gql_is(cyp, operand, out);
+    struct cy_frame *frame = &cyp->st->top;
+    if (frame->kind == F_QUERY && frame->state == Q_SET_DONE) {
+        if (first.kind == CY_P_RPAREN) frame->mark = operand;
+        if (first.kind == CY_P_EQ) out->step = LANG_EXPR_SEPARATOR;
+        if (operand == frame->mark && (first.kind == CY_P_EQ || first.kind == CY_P_PLUS_EQ || first.kind == CY_P_COLON))
+            return lang_parser_error(parser, "a SET target cannot be parenthesized");
+    }
     switch (first.kind) {
     case CY_P_DOT:
         CN_TRY(lang_parser_advance(parser));

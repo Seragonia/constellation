@@ -66,7 +66,12 @@ CN_TEST(u_api_health)
     uint64_t page_at = 0;
     bool recorded = false;
     for (uint32_t k = 0; !recorded && spoil(path, "MARK101500", k, &page_at, saved); k++) {
-        cn_status opened = db_open_at(path, &database);
+        cn_open_options options = {.struct_size = sizeof options, .flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                                   .memory_limit = 256ull << 20, .threads = 2};
+        cn_error error;
+        cn_status opened = cn_open(path, strlen(path), &options, &database, &error);
+        if (opened == CN_ERR_CORRUPT_PAGE || opened == CN_ERR_CORRUPT_LOG)
+            CN_CHECK(strcmp(cn_error_message(&error), "the database could not be opened") != 0);
         if (opened == CN_OK) {
             CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
             recorded = exec_text(conn, "MATCH (n:N) RETURN count(size(n.s))") == CN_ERR_CORRUPT_PAGE;

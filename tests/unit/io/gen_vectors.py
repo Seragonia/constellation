@@ -338,6 +338,8 @@ def broken_footer_files():
     int64 = [(1, "i32", 2), (3, "i32", 0), (4, "str", b"v")]
     plain_page = struct.pack("<q", 1)
     one_page_file("pq_two_schemas.parquet", int64, 1, plain_page, (0, plain_page), repeat=True)
+    bad_decimal = [*int64, (6, "i32", 5), (7, "i32", 40), (8, "i32", 10)]
+    one_page_file("pq_decimal_scale.parquet", bad_decimal, 1, plain_page, (0, plain_page))
     plain_page = struct.pack("<q", TIME_WRAPS)
     one_page_file("pq_time_wrap.parquet", [*int64, (6, "i32", 8)], 1, plain_page, (0, plain_page))
 

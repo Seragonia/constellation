@@ -36,6 +36,7 @@ struct element {
     int32_t children;
     int32_t converted; /* -1: none */
     int32_t scale;
+    int32_t precision;
     int32_t logical; /* LogicalType's field id, 0: none */
     int32_t bits;
     uint32_t end;  /* the element after its subtree */
@@ -97,6 +98,8 @@ static cn_status logical_params(struct io_thrift_reader *thrift, struct element 
         if (type == IO_THRIFT_STOP) return CN_OK;
         if (kind == LT_DECIMAL && id == 1) {
             CN_TRY(io_thrift_i32(thrift, type, &element->scale));
+        } else if (kind == LT_DECIMAL && id == 2) {
+            CN_TRY(io_thrift_i32(thrift, type, &element->precision));
         } else if (temporal && id == 1) {
             CN_TRY(io_thrift_bool(thrift, type, &element->adjusted));
         } else if (temporal && id == 2 && type == IO_THRIFT_STRUCT) {
@@ -148,6 +151,7 @@ static cn_status schema_element(struct io_thrift_reader *thrift, struct element 
         case 5: CN_TRY(io_thrift_i32(thrift, type, &element->children)); break;
         case 6: CN_TRY(io_thrift_i32(thrift, type, &element->converted)); break;
         case 7: CN_TRY(io_thrift_i32(thrift, type, &element->scale)); break;
+        case 8: CN_TRY(io_thrift_i32(thrift, type, &element->precision)); break;
         case 10:
             if (type == IO_THRIFT_STRUCT) {
                 CN_TRY(logical_type(thrift, element));
@@ -445,6 +449,12 @@ static cn_status shape(struct io_reader_state *reader, struct pc_array *elems, u
         }
         if (status != CN_OK) break;
         bool group = element.type < 0;
+        if ((element.logical == LT_DECIMAL || element.converted == 5) &&
+            (element.precision <= 0 || element.scale < 0 || element.scale > element.precision)) {
+            status = io_source_error(reader, CN_ERR_IMPORT_CORRUPT, element.name_off,
+                                     "invalid Parquet DECIMAL precision or scale");
+            break;
+        }
         if (group != (element.children > 0) || (i == 0 && !group)) {
             status = io_source_error(reader, CN_ERR_IMPORT_CORRUPT, element.name_off,
                                      "Parquet schema group without fields, or a primitive with fields");

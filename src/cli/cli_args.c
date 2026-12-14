@@ -89,6 +89,7 @@ bool cli_param_parse(const char *text, const char **name, uint32_t *name_len, ui
         {"int", CN_TYPE_INT64},         {"float", CN_TYPE_FLOAT64},   {"bool", CN_TYPE_BOOL},
         {"string", CN_TYPE_STRING},     {"decimal", CN_TYPE_DECIMAL}, {"date", CN_TYPE_DATE},
         {"datetime", CN_TYPE_DATETIME}, {"json", CN_TYPE_JSON},       {"null", CN_TYPE_NULL},
+        {"uuid", CN_TYPE_UUID},
     };
     *name = text;
     *name_len = 0;
@@ -221,7 +222,7 @@ static bool cli_option_value(struct cli_options *opts, uint32_t option, const ch
     case CLI_OPT_FILE: opts->file = value; return true;
     case CLI_OPT_OUTPUT: opts->output = value; return true;
     case CLI_OPT_PARAM:
-        *message = "name=type:value with type int, float, bool, string, decimal, date, datetime, json or null";
+        *message = "name=type:value with type int, float, bool, string, decimal, date, datetime, uuid, json or null";
         if (!cli_param_parse(value, &name, &name_len, &type, &param_value)) return false;
         repeat_kind = CLI_REPEAT_PARAM;
         break;

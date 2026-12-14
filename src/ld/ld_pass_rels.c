@@ -332,6 +332,10 @@ static cn_status km_row(struct ld_state *st, const uint8_t *src, uint32_t src_le
     put_u64be(key + 8, get_u64le(pay + 12 + dst_len));
     put_u64be(key + 16, dst_id);
     put_u64be(key + 24, seq);
+    if (st->out_ordered) {
+        if (st->n_rels && memcmp(st->last_out, key, sizeof st->last_out) > 0) st->out_ordered = false;
+        memcpy(st->last_out, key, sizeof st->last_out);
+    }
     CN_TRY(ld_put_var(st, LD_S_END2, key, sizeof key, pay + props_at, plen - props_at));
     st->n_rels++;
     return CN_OK;
@@ -358,6 +362,7 @@ cn_status ld_pass_rel_join(struct ld_state *st)
         CN_TRY(ld_reader_open(st, 1, LD_S_TIDS_SORTED));
         if (st->keymap_on) {
             CN_TRY(ld_stream_open(st, LD_S_END2));
+            st->out_ordered = !st->append;
             st->n_rels = 0;
         } else {
             CN_TRY(ld_key_sort_open(st));
@@ -522,6 +527,7 @@ cn_status ld_pass_rel_merge_dst(struct ld_state *st)
 
 cn_status ld_pass_rel_sort_order(struct ld_state *st)
 {
+    if (!st->n_rels || (st->keymap_used && st->out_ordered)) return CN_OK;
     return ld_sort_stream(st, LD_S_END2, LD_S_END2_SORTED, 32, false);
 }
 
@@ -549,7 +555,9 @@ cn_status ld_pass_rel_build_out(struct ld_state *st)
         // A new instance's ids are its sequence's first value plus the order's rank.
         CN_TRY(txn_seq_take(st->exec->txn, FMT_SEQ_REL_ID, st->instance, st->n_rels, &st->wait, &st->rel_base));
         st->rel_next = st->rel_base;
-        CN_TRY(ld_reader_open(st, 0, LD_S_END2_SORTED));
+        if (!st->sorter_open) CN_TRY(ld_reader_open(st, 0, st->synthetic ? LD_S_END2_SORTED : LD_S_END2));
+        CN_TRY(ld_stream_open(st, LD_S_IN));
+        CN_TRY(ld_stream_open(st, LD_S_RTYPE));
         CN_TRY(ld_stream_open(st, LD_S_EPROPS));
         CN_TRY(store_tree_build_open(st->exec->txn, FMT_KS_OUT, st->instance, 0, &st->build));
         st->build_open = true;
@@ -558,9 +566,7 @@ cn_status ld_pass_rel_build_out(struct ld_state *st)
     }
     for (;;) {
         if (!st->rec_loaded) {
-            uint32_t klen = 0;
-            const cn_status status = ld_read_var(st, 0, work + WORK_KEY_AT, &klen, pay, &st->rec_len,
-                                                 SORT_RECORD_MAX, LD_PAYLOAD_MAX);
+            const cn_status status = ld_build_next(st, 32);
             if (status == CN_EOF)
                 break;
             CN_TRY(status);
@@ -617,6 +623,14 @@ cn_status ld_pass_rel_build_out(struct ld_state *st)
             st->sub = 4;
         }
         if (st->sub == 4) {
+            const uint8_t *out = work + WORK_KEY_AT;
+            uint8_t reverse[32];
+            memcpy(reverse, out + 16, 8);
+            memcpy(reverse + 8, out + 8, 8);
+            memcpy(reverse + 16, out, 8);
+            put_u64be(reverse + 24, st->cur_id);
+            CN_TRY(ld_put_var(st, LD_S_IN, reverse, 32, nullptr, 0));
+            CN_TRY(ld_put_var(st, LD_S_RTYPE, reverse + 8, 24, nullptr, 0));
             // The property records and the counts.
             const uint8_t *type_at = work + WORK_KEY_AT + 8;
             const uint64_t type = get_u64be(type_at);
@@ -640,7 +654,14 @@ cn_status ld_pass_rel_build_out(struct ld_state *st)
     }
     CN_TRY(store_tree_build_end(&st->build, &st->wait, &st->refs[4]));
     st->build_open = false;
-    ld_reader_close(st, 0);
+    if (st->sorter_open)
+        ld_sort_close(st);
+    else {
+        ld_reader_close(st, 0);
+        if (!st->synthetic) ld_stream_drop(st, LD_S_END2);
+    }
+    CN_TRY(ld_stream_seal(st, LD_S_IN));
+    CN_TRY(ld_stream_seal(st, LD_S_RTYPE));
     return ld_stream_seal(st, LD_S_EPROPS);
 }
 
@@ -654,45 +675,6 @@ cn_status ld_pass_rel_build_eprops(struct ld_state *st)
     return ld_build_tree(st, LD_S_EPROPS_SORTED, FMT_KS_EPROP, LD_KEY_BYTES, true, 7);
 }
 
-/* The reverse and type streams from the relationship order, each row keyed by its relationship id. */
-cn_status ld_pass_rel_streams(struct ld_state *st)
-{
-    uint8_t *work = st->work.ptr;
-    uint8_t *pay = st->pay.ptr;
-    if (st->sub == 0) {
-        CN_TRY(ld_reader_open(st, 0, LD_S_END2_SORTED));
-        CN_TRY(ld_stream_open(st, LD_S_IN));
-        CN_TRY(ld_stream_open(st, LD_S_RTYPE));
-        st->rel_next = st->rel_base;
-        st->sub = 1;
-    }
-    for (;;) {
-        uint32_t klen = 0, plen = 0;
-        const cn_status status = ld_read_var(st, 0, work + WORK_KEY_AT, &klen, pay, &plen,
-                                             SORT_RECORD_MAX, LD_PAYLOAD_MAX);
-        if (status == CN_EOF)
-            break;
-        CN_TRY(status);
-        const uint8_t *key = work + WORK_KEY_AT;
-        const uint64_t rel_id = st->rel_next++;
-        // (target, type, source, id) for KS_IN, from the key's (source, type, target).
-        uint8_t in_key[32];
-        memcpy(in_key, key + 16, 8);
-        memcpy(in_key + 8, key + 8, 8);
-        memcpy(in_key + 16, key, 8);
-        put_u64be(in_key + 24, rel_id);
-        CN_TRY(ld_put_var(st, LD_S_IN, in_key, sizeof in_key, nullptr, 0));
-        uint8_t type_key[24];
-        memcpy(type_key, key + 8, 8);
-        memcpy(type_key + 8, key, 8);
-        put_u64be(type_key + 16, rel_id);
-        CN_TRY(ld_put_var(st, LD_S_RTYPE, type_key, sizeof type_key, nullptr, 0));
-    }
-    ld_reader_close(st, 0);
-    ld_stream_drop(st, LD_S_END2_SORTED);
-    CN_TRY(ld_stream_seal(st, LD_S_IN));
-    return ld_stream_seal(st, LD_S_RTYPE);
-}
 
 cn_status ld_pass_rel_sort_in(struct ld_state *st)
 {
@@ -706,12 +688,14 @@ cn_status ld_pass_rel_build_in(struct ld_state *st)
 
 cn_status ld_pass_rel_sort_rtype(struct ld_state *st)
 {
+    // With one type, (type, source, id) follows the outgoing order.
+    if (st->rel_types == 1) return CN_OK;
     return ld_sort_stream(st, LD_S_RTYPE, LD_S_RTYPE_SORTED, 24, false);
 }
 
 cn_status ld_pass_rel_build_rtype(struct ld_state *st)
 {
-    return ld_build_tree(st, LD_S_RTYPE_SORTED, FMT_KS_RTYPE, 24, false, 6);
+    return ld_build_tree(st, st->synthetic ? LD_S_RTYPE_SORTED : LD_S_RTYPE, FMT_KS_RTYPE, 24, false, 6);
 }
 
 struct ld_synthetic ld_test_synthetic;

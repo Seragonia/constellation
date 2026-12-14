@@ -120,6 +120,8 @@ static void refusals_body(void *arg, uint32_t, int *failed)
         {"g.V().shortestPath()", CN_ERR_UNSUPPORTED, "shortestPath() needs a GraphComputer"},
         {"g.io('data.json').read()", CN_ERR_NOT_ALLOWED, "io() reads and writes files"},
         {"g.tx().commit()", CN_ERR_UNSUPPORTED, "tx() does not return traversal results"},
+        {"g.V().barrier(-1)", CN_ERR_ARGUMENT, "barrier size must be positive"},
+        {"g.V().barrier(0)", CN_ERR_ARGUMENT, "barrier size must be positive"},
         {"g.call('tinker.search')", CN_ERR_SEMANTIC, "call() names no procedure with these parameters"},
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {

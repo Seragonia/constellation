@@ -49,6 +49,16 @@ static void hist_bounds_body(void *arg, uint32_t, int *failed)
     CN_CHECK(io_hist_copy(&hist, total - from, 300, piece) == CN_OK);
     CN_CHECK(memcmp(piece, want, 300) == 0);
     CN_CHECK(io_hist_length(&hist) == total + 300);
+    struct io_hist_cache cache = {.ctx = &test->base.ctx};
+    struct io_hist_state *state = (struct io_hist_state *)hist.state;
+    state->cache = &cache;
+    for (uint32_t i = 0; i < 6; i++) {
+        uint64_t pos = (i % 2) * MEM_SLAB_BYTES + 5;
+        uint64_t before = state->stream.cache.ordinal;
+        CN_CHECK(io_hist_copy(&hist, io_hist_length(&hist) - pos, 8, out) == CN_OK);
+        for (uint32_t k = 0; k < 8; k++) CN_CHECK(out[k] == tmp_test_byte(9, pos + k));
+        if (i >= 2) CN_CHECK(state->stream.cache.ordinal == before);
+    }
     io_hist_close(&hist);
     CN_CHECK(tmp_test_balanced(&test->base, 0));
 }

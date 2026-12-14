@@ -294,6 +294,8 @@ CN_TEST(u_exec_lang_return)
         S("RETURN 'a' + 'b', toUpper('x'), size('abc'), toString(12), toInteger('7')", "ab,X,3,12,7;"),
         S("RETURN null IS NULL, 1 = 1, 1 <> 2, null = 1, true AND null, false AND null, true OR null",
           "t,t,t,-,-,f,t;"),
+        E("RETURN CASE WHEN true OR 1/0 > 0 THEN 1 ELSE 0 END AS x", CN_ERR_ARGUMENT),
+        E("UNWIND [0] AS i WITH i WHERE false AND 1/i > 0 RETURN i", CN_ERR_ARGUMENT),
         S("RETURN 1 < 2, 'a' < 'b', 1 <= 1.0, coalesce(null, 3), abs(-2)", "t,t,t,3,2;"),
         O("MATCH (n:P) RETURN n.name AS who ORDER BY who", "Ann;Bob;Cid;"),
         O("MATCH (n:P) RETURN n.name ORDER BY n.age DESC", "Cid;Ann;Bob;"),
@@ -325,6 +327,8 @@ CN_TEST(u_exec_lang_aggregate)
         S("MATCH (n:P) RETURN count(n), sum(n.age), avg(n.age), min(n.age), max(n.age)", "3,90,30.0,25,35;"),
         S("MATCH (n) RETURN count(n.age), count(*)", "3,4;"),
         S("MATCH (n:P) WITH n ORDER BY n.name RETURN collect(n.name)", "[Ann,Bob,Cid];"),
+        S("UNWIND range(1,5000) AS i WITH i%100 AS k, collect(i) AS v UNWIND v AS x RETURN count(x),sum(x)",
+          "5000,12502500;"),
         S("MATCH (n) UNWIND labels(n) AS l RETURN l, count(*)", "P,3;Q,2;"),
         S("MATCH (n) RETURN n:Q AS q, count(*), max(n.age)", "f,2,30;t,2,35;"),
         S("MATCH (n:P) RETURN count(DISTINCT n.age > 26), count(DISTINCT n.name)", "2,3;"),
@@ -527,6 +531,7 @@ CN_TEST(u_exec_lang_set)
 {
     static const struct statement list[] = {
         S("MATCH (n {name: 'Ann'}) SET n.age = 31 RETURN n.age", "31;"),
+        S("MATCH (n {name: 'Ann'}) SET (n).b = false OR n.age = 31 RETURN n.b", "t;"),
         S("MATCH (n {name: 'Ann'}) SET n.age = n.age + 1, n.x = 'y' RETURN n.age, n.x", "32,y;"),
         S("MATCH (n {name: 'Ann'}) SET n:Z:Y RETURN n:Z, n:Y, size(labels(n))", "t,t,3;"),
         S("MATCH (n:Z) RETURN n.name", "Ann;"),

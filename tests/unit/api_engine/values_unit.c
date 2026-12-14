@@ -60,6 +60,12 @@ CN_TEST(u_api_call_errors)
     CN_CHECK(cn_open(nullptr, 0, nullptr, &db, nullptr) == CN_OK);
     CN_CHECK(cn_connect(db, &conn, nullptr) == CN_OK);
     CN_CHECK(cn_begin(conn, UINT32_MAX, nullptr) == CN_ERR_ARGUMENT);
+    CN_CHECK(cn_prepare((cn_conn){0}, CN_LANG_OPENCYPHER, query, sizeof query - 1, 0, &stmt, nullptr) ==
+             CN_ERR_HANDLE_CLOSED);
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, nullptr, 1, 0, &stmt, nullptr) == CN_ERR_ARGUMENT);
+    cn_error bind_error;
+    CN_CHECK(cn_bind_text((cn_stmt){0}, "p", 1, CN_TYPE_INT64, "1", 1, &bind_error) == CN_ERR_HANDLE_CLOSED);
+    CN_CHECK(strstr(cn_error_message(&bind_error), "statement handle") != nullptr);
     CN_CHECK(cn_commit(conn, &(cn_commit_info){.struct_size = 3}, nullptr) == CN_ERR_ARGUMENT);
     CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, query, sizeof query - 1, 0, &stmt, nullptr) == CN_OK);
     CN_CHECK(cn_bind_arrow_source(stmt, "rows", 4, nullptr) == CN_ERR_ARGUMENT);
@@ -262,6 +268,10 @@ static const struct {
     {CN_TYPE_INT64, "9223372036854775808"},
     {CN_TYPE_BOOL, "yes"},
     {CN_TYPE_DATE, "2024-02"},
+    {CN_TYPE_UUID, "not-a-uuid"},
+    {CN_TYPE_UUID, "00010203-0405-0607-0809-0a0b0c0d0e0"},
+    {CN_TYPE_UUID, "00010203-0405-0607-0809-0a0b0c0d0e0g"},
+    {CN_TYPE_UUID, "00010203_0405-0607-0809-0a0b0c0d0e0f"},
     {CN_TYPE_LOCAL_TIME, "25:00:00"},
     {CN_TYPE_DURATION, "1Y"},
     {CN_TYPE_JSON, "[1,]"},
@@ -616,6 +626,8 @@ CN_TEST(u_api_value_text)
     for (size_t i = 0; i < sizeof BOUND / sizeof BOUND[0]; i++)
         CN_CHECK(check_bound(conn, BOUND[i].type, BOUND[i].text, nullptr, BOUND[i].plain, BOUND[i].json));
     CN_CHECK(check_bound(conn, 0, nullptr, &BYTES_VALUE, "0aff", "\"0aff\""));
+    CN_CHECK(check_bound(conn, CN_TYPE_UUID, "00010203-0405-0607-0809-0A0b0C0D0e0F", nullptr,
+                         "00010203-0405-0607-0809-0a0b0c0d0e0f", "\"00010203-0405-0607-0809-0a0b0c0d0e0f\""));
     CN_CHECK(check_bound(conn, 0, nullptr, &UUID_VALUE, "00010203-0405-0607-0809-0a0b0c0d0e0f",
                          "\"00010203-0405-0607-0809-0a0b0c0d0e0f\""));
     CN_CHECK(check_bound(conn, 0, nullptr, &FAR_SMALL, "1E-4611686018427387904", "1E-4611686018427387904"));

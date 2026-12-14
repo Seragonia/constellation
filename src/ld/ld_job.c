@@ -301,7 +301,6 @@ cn_status ld_bulk_step(struct ld_job *job, bool *done)
         case LD_PH_REL_BUILD_OUT: status = st->append ? ld_append_rels(st) : ld_pass_rel_build_out(st); break;
         case LD_PH_REL_SORT_EPROPS: status = ld_pass_rel_sort_eprops(st); break;
         case LD_PH_REL_BUILD_EPROPS: status = st->append ? ld_append_eprops(st) : ld_pass_rel_build_eprops(st); break;
-        case LD_PH_REL_STREAMS: status = ld_pass_rel_streams(st); break;
         case LD_PH_REL_SORT_IN: status = ld_pass_rel_sort_in(st); break;
         case LD_PH_REL_BUILD_IN: status = ld_pass_rel_build_in(st); break;
         case LD_PH_REL_SORT_RTYPE: status = ld_pass_rel_sort_rtype(st); break;
@@ -350,7 +349,7 @@ cn_status ld_bulk_step(struct ld_job *job, bool *done)
             st->phase = LD_PH_STATS;
         // Append mode ends after the relationship properties, the quads and the rejects: the commit of the statement
         // publishes the load.
-        if (st->append && st->phase >= LD_PH_REL_STREAMS && st->phase < LD_PH_QUADS) {
+        if (st->append && st->phase >= LD_PH_REL_SORT_IN && st->phase < LD_PH_QUADS) {
             st->result.rows_read = st->rows_read;
             st->result.rels_loaded = st->n_rels;
             st->phase = LD_PH_QUADS;

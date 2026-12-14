@@ -13,7 +13,6 @@ cn_status ld_sort_stream(struct ld_state *st, uint32_t from, uint32_t to, uint32
     uint8_t *pay = st->pay.ptr;
     CN_TRY(ld_reader_open(st, 0, from));
     CN_TRY(key_len ? ld_sort_open(st, key_len) : ld_key_sort_open(st));
-    CN_TRY(ld_stream_open(st, to));
     for (;;) {
         uint32_t klen = 0, plen = 0;
         const cn_status status = ld_read_var(st, 0, work + WORK_KEY_AT, &klen, pay, &plen,
@@ -29,6 +28,11 @@ cn_status ld_sort_stream(struct ld_state *st, uint32_t from, uint32_t to, uint32
     ld_reader_close(st, 0);
     ld_stream_drop(st, from);
     CN_TRY(ld_sort_finish(st));
+    // A single bottom-up builder can consume the final merge, including across page waits.
+    if (!st->append && (to == LD_S_PROPS_SORTED || to == LD_S_LABELS_SORTED || to == LD_S_EPROPS_SORTED ||
+                        to == LD_S_END2_SORTED || to == LD_S_IN_SORTED || to == LD_S_RTYPE_SORTED))
+        return CN_OK;
+    CN_TRY(ld_stream_open(st, to));
     for (;;) {
         cn_slice key = {nullptr, 0}, payload = {nullptr, 0};
         bool eof = false;
@@ -51,6 +55,23 @@ cn_status ld_pass_sort_labels(struct ld_state *st)
     return ld_sort_stream(st, LD_S_LABELS, LD_S_LABELS_SORTED, LD_KEY_BYTES, false);
 }
 
+cn_status ld_build_next(struct ld_state *st, uint32_t key_len)
+{
+    uint8_t *key = (uint8_t *)st->work.ptr + WORK_KEY_AT;
+    if (!st->sorter_open) {
+        uint32_t klen = 0;
+        CN_TRY(ld_read_var(st, 0, key, &klen, st->pay.ptr, &st->rec_len, SORT_RECORD_MAX, LD_PAYLOAD_MAX));
+        return klen == key_len ? CN_OK : CN_ERR_CORRUPT_TEMP;
+    }
+    cn_slice sorted_key, value;
+    CN_TRY(sort_next(&st->sorter, &sorted_key, &value));
+    if (sorted_key.len != key_len || value.len > LD_PAYLOAD_MAX) return CN_ERR_CORRUPT_TEMP;
+    memcpy(key, sorted_key.ptr, key_len);
+    st->rec_len = (uint32_t)value.len;
+    if (st->rec_len) memcpy(st->pay.ptr, value.ptr, st->rec_len);
+    return CN_OK;
+}
+
 /* One tree from a sorted stream of (key, payload) records. The key is key_len bytes after the tag and the graph. props:
  * the payload is the row's value, else the records carry none. */
 cn_status ld_build_tree(struct ld_state *st, uint32_t from, uint16_t keyspace, uint32_t key_len, bool props, uint32_t ref)
@@ -59,21 +80,16 @@ cn_status ld_build_tree(struct ld_state *st, uint32_t from, uint16_t keyspace, u
     uint8_t *pay = st->pay.ptr;
     uint8_t *aux = st->aux.ptr;
     if (!st->build_open) {
-        CN_TRY(ld_reader_open(st, 0, from));
+        if (!st->sorter_open) CN_TRY(ld_reader_open(st, 0, from));
         CN_TRY(store_tree_build_open(st->exec->txn, keyspace, st->instance, 0, &st->build));
         st->build_open = true;
         st->rec_loaded = false;
     }
     for (;;) {
         if (!st->rec_loaded) {
-            uint32_t klen = 0;
-            const cn_status status = ld_read_var(st, 0, work + WORK_KEY_AT, &klen, pay, &st->rec_len,
-                                                 SORT_RECORD_MAX, LD_PAYLOAD_MAX);
-            if (status == CN_EOF)
-                break;
+            const cn_status status = ld_build_next(st, key_len);
+            if (status == CN_EOF) break;
             CN_TRY(status);
-            if (klen != key_len)
-                return CN_ERR_CORRUPT_TEMP;
             st->rec_loaded = true;
         }
         // The logical key: the tag, the graph, then the record's key.
@@ -106,7 +122,10 @@ cn_status ld_build_tree(struct ld_state *st, uint32_t from, uint16_t keyspace, u
     }
     CN_TRY(store_tree_build_end(&st->build, &st->wait, &st->refs[ref]));
     st->build_open = false;
-    ld_reader_close(st, 0);
+    if (st->sorter_open)
+        ld_sort_close(st);
+    else
+        ld_reader_close(st, 0);
     return CN_OK;
 }
 

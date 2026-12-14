@@ -368,7 +368,7 @@ struct lang_parser {
 
 /* What a hook did: LEAF, ast is a whole operand; OPEN, ast is a node whose items the loop parses next (each item
  * becomes a child, then the item hook runs); NONE, the hook does not take this token. */
-enum : uint8_t { LANG_EXPR_NONE = 0, LANG_EXPR_LEAF, LANG_EXPR_OPEN };
+enum : uint8_t { LANG_EXPR_NONE = 0, LANG_EXPR_LEAF, LANG_EXPR_OPEN, LANG_EXPR_SEPARATOR };
 struct lang_expr_action {
     uint8_t step;
     uint8_t pad[7];
@@ -381,7 +381,7 @@ struct lang_expr_hooks {
     void *ctx;
     /* At an operand position, before the shared forms (literals, parameters, names, a parenthesized expression). */
     cn_status (*operand)(struct lang_parser *, void *ctx, struct lang_expr_action *out);
-    /* After an operand: a form that takes operand as its first child (property, index, call, label test). */
+    /* A postfix form, or SEPARATOR to end an item at frame level only, outside grouping parentheses. */
     cn_status (*postfix)(struct lang_parser *, void *ctx, plan_ref operand, struct lang_expr_action *out);
     /* After each item of an open node: consume a separator and return OPEN for the next item, or the closer and
      * return LEAF; NONE is a syntax error at the current token. */

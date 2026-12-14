@@ -335,25 +335,22 @@ static cn_status set_item(struct cy_bind *bind, struct cy_update *rec, plan_ref 
 {
     struct lang_ast node, lhs;
     plan_ref lhs_ref = 0;
-    uint64_t count = 0;
     asts[0] = asts[1] = 0;
     CN_TRY(cy_ast(bind, ref, &node));
-    CN_TRY(cy_count(bind, &node, &count));
     if (node.kind == CY_AST_LABEL_TEST) return label_writes(bind, rec, action, &node);
     if (remove && node.kind == LANG_AST_PROPERTY) {
         CN_TRY(property_write(bind, rec, &node, item));
         return write_add(bind, rec, action, item);
     }
-    bool merge = !remove && node.kind == CY_AST_SET_ITEM;
-    bool assign = !remove && node.kind == LANG_AST_CHAIN && node.op == CY_P_EQ && count == 3;
-    if (!merge && !assign)
+    if (remove || node.kind != CY_AST_SET_ITEM)
         return syntax(bind, node.offset,
                       remove ? "REMOVE takes n.key or n:Label" : "SET takes n.key = value or n:Label");
+    bool merge = node.op == CY_P_PLUS_EQ;
     CN_TRY(cy_child(bind, &node, 0, &lhs_ref));
-    CN_TRY(cy_child(bind, &node, merge ? 1 : 2, &asts[0]));
+    CN_TRY(cy_child(bind, &node, 1, &asts[0]));
     CN_TRY(cy_ast(bind, lhs_ref, &lhs));
-    if (assign && lhs.kind == LANG_AST_PROPERTY) return property_write(bind, rec, &lhs, item);
-    if (assign && lhs.kind == LANG_AST_INDEX) {
+    if (!merge && lhs.kind == LANG_AST_PROPERTY) return property_write(bind, rec, &lhs, item);
+    if (!merge && lhs.kind == LANG_AST_INDEX) {
         plan_ref subject = 0;
         CN_TRY(cy_child(bind, &lhs, 0, &subject));
         CN_TRY(cy_child(bind, &lhs, 1, &asts[1]));
@@ -368,13 +365,11 @@ static cn_status set_item(struct cy_bind *bind, struct cy_update *rec, plan_ref 
 static cn_status item_subject(struct cy_bind *bind, plan_ref ref, plan_ref *subject)
 {
     struct lang_ast node, lhs;
-    uint64_t count = 0;
     *subject = 0;
     CN_TRY(cy_ast(bind, ref, &node));
-    CN_TRY(cy_count(bind, &node, &count));
-    if (node.kind == CY_AST_LABEL_TEST || node.kind == LANG_AST_PROPERTY || node.kind == CY_AST_SET_ITEM)
+    if (node.kind == CY_AST_LABEL_TEST || node.kind == LANG_AST_PROPERTY)
         return cy_child(bind, &node, 0, subject);
-    if (node.kind != LANG_AST_CHAIN || node.op != CY_P_EQ || count != 3) return CN_OK;
+    if (node.kind != CY_AST_SET_ITEM) return CN_OK;
     CN_TRY(cy_child(bind, &node, 0, subject));
     CN_TRY(cy_ast(bind, *subject, &lhs));
     if (lhs.kind == LANG_AST_PROPERTY || lhs.kind == LANG_AST_INDEX) return cy_child(bind, &lhs, 0, subject);

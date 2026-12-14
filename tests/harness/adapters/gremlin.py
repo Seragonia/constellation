@@ -373,7 +373,6 @@ def _set(name: str, value: Any) -> Any:
 
 
 STEPS = (
-    (re.compile("an unsupported test"), _set("excluded", "an upstream unsupported test")),
     (re.compile("the (.*) graph"), _graph),
     (re.compile("the graph initializer of"), _set("initializer", None)),
     (PARAM_STEP, _param),
@@ -387,12 +386,57 @@ STEPS = (
     (re.compile("the result should be a tree with a structure of"), _set("expect", "tree")),
     (re.compile("the result should be a subgraph with the following"), _subgraph),
     (COUNT_STEP, _graph_count),
-    (re.compile("nothing should happen because"), _set("expect", "nothing")),
 )
+
+
+def local_scenario(name: str, scenario: Scenario) -> Scenario:
+    """The GLV placeholders have names and explanations but no executable steps."""
+    write = re.fullmatch(r"g_io_write(_withXwriter_)?X?(kryo|gryo|graphson|graphml)X", name)
+    if write:
+        codec = write[2]
+        option = f".with(IO.writer,IO.{codec})" if write[1] else ""
+        scenario.traversal = f"g.io('modern.{codec}'){option}.write()"
+        scenario.expect = "error"
+        scenario.error = ("containing", "io() reads and writes files, which the host has not granted")
+        return scenario
+
+    scenario.graph = "modern"
+    scenario.expect = "unordered"
+    if name == "g_V_group_byXbothE_countX_byXgroup_byXlabelXX":
+        scenario.traversal = "g.V().group().by(bothE().count()).by(group().by(label))"
+        scenario.table = [
+            'm[{"d[1].i":{"software":["v[ripple]"],"person":["v[vadas]","v[peter]"]},'
+            '"d[3].i":{"software":["v[lop]"],"person":["v[marko]","v[josh]"]}}]'
+        ]
+    elif name == ("g_V_repeatXunionXoutXknowsX_groupXaX_byXageX__outXcreatedX_groupXbX_byXnameX_"
+                  "byXcountXX_groupXaX_byXnameXX_timesX2X_capXa_bX"):
+        scenario.traversal = (
+            "g.V().repeat(union(out('knows').group('a').by('age'),out('created').group('b').by('name')"
+            ".by(count())).group('a').by('name')).times(2).cap('a','b')"
+        )
+        scenario.table = [
+            'm[{"a":{"d[32].i":["v[josh]"],"d[27].i":["v[vadas]"],"josh":["v[josh]"],'
+            '"ripple":["v[ripple]","v[ripple]"],"lop":["v[lop]","v[lop]","v[lop]","v[lop]"],'
+            '"vadas":["v[vadas]"]},"b":{"ripple":2,"lop":4}}]'
+        ]
+    elif name == "g_injectXg_VX1X_propertiesXnameX_nextX_value":
+        # A property cannot be bound through the C API. Resolve it inside the traversal.
+        scenario.traversal = "g.inject(1).map(V().has('name','marko').properties('name')).value()"
+        scenario.table = ["marko"]
+    elif name in ("g_V_hasXageX_properties_hasXid_nameIdX_value", "g_V_hasXageX_properties_hasXid_nameIdAsStringX_value"):
+        scenario.tags += ("@UserSuppliedVertexPropertyIds",)
+        ident = "'0'" if "AsString" in name else "0"  # marko's name property in tinkerpop-modern.json
+        scenario.traversal = f"g.V().has('age').properties().has(T.id,{ident}).value()"
+        scenario.table = ["marko"]
+    else:
+        raise HarnessError(f"unknown upstream placeholder: {name}")
+    return scenario
 
 
 def build_scenario(feature: tck.Feature, definition: tck.Definition) -> Scenario:
     scenario = Scenario(f"{feature.name}: {definition.name}", definition.tags)
+    if [step.text for step in definition.steps] == ["an unsupported test", "nothing should happen because"]:
+        return local_scenario(definition.name, scenario)
     for step in definition.steps:
         for pattern, apply in STEPS:
             if (match := pattern.fullmatch(step.text)) is not None:

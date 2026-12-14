@@ -340,7 +340,19 @@ static cn_status values_width(struct sparql_check *check, plan_ref block)
         CN_TRY(child_read(check, ast.children, i, &ref, &child));
         uint16_t token_kind = terminal(&child);
         if (header) {
-            vars += child.kind == SPARQL_P_VAR;
+            if (child.kind == SPARQL_P_VAR) {
+                plan_ref name = 0;
+                struct sparql_sym *sym = nullptr;
+                CN_TRY(var_sym(check, ref, &name));
+                CN_TRY(sym_pin(check, name, &sym));
+                bool repeated = sym->scope == block;
+                sym->scope = block;
+                plan_arena_unpin(check->parse->arena, name);
+                if (repeated)
+                    return fail(check, SPARQL_DETAIL_ALIAS_IN_SCOPE, CN_DIAG_NOT_ALLOWED, &child,
+                                "%.*s occurs twice in the VALUES header");
+                vars++;
+            }
             header = token_kind != SPARQL_T_LBRACE;
         } else if (token_kind == SPARQL_T_LPAREN) {
             values = 0;

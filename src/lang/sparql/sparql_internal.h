@@ -73,7 +73,7 @@ struct sparql_sym {
     uint8_t is_lob;
     uint8_t pad[6];
     uint64_t last;  /* variable: see the scope log */
-    uint64_t scope; /* label: the pattern that owns it; prefix: 1 once declared */
+    uint64_t scope; /* label: owning pattern, prefix: 1 once declared, variable: last VALUES block */
     uint64_t group; /* variable: serial of the last SELECT that groups by it */
     uint64_t proj;  /* variable: serial of the last SELECT that projects it */
     plan_ref value; /* prefix: its namespace IRI record */

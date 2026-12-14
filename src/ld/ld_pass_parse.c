@@ -30,24 +30,6 @@ static cn_status encode_write(struct val_sink *sink, const uint8_t *bytes, uint3
     return CN_OK;
 }
 
-/* A value encoding after its tag, into a builder of that tag. */
-struct lob_sink {
-    struct val_sink sink;
-    struct val_builder *builder;
-    bool tag_seen;
-};
-
-static cn_status lob_sink_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
-{
-    struct lob_sink *out = (struct lob_sink *)(void *)sink;
-    if (!out->tag_seen && n > 0) {
-        out->tag_seen = true;
-        bytes++;
-        n--;
-    }
-    return n == 0 ? CN_OK : val_builder_append(out->builder, (cn_slice){bytes, n});
-}
-
 /* A value of any type above FMT_INLINE_VALUE_MAX encoded bytes: its content goes into a temp large value of the
  * loader's own, and the encoding is the large-value tag and the value's lob locator. The record carries the reference;
  * the tree build copies the content into the database and releases the temp value. */
@@ -59,13 +41,12 @@ static cn_status encode_lob(struct ld_state *st, const val_ref *value, uint8_t *
     if (value->tag == FMT_TAG_LOB_REF) {
         CN_TRY(ld_lob_copy(st, value, &loc));
     } else {
-        const bool text = value->tag == FMT_TAG_STRING || value->tag == FMT_TAG_BYTES;
+        const bool text = value->tag == FMT_TAG_STRING || value->tag == FMT_TAG_BYTES || value->tag == FMT_TAG_IRI;
         struct val_builder builder;
         cn_status status = text ? val_builder_init(&builder, &st->exec->run, value->tag)
                                 : val_builder_init_encoded(&builder, &st->exec->run, value->tag);
-        struct lob_sink sink = {{lob_sink_write}, &builder, false};
         if (status == CN_OK)
-            status = text ? val_builder_append(&builder, value->u.s) : val_encode(value, &sink.sink);
+            status = val_builder_append(&builder, value->u.s);
         val_ref out = {0};
         if (status == CN_OK)
             status = val_builder_finish(&builder, &out);
@@ -88,9 +69,11 @@ cn_status ld_encode_value(struct ld_state *st, const val_ref *value, uint8_t *ds
     if (value->tag == FMT_TAG_LOB_REF)
         return encode_lob(st, value, dst, cap, len);
     struct encode_sink sink = {{encode_write}, dst, 0, cap, false};
-    CN_TRY(val_encode(value, &sink.sink));
-    if (sink.len > FMT_INLINE_VALUE_MAX)
+    cn_status status = val_encode(value, &sink.sink);
+    // The bytes fit in a batch cell, but their tag and length can push the encoding over the inline limit.
+    if (status == CN_ERR_UNSUPPORTED)
         return encode_lob(st, value, dst, cap, len);
+    CN_TRY(status);
     CN_ASSERT(!sink.full);
     *len = sink.len;
     return CN_OK;

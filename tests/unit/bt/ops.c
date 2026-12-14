@@ -574,6 +574,19 @@ static void guard_body(void *arg, uint32_t, int *failed)
     CN_CHECK(bt_group_first(&cur, bt_test_pool(test), test->s.sm, &tree, key) == CN_OK);
     CN_CHECK(bt_group_next(&cur, key) == CN_EOF);
     bt_cursor_close(&cur);
+    // A group spanning several leaves must not prefetch the evicted leaf under the guard.
+    CN_CHECK(evict(test, path[height - 1]));
+    cn_slice prefix = {kbuf, 7};
+    sch_latch_excl(&guard, OS_RANK_KEY_GUARD);
+    first = bt_group_first(&cur, bt_test_pool(test), test->s.sm, &tree, prefix);
+    uint32_t seen = 0;
+    while (first == CN_OK) {
+        seen++;
+        first = bt_group_next(&cur, prefix);
+    }
+    sch_latch_release_excl(&guard, OS_RANK_KEY_GUARD);
+    CN_CHECK(first == CN_MISS && seen > 50);
+    CN_CHECK(bt_miss_wait(&cur) == CN_OK);
     // An install under the guard: the miss changes no entry, and the retried call applies it once.
     height = path_of(test, &tree, key, path);
     CN_CHECK(evict(test, path[height - 1]));

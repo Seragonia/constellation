@@ -232,13 +232,13 @@ static cn_status param_expr(struct lower_ctx *ctx, const struct lang_ast *ast, p
     return gr_expr(ctx->arena, PLAN_EXPR_PARAM, 0, index, name, out);
 }
 
-/* A parameter holding a list at this execute, as the whole list: g.V(list) and g.E(list) test ids against its items,
- * as TinkerPop flattens them. Otherwise *out is 0. */
-cn_status gr_list_param(struct lower_ctx *ctx, plan_ref ref, plan_ref *out)
+cn_status gr_id_list(struct step_ctx *step, plan_ref ref, struct lower_subs *subs, plan_ref *out)
 {
+    struct lower_ctx *ctx = step->ctx;
     *out = 0;
     struct lang_ast ast;
     CN_TRY(gremlin_ast_get(ctx->arena, ref, &ast));
+    if (ast.kind == GREMLIN_AST_LIST || ast.kind == GREMLIN_AST_SET) return gr_value(step, ref, 0, subs, out);
     plan_ref receiver = 0;
     if (ast.kind == GREMLIN_AST_CALL && ast.children != 0) CN_TRY(plan_list_get(ctx->arena, ast.children, 0, &receiver));
     if (ast.kind != GREMLIN_AST_CALL || ast.op != 0 || receiver != 0 || (ast.flags & GREMLIN_CALL_PARENS) != 0)

@@ -31,25 +31,44 @@ cn_status ld_key_order(void *ctx, cn_slice a, cn_slice b, int *order)
     return CN_OK;
 }
 
-cn_status ld_key_sort_open(struct ld_state *st)
+static void release_growth(struct ld_state *st, uint32_t keep)
 {
-    const struct sort_spec spec = {.slabs = SORT_SLABS_LONG_MIN, .prefix_len = SORT_PREFIX_MAX, .limit = UINT64_MAX,
-                                   .compare = ld_key_order, .compare_ctx = st};
-    CN_TRY(sort_open(&st->sorter, &st->exec->run, &spec));
+    struct run_ctx *run = &st->exec->run;
+    const uint32_t grant = mem_grant_of(run->runtime, run->account);
+    if (grant > keep) (void)mem_grant_shrink(run->runtime, run->account, grant - keep);
+}
+
+static cn_status open_sort(struct ld_state *st, struct sort_spec spec)
+{
+    struct run_ctx *run = &st->exec->run;
+    st->sort_grant = mem_grant_of(run->runtime, run->account);
+    // Two slabs for work and output, then one per input up to 32. Long keys have a separate stream.
+    if (!spec.long_keys && mem_grant_grow(run->runtime, run->account, 32 + 2 - spec.slabs))
+        spec.slabs = 32 + 2;
+    const cn_status status = sort_open(&st->sorter, run, &spec);
+    if (status != CN_OK) {
+        release_growth(st, st->sort_grant);
+        return status;
+    }
     st->sorter_open = true;
     return CN_OK;
 }
 
+cn_status ld_key_sort_open(struct ld_state *st)
+{
+    const struct sort_spec spec = {.slabs = SORT_SLABS_LONG_MIN, .prefix_len = SORT_PREFIX_MAX, .limit = UINT64_MAX,
+                                   .compare = ld_key_order, .compare_ctx = st};
+    return open_sort(st, spec);
+}
+
 cn_status ld_sort_open(struct ld_state *st, uint32_t prefix_len)
 {
-    // Keys longer than the prefix are kept whole in the sorter's key stream.
-    const struct sort_spec spec = {.slabs = SORT_SLABS_LONG_MIN,
-                                   .prefix_len = prefix_len < SORT_PREFIX_MAX ? prefix_len : SORT_PREFIX_MAX,
-                                   .long_keys = true,
+    const bool long_keys = prefix_len > SORT_PREFIX_MAX;
+    const struct sort_spec spec = {.slabs = long_keys ? SORT_SLABS_LONG_MIN : SORT_SLABS_MIN,
+                                   .prefix_len = long_keys ? SORT_PREFIX_MAX : prefix_len,
+                                   .long_keys = long_keys,
                                    .limit = UINT64_MAX};
-    CN_TRY(sort_open(&st->sorter, &st->exec->run, &spec));
-    st->sorter_open = true;
-    return CN_OK;
+    return open_sort(st, spec);
 }
 
 cn_status ld_sort_add(struct ld_state *st, const uint8_t *key, uint32_t key_len, uint64_t seq, const uint8_t *payload,
@@ -86,5 +105,6 @@ cn_status ld_sort_next(struct ld_state *st, cn_slice *key, cn_slice *payload, bo
 void ld_sort_close(struct ld_state *st)
 {
     sort_close(&st->sorter);
+    release_growth(st, st->sort_grant);
     st->sorter_open = false;
 }

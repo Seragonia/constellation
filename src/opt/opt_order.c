@@ -8,6 +8,7 @@
 
 /* A column of the segment's output, by its position there. */
 enum : uint8_t { OPT_VAR_OTHER, OPT_VAR_NODE, OPT_VAR_REL, OPT_VAR_PATH };
+enum : uint8_t { OPT_EARLY, OPT_EDGES, OPT_CONDS, OPT_UNIQS, OPT_LINKS };
 struct opt_var {
     uint8_t kind;
     bool bound;
@@ -18,7 +19,7 @@ struct opt_var {
     plan_ref labels;              /* the label expression a Scan of it uses */
     plan_ref id_key;              /* the value of a condition id(var) = value: a start reads that one node */
     plan_ref scan;                /* the Scan that bound it in the logical order, for its effects and graph */
-    plan_ref edges, conds, uniqs; /* indices of what it takes part in */
+    plan_ref links[OPT_LINKS]; /* indices in force order */
 };
 
 enum : uint8_t { OPT_EDGE_EXPAND = 1, OPT_EDGE_PATH };
@@ -99,7 +100,7 @@ struct opt_seg {
     plan_ref root_columns;
     bool with_columns;
     uint8_t phase;
-    uint8_t sub; /* FORCE: 0 edges, 1 conditions, 2 uniqueness scopes */
+    uint8_t sub;
     bool started;
     bool cand_cross; /* this step offers cross products: nothing connected is left */
     uint8_t pad[3];
@@ -191,15 +192,14 @@ static cn_status opt_member(struct opt_state *state, const struct plan_node *nod
     }
 }
 
-/* Adds an index to a var's list of edges (0), conditions (1) or scopes (2). */
+/* Adds an index to one of the variable's work lists. */
 static cn_status opt_var_link(struct opt_state *state, const struct opt_seg *seg, uint64_t pos, uint8_t which,
                               uint64_t index)
 {
     struct opt_var var;
     plan_ref ref = 0;
     CN_TRY(opt_var_get(state, seg, pos, &var, &ref));
-    plan_ref *list = which == 0 ? &var.edges : which == 1 ? &var.conds : &var.uniqs;
-    CN_TRY(plan_list_append(state->arena, list, index));
+    CN_TRY(plan_list_append(state->arena, &var.links[which], index));
     return opt_write(state->arena, ref, &var, sizeof var);
 }
 
@@ -255,7 +255,8 @@ static cn_status opt_cond_add(struct opt_state *state, struct opt_seg *seg, plan
     for (uint64_t at = 0; at < cond.pending; at++) {
         plan_ref col = 0;
         CN_TRY(plan_list_get(state->arena, cond.cols, at, &col));
-        CN_TRY(opt_var_link(state, seg, col, 1, index));
+        uint8_t which = cond.pending == 1 && flags == 0 ? OPT_EARLY : OPT_CONDS;
+        CN_TRY(opt_var_link(state, seg, col, which, index));
     }
     if (cond.pending == 1 && state->cmp_mode <= VAL_CMP_GREMLIN) {
         uint64_t col = 0;
@@ -313,8 +314,8 @@ static cn_status opt_edge_add(struct opt_state *state, struct opt_seg *seg, cons
     CN_TRY(plan_list_count(state->arena, seg->edges, &index));
     CN_TRY(opt_put(state, &seg->edges, edge, sizeof *edge));
     seg->left++;
-    CN_TRY(opt_var_link(state, seg, edge->from, 0, index));
-    if (edge->to != UINT64_MAX) CN_TRY(opt_var_link(state, seg, edge->to, 0, index));
+    CN_TRY(opt_var_link(state, seg, edge->from, OPT_EDGES, index));
+    if (edge->to != UINT64_MAX) CN_TRY(opt_var_link(state, seg, edge->to, OPT_EDGES, index));
     if (edge->rel != UINT64_MAX) CN_TRY(opt_var_kind(state, seg, edge->rel, OPT_VAR_REL));
     if (edge->path != UINT64_MAX) CN_TRY(opt_var_kind(state, seg, edge->path, OPT_VAR_PATH));
     return edge->into ? CN_OK : opt_var_kind(state, seg, edge->to, OPT_VAR_NODE);
@@ -482,7 +483,7 @@ static cn_status opt_collect(struct opt_state *state, struct opt_seg *seg, const
             plan_ref col = 0;
             CN_TRY(plan_list_get(state->arena, params.columns, at, &col));
             CN_TRY(plan_list_append(state->arena, &uniq.cols, col + off));
-            CN_TRY(opt_var_link(state, seg, col + off, 2, index));
+            CN_TRY(opt_var_link(state, seg, col + off, OPT_UNIQS, index));
         }
         uniq.pending = n;
         CN_TRY(opt_put(state, &seg->uniqs, &uniq, sizeof uniq));
@@ -713,11 +714,11 @@ static cn_status opt_ranges(struct opt_state *state, const struct opt_seg *seg, 
     *n = 0;
     *ranged = true;
     CN_TRY(opt_var_get(state, seg, vix, &var, &ref));
-    CN_TRY(plan_list_count(state->arena, var.edges, &count));
+    CN_TRY(plan_list_count(state->arena, var.links[OPT_EDGES], &count));
     for (uint64_t at = 0; at < count; at++) {
         plan_ref index = 0;
         struct opt_edge edge;
-        CN_TRY(plan_list_get(state->arena, var.edges, at, &index));
+        CN_TRY(plan_list_get(state->arena, var.links[OPT_EDGES], at, &index));
         CN_TRY(opt_get(state, seg->edges, index, &edge, sizeof edge, &ref));
         if (edge.applied || (edge.kind == OPT_EDGE_PATH && edge.from == vix)) continue;
         uint64_t other = edge.from == vix ? edge.to : edge.from;
@@ -970,6 +971,50 @@ static cn_status opt_join_keys(struct opt_state *state, const struct opt_seg *se
     return CN_OK;
 }
 
+/* Keep endpoint comparisons on the scan side of a join or expansion. The projection lets opt_scan_props
+ * add packed columns privately, without changing the row seen by the graph operators. */
+static cn_status opt_endpoint_filters(struct opt_state *state, const struct opt_seg *seg, const struct opt_var *var,
+                                      uint64_t pos, plan_ref *out, struct opt_est *est)
+{
+    if (!seg->with_columns || var->links[OPT_EDGES] == 0 || var->links[OPT_EARLY] == 0) return CN_OK;
+    uint64_t n = 0, shift = 0 - pos;
+    struct opt_col_map map = {opt_shift, &shift, nullptr};
+    const struct opt_seg branch = {.top_width = 1};
+    plan_ref columns = 0;
+    CN_TRY(plan_list_count(state->arena, var->links[OPT_EARLY], &n));
+    for (uint64_t at = 0; at < n; at++) {
+        struct opt_cond cond;
+        struct plan_expr expr;
+        plan_ref index = 0, ref = 0, params = 0;
+        CN_TRY(plan_list_get(state->arena, var->links[OPT_EARLY], at, &index));
+        CN_TRY(opt_get(state, seg->conds, index, &cond, sizeof cond, &ref));
+        if (cond.applied) continue;
+        CN_TRY(opt_read(state->arena, cond.expr, &expr, sizeof expr));
+        if (expr.kind != PLAN_EXPR_COMPARE) continue;
+        if (columns == 0) CN_TRY(opt_columns_extend(state, seg, 0, &pos, 1, &columns));
+        CN_TRY(opt_columns_set(state, *out, columns));
+        struct plan_filter filter = {0};
+        CN_TRY(opt_expr_copy(state->arena, cond.expr, &map, &filter.predicate));
+        CN_TRY(opt_new(state->arena, &filter, sizeof filter, &params));
+        double sel = 1;
+        CN_TRY(opt_selectivity(state, filter.predicate, est->card.est, PLAN_ELEMENT_NODE, &est->stats, &sel));
+        est->card = opt_card3(opt_mul(est->card.est, sel), 0, est->card.upper);
+        est->pages = 0;
+        CN_TRY(opt_seg_node(state, &branch, PLAN_OP_FILTER, params, *out, est, out));
+        CN_TRY(opt_effects_from(state, cond.node, *out));
+        cond.applied = true;
+        CN_TRY(opt_write(state->arena, ref, &cond, sizeof cond));
+    }
+    if (columns == 0) return CN_OK;
+    CN_TRY(opt_columns_set(state, *out, columns));
+    struct plan_project project = {0};
+    plan_ref item = 0, params = 0;
+    CN_TRY(opt_expr_make(state->arena, PLAN_EXPR_COLUMN, 0, 0, nullptr, 0, &item));
+    CN_TRY(plan_list_append(state->arena, &project.items, item));
+    CN_TRY(opt_new(state->arena, &project, sizeof project, &params));
+    return opt_seg_node(state, &branch, PLAN_OP_PROJECT, params, *out, est, out);
+}
+
 /* A Scan of var, as its own subtree: its labels decide the HAS_LABELS condition they came from. */
 static cn_status opt_scan_node(struct opt_state *state, const struct opt_seg *seg, uint64_t pos, plan_ref *out,
                                struct opt_est *est)
@@ -1006,12 +1051,15 @@ static cn_status opt_scan_node(struct opt_state *state, const struct opt_seg *se
     } else {
         CN_TRY(plan_effect_add(state->arena, *out, false, PLAN_EFFECT_NODE_EXISTENCE, PLAN_ID_ANY));
     }
-    if (var.label_cond == 0 || seeks) return CN_OK; // a Seek tests no label: the condition stays a Filter
-    struct opt_cond cond;
-    CN_TRY(opt_get(state, seg->conds, var.label_cond - 1, &cond, sizeof cond, &ref));
-    cond.applied = true;
-    CN_TRY(opt_write(state->arena, ref, &cond, sizeof cond));
-    return opt_effects_from(state, cond.node, *out);
+    if (seeks) return CN_OK; // a Seek tests no label: the condition stays a Filter
+    if (var.label_cond != 0) {
+        struct opt_cond cond;
+        CN_TRY(opt_get(state, seg->conds, var.label_cond - 1, &cond, sizeof cond, &ref));
+        cond.applied = true;
+        CN_TRY(opt_write(state->arena, ref, &cond, sizeof cond));
+        CN_TRY(opt_effects_from(state, cond.node, *out));
+    }
+    return opt_endpoint_filters(state, seg, &var, pos, out, est);
 }
 
 /* The positions an input binds, in order. */
@@ -1408,8 +1456,7 @@ static cn_status opt_apply_uniq(struct opt_state *state, struct opt_seg *seg, pl
     return opt_top_set(state, seg, node, est.card, nullptr, 0);
 }
 
-/* What each newly bound column makes due: ExpandInto of edges now bound at both ends, Filters whose columns are all
- * bound, UniqueRels whose relationships are. One item per call. */
+/* Test safe single-column filters before a newly bound endpoint can trigger a path search. */
 static cn_status opt_force_one(struct opt_state *state, struct opt_seg *seg, bool *done)
 {
     *done = false;
@@ -1421,12 +1468,12 @@ static cn_status opt_force_one(struct opt_state *state, struct opt_seg *seg, boo
     struct opt_var var;
     CN_TRY(plan_list_get(state->arena, seg->force, seg->cursor, &pos));
     CN_TRY(opt_var_get(state, seg, pos, &var, &ref));
-    plan_ref list = seg->sub == 0 ? var.edges : seg->sub == 1 ? var.conds : var.uniqs;
+    plan_ref list = var.links[seg->sub];
     uint64_t n = 0;
     CN_TRY(plan_list_count(state->arena, list, &n));
     if (seg->sub_cursor >= n) {
         seg->sub_cursor = 0;
-        if (++seg->sub == 3) {
+        if (++seg->sub == OPT_LINKS) {
             seg->sub = 0;
             seg->cursor++;
         }
@@ -1434,8 +1481,8 @@ static cn_status opt_force_one(struct opt_state *state, struct opt_seg *seg, boo
     }
     plan_ref index = 0;
     CN_TRY(plan_list_get(state->arena, list, seg->sub_cursor++, &index));
-    if (seg->sub == 0) return opt_apply_into(state, seg, index);
-    if (seg->sub == 1) {
+    if (seg->sub == OPT_EDGES) return opt_apply_into(state, seg, index);
+    if (seg->sub == OPT_EARLY || seg->sub == OPT_CONDS) {
         struct opt_cond cond;
         CN_TRY(opt_get(state, seg->conds, index, &cond, sizeof cond, &ref));
         cond.pending--;

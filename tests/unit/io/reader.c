@@ -494,6 +494,8 @@ static void errors_body(void *arg, uint32_t, int *failed)
     static char big[60000];
     struct io_options options = {.header = true};
     // Quoted empty against null, null_text, booleans in any case, edge lists with comments.
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "v\n\"\"\n\n", true) == CN_OK && text_is(";-;"));
+    CN_CHECK(read_text(&fix, IO_FMT_TSV, &options, "v\r\n\r\nx\r\n", true) == CN_OK && text_is("-;x;"));
     options.null_text = base_src_slice(&(cn_slice){(const uint8_t *)"NA", 2});
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "a,b,c\n\"\",NA,TRUE\n,\"NA\",false\n", true) == CN_OK);
     CN_CHECK(text_is(",-,t;-,NA,f;"));
@@ -503,12 +505,12 @@ static void errors_body(void *arg, uint32_t, int *failed)
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "1,x\n2.5,y\n", true) == CN_OK && text_is("1,x;2.5,y;"));
     options.all_text = true;
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "1\n2.5\n", true) == CN_OK && text_is("1;2.5;"));
-    // The int64 ends are integers; one past them is a float.
+    // Keep out-of-range integer text exact, including when a smaller integer came first.
     options.all_text = false;
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "9223372036854775807,-9223372036854775808\n", true) == CN_OK &&
              text_is("9223372036854775807,-9223372036854775808;"));
-    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "-9223372036854775809\n", true) == CN_OK &&
-             text_is("-9.22337e+18;"));
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "1\n-9223372036854775809\n12345678901234567890\n", true) == CN_OK &&
+             text_is("1;-9223372036854775809;12345678901234567890;"));
     // A short row stops the read, naming its row and column.
     options = (struct io_options){.header = true};
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "a,b\n1,2\n3\n", true) == CN_ERR_IMPORT_CORRUPT);
@@ -667,7 +669,7 @@ static void temporal_body(void *arg, uint32_t, int *failed)
     struct fixture fix;
     fixture_open(&fix, test);
     static const char rows[] = "id,born,at,span\n1,1990-05-17,2020-01-02T03:04:05,P1DT2H\n"
-                               "2,,2021-06-07T08:09:10.5,PT0S\n3,2000-02-29,,P1M\n";
+                               "2,,2021-06-07 08:09:10.5,PT0S\n3,2000-02-29,,P1M\n";
     static const char *const want[3][4] = {{"1", "1990-05-17", "2020-01-02T03:04:05", "P1DT2H"},
                                            {"2", "-", "2021-06-07T08:09:10.5", "PT0S"},
                                            {"3", "2000-02-29", "-", "P1M"}};

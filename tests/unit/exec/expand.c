@@ -216,8 +216,13 @@ static void multiway(int *failed)
     };
     struct plan_multiway_expand params = {
         .to_col = 2, .n_ranges = 2, .graph = GRAPH, .ranges = exec_test_list(&fixture, 2, ranges)};
-    root = exec_test_node(&fixture, PLAN_OP_MULTIWAY_EXPAND, root, &params, sizeof params, 3, tags);
-    CN_CHECK(rows_are(exec_test_result(&fixture, root, 3, tags), "n1,n1,n1;n1,n1,n4;"));
+    for (uint32_t mode = 0; mode < 3; mode++) {
+        params.adj_min_rows = mode;
+        uint32_t scans = store_dbl.side_scans;
+        plan_ref multi = exec_test_node(&fixture, PLAN_OP_MULTIWAY_EXPAND, root, &params, sizeof params, 3, tags);
+        CN_CHECK(rows_are(exec_test_result(&fixture, multi, 3, tags), "n1,n1,n1;n1,n1,n4;"));
+        CN_CHECK(store_dbl.side_scans == scans + (mode == 0 ? 0u : 2u));
+    }
 }
 
 /* Node 1 has T1 and T2 relationships out, one of them a self-loop; 8 has a parallel pair, 14 a T2 self-loop, 15 none.
@@ -349,6 +354,11 @@ static void adjacency(int *failed)
     for (uint32_t i = 0; i < ADJ_BIG; i++) starts[i] = 1;
     adj_same(failed, ADJ_BIG, 1, PLAN_OP_EXPAND, starts, out_t1, &batches);
     CN_CHECK(batches > 1);
+    sd_rel_add(GRAPH, 13, T1, 15);
+    store_dbl.rel[store_dbl.n_rels - 1].id = (uint64_t)UINT32_MAX + 1;
+    uint32_t scans = store_dbl.side_scans;
+    adj_same(failed, ADJ_ROWS, 1, PLAN_OP_EXPAND, nodes, out_t1, &batches);
+    CN_CHECK(store_dbl.side_scans == scans + 2);
     exec_expand_test_adj_after = saved;
 }
 

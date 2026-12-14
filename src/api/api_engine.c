@@ -551,7 +551,13 @@ cn_status api_engine_open(struct mem_runtime *mem, struct sch *sch, buf_pool *po
     // A shortage no layer below put into words is the limit's: the grant statuses never reach the host.
     if (status == CN_ERR_NO_GRANT || status == CN_ERR_NO_FRAME)
         status = base_error_set(error, CN_ERR_MEMORY_LIMIT, 0, "memory_limit leaves no room to open this database");
-    if (error->code != status) base_error_set(error, status, 0, "the database could not be opened");
+    if (error->code != status) {
+        const char *message = "the database could not be opened";
+        if (status == CN_ERR_CORRUPT_PAGE) message = "a database page is corrupt";
+        if (status == CN_ERR_CORRUPT_LOG) message = "the database log is corrupt";
+        if (status == CN_ERR_FORMAT_VERSION) message = "unsupported database format version";
+        base_error_set(error, status, 0, message);
+    }
     error->phase = CN_PHASE_OPEN;
     os_dir *made_dir = engine->made_dir;
     api_engine_close(engine);

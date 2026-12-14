@@ -92,6 +92,9 @@ struct stmt {
     uint32_t n_frame_ops;
     bool frames_open;
     mem_slab adj; /* the adjacency sets, exec_adj.c */
+    mem_slab props;
+    uint32_t prop_reads;
+    bool props_full;
     struct store_wstate eval_ws;
     struct store_wstate commit_ws; /* the index flush of a commit point */
     bool commit_flushed;
@@ -166,6 +169,44 @@ struct run_ctx *exec_ctx_run(struct exec_ctx *ctx)
 mem_slab *exec_stmt_adj(struct exec_ctx *ctx)
 {
     return &state(ctx->stmt)->adj;
+}
+
+enum : uint32_t {
+    PROP_PAGES = MEM_SLAB_BYTES / sizeof(mem_slab),
+    PROP_SLOTS = MEM_SLAB_BYTES / sizeof(struct exec_prop_slot)
+};
+
+/* A cache miss must never consume a slab promised to the pipeline. */
+static bool prop_page(struct stmt *self, mem_slab *page)
+{
+    if (page->ptr != nullptr) return true;
+    if (self->props_full) return false;
+    struct run_ctx *run = &self->ctx->run;
+    if (mem_grant_grow(run->runtime, run->account, 1)) {
+        if (mem_slab_get(run->runtime, run->account, page) == CN_OK) {
+            memset(page->ptr, 0, MEM_SLAB_BYTES);
+            return true;
+        }
+        (void)mem_grant_shrink(run->runtime, run->account, 1);
+    }
+    self->props_full = true;
+    return false;
+}
+
+struct exec_prop_slot *exec_stmt_prop_slot(struct exec_ctx *ctx, uint64_t node, uint64_t key)
+{
+    if (!ctx->read_only || ctx->stmt == nullptr) return nullptr;
+    struct stmt *self = state(ctx->stmt);
+    if (self->prop_reads < 64) {
+        self->prop_reads++;
+        return nullptr;
+    }
+    if (!prop_page(self, &self->props)) return nullptr;
+    mem_slab *pages = self->props.ptr;
+    mem_slab *page = &pages[node / PROP_SLOTS % PROP_PAGES];
+    if (!prop_page(self, page)) return nullptr;
+    struct exec_prop_slot *slots = page->ptr;
+    return &slots[(node ^ key) % PROP_SLOTS];
 }
 
 struct exec_batch *exec_out(exec_op *oper)
@@ -1410,6 +1451,13 @@ void exec_stmt_close(struct exec_stmt *stmt)
     exec_effects_close(self->ctx);
     check_end(self);
     exec_adj_close(self->ctx);
+    if (self->props.ptr != nullptr) {
+        struct run_ctx *run = &self->ctx->run;
+        mem_slab *pages = self->props.ptr;
+        for (uint32_t i = 0; i < PROP_PAGES; i++)
+            if (pages[i].ptr != nullptr) mem_slab_put(run->runtime, run->account, pages[i]);
+        mem_slab_put(run->runtime, run->account, self->props);
+    }
     pc_array_close(&self->compiled);
     if (self->frames_open) pc_array_close(&self->frames);
     self->ctx->compiled = nullptr;

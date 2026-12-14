@@ -415,6 +415,7 @@ uint32_t api_stmt_tickets(const struct api_stmt *stmt);
 /* The temp large value a parameter's encoding names, as the statement's own loc: a run's table keeps it out of its
  * counts. */
 cn_status api_lob_foreign(const struct api_stmt *stmt, struct exec_lobs *lobs, const struct fmt_lob *lob);
+cn_status api_writer_decode(const struct run_ctx *ctx, base_cursor *cur, val_ref *out);
 /* Test hook: the content of a string or bytes parameter from off, its length and the bytes copied. */
 cn_status api_stmt_param_read(cn_stmt handle, const char *name, uint64_t name_len, uint64_t off, uint8_t *dst,
                               uint32_t cap, uint32_t *n, uint64_t *len);
@@ -449,6 +450,11 @@ void api_fn_writer_close(struct api_writer *w);
 
 /* api_stmt.c: the statement's runtime and memory account, for host-thread work on its behalf. */
 [[nodiscard]] cn_status api_stmt_account(cn_stmt handle, mem_runtime **runtime, mem_account *account);
+static inline int api_hex_digit(uint8_t c)
+{
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
 /* api_json.c: cn_bind_text's CN_TYPE_JSON, a JSON list or map bound to the parameter by name or index; CN_ERR_ARGUMENT
  * for text that is not one JSON array or object, or an object with a repeated key. */
 [[nodiscard]] cn_status api_bind_json(cn_stmt handle, const char *name, uint64_t name_len, uint32_t index,

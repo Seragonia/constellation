@@ -732,6 +732,14 @@ static cn_status do_arith(struct expr *prog, uint8_t oper, const val_ref *args, 
         if (oper >= PLAN_ARITH_ADD && oper <= PLAN_ARITH_DIV) {
             static const uint8_t ops[] = {VAL_DEC_ADD, VAL_DEC_SUB, VAL_DEC_MUL, VAL_DEC_DIV};
             int64_t scale = prog->mode == VAL_CMP_GREMLIN ? 34 : 18;
+            if (oper == PLAN_ARITH_DIV && prog->div_zero == PLAN_DIV_ERROR_VALUE) {
+                int8_t equal = 0;
+                CN_TRY(val_equal(value, &zero, VAL_CMP_SPARQL_VALUE, prog->ctx->vals, &equal));
+                if (equal == 1) {
+                    *out = (val_ref){.tag = FMT_TAG_UNBOUND};
+                    return CN_OK;
+                }
+            }
             return fn_decimal(prog->ctx, ops[oper - PLAN_ARITH_ADD], src_value, value, scale, VAL_ROUND_HALF_EVEN, out);
         }
     }

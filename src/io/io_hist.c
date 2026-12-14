@@ -45,6 +45,39 @@ cn_status io_hist_append(struct io_hist *hist, const uint8_t *src, uint32_t n)
     return n == 0 ? CN_OK : hist_add(hist_state(hist), src, n);
 }
 
+/* Kept Parquet pages can alternate distant matches within a frame. Cache complete, immutable slabs on extra grant. */
+static cn_status hist_read(struct io_hist_state *state, uint64_t pos, uint8_t *dst, uint32_t n, uint32_t *read)
+{
+    struct io_hist_cache *cache = state->cache;
+    uint64_t start = pos - pos % MEM_SLAB_BYTES;
+    if (cache == nullptr || state->stream.length - pos <= MEM_SLAB_BYTES)
+        return tmp_stream_read_at(&state->stream, pos, dst, n, read);
+    uint64_t i = start / MEM_SLAB_BYTES % (sizeof cache->pages / sizeof cache->pages[0]);
+    mem_slab *page = &cache->pages[i];
+    if (page->ptr == nullptr) {
+        struct run_ctx *ctx = cache->ctx;
+        if (!cache->full && mem_grant_grow(ctx->runtime, ctx->account, 1)) {
+            if (mem_slab_get(ctx->runtime, ctx->account, page) != CN_OK)
+                (void)mem_grant_shrink(ctx->runtime, ctx->account, 1);
+        }
+        if (page->ptr == nullptr) {
+            cache->full = true;
+            return tmp_stream_read_at(&state->stream, pos, dst, n, read);
+        }
+        cache->offsets[i] = UINT64_MAX;
+    }
+    if (cache->offsets[i] != start) {
+        uint32_t got = 0;
+        CN_TRY(tmp_stream_read_at(&state->stream, start, page->ptr, MEM_SLAB_BYTES, &got));
+        if (got != MEM_SLAB_BYTES) return CN_ERR_CORRUPT_TEMP;
+        cache->offsets[i] = start;
+    }
+    uint32_t offset = (uint32_t)(pos - start);
+    *read = n < MEM_SLAB_BYTES - offset ? n : MEM_SLAB_BYTES - offset;
+    memcpy(dst, (const uint8_t *)page->ptr + offset, *read);
+    return CN_OK;
+}
+
 cn_status io_hist_copy(struct io_hist *hist, uint64_t distance, uint32_t n, uint8_t *dst)
 {
     struct io_hist_state *state = hist_state(hist);
@@ -56,7 +89,7 @@ cn_status io_hist_copy(struct io_hist *hist, uint64_t distance, uint32_t n, uint
     uint32_t first = distance < n ? (uint32_t)distance : n;
     for (uint32_t got = 0; got < first;) {
         uint32_t read = 0;
-        CN_TRY(tmp_stream_read_at(&state->stream, length - distance + got, dst + got, first - got, &read));
+        CN_TRY(hist_read(state, length - distance + got, dst + got, first - got, &read));
         CN_ASSERT(read > 0);
         got += read;
     }
@@ -68,5 +101,16 @@ void io_hist_close(struct io_hist *hist)
 {
     struct io_hist_state *state = hist_state(hist);
     if (state->open) tmp_stream_drop(&state->stream);
+    struct io_hist_cache *cache = state->cache;
+    if (cache != nullptr) {
+        struct run_ctx *ctx = cache->ctx;
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < sizeof cache->pages / sizeof cache->pages[0]; i++) {
+            if (cache->pages[i].ptr == nullptr) continue;
+            mem_slab_put(ctx->runtime, ctx->account, cache->pages[i]);
+            n++;
+        }
+        if (n) (void)mem_grant_shrink(ctx->runtime, ctx->account, n);
+    }
     *state = (struct io_hist_state){0};
 }

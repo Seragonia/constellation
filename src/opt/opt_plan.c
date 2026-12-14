@@ -293,6 +293,56 @@ static cn_status opt_hash_items(struct opt_state *state, plan_ref agg, bool *fit
     return CN_OK;
 }
 
+/* A global count of distinct values needs only the argument. Retain the count for nulls and empty inputs. */
+static cn_status opt_count_distinct(struct opt_state *state, plan_ref agg, plan_ref sort, plan_ref fanout,
+                                    const struct plan_node *node)
+{
+    struct plan_aggregate params;
+    struct plan_agg_item item;
+    struct plan_node *pinned = nullptr;
+    plan_ref ref = 0, columns = 0;
+    uint64_t n = 0;
+    if (node->columns == 0 || (state->cmp_mode != 0 && state->cmp_mode != VAL_CMP_CYPHER)) return CN_OK;
+    CN_TRY(opt_read(state->arena, node->params, &params, sizeof params));
+    if (params.keys != 0) return CN_OK;
+    CN_TRY(plan_list_count(state->arena, params.functions, &n));
+    if (n != 1) return CN_OK;
+    CN_TRY(plan_list_get(state->arena, params.functions, 0, &ref));
+    CN_TRY(opt_read(state->arena, ref, &item, sizeof item));
+    if (!item.distinct || item.order_by != 0 || item.filter != 0 || item.error_rule != 0) return CN_OK;
+    const struct func_entry *entry = exec_func_get(state->funcs, item.func);
+    if (entry == nullptr || exec_agg_counts(entry) != EXEC_COUNTS_VALUES) return CN_OK;
+    CN_TRY(plan_list_count(state->arena, item.args, &n));
+    if (n != 1) return CN_OK;
+    CN_TRY(plan_list_get(state->arena, node->columns, PLAN_FANOUT_VALUE, &ref));
+    CN_TRY(plan_list_append(state->arena, &columns, ref));
+    const struct plan_project project = {.items = item.args};
+    CN_TRY(opt_new(state->arena, &project, sizeof project, &ref));
+    CN_TRY(plan_node_pin(state->arena, fanout, &pinned));
+    pinned->op = PLAN_OP_PROJECT;
+    pinned->params = ref;
+    pinned->columns = columns;
+    plan_node_unpin(state->arena, fanout);
+    CN_TRY(plan_node_pin(state->arena, sort, &pinned));
+    pinned->op = PLAN_OP_HASH_DISTINCT;
+    pinned->flags &= ~PLAN_NODE_SORT_COMBINE;
+    pinned->params = 0;
+    pinned->columns = columns;
+    plan_node_unpin(state->arena, sort);
+    item.args = 0;
+    item.distinct = 0;
+    params.functions = 0;
+    CN_TRY(opt_expr_make(state->arena, PLAN_EXPR_COLUMN, 0, 0, nullptr, 0, &ref));
+    CN_TRY(plan_list_append(state->arena, &item.args, ref));
+    CN_TRY(opt_new(state->arena, &item, sizeof item, &ref));
+    CN_TRY(plan_list_append(state->arena, &params.functions, ref));
+    CN_TRY(opt_new(state->arena, &params, sizeof params, &ref));
+    CN_TRY(plan_node_pin(state->arena, agg, &pinned));
+    pinned->params = ref;
+    plan_node_unpin(state->arena, agg);
+    return CN_OK;
+}
+
 /* Grouping by hashing where the group order is free: an Aggregate over a combining Sort over an AggFanout whose
  * items all keep fixed states becomes the Aggregate over one HashAggregate, and a Distinct on its whole row a
  * HashDistinct. Inside an Apply the sort-based operators stay: they lead with the outer-row id and keep its order. */
@@ -323,7 +373,7 @@ static cn_status opt_hash_group(struct opt_state *state, uint64_t index, const s
     CN_TRY(opt_node_read(state->arena, fanout_ref, &fanout));
     if (fanout.op != PLAN_OP_AGG_FANOUT || fanout.child_count != 1) return CN_OK;
     CN_TRY(opt_hash_items(state, fanout.params, &fits));
-    if (!fits) return CN_OK;
+    if (!fits) return opt_count_distinct(state, ref, sort_ref, fanout_ref, &fanout);
     // The AggFanout's own node becomes the operator, so the column remaps that reach it from its input still do.
     CN_TRY(plan_node_pin(state->arena, fanout_ref, &pinned));
     pinned->op = PLAN_OP_HASH_AGG;

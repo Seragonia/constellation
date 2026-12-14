@@ -561,6 +561,8 @@ cn_status store_iter_next_rows(struct store_iter *iter, const struct store_rows 
         uint32_t len = 0;
         for (uint32_t i = 0; (len = sd_entry(state->tag, state->index, i, key)) != 0; i++) {
             if (len == 1) continue;
+            // An unbounded range still ends at the graph's tree boundary.
+            if (state->low_len >= 10 && memcmp(key, state->low, 10) != 0) continue;
             int from = sd_cmp(key, len, state->low, state->low_len);
             if (from < 0 || (from == 0 && !state->inclusive)) continue;
             if (state->high_len != 0 && sd_cmp(key, len, state->high, state->high_len) >= 0) continue;

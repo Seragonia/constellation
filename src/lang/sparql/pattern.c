@@ -668,14 +668,14 @@ static cn_status subject_graphs(struct sparql_lower *lower, plan_ref graph, plan
     CN_TRY(column_sym(lower, out, 3, &g_sym));
     struct plan_project pair = {0};
     struct plan_distinct distinct = {0};
-    CN_TRY(plan_list_append(lower->arena, &pair.items, s_expr));
+    if (s_expr != 0) CN_TRY(plan_list_append(lower->arena, &pair.items, s_expr));
     CN_TRY(col_expr(lower, 3, &g_col));
     CN_TRY(plan_list_append(lower->arena, &pair.items, g_col));
     CN_TRY(sparql_node(lower, PLAN_OP_PROJECT, out->a, &pair, sizeof pair, &out->a));
     CN_TRY(sparql_node(lower, PLAN_OP_DISTINCT, out->a, &distinct, sizeof distinct, &out->a));
     out->b = 0;
-    out->n = 2;
-    CN_TRY(plan_list_append(lower->arena, &out->b, 0));
+    out->n = s_expr != 0 ? 2 : 1;
+    if (s_expr != 0) CN_TRY(plan_list_append(lower->arena, &out->b, 0));
     return plan_list_append(lower->arena, &out->b, g_sym);
 }
 
@@ -1403,7 +1403,16 @@ cn_status sparql_pattern_exit(struct sparql_lower *lower, uint16_t kind, uint64_
     case SPARQL_P_DATABLOCK: return pass(lower, base, kind == SPARQL_P_GRAPHPATTERNNOTTRIPLES ? 0 : kind, out);
     case SPARQL_P_OPTIONALGRAPHPATTERN:
     case SPARQL_P_MINUSGRAPHPATTERN: return pass(lower, base, kind, out);
-    case SPARQL_P_GRAPHGRAPHPATTERN: CN_TRY(pass(lower, base + 2, kind, out)); return sparql_finish_group(lower, out);
+    case SPARQL_P_GRAPHGRAPHPATTERN: {
+        CN_TRY(pass(lower, base + 2, kind, out));
+        if (out->flags & ITEM_UNIT) {
+            struct sparql_item name;
+            CN_TRY(sparql_item_get(lower, base + 1, &name));
+            CN_TRY(subject_graphs(lower, name.a, 0, name.offset, &name));
+            CN_TRY(sparql_join(lower, out, &name, PLAN_JOIN_INNER, 0));
+        }
+        return sparql_finish_group(lower, out);
+    }
     case SPARQL_P_GROUPORUNIONGRAPHPATTERN:
         CN_TRY(union_group(lower, base, out));
         out->kind = kind;

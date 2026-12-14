@@ -409,6 +409,10 @@ static cn_status group_row(exec_op *oper, bool empty)
     struct agg_priv *agg = priv_of(oper);
     struct exec_ctx *ctx = exec_op_ctx(oper);
     struct exec_batch *out = exec_out(oper);
+    // Finalizing a collection consumes its state. Make room before a row could have to be retried.
+    if (out->heap_used && MEM_SLAB_BYTES - exec_batch_bytes(out) < (uint64_t)out->n_cols * FMT_INLINE_VALUE_MAX &&
+        !exec_batch_room(out))
+        return exec_emit(oper);
     CN_TRY(exec_row_begin_or_emit(oper, out));
     cn_status status = CN_OK;
     for (uint32_t i = 0; i < agg->n_keys && status == CN_OK; i++) {

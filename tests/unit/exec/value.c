@@ -362,6 +362,25 @@ static plan_ref label(uint8_t kind, const char *text)
     return exec_test_expr(&fixture, PLAN_EXPR_LABEL, 0, PLAN_ID_ANY, exec_test_object(&fixture, &name, sizeof name), 0);
 }
 
+static void repeated_prop(const val_ref *node, int *failed)
+{
+    const uint32_t tags[] = {1u << FMT_TAG_INTEGER};
+    static plan_ref cells[128];
+    for (uint32_t i = 0; i < 128; i++) cells[i] = prop("age", exec_test_const(&fixture, node));
+    plan_ref input = exec_test_values(&fixture, 128, 1, cells, tags);
+    plan_ref root = exec_test_result(&fixture, input, 1, tags);
+    for (uint32_t mode = 0; mode < 2; mode++) {
+        static char rows[512];
+        uint32_t batches = 0, before = store_dbl.prop_reads;
+        fixture.ctx.read_only = (uint8_t)mode;
+        CN_CHECK(exec_test_rows(&fixture, root, 40, rows, sizeof rows, &batches) == CN_OK);
+        fixture.ctx.read_only = 0;
+        CN_CHECK(strlen(rows) == 128 * 3);
+        for (uint32_t i = 0; i < 128; i++) CN_CHECK(memcmp(rows + i * 3, "41;", 3) == 0);
+        CN_CHECK(mode ? store_dbl.prop_reads - before < 128 : store_dbl.prop_reads - before == 128);
+    }
+}
+
 static void elements(struct exec_batch *batch, int *failed)
 {
     sd_reset();
@@ -383,6 +402,7 @@ static void elements(struct exec_batch *batch, int *failed)
                            exec_element(FMT_TAG_RELATIONSHIP, (const uint64_t[]){GRAPH, node, knows, other, rel}, 5),
                            exec_element(FMT_TAG_NODE, (const uint64_t[]){GRAPH, other}, 2)};
     CN_CHECK(exec_batch_init(batch, cols, 3, 0, 0) == CN_OK && exec_row_append(&fixture.ctx, batch, row, 3) == CN_OK);
+    repeated_prop(&row[0], failed);
     row_batch = batch;
     const plan_ref start = exec_test_col(&fixture, 0), rel_col = exec_test_col(&fixture, 1),
                    end = exec_test_col(&fixture, 2);

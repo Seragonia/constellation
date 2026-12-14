@@ -211,7 +211,7 @@ static cn_status fn_isliteral(struct exec_ctx *, const val_ref *args, uint32_t, 
     return fn_is_null(&args[0]) ? error_value(out) : boolean(is_literal_tag(fn_tag(&args[0])), out);
 }
 
-static cn_status float_of(struct exec_ctx *ctx, const val_ref *value, double *num, bool *okay);
+static cn_status float_of(struct exec_ctx *ctx, const val_ref *value, double *num, bool *okay, bool *single);
 static cn_status float_out(struct exec_ctx *ctx, double value, val_ref *out);
 static cn_status derived_integer(struct exec_ctx *ctx, const val_ref *value, val_ref *out, bool *okay);
 static cn_status derived_canonical(struct exec_ctx *ctx, const val_ref *value, uint8_t **canon, uint32_t *n,
@@ -226,7 +226,7 @@ static cn_status fn_isnumeric(struct exec_ctx *ctx, const val_ref *args, uint32_
     val_ref whole;
     if (fn_is_null(&args[0])) return error_value(out);
     if (tag == FMT_TAG_RDF_LITERAL) {
-        CN_TRY(float_of(ctx, &args[0], &num, &float_lit));
+        CN_TRY(float_of(ctx, &args[0], &num, &float_lit, nullptr));
         if (!float_lit) CN_TRY(derived_integer(ctx, &args[0], &whole, &integer_lit));
     }
     return boolean(float_lit || integer_lit || tag == FMT_TAG_INTEGER || tag == FMT_TAG_FLOAT || tag == FMT_TAG_DECIMAL,
@@ -905,17 +905,17 @@ static cn_status rounding(struct exec_ctx *ctx, const val_ref *value, uint8_t ho
         }
     }
     double num = 0;
-    bool float_lit = false;
+    bool float_lit = false, single = false;
     if (value->tag == FMT_TAG_FLOAT)
         num = value->u.f;
     else
-        CN_TRY(float_of(ctx, value, &num, &float_lit));
+        CN_TRY(float_of(ctx, value, &num, &float_lit, &single));
     if (value->tag != FMT_TAG_FLOAT && !float_lit) return error_value(out);
     double result = how == R_ABS     ? fabs(num)
                     : how == R_CEIL  ? ceil(num)
                     : how == R_FLOOR ? floor(num)
                                      : xpath_round(num);
-    if (value->tag == FMT_TAG_FLOAT) {
+    if (!single) {
         *out = (val_ref){.tag = FMT_TAG_FLOAT, .u.f = result};
         return CN_OK;
     }
@@ -1208,7 +1208,20 @@ static cn_status text_read_at(const struct base_src *src, uint64_t off, uint8_t 
 static cn_status cast_text(struct exec_ctx *ctx, const val_ref *value, struct fn_text *text, bool *okay)
 {
     *okay = fn_tag(value) == FMT_TAG_STRING;
-    return *okay ? fn_text_open(text, ctx, value) : CN_OK;
+    if (!*okay) return CN_OK;
+    CN_TRY(fn_text_open(text, ctx, value));
+    // XML whitespace inside a non-string lexical form is still invalid.
+    for (unsigned side = 0; side < 2; side++) {
+        while (text->len != 0) {
+            uint8_t c;
+            CN_TRY(fn_text_at(text, side ? text->len - 1 : 0, &c, 1));
+            if (c != ' ' && c != '\t' && c != '\r' && c != '\n') break;
+            if (!side && text->large) text->head++;
+            if (!side && !text->large) text->bytes++;
+            text->len--;
+        }
+    }
+    return CN_OK;
 }
 
 /* Whether text is [+-]digits, or with point [+-](digits[.digits]|.digits): XSD's integer and decimal forms. */
@@ -1429,7 +1442,7 @@ static cn_status cast_integer(struct exec_ctx *ctx, const val_ref *args, uint32_
     }
     case FMT_TAG_RDF_LITERAL: {
         double num = 0;
-        CN_TRY(float_of(ctx, value, &num, &okay));
+        CN_TRY(float_of(ctx, value, &num, &okay, nullptr));
         if (okay)
             return isnan(num) || num < -int64_edge || num >= int64_edge ? error_value(out)
                                                                         : integer((int64_t)trunc(num), out);
@@ -1492,8 +1505,8 @@ static cn_status double_from_text(const struct fn_text *text, double *num, bool 
     return status == CN_ERR_ARGUMENT ? CN_OK : status;
 }
 
-/* An xsd:float literal's value; *okay false for any other value. */
-static cn_status float_of(struct exec_ctx *ctx, const val_ref *value, double *num, bool *okay)
+/* Noncanonical float and double lexical forms remain RDF literals. */
+static cn_status float_of(struct exec_ctx *ctx, const val_ref *value, double *num, bool *okay, bool *single)
 {
     struct lit lit = {0};
     struct fn_enc_sink enc = {{fn_enc_write}, 0, {0}};
@@ -1503,7 +1516,9 @@ static cn_status float_of(struct exec_ctx *ctx, const val_ref *value, double *nu
     CN_TRY(lit_open(ctx, value, &lit));
     if (lit.tagged) return CN_OK;
     CN_TRY(datatype_iri(ctx, lit.datatype, &enc, &iri));
-    if (!is_xsd(&iri, "float")) return CN_OK;
+    bool narrow = is_xsd(&iri, "float");
+    if (!narrow && !is_xsd(&iri, "double")) return CN_OK;
+    if (single != nullptr) *single = narrow;
     return double_from_text(&lit.lex, num, okay);
 }
 
@@ -1528,7 +1543,7 @@ static cn_status cast_float(struct exec_ctx *ctx, const val_ref *args, uint32_t,
         CN_TRY(cast_text(ctx, value, &text, &okay));
         CN_TRY(double_from_text(&text, &num, &okay));
     } else if (fn_tag(value) == FMT_TAG_RDF_LITERAL) {
-        CN_TRY(float_of(ctx, value, &num, &okay));
+        CN_TRY(float_of(ctx, value, &num, &okay, nullptr));
     }
     if (!okay) return error_value(out);
     return float_out(ctx, num, out);

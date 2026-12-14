@@ -571,6 +571,38 @@ CN_TEST(u_op_minus_merge)
     CN_CHECK(close_at(path, database, conn));
 }
 
+CN_TEST(u_op_optional_columns)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    CN_CHECK(open_at("optional_columns", 2, 256ull << 20, path, &database, &conn));
+    CN_CHECK(gives(conn, "CREATE (:D {k: 1})-[:R]->(:D {k: 2}), (:D {k: 3})", ""));
+    const char *query = "EXPLAIN MATCH (a:D) WHERE a.k < 3 OPTIONAL MATCH (a)-[:R]->(b:D) "
+                        "WHERE b.k > a.k RETURN count(*), count(b)";
+    CN_CHECK(run(conn, CN_LANG_OPENCYPHER, query) == CN_OK);
+    const char *scan = strstr(got, ",Scan,");
+    CN_CHECK(scan != nullptr && strstr(scan, ",5,") != nullptr);
+    CN_CHECK(gives(conn, query + 8, "2,1;"));
+    CN_CHECK(close_at(path, database, conn));
+}
+
+CN_TEST(u_op_date_bounds)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    CN_CHECK(open_at("date_bounds", 2, 256ull << 20, path, &database, &conn));
+    CN_CHECK(gives(conn, "CREATE (:D {d: date('2020-02-29')}), (:D {d: date('2020-03-01')}), (:D)", ""));
+    const char *query = "EXPLAIN MATCH (n:D) WHERE n.d >= date('2020-02-29') AND n.d < date('2020-03-01') "
+                        "RETURN count(*)";
+    CN_CHECK(run(conn, CN_LANG_OPENCYPHER, query) == CN_OK);
+    CN_CHECK(strstr(got, ",Scan,") != nullptr && strstr(got, ",Filter,") == nullptr);
+    CN_CHECK(gives(conn, query + 8, "1;"));
+    CN_CHECK(gives(conn, "MATCH (n:Empty) WHERE n.d < date('2021-02-29') RETURN count(*)", "0;"));
+    CN_CHECK(close_at(path, database, conn));
+}
+
 CN_TEST(u_op_path_start)
 {
     char path[MAX_PATH];
@@ -583,6 +615,16 @@ CN_TEST(u_op_path_start)
     CN_CHECK(search != nullptr && strstr(search, ",Filter,") != nullptr);
     CN_CHECK(gives(conn, "MATCH p = (a:C {i: 0})-[:NEXT*2]->(b:C) RETURN length(p), b.i", "2,2;"));
     CN_CHECK(gives(conn, "MATCH p = (a:C)-[:NEXT*2]->(b:C) WHERE p IS NOT NULL RETURN count(*)", "2;"));
+    const char *bound = "EXPLAIN MATCH (a:C {i: 0}), (b:C {i: 3}) "
+                        "MATCH p = shortestPath((a)-[:NEXT*]->(b)) RETURN length(p)";
+    CN_CHECK(run(conn, CN_LANG_OPENCYPHER, bound) == CN_OK);
+    search = strstr(got, ",PathSearch,");
+    const char *filter = strstr(got, ",Filter,");
+    const char *join = strstr(got, ",Join,");
+    CN_CHECK(search != nullptr && join != nullptr && search < join);
+    CN_CHECK(filter != nullptr && filter > join && strstr(filter + 1, ",Filter,") != nullptr);
+    CN_CHECK(strstr(join, ",Project,") != nullptr);
+    CN_CHECK(gives(conn, bound + 8, "3;"));
     CN_CHECK(close_at(path, database, conn));
 }
 

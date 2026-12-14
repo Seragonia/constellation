@@ -129,6 +129,9 @@ cn_status exec_value_prop(struct exec_ctx *ctx, const val_ref *element, uint64_t
     }
     *out = (val_ref){.tag = FMT_TAG_NULL};
     struct prop_find find = {ctx, key, out};
+    struct exec_prop_slot *slot = element->tag == FMT_TAG_NODE ? exec_stmt_prop_slot(ctx, owner.node, key) : nullptr;
+    if (slot != nullptr && slot->len && slot->graph == owner.graph && slot->node == owner.node && slot->key == key)
+        return prop_take(&find, key, (cn_slice){slot->bytes, slot->len}, false);
     uint8_t value[FMT_INLINE_VALUE_MAX + 1];
     uint32_t len = 0;
     bool is_lob = false, found = false;
@@ -136,7 +139,15 @@ cn_status exec_value_prop(struct exec_ctx *ctx, const val_ref *element, uint64_t
     if (status == CN_ERR_ENTITY_NOT_FOUND)
         return exec_error(ctx, CN_ERR_ENTITY_NOT_FOUND, EXEC_DETAIL_DELETED_ENTITY, nullptr, 0);
     CN_TRY(status);
-    return found ? prop_take(&find, key, (cn_slice){value, len}, is_lob) : CN_OK;
+    if (!found) return CN_OK;
+    if (slot != nullptr && !is_lob && len <= sizeof slot->bytes) {
+        slot->graph = owner.graph;
+        slot->node = owner.node;
+        slot->key = key;
+        slot->len = (uint8_t)len;
+        memcpy(slot->bytes, value, len);
+    }
+    return prop_take(&find, key, (cn_slice){value, len}, is_lob);
 }
 
 /* The property a string names, null when the database holds no such name. */

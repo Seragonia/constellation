@@ -1190,12 +1190,11 @@ static const exec_vtab limit_vtab = {limit_open,   limit_push,     nullptr,     
  * would pass the sorter's combining bound, its offset (u64) and length (u32) in a side stream. A row whose key passes
  * the window is kept whole in the long rows' stream, and the output merges those rows with the sorter's. */
 enum : uint32_t { SORT_KEY_ROOM = EXEC_KEY_WINDOW + 8, SORT_PAYLOAD_ROOM = MEM_SLAB_BYTES - SORT_KEY_ROOM };
-/* A limited sort's heap of keys lies in the upper half of the record slab's key room, which only a key of more than
- * HEAP_AT bytes reaches; such a key ends the heap. */
+/* A limited sort's heap occupies the last three quarters of the key room. Keys past HEAP_AT end the heap. */
 enum : uint32_t {
     HEAP_KEY_MAX = 192,
     HEAP_SLOT = HEAP_KEY_MAX + 1,
-    HEAP_AT = EXEC_KEY_WINDOW / 2,
+    HEAP_AT = EXEC_KEY_WINDOW / 4,
     HEAP_SLOTS = (SORT_KEY_ROOM - HEAP_AT) / HEAP_SLOT,
     HEAP_FIXED_KEYS = (SORT_KEY_ROOM - HEAP_AT - HEAP_SLOTS * HEAP_SLOT) / 8
 };

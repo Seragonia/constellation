@@ -143,7 +143,7 @@ enum cy_ast : uint16_t {
     CY_AST_LABEL_TEST,            /* subject, label expression */
     CY_AST_ITEM,                  /* expression or YIELD field, alias or 0; spans the item's text; op '*' */
     CY_AST_SORT_ITEM,             /* expression; op CY_KW_DESC when descending */
-    CY_AST_SET_ITEM,              /* n += map: target, value; other SET items stay expressions */
+    CY_AST_SET_ITEM,              /* = or +=: target, value */
     CY_AST_CASE,                  /* subject or 0, then WHEN, THEN pairs, then ELSE or 0 */
     CY_AST_LIST_COMPREHENSION,    /* variable, list, WHERE or 0, projection or 0 */
     CY_AST_PATTERN_COMPREHENSION, /* path variable or 0, pattern, WHERE or 0, projection */

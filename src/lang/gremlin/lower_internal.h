@@ -203,8 +203,8 @@ cn_status gr_name_of(struct lower_ctx *ctx, plan_ref ref, uint8_t kind, plan_ref
 cn_status gr_name_or_null(struct lower_ctx *ctx, plan_ref ref, uint8_t kind, plan_ref *out);
 /* The parameter's index in the statement's list, added on first use, and its name record. */
 cn_status gr_param_index(struct lower_ctx *ctx, const struct lang_ast *ast, uint64_t *index, plan_ref *name);
-/* The parameter's list value as one expression when it holds a list at this execute, else *out is 0. */
-cn_status gr_list_param(struct lower_ctx *ctx, plan_ref ref, plan_ref *out);
+/* A single collection of ids, literal or bound. Other arguments leave *out at 0. */
+cn_status gr_id_list(struct step_ctx *step, plan_ref ref, struct lower_subs *subs, plan_ref *out);
 cn_status gr_raw_name(struct lower_ctx *ctx, uint64_t offset, uint64_t len, uint8_t kind, plan_ref *out);
 /* A name record of the bytes a source reads, of any length; pos places an error. */
 cn_status gr_name_src(struct lower_ctx *ctx, const struct base_src *src, uint8_t kind, uint64_t pos, plan_ref *out);

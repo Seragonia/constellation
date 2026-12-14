@@ -29,10 +29,18 @@ void io_xxh64_init(struct io_xxh64 *state, uint64_t seed);
 void io_xxh64_update(struct io_xxh64 *state, const uint8_t *bytes, size_t n);
 uint64_t io_xxh64_final(const struct io_xxh64 *state);
 
+struct io_hist_cache {
+    struct run_ctx *ctx;
+    mem_slab pages[16];
+    uint64_t offsets[16];
+    bool full;
+};
+
 /* The history's fields; io_hist holds them. */
 struct io_hist_state {
     struct tmp_stream stream;
     uint64_t window;
+    struct io_hist_cache *cache;
     bool open;
 };
 static_assert(sizeof(struct io_hist_state) <= IO_HIST_BYTES);

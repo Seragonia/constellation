@@ -244,7 +244,7 @@ static cn_status lower_scan(struct step_ctx *step)
     if (args == 1) {
         plan_ref arg = 0;
         CN_TRY(arg_of(step, 0, &arg));
-        CN_TRY(gr_list_param(ctx, arg, &ids));
+        CN_TRY(gr_id_list(step, arg, &subs, &ids));
     }
     if (args > 0 && ids == 0) {
         CN_TRY(gr_expr(ctx->arena, PLAN_EXPR_LIST, 0, 0, 0, &ids));
@@ -685,10 +685,9 @@ static cn_status lower_has_token(struct step_ctx *step, const char *function)
     } else {
         plan_ref list = 0;
         if (args == 1 && step->call.op == GREMLIN_KW_HASID) {
-            // A parameter holding a list tests ids against its items, as hasId(list) does in TinkerPop.
             plan_ref arg = 0;
             CN_TRY(arg_of(step, 0, &arg));
-            CN_TRY(gr_list_param(ctx, arg, &list));
+            CN_TRY(gr_id_list(step, arg, &subs, &list));
         }
         if (list == 0) {
             CN_TRY(gr_expr(arena, PLAN_EXPR_LIST, 0, 0, 0, &list));
@@ -1803,9 +1802,11 @@ static cn_status lower_group(struct step_ctx *step)
     CN_TRY(group_traversal(step, value_by, &value_arg));
     bool regroups = false;
     if (value_arg != 0 && !effect) CN_TRY(group_regroups(ctx, value_arg, &regroups));
-    if (regroups) return group_rows(step, key_by, value_arg);
     bool whole = false;
     if (value_arg != 0) CN_TRY(group_reduction(ctx, value_arg, &from, &end, &at, &reducer, &unwind, &cardinality));
+    // Count over each whole group: an empty branch counts zero, a null traverser counts one.
+    if (regroups || (!effect && at > from && strcmp(reducer, "count") == 0))
+        return group_rows(step, key_by, value_arg);
     if (value_arg != 0 && !effect) CN_TRY(group_spans(ctx, value_arg, from, at < end ? at + 1 : end, &whole));
     if (whole && (frame->row.tags != 0 || frame->stage_row != 0)) return group_rows(step, key_by, value_arg);
     if (frame->stage == 1) return group_rest(step, value_arg, whole ? 0 : at + 1 - from, whole || unwind);
@@ -4145,6 +4146,14 @@ static cn_status lower_barrier(struct step_ctx *step)
         plan_ref arg = 0;
         CN_TRY(arg_of(step, 0, &arg));
         CN_TRY(gr_enum(arena, arg, GREMLIN_ENUM_BARRIER, &member));
+        if (member == 0) {
+            int64_t size = 0;
+            bool literal = false;
+            CN_TRY(gr_integer(ctx, arg, &size, &literal));
+            if (literal && size <= 0)
+                return gremlin_error(ctx->parser, CN_ERR_ARGUMENT, GREMLIN_DETAIL_RANGE, CN_DIAG_ARGUMENTS,
+                                     step->call.offset, "barrier size must be positive");
+        }
     }
     bool norm = member == GREMLIN_KW_NORMSACK;
     if (frame->row.sack_col == PLAN_COL_NONE || (!norm && frame->sack_merge == 0))

@@ -33,7 +33,7 @@ static const struct shape shapes[] = {
     {"MATCH (n) WHERE (n)-->() RETURN count(*), count(DISTINCT n), n:A", CY_AST_COUNT_STAR, 0, 1},
     {"MATCH (n) WHERE (n)-->() RETURN count(*), count(DISTINCT n), n:A", CY_AST_LABEL_TEST, 0, 1},
     {"RETURN [1, 2, 3][1..], [1, 2][0], 'abc'[..2]", LANG_AST_SLICE, 0, 2},
-    {"MERGE (a:A {k: 1}) ON CREATE SET a.c = 1 ON MATCH SET a.m = 2, a += {x: 1} RETURN a", CY_AST_SET_ITEM, 0, 1},
+    {"MERGE (a:A {k: 1}) ON CREATE SET a.c = 1 ON MATCH SET a.m = 2, a += {x: 1} RETURN a", CY_AST_SET_ITEM, 0, 3},
     {"MATCH (a) SET a:B, a.x = 1 REMOVE a:C, a.y DETACH DELETE a", CY_AST_CLAUSE, CY_KW_DELETE, 1},
     {"CALL db.labels() YIELD label AS l WHERE l <> 'x' RETURN l", CY_AST_PROCEDURE, 0, 1},
     {"CALL test.proc", CY_AST_PROCEDURE, 0, 1},
@@ -75,6 +75,8 @@ static const struct probe probes[] = {
 };
 
 static const char *const refused[] = {
+    "MATCH (n) SET (n.x) = 5",
+    "MATCH (n) SET (n):L",
     "",
     "RETURN",
     "MATCH (a RETURN a",

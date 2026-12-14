@@ -254,6 +254,10 @@ CN_TEST(u_api_engine_statements)
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     S(conn, "RETURN 1 + 2 AS a, 'x' AS b, 1.5 AS c, true AS d, null AS e", "3,x,1.5,t,-;");
     S(conn, people, "");
+    CN_CHECK(run(conn, "MATCH ()-[r:K]->() DELETE r SET r.x = 1") == CN_ERR_ENTITY_NOT_FOUND);
+    CN_CHECK(strstr(cn_error_message(&last_error), "relationship") != nullptr);
+    CN_CHECK(run(conn, "MATCH (n:Q) DETACH DELETE n SET n.x = 1") == CN_ERR_ENTITY_NOT_FOUND);
+    CN_CHECK(strstr(cn_error_message(&last_error), "node") != nullptr);
     S(conn, "MATCH (n:P) WHERE n.age > 26 RETURN n.name", "Ann;Cid;");
     S(conn, "MATCH (n) WHERE n.name STARTS WITH 'D' RETURN n.name, n.age", "Dan,-;");
     S(conn, "MATCH (n:P) RETURN count(n), sum(n.age), min(n.age), max(n.age)", "3,90,25,35;");
@@ -1788,6 +1792,14 @@ CN_TEST(u_api_engine_two_databases)
     CN_CHECK(cn_connect(a, &conn_a, nullptr) == CN_OK && cn_connect(b, &conn_b, nullptr) == CN_OK);
     S(conn_a, "CREATE (:A {v: 1})", "");
     S(conn_b, "CREATE (:B {v: 1}), (:B {v: 2})", "");
+    static const char text[] = "RETURN size($x)";
+    char large[3001];
+    memset(large, 'x', sizeof large - 1);
+    large[sizeof large - 1] = 0;
+    cn_stmt stmt;
+    CN_CHECK(cn_prepare(conn_b, CN_LANG_OPENCYPHER, text, sizeof text - 1, 0, &stmt, &last_error) == CN_OK);
+    CN_CHECK(run_with(stmt, CN_TYPE_STRING, large) == CN_OK && strcmp(got.bytes, "3000;") == 0);
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     S(conn_a, "MATCH (n) RETURN count(*)", "1;");
     S(conn_b, "MATCH (n) RETURN count(*)", "2;");
     CN_CHECK(cn_disconnect(conn_a) == CN_OK && cn_disconnect(conn_b) == CN_OK);

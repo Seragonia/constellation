@@ -134,6 +134,8 @@ static void refusals_body(void *arg, uint32_t, int *failed)
         {"VERSION \"1.2\" SELECT * {}", CN_ERR_UNSUPPORTED, "SPARQL 1.2 keywords"},
         {"SELECT * { ?s ?p \"a\"@en--ltr }", CN_ERR_UNSUPPORTED, "base directions"},
         {"SELECT * { ?s <p> ?o } LIMIT 9223372036854775808", CN_ERR_UNSUPPORTED, "LIMIT and OFFSET above"},
+        {"SELECT * { VALUES (?x $x) { (1 2) } }", CN_ERR_SEMANTIC, "twice in the VALUES header"},
+        {"SELECT * {} VALUES (?x ?x) { (1 2) }", CN_ERR_SEMANTIC, "twice in the VALUES header"},
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         plan_ref root = 0;

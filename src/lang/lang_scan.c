@@ -298,13 +298,13 @@ static cn_status bad_unicode(struct lang_scanner *scan, uint64_t pos)
     return scan_error(scan, LANG_DETAIL_INVALID_UNICODE_LITERAL, pos, "invalid unicode escape");
 }
 
-/* GraphQL \u: \u{hex}, or \uXXXX where a high surrogate must be followed by \uXXXX of a low one. */
-static cn_status escape_graphql_u(struct lang_scanner *scan, uint64_t pos, uint32_t *span, int64_t *code_point)
+/* A UTF-16 escape pair encodes one scalar. Only GraphQL also accepts the braced spelling. */
+static cn_status escape_u(struct lang_scanner *scan, uint64_t pos, uint32_t *span, int64_t *code_point)
 {
     int32_t chr = 0;
     uint32_t value = 0, count = 0;
     CN_TRY(scan_at(scan, pos + 2, &chr));
-    if (chr == '{') {
+    if (chr == '{' && scan_flag(scan, LANG_SCAN_ESCAPE_GRAPHQL)) {
         for (uint64_t i = pos + 3;; i++) {
             CN_TRY(scan_at(scan, i, &chr));
             if (chr == '}' && count > 0) {
@@ -355,7 +355,7 @@ static cn_status scan_escape(struct lang_scanner *scan, uint64_t pos, uint32_t *
         *code_point = '/';
         return CN_OK;
     }
-    if (graphql && next == 'u') return escape_graphql_u(scan, pos, span, code_point);
+    if (next == 'u' && !java) return escape_u(scan, pos, span, code_point);
     if (java && (next == '\n' || next == '\r')) {
         int32_t after = 0;
         CN_TRY(scan_at(scan, pos + 2, &after));

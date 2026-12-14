@@ -797,6 +797,12 @@ static cn_status oc_prop_reader(struct opt_state *state, const struct plan_node 
     *through = node->child_count == 1 && !opt_writes(node);
     *stop = false;
     switch (node->op) {
+    case PLAN_OP_EXPAND: {
+        struct plan_expand expand;
+        CN_TRY(opt_read(state->arena, node->params, &expand, sizeof expand));
+        *through = *through && (expand.flags & PLAN_PARAM_OPTIONAL) && expand.unique == 0;
+        return CN_OK;
+    }
     case PLAN_OP_FILTER:
     case PLAN_OP_LIMIT: return CN_OK;
     case PLAN_OP_SORT:
@@ -855,18 +861,17 @@ static cn_status oc_scan_take(struct opt_state *state, plan_ref scan, const stru
 
 /* Bounds from the conjuncts of a Filter predicate that compare a property column with a constant or a parameter. */
 static cn_status oc_prop_bounds(struct opt_state *state, plan_ref predicate, const struct oc_props *props,
-                                plan_ref *bounds)
+                                plan_ref *bounds, uint16_t *early)
 {
-    struct plan_expr top;
-    CN_TRY(opt_read(state->arena, predicate, &top, sizeof top));
-    const uint32_t n = top.kind == PLAN_EXPR_AND ? top.child_count : 1;
-    for (uint32_t i = 0; i < n; i++) {
-        struct plan_expr cmp = top, side[2];
-        plan_ref ref = predicate, sides[2] = {0};
-        if (top.kind == PLAN_EXPR_AND) {
-            CN_TRY(plan_list_get(state->arena, top.children, i, &ref));
-            CN_TRY(opt_read(state->arena, ref, &cmp, sizeof cmp));
-        }
+    plan_ref items = 0;
+    uint64_t n = 0, matched = 0;
+    CN_TRY(opt_conjuncts(state, predicate, &items));
+    CN_TRY(plan_list_count(state->arena, items, &n));
+    for (uint64_t i = 0; i < n; i++) {
+        struct plan_expr cmp, side[2];
+        plan_ref ref = 0, sides[2] = {0};
+        CN_TRY(plan_list_get(state->arena, items, i, &ref));
+        CN_TRY(opt_read(state->arena, ref, &cmp, sizeof cmp));
         if (cmp.kind != PLAN_EXPR_COMPARE || cmp.child_count != 2 || cmp.op == PLAN_CMP_NE) continue;
         for (uint32_t k = 0; k < 2; k++) {
             CN_TRY(plan_list_get(state->arena, cmp.children, k, &sides[k]));
@@ -889,7 +894,9 @@ static cn_status oc_prop_bounds(struct opt_state *state, plan_ref predicate, con
         plan_ref object = 0;
         CN_TRY(opt_new(state->arena, &bound, sizeof bound, &object));
         CN_TRY(plan_list_append(state->arena, bounds, object));
+        matched++;
     }
+    if (early && matched == n && n <= UINT16_MAX) *early = (uint16_t)n;
     return CN_OK;
 }
 
@@ -957,7 +964,10 @@ cn_status opt_scan_props(struct opt_state *state, uint64_t index)
                 struct plan_scan taken;
                 CN_TRY(oc_scan_take(state, ref, &node, &props, &params_ref));
                 CN_TRY(opt_read(state->arena, params_ref, &taken, sizeof taken));
-                if (taken.predicate != 0) CN_TRY(oc_prop_bounds(state, taken.predicate, &props, &bounds));
+                if (taken.predicate != 0) {
+                    CN_TRY(oc_prop_bounds(state, taken.predicate, &props, &bounds, &taken.early_bounds));
+                    CN_TRY(opt_write(state->arena, params_ref, &taken, sizeof taken));
+                }
                 scan_params = params_ref;
             }
             // The Scan's own predicate and the Filters right above it: nothing between reads a value of a leaf passed
@@ -966,7 +976,7 @@ cn_status opt_scan_props(struct opt_state *state, uint64_t index)
             if (filters) {
                 struct plan_filter filter;
                 CN_TRY(opt_read(state->arena, params_ref, &filter, sizeof filter));
-                CN_TRY(oc_prop_bounds(state, filter.predicate, &props, &bounds));
+                CN_TRY(oc_prop_bounds(state, filter.predicate, &props, &bounds, nullptr));
                 filtered++;
             }
             CN_TRY(oc_commit_add(state, ref, params_ref, columns));

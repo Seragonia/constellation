@@ -42,7 +42,7 @@ public final class EngineTest {
         Path dir = Files.createDirectories(
                 Paths.get(System.getProperty("java.io.tmpdir"), "cn-engine-" + ProcessHandle.current().pid()));
         Path file = dir.resolve("engine.cndb");
-        Database.Options create = new Database.Options().flags(Database.OPEN_CREATE);
+        Database.Options create = new Database.Options().flags(Database.OPEN_CREATE | Database.OPEN_ALLOW_UNVERIFIED_FS);
         try (Database db = Database.open(file.toString(), create); Connection conn = db.connect()) {
             parameters(conn);
             largeValues(conn);
@@ -51,7 +51,7 @@ public final class EngineTest {
             errors(conn);
             cancel(conn);
         }
-        Database.Options mustExist = new Database.Options().flags(Database.OPEN_MUST_EXIST);
+        Database.Options mustExist = new Database.Options().flags(Database.OPEN_MUST_EXIST | Database.OPEN_ALLOW_UNVERIFIED_FS);
         try (Database db = Database.open(file.toString(), mustExist); Connection conn = db.connect();
                 Result r = conn.execute("MATCH (t:T) RETURN t.v"); Batch b = r.next()) {
             Check.equal(2L, b.getObject(0, 0));
@@ -86,7 +86,8 @@ public final class EngineTest {
 
     // CN_TEST(s_api_large_map_key)
     private static void largeMapKey(Path file) throws IOException {
-        Database.Options limited = new Database.Options().flags(Database.OPEN_CREATE).memoryLimit(32L << 20);
+        Database.Options limited = new Database.Options().flags(Database.OPEN_CREATE | Database.OPEN_ALLOW_UNVERIFIED_FS)
+                .memoryLimit(32L << 20);
         try (Database db = Database.open(file.toString(), limited); Connection conn = db.connect()) {
             try (Statement stmt = conn.prepare("CREATE (:K {m: $m})")) {
                 stmt.bindWriter("m").beginMap().keyStream(new KeyStream()).scalar(1L).end();
@@ -135,6 +136,8 @@ public final class EngineTest {
             new RdfTerm(RdfTerm.IRI, "http://example.org/a", "", "", RdfTerm.DIR_NONE),
             Arrays.asList(1L, Arrays.asList(2.0)), map};
         for (Object v : same) Check.equal(v, echo(conn, v));
+        Check.equal(Arrays.asList(1.0, 2.0), echo(conn, new float[] {1f, 2f}));
+        Check.equal(List.of(List.of(1L, 2L)), echo(conn, new long[][] {{1, 2}}));
         Check.that(Arrays.equals(new byte[] {0, -1}, (byte[]) echo(conn, new byte[] {0, -1})), "bytes");
     }
 

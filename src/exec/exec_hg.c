@@ -236,7 +236,22 @@ static bool hg_slot_put(struct exec_hg *hg, uint64_t hash, uint64_t seq, uint32_
     uint64_t n = hg_slots(hg);
     hash = hg_placed(hg, hash);
     uint64_t i = hg_home(hash, n);
-    while (i < n && *hg_slot(&hg->segs, i) != 0 && hg_cmp_order(hg, *hg_slot(&hg->segs, i), hash, seq) <= 0) i++;
+    // Past a hole every home is greater than this hash's home, so an upper bound may skip whole runs.
+    uint64_t end = i;
+    for (uint64_t step = 1; end < n; step *= 2) {
+        uint64_t slot = *hg_slot(&hg->segs, end);
+        if (slot == 0 || hg_cmp_order(hg, slot, hash, seq) > 0) break;
+        i = end + 1;
+        end = step < n - end ? end + step : n;
+    }
+    while (i < end) {
+        uint64_t mid = i + (end - i) / 2;
+        uint64_t slot = *hg_slot(&hg->segs, mid);
+        if (slot == 0 || hg_cmp_order(hg, slot, hash, seq) > 0)
+            end = mid;
+        else
+            i = mid + 1;
+    }
     if (i == n) return false;
     uint64_t j = i;
     while (j < n && *hg_slot(&hg->segs, j) != 0) j++;

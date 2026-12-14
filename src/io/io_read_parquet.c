@@ -203,6 +203,9 @@ static cn_status zstd_pages(struct io_reader_state *reader, uint8_t saved[TMP_SA
     if (!*any) return CN_OK;
     struct io_codec *codec = (struct io_codec *)pq_win(reader, PQ_WIN_CODEC);
     CN_TRY(io_codec_open_kept(codec, &reader->ctx->run, IO_CODEC_ZSTD, UINT64_MAX));
+    struct io_hist_cache cache = {.ctx = &reader->ctx->run};
+    struct io_codec_state *decoder = (struct io_codec_state *)codec->state;
+    ((struct io_hist_state *)decoder->hist.state)->cache = &cache;
     cn_status status = CN_OK;
     for (uint32_t leaf = 0; leaf < pstate->n_leaves && status == CN_OK; leaf++) {
         status = pq_slot_get(reader, leaf, &slot);
@@ -242,6 +245,7 @@ struct chunk_walk {
     struct tmp_stream page;  /* one page of another codec, decompressed */
     struct tmp_stream dict;
     uint64_t dict_n;
+    uint64_t dict_stride;
     uint64_t paged_pos;
 };
 
@@ -305,6 +309,7 @@ static cn_status dictionary(struct io_reader_state *reader, const struct pq_leaf
     CN_TRY(tmp_stream_create(&reader->ctx->run, TMP_REWINDABLE, &walk->dict));
     struct pq_sink sink = {.stream = &walk->dict, .count_only = true};
     CN_TRY(pq_decode_page(reader, leaf, page, nullptr, &sink));
+    walk->dict_stride = sink.stride;
     sink = (struct pq_sink){.stream = &walk->dict};
     CN_TRY(pq_decode_page(reader, leaf, page, nullptr, &sink));
     walk->dict_n = page->num_values;
@@ -332,7 +337,9 @@ static cn_status decode_column(struct io_reader_state *reader, const struct pq_s
             } else {
                 if (values + page.num_values > chunk->num_values)
                     return corrupt(reader, pos, "Parquet pages hold more values than their column chunk");
-                struct pq_dict dict = {.stream = walk->dict_n > 0 ? &walk->dict : nullptr, .n = walk->dict_n};
+                struct pq_dict dict = {.stream = walk->dict_n > 0 ? &walk->dict : nullptr,
+                                       .n = walk->dict_n,
+                                       .stride = walk->dict_stride};
                 struct pq_sink sink = {.stream = &pstate->cells.live, .length = pstate->cells.live.length};
                 CN_TRY(pq_decode_page(reader, leaf, &page, &dict, &sink));
                 values += page.num_values;

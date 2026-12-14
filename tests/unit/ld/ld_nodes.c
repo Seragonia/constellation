@@ -18,6 +18,7 @@ enum : uint64_t { G_FIRST = 200, ROWS_BIG = 100000, ROWS_RELS = 500000, NAME_LON
 static struct txn_test ld_test;
 /* Whether the last load that succeeded resolved its relationship ends through the key map. */
 static bool keymap_last;
+static bool direct_build_last, ordered_last;
 static uint8_t phase_last; /* the phase the last run_load's job stopped in */
 static char csv_big[ROWS_BIG * 32];
 static char csv_long[NAME_LONG + 64];
@@ -198,6 +199,7 @@ static bool install_published(struct txn *txn)
 
 /* Called by run_load after its transaction began and before its job opens, when set. */
 static void (*step_hook)(void);
+static bool deny_growth;
 
 /* Runs the load of job_spec in a transaction of its own; committed on success. The status of the load, and its result. */
 static cn_status run_load(struct ld_spec *job_spec, uint64_t instance_seq_node, mem_account account, struct ld_result *result)
@@ -218,6 +220,12 @@ static cn_status run_load(struct ld_spec *job_spec, uint64_t instance_seq_node, 
     struct base_error err = {0};
     if (status == CN_OK && step_hook != nullptr)
         step_hook();
+    // Admission changes the free grant. Take the remainder only once the transaction has started.
+    mem_account hog = 0;
+    if (status == CN_OK && deny_growth) {
+        status = mem_account_open(exec.run.runtime, 0, UINT32_MAX, &hog);
+        deny_growth = false;
+    }
     if (status == CN_OK)
         status = ld_job_open(&job, &env, job_spec, &no_cancel, &err);
     bool done = false;
@@ -231,9 +239,15 @@ static cn_status run_load(struct ld_spec *job_spec, uint64_t instance_seq_node, 
     phase_last = ((const struct ld_state *)(const void *)job.state)->phase;
     if (status == CN_OK) {
         ld_job_result(&job, result);
-        keymap_last = ((const struct ld_state *)(const void *)job.state)->keymap_used;
+        const struct ld_state *state = (const struct ld_state *)(const void *)job.state;
+        keymap_last = state->keymap_used;
+        ordered_last = state->keymap_used && state->out_ordered;
+        direct_build_last = !state->stream_open[LD_S_IN_SORTED] && !state->stream_open[LD_S_RTYPE_SORTED] &&
+                            !state->stream_open[LD_S_PROPS_SORTED] && !state->stream_open[LD_S_EPROPS_SORTED] &&
+                            !state->stream_open[LD_S_LABELS_SORTED] && !state->sorter_open;
     }
     ld_job_close(&job);
+    if (hog) mem_account_close(exec.run.runtime, hog);
     if (exec.lobs != nullptr)
         exec_lobs_close(exec.lobs);
     if (status == CN_OK && result->path == LD_PATH_FAST && result->rows_read != 0 && !install_published(txn))
@@ -564,6 +578,7 @@ static void rels_body(void *, uint32_t, int *failed)
     CN_CHECK(load_full(persons, sizeof persons - 1, knows, sizeof knows - 1, "g", 0, ld_test.b.ctx.account, &result) ==
              CN_OK);
     CN_CHECK(result.nodes_loaded == 2 && result.rels_loaded == 1);
+    CN_CHECK(ordered_last);
 
     struct txn *txn = nullptr;
     CN_CHECK(read_begin(&txn) == CN_OK);
@@ -634,6 +649,7 @@ static void rels_big_body(void *, uint32_t, int *failed)
     mem_account_close(ld_test.b.s.base.runtime, capped);
     CN_CHECK(status == CN_OK);
     CN_CHECK(result.nodes_loaded == ROWS_BIG && result.rels_loaded == ROWS_RELS);
+    CN_CHECK(direct_build_last);
 
     struct txn *txn = nullptr;
     CN_CHECK(read_begin(&txn) == CN_OK);
@@ -658,6 +674,31 @@ CN_TEST(u_ld_nodes_csv)
 CN_TEST(u_ld_rels_csv)
 {
     run_fixture(failed, rels_body);
+}
+
+static void sort_grant_body(void *, uint32_t, int *failed)
+{
+    static struct ld_state state;
+    struct exec_ctx exec = {.run = ld_test.b.ctx};
+    state.exec = &exec;
+    mem_runtime *runtime = exec.run.runtime;
+    CN_CHECK(mem_account_open(runtime, CAPPED_SLABS, CAPPED_SLABS, &exec.run.account) == CN_OK);
+    CN_CHECK(ld_sort_open(&state, 32) == CN_OK);
+    const uint32_t grant = mem_grant_of(runtime, exec.run.account);
+    ld_sort_close(&state);
+    CN_CHECK(ld_key_sort_open(&state) == CN_OK);
+    static const uint8_t payload[32768];
+    for (uint32_t i = 0; i < 16; i++)
+        CN_CHECK(ld_sort_add(&state, payload, 16, i, payload, sizeof payload) == CN_OK);
+    ld_sort_close(&state);
+    const uint32_t left = mem_grant_of(runtime, exec.run.account);
+    mem_account_close(runtime, exec.run.account);
+    CN_CHECK(grant > CAPPED_SLABS && left == CAPPED_SLABS);
+}
+
+CN_TEST(u_ld_sort_grant)
+{
+    run_fixture(failed, sort_grant_body);
 }
 
 CN_TEST(u_ld_rels_scale)
@@ -1925,14 +1966,12 @@ static void keymap_body(void *, uint32_t, int *failed)
     static const uint32_t order[5] = {0, 1, 2, 3, 4};
     struct ld_result on = {0}, off = {0};
     CN_CHECK(load_list(descs, order, 5, "k_on", ld_test.b.ctx.account, &on) == CN_OK);
-    CN_CHECK(keymap_last);
+    CN_CHECK(keymap_last && !ordered_last);
     CN_CHECK(on.nodes_loaded == KM_PEOPLE + KM_FIRMS && on.rels_loaded == KM_KNOWS + KM_WORKS + KM_LIKES);
 
     // Every grant is refused from here: the key map is not built, and the merges resolve the ends.
-    mem_account hog = 0;
-    CN_CHECK(mem_account_open(ld_test.b.s.base.runtime, 0, UINT32_MAX, &hog) == CN_OK);
+    deny_growth = true;
     const cn_status status = load_list(descs, order, 5, "k_off", ld_test.b.ctx.account, &off);
-    mem_account_close(ld_test.b.s.base.runtime, hog);
     CN_CHECK(status == CN_OK && !keymap_last);
     CN_CHECK(off.nodes_loaded == on.nodes_loaded && off.rels_loaded == on.rels_loaded);
 
@@ -1969,11 +2008,9 @@ static void keymap_missing_body(void *, uint32_t, int *failed)
     snprintf(on_message, sizeof on_message, "%s", ld_test.b.ctx.error->message);
     CN_CHECK(strstr(on_message, "has no source node") != nullptr);
 
-    mem_account hog = 0;
-    CN_CHECK(mem_account_open(ld_test.b.s.base.runtime, 0, UINT32_MAX, &hog) == CN_OK);
+    deny_growth = true;
     const cn_status off = load_full(persons, sizeof persons - 1, rels, sizeof rels - 1, "moff", 0, ld_test.b.ctx.account,
                                     &result);
-    mem_account_close(ld_test.b.s.base.runtime, hog);
     CN_CHECK(off == CN_ERR_CONSTRAINT);
     CN_CHECK(ld_test.b.ctx.error != nullptr && strcmp(ld_test.b.ctx.error->message, on_message) == 0);
 
@@ -2518,11 +2555,9 @@ static void reject_big_body(void *, uint32_t, int *failed)
 
     // The key map refused: the same counts, and the same reject stream.
     collected.len = 0;
-    mem_account hog = 0;
-    CN_CHECK(mem_account_open(ld_test.b.s.base.runtime, 0, UINT32_MAX, &hog) == CN_OK);
+    deny_growth = true;
     const cn_status status = reject_load(rej_big_persons, rej_big_persons_len, rej_big_rels, rej_big_rels_len, "rb_off",
                                          &sink, UINT64_MAX, LD_MISSING_REJECT, ld_test.b.ctx.account, &off);
-    mem_account_close(ld_test.b.s.base.runtime, hog);
     CN_CHECK(status == CN_OK && !keymap_last);
     CN_CHECK(off.rows_read == on.rows_read && off.rows_rejected == on.rows_rejected && off.rels_loaded == on.rels_loaded);
     CN_CHECK(collected.len == reject_on_len && memcmp(collected.bytes, reject_on_bytes, reject_on_len) == 0);

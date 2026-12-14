@@ -378,7 +378,7 @@ struct plan_scan_bound {
 struct plan_scan {
     uint8_t element;
     uint8_t count;
-    uint8_t pad[2];
+    uint16_t early_bounds; /* leading bounds from a scan predicate made entirely of bound comparisons */
     uint32_t out_col;
     uint64_t graph;
     plan_ref labels;
@@ -457,6 +457,7 @@ struct plan_multiway_expand {
     uint32_t n_ranges;
     uint64_t graph;
     plan_ref ranges;
+    uint64_t adj_min_rows; /* first input row that builds adjacency sets, zero for ranges only */
 };
 
 /* One edge of a path automaton: from state to state over one relationship of types matching predicate, or, with

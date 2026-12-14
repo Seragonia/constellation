@@ -91,6 +91,7 @@ struct opt_col_map {
 };
 cn_status opt_expr_copy(struct plan_arena *arena, plan_ref root, const struct opt_col_map *map, plan_ref *out);
 struct opt_state;
+cn_status opt_pred_scan(struct opt_state *state, plan_ref root, plan_ref *cols, uint8_t *flags);
 /* Column remaps (opt_cols.c). The node's parameters with every input column passed through input and every output
  * column through output, as a new record; known is false for an operator the remap does not cover, params then the
  * node's own. */
@@ -103,6 +104,7 @@ cn_status opt_cols_order(struct opt_state *state, uint64_t index);
 /* Gives a node Scan without a child, at the walk's entry index, the properties of its element that the operators above
  * it read, up to the first that rebuilds its row, as columns after the element (plan_scan.props). */
 cn_status opt_scan_props(struct opt_state *state, uint64_t index);
+cn_status opt_conjuncts(struct opt_state *state, plan_ref pred, plan_ref *out);
 /* Both collect their writes in state->commit; each step applies the next one. */
 cn_status opt_cols_commit_step(struct opt_state *state);
 /* An expression of kind with the given children. */

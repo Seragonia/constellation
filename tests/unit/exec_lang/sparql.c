@@ -307,6 +307,8 @@ CN_TEST(u_exec_lang_sparql_bind)
         S("SELECT ?z WHERE { BIND ('a' AS ?z) }", "a;"),
         /* 1 / 0 in BIND leaves the variable unbound ("-"), and COALESCE takes its alternative. */
         S("SELECT ?e WHERE { BIND (1 / 0 AS ?e) }", "-;"),
+        S("SELECT (1.0 / 0.0 AS ?e) WHERE {}", "-;"),
+        S("SELECT (COALESCE(1.0 / 0, 'err') AS ?x) WHERE {}", "err;"),
         S("SELECT (COALESCE(?u, 'err') AS ?x) WHERE { BIND (1 / 0 AS ?u) }", "err;"),
     };
     RUN(list);
@@ -483,6 +485,8 @@ CN_TEST(u_exec_lang_sparql_graph)
           "<e:Ann>,<e:likes>,<e:Cid>;<e:Dan>,<e:knows>,<e:Ann>;<e:Dan>,<e:name>,Dan;"),
         S("SELECT ?g ?s WHERE { GRAPH ?g { ?s <e:name> 'Dan' } }", "<e:g1>,<e:Dan>;"),
         S("SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s ?p ?o } }", "<e:g1>;"),
+        S("SELECT ?g WHERE { GRAPH ?g {} }", "<e:g1>;"),
+        S("ASK { GRAPH <e:nope> {} }", "false;"),
         S("SELECT ?s WHERE { GRAPH <e:g1> { ?s <e:knows> ?o } }", "<e:Dan>;"),
         S("SELECT ?x WHERE { GRAPH <e:nope> { ?s ?p ?x } }", ""),
         S("ASK { ?s <e:knows> <e:Cid> }", "true;"),
@@ -518,6 +522,7 @@ CN_TEST(u_exec_lang_sparql_functions)
         S("SELECT (ENCODE_FOR_URI('a b') AS ?x) WHERE {}", "a%20b;"),
         S("SELECT (IRI('e:Bob') AS ?x) WHERE {}", "<e:Bob>;"),
         S("SELECT (STR(3) AS ?x) WHERE {}", "3;"),
+        S("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT (ROUND('-0.4'^^xsd:double) AS ?x) {}", "-0.0;"),
     };
     RUN(list);
 }

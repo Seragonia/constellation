@@ -233,6 +233,7 @@ struct pq_page {
 struct pq_sink {
     struct tmp_stream *stream;
     uint64_t length;
+    uint64_t stride;
     bool count_only;
 };
 
@@ -240,6 +241,7 @@ struct pq_sink {
 struct pq_dict {
     struct tmp_stream *stream;
     uint64_t n;
+    uint64_t stride; /* zero for variable-sized records */
 };
 
 /* The page's values as records into sink; dict for the dictionary-encoded ones. A nested leaf's records carry their

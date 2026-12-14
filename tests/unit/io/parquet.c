@@ -382,6 +382,8 @@ static void refuse_body(void *arg, uint32_t, int *failed)
     CN_CHECK(refused(&fix, nullptr, g_file, len, true, CN_ERR_UNSUPPORTED, "encrypted"));
     len = io_test_file("pq_two_schemas.parquet", g_file, FILE_MAX);
     CN_CHECK(refused(&fix, nullptr, g_file, len, true, CN_ERR_IMPORT_CORRUPT, "repeats a field"));
+    len = io_test_file("pq_decimal_scale.parquet", g_file, FILE_MAX);
+    CN_CHECK(refused(&fix, nullptr, g_file, len, true, CN_ERR_IMPORT_CORRUPT, "DECIMAL precision or scale"));
     // A TIME(MICROS) value that wraps once scaled to nanoseconds.
     len = io_test_file("pq_time_wrap.parquet", g_file, FILE_MAX);
     CN_CHECK(refused(&fix, nullptr, g_file, len, true, CN_ERR_IMPORT_CORRUPT, "time outside the day"));

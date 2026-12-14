@@ -31,6 +31,10 @@ struct scan_area {
     uint64_t graphs[GRAPHS_MAX];
     uint8_t terms[4][TERM_BYTES];
     struct exec_vprog vprog; /* the predicate as batch steps, for a column Scan's finished batch */
+    uint8_t equal[64];
+    uint32_t equal_len, equal_prop;
+    int64_t first_day, last_day;
+    uint32_t date_prop;
 };
 static_assert(sizeof(struct scan_area) <= MEM_SLAB_BYTES);
 
@@ -272,7 +276,7 @@ static cn_status head_write(struct val_sink *sink, const uint8_t *bytes, uint32_
 /* Narrows the cursor's zone-map bounds to a Filter's comparison of its property with a value: the first 8 bytes of
  * the value's openCypher key, zero padded like the leaves' summaries, so a leaf outside them holds no value that
  * compares true. Only numbers and strings, whose keys order as openCypher compares them; NaN never bounds. */
-static cn_status bound_add(struct exec_ctx *ctx, struct scan_state *state, plan_ref ref)
+static cn_status bound_add(struct exec_ctx *ctx, struct scan_state *state, plan_ref ref, bool early)
 {
     struct plan_scan_bound bound;
     val_ref value;
@@ -282,9 +286,31 @@ static cn_status bound_add(struct exec_ctx *ctx, struct scan_state *state, plan_
     CN_TRY(exec_expr_open(&program, ctx, bound.value));
     cn_status status = exec_expr_eval(&program, nullptr, 0, &value);
     struct head_sink sink = {{head_write}, {0}, 0};
-    const bool keyed = value.tag == FMT_TAG_STRING || value.tag == FMT_TAG_INTEGER ||
-                       (value.tag == FMT_TAG_FLOAT && value.u.f == value.u.f);
+    const bool keyed = status == CN_OK && (value.tag == FMT_TAG_STRING || value.tag == FMT_TAG_INTEGER ||
+                                           value.tag == FMT_TAG_DATE ||
+                                           (value.tag == FMT_TAG_FLOAT && value.u.f == value.u.f));
     if (status == CN_OK && keyed) status = val_key(&value, VAL_CMP_CYPHER, ctx->run.pool, &sink.base);
+    struct scan_area *area = area_of(state);
+    if (status == CN_OK && early && bound.op == PLAN_CMP_EQ && value.tag == FMT_TAG_STRING &&
+        value.u.s.len <= sizeof area->equal) {
+        area->equal_prop = bound.prop;
+        area->equal_len = (uint32_t)value.u.s.len;
+        if (area->equal_len != 0) memcpy(area->equal, value.u.s.ptr, area->equal_len);
+    }
+    if (status == CN_OK && early && value.tag == FMT_TAG_DATE &&
+        (area->date_prop == UINT32_MAX || area->date_prop == bound.prop)) {
+        int64_t day;
+        memcpy(&day, value.u.raw, sizeof day);
+        area->date_prop = bound.prop;
+        if (bound.op == PLAN_CMP_GE || bound.op == PLAN_CMP_GT || bound.op == PLAN_CMP_EQ) {
+            day += bound.op == PLAN_CMP_GT;
+            if (day > area->first_day) area->first_day = day;
+        }
+        if (bound.op == PLAN_CMP_LE || bound.op == PLAN_CMP_LT || bound.op == PLAN_CMP_EQ) {
+            day -= bound.op == PLAN_CMP_LT;
+            if (day < area->last_day) area->last_day = day;
+        }
+    }
     exec_expr_close(&program);
     CN_TRY(status);
     if (!keyed) return CN_OK;
@@ -304,7 +330,7 @@ static cn_status bound_add(struct exec_ctx *ctx, struct scan_state *state, plan_
 }
 
 static cn_status props_open(exec_op *oper, struct exec_ctx *ctx, struct scan_state *state, plan_ref list,
-                            plan_ref bounds)
+                            plan_ref bounds, uint16_t early)
 {
     uint64_t n = 0;
     CN_TRY(plan_list_count(ctx->arena, list, &n));
@@ -326,7 +352,7 @@ static cn_status props_open(exec_op *oper, struct exec_ctx *ctx, struct scan_sta
     for (uint64_t i = 0; i < n_bounds && (sem.cmp_mode == 0 || sem.cmp_mode == VAL_CMP_CYPHER); i++) {
         plan_ref ref = 0;
         CN_TRY(plan_list_get(ctx->arena, bounds, i, &ref));
-        CN_TRY(bound_add(ctx, state, ref));
+        CN_TRY(bound_add(ctx, state, ref, i < early));
     }
     return CN_OK;
 }
@@ -341,12 +367,16 @@ static cn_status scan_open(exec_op *oper, struct exec_ctx *ctx)
     CN_TRY(exec_object_get(ctx, node.params, &params, sizeof params));
     *state = (struct scan_state){.graph = params.graph, .out_col = params.out_col, .has_child = node.child_count > 0};
     CN_TRY(exec_op_slab(oper, &state->slab));
+    area_of(state)->equal_prop = UINT32_MAX;
+    area_of(state)->date_prop = UINT32_MAX;
+    area_of(state)->first_day = INT64_MIN;
+    area_of(state)->last_day = INT64_MAX;
     if (params.predicate != 0) {
         CN_TRY(exec_expr_open(&state->pred, ctx, params.predicate));
         state->has_pred = 1;
     }
     if (params.props != 0 && params.element != PLAN_ELEMENT_NODE) return CN_ERR_INTERNAL;
-    if (params.props != 0) CN_TRY(props_open(oper, ctx, state, params.props, params.prop_bounds));
+    if (params.props != 0) CN_TRY(props_open(oper, ctx, state, params.props, params.prop_bounds, params.early_bounds));
     if (params.element == PLAN_ELEMENT_QUAD) return quad_open(ctx, state, &params);
     if (params.count != 0) {
         if (params.element != PLAN_ELEMENT_NODE || state->has_child || state->has_pred || params.props != 0)
@@ -1281,6 +1311,7 @@ static cn_status columns_bulk(struct exec_ctx *ctx, struct scan_state *state, st
             }
             cells[base + k] = bits;
             bit_set(valid, base + k);
+            prop->at++;
         }
     }
     // The cursors walked before the value that did not fit stand past the rows left out: they open again at the next
@@ -1327,6 +1358,47 @@ static cn_status columns_rows(struct exec_ctx *ctx, struct scan_state *state, st
 {
     const uint32_t col = state->tag == FMT_KS_NODE ? 0 : 1;
     while (*at < block->n_rows && !*end && out->rows < out->capacity) {
+        // Reject string mismatches before constructing the row. Other types still use the expression evaluator.
+        const struct scan_area *area = area_of(state);
+        if (area->date_prop != UINT32_MAX) {
+            const uint64_t node = block->columns[col][*at];
+            struct scan_prop *prop = prop_of(state, area->date_prop);
+            const struct fmt_value_ref *val = prop_here(prop, node);
+            if (val == nullptr) CN_TRY(prop_seek(ctx, state, area->date_prop, node, &val));
+            if (val == nullptr) {
+                (*at)++;
+                continue;
+            }
+            if (val->tag == FMT_TAG_DATE && val->body.len == 8) {
+                int64_t day;
+                memcpy(&day, val->body.ptr, sizeof day);
+                if (day < area->first_day || day > area->last_day) {
+                    prop->at++;
+                    (*at)++;
+                    continue;
+                }
+            }
+        }
+        if (area->equal_prop != UINT32_MAX) {
+            const uint64_t node = block->columns[col][*at];
+            struct scan_prop *prop = prop_of(state, area->equal_prop);
+            const struct fmt_value_ref *val = prop_here(prop, node);
+            if (val == nullptr) CN_TRY(prop_seek(ctx, state, area->equal_prop, node, &val));
+            if (val == nullptr) {
+                (*at)++;
+                continue;
+            }
+            if (val->tag == FMT_TAG_STRING) {
+                // A short string's canonical length takes one byte.
+                static_assert(sizeof area->equal < 128);
+                if (val->body.len != area->equal_len + 1 || val->body.ptr[0] != area->equal_len ||
+                    memcmp(val->body.ptr + 1, area->equal, area->equal_len) != 0) {
+                    prop->at++;
+                    (*at)++;
+                    continue;
+                }
+            }
+        }
         CN_TRY(exec_batch_row_begin(out));
         bool keep = true;
         cn_status status = row_cells(ctx, state, out, block->columns[col][*at], end);

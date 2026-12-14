@@ -173,6 +173,8 @@ CN_TEST(u_cli_param_parse)
     CN_CHECK(name_len == 4 && type == CN_TYPE_DATETIME && strcmp(value, "2024-01-01T00:00:00Z") == 0);
     CN_CHECK(cli_param_parse("s=string:a=b:c", &name, &name_len, &type, &value) && strcmp(value, "a=b:c") == 0);
     CN_CHECK(cli_param_parse("j=json:{\"a\":[1]}", &name, &name_len, &type, &value) && type == CN_TYPE_JSON);
+    CN_CHECK(cli_param_parse("id=uuid:00010203-0405-0607-0809-0a0b0c0d0e0f", &name, &name_len, &type, &value) &&
+             type == CN_TYPE_UUID);
     CN_CHECK(cli_param_parse("n=null:", &name, &name_len, &type, &value) && type == CN_TYPE_NULL);
     CN_CHECK(!cli_param_parse("n=null:x", &name, &name_len, &type, &value));
     CN_CHECK(!cli_param_parse("=int:1", &name, &name_len, &type, &value));

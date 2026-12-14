@@ -159,6 +159,9 @@ static void convert_body(void *, uint32_t, int *failed)
     CN_CHECK(fn_gives("toString", (val_ref[]){fn_i(-7)}, 1, "'-7'") && fn_gives("toString", &yes, 1, "'true'"));
     CN_CHECK(fn_gives("toInteger", (val_ref[]){fn_s("2.5")}, 1, "2"));
     CN_CHECK(fn_gives("toInteger", (val_ref[]){fn_s("-42")}, 1, "-42"));
+    CN_CHECK(fn_gives("toInteger", (val_ref[]){fn_s("-9223372036854775809")}, 1, "null"));
+    CN_CHECK(fn_gives("toInteger", (val_ref[]){fn_s("-9223372036854775808")}, 1, "-9223372036854775808"));
+    CN_CHECK(fn_gives("toInteger", (val_ref[]){fn_s("1e2")}, 1, "100"));
     CN_CHECK(fn_gives("toInteger", (val_ref[]){fn_s("x")}, 1, "null"));
     CN_CHECK(fn_gives("toInteger", (val_ref[]){fn_f(-3.9)}, 1, "-3"));
     CN_CHECK(fn_fails("toInteger", &yes, 1, CN_ERR_TYPE));

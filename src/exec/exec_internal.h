@@ -299,6 +299,13 @@ static inline void exec_mode_value(uint8_t mode, val_ref *value)
 }
 uint64_t exec_key_col(const uint8_t *key, uint32_t col);
 
+struct exec_prop_slot {
+    uint64_t graph, node, key;
+    uint8_t len;
+    uint8_t bytes[39];
+};
+struct exec_prop_slot *exec_stmt_prop_slot(struct exec_ctx *ctx, uint64_t node, uint64_t key);
+
 /* Adjacency sets (exec_adj.c): one side's relationships of a graph, of up to EXEC_ADJ_TYPES types or of every type, as
  * (type, far, rel_id) in key order with each node's span by its id, in pc_arrays opened with PC_HINT_GROW. A statement
  * that writes nothing builds a set once, by one ordered scan, and every operator that asks for the same side and types
@@ -318,7 +325,7 @@ struct exec_adj {
     uint64_t types[EXEC_ADJ_TYPES];
     uint32_t n_types; /* 0: every type */
     uint8_t side;     /* 0 KS_OUT, 1 KS_IN */
-    uint8_t built, any;
+    uint8_t built, any, compact;
 };
 /* types sorted and distinct; more than EXEC_ADJ_TYPES gives the set of every type, which the caller filters. iter and
  * block are the caller's scratch for the scan; with a null iter nothing is built. *out is nullptr when the set is not
@@ -326,6 +333,7 @@ struct exec_adj {
 cn_status exec_adj_get(struct exec_ctx *ctx, uint64_t graph, uint32_t side, const uint64_t *types, uint32_t n_types,
                        struct store_iter *iter, struct fmt_block *block, struct exec_adj **out);
 cn_status exec_adj_span_of(struct exec_adj *adj, uint64_t node, struct exec_adj_span *span);
+cn_status exec_adj_read(struct exec_adj *adj, uint64_t start, uint32_t n, struct exec_adj_entry *out);
 /* The position in span of its first entry at or after (type, far). */
 cn_status exec_adj_seek(struct exec_adj *adj, const struct exec_adj_span *span, uint64_t type, uint64_t far_node,
                         uint64_t *pos);

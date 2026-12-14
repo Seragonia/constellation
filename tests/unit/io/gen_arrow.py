@@ -337,6 +337,7 @@ def write_errors():
 
     # A big-endian schema: a Schema table whose endianness is big, with no fields; the reader refuses it.
     write_corrupt("arrow_bigendian.arrow", big_endian_stream())
+    write_bad_footer_and_map(gfile)
 
     # An unknown body codec: the ZSTD file's codec (1, present in the table) set to a value no codec reads.
     zs = bytearray(open(zstd_path, "rb").read())
@@ -346,6 +347,32 @@ def write_errors():
     zs[field_at(bytes(zs), zcomp, 0)] = 5
     write_corrupt("arrow_unknown_codec.arrow", bytes(zs))
     return len(corrupt)
+
+
+def write_bad_footer_and_map(gfile):
+    b = bytearray(gfile)
+    footer = len(b) - 10 - i32(b, len(b) - 10)
+    schema = deref(b, field_at(b, deref(b, footer), 1))
+    vt = schema - i32(b, schema)
+    assert struct.unpack_from("<4H", b, vt) == (8, 8, 0, 4)
+    struct.pack_into("<4H", b, vt, 8, 16, 4, 12)
+    b[schema + 4:schema + 4] = struct.pack("<h6x", 1)
+    struct.pack_into("<i", b, len(b) - 10, len(b) - 10 - footer)
+    write_corrupt("arrow_bigendian_footer.arrow", b)
+
+    table = pa.table({"v": pa.array([[("a", 1), ("b", 2)]], pa.map_(pa.string(), pa.int32()))})
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table)
+    b = bytearray(sink.getvalue().to_pybytes())
+    root = messages(b)[1][1]
+    header = deref(b, field_at(b, root, 2))
+    nodes = deref(b, field_at(b, header, 1)) + 4
+    buffers = deref(b, field_at(b, header, 2)) + 4
+    # The low byte of the end offset doubles as a validity bitmap, 0b10.
+    struct.pack_into("<q", b, nodes + 16 + 8, 1)
+    struct.pack_into("<qq", b, buffers + 32, i64(b, buffers + 16) + 4, 1)
+    write_corrupt("arrow_null_entry.arrow", b)
 
 
 def big_endian_stream():

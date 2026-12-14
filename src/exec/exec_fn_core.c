@@ -372,6 +372,9 @@ static cn_status fn_to_integer(struct exec_ctx *ctx, const val_ref *args, uint32
         *out = int_value(whole);
         return CN_OK;
     }
+    // An overflowing integer can round back into range as a double.
+    if (!memchr(text.ptr, '.', text.len) && !memchr(text.ptr, 'e', text.len) && !memchr(text.ptr, 'E', text.len))
+        return CN_OK;
     if (fn_parse_float(text, &value) && float_fits_int(value)) *out = int_value((int64_t)trunc(value));
     return CN_OK;
 }

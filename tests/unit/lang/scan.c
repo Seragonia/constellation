@@ -87,6 +87,9 @@ static void forms_body(void *arg, uint32_t, int *failed)
     CN_CHECK(scan_is(test, "'it''s'", CY & ~(uint32_t)LANG_SCAN_NO_DOUBLED_QUOTE, LANG_IDENT_XID, "6:it's"));
     CN_CHECK(scan_is(test, "'\\q'", CY, LANG_IDENT_XID, "!2@1"));
     CN_CHECK(scan_is(test, "'\\uD800'", CY, LANG_IDENT_XID, "!4@1"));
+    CN_CHECK(scan_is(test, "'\\uD83D\\uDE00'", CY, LANG_IDENT_XID, "6:\xf0\x9f\x98\x80"));
+    CN_CHECK(scan_is(test, "'\\uDE00'", CY, LANG_IDENT_XID, "!4@1"));
+    CN_CHECK(scan_is(test, "'\\uD83D\\u0041'", CY, LANG_IDENT_XID, "!4@1"));
     CN_CHECK(scan_is(test, "'abc", CY, LANG_IDENT_XID, "!2@0"));
     CN_CHECK(scan_is(test, "$p $`a b` $1", CY, LANG_IDENT_XID, "7:p 7:a b 7:1"));
     CN_CHECK(scan_is(test, "a // c\n/* x */b", CY, LANG_IDENT_XID, "2:a 2:b"));

@@ -531,7 +531,7 @@ static cn_status writer_result(struct exec_ctx *ctx, struct api_writer *writer, 
     if (status == CN_OK) {
         memcpy(bytes, staged, len);
         base_cursor cur = {bytes, bytes + len};
-        status = val_decode(&cur, out) ? CN_OK : CN_ERR_INTERNAL;
+        status = api_writer_decode(&ctx->run, &cur, out);
     }
     if (status == CN_OK && out->tag == FMT_TAG_LOB_REF)
         status = exec_lob_ref(ctx->lobs, (const lob_loc *)(const void *)out->u.raw);
@@ -539,7 +539,8 @@ static cn_status writer_result(struct exec_ctx *ctx, struct api_writer *writer, 
         // The large value was handed over: it is dropped here when it could not be counted.
         val_ref lost;
         base_cursor cur = {staged, staged + len};
-        if (val_decode(&cur, &lost)) lob_drop_temp(&ctx->run, (const lob_loc *)(const void *)lost.u.raw);
+        if (api_writer_decode(&ctx->run, &cur, &lost) == CN_OK)
+            lob_drop_temp(&ctx->run, (const lob_loc *)(const void *)lost.u.raw);
     }
     return status;
 }

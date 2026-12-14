@@ -390,6 +390,9 @@ static void casts_body(void *, uint32_t, int *failed)
                        fn_s("Infinity"), fn_s("true"), fn_s("0"),   fn_s("2011-01-10T14:45:13-05:00"),
                        fn_s("abc")};
     CN_CHECK(sp_gives(XSD "integer", &texts[0], 1, "-12") && sp_gives(XSD "integer", &texts[1], 1, "error"));
+    CN_CHECK(sp_gives(XSD "integer", (val_ref[]){fn_s(" \t1\r\n")}, 1, "1"));
+    CN_CHECK(sp_gives(XSD "integer", (val_ref[]){fn_s("1 2")}, 1, "error"));
+    CN_CHECK(sp_gives(XSD "boolean", (val_ref[]){fn_s(" true ")}, 1, "true"));
     CN_CHECK(sp_gives(XSD "integer", &values[1], 1, "2") && sp_gives(XSD "integer", &values[2], 1, "1"));
     CN_CHECK(sp_gives(XSD "decimal", &texts[1], 1, "1.5") && sp_gives(XSD "decimal", &texts[2], 1, "error"));
     CN_CHECK(sp_gives(XSD "decimal", &values[0], 1, "3") && sp_gives(XSD "decimal", &values[1], 1, "2.5"));

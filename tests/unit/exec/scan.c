@@ -446,10 +446,16 @@ static plan_ref any_label(void)
 
 /* A node Scan of labels and predicate with the keys as property columns, as the root (result false) or under a Result.
  */
-static plan_ref column_scan(plan_ref labels, plan_ref predicate, uint32_t n, const uint64_t *keys, bool result)
+static plan_ref column_scan_bound(plan_ref labels, plan_ref predicate, uint32_t n, const uint64_t *keys, bool result,
+                                  const struct plan_scan_bound *bound)
 {
     const uint32_t tags[] = {NODE_TAGS, PLAN_TYPE_ANY_TAGS, PLAN_TYPE_ANY_TAGS, PLAN_TYPE_ANY_TAGS};
     struct plan_scan params = {.element = PLAN_ELEMENT_NODE, .graph = GRAPH, .labels = labels, .predicate = predicate};
+    if (bound != nullptr) {
+        params.early_bounds = 1;
+        plan_ref ref = exec_test_object(&fixture, bound, sizeof *bound);
+        CN_ASSERT(plan_list_append(&fixture.arena, &params.prop_bounds, ref) == CN_OK);
+    }
     for (uint32_t i = 0; i < n; i++) CN_ASSERT(plan_list_append(&fixture.arena, &params.props, keys[i]) == CN_OK);
     plan_ref root = exec_test_node(&fixture, PLAN_OP_SCAN, 0, &params, sizeof params, n + 1, tags);
     struct plan_physical physical = {.min_slabs = (uint16_t)(2 + 1 + 2 * n)};
@@ -458,6 +464,11 @@ static plan_ref column_scan(plan_ref labels, plan_ref predicate, uint32_t n, con
     pinned->physical = exec_test_object(&fixture, &physical, sizeof physical);
     plan_node_unpin(&fixture.arena, root);
     return result ? exec_test_result(&fixture, root, n + 1, tags) : root;
+}
+
+static plan_ref column_scan(plan_ref labels, plan_ref predicate, uint32_t n, const uint64_t *keys, bool result)
+{
+    return column_scan_bound(labels, predicate, n, keys, result, nullptr);
 }
 
 /* The column path's rows and the row path's rows of the same scan, equal in order and status. */
@@ -581,8 +592,19 @@ static void columns_pred(int *failed)
                                     exec_test_int(&fixture, 1000));
     CN_CHECK(same_rows(column_scan(label(L_A), below, 3, all, true), column_scan(any_label(), below, 3, all, true),
                        &batches));
+    const struct plan_scan_bound bound = {.prop = 2, .op = PLAN_CMP_EQ, .value = exec_test_str(&fixture, "s10")};
     plan_ref text_is = exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_EQ, 0, 0, 2, exec_test_col(&fixture, 3),
-                                      exec_test_str(&fixture, "s10"));
+                                      bound.value);
+    uint32_t start = store_dbl.iter_calls;
+    CN_CHECK(rows_are(column_scan(label(L_A), text_is, 3, all, true), "n10,20,5.0,s10;"));
+    uint32_t full = store_dbl.iter_calls - start;
+    start = store_dbl.iter_calls;
+    CN_CHECK(rows_are(column_scan_bound(label(L_A), text_is, 3, all, true, &bound), "n10,20,5.0,s10;"));
+    CN_CHECK(store_dbl.iter_calls - start < full);
+    plan_ref both = exec_test_expr(&fixture, PLAN_EXPR_AND, 0, 0, 0, 2, below, text_is);
+    start = store_dbl.iter_calls;
+    CN_CHECK(rows_are(column_scan_bound(label(L_A), both, 3, all, true, &bound), "n10,20,5.0,s10;"));
+    CN_CHECK(store_dbl.iter_calls - start < full);
     CN_CHECK(same_rows(column_scan(label(L_A), text_is, 3, all, true), column_scan(any_label(), text_is, 3, all, true),
                        &batches));
     plan_ref sum = exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_ADD, 0, 0, 2, exec_test_col(&fixture, 1),

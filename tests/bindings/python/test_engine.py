@@ -14,7 +14,7 @@ pytestmark = pytest.mark.skipif(cn.version().startswith("constellation-stub"), r
 
 @pytest.fixture
 def db(tmp_path):
-    with cn.open(str(tmp_path / "engine.cndb"), create=True) as d:
+    with cn.open(str(tmp_path / "engine.cndb"), create=True, flags=cn.OPEN_ALLOW_UNVERIFIED_FS) as d:
         yield d
 
 
@@ -57,6 +57,14 @@ def echo(conn, value):
 def test_parameters_round_trip(conn, value):
     # CN_TEST(u_py_engine)
     assert echo(conn, value) == value
+
+
+def test_array_parameters(conn):
+    np = pytest.importorskip("numpy")
+    values = np.arange(6, dtype=np.float32)
+    with conn.execute("RETURN size($a)", {"a": values}) as result:
+        assert result.fetchall() == [(6,)]
+    assert echo(conn, values.reshape(2, 3)) == values.reshape(2, 3).tolist()
 
 
 def test_large_values(conn):
@@ -106,9 +114,9 @@ def test_transactions(db, conn):
 
 def test_reopen(tmp_path):
     path = str(tmp_path / "reopen.cndb")
-    with cn.open(path, create=True) as d, d.connect() as c:
+    with cn.open(path, create=True, flags=cn.OPEN_ALLOW_UNVERIFIED_FS) as d, d.connect() as c:
         c.execute("CREATE (:K {v: 'kept'})").close()
-    with cn.open(path, must_exist=True) as d, d.connect() as c, c.execute("MATCH (k:K) RETURN k.v") as result:
+    with cn.open(path, must_exist=True, flags=cn.OPEN_ALLOW_UNVERIFIED_FS) as d, d.connect() as c, c.execute("MATCH (k:K) RETURN k.v") as result:
         assert result.fetchall() == [("kept",)]
 
 
@@ -124,6 +132,9 @@ def test_errors_carry_messages(conn):
     with pytest.raises(cn.Error) as raised, conn.prepare("RETURN $missing") as stmt:
         stmt.execute()
     assert raised.value.code == cn.ERR_SEMANTIC
+    with pytest.raises(cn.Error, match="parameter 'extra'") as raised:
+        conn.execute("RETURN $x", {"x": 1, "extra": 2})
+    assert raised.value.code == cn.ERR_ARGUMENT and raised.value.name == "extra"
 
 
 def test_cancel_from_another_thread(conn):
@@ -143,10 +154,10 @@ def test_million_digit_decimal(tmp_path):
     big = decimal.Decimal("-" + digits[:-3] + "." + digits[-3:])
     whole = int(decimal.Decimal(digits))
     path = str(tmp_path / "decimal.cndb")
-    with cn.open(path, create=True) as db, db.connect() as conn:
+    with cn.open(path, create=True, flags=cn.OPEN_ALLOW_UNVERIFIED_FS) as db, db.connect() as conn:
         assert echo(conn, big) == big
         conn.execute("CREATE (:D {d: $d, i: $i})", {"d": big, "i": whole}).close()
-    with cn.open(path) as db, db.connect() as conn:
+    with cn.open(path, flags=cn.OPEN_ALLOW_UNVERIFIED_FS) as db, db.connect() as conn:
         with conn.execute("MATCH (n:D) RETURN n.d, n.i, n.d = $d", {"d": big}) as result:
             rows = result.fetchall()
     assert rows == [(big, whole, True)] and rows[0][0].as_tuple() == big.as_tuple()

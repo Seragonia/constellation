@@ -739,13 +739,15 @@ static cn_status quad_skip(exec_op *oper, const struct step *step, bool *skip)
 
 /* The next move of def from node after cur: CN_OK with *found, the step set and cur past it. */
 static cn_status adj_next(exec_op *oper, uint64_t node, uint32_t move, struct adj_cursor *cur, struct step *out,
-                          bool *found)
+                          bool *found, bool reverse)
 {
     struct path_state *state = path_of(oper);
     struct path_area *area = area_of(state);
     struct move_def def;
     *found = false;
     CN_TRY(pc_array_get(&area->moves, move, &def));
+    if (reverse && (def.direction == PLAN_DIR_IN || def.direction == PLAN_DIR_OUT))
+        def.direction = def.direction == PLAN_DIR_IN ? PLAN_DIR_OUT : PLAN_DIR_IN;
     if (def.direction == 0) {
         while (cur->range == 0 && !*found) {
             cur->range = 1;
@@ -1549,7 +1551,7 @@ static cn_status expand_pair(exec_op *oper, const struct qent *entry, bool rels,
                 struct step step;
                 bool found = false;
                 CN_TRY(cancelled(oper, steps));
-                CN_TRY(adj_next(oper, pair.node, (uint32_t)(move - 1), &cur, &step, &found));
+                CN_TRY(adj_next(oper, pair.node, (uint32_t)(move - 1), &cur, &step, &found, false));
                 if (!found) break;
                 CN_TRY(reach(oper, &step, entry->pair, entry->level + (rels ? 1 : 0)));
             }
@@ -1558,6 +1560,91 @@ static cn_status expand_pair(exec_op *oper, const struct qent *entry, bool rels,
         move = def.next;
     }
     return CN_OK;
+}
+
+/* The reverse queue borrows the match-key array until enumeration starts. The high bit separates reverse distances
+ * from forward pair ids in the same paged table. */
+static constexpr uint64_t REVERSE_STATE = UINT64_C(1) << 63;
+
+struct reverse_search {
+    uint64_t first, end, depth;
+    bool met;
+};
+
+static cn_status reverse_add(exec_op *oper, struct reverse_search *back, uint64_t node, uint64_t at)
+{
+    struct path_state *state = path_of(oper);
+    struct path_area *area = area_of(state);
+    uint64_t slot, id;
+    CN_TRY(h_find(&area->pair_tab, state->gen, node, at | REVERSE_STATE, &slot, &id));
+    if (id != NONE) return CN_OK;
+    CN_TRY(h_put(&exec_op_ctx(oper)->run, &area->pair_tab, state->gen, slot, node, at | REVERSE_STATE, back->depth));
+    CN_TRY(pc_array_set(&area->keys, back->end++, &node));
+    CN_TRY(pc_array_set(&area->keys, back->end++, &at));
+    CN_TRY(h_find(&area->pair_tab, state->gen, node, at, &slot, &id));
+    if (id != NONE) back->met = true;
+    return CN_OK;
+}
+
+static cn_status reverse_level(exec_op *oper, struct reverse_search *back, bool rels, uint64_t *steps)
+{
+    struct path_state *state = path_of(oper);
+    struct path_area *area = area_of(state);
+    const uint64_t end = back->end;
+    if (rels) back->depth++;
+    for (uint64_t pos = back->first; pos < (rels ? end : back->end); pos += 2) {
+        uint64_t node, at;
+        CN_TRY(pc_array_get(&area->keys, pos, &node));
+        CN_TRY(pc_array_get(&area->keys, pos + 1, &at));
+        for (uint32_t i = 0; i < state->n_moves; i++) {
+            struct move_def def;
+            CN_TRY(pc_array_get(&area->moves, i, &def));
+            if (def.to != at || (def.direction != 0) != rels) continue;
+            struct adj_cursor cur = {0};
+            for (;;) {
+                struct step step;
+                bool found;
+                CN_TRY(cancelled(oper, steps));
+                CN_TRY(adj_next(oper, node, i, &cur, &step, &found, true));
+                if (!found) break;
+                CN_TRY(reverse_add(oper, back, step.node, def.from));
+            }
+            range_end(state);
+        }
+    }
+    if (rels) back->first = end;
+    return CN_OK;
+}
+
+static cn_status reverse_start(exec_op *oper, struct reverse_search *back, uint64_t *steps)
+{
+    struct path_state *state = path_of(oper);
+    if (!state->to_bound || state->rdf || state->path_pred ||
+        (state->selector != PLAN_SELECT_ANY_SHORTEST && state->selector != PLAN_SELECT_ALL_SHORTEST))
+        return CN_OK;
+    struct path_area *area = area_of(state);
+    for (uint32_t i = 0; i < state->n_moves; i++) {
+        struct move_def def;
+        CN_TRY(pc_array_get(&area->moves, i, &def));
+        if (def.pred || def.row_pred) return CN_OK;
+    }
+    for (uint32_t i = 0; i < state->n_moves; i++) {
+        struct move_def def;
+        bool accept;
+        CN_TRY(pc_array_get(&area->moves, i, &def));
+        CN_TRY(pc_bitmap_test(&area->accept, def.to, &accept));
+        if (accept) CN_TRY(reverse_add(oper, back, state->target, def.to));
+    }
+    return reverse_level(oper, back, false, steps);
+}
+
+static cn_status reverse_distance(const struct path_state *state, const struct qent *entry, uint64_t *distance)
+{
+    struct path_area *area = area_of(state);
+    struct pair pair;
+    uint64_t slot;
+    CN_TRY(pc_array_get(&area->pairs, entry->pair, &pair));
+    return h_find(&area->pair_tab, state->gen, pair.node, pair.state | REVERSE_STATE, &slot, distance);
 }
 
 /* Level by level: first the moves without a relationship within the level, then the next level. Stops early once a
@@ -1569,6 +1656,8 @@ static cn_status bfs_run(exec_op *oper)
     uint64_t steps = 0;
     struct step start = {.node = state->start, .state = state->start_state};
     CN_TRY(reach(oper, &start, NONE, 0));
+    struct reverse_search back = {0};
+    CN_TRY(reverse_start(oper, &back, &steps));
     for (uint64_t level_start = 0; level_start < state->n_queue;) {
         struct qent entry;
         CN_TRY(pc_array_get(&area->queue, level_start, &entry));
@@ -1581,10 +1670,30 @@ static cn_status bfs_run(exec_op *oper)
         }
         if (state->to_bound && !state->bfs_k_walk && state->n_accepts > 0) break;
         uint64_t level_end = pos;
+        if (back.end && !back.met) {
+            for (pos = level_start; pos < level_end && !back.met; pos++) {
+                uint64_t distance;
+                CN_TRY(pc_array_get(&area->queue, pos, &entry));
+                CN_TRY(reverse_distance(state, &entry, &distance));
+                back.met = distance != NONE;
+            }
+            while (!back.met && (back.end - back.first) / 2 < level_end - level_start) {
+                CN_TRY(reverse_level(oper, &back, true, &steps));
+                if (back.first == back.end) return CN_OK;
+                CN_TRY(reverse_level(oper, &back, false, &steps));
+            }
+        }
+        // All shortest walks cross the meeting level. Keep their forward predecessor order for ties.
         for (pos = level_start; pos < level_end; pos++) {
             CN_TRY(pc_array_get(&area->queue, pos, &entry));
+            if (back.met) {
+                uint64_t distance;
+                CN_TRY(reverse_distance(state, &entry, &distance));
+                if (distance != back.depth) continue;
+            }
             CN_TRY(expand_pair(oper, &entry, true, &steps));
         }
+        if (back.met && back.depth) back.depth--;
         level_start = level_end;
     }
     return CN_OK;
@@ -1768,7 +1877,7 @@ static cn_status dfs_run(exec_op *oper)
                 struct step step;
                 bool found = false;
                 if (def.direction == 0 || state->round == NONE || top.len < state->round)
-                    CN_TRY(adj_next(oper, top.step.node, (uint32_t)(top.move - 1), &top.cur, &step, &found));
+                    CN_TRY(adj_next(oper, top.step.node, (uint32_t)(top.move - 1), &top.cur, &step, &found, false));
                 if (!found) {
                     range_end(state);
                     top.move = def.next;
