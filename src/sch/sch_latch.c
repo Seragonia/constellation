@@ -121,9 +121,10 @@ void sch_gate_release(struct sch_gate *gate)
         return;
     }
     // Only the freezer's own hold ends the freeze; a view replacement leaves a waiting freeze pending.
-    if ((atomic_load_explicit(&gate->freeze_pending, memory_order_seq_cst) & SCH_FREEZE_HELD) != 0)
-        atomic_fetch_sub_explicit(&gate->freeze_pending, SCH_FREEZE_HELD | 1, memory_order_seq_cst);
+    bool frozen = (atomic_load_explicit(&gate->freeze_pending, memory_order_seq_cst) & SCH_FREEZE_HELD) != 0;
+    if (frozen) atomic_fetch_sub_explicit(&gate->freeze_pending, SCH_FREEZE_HELD | 1, memory_order_seq_cst);
     sch_latch_release_excl(&gate->latch_word, OS_RANK_FREEZE_GATE);
+    if (frozen) os_unpark_all(&gate->freeze_pending);
 }
 
 static void sch_edit_leave(struct sch_gate *gate)
@@ -134,21 +135,25 @@ static void sch_edit_leave(struct sch_gate *gate)
         os_unpark_all(&gate->open_edits);
 }
 
-/* The freezer never calls sch_wake, so the wait on its pending word is polled. */
+/* The freezer wakes synchronous editors directly. Task waits still need polling because it never calls sch_wake. */
 cn_status sch_edit_begin(struct sch *sch, struct sch_gate *gate, struct sch_wait_desc *wait)
 {
     CN_ASSERT(os_rank_held() == 0);
-    // The count goes up before the pending word is read, and the freeze does the reverse, so one of them sees the
-    // other.
-    atomic_fetch_add_explicit(&gate->open_edits, 1, memory_order_seq_cst);
-    uint32_t pending = atomic_load_explicit(&gate->freeze_pending, memory_order_seq_cst);
-    if (pending == 0) {
-        sch_count_edit(sch, 1);
-        return CN_OK;
+    for (;;) {
+        // The count goes up before the pending word is read, and the freeze does the reverse, so one sees the other.
+        atomic_fetch_add_explicit(&gate->open_edits, 1, memory_order_seq_cst);
+        uint32_t pending = atomic_load_explicit(&gate->freeze_pending, memory_order_seq_cst);
+        if (pending == 0) {
+            sch_count_edit(sch, 1);
+            return CN_OK;
+        }
+        sch_edit_leave(gate);
+        if (wait != nullptr) {
+            sch_wait_arm_polled(wait, &gate->freeze_pending, pending);
+            return CN_WAIT;
+        }
+        os_park(&gate->freeze_pending, pending, UINT32_MAX);
     }
-    sch_edit_leave(gate);
-    sch_wait_arm_polled(wait, &gate->freeze_pending, pending);
-    return CN_WAIT;
 }
 
 void sch_edit_end(struct sch *sch, struct sch_gate *gate)

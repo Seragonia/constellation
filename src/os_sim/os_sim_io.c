@@ -10,7 +10,7 @@ struct os_sim_request {
     uint32_t node;
     cn_status fault_status;
     uint8_t fault;
-    bool readable, writable;
+    bool readable, writable, write_through;
     bool dead;   /* in flight at a crash */
     bool landed; /* a write that reached the disk at a crash */
 };
@@ -74,6 +74,7 @@ cn_status os_io_submit(os_io **reqs, uint32_t n)
             .fault = os_sim_fault_kind(fault),
             .readable = file->readable,
             .writable = file->writable,
+            .write_through = file->write_through,
             .dead = file->dead,
         };
         // Like an open handle, a request keeps its file alive until it completes.
@@ -123,7 +124,10 @@ static void os_sim_complete_write(os_io *req, const struct os_sim_request *sim, 
     req->status = os_sim_file_write(sim->node, target, req->buf, want);
     if (req->status != CN_OK) return;
     req->done_len = want;
-    if (want != req->len) req->status = CN_ERR_IO;
+    if (want != req->len)
+        req->status = CN_ERR_IO;
+    else if (sim->write_through)
+        os_sim_store_persist(sim->node, target, want);
 }
 
 /* Does one request's transfer, as its fault and its handle's access allow. */
@@ -228,6 +232,7 @@ void os_sim_crash(uint32_t policy, uint64_t choice)
         // A request still in flight from an earlier crash lands at none after it.
         bool landed = false;
         if (req->op == OS_IO_WRITE && !sim->dead) {
+            sim->write_through = false; // Still in flight: the crash policy decides what lands.
             os_sim_complete(req);
             landed = req->status == CN_OK && sim->fault != OS_SIM_LOST;
         }

@@ -756,7 +756,6 @@ cn_status store_rebuild_trim(struct txn *txn)
     struct store *store = txn_env(txn)->store;
     struct run_ctx ctx = {.runtime = store->runtime, .pool = txn_env(txn)->pool, .account = r->account};
     struct task task = {0};
-    struct sch_wait_desc wait = {0};
     CN_TRY(work_open(&task, store, &ctx, KIND_TRIM));
     struct work *w = task.w;
     w->live = txn_view(txn)->delta;
@@ -764,7 +763,7 @@ cn_status store_rebuild_trim(struct txn *txn)
     w->keep_stmt = r->stmt;
     cn_status status = CN_OK;
     for (uint32_t i = 0; status == CN_OK && i < r->n_lobs; i++) {
-        status = edit_begin(w, flush_pages(w), &wait);
+        status = edit_begin(w, flush_pages(w), nullptr);
         if (status == CN_OK) status = edit_end(w, free_one(w, nullptr, &r->lobs[i]));
     }
     for (uint32_t i = 0; status == CN_OK && i < r->n_trees; i++) {
@@ -775,12 +774,12 @@ cn_status store_rebuild_trim(struct txn *txn)
         task.del_set = false;
         do {
             status = delete_read(&task, false);
-            if (status == CN_OK) status = delete_edits(w, (cn_slice){0}, &wait);
+            if (status == CN_OK) status = delete_edits(w, (cn_slice){0}, nullptr);
             if (status == CN_OK) delete_commit(&task);
         } while (status == CN_OK && !w->range_end);
     }
     work_close(&task);
-    return status == CN_WAIT ? CN_ERR_INTERNAL : status;
+    return status;
 }
 
 /* ---- trim ---- */

@@ -19,6 +19,7 @@ struct os_open_request os_file_request(uint32_t flags)
     if (flags & OS_WRITE) req.access |= FILE_GENERIC_WRITE;
     if (flags & OS_LOCK_SHARED) req.share = FILE_SHARE_READ;
     if (flags & OS_LOCK_EXCLUSIVE) req.share = 0;
+    if (flags & OS_LOCK_DATABASE) req.share = FILE_SHARE_WRITE;
     // Unbuffered handles refuse append access.
     if (flags & OS_DIRECT) {
         req.access &= ~(ACCESS_MASK)FILE_APPEND_DATA;
@@ -179,6 +180,30 @@ cn_status os_file_sync(os_file *file)
     if (os_fault(OS_FAULT_SYNC)) return CN_ERR_IO;
     if (!FlushFileBuffers(file->handle)) return os_io_status(GetLastError());
     return CN_OK;
+}
+
+os_file *os_file_log_writer(os_file *file)
+{
+    if (!file->direct || file->temp) return file;
+    os_count(OS_CALL_OTHER);
+    HANDLE handle = ReOpenFile(file->handle, FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH);
+    if (handle == INVALID_HANDLE_VALUE) return file;
+    os_file *slot = os_pool_take(&os_state.file_pool);
+    os_file *writer = nullptr;
+    if (slot == nullptr || os_file_adopt(slot, handle, OS_WRITE | OS_DIRECT, true, &writer) != CN_OK) {
+        CloseHandle(handle);
+        return file;
+    }
+    writer->write_through = true;
+    return writer;
+}
+
+cn_status os_file_log_sync(os_file *writer)
+{
+    if (!writer->write_through) return os_file_sync(writer);
+    return os_fault(OS_FAULT_SYNC) ? CN_ERR_IO : CN_OK;
 }
 
 cn_status os_file_io_geometry(os_file *file, uint32_t *logical_sector, uint32_t *physical_sector, bool *direct)

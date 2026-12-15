@@ -21,6 +21,20 @@ static uint64_t space_owned_from(struct sm_test *test, uint64_t from)
     return 0;
 }
 
+/* Every page the model owns lies in a run the page check's walk of the map reports. */
+static bool space_runs_cover(struct sm_test *test)
+{
+    struct sm_check_cursor cur = {0};
+    uint64_t first = 0, n = 0, from = 0;
+    for (bool found = true;; from = first + n) {
+        if (sm_check_runs(test->sm, &cur, &first, &n, &found) != CN_OK) return false;
+        if (!found) first = test->sm->file_pages;
+        for (uint64_t page = from; page < first && page < test->sm->file_pages; page++)
+            if (sm_test_bit(test->owned, page)) return false;
+        if (!found) return true;
+    }
+}
+
 static struct sm_test alloc_test;
 
 static void alloc_free_body(void *arg, uint32_t, int *failed)
@@ -30,7 +44,7 @@ static void alloc_free_body(void *arg, uint32_t, int *failed)
     // Past two leaves, so that the map has an index page and allocations pick among leaves.
     while (test->sm->file_pages < 2 * FMT_SM_LEAF_PAGES + 1000)
         CN_CHECK(sm_test_alloc(test, 1000, SM_ORDINARY, 0, nullptr) == CN_OK);
-    CN_CHECK(test->sm->height == 2 && sm_test_check(test));
+    CN_CHECK(test->sm->height == 2 && sm_test_check(test) && space_runs_cover(test));
     for (uint32_t step = 0; step < 600; step++) {
         uint64_t row = space_rand(&rng);
         switch (row % 6) {

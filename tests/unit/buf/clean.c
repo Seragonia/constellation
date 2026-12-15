@@ -282,16 +282,15 @@ CN_TEST(u_buf_account_open_dirty)
     clean_close(&run);
 }
 
-enum : uint32_t { TEMP_ROUNDS = 8 };
+enum : uint32_t { READ_ROUNDS = 8 };
 
-/* A temp file's dirty pages fill the cache, then a working set of a quarter of it is read round after round: each
- * miss whose sweep passed dirty frames asks for a cleaning batch, so the set ends resident. */
-static void temp_dirty_body(void *arg, uint32_t, int *failed)
+/* Dirty pages fill the cache. Without a checkpoint, the cleaner must still make room for a recurring read set. */
+static void dirty_read_body(void *arg, uint32_t, int *failed)
 {
     struct clean_run *run = arg;
     struct buf_test *test = &run->test;
     buf_pool *pool = test->pool;
-    const uint64_t dirty_at = 1ull << 20;
+    const uint64_t dirty_at = (16ull << 20) / FMT_PAGE_SIZE;
     uint64_t id = dirty_at;
     for (; buf_test_stats(test).evictions == 0; id++) {
         buf_frame *frame = nullptr;
@@ -303,7 +302,7 @@ static void temp_dirty_body(void *arg, uint32_t, int *failed)
     CN_CHECK(buf_test_stats(test).frames_dirty * 10 > (uint64_t)attached * 9);
     for (uint64_t page = 0; page < set; page++) CN_CHECK(buf_test_put(test, &run->db, page, 0, (uint8_t)page) == CN_OK);
     uint64_t misses = 0;
-    for (uint32_t round = 0; round < TEMP_ROUNDS; round++) {
+    for (uint32_t round = 0; round < READ_ROUNDS; round++) {
         uint64_t before = buf_test_stats(test).misses;
         for (uint64_t page = 0; page < set; page++) {
             buf_frame *frame = nullptr;
@@ -324,12 +323,22 @@ static void temp_dirty_body(void *arg, uint32_t, int *failed)
     }
 }
 
-CN_TEST(u_buf_temp_dirty_clean)
+static void dirty_read(const char *name, bool temp, int *failed)
 {
     static struct clean_run run;
     run = (struct clean_run){0};
     CN_CHECK(buf_test_start(&run.test, 1, 16ull << 20) == CN_OK);
-    CN_CHECK(buf_test_file_open(&run.test, &run.db, "temp_dirty", true, BUF_TEST_SEED));
-    CN_CHECK(buf_test_run(&run.test, 1, temp_dirty_body, &run));
+    CN_CHECK(buf_test_file_open(&run.test, &run.db, name, temp, BUF_TEST_SEED));
+    CN_CHECK(buf_test_run(&run.test, 1, dirty_read_body, &run));
     clean_close(&run);
+}
+
+CN_TEST(u_buf_temp_dirty_clean)
+{
+    dirty_read("temp_dirty", true, failed);
+}
+
+CN_TEST(u_buf_db_dirty_clean)
+{
+    dirty_read("db_dirty", false, failed);
 }

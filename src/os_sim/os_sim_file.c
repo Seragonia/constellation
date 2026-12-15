@@ -44,6 +44,7 @@ cn_status os_sim_file_adopt(uint32_t node, uint32_t flags, bool renamable, os_fi
     bool data = readable || writable || renamable;
     bool share_read = !data || (flags & (OS_TEMP | OS_LOCK_EXCLUSIVE)) == 0;
     bool share_write = share_read && (!data || (flags & OS_LOCK_SHARED) == 0);
+    if (flags & OS_LOCK_DATABASE) share_read = false;
     if (data && ((readable && entry->deny_read != 0) || (writable && entry->deny_write != 0) ||
                  (!share_read && entry->readers != 0) || (!share_write && entry->writers != 0) || entry->deleters != 0))
         return CN_ERR_LOCKED;
@@ -250,6 +251,25 @@ cn_status os_file_sync(os_file *file)
 {
     bool settled = false;
     return os_sim_file_flush(file, &settled);
+}
+
+os_file *os_file_log_writer(os_file *file)
+{
+    os_file *writer = nullptr;
+    if (!file->direct || file->renamable || os_sim.files_used == UINT64_MAX ||
+        os_sim_file_adopt(file->node, OS_WRITE | OS_DIRECT, false, &writer) != CN_OK)
+        return file;
+    writer->write_through = true;
+    return writer;
+}
+
+cn_status os_file_log_sync(os_file *writer)
+{
+    if (!writer->write_through) return os_file_sync(writer);
+    // Keep the batch's fault point without settling unrelated writes.
+    const struct os_sim_fault_slot *fault = os_sim_fault_take(OS_SIM_CALL_SYNC);
+    if (writer->dead) return CN_ERR_IO;
+    return fault == nullptr ? CN_OK : fault->status;
 }
 
 cn_status os_file_io_geometry(os_file *file, uint32_t *logical_sector, uint32_t *physical_sector, bool *direct)

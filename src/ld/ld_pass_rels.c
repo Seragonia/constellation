@@ -240,59 +240,90 @@ static cn_status parse_rel_row(struct ld_state *st, const struct exec_batch *bat
             if (st->spec.missing == LD_MISSING_REJECT) return ld_miss(st, seq, from ? LD_END_SOURCE : LD_END_TARGET);
             return CN_OK;
         }
+        CN_TRY(ld_count_at(&st->rtypes, st->rel_type_index));
         return resolved_row(st, src, type_id, dst, seq, payload + pos, 16);
     }
     return ld_put_var(st, LD_S_RROWS, work + WORK_KEY_AT, src_len, payload, pos + 16);
 }
 
-/* Resolve a contiguous integer domain by offset. A null, gap or cast resumes at the ordinary row parser. */
+enum { EDGE_STRIDE = 256, EDGE_BYTES = 16 };
+struct endpoints {
+    const uint64_t *values[3], *valid[3];
+    struct ld_keylabel labels[2];
+    uint8_t *buf;
+    uint32_t type, rows;
+    bool bad[EXEC_BATCH_ROWS_MAX / EDGE_STRIDE];
+};
+
+static void resolve_chunk(void *ctx, uint32_t part)
+{
+    struct endpoints *e = ctx;
+    for (uint32_t r = part * EDGE_STRIDE; r < e->rows && r < (part + 1) * EDGE_STRIDE; r++) {
+        uint32_t w = r / 64;
+        if (!((e->valid[0][w] & e->valid[1][w] & e->valid[2][w]) & (UINT64_C(1) << (r % 64)))) {
+            e->bad[part] = true;
+            return;
+        }
+        uint64_t src = e->values[0][r] - (uint64_t)e->labels[0].first;
+        uint64_t dst = e->values[1][r] - (uint64_t)e->labels[1].first;
+        if (src >= e->labels[0].count || dst >= e->labels[1].count || e->values[2][r] != e->values[2][0] + r) {
+            e->bad[part] = true;
+            return;
+        }
+        uint8_t *row = e->buf + r * EDGE_BYTES;
+        put_u32le(row, __builtin_bswap32((uint32_t)(e->labels[0].base + src)));
+        put_u32le(row + 4, e->type);
+        put_u32le(row + 8, __builtin_bswap32((uint32_t)(e->labels[1].base + dst)));
+        put_u32le(row + 12, 0);
+    }
+}
+
+/* A null, gap or cast sends the batch through the ordinary row parser. */
 static cn_status dense_rows(struct ld_state *st, struct exec_batch *batch)
 {
     if (!st->rank_map || st->rel_cols || st->type_col != UINT32_MAX) return CN_OK;
     uint32_t col[2];
-    struct ld_keylabel labels[2];
+    struct endpoints e = {.buf = st->work.ptr, .rows = st->batch_rows};
     CN_TRY(ld_vec_get(&st->keycols, 0, &col[0]));
     CN_TRY(ld_vec_get(&st->keycols2, 0, &col[1]));
     for (uint32_t i = 0; i < 2; i++) {
-        struct ld_keylabel *label = &labels[i];
+        struct ld_keylabel *label = &e.labels[i];
         CN_TRY(ld_vec_get(&st->keylabels, i ? st->dst_rank : st->src_rank, label));
-        if (!exec_col_kind_of(batch, col[i] + 1) ||
+        if (!exec_col_kind_of(batch, col[i] + 1) || label->base + label->count > UINT32_MAX ||
             label->count - 1 != (uint64_t)label->last - (uint64_t)label->first) return CN_OK;
     }
     struct ld_count type;
     CN_TRY(ld_vec_get(&st->rtypes, st->rel_type_index, &type));
-    const uint64_t *values[3], *valid[3];
+    if (type.id > UINT32_MAX) return CN_OK;
+    e.type = __builtin_bswap32((uint32_t)type.id);
     for (uint32_t i = 0; i < 3; i++) {
         uint32_t c = i == 2 ? 0 : col[i] + 1;
         if (exec_col_kind_of(batch, c) != EXEC_COL_FIXED8 ||
             (exec_col_flags_of(batch, c) >> EXEC_COL_TAG_SHIFT) != FMT_TAG_INTEGER) return CN_OK;
-        values[i] = exec_col_fixed(batch, c);
-        valid[i] = exec_col_valid(batch, c);
+        e.values[i] = exec_col_fixed(batch, c);
+        e.valid[i] = exec_col_valid(batch, c);
     }
-    enum { RECORD = 4 + 32 + 4 + 16 };
-    uint8_t *buf = st->work.ptr;
-    uint32_t used = 0;
-    for (; st->batch_row < st->batch_rows; st->batch_row++, st->rows_read++) {
-        uint32_t r = st->batch_row, word = r / 64;
-        if (!((valid[0][word] & valid[1][word] & valid[2][word]) & (UINT64_C(1) << (r % 64)))) break;
-        uint64_t src = values[0][r] - (uint64_t)labels[0].first;
-        uint64_t dst = values[1][r] - (uint64_t)labels[1].first;
-        if (src >= labels[0].count || dst >= labels[1].count) break;
-        uint64_t seq;
-        CN_TRY(ld_seq(st, values[2][r], &seq));
-        if (used + RECORD > MEM_SLAB_BYTES) {
-            CN_TRY(ld_stream_put(st, LD_S_END2, buf, used));
-            used = 0;
-        }
-        put_u32le(buf + used, 32);
-        resolved_key(st, labels[0].base + src, type.id, labels[1].base + dst, seq, buf + used + 4);
-        put_u32le(buf + used + 36, 16);
-        put_u64le(buf + used + 40, st->side_len);
-        put_u64le(buf + used + 48, st->side_len);
-        used += RECORD;
-        st->n_rels++;
+    if (!(e.valid[2][0] & 1)) return CN_OK;
+    static_assert(EXEC_BATCH_ROWS_MAX * EDGE_BYTES <= MEM_SLAB_BYTES);
+    uint32_t parts = (e.rows + EDGE_STRIDE - 1) / EDGE_STRIDE;
+    sch_parallel(st->exec->sch, parts, resolve_chunk, &e);
+    for (uint32_t i = 0; i < parts; i++) if (e.bad[i]) return CN_OK;
+    uint64_t seq;
+    CN_TRY(ld_seq(st, e.values[2][0], &seq));
+    st->last_row += e.rows - 1;
+    st->n_positions += e.rows - 1;
+    for (uint32_t i = 0; st->out_ordered && i < e.rows; i++) {
+        uint8_t key[24];
+        ld_expand_key(key, e.buf + i * EDGE_BYTES, 12);
+        if ((st->n_rels || i) && memcmp(st->last_out, key, sizeof key) > 0) st->out_ordered = false;
+        memcpy(st->last_out, key, sizeof key);
     }
-    return used ? ld_stream_put(st, LD_S_END2, buf, used) : CN_OK;
+    type.count += e.rows;
+    CN_TRY(ld_vec_put(&st->rtypes, st->rel_type_index, &type));
+    st->n_rels += e.rows;
+    st->rows_read += e.rows;
+    st->batch_row = e.rows;
+    return ld_stream_put(st, LD_S_END2, e.buf, e.rows * EDGE_BYTES);
 }
 
 cn_status ld_pass_rel_parse(struct ld_state *st)
@@ -301,7 +332,7 @@ cn_status ld_pass_rel_parse(struct ld_state *st)
     if (st->sub == 0) {
         if (st->rank_map) CN_TRY(ld_rank_start(st));
         if (st->rank_map) {
-            ld_stream_drop(st, LD_S_KEYS);
+            if (st->stream_open[LD_S_KEYS]) ld_stream_drop(st, LD_S_KEYS);
             CN_TRY(ld_stream_open(st, LD_S_END2));
             st->out_ordered = true;
         } else {
@@ -410,7 +441,7 @@ cn_status ld_pass_rel_parse(struct ld_state *st)
                     st->batch_row = 0;
                     continue;
                 }
-                if (!st->batch_row && st->parallel) CN_TRY(dense_rows(st, batch));
+                if (!st->batch_row) CN_TRY(dense_rows(st, batch));
                 if (st->batch_row == st->batch_rows) continue;
                 CN_TRY(parse_rel_row(st, batch, st->batch_row));
                 st->batch_row++;
@@ -631,7 +662,8 @@ cn_status ld_pass_rel_merge_dst(struct ld_state *st)
 
 cn_status ld_pass_rel_sort_order(struct ld_state *st)
 {
-    if (!st->n_rels || (st->keymap_used && st->out_ordered)) return CN_OK;
+    if (!st->n_rels) return CN_OK;
+    if (st->keymap_used && st->out_ordered) return ld_radix_sort(st, LD_S_END2, 32);
     return ld_sort_stream(st, LD_S_END2, LD_S_END2_SORTED, 32, false);
 }
 
@@ -653,6 +685,7 @@ cn_status ld_miss(struct ld_state *st, uint64_t seq, uint8_t end)
 /* KS_OUT from the relationship order: each relationship's id counts up from 0, its property set, and the property records. */
 cn_status ld_pass_rel_build_out(struct ld_state *st)
 {
+    if (st->sub == 5) return ld_runs_build(st);
     uint8_t *work = st->work.ptr;
     uint8_t *pay = st->pay.ptr;
     if (st->sub == 0) {
@@ -660,8 +693,11 @@ cn_status ld_pass_rel_build_out(struct ld_state *st)
         CN_TRY(txn_seq_take(st->exec->txn, FMT_SEQ_REL_ID, st->instance, st->n_rels, &st->wait, &st->rel_base));
         st->rel_next = st->rel_base;
         if (!st->sorter_open) CN_TRY(ld_reader_open(st, 0, st->synthetic ? LD_S_END2_SORTED : LD_S_END2));
-        CN_TRY(ld_stream_open(st, LD_S_IN));
-        CN_TRY(ld_stream_open(st, LD_S_RTYPE));
+        st->reuse_edges = st->radix && st->packed[LD_S_END2];
+        if (!st->reuse_edges) {
+            CN_TRY(ld_stream_open(st, LD_S_IN));
+            CN_TRY(ld_stream_open(st, LD_S_RTYPE));
+        }
         CN_TRY(ld_stream_open(st, LD_S_EPROPS));
         if (!st->radix) {
             CN_TRY(store_tree_build_open(st->exec->txn, FMT_KS_OUT, st->instance, 0, &st->build));
@@ -677,6 +713,7 @@ cn_status ld_pass_rel_build_out(struct ld_state *st)
                 break;
             CN_TRY(status);
             st->cur_id = st->rel_next++;
+            if (!st->rec_len) memset(pay, 0, 16);
             st->rec_loaded = true;
             st->sub = 2;
         }
@@ -696,9 +733,7 @@ cn_status ld_pass_rel_build_out(struct ld_state *st)
             uint64_t *ids = st->aux.ptr;
             if (n <= LD_SET_CACHE_MAX) CN_TRY(ld_vec_read(&st->prop_ids, 0, n, ids));
             st->rel_set_len = n;
-            if (n == 0) {
-                st->rel_set_id = 0;
-            } else {
+            if (n) {
                 bool same = st->rel_cached && st->rel_set_len == st->rel_cache_len;
                 for (uint32_t i = 0; same && i < n; i++)
                     same = ids[i] == st->rel_set_cache[i];
@@ -724,24 +759,27 @@ cn_status ld_pass_rel_build_out(struct ld_state *st)
             memcpy(key + 10, work + WORK_KEY_AT, 24);
             put_u64be(key + 34, st->cur_id);
             uint8_t value[8];
-            put_u64le(value, st->rel_set_id);
-            if (st->radix) ld_radix_out(st, st->cur_id, st->rel_set_id);
+            uint64_t set = st->rel_set_len ? st->rel_set_id : 0;
+            put_u64le(value, set);
+            if (st->radix) ld_radix_out(st, st->cur_id, set);
             else CN_TRY(store_tree_build_add(&st->build, &st->wait, (cn_slice){key, sizeof key}, (cn_slice){value, 8}, false));
             st->sub = 4;
         }
         if (st->sub == 4) {
             const uint8_t *out = work + WORK_KEY_AT;
-            uint8_t reverse[32];
-            memcpy(reverse, out + 16, 8);
-            memcpy(reverse + 8, out + 8, 8);
-            memcpy(reverse + 16, out, 8);
-            put_u64be(reverse + 24, st->cur_id);
-            CN_TRY(ld_put_var(st, LD_S_IN, reverse, 32, nullptr, 0));
-            CN_TRY(ld_put_var(st, LD_S_RTYPE, reverse + 8, 24, nullptr, 0));
+            if (!st->reuse_edges) {
+                uint8_t reverse[32];
+                memcpy(reverse, out + 16, 8);
+                memcpy(reverse + 8, out + 8, 8);
+                memcpy(reverse + 16, out, 8);
+                put_u64be(reverse + 24, st->cur_id);
+                CN_TRY(ld_put_var(st, LD_S_IN, reverse, 32, nullptr, 0));
+                CN_TRY(ld_put_var(st, LD_S_RTYPE, reverse + 8, 24, nullptr, 0));
+            }
             // The property records and the counts.
             const uint8_t *type_at = work + WORK_KEY_AT + 8;
             const uint64_t type = get_u64be(type_at);
-            CN_TRY(bump(&st->rtypes, st->rel_types, type));
+            if (!st->rank_map) CN_TRY(bump(&st->rtypes, st->rel_types, type));
             uint64_t pos = get_u64le(pay), end = get_u64le(pay + 8);
             while (pos < end) {
                 struct ld_field field;
@@ -771,9 +809,14 @@ cn_status ld_pass_rel_build_out(struct ld_state *st)
             if (!st->synthetic) ld_stream_drop(st, LD_S_END2);
         }
     }
+    ld_vec_close(&st->side);
+    CN_TRY(ld_stream_seal(st, LD_S_EPROPS));
+    if (st->reuse_edges) {
+        st->sub = 5;
+        return ld_runs_build(st);
+    }
     CN_TRY(ld_stream_seal(st, LD_S_IN));
-    CN_TRY(ld_stream_seal(st, LD_S_RTYPE));
-    return ld_stream_seal(st, LD_S_EPROPS);
+    return ld_stream_seal(st, LD_S_RTYPE);
 }
 
 cn_status ld_pass_rel_sort_eprops(struct ld_state *st)

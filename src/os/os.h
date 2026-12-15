@@ -22,6 +22,8 @@ enum os_open_flags : uint32_t {
     /* With OS_READ alone: a file a statement names. Anything but a regular file on disk is refused with
      * CN_ERR_FILE_ACCESS_DENIED before a byte is read, and no error message holds the path. */
     OS_REGULAR = 256,
+    /* Database writer: deny read access (all database opens read), allow a write-only log handle. */
+    OS_LOCK_DATABASE = 512,
 };
 
 /* Every call that takes a path resolves it by the local walk: CN_ERR_NOT_LOCAL before any remote object is touched. */
@@ -37,6 +39,10 @@ cn_status os_file_under(os_file *file, const char *dir_canonical, uint32_t len, 
 cn_status os_file_size(os_file *file, uint64_t *out);
 cn_status os_file_resize(os_file *file, uint64_t new_size);
 cn_status os_file_sync(os_file *file); /* documented durable call; blocks the caller */
+/* Only for an overwrite-safe file after syncing the fixed log run. Close the returned handle if distinct.
+ * A failed reopen returns file and keeps the ordinary sync. */
+os_file *os_file_log_writer(os_file *file);
+cn_status os_file_log_sync(os_file *writer);
 cn_status os_file_io_geometry(os_file *file, uint32_t *logical_sector, uint32_t *physical_sector, bool *direct);
 /* True only if overwriting an allocated block never needs new space. */
 cn_status os_file_overwrite_ok(os_file *file, bool *safe);

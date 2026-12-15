@@ -68,6 +68,34 @@ CN_TEST(u_ckpt_commit_log_path)
     ck_stop(tst);
 }
 
+CN_TEST(u_ckpt_commit_during_freeze)
+{
+    struct ck_test *tst = &ck_test;
+    CN_CHECK(ck_start(tst, 29, "C:\\ck.db") && ck_create(tst) && ck_recover(tst, 0) == CN_OK);
+    struct ck_many one = {.ckp = tst->ckp, .txn = ck_txn_put(tst, 1, 20)};
+    CN_CHECK(one.txn != nullptr);
+    struct sch_owner *owner = nullptr;
+    struct sch_task *task = nullptr;
+    CN_CHECK(sch_owner_open(tst->base.sch, SCH_TICKETS_DEFAULT, nullptr, &owner) == CN_OK);
+    os_sim_schedule(nullptr, 0);
+    CN_CHECK(sch_task_spawn(tst->base.sch, owner, SCH_CLASS_STATEMENT, many_turn, &one, &task) == CN_OK);
+
+    // Run the worker until it blocks while a drain holds the freeze gate.
+    sch_gate_freeze(&tst->ckp->gate);
+    const uint8_t next = 1;
+    os_sim_schedule(&next, 1);
+    (void)os_now_monotonic_ns();
+    bool waiting = one.status == CN_WAIT && tst->ckp->gate.open_edits == 0;
+    sch_gate_release(&tst->ckp->gate);
+    sch_owner_close(tst->base.sch, owner);
+    CN_CHECK(one.status == CN_OK);
+    CN_CHECK(waiting && one.info.csn == 2);
+    txn_end(one.txn);
+    CN_CHECK(ck_recover(tst, 0) == CN_OK && tst->info.txns == 1);
+    CN_CHECK(ck_outcome(tst, one.info.token, nullptr) == CN_OUTCOME_COMMITTED);
+    ck_stop(tst);
+}
+
 CN_TEST(u_ckpt_checkpoint_and_close)
 {
     struct ck_test *tst = &ck_test;

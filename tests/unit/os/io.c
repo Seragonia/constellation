@@ -16,6 +16,44 @@ static os_io request(os_file *file, uint8_t kind, uint64_t offset, void *buf, ui
     return (os_io){.file = file, .offset = offset, .buf = buf, .len = len, .op = kind};
 }
 
+CN_TEST(u_os_log_writer)
+{
+    char dir[OS_TEST_PATH], path[OS_TEST_PATH];
+    os_test_dir("log_writer", dir);
+    os_test_join(path, dir, "log.db");
+    os_file *file = nullptr, *other = nullptr;
+    uint32_t mode = OS_READ | OS_WRITE | OS_DIRECT | OS_LOCK_DATABASE;
+    CN_CHECK(os_file_open(path, mode | OS_CREATE_NEW, &file, nullptr) == CN_OK);
+    CN_CHECK(os_file_open(path, mode, &other, nullptr) == CN_ERR_LOCKED);
+    CN_CHECK(os_file_open(path, OS_READ | OS_LOCK_SHARED, &other, nullptr) == CN_ERR_LOCKED);
+    void *slab = nullptr;
+    CN_CHECK(os_mem_reserve(SLAB, &slab) == CN_OK && os_mem_commit(slab, SLAB) == CN_OK);
+    uint32_t len = file_align(file);
+    CN_CHECK(os_file_resize(file, len) == CN_OK && os_file_sync(file) == CN_OK);
+    atomic_fetch_or(&os_state.faults, OS_FAULT_PORT_ADD);
+    CN_CHECK(os_file_log_writer(file) == file);
+    uint64_t syncs = os_test_calls(OS_CALL_SYNC);
+    CN_CHECK(os_file_log_sync(file) == CN_OK && os_test_calls(OS_CALL_SYNC) == syncs + 1);
+    os_file *writer = os_file_log_writer(file);
+    CN_CHECK(writer != file && writer->direct && writer->write_through);
+    memset(slab, 42, len);
+    os_io req = request(writer, OS_IO_WRITE, 0, slab, len);
+    os_io *one = &req, *done = nullptr;
+    CN_CHECK(os_io_submit(&one, 1) == CN_OK && os_test_collect(&done, 1) && req.status == CN_OK);
+    CN_CHECK(os_file_log_sync(writer) == CN_OK && os_test_calls(OS_CALL_SYNC) == syncs + 1);
+    memset(slab, 0, len);
+    req = request(file, OS_IO_READ, 0, slab, len);
+    CN_CHECK(os_io_submit(&one, 1) == CN_OK && os_test_collect(&done, 1) && req.status == CN_OK);
+    CN_CHECK(((uint8_t *)slab)[0] == 42);
+    os_file_close(writer);
+    os_file_close(file);
+    CN_CHECK(os_file_open(path, OS_READ | OS_WRITE | OS_DIRECT | OS_LOCK_EXCLUSIVE, &file, nullptr) == CN_OK);
+    CN_CHECK(os_file_log_writer(file) == file);
+    os_file_close(file);
+    os_mem_release(slab, SLAB);
+    os_test_remove(dir);
+}
+
 CN_TEST(u_os_rw_align)
 {
     char dir[OS_TEST_PATH], path[OS_TEST_PATH];
@@ -57,6 +95,7 @@ CN_TEST(u_os_rw_align)
     // A temp file takes the same transfers and is gone after close.
     os_test_join(path, dir, "spill.tmp");
     CN_CHECK(os_file_open(path, OS_READ | OS_WRITE | OS_TEMP | OS_DIRECT, &file, nullptr) == CN_OK);
+    CN_CHECK(os_file_log_writer(file) == file);
     writes[0] = request(file, OS_IO_WRITE, 0, out, align);
     batch[0] = &writes[0];
     CN_CHECK(os_io_submit(batch, 1) == CN_OK && os_test_collect(done, 1) && done[0]->status == CN_OK);

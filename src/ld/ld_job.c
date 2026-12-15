@@ -355,6 +355,17 @@ cn_status ld_bulk_step(struct ld_job *job, bool *done)
         // Append mode: the labels are the store's, as the reverse and type entries and the statistics are.
         if (st->append && st->phase == LD_PH_SORT_LABELS)
             st->phase = LD_PH_REL_PARSE;
+        // Reserve run space only once the node values have been released.
+        if (ended == LD_PH_BUILD_LABELS && st->rank_map) {
+            struct run_ctx *run = &st->exec->run;
+            struct mem_stats stats;
+            mem_stats_read(run->runtime, &stats);
+            uint64_t reserve = stats.limit / (8 * MEM_SLAB_BYTES);
+            if (reserve > 3 * SORT_RUN_SLABS_MAX) reserve = 3 * SORT_RUN_SLABS_MAX;
+            if (reserve > st->merge_extra &&
+                mem_grant_grow(run->runtime, run->account, (uint32_t)reserve - st->merge_extra))
+                st->merge_extra = (uint32_t)reserve;
+        }
         // missing 'create': the relationship rows and their type names come before the node ids, so the ends join the node
         // sort as created candidates; after the node passes the relationship passes go on at the key map.
         if (st->rels_early) {
@@ -380,6 +391,8 @@ cn_status ld_bulk_step(struct ld_job *job, bool *done)
         if (st->synthetic && (st->phase == LD_PH_REL_SORT_IN || st->phase == LD_PH_REL_SORT_RTYPE))
             st->phase++;
         if (st->phase == LD_PH_REL_BUILD_OUT && st->n_rels == 0)
+            st->phase = LD_PH_STATS;
+        if (st->phase == LD_PH_REL_SORT_IN && st->reuse_edges)
             st->phase = LD_PH_STATS;
         // Append mode ends after the relationship properties, the quads and the rejects: the commit of the statement
         // publishes the load.

@@ -182,7 +182,7 @@ static void engine_dir_of(char *out, const char *db_path, uint64_t path_len)
 static cn_status engine_file_open(struct api_engine *engine, char *scratch, const char *path, uint64_t path_len,
                                   uint32_t flags, bool *created, struct base_error *error)
 {
-    uint32_t mode = OS_READ | OS_DIRECT | (engine->read_only ? OS_LOCK_SHARED : OS_WRITE | OS_LOCK_EXCLUSIVE);
+    uint32_t mode = OS_READ | OS_DIRECT | (engine->read_only ? OS_LOCK_SHARED : OS_WRITE | OS_LOCK_DATABASE);
     *created = false;
     cn_status status = CN_ERR_NOT_FOUND;
     if (!(flags & CN_OPEN_CREATE)) status = os_file_open(scratch, mode, &engine->file, error);

@@ -67,6 +67,7 @@ struct os_file {
     uint32_t align; /* transfer alignment of an overlapped file */
     bool direct;
     bool overlapped;
+    bool write_through;
     bool temp; /* deleted on close, so never synced */
 };
 

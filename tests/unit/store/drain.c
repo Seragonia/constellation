@@ -1032,13 +1032,15 @@ static bool block_scan(struct txn_test *test, uint64_t moved, uint64_t added, ui
         }
         for (uint32_t i = 0; ok && i < block.n_rows; i++, seen++) {
             const bool is_added = !extra && next == added + 1 && block.columns[1][i] == 6;
-            const int64_t want = is_added ? 9 : block.columns[0][i] == moved ? 7 : 0;
+            const int64_t want = is_added ? 9 : next == moved ? 7 : 0;
             int64_t got = block.values[i].body.len ? 0 : (int64_t)block.values[i].scalar;
             for (uint32_t b = 0; b < 8 && block.values[i].body.len == 8; b++)
                 got |= (int64_t)((uint64_t)block.values[i].body.ptr[b] << (8 * b));
             ok = block.values[i].tag == FMT_TAG_INTEGER &&
                  (block.values[i].body.len == 0 || (moved && block.values[i].body.len == 8)) && got == want &&
-                 block.columns[0][i] == (is_added ? added : next) && block.columns[1][i] == (is_added ? 6u : 5u);
+                 // A borrowed column supplies only the owner. The full scan checks both key columns.
+                 (numbers.tag || block.columns[0][i] == (is_added ? added : next)) &&
+                 block.columns[1][i] == (is_added ? 6u : 5u);
             if (is_added)
                 extra = true;
             else

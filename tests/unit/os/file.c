@@ -42,11 +42,11 @@ static bool imports(const char *dll, const char *function)
 
 CN_TEST(u_os_sync_call)
 {
-    // The durable call is FlushFileBuffers, bound at load; no write-through flag stands in for it.
+    // Checkpoints and file growth still require a real flush.
     CN_CHECK(source_has("os_file.c", "FlushFileBuffers(file->handle)"));
     const char *files[] = {"os_file.c", "os_io.c", "os_path.c", "os_dir.c"};
     for (uint32_t i = 0; i < 4; i++) {
-        CN_CHECK(!source_has(files[i], "WRITE_THROUGH"));
+        CN_CHECK(source_has(files[i], "FILE_FLAG_WRITE_THROUGH") == (i == 0));
         CN_CHECK(!source_has(files[i], "NtFlushBuffersFileEx"));
     }
     CN_CHECK(imports("kernel32.dll", "FlushFileBuffers"));

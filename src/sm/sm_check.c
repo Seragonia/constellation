@@ -93,7 +93,7 @@ static cn_status next_leaf(struct sm *map, struct sm_check_cursor *c, sm_check_v
         const uint8_t *pos = buf_data(frame) + FMT_PAGE_HDR_BYTES + (size_t)node->next * SMC_ENTRY_BYTES;
         const fmt_pref child = {.page_id = base_le64(pos), .write_gen = base_le64(pos + 8)};
         buf_unfix(map->pool, frame, BUF_SHARED);
-        const uint64_t first = node->first_leaf + node->next * child_span(height, node->depth);
+        const uint64_t first = node->first_leaf + node->next * child_span(height, node->depth + 1);
         const uint32_t child_depth = node->depth + 1;
         const fmt_pref parent = node->pref;
         node->next++;

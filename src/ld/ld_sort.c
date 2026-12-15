@@ -35,12 +35,23 @@ static cn_status open_sort(struct ld_state *st, struct sort_spec spec)
 {
     struct run_ctx *run = &st->exec->run;
     st->sort_grant = 0;
+    st->sort_width = 0;
     // Two slabs for work and output, then one per input up to 32. Long keys have a separate stream.
     if (st->merge_extra)
         spec.slabs += st->merge_extra;
     else if (!spec.long_keys && mem_grant_grow(run->runtime, run->account, 32 + 2 - spec.slabs)) {
         st->sort_grant = 32 + 2 - spec.slabs;
         spec.slabs = 32 + 2;
+    }
+    // Reserve the run area once. Growth requested by the sorter itself stays
+    // granted after a flush, but only the original budget is reusable.
+    if (st->readers[0].open && st->packed[st->readers[0].stream]) {
+        for (uint32_t n = 3 * SORT_RUN_SLABS_MAX - st->merge_extra; n >= 16; n /= 2) {
+            if (!mem_grant_grow(run->runtime, run->account, n)) continue;
+            spec.slabs += n;
+            st->sort_grant += n;
+            break;
+        }
     }
     const cn_status status = sort_open(&st->sorter, run, &spec);
     if (status != CN_OK) {

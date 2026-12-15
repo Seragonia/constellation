@@ -10,7 +10,7 @@ enum os_sim_call : uint32_t {
     OS_SIM_CALL_PROBE, /* os_path_identity, os_dir_entry_identity */
     OS_SIM_CALL_READ,  /* os_file_read_at and each submitted read */
     OS_SIM_CALL_WRITE, /* os_file_write_at and each submitted write */
-    OS_SIM_CALL_SYNC,  /* os_file_sync, os_file_create_durable, the directory flush of os_dir_publish */
+    OS_SIM_CALL_SYNC,  /* file sync, log durability check, durable creation, directory flush */
     OS_SIM_CALL_RESIZE,
     OS_SIM_CALL_NAME, /* the rename of os_dir_publish, os_dir_remove, each removal of os_dir_clear */
     OS_SIM_CALL_INFO, /* size, identity, canonical path, geometry, overwrite check, listing, memory, streams, thread

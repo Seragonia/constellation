@@ -243,6 +243,39 @@ static void rl_verify(struct ck_test *tst, const struct rl_run *run, int *failed
     CN_CHECK(rl_block(&check, RL_A + RL_B, RL_C, run->c == CN_OK, run->c == CN_COMMIT_UNKNOWN));
 }
 
+CN_TEST(f_ckpt_log_write_through)
+{
+    struct ck_test *tst = &ck_test;
+    for (uint32_t cut = 0; cut < 3; cut++) {
+        bool verified = false;
+        CN_CHECK(ck_start(tst, 97, "C:\\ck.db") && ck_create(tst));
+        CN_CHECK(os_file_create_durable(tst->file, tst->path, &verified) == CN_OK && ck_recover(tst, 0) == CN_OK);
+        struct log *log = &tst->ckp->log;
+        CN_CHECK(log->file != tst->file);
+        uint64_t epoch = log->epoch;
+        if (cut == 2) {
+            // Outstanding reservations fill the fixed run. This commit must checkpoint and reserve again.
+            uint32_t tag = 0;
+            for (uint32_t left = log->log_blocks; left > 0; left -= log->batch_blocks_max)
+                CN_CHECK(log_reserve(log, log->batch_blocks_max, &tag) == CN_OK);
+        }
+        if (cut == 0)
+            os_sim_crash_at(OS_SIM_CALL_WRITE, os_sim_calls(OS_SIM_CALL_WRITE) + 1, OS_SIM_CRASH_LOSE, 0);
+        cn_status status = rl_load(tst, 0, 1);
+        if (cut == 0) {
+            CN_CHECK(status == CN_COMMIT_UNKNOWN);
+        } else {
+            CN_CHECK(status == CN_OK && log->epoch == epoch + (cut == 2) && log->next_block == 1);
+            os_sim_crash(OS_SIM_CRASH_LOSE, 0);
+        }
+        CN_CHECK(ck_temp_reopen(tst) && ck_recover(tst, 0) == CN_OK);
+        struct rl_check check = {.tst = tst};
+        CN_CHECK(buf_test_run(&tst->base, 1, check_body, &check) && check.status == CN_OK);
+        CN_CHECK(check.present[0] == (cut != 0));
+        ck_stop(tst);
+    }
+}
+
 CN_TEST(u_ckpt_release_reuse)
 {
     struct ck_test *tst = &ck_test;

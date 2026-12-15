@@ -114,7 +114,7 @@ void log_unreserve(struct log *log, uint32_t blocks, uint32_t epoch_tag);
 /* Worker, holding no latch: the next bytes of the record stream; a record may span calls. After a failure the caller
  * ends the batch with log_batch_abort. */
 [[nodiscard]] cn_status log_batch_append(struct log_batch *batch, cn_slice piece);
-/* Worker: after exactly bytes were appended, adds the end record, writes, waits and syncs once. Any error ends the
+/* Worker: after exactly bytes were appended, adds the end record and waits for durability. Any error ends the
  * batch and halts the log. */
 [[nodiscard]] cn_status log_batch_write_sync(struct log_batch *batch);
 /* Worker: a redo list could not be read back. Waits for the batch's writes and halts the log. */

@@ -11,12 +11,14 @@ cn_status ld_sort_stream(struct ld_state *st, uint32_t from, uint32_t to, uint32
 {
     uint8_t *work = st->work.ptr;
     uint8_t *pay = st->pay.ptr;
-    if (st->parallel && !seq_first) {
+    if ((st->parallel || st->packed[from]) && !seq_first) {
         CN_TRY(ld_radix_sort(st, from, key_len));
         if (st->radix) return CN_OK;
     }
     CN_TRY(ld_reader_open(st, 0, from));
     CN_TRY(key_len ? ld_sort_open(st, key_len) : ld_key_sort_open(st));
+    st->sort_width = st->wide[from] ? 0 : st->packed[from];
+    uint64_t ordinal = 0;
     for (;;) {
         uint32_t klen = 0, plen = 0;
         const cn_status status = ld_read_var(st, 0, work + WORK_KEY_AT, &klen, pay, &plen,
@@ -26,7 +28,16 @@ cn_status ld_sort_stream(struct ld_state *st, uint32_t from, uint32_t to, uint32
         CN_TRY(status);
         if (key_len != 0 && klen != key_len)
             return CN_ERR_CORRUPT_TEMP;
-        const uint64_t seq = seq_first && plen >= 8 ? get_u64le(pay) : 0;
+        uint64_t seq = seq_first && plen >= 8 ? get_u64le(pay) : 0;
+        if (from == LD_S_END2 && st->packed[from]) {
+            seq = ordinal++;
+            memset(work + 24, 0, 8);
+            if (get_u64le(pay) == get_u64le(pay + 8)) plen = 0;
+        }
+        if (st->sort_width) {
+            klen = st->sort_width;
+            for (uint32_t i = 0; i < klen; i += 4) memcpy(work + i, work + 2 * i + 4, 4);
+        }
         CN_TRY(ld_sort_add(st, work + WORK_KEY_AT, klen, seq, pay, plen));
     }
     ld_reader_close(st, 0);
@@ -70,8 +81,10 @@ cn_status ld_build_next(struct ld_state *st, uint32_t key_len)
     }
     cn_slice sorted_key, value;
     CN_TRY(sort_next(&st->sorter, &sorted_key, &value));
-    if (sorted_key.len != key_len || value.len > LD_PAYLOAD_MAX) return CN_ERR_CORRUPT_TEMP;
-    memcpy(key, sorted_key.ptr, key_len);
+    if (sorted_key.len != (st->sort_width ? st->sort_width : key_len) || value.len > LD_PAYLOAD_MAX)
+        return CN_ERR_CORRUPT_TEMP;
+    if (st->sort_width) ld_expand_key(key, sorted_key.ptr, st->sort_width);
+    else memcpy(key, sorted_key.ptr, key_len);
     st->rec_len = (uint32_t)value.len;
     if (st->rec_len) memcpy(st->pay.ptr, value.ptr, st->rec_len);
     return CN_OK;
@@ -145,7 +158,11 @@ cn_status ld_pass_build_props(struct ld_state *st)
 
 cn_status ld_pass_build_labels(struct ld_state *st)
 {
-    return ld_build_tree(st, LD_S_LABELS_SORTED, FMT_KS_LABEL, LD_KEY_BYTES, false, 2);
+    if (!st->sub) {
+        CN_TRY(ld_build_tree(st, LD_S_LABELS_SORTED, FMT_KS_LABEL, LD_KEY_BYTES, false, 2));
+        st->sub = 1;
+    }
+    return st->n_pending ? ld_runs_build(st) : CN_OK;
 }
 
 /* The statistic rows go to a stream keyed by (statistic, a, b), so a sort puts them in key order, whatever their count:

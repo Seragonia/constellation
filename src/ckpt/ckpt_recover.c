@@ -357,7 +357,10 @@ static cn_status recover_open(struct recovery *rcv, uint32_t flags, bool fresh, 
     ckpt_pin_views(ckp);
     ckp->last_ckpt_ns = os_now_monotonic_ns();
     if (rcv->read_write) {
-        log_open(&ckp->log, ckp->deps.sch, ckp->deps.file, &ckp->root, ckp->buffers);
+        // R4 synced the entire fixed run. Later space-map growth only adds pages beyond it.
+        os_file *file = ckp->deps.file;
+        if (!fresh && safe) file = os_file_log_writer(file);
+        log_open(&ckp->log, ckp->deps.sch, file, &ckp->root, ckp->buffers);
         status = fresh ? CN_OK : ckpt_tasks_start(ckp);
         if (status != CN_OK) return fail(rcv->err, status, "ckpt: the commit tasks could not start");
     }

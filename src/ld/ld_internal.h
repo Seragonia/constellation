@@ -189,9 +189,11 @@ struct ld_state {
     struct io_reader reader;
     struct sorter sorter;
     uint32_t sort_grant;
-    uint8_t merge_extra, rank_extra;
+    uint32_t merge_extra, rank_extra;
     struct tmp_stream streams[LD_S_COUNT];
     struct ld_chunk *staged[9];
+    uint8_t packed[LD_S_COUNT], sort_width;
+    bool wide[LD_S_COUNT], reuse_edges;
     struct ld_radix *pending[7];
     uint32_t n_pending;
     bool parallel;
@@ -225,7 +227,7 @@ struct ld_state {
     struct ld_vec side;
     struct ld_vec tails;
     uint64_t side_len;
-    struct ld_vec nmap;       /* append mode: the id the store gave each node, by its rank */
+    struct ld_vec nmap;       /* by node rank: side ranges, or the id the store gave it in append mode */
     struct ld_vec keymap;     /* the key map's slabs: the table's first (slot i in slab i / KM_SLOTS_PER_SLAB), then the key slabs */
     struct val_ref lob; /* a property's temp large value, held until its row is in the build */
     uint64_t set_cache[LD_SET_CACHE_MAX];
@@ -430,7 +432,8 @@ cn_status ld_prop_claim(struct ld_state *st, uint64_t id, uint64_t source, uint6
 /* The index of property id in props, added when the load has none: a property a created node carries. */
 cn_status ld_prop_index(struct ld_state *st, uint64_t id, uint64_t *index);
 
-/* ld_stream.c: the streams and their readers. Variable records are [key length u32][key][payload length u32][payload]. */
+/* Fixed keys omit the length and keep the low four bytes of each id. */
+void ld_expand_key(uint8_t *dst, const uint8_t *src, uint32_t width);
 void ld_queue_build(struct ld_state *st, uint16_t tag, uint32_t ref);
 void ld_radix_out(struct ld_state *st, uint64_t id, uint64_t props);
 void ld_runs_close(struct ld_state *st);

@@ -626,6 +626,20 @@ static void rels_body(void *, uint32_t, int *failed)
     CN_CHECK(stat_of(txn, graph, STAT_NODES, 0, 0) == 2);
     txn_rollback(txn);
 
+    // Equal ends retain input order, including a gap between two identical property sets.
+    static const char ties[] = "src,dst,since\n2,1,1990\n1,2,2019\n1,2,\n1,2,2021\n";
+    CN_CHECK(load_full(persons, sizeof persons - 1, ties, sizeof ties - 1, "ties", 0, ld_test.b.ctx.account,
+                       &result) == CN_OK && result.rels_loaded == 4 && !ordered_last);
+    CN_CHECK(read_begin(&txn) == CN_OK);
+    const uint64_t tied = graph_of(txn, "ties", &found);
+    CN_CHECK(found && count_rows(txn, FMT_KS_IN, tied, key, sizeof key, &key_len) == 4);
+    CN_CHECK(count_rows(txn, FMT_KS_RTYPE, tied, key, sizeof key, &key_len) == 4);
+    CN_CHECK(rel_prop(txn, tied, 0, type, 1, 0, since, &read) && decode_int(read.value, &value) && value == 2019);
+    CN_CHECK(!rel_prop(txn, tied, 0, type, 1, 1, since, &read));
+    bool last = rel_prop(txn, tied, 0, type, 1, 2, since, &read) && decode_int(read.value, &value) && value == 2021;
+    txn_rollback(txn);
+    CN_CHECK(last);
+
     // A target that is no node fails the load, and the graph does not appear.
     static const char sparse[] = "id,name,age\n1,Ann,34\n133,Bob,41\n";
     static const char valid[] = "src,dst,since\n133,1,2020\n";
@@ -767,6 +781,23 @@ static void staged_body(void *, uint32_t, int *failed)
     for (uint32_t i = 0; i < 18000; i++) {
         CN_CHECK(ld_build_next(&state, 16) == CN_OK);
         CN_CHECK(get_u32le(result) == i / 6000 + (i / 20 % 300) * 3 + i % 20 * 900);
+    }
+    CN_CHECK(ld_build_next(&state, 16) == CN_EOF);
+    ld_sort_close(&state);
+    // A wide id in a compact stream must keep both halves, including the escape value.
+    CN_CHECK(ld_stream_open(&state, LD_S_PROPS) == CN_OK);
+    const uint64_t props[] = {7, UINT32_MAX, UINT64_C(1) << 40};
+    for (uint32_t i = 0; i < 3; i++) {
+        uint8_t key[16];
+        put_u64be(key, props[i]);
+        put_u64be(key + 8, 42);
+        CN_CHECK(ld_put_var(&state, LD_S_PROPS, key, sizeof key, bytes, 1) == CN_OK);
+    }
+    CN_CHECK(state.wide[LD_S_PROPS] && ld_stream_seal(&state, LD_S_PROPS) == CN_OK);
+    CN_CHECK(ld_pass_sort_props(&state) == CN_OK && !state.radix);
+    for (uint32_t i = 0; i < 3; i++) {
+        CN_CHECK(ld_build_next(&state, 16) == CN_OK);
+        CN_CHECK(get_u64be(bytes) == props[i] && get_u64be(bytes + 8) == 42);
     }
     CN_CHECK(ld_build_next(&state, 16) == CN_EOF);
     ld_sort_close(&state);

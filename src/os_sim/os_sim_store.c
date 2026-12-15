@@ -280,6 +280,15 @@ bool os_sim_store_read(uint32_t node, uint64_t offset, uint8_t *dst, uint32_t le
     return true;
 }
 
+void os_sim_store_persist(uint32_t node, uint64_t offset, uint32_t len)
+{
+    CN_ASSERT(offset + len <= os_sim.nodes[node].durable_size);
+    for (uint64_t at = offset; at < offset + len; at += OS_SIM_SECTOR) {
+        uint32_t block = os_sim_newest(node, at / OS_SIM_SECTOR);
+        os_sim_chain_resolve(block, block);
+    }
+}
+
 void os_sim_store_sync(uint32_t node, uint8_t settle)
 {
     for (uint32_t block = os_sim.nodes[node].pending_head; block != OS_SIM_NONE;) {

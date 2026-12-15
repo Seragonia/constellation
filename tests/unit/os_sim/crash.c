@@ -52,6 +52,54 @@ static bool collect_one(void)
     return sim_test_collect(&collected);
 }
 
+CN_TEST(u_sim_log_fallback)
+{
+    os_sim_reset(43);
+    CN_CHECK(os_sim_volume_add('D', &(struct os_sim_volume){.direct_refused = true}) == CN_OK);
+    os_file *file = sim_test_open("D:\\buffered.db", true);
+    CN_CHECK(file != nullptr && os_file_log_writer(file) == file);
+    CN_CHECK(os_file_log_sync(file) == CN_OK && os_sim_calls(OS_SIM_CALL_SYNC) == 1);
+    os_file_close(file);
+    CN_CHECK(os_file_open("locked.db", OS_READ | OS_WRITE | OS_DIRECT | OS_CREATE_NEW | OS_LOCK_EXCLUSIVE, &file,
+                          nullptr) == CN_OK);
+    CN_CHECK(os_file_log_writer(file) == file);
+    os_file_close(file);
+}
+
+CN_TEST(u_sim_log_write_through)
+{
+    for (uint32_t complete = 0; complete <= 1; complete++) {
+        os_sim_reset(42);
+        const char *path = "log.db";
+        CN_CHECK(put(path, true, 4096, 1, true));
+        os_file *file = nullptr, *other = nullptr;
+        uint32_t mode = OS_READ | OS_WRITE | OS_DIRECT | OS_LOCK_DATABASE;
+        CN_CHECK(os_file_open(path, mode, &file, nullptr) == CN_OK);
+        CN_CHECK(os_file_open(path, mode, &other, nullptr) == CN_ERR_LOCKED);
+        os_file *writer = os_file_log_writer(file);
+        CN_CHECK(writer != file);
+        uint8_t *slab = sim_test_slab();
+        CN_CHECK(slab != nullptr);
+        memset(slab, 2, 4096);
+        CN_CHECK(sim_test_io(file, OS_IO_WRITE, 4096, slab, 4096, nullptr) == CN_OK);
+        os_io req;
+        CN_CHECK(submit_write(&req, writer, slab, 0, 3));
+        if (complete) {
+            CN_CHECK(collect_one() && req.status == CN_OK);
+            os_sim_fail_nth(OS_SIM_CALL_SYNC, os_sim_calls(OS_SIM_CALL_SYNC) + 1, OS_SIM_FAIL, CN_ERR_IO, false);
+            CN_CHECK(os_file_log_sync(writer) == CN_ERR_IO);
+        }
+        os_sim_crash(OS_SIM_CRASH_LOSE, 0);
+        if (!complete) CN_CHECK(collect_one() && req.status == CN_ERR_IO);
+        os_file_close(writer);
+        os_file_close(file);
+        os_mem_release(slab, SIM_TEST_SLAB);
+        uint64_t size = 0;
+        CN_CHECK(sectors_equal(path, 3, &size) == complete * 8 && size == 8192);
+        CN_CHECK(sectors_equal(path, 1, &size) == 8);
+    }
+}
+
 /* Writes 64 KiB of value through a buffered handle over the start of path and syncs it. */
 static bool put_synced(const char *path, uint8_t *slab, uint8_t value)
 {

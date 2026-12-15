@@ -89,10 +89,22 @@ cn_status ld_append_bytes(struct ld_state *st, const void *bytes, uint32_t n)
 static cn_status encode_field(struct ld_state *st, uint64_t index, const val_ref *value, uint8_t *buf, uint32_t *used)
 {
     uint32_t len;
-    CN_TRY(ld_encode_value(st, value, buf + 12, FMT_INLINE_VALUE_MAX, &len));
-    put_u64le(buf, index);
-    put_u32le(buf + 8, len);
-    *used += 12 + len;
+    // Created endpoints need a full index because the property id is patched later.
+    bool small = !st->rels_early && index < 63;
+    uint32_t header = small ? 2 : 12;
+    CN_TRY(ld_encode_value(st, value, buf + header, FMT_INLINE_VALUE_MAX, &len));
+    if (small) {
+        static_assert(FMT_INLINE_VALUE_MAX < 1024);
+        buf[0] = (uint8_t)((index << 2) | (len >> 8));
+        buf[1] = (uint8_t)len;
+    } else if (st->rels_early) {
+        put_u64le(buf, index);
+        put_u32le(buf + 8, len);
+    } else {
+        put_u32le(buf, (len << 8) | 255);
+        put_u64le(buf + 4, index);
+    }
+    *used += header + len;
     return CN_OK;
 }
 
@@ -107,11 +119,19 @@ cn_status ld_stage_field(struct ld_state *st, uint64_t index, const val_ref *val
 cn_status ld_next_field(struct ld_state *st, uint64_t *at, uint64_t end, struct ld_field *field)
 {
     uint8_t head[12];
-    if (*at > end || end - *at < sizeof head) return CN_ERR_CORRUPT_TEMP;
-    CN_TRY(ld_vec_read(&st->side, *at, sizeof head, head));
-    *at += sizeof head;
-    field->index = get_u64le(head);
-    field->len = get_u32le(head + 8);
+    if (*at > end || end - *at < 2) return CN_ERR_CORRUPT_TEMP;
+    CN_TRY(ld_vec_read(&st->side, *at, 2, head));
+    if (st->rels_early || head[0] == 255) {
+        if (end - *at < sizeof head) return CN_ERR_CORRUPT_TEMP;
+        CN_TRY(ld_vec_read(&st->side, *at + 2, 10, head + 2));
+        *at += sizeof head;
+        field->index = get_u64le(head + (st->rels_early ? 0 : 4));
+        field->len = st->rels_early ? get_u32le(head + 8) : get_u32le(head) >> 8;
+    } else {
+        field->index = head[0] >> 2;
+        field->len = ((uint32_t)(head[0] & 3) << 8) | head[1];
+        *at += 2;
+    }
     if (!field->len || field->len > sizeof field->bytes || field->len > end - *at) return CN_ERR_CORRUPT_TEMP;
     CN_TRY(ld_vec_read(&st->side, *at, field->len, field->bytes));
     *at += field->len;

@@ -94,6 +94,11 @@ static cn_status duplicate_error(struct ld_state *st, uint64_t seq, bool existin
 
 cn_status ld_pass_node_ids(struct ld_state *st)
 {
+    if (!st->append && st->nmap.elem) {
+        CN_TRY(txn_seq_take(st->exec->txn, FMT_SEQ_NODE, st->instance, st->n_nodes, &st->wait, &st->base_id));
+        st->n_keys = st->result.nodes_loaded = st->n_nodes;
+        return CN_OK;
+    }
     uint8_t *aux = st->aux.ptr;
     uint8_t *pay = st->pay.ptr;
     if (st->sub == 0) {
@@ -299,7 +304,8 @@ cn_status ld_pass_node_build(struct ld_state *st)
     struct txn *txn = st->exec->txn;
     uint8_t *pay = st->pay.ptr;
     if (st->sub == 0) {
-        CN_TRY(ld_reader_open(st, 0, LD_S_NODES));
+        if (!st->nmap.elem) CN_TRY(ld_reader_open(st, 0, LD_S_NODES));
+        st->at = 0;
         CN_TRY(ld_stream_open(st, LD_S_PROPS));
         CN_TRY(ld_stream_open(st, LD_S_LABELS));
         if (st->parallel) {
@@ -311,6 +317,16 @@ cn_status ld_pass_node_build(struct ld_state *st)
         st->sub = 1;
     }
     while (st->sub != 6) {
+        if (!st->rec_loaded && st->nmap.elem) {
+            if (st->at == st->n_nodes) break;
+            CN_TRY(ld_vec_get(&st->nmap, st->at, pay + LD_NODE_LABELS_AT));
+            memcpy(pay + LD_NODE_PROPS_AT + 8, pay + LD_NODE_PROPS_AT, 8);
+            memcpy(pay + LD_NODE_PROPS_AT, pay + LD_NODE_LABELS_AT + 8, 8);
+            memset(pay + LD_NODE_DATA_AT, 0, 16);
+            st->cur_id = st->base_id + st->at++;
+            st->rec_loaded = true;
+            st->sub = 2;
+        }
         if (!st->rec_loaded) {
             uint8_t head[12];
             cn_status status = ld_read(st, 0, head, sizeof head);
@@ -400,6 +416,12 @@ cn_status ld_pass_node_build(struct ld_state *st)
         st->build_open = false;
         ld_reader_close(st, 0);
     }
+    ld_vec_close(&st->nmap);
+    if (!st->rels_early) {
+        ld_vec_close(&st->side);
+        st->side_len = 0;
+        CN_TRY(ld_vec_open(st, &st->side, 1));
+    }
     CN_TRY(ld_stream_seal(st, LD_S_PROPS));
     CN_TRY(ld_stream_seal(st, LD_S_LABELS));
     return CN_OK;
@@ -475,6 +497,40 @@ static cn_status end_candidates(struct ld_state *st)
     return CN_OK;
 }
 
+// The rank map proves keys strictly increasing within each label. Scatter only the
+// side ranges by label, in input order. Without data labels the two ranges touch.
+static cn_status rank_nodes(struct ld_state *st)
+{
+    uint64_t count = 0;
+    for (uint64_t i = 0; i < st->n_keylabels; i++) {
+        struct ld_keylabel label;
+        CN_TRY(ld_vec_get(&st->keylabels, i, &label));
+        if (!label.count) return CN_OK;
+        label.base = count;
+        count += label.count;
+        CN_TRY(ld_vec_put(&st->keylabels, i, &label));
+    }
+    if (count != st->n_nodes) return CN_OK;
+    CN_TRY(ld_vec_open(st, &st->nmap, 24));
+    CN_TRY(ld_reader_open(st, 0, LD_S_NROWS));
+    uint8_t *key = st->work.ptr, *pay = st->pay.ptr;
+    for (uint64_t i = 0; i < count; i++) {
+        uint32_t klen, plen;
+        CN_TRY(ld_read_var(st, 0, key, &klen, pay, &plen, SORT_RECORD_MAX, LD_NODE_DATA_AT));
+        if (klen < 8 || plen != LD_NODE_DATA_AT) return CN_ERR_CORRUPT_TEMP;
+        uint64_t rank = get_u64be(key);
+        struct ld_keylabel label;
+        CN_TRY(ld_vec_get(&st->keylabels, rank, &label));
+        memcpy(pay + LD_NODE_PROPS_AT, pay + LD_NODE_PROPS_AT + 8, 8);
+        CN_TRY(ld_vec_put(&st->nmap, label.base++, pay + LD_NODE_LABELS_AT));
+        CN_TRY(ld_vec_put(&st->keylabels, rank, &label));
+    }
+    ld_reader_close(st, 0);
+    ld_stream_drop(st, LD_S_NROWS);
+    ld_stream_drop(st, LD_S_IDS_SORTED);
+    return CN_OK;
+}
+
 /* The node rows with their data labels: the occurrences of a row, in slot order, append their label indexes to the
  * constant ones. Keyed rows go to the node sorter, unkeyed rows to NOKEY, in input order. */
 cn_status ld_pass_node_join(struct ld_state *st)
@@ -483,6 +539,10 @@ cn_status ld_pass_node_join(struct ld_state *st)
     uint8_t *pay = st->pay.ptr;
     uint8_t *out = st->aux.ptr;
     if (st->sub == 0) {
+        if (st->rank_map && st->n_nodes && !st->label_occ && !st->append) {
+            CN_TRY(rank_nodes(st));
+            if (st->nmap.elem) return CN_OK;
+        }
         CN_TRY(ld_reader_open(st, 0, LD_S_NROWS));
         CN_TRY(ld_reader_open(st, 1, LD_S_IDS_SORTED));
         CN_TRY(ld_key_sort_open(st));

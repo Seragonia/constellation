@@ -26,9 +26,8 @@ static cn_status edit_run(struct ckpt *ckp, struct sm_edit *edit, uint8_t cls, m
                           const struct txn_old_run *run)
 {
     memset(edit, 0, sizeof *edit);
-    struct sch_wait_desc wait = {0};
-    // Only a checkpoint freezes, and it holds leadership or runs recovery, as every caller here does.
-    if (sch_edit_begin(ckp->deps.sch, &ckp->gate, &wait) != CN_OK) return CN_ERR_INTERNAL;
+    // A drain can freeze even while the commit leader is installing a batch.
+    CN_TRY(sch_edit_begin(ckp->deps.sch, &ckp->gate, nullptr));
     uint32_t pages = bt_op_pages(job->tree, ckp->sm) + 4 * bt_op_pages(&ckp->meta.tree, ckp->sm);
     cn_status status = sm_reserve_pages(ckp->sm, edit, pages, cls);
     if (status == CN_OK && run) sm_free(edit, run->first.page_id, run->count, run->first.write_gen);
@@ -118,6 +117,7 @@ void ckpt_close(struct ckpt *ckp)
 {
     if (ckp == nullptr) return;
     ckpt_tasks_stop(ckp);
+    if (ckp->log.file != ckp->deps.file) os_file_close(ckp->log.file);
     for (uint32_t slot = 0; slot < CKPT_PINS_MAX; slot++)
         if (ckp->pin_view[slot] != nullptr) txn_view_drop(ckp->txn, ckp->pin_view[slot]);
     if (ckp->store != nullptr) store_close(ckp->store);

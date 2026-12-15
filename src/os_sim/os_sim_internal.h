@@ -75,7 +75,7 @@ struct os_file {
     uint32_t node;
     uint32_t align; /* transfer alignment of an asynchronous file */
     bool readable, writable, deny_read, deny_write;
-    bool direct, overlapped;
+    bool direct, overlapped, write_through;
     bool renamable; /* opened with delete access: created by os_dir_create_file, or a temp file */
     bool dead;      /* opened before a crash */
 };
@@ -262,6 +262,7 @@ void os_sim_store_reset(void);
 [[nodiscard]] bool os_sim_store_read(uint32_t node, uint64_t offset, uint8_t *dst, uint32_t len);
 /* Marks each sector of the range unreadable with a seed coin, as a power cut can leave a sector being written. */
 void os_sim_store_spoil(uint32_t node, uint64_t offset, uint32_t len);
+void os_sim_store_persist(uint32_t node, uint64_t offset, uint32_t len);
 void os_sim_store_sync(uint32_t node, uint8_t settle);
 void os_sim_store_truncate(uint32_t node, uint64_t size);
 /* An unsynced shrink: sectors past size read as zeros, while their durable versions stay for a crash to bring back. */

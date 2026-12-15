@@ -169,8 +169,8 @@ void sch_latch_release_excl(_Atomic uint32_t *latch_word, enum os_lock_rank rank
 void sch_gate_shared(struct sch_gate *gate);
 void sch_gate_excl(struct sch_gate *gate);
 void sch_gate_release(struct sch_gate *gate);
-/* Called holding nothing: CN_OK, or CN_WAIT with wait armed while a freeze is pending. A worker's turn that ends
- * with an edit open traps. */
+/* Called holding nothing. A pending freeze arms wait and returns CN_WAIT, or parks the caller when wait is null
+ * for a synchronous commit edit. A worker's turn that ends with an edit open traps. */
 [[nodiscard]] cn_status sch_edit_begin(struct sch *sch, struct sch_gate *gate, struct sch_wait_desc *wait);
 void sch_edit_end(struct sch *sch, struct sch_gate *gate);
 /* Marks a freeze pending, waits for no open edit, then holds the gate exclusively with no edit open. */

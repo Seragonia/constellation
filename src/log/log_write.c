@@ -1,4 +1,4 @@
-/* The log run's reservations and the batch writer: blocks sealed in order, two group buffers, one sync per batch. */
+/* The log run's reservations and the batch writer: blocks sealed in order, two group buffers, one durability check per batch. */
 #include "log_internal.h"
 
 static uint64_t log_claim_word(uint64_t epoch, uint32_t claimed)
@@ -181,7 +181,7 @@ cn_status log_batch_write_sync(struct log_batch *batch)
     cn_status status = log_settle(batch, 0);
     cn_status other = log_settle(batch, 1);
     if (status == CN_OK) status = other;
-    if (status == CN_OK) status = os_file_sync(log->file);
+    if (status == CN_OK) status = os_file_log_sync(log->file);
     if (status != CN_OK) return log_fail(batch, status);
     log->batch_seq++;
     log->batch_open = false;
