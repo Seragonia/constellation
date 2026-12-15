@@ -1618,7 +1618,7 @@ static cn_status columns_bulk(struct exec_ctx *ctx, struct scan_state *state, st
     uint64_t *node_valid = exec_col_valid(out, state->out_col);
     // A spill writes unused columns too. Null cells must have zero payloads.
     if (skip) memset(nodes + base, 0, n * sizeof *nodes);
-    for (uint32_t i = 1; i < skip; i++) {
+    for (uint32_t i = 1; i < skip && i <= state->n_props_read; i++) {
         const uint32_t col = state->out_col + i;
         if (exec_col_kind_of(out, col) == EXEC_COL_FIXED8)
             memset(exec_col_fixed(out, col) + base, 0, n * sizeof(uint64_t));

@@ -164,7 +164,7 @@ void sort_list_free(struct sort_state *sst, uint32_t which)
 /* Opens input i over its descriptor: its stream, its reader, and its first head. */
 cn_status sort_input_open(struct sort_state *sst, uint32_t idx)
 {
-    struct sort_input *input = &sort_work_of(sst)->inputs[idx];
+    struct sort_input *input = sort_input_at(sort_work_of(sst), idx);
     uint64_t records = desc_records(input->desc);
     cn_status status = tmp_stream_load(sst->ctx, input->desc, &input->stream);
     if (status != CN_OK) return sort_fail(sst, status);
@@ -173,6 +173,7 @@ cn_status sort_input_open(struct sort_state *sst, uint32_t idx)
         tmp_stream_drop(&input->stream);
         return sort_fail(sst, status);
     }
+    if (sort_work_of(sst)->buffered) tmp_reader_buffer(&input->reader);
     input->open = true;
     input->parked = false;
     input->left = records;
@@ -189,7 +190,7 @@ cn_status sort_input_open(struct sort_state *sst, uint32_t idx)
 
 void sort_input_close(struct sort_state *sst, uint32_t idx)
 {
-    struct sort_input *input = &sort_work_of(sst)->inputs[idx];
+    struct sort_input *input = sort_input_at(sort_work_of(sst), idx);
     if (!input->open) return;
     tmp_reader_close(&input->reader);
     tmp_stream_drop(&input->stream);
@@ -197,48 +198,87 @@ void sort_input_close(struct sort_state *sst, uint32_t idx)
     input->has_head = false;
 }
 
-/* Takes the least head among the open inputs and sends its record to the pipeline; the payload is consumed there. */
+static void sort_prefix(struct sort_work *work, uint32_t i)
+{
+    const struct sort_input *input = sort_input_at(work, i);
+    uint64_t word = 0;
+    memcpy(&word, input->key, input->key_len < 8 ? input->key_len : 8);
+    work->prefix[i] = __builtin_bswap64(word);
+}
+
+static uint8_t sort_match(struct sort_state *sst, uint32_t node, uint8_t a, uint8_t b)
+{
+    struct sort_work *work = sort_work_of(sst);
+    const struct sort_input *x = sort_input_at(work, a), *y = sort_input_at(work, b);
+    bool wins = x->has_head;
+    if (wins && y->has_head) {
+        if (sst->spec.prefix_len >= 8 && work->prefix[a] != work->prefix[b]) wins = work->prefix[a] < work->prefix[b];
+        else wins = sort_compare(sst, x->key, x->key_len, x->seq, y->key, y->key_len, y->seq) < 0;
+    }
+    work->losers[node] = wins ? b : a;
+    return wins ? a : b;
+}
+
+/* Replay only the winner's path. Delay advancing it until the caller has consumed its borrowed payload. */
 cn_status sort_pull_one(struct sort_state *sst, struct tmp_stream *out, bool *pulled)
 {
     struct sort_work *work = sort_work_of(sst);
     *pulled = false;
-    int32_t best = -1;
-    for (uint32_t idx = 0; idx < sst->n_inputs; idx++) {
-        const struct sort_input *input = &work->inputs[idx];
-        if (!input->has_head) continue;
-        if (best < 0) {
-            best = (int32_t)idx;
-            continue;
+    uint32_t n = sst->n_inputs;
+    if (!n) return CN_OK;
+    if (!work->built) {
+        uint8_t winners[2 * SORT_FAN_WIDE];
+        for (uint32_t i = 0; i < n; i++) {
+            sort_prefix(work, i);
+            winners[n + i] = (uint8_t)i;
         }
-        const struct sort_input *key_b = &work->inputs[best];
-        if (sort_compare(sst, input->key, input->key_len, input->seq, key_b->key, key_b->key_len, key_b->seq) < 0)
-            best = (int32_t)idx;
+        for (uint32_t i = n - 1; i; i--)
+            winners[i] = sort_match(sst, i, winners[2 * i], winners[2 * i + 1]);
+        work->losers[0] = winners[1];
+        work->built = true;
+    } else if (work->advance) {
+        uint8_t win = work->losers[0];
+        struct sort_input *prev = sort_input_at(work, win);
+        if (prev->left) {
+            CN_TRY(sort_read_head(sst, &prev->reader, &prev->key_len, &prev->payload_len, &prev->seq, prev->key));
+            prev->has_head = true;
+            sort_prefix(work, win);
+        }
+        for (uint32_t i = (n + win) / 2; i; i /= 2)
+            win = sort_match(sst, i, win, work->losers[i]);
+        work->losers[0] = win;
     }
-    if (best < 0) return sst->error;
     CN_TRY(sort_cancel_check(sst));
-    struct sort_input *input = &work->inputs[best];
-    CN_TRY(sort_push(sst, out, input->key, input->key_len, input->seq,
-                     (struct sort_src){.reader = &input->reader, .len = input->payload_len}));
-    input->left--;
-    if (input->left > 0) {
-        CN_TRY(sort_read_head(sst, &input->reader, &input->key_len, &input->payload_len, &input->seq, input->key));
-    } else {
-        input->has_head = false;
+    struct sort_input *input = sort_input_at(work, work->losers[0]);
+    if (!input->has_head) return CN_OK;
+    struct sort_src src = {.reader = &input->reader, .len = input->payload_len};
+    const uint8_t *key = input->key;
+    cn_slice view = tmp_reader_view(&input->reader);
+    if (view.len >= src.len && view.ptr && input->key_len <= sst->spec.prefix_len) {
+        src.reader = nullptr;
+        src.mem = view.ptr;
+        if (input->reader.pos % (TMP_EXTENT_BYTES - 16) >= input->key_len) key = view.ptr - input->key_len;
+        input->reader.pos += src.len;
     }
+    CN_TRY(sort_push(sst, out, key, input->key_len, input->seq, src));
+    input->left--;
+    input->has_head = false;
+    work->advance = true;
     *pulled = true;
     return CN_OK;
 }
 
-/* Pops count descriptors of the read list into the group buffer and opens an input over each. */
 cn_status sort_group_pop(struct sort_state *sst, uint32_t count)
 {
     struct sort_work *work = sort_work_of(sst);
+    work->built = false;
+    work->advance = false;
     /* Runs popped but not yet opened are dropped when a pop or an open fails, so none is left counted as used. */
     for (uint32_t idx = 0; idx < count; idx++) {
         bool got = false;
-        cn_status status = sort_list_pop(sst, sst->cur, work->inputs[idx].desc, &got);
+        cn_status status = sort_list_pop(sst, sst->cur, sort_input_at(work, idx)->desc, &got);
         if (status != CN_OK) {
-            for (uint32_t jdx = 0; jdx < idx; jdx++) sort_segment_drop_runs(sst, work->inputs[jdx].desc);
+            for (uint32_t jdx = 0; jdx < idx; jdx++) sort_segment_drop_runs(sst, sort_input_at(work, jdx)->desc);
             return status;
         }
         CN_ASSERT(got);
@@ -247,7 +287,7 @@ cn_status sort_group_pop(struct sort_state *sst, uint32_t count)
     for (uint32_t idx = 0; idx < count; idx++) {
         cn_status status = sort_input_open(sst, idx);
         if (status != CN_OK) {
-            for (uint32_t jdx = idx + 1; jdx < count; jdx++) sort_segment_drop_runs(sst, work->inputs[jdx].desc);
+            for (uint32_t jdx = idx + 1; jdx < count; jdx++) sort_segment_drop_runs(sst, sort_input_at(work, jdx)->desc);
             return status;
         }
     }
@@ -260,6 +300,7 @@ static cn_status sort_group_begin(struct sort_state *sst, uint32_t count)
     struct sort_work *work = sort_work_of(sst);
     CN_TRY(sort_group_pop(sst, count));
     CN_TRY(sort_fail(sst, tmp_stream_create(sst->ctx, TMP_FORWARD, &work->out_stream)));
+    if (work->buffered) tmp_stream_buffer(&work->out_stream);
     sst->out_open = true;
     sst->emitted = 0;
     sst->has_last = false;
@@ -285,6 +326,7 @@ cn_status sort_group_step(struct sort_state *sst, bool *done)
     memcpy(desc + TMP_SAVED_BYTES, &sst->emitted, 8);
     for (uint32_t idx = 0; idx < sst->n_inputs; idx++) sort_input_close(sst, idx);
     sst->n_inputs = 0;
+    sort_more_release(sst);
     sst->group_open = false;
     *done = true;
     return sort_list_push(sst, 1 - sst->cur, desc);
@@ -321,12 +363,30 @@ cn_status sort_merge_step(struct sort_state *sst, bool *ready)
         sst->cur = nxt;
         return CN_OK;
     }
-    bool final_pass = next->runs == 0 && (sst->spec.one_run ? cur->runs == 1 : cur->runs <= sst->fan);
+    uint32_t base = sst->spec.long_keys ? 3u : 2u;
+    uint32_t grant = mem_grant_of(sst->ctx->runtime, sst->ctx->account);
+    uint32_t used = mem_used_of(sst->ctx->runtime, sst->ctx->account);
+    uint32_t available = grant > used ? grant - used : 0;
+    uint32_t room = sst->spec.slabs + sst->spec.share + sst->growth;
+    if (room > available + 1) room = available + 1;
+    uint32_t fan = room > base ? room - base : 0;
+    uint32_t capacity = SORT_FAN_MAX;
+    for (uint32_t i = 0; i < 2 && cur->runs > capacity && fan > capacity + 1; i++) {
+        mem_slab slab;
+        if (mem_slab_get(sst->ctx->runtime, sst->ctx->account, &slab) != CN_OK) break;
+        work->more[i] = memset(slab.ptr, 0, MEM_SLAB_BYTES);
+        fan--;
+        capacity = i ? SORT_FAN_WIDE : SORT_FAN_MAX + 64;
+    }
+    if (fan > capacity) fan = capacity;
+    if (fan < sst->fan) fan = sst->fan;
+    uint32_t count = cur->runs < fan ? (uint32_t)cur->runs : fan;
+    work->buffered = room >= base + count + 2 + (count + 1) * TMP_DEPTH;
+    bool final_pass = next->runs == 0 && (sst->spec.one_run ? cur->runs == 1 : cur->runs <= fan);
     if (final_pass) {
         CN_TRY(sort_group_pop(sst, (uint32_t)cur->runs));
         return sort_ready(sst, ready);
     }
-    uint32_t count = cur->runs < sst->fan ? (uint32_t)cur->runs : sst->fan;
     if (count == 1) {
         bool got = false;
         uint8_t desc[SORT_DESC_BYTES];
@@ -345,6 +405,7 @@ cn_status sort_next(struct sorter *sst, cn_slice *key, cn_slice *payload)
     if (state->error != CN_OK) return state->error;
     if (state->phase == SORT_PH_DONE) return CN_EOF;
     state->has_out = false;
+    sort_work_of(state)->view = nullptr;
     while (!state->has_out) {
         CN_TRY(sort_cancel_check(state));
         if (state->emitted >= state->spec.limit) {
@@ -377,9 +438,9 @@ cn_status sort_next(struct sorter *sst, cn_slice *key, cn_slice *payload)
         state->phase = SORT_PH_DONE;
         return CN_EOF;
     }
-    key->ptr = state->out_slab.ptr;
+    key->ptr = sort_work_of(state)->view ? sort_work_of(state)->view : state->out_slab.ptr;
     key->len = state->out_key_len;
-    payload->ptr = (uint8_t *)state->out_slab.ptr + state->out_key_len;
+    payload->ptr = key->ptr + state->out_key_len;
     payload->len = state->out_payload_len;
     return CN_OK;
 }

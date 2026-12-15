@@ -145,7 +145,7 @@ CN_TEST(u_sort_turns)
     sort_test_stop(&test);
 }
 
-/* Short keys leave the tail cache available for record slots beyond the first directory. */
+/* Cross the inline directory with short keys. */
 static void short_run_body(void *arg, uint32_t, int *failed)
 {
     struct sort_test *test = arg;
@@ -155,19 +155,20 @@ static void short_run_body(void *arg, uint32_t, int *failed)
     CN_CHECK(sort_open(&srt, &test->base.ctx, &spec) == CN_OK);
     uint8_t key = 1;
     bool stored = false;
-    for (uint32_t i = 0; i <= SORT_RUN_SLABS_MAX; i++) {
+    enum { LAST = 512 };
+    for (uint32_t i = 0; i <= LAST; i++) {
         memcpy(payload, &i, sizeof i);
-        CN_CHECK(sort_add(&srt, &key, 1, SORT_RUN_SLABS_MAX - i, payload, sizeof payload, &stored) == CN_OK);
+        CN_CHECK(sort_add(&srt, &key, 1, LAST - i, payload, sizeof payload, &stored) == CN_OK);
         if (!stored) break;
     }
     if (stored) {
         CN_CHECK(sort_test_finish(&srt) == CN_OK);
         cn_slice k, v;
-        for (uint32_t i = 0; i <= SORT_RUN_SLABS_MAX; i++) {
+        for (uint32_t i = 0; i <= LAST; i++) {
             CN_CHECK(sort_next(&srt, &k, &v) == CN_OK && v.len == sizeof payload);
             uint32_t row;
             memcpy(&row, v.ptr, sizeof row);
-            CN_CHECK(row == SORT_RUN_SLABS_MAX - i);
+            CN_CHECK(row == LAST - i);
         }
         CN_CHECK(sort_next(&srt, &k, &v) == CN_EOF);
     }
@@ -187,8 +188,52 @@ CN_TEST(u_sort_short_run)
 // NOLINTNEXTLINE(readability-non-const-parameter): cn_test_fn takes a non-const failed
 CN_TEST(u_sort_offset_cap)
 {
-    static_assert(2ull * SORT_RUN_SLABS_MAX * MEM_SLAB_BYTES <= (1ull << 32));
+    static_assert((uint64_t)SORT_RUN_SLABS_MAX * MEM_SLAB_BYTES <= (1ull << 32));
     (void)failed;
+}
+
+static void wide_merge_body(void *arg, uint32_t, int *failed)
+{
+    struct sort_test *test = arg;
+    struct run_ctx *ctx = &test->base.ctx;
+    struct sorter srt = {0};
+    struct sort_spec spec = sort_test_spec(4, 8);
+    spec.share = 140;
+    CN_CHECK(mem_grant_grow(ctx->runtime, ctx->account, spec.share));
+    CN_CHECK(sort_open(&srt, ctx, &spec) == CN_OK);
+    for (uint32_t run = 0; run < 101; run++) {
+        uint32_t n = run ? 1 : 70000;
+        for (uint32_t i = n; i; i--) {
+            uint32_t value = run ? run - 1 : i + 99;
+            uint64_t key = __builtin_bswap64(value / 2);
+            bool stored = false;
+            CN_CHECK(sort_add(&srt, (uint8_t *)&key, 8, value, (uint8_t *)&value, 4, &stored) == CN_OK && stored);
+        }
+        bool done = false;
+        while (!done) CN_CHECK(sort_spill_step(&srt, &done) == CN_OK);
+    }
+    CN_CHECK(sort_test_finish(&srt) == CN_OK);
+    CN_CHECK(tmp_test_stats(&test->base).extents_used >= 101);
+    cn_slice k, v;
+    for (uint32_t i = 0; i < 70100; i++) {
+        if (i == 13) {
+            CN_CHECK(sort_park(&srt) == CN_OK);
+            CN_CHECK(sort_unpark(&srt, 4) == CN_OK);
+        }
+        CN_CHECK(sort_next(&srt, &k, &v) == CN_OK && k.len == 8 && v.len == 4);
+        CN_CHECK(__builtin_bswap64(base_le64(k.ptr)) == i / 2 && base_le32(v.ptr) == i);
+    }
+    CN_CHECK(sort_next(&srt, &k, &v) == CN_EOF);
+    sort_close(&srt);
+    CN_CHECK(tmp_test_balanced(&test->base, 0));
+}
+
+CN_TEST(u_sort_wide_merge)
+{
+    static struct sort_test test;
+    CN_CHECK(sort_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, wide_merge_body, &test));
+    sort_test_stop(&test);
 }
 
 /* Long keys that are proper prefixes of one another sort in the order of their lengths after the common part: the

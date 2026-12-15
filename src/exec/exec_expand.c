@@ -1623,18 +1623,22 @@ static cn_status multi_row(exec_op *oper, struct multi_state *state, const struc
 static cn_status multi_push(exec_op *oper, struct exec_batch *batch)
 {
     struct multi_state *state = multi_of(oper);
+    struct multi_area *area = multi_area_of(state);
     for (; state->pos < exec_live_count(batch); state->pos++) {
         if (state->adj_min_rows == 1) {
-            struct multi_area *area = multi_area_of(state);
             for (uint32_t i = 0; i < state->n_ranges && i < RANGES_MAX; i++) {
                 const struct multi_range *range = &area->ranges[i];
                 CN_TRY(exec_adj_get(exec_op_ctx(oper), state->graph, range->tag == FMT_KS_IN, &range->type, 1,
                                     true, &area->adj[i]));
             }
         }
-        // Between rows, where no cursor holds a position.
-        for (uint32_t i = 0; i < state->n_ranges && i < RANGES_MAX; i++)
-            if (multi_area_of(state)->adj[i] != nullptr) exec_adj_borrow(exec_op_ctx(oper), multi_area_of(state)->adj[i]);
+        // Switch only between rows. Random probes of spilled edge lists can cost a temp read per input.
+        for (uint32_t i = 0; i < state->n_ranges && i < RANGES_MAX; i++) {
+            struct exec_adj *adj = area->adj[i];
+            if (adj == nullptr || adj->full) continue;
+            exec_adj_borrow(exec_op_ctx(oper), adj);
+            if (!exec_adj_entries_resident(adj)) area->adj[i] = nullptr;
+        }
         cn_status status = multi_row(oper, state, batch, exec_live_row(batch, state->pos));
         // Cursors are reopened at the kept candidate after a full batch, so no pin outlives the call.
         multi_iters_end(state);

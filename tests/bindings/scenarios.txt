@@ -145,8 +145,10 @@ diag UNKNOWN_NAME nme name
 prepare p c RETURN $a AS a
 !ERR_ARGUMENT bind p nope INT64 1
 !ERR_SEMANTIC execute r p
-prepare late c UNWIND range(1, 3000) AS i RETURN 10 / (2500 - i) AS q
+prepare late c UNWIND range(1, 4000) AS i RETURN 10 / (3500 - i) AS q
 execute r2 late
+next b r2 1024
+release b
 next b r2 1024
 release b
 next b r2 1024

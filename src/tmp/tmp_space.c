@@ -57,6 +57,11 @@ uint8_t tmp_space_slot(const struct tmp_space *space)
     return space->slot;
 }
 
+struct sch *tmp_scheduler(struct tmp_space *space)
+{
+    return space->sch;
+}
+
 void tmp_space_stats(struct tmp_space *space, struct tmp_stats *out)
 {
     os_mutex_lock(&space->lock);
@@ -212,7 +217,7 @@ static cn_status tmp_trunk_finish(struct tmp_space *space)
     return CN_OK;
 }
 
-cn_status tmp_extent_take(struct tmp_space *space, struct base_error *error, uint64_t *out)
+cn_status tmp_extent_group(struct tmp_space *space, struct base_error *error, uint64_t *out, uint32_t *count)
 {
     *out = TMP_NONE;
     os_mutex_lock(&space->lock);
@@ -250,9 +255,29 @@ cn_status tmp_extent_take(struct tmp_space *space, struct base_error *error, uin
         else
             tmp_trunk_start(space, OS_IO_READ, space->disk_head);
     }
-    tmp_space_count(space, 1);
+    uint32_t n = 1;
+    // Reserve neighbours only without a user quota. An unused reservation must never cause TEMP_FULL.
+    if (!space->max_bytes && count != nullptr) {
+        while (n < TMP_DEPTH && space->ram_count && space->ram[space->ram_count - 1] + 1 == *out) {
+            *out = space->ram[--space->ram_count];
+            n++;
+        }
+        if (*out + n == space->high_water) {
+            while (n < TMP_DEPTH && space->high_water < space->sized) {
+                space->high_water++;
+                n++;
+            }
+        }
+        *count = n - 1;
+    }
+    tmp_space_count(space, n);
     os_mutex_unlock(&space->lock);
     return CN_OK;
+}
+
+cn_status tmp_extent_take(struct tmp_space *space, struct base_error *error, uint64_t *out)
+{
+    return tmp_extent_group(space, error, out, nullptr);
 }
 
 static void tmp_trunk_spill(struct tmp_space *space, uint64_t extent)

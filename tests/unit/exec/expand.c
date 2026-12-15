@@ -198,6 +198,35 @@ static void far_label(int *failed)
     CN_CHECK(got[0] == 0 && store_dbl.open_iters == 0);
 }
 
+/* Force one side onto pages before the intersection. Its cold sources should stay uncached. */
+static void multiway_spill(int *failed, plan_ref root)
+{
+    static struct store_iter iter;
+    static struct fmt_block block;
+    struct exec_stmt stmt;
+    struct exec_ctx *ctx = &fixture.ctx;
+    struct exec_adj *adj = nullptr;
+    struct exec_adj_span span;
+    CN_CHECK(exec_stmt_open(&stmt, ctx, root, 40) == CN_OK);
+    CN_CHECK(exec_adj_get(ctx, GRAPH, 0, (const uint64_t[]){T1}, 1, true, &adj) == CN_OK && adj);
+    CN_CHECK(exec_adj_span_of(ctx, adj, 4, &iter, &block, &span) == CN_OK && span.count == 1);
+    CN_CHECK(pc_array_park(&adj->entries) == CN_OK);
+    cn_status status;
+    do status = exec_stmt_turn(&stmt); while (status == CN_OK);
+    CN_CHECK(status == CN_PENDING);
+    mem_slab slab;
+    CN_CHECK(exec_result_take(&stmt, &slab) == CN_OK);
+    char text[64];
+    size_t len = 0;
+    exec_test_text(ctx, slab.ptr, text, sizeof text, &len);
+    exec_batch_unref(ctx->lobs, slab.ptr);
+    mem_slab_put(ctx->run.runtime, ctx->run.account, slab);
+    const uint64_t entries = pc_array_size(&adj->entries);
+    exec_stmt_close(&stmt);
+    CN_CHECK(strcmp(text, "n1,n1,n1;n1,n1,n4;") == 0 && store_dbl.open_iters == 0);
+    CN_CHECK(entries == 1);
+}
+
 /* Neighbours x with a -T1-> x and x -T1-> b: for a = b = 1, x is 1 and 4. */
 static void multiway(int *failed)
 {
@@ -220,7 +249,9 @@ static void multiway(int *failed)
         params.adj_min_rows = mode;
         uint32_t scans = store_dbl.side_scans;
         plan_ref multi = exec_test_node(&fixture, PLAN_OP_MULTIWAY_EXPAND, root, &params, sizeof params, 3, tags);
-        CN_CHECK(rows_are(exec_test_result(&fixture, multi, 3, tags), "n1,n1,n1;n1,n1,n4;"));
+        plan_ref result = exec_test_result(&fixture, multi, 3, tags);
+        CN_CHECK(rows_are(result, "n1,n1,n1;n1,n1,n4;"));
+        if (mode == 1) multiway_spill(failed, result);
         CN_CHECK(store_dbl.side_scans == scans);
     }
     sd_node_labels(GRAPH, 4, (const uint64_t[]){77}, 1);

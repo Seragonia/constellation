@@ -15,7 +15,7 @@ enum : uint32_t {
     SORT_RECORD_MAX = 65536,
     SORT_COMBINE_MAX = 4096,
     SORT_TAIL_BUF_BYTES = 4096,
-    SORT_RUN_SLABS_MAX = 512,
+    SORT_RUN_SLABS_MAX = 65536,
 };
 
 /* acc holds *acc_len bytes in a buffer of SORT_COMBINE_MAX; next is the payload of the next record with an equal key.

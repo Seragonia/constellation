@@ -189,24 +189,27 @@ int sort_compare(struct sort_state *sst, const uint8_t *key_a, uint32_t a_len, u
     return 0;
 }
 
+static mem_slab *sort_slot(struct sort_dir *dir, uint32_t i)
+{
+    if (i < SORT_INLINE) return &dir->first[i];
+    i -= SORT_INLINE;
+    return &dir->pages[i / SORT_DIR][i % SORT_DIR];
+}
+
 uint8_t *sort_entry(struct sort_state *sst, uint32_t idx, uint32_t *offset)
 {
     struct sort_work *work = sort_work_of(sst);
-    uint8_t *entry = (uint8_t *)work->ent[idx / SORT_ENTRIES_PER_SLAB].ptr +
+    uint8_t *entry = (uint8_t *)sort_slot(&work->ent, idx / SORT_ENTRIES_PER_SLAB)->ptr +
                      (size_t)(idx % SORT_ENTRIES_PER_SLAB) * SORT_ENTRY_BYTES;
     if (offset != nullptr) memcpy(offset, entry + SORT_ENTRY_PREFIX, 4);
     return entry;
 }
 
-static mem_slab *record_slab(struct sort_work *work, uint32_t i)
-{
-    return i < SORT_RUN_SLABS_MAX ? &work->rec[i] : &work->extra[i - SORT_RUN_SLABS_MAX];
-}
 
 uint8_t *sort_record_at(struct sort_state *sst, uint32_t off)
 {
     struct sort_work *work = sort_work_of(sst);
-    return (uint8_t *)record_slab(work, off >> 16)->ptr + (off & 0xFFFF);
+    return (uint8_t *)sort_slot(&work->rec, off >> 16)->ptr + (off & 0xFFFF);
 }
 
 /* Compares two area entries: the 16-byte prefix first, then the records. */
@@ -258,16 +261,15 @@ static void sort_sift(struct sort_state *sst, uint32_t base, uint32_t root, uint
 /* Runs the explicit-stack introsort for up to SORT_BUDGET comparisons. Returns done when the stack is empty. Frames are
  * partitions with a resumable Hoare scan, or heaps past the depth limit; a range under SORT_INSERT_MAX is insertion
  * sorted in one step. */
-static cn_status sort_frames_step(struct sort_state *sst, bool *done)
+static cn_status sort_frames_step(struct sort_state *sst, struct sort_frame *frames, bool partition, bool *done)
 {
-    struct sort_work *work = sort_work_of(sst);
     uint32_t limit = 2;
     for (uint32_t mid = sst->ent_n; mid > 1; mid >>= 1) limit += 2;
     *done = false;
     while (sst->frame_top > 0) {
         if (sst->budget == 0) return CN_OK;
         CN_TRY(sort_cancel_check(sst));
-        struct sort_frame *frame = &work->frames[sst->frame_top - 1];
+        struct sort_frame *frame = &frames[sst->frame_top - 1];
         if (frame->kind == SORT_FRAME_PART) {
             if (frame->high <= frame->low) {
                 sst->frame_top--;
@@ -331,8 +333,9 @@ static cn_status sort_frames_step(struct sort_state *sst, bool *done)
                 }
             }
             CN_ASSERT(sst->frame_top + 2 <= SORT_FRAMES_MAX);
-            work->frames[sst->frame_top++] = *first;
-            work->frames[sst->frame_top++] = *second;
+            frames[sst->frame_top++] = *first;
+            frames[sst->frame_top++] = *second;
+            if (partition) return CN_OK;
             continue;
         }
         /* HEAP: lo is the base, the count is hi - lo + 1 entries (hi was the last index before the frame became a
@@ -370,12 +373,55 @@ static void sort_area_begin(struct sort_state *sst)
         work->frames[0] = (struct sort_frame){0, sst->ent_n - 1, 0, 0, 0, SORT_FRAME_PART, SORT_PART_INIT};
 }
 
-/* One bounded step of the area sort. done when the area is sorted. */
+static void sort_piece(void *arg, uint32_t i)
+{
+    struct sort_state local = *(struct sort_state *)arg;
+    struct run_ctx quiet = *local.ctx;
+    quiet.error = nullptr;
+    local.ctx = &quiet;
+    struct sort_range *range = &sort_work_of(&local)->ranges[i];
+    local.frame_top = range->top;
+    local.budget = 4 * SORT_BUDGET;
+    bool done = false;
+    if (sort_frames_step(&local, range->stack, false, &done) == CN_OK) range->top = local.frame_top;
+}
+
 cn_status sort_area_sort_step(struct sort_state *sst, bool *done)
 {
+    struct sort_work *work = sort_work_of(sst);
+    // Only independent ranges with resident keys. Tail reads and custom comparisons share mutable state.
+    bool parallel = sst->ent_n >= 65536 && !work->tails && !sst->spec.compare;
+    if (parallel) {
+        uint32_t widest = 0;
+        for (uint32_t i = 1; i < sst->frame_top; i++)
+            if (work->frames[i].high - work->frames[i].low > work->frames[widest].high - work->frames[widest].low)
+                widest = i;
+        if (work->partitioned || sst->frame_top >= 8 || work->frames[widest].high - work->frames[widest].low < 16384) {
+            if (!work->partitioned) {
+                for (uint32_t i = 0; i < sst->frame_top; i++) {
+                    work->ranges[i].stack[0] = work->frames[i];
+                    work->ranges[i].top = 1;
+                }
+                work->partitioned = true;
+            }
+            sch_parallel(tmp_scheduler(sst->ctx->temp), sst->frame_top, sort_piece, sst);
+            *done = false;
+            CN_TRY(sort_cancel_check(sst));
+            for (uint32_t i = 0; i < sst->frame_top; i++)
+                if (work->ranges[i].top) return CN_OK;
+            memset(work->inputs, 0, sizeof(work->inputs));
+            work->partitioned = false;
+            sst->frame_top = 0;
+            *done = true;
+            return CN_OK;
+        }
+        struct sort_frame top = work->frames[sst->frame_top - 1];
+        work->frames[sst->frame_top - 1] = work->frames[widest];
+        work->frames[widest] = top;
+    }
     sst->budget = SORT_BUDGET;
     bool finished = false;
-    cn_status status = sort_frames_step(sst, &finished);
+    cn_status status = sort_frames_step(sst, work->frames, parallel, &finished);
     *done = finished;
     if (status != CN_OK) return sort_fail(sst, status);
     return sst->error;
@@ -384,10 +430,21 @@ cn_status sort_area_sort_step(struct sort_state *sst, bool *done)
 void sort_area_release(struct sort_state *sst)
 {
     struct sort_work *work = sort_work_of(sst);
-    for (uint32_t idx = 0; idx < sst->rec_slabs; idx++)
-        mem_slab_put(sst->ctx->runtime, sst->ctx->account, *record_slab(work, idx));
     for (uint32_t idx = 0; idx < sst->ent_slabs; idx++)
-        mem_slab_put(sst->ctx->runtime, sst->ctx->account, work->ent[idx]);
+        mem_slab_put(sst->ctx->runtime, sst->ctx->account, *sort_slot(&work->ent, idx));
+    // Leave neighbouring record slabs at the top of the free stack for the merge windows.
+    for (uint32_t idx = 0; idx < sst->rec_slabs; idx++)
+        mem_slab_put(sst->ctx->runtime, sst->ctx->account, *sort_slot(&work->rec, idx));
+    for (uint32_t i = 0; work->dirs && i < SORT_RUN_SLABS_MAX / SORT_DIR; i++) {
+        struct sort_dir *dirs[] = {&work->rec, &work->ent};
+        for (uint32_t k = 0; k < 2; k++) {
+            if (!dirs[k]->pages[i]) continue;
+            mem_slab_put(sst->ctx->runtime, sst->ctx->account, (mem_slab){dirs[k]->pages[i]});
+            dirs[k]->pages[i] = nullptr;
+            work->dirs--;
+        }
+    }
+    work->tails = false;
     sst->rec_slabs = 0;
     sst->ent_slabs = 0;
     sst->rec_off = 0;
@@ -455,62 +512,65 @@ cn_status sort_area_add(struct sort_state *sst, const uint8_t *key, uint32_t key
     uint32_t size = header + stored_len + payload_len;
     bool need_rec = sst->rec_slabs == 0 || sst->rec_off + size > MEM_SLAB_BYTES;
     bool need_ent = sst->ent_n % SORT_ENTRIES_PER_SLAB == 0;
-    uint32_t slabs_needed = sst->rec_slabs + sst->ent_slabs + (need_rec ? 1u : 0u) + (need_ent ? 1u : 0u);
-    uint32_t rec_limit = sst->spec.long_keys ? SORT_RUN_SLABS_MAX : 2 * SORT_RUN_SLABS_MAX;
-    bool caps = (need_rec && sst->rec_slabs == rec_limit) || (need_ent && sst->ent_slabs == SORT_RUN_SLABS_MAX);
-    if (caps) {
-        if (sst->ent_n == 0) return sort_fail(sst, CN_ERR_INTERNAL);
-        return CN_OK;
-    }
-    // Inside g a slab is owed. Past g the area takes a slab of its share of the grant, then asks for a larger grant
-    // (10-operators.md rule 2); when neither comes the area is full and the run is written.
-    mem_slab got[2] = {{nullptr}, {nullptr}};
+    if ((need_rec && sst->rec_slabs == SORT_RUN_SLABS_MAX) ||
+        (need_ent && sst->ent_slabs == SORT_RUN_SLABS_MAX)) return CN_OK;
+    uint32_t held = sst->rec_slabs + sst->ent_slabs + work->dirs;
+    uint32_t budget = sort_area_budget(sst) + sst->spec.share;
+    mem_slab got[2];
     uint32_t n_got = 0;
-    for (uint32_t k = 0; k < (need_rec ? 1u : 0u) + (need_ent ? 1u : 0u); k++) {
-        cn_status status = CN_ERR_NO_GRANT;
-        if (slabs_needed - ((need_rec ? 1u : 0u) + (need_ent ? 1u : 0u)) + k < sort_area_budget(sst)) {
-            status = sort_slab_take(sst, &got[n_got]);
-        } else {
-            const uint32_t past =
-                slabs_needed - ((need_rec ? 1u : 0u) + (need_ent ? 1u : 0u)) + k - sort_area_budget(sst);
-            if (past < sst->spec.share) status = mem_slab_get(sst->ctx->runtime, sst->ctx->account, &got[n_got]);
-            if (status == CN_ERR_NO_GRANT && mem_grant_grow(sst->ctx->runtime, sst->ctx->account, 1)) {
-                sst->growth++;
-                status = mem_slab_get(sst->ctx->runtime, sst->ctx->account, &got[n_got]);
+    for (uint32_t k = 0; k < 2; k++) {
+        if (k == 0 ? !need_rec : !need_ent) continue;
+        struct sort_dir *dir = k == 0 ? &work->rec : &work->ent;
+        uint32_t idx = k == 0 ? sst->rec_slabs : sst->ent_slabs;
+        mem_slab **page = idx < SORT_INLINE ? nullptr : &dir->pages[(idx - SORT_INLINE) / SORT_DIR];
+        for (;;) {
+            uint32_t used = held + n_got;
+            uint32_t required = used + (used >= 128 ? TMP_DEPTH : 0);
+            mem_runtime *rt = sst->ctx->runtime;
+            mem_account account = sst->ctx->account;
+            cn_status status = CN_ERR_NO_GRANT;
+            if (required < budget + sst->growth)
+                status = mem_slab_get(rt, account, &got[n_got]);
+            uint32_t extra = required < budget + sst->growth ? 1 : required + 1 - budget - sst->growth;
+            if (status == CN_ERR_NO_GRANT && mem_grant_grow(rt, account, extra)) {
+                sst->growth += extra;
+                status = mem_slab_get(rt, account, &got[n_got]);
             }
-        }
-        if (status != CN_OK) {
-            // A slab taken for this record goes back on any failure: the area holds only placed slabs.
-            while (n_got > 0) mem_slab_put(sst->ctx->runtime, sst->ctx->account, got[--n_got]);
-            if (status != CN_ERR_NO_GRANT) return sort_fail(sst, status);
-            if (sst->ent_n == 0) return sort_fail(sst, CN_ERR_INTERNAL);
-            return CN_OK;
+            if (status != CN_OK) {
+                while (n_got) mem_slab_put(rt, account, got[--n_got]);
+                if (status != CN_ERR_NO_GRANT) return sort_fail(sst, status);
+                return sst->ent_n ? CN_OK : sort_fail(sst, CN_ERR_INTERNAL);
+            }
+            if (!page || *page) break;
+            *page = got[n_got].ptr;
+            work->dirs++;
+            held++;
         }
         n_got++;
     }
     n_got = 0;
     if (need_rec) {
-        *record_slab(work, sst->rec_slabs++) = got[n_got++];
+        *sort_slot(&work->rec, sst->rec_slabs++) = got[n_got++];
         sst->rec_off = 0;
     }
-    if (need_ent) work->ent[sst->ent_slabs++] = got[n_got];
+    if (need_ent) *sort_slot(&work->ent, sst->ent_slabs++) = got[n_got];
     uint8_t stored_key[SORT_KEY_MAX];
     memcpy(stored_key, key, long_key ? sst->spec.prefix_len : key_len);
     if (long_key) {
+        work->tails = true;
         uint64_t off = 0;
         CN_TRY(sort_key_copy(sst, key, key_len, &off));
         for (uint32_t idx = 0; idx < 8; idx++) stored_key[sst->spec.prefix_len + idx] = (uint8_t)(off >> (8 * idx));
         for (uint32_t idx = 0; idx < 4; idx++)
             stored_key[sst->spec.prefix_len + 8 + idx] = (uint8_t)(key_len >> (8 * idx));
     }
-    uint8_t *dst = (uint8_t *)record_slab(work, sst->rec_slabs - 1)->ptr + sst->rec_off;
+    uint8_t *dst = (uint8_t *)sort_slot(&work->rec, sst->rec_slabs - 1)->ptr + sst->rec_off;
     uint32_t written = sort_header_put(dst, stored_len, payload_len, seq);
     CN_ASSERT(written == header);
     memcpy(dst + header, stored_key, stored_len);
     memcpy(dst + header + stored_len, payload, payload_len);
     uint32_t off = ((sst->rec_slabs - 1) << 16) | sst->rec_off;
-    uint8_t *entry = (uint8_t *)work->ent[sst->ent_n / SORT_ENTRIES_PER_SLAB].ptr +
-                     (size_t)(sst->ent_n % SORT_ENTRIES_PER_SLAB) * SORT_ENTRY_BYTES;
+    uint8_t *entry = sort_entry(sst, sst->ent_n, nullptr);
     memset(entry, 0, SORT_ENTRY_PREFIX);
     uint32_t prefix_n = stored_len < SORT_ENTRY_PREFIX ? stored_len : SORT_ENTRY_PREFIX;
     if (prefix_n > sst->spec.prefix_len) prefix_n = sst->spec.prefix_len;
@@ -601,6 +661,7 @@ cn_status sort_spill_advance(struct sort_state *sst, bool *done)
             return CN_OK;
         }
         CN_TRY(sort_fail(sst, tmp_stream_create(sst->ctx, TMP_FORWARD, &work->out_stream)));
+        if (sst->rec_slabs + sst->ent_slabs + work->dirs > 128) tmp_stream_buffer(&work->out_stream);
         if (sst->phase == SORT_PH_OPEN && work->lists[sst->cur].runs == 0) sort_spill_event(sst);
         sst->out_open = true;
         sst->write_pos = 0;
@@ -701,6 +762,8 @@ static void sort_close_parked(struct sort_state *sst)
         if (tmp_stream_load(&quiet, sst->park_saved, &image) == CN_OK) tmp_stream_drop(&image);
         return;
     }
+    memset(sst->work_slab.ptr, 0, MEM_SLAB_BYTES);
+    sst->n_inputs = 0;
     if (tmp_stream_load(sort_quiet_ctx(sst), sst->park_saved, &image) != CN_OK) return;
     struct tmp_reader reader;
     bool read = tmp_reader_open(&image, &reader) == CN_OK && sort_park_read(sst, &reader) == CN_OK;
@@ -721,6 +784,15 @@ uint32_t sort_growth(const struct sorter *sst)
     return ((const struct sort_state *)sst->state)->growth;
 }
 
+void sort_more_release(struct sort_state *sst)
+{
+    struct sort_work *work = sort_work_of(sst);
+    for (uint32_t i = 0; i < 2; i++) {
+        if (work->more[i]) mem_slab_put(sst->ctx->runtime, sst->ctx->account, (mem_slab){work->more[i]});
+        work->more[i] = nullptr;
+    }
+}
+
 void sort_close(struct sorter *sst)
 {
     struct sort_state *state = (struct sort_state *)sst->state;
@@ -732,8 +804,9 @@ void sort_close(struct sorter *sst)
         return;
     }
     struct sort_work *work = sort_work_of(state);
-    for (uint32_t idx = 0; idx < SORT_FAN_MAX; idx++) {
-        sort_input_close(state, idx);
+    for (uint32_t idx = 0; idx < state->n_inputs; idx++) sort_input_close(state, idx);
+    sort_more_release(state);
+    for (uint32_t idx = 0; !work->partitioned && idx < SORT_FAN_MAX; idx++) {
         if (work->inputs[idx].parked) sort_segment_drop_runs(state, work->inputs[idx].desc);
     }
     if (state->out_open) tmp_stream_drop(&work->out_stream);

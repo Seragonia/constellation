@@ -58,7 +58,7 @@ static cn_status sort_park_prepare(struct sort_state *sst)
         CN_TRY(sort_list_flush(sst, 0));
         CN_TRY(sort_list_flush(sst, 1));
     }
-    if (sst->phase != SORT_PH_READY || !sst->mem_final) return CN_OK;
+    if (sst->phase != SORT_PH_READY || (!sst->mem_final && sst->n_inputs <= sst->fan)) return CN_OK;
     /* A memory output parks as one run of its remaining records, so the image names runs only. */
     if (sst->spec.limit != UINT64_MAX) sst->spec.limit -= sst->emitted;
     sst->emitted = 0;
@@ -66,7 +66,14 @@ static cn_status sort_park_prepare(struct sort_state *sst)
     CN_TRY(sort_fail(sst, tmp_stream_create(sst->ctx, TMP_FORWARD, &work->out_stream)));
     sst->out_open = true;
     bool done = false;
-    while (!done) CN_TRY(sort_write_step(sst, &work->out_stream, 256, &done));
+    if (sst->mem_final) {
+        while (!done) CN_TRY(sort_write_step(sst, &work->out_stream, 256, &done));
+    } else {
+        // A wider merge must resume at the original minimum grant.
+        bool more = true;
+        while (more && sst->emitted < sst->spec.limit) CN_TRY(sort_pull_one(sst, &work->out_stream, &more));
+        for (uint32_t i = 0; i < sst->n_inputs; i++) sort_input_close(sst, i);
+    }
     CN_TRY(sort_flush_pending(sst, &work->out_stream));
     CN_TRY(sort_fail(sst, tmp_stream_seal(&work->out_stream)));
     tmp_stream_save(&work->out_stream, work->inputs[0].desc);
@@ -186,6 +193,7 @@ cn_status sort_park(struct sorter *sst)
         state->out_slab = (mem_slab){nullptr};
     }
     sort_area_release(state);
+    sort_more_release(state);
     mem_slab_put(state->ctx->runtime, state->ctx->account, state->work_slab);
     state->work_slab = (mem_slab){nullptr};
     state->parked = true;

@@ -412,6 +412,11 @@ struct exec_adj {
     uint64_t seeks;   /* sources read one by one */
     uint8_t borrowed; /* another instance's full set: its arrays are only read */
 };
+static inline bool exec_adj_entries_resident(struct exec_adj *adj)
+{
+    return !pc_array_size(&adj->entries) || pc_array_slabs(&adj->entries) != nullptr;
+}
+
 /* The full sets that the instances of a statement share. One instance reads a set; the others keep reading sources one
  * by one until it is ready. The arrays stay with the instance that read them, until every instance is done. */
 enum : uint8_t { ADJ_FREE, ADJ_TAKEN, ADJ_READING, ADJ_READY };

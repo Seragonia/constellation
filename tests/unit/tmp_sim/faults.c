@@ -130,6 +130,53 @@ static void extent_read_body(void *, uint32_t, int *failed)
     CN_CHECK(tmp_test_balanced(test, 0));
 }
 
+static void batch_body(void *, uint32_t, int *failed)
+{
+    struct tmp_test *test = &faults;
+    for (uint32_t trial = 0; trial < 3; trial++) {
+        struct tmp_stream stream;
+        uint64_t gaps[TMP_DEPTH];
+        CN_CHECK(tmp_stream_create(&test->ctx, TMP_FORWARD, &stream) == CN_OK);
+        tmp_stream_buffer(&stream);
+        CN_CHECK(stream.writer != nullptr);
+        uint32_t count = trial == 2 ? TMP_DEPTH / 2 + 1 : TMP_DEPTH;
+        uint64_t writes = os_sim_calls(OS_SIM_CALL_WRITE);
+        if (trial == 0) os_sim_fail_nth(OS_SIM_CALL_WRITE, writes + 2, OS_SIM_FAIL, CN_ERR_IO, false);
+        // Interleave another allocation so the port sees a batch of separate requests.
+        for (uint32_t i = 0; i < count; i++) {
+            CN_CHECK(tmp_test_append(&stream, 1, TMP_PAYLOAD_BYTES, TMP_PAYLOAD_BYTES, fault_bytes) == CN_OK);
+            CN_CHECK(tmp_extent_take(test->space, &test->error, &gaps[i]) == CN_OK);
+        }
+        CN_CHECK(os_sim_calls(OS_SIM_CALL_WRITE) == writes + TMP_DEPTH / 2);
+        if (trial == 0) {
+            CN_CHECK(tmp_stream_seal(&stream) == CN_ERR_IO);
+            CN_CHECK(stream.status == CN_ERR_IO && !strcmp(test->error.message, "temp write failed"));
+        } else if (trial == 1) {
+            CN_CHECK(tmp_stream_seal(&stream) == CN_OK);
+            struct tmp_reader reader;
+            CN_CHECK(tmp_reader_open(&stream, &reader) == CN_OK);
+            tmp_reader_buffer(&reader);
+            CN_CHECK(reader.ahead != nullptr);
+            os_sim_fail_nth(OS_SIM_CALL_READ, os_sim_calls(OS_SIM_CALL_READ) + 2, OS_SIM_FAIL, CN_ERR_IO, false);
+            uint32_t n = 0;
+            CN_CHECK(tmp_stream_read(&reader, fault_bytes, 100, &n) == CN_ERR_IO && !n && !reader.pos);
+            CN_CHECK(tmp_stream_read(&reader, fault_bytes, 100, &n) == CN_OK && n == 100);
+            CN_CHECK(tmp_test_holds(fault_bytes, 1, 0, n));
+            tmp_reader_close(&reader);
+        }
+        tmp_stream_drop(&stream);
+        for (uint32_t i = 0; i < count; i++) tmp_extent_give(test->space, gaps[i]);
+        CN_CHECK(tmp_test_balanced(test, 0) && tmp_test_slabs(test) == 1);
+    }
+}
+
+CN_TEST(f_tmp_batch)
+{
+    CN_CHECK(fault_start(64ull * TMP_EXTENT_BYTES));
+    CN_CHECK(buf_test_run(&faults.base, 1, batch_body, nullptr));
+    tmp_test_stop(&faults);
+}
+
 CN_TEST(f_tmp_extent_faults)
 {
     CN_CHECK(fault_start(0));

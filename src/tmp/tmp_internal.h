@@ -56,6 +56,8 @@ struct tmp_space {
 
 /* An extent out of the free list or the end of the file: CN_ERR_TEMP_FULL, filling error, at the limit. */
 [[nodiscard]] cn_status tmp_extent_take(struct tmp_space *space, struct base_error *error, uint64_t *out);
+[[nodiscard]] cn_status tmp_extent_group(struct tmp_space *space, struct base_error *error, uint64_t *out,
+                                         uint32_t *count);
 /* Back to the free list; the extent has no frame in the pool. */
 void tmp_extent_give(struct tmp_space *space, uint64_t extent);
 /* Drops the pool's frames of the extent's pages, then frees it. */

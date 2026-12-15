@@ -11,6 +11,7 @@ enum : uint32_t {
     TMP_EXTENT_PAGES = TMP_EXTENT_BYTES / FMT_PAGE_SIZE,
     TMP_ROOT_ENTRIES = 8,
     TMP_SAVED_BYTES = 104,
+    TMP_DEPTH = 16,
 };
 
 enum tmp_mode : uint8_t { TMP_REWINDABLE, TMP_FORWARD };
@@ -26,13 +27,14 @@ struct tmp_stats {
 /* One slab holding one extent of a stream. */
 struct tmp_window {
     mem_slab slab;
-    uint64_t ordinal;
-    uint64_t next;
+    uint32_t ordinal;
+    uint32_t next;
 };
 
 /* Plain data the caller owns; only tmp_ calls change it. */
 struct tmp_stream {
     struct run_ctx ctx;
+    struct tmp_batch *writer;
     mem_slab tail;
     struct tmp_window cache;
     uint64_t id;
@@ -45,10 +47,12 @@ struct tmp_stream {
     uint8_t mode;
     uint8_t height;
     bool sealed;
+    bool grows; /* its writer may grow the grant by TMP_DEPTH slabs once the stream spills */
 };
 
 struct tmp_reader {
     struct tmp_stream *stream;
+    struct tmp_batch *ahead;
     struct tmp_window window;
     uint64_t pos;
 };
@@ -72,7 +76,13 @@ void tmp_space_stats(struct tmp_space *space, struct tmp_stats *out);
  * returns that error. Any other failed append or seal leaves the stream as it was, unless the append completed an
  * extent first; a failed read moves nothing. Release with tmp_stream_drop, which never writes ctx->error. */
 [[nodiscard]] cn_status tmp_stream_create(struct run_ctx *ctx, enum tmp_mode mode, struct tmp_stream *stream);
-/* Buffered in one slab of the stream's account from the first byte to the seal. */
+/* Use up to TMP_DEPTH extra slabs from the caller's reserved share. */
+void tmp_stream_buffer(struct tmp_stream *stream);
+/* Past its first extent the writer asks the grant for TMP_DEPTH more slabs, returned at seal or drop. */
+static inline void tmp_stream_grow(struct tmp_stream *stream) { stream->grows = true; }
+void tmp_reader_buffer(struct tmp_reader *reader);
+struct sch *tmp_scheduler(struct tmp_space *space);
+/* Buffered in the stream's account from the first byte to the seal. */
 [[nodiscard]] cn_status tmp_stream_append(struct tmp_stream *stream, cn_slice bytes);
 [[nodiscard]] cn_status tmp_stream_seal(struct tmp_stream *stream);
 /* The reader starts at the oldest readable byte and holds one slab until tmp_reader_close. */
@@ -84,6 +94,8 @@ void tmp_reader_close(struct tmp_reader *reader);
 [[nodiscard]] cn_status tmp_stream_read(struct tmp_reader *reader, uint8_t *dst, uint32_t cap, uint32_t *n);
 /* Moves the reader forward to pos, at most the stream's length, as reads of the bytes between would. */
 void tmp_reader_skip_to(struct tmp_reader *reader, uint64_t pos);
+/* Borrow the rest of the current extent until the reader moves to another. */
+cn_slice tmp_reader_view(const struct tmp_reader *reader);
 /* Reads min(cap, length - offset) for an offset in [retained, length]; the first call that reaches the disk takes one
  * slab, held until the drop. */
 [[nodiscard]] cn_status tmp_stream_read_at(struct tmp_stream *stream, uint64_t offset, uint8_t *dst, uint32_t cap,

@@ -28,6 +28,19 @@ cn_status sort_read_exact(struct sort_state *sst, struct tmp_reader *reader, uin
 cn_status sort_read_head(struct sort_state *sst, struct tmp_reader *reader, uint32_t *key_len, uint32_t *payload_len,
                          uint64_t *seq, uint8_t *key)
 {
+    cn_slice view = tmp_reader_view(reader);
+    if (view.len >= SORT_HEADER_MAX) {
+        base_cursor cur = {view.ptr, view.ptr + view.len};
+        uint16_t k = 0, p = 0;
+        if (base_rd_u16le(&cur, &k) && base_rd_u16le(&cur, &p) && base_rd_leb128(&cur, seq) &&
+            sort_shape_ok(sst, k, p) && (size_t)(cur.end - cur.p) >= k) {
+            memcpy(key, cur.p, k);
+            *key_len = k;
+            *payload_len = p;
+            reader->pos += (uint64_t)(cur.p - view.ptr) + k;
+            return CN_OK;
+        }
+    }
     uint8_t head[4];
     CN_TRY(sort_read_exact(sst, reader, head, 4));
     uint16_t key_x = 0, pos = 0;
@@ -105,6 +118,13 @@ static cn_status sort_emit(struct sort_state *sst, struct tmp_stream *out, const
     if (sst->emitted >= sst->spec.limit) return sort_drain(sst, src);
     sst->emitted++;
     if (out == nullptr) {
+        if (src.mem && !sst->spec.combine && key_len <= sst->spec.prefix_len && src.mem == key + key_len) {
+            sort_work_of(sst)->view = key;
+            sst->out_key_len = key_len;
+            sst->out_payload_len = src.len;
+            sst->has_out = true;
+            return CN_OK;
+        }
         /* The final output holds the whole key, then the payload, in the output slab: key and payload fit one record.
          */
         uint8_t *slab = (uint8_t *)sst->out_slab.ptr;

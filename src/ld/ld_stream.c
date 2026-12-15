@@ -15,6 +15,7 @@ cn_status ld_stream_open(struct ld_state *st, uint32_t which)
                                    ? TMP_REWINDABLE
                                    : TMP_FORWARD;
     CN_TRY(tmp_stream_create(&st->exec->run, mode, &st->streams[which]));
+    tmp_stream_grow(&st->streams[which]);
     if (!st->append && !st->synthetic) {
         if (which == LD_S_PROPS || which == LD_S_EPROPS || which == LD_S_LABELS) st->packed[which] = 8;
         if (which == LD_S_END2 && st->rank_map) st->packed[which] = 12;

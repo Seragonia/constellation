@@ -32,6 +32,7 @@ struct hg_part {
     bool seen;
     bool same;     /* every record written so far has one hash */
     bool buffered; /* the stream holds a slab */
+    bool batch;
 };
 
 struct hg_elem {
@@ -73,6 +74,7 @@ struct exec_hg {
     bool writers_open;
     bool rest_used;
     bool reading;
+    bool ahead;
     bool stack_open;
     bool grow_refused; /* until the table is emptied */
     bool built;        /* multi: the build ended */
@@ -197,7 +199,7 @@ static void hg_vec_truncate(struct exec_hg *hg, struct hg_vec *vec, uint64_t n)
     while (vec->count > n) {
         vec->count--;
         uint64_t i = vec->count;
-        hg_give(hg, ((void **)vec->top[i / HG_DIR_SLOTS])[i % HG_DIR_SLOTS]);
+        hg_give_scratch(hg, &((void **)vec->top[i / HG_DIR_SLOTS])[i % HG_DIR_SLOTS]);
         if (i % HG_DIR_SLOTS == 0) hg_give_scratch(hg, &vec->top[i / HG_DIR_SLOTS]);
     }
 }
@@ -230,28 +232,35 @@ static int hg_cmp_order(const struct exec_hg *hg, uint64_t slot, uint64_t hash, 
     return have < seq ? -1 : have > seq;
 }
 
-/* Puts a slot in order: the slots after it in its cluster move right. false when the table has no room. */
-static bool hg_slot_put(struct exec_hg *hg, uint64_t hash, uint64_t seq, uint32_t ref)
+/* Slots are ordered by (hash, seq). A lookup starts at the first possible sequence. */
+static uint64_t hg_lower(const struct exec_hg *hg, uint64_t hash, uint64_t seq)
 {
     uint64_t n = hg_slots(hg);
-    hash = hg_placed(hg, hash);
     uint64_t i = hg_home(hash, n);
-    // Past a hole every home is greater than this hash's home, so an upper bound may skip whole runs.
+    // Past a hole every home is greater than this hash's home.
     uint64_t end = i;
     for (uint64_t step = 1; end < n; step *= 2) {
         uint64_t slot = *hg_slot(&hg->segs, end);
-        if (slot == 0 || hg_cmp_order(hg, slot, hash, seq) > 0) break;
+        if (slot == 0 || hg_cmp_order(hg, slot, hash, seq) >= 0) break;
         i = end + 1;
         end = step < n - end ? end + step : n;
     }
     while (i < end) {
         uint64_t mid = i + (end - i) / 2;
         uint64_t slot = *hg_slot(&hg->segs, mid);
-        if (slot == 0 || hg_cmp_order(hg, slot, hash, seq) > 0)
+        if (slot == 0 || hg_cmp_order(hg, slot, hash, seq) >= 0)
             end = mid;
         else
             i = mid + 1;
     }
+    return i;
+}
+
+static bool hg_slot_put(struct exec_hg *hg, uint64_t hash, uint64_t seq, uint32_t ref)
+{
+    uint64_t n = hg_slots(hg);
+    hash = hg_placed(hg, hash);
+    uint64_t i = hg_lower(hg, hash, seq);
     if (i == n) return false;
     uint64_t j = i;
     while (j < n && *hg_slot(&hg->segs, j) != 0) j++;
@@ -273,7 +282,8 @@ static struct exec_hg_rec *hg_find(struct exec_hg *hg, uint64_t hash, const uint
     uint64_t n = hg_slots(hg);
     if (n == 0) return nullptr;
     hash = hg_placed(hg, hash);
-    uint64_t i = hg_home(hash, n);
+    // A partition arrives in sorted stretches. Even a sparse table can have a long cluster in that range.
+    uint64_t i = hg->t_shift || hg->grow_refused ? hg_lower(hg, hash, 0) : hg_home(hash, n);
     while (i < n && *hg_slot(&hg->segs, i) != 0 && hg_cmp_hash(hg, *hg_slot(&hg->segs, i), hash) < 0) i++;
     while (i < n && *hg_slot(&hg->segs, i) != 0 && hg_cmp_hash(hg, *hg_slot(&hg->segs, i), hash) == 0) {
         struct exec_hg_rec *rec = hg_rec_at(hg, (uint32_t)*hg_slot(&hg->segs, i));
@@ -418,6 +428,10 @@ static cn_status hg_part_append(struct exec_hg *hg, struct hg_part *part, const 
 static cn_status hg_part_seal(struct exec_hg *hg, struct hg_part *part)
 {
     CN_TRY(tmp_stream_seal(&part->stream));
+    if (part->batch) {
+        hg->held -= TMP_DEPTH;
+        part->batch = false;
+    }
     if (part->buffered) {
         part->buffered = false;
         hg->held--;
@@ -428,6 +442,7 @@ static cn_status hg_part_seal(struct exec_hg *hg, struct hg_part *part)
 static void hg_part_drop(struct exec_hg *hg, struct hg_part *part)
 {
     tmp_stream_drop(&part->stream);
+    if (part->batch) hg->held -= TMP_DEPTH;
     if (part->buffered) hg->held--;
     *part = (struct hg_part){0};
 }
@@ -502,6 +517,13 @@ static cn_status hg_clear(struct exec_hg *hg)
 static cn_status hg_writer_add(struct exec_hg *hg, struct hg_part *part, struct exec_hg_rec *rec)
 {
     if (!part->seen) {
+        if (!part->buffered && hg->held + hg_reserve(hg) + TMP_DEPTH <= hg->allowed) {
+            tmp_stream_buffer(&part->stream);
+            if (part->stream.writer) {
+                part->batch = true;
+                hg->held += TMP_DEPTH;
+            }
+        }
         part->seen = true;
         part->hash = rec->hash;
     } else if (part->hash != rec->hash) {
@@ -525,6 +547,11 @@ static cn_status hg_flush(struct exec_hg *hg)
 {
     uint64_t n = hg_slots(hg);
     for (uint64_t i = 0; i < n; i++) {
+        // Recycle consumed segments for later partition writers. hg_clear keeps the first segment.
+        if (i >= 2 * HG_SEG_SLOTS && i % HG_SEG_SLOTS == 0) {
+            uint64_t seg = i / HG_SEG_SLOTS - 1;
+            hg_give_scratch(hg, &((void **)hg->segs.top[seg / HG_DIR_SLOTS])[seg % HG_DIR_SLOTS]);
+        }
         uint64_t slot = *hg_slot(&hg->segs, i);
         if (slot == 0) continue;
         struct exec_hg_rec *rec = hg_rec_at(hg, (uint32_t)slot);
@@ -650,6 +677,13 @@ static cn_status hg_read_loop(struct exec_hg *hg, uint8_t shift, bool same)
 static cn_status hg_reader_open(struct exec_hg *hg, struct tmp_stream *stream)
 {
     CN_TRY(tmp_reader_open(stream, &hg->reader));
+    if (hg->allowed >= 64 * TMP_DEPTH && hg->held + hg_reserve(hg) + TMP_DEPTH <= hg->allowed) {
+        tmp_reader_buffer(&hg->reader);
+        if (hg->reader.ahead) {
+            hg->ahead = true;
+            hg->held += TMP_DEPTH;
+        }
+    }
     hg->reading = true;
     hg->held++;
     return hg_take_scratch(hg, &hg->read_slab);
@@ -658,6 +692,8 @@ static cn_status hg_reader_open(struct exec_hg *hg, struct tmp_stream *stream)
 static void hg_reader_close(struct exec_hg *hg)
 {
     if (hg->reading) {
+        if (hg->ahead) hg->held -= TMP_DEPTH;
+        hg->ahead = false;
         tmp_reader_close(&hg->reader);
         hg->reading = false;
         hg->held--;

@@ -13,6 +13,9 @@ enum : uint32_t {
     SORT_SEG_RUNS_MAX = 35,
     SORT_SEG_HEAD = 117,
     SORT_FAN_MAX = 32,
+    SORT_FAN_WIDE = 128,
+    SORT_INLINE = 256,
+    SORT_DIR = MEM_SLAB_BYTES / sizeof(mem_slab),
     SORT_FRAMES_MAX = 64,
     SORT_BUDGET = 4096,
     SORT_CHUNK = 4096,
@@ -67,12 +70,12 @@ struct sort_work {
     uint8_t acc[SORT_CHUNK];
     uint8_t wbuf[SORT_CHUNK];
     uint8_t rbuf[SORT_CHUNK];
-    mem_slab rec[SORT_RUN_SLABS_MAX];
-    mem_slab ent[SORT_RUN_SLABS_MAX];
-    union {
-        uint8_t cache[2][SORT_TAIL_CACHE_BYTES]; /* two whole key tails, by key stream offset */
-        mem_slab extra[SORT_RUN_SLABS_MAX];      /* short keys have no tails */
-    };
+    struct sort_dir {
+        mem_slab first[SORT_INLINE];
+        mem_slab *pages[SORT_RUN_SLABS_MAX / SORT_DIR];
+    } rec, ent;
+    uint32_t dirs;
+    uint8_t cache[2][SORT_TAIL_CACHE_BYTES];
     uint64_t cache_off[2];
     uint32_t cache_len[2]; /* 0 when the slot is empty */
     uint64_t dedup_hash[SORT_DEDUP_SLOTS]; /* long keys appended lately, by hash: an equal key reuses the copy */
@@ -82,7 +85,22 @@ struct sort_work {
     uint8_t pend_key[SORT_KEY_MAX];
     struct sort_frame frames[SORT_FRAMES_MAX];
     struct sort_list lists[2];
-    struct sort_input inputs[SORT_FAN_MAX];
+    union {
+        struct sort_input inputs[SORT_FAN_MAX];
+        struct sort_range {
+            struct sort_frame stack[SORT_FRAMES_MAX];
+            uint32_t top;
+        } ranges[8];
+    };
+    bool partitioned;
+    struct sort_input *more[2];
+    uint64_t prefix[SORT_FAN_WIDE];
+    uint8_t losers[SORT_FAN_WIDE];
+    bool built;
+    bool tails;
+    bool buffered;
+    bool advance;
+    const uint8_t *view;
     struct tmp_stream out_stream;
     struct tmp_stream keys;
     struct tmp_stream seg_stream;
@@ -91,6 +109,13 @@ struct sort_work {
 };
 static_assert(sizeof(struct sort_work) <= MEM_SLAB_BYTES);
 static_assert(sizeof(struct sort_input) <= 1024);
+
+static inline struct sort_input *sort_input_at(struct sort_work *work, uint32_t idx)
+{
+    if (idx < SORT_FAN_MAX) return &work->inputs[idx];
+    idx -= SORT_FAN_MAX;
+    return &work->more[idx / 64][idx % 64];
+}
 
 enum sort_phase : uint8_t { SORT_PH_OPEN, SORT_PH_MERGE, SORT_PH_READY, SORT_PH_DONE };
 enum sort_stage : uint8_t { SORT_ST_IDLE, SORT_ST_SORT, SORT_ST_WRITE };
@@ -151,6 +176,7 @@ int sort_compare(struct sort_state *sst, const uint8_t *key_a, uint32_t a_len, u
                  uint32_t b_len, uint64_t b_seq);
 uint8_t *sort_entry(struct sort_state *sst, uint32_t idx, uint32_t *offset);
 void sort_area_release(struct sort_state *sst);
+void sort_more_release(struct sort_state *sst);
 uint32_t sort_area_budget(const struct sort_state *sst);
 uint64_t sort_ref_offset(const uint8_t *ref);
 uint32_t sort_ref_length(const uint8_t *ref);

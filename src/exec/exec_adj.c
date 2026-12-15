@@ -80,11 +80,6 @@ static cn_status span_save(struct exec_adj *adj, uint64_t node, const struct exe
     return pc_array_set(&adj->spans, node, &saved);
 }
 
-static bool resident(struct exec_adj *adj)
-{
-    return !pc_array_size(&adj->entries) || pc_array_slabs(&adj->entries) != nullptr;
-}
-
 /* Reads node's range and keeps the sources that end in its last block with it. Node 0 reads every source, for as long
  * as the entries stay in memory. */
 static cn_status spans_read(struct exec_ctx *ctx, struct exec_adj *adj, uint64_t node, struct store_iter *iter,
@@ -127,7 +122,7 @@ static cn_status spans_read(struct exec_ctx *ctx, struct exec_adj *adj, uint64_t
                 done |= at == node;
             }
         }
-        done = node ? done : !resident(adj);
+        done = node ? done : !exec_adj_entries_resident(adj);
     }
     return CN_OK;
 }
@@ -162,7 +157,7 @@ static bool team_take(struct exec_ctx *ctx, const struct exec_adj *adj)
 static void team_publish(struct exec_ctx *ctx, struct exec_adj *adj)
 {
     struct exec_adj_team *team = ctx->adj_team;
-    if (team == nullptr || !adj->full || !resident(adj) || !pc_array_slabs(&adj->spans)) return;
+    if (team == nullptr || !adj->full || !exec_adj_entries_resident(adj) || !pc_array_slabs(&adj->spans)) return;
     const int i = team_slot(team, adj, ADJ_READING);
     if (i < 0) return;
     team->slots[i].set.entries = adj->entries;
@@ -200,7 +195,7 @@ cn_status exec_adj_span_of(struct exec_ctx *ctx, struct exec_adj *adj, uint64_t 
     while (!span->start && !adj->full) {
         // A seek costs about as much as reading SEEK_ROWS rows in order: past that many seeks, one pass reads the rest.
         enum : uint32_t { SEEK_ROWS = 512 };
-        const bool around = resident(adj);
+        const bool around = exec_adj_entries_resident(adj);
         bool all = false;
         if (around && ++adj->seeks % 64 == 0) {
             struct store_shape shape;
