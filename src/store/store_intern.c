@@ -26,13 +26,6 @@ static void ticket_free(struct store_intern *srv, struct store_ticket *ticket)
     sch_wake(srv->sch, &srv->free_word);
 }
 
-static uint64_t rd_u64(const uint8_t *bytes)
-{
-    uint64_t val = 0;
-    for (uint32_t i = 0; i < 8; i++) val |= (uint64_t)bytes[i] << (8 * i);
-    return val;
-}
-
 /* ---- the task ---- */
 
 /* Bytes [off, off + n) of the ticket being served. */
@@ -206,10 +199,10 @@ static cn_status entry_write(struct store_intern *srv, const struct store_ticket
 {
     uint8_t rec[RECORD_HEAD];
     CN_TRY(ticket_read(srv, ticket, srv->off, rec, RECORD_HEAD));
-    const uint64_t len = rd_u64(rec + 8);
-    if (ticket->keyspace != FMT_KS_NAMES) return term_write(srv, ticket, rd_u64(rec), len, wait);
+    const uint64_t len = base_le64(rec + 8);
+    if (ticket->keyspace != FMT_KS_NAMES) return term_write(srv, ticket, base_le64(rec), len, wait);
     struct record body = {srv, ticket, srv->off + RECORD_HEAD};
-    const struct store_name name = {.kind = ticket->kind, .count = rd_u64(rec), .body = {len, record_read, &body}};
+    const struct store_name name = {.kind = ticket->kind, .count = base_le64(rec), .body = {len, record_read, &body}};
     struct store_key key;
     bool found = false;
     uint64_t got = 0;
@@ -461,11 +454,6 @@ static cn_status fill_put(struct fill *fill, const uint8_t *bytes, uint32_t n)
     return CN_OK;
 }
 
-static void put_u64(uint8_t *bytes, uint64_t val)
-{
-    for (uint32_t i = 0; i < 8; i++) bytes[i] = (uint8_t)(val >> (8 * i));
-}
-
 /* A term's record: its component's length, the body's length, then the body term_write reads. */
 static cn_status fill_term(struct fill *fill, const struct store_term *term)
 {
@@ -474,8 +462,8 @@ static cn_status fill_term(struct fill *fill, const struct store_term *term)
     const uint32_t hashed = scan->len > FMT_KEY_CUT_PREFIX ? FMT_KEY_HASH_BYTES : 0;
     const struct base_src *enc = &term->enc.src;
     uint8_t rec[RECORD_HEAD];
-    put_u64(rec, scan->len);
-    put_u64(rec + 8, head + hashed + enc->len);
+    base_put_le64(rec, scan->len);
+    base_put_le64(rec + 8, head + hashed + enc->len);
     CN_TRY(fill_put(fill, rec, RECORD_HEAD));
     CN_TRY(fill_put(fill, scan->head, head));
     if (hashed != 0) CN_TRY(fill_put(fill, term->hash, hashed));
@@ -492,8 +480,8 @@ static cn_status fill_term(struct fill *fill, const struct store_term *term)
 static cn_status fill_entry(struct fill *fill, const struct store_name *name)
 {
     uint8_t chunk[1024];
-    put_u64(chunk, name->count);
-    put_u64(chunk + 8, name->body.len);
+    base_put_le64(chunk, name->count);
+    base_put_le64(chunk + 8, name->body.len);
     CN_TRY(fill_put(fill, chunk, RECORD_HEAD));
     for (uint64_t off = 0; off < name->body.len;) {
         const uint32_t n = (uint32_t)(name->body.len - off < sizeof chunk ? name->body.len - off : sizeof chunk);

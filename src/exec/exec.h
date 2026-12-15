@@ -161,9 +161,27 @@ struct exec_spool {
     alignas(8) uint8_t state[EXEC_SPOOL_BYTES]; /* a pc_queue of sealed segments; zeroed is closed */
 };
 
+/* One snapshot's degree column, exclusively borrowed. No edge or result rows. */
+struct exec_degree_key {
+    uint64_t snapshot, fold, graph, type, label, property, start_label;
+    uint64_t direction, tag, pair;
+};
+struct exec_adj_cache {
+    _Atomic bool busy;
+    struct exec_degree_key key;
+    struct run_ctx owner;
+    struct pc_array *degrees;
+    uint64_t base, loops;
+};
+void exec_adj_cache_close(struct exec_adj_cache *cache);
+void exec_adj_evict(struct exec_adj_cache *cache);
+
 /* Plain data the caller fills; borrowed for the statement or compile task. */
 struct exec_ctx {
     struct run_ctx run;
+    struct exec_adj_cache *adj_cache;
+    struct exec_adj_team *adj_team; /* nullptr while one instance runs */
+    uint64_t adj_snapshot, adj_fold;
     struct sch *sch;
     struct sch_owner *owner;
     struct sch_wait_desc *wait;  /* the running task's descriptor */
@@ -200,6 +218,7 @@ struct exec_ctx {
     uint8_t autocommit; /* the statement runs in its own transaction: a procedure may refuse otherwise */
     uint8_t profile;    /* PROFILE: each operator call is timed; without it the statement reads no clock for them */
     uint8_t read_only;  /* the plan holds no write: an operator that needs no more input ends it (exec_input_done) */
+    uint8_t serial; /* an expression needs statement-local order or a host callback */
     uint32_t n_workers;
     void *eval;                     /* the running expression evaluation, nullptr outside one */
     uint64_t names_added;           /* names this statement interned: a name an expression missed is looked up again */
@@ -235,11 +254,13 @@ cn_status exec_row_append(struct exec_ctx *ctx, struct exec_batch *batch, const 
 cn_status exec_batch_row_begin(struct exec_batch *batch);
 cn_status exec_batch_cell_set(struct exec_ctx *ctx, struct exec_batch *batch, uint32_t col, const val_ref *value);
 cn_status exec_batch_row_end(struct exec_ctx *ctx, struct exec_batch *batch);
+void exec_batch_row_abort(struct exec_ctx *ctx, struct exec_batch *batch);
 /* out borrows the batch until it is cleared or released. get: a column held as a physical one; read: any column,
  * out borrowing buf (FMT_INLINE_VALUE_MAX bytes) for a value read from a large overflow body. */
 void exec_cell_get(const struct exec_batch *batch, uint32_t col, uint32_t row, val_ref *out);
 cn_status exec_cell_read(struct exec_ctx *ctx, const struct exec_batch *batch, uint32_t col, uint32_t row, uint8_t *buf,
                          val_ref *out);
+struct exec_cell *exec_col_cells(struct exec_batch *batch, uint32_t col);
 uint64_t *exec_col_fixed(struct exec_batch *batch, uint32_t col);
 struct exec_rel *exec_col_rel(struct exec_batch *batch, uint32_t col);
 struct exec_node *exec_col_node(struct exec_batch *batch, uint32_t col);
@@ -524,6 +545,7 @@ bool exec_agg_fixed(const struct exec_agg_vtab *vtab, uint32_t *fixed_len);
  * (every row without an argument). 0 for any other function. */
 enum : uint8_t { EXEC_COUNTS_ROWS = 1, EXEC_COUNTS_VALUES };
 uint8_t exec_agg_counts(const struct func_entry *entry);
+bool exec_agg_integer_sum(const struct func_entry *entry);
 /* Whether the aggregate's result is one of the values it was stepped with, the same at every split of its input:
  * min and max. A state then folds into another as one step with the value its finalize gives, and a hash group
  * hands it on as that value. Such a state owns its value's temp large value. A hash group holds at most

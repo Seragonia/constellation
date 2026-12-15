@@ -179,7 +179,7 @@ cn_status io_thrift_double(struct io_thrift_reader *reader, uint8_t type, double
     CN_TRY(thrift_expect(reader, type == IO_THRIFT_DOUBLE));
     CN_TRY(thrift_need(reader, 8));
     uint64_t bits = 0;
-    for (uint32_t i = 0; i < 8; i++) bits |= (uint64_t)reader->buf[reader->pos - reader->buf_start + i] << (8 * i);
+    bits |= base_le64(reader->buf + reader->pos - reader->buf_start);
     reader->pos += 8;
     memcpy(out, &bits, sizeof(bits));
     return CN_OK;

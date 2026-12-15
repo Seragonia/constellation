@@ -793,6 +793,25 @@ static void fixed_equal_body(void *, uint32_t, int *failed)
     static char fixed[COL_TEXT], cell[COL_TEXT];
     uint32_t batches = 0;
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    static const double values[] = {0x1p1000, -0.0, 0x1p-1074, -0x1p1000, 1.25, -2.0, 0.0, 0x1p-70};
+    for (uint32_t i = 0; i < FIX_ROWS; i++) cells[i] = cell_float(values[i % 8]);
+    plan_ref col = exec_test_col(&fixture, 0);
+    const char *names[] = {"count", "sum", "avg", "min", "max"};
+    plan_ref items[5];
+    uint32_t tags[5];
+    for (uint32_t i = 0; i < 5; i++) {
+        items[i] = item(builtin(names[i], 1), 1, &col, false, 0);
+        tags[i] = PLAN_TYPE_ANY_TAGS;
+    }
+    struct plan_aggregate params = {.functions = exec_test_list(&fixture, 5, items)};
+    for (uint32_t i = 0; i < 2; i++) {
+        uint32_t tag = i ? 1u << FMT_TAG_FLOAT : PLAN_TYPE_ANY_TAGS;
+        plan_ref input = exec_test_values(&fixture, FIX_ROWS, 1, cells, &tag);
+        plan_ref agg = exec_test_node(&fixture, PLAN_OP_AGGREGATE, input, &params, sizeof params, 5, tags);
+        CN_CHECK(exec_test_rows(&fixture, exec_test_result(&fixture, agg, 5, tags), 40, i ? fixed : cell,
+                                COL_TEXT, &batches) == CN_OK);
+    }
+    CN_CHECK(cell[0] && strcmp(fixed, cell) == 0);
     for (uint32_t set = 0; set < FIX_SETS; set++) {
         const bool is_float = set == FIX_ZERO_UP || set == FIX_ZERO_DOWN || set == FIX_NAN;
         const uint32_t n = fixed_rows[set];

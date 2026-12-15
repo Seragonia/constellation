@@ -9,24 +9,12 @@ static bool opt_hist_valid(const struct opt_hist_row *row)
     return row->rows_le <= INT64_MAX && row->distinct <= row->rows_le;
 }
 
-static void opt_put_u64(uint8_t *dst, uint64_t value)
-{
-    for (uint32_t i = 0; i < 8; i++) dst[i] = (uint8_t)(value >> (8 * i));
-}
-
-static uint64_t opt_get_u64(const uint8_t *src)
-{
-    uint64_t value = 0;
-    for (uint32_t i = 0; i < 8; i++) value |= (uint64_t)src[i] << (8 * i);
-    return value;
-}
-
 cn_status opt_hist_encode(const struct opt_hist_row *row, uint8_t out[OPT_HIST_ROW_BYTES])
 {
     if (!opt_hist_valid(row)) return CN_ERR_CORRUPT_PAGE;
     memcpy(out, row->bound, OPT_KEY_PREFIX);
-    opt_put_u64(out + OPT_KEY_PREFIX, row->rows_le);
-    opt_put_u64(out + OPT_KEY_PREFIX + 8, row->distinct);
+    base_put_le64(out + OPT_KEY_PREFIX, row->rows_le);
+    base_put_le64(out + OPT_KEY_PREFIX + 8, row->distinct);
     return CN_OK;
 }
 
@@ -34,8 +22,8 @@ cn_status opt_hist_decode(cn_slice bytes, struct opt_hist_row *out)
 {
     if (bytes.len != OPT_HIST_ROW_BYTES) return CN_ERR_CORRUPT_PAGE;
     memcpy(out->bound, bytes.ptr, OPT_KEY_PREFIX);
-    out->rows_le = opt_get_u64(bytes.ptr + OPT_KEY_PREFIX);
-    out->distinct = opt_get_u64(bytes.ptr + OPT_KEY_PREFIX + 8);
+    out->rows_le = base_le64(bytes.ptr + OPT_KEY_PREFIX);
+    out->distinct = base_le64(bytes.ptr + OPT_KEY_PREFIX + 8);
     return opt_hist_valid(out) ? CN_OK : CN_ERR_CORRUPT_PAGE;
 }
 
@@ -49,7 +37,7 @@ cn_status opt_hist_head_encode(const struct opt_hist_head *head, uint8_t out[OPT
 {
     if (!opt_head_valid(head)) return CN_ERR_CORRUPT_PAGE;
     const uint64_t fields[5] = {head->sampled, head->rows, head->nulls, head->distinct, head->commit};
-    for (uint32_t i = 0; i < 5; i++) opt_put_u64(out + (size_t)8 * i, fields[i]);
+    for (uint32_t i = 0; i < 5; i++) base_put_le64(out + (size_t)8 * i, fields[i]);
     memcpy(out + 40, head->min, OPT_KEY_PREFIX);
     memcpy(out + 80, head->max, OPT_KEY_PREFIX);
     return CN_OK;
@@ -58,11 +46,11 @@ cn_status opt_hist_head_encode(const struct opt_hist_head *head, uint8_t out[OPT
 cn_status opt_hist_head_decode(cn_slice bytes, struct opt_hist_head *out)
 {
     if (bytes.len != OPT_HIST_HEAD_BYTES) return CN_ERR_CORRUPT_PAGE;
-    out->sampled = opt_get_u64(bytes.ptr);
-    out->rows = opt_get_u64(bytes.ptr + 8);
-    out->nulls = opt_get_u64(bytes.ptr + 16);
-    out->distinct = opt_get_u64(bytes.ptr + 24);
-    out->commit = opt_get_u64(bytes.ptr + 32);
+    out->sampled = base_le64(bytes.ptr);
+    out->rows = base_le64(bytes.ptr + 8);
+    out->nulls = base_le64(bytes.ptr + 16);
+    out->distinct = base_le64(bytes.ptr + 24);
+    out->commit = base_le64(bytes.ptr + 32);
     memcpy(out->min, bytes.ptr + 40, OPT_KEY_PREFIX);
     memcpy(out->max, bytes.ptr + 80, OPT_KEY_PREFIX);
     return opt_head_valid(out) ? CN_OK : CN_ERR_CORRUPT_PAGE;
@@ -240,8 +228,8 @@ cn_status opt_cluster(struct opt_state *state, uint16_t keyspace, uint64_t key, 
             cn_slice bytes = {0};
             status = opt_hist_row_value(&rows->row[i], &bytes);
             if (status != CN_OK) break;
-            uint64_t pairs = bytes.len == 16 ? opt_get_u64(bytes.ptr) : 0;
-            uint64_t shared = bytes.len == 16 ? opt_get_u64(bytes.ptr + 8) : 1;
+            uint64_t pairs = bytes.len == 16 ? base_le64(bytes.ptr) : 0;
+            uint64_t shared = bytes.len == 16 ? base_le64(bytes.ptr + 8) : 1;
             if (pairs == 0 || shared > pairs) {
                 status = CN_ERR_CORRUPT_PAGE;
                 break;

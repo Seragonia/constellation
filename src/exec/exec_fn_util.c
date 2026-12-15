@@ -751,8 +751,19 @@ cn_status fn_case_copy(struct fn_out *out, const struct fn_text *text, bool uppe
     cn_status status = CN_OK;
     *bytes = 0;
     fn_cps_open(&cps, text, 0);
+    bool cased = false;
     while ((status = fn_cps_next(&cps, &code_point, &step)) == CN_OK) {
         size_t count = upper ? base_ucd_upper(code_point, mapped) : base_ucd_lower(code_point, mapped);
+        if (!upper && code_point == 0x03A3 && cased) {
+            struct fn_cps look = cps;
+            uint32_t next = 0;
+            do {
+                status = fn_cps_next(&look, &next, &step);
+            } while (status == CN_OK && base_ucd_is_case_ignorable(next));
+            if (status != CN_EOF && status != CN_OK) return status;
+            if (status == CN_EOF || !base_ucd_is_cased(next)) mapped[0] = 0x03C2;
+        }
+        if (!upper && !base_ucd_is_case_ignorable(code_point)) cased = base_ucd_is_cased(code_point);
         for (size_t i = 0; i < count; i++) {
             size_t len = base_utf8_put(mapped[i], enc);
             *bytes += len;

@@ -749,6 +749,44 @@ static cn_status remember(exec_op *oper, const struct exec_batch *batch, uint32_
 
 enum : uint32_t { FIXED_ITEMS = 64 };
 
+/* Every row of the batch is live and has a value in the column. */
+static bool column_full(struct exec_batch *batch, uint32_t col)
+{
+    if (batch->has_sel || !batch->rows) return false;
+    const uint64_t *valid = exec_col_valid(batch, col);
+    for (uint32_t i = 0; i < batch->rows; i += 64) {
+        uint32_t left = batch->rows - i;
+        uint64_t mask = left >= 64 ? UINT64_MAX : (1ull << left) - 1;
+        if ((valid[i / 64] & mask) != mask) return false;
+    }
+    return true;
+}
+
+static bool reduce_batch(struct agg_priv *agg, struct exec_batch *batch)
+{
+    if (agg->is_paged || batch->has_sel || !batch->rows || agg->n_items < 2 || agg->n_items > REDUCE_MAX)
+        return false;
+    uint8_t *states[REDUCE_MAX + 1] = {0};
+    uint32_t col = UINT32_MAX;
+    for (uint32_t i = 0; i < agg->n_items; i++) {
+        const struct agg_cached *cached = cached_item(agg, i);
+        const struct agg_item *item = &cached->item;
+        enum exec_reduction k = exec_reduction_of(item->vt);
+        if (!k || states[k] || item->distinct || item->has_filter || item->n_order) return false;
+        if (item->n_args == 1) {
+            if (col != UINT32_MAX && col != cached->arg_col[0]) return false;
+            col = cached->arg_col[0];
+            if (col >= exec_batch_direct(batch)) return false;
+        } else if (item->n_args || k != REDUCE_COUNT) return false;
+        states[k] = (uint8_t *)agg->states.ptr + item->state_off;
+    }
+    if ((!states[REDUCE_SUM] && !states[REDUCE_AVG]) || exec_col_kind_of(batch, col) != EXEC_COL_FIXED8) return false;
+    uint8_t flags = exec_col_flags_of(batch, col);
+    if (flags != FMT_TAG_INTEGER << EXEC_COL_TAG_SHIFT && flags != FMT_TAG_FLOAT << EXEC_COL_TAG_SHIFT) return false;
+    return column_full(batch, col) &&
+           exec_reduce_dense(states, exec_col_fixed(batch, col), batch->rows, flags >> EXEC_COL_TAG_SHIFT);
+}
+
 /* A keyless aggregate steps each item whose step_fixed takes the batch's plain fixed-width argument over the whole
  * batch at once and marks it done; the row loop then skips it. Items with DISTINCT, FILTER or ORDER BY never take it.
  */
@@ -758,6 +796,10 @@ static cn_status fixed_batch(exec_op *oper, struct exec_batch *batch)
     struct exec_ctx *ctx = exec_op_ctx(oper);
     agg->fixed_done = 0;
     if (!agg->cached || agg->fanout || agg->n_keys != 0) return CN_OK;
+    if (reduce_batch(agg, batch)) {
+        agg->fixed_done = (1ull << agg->n_items) - 1;
+        return CN_OK;
+    }
     for (uint32_t i = 0; i < agg->n_items && i < FIXED_ITEMS; i++) {
         const struct agg_cached *cached = cached_item(agg, i);
         const struct agg_item *item = &cached->item;
@@ -780,7 +822,13 @@ static cn_status fixed_batch(exec_op *oper, struct exec_batch *batch)
         CN_TRY(state_load(agg, item, &state));
         const uint16_t *rows = batch->has_sel ? exec_batch_sel(batch) : nullptr;
         ctx->entry = item->entry;
-        if (!item->vt->step_fixed(state, values, valid, rows, exec_live_count(batch), tag)) continue;
+        const enum exec_reduction kind = exec_reduction_of(item->vt);
+        uint8_t *states[REDUCE_MAX + 1] = {0};
+        if (kind != REDUCE_NONE) states[kind] = state;
+        const bool dense = (kind == REDUCE_SUM || kind == REDUCE_AVG) && values != nullptr &&
+                           column_full(batch, cached->arg_col[0]) &&
+                           exec_reduce_dense(states, values, batch->rows, tag);
+        if (!dense && !item->vt->step_fixed(state, values, valid, rows, exec_live_count(batch), tag)) continue;
         CN_TRY(state_store(agg, item, state));
         agg->fixed_done |= UINT64_C(1) << i;
     }
@@ -790,7 +838,14 @@ static cn_status fixed_batch(exec_op *oper, struct exec_batch *batch)
 static cn_status agg_push(exec_op *oper, struct exec_batch *batch)
 {
     struct agg_priv *agg = priv_of(oper);
-    if (agg->pos == 0 && agg->at == AT_KEYS) CN_TRY(fixed_batch(oper, batch));
+    if (agg->pos == 0 && agg->at == AT_KEYS) {
+        CN_TRY(fixed_batch(oper, batch));
+        if (agg->fixed_done && (uint32_t)__builtin_popcountll(agg->fixed_done) == agg->n_items) {
+            agg->rows += exec_live_count(batch);
+            agg->fixed_done = 0;
+            return CN_OK;
+        }
+    }
     for (; agg->pos < exec_live_count(batch); agg->pos++) {
         uint32_t row = exec_live_row(batch, agg->pos);
         if (agg->at == AT_KEYS) {
@@ -1355,6 +1410,8 @@ static_assert(EXEC_HG_MIN_SLABS + 2 == 9); /* the group's slabs, and buf and cac
 
 struct hgroup_priv {
     struct exec_hg *hg;
+    struct exec_radix *run;
+    bool grouped;
     mem_slab
         buf; /* the key bytes, the values, then the argument scratch, which holds the packed states at the output */
     mem_slab cache; /* struct exec_expr per key, then struct agg_cached per item, when they fit */
@@ -1532,8 +1589,8 @@ static cn_status hgroup_step(exec_op *oper, struct exec_batch *batch, uint32_t r
 
 /* The key bytes of the row, built when build_key, and its values written to the values area when write_vals. A value
  * is written as it is read: an expression's value borrows the scratch until its next evaluation. */
-static cn_status hgroup_keys(exec_op *oper, const struct exec_batch *batch, uint32_t row, bool build_key,
-                             bool write_vals, uint32_t *key_len, uint32_t *vals_len)
+static cn_status hgroup_keys(exec_op *oper, const struct exec_batch *batch, uint32_t row, const val_ref *direct,
+                             bool build_key, bool write_vals, uint32_t *key_len, uint32_t *vals_len)
 {
     struct hgroup_priv *grp = hgroup_of(oper);
     struct exec_ctx *ctx = exec_op_ctx(oper);
@@ -1547,7 +1604,8 @@ static cn_status hgroup_keys(exec_op *oper, const struct exec_batch *batch, uint
     for (uint32_t i = 0; i < grp->n_keys; i++) {
         uint8_t small[FMT_INLINE_VALUE_MAX];
         val_ref value;
-        CN_TRY(hgroup_key(ctx, grp, i, batch, row, small, &value));
+        if (direct) value = direct[i];
+        else CN_TRY(hgroup_key(ctx, grp, i, batch, row, small, &value));
         if (write_vals && !exec_value_write(&vals, &value)) return CN_ERR_INTERNAL;
         if (!build_key) continue;
         val_ref keyed = value;
@@ -1562,23 +1620,25 @@ static cn_status hgroup_keys(exec_op *oper, const struct exec_batch *batch, uint
     return CN_OK;
 }
 
-/* One input row: its key bytes, its record found or made, then stepped. With plain keys the values are written only
+/* One input row: its key bytes and its record found or made. With plain keys the values are written only
  * for a new record, the keys being read again then. */
-static cn_status hgroup_put(exec_op *oper, struct exec_batch *batch, uint32_t row, uint64_t fixed_items)
+static cn_status hgroup_lookup(exec_op *oper, struct exec_batch *batch, uint32_t row, const val_ref *direct,
+                               struct exec_hg_rec **out)
 {
     struct hgroup_priv *grp = hgroup_of(oper);
     uint8_t *buf = grp->buf.ptr;
     uint32_t key_len = 0;
     uint32_t vals_len = 0;
-    CN_TRY(hgroup_keys(oper, batch, row, true, !grp->keys_plain, &key_len, &vals_len));
+    CN_TRY(hgroup_keys(oper, batch, row, direct, true, !grp->keys_plain, &key_len, &vals_len));
     const uint64_t hash = exec_hg_hash(buf + HGROUP_KEY, key_len);
     struct exec_hg_rec *rec = nullptr;
     CN_TRY(exec_hg_find(grp->hg, hash, buf + HGROUP_KEY, key_len, &rec));
     if (rec == nullptr) {
-        if (grp->keys_plain) CN_TRY(hgroup_keys(oper, batch, row, false, true, &key_len, &vals_len));
+        if (grp->keys_plain) CN_TRY(hgroup_keys(oper, batch, row, direct, false, true, &key_len, &vals_len));
         CN_TRY(hgroup_insert(oper, hash, key_len, vals_len, &rec));
     }
-    return hgroup_step(oper, batch, row, rec, fixed_items);
+    *out = rec;
+    return CN_OK;
 }
 
 /* The items hgroup_step takes from the batch's columns: no filter, a step_fixed, and no argument or one argument that
@@ -1606,12 +1666,208 @@ static uint64_t hgroup_fixed_items(const struct hgroup_priv *grp, const struct e
     return bits;
 }
 
+/* Cache exact short string keys between blocks. Only a spill can recycle a record during input. */
+static cn_status span_record(exec_op *oper, struct exec_group_slot **cache, uint64_t text, uint64_t number,
+                             uint32_t str, struct exec_hg_rec **rec)
+{
+    uint64_t key = text | (number << 56) | ((uint64_t)str << 7);
+    uint64_t hash = (key ^ (key >> 32)) * 0xA0761D6478BD642Full;
+    struct exec_group_slot *table = cache[cache[1] ? hash >> 63 : 0];
+    struct exec_group_slot *slot = nullptr;
+    for (uint32_t i = 0; i < 12; i++) {
+        slot = &table[((hash >> 52) + i) % EXEC_GROUP_SLOTS];
+        if (!slot->rec) break;
+        if (slot->key == key) {
+            *rec = slot->rec;
+            return CN_OK;
+        }
+    }
+    val_ref keys[2];
+    keys[str] = (val_ref){.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)&text + 1, text & 255}};
+    keys[1 - str] = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = (int64_t)number};
+    struct hgroup_priv *grp = hgroup_of(oper);
+    if (exec_hg_spills(grp->hg)) return hgroup_lookup(oper, nullptr, 0, keys, rec);
+    CN_TRY(hgroup_lookup(oper, nullptr, 0, keys, rec));
+    if (exec_hg_spills(grp->hg)) {
+        memset(cache[0], 0, EXEC_GROUP_SLOTS * sizeof **cache);
+        if (cache[1]) memset(cache[1], 0, EXEC_GROUP_SLOTS * sizeof **cache);
+    } else *slot = (struct exec_group_slot){key, *rec};
+    return CN_OK;
+}
+
+/* Length and bytes fit in a word. Overlap the two loads to stay within the encoded value. */
+static uint64_t short_text(cn_slice body)
+{
+    if (body.len >= 4) {
+        uint32_t first, last;
+        memcpy(&first, body.ptr, 4);
+        memcpy(&last, body.ptr + body.len - 4, 4);
+        return first | (uint64_t)last << ((body.len - 4) * 8);
+    }
+    return body.ptr[0] | (body.len > 1 ? (uint64_t)body.ptr[1] << 8 : 0) |
+           (body.len > 2 ? (uint64_t)body.ptr[2] << 16 : 0);
+}
+
+/* Raw strings have no reusable dictionary codes. Keep the table's exact order by sorting (hash, arrival).
+ * A different type, embedded zero, refused slab or hash collision sends the run to the normal table. */
+static cn_status distinct_raw(exec_op *oper, const struct exec_span *span, uint32_t n, bool *taken)
+{
+    struct hgroup_priv *grp = hgroup_of(oper);
+    bool fits = false;
+    CN_TRY(exec_radix_room(oper, &grp->run, n, &fits));
+    if (!fits) return CN_OK;
+    struct exec_radix *run = grp->run;
+    for (uint32_t i = 0; i < n; i++) {
+        const struct fmt_value_ref value = exec_span_value(span, i);
+        const cn_slice body = value.body;
+        if (value.tag != FMT_TAG_STRING || !body.len || body.len > 8 || body.ptr[0] + 1u != body.len ||
+            memchr(body.ptr + 1, 0, (size_t)body.len - 1)) return CN_OK;
+        uint64_t key[2] = {short_text(body), 0};
+        struct exec_pair *p = exec_pair_at(run, run->rows + i);
+        p->second = key[0];
+        uint8_t *bytes = (uint8_t *)key;
+        bytes[0] = FMT_RANK_STRING;
+        p->first = exec_hg_hash(bytes, (uint32_t)body.len + 2) & exec_hg_test_mask;
+    }
+    run->rows += n;
+    *taken = true;
+    return CN_OK;
+}
+
+static cn_status distinct_flush(exec_op *oper)
+{
+    struct hgroup_priv *grp = hgroup_of(oper);
+    struct exec_radix *run = grp->run;
+    for (uint32_t i = 0; i < run->rows; i++) {
+        uint64_t *text = &exec_pair_at(run, i)->second;
+        val_ref value = {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)text + 1, *text & 255}};
+        struct exec_hg_rec *rec;
+        CN_TRY(hgroup_lookup(oper, nullptr, 0, &value, &rec));
+    }
+    exec_radix_close(oper, &grp->run);
+    return CN_OK;
+}
+
+cn_status exec_group_span(exec_op *oper, const struct exec_span *cols, uint32_t n_cols, uint32_t n,
+                          struct exec_group_slot **cache, bool *taken)
+{
+    struct hgroup_priv *grp = hgroup_of(oper);
+    if (!grp->keys_plain || grp->n_keys > 2 || grp->mode != VAL_CMP_CYPHER || exec_hg_spills(grp->hg)) return CN_OK;
+    uint32_t str = UINT32_MAX;
+    const struct exec_span *strings = nullptr, *ints = nullptr;
+    for (uint32_t i = 0; i < grp->n_keys; i++) {
+        uint32_t col = grp->distinct ? i : grp->key_col[i];
+        if (col >= n_cols || !cols[col].numbers) return CN_OK;
+        if (cols[col].values->tag == FMT_TAG_INTEGER) ints = &cols[col];
+        else if ((!cols[col].numbers->tag || cols[col].numbers->tag == FMT_TAG_STRING) && !strings) {
+            strings = &cols[col];
+            str = i;
+        } else return CN_OK;
+    }
+    if (!strings) return CN_OK;
+    if (grp->run || (!grp->grouped && grp->distinct && grp->n_keys == 1 && !strings->values->scalar &&
+                     exec_col_kind_of(exec_out(oper), 0) == EXEC_COL_CELL && !exec_col_flags_of(exec_out(oper), 0)))
+        return distinct_raw(oper, strings, n, taken);
+    grp->grouped = true;
+    uint32_t count_off = UINT32_MAX, avg_off = UINT32_MAX, off = 0;
+    for (uint32_t i = 0; i < grp->n_items; i++) {
+        const struct agg_cached *entry = hgroup_cached(grp, i);
+        const struct agg_item *item = &entry->item;
+        if (item->has_filter || item->distinct || item->n_order) return CN_OK;
+        enum exec_reduction kind = exec_reduction_of(item->vt);
+        if (kind == REDUCE_COUNT && !item->n_args && count_off == UINT32_MAX) count_off = off;
+        else if (kind == REDUCE_AVG && item->n_args == 1 && !ints) {
+            uint32_t col = entry->arg_col[0];
+            if (col >= n_cols || !cols[col].numbers || cols[col].values->tag != FMT_TAG_INTEGER) return CN_OK;
+            ints = &cols[col];
+            avg_off = off;
+        } else return CN_OK;
+        off = state_next(off, item->vt->state_bytes);
+    }
+    const struct fmt_value_ref *values = strings->values;
+    const bool packed = strings->numbers->tag != 0;
+    uint64_t numbers[FMT_BLOCK_ROWS_MAX];
+    if (packed) fmt_numbers_read(strings->numbers, strings->at, n, numbers);
+    uint64_t text[FMT_BLOCK_ROWS_MAX + 1] = {0};
+    uint8_t used[FMT_BLOCK_ROWS_MAX];
+    uint8_t codes[FMT_BLOCK_ROWS_MAX];
+    uint32_t size = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint64_t code = packed ? numbers[i] : values[0].scalar ? values[i].scalar : i + 1;
+        if ((!packed && values[i].tag != FMT_TAG_STRING) || !code || code > FMT_BLOCK_ROWS_MAX) return CN_OK;
+        codes[i] = (uint8_t)code;
+        if (text[code]) continue;
+        const cn_slice body = packed ? fmt_entry_at(strings->numbers, (uint32_t)code).body : values[i].body;
+        if (body.len < 2 || body.len > (grp->n_keys == 2 ? 7u : 8u) || body.ptr[0] != body.len - 1) return CN_OK;
+        text[code] = short_text(body);
+        used[size++] = (uint8_t)code;
+    }
+    if (ints && !exec_span_numbers(ints, n, numbers)) return CN_OK;
+    if (grp->n_keys == 2) {
+        for (uint32_t i = 0; i < n; i++)
+            if (numbers[i] > UINT8_MAX) return CN_OK;
+        for (uint32_t i = 0; i < n; i++) {
+            struct exec_hg_rec *rec;
+            CN_TRY(span_record(oper, cache, text[codes[i]], numbers[i], str, &rec));
+            if (count_off != UINT32_MAX) (*(uint64_t *)(void *)(exec_hg_body(rec) + count_off))++;
+        }
+    } else {
+        struct bin { __int128 sum; uint32_t count; };
+        struct bin *bins = (struct bin *)((uint8_t *)grp->buf.ptr + HGROUP_ARGS);
+        static_assert((FMT_BLOCK_ROWS_MAX + 1) * sizeof(struct bin) <= HGROUP_ARGS_BYTES);
+        if (grp->n_items) {
+            for (uint32_t i = 0; i < size; i++) bins[used[i]] = (struct bin){0};
+            for (uint32_t i = 0; i < n; i++) {
+                struct bin *bin = &bins[codes[i]];
+                bin->count++;
+                if (ints) bin->sum += (int64_t)numbers[i];
+            }
+        }
+        for (uint32_t i = 0; i < size; i++) {
+            uint32_t code = used[i];
+            struct exec_hg_rec *rec;
+            CN_TRY(span_record(oper, cache, text[code], 0, str, &rec));
+            uint8_t *body = exec_hg_body(rec);
+            if (count_off != UINT32_MAX) *(uint64_t *)(void *)(body + count_off) += bins[code].count;
+            if (avg_off != UINT32_MAX) exec_sum_ints(body + avg_off, bins[code].sum, bins[code].count);
+        }
+    }
+    *taken = true;
+    return CN_OK;
+}
+
 static cn_status hgroup_push(exec_op *oper, struct exec_batch *batch)
 {
     struct hgroup_priv *grp = hgroup_of(oper);
+    if (grp->run) CN_TRY(distinct_flush(oper));
     const uint64_t fixed_items = hgroup_fixed_items(grp, batch);
-    for (; grp->pos < exec_live_count(batch); grp->pos++)
-        CN_TRY(hgroup_put(oper, batch, exec_live_row(batch, grp->pos), fixed_items));
+    const uint32_t col = grp->distinct ? 0 : grp->keys_plain ? grp->key_col[0] : UINT32_MAX;
+    const struct exec_cell *cells = grp->n_keys == 1 && exec_col_kind_of(batch, col) == EXEC_COL_CELL
+                                        ? exec_col_cells(batch, col) : nullptr;
+    // A heap offset identifies one string in this batch. A spill recycles all record pointers.
+    struct exec_hg_rec *records[128] = {0};
+    uint64_t codes[128];
+    if (exec_hg_spills(grp->hg)) cells = nullptr;
+    for (; grp->pos < exec_live_count(batch); grp->pos++) {
+        uint32_t row = exec_live_row(batch, grp->pos);
+        struct exec_hg_rec *rec = nullptr;
+        if (cells && cells[row].tag == FMT_TAG_STRING && cells[row].u.len) {
+            uint64_t code = ((uint64_t)cells[row].heap_off << 32) | cells[row].u.len;
+            uint32_t slot = (cells[row].heap_off * 2654435761u) >> 25;
+            if (records[slot] && codes[slot] == code) {
+                rec = records[slot];
+            } else {
+                CN_TRY(hgroup_lookup(oper, batch, row, nullptr, &rec));
+                if (exec_hg_spills(grp->hg)) cells = nullptr;
+                records[slot] = rec;
+                codes[slot] = code;
+            }
+        } else {
+            CN_TRY(hgroup_lookup(oper, batch, row, nullptr, &rec));
+            if (cells && exec_hg_spills(grp->hg)) cells = nullptr;
+        }
+        if (grp->n_items) CN_TRY(hgroup_step(oper, batch, row, rec, fixed_items));
+    }
     grp->pos = 0;
     return CN_OK;
 }
@@ -1692,15 +1948,42 @@ static cn_status hgroup_out(exec_op *oper, struct exec_batch *out, struct exec_h
     return status != CN_OK ? status : released;
 }
 
+static cn_status distinct_output(exec_op *oper, struct exec_radix *run, struct exec_batch *out)
+{
+    struct exec_cell *cells = exec_col_cells(out, 0);
+    while (run->pos < run->rows && out->rows < out->capacity) {
+        uint32_t i = run->pos++;
+        uint64_t text = exec_pair_at(run, i)->second;
+        if (i && text == exec_pair_at(run, i - 1)->second) continue;
+        uint32_t len = (uint32_t)(text & 255), pos = out->heap_start + out->heap_used;
+        memcpy((uint8_t *)out + pos, (uint8_t *)&text + 1, len);
+        cells[out->rows++] = (struct exec_cell){.tag = FMT_TAG_STRING, .heap_off = pos, .u.len = len};
+        out->heap_used += len;
+    }
+    exec_rows_valid(out, 0, 0, out->rows);
+    return run->pos == run->rows ? CN_EOF : exec_emit(oper);
+}
+
 static cn_status hgroup_finish(exec_op *oper)
 {
     struct hgroup_priv *grp = hgroup_of(oper);
     struct exec_batch *out = exec_out(oper);
     if (oper->phase == FIN_DONE) return CN_EOF;
     if (!grp->finishing) {
+        if (grp->run) {
+            CN_TRY(exec_radix_sort(oper, grp->run));
+            for (uint32_t i = 1; i < grp->run->rows; i++) {
+                struct exec_pair *a = exec_pair_at(grp->run, i - 1), *b = exec_pair_at(grp->run, i);
+                if (a->first == b->first && a->second != b->second) {
+                    CN_TRY(distinct_flush(oper));
+                    break;
+                }
+            }
+        }
         CN_TRY(exec_hg_finish(grp->hg));
         grp->finishing = true;
     }
+    if (grp->run) return distinct_output(oper, grp->run, out);
     for (;;) {
         if (!exec_batch_room(out)) return exec_emit(oper);
         struct exec_hg_rec *rec = nullptr;
@@ -1741,6 +2024,7 @@ static cn_status hgroup_open(exec_op *oper, struct exec_ctx *ctx)
     CN_TRY(plan_sem_get(ctx->arena, &sem));
     grp->mode = exec_group_mode(sem.cmp_mode != 0 ? sem.cmp_mode : VAL_CMP_CYPHER);
     if (grp->distinct) {
+        grp->keys_plain = true;
         CN_TRY(plan_list_count(ctx->arena, node.columns, &n_keys));
     } else {
         CN_TRY(exec_object_get(ctx, node.params, &params, sizeof params));
@@ -1778,12 +2062,83 @@ static cn_status hgroup_open(exec_op *oper, struct exec_ctx *ctx)
     return exec_hg_open(
         &grp->hg, &ctx->run,
         &(struct exec_hg_spec){
-            .min_slabs = EXEC_HG_MIN_SLABS, .extra_slabs = oper->slabs_extra, .merge = hgroup_merge, .ctx = oper});
+            .min_slabs = EXEC_HG_MIN_SLABS, .extra_slabs = oper->slabs_extra, .state_bytes = grp->states_len,
+            .merge = hgroup_merge, .ctx = oper});
+}
+
+bool exec_partial_ok(exec_op *oper)
+{
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    bool global = oper->kind == PLAN_OP_AGGREGATE;
+    struct agg_priv *agg = global ? priv_of(oper) : nullptr;
+    struct hgroup_priv *grp = global ? nullptr : hgroup_of(oper);
+    if (global && (agg->is_paged || agg->n_keys || agg->fanout)) return false;
+    uint32_t n = global ? agg->n_items : grp->n_items;
+    for (uint32_t i = 0; i < n; i++) {
+        struct agg_item item;
+        if ((global ? item_get(ctx, agg, i, &item) : hgroup_item(ctx, grp, i, &item)) != CN_OK) return false;
+        if (item.distinct || item.n_order || (!exec_reduction_of(item.vt) && item.entry != exec_agg_row_sum()))
+            return false;
+    }
+    return true;
+}
+
+cn_status exec_partial_merge(exec_op *dest, exec_op *src)
+{
+    struct exec_ctx *ctx = exec_op_ctx(dest);
+    if (dest->kind == PLAN_OP_AGGREGATE) {
+        struct agg_priv *a = priv_of(dest), *b = priv_of(src);
+        if (!b->rows) return CN_OK;
+        for (uint32_t i = 0; i < a->n_items; i++) {
+            struct agg_item item;
+            CN_TRY(item_get(ctx, a, i, &item));
+            uint8_t *acc = (uint8_t *)a->states.ptr + item.state_off;
+            uint8_t *next = (uint8_t *)b->states.ptr + item.state_off;
+            ctx->entry = item.entry;
+            if (exec_agg_chooses(item.vt)) CN_TRY(hgroup_choose(ctx, &item, acc, next));
+            else CN_TRY(item.vt->merge(ctx, acc, next));
+        }
+        a->rows += b->rows;
+        return CN_OK;
+    }
+    struct hgroup_priv *a = hgroup_of(dest), *b = hgroup_of(src);
+    if (a->run && b->run) {
+        for (uint32_t i = 0; i < b->run->rows;) {
+            uint32_t n = EXEC_PAIRS - a->run->rows % EXEC_PAIRS;
+            if (n > EXEC_PAIRS - i % EXEC_PAIRS) n = EXEC_PAIRS - i % EXEC_PAIRS;
+            if (n > b->run->rows - i) n = b->run->rows - i;
+            bool fits = false;
+            CN_TRY(exec_radix_room(dest, &a->run, n, &fits));
+            if (!fits) return CN_ERR_NO_GRANT;
+            memcpy(exec_pair_at(a->run, a->run->rows), exec_pair_at(b->run, i), n * sizeof(struct exec_pair));
+            a->run->rows += n;
+            i += n;
+        }
+        return CN_OK;
+    }
+    if (a->run) CN_TRY(distinct_flush(dest));
+    if (b->run) CN_TRY(distinct_flush(src));
+    CN_TRY(exec_hg_finish(b->hg));
+    for (;;) {
+        struct exec_hg_rec *rec, *acc;
+        cn_status status = exec_hg_next(b->hg, &rec);
+        if (status == CN_EOF) return CN_OK;
+        CN_TRY(status);
+        if (sch_cancelled(ctx->owner)) return CN_ERR_CANCELLED;
+        CN_TRY(exec_hg_find(a->hg, rec->hash, exec_hg_key(rec), rec->key_len, &acc));
+        if (acc) {
+            CN_TRY(hgroup_merge(dest, acc, rec));
+        } else {
+            CN_TRY(exec_hg_insert(a->hg, rec->hash, exec_hg_key(rec), rec->key_len, rec->body_len, &acc));
+            memcpy(exec_hg_body(acc), exec_hg_body(rec), rec->body_len);
+        }
+    }
 }
 
 static void hgroup_close(exec_op *oper)
 {
     struct hgroup_priv *grp = hgroup_of(oper);
+    exec_radix_close(oper, &grp->run);
     exec_hg_close(grp->hg);
     grp->hg = nullptr;
     if (grp->buf.ptr != nullptr) exec_op_slab_put(oper, grp->buf);

@@ -86,14 +86,22 @@ cn_status ld_append_bytes(struct ld_state *st, const void *bytes, uint32_t n)
     return CN_OK;
 }
 
-cn_status ld_stage_field(struct ld_state *st, uint64_t index, const val_ref *value)
+static cn_status encode_field(struct ld_state *st, uint64_t index, const val_ref *value, uint8_t *buf, uint32_t *used)
 {
-    uint8_t buf[12 + FMT_INLINE_VALUE_MAX];
     uint32_t len;
     CN_TRY(ld_encode_value(st, value, buf + 12, FMT_INLINE_VALUE_MAX, &len));
     put_u64le(buf, index);
     put_u32le(buf + 8, len);
-    return ld_append_bytes(st, buf, 12 + len);
+    *used += 12 + len;
+    return CN_OK;
+}
+
+cn_status ld_stage_field(struct ld_state *st, uint64_t index, const val_ref *value)
+{
+    uint8_t buf[12 + FMT_INLINE_VALUE_MAX];
+    uint32_t used = 0;
+    CN_TRY(encode_field(st, index, value, buf, &used));
+    return ld_append_bytes(st, buf, used);
 }
 
 cn_status ld_next_field(struct ld_state *st, uint64_t *at, uint64_t end, struct ld_field *field)
@@ -206,6 +214,7 @@ static cn_status parse_row(struct ld_state *st, const struct exec_batch *batch, 
                 tag = key.tag == FMT_TAG_FALSE ? FMT_TAG_TRUE : ld_value_tag(&key);
                 CN_TRY(ld_vec_put(&st->keytags, at, &tag));
             }
+            if (st->rank_map) CN_TRY(ld_rank_add(st, &key));
             CN_TRY(ld_encode_key(st, &key, work, &key_len));
         }
     }
@@ -245,6 +254,8 @@ static cn_status parse_row(struct ld_state *st, const struct exec_batch *batch, 
         }
     }
     put_u64le(pay + LD_NODE_PROPS_AT, st->side_len);
+    uint8_t fields[2 * (12 + FMT_INLINE_VALUE_MAX)];
+    uint32_t used = 0;
     struct ld_col *chunk = (struct ld_col *)(void *)((uint8_t *)st->cells.ptr + CELLS_CHUNK_AT);
     for (uint32_t first = 0; first < st->n_cols; first += LD_COLS_CHUNK) {
         const uint32_t n = st->n_cols - first < LD_COLS_CHUNK ? st->n_cols - first : LD_COLS_CHUNK;
@@ -254,9 +265,14 @@ static cn_status parse_row(struct ld_state *st, const struct exec_batch *batch, 
             CN_TRY(ld_cell(st, batch, chunk[j].column + 1, row, &value));
             if (value.tag == FMT_TAG_NULL)
                 continue;
-            CN_TRY(ld_stage_field(st, chunk[j].prop, &value));
+            if (sizeof fields - used < 12 + FMT_INLINE_VALUE_MAX) {
+                CN_TRY(ld_append_bytes(st, fields, used));
+                used = 0;
+            }
+            CN_TRY(encode_field(st, chunk[j].prop, &value, fields + used, &used));
         }
     }
+    if (used) CN_TRY(ld_append_bytes(st, fields, used));
     put_u64le(pay + LD_NODE_PROPS_AT + 8, st->side_len);
     CN_TRY(ld_put_var(st, LD_S_NROWS, work, key_len, pay, LD_NODE_DATA_AT));
     st->n_nodes++;

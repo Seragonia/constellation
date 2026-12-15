@@ -86,6 +86,19 @@ static cn_status append(struct spool *spl, cn_slice bytes)
     return CN_OK;
 }
 
+/* A dense node scan feeding an eager write needs just the first (graph, id)
+ * of a consecutive vector. All other spans, including null bits, stay unchanged. */
+static bool node_run(const struct exec_batch *batch)
+{
+    if (batch->n_cols != 1 || batch->rows < 2 || exec_col_kind_of(batch, 0) != EXEC_COL_NODE) return false;
+    uint32_t off, n;
+    if (!exec_batch_span(batch, 2, &off, &n)) return false;
+    const struct exec_node *nodes = (const void *)((const uint8_t *)batch + off);
+    for (uint32_t i = 1; i < batch->rows; i++)
+        if (nodes[i].graph != nodes[0].graph || nodes[i].id != nodes[0].id + i) return false;
+    return true;
+}
+
 cn_status exec_spool_write(struct exec_spool *spool, const struct exec_batch *batch)
 {
     struct spool *spl = state(spool);
@@ -106,9 +119,12 @@ cn_status exec_spool_write(struct exec_spool *spool, const struct exec_batch *ba
     uint32_t len = 0, off = 0, n = 0;
     for (uint32_t i = 0; exec_batch_span(batch, i, &off, &n); i++) len += n;
     uint8_t prefix[4] = {(uint8_t)len, (uint8_t)(len >> 8), (uint8_t)(len >> 16), (uint8_t)(len >> 24)};
+    bool dense = spl->may_hold && node_run(batch);
+    if (dense) prefix[3] |= 0x80;
     CN_TRY(append(spl, (cn_slice){prefix, sizeof prefix}));
     uint32_t start = 0, run = 0;
     for (uint32_t i = 0; exec_batch_span(batch, i, &off, &n); i++) {
+        if (dense && i == 2) n = sizeof(struct exec_node);
         if (n > 0 && off != start + run) {
             CN_TRY(append(spl, (cn_slice){(const uint8_t *)batch + start, run}));
             start = off;
@@ -278,13 +294,22 @@ static cn_status record(struct source *src, const uint8_t prefix[4], struct exec
 {
     struct base_error *err = src->spl->ctx->run.error;
     const uint32_t len =
-        (uint32_t)prefix[0] | (uint32_t)prefix[1] << 8 | (uint32_t)prefix[2] << 16 | (uint32_t)prefix[3] << 24;
+        (uint32_t)prefix[0] | (uint32_t)prefix[1] << 8 | (uint32_t)prefix[2] << 16 | (uint32_t)(prefix[3] & 0x7f) << 24;
+    const bool dense = (prefix[3] & 0x80) != 0;
     uint32_t off = 0, n = 0, used = 0;
     if (len > MEM_SLAB_BYTES) return base_error_set(err, CN_ERR_CORRUPT_TEMP, 0, "temp batch length");
     for (uint32_t i = 0; exec_batch_span(out, i, &off, &n); i++) {
         if (n > len - used || off > MEM_SLAB_BYTES - n)
             return base_error_set(err, CN_ERR_CORRUPT_TEMP, 0, "temp batch length");
-        CN_TRY(take(src, (uint8_t *)out + off, n));
+        if (dense && i == 2) {
+            if (out->n_cols != 1 || out->rows < 2 || n != out->rows * sizeof(struct exec_node) ||
+                exec_col_kind_of(out, 0) != EXEC_COL_NODE || off % alignof(struct exec_node))
+                return base_error_set(err, CN_ERR_CORRUPT_TEMP, 0, "temp node run");
+            struct exec_node *nodes = (void *)((uint8_t *)out + off);
+            CN_TRY(take(src, (uint8_t *)nodes, sizeof *nodes));
+            for (uint32_t j = 1; j < out->rows; j++)
+                nodes[j] = (struct exec_node){nodes[0].graph, nodes[0].id + j};
+        } else CN_TRY(take(src, (uint8_t *)out + off, n));
         used += n;
     }
     if (used != len) return base_error_set(err, CN_ERR_CORRUPT_TEMP, 0, "temp batch length");

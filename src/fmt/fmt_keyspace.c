@@ -10,8 +10,8 @@ enum : uint8_t { NONE = FMT_KS_SUMMARY_NONE, VALUE = FMT_KS_SUMMARY_VALUE, SIG =
 static const struct fmt_keyspace_info registry[] = {
     {FMT_KS_NODE, D, false, false, PK, 3, 1, false, NONE, 0, 1},
     {FMT_KS_NPROP, D, false, false, PK, 2, 2, true, VALUE, 0, 0},
-    {FMT_KS_OUT, D, false, false, PK, 5, 4, false, NONE, 0, 1},
-    {FMT_KS_IN, D, false, false, PK, 4, 4, false, NONE, 0, 1},
+    {FMT_KS_OUT, D, false, false, PK, 5, 4, false, SIG, 1, 1},
+    {FMT_KS_IN, D, false, false, PK, 4, 4, false, SIG, 1, 1},
     {FMT_KS_EPROP, D, false, false, PK, 2, 2, true, NONE, 0, 0},
     {FMT_KS_KEY, D, false, true, SL, 0, 0, false, NONE, 0, 0},
     {FMT_KS_PMETA, D, false, false, SL, 0, 0, false, NONE, 0, 0},

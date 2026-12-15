@@ -172,9 +172,6 @@ cn_status exec_row_encode(const struct exec_batch *batch, uint32_t row, uint8_t 
 /* Appends the encoded row to b: CN_PENDING when it does not fit, CN_ERR_CORRUPT_TEMP for bytes encode never writes. */
 cn_status exec_row_decode_append(struct exec_ctx *ctx, struct exec_batch *batch, cn_slice row);
 
-/* Leaves the open row out, giving back what its cells took. */
-void exec_batch_row_abort(struct exec_ctx *ctx, struct exec_batch *batch);
-
 /* Whether the open row already failed to fit: row_end will return CN_PENDING, so its cells cannot be read. */
 bool exec_batch_row_overflow(struct exec_batch *batch);
 /* Whether a cell holds a large value; and one more reference on each temp large value, for rows read from a
@@ -213,6 +210,17 @@ cn_status exec_exprs_open(struct exec_ctx *ctx, plan_ref exprs, plan_ref *compil
 cn_status exec_exprs_eval(struct exec_ctx *ctx, plan_ref compiled, uint32_t idx, const struct exec_batch *dest,
                           uint32_t row, val_ref *out);
 
+struct exec_update {
+    struct exec_expr program;
+    val_ref rhs;
+    uint64_t validator;
+    uint8_t op;
+    bool enabled;
+};
+cn_status exec_row_local(struct exec_ctx *ctx, plan_ref compiled, bool *ok);
+cn_status exec_update_open(struct exec_ctx *ctx, plan_ref compiled, uint32_t col, uint64_t prop, struct exec_update *out);
+cn_status exec_update_apply(void *arg, struct store_update *rows, uint32_t n);
+
 /* The statement's compile cache: what an operator compiled from the arena object at ref, so reopening a sub-plan per
  * row compiles nothing again. get gives {0, 0} for a ref never put. */
 cn_status exec_compiled_get(struct exec_ctx *ctx, plan_ref ref, uint64_t out[2]);
@@ -249,6 +257,68 @@ void exec_pass(exec_op *oper);
 /* Whether the operator is the last of its stage: the driver then reads every row of its output batch, so the batch
  * must carry no selection vector. */
 bool exec_op_ends_stage(exec_op *oper);
+exec_op *exec_consumer(exec_op *oper);
+bool exec_single_stage(exec_op *oper);
+
+/* Stable ordering of short keys. The second word may instead be the payload. */
+struct exec_pair { uint64_t first, second; };
+enum : uint32_t { EXEC_PAIRS = MEM_SLAB_BYTES / sizeof(struct exec_pair), EXEC_PAIR_PAGES = 2048 };
+struct exec_radix {
+    struct exec_pair *page[2][EXEC_PAIR_PAGES];
+    uint32_t hist[8][256];
+    uint32_t pages, rows, pos, side;
+    uint32_t first_col;
+    uint64_t mask[2];
+    bool secondary;
+};
+static inline struct exec_pair *exec_pair_at(struct exec_radix *run, uint32_t row)
+{
+    return &run->page[run->side][row / EXEC_PAIRS][row % EXEC_PAIRS];
+}
+cn_status exec_radix_room(exec_op *oper, struct exec_radix **run, uint32_t n, bool *fits);
+cn_status exec_radix_sort(exec_op *oper, struct exec_radix *run);
+void exec_radix_close(exec_op *oper, struct exec_radix **run);
+
+/* A dense scan can deliver a borrowed span directly to a blocking consumer in the same stage. */
+struct exec_span {
+    const struct fmt_numbers *numbers;
+    const struct fmt_value_ref *values; /* the first value; all of them only when numbers has no tag */
+    uint32_t at;
+};
+static inline struct fmt_value_ref exec_span_value(const struct exec_span *span, uint32_t i)
+{
+    return span->numbers->tag ? fmt_value_at(span->numbers, span->at + i) : span->values[i];
+}
+struct exec_group_slot {
+    uint64_t key;
+    struct exec_hg_rec *rec;
+};
+enum : uint32_t { EXEC_GROUP_SLOTS = 2048 };
+cn_status exec_project_columns(exec_op *oper, uint32_t *cols, uint32_t *n);
+struct exec_threshold {
+    cn_slice text;
+    int64_t integer;
+    uint32_t col;
+    bool descending;
+};
+cn_status exec_top_threshold(exec_op *oper, struct exec_threshold *limit);
+bool exec_span_numbers(const struct exec_span *span, uint32_t n, uint64_t *out);
+cn_status exec_group_span(exec_op *oper, const struct exec_span *cols, uint32_t n_cols, uint32_t n,
+                          struct exec_group_slot **cache, bool *taken);
+enum exec_reduction { REDUCE_NONE, REDUCE_COUNT, REDUCE_SUM, REDUCE_AVG, REDUCE_MIN, REDUCE_MAX };
+/* Whether several instances may share the operator's input. Counts kept for the next statement are filled by one
+ * operator over the whole scan, so they are given up when that many rows would not fit. */
+bool exec_expand_split(exec_op *oper, uint64_t rows);
+uint64_t exec_scan_size(exec_op *oper);
+cn_status exec_scan_cuts(exec_op *oper, uint64_t rows, uint32_t n, uint64_t *cuts);
+void exec_scan_range(exec_op *oper, uint64_t low, uint64_t high);
+bool exec_partial_ok(exec_op *oper);
+cn_status exec_partial_merge(exec_op *dest, exec_op *src);
+
+enum exec_reduction exec_reduction_of(const struct exec_agg_vtab *vt);
+void exec_sum_ints(uint8_t *state, __int128 total, uint32_t count);
+bool exec_reduce_dense(uint8_t **states, const uint64_t *values, uint32_t n, uint8_t tag);
+cn_status exec_node_write_only(exec_op *oper, bool *eligible);
 /* The definitions of a batch's columns as laid out, for a batch that is not wide: an operator that gives a column
  * another kind for one batch changes its entry and lays the empty batch out again with exec_batch_init. */
 void exec_batch_defs(const struct exec_batch *batch, struct exec_col_def *defs);
@@ -284,6 +354,19 @@ enum : uint32_t { EXEC_KEY_HEAD = 10, EXEC_KEY_COLS_MAX = 5 };
 uint32_t exec_key_make(uint8_t *out, uint16_t tag, uint64_t graph, const uint64_t *cols, uint32_t n);
 /* The first key past every key that starts with prefix; length 0 (the end) when it is all ones from the graph on. */
 uint32_t exec_key_after_prefix(const uint8_t *prefix, uint32_t len, uint8_t *out);
+static inline bool exec_id_valid(uint64_t id)
+{
+    return id && id < FMT_ID_SPACE_MAX;
+}
+/* All n of them, without a branch per id: a zero sets the high bits on subtraction. */
+static inline bool exec_ids_valid(const uint64_t *ids, uint32_t n)
+{
+    uint64_t bits = 0;
+    for (uint32_t i = 0; i < n; i++) bits |= ids[i] | (ids[i] - 1);
+    return bits < FMT_ID_SPACE_MAX;
+}
+cn_status exec_adj_key(cn_slice key);
+cn_status exec_adj_block(struct exec_ctx *ctx, struct store_iter *iter, struct fmt_block *block);
 /* The mode that tells groups and distinct rows apart under a plan's comparison mode: SPARQL groups by term identity
  * (06-model.md, CMP_SPARQL_TERM), every other language by its one mode. */
 static inline uint8_t exec_group_mode(uint8_t mode)
@@ -306,10 +389,7 @@ struct exec_prop_slot {
 };
 struct exec_prop_slot *exec_stmt_prop_slot(struct exec_ctx *ctx, uint64_t node, uint64_t key);
 
-/* Adjacency sets (exec_adj.c): one side's relationships of a graph, of up to EXEC_ADJ_TYPES types or of every type, as
- * (type, far, rel_id) in key order with each node's span by its id, in pc_arrays opened with PC_HINT_GROW. A statement
- * that writes nothing builds a set once, by one ordered scan, and every operator that asks for the same side and types
- * reads it until the statement closes. */
+/* Random access by source, shared by read-only operators until statement close. */
 enum : uint32_t { EXEC_ADJ_TYPES = 4 };
 struct exec_adj_entry {
     uint64_t type, far_node, rel_id;
@@ -321,18 +401,32 @@ struct exec_adj {
     struct pc_array spans;
     struct pc_array entries;
     uint64_t graph;
-    uint64_t last; /* the highest node with a span */
     uint64_t types[EXEC_ADJ_TYPES];
     uint32_t n_types; /* 0: every type */
     uint8_t side;     /* 0 KS_OUT, 1 KS_IN */
-    uint8_t built, any, compact;
+    uint8_t built;
+    uint8_t full;     /* every source with a relationship has its span */
+    uint64_t seeks;   /* sources read one by one */
+    uint8_t borrowed; /* another instance's full set: its arrays are only read */
 };
-/* types sorted and distinct; more than EXEC_ADJ_TYPES gives the set of every type, which the caller filters. iter and
- * block are the caller's scratch for the scan; with a null iter nothing is built. *out is nullptr when the set is not
- * built and iter is null, or when the statement has no room for another set: the caller reads its ranges. */
+/* The full sets that the instances of a statement share. One instance reads a set; the others keep reading sources one
+ * by one until it is ready. The arrays stay with the instance that read them, until every instance is done. */
+enum : uint8_t { ADJ_FREE, ADJ_TAKEN, ADJ_READING, ADJ_READY };
+struct exec_adj_team {
+    struct {
+        _Atomic uint8_t state; /* the set's key is there from ADJ_READING on, its arrays from ADJ_READY on */
+        struct exec_adj set;
+    } slots[8];
+};
+/* Turns adj into the shared full set once it is ready. Positions taken from its spans before no longer hold. */
+void exec_adj_borrow(struct exec_ctx *ctx, struct exec_adj *adj);
+/* Forgets the borrowed sets of a statement that goes on after its instances end. */
+void exec_adj_return(struct exec_ctx *ctx);
+/* With build false only look up a set another operator opened. */
 cn_status exec_adj_get(struct exec_ctx *ctx, uint64_t graph, uint32_t side, const uint64_t *types, uint32_t n_types,
-                       struct store_iter *iter, struct fmt_block *block, struct exec_adj **out);
-cn_status exec_adj_span_of(struct exec_adj *adj, uint64_t node, struct exec_adj_span *span);
+                       bool build, struct exec_adj **out);
+cn_status exec_adj_span_of(struct exec_ctx *ctx, struct exec_adj *adj, uint64_t node, struct store_iter *iter,
+                           struct fmt_block *block, struct exec_adj_span *span);
 cn_status exec_adj_read(struct exec_adj *adj, uint64_t start, uint32_t n, struct exec_adj_entry *out);
 /* The position in span of its first entry at or after (type, far). */
 cn_status exec_adj_seek(struct exec_adj *adj, const struct exec_adj_span *span, uint64_t type, uint64_t far_node,
@@ -361,12 +455,13 @@ struct exec_hg_rec {
     uint32_t key_len;
     uint32_t body_len;
     uint32_t flags;
-    uint32_t pad;
+    uint32_t omitted;
 };
 static_assert(sizeof(struct exec_hg_rec) == EXEC_HG_REC_BYTES);
 struct exec_hg_spec {
     uint32_t min_slabs;   /* at least EXEC_HG_MIN_SLABS */
     uint32_t extra_slabs; /* an allowance on top: taken while the account gives them, never counted on */
+    uint32_t state_bytes; /* aggregate states at the start of the body */
     /* A record read back from a partition meets the record of its key: next folds into acc, whose seq is already the
      * smaller of the two. Their body lengths are equal. */
     cn_status (*merge)(void *ctx, struct exec_hg_rec *acc, const struct exec_hg_rec *next);
@@ -406,9 +501,9 @@ uint64_t exec_hg_hash(const uint8_t *key, uint32_t len);
 /* For tests: ANDed onto the hash of every find and insert (all ones otherwise), and the partition streams written. */
 extern uint64_t exec_hg_test_mask;
 extern bool exec_hg_test_fixed;       /* for tests: mem_grant_grow is never asked: min_slabs and extra_slabs are all */
-extern uint64_t exec_hg_test_spilled; /* for tests: partition streams written by every table so far */
+extern _Atomic uint64_t exec_hg_test_spilled; /* for tests: partition streams written by every table so far */
 extern uint64_t exec_sort_test_input_parks; /* for tests: parks asked of a Sort that was still taking rows */
-extern uint64_t exec_hg_test_moved;   /* for tests: slots moved right by every placement so far */
+extern _Atomic uint64_t exec_hg_test_moved;   /* for tests: slots moved right by every placement so far */
 uint64_t exec_hg_spills(const struct exec_hg *hg);
 /* A multi table. Its build records go in with exec_hg_insert. exec_hg_built ends the build: *spilled
  * says whether the records went to partitions. If not, exec_hg_match gives the records of a hash in arrival order
@@ -579,6 +674,9 @@ const struct func_entry *exec_fn_core_rows(uint32_t *n);
 const struct func_entry *exec_fn_time_rows(uint32_t *n);
 const struct func_entry *exec_fn_graphql_rows(uint32_t *n);
 const struct func_entry *exec_fn_sparql_rows(uint32_t *n);
+cn_status fn_sparql_ebv(struct exec_ctx *ctx, const val_ref *value, bool *truth, bool *okay);
+cn_status fn_sparql_date(struct exec_ctx *ctx, const val_ref *value, val_ref *midnight);
+cn_status fn_sparql_date_diff(struct exec_ctx *ctx, const val_ref *left, const val_ref *right, val_ref *out);
 const struct func_entry *exec_fn_gremlin_rows(uint32_t *n);
 const struct func_entry *exec_fn_element_rows(uint32_t *n);
 const struct func_entry *exec_agg_core_rows(uint32_t *n);

@@ -30,6 +30,7 @@ void cn_test_register(const char *id, cn_test_fn *run)
 
 int main(int argc, char **argv)
 {
+    setvbuf(stdout, nullptr, _IONBF, 0); // a crash keeps what was printed
     const char *prefix = argc > 1 ? argv[1] : "";
     int failures = 0;
     int run = 0;

@@ -89,7 +89,7 @@ static bool name_is(cn_slice text, const char *name)
 static int64_t get64(const uint8_t *raw)
 {
     uint64_t value = 0;
-    for (uint32_t i = 0; i < 8; i++) value |= (uint64_t)raw[i] << (8 * i);
+    value |= base_le64(raw);
     return (int64_t)value;
 }
 

@@ -581,6 +581,7 @@ void api_engine_close(struct api_engine *engine)
     struct engine_step step = {0};
     if (engine->jobs_open) job_table_close(&engine->alg);
     maint_close(engine);
+    exec_adj_cache_close(&engine->adjacency);
     if (engine->ckpt != nullptr) {
         // The file closes whatever the last checkpoint did; a halt's status was already given to its statements.
         if (!engine->read_only) (void)ckpt_close_clean(engine->ckpt);

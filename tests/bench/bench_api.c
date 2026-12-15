@@ -33,7 +33,7 @@ enum : uint32_t {
     WRITE_TXN = 1000,
     WRITE_AUTO = 200,
     BULK_REPS = 3,
-    PHASES_MAX = 128,
+    PHASES_MAX = 256,
     FRAMES_MAX = 40,
     SAMPLES_MAX = 1u << 21,
     THREADS_MAX = 128,
@@ -46,6 +46,7 @@ static cn_conn conn;
 static uint64_t rng_state = 0x9E3779B97F4A7C15ull;
 static uint64_t txn_statements = 10000;
 static double budget_seconds = 120;
+static bool profile;
 static const char *skip;
 static bool use_copy = true;
 
@@ -379,8 +380,21 @@ static cn_status execute_tally(cn_stmt stmt, struct tally *tally)
         cn_batch_rows(batch, &n);
         if (tally != nullptr) {
             tally->rows += n;
-            for (uint32_t row = 0; row < n; row++)
-                for (uint32_t col = 0; col < columns; col++) {
+            for (uint32_t col = 0; col < columns; col++) {
+                const int64_t *ints;
+                const double *floats;
+                const uint8_t *valid;
+                if (cn_batch_column_int64(batch, col, &ints, &valid) == CN_OK) {
+                    for (uint32_t row = 0; row < n; row++)
+                        if (valid[row]) tally->sum += (double)ints[row];
+                    continue;
+                }
+                if (cn_batch_column_double(batch, col, &floats, &valid) == CN_OK) {
+                    for (uint32_t row = 0; row < n; row++)
+                        if (valid[row]) tally->sum += floats[row];
+                    continue;
+                }
+                for (uint32_t row = 0; row < n; row++) {
                     cn_value value;
                     if (cn_batch_value(batch, col, row, &value) != CN_OK) continue;
                     if (value.type == CN_TYPE_INT64)
@@ -388,6 +402,7 @@ static cn_status execute_tally(cn_stmt stmt, struct tally *tally)
                     else if (value.type == CN_TYPE_FLOAT64)
                         tally->sum += value.u.f64;
                 }
+            }
         }
         cn_batch_release(batch);
     }
@@ -983,6 +998,7 @@ static void measure(const struct query *q, cn_stmt stmt)
         report_result(q->name, warm.done, warm.seconds, 1, warm.tally.rows, warm.tally.sum);
         return;
     }
+    phase(q->name);
     struct pass timed = run_pass(stmt, q, warm.done, false);
     if (timed.failure == CN_ERR_CANCELLED) {
         report_did_not_finish(q->name, warm.done, timed.seconds);
@@ -1006,6 +1022,9 @@ static void measure(const struct query *q, cn_stmt stmt)
         }
         reps = 3;
         seconds = median3(times[0], times[1], times[2]);
+        // A short query gives the sampler too little: repeat it for a second, outside the reported times.
+        for (double start = now(); profile && now() - start < 1.0;)
+            if (run_pass(stmt, q, warm.done, false).failure != CN_OK) break;
     }
     report_result(q->name, warm.done, seconds, reps, timed.tally.rows, timed.tally.sum);
 }
@@ -1038,7 +1057,7 @@ static void read_queries(uint64_t n, const char *csv_dir, const char *only)
         if (only != nullptr && strcmp(only, query->name) != 0) continue;
         cn_stmt stmt;
         if (!prepare_text(query->name, query->text, &stmt)) continue;
-        phase(query->name);
+        phase("warm up");
         measure(query, stmt);
         cn_stmt_close(stmt);
     }
@@ -1143,7 +1162,7 @@ int main(int argc, char **argv)
     const char *path = argv[1], *csv_dir = nullptr, *only = nullptr;
     uint64_t n = strtoull(argv[2], nullptr, 10), memory_mib = strtoull(argv[3], nullptr, 10);
     uint32_t threads = 0;
-    bool profile = false, do_load = true, do_writes = false;
+    bool do_load = true, do_writes = false;
     for (int i = 4; i < argc; i++) {
         if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc)
             threads = (uint32_t)strtoul(argv[++i], nullptr, 10);

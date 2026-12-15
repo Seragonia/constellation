@@ -902,6 +902,14 @@ CN_TEST(u_exec_project_columns_equal)
     CN_CHECK(ok);
 }
 
+static void proj_string_check(struct exec_batch *b, int *failed)
+{
+    CN_CHECK(b->rows == 1 && exec_col_kind_of(b, 0) == EXEC_COL_FIXED8);
+    val_ref value;
+    exec_cell_get(b, 1, 0, &value);
+    CN_CHECK(value.tag == FMT_TAG_STRING && value.u.s.len == 4 && memcmp(value.u.s.ptr, "city", 4) == 0);
+}
+
 static void proj_layout_body(void *, uint32_t, int *failed)
 {
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
@@ -915,6 +923,14 @@ static void proj_layout_body(void *, uint32_t, int *failed)
     batches = 0;
     CN_CHECK(proj_batches(proj_case(7, proj_input(0, false, false)), proj_columns_check, failed, &batches) == CN_OK);
     CN_CHECK(batches > 1);
+    const uint32_t tags[] = {PROJ_INT, PROJ_STR, PROJ_INT};
+    const plan_ref cells[] = {exec_test_int(&fixture, 7), exec_test_str(&fixture, "city"), exec_test_int(&fixture, 8)};
+    const plan_ref input = exec_test_values(&fixture, 1, 3, cells, tags);
+    const plan_ref items[] = {exec_test_col(&fixture, 2), exec_test_col(&fixture, 1)};
+    const uint32_t outputs[] = {PLAN_TYPE_ANY_TAGS, PROJ_STR};
+    batches = 0;
+    CN_CHECK(proj_batches(proj_over(input, false, items, 2, outputs, 2), proj_string_check, failed, &batches) == CN_OK);
+    CN_CHECK(batches == 1);
     CN_CHECK(exec_test_close(&fixture));
 }
 

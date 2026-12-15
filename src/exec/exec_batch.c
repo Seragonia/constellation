@@ -331,6 +331,12 @@ struct exec_rel *exec_col_rel(struct exec_batch *batch, uint32_t col)
     return (struct exec_rel *)(void *)at(batch, dir(batch)[col].offset);
 }
 
+struct exec_cell *exec_col_cells(struct exec_batch *batch, uint32_t col)
+{
+    CN_ASSERT(col < exec_batch_direct(batch) && dir(batch)[col].kind == EXEC_COL_CELL);
+    return (struct exec_cell *)(void *)at(batch, dir(batch)[col].offset);
+}
+
 struct exec_node *exec_col_node(struct exec_batch *batch, uint32_t col)
 {
     CN_ASSERT(col < exec_batch_direct(batch) && dir(batch)[col].kind == EXEC_COL_NODE);
@@ -1159,6 +1165,7 @@ cn_status exec_row_append(struct exec_ctx *ctx, struct exec_batch *batch, const 
 // cppcheck-suppress constParameterPointer ; exec.h fixes the signature
 void exec_batch_unref(struct exec_lobs *lobs, struct exec_batch *batch)
 {
+    if (!batch->temps && !exec_batch_has_lobs(batch)) return;
     for (uint32_t row = 0; row < batch->rows; row++) row_unref(lobs, batch, row);
 }
 

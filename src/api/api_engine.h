@@ -62,6 +62,7 @@ struct api_engine {
     struct tmp_space *temp;
     struct ckpt *ckpt;
     struct exec_funcs *funcs;
+    struct exec_adj_cache adjacency;
     struct base_events *events; /* the observation ring, one slab of the database's account */
     mem_slab events_slab;
     struct alg_env alg; /* exec_ctx.host of every statement */

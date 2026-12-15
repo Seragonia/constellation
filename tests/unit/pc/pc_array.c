@@ -510,9 +510,28 @@ static void pc_grows_run_body(void *arg, uint32_t, int *failed)
         CN_CHECK(pc_array_write_run(&arr, first, RUN, run) == CN_OK);
     }
     CN_CHECK(pc_array_size(&arr) == N && tmp_test_balanced(&test->base, 0));
-    for (uint64_t first = 0; first < N; first += RUN) {
-        CN_CHECK(pc_array_read_run(&arr, first, RUN, run) == CN_OK);
-        for (uint64_t i = 0; i < RUN; i++) CN_CHECK(run[i] == (first + i) * 7 + 1);
+    const mem_slab *slabs = pc_array_slabs(&arr);
+    CN_CHECK(slabs && ((const uint64_t *)slabs[1].ptr)[0] == MEM_SLAB_BYTES / 8 * 7 + 1);
+    const uint64_t *view = pc_array_view(&arr, N - RUN, RUN);
+    CN_CHECK(view && view[0] == run[0] && view[RUN - 1] == run[RUN - 1]);
+    CN_CHECK(!pc_array_view(&arr, MEM_SLAB_BYTES / 8 - 1, 2));
+    CN_CHECK(!pc_array_view(&arr, N - 1, 2));
+    struct pc_array copy = {0};
+    struct run_ctx owner = test->base.ctx;
+    CN_CHECK(mem_account_open(owner.runtime, 0, 0, &owner.account) == CN_OK);
+    CN_CHECK(pc_array_clone_resident(&copy, &owner, &arr));
+    const uint64_t *last = pc_array_view(&copy, N - RUN, RUN);
+    CN_CHECK(last && last != view && last[0] == run[0] && last[RUN - 1] == run[RUN - 1]);
+    pc_array_close(&copy);
+    mem_account_close(owner.runtime, owner.account);
+    for (uint32_t pass = 0; pass < 2; pass++) {
+        if (pass) CN_CHECK(pc_array_park(&arr) == CN_OK);
+        if (pass) CN_CHECK(!pc_array_view(&arr, 0, RUN) && !pc_array_slabs(&arr));
+        if (pass) CN_CHECK(!pc_array_clone_resident(&copy, &test->base.ctx, &arr));
+        for (uint64_t first = 0; first < N; first += RUN) {
+            CN_CHECK(pc_array_read_run(&arr, first, RUN, run) == CN_OK);
+            for (uint64_t i = 0; i < RUN; i++) CN_CHECK(run[i] == (first + i) * 7 + 1);
+        }
     }
     pc_array_close(&arr);
     CN_CHECK(pc_grant_probe(test) == grant && tmp_test_balanced(&test->base, 0));

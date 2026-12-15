@@ -379,6 +379,13 @@ CN_TEST(u_exec_lang_count_rows)
         S("MATCH (a)-[r]->(b) RETURN count(*), count(b)", "3,3;"),
         S("MATCH (a:Zzz)-[]->(b) RETURN sum(1)", "0;"),
         S("MATCH (a:Zzz)-[]->(b) RETURN count(*)", "0;"),
+        S("MATCH ()-[:Missing]->() RETURN count(*)", "0;"),
+        S("CREATE (a:X)-[:T]->(a), (a)-[:T]->(a), (a)-[:T]->(b:X), (b)-[:T]->(:Y)", ""),
+        S("MATCH ()-[r:T]->() RETURN count(r)", "4;"),
+        S("MATCH (:X)-[:T]->()-[:T]->(:X) RETURN count(*)", "4;"),
+        S("MATCH (:X)<-[:T]-()<-[:T]-(:X) RETURN count(*)", "4;"),
+        S("MATCH (:X)-[:T]->()-[:T]->(:Y) RETURN count(*)", "1;"),
+        S("MATCH (:X)-[:T]->()-[:T]->() RETURN count(*)", "5;"),
     };
     RUN(list, GRAPH_PEOPLE);
 }
@@ -588,6 +595,7 @@ CN_TEST(u_exec_lang_delete)
 CN_TEST(u_exec_lang_merge)
 {
     static const struct statement list[] = {
+        S("UNWIND [1,1] AS i MERGE (n:A {id:i}) ON CREATE SET n.c=1 ON MATCH SET n.c=n.c+1 RETURN n.c", "2;2;"),
         S("MERGE (n:M {k: 1}) RETURN n.k", "1;"),
         S("MERGE (n:M {k: 1}) RETURN n.k", "1;"),
         S("MATCH (n:M) RETURN count(n)", "1;"),
@@ -630,6 +638,8 @@ CN_TEST(u_exec_lang_merge)
 CN_TEST(u_exec_lang_paths)
 {
     static const struct statement list[] = {
+        S("MATCH p=shortestPath((a)-[*..4294967297]->(b)) WHERE id(a)=1 AND id(b)=3 RETURN length(p)", "2;"),
+        S("MATCH (a)-[*4294967297]->(b) WHERE id(a)=1 RETURN b", ""),
         S("MATCH (a)-[*2]->(b) WHERE id(a) = 1 RETURN b", "n3;n5;n6;"),
         S("MATCH p = (a)-[*1..2]->(b) WHERE id(a) = 1 RETURN length(p), b", "1,n2;1,n4;2,n3;2,n5;2,n6;"),
         S("MATCH p = shortestPath((a)-[*]->(b)) WHERE id(a) = 1 RETURN b, length(p)", "n2,1;n3,2;n4,1;n5,2;n6,2;"),
@@ -770,6 +780,7 @@ CN_TEST(u_exec_lang_path_quantifiers)
 CN_TEST(u_exec_lang_id_seek)
 {
     static const struct statement list[] = {
+        S("MATCH (n) WITH n AS m WHERE id(m) = 3 RETURN m", "n3;"),
         S("MATCH (n) WHERE id(n) = 3 RETURN n", "n3;"),
         S("MATCH (n) WHERE 3.0 = id(n) RETURN n", "n3;"),
         S("MATCH (n) WHERE id(n) = 3.5 RETURN n", ""),

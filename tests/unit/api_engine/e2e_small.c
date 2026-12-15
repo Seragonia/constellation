@@ -4,6 +4,7 @@
 #include "engine_test.h"
 
 #include <stdlib.h>
+#include <stdatomic.h>
 
 enum : uint32_t { TEXT_MAX = 1u << 12 };
 
@@ -182,3 +183,103 @@ CN_TEST(u_api_e2e_smallest_limit)
     ok &= compare_at(4);
     CN_CHECK(ok);
 }
+
+CN_TEST(u_api_e2e_sparse_sum_spill)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    CN_CHECK(open_capped("sparse_sum", 1, smallest_limit(1), path, &database, &conn));
+    cn_status status = run(conn, CN_LANG_OPENCYPHER,
+                           "UNWIND range(1, 20000) AS i RETURN i % 100 AS g, count(*) AS c, sum(i) AS s "
+                           "ORDER BY g LIMIT 2");
+    CN_CHECK(close_at(path, database, conn));
+    CN_CHECK(status == CN_OK && strcmp(got, "0,200,2010000;1,200,1990200;") == 0);
+}
+
+extern _Atomic uint32_t exec_test_instances;
+extern _Atomic uint32_t exec_test_progress;
+
+static uint32_t cancel_scan(void *)
+{
+    return atomic_load(&exec_test_progress) != 0;
+}
+
+CN_TEST(u_api_parallel_scan)
+{
+    static const char *const queries[] = {
+        "MATCH (n:P) WHERE n.id >= 23 RETURN count(*)",
+        "MATCH (n) RETURN sum(n.x), avg(n.x), min(n.x), max(n.x)",
+        "MATCH (n:P) WITH n.id AS i WHERE i % 3 = 0 RETURN sum(i), avg(i)",
+        "MATCH (n:P) RETURN n.g, count(*), avg(n.id), min(n.id), max(n.id)",
+        "MATCH (n:P) RETURN DISTINCT n.g",
+        "MATCH (n:P) RETURN count(DISTINCT n.g)",
+        "MATCH (n:P) RETURN n.id AS i, n.g AS g ORDER BY g LIMIT 13",
+        "MATCH (n:P)-[:R]->(m:P) RETURN count(*)",
+        "MATCH (n:P) OPTIONAL MATCH (n)-[:R]->(m:P) RETURN count(m)",
+        "MATCH (n:P) WHERE n.id <= 5 RETURN collect(n.id)[2]",
+        "MATCH (n:P) WHERE rand() < 1.0 RETURN count(*)",
+        "MATCH (n:P) RETURN sum(CASE WHEN n.id < 1000 THEN 1 / (n.id % 997) ELSE 9223372036854775807 + n.id END)",
+    };
+    enum { NQ = sizeof queries / sizeof queries[0] };
+    static char expected[NQ][TEXT_MAX];
+    char path[MAX_PATH], nodes[MAX_PATH], edges[MAX_PATH], copy[1024];
+    scratch_path(path, sizeof path, "parallel");
+    scratch_path(nodes, sizeof nodes, "parallel_nodes");
+    scratch_path(edges, sizeof edges, "parallel_edges");
+    FILE *a = fopen(nodes, "wb"), *b = fopen(edges, "wb");
+    CN_CHECK(a && b);
+    for (uint32_t i = 1; i <= 262144; i++) {
+        fprintf(a, "%u,%u,%s\n", i, i % 13, i % 3 == 0 ? "1.0" : i % 3 == 1 ? "1e25" : "-1e25");
+        if (!(i % 5)) fprintf(b, "%u,%u\n", i, i - 1);
+    }
+    CN_CHECK(fclose(a) == 0 && fclose(b) == 0);
+    snprintf(copy, sizeof copy,
+             "COPY P FROM '%s' {format:'csv',key:'id',header:false,columns:['id','g','x']}, "
+             "R FROM '%s' {format:'csv',from:'src',to:'dst',from_label:'P',to_label:'P',header:false,"
+             "columns:['src','dst']}", nodes, edges);
+    const uint32_t workers[] = {1, 4, 16, 4};
+    for (uint32_t j = 0; j < 4; j++) {
+        cn_db db;
+        cn_conn conn;
+        cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS, .struct_size = sizeof options,
+                                   .file_access = CN_FS_GRANTED_ONLY,
+                                   .threads = workers[j], .memory_limit = (j == 3 ? 32ull : 256ull) << 20};
+        CN_CHECK(cn_open(path, strlen(path), &options, &db, &error) == CN_OK);
+        CN_CHECK(cn_connect(db, &conn, &error) == CN_OK);
+        if (!j) {
+            CN_CHECK(cn_fs_grant(db, CN_SCRATCH_DIR, strlen(CN_SCRATCH_DIR), CN_FS_READ, &error) == CN_OK);
+            cn_status loaded = run(conn, CN_LANG_OPENCYPHER, copy);
+            if (loaded != CN_OK) printf("load %u %s\n", loaded, cn_error_message(&error));
+            CN_CHECK(loaded == CN_OK);
+            CN_CHECK(DeleteFileA(nodes) && DeleteFileA(edges));
+        }
+        for (uint32_t i = 0; i < NQ; i++) {
+            atomic_store(&exec_test_instances, 0);
+            cn_status status = run(conn, CN_LANG_OPENCYPHER, queries[i]);
+            if (i == NQ - 1) {
+                CN_CHECK(status != CN_OK);
+                snprintf(got, sizeof got, "%u/%u/%u/%llu/%s", status, cn_error_detail(&error), cn_error_phase(&error),
+                         (unsigned long long)cn_error_position(&error), cn_error_message(&error));
+            } else {
+                CN_CHECK(status == CN_OK && got_len && got_len < TEXT_MAX - 1 && !strchr(got, '?'));
+                // The count of query 7 is kept for the next run, which takes one operator over the whole scan.
+                if (i >= NQ - 3) CN_CHECK(atomic_load(&exec_test_instances) == 0);
+                else if (j == 1 || j == 2) CN_CHECK(atomic_load(&exec_test_instances) == (i == 7 ? 0 : workers[j]));
+            }
+            if (!j) strcpy(expected[i], got);
+            else CN_CHECK(strcmp(expected[i], got) == 0);
+        }
+        if (j == 1) {
+            atomic_store(&exec_test_progress, 0);
+            CN_CHECK(cn_conn_set_interrupt(conn, 1, cancel_scan, nullptr) == CN_OK);
+            CN_CHECK(run(conn, CN_LANG_OPENCYPHER, "MATCH (n:P) OPTIONAL MATCH (n)-[:R]->(m:P) "
+                         "RETURN sum(n.id + coalesce(m.id, 0))") == CN_ERR_CANCELLED);
+            CN_CHECK(cn_conn_set_interrupt(conn, 0, nullptr, nullptr) == CN_OK);
+            CN_CHECK(run(conn, CN_LANG_OPENCYPHER, queries[0]) == CN_OK && !strcmp(got, expected[0]));
+        }
+        CN_CHECK(cn_disconnect(conn) == CN_OK && cn_close(db) == CN_OK);
+    }
+    CN_CHECK(DeleteFileA(path));
+}
+

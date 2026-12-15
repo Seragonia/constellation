@@ -58,6 +58,8 @@ struct work {
     bt_tree *live;     /* the delta every edit changes */
     struct view *view; /* drain and purge: the view the step froze */
     uint64_t horizon;  /* M */
+    uint64_t keep_writer;
+    uint32_t keep_stmt;
     uint64_t cached_writer;
     struct txn_status cached;
     uint8_t phase;
@@ -622,7 +624,7 @@ static cn_status delete_read(struct task *task, bool trim)
             return CN_OK;
         }
         leaf = here;
-        bool pick = !trim;
+        bool pick = !trim && (!work->keep_writer || writer != work->keep_writer || stmt < work->keep_stmt);
         if (trim) {
             struct txn_status state;
             status = status_of(work, writer, &state);
@@ -698,6 +700,21 @@ static cn_status delete_edits(struct work *work, cn_slice final, struct sch_wait
             }
             status = flush_if(work);
             if (status != CN_OK) break;
+            if (work->keep_writer) {
+                struct bt_update *items = (void *)work->cells;
+                uint32_t n = 0, off = work->list_done;
+                while (off < work->list_used && n < MEM_SLAB_BYTES / sizeof *items) {
+                    uint64_t page;
+                    cn_slice next = cand_key(work, off, &page);
+                    if (page != leaf) break;
+                    items[n++].key = next;
+                    off += 10 + (uint32_t)next.len;
+                }
+                uint32_t done = 0;
+                status = bt_del_leaf(work->env->pool, work->env->sm, &work->edit, work->live, items, n, &done);
+                for (uint32_t j = 0; j < done; j++) work->list_done += 10 + (uint32_t)items[j].key.len;
+                continue;
+            }
             txn_key_guard(mgr, logical);
             status = bt_del(work->env->pool, work->env->sm, &work->edit, work->live, key, &work->miss);
             if (status == CN_ERR_IO && work->edit.changed)
@@ -728,6 +745,42 @@ static cn_status delete_edits(struct work *work, cn_slice final, struct sch_wait
         CN_TRY(status);
         if (finished) return CN_OK;
     }
+}
+
+/* No other writer can commit between the merge snapshot and this cut. Leave later
+ * statements of the rebuilding transaction above the replacement base. */
+cn_status store_rebuild_trim(struct txn *txn)
+{
+    const struct txn_rebuild *r = txn_rebuild_get(txn);
+    if (!r->folded) return CN_OK;
+    struct store *store = txn_env(txn)->store;
+    struct run_ctx ctx = {.runtime = store->runtime, .pool = txn_env(txn)->pool, .account = r->account};
+    struct task task = {0};
+    struct sch_wait_desc wait = {0};
+    CN_TRY(work_open(&task, store, &ctx, KIND_TRIM));
+    struct work *w = task.w;
+    w->live = txn_view(txn)->delta;
+    w->keep_writer = txn_id(txn);
+    w->keep_stmt = r->stmt;
+    cn_status status = CN_OK;
+    for (uint32_t i = 0; status == CN_OK && i < r->n_lobs; i++) {
+        status = edit_begin(w, flush_pages(w), &wait);
+        if (status == CN_OK) status = edit_end(w, free_one(w, nullptr, &r->lobs[i]));
+    }
+    for (uint32_t i = 0; status == CN_OK && i < r->n_trees; i++) {
+        key_tree(&w->lo, r->trees[i].tag, r->trees[i].graph, r->trees[i].index);
+        if (r->prop) store_key_u64(&w->lo, r->prop);
+        w->hi = w->lo;
+        key_succ(&w->hi);
+        task.del_set = false;
+        do {
+            status = delete_read(&task, false);
+            if (status == CN_OK) status = delete_edits(w, (cn_slice){0}, &wait);
+            if (status == CN_OK) delete_commit(&task);
+        } while (status == CN_OK && !w->range_end);
+    }
+    work_close(&task);
+    return status == CN_WAIT ? CN_ERR_INTERNAL : status;
 }
 
 /* ---- trim ---- */
@@ -1095,7 +1148,7 @@ static cn_status block_row(struct work *work, const struct row *row)
         return CN_ERR_CORRUPT_PAGE;
     for (uint32_t col = work->info->key_cols; col < work->info->arity; col++) {
         uint64_t val = 0;
-        for (uint32_t i = 0; i < 8; i++) val |= (uint64_t)row->val[(col - work->info->key_cols) * 8 + i] << (8 * i);
+        val |= base_le64(row->val + (col - work->info->key_cols) * 8);
         block->columns[col][idx] = val;
     }
     if (work->info->has_value) {
@@ -1638,7 +1691,11 @@ void store_delta_size(struct store *store, uint64_t *bytes, uint64_t *cap)
 {
     const uint64_t onep = sm_file_pages(txn_mgr_env(store->mgr)->sm) * FMT_PAGE_SIZE / 100;
     *bytes = txn_delta_pages(store->mgr) * FMT_PAGE_SIZE;
-    *cap = onep > MIB4 ? onep : MIB4;
+    struct mem_stats stats;
+    mem_stats_read(store->runtime, &stats);
+    uint64_t floor = stats.limit / 64;
+    if (floor < MIB4) floor = MIB4;
+    *cap = onep > floor ? onep : floor;
 }
 
 /* A failed step ends its task even between the two thresholds. Wake waiting writers with the disk error or let

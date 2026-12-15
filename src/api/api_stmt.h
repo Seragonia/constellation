@@ -339,11 +339,17 @@ struct api_run {
     uint64_t host_poll_ns;      /* when the host's poll is next due */
     _Atomic uint32_t released_lock;
     struct api_batch *released; /* batches the host released, until a task gives their slabs back */
+    bool closing;               /* under released_lock: the result's close began, so a release runs that task itself */
     struct api_batch *free_batches;
-    struct api_batch *out_batch;
     struct api_batch *resumed; /* under released_lock: the next batch cn_result_next hands out, from its first row */
-    uint32_t outstanding;
+    struct api_batch *ahead;   /* under released_lock: made and not handed out yet, oldest first */
+    uint32_t n_ahead, n_released; /* under released_lock: the lengths of ahead and released */
+    uint32_t ahead_want;       /* batches a request may make */
+    uint32_t outstanding;      /* every batch whose slab is out: the host's, ahead's and released's */
     uint32_t credit;
+    uint32_t extra;            /* batches past the credit the grant grew for */
+    cn_status late;            /* a failure met while making a batch ahead */
+    uint64_t request_ns;       /* when the request under way began */
     bool retired; /* its result closed with batches out: the account then closes itself at its last put */
     struct base_error error;
     struct plan_arena arena;

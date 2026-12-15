@@ -11,6 +11,10 @@ cn_status ld_sort_stream(struct ld_state *st, uint32_t from, uint32_t to, uint32
 {
     uint8_t *work = st->work.ptr;
     uint8_t *pay = st->pay.ptr;
+    if (st->parallel && !seq_first) {
+        CN_TRY(ld_radix_sort(st, from, key_len));
+        if (st->radix) return CN_OK;
+    }
     CN_TRY(ld_reader_open(st, 0, from));
     CN_TRY(key_len ? ld_sort_open(st, key_len) : ld_key_sort_open(st));
     for (;;) {
@@ -57,6 +61,7 @@ cn_status ld_pass_sort_labels(struct ld_state *st)
 
 cn_status ld_build_next(struct ld_state *st, uint32_t key_len)
 {
+    if (st->radix) return ld_radix_next(st, key_len);
     uint8_t *key = (uint8_t *)st->work.ptr + WORK_KEY_AT;
     if (!st->sorter_open) {
         uint32_t klen = 0;
@@ -79,6 +84,10 @@ cn_status ld_build_tree(struct ld_state *st, uint32_t from, uint16_t keyspace, u
     uint8_t *work = st->work.ptr;
     uint8_t *pay = st->pay.ptr;
     uint8_t *aux = st->aux.ptr;
+    if (st->radix) {
+        ld_queue_build(st, keyspace, ref);
+        return CN_OK;
+    }
     if (!st->build_open) {
         if (!st->sorter_open) CN_TRY(ld_reader_open(st, 0, from));
         CN_TRY(store_tree_build_open(st->exec->txn, keyspace, st->instance, 0, &st->build));
@@ -192,6 +201,7 @@ cn_status ld_pass_stats(struct ld_state *st)
     uint8_t *aux = st->aux.ptr;
     uint8_t *pay = st->pay.ptr;
     if (st->sub == 0) {
+        if (st->n_pending) CN_TRY(ld_runs_build(st));
         CN_TRY(ld_stream_open(st, LD_S_STATS));
         CN_TRY(collect_stats(st));
         CN_TRY(ld_sort_stream(st, LD_S_STATS, LD_S_STATS_SORTED, 17, false));

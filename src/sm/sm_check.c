@@ -91,11 +91,7 @@ static cn_status next_leaf(struct sm *map, struct sm_check_cursor *c, sm_check_v
         }
         CN_TRY(status);
         const uint8_t *pos = buf_data(frame) + FMT_PAGE_HDR_BYTES + (size_t)node->next * SMC_ENTRY_BYTES;
-        fmt_pref child = {0, 0};
-        for (uint32_t i = 0; i < 8; i++) {
-            child.page_id |= (uint64_t)pos[i] << (8 * i);
-            child.write_gen |= (uint64_t)pos[8 + i] << (8 * i);
-        }
+        const fmt_pref child = {.page_id = base_le64(pos), .write_gen = base_le64(pos + 8)};
         buf_unfix(map->pool, frame, BUF_SHARED);
         const uint64_t first = node->first_leaf + node->next * child_span(height, node->depth);
         const uint32_t child_depth = node->depth + 1;

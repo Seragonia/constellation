@@ -69,7 +69,10 @@ struct sort_work {
     uint8_t rbuf[SORT_CHUNK];
     mem_slab rec[SORT_RUN_SLABS_MAX];
     mem_slab ent[SORT_RUN_SLABS_MAX];
-    uint8_t cache[2][SORT_TAIL_CACHE_BYTES]; /* two whole key tails, by key stream offset */
+    union {
+        uint8_t cache[2][SORT_TAIL_CACHE_BYTES]; /* two whole key tails, by key stream offset */
+        mem_slab extra[SORT_RUN_SLABS_MAX];      /* short keys have no tails */
+    };
     uint64_t cache_off[2];
     uint32_t cache_len[2]; /* 0 when the slot is empty */
     uint64_t dedup_hash[SORT_DEDUP_SLOTS]; /* long keys appended lately, by hash: an equal key reuses the copy */
@@ -104,6 +107,7 @@ struct sort_state {
     cn_status error;
     uint32_t fan;
     uint32_t rec_slabs;
+    uint32_t growth;
     uint32_t ent_slabs;
     uint32_t rec_off;
     uint32_t ent_n;

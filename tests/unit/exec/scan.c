@@ -341,11 +341,12 @@ static void prop_resume(int *failed)
         exec_test_put(want, sizeof want, &len, id % EVERY == 0 ? "n%llu,%llu;" : "n%llu,-;", (unsigned long long)id,
                       (unsigned long long)id);
     }
+    fixture.ctx.read_only = 1;
     CN_CHECK(exec_test_rows(&fixture, prop_scan(0, 0, 1, (const uint64_t[]){K_NUM}), 40, text, sizeof text, &batches) ==
              CN_OK);
+    fixture.ctx.read_only = 0;
     CN_CHECK(batches > 1 && store_dbl.open_iters == 0 && store_dbl.prop_reads == 0 && strcmp(text, want) == 0);
-    // A cursor closes when its range stops, at each full output batch, and opens again once there: not per node.
-    CN_CHECK(store_dbl.nprop_opens <= batches + 1);
+    CN_CHECK(store_dbl.nprop_opens == 1);
 }
 
 static void prop_body(void *, uint32_t, int *failed)
@@ -517,6 +518,12 @@ static void kinds_check(struct exec_batch *b, int *failed)
     CN_CHECK(exec_col_kind_of(b, 2) == EXEC_COL_FIXED8 &&
              exec_col_flags_of(b, 2) >> EXEC_COL_TAG_SHIFT == FMT_TAG_FLOAT);
     CN_CHECK(exec_col_kind_of(b, 3) == EXEC_COL_CELL);
+    if (!kind_rows) {
+        val_ref a, c;
+        exec_cell_get(b, 3, 4, &a);
+        exec_cell_get(b, 3, 9, &c);
+        CN_CHECK(a.tag == FMT_TAG_STRING && c.tag == a.tag && a.u.s.ptr == c.u.s.ptr);
+    }
     for (uint32_t row = 0; row < b->rows; row++) {
         const uint64_t id = exec_col_node(b, 0)[row].id;
         val_ref num, flt, text;
@@ -564,6 +571,9 @@ static void columns_kinds(int *failed)
     const uint64_t all[] = {K_NUM, K_FLT, K_TEXT};
     uint32_t batches = 0;
     kind_rows = 0;
+    for (uint32_t i = 0; i < store_dbl.n_props; i++)
+        if (store_dbl.prop[i].key == K_TEXT && store_dbl.prop[i].owner.node == 10)
+            store_dbl.prop[i].v.u.s = (cn_slice){(const uint8_t *)"s5", 2};
     CN_CHECK(batches_each(column_scan(label(L_A), 0, 3, all, false), kinds_check, failed, &batches) == CN_OK);
     CN_CHECK(batches > 1 && kind_rows == BIG);
 }
@@ -598,6 +608,12 @@ static void columns_pred(int *failed)
     uint32_t start = store_dbl.iter_calls;
     CN_CHECK(rows_are(column_scan(label(L_A), text_is, 3, all, true), "n10,20,5.0,s10;"));
     uint32_t full = store_dbl.iter_calls - start;
+    const struct plan_scan_bound small = {.prop = 0, .op = PLAN_CMP_LT, .value = exec_test_int(&fixture, 4)};
+    plan_ref first = exec_test_expr(&fixture, PLAN_EXPR_COMPARE, PLAN_CMP_LT, 0, 0, 2, exec_test_col(&fixture, 1),
+                                    small.value);
+    start = store_dbl.iter_calls;
+    CN_CHECK(rows_are(column_scan_bound(label(L_A), first, 3, all, true, &small), "n1,2,0.5,-;"));
+    CN_CHECK(store_dbl.iter_calls - start < full);
     start = store_dbl.iter_calls;
     CN_CHECK(rows_are(column_scan_bound(label(L_A), text_is, 3, all, true, &bound), "n10,20,5.0,s10;"));
     CN_CHECK(store_dbl.iter_calls - start < full);

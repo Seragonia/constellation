@@ -175,7 +175,7 @@ static cn_status opt_build_one(struct opt_state *state, uint64_t index)
 }
 
 /* The integer value of a constant expression; false for anything else. */
-static cn_status opt_const_int(struct opt_state *state, plan_ref ref, int64_t *out, bool *found)
+cn_status opt_const_int(struct opt_state *state, plan_ref ref, int64_t *out, bool *found)
 {
     *found = false;
     if (ref == 0) return CN_OK;
@@ -474,6 +474,8 @@ static cn_status opt_count_one(struct opt_state *state, uint64_t index)
     if (state->flags & OPT_REWRITES_OFF) return CN_OK;
     CN_TRY(opt_rec_get(state, index, &rec_ref, &rec));
     CN_TRY(opt_node_read(state->arena, rec.node, &node));
+    // A lower label filter may have become the expansion in the finishing pass.
+    if (node.op == PLAN_OP_FILTER) return opt_far_label(state, rec.node, &node);
     if (node.op != PLAN_OP_AGGREGATE) return CN_OK;
     // Inside an Apply every row carries its outer row's id, which a count in place of rows would drop.
     CN_TRY(opt_in_apply(state, index, &inside));
@@ -601,7 +603,8 @@ static cn_status opt_turn(struct opt_state *state)
                 break;
             }
             if (state->counted < state->n_entries) {
-                CN_TRY(opt_count_one(state, state->counted));
+                // Apply the remaining endpoint filters before their parent counts inspect the finished input.
+                CN_TRY(opt_count_one(state, state->n_entries - 1 - state->counted));
                 state->counted++;
                 budget--;
                 break;

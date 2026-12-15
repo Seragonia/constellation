@@ -874,9 +874,10 @@ static void search_body(void *arg, uint32_t, int *failed)
         printf("  %s: %llu bound relationships\n", text, (unsigned long long)n_bound);
         *failed = 1;
     }
-    // {1,3}: one hop, two optional ones that may skip to the end state 2.
+    // {1,3}: one hop, then a loop with an upper bound.
     text = "MATCH SHORTEST 2 GROUPS (a)-->{1,3}(b) RETURN a";
-    if (!SEARCH_OF(text) || search.selector != PLAN_SELECT_SHORTEST_K_GROUP || search.k != 2 || n != 6 || accept != 2) {
+    if (!SEARCH_OF(text) || search.selector != PLAN_SELECT_SHORTEST_K_GROUP || search.k != 2 ||
+        search.max_hops != 3 || n != 3 || accept != 1) {
         printf("  %s: selector %u k %llu, %llu moves, accepts %llu\n", text, search.selector,
                (unsigned long long)search.k, (unsigned long long)n, (unsigned long long)accept);
         *failed = 1;

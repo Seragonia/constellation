@@ -56,12 +56,7 @@ static void wr_u16(uint8_t *ptr, uint16_t val)
 static fmt_pref frame_pref(buf_frame *frame)
 {
     const uint8_t *data = buf_data(frame);
-    fmt_pref pref = {0};
-    for (uint32_t i = 0; i < 8; i++) {
-        pref.page_id |= (uint64_t)data[HDR_PAGE_ID_AT + i] << (8 * i);
-        pref.write_gen |= (uint64_t)data[HDR_PAGE_ID_AT + 8 + i] << (8 * i);
-    }
-    return pref;
+    return (fmt_pref){.page_id = base_le64(data + HDR_PAGE_ID_AT), .write_gen = base_le64(data + HDR_PAGE_ID_AT + 8)};
 }
 
 static bool bit_get(const uint8_t *leaf, uint32_t idx)

@@ -35,18 +35,6 @@ static uint64_t pc_digit(uint64_t leaf_no, uint32_t lvl)
     return leaf_no % PC_FANOUT;
 }
 
-static uint64_t pc_u64(const uint8_t *pos)
-{
-    uint64_t val = 0;
-    for (uint32_t i = 0; i < 8; i++) val |= (uint64_t)pos[i] << (8 * i);
-    return val;
-}
-
-static void pc_put_u64(uint8_t *pos, uint64_t val)
-{
-    for (uint32_t i = 0; i < 8; i++) pos[i] = (uint8_t)(val >> (8 * i));
-}
-
 cn_status pc_fix(struct pc_arr *arr, uint64_t page, uint8_t type, enum buf_mode mode, buf_frame **out)
 {
     *out = nullptr;
@@ -57,7 +45,7 @@ cn_status pc_fix(struct pc_arr *arr, uint64_t page, uint8_t type, enum buf_mode 
     /* buf checks only the CRC and page id of temp pages: the type, the tree id, and an inner page's trailing id are
      * checked here, as on every fix. */
     const uint8_t *data = buf_data(*out);
-    bool ok = data[4] == type && pc_u64(data + FMT_PAGE_SIZE - 8) == arr->id;
+    bool ok = data[4] == type && base_le64(data + FMT_PAGE_SIZE - 8) == arr->id;
     uint32_t tree = (uint32_t)data[24] | (uint32_t)data[25] << 8 | (uint32_t)data[26] << 16 | (uint32_t)data[27] << 24;
     ok = ok && tree == pc_tree(arr);
     if (!ok) {
@@ -97,8 +85,8 @@ static cn_status pc_extent_new(struct pc_arr *arr)
         tmp_pages_free(arr->ctx, first, PC_EXTENT_PAGES);
         return base_error_set(arr->ctx->error, status, 0, "temp write failed");
     }
-    pc_put_u64(buf_data(frame) + FMT_PAGE_HDR_BYTES, arr->last_plus1);
-    pc_put_u64(buf_data(frame) + FMT_PAGE_SIZE - 8, arr->id);
+    base_put_le64(buf_data(frame) + FMT_PAGE_HDR_BYTES, arr->last_plus1);
+    base_put_le64(buf_data(frame) + FMT_PAGE_SIZE - 8, arr->id);
     buf_unfix(arr->ctx->pool, frame, BUF_EXCLUSIVE);
     arr->last_plus1 = first + 1;
     arr->cur_used = 1;
@@ -113,7 +101,7 @@ cn_status pc_page_new(struct pc_arr *arr, uint8_t type, uint64_t *page)
     buf_frame *frame = nullptr;
     cn_status status = buf_new(arr->ctx->pool, tmp_space_slot(arr->ctx->temp), *page, type, pc_tree(arr), &frame);
     if (status != CN_OK) return base_error_set(arr->ctx->error, status, 0, "temp write failed");
-    pc_put_u64(buf_data(frame) + FMT_PAGE_SIZE - 8, arr->id);
+    base_put_le64(buf_data(frame) + FMT_PAGE_SIZE - 8, arr->id);
     buf_unfix(arr->ctx->pool, frame, BUF_EXCLUSIVE);
     return CN_OK;
 }
@@ -122,7 +110,7 @@ cn_status pc_entry_read(struct pc_arr *arr, uint64_t node, uint32_t slot, uint64
 {
     buf_frame *frame = nullptr;
     CN_TRY(pc_fix(arr, node, FMT_PAGE_TEMP_INDEX, BUF_SHARED, &frame));
-    *value = pc_u64(buf_data(frame) + FMT_PAGE_HDR_BYTES + 8 * (size_t)slot);
+    *value = base_le64(buf_data(frame) + FMT_PAGE_HDR_BYTES + 8 * (size_t)slot);
     buf_unfix(arr->ctx->pool, frame, BUF_SHARED);
     return CN_OK;
 }
@@ -131,7 +119,7 @@ cn_status pc_entry_write(struct pc_arr *arr, uint64_t node, uint32_t slot, uint6
 {
     buf_frame *frame = nullptr;
     CN_TRY(pc_fix(arr, node, FMT_PAGE_TEMP_INDEX, BUF_EXCLUSIVE, &frame));
-    pc_put_u64(buf_data(frame) + FMT_PAGE_HDR_BYTES + 8 * (size_t)slot, value);
+    base_put_le64(buf_data(frame) + FMT_PAGE_HDR_BYTES + 8 * (size_t)slot, value);
     buf_mark_dirty(arr->ctx->pool, frame);
     buf_unfix(arr->ctx->pool, frame, BUF_EXCLUSIVE);
     return CN_OK;
@@ -151,7 +139,7 @@ void pc_free_extents(struct pc_arr *arr)
         uint64_t prev = 0;
         bool read = pc_fix(arr, first, FMT_PAGE_TEMP_DATA, BUF_SHARED, &frame) == CN_OK;
         if (read) {
-            prev = pc_u64(buf_data(frame) + FMT_PAGE_HDR_BYTES);
+            prev = base_le64(buf_data(frame) + FMT_PAGE_HDR_BYTES);
             buf_unfix(arr->ctx->pool, frame, BUF_SHARED);
         }
         tmp_pages_free(arr->ctx, first, PC_EXTENT_PAGES);
@@ -330,16 +318,23 @@ void pc_array_release_slabs(struct pc_arr *arr)
     arr->in_grant = 0;
 }
 
-/* Copies the in-grant contents into pages and gives the slabs back. Nonzero elements only: holes read as zero. */
+/* Copy one leaf at a time without allocating pages for holes. */
 cn_status pc_array_move_to_pages(struct pc_arr *arr)
 {
     if (!arr->in_grant) return CN_OK;
     pc_spill_event(arr);
-    for (uint64_t i = 0; i < arr->size; i++) {
+    uint64_t per = pc_per_leaf(arr->elem);
+    for (uint64_t i = 0; i < arr->size;) {
+        uint64_t n = per - i % per;
+        if (n > arr->per_slab - i % arr->per_slab) n = arr->per_slab - i % arr->per_slab;
+        if (n > arr->size - i) n = arr->size - i;
         const uint8_t *elem = pc_in_grant_elem(arr, i);
-        bool zero = true;
-        for (uint32_t bit = 0; bit < arr->elem && zero; bit++) zero = elem[bit] == 0;
-        if (!zero) CN_TRY(pc_paged_set(arr, i, elem));
+        for (uint64_t j = 0; j < n * arr->elem; j++) {
+            if (!elem[j]) continue;
+            CN_TRY(pc_paged_write_run(arr, i, n, elem));
+            break;
+        }
+        i += n;
     }
     pc_array_release_slabs(arr);
     return CN_OK;
@@ -440,6 +435,36 @@ static uint64_t pc_slab_take_n(const struct pc_arr *arr, uint64_t first, uint64_
 {
     uint64_t left = arr->per_slab - first % arr->per_slab;
     return left < n ? left : n;
+}
+
+const mem_slab *pc_array_slabs(struct pc_array *arr)
+{
+    struct pc_arr *state = (struct pc_arr *)arr->state;
+    return state->in_grant && state->size ? pc_dir(state) : nullptr;
+}
+
+bool pc_array_clone_resident(struct pc_array *out, struct run_ctx *ctx, struct pc_array *src)
+{
+    struct pc_arr *from = (struct pc_arr *)src->state;
+    struct pc_arr *to = (struct pc_arr *)out->state;
+    if (!from->in_grant || !from->size) return false;
+    if (pc_array_open(out, ctx, from->elem, from->size) != CN_OK || !to->in_grant) {
+        pc_array_close(out);
+        return false;
+    }
+    for (uint32_t i = 0; i < to->n_slabs; i++)
+        memcpy(pc_dir(to)[i].ptr, pc_dir(from)[i].ptr, MEM_SLAB_BYTES);
+    to->size = from->size;
+    return true;
+}
+
+const void *pc_array_view(struct pc_array *arr, uint64_t first, uint64_t n)
+{
+    struct pc_arr *state = (struct pc_arr *)arr->state;
+    if (!n || first >= state->size || n > state->size - first || !pc_fits_in_grant(state, first) ||
+        pc_slab_take_n(state, first, n) != n)
+        return nullptr;
+    return pc_in_grant_elem(state, first);
 }
 
 /* In-grant elements past the grant read as zero; a write past it first moves the array to pages, as set does. */

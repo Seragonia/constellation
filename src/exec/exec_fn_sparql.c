@@ -257,7 +257,9 @@ static cn_status fn_coalesce(struct exec_ctx *, const val_ref *args, uint32_t n,
 }
 
 /* The effective boolean value (17.2.2); *okay false where it is an error. */
-static cn_status ebv(struct exec_ctx *ctx, const val_ref *value, bool *truth, bool *okay)
+static cn_status literal_ebv(struct exec_ctx *ctx, const struct lit *lit, bool *truth, bool *okay);
+
+cn_status fn_sparql_ebv(struct exec_ctx *ctx, const val_ref *value, bool *truth, bool *okay)
 {
     *okay = true;
     switch (fn_tag(value)) {
@@ -276,6 +278,7 @@ static cn_status ebv(struct exec_ctx *ctx, const val_ref *value, bool *truth, bo
     case FMT_TAG_RDF_LITERAL: {
         struct lit lit = {0};
         CN_TRY(str_arg(ctx, value, &lit, okay));
+        if (!*okay) return literal_ebv(ctx, &lit, truth, okay);
         *truth = *okay && lit.lex.len > 0;
         return CN_OK;
     }
@@ -286,7 +289,7 @@ static cn_status ebv(struct exec_ctx *ctx, const val_ref *value, bool *truth, bo
 static cn_status fn_if(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
     bool truth = false, okay = false;
-    CN_TRY(ebv(ctx, &args[0], &truth, &okay));
+    CN_TRY(fn_sparql_ebv(ctx, &args[0], &truth, &okay));
     if (!okay) return error_value(out);
     *out = args[truth ? 1 : 2];
     return CN_OK;
@@ -1040,9 +1043,11 @@ static bool zoned(uint8_t tag)
 /* xsd:dayTimeDuration's canonical form of an offset in seconds: -PT5H, PT5H30M, PT0S. */
 static int day_time_text(int64_t seconds, char *text)
 {
-    int64_t mag = seconds < 0 ? -seconds : seconds, hours = mag / 3600, minutes = mag / 60 % 60;
-    if (hours == 0 && minutes == 0) return snprintf(text, 48, "PT0S");
-    int n = snprintf(text, 48, "%sPT", seconds < 0 ? "-" : "");
+    int64_t mag = seconds < 0 ? -seconds : seconds, hours = mag / 3600 % 24, minutes = mag / 60 % 60;
+    if (mag == 0) return snprintf(text, 48, "PT0S");
+    int n = snprintf(text, 48, "%sP", seconds < 0 ? "-" : "");
+    if (mag >= 86400) n += snprintf(text + n, 48 - (size_t)n, "%lldD", (long long)(mag / 86400));
+    if (hours || minutes) text[n++] = 'T';
     if (hours > 0) n += snprintf(text + n, 48 - (size_t)n, "%lldH", (long long)hours);
     if (minutes > 0) n += snprintf(text + n, 48 - (size_t)n, "%lldM", (long long)minutes);
     return n;
@@ -1505,6 +1510,98 @@ static cn_status double_from_text(const struct fn_text *text, double *num, bool 
     return status == CN_ERR_ARGUMENT ? CN_OK : status;
 }
 
+static cn_status literal_ebv(struct exec_ctx *ctx, const struct lit *lit, bool *truth, bool *okay)
+{
+    struct fn_enc_sink enc = {{fn_enc_write}, 0, {0}};
+    val_ref iri;
+    CN_TRY(datatype_iri(ctx, lit->datatype, &enc, &iri));
+    *okay = true;
+    *truth = false;
+    if (is_xsd(&iri, "boolean")) {
+        const struct fn_text yes = {.bytes = (const uint8_t *)"true", .len = 4};
+        const struct fn_text one = {.bytes = (const uint8_t *)"1", .len = 1};
+        return texts_equal(&lit->lex, lit->lex.len == 1 ? &one : &yes, truth);
+    }
+    if (is_xsd(&iri, "double") || is_xsd(&iri, "float")) {
+        double num = 0;
+        bool valid = false;
+        CN_TRY(double_from_text(&lit->lex, &num, &valid));
+        *truth = valid && num != 0 && !isnan(num);
+        return CN_OK;
+    }
+    const bool decimal = is_xsd(&iri, "decimal");
+    if (!decimal && !is_xsd(&iri, "integer") && int_type_of(&iri) == nullptr) {
+        *okay = is_xsd(&iri, "string");
+        *truth = *okay && lit->lex.len != 0;
+        return CN_OK;
+    }
+    bool dot = false, nonzero = false;
+    struct fn_cps cps;
+    fn_cps_open(&cps, &lit->lex, 0);
+    while (cps.pos < lit->lex.len) {
+        uint32_t cp = 0, step = 0;
+        CN_TRY(fn_cps_next(&cps, &cp, &step));
+        if (cps.pos == 1 && (cp == '+' || cp == '-')) continue;
+        if (decimal && !dot && cp == '.') dot = true;
+        else if (cp >= '0' && cp <= '9') nonzero |= cp != '0';
+        else return CN_OK;
+    }
+    *truth = nonzero;
+    return CN_OK;
+}
+
+static cn_status zoned_date(const uint8_t *bytes, uint32_t n, val_ref *midnight)
+{
+    *midnight = (val_ref){.tag = FMT_TAG_UNBOUND};
+    if (n < 11 || n > 22) return CN_OK;
+    uint32_t zone = bytes[n - 1] == 'Z' ? 1u : 6u;
+    if (zone == 6 && bytes[n - 6] != '+' && bytes[n - 6] != '-') return CN_OK;
+    uint8_t text[31];
+    memcpy(text, bytes, n - zone);
+    memcpy(text + n - zone, "T00:00:00", 9);
+    memcpy(text + n - zone + 9, bytes + n - zone, zone);
+    struct fn_enc_sink enc = {{fn_enc_write}, 0, {0}};
+    cn_status status = val_temporal_parse(FMT_TAG_DATETIME, (cn_slice){text, n + 9}, &enc.base);
+    if (status == CN_ERR_ARGUMENT) return CN_OK;
+    CN_TRY(status);
+    base_cursor cur = {enc.bytes, enc.bytes + enc.len};
+    return val_decode(&cur, midnight) ? CN_OK : CN_ERR_INTERNAL;
+}
+
+cn_status fn_sparql_date(struct exec_ctx *ctx, const val_ref *value, val_ref *midnight)
+{
+    *midnight = (val_ref){.tag = FMT_TAG_UNBOUND};
+    if (value->tag == FMT_TAG_DATE) {
+        midnight->tag = FMT_TAG_LOCAL_DATETIME;
+        put_le(midnight->u.raw, exec_u64_at(value->u.raw, 0) * 86400, 8);
+        return CN_OK;
+    }
+    if (fn_tag(value) != FMT_TAG_RDF_LITERAL) return CN_OK;
+    struct lit lit;
+    CN_TRY(lit_open(ctx, value, &lit));
+    if (lit.tagged || lit.lex.len < 11 || lit.lex.len > 22) return CN_OK;
+    struct fn_enc_sink enc = {{fn_enc_write}, 0, {0}};
+    val_ref iri;
+    CN_TRY(datatype_iri(ctx, lit.datatype, &enc, &iri));
+    if (!is_xsd(&iri, "date")) return CN_OK;
+    uint8_t text[22];
+    uint32_t n = (uint32_t)lit.lex.len;
+    CN_TRY(fn_text_at(&lit.lex, 0, text, n));
+    return zoned_date(text, n, midnight);
+}
+
+cn_status fn_sparql_date_diff(struct exec_ctx *ctx, const val_ref *left, const val_ref *right, val_ref *out)
+{
+    val_ref a, b;
+    CN_TRY(fn_sparql_date(ctx, left, &a));
+    CN_TRY(fn_sparql_date(ctx, right, &b));
+    if (fn_is_null(&a) || fn_is_null(&b)) return error_value(out);
+    int64_t seconds = (int64_t)exec_u64_at(a.u.raw, 0) - (int64_t)exec_u64_at(b.u.raw, 0);
+    char text[48];
+    int n = day_time_text(seconds, text);
+    return fn_xsd_out(ctx, "dayTimeDuration", (const uint8_t *)text, (uint64_t)n, out);
+}
+
 /* Noncanonical float and double lexical forms remain RDF literals. */
 static cn_status float_of(struct exec_ctx *ctx, const val_ref *value, double *num, bool *okay, bool *single)
 {
@@ -1627,6 +1724,13 @@ static cn_status cast_datetime(struct exec_ctx *ctx, const val_ref *args, uint32
 static cn_status cast_date(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
     uint8_t tag = fn_tag(&args[0]);
+    val_ref midnight;
+    if (tag == FMT_TAG_RDF_LITERAL) {
+        CN_TRY(fn_sparql_date(ctx, args, &midnight));
+        if (fn_is_null(&midnight)) return error_value(out);
+        *out = args[0];
+        return CN_OK;
+    }
     if (tag == FMT_TAG_DATE) {
         *out = args[0];
         return CN_OK;
@@ -1659,7 +1763,11 @@ static cn_status cast_date(struct exec_ctx *ctx, const val_ref *args, uint32_t, 
     }
     const cn_slice slice = {bytes, len};
     cn_status status = val_temporal_parse(FMT_TAG_DATE, slice, &enc.base);
-    if (status == CN_ERR_ARGUMENT) return error_value(out);
+    if (status == CN_ERR_ARGUMENT) {
+        CN_TRY(zoned_date(bytes, len, &midnight));
+        if (fn_is_null(&midnight)) return error_value(out);
+        return fn_xsd_out(ctx, "date", bytes, len, out);
+    }
     CN_TRY(status);
     return enc_value(ctx, &enc, out);
 }

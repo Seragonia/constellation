@@ -56,6 +56,7 @@ enum { TXN_PUBLISH_INLINE = 4 }; /* an index build publishes one or two trees; a
 
 /* The read-write part: an entry of the transaction table. */
 struct txn_rw {
+    struct txn_rebuild *rebuild;
     uint64_t id;
     uint64_t nonce;
     uint64_t reg;
@@ -120,6 +121,8 @@ struct txn_mgr {
     _Atomic uint64_t next_owner;
     _Atomic uint64_t catalog_version;
     _Atomic uint64_t published_csn;
+    _Atomic uint64_t last_abort;
+    _Atomic uint32_t registration;
     /* Bumped and woken at every end, publication, gate change and gate removal. */
     _Atomic uint32_t wake_word;
     _Atomic uint32_t gate_bits;
@@ -135,6 +138,9 @@ struct txn_mgr {
     uint32_t current_view;
     uint32_t free_view; /* index + 1 of the first free view slot, linked through refs */
     bool system_busy;
+    bool switching;
+    struct txn *bulk_writer;
+    uint64_t data_csn;
     mem_pool heads;
     mem_pool rws;
     struct txn_array views;

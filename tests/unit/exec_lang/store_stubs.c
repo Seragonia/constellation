@@ -1,17 +1,10 @@
-/* The store and transaction calls lang, opt and exec make that exec's store double lacks: one small tree, no
- * constraint; ANALYZE's and the plain writes fail. */
+/* The store and transaction calls lang, opt and exec make that exec's store double lacks: no constraint; ANALYZE's and the plain writes fail. */
 #include "store.h"
 #include "txn.h"
 
 const struct txn_env *txn_env(const struct txn *)
 {
     return nullptr;
-}
-
-cn_status store_tree_shape(struct txn *, uint16_t, uint64_t, uint64_t, struct store_shape *out)
-{
-    *out = (struct store_shape){.pages = 1, .entries = 16, .height = 1};
-    return CN_OK;
 }
 
 void store_constraints_open(struct txn *, uint64_t graph, struct store_cat_cursor *cur)

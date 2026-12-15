@@ -57,6 +57,11 @@ static void aggregates_body(void *, uint32_t, int *failed)
     CN_CHECK(agg_gives("count", 1, ints, 0, "0"));
     CN_CHECK(agg_gives("sum", 1, ints, 4, "6") && agg_gives("sum", 1, mixed, 2, "3.5"));
     CN_CHECK(agg_gives("sum", 1, ints, 0, "0"));
+    val_ref large[] = {fn_f(1.7e308), fn_f(1.7e308)}, result;
+    CN_CHECK(agg_run("avg", 1, large, 2, &result) == CN_OK && result.tag == FMT_TAG_FLOAT && result.u.f == 1.7e308);
+    const struct exec_agg_vtab *avg = fn_find(1, "avg", 1)->impl;
+    CN_CHECK(avg->merge(&fixture.ctx, agg_state, agg_state) == CN_OK);
+    CN_CHECK(avg->finalize(&fixture.ctx, agg_state, &result) == CN_OK && result.u.f == 1.7e308);
     val_ref huge[] = {fn_i(INT64_MAX), fn_i(1), fn_i(-1)};
     CN_CHECK(agg_gives("sum", 1, huge, 3, "9223372036854775807"));
     CN_CHECK(agg_fails("sum", 1, huge, 2, CN_ERR_ARGUMENT));

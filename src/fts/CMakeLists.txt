@@ -3,7 +3,7 @@ add_library(fts STATIC ${FTS_SOURCES})
 target_include_directories(fts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 # The search procedures register in exec's function table and report through its errors.
 target_link_libraries(fts PUBLIC base bt fmt mem sort store val PRIVATE core_math exec pc)
-cn_trap_ubsan(fts)
+cn_trap_ubsan(fts DECODER)
 cn_unit_tests(fts core_math vec)
 # The large-value tests run on the tmp tests' temp space and buffer pool, the index tests on the txn fixture.
 target_include_directories(unit_fts PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit/tmp ${CMAKE_SOURCE_DIR}/tests/unit/buf

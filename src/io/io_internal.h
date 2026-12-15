@@ -33,6 +33,7 @@ struct io_hist_cache {
     struct run_ctx *ctx;
     mem_slab pages[16];
     uint64_t offsets[16];
+    uint32_t grown;
     bool full;
 };
 

@@ -70,18 +70,28 @@ static cn_status trees_install(struct ckpt *ckp, struct txn *txn, mem_account ac
     txn_tree_fn *tree = nullptr;
     void *ctx = nullptr;
     txn_publish_get(txn, &owner, &n_trees, &tree, &ctx);
-    for (uint64_t nth = 0; nth < n_trees; nth++) {
+    const struct txn_rebuild *build = txn_rebuild_get(txn);
+    uint64_t total = n_trees + (build ? build->n_trees : 0);
+    for (uint64_t nth = 0; nth < total; nth++) {
         uint16_t tag = 0;
         uint64_t graph = 0, index = 0;
         struct fmt_tree_ref ref;
-        CN_TRY(tree(ctx, nth, &tag, &graph, &index, &ref));
+        if (nth < n_trees) {
+            CN_TRY(tree(ctx, nth, &tag, &graph, &index, &ref));
+        } else {
+            uint64_t i = nth - n_trees;
+            tag = build->trees[i].tag;
+            graph = build->trees[i].graph;
+            index = build->trees[i].index;
+            ref = build->trees[i].ref;
+        }
         uint8_t key[2 + 2 + 8 + 8] = {FMT_KS_TREEDIR >> 8, FMT_KS_TREEDIR & 0xFF, (uint8_t)(tag >> 8), (uint8_t)tag};
         uint8_t val[64];
         base_wcursor kout = {key + 4, key + sizeof key}, vout = {val, val + sizeof val};
         if (!base_wr_u64be(&kout, graph) || !base_wr_u64be(&kout, index) || !fmt_tree_ref_encode(&ref, &vout))
             return CN_ERR_INTERNAL;
         const cn_slice k = {key, sizeof key}, v = {val, (size_t)(vout.p - val)};
-        if (nth + 1 < n_trees)
+        if (nth + 1 < total)
             CN_TRY(ckpt_edit_put(ckp, &ckp->lead_edit, SM_MAINTENANCE, account, &ckp->meta.tree, k, v, BT_PUT_UPSERT));
         else
             CN_TRY(ckpt_edit_put_owned(ckp, &ckp->lead_edit, account, &ckp->meta.tree, k, v, owner));
@@ -93,9 +103,23 @@ cn_status ckpt_entry_prepare(struct ckpt *ckp, struct txn *txn, mem_account acco
 {
     uint64_t csn = ckp->next_csn + 1;
     CN_TRY(txn_validate_final(txn, csn));
-    CN_TRY(trees_install(ckp, txn, account));
+    struct txn_rebuild *build = txn_rebuild_get(txn);
+    if (build) {
+        CN_TRY(txn_rebuild_fence(txn, true));
+        // Freeze readers on the old directory before the first copy-on-write directory change.
+        sch_gate_freeze(&ckp->gate);
+        buf_epoch_advance(ckp->deps.buf, ckp->deps.db_slot);
+        txn_view_publish(ckp->txn, buf_epoch(ckp->deps.buf, ckp->deps.db_slot));
+        sch_gate_release(&ckp->gate);
+    }
+    cn_status status = build ? store_rebuild_trim(txn) : CN_OK;
+    if (status == CN_OK) status = trees_install(ckp, txn, account);
+    for (uint32_t i = 0; build && status == CN_OK && i < build->n_runs; i++)
+        status = ckpt_retire_run(ckp, account, &build->runs[i]);
     const struct fmt_status_row row = {.csn = csn, .nonce = txn_nonce(txn)};
-    CN_TRY(ckpt_status_put(ckp, &ckp->lead_edit, account, txn_id(txn), &row));
+    if (status == CN_OK) status = ckpt_status_put(ckp, &ckp->lead_edit, account, txn_id(txn), &row);
+    if (status != CN_OK && build) ckpt_halt(ckp, status);
+    CN_TRY(status);
     ckp->next_csn = csn;
     txn_committing(txn, csn);
     return CN_OK;
@@ -474,14 +498,23 @@ static cn_status choose_path(struct ckpt *ckp, struct ckpt_commit *rec)
     return status;
 }
 
-static void enqueue(struct ckpt *ckp, struct ckpt_commit *rec)
+static void enqueue(struct ckpt *ckp, struct ckpt_commit *rec, bool owned)
 {
     rec->ticket = 0;
     os_mutex_lock(&ckp->queue_mutex);
     CN_ASSERT(ckp->ring_count < ckp->ring_cap);
     ckp->ring[(ckp->ring_head + ckp->ring_count) % ckp->ring_cap] = rec;
     ckp->ring_count++;
+    // A worker with the first small commit can lead one group without parking and waking the leader task.
+    bool lead = owned && !rec->ckpt_path && rec->blocks == 1 && ckp->ring_count == 1 && !ckp->closing &&
+                ckpt_lead_try(ckp);
     os_mutex_unlock(&ckp->queue_mutex);
+    if (lead) {
+        lead_batch(ckp);
+        os_mutex_lock(&ckp->queue_mutex);
+        ckp->leading = false;
+        os_mutex_unlock(&ckp->queue_mutex);
+    }
     ckpt_queue_kick(ckp);
 }
 
@@ -504,12 +537,12 @@ cn_status ckpt_commit_owned(struct ckpt *ckp, struct txn *txn, struct sch_wait_d
         if (rec->phase == PHASE_REPAIR) CN_TRY(await(&ckp->ended, rec->ticket, wait));
         cn_status status = ckpt_halted(ckp) != CN_OK ? CN_ERR_IO_HALTED : choose_path(ckp, rec);
         if (status != CN_OK) return commit_end(ckp, rec, status, out);
-        if (rec->phase == PHASE_QUEUED) enqueue(ckp, rec);
+        if (rec->phase == PHASE_QUEUED) enqueue(ckp, rec, owner != nullptr);
     }
     if (rec->phase == PHASE_C1) {
         CN_TRY(await(&ckp->c1_ended, rec->ticket, wait));
         rec->phase = PHASE_QUEUED;
-        enqueue(ckp, rec);
+        enqueue(ckp, rec, owner != nullptr);
     }
     if (rec->phase == PHASE_LOG_FULL) {
         CN_TRY(await(&ckp->ended, rec->ticket, wait));
@@ -517,7 +550,7 @@ cn_status ckpt_commit_owned(struct ckpt *ckp, struct txn *txn, struct sch_wait_d
         if (status != CN_OK && ckp->ended_status != CN_OK) status = ckp->ended_status;
         if (status != CN_OK) return commit_end(ckp, rec, status, out);
         rec->phase = PHASE_QUEUED;
-        enqueue(ckp, rec);
+        enqueue(ckp, rec, owner != nullptr);
     }
     CN_TRY(await(&rec->done, 1, wait));
     return commit_end(ckp, rec, rec->status, out);

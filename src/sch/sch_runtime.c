@@ -57,6 +57,14 @@ struct sch_worker {
 };
 static_assert(sizeof(struct sch_worker) == 64);
 
+struct sch_loop {
+    void (*piece)(void *, uint32_t);
+    void *ctx;
+    uint32_t next;
+    uint32_t count;
+    _Atomic uint32_t active;
+};
+
 /* Every field below run_lock is guarded by it. */
 struct sch {
     mem_runtime *runtime;
@@ -71,6 +79,7 @@ struct sch {
     mem_pool task_pool;
     mem_pool owner_pool;
     struct sch_owner *runnable;
+    struct sch_loop *loop;
     struct sch_task *urgent_head;
     struct sch_task *urgent_tail;
     struct sch_task *parked; /* tasks that sch_wake makes runnable */
@@ -158,6 +167,36 @@ static void sch_post_wake_token(struct sch *sch)
     uint32_t index = (uint32_t)__builtin_ctzll(idle);
     atomic_fetch_and_explicit(&sch->idle_workers, ~(1ull << index), memory_order_acq_rel);
     os_io_wake(index);
+}
+
+void sch_parallel(struct sch *sch, uint32_t count, void (*piece)(void *, uint32_t), void *ctx)
+{
+    if (sch != nullptr && count > 1 && atomic_load_explicit(&sch->idle_workers, memory_order_relaxed)) {
+        os_mutex_lock(&sch->run_lock);
+        if (sch->loop == nullptr) {
+            struct sch_loop loop = {.piece = piece, .ctx = ctx, .count = count};
+            sch->loop = &loop;
+            for (uint32_t i = 1; i < count && i < sch->n_workers; i++) sch_post_wake_token(sch);
+            while (loop.next < count) {
+                uint32_t index = loop.next++;
+                os_mutex_unlock(&sch->run_lock);
+                piece(ctx, index);
+                os_mutex_lock(&sch->run_lock);
+            }
+            sch->loop = nullptr;
+            // Only already executing callbacks remain. Never wait for a worker to become available.
+            uint32_t active;
+            while ((active = atomic_load_explicit(&loop.active, memory_order_acquire)) != 0) {
+                os_mutex_unlock(&sch->run_lock);
+                os_park(&loop.active, active, SCH_TIMEOUT_NONE);
+                os_mutex_lock(&sch->run_lock);
+            }
+            os_mutex_unlock(&sch->run_lock);
+            return;
+        }
+        os_mutex_unlock(&sch->run_lock);
+    }
+    for (uint32_t i = 0; i < count; i++) piece(ctx, i);
 }
 
 static void sch_make_runnable(struct sch *sch, struct sch_task *task)
@@ -365,6 +404,17 @@ static void sch_worker_main(void *arg)
             uint64_t now = os_now_monotonic_ns();
             if (now >= sch->poll_due_ns) sch_poll(sch, now);
             if (sch->urgent_head != nullptr || sch->runnable != nullptr) continue;
+            struct sch_loop *loop = sch->loop;
+            if (loop != nullptr && loop->next < loop->count) {
+                uint32_t index = loop->next++;
+                atomic_fetch_add_explicit(&loop->active, 1, memory_order_relaxed);
+                os_mutex_unlock(&sch->run_lock);
+                loop->piece(loop->ctx, index);
+                os_mutex_lock(&sch->run_lock);
+                if (atomic_fetch_sub_explicit(&loop->active, 1, memory_order_release) == 1)
+                    os_unpark_all(&loop->active);
+                continue;
+            }
             uint32_t timeout_ms = sch_idle_timeout(sch->poll_due_ns, now);
             atomic_fetch_or_explicit(&sch->idle_workers, own_bit, memory_order_acq_rel);
             os_mutex_unlock(&sch->run_lock);

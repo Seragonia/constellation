@@ -108,7 +108,10 @@ cn_status txn_mgr_open(const struct txn_config *config, struct txn_mgr **out)
     atomic_init(&mgr->next_txn_id, config->next_txn_id == 0 ? 1 : config->next_txn_id);
     atomic_init(&mgr->next_owner, config->next_staging_owner == 0 ? 1 : config->next_staging_owner);
     atomic_init(&mgr->catalog_version, config->catalog_version);
+    mgr->data_csn = config->published_csn;
     atomic_init(&mgr->published_csn, config->published_csn);
+    atomic_init(&mgr->last_abort, 0);
+    atomic_init(&mgr->registration, 0);
     bt_tree_init(&mgr->delta, &config->delta, BT_TREE_ID_DELTA, 0);
     os_mutex_init(&mgr->mutex, OS_RANK_TXN_TABLES);
     cn_status status = os_random(mgr->sip_key, sizeof mgr->sip_key);
@@ -206,6 +209,7 @@ static void head_init(struct txn_mgr *mgr, struct txn *txn, struct txn_rw *part,
 static struct txn *take_entry(struct txn_mgr *mgr, uint32_t flags, mem_account account)
 {
     bool read_only = (flags & TXN_READ_ONLY) != 0;
+    if (mgr->switching || (!read_only && mgr->bulk_writer)) return nullptr;
     struct txn_rw *part = nullptr;
     if (!read_only) {
         part = mem_pool_get(&mgr->rws);
@@ -267,9 +271,9 @@ cn_status txn_begin(struct txn_mgr *mgr, uint32_t flags, const _Atomic uint32_t 
     for (;;) {
         struct sch_wait_desc wait = {0};
         uint32_t seen = atomic_load_explicit(&mgr->wake_word, memory_order_seq_cst);
-        status = cancel != nullptr && atomic_load_explicit(cancel, memory_order_acquire) != 0 ? CN_ERR_CANCELLED
-                 : admitted                                                                   ? CN_OK
-                                                                                              : gate_state(mgr);
+        // The API keeps its running bit and call sequence above the cancellation bit.
+        status = cancel && (atomic_load_explicit(cancel, memory_order_acquire) & 1u) ? CN_ERR_CANCELLED
+                 : admitted ? CN_OK : gate_state(mgr);
         // A writer held by a gate holds no memory: it is admitted only once the gates are open.
         if (status == CN_WAIT) sch_wait_arm(&wait, &mgr->wake_word, seen);
         if (status == CN_OK && !admitted) {
@@ -277,7 +281,7 @@ cn_status txn_begin(struct txn_mgr *mgr, uint32_t flags, const _Atomic uint32_t 
             admitted = status == CN_OK;
             if (status == CN_WAIT) sch_wait_arm(&wait, queue.word, queue.value);
         }
-        if (status == CN_OK) status = txn_begin_task(mgr, flags, account, cancel, &wait, out);
+        if (status == CN_OK) status = txn_begin_task(mgr, flags, account, nullptr, &wait, out);
         if (status == CN_OK) {
             if (!read_only) (*out)->rw->own_account = true;
             return CN_OK;
@@ -311,6 +315,22 @@ static void entry_free(struct txn *txn)
     struct txn_mgr *mgr = txn->mgr;
     struct txn_rw *part = txn->rw;
     bool system = part != nullptr && part->system;
+    if (part != nullptr && part->rebuild != nullptr) {
+        struct txn_rebuild *build = part->rebuild;
+        const mem_account account = build->account;
+        build->release(mgr->env->store, build->claim);
+        if (txn->state == TXN_ABORTED && !part->csn && part->publish_owner) {
+            // A freeze or a failed reclaim leaves the unpublished runs for recovery.
+            struct sch_wait_desc wait = {0};
+            struct sm_edit *edit = (void *)build;
+            for (bool done = false; !done;) {
+                if (bt_meta_reclaim_step(mgr->env->meta, mgr->env->sm, edit, part->publish_owner, BT_STEP_ROWS,
+                                         &wait, &done) != CN_OK) break;
+            }
+        }
+        mem_slab_put(mgr->runtime, account, (mem_slab){build});
+        mem_account_close(mgr->runtime, account);
+    }
     if (part != nullptr) txn_rw_release(mgr, part);
     os_mutex_lock(&mgr->mutex);
     if (part == nullptr) {
@@ -346,6 +366,14 @@ static void leave(struct txn *txn, uint8_t from)
         os_mutex_lock(&mgr->mutex);
         CN_ASSERT(txn->state == from);
         txn->state = TXN_ABORTED;
+        if (mgr->bulk_writer == txn) mgr->bulk_writer = nullptr;
+        if (txn->rw->rebuild && mgr->switching) {
+            // Installation started and the checkpoint halted. Recovery owns the staging rows.
+            txn->rw->publish_owner = 0;
+            mgr->switching = false;
+        }
+        if (from == TXN_ACTIVE && txn->rw->id)
+            atomic_store_explicit(&mgr->last_abort, txn->rw->id, memory_order_release);
         if (txn->rw->id != 0) txn_index_remove(mgr, txn->rw->id);
         heads_remove(mgr, txn);
         os_mutex_unlock(&mgr->mutex);
@@ -381,6 +409,9 @@ void txn_publish(struct txn_mgr *mgr, struct txn *const *group, uint32_t n)
         const struct txn_rw *part = txn->rw;
         CN_ASSERT(txn->state == TXN_COMMITTING);
         txn->state = TXN_COMMITTED;
+        if (!part->system) mgr->data_csn = part->csn;
+        if (part->rebuild) mgr->switching = false;
+        if (mgr->bulk_writer == txn) mgr->bulk_writer = nullptr;
         txn_cache_put(mgr, part->id, part->csn, part->nonce, 0);
         txn_index_remove(mgr, part->id);
         heads_remove(mgr, txn);
@@ -668,6 +699,27 @@ void txn_key_unguard(struct txn_mgr *mgr, cn_slice key)
     sch_latch_release_excl(&mgr->guards[txn_guard_index(mgr, key)], OS_RANK_KEY_GUARD);
 }
 
+bool txn_guard_solo(struct txn *txn, uint64_t *aborted)
+{
+    struct txn_mgr *mgr = txn->mgr;
+    if (!sch_latch_try_excl(&mgr->registration, OS_RANK_KEY_GUARD)) return false;
+    os_mutex_lock(&mgr->mutex);
+    bool solo = txn->snapshot == atomic_load_explicit(&mgr->published_csn, memory_order_relaxed);
+    for (uint32_t i = 0; solo && i < mgr->n_heads; i++) {
+        const struct txn *other = *heads_slot(mgr, i);
+        if (other != txn && other->rw->id) solo = false;
+    }
+    os_mutex_unlock(&mgr->mutex);
+    if (!solo) txn_unguard_solo(mgr);
+    else *aborted = atomic_load_explicit(&mgr->last_abort, memory_order_acquire);
+    return solo;
+}
+
+void txn_unguard_solo(struct txn_mgr *mgr)
+{
+    sch_latch_release_excl(&mgr->registration, OS_RANK_KEY_GUARD);
+}
+
 void txn_key_guard_n(struct txn_mgr *mgr, const uint32_t *indexes, uint32_t n)
 {
     for (uint32_t i = 0; i < n; i++) {
@@ -780,7 +832,7 @@ cn_status txn_system_begin(struct txn_mgr *mgr, struct txn **out)
 {
     *out = nullptr;
     os_mutex_lock(&mgr->mutex);
-    bool busy = mgr->system_busy;
+    bool busy = mgr->system_busy || mgr->switching;
     if (!busy) {
         mgr->system_busy = true;
         memset(&mgr->system_rw, 0, sizeof mgr->system_rw);
@@ -811,6 +863,10 @@ cn_status txn_begin_load(struct txn_mgr *mgr, uint64_t graph, mem_account accoun
     if (cancel != nullptr && atomic_load_explicit(cancel, memory_order_acquire) != 0) return CN_ERR_CANCELLED;
     cn_status status = CN_ERR_BUSY;
     os_mutex_lock(&mgr->mutex);
+    if (mgr->bulk_writer) {
+        sch_wait_arm(wait, &mgr->wake_word, atomic_load(&mgr->wake_word));
+        status = CN_WAIT;
+    }
     for (uint32_t i = 0; i < TXN_GATES && status == CN_ERR_BUSY; i++) {
         struct txn_gate *gate = &mgr->gates[i];
         if (!gate->used || gate->graph != graph) continue;
@@ -833,6 +889,41 @@ void txn_publish_drop(struct txn_rw *part)
         tmp_stream_drop(&stream);
     part->publish_spilled = false;
     part->publish_trees = 0;
+}
+
+struct txn_rebuild *txn_rebuild_get(const struct txn *txn)
+{
+    return txn->rw ? txn->rw->rebuild : nullptr;
+}
+
+void txn_rebuild_set(struct txn *txn, struct txn_rebuild *build)
+{
+    static_assert(sizeof *build <= MEM_SLAB_BYTES);
+    txn->rw->rebuild = build;
+    txn->rw->stmt_wrote = true;
+    txn_checkpoint_only(txn);
+}
+
+cn_status txn_rebuild_fence(struct txn *txn, bool install)
+{
+    struct txn_mgr *mgr = txn->mgr;
+    os_mutex_lock(&mgr->mutex);
+    // Interning a new property name or set changes only the dictionary.
+    bool alone = !(txn->flags & TXN_EDIT_ONLY) && mgr->n_heads == 1 && txn->snapshot >= mgr->data_csn;
+    if (alone && !install && (txn->flags & TXN_AUTOCOMMIT)) mgr->bulk_writer = txn;
+    if (alone && install) mgr->switching = true;
+    os_mutex_unlock(&mgr->mutex);
+    return alone ? CN_OK : CN_ERR_CONFLICT;
+}
+
+void txn_rebuild_cancel(struct txn *txn)
+{
+    if (!(txn->flags & TXN_AUTOCOMMIT)) return;
+    struct txn_mgr *mgr = txn->mgr;
+    os_mutex_lock(&mgr->mutex);
+    if (mgr->bulk_writer == txn) mgr->bulk_writer = nullptr;
+    os_mutex_unlock(&mgr->mutex);
+    txn_wake_all(mgr);
 }
 
 cn_status txn_publish_set(struct txn *txn, uint64_t owner, uint64_t n_trees, txn_tree_fn *tree, void *ctx)

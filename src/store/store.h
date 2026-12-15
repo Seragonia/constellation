@@ -189,6 +189,29 @@ uint64_t store_fixed_bytes(uint32_t claim_slots, uint32_t cat_entries);
                                           uint64_t graph, uint64_t node, bool detach);
 [[nodiscard]] cn_status store_node_set_labels(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
                                               uint64_t graph, uint64_t node, uint64_t label_set);
+enum : uint32_t { STORE_UPDATE_ROWS = 64, STORE_INCIDENT_ROWS = 16, STORE_DETACH_NODES = 32, STORE_DETACH_RELS = 768 };
+struct store_detach {
+    uint64_t nodes[STORE_DETACH_NODES];
+    uint64_t rel[STORE_DETACH_RELS][4];
+    uint32_t n, phase, pos;
+    bool complete;
+};
+/* Remove eligible incident groups and, when complete is set on return, their target nodes. */
+[[nodiscard]] cn_status store_detach_edges(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                           uint64_t graph, struct store_detach *group, uint32_t nodes);
+struct store_update {
+    uint64_t node;
+    val_ref value;
+};
+/* Sorted node IDs. CN_EOF if any value needs a scalar read. */
+[[nodiscard]] cn_status store_update_existing(struct txn *txn, uint64_t graph, uint64_t prop,
+                                              struct store_update *rows, uint32_t n, bool read);
+typedef cn_status store_update_fn(void *arg, struct store_update *rows, uint32_t n);
+/* Sorted distinct node ids. Optional transform runs on visible numeric values before any installs.
+ * CN_EOF requires scalar maintenance. The caller retains the transformed rows across waits. */
+[[nodiscard]] cn_status store_prop_updates(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
+                                           uint64_t graph, uint64_t prop, struct store_update *rows, uint32_t n,
+                                           store_update_fn *transform, void *arg);
 /* Only a missing value deletes. A Gremlin property can hold a null. */
 [[nodiscard]] cn_status store_prop_put(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
                                        const struct store_owner *owner, uint64_t prop, const val_ref *value);
@@ -322,8 +345,13 @@ void store_constraints_open(struct txn *txn, uint64_t graph, struct store_cat_cu
  * a close and store_iter_open would give, read from the iterator's place when the range lies in the base leaf it is on.
  */
 [[nodiscard]] cn_status store_iter_range(struct store_iter *iter, cn_slice low, cn_slice high);
-/* Packed keyspaces; CN_EOF after the last row. */
-[[nodiscard]] cn_status store_iter_next_block(struct store_iter *iter, struct fmt_block *out);
+/* Packed keyspaces; CN_EOF after the last row. Values follow fmt_value_ref, including scalar encodings.
+ * The iterator owns the bodies until its next call. */
+[[nodiscard]] cn_status store_iter_next_column(struct store_iter *iter, struct fmt_block *out, struct fmt_numbers *numbers);
+static inline cn_status store_iter_next_block(struct store_iter *iter, struct fmt_block *out)
+{
+    return store_iter_next_column(iter, out, nullptr);
+}
 /* Every keyspace; a packed row's value is its other columns (u64 LE) then its value. CN_EOF after the last row. */
 [[nodiscard]] cn_status store_iter_next_rows(struct store_iter *iter, const struct store_rows **out);
 /* Releases pins and the slab; safe on a zeroed iterator. */
@@ -334,6 +362,8 @@ uint64_t store_iter_block_rows(const struct store_iter *iter);
 struct store_tree_build {
     alignas(8) uint8_t opaque[STORE_BUILD_BYTES];
 };
+void store_tree_emit(struct store_tree_build *builder, void (*emit)(void *, const struct fmt_inner_cell *), void *ctx);
+cn_status store_tree_child(struct store_tree_build *builder, struct sch_wait_desc *wait, struct fmt_inner_cell cell);
 /* A built tree: the KS_TREEDIR row store_tree_publish installs. */
 struct store_tree_ref {
     uint16_t keyspace;
@@ -422,6 +452,8 @@ void store_delta_size(struct store *store, uint64_t *bytes, uint64_t *cap);
 /* Ends a task that a step left in CN_WAIT: its slabs, transaction and claim go back, and its staged pages stay with
  * their unpublished owner for the next open's reclaim. Safe on any task. */
 void store_maint_drop(struct store_maint *maint);
+/* At checkpoint installation with writers fenced and readers frozen. */
+[[nodiscard]] cn_status store_rebuild_trim(struct txn *txn);
 
 enum : uint8_t {
     STORE_CHECK_ORDER = 1,

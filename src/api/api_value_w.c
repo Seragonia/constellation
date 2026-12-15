@@ -1087,7 +1087,7 @@ static cn_status lit_next(struct api_run *run, const struct api_param *param, ui
     uint8_t head[LIT_HEAD];
     CN_TRY(lit_read(run, &param->literals, *read, head, sizeof head));
     *at = 0;
-    for (uint32_t i = 0; i < 8; i++) *at |= (uint64_t)head[i] << (8 * i);
+    *at |= base_le64(head);
     const uint32_t len = head[8] | (uint32_t)head[9] << 8;
     CN_TRY(lit_read(run, &param->literals, *read + LIT_HEAD, iri, len));
     const val_ref term = {.tag = FMT_TAG_IRI, .u.s = {iri, len}};

@@ -46,6 +46,7 @@ static void list_body(void *arg, uint32_t, int *failed)
     struct txn_redo_rec rec;
     uint8_t got[1024];
     uint32_t n = 0;
+    CN_CHECK(!txn->rw->redo.completed && txn->rw->redo.tail.ptr != nullptr);
     CN_CHECK(txn_redo_iter_open(txn, &iter) == CN_OK);
     CN_CHECK(txn_redo_iter_next(&iter, &rec) == CN_OK && rec.op == FMT_REC_PUT && rec.val_len == 3 &&
              rec.key.len == TXN_TEST_KEY && memcmp(rec.key.ptr, key1, TXN_TEST_KEY) == 0);
@@ -106,6 +107,13 @@ static void list_body(void *arg, uint32_t, int *failed)
         txn_rollback(other);
     }
     test->mgr->batch_payload_max = limit;
+    other = begin(test, 0);
+    CN_CHECK(other && txn_stmt_begin(other, true, &stmt_no) == CN_OK);
+    CN_CHECK(txn_redo_append(other, FMT_REC_DEL, txn_test_key(key1, 1), (cn_slice){0}, false, 0) == CN_OK);
+    txn_checkpoint_only(other);
+    CN_CHECK(txn_seq_take(other, FMT_SEQ_NODE, 9, 1, nullptr, &first) == CN_OK);
+    CN_CHECK(txn_log_bytes(other) > limit && !other->rw->redo_open && other->rw->redo_dropped);
+    txn_rollback(other);
     txn_rollback(txn);
 }
 

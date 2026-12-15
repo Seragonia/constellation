@@ -95,15 +95,22 @@ static cn_status base_row(struct store_merge *merge)
         const struct fmt_block *blk = merge->block;
         for (uint32_t col = 0; col < blk->key_cols; col++) {
             const uint32_t width = store_col_bytes(merge->tag, col);
-            if (width < 8 && blk->columns[col][merge->b_row] >> (8 * width) != 0) return CN_ERR_CORRUPT_PAGE;
-            for (uint32_t i = 0; i < width; i++)
-                key[key_len++] = (uint8_t)(blk->columns[col][merge->b_row] >> (8 * (width - 1 - i)));
+            uint64_t value = blk->columns[col][merge->b_row];
+            if (width == 8) base_put_le64(key + key_len, __builtin_bswap64(value));
+            else if (value <= UINT8_MAX) key[key_len] = (uint8_t)value;
+            else return CN_ERR_CORRUPT_PAGE;
+            key_len += width;
         }
         for (uint32_t col = blk->key_cols; col < blk->arity; col++, val_len += 8)
-            for (uint32_t i = 0; i < 8; i++)
-                merge->b_val[val_len + i] = (uint8_t)(blk->columns[col][merge->b_row] >> (8 * i));
+            base_put_le64(merge->b_val + val_len, blk->columns[col][merge->b_row]);
         if (blk->has_value) {
+            const struct fmt_numbers *numbers = &merge->block_mem->numbers;
+            struct fmt_value_ref scalar;
             const struct fmt_value_ref *val = &blk->values[merge->b_row];
+            if (numbers->tag) {
+                scalar = fmt_value_at(numbers, merge->b_row);
+                val = &scalar;
+            }
             lob = val->tag == FMT_TAG_LOB_REF;
             if (!lob) merge->b_val[val_len++] = val->tag;
             if (val->body.len > FMT_INLINE_VALUE_MAX - val_len) return CN_ERR_CORRUPT_PAGE;
@@ -129,7 +136,8 @@ static cn_status base_step(struct store_merge *merge, cn_status status)
             // A leaf whose zone map refuses pred is passed over; the caller filters what the delta still yields.
             while (status == CN_OK && merge->pred != nullptr && bt_skip_child(&merge->base, merge->pred))
                 status = bt_next(&merge->base);
-            if (status == CN_OK) status = bt_block_copy(&merge->base, merge->block, merge->block_mem->bytes);
+            if (status == CN_OK)
+                status = bt_block_copy(&merge->base, merge->block, &merge->copies, &merge->block_mem->numbers);
             merge->b_row = 0;
             merge->b_block = status == CN_OK;
         }
@@ -182,6 +190,14 @@ static cn_status base_fill(struct store_merge *merge, cn_status status)
 
 static cn_status base_next(struct store_merge *merge)
 {
+    // A replacement consumes even a base value hidden by a newer version.
+    struct txn_rebuild *r = merge->retire;
+    if (r && merge->b_lob && r->n_lobs <= sizeof r->lobs / sizeof *r->lobs) {
+        base_cursor cur = {merge->b_val, merge->b_val + merge->b_val_len};
+        if (r->n_lobs < sizeof r->lobs / sizeof *r->lobs && !fmt_lob_decode(&cur, &r->lobs[r->n_lobs]))
+            return CN_ERR_CORRUPT_PAGE;
+        r->n_lobs++;
+    }
     cn_status status = CN_OK;
     if (merge->block == nullptr || ++merge->b_row == merge->block->n_rows) {
         merge->b_block = false;
@@ -262,7 +278,11 @@ static cn_status resolve(struct store_merge *merge, uint64_t folded, uint8_t *ki
                 memcpy(merge->out_val, copy + 1, copy_len - 1);
                 merge->out_len = (uint16_t)(copy_len - 1);
                 merge->out_lob = lob;
-                return delta_seek(merge, grp, false);
+                // Single-version groups are common after a burst of ordinary writes.
+                CN_TRY(delta_take(merge, bt_next(&merge->delta)));
+                if (merge->d_has && !store_key_cmp((cn_slice){merge->d_key, merge->d_len}, grp))
+                    return delta_seek(merge, grp, false);
+                return CN_OK;
             }
         }
         cn_status status = bt_next(&merge->delta);
@@ -375,6 +395,7 @@ cn_status store_merge_open(struct store_merge *merge, buf_pool *pool, struct sm 
     merge->base_tree = base;
     merge->block = packed ? &block->decoded : nullptr;
     merge->block_mem = block;
+    if (block) merge->copies.bytes[0] = merge->copies.bytes[1] = block->bytes;
     merge->vis = vis;
     merge->vis_ctx = vis_ctx;
     merge->fold_gen = fold_gen;
@@ -451,19 +472,18 @@ cn_status store_merge_block_rest(struct store_merge *merge, uint32_t *first, uin
     const cn_slice key = {merge->b_key, merge->b_len};
     const bool take =
         in_range(merge, key) && (merge->d_eof || store_key_cmp((cn_slice){merge->d_key, merge->d_len}, key) > 0);
-    merge->b_row = row;
-    CN_TRY(base_row(merge));
     if (take) {
         *first = row;
         *n = last + 1 - row;
+    } else {
+        merge->b_row = row;
+        CN_TRY(base_row(merge));
     }
     return CN_OK;
 }
 
-cn_status store_merge_block_skip(struct store_merge *merge, uint32_t row)
+cn_status store_merge_block_skip(struct store_merge *merge)
 {
-    merge->b_row = row;
-    CN_TRY(base_row(merge));
     emit_last(merge, merge->b_key, merge->b_len);
     return base_next(merge);
 }

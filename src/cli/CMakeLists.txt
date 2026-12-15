@@ -2,7 +2,7 @@
 add_library(cli STATIC cli_args.c cli_dot.c cli_edit.c cli_history.c cli_split.c cli_text.c)
 target_link_libraries(cli PUBLIC os)
 target_include_directories(cli PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
-cn_trap_ubsan(cli)
+cn_trap_ubsan(cli DECODER)
 cn_unit_tests(cli)
 
 # The program, and u_cli_run: it runs on a scratch database under out/.

@@ -72,23 +72,25 @@ uint32_t cell_size(const uint8_t *page, uint32_t idx, bool inner)
 
 uint32_t page_room(const uint8_t *page, bool inner)
 {
-    // Cells sorted by offset must not overlap, or a compaction would lose bytes.
-    uint16_t order[SLOTS_MAX];
-    uint32_t used = pg_u16(page + HDR_FREE_AT), n = pg_n(page), base = slots_at(inner);
+    // Check overlap in slot order, even when cells were allocated in reverse order.
+    uint64_t occupied[PS / 64] = {0};
+    uint32_t first = pg_u16(page + HDR_FREE_AT), used = first, n = pg_n(page), base = slots_at(inner);
     for (uint32_t i = 0; i < n; i++) {
-        uint32_t j = i;
-        uint16_t off = pg_u16(page + base + (size_t)2 * i);
-        for (; j > 0 && pg_u16(page + base + (size_t)2 * order[j - 1]) > off; j--) order[j] = order[j - 1];
-        order[j] = (uint16_t)i;
-    }
-    uint32_t end = used;
-    for (uint32_t k = 0; k < n; k++) {
-        uint32_t size = cell_size(page, order[k], inner), off = pg_u16(page + base + (size_t)2 * order[k]);
-        if (size == 0 || off < end) return UINT32_MAX;
-        end = off + size;
+        uint32_t off = pg_u16(page + base + (size_t)2 * i);
+        if (off < first || off >= PS) return UINT32_MAX;
+        uint32_t size = cell_size(page, i, inner);
+        if (size == 0 || size > PS - off) return UINT32_MAX;
         used += size;
+        for (uint32_t end = off + size; off < end;) {
+            uint32_t next = (off | 63u) + 1;
+            uint64_t mask = UINT64_MAX << (off % 64);
+            if (next > end) mask &= UINT64_MAX >> (next - end);
+            if (occupied[off / 64] & mask) return UINT32_MAX;
+            occupied[off / 64] |= mask;
+            off = next;
+        }
     }
-    return used > PS || end > PS ? UINT32_MAX : PS - used;
+    return used > PS ? UINT32_MAX : PS - used;
 }
 
 /* Lowest cell offset: the end of the gap. */
@@ -204,6 +206,47 @@ static void slot_open(uint8_t *page, uint32_t idx, bool inner, uint32_t off)
     pg_put16(page + HDR_FREE_AT, base + 2 * (n + 1));
 }
 
+/* Merge the new slots from the end. Stop before a replacement, which may own a LOB. */
+uint32_t leaf_insert_sorted(uint8_t *page, uint32_t pos, const struct bt_update *items, uint32_t count, uint32_t room)
+{
+    uint16_t at[SLOTS_MAX];
+    uint32_t n = pg_n(page), take = 0, bytes = 0;
+    while (take < count && n + take < SLOTS_MAX) {
+        const struct bt_update *item = &items[take];
+        uint32_t size = LEAF_CELL_HEAD + (uint32_t)item->key.len + (uint32_t)item->value.len + 2;
+        if (bytes + size > room) break;
+        while (pos < n) {
+            struct fmt_leaf_cell cell;
+            bool ok = leaf_cell(page, pos, &cell);
+            CN_ASSERT(ok);
+            int cmp = key_cmp(cell.key, item->key);
+            if (!cmp) goto install;
+            if (cmp > 0) break;
+            pos++;
+        }
+        at[take++] = (uint16_t)pos;
+        bytes += size;
+    }
+install:
+    CN_ASSERT(take > 0);
+    uint32_t off = gap_take(page, false, bytes - 2) + 2 * (take - 1), end = n;
+    uint8_t *slots = page + LEAF_SLOTS_AT;
+    for (uint32_t i = take; i-- > 0;) {
+        const struct fmt_leaf_cell cell = {.key = items[i].key, .value = items[i].value};
+        base_wcursor cur = {page + off, page + PS};
+        bool ok = fmt_leaf_cell_encode(&cell, &cur);
+        CN_ASSERT(ok);
+        uint32_t slot = at[i] + i;
+        if (end > at[i]) memmove(slots + 2 * (slot + 1), slots + 2 * at[i], 2 * (end - at[i]));
+        pg_put16(slots + 2 * slot, off);
+        end = at[i];
+        off = (uint32_t)(cur.p - page);
+    }
+    pg_put16(page + HDR_N_AT, n + take);
+    pg_put16(page + HDR_FREE_AT, LEAF_SLOTS_AT + 2 * (n + take));
+    return take;
+}
+
 void leaf_insert(uint8_t *page, uint32_t idx, cn_slice key, cn_slice val, bool lob)
 {
     uint32_t size = LEAF_CELL_HEAD + (uint32_t)key.len + (uint32_t)val.len;
@@ -239,8 +282,8 @@ void inner_set_child(uint8_t *page, uint32_t idx, fmt_pref child)
 {
     // The child reference sits after key_len and sum_len.
     uint8_t *cell = page + pg_u16(page + INNER_SLOTS_AT + (size_t)2 * idx) + 4;
-    pg_put64(cell, child.page_id);
-    pg_put64(cell + 8, child.write_gen);
+    base_put_le64(cell, child.page_id);
+    base_put_le64(cell + 8, child.write_gen);
 }
 
 void cell_append(uint8_t *dst, const uint8_t *src, uint32_t idx, bool inner)

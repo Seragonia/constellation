@@ -130,7 +130,8 @@ static void case_body(void *, uint32_t, int *failed)
     CN_CHECK(fn_gives("toUpper", (val_ref[]){fn_s("\xC7\x86")}, 1, "'\xC7\x84'"));
     CN_CHECK(fn_gives("toLower", (val_ref[]){fn_s("\xC7\x84")}, 1, "'\xC7\x86'"));
     CN_CHECK(fn_gives("toUpper", (val_ref[]){fn_s("\xCE\xB1\xCE\xB2\xCF\x82")}, 1, "'\xCE\x91\xCE\x92\xCE\xA3'"));
-    CN_CHECK(fn_gives("toLower", (val_ref[]){fn_s("\xCE\x91\xCE\xA3")}, 1, "'\xCE\xB1\xCF\x83'"));
+    CN_CHECK(fn_gives("toLower", (val_ref[]){fn_s("\xCE\x91\xCE\xA3")}, 1, "'\xCE\xB1\xCF\x82'"));
+    CN_CHECK(fn_gives("toLower", (val_ref[]){fn_s("ΟΔΟΣ Σ ΑΣ\u0301Α Α\u0301Σ")}, 1, "'οδος σ ασ\u0301α α\u0301ς'"));
     CN_CHECK(fn_gives("toUpper", (val_ref[]){fn_s("\xE4\xB8\xAD")}, 1, "'\xE4\xB8\xAD'"));
     CN_CHECK(fn_gives("toUpper", (val_ref[]){fn_s("")}, 1, "''"));
     CN_CHECK(fn_gives("toLower", &nothing, 1, "null"));

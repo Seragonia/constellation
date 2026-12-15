@@ -426,7 +426,7 @@ static cn_status lob_next(struct ck_run *run, struct ck_lob *f)
     CN_TRY(status);
     const uint8_t *pos = buf_data(frame) + FMT_PAGE_HDR_BYTES + (size_t)f->next * CK_LOB_ENTRY_BYTES;
     struct ck_lob *child = &st->lobs[st->lob_depth];
-    *child = (struct ck_lob){.pref = {pg_u64(pos), pg_u64(pos + 8)},
+    *child = (struct ck_lob){.pref = {base_le64(pos), base_le64(pos + 8)},
                              .base = f->base + f->next * lob_span(f->level),
                              .n_data = f->n_data,
                              .level = f->level - 1};

@@ -2,6 +2,7 @@
  * on N. */
 #include "engine_test.h"
 #include "ld.h"
+#include "store_rebuild.h"
 
 #include <stdlib.h>
 
@@ -98,6 +99,100 @@ CN_TEST(u_ld_empty_source)
     CN_CHECK(one_int(conn, "MATCH (n) RETURN count(n)", &rows) && rows == 0);
     CN_CHECK(close_granted(path, database, conn));
     remove_file("empty.csv");
+    CN_CHECK(RemoveDirectoryA(dir));
+}
+
+CN_TEST(u_ld_load_csv)
+{
+    char path[MAX_PATH], text[512];
+    cn_db database;
+    cn_conn conn;
+    int64_t n = 0;
+    dir_make("ld_csv");
+    static const char data[] = "v,id,x\n1.23456789012,1,hi\n7,2,\n6,1,again\n";
+    CN_CHECK(write_file("load.csv", data, sizeof data - 1));
+    CN_CHECK(write_file("semi.csv", "1;2;3\n", 6));
+    static char rows[10003] = "id\n";
+    for (size_t i = 3; i < sizeof rows; i += 2) memcpy(rows + i, "1\n", 2);
+    CN_CHECK(write_file("many.csv", rows, sizeof rows));
+    CN_CHECK(open_granted("load_csv", 1, path, &database, &conn));
+#define LOAD(tail) snprintf(text, sizeof text, "LOAD CSV WITH HEADERS FROM '%s/load.csv' AS row " tail, dir)
+    LOAD("WITH row WHERE toInteger(row.v)>5 RETURN count(*)");
+    CN_CHECK(one_int(conn, text, &n) && n == 2);
+    LOAD("WITH row WHERE toFloat(toString(row.v))=1.23456789012 RETURN count(*)");
+    CN_CHECK(one_int(conn, text, &n) && n == 1);
+    LOAD("WITH row WHERE row.x IS NOT NULL CREATE (:V {x:row.x})");
+    CN_CHECK(exec_text(conn, text) == CN_OK);
+    CN_CHECK(one_int(conn, "MATCH (n:V) RETURN count(n)", &n) && n == 2);
+    LOAD("MERGE (n:N {id:toInteger(row.id)})");
+    CN_CHECK(exec_text(conn, text) == CN_OK);
+    CN_CHECK(one_int(conn, "MATCH (n:N) RETURN count(n)", &n) && n == 2);
+    LOAD("MATCH (n:N {id:toInteger(row.id)}) SET n.x=row.x");
+    CN_CHECK(exec_text(conn, text) == CN_OK);
+    CN_CHECK(one_int(conn, "MATCH (n:N) WHERE n.x='again' RETURN count(n)", &n) && n == 1);
+#undef LOAD
+    snprintf(text, sizeof text, "LOAD CSV FROM '%s/semi.csv' AS row FIELDTERMINATOR ';' RETURN size(row)", dir);
+    CN_CHECK(one_int(conn, text, &n) && n == 3);
+    snprintf(text, sizeof text, "LOAD CSV FROM '%s/' AS row RETURN count(*)", dir);
+    CN_CHECK(exec_text(conn, text) == CN_ERR_FILE_ACCESS_DENIED);
+    snprintf(text, sizeof text, "LOAD CSV WITH HEADERS FROM '%s/many.csv' AS row "
+                                "MERGE (n:K {id:row.id}) RETURN count(n)", dir);
+    CN_CHECK(one_int(conn, text, &n) && n == 5000);
+    CN_CHECK(one_int(conn, "MATCH (n:K) RETURN count(n)", &n) && n == 1);
+    CN_CHECK(close_granted(path, database, conn));
+    remove_file("load.csv");
+    remove_file("semi.csv");
+    remove_file("many.csv");
+    CN_CHECK(RemoveDirectoryA(dir));
+}
+
+struct csv_job {
+    cn_conn conn;
+    const char *text;
+    HANDLE start;
+    cn_status status;
+};
+
+static DWORD WINAPI csv_run(void *arg)
+{
+    struct csv_job *job = arg;
+    WaitForSingleObject(job->start, INFINITE);
+    job->status = exec_text(job->conn, job->text);
+    return 0;
+}
+
+CN_TEST(u_ld_load_csv_clients)
+{
+    char path[MAX_PATH], text[512];
+    cn_db database;
+    cn_conn conn;
+    dir_make("ld_clients");
+    CN_CHECK(write_file("input.csv", "id\n1\n2\n", 7));
+    CN_CHECK(open_granted("load_clients", 4, path, &database, &conn));
+    CN_CHECK(exec_text(conn, "CREATE (:N {id:'seed'})") == CN_OK);
+    snprintf(text, sizeof text, "LOAD CSV WITH HEADERS FROM '%s/input.csv' AS row CREATE (:N {id:row.id})", dir);
+    struct csv_job jobs[8];
+    HANDLE threads[8], start = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    CN_CHECK(start != nullptr);
+    for (uint32_t i = 0; i < 8; i++) {
+        jobs[i] = (struct csv_job){.text = text, .start = start};
+        CN_CHECK(cn_connect(database, &jobs[i].conn, nullptr) == CN_OK);
+        threads[i] = CreateThread(nullptr, 0, csv_run, &jobs[i], 0, nullptr);
+        CN_CHECK(threads[i] != nullptr);
+    }
+    CN_CHECK(SetEvent(start));
+    CN_CHECK(WaitForMultipleObjects(8, threads, TRUE, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(start);
+    int64_t n = 0, committed = 0;
+    for (uint32_t i = 0; i < 8; i++) {
+        CloseHandle(threads[i]);
+        CN_CHECK(cn_disconnect(jobs[i].conn) == CN_OK);
+        CN_CHECK(jobs[i].status == CN_OK || jobs[i].status == CN_ERR_CONFLICT);
+        committed += jobs[i].status == CN_OK;
+    }
+    CN_CHECK(committed > 0 && one_int(conn, "MATCH(n:N) RETURN count(n)", &n) && n == 1 + 2 * committed);
+    CN_CHECK(close_granted(path, database, conn));
+    remove_file("input.csv");
     CN_CHECK(RemoveDirectoryA(dir));
 }
 
@@ -484,12 +579,12 @@ static bool open_path(const char *path, uint32_t threads, cn_db *database, cn_co
 }
 
 /* Runs this program as the child on the database path and waits; false if it did not end within the wait. */
-static bool run_crash_child(const char *path, DWORD *code)
+static bool run_crash_child(const char *path, const char *test, DWORD *code)
 {
     char exe[MAX_PATH], line[MAX_PATH + 64];
     const DWORD exe_len = GetModuleFileNameA(nullptr, exe, sizeof exe);
     if (exe_len == 0 || exe_len >= sizeof exe) return false;
-    snprintf(line, sizeof line, "\"%s\" %s", exe, ld_test_id);
+    snprintf(line, sizeof line, "\"%s\" %s", exe, test);
     SetEnvironmentVariableA(ld_env_child, path);
     SetEnvironmentVariableA(ld_env_dir, dir);
     STARTUPINFOA start = {.cb = sizeof start};
@@ -505,6 +600,230 @@ static bool run_crash_child(const char *path, DWORD *code)
     CloseHandle(child.hProcess);
     CloseHandle(child.hThread);
     return finished;
+}
+
+static const char increment[] = "MATCH (n:P) SET n.v = n.v + 1";
+static const char total_v[] = "MATCH (n:P) RETURN sum(n.v)";
+
+static void kill_after_leaf(void)
+{
+    ld_child_exit(LD_CHILD_EXIT);
+}
+
+static _Atomic uint32_t leaves;
+
+static void count_leaf(void)
+{
+    atomic_fetch_add(&leaves, 1);
+}
+
+CN_TEST(u_ld_rebuild)
+{
+    char path[MAX_PATH], text[512];
+    cn_db database;
+    cn_conn conn, other;
+    const DWORD len = GetEnvironmentVariableA(ld_env_child, path, sizeof path);
+    if (len > 0 && len < sizeof path) {
+        GetEnvironmentVariableA(ld_env_dir, dir, sizeof dir);
+        if (!open_path(path, 4, &database, &conn)) ld_child_exit(LD_CHILD_ERROR);
+        store_rebuild_test_leaf = kill_after_leaf;
+        (void)exec_text(conn, increment);
+        ld_child_exit(LD_CHILD_ERROR);
+    }
+    dir_make("ld_rebuild");
+    static char csv[160000] = "id,v\n";
+    size_t used = 5;
+    for (int i = 1; i <= 8000; i++)
+        used += (size_t)snprintf(csv + used, sizeof csv - used, "%d,%d\n", i, i * 7919 % 100003);
+    CN_CHECK(write_file("nodes.csv", csv, used));
+    static const char rels[] = "src,dst,w\n1,1,1\n2,3,2\n2,3,3\n4,7000,4\n6000,2,5\n6000,6000,6\n";
+    CN_CHECK(write_file("rels.csv", rels, sizeof rels - 1));
+    CN_CHECK(open_granted("ld_rebuild", 4, path, &database, &conn));
+    snprintf(text, sizeof text,
+             "COPY P FROM '%s/nodes.csv' {key: 'id', header: true, types: {id: 'INTEGER', v: 'INTEGER'}}, "
+             "R FROM '%s/rels.csv' {from: 'src', to: 'dst', from_label: 'P', to_label: 'P', header: true}", dir, dir);
+    CN_CHECK(exec_text(conn, text) == CN_OK);
+    CN_CHECK(exec_text(conn, "CREATE CONSTRAINT p_id FOR (n:P) REQUIRE n.id IS UNIQUE") == CN_OK);
+    int64_t before, got;
+    CN_CHECK(one_int(conn, total_v, &before));
+    CN_CHECK(close_keep(database, conn));
+    DWORD code;
+    CN_CHECK(run_crash_child(path, "u_ld_rebuild", &code) && code == LD_CHILD_EXIT);
+    CN_CHECK(open_path(path, 4, &database, &conn));
+    CN_CHECK(one_int(conn, total_v, &got) && got == before);
+    CN_CHECK(cn_connect(database, &other, nullptr) == CN_OK);
+    CN_CHECK(cn_begin(other, CN_TXN_READ_ONLY, nullptr) == CN_OK);
+    CN_CHECK(one_int(other, total_v, &got) && got == before);
+    CN_CHECK(exec_text(conn, increment) == CN_OK);
+    CN_CHECK(one_int(other, total_v, &got) && got == before);
+    CN_CHECK(cn_rollback(other) == CN_OK);
+    CN_CHECK(one_int(other, total_v, &got) && got == before + 8000);
+    CN_CHECK(cn_begin(conn, 0, nullptr) == CN_OK);
+    const char *detach = "MATCH (n:P) WHERE n.id > 5000 DETACH DELETE n";
+    CN_CHECK(exec_text(conn, detach) == CN_OK);
+    CN_CHECK(one_int(conn, "MATCH (n:P) RETURN count(n)", &got) && got == 5000);
+    CN_CHECK(one_int(conn, "MATCH ()-[r:R]->() RETURN sum(r.w)", &got) && got == 6);
+    CN_CHECK(cn_rollback(conn) == CN_OK);
+    CN_CHECK(one_int(conn, total_v, &got) && got == before + 8000);
+    CN_CHECK(one_int(conn, "MATCH ()-[r:R]->() RETURN sum(r.w)", &got) && got == 21);
+    CN_CHECK(one_int(conn, "MATCH (n:P) WHERE n.id <= 5000 RETURN sum(n.v)", &before));
+    CN_CHECK(exec_text(conn, "MATCH (x:P {id: 1}) CREATE (x)-[:R {w: 100}]->(:P {id: 9000, v: 42})") == CN_OK);
+    CN_CHECK(cn_begin(other, CN_TXN_READ_ONLY, nullptr) == CN_OK);
+    CN_CHECK(one_int(other, "MATCH ()-[r:R]->() RETURN sum(r.w)", &got) && got == 121);
+    store_rebuild_test_leaf = count_leaf;
+    CN_CHECK(exec_text(conn, detach) == CN_OK);
+    store_rebuild_test_leaf = nullptr;
+    CN_CHECK(atomic_exchange(&leaves, 0) > 0);
+    CN_CHECK(one_int(conn, "MATCH ()-[r:R]->() RETURN sum(r.w)", &got) && got == 6);
+    CN_CHECK(one_int(other, "MATCH ()-[r:R]->() RETURN sum(r.w)", &got) && got == 121);
+    CN_CHECK(cn_rollback(other) == CN_OK);
+    CN_CHECK(one_int(conn, "MATCH (n:P {id: 9000}) RETURN count(n)", &got) && !got);
+    uint32_t rows;
+    CN_CHECK(check_rows(conn, CN_CHECK_FULL, &rows) == CN_OK && rows == 0);
+    CN_CHECK(cn_begin(conn, 0, nullptr) == CN_OK);
+    CN_CHECK(exec_text(conn, increment) == CN_OK);
+    CN_CHECK(exec_text(other, "MATCH (n:P {id: 1}) SET n.v = n.v + 9") == CN_OK);
+    cn_commit_info info = {.struct_size = sizeof info};
+    CN_CHECK(cn_commit(conn, &info, nullptr) == CN_ERR_CONFLICT);
+    store_rebuild_test_leaf = count_leaf;
+    CN_CHECK(cn_begin(conn, 0, nullptr) == CN_OK);
+    CN_CHECK(exec_text(conn, increment) == CN_OK && !atomic_load(&leaves));
+    CN_CHECK(cn_commit(conn, &info, nullptr) == CN_OK);
+    before += 5000;
+    CN_CHECK(cn_begin(other, CN_TXN_READ_ONLY, nullptr) == CN_OK);
+    CN_CHECK(one_int(other, total_v, &got) && got == before + 9);
+    CN_CHECK(cn_begin(conn, 0, nullptr) == CN_OK);
+    CN_CHECK(exec_text(conn, "MATCH (n:P {id: 2}) SET n.v = n.v + 7") == CN_OK);
+    CN_CHECK(exec_text(conn, increment) == CN_OK && atomic_load(&leaves));
+    CN_CHECK(one_int(conn, total_v, &got) && got == before + 5016);
+    CN_CHECK(exec_text(conn, "MATCH (n:P {id: 2}) SET n.v = n.v + 3") == CN_OK);
+    CN_CHECK(cn_commit(conn, &info, nullptr) == CN_OK);
+    CN_CHECK(one_int(other, total_v, &got) && got == before + 9);
+    CN_CHECK(cn_rollback(other) == CN_OK);
+    before += 5010;
+    atomic_store(&leaves, 0);
+    CN_CHECK(exec_text(conn, "MATCH (n:P) WHERE n.v > 0 SET n.v = n.v + n.id * 2, n.txt = 'ok', n.copy = n.v") == CN_OK);
+    CN_CHECK(atomic_load(&leaves) >= 3);
+    store_rebuild_test_leaf = nullptr;
+    before += 5000 * 5001;
+    CN_CHECK(one_int(conn, "MATCH (n:P) WHERE n.txt = 'ok' RETURN sum(n.copy)", &got) && got == before + 9);
+    char large[1600];
+    snprintf(large, sizeof large, "MATCH (n:P {id: 2}) SET n.payload = '%01500d'", 1);
+    CN_CHECK(exec_text(conn, large) == CN_OK);
+    atomic_store(&leaves, 0);
+    store_rebuild_test_leaf = count_leaf;
+    CN_CHECK(exec_text(conn, "MATCH (n:P) SET n.flag = true, n.txt = 'new'") == CN_OK);
+    CN_CHECK(atomic_load(&leaves) >= 2);
+    CN_CHECK(one_int(conn, "MATCH (n:P {id: 2}) RETURN size(n.payload)", &got) && got == 1500);
+    atomic_store(&leaves, 0);
+    CN_CHECK(exec_text(conn, "MATCH (n:P) SET n.payload = null") == CN_OK && atomic_load(&leaves));
+    store_rebuild_test_leaf = nullptr;
+    CN_CHECK(one_int(conn, "MATCH (n:P) WHERE n.flag RETURN count(n.payload)", &got) && !got);
+    CN_CHECK(cn_disconnect(other) == CN_OK);
+    CN_CHECK(close_keep(database, conn));
+    CN_CHECK(open_path(path, 4, &database, &conn));
+    CN_CHECK(one_int(conn, total_v, &got) && got == before + 9);
+    CN_CHECK(check_rows(conn, CN_CHECK_FULL, &rows) == CN_OK && rows == 0);
+    CN_CHECK(close_granted(path, database, conn));
+    remove_file("nodes.csv");
+    remove_file("rels.csv");
+    RemoveDirectoryA(dir);
+}
+
+struct writer {
+    cn_conn conn;
+    HANDLE start, committed;
+    _Atomic bool stop;
+    uint32_t n;
+};
+
+static HANDLE start_writer;
+
+static void wake_writer(void)
+{
+    SetEvent(start_writer);
+}
+
+static DWORD WINAPI write_small(void *arg)
+{
+    struct writer *w = arg;
+    if (WaitForSingleObject(w->start, LD_WAIT_MS) != WAIT_OBJECT_0) return 1;
+    do {
+        if (exec_text(w->conn, "MATCH (m:Q) SET m.v = m.v + 1") != CN_OK) return 2;
+        w->n++;
+        SetEvent(w->committed);
+    } while (!atomic_load(&w->stop));
+    return 0;
+}
+
+static bool beside_writer(cn_conn conn, cn_conn other, bool explicit_txn)
+{
+    struct writer w = {.conn = other, .start = CreateEventA(nullptr, TRUE, FALSE, nullptr),
+                       .committed = CreateEventA(nullptr, TRUE, FALSE, nullptr)};
+    start_writer = w.start;
+    store_rebuild_test_leaf = wake_writer;
+    HANDLE thread = CreateThread(nullptr, 0, write_small, &w, 0, nullptr);
+    bool ok = thread && w.start && w.committed;
+    uint32_t conflicts = 0;
+    for (uint32_t i = 0; ok && i < 20; i++) {
+        if (!explicit_txn) {
+            ok = exec_text(conn, increment) == CN_OK;
+            continue;
+        }
+        ok = cn_begin(conn, 0, nullptr) == CN_OK && exec_text(conn, increment) == CN_OK;
+        if (!i && ok) ok = WaitForSingleObject(w.committed, LD_WAIT_MS) == WAIT_OBJECT_0;
+        if (!ok) break;
+        cn_status status = cn_commit(conn, nullptr, nullptr);
+        if (status == CN_ERR_CONFLICT) {
+            conflicts++;
+            ok = cn_begin(conn, 0, nullptr) == CN_OK && exec_text(conn, increment) == CN_OK &&
+                 cn_commit(conn, nullptr, nullptr) == CN_OK;
+        } else ok = status == CN_OK;
+    }
+    ok = ok && WaitForSingleObject(w.start, 0) == WAIT_OBJECT_0;
+    atomic_store(&w.stop, true);
+    SetEvent(w.start);
+    DWORD code = 1;
+    WaitForSingleObject(thread, INFINITE);
+    GetExitCodeThread(thread, &code);
+    CloseHandle(thread);
+    CloseHandle(w.committed);
+    CloseHandle(w.start);
+    store_rebuild_test_leaf = nullptr;
+    int64_t got;
+    return ok && !code && w.n && (!explicit_txn || conflicts) &&
+           one_int(conn, "MATCH (m:Q) RETURN sum(m.v)", &got) && got == w.n;
+}
+
+CN_TEST(u_ld_bulk_writers)
+{
+    char path[MAX_PATH], text[512];
+    cn_db database;
+    cn_conn conn, other;
+    dir_make("bulk_writers");
+    static char csv[100000] = "id,v\n";
+    size_t used = 5;
+    int64_t expected = 0;
+    for (int i = 1; i <= 5000; i++) {
+        int v = i * 7919 % 100003;
+        expected += v;
+        used += (size_t)snprintf(csv + used, sizeof csv - used, "%d,%d\n", i, v);
+    }
+    CN_CHECK(write_file("nodes.csv", csv, used));
+    for (unsigned i = 0; i < 2; i++) {
+        CN_CHECK(open_granted("bulk_writers", 4, path, &database, &conn));
+        snprintf(text, sizeof text, "COPY P FROM '%s/nodes.csv' {key: 'id', header: true, types: {id: 'INTEGER', v: 'INTEGER'}}", dir);
+        CN_CHECK(exec_text(conn, text) == CN_OK);
+        CN_CHECK(exec_text(conn, "CREATE (:Q {v:0})") == CN_OK);
+        CN_CHECK(cn_connect(database, &other, nullptr) == CN_OK);
+        CN_CHECK(beside_writer(conn, other, i != 0));
+        int64_t got;
+        CN_CHECK(one_int(conn, total_v, &got) && got == expected + 5000 * 20);
+        CN_CHECK(cn_disconnect(other) == CN_OK);
+        CN_CHECK(close_granted(path, database, conn));
+    }
+    remove_file("nodes.csv");
+    RemoveDirectoryA(dir);
 }
 
 enum : uint32_t { COPY_COLS = 7, COPY_NODES_LOADED = 1, COPY_REJECTED = 4 };
@@ -574,7 +893,7 @@ CN_TEST(u_ld_multi_source)
         DWORD code = 0;
         scratch_path(path, sizeof path, "ld_multi_crash");
         DeleteFileA(path);
-        const bool finished = run_crash_child(path, &code);
+        const bool finished = run_crash_child(path, ld_test_id, &code);
         if (!finished || code != LD_CHILD_EXIT)
             printf("  child: finished %d, exit code %lu\n", finished, (unsigned long)code);
         CN_CHECK(finished && code == LD_CHILD_EXIT);

@@ -3,18 +3,6 @@
 
 #include <string.h>
 
-static uint64_t plan_rd_u64(const uint8_t *ptr)
-{
-    uint64_t value = 0;
-    for (uint32_t i = 0; i < 8; i++) value |= (uint64_t)ptr[i] << (8 * i);
-    return value;
-}
-
-static void plan_wr_u64(uint8_t *ptr, uint64_t value)
-{
-    for (uint32_t i = 0; i < 8; i++) ptr[i] = (uint8_t)(value >> (8 * i));
-}
-
 static uint8_t plan_slot(const struct plan_arena_state *state)
 {
     return tmp_space_slot(state->ctx->temp);
@@ -37,7 +25,7 @@ static cn_status plan_fix(struct plan_arena_state *state, uint64_t page_id, uint
     if (status != CN_OK) return plan_fail(state, status, "compile arena read failed");
     const uint8_t *data = buf_data(*out);
     uint32_t tree = (uint32_t)data[24] | (uint32_t)data[25] << 8 | (uint32_t)data[26] << 16 | (uint32_t)data[27] << 24;
-    if (data[4] != type || tree != (uint32_t)state->id || plan_rd_u64(data + PLAN_PAGE_END) != state->id) {
+    if (data[4] != type || tree != (uint32_t)state->id || base_le64(data + PLAN_PAGE_END) != state->id) {
         buf_unfix(state->ctx->pool, *out, mode);
         *out = nullptr;
         return base_error_set(state->ctx->error, CN_ERR_CORRUPT_TEMP, 0, "temp page of another compile arena");
@@ -50,7 +38,7 @@ static cn_status plan_page_init(struct plan_arena_state *state, uint64_t page_id
     buf_frame *frame = nullptr;
     cn_status status = buf_new(state->ctx->pool, plan_slot(state), page_id, type, (uint32_t)state->id, &frame);
     if (status != CN_OK) return plan_fail(state, status, "compile arena write failed");
-    plan_wr_u64(buf_data(frame) + PLAN_PAGE_END, state->id);
+    base_put_le64(buf_data(frame) + PLAN_PAGE_END, state->id);
     buf_unfix(state->ctx->pool, frame, BUF_EXCLUSIVE);
     return CN_OK;
 }
@@ -80,7 +68,7 @@ static cn_status plan_dir_read(struct plan_arena_state *state, uint64_t page, ui
 {
     buf_frame *frame = nullptr;
     CN_TRY(plan_fix(state, page, FMT_PAGE_TEMP_INDEX, BUF_SHARED, &frame));
-    *value = plan_rd_u64(buf_data(frame) + FMT_PAGE_HDR_BYTES + 8 * slot);
+    *value = base_le64(buf_data(frame) + FMT_PAGE_HDR_BYTES + 8 * slot);
     buf_unfix(state->ctx->pool, frame, BUF_SHARED);
     return CN_OK;
 }
@@ -89,7 +77,7 @@ static cn_status plan_dir_write(struct plan_arena_state *state, uint64_t page, u
 {
     buf_frame *frame = nullptr;
     CN_TRY(plan_fix(state, page, FMT_PAGE_TEMP_INDEX, BUF_EXCLUSIVE, &frame));
-    plan_wr_u64(buf_data(frame) + FMT_PAGE_HDR_BYTES + 8 * slot, value);
+    base_put_le64(buf_data(frame) + FMT_PAGE_HDR_BYTES + 8 * slot, value);
     buf_mark_dirty(state->ctx->pool, frame);
     buf_unfix(state->ctx->pool, frame, BUF_EXCLUSIVE);
     return CN_OK;
@@ -178,6 +166,12 @@ static void plan_pin_release(struct plan_arena_state *state, uint32_t slot)
     buf_unfix(state->ctx->pool, frame, BUF_EXCLUSIVE);
     state->pins[slot] = (struct plan_pin){0};
     state->pin_count[slot] = 0;
+}
+
+void plan_arena_reader(struct plan_arena *reader, const struct plan_arena *arena, struct run_ctx *ctx)
+{
+    *reader = *arena;
+    plan_state(reader)->ctx = ctx;
 }
 
 void plan_arena_unpin_all(struct plan_arena *arena)
@@ -394,7 +388,7 @@ static cn_status plan_ref_read(struct plan_arena *arena, plan_ref block, uint64_
     uint8_t *bytes = nullptr;
     CN_TRY(plan_arena_pin(arena, block, (void **)&bytes));
     CN_ASSERT(bytes != nullptr);
-    *value = plan_rd_u64(bytes + 8 * slot);
+    *value = base_le64(bytes + 8 * slot);
     plan_arena_unpin(arena, block);
     return CN_OK;
 }
@@ -404,7 +398,7 @@ static cn_status plan_ref_write(struct plan_arena *arena, plan_ref block, uint64
     uint8_t *bytes = nullptr;
     CN_TRY(plan_arena_pin(arena, block, (void **)&bytes));
     CN_ASSERT(bytes != nullptr);
-    plan_wr_u64(bytes + 8 * slot, value);
+    base_put_le64(bytes + 8 * slot, value);
     plan_arena_unpin(arena, block);
     return CN_OK;
 }

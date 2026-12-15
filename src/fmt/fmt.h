@@ -377,12 +377,34 @@ struct fmt_log_hdr {
 };
 
 /* One row's value in a packed block: the value-encoding body borrowed from the page (VAR, DICT, FIXED), or scalar
- * when body is empty (INT_FOR integer, F64_RAW bits; BOOL_BITS is the tag alone). */
+ * when body is empty (INT_FOR integer, F64_RAW bits; BOOL_BITS is the tag alone). A decoded dictionary string
+ * carries its one-based block-local code in scalar. */
 struct fmt_value_ref {
     cn_slice body;
     uint64_t scalar;
     uint8_t tag;
 };
+
+/* A value vector borrowed in its packed form from an already validated block; tag 0 means ordinary value refs.
+ * INTEGER and FLOAT: the number. TRUE: a boolean, 0 or 1. DATE: its 8 bytes. STRING: the one-based code of an entry of
+ * the block's dictionary, which holds only strings. */
+struct fmt_numbers {
+    const uint8_t *data;
+    const uint8_t *offsets, *entries; /* STRING: the dictionary */
+    uint64_t base;
+    uint32_t first, count;
+    uint16_t n_dict;
+    uint8_t width, tag;
+};
+uint64_t fmt_number_at(const struct fmt_numbers *v, uint32_t row);
+/* Row's value as the decoded block would hold it; the entry of a one-based code. */
+struct fmt_value_ref fmt_value_at(const struct fmt_numbers *v, uint32_t row);
+struct fmt_value_ref fmt_entry_at(const struct fmt_numbers *v, uint32_t code);
+void fmt_numbers_read(const struct fmt_numbers *v, uint32_t at, uint32_t n, uint64_t *out);
+uint32_t fmt_numbers_select(const struct fmt_numbers *v, uint32_t at, uint32_t n, int64_t lo, int64_t hi, uint16_t *sel);
+/* The same two over the rows at + sel[i]: the numbers there, and the entries of sel within the bounds, in place. */
+void fmt_numbers_pick(const struct fmt_numbers *v, uint32_t at, const uint16_t *sel, uint32_t n, uint64_t *out);
+uint32_t fmt_numbers_filter(const struct fmt_numbers *v, uint32_t at, uint32_t n, int64_t lo, int64_t hi, uint16_t *sel);
 
 /* One decoded packed block, in caller memory (too large for a stack frame). */
 struct fmt_block {
@@ -607,7 +629,7 @@ uint64_t fmt_batch_payload_max(uint32_t page_size, uint32_t log_blocks);
  * checks that re-encode (canonical columns and vector, key order, value forms), which those bytes passed. */
 [[nodiscard]] cn_status fmt_packed_block_decode_again(base_cursor input, uint16_t keyspace, uint32_t n_rows,
                                                       uint8_t arity, uint8_t key_cols, bool has_value,
-                                                      struct fmt_block *out);
+                                                      struct fmt_block *out, struct fmt_numbers *numbers);
 /* Writes each column and the value vector in its smallest encoding, the lower number on a tie; the vector only in the
  * encodings and with the tags that the keyspace's payload row names, a large-value reference by its content's tag.
  * CN_ERR_INTERNAL on an invalid block or value, a keyspace, arity, key_cols or has_value its row does not allow, a

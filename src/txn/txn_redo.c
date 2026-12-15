@@ -27,11 +27,13 @@ cn_status txn_stmt_begin(struct txn *txn, bool writes, uint32_t *stmt_seq)
         CN_ASSERT(ok);
         base_siphash_init(&sip, txn->mgr->sip_key, 1, 3, false);
         base_siphash_update(&sip, bytes, sizeof bytes);
+        sch_latch_shared(&txn->mgr->registration, OS_RANK_KEY_GUARD);
         os_mutex_lock(&txn->mgr->mutex);
         part->id = id;
         part->nonce = base_siphash_final(&sip, nullptr);
         txn_index_insert(txn->mgr, txn);
         os_mutex_unlock(&txn->mgr->mutex);
+        sch_latch_release_shared(&txn->mgr->registration, OS_RANK_KEY_GUARD);
     }
     if (part != nullptr) part->stmt_wrote = false;
     *stmt_seq = ++txn->stmt;
@@ -80,6 +82,11 @@ static bool redo_count(struct txn_rw *part, uint64_t size, uint64_t limit)
         part->redo_dropped = true;
     }
     return !part->redo_dropped;
+}
+
+void txn_checkpoint_only(struct txn *txn)
+{
+    (void)redo_count(txn->rw, 0, txn->mgr->batch_payload_max);
 }
 
 static cn_status redo_bytes(struct txn_rw *part, const uint8_t *head, cn_slice key)
@@ -208,6 +215,7 @@ cn_status txn_redo_iter_next(struct txn_redo_iter *iter, struct txn_redo_rec *ou
         CN_TRY(txn_redo_iter_value(iter, skip, sizeof skip, &n));
     }
     if (!iter->have_head) {
+        if (iter->reader.pos == iter->reader.stream->length) return CN_EOF;
         uint8_t head[TXN_REDO_HEAD_BYTES];
         CN_TRY(read_exact(&iter->reader, head, sizeof head, true));
         if (!head_decode(head, &iter->head)) return CN_ERR_CORRUPT_TEMP;
@@ -335,7 +343,9 @@ cn_status txn_commit_prepare(struct txn *txn)
     struct txn_rw *part = txn->rw;
     CN_ASSERT(part != nullptr);
     if (part->abort_only) return CN_ERR_TXN_ABORTED;
-    cn_status status = part->redo_open ? tmp_stream_seal(&part->redo) : CN_OK;
+    // A single extent is still in the transaction's slab. The reader can consume
+    // that tail directly before the WAL sync, without a temporary write and read.
+    cn_status status = part->redo_open && part->redo.completed ? tmp_stream_seal(&part->redo) : CN_OK;
     if (status == CN_OK && part->ranges_open) status = tmp_stream_seal(&part->ranges);
     if (status == CN_OK && (txn->flags & TXN_SERIALIZABLE) != 0) {
         part->v = atomic_load_explicit(&txn->mgr->published_csn, memory_order_acquire);

@@ -16,7 +16,7 @@ enum : uint64_t {
 static int64_t rd_i64(const uint8_t *raw)
 {
     uint64_t bits = 0;
-    for (uint32_t i = 0; i < 8; i++) bits |= (uint64_t)raw[i] << (8 * i);
+    bits |= base_le64(raw);
     return (int64_t)bits;
 }
 

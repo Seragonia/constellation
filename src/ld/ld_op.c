@@ -1832,11 +1832,187 @@ static void copy_close(exec_op *oper)
     priv->state = (mem_slab){0};
 }
 
+struct load_priv {
+    struct copy_priv copy;
+    struct exec_expr source;
+    struct io_schema schema;
+    struct pc_array order;
+    uint32_t pos, row, delimiter;
+    bool header, ordered;
+};
+static_assert(sizeof(struct load_priv) <= sizeof(((exec_op *)nullptr)->priv));
+
+static cn_status load_open(exec_op *oper, struct exec_ctx *ctx)
+{
+    struct load_priv *load = (void *)oper->priv;
+    struct plan_node node;
+    struct plan_load params;
+    CN_TRY(exec_node_get(ctx, oper->node, &node));
+    CN_TRY(exec_object_get(ctx, node.params, &params, sizeof params));
+    CN_TRY(exec_expr_open(&load->source, ctx, params.source));
+    for (uint32_t i = 0; i < 2; i++) {
+        plan_ref ref = 0;
+        CN_TRY(plan_list_get(ctx->arena, params.options, i, &ref));
+        if (ref == 0) continue;
+        struct exec_expr expr;
+        val_ref value;
+        CN_TRY(exec_expr_open(&expr, ctx, ref));
+        cn_status status = exec_expr_eval(&expr, nullptr, 0, &value);
+        exec_expr_close(&expr);
+        CN_TRY(status);
+        if (i == 0)
+            load->header = value.tag == FMT_TAG_TRUE;
+        else if (value.tag == FMT_TAG_STRING && value.u.s.len == 1 && value.u.s.ptr[0])
+            load->delimiter = value.u.s.ptr[0];
+        else if (value.tag != FMT_TAG_NULL)
+            return base_error_set(ctx->run.error, CN_ERR_ARGUMENT, 0, "FIELDTERMINATOR takes one ASCII character");
+    }
+    return CN_OK;
+}
+
+static cn_status load_file(exec_op *oper, struct exec_batch *input, uint32_t row)
+{
+    struct load_priv *load = (void *)oper->priv;
+    CN_TRY(copy_open(oper, exec_op_ctx(oper)));
+    struct copy_state *st = state_of(oper);
+    val_ref value;
+    CN_TRY(exec_expr_eval(&load->source, input, row, &value));
+    if (ld_value_tag(&value) != FMT_TAG_STRING)
+        return copy_fail(st, CN_ERR_TYPE, "LOAD CSV expects a file path");
+    cn_slice path = {0};
+    cn_status status = path_text(st, nullptr, &value, &path);
+    if (value.tag == FMT_TAG_LOB_REF && exec_lob_is_temp(&st->ctx->run, &value))
+        exec_lob_unref(st->ctx->lobs, (const lob_loc *)(const void *)value.u.raw);
+    CN_TRY(status);
+    if (path.len >= 5 && memcmp(path.ptr, "file:", 5) == 0) CN_TRY(file_iri_path(st, path, &path));
+    CN_TRY(io_source_open_path(st->ctx, path, &st->file, &st->source));
+    st->file_open = true;
+    st->prepass = (struct io_options){.all_text = true, .header = load->header, .delimiter = load->delimiter};
+    CN_TRY(mem_slab_get(st->ctx->run.runtime, st->ctx->run.account, &st->batch));
+    st->batch_held = true;
+    memset(st->batch.ptr, 0, sizeof(struct exec_batch));
+    st->reader_open = true;
+    return io_reader_open(&st->reader, st->ctx, IO_FMT_CSV, &st->prepass, &st->source, nullptr);
+}
+
+/* Map keys are encoded in byte order. Keep the permutation once per file, even for a paged header. */
+static cn_status load_header(struct copy_state *st, struct load_priv *load)
+{
+    struct io_schema *schema = &load->schema;
+    CN_TRY(pc_array_open(&load->order, &st->ctx->run, sizeof(uint32_t), PC_HINT_GROW));
+    load->ordered = true;
+    uint8_t *key = nullptr;
+    uint64_t cap = 0;
+    for (uint32_t i = 0; i < schema->n_columns; i++) {
+        struct io_column col;
+        CN_TRY(schema->column(schema->ctx, i, &col));
+        uint64_t n = col.name.len;
+        if (n > cap) {
+            cap = n * 2;
+            CN_TRY(store_alloc(st, cap, &key));
+        }
+        if (n) memcpy(key, col.name.ptr, n);
+        uint32_t j = i;
+        while (j > 0) {
+            uint32_t prev = 0;
+            CN_TRY(pc_array_get(&load->order, j - 1, &prev));
+            CN_TRY(schema->column(schema->ctx, prev, &col));
+            uint64_t common = n < col.name.len ? n : col.name.len;
+            int order = common ? memcmp(col.name.ptr, key, common) : 0;
+            if (order < 0 || (order == 0 && col.name.len < n)) break;
+            if (order == 0 && col.name.len == n) return copy_fail(st, CN_ERR_ARGUMENT, "duplicate CSV header");
+            CN_TRY(pc_array_set(&load->order, j--, &prev));
+        }
+        CN_TRY(pc_array_set(&load->order, j, &i));
+    }
+    return CN_OK;
+}
+
+static cn_status load_fields(struct copy_state *st, struct load_priv *load, struct fn_out *fields)
+{
+    uint8_t buf[FMT_INLINE_VALUE_MAX];
+    for (uint32_t i = 0; i < load->schema.n_columns; i++) {
+        uint32_t col = i;
+        if (load->header) {
+            struct io_column field;
+            CN_TRY(pc_array_get(&load->order, i, &col));
+            CN_TRY(load->schema.column(load->schema.ctx, col, &field));
+            CN_TRY(fn_out_key(fields, field.name.ptr, field.name.len));
+        }
+        val_ref value;
+        CN_TRY(exec_cell_read(st->ctx, st->batch.ptr, col + 1, load->row, buf, &value));
+        CN_TRY(fn_out_item(fields, &value));
+    }
+    return CN_OK;
+}
+
+static void load_end(exec_op *oper)
+{
+    struct load_priv *load = (void *)oper->priv;
+    struct copy_state *st = state_of(oper);
+    if (st != nullptr && st->batch_held) exec_batch_unref(st->ctx->lobs, st->batch.ptr);
+    if (load->ordered) pc_array_close(&load->order);
+    load->ordered = false;
+    load->row = 0;
+    copy_close(oper);
+}
+
+static cn_status load_push(exec_op *oper, struct exec_batch *input)
+{
+    struct load_priv *load = (void *)oper->priv;
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    struct exec_batch *out = exec_out(oper);
+    for (; load->pos < exec_live_count(input); load->pos++) {
+        uint32_t row = exec_live_row(input, load->pos);
+        if (state_of(oper) == nullptr) CN_TRY(load_file(oper, input, row));
+        struct copy_state *st = state_of(oper);
+        struct exec_batch *batch = st->batch.ptr;
+        for (;;) {
+            if (load->row == batch->rows) {
+                exec_batch_unref(ctx->lobs, batch);
+                exec_batch_clear(batch);
+                load->row = 0;
+                cn_status status = io_reader_next(&st->reader, batch);
+                if (status == CN_EOF) break;
+                CN_TRY(status);
+                CN_TRY(io_reader_schema(&st->reader, &load->schema));
+                if (load->header && !load->ordered) CN_TRY(load_header(st, load));
+            }
+            CN_TRY(exec_row_begin_or_emit(oper, out));
+            struct fn_out fields;
+            fn_out_init(&fields, ctx, load->header ? FMT_TAG_MAP : FMT_TAG_LIST);
+            cn_status status = load_fields(st, load, &fields);
+            val_ref value = {0};
+            if (status == CN_OK) status = fn_out_keep(&fields, &value);
+            else fn_out_close(&fields);
+            if (status == CN_OK) status = exec_copy_cells(ctx, input, row, out, 0);
+            if (status == CN_OK) status = exec_batch_cell_set(ctx, out, input->n_cols, &value);
+            if (value.tag == FMT_TAG_LOB_REF) exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)value.u.raw);
+            if (status != CN_OK) return exec_row_fail(oper, out, status);
+            CN_TRY(exec_row_end_or_emit(oper, out));
+            load->row++;
+        }
+        load_end(oper);
+    }
+    load->pos = 0;
+    return CN_OK;
+}
+
+static void load_close(exec_op *oper)
+{
+    struct load_priv *load = (void *)oper->priv;
+    load_end(oper);
+    exec_expr_close(&load->source);
+}
+
 cn_status ld_register(void)
 {
     static const exec_vtab vtab = {copy_open, copy_push, copy_finish, exec_no_park, exec_no_park, exec_no_shrink,
                                    copy_close};
     const struct exec_op_decl decl = {.min_slabs = 1, .want_slabs = 1, .flags = EXEC_OP_WRITES};
     CN_TRY(exec_op_register(PLAN_OP_COPY_FROM, &vtab, &decl));
+    static const exec_vtab csv = {load_open, load_push, nullptr, exec_no_park, exec_no_park, exec_no_shrink, load_close};
+    const struct exec_op_decl stream = {.min_slabs = 5, .want_slabs = 5, .flags = EXEC_OP_KEEPS_ORDER};
+    CN_TRY(exec_op_register(PLAN_OP_LOAD, &csv, &stream));
     return ld_export_register();
 }

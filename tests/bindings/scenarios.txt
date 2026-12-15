@@ -147,13 +147,11 @@ prepare p c RETURN $a AS a
 !ERR_SEMANTIC execute r p
 prepare late c UNWIND range(1, 3000) AS i RETURN 10 / (2500 - i) AS q
 execute r2 late
-next b r2 638
+next b r2 1024
 release b
-next b r2 638
+next b r2 1024
 release b
-next b r2 638
-release b
-!ERR_ARGUMENT next b r2 638
+!ERR_ARGUMENT next b r2 1024
 
 scenario cancel
 connect c

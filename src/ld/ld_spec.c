@@ -175,6 +175,7 @@ cn_status ld_spec_check(struct ld_state *st)
         CN_TRY(spec->source(spec->ctx, i, &src));
         if (src.kind == LD_RELS) {
             CN_TRY(check_rel(st, &src));
+            if (!src.type.len) st->rank_map = false;
             st->n_rel_sources++;
         }
     }

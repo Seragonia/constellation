@@ -1008,7 +1008,7 @@ CN_TEST(u_store_ro_scan_past_freeze)
 }
 
 /* Every row of a KS_NPROP scan through store_iter_next_block, checked against values, and the rows it took whole. */
-static bool block_scan(struct txn_test *test, uint64_t moved, uint64_t added, uint64_t *whole)
+static bool block_scan(struct txn_test *test, uint64_t moved, uint64_t added, uint64_t *whole, bool compact)
 {
     static struct store_iter iter;
     static struct fmt_block block;
@@ -1021,15 +1021,23 @@ static bool block_scan(struct txn_test *test, uint64_t moved, uint64_t added, ui
     uint64_t next = 1, seen = 0;
     bool ok = true, extra = false;
     cn_status status = CN_OK;
-    while (ok && (status = store_iter_next_block(&iter, &block)) == CN_OK) {
+    struct fmt_numbers numbers = {0};
+    bool borrowed = false;
+    while (ok && (status = store_iter_next_column(&iter, &block, compact ? &numbers : nullptr)) == CN_OK) {
         ok = buf_pins_held(test->b.ctx.pool) == 0;
+        if (numbers.tag) {
+            borrowed = true;
+            for (uint32_t i = 0; i < block.n_rows; i++)
+                block.values[i] = fmt_value_at(&numbers, i);
+        }
         for (uint32_t i = 0; ok && i < block.n_rows; i++, seen++) {
             const bool is_added = !extra && next == added + 1 && block.columns[1][i] == 6;
             const int64_t want = is_added ? 9 : block.columns[0][i] == moved ? 7 : 0;
-            int64_t got = 0;
+            int64_t got = block.values[i].body.len ? 0 : (int64_t)block.values[i].scalar;
             for (uint32_t b = 0; b < 8 && block.values[i].body.len == 8; b++)
                 got |= (int64_t)((uint64_t)block.values[i].body.ptr[b] << (8 * b));
-            ok = block.values[i].tag == FMT_TAG_INTEGER && block.values[i].body.len == 8 && got == want &&
+            ok = block.values[i].tag == FMT_TAG_INTEGER &&
+                 (block.values[i].body.len == 0 || (moved && block.values[i].body.len == 8)) && got == want &&
                  block.columns[0][i] == (is_added ? added : next) && block.columns[1][i] == (is_added ? 6u : 5u);
             if (is_added)
                 extra = true;
@@ -1040,7 +1048,7 @@ static bool block_scan(struct txn_test *test, uint64_t moved, uint64_t added, ui
     *whole = store_iter_block_rows(&iter);
     store_iter_close(&iter);
     txn_rollback(txn);
-    return ok && status == CN_EOF && next == SCAN_N + 1 && seen == SCAN_N + (added != 0);
+    return ok && borrowed == compact && status == CN_EOF && next == SCAN_N + 1 && seen == SCAN_N + (added != 0);
 }
 
 static void block_body(void *arg, uint32_t, int *failed)
@@ -1048,7 +1056,8 @@ static void block_body(void *arg, uint32_t, int *failed)
     struct txn_test *test = arg;
     CN_CHECK(make_graph(test, G, "g") && props_commit(test, 0) && drain_all() == CN_EOF);
     uint64_t whole = 0;
-    CN_CHECK(block_scan(test, 0, 0, &whole) && whole == SCAN_N);
+    CN_CHECK(block_scan(test, 0, 0, &whole, false) && whole == SCAN_N);
+    CN_CHECK(block_scan(test, 0, 0, &whole, true) && whole == SCAN_N);
     // One row changed and one added in the delta: only the rows of their blocks from them on go row by row.
     struct txn *txn = begin_stmt(test);
     const struct store_key moved = prop_key(300);
@@ -1058,7 +1067,8 @@ static void block_body(void *arg, uint32_t, int *failed)
              put_at(txn, store_key_slice(&moved), &(val_ref){.tag = FMT_TAG_INTEGER, .u.i = 7}) == CN_OK);
     CN_CHECK(put_at(txn, store_key_slice(&extra), &(val_ref){.tag = FMT_TAG_INTEGER, .u.i = 9}) == CN_OK &&
              end_commit(test, txn));
-    CN_CHECK(block_scan(test, 300, 700, &whole) && whole < SCAN_N && whole + 2 * FMT_BLOCK_ROWS_MAX >= SCAN_N);
+    CN_CHECK(block_scan(test, 300, 700, &whole, false) && whole < SCAN_N && whole + 2 * FMT_BLOCK_ROWS_MAX >= SCAN_N);
+    CN_CHECK(block_scan(test, 300, 700, &whole, true) && whole < SCAN_N && whole + 2 * FMT_BLOCK_ROWS_MAX >= SCAN_N);
 }
 
 /* A KS_NPROP scan of 1,000 drained rows through store_iter_next_block takes every row a block at a time; with one row

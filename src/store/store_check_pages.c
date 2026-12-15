@@ -68,21 +68,9 @@ static uint64_t be64_at(const uint8_t *p)
     return val;
 }
 
-static uint64_t le64_at(const uint8_t *p)
-{
-    uint64_t val = 0;
-    for (uint32_t i = 0; i < 8; i++) val |= (uint64_t)p[i] << (8 * i);
-    return val;
-}
-
 static void put_be64(uint8_t *p, uint64_t val)
 {
     for (uint32_t i = 0; i < 8; i++) p[i] = (uint8_t)(val >> (56 - 8 * i));
-}
-
-static void put_le64(uint8_t *p, uint64_t val)
-{
-    for (uint32_t i = 0; i < 8; i++) p[i] = (uint8_t)(val >> (8 * i));
 }
 
 static uint8_t store_kind(uint8_t bt_kind)
@@ -153,7 +141,7 @@ static cn_status claim(struct cp_state *st, uint64_t start, uint64_t n, uint8_t 
 {
     uint8_t key[8], payload[CP_CLAIM_BYTES];
     put_be64(key, start);
-    put_le64(payload, n);
+    base_put_le64(payload, n);
     payload[8] = kind;
     const uint64_t seq = ((uint64_t)kind << 48) | st->arrival++;
     bool stored = false;
@@ -322,7 +310,7 @@ static cn_status step_staged(struct cp_state *st)
     bool published = false;
     CN_TRY(owner_published(st, st->row_key + 2, &published));
     if (published) return CN_OK;
-    return claim(st, be64_at(st->row_key + 18), le64_at(st->row_val), CLAIM_STAGED);
+    return claim(st, be64_at(st->row_key + 18), base_le64(st->row_val), CLAIM_STAGED);
 }
 
 /* Runs fn with the volatile flag set: its reports go through the movement check of report. */
@@ -364,7 +352,7 @@ static cn_status claim_next(struct cp_state *st)
     }
     CN_TRY(status);
     st->cl_start = be64_at(key.ptr);
-    st->cl_end = st->cl_start + le64_at(payload.ptr);
+    st->cl_end = st->cl_start + base_le64(payload.ptr);
     st->cl_valid = true;
     return CN_OK;
 }

@@ -43,18 +43,6 @@ static inline void pg_put16(uint8_t *ptr, uint32_t val)
     ptr[1] = (uint8_t)(val >> 8);
 }
 
-static inline uint64_t pg_u64(const uint8_t *ptr)
-{
-    uint64_t val = 0;
-    for (uint32_t i = 0; i < 8; i++) val |= (uint64_t)ptr[i] << (8 * i);
-    return val;
-}
-
-static inline void pg_put64(uint8_t *ptr, uint64_t val)
-{
-    for (uint32_t i = 0; i < 8; i++) ptr[i] = (uint8_t)(val >> (8 * i));
-}
-
 static inline uint32_t pg_n(const uint8_t *page)
 {
     return pg_u16(page + HDR_N_AT);
@@ -67,7 +55,7 @@ static inline uint32_t pg_level(const uint8_t *page)
 
 static inline fmt_pref pg_pref(const uint8_t *page)
 {
-    return (fmt_pref){pg_u64(page + HDR_ID_AT), pg_u64(page + HDR_GEN_AT)};
+    return (fmt_pref){base_le64(page + HDR_ID_AT), base_le64(page + HDR_GEN_AT)};
 }
 
 static inline bool pref_eq(fmt_pref lhs, fmt_pref rhs)
@@ -102,6 +90,7 @@ bool leaf_find(const uint8_t *page, cn_slice key, bool after, uint32_t *slot, bo
 /* The entry whose range holds key: the last with key_i <= key, or < key when before. */
 bool inner_find(const uint8_t *page, cn_slice key, bool before, uint32_t *entry);
 /* Inserts a cell at slot i; the caller checked page_room. */
+uint32_t leaf_insert_sorted(uint8_t *page, uint32_t pos, const struct bt_update *items, uint32_t count, uint32_t room);
 void leaf_insert(uint8_t *page, uint32_t idx, cn_slice key, cn_slice val, bool lob);
 void inner_insert(uint8_t *page, uint32_t idx, const struct fmt_inner_cell *cell);
 void slot_remove(uint8_t *page, uint32_t idx, bool inner);

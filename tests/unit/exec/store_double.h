@@ -89,9 +89,11 @@ struct store_double {
     uint64_t quad[SD_QUADS][5]; /* graph, s, p, o, g */
     uint32_t n_terms, n_quads;
     uint32_t n_nodes, n_rels, n_props, n_sets;
+    uint64_t missing_in;
     bool wait;
     cn_status (*before_create)(struct sch_wait_desc *);
     uint32_t waits;
+    uint32_t update_batches;
     uint64_t index_id;               /* the one CAT_INDEX the catalog holds */
     uint64_t constraint_id;          /* the one CAT_CONSTRAINT, unique, over the same property */
     uint64_t fts_id, second_fts_id;

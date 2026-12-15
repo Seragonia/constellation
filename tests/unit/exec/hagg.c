@@ -806,6 +806,24 @@ static void mixed_body(void *, uint32_t, int *failed)
     const cn_status a = exec_test_rows(&fixture, sorted, GRANT, want, sizeof want, &batches);
     const cn_status b = exec_test_rows(&fixture, hashed, GRANT, got, sizeof got, &batches);
     CN_CHECK(a == CN_OK && b == CN_OK && want[0] != 0 && bag_equal(want, got));
+    sd_reset();
+    for (uint64_t id = 1; id <= 240; id++) {
+        sd_node_add(VEC_GRAPH, id);
+        sd_node_labels(VEC_GRAPH, id, (const uint64_t[]){VEC_LABEL}, 1);
+        cn_slice text = {(const uint8_t *)"abcdef", id % 6 + 1};
+        vec_scan_prop(id, VEC_NUM, (val_ref){.tag = FMT_TAG_STRING, .u.s = text});
+        vec_scan_prop(id, VEC_EVERY, (val_ref){.tag = FMT_TAG_INTEGER, .u.i = (int64_t)(id % 7)});
+    }
+    const plan_ref cols[] = {num, keys[0]};
+    const plan_ref funcs[] = {items[0], item(builtin("avg", 1), 1, &keys[0])};
+    for (uint32_t n = 1; n <= 2; n++) {
+        plan_ref root = hash_group(vec_scan(), n, cols, 3 - n, funcs);
+        fixture.ctx.read_only = false;
+        CN_CHECK(exec_test_rows(&fixture, root, GRANT, want, sizeof want, &batches) == CN_OK);
+        fixture.ctx.read_only = true;
+        CN_CHECK(exec_test_rows(&fixture, root, GRANT, got, sizeof got, &batches) == CN_OK && want[0] &&
+                 bag_equal(want, got));
+    }
     CN_CHECK(exec_test_close(&fixture));
 }
 

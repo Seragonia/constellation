@@ -403,15 +403,24 @@ static cn_status filter_push(exec_op *oper, struct exec_batch *batch)
 {
     struct filter_state *state = PRIV(struct filter_state, oper);
     keep_begin(oper, batch, &state->keep);
-    // A batch that goes on as it is and whose vectors decide the predicate: its rows are selected in one pass. The
-    // rows are gathered apart, since a batch the evaluator gives up on is read again from its own selection.
-    if (state->keep.pos == 0 && state->keep.passing && state->prog.n != 0) {
+    // Keep the original selection intact until the vector program succeeds.
+    if (state->keep.pos == 0 && state->prog.n != 0) {
         uint16_t kept[EXEC_BATCH_ROWS_MAX];
         uint32_t n_kept = 0;
         if (exec_vprog_select(&state->prog, batch, batch->has_sel ? exec_batch_sel(batch) : nullptr,
                               exec_live_count(batch), kept, &n_kept)) {
-            memcpy(exec_batch_sel(batch), kept, n_kept * sizeof kept[0]);
-            state->keep.kept = (uint16_t)n_kept;
+            if (state->keep.passing) {
+                memcpy(exec_batch_sel(batch), kept, n_kept * sizeof kept[0]);
+                state->keep.kept = (uint16_t)n_kept;
+            } else {
+                // A suspended copy resumes in the scalar loop at its original input position.
+                for (uint32_t i = 0; i < n_kept; i++) {
+                    if (!batch->has_sel) state->keep.pos = kept[i];
+                    else while (exec_live_row(batch, state->keep.pos) != kept[i]) state->keep.pos++;
+                    CN_TRY(keep_row(oper, batch, &state->keep, kept[i]));
+                    state->keep.pos++;
+                }
+            }
             keep_end(oper, batch, &state->keep);
             return CN_OK;
         }
@@ -774,6 +783,23 @@ static cn_status project_open(exec_op *oper, struct exec_ctx *ctx)
     return exec_exprs_open(ctx, params.items, &state->items, &state->n_items);
 }
 
+cn_status exec_project_columns(exec_op *oper, uint32_t *cols, uint32_t *n)
+{
+    struct project_state *state = PRIV(struct project_state, oper);
+    *n = 0;
+    if (state->inl || state->n_items > 2) return CN_OK;
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    for (uint32_t i = 0; i < state->n_items; i++) {
+        plan_ref ref = 0;
+        struct exec_expr program;
+        CN_TRY(plan_list_get(ctx->arena, state->items, i, &ref));
+        CN_TRY(exec_object_get(ctx, ref, &program, sizeof program));
+        CN_TRY(exec_expr_column(&program, &cols[i]));
+    }
+    *n = state->n_items;
+    return CN_OK;
+}
+
 /* One output row; CN_CALL when an inline sub-plan must run first, with the row given back. */
 static cn_status project_row(exec_op *oper, struct exec_batch *batch, uint32_t row, struct exec_batch *out)
 {
@@ -799,13 +825,12 @@ static cn_status project_row(exec_op *oper, struct exec_batch *batch, uint32_t r
     return CN_OK;
 }
 
-/* A batch column the batch path reads as a vector: a fixed-width value or a node or relationship, with no bound bitmap.
- */
+/* Cell vectors are checked for inline strings when copied. */
 static bool vector_source(const struct exec_batch *batch, uint32_t col)
 {
     if (col >= batch->n_cols) return false;
     const uint8_t kind = exec_col_kind_of(batch, col);
-    return (kind == EXEC_COL_FIXED8 || kind == EXEC_COL_NODE || kind == EXEC_COL_REL) &&
+    return (kind == EXEC_COL_FIXED8 || kind == EXEC_COL_NODE || kind == EXEC_COL_REL || kind == EXEC_COL_CELL) &&
            (exec_col_flags_of(batch, col) & EXEC_COL_BOUND_BITMAP) == 0;
 }
 
@@ -851,9 +876,20 @@ static void copy_vector(struct exec_batch *batch, uint32_t col, uint8_t kind, st
     uint8_t *to = vector_bytes(out, dst, kind);
     const uint64_t *from_valid = exec_col_valid(batch, col);
     uint64_t *to_valid = exec_col_valid(out, dst);
-    if (sel == nullptr) {
-        memcpy(to, from, (size_t)n * width);
-        memcpy(to_valid, from_valid, (size_t)words * 8);
+    if (!batch->has_sel) {
+        // A split batch supplies an identity slice for expressions. The vectors remain contiguous.
+        const uint32_t first = sel ? sel[0] : 0;
+        const uint32_t shift = first % 64;
+        memcpy(to, from + (size_t)first * width, (size_t)n * width);
+        from_valid += first / 64;
+        if (!shift) {
+            memcpy(to_valid, from_valid, (size_t)words * 8);
+        } else {
+            for (uint32_t i = 0; i < words; i++) {
+                to_valid[i] = from_valid[i] >> shift;
+                if ((i + 1) * 64 < n + shift) to_valid[i] |= from_valid[i + 1] << (64 - shift);
+            }
+        }
         if (n % 64 != 0) to_valid[words - 1] &= (1ull << (n % 64)) - 1;
         return;
     }
@@ -959,6 +995,35 @@ static cn_status project_planned(exec_op *oper, struct exec_batch *out)
     return exec_batch_init(out, defs, n, out->morsel, out->batch);
 }
 
+/* Keep shared dictionary offsets by moving the heap once. Bound each column's share of a row even if a projection
+ * takes the same string more than once. */
+static bool project_strings(struct exec_batch *batch, uint32_t col, struct exec_batch *out, uint32_t dst,
+                            const uint16_t *sel, uint32_t n)
+{
+    if (batch->heap_used > MEM_SLAB_BYTES - out->heap_start) return false;
+    const uint32_t limit = (EXEC_ROW_BYTES_MAX - exec_row_fixed_bytes(out)) / out->n_cols;
+    const struct exec_cell *from = exec_col_cells(batch, col);
+    struct exec_cell *to = exec_col_cells(out, dst);
+    const uint64_t *valid = exec_col_valid(batch, col);
+    uint64_t *bits = exec_col_valid(out, dst);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t row = sel ? sel[i] : i;
+        if (!(valid[row / 64] >> (row % 64) & 1)) {
+            to[i] = (struct exec_cell){0};
+            continue;
+        }
+        if (from[row].tag != FMT_TAG_STRING || from[row].u.len > limit) return false;
+        to[i] = from[row];
+        to[i].heap_off = out->heap_start + (from[row].heap_off - batch->heap_start);
+        bits[i / 64] |= 1ull << (i % 64);
+    }
+    if (!out->heap_used) {
+        memcpy((uint8_t *)out + out->heap_start, (uint8_t *)batch + batch->heap_start, batch->heap_used);
+        out->heap_used = batch->heap_used;
+    }
+    return true;
+}
+
 /* Writes the n rows sel lists of batch (its first n rows when sel is nullptr) into the empty out, column by column;
  * ok false when the batch evaluator gives up, with out still without rows. */
 static cn_status project_write(exec_op *oper, struct exec_batch *batch, struct exec_batch *out, const uint16_t *sel,
@@ -970,6 +1035,11 @@ static cn_status project_write(exec_op *oper, struct exec_batch *batch, struct e
         bool take = false;
         CN_TRY(project_source(oper, batch, o, &src, &take));
         if (!take) return CN_ERR_INTERNAL;
+        if (src.kind == EXEC_COL_CELL) {
+            *ok = project_strings(batch, src.col, out, o, sel, n);
+            if (!*ok) return CN_OK;
+            continue;
+        }
         if (!src.eval) {
             copy_vector(batch, src.col, src.kind, out, o, sel, n);
             continue;
@@ -1013,7 +1083,10 @@ static cn_status project_batch(exec_op *oper, struct exec_batch *batch, bool *do
         rows = list;
     }
     CN_TRY(project_write(oper, batch, out, rows, n, &ok));
-    if (!ok) return project_planned(oper, out);
+    if (!ok) {
+        exec_batch_clear(out);
+        return project_planned(oper, out);
+    }
     state->pos += n;
     *done = true;
     return exec_emit(oper);
@@ -1199,7 +1272,7 @@ enum : uint32_t {
     HEAP_FIXED_KEYS = (SORT_KEY_ROOM - HEAP_AT - HEAP_SLOTS * HEAP_SLOT) / 8
 };
 static_assert(HEAP_FIXED_KEYS >= 1);
-/* The keys of a heap whose slots carry their integer values: one entry per sort key, after the slots. */
+/* One entry per plain sort key. */
 struct heap_key {
     uint32_t col;
     uint8_t descending;
@@ -1244,6 +1317,7 @@ static_assert(SIDE_BUF + SORT_PAYLOAD_ROOM <= MEM_SLAB_BYTES);
 
 struct sort_state {
     struct sorter sorter;
+    struct exec_radix *run;
     plan_ref keys;  /* compiled key expressions */
     plan_ref specs; /* the plan_sort_key list */
     plan_ref combine_items;
@@ -1380,14 +1454,12 @@ static cn_status distinct_keys(struct exec_ctx *ctx, const struct plan_node *nod
     return exec_compiled_put(ctx, node->params, *keys, n);
 }
 
-/* A limited sort of plain-column keys in the integer mode writes the keys' columns after its heap, so sort_push_op can
- * compare an integer row with the heap's largest key before it builds the key. */
-static cn_status heap_table_open(exec_op *oper)
+/* Resolve plain sort columns once for the input batch, including unlimited sorts. */
+static cn_status sort_columns(exec_op *oper, const struct exec_batch *batch, struct heap_key *table, bool *plain)
 {
     struct sort_state *state = PRIV(struct sort_state, oper);
     struct exec_ctx *ctx = exec_op_ctx(oper);
-    struct heap_key table[HEAP_FIXED_KEYS];
-    state->heap_fixed = 0;
+    *plain = false;
     if (state->mode != VAL_CMP_CYPHER || state->n_keys == 0 || state->n_keys > HEAP_FIXED_KEYS) return CN_OK;
     for (uint32_t i = 0; i < state->n_keys; i++) {
         plan_ref object = 0;
@@ -1398,13 +1470,32 @@ static cn_status heap_table_open(exec_op *oper)
         CN_TRY(plan_list_get(ctx->arena, state->keys, i, &object));
         CN_TRY(exec_object_get(ctx, object, &program, sizeof program));
         CN_TRY(exec_expr_column(&program, &col));
-        if (col == UINT32_MAX) return CN_OK;
+        if (col >= exec_batch_direct(batch)) return CN_OK;
         CN_TRY(plan_list_get(ctx->arena, state->specs, i, &ref));
         CN_TRY(exec_object_get(ctx, ref, &spec, sizeof spec));
         table[i] = (struct heap_key){.col = col, .descending = spec.descending};
     }
-    memcpy(state->heap + HEAP_SLOTS * HEAP_SLOT, table, state->n_keys * sizeof table[0]);
-    state->heap_fixed = 1;
+    *plain = true;
+    return CN_OK;
+}
+
+cn_status exec_top_threshold(exec_op *oper, struct exec_threshold *limit)
+{
+    const struct sort_state *state = PRIV(struct sort_state, oper);
+    if (!state->heap || state->heap_len != state->heap_cap) return CN_OK;
+    struct heap_key keys[HEAP_FIXED_KEYS];
+    bool plain = false;
+    CN_TRY(sort_columns(oper, exec_out(oper), keys, &plain));
+    if (!plain) return CN_OK;
+    const uint8_t *top = state->heap;
+    if (state->heap_fixed) {
+        memcpy(&limit->integer, top + HEAP_SLOT - 8 * state->n_keys, 8);
+        limit->descending = keys[0].descending != 0;
+    } else if (state->n_keys == 1 && !keys[0].descending && top[0] >= 3 && top[1] == FMT_RANK_STRING &&
+               !memchr(top + 2, 0, top[0] - 3)) {
+        limit->text = (cn_slice){top + 2, top[0] - 3u};
+    } else return CN_OK;
+    limit->col = keys[0].col;
     return CN_OK;
 }
 
@@ -1457,7 +1548,7 @@ static cn_status sort_open_op(exec_op *oper, struct exec_ctx *ctx)
     if (!state->combine && !unique && limit >= 1 && limit <= HEAP_SLOTS) {
         state->heap = (uint8_t *)state->record.ptr + HEAP_AT;
         state->heap_cap = (uint32_t)limit;
-        CN_TRY(heap_table_open(oper));
+        state->heap_fixed = 1;
     }
     return sort_open(&state->sorter, &ctx->run, &spec);
 }
@@ -1515,7 +1606,8 @@ static cn_status key_write(struct val_sink *sink, const uint8_t *bytes, uint32_t
 
 /* The concatenated keys of row, in the sorter's form; *len is the whole key's length, past the window when the row is
  * a long row. */
-static cn_status sort_key(exec_op *oper, const struct exec_batch *batch, uint32_t row, uint8_t *buf, uint64_t *len)
+static cn_status sort_key(exec_op *oper, const struct exec_batch *batch, uint32_t row, const struct heap_key *keys,
+                          uint8_t *buf, uint64_t *len)
 {
     struct sort_state *state = PRIV(struct sort_state, oper);
     struct exec_ctx *ctx = exec_op_ctx(oper);
@@ -1524,11 +1616,16 @@ static cn_status sort_key(exec_op *oper, const struct exec_batch *batch, uint32_
         plan_ref ref = 0;
         struct plan_sort_key spec;
         val_ref value;
-        CN_TRY(plan_list_get(ctx->arena, state->specs, i, &ref));
-        CN_TRY(exec_object_get(ctx, ref, &spec, sizeof spec));
-        CN_TRY(exec_exprs_eval(ctx, state->keys, i, batch, row, &value));
+        if (keys) {
+            exec_cell_get(batch, keys[i].col, row, &value);
+            sink.invert = keys[i].descending != 0;
+        } else {
+            CN_TRY(plan_list_get(ctx->arena, state->specs, i, &ref));
+            CN_TRY(exec_object_get(ctx, ref, &spec, sizeof spec));
+            CN_TRY(exec_exprs_eval(ctx, state->keys, i, batch, row, &value));
+            sink.invert = spec.descending != 0;
+        }
         cn_status status = CN_OK;
-        sink.invert = spec.descending != 0;
         if (i == state->order_key) {
             uint32_t taken = 0;
             status = exec_value_bytes(ctx, &value, buf + sink.len, EXEC_KEY_WINDOW - sink.len, &taken);
@@ -1954,13 +2051,11 @@ static void heap_release(exec_op *oper)
     state->heap_fixed = 0;
 }
 
-/* The batch's key columns as integer vectors, when the heap holds their table and the batch has every one of them as
- * a plain FIXED8 integer vector: their vectors and validity words, copied out of the slab. */
+/* A full integer heap can reject rows straight from the batch vectors. */
 static bool heap_vectors(struct exec_batch *batch, const struct sort_state *state, struct heap_key *keys,
                          uint64_t **cols, uint64_t **valid)
 {
     if (state->heap == nullptr || !state->heap_fixed) return false;
-    memcpy(keys, state->heap + HEAP_SLOTS * HEAP_SLOT, state->n_keys * sizeof keys[0]);
     for (uint32_t i = 0; i < state->n_keys; i++) {
         const uint32_t col = keys[i].col;
         if (col >= exec_batch_direct(batch) || exec_col_kind_of(batch, col) != EXEC_COL_FIXED8 ||
@@ -1972,7 +2067,97 @@ static bool heap_vectors(struct exec_batch *batch, const struct sort_state *stat
     return true;
 }
 
-static cn_status sort_push_op(exec_op *oper, struct exec_batch *batch)
+static_assert(sizeof(struct exec_radix) <= MEM_SLAB_BYTES);
+
+/* Reserve both sides before consuming input. A refused slab sends the buffered rows to the spilling operator. */
+static cn_status radix_page(exec_op *oper, void **out)
+{
+    if (!exec_op_grow(oper, 1)) return CN_OK;
+    mem_slab slab;
+    cn_status status = exec_op_slab(oper, &slab);
+    if (status == CN_ERR_NO_GRANT) return CN_OK;
+    CN_TRY(status);
+    *out = slab.ptr;
+    return CN_OK;
+}
+
+cn_status exec_radix_room(exec_op *oper, struct exec_radix **run, uint32_t n, bool *fits)
+{
+    *fits = false;
+    if (!*run) {
+        if (!exec_single_stage(oper)) return CN_OK;
+        void *page = nullptr;
+        CN_TRY(radix_page(oper, &page));
+        if (!page) return CN_OK;
+        *run = memset(page, 0, sizeof **run);
+    }
+    struct exec_radix *r = *run;
+    if (r->rows + n > r->pages * EXEC_PAIRS) {
+        if (r->pages == EXEC_PAIR_PAGES) return CN_OK;
+        for (uint32_t i = 0; i < 2; i++) {
+            void *page = nullptr;
+            CN_TRY(radix_page(oper, &page));
+            if (!page) return CN_OK;
+            r->page[i][r->pages] = page;
+        }
+        r->pages++;
+    }
+    *fits = true;
+    return CN_OK;
+}
+
+void exec_radix_close(exec_op *oper, struct exec_radix **run)
+{
+    if (!*run) return;
+    for (uint32_t i = 0; i < 2; i++)
+        for (uint32_t j = 0; j < EXEC_PAIR_PAGES && (*run)->page[i][j]; j++)
+            exec_op_slab_put(oper, (mem_slab){(*run)->page[i][j]});
+    exec_op_slab_put(oper, (mem_slab){*run});
+    *run = nullptr;
+}
+
+cn_status exec_radix_sort(exec_op *oper, struct exec_radix *run)
+{
+    struct run_ctx *ctx = &exec_op_ctx(oper)->run;
+    for (int key = run->secondary; key >= 0; key--) {
+        uint64_t diff = 0, prev = 0;
+        bool sorted = true;
+        for (uint32_t i = 0; i < run->rows; i++) {
+            struct exec_pair *p = exec_pair_at(run, i);
+            uint64_t value = key ? p->second : p->first;
+            if (value < prev) sorted = false;
+            if (i) diff |= prev ^ value;
+            prev = value;
+        }
+        if (sorted) continue;
+        memset(run->hist, 0, sizeof run->hist);
+        for (uint32_t i = 0; i < run->rows; i++) {
+            struct exec_pair *p = exec_pair_at(run, i);
+            uint64_t value = key ? p->second : p->first;
+            for (uint32_t j = 0; j < 8; j++) run->hist[j][(value >> (8 * j)) & 255]++;
+        }
+        for (uint32_t shift = 0; shift < 64; shift += 8) {
+            if (!(diff >> shift & 255)) continue;
+            if (ctx->cancel && atomic_load(ctx->cancel)) return CN_ERR_CANCELLED;
+            uint32_t *pos = run->hist[shift / 8];
+            uint32_t offset = 0;
+            for (uint32_t i = 0; i < 256; i++) {
+                uint32_t count = pos[i];
+                pos[i] = offset;
+                offset += count;
+            }
+            for (uint32_t i = 0; i < run->rows; i++) {
+                struct exec_pair *p = exec_pair_at(run, i);
+                uint32_t at = pos[((key ? p->second : p->first) >> shift) & 255]++;
+                run->page[!run->side][at / EXEC_PAIRS][at % EXEC_PAIRS] = *p;
+            }
+            run->side = !run->side;
+        }
+    }
+    return CN_OK;
+}
+
+static cn_status sort_rows(exec_op *oper, struct exec_batch *batch)
 {
     struct sort_state *state = PRIV(struct sort_state, oper);
     struct exec_ctx *ctx = exec_op_ctx(oper);
@@ -1980,7 +2165,9 @@ static cn_status sort_push_op(exec_op *oper, struct exec_batch *batch)
     struct heap_key keys[HEAP_FIXED_KEYS];
     uint64_t *cols[HEAP_FIXED_KEYS];
     uint64_t *valid[HEAP_FIXED_KEYS];
-    const bool vectors = heap_vectors(batch, state, keys, cols, valid);
+    bool plain = false;
+    CN_TRY(sort_columns(oper, batch, keys, &plain));
+    const bool vectors = plain && heap_vectors(batch, state, keys, cols, valid);
     for (; state->pos < exec_live_count(batch); state->pos++) {
         uint32_t row = exec_live_row(batch, state->pos);
         uint64_t key_len = 0;
@@ -2011,7 +2198,18 @@ static cn_status sort_push_op(exec_op *oper, struct exec_batch *batch)
                 }
             }
         }
-        CN_TRY(sort_key(oper, batch, row, scratch, &key_len));
+        if (plain && state->heap && state->heap_len == state->heap_cap && state->n_keys == 1 &&
+            !keys[0].descending && state->heap[0] >= 3 && state->heap[1] == FMT_RANK_STRING &&
+            !memchr(state->heap + 2, 0, state->heap[0] - 3)) {
+            val_ref value;
+            exec_cell_get(batch, keys[0].col, row, &value);
+            if (value.tag == FMT_TAG_STRING &&
+                key_order(value.u.s.ptr, (uint32_t)value.u.s.len, state->heap + 2, state->heap[0] - 3) >= 0) {
+                state->seq++;
+                continue;
+            }
+        }
+        CN_TRY(sort_key(oper, batch, row, plain ? keys : nullptr, scratch, &key_len));
         if (key_len > EXEC_KEY_WINDOW) {
             // The key's window lies over the heap's slots in the record slab, so the heap ends here.
             heap_release(oper);
@@ -2046,6 +2244,94 @@ static cn_status sort_push_op(exec_op *oper, struct exec_batch *batch)
     return CN_OK;
 }
 
+static bool pair_input(struct exec_batch *batch, const struct exec_batch *out)
+{
+    if (batch->n_cols != 2 || batch->has_sel || !batch->rows) return false;
+    if (!exec_batch_same_layout(batch, out)) return false;
+    for (uint32_t col = 0; col < 2; col++) {
+        if (exec_col_kind_of(batch, col) != EXEC_COL_FIXED8 ||
+            exec_col_flags_of(batch, col) != FMT_TAG_INTEGER << EXEC_COL_TAG_SHIFT) return false;
+        uint64_t *bits = exec_col_valid(batch, col);
+        for (uint32_t i = 0; i < batch->rows; i += 64) {
+            uint32_t left = batch->rows - i;
+            if (bits[i / 64] != (left >= 64 ? UINT64_MAX : (1ull << left) - 1)) return false;
+        }
+    }
+    return true;
+}
+
+static cn_status sort_push_op(exec_op *oper, struct exec_batch *batch)
+{
+    struct sort_state *state = PRIV(struct sort_state, oper);
+    if (!state->seq && !state->drops && !state->combine && state->n_cols == 2 && state->n_keys <= 2 &&
+        pair_input(batch, exec_out(oper))) {
+        struct heap_key keys[HEAP_FIXED_KEYS];
+        bool plain = false, fits = false;
+        CN_TRY(sort_columns(oper, batch, keys, &plain));
+        if (plain && (state->n_keys == 1 || keys[0].col != keys[1].col))
+            CN_TRY(exec_radix_room(oper, &state->run, batch->rows, &fits));
+        if (fits) {
+            struct exec_radix *run = state->run;
+            run->first_col = keys[0].col;
+            run->secondary = state->n_keys == 2;
+            run->mask[0] = keys[0].descending ? INT64_MAX : 1ull << 63;
+            run->mask[1] = run->secondary && keys[1].descending ? INT64_MAX : 1ull << 63;
+            const uint64_t *a = exec_col_fixed(batch, run->first_col);
+            const uint64_t *b = exec_col_fixed(batch, 1 - run->first_col);
+            for (uint32_t i = 0; i < batch->rows; i++)
+                *exec_pair_at(run, run->rows++) = (struct exec_pair){a[i] ^ run->mask[0], b[i] ^ run->mask[1]};
+            return CN_OK;
+        }
+    }
+    if (state->run) {
+        struct exec_radix *run = state->run;
+        struct exec_batch *out = exec_out(oper);
+        for (uint32_t i = 0; i < run->rows; i++) {
+            struct exec_pair *p = exec_pair_at(run, i);
+            val_ref row[2] = {{.tag = FMT_TAG_INTEGER}, {.tag = FMT_TAG_INTEGER}};
+            row[run->first_col].u.i = (int64_t)(p->first ^ run->mask[0]);
+            row[1 - run->first_col].u.i = (int64_t)(p->second ^ run->mask[1]);
+            CN_TRY(exec_row_append(exec_op_ctx(oper), out, row, 2));
+            if (out->rows == out->capacity || i + 1 == run->rows) {
+                CN_TRY(sort_rows(oper, out));
+                exec_batch_clear(out);
+            }
+        }
+        exec_radix_close(oper, &state->run);
+    }
+    return sort_rows(oper, batch);
+}
+
+static cn_status pair_output(exec_op *oper, struct sort_state *state, struct exec_batch *out)
+{
+    struct exec_radix *run = state->run;
+    if (oper->phase == SORT_INPUT) {
+        CN_TRY(exec_radix_sort(oper, run));
+        oper->phase = SORT_OUTPUT;
+    }
+    if (run->pos == run->rows) return CN_EOF;
+    if (exec_col_kind_of(out, 0) != EXEC_COL_FIXED8 || exec_col_kind_of(out, 1) != EXEC_COL_FIXED8) {
+        struct exec_col_def defs[2];
+        exec_batch_defs(out, defs);
+        for (uint32_t i = 0; i < 2; i++) {
+            defs[i].kind = EXEC_COL_FIXED8;
+            defs[i].flags = FMT_TAG_INTEGER << EXEC_COL_TAG_SHIFT;
+        }
+        CN_TRY(exec_batch_init(out, defs, 2, out->morsel, out->batch));
+    }
+    uint64_t *a = exec_col_fixed(out, run->first_col);
+    uint64_t *b = exec_col_fixed(out, 1 - run->first_col);
+    while (out->rows < out->capacity && run->pos < run->rows) {
+        const struct exec_pair *p = exec_pair_at(run, run->pos++);
+        a[out->rows] = p->first ^ run->mask[0];
+        b[out->rows] = p->second ^ run->mask[1];
+        out->rows++;
+    }
+    exec_rows_valid(out, 0, 0, out->rows);
+    exec_rows_valid(out, 1, 0, out->rows);
+    return exec_emit(oper);
+}
+
 /* A combining record as a row: the other columns, then the state as bytes, null in a collecting row. The cells take
  * their own references, so the sorter's go. */
 static cn_status combined_append(exec_op *oper, struct exec_batch *out, cn_slice payload)
@@ -2076,6 +2362,7 @@ static cn_status sort_finish_op(exec_op *oper)
     struct sort_state *state = PRIV(struct sort_state, oper);
     struct exec_ctx *ctx = exec_op_ctx(oper);
     struct exec_batch *out = exec_out(oper);
+    if (state->run) return pair_output(oper, state, out);
     if (oper->phase == SORT_INPUT) {
         if (state->side.ptr != nullptr) CN_TRY(tmp_stream_seal(state->side.ptr));
         heap_release(oper);
@@ -2136,6 +2423,7 @@ static void sort_close_op(exec_op *oper)
 {
     struct sort_state *state = PRIV(struct sort_state, oper);
     sort_close(&state->sorter);
+    exec_radix_close(oper, &state->run);
     heap_release(oper);
     if (state->record.ptr != nullptr) exec_op_slab_put(oper, state->record);
     state->record = (mem_slab){0};
@@ -2160,6 +2448,7 @@ struct result_state {
     uint32_t pos;
     uint32_t bulk_col;
     uint8_t empty_rows;
+    bool identity;
 };
 
 static cn_status result_open(exec_op *oper, struct exec_ctx *ctx)
@@ -2171,6 +2460,13 @@ static cn_status result_open(exec_op *oper, struct exec_ctx *ctx)
     PRIV(struct result_state, oper)->columns = params.columns;
     PRIV(struct result_state, oper)->empty_rows = params.empty_rows != 0;
     PRIV(struct result_state, oper)->bulk_col = PLAN_COL_NONE;
+    struct result_state *state = PRIV(struct result_state, oper);
+    state->identity = !params.bulk && exec_out(oper)->n_cols > 0;
+    for (uint32_t i = 0; state->identity && i < exec_out(oper)->n_cols; i++) {
+        plan_ref col = 0;
+        CN_TRY(plan_list_get(ctx->arena, params.columns, i, &col));
+        state->identity = col == i;
+    }
     if (params.bulk != 0) {
         plan_ref col = 0;
         CN_TRY(plan_list_get(ctx->arena, params.bulk, 0, &col));
@@ -2185,6 +2481,15 @@ static cn_status result_push(exec_op *oper, struct exec_batch *batch)
     struct exec_ctx *ctx = exec_op_ctx(oper);
     struct exec_batch *out = exec_out(oper);
     if (out->n_cols == 0 && !state->empty_rows) return CN_OK; /* a statement that returns no column gives no row */
+    if (state->identity && !state->pos && !out->rows && !batch->has_sel && exec_batch_same_layout(batch, out)) {
+        if (!exec_batch_same_layout(out, batch)) {
+            struct exec_col_def defs[EXEC_COLS_MAX];
+            exec_batch_defs(batch, defs);
+            CN_TRY(exec_batch_init(out, defs, batch->n_cols, out->morsel, out->batch));
+        }
+        exec_pass(oper);
+        return CN_OK;
+    }
     struct exec_row_reader reader;
     for (; state->pos < exec_live_count(batch); state->pos++) {
         uint32_t row = exec_live_row(batch, state->pos);
@@ -2295,14 +2600,14 @@ static struct exec_op_decl decls[PLAN_OP_COUNT] = {
     [PLAN_OP_LIMIT] = DECL(1, EXEC_OP_KEEPS_ORDER | EXEC_OP_PARK_INPUT),
     [PLAN_OP_DISTINCT] = DECL(6, BLOCK | EXEC_OP_GROWS),
     [PLAN_OP_SORT] = DECL(6, BLOCK | EXEC_OP_GROWS),
-    [PLAN_OP_TOP_K] = DECL(6, BLOCK | EXEC_OP_GROWS),
+    [PLAN_OP_TOP_K] = DECL(6, EXEC_OP_PARALLEL | BLOCK | EXEC_OP_GROWS),
     [PLAN_OP_JOIN] = DECL(6, SUB),
     [PLAN_OP_APPLY] = DECL(4, SUB_ORDERED),
     [PLAN_OP_UNION] = DECL(2, SUB),
     [PLAN_OP_INTERSECT] = DECL(6, SUB),
     [PLAN_OP_EXCEPT] = DECL(6, SUB),
     [PLAN_OP_MINUS] = DECL(9, SUB),
-    [PLAN_OP_AGGREGATE] = DECL(3, EXEC_OP_PARK_INPUT),
+    [PLAN_OP_AGGREGATE] = DECL(3, EXEC_OP_PARALLEL | EXEC_OP_PARK_INPUT),
     [PLAN_OP_EAGER] = DECL(2, BLOCK_PARK),
     [PLAN_OP_REPEAT] = DECL(4, SUB),
     [PLAN_OP_SIDE_EFFECT] = DECL(4, EXEC_OP_PARK_INPUT),
@@ -2330,8 +2635,8 @@ static struct exec_op_decl decls[PLAN_OP_COUNT] = {
     [PLAN_OP_ANALYZE] = DECL(6, EXEC_OP_PARK_INPUT),
     [PLAN_OP_ALGORITHM] = DECL(6, EXEC_OP_PARK_INPUT),
     [PLAN_OP_AGG_FANOUT] = DECL(1, EXEC_OP_KEEPS_ORDER | EXEC_OP_PARK_INPUT), /* one IDENTITY sequence */
-    [PLAN_OP_HASH_AGG] = DECL(9, BLOCK | EXEC_OP_GROWS),
-    [PLAN_OP_HASH_DISTINCT] = DECL(9, BLOCK | EXEC_OP_GROWS),
+    [PLAN_OP_HASH_AGG] = DECL(9, EXEC_OP_PARALLEL | BLOCK | EXEC_OP_GROWS),
+    [PLAN_OP_HASH_DISTINCT] = DECL(9, EXEC_OP_PARALLEL | BLOCK | EXEC_OP_GROWS),
     [PLAN_OP_HASH_JOIN] = DECL(9, EXEC_OP_SUBPLANS | EXEC_OP_GROWS | EXEC_OP_HOLDS),
     [PLAN_OP_FILE_WRITE] = DECL(5, EXEC_OP_WRITES | BLOCK),
     [PLAN_OP_PARQUET_TRANSPOSE] = DECL(1, EXEC_OP_KEEPS_ORDER | EXEC_OP_PARK_INPUT), /* one instance: it numbers groups */

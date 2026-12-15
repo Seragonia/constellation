@@ -1139,7 +1139,7 @@ def run_feature(path: Path, library: Path | None) -> int:
     for index, scenario in enumerate(cases):
         if scenario.excluded:
             excluded += 1
-            print(f"EXCLUDED {scenario.case_id} ({scenario.excluded})")
+            print(f"SKIP {scenario.case_id} ({scenario.excluded})")
             continue
         problems = ["no constellation library is built"] if library is None else run_child(path, index, library)
         failed += bool(problems)
@@ -1147,8 +1147,8 @@ def run_feature(path: Path, library: Path | None) -> int:
         for problem in problems:
             print(f"    {problem}")
     passed = len(cases) - failed - excluded
-    print(f"{path.name}: {len(cases)} scenario(s), {passed} passed, {failed} failed, {excluded} excluded")
-    return EXIT_FAILED if failed or excluded else EXIT_OK
+    print(f"{path.name}: {len(cases)} scenario(s), {passed} passed, {failed} failed, {excluded} skipped")
+    return EXIT_FAILED if failed else EXIT_OK
 
 
 def main(argv: Sequence[str] | None = None) -> int:

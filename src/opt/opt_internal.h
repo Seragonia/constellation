@@ -91,6 +91,7 @@ struct opt_col_map {
 };
 cn_status opt_expr_copy(struct plan_arena *arena, plan_ref root, const struct opt_col_map *map, plan_ref *out);
 struct opt_state;
+bool opt_starts_with(const struct opt_state *state, const struct plan_expr *expr);
 cn_status opt_pred_scan(struct opt_state *state, plan_ref root, plan_ref *cols, uint8_t *flags);
 /* Column remaps (opt_cols.c). The node's parameters with every input column passed through input and every output
  * column through output, as a new record; known is false for an operator the remap does not cover, params then the
@@ -268,6 +269,7 @@ enum : uint32_t { OPT_HASH_KEYS_MAX = 16, OPT_HASH_ARGS_MAX = 8 };
 cn_status opt_far_label(struct opt_state *state, plan_ref ref, const struct plan_node *node);
 cn_status opt_adjacency(struct opt_state *state, plan_ref ref);
 cn_status opt_join_filter(struct opt_state *state, uint64_t parent, plan_ref join_ref);
+cn_status opt_const_int(struct opt_state *state, plan_ref ref, int64_t *out, bool *found);
 cn_status opt_count_rows(struct opt_state *state, plan_ref ref);
 enum : uint8_t { OPT_RULE_PUSHDOWN, OPT_RULE_LIMIT, OPT_RULE_SEEK, OPT_RULE_OPTIONAL, OPT_RULES };
 cn_status opt_rewrite_one(struct opt_state *state, uint8_t rule, uint64_t index);

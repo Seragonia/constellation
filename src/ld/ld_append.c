@@ -243,7 +243,7 @@ cn_status ld_end_missing(struct ld_state *st, uint64_t rank, uint64_t seq, const
     struct ld_keylabel kl = {0};
     CN_TRY(ld_vec_get(&st->keylabels, rank, &kl));
     uint8_t pos[12];
-    CN_TRY(ld_vec_get(&st->positions, seq, pos));
+    CN_TRY(ld_position_at(st, seq, pos));
     const unsigned long long row = get_u64be(pos + 4), source = get_u64be(pos) >> 32;
     char message[512];
     uint8_t head[256];

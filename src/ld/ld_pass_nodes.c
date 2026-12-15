@@ -79,10 +79,10 @@ static cn_status duplicate_error(struct ld_state *st, uint64_t seq, bool existin
 {
     char message[160];
     uint8_t pos[12];
-    CN_TRY(ld_vec_get(&st->positions, existing ? st->group_seq : seq, pos));
+    CN_TRY(ld_position_at(st, existing ? st->group_seq : seq, pos));
     const unsigned long long row = get_u64be(pos + 4), source = get_u64be(pos) >> 32;
     if (!existing && st->group_load) {
-        CN_TRY(ld_vec_get(&st->positions, st->prev_seq, pos));
+        CN_TRY(ld_position_at(st, st->prev_seq, pos));
         snprintf(message, sizeof message, "duplicate key: row %llu of source %llu repeats row %llu of source %llu",
                  row, source, (unsigned long long)get_u64be(pos + 4), (unsigned long long)(get_u64be(pos) >> 32));
     } else {
@@ -271,11 +271,19 @@ cn_status ld_node_props(struct ld_state *st)
     const uint8_t *pay = st->pay.ptr;
     uint64_t pos = get_u64le(pay + LD_NODE_PROPS_AT);
     const uint64_t end = get_u64le(pay + LD_NODE_PROPS_AT + 8);
+    uint64_t last = 0;
+    bool sorted = true;
+    if (!st->append) st->set_len = 0;
     while (pos < end) {
         struct ld_field field;
         CN_TRY(ld_next_field(st, &pos, end, &field));
         struct ld_prop prop = {0};
         CN_TRY(ld_vec_get(&st->props, field.index, &prop));
+        if (!st->append) {
+            CN_TRY(ld_vec_put(&st->prop_ids, st->set_len++, &prop.id));
+            sorted &= last <= prop.id;
+            last = prop.id;
+        }
         prop.count++;
         CN_TRY(ld_vec_put(&st->props, field.index, &prop));
         uint8_t key[16];
@@ -283,7 +291,7 @@ cn_status ld_node_props(struct ld_state *st)
         put_u64be(key + 8, st->cur_id);
         CN_TRY(ld_put_var(st, LD_S_PROPS, key, sizeof key, field.bytes, field.len));
     }
-    return CN_OK;
+    return sorted ? CN_OK : ld_ids_sort(&st->prop_ids, st->set_len);
 }
 
 cn_status ld_pass_node_build(struct ld_state *st)
@@ -294,11 +302,15 @@ cn_status ld_pass_node_build(struct ld_state *st)
         CN_TRY(ld_reader_open(st, 0, LD_S_NODES));
         CN_TRY(ld_stream_open(st, LD_S_PROPS));
         CN_TRY(ld_stream_open(st, LD_S_LABELS));
-        CN_TRY(store_tree_build_open(txn, FMT_KS_NODE, st->instance, 0, &st->build));
-        st->build_open = true;
+        if (st->parallel) {
+            CN_TRY(ld_stream_open(st, LD_S_NODE_INDEX));
+        } else {
+            CN_TRY(store_tree_build_open(txn, FMT_KS_NODE, st->instance, 0, &st->build));
+            st->build_open = true;
+        }
         st->sub = 1;
     }
-    for (;;) {
+    while (st->sub != 6) {
         if (!st->rec_loaded) {
             uint8_t head[12];
             cn_status status = ld_read(st, 0, head, sizeof head);
@@ -316,7 +328,11 @@ cn_status ld_pass_node_build(struct ld_state *st)
         }
         if (st->sub == 2) {
             CN_TRY(ld_node_labels(st));
-            CN_TRY(ld_node_set(st));
+            CN_TRY(ld_node_props(st));
+            // Interning can wait. The property stream must see the row only once.
+            st->sub = 7;
+        }
+        if (st->sub == 7) {
             // The last set's ids are the cache: a node whose set equals it reuses its id, with no store read.
             uint64_t *ids = st->aux.ptr;
             if (st->set_len <= LD_SET_CACHE_MAX) CN_TRY(ld_vec_read(&st->prop_ids, 0, st->set_len, ids));
@@ -348,12 +364,14 @@ cn_status ld_pass_node_build(struct ld_state *st)
             put_u64be(key + 10, st->cur_id);
             put_u64le(value, st->label_set);
             put_u64le(value + 8, st->set_id);
-            CN_TRY(store_tree_build_add(&st->build, &st->wait, (cn_slice){key, sizeof key},
-                                        (cn_slice){value, sizeof value}, false));
+            if (st->parallel)
+                CN_TRY(ld_put_var(st, LD_S_NODE_INDEX, key + 10, 8, value, sizeof value));
+            else
+                CN_TRY(store_tree_build_add(&st->build, &st->wait, (cn_slice){key, sizeof key},
+                                            (cn_slice){value, sizeof value}, false));
             st->sub = 4;
         }
         if (st->sub == 4) {
-            CN_TRY(ld_node_props(st));
             // Label records: (label, node).
             for (uint32_t i = 0; i < st->nlab; i++) {
                 uint64_t id, index;
@@ -369,9 +387,19 @@ cn_status ld_pass_node_build(struct ld_state *st)
             st->sub = 2;
         }
     }
-    CN_TRY(store_tree_build_end(&st->build, &st->wait, &st->refs[0]));
-    st->build_open = false;
-    ld_reader_close(st, 0);
+    if (st->parallel) {
+        if (st->sub != 6) {
+            ld_reader_close(st, 0);
+            CN_TRY(ld_stream_seal(st, LD_S_NODE_INDEX));
+            CN_TRY(ld_radix_sort(st, LD_S_NODE_INDEX, 8));
+            st->sub = 6;
+        }
+        CN_TRY(ld_build_tree(st, LD_S_NODE_INDEX, FMT_KS_NODE, 8, false, 0));
+    } else {
+        CN_TRY(store_tree_build_end(&st->build, &st->wait, &st->refs[0]));
+        st->build_open = false;
+        ld_reader_close(st, 0);
+    }
     CN_TRY(ld_stream_seal(st, LD_S_PROPS));
     CN_TRY(ld_stream_seal(st, LD_S_LABELS));
     return CN_OK;

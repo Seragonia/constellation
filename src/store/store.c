@@ -25,7 +25,8 @@ struct iter {
     uint64_t block_rows; /* rows next_block took whole from base blocks */
 };
 static_assert(sizeof(struct iter) <= STORE_ITER_BYTES);
-static_assert(sizeof(struct store_block) + sizeof(struct store_rows) + FMT_KEY_MAX + STORE_DVAL_MAX <= MEM_SLAB_BYTES);
+static_assert(sizeof(struct store_block) + sizeof(struct store_rows) + FMT_KEY_MAX + STORE_DVAL_MAX + 2 * FMT_PAGE_SIZE <=
+              MEM_SLAB_BYTES);
 
 uint64_t store_fixed_bytes(uint32_t claim_slots, uint32_t cat_entries)
 {
@@ -95,14 +96,32 @@ static void key_prefix(struct store_key *key, uint16_t tag, uint64_t graph, uint
 }
 
 /* The base tree of (tag, graph, index) from KS_TREEDIR in meta; *found false when it has none. */
-static cn_status base_lookup(struct txn *txn, const bt_tree *meta, bt_cursor *cur, uint16_t tag, uint64_t graph,
+cn_status store_base_lookup(struct txn *txn, const bt_tree *meta, bt_cursor *cur, uint16_t tag, uint64_t graph,
                              uint64_t index, bt_tree *out, bool *found)
 {
     const struct txn_env *env = txn_env(txn);
     struct store_key kbuf;
     store_key_treedir(&kbuf, tag, graph, index);
+    const struct txn_rebuild *build = txn_rebuild_get(txn);
+    for (uint32_t i = 0; build && txn_stmt(txn) >= build->stmt && i < build->n_trees; i++) {
+        if (build->trees[i].tag != tag || build->trees[i].graph != graph || build->trees[i].index != index) continue;
+        bt_tree_init(out, &build->trees[i].ref, base_crc32c(0, kbuf.b, kbuf.len), tag);
+        *found = out->ref.root.page_id != 0;
+        return CN_OK;
+    }
+    // A freeze can pass between choosing the live directory and seeking it. A reader
+    // then has a private directory for the rest of its snapshot. Retry against that copy.
     *found = false;
     cn_status status = bt_seek(cur, env->pool, env->sm, meta, store_key_slice(&kbuf), BT_GE);
+    if (!txn_can_write(txn)) {
+        sch_gate_shared(env->gate);
+        const bt_tree *pinned = txn_view(txn)->meta;
+        sch_gate_release(env->gate);
+        if (pinned != meta) {
+            bt_cursor_close(cur);
+            status = bt_seek(cur, env->pool, env->sm, pinned, store_key_slice(&kbuf), BT_GE);
+        }
+    }
     if (status == CN_OK) {
         cn_slice key, val;
         bool lob = false;
@@ -125,6 +144,22 @@ static cn_status base_lookup(struct txn *txn, const bt_tree *meta, bt_cursor *cu
 static cn_status vis_d(void *ctx, uint64_t writer, uint32_t stmt, bool *visible, uint64_t *csn)
 {
     struct iter *iter = ctx;
+    const struct txn_rebuild *r = txn_rebuild_get(iter->txn);
+    if (r && r->folded && txn_stmt(iter->txn) >= r->stmt && (writer != txn_id(iter->txn) || stmt < r->stmt)) {
+        for (uint32_t i = 0; i < r->n_trees; i++) {
+            if (r->trees[i].tag != iter->tag || r->trees[i].graph != iter->graph || r->trees[i].index != iter->index)
+                continue;
+            if (r->prop) {
+                base_cursor key = {iter->m.d_key + iter->m.prefix_len, iter->m.d_key + iter->m.d_len};
+                uint64_t prop;
+                if (!base_rd_u64be(&key, &prop)) return CN_ERR_CORRUPT_PAGE;
+                if (prop != r->prop) break;
+            }
+            *visible = false;
+            *csn = 0;
+            return CN_OK;
+        }
+    }
     if (!iter->dict) return txn_version_visible(iter->txn, writer, stmt, false, visible, csn);
     // Dictionary rule 3: any committed version, whatever the snapshot; an interning sees its own.
     if (writer != 0 && writer == txn_id(iter->txn)) {
@@ -156,7 +191,7 @@ static cn_status iter_rebase(void *ctx, const bt_tree **base)
     }
     sch_gate_release(env->gate);
     bool found = false;
-    CN_TRY(base_lookup(iter->txn, iter->meta, &iter->m.base, iter->tag, iter->graph, iter->index, &iter->base, &found));
+    CN_TRY(store_base_lookup(iter->txn, iter->meta, &iter->m.base, iter->tag, iter->graph, iter->index, &iter->base, &found));
     *base = found ? &iter->base : nullptr;
     return CN_OK;
 }
@@ -188,7 +223,7 @@ static cn_status iter_start(struct iter *iter, struct txn *txn, uint16_t tag, ui
     sch_gate_release(env->gate);
     // On the current view a base read before fold_gen could be one a drain has since replaced and trimmed. A read-write
     // transaction keeps the live delta after a freeze, so its base comes from the live meta too (iter_rebase).
-    if (frozen) CN_TRY(base_lookup(txn, iter->meta, &iter->m.base, tag, graph, index, &iter->base, &found));
+    if (frozen) CN_TRY(store_base_lookup(txn, iter->meta, &iter->m.base, tag, graph, index, &iter->base, &found));
     CN_TRY(store_merge_open(&iter->m, env->pool, env->sm, delta, found ? &iter->base : nullptr, block, low, high,
                             info->merge_sum, pred, vis_d, iter, frozen ? nullptr : env->fold_gen,
                             frozen ? nullptr : iter_rebase, iter));
@@ -214,7 +249,11 @@ cn_status store_iter_open(struct store_iter *iter, struct txn *txn, const struct
     ptr += sizeof(struct store_rows);
     state->bytes = ptr;
     state->cap = (uint32_t)((uint8_t *)state->slab.ptr + MEM_SLAB_BYTES - ptr);
+    // The last pages hold copies: the parent of a walk's leaves, and a second leaf where values borrow from the first.
+    if (state->block) state->cap -= FMT_PAGE_SIZE * (info->has_value ? 2 : 1);
     cn_status status = iter_start(state, txn, keyspace, graph, index, low, high, state->block, pred);
+    if (state->block) state->m.copies.parent = state->bytes + state->cap;
+    if (state->block && info->has_value) state->m.copies.bytes[1] = state->bytes + state->cap + FMT_PAGE_SIZE;
     if (status != CN_OK) store_iter_close(iter);
     return status;
 }
@@ -286,50 +325,33 @@ cn_status store_iter_next_rows(struct store_iter *iter, const struct store_rows 
     return rows->n == 0 ? CN_EOF : CN_OK;
 }
 
-static uint64_t rd_le(const uint8_t *ptr)
-{
-    uint64_t val = 0;
-    for (uint32_t i = 0; i < 8; i++) val |= (uint64_t)ptr[i] << (8 * i);
-    return val;
-}
-
 /* A run of base rows that no delta row interrupts goes to out column by column, without the per-row merge. */
-static cn_status block_take(struct iter *state, struct fmt_block *out, uint32_t first, uint32_t n)
+static cn_status block_take(struct iter *state, struct fmt_block *out, uint32_t first, uint32_t n, struct fmt_numbers *numbers)
 {
     const struct fmt_block *blk = state->m.block;
-    uint32_t take = 0, used = 0;
-    for (; take < n && out->has_value; take++) {
-        const struct fmt_value_ref *val = &blk->values[first + take];
-        const bool scalar = val->body.len == 0 && (val->tag == FMT_TAG_INTEGER || val->tag == FMT_TAG_FLOAT);
-        const uint32_t len = scalar ? 8 : (uint32_t)val->body.len;
-        if (1 + len > state->cap - used) break;
-        uint8_t *bytes = state->bytes + used;
-        // The same bytes the row-at-a-time path gives: the tag, then the body, a scalar as its 8 LE bytes.
-        if (val->tag == FMT_TAG_LOB_REF) {
-            memcpy(bytes, val->body.ptr, len);
-            out->values[take] = (struct fmt_value_ref){.body = {bytes, len}, .tag = FMT_TAG_LOB_REF};
-            used += len;
-            continue;
+    if (out->has_value) {
+        const struct fmt_numbers *v = &state->block->numbers;
+        if (!v->tag) {
+            memcpy(out->values, blk->values + first, n * sizeof *out->values);
+        } else if (numbers) {
+            *numbers = *v;
+            numbers->first = first;
+        } else {
+            for (uint32_t i = 0; i < n; i++) out->values[i] = fmt_value_at(v, first + i);
         }
-        bytes[0] = val->tag;
-        if (scalar)
-            for (uint32_t i = 0; i < 8; i++) bytes[1 + i] = (uint8_t)(val->scalar >> (8 * i));
-        else if (len != 0)
-            memcpy(bytes + 1, val->body.ptr, len);
-        out->values[take] = (struct fmt_value_ref){.body = {bytes + 1, len}, .tag = val->tag};
-        used += 1 + len;
+        // Keep this block's borrowed bodies alive while the merge reads its lookahead.
+        state->m.copies.next = state->m.copies.at ^ 1;
     }
-    if (!out->has_value) take = n;
-    if (take == 0) return CN_OK;
     for (uint32_t col = 0; col < out->arity; col++)
-        memcpy(out->columns[col], &blk->columns[col][first], (size_t)take * sizeof blk->columns[col][0]);
-    out->n_rows = take;
-    state->block_rows += take;
-    return store_merge_block_skip(&state->m, first + take - 1);
+        memcpy(out->columns[col], &blk->columns[col][first], (size_t)n * sizeof blk->columns[col][0]);
+    out->n_rows = n;
+    state->block_rows += n;
+    return store_merge_block_skip(&state->m);
 }
 
-cn_status store_iter_next_block(struct store_iter *iter, struct fmt_block *out)
+cn_status store_iter_next_column(struct store_iter *iter, struct fmt_block *out, struct fmt_numbers *numbers)
 {
+    if (numbers) numbers->tag = 0;
     struct iter *state = (struct iter *)iter->opaque;
     if (!state->packed) return CN_ERR_ARGUMENT;
     const struct fmt_keyspace_info *info = fmt_keyspace(state->tag);
@@ -342,10 +364,7 @@ cn_status store_iter_next_block(struct store_iter *iter, struct fmt_block *out)
     if (!state->pending && !state->eof) {
         uint32_t first = 0, n = 0;
         CN_TRY(store_merge_block_rest(&state->m, &first, &n));
-        if (n != 0) {
-            CN_TRY(block_take(state, out, first, n));
-            if (out->n_rows != 0) return CN_OK;
-        }
+        if (n != 0) return block_take(state, out, first, n, numbers);
     }
     uint32_t used = 0;
     cn_status status = CN_OK;
@@ -369,13 +388,11 @@ cn_status store_iter_next_block(struct store_iter *iter, struct fmt_block *out)
         for (uint32_t col = 0; col < info->key_cols; col++) {
             const uint32_t width = store_col_bytes(state->tag, col);
             if (key.len < pos + width) return CN_ERR_CORRUPT_PAGE;
-            uint64_t val = 0;
-            for (uint32_t i = 0; i < width; i++) val = val << 8 | key.ptr[pos + i];
-            out->columns[col][rows] = val;
+            out->columns[col][rows] = width == 8 ? base_be64(key.ptr + pos) : key.ptr[pos];
             pos += width;
         }
         for (uint32_t col = info->key_cols; col < info->arity; col++)
-            out->columns[col][rows] = rd_le(value.ptr + (size_t)(col - info->key_cols) * 8);
+            out->columns[col][rows] = base_le64(value.ptr + (size_t)(col - info->key_cols) * 8);
         if (info->has_value) {
             // Values move to the slab, since the next row reuses the merge's buffer.
             memcpy(state->bytes + used, value.ptr + extra, value.len - extra);
@@ -394,6 +411,17 @@ cn_status store_iter_next_block(struct store_iter *iter, struct fmt_block *out)
 uint64_t store_iter_block_rows(const struct store_iter *iter)
 {
     return ((const struct iter *)iter->opaque)->block_rows;
+}
+
+uint64_t store_iter_base_leaf(const struct store_iter *iter)
+{
+    const struct store_merge *merge = &((const struct iter *)iter->opaque)->m;
+    return merge->b_has ? bt_cursor_leaf(&merge->base) : 0;
+}
+
+void store_iter_retire(struct store_iter *iter, struct txn_rebuild *replacement)
+{
+    ((struct iter *)iter->opaque)->m.retire = replacement;
 }
 
 void store_iter_close(struct store_iter *iter)
@@ -434,6 +462,113 @@ cn_status store_first_row(struct txn *txn, uint16_t tag, uint64_t graph, uint64_
     return status == CN_EOF ? CN_OK : status;
 }
 
+/* Check a sorted update in two walks. A gap seeks directly to the next requested node. */
+cn_status store_update_existing(struct txn *txn, uint64_t graph, uint64_t prop, struct store_update *rows,
+                                uint32_t n, bool read)
+{
+    struct point *point = sch_worker_scratch(txn_env(txn)->sch, 1).ptr;
+    for (uint32_t pass = 0; pass < 2; pass++) {
+        uint16_t tag = pass ? FMT_KS_NPROP : FMT_KS_NODE;
+        struct store_key key, high;
+        store_key_ids(&key, tag, (const uint64_t[]){graph, prop}, 1 + pass);
+        high = key;
+        store_key_u64(&high, rows[n - 1].node);
+        store_key_u8(&high, 0);
+        memset(&point->it, 0, sizeof point->it);
+        cn_status status = CN_OK;
+        for (uint32_t i = 0; i < n && status == CN_OK; i++) {
+            store_key_u64(&key, rows[i].node);
+            if (!i)
+                status = iter_start(&point->it, txn, tag, graph, 0, store_key_slice(&key), store_key_slice(&high),
+                                    &point->block, nullptr);
+            else if (rows[i].node != rows[i - 1].node + 1)
+                status = store_merge_range(&point->it.m, store_key_slice(&key), store_key_slice(&high));
+            cn_slice at, value;
+            bool lob;
+            if (status == CN_OK) status = store_merge_next(&point->it.m, &at, &value, &lob);
+            if (status != CN_OK) break;
+            if (at.len != key.len || memcmp(at.ptr, key.b, key.len) || (pass && lob)) {
+                status = CN_EOF;
+                break;
+            }
+            base_cursor cur = {value.ptr, value.ptr + value.len};
+            struct fmt_node_row node;
+            val_ref old;
+            if (lob || !(pass ? val_decode(&cur, &old) : fmt_node_row_decode(&cur, &node)) || cur.p != cur.end)
+                status = CN_ERR_CORRUPT_PAGE;
+            else if (pass && read) {
+                if (old.tag != FMT_TAG_INTEGER && old.tag != FMT_TAG_FLOAT) status = CN_EOF;
+                else rows[i].value = old;
+            }
+            key.len -= 8;
+        }
+        if (point->it.open) store_merge_close(&point->it.m);
+        CN_TRY(status);
+    }
+    return CN_OK;
+}
+
+/* The next run of one type in one direction. after holds the last edge and direction across turns. */
+cn_status store_incidents(struct txn *txn, uint64_t graph, uint64_t node, uint64_t *after, struct store_incidents *out)
+{
+    struct point *point = sch_worker_scratch(txn_env(txn)->sch, 1).ptr;
+    out->n = out->phase = 0;
+    for (uint16_t tag = FMT_KS_OUT; tag <= FMT_KS_IN; tag++) {
+        if (tag < after[4]) continue;
+        bool reverse = tag == FMT_KS_IN;
+        struct store_key low, high;
+        store_key_ids(&low, tag, (const uint64_t[]){graph, node}, 2);
+        if (tag == after[4] && after[3]) {
+            store_key_u64(&low, after[1]);
+            store_key_u64(&low, after[reverse ? 0 : 2]);
+            store_key_u64(&low, after[3]);
+            store_key_u8(&low, 0);
+        }
+        store_key_ids(&high, tag, (const uint64_t[]){graph, node + 1}, 2);
+        const cn_slice end = node == UINT64_MAX ? (cn_slice){nullptr, 0} : store_key_slice(&high);
+        memset(&point->it, 0, sizeof point->it);
+        cn_status status = iter_start(&point->it, txn, tag, graph, 0, store_key_slice(&low), end, &point->block, nullptr);
+        while (status == CN_OK && out->n < STORE_INCIDENT_ROWS) {
+            cn_slice key, value;
+            bool lob;
+            status = store_merge_next(&point->it.m, &key, &value, &lob);
+            if (status != CN_OK) break;
+            if (key.len != 42) {
+                status = CN_ERR_CORRUPT_PAGE;
+                break;
+            }
+            uint64_t *rel = out->rel[out->n];
+            for (uint32_t i = 0; i < 4; i++) {
+                uint64_t id = 0;
+                for (uint32_t j = 0; j < 8; j++) id = id << 8 | key.ptr[10 + 8 * i + j];
+                rel[reverse && (i == 0 || i == 2) ? 2 - i : i] = id;
+            }
+            if (out->n && rel[1] != out->rel[0][1]) break;
+            if (!reverse) {
+                uint64_t props;
+                base_cursor cur = {value.ptr, value.ptr + value.len};
+                if (lob || !base_rd_u64le(&cur, &props) || cur.p != cur.end) {
+                    status = CN_ERR_CORRUPT_PAGE;
+                    break;
+                }
+                if (props) {
+                    if (!out->n) out->n = 1;
+                    break;
+                }
+            }
+            out->n++;
+        }
+        if (point->it.open) store_merge_close(&point->it.m);
+        if (status != CN_EOF) CN_TRY(status);
+        if (out->n) {
+            out->exhausted = status == CN_EOF;
+            after[4] = tag;
+            break;
+        }
+    }
+    return CN_OK;
+}
+
 cn_status store_row_lob(const struct txn *txn, cn_slice value, lob_loc *out)
 {
     struct fmt_lob lob;
@@ -467,7 +602,7 @@ cn_status store_stat_read(struct txn *txn, uint64_t graph, uint8_t stat, const u
     *value = 0;
     if (!found) return CN_OK;
     if (lob || len != 9 || val[0] != FMT_TAG_INTEGER) return CN_ERR_CORRUPT_PAGE;
-    *value = (int64_t)rd_le(val + 1);
+    *value = (int64_t)base_le64(val + 1);
     return CN_OK;
 }
 
@@ -569,7 +704,7 @@ cn_status store_tree_shape(struct txn *txn, uint16_t keyspace, uint64_t graph, u
     CN_ASSERT(sch_on_worker());
     struct point *point = sch_worker_scratch(txn_env(txn)->sch, 1).ptr;
     bool found = false;
-    CN_TRY(base_lookup(txn, txn_view(txn)->meta, &point->it.m.base, keyspace, graph, index, &point->it.base, &found));
+    CN_TRY(store_base_lookup(txn, txn_view(txn)->meta, &point->it.m.base, keyspace, graph, index, &point->it.base, &found));
     *out = (struct store_shape){0};
     if (found)
         *out = (struct store_shape){.pages = point->it.base.ref.n_pages,

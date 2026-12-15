@@ -83,22 +83,15 @@ static cn_status take_prop(void *arg, uint64_t prop, cn_slice value_enc, bool is
     return CN_OK;
 }
 
-static uint64_t u64_le(const uint8_t *bytes)
-{
-    uint64_t value = 0;
-    for (uint32_t i = 0; i < 8; i++) value |= (uint64_t)bytes[i] << (8 * i);
-    return value;
-}
-
 /* The element of a top-k row: a node, or a relationship whose source, type and target ride in the payload. */
 static struct store_owner owner_at(const struct search_work *work, uint64_t owner, const uint8_t *payload)
 {
     if (!rels(work)) return (struct store_owner){.kind = FMT_TAG_NODE, .graph = work->index.graph, .node = owner};
     return (struct store_owner){.kind = FMT_TAG_RELATIONSHIP,
                                 .graph = work->index.graph,
-                                .node = u64_le(payload),
-                                .type = u64_le(payload + 8),
-                                .dst = u64_le(payload + 16),
+                                .node = base_le64(payload),
+                                .type = base_le64(payload + 8),
+                                .dst = base_le64(payload + 16),
                                 .rel_id = owner};
 }
 

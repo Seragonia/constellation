@@ -29,17 +29,10 @@ static void sip_absorb(base_siphash *state, uint64_t word)
     state->v0 ^= word;
 }
 
-static uint64_t load_u64le(const uint8_t *bytes)
-{
-    uint64_t value = 0;
-    for (uint32_t i = 0; i < 8; i++) value |= (uint64_t)bytes[i] << (8 * i);
-    return value;
-}
-
 void base_siphash_init(base_siphash *state, const uint8_t key[16], uint32_t c_rounds, uint32_t d_rounds, bool wide)
 {
-    uint64_t key_low = load_u64le(key);
-    uint64_t key_high = load_u64le(key + 8);
+    uint64_t key_low = base_le64(key);
+    uint64_t key_high = base_le64(key + 8);
     *state = (base_siphash){
         .v0 = key_low ^ 0x736f6d6570736575,
         .v1 = key_high ^ 0x646f72616e646f6d ^ (wide ? 0xee : 0),
@@ -62,7 +55,7 @@ void base_siphash_update(base_siphash *state, const uint8_t *bytes, size_t n)
         sip_absorb(state, state->tail);
         state->tail = 0;
     }
-    for (; n - i >= 8; i += 8) sip_absorb(state, load_u64le(bytes + i));
+    for (; n - i >= 8; i += 8) sip_absorb(state, base_le64(bytes + i));
     for (uint32_t shift = 0; i < n; i++, shift += 8) state->tail |= (uint64_t)bytes[i] << shift;
 }
 

@@ -22,6 +22,8 @@ struct store_key {
     uint16_t len;
     uint8_t b[STORE_DKEY_MAX];
 };
+cn_status store_base_lookup(struct txn *txn, const bt_tree *meta, bt_cursor *cur, uint16_t tag, uint64_t graph,
+                            uint64_t index, bt_tree *out, bool *found);
 
 void store_key_tag(struct store_key *key, uint16_t tag);
 void store_key_u8(struct store_key *key, uint8_t val);
@@ -62,12 +64,17 @@ typedef cn_status store_vis_fn(void *ctx, uint64_t writer, uint32_t stmt, bool *
 typedef cn_status store_rebase_fn(void *ctx, const bt_tree **base);
 
 struct store_block {
+    struct fmt_numbers numbers;
     struct fmt_block decoded;
     uint8_t bytes[FMT_PAGE_SIZE];
 };
 
 /* The merged stream of 05-tree.md over one delta and one base tree, one logical key at a time. */
+uint64_t store_iter_base_leaf(const struct store_iter *iter);
+void store_iter_retire(struct store_iter *iter, struct txn_rebuild *replacement);
+
 struct store_merge {
+    struct txn_rebuild *retire;
     bt_cursor delta;
     bt_cursor base;
     buf_pool *pool;
@@ -76,6 +83,7 @@ struct store_merge {
     const bt_tree *base_tree;    /* null or rootless: no base */
     struct fmt_block *block;     /* packed base: the block being read, caller memory */
     struct store_block *block_mem; /* the caller's block, for a base that appears after a drain */
+    struct bt_copies copies;
     store_rebase_fn *rebase;     /* on the current view: finds the base after each read of fold_gen */
     void *rebase_ctx;
     const struct bt_pred *pred;
@@ -116,10 +124,17 @@ struct store_merge {
 [[nodiscard]] cn_status store_merge_next(struct store_merge *merge, cn_slice *key, cn_slice *value, bool *is_lob);
 void store_merge_close(struct store_merge *merge);
 /* The rows from the base row under the cursor to its block's end, when they are the next rows as they stand: in range,
- * no delta key at or before the last of them, no fold since the last read. n is 0 otherwise. */
+ * no delta key at or before the last of them, no fold since the last read. Leaves the cursor on their last row
+ * for store_merge_block_skip, or n is 0 and the cursor does not move. */
 [[nodiscard]] cn_status store_merge_block_rest(struct store_merge *merge, uint32_t *first, uint32_t *n);
-/* Moves past the block's rows up to row, as if store_merge_next had returned each. */
-[[nodiscard]] cn_status store_merge_block_skip(struct store_merge *merge, uint32_t row);
+[[nodiscard]] cn_status store_merge_block_skip(struct store_merge *merge);
+
+cn_status store_change_set(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait, uint64_t props,
+                           uint64_t prop, bool add, uint64_t *out);
+cn_status store_build_value(struct txn *txn, struct store_tree_build *builder, struct sch_wait_desc *wait,
+                            cn_slice key, const val_ref *value);
+cn_status store_build_begin(struct txn *txn, const struct run_ctx *ctx, uint16_t keyspace, uint64_t graph,
+                            uint64_t sub_id, uint64_t owner, uint64_t number, struct store_tree_build *builder);
 
 /* Maintenance claims: at most one drain, trim or purge step per base tree at once, in a fixed table. */
 struct store_claim {
@@ -327,6 +342,14 @@ struct store_dict_lob {
 [[nodiscard]] cn_status store_rel_props(struct txn *txn, const struct store_owner *owner, bool *found,
                                         uint64_t *prop_set);
 
+struct store_incidents {
+    uint64_t rel[STORE_INCIDENT_ROWS][4];
+    uint32_t n, phase;
+    bool exhausted;
+    struct store_wstate change;
+};
+cn_status store_incidents(struct txn *txn, uint64_t graph, uint64_t node, uint64_t *after, struct store_incidents *out);
+
 /* A statement's index-maintenance state, in txn_stmt_state: one slab of the statement's account, one entry per
  * registered index, freed by store_stmt_clear. */
 struct store_stmt_index {
@@ -347,8 +370,14 @@ struct store_stmt {
     const struct run_ctx *ctx;
     uint32_t ticket; /* its interning ticket, index + 1; 0 when none */
     uint32_t old_len;
+    struct store_wstate pending_set;
+    uint64_t pending_props;
+    bool pending_add, set_wait, edge_filter;
     bool old_lob; /* old holds a large value's locator */
-    uint8_t old[FMT_INLINE_VALUE_MAX];
+    union {
+        uint8_t old[FMT_INLINE_VALUE_MAX];
+        struct store_incidents incidents;
+    };
     struct store_dict_lob lob; /* the database copy of a large property value being set */
     struct tmp_stream
         deferred; /* what store_stmt_check reads at the statement's end: foreign-key groups, endpoint records */
@@ -358,6 +387,7 @@ struct store_stmt {
 };
 enum : uint32_t {
     STORE_STMT_INDEXES = (MEM_SLAB_BYTES - sizeof(struct store_stmt)) / sizeof(struct store_stmt_index),
+    STORE_EDGE_BYTES = MEM_SLAB_BYTES - sizeof(struct store_stmt),
 };
 
 struct store {

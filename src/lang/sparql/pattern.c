@@ -365,13 +365,16 @@ cn_status sparql_scan(struct sparql_lower *lower, plan_ref subject, plan_ref pre
     struct plan_quad quad = {0};
     struct graph_ctx ctx;
     plan_ref syms[4] = {0};
-    CN_TRY(position(lower, subject, &quad.s, &syms[0]));
-    CN_TRY(position(lower, predicate, &quad.p, &syms[1]));
-    CN_TRY(position(lower, object, &quad.o, &syms[2]));
+    if (subject != 0) {
+        CN_TRY(position(lower, subject, &quad.s, &syms[0]));
+        CN_TRY(position(lower, predicate, &quad.p, &syms[1]));
+        CN_TRY(position(lower, object, &quad.o, &syms[2]));
+    }
     CN_TRY(graph_of(lower, graph, &ctx));
     quad.g = ctx.g;
     syms[3] = ctx.sym;
-    struct plan_scan record = {.element = PLAN_ELEMENT_QUAD, .graph = lower->graph, .dataset = ctx.dataset};
+    struct plan_scan record = {.element = PLAN_ELEMENT_QUAD, .graph = lower->graph, .dataset = ctx.dataset,
+                               .graph_names = subject == 0};
     CN_TRY(sparql_rec_new(lower, &quad, sizeof quad, &record.quad));
     *out = (struct sparql_item){.what = ITEM_PATTERN, .offset = pos, .n = 4};
     CN_TRY(sparql_node(lower, PLAN_OP_SCAN, 0, &record, sizeof record, &out->a));
@@ -660,11 +663,8 @@ static cn_status graph_nodes(struct sparql_lower *lower, plan_ref graph, bool by
 static cn_status subject_graphs(struct sparql_lower *lower, plan_ref graph, plan_ref s_expr, uint64_t pos,
                                 struct sparql_item *out)
 {
-    plan_ref subject = 0, predicate = 0, object = 0, g_col = 0, g_sym = 0;
-    CN_TRY(sparql_hidden_term(lower, &subject));
-    CN_TRY(sparql_hidden_term(lower, &predicate));
-    CN_TRY(sparql_hidden_term(lower, &object));
-    CN_TRY(sparql_scan(lower, subject, predicate, object, graph, pos, out));
+    plan_ref g_col = 0, g_sym = 0;
+    CN_TRY(sparql_scan(lower, 0, 0, 0, graph, pos, out));
     CN_TRY(column_sym(lower, out, 3, &g_sym));
     struct plan_project pair = {0};
     struct plan_distinct distinct = {0};

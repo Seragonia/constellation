@@ -1,9 +1,11 @@
 """x_harness_gremlin_values: the Gremlin adapter's value grammar, scenario reader, judging and GraphSON loader."""
 
+import io
 import sys
 import unittest
 import zlib
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I leaves the script's directory off the path
 
@@ -94,6 +96,19 @@ class ValueGrammar(unittest.TestCase):
 
 
 class Scenarios(unittest.TestCase):
+    def test_skip_and_failure(self) -> None:
+        cases = [gremlin.Scenario("skip", (), excluded=next(iter(gremlin.EXCLUDED_TAGS.values())))]
+        with (
+            patch.object(gremlin.tck, "parse_feature"),
+            patch.object(gremlin, "scenarios", return_value=cases),
+            patch("sys.stdout", new_callable=io.StringIO) as log,
+        ):
+            self.assertEqual(gremlin.run_feature(Path("x"), None), gremlin.EXIT_OK)
+            self.assertIn("0 passed, 0 failed, 1 skipped", log.getvalue())
+            cases.append(gremlin.Scenario("run", ()))
+            self.assertEqual(gremlin.run_feature(Path("x"), None), gremlin.EXIT_FAILED)
+            self.assertIn("0 passed, 1 failed, 1 skipped", log.getvalue())
+
     def test_counts_and_exclusions(self) -> None:
         features = gremlin.discover()
         self.assertEqual(gremlin.check_counts(features), (159, 2095))

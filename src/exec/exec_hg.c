@@ -16,8 +16,8 @@ enum : uint32_t {
 
 uint64_t exec_hg_test_mask = UINT64_MAX;
 bool exec_hg_test_fixed = false;
-uint64_t exec_hg_test_spilled = 0;
-uint64_t exec_hg_test_moved = 0;
+_Atomic uint64_t exec_hg_test_spilled = 0;
+_Atomic uint64_t exec_hg_test_moved = 0;
 
 /* A vector of slabs addressed by index through a directory of up to HG_DIRS directory slabs. */
 struct hg_vec {
@@ -256,7 +256,7 @@ static bool hg_slot_put(struct exec_hg *hg, uint64_t hash, uint64_t seq, uint32_
     uint64_t j = i;
     while (j < n && *hg_slot(&hg->segs, j) != 0) j++;
     if (j == n) return false;
-    exec_hg_test_moved += j - i;
+    if (j != i) exec_hg_test_moved += j - i;
     for (; j > i; j--) *hg_slot(&hg->segs, j) = *hg_slot(&hg->segs, j - 1);
     *hg_slot(&hg->segs, i) = (hash & 0xFFFFFFFF00000000ull) | ref;
     return true;
@@ -499,7 +499,7 @@ static cn_status hg_clear(struct exec_hg *hg)
     return CN_OK;
 }
 
-static cn_status hg_writer_add(struct exec_hg *hg, struct hg_part *part, const struct exec_hg_rec *rec)
+static cn_status hg_writer_add(struct exec_hg *hg, struct hg_part *part, struct exec_hg_rec *rec)
 {
     if (!part->seen) {
         part->seen = true;
@@ -507,7 +507,17 @@ static cn_status hg_writer_add(struct exec_hg *hg, struct hg_part *part, const s
     } else if (part->hash != rec->hash) {
         part->same = false;
     }
-    return hg_part_append(hg, part, (const uint8_t *)rec, exec_hg_record_bytes(rec->key_len, rec->body_len));
+    // Integer sums leave the floating accumulator and decimal buffer empty.
+    static const uint8_t zeros[16] = {0};
+    uint32_t size = exec_hg_record_bytes(rec->key_len, rec->body_len);
+    uint32_t end = exec_hg_record_bytes(rec->key_len, hg->spec.state_bytes);
+    uint32_t kept = hg->spec.state_bytes;
+    const uint8_t *bytes = (const uint8_t *)rec;
+    while (kept >= 16 && !memcmp(exec_hg_body(rec) + kept - 16, zeros, 16)) kept -= 16;
+    rec->omitted = hg->spec.state_bytes - kept;
+    if (!rec->omitted) return hg_part_append(hg, part, bytes, size);
+    CN_TRY(hg_part_append(hg, part, bytes, end - rec->omitted));
+    return hg_part_append(hg, part, bytes + end, size - end);
 }
 
 /* Every record of the table goes to its partition's writer, in table order, and the table is emptied. */
@@ -612,10 +622,17 @@ static cn_status hg_read_one(struct exec_hg *hg, struct exec_hg_rec **rec)
     struct exec_hg_rec *head = (struct exec_hg_rec *)(void *)slab;
     if (head->key_len > EXEC_HG_RECORD_MAX || head->body_len > EXEC_HG_RECORD_MAX) return hg_corrupt(hg);
     uint32_t size = exec_hg_record_bytes(head->key_len, head->body_len);
-    if (size > EXEC_HG_RECORD_MAX) return hg_corrupt(hg);
-    status = hg_read_exact(hg, slab + EXEC_HG_REC_BYTES, size - EXEC_HG_REC_BYTES);
+    if (size > EXEC_HG_RECORD_MAX || hg->spec.state_bytes > head->body_len || head->omitted > hg->spec.state_bytes)
+        return hg_corrupt(hg);
+    status = hg_read_exact(hg, slab + EXEC_HG_REC_BYTES, size - EXEC_HG_REC_BYTES - head->omitted);
     if (status == CN_EOF) return hg_corrupt(hg);
     CN_TRY(status);
+    if (head->omitted) {
+        uint32_t end = exec_hg_record_bytes(head->key_len, hg->spec.state_bytes);
+        memmove(slab + end, slab + end - head->omitted, size - end);
+        memset(slab + end - head->omitted, 0, head->omitted);
+        head->omitted = 0;
+    }
     *rec = head;
     return CN_OK;
 }

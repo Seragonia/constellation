@@ -253,11 +253,54 @@ static void install_body(void *arg, uint32_t, int *failed)
     CN_CHECK(txn_test_commit(test, first) == CN_OK && txn_test_commit(test, third) == CN_OK);
 }
 
+/* The next key after two absent groups is still checked, even if it is the batch's last key. */
+static void install_gap_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    struct txn *first = begin(test, 0), *second = begin(test, 0);
+    CN_CHECK(first && second && txn_test_write(test, first, 4, 1) == CN_OK);
+    uint64_t dead;
+    CN_CHECK(txn_guard_solo(first, &dead));
+    txn_unguard_solo(test->mgr);
+    uint32_t stmt, done = 0, guards[4];
+    CN_CHECK(txn_stmt_begin(second, true, &stmt) == CN_OK);
+    uint8_t keys[4][TXN_TEST_KEY + FMT_VERSION_SUFFIX_BYTES], value[2] = {FMT_DELTA_VALUE, 2};
+    struct bt_update items[4];
+    for (uint32_t i = 0; i < 4; i++) {
+        cn_slice key = txn_test_key(keys[i], i + 1);
+        CN_CHECK(txn_redo_append(second, FMT_REC_PUT, key, (cn_slice){value + 1, 1}, false, 0) == CN_OK);
+        txn_suffix(keys[i] + key.len, txn_id(second), stmt);
+        items[i] = (struct bt_update){{keys[i], sizeof keys[i]}, {value, 2}};
+        uint32_t guard = txn_guard_index(test->mgr, key), j = i;
+        while (j && guards[j - 1] > guard) {
+            guards[j] = guards[j - 1];
+            j--;
+        }
+        guards[j] = guard;
+    }
+    struct sm_edit *edit = &test->edit[txn_test_worker];
+    CN_CHECK(bt_test_begin(&test->b, edit, &test->mgr->delta, 1) == CN_OK);
+    txn_key_guard_n(test->mgr, guards, 4);
+    cn_status status = txn_install_leaf(second, edit, &test->cur[txn_test_worker], items, 4, &done);
+    txn_key_unguard_n(test->mgr, guards, 4);
+    CN_CHECK(bt_test_end(&test->b, edit, status) == CN_ERR_CONFLICT && done == 0);
+    CN_CHECK(txn_stmt_end(second, status) == CN_ERR_CONFLICT);
+    CN_CHECK(!txn_guard_solo(first, &dead));
+    uint64_t aborted = txn_id(second);
+    txn_rollback(second);
+    CN_CHECK(atomic_load(&test->mgr->last_abort) == aborted);
+    CN_CHECK(txn_guard_solo(first, &dead));
+    CN_CHECK(dead == aborted);
+    txn_unguard_solo(test->mgr);
+    txn_rollback(first);
+}
+
 CN_TEST(u_txn_install_rules)
 {
     struct txn_test *test = &vis_test;
     CN_CHECK(txn_test_start(test, 0) == CN_OK);
     CN_CHECK(buf_test_run(&test->b.s.base, 1, install_body, test));
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, install_gap_body, test));
     txn_test_stop(test);
 }
 

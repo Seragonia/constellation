@@ -1,5 +1,6 @@
 #include "store_double.h"
 #include "txn.h"
+#include "store_rebuild.h"
 
 struct store_double store_dbl;
 
@@ -218,6 +219,13 @@ cn_status store_node_set_labels(struct txn *, struct store_wstate *wstate, struc
     return CN_OK;
 }
 
+cn_status store_detach_edges(struct txn *, struct store_wstate *, struct sch_wait_desc *, uint64_t,
+                             struct store_detach *group, uint32_t)
+{
+    group->complete = false;
+    return CN_OK;
+}
+
 cn_status store_node_delete(struct txn *, struct store_wstate *wstate, struct sch_wait_desc *, uint64_t graph,
                             uint64_t node, bool detach)
 {
@@ -274,6 +282,19 @@ cn_status store_pmeta_del(struct txn *, struct store_wstate *, struct sch_wait_d
                           uint64_t, uint64_t, uint64_t)
 {
     return CN_ERR_INTERNAL;
+}
+
+cn_status store_rebuild(struct txn *, struct sch_wait_desc *, uint64_t, uint64_t, const uint8_t *, uint32_t,
+                        uint32_t, store_update_fn *, void *, uint32_t)
+{
+    return CN_EOF;
+}
+
+cn_status store_prop_updates(struct txn *, struct store_wstate *, struct sch_wait_desc *, uint64_t, uint64_t,
+                             struct store_update *, uint32_t, store_update_fn *, void *)
+{
+    store_dbl.update_batches++;
+    return CN_EOF;
 }
 
 cn_status store_prop_put(struct txn *, struct store_wstate *wstate, struct sch_wait_desc *,
@@ -440,6 +461,7 @@ static uint32_t sd_entry(uint16_t tag, uint64_t index, uint32_t idx, uint8_t *ou
         if (idx >= store_dbl.n_rels) return 0;
         const struct sd_rel *rel = &store_dbl.rel[idx];
         if (!rel->live) return 1;
+        if (tag == FMT_KS_IN && rel->id == store_dbl.missing_in) return 1;
         if (tag == FMT_KS_RTYPE)
             return sd_put(out, tag, (const uint64_t[]){rel->graph, rel->type, rel->src, rel->id}, 4);
         const bool fwd = tag == FMT_KS_OUT;
@@ -589,8 +611,9 @@ cn_status store_iter_next_rows(struct store_iter *iter, const struct store_rows 
 }
 
 /* A block of what store_iter_next_rows gives, so a block holds at most SD_ITER_ROWS rows; payload columns are 0. */
-cn_status store_iter_next_block(struct store_iter *iter, struct fmt_block *out)
+cn_status store_iter_next_column(struct store_iter *iter, struct fmt_block *out, struct fmt_numbers *numbers)
 {
+    if (numbers) numbers->tag = 0;
     struct sd_iter *state = (struct sd_iter *)iter->opaque;
     const struct fmt_keyspace_info *info = fmt_keyspace(state->tag);
     if (info == nullptr || info->leaf_kind != FMT_PAGE_LEAF_PACKED) return CN_ERR_ARGUMENT;
@@ -609,6 +632,12 @@ cn_status store_iter_next_block(struct store_iter *iter, struct fmt_block *out)
         const cn_slice value = rows->row[i].value;
         if (info->has_value)
             out->values[i] = (struct fmt_value_ref){.body = {value.ptr + 1, value.len - 1}, .tag = value.ptr[0]};
+        if (info->has_value && value.ptr[0] == FMT_TAG_STRING) {
+            out->values[i].scalar = i + 1;
+            for (uint32_t j = 0; j < i; j++)
+                if (rows->row[j].value.len == value.len && !memcmp(rows->row[j].value.ptr, value.ptr, value.len))
+                    out->values[i].scalar = out->values[j].scalar;
+        }
     }
     return CN_OK;
 }
@@ -930,11 +959,21 @@ cn_status store_named_graph_op(struct txn *, struct store_wstate *wstate, struct
     return CN_OK;
 }
 
+cn_status store_tree_shape(struct txn *, uint16_t, uint64_t, uint64_t, struct store_shape *out)
+{
+    *out = (struct store_shape){.pages = 1, .entries = 16, .height = 1};
+    return CN_OK;
+}
+
 cn_status store_stat_read(struct txn *, uint64_t graph, uint8_t stat, const uint64_t subject[3], int64_t *value)
 {
     scratch_overwrite();
     *value = 0;
     if (stat == STAT_QUADS && subject[0] == 0 && subject[1] != 0) *value = named_quads(graph, subject[1]);
+    for (uint32_t i = 0; stat == STAT_RELS && i < store_dbl.n_rels; i++) {
+        const struct sd_rel *rel = &store_dbl.rel[i];
+        *value += rel->live && rel->graph == graph && (!subject[0] || rel->type == subject[0]);
+    }
     // The live nodes of the graph, or those with the label subject[0], as the store counts them.
     for (uint32_t i = 0; stat == STAT_NODES && i < store_dbl.n_nodes; i++) {
         const struct sd_node *node = &store_dbl.node[i];
@@ -1037,6 +1076,23 @@ cn_status store_element_prop(struct txn *txn, const struct store_owner *owner, u
     struct sd_one_prop one = {prop, val, len, is_lob, found};
     *found = false;
     return store_element_props(txn, owner, sd_one_prop_take, &one);
+}
+
+cn_status store_update_existing(struct txn *txn, uint64_t graph, uint64_t prop, struct store_update *rows,
+                                uint32_t n, bool read)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        struct store_owner owner = {.kind = FMT_TAG_NODE, .graph = graph, .node = rows[i].node};
+        uint8_t bytes[FMT_INLINE_VALUE_MAX + 64];
+        uint32_t len;
+        bool lob, found;
+        CN_TRY(store_element_prop(txn, &owner, prop, bytes, &len, &lob, &found));
+        if (!found || lob) return CN_EOF;
+        base_cursor cur = {bytes, bytes + len};
+        if (read && (!val_decode(&cur, &rows[i].value) ||
+                     (rows[i].value.tag != FMT_TAG_INTEGER && rows[i].value.tag != FMT_TAG_FLOAT))) return CN_EOF;
+    }
+    return CN_OK;
 }
 
 /* Index builds (exec_schema.c) never run against this double. */

@@ -221,8 +221,12 @@ static void multiway(int *failed)
         uint32_t scans = store_dbl.side_scans;
         plan_ref multi = exec_test_node(&fixture, PLAN_OP_MULTIWAY_EXPAND, root, &params, sizeof params, 3, tags);
         CN_CHECK(rows_are(exec_test_result(&fixture, multi, 3, tags), "n1,n1,n1;n1,n1,n4;"));
-        CN_CHECK(store_dbl.side_scans == scans + (mode == 0 ? 0u : 2u));
+        CN_CHECK(store_dbl.side_scans == scans);
     }
+    sd_node_labels(GRAPH, 4, (const uint64_t[]){77}, 1);
+    params.far_label = type_label(77);
+    plan_ref multi = exec_test_node(&fixture, PLAN_OP_MULTIWAY_EXPAND, root, &params, sizeof params, 3, tags);
+    CN_CHECK(rows_are(exec_test_result(&fixture, multi, 3, tags), "n1,n1,n4;"));
 }
 
 /* Node 1 has T1 and T2 relationships out, one of them a self-loop; 8 has a parallel pair, 14 a T2 self-loop, 15 none.
@@ -358,7 +362,7 @@ static void adjacency(int *failed)
     store_dbl.rel[store_dbl.n_rels - 1].id = (uint64_t)UINT32_MAX + 1;
     uint32_t scans = store_dbl.side_scans;
     adj_same(failed, ADJ_ROWS, 1, PLAN_OP_EXPAND, nodes, out_t1, &batches);
-    CN_CHECK(store_dbl.side_scans == scans + 2);
+    CN_CHECK(store_dbl.side_scans == scans);
     exec_expand_test_adj_after = saved;
 }
 
@@ -469,7 +473,7 @@ static void count_hops(int *failed, struct plan_expand first, struct plan_expand
     }
 }
 
-/* Two Expands of one side and one type list read one set, built by one scan; another type list has its own. */
+/* Only requested sources are read and shared. */
 static void adj_shared(int *failed)
 {
     static char plain[ADJ_TEXT];
@@ -486,16 +490,15 @@ static void adj_shared(int *failed)
     first.flags = second.flags = PLAN_PARAM_ADJACENCY;
     uint32_t scans = store_dbl.side_scans;
     CN_CHECK(exec_test_rows(&fixture, hops_plan(first, second, false), 40, got, sizeof got, &batches) == CN_OK);
-    CN_CHECK(store_dbl.side_scans == scans + 1 && store_dbl.open_iters == 0 && strcmp(got, plain) == 0);
+    CN_CHECK(store_dbl.side_scans == scans && store_dbl.open_iters == 0 && strcmp(got, plain) == 0);
     second.types = type_label(T2);
     scans = store_dbl.side_scans;
     CN_CHECK(exec_test_rows(&fixture, hops_plan(first, second, false), 40, got, sizeof got, &batches) == CN_OK);
-    CN_CHECK(store_dbl.side_scans == scans + 2 && store_dbl.open_iters == 0);
-    // An operator that finds its set built reads it from its first row: the second Expand, which sees the rows of the
-    // first only after that one scanned, adds no read of the store.
+    CN_CHECK(store_dbl.side_scans == scans && store_dbl.open_iters == 0);
+    // The second Expand requests only sources already read by the first.
     static const uint64_t nodes[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0};
     const uint32_t tags[] = {NODE_TAGS, REL_TAGS, NODE_TAGS, REL_TAGS, NODE_TAGS};
-    exec_expand_test_adj_after = 3;
+    exec_expand_test_adj_after = 1;
     first.graph = second.graph = GRAPH;
     second.types = first.types;
     uint32_t calls[2] = {0};
@@ -511,19 +514,6 @@ static void adj_shared(int *failed)
         calls[hops - 1] = store_dbl.iter_calls - before;
     }
     CN_CHECK(calls[0] > 0 && calls[1] == calls[0] && store_dbl.open_iters == 0);
-    // Without the test's row, the plan decides: ranges at 16 relationships a row until they have cost adj_after.
-    exec_expand_test_adj_after = 0;
-    for (uint32_t late = 0; late < 2; late++) {
-        plan_ref cells[ADJ_ROWS] = {0};
-        for (uint32_t i = 0; i < ADJ_ROWS; i++) cells[i] = node_const(nodes[i]);
-        first.adj_after = late ? UINT64_MAX : 32;
-        plan_ref root = exec_test_values(&fixture, ADJ_ROWS, 1, cells, tags);
-        root = exec_test_node(&fixture, PLAN_OP_EXPAND, root, &first, sizeof first, 3, tags);
-        scans = store_dbl.side_scans;
-        CN_CHECK(exec_test_rows(&fixture, exec_test_result(&fixture, root, 3, tags), 40, got, sizeof got, &batches) ==
-                 CN_OK);
-        CN_CHECK(store_dbl.side_scans == scans + (late ? 0u : 1u));
-    }
     exec_expand_test_adj_after = saved;
 }
 
@@ -578,6 +568,88 @@ static void count_mode(int *failed)
     exec_expand_test_adj_after = saved;
 }
 
+/* Every span holds its source's relationships, in order, whether it was read by its own seek, beside another source or
+ * by the pass over all of them that follows enough seeks. */
+static void adjacency_spans(int *failed)
+{
+    enum : uint32_t { SOURCES = 499, STEP = 197 };
+    static struct store_iter iter;
+    static struct fmt_block block;
+    static struct exec_stmt stmt;
+    fixture.ctx.stmt = &stmt;
+    sd_reset();
+    for (uint64_t node = 1; node <= SOURCES; node++)
+        for (uint64_t i = 0; i < node % 5 + (node == 250 ? 400 : 0); i++)
+            sd_rel_add(GRAPH, node, i % 3 ? T1 : T2, 1 + (node * 31 + i * 7) % SOURCES);
+    for (uint32_t form = 0; form < 4; form++) {
+        const uint64_t type = T1;
+        const uint32_t side = form % 2, typed = form / 2;
+        struct exec_adj *adj = nullptr;
+        CN_CHECK(exec_adj_get(&fixture.ctx, GRAPH, side, &type, typed, true, &adj) == CN_OK && adj != nullptr);
+        if (adj == nullptr) return;
+        for (uint32_t i = 0; i < 2 * SOURCES; i++) {
+            const uint64_t node = 1 + (uint64_t)i * STEP % SOURCES;
+            struct exec_adj_span span;
+            CN_CHECK(exec_adj_span_of(&fixture.ctx, adj, node, &iter, &block, &span) == CN_OK);
+            uint64_t want = 0, sum = 0, got = 0, last = 0;
+            for (uint32_t k = 0; k < store_dbl.n_rels; k++) {
+                const struct sd_rel *rel = &store_dbl.rel[k];
+                if ((side ? rel->dst : rel->src) != node || (typed && rel->type != T1)) continue;
+                want++;
+                sum += rel->id;
+            }
+            CN_CHECK(span.count == want);
+            for (uint64_t k = 0; k < span.count; k++) {
+                struct exec_adj_entry entry;
+                CN_CHECK(exec_adj_read(adj, span.start + k, 1, &entry) == CN_OK);
+                const uint64_t order = entry.type << 32 | entry.far_node;
+                CN_CHECK(order >= last && (!typed || entry.type == T1));
+                last = order;
+                got += entry.rel_id;
+            }
+            CN_CHECK(got == sum);
+        }
+        CN_CHECK(adj->full && adj->seeks <= 64);
+    }
+    exec_adj_close(&fixture.ctx);
+    fixture.ctx.stmt = nullptr;
+}
+
+static void degree_cache(int *failed)
+{
+    struct exec_adj_cache cache = {0};
+    fixture.ctx.adj_cache = &cache;
+    struct plan_scan input = {.element = PLAN_ELEMENT_NODE, .graph = GRAPH};
+    const uint32_t nodes[] = {NODE_TAGS}, counts[] = {1u << FMT_TAG_INTEGER};
+    struct plan_expand params = {.graph = GRAPH, .direction = PLAN_DIR_OUT, .types = type_label(T1),
+                                 .flags = PLAN_PARAM_ADJACENCY | PLAN_PARAM_COUNT, .rel_col = PLAN_COL_NONE};
+    plan_ref scan = exec_test_node(&fixture, PLAN_OP_SCAN, 0, &input, sizeof input, 1, nodes);
+    plan_ref root = exec_test_node(&fixture, PLAN_OP_EXPAND, scan, &params, sizeof params, 1, counts);
+    root = exec_test_result(&fixture, root, 1, counts);
+    uint32_t reads = 0;
+    for (uint32_t i = 0; i < 4; i++) {
+        if (i == 2) fixture.ctx.adj_snapshot++;
+        if (i == 3) fixture.ctx.adj_fold++;
+        uint32_t before = store_dbl.iter_calls;
+        CN_CHECK(rows_are(root, "6;"));
+        uint32_t calls = store_dbl.iter_calls - before;
+        if (!i) reads = calls;
+        CN_CHECK(i == 1 ? calls < reads : calls == reads);
+    }
+    CN_CHECK(cache.degrees && pc_array_size(cache.degrees) == 5);
+    CN_CHECK(mem_used_of(cache.owner.runtime, cache.owner.account) == 3);
+    struct mem_stats before, after;
+    mem_stats_read(cache.owner.runtime, &before);
+    atomic_store(&cache.busy, true);
+    exec_adj_evict(&cache);
+    CN_CHECK(cache.degrees != nullptr);
+    atomic_store(&cache.busy, false);
+    exec_adj_evict(&cache);
+    mem_stats_read(fixture.ctx.run.runtime, &after);
+    CN_CHECK(!cache.degrees && before.used_slabs[MEM_ACC_FIRST_DYNAMIC] == after.used_slabs[MEM_ACC_FIRST_DYNAMIC] + 3);
+    fixture.ctx.adj_cache = nullptr;
+}
+
 static void expand_body(void *, uint32_t, int *failed)
 {
     graph();
@@ -594,6 +666,31 @@ static void expand_body(void *, uint32_t, int *failed)
     struct plan_expand out_any = {.from_col = 0, .to_col = 2, .rel_col = 1, .direction = PLAN_DIR_OUT};
     resume(failed, out_any, "n1,r504,n1;n1,r500,n2;n1,r501,n3;n1,r502,n3;n1,r505,n4;n1,r503,n3;");
     multiway(failed);
+    adjacency_spans(failed);
+    graph();
+    degree_cache(failed);
+    store_dbl.missing_in = 500;
+    char text[256];
+    uint32_t batches = 0;
+    plan_ref root = expand_plan(1, 1, (const uint64_t[]){1}, out_any, PLAN_OP_EXPAND);
+    CN_CHECK(exec_test_rows(&fixture, root, 40, text, sizeof text, &batches) == CN_OK);
+    out_any.flags = PLAN_PARAM_ADJACENCY;
+    root = expand_plan(1, 1, (const uint64_t[]){1}, out_any, PLAN_OP_EXPAND);
+    CN_CHECK(exec_test_rows(&fixture, root, 40, text, sizeof text, &batches) == CN_OK);
+    out_any.types = type_label(T1);
+    root = expand_plan(1, 1, (const uint64_t[]){1}, out_any, PLAN_OP_EXPAND);
+    CN_CHECK(exec_test_rows(&fixture, root, 40, text, sizeof text, &batches) == CN_OK);
+    store_dbl.missing_in = 0;
+    store_dbl.rel[0].dst = FMT_ID_SPACE_MAX;
+    CN_CHECK(exec_test_rows(&fixture, root, 40, text, sizeof text, &batches) == CN_ERR_CORRUPT_PAGE);
+    out_any.flags = 0;
+    root = expand_plan(1, 1, (const uint64_t[]){1}, out_any, PLAN_OP_EXPAND);
+    CN_CHECK(exec_test_rows(&fixture, root, 40, text, sizeof text, &batches) == CN_ERR_CORRUPT_PAGE);
+    graph();
+    store_dbl.rel[0].src = UINT64_MAX;
+    out_any.direction = PLAN_DIR_IN;
+    root = expand_plan(1, 1, (const uint64_t[]){2}, out_any, PLAN_OP_EXPAND);
+    CN_CHECK(exec_test_rows(&fixture, root, 40, text, sizeof text, &batches) == CN_ERR_CORRUPT_PAGE);
     CN_CHECK(exec_test_close(&fixture));
 }
 

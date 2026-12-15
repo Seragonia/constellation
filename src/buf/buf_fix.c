@@ -514,7 +514,6 @@ void buf_prefetch(buf_pool *pool, uint8_t file, const fmt_pref *prefs, uint32_t 
         buf_unpin(frame);
         batch[count++] = req;
     }
-    if (atomic_load_explicit(&slot->kind, memory_order_relaxed) == BUF_FILE_TEMP && buf_read_extent(pool, batch, count))
-        return;
+    if (buf_read_extent(pool, batch, count)) return;
     buf_submit(batch, count);
 }

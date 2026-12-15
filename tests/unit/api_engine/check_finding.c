@@ -98,3 +98,52 @@ CN_TEST(u_api_check_finding)
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path));
 }
+
+/* Delete only the incoming key of the first edge, leaving a valid page and an invalid graph. */
+static cn_status proc_drop_twin(struct exec_ctx *ctx, const val_ref *, uint32_t, struct exec_proc_sink *sink)
+{
+    struct store_key key;
+    const cn_slice name = {(const uint8_t *)"R", 1};
+    const struct base_src src = base_src_slice(&name);
+    bool found;
+    uint64_t type;
+    CN_TRY(store_name_find(ctx->txn, FMT_NAME_RTYPE, &src, &found, &type));
+    if (!found) return CN_ERR_INTERNAL;
+    store_key_ids(&key, FMT_KS_IN, (const uint64_t[]){sink->graph, 2, type, 1, 1}, 5);
+    return store_del(ctx->txn, (struct store_wstate *)(void *)sink->state, ctx->wait, store_key_slice(&key));
+}
+
+CN_TEST(u_api_check_twin)
+{
+    static const struct func_entry drop = {
+        .name = "test.drop_twin",
+        .name_len = sizeof "test.drop_twin" - 1,
+        .impl = (const void *)(uintptr_t)proc_drop_twin,
+        .langs = 1u << CN_LANG_OPENCYPHER,
+        .kind = FUNC_PROCEDURE_TABLE,
+        .error_rule = FUNC_ERR_ANY,
+        .side_effect = FUNC_FX_WRITES,
+    };
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    struct exec_funcs *funcs = nullptr;
+    scratch_path(path, sizeof path, "check_twin");
+    CN_CHECK(db_open_at(path, &database) == CN_OK);
+    CN_CHECK(api_db_funcs(database, &funcs) == CN_OK && exec_func_register(funcs, &drop) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(exec_text(conn, "CREATE (:P)-[:R]->(:P)") == CN_OK);
+    CN_CHECK(exec_text(conn, "CALL test.drop_twin()") == CN_OK);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && cn_close(database) == CN_OK);
+    CN_CHECK(db_open_at(path, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(exec_text(conn, "MATCH (a:P)-[r:R]->(b) RETURN id(r)") == CN_OK);
+    CN_CHECK(exec_text(conn, "MATCH (a:P)<-[r:R]-(b) RETURN id(r)") == CN_OK);
+    cn_result report;
+    cn_batch batch;
+    CN_CHECK(cn_check(conn, CN_CHECK_FULL, &report, nullptr) == CN_OK);
+    CN_CHECK(cn_result_next(report, &batch, nullptr) == CN_OK && cell_string(batch, 1, "twin"));
+    CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(report) == CN_OK);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path));
+}

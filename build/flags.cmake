@@ -13,7 +13,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|aarch64")
   list(APPEND CN_WARN -march=armv8.1-a+crc)
 endif()
-set(CN_TRAP_UBSAN -fsanitize=signed-integer-overflow,bounds,shift,pointer-overflow -fsanitize-trap)
+set(CN_TRAP_UBSAN -fsanitize=signed-integer-overflow,bounds,shift -fsanitize-trap)
 
 if(WIN32)
   # Clang targets the MSVC runtime; the C runtime warnings are about MSVC's own "secure" variants.
@@ -53,10 +53,14 @@ endif()
 add_compile_options(${CN_WARN} ${CN_MODE_C})
 add_link_options(${CN_LINK} ${CN_MODE_L})
 
-# Trap-mode UBSan stays on in these modules in every build.
+# Trap-mode UBSan stays on in these modules in every build. DECODER adds the check of pointer arithmetic, for a module
+# that reads the bytes of a file, a statement or a host; in the others it costs up to a fifth of a query's time.
 function(cn_trap_ubsan target)
   if(NOT CN_SANITIZE STREQUAL "asan")
     target_compile_options(${target} PRIVATE ${CN_TRAP_UBSAN})
+    if("DECODER" IN_LIST ARGN)
+      target_compile_options(${target} PRIVATE -fsanitize=pointer-overflow)
+    endif()
   endif()
 endfunction()
 

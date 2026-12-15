@@ -717,7 +717,8 @@ CN_TEST(u_api_engine_release_reuse)
     cn_conn conn;
     cn_stmt stmt;
     static char pad[601];
-    static const char text[] = "MATCH (n:R) SET n.pad = $x";
+    // Keep the writes on the edit path so this exercises delta maintenance.
+    static const char text[] = "MATCH (n:R) SET n.pad = $x RETURN count(n)";
     char check[128];
     uint64_t pages[REUSE_CYCLES] = {0}, free_pages = 0, bytes = 0, cap = 0, tasks = 0;
     CN_CHECK(db_open(scratch_path("reuse"), 0, &database) == CN_OK);
@@ -726,7 +727,8 @@ CN_TEST(u_api_engine_release_reuse)
     for (uint32_t cycle = 0; cycle < REUSE_CYCLES && *failed == 0; cycle++) {
         memset(pad, 'a' + (int)cycle, sizeof pad - 1);
         CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, &stmt, &last_error) == CN_OK);
-        CN_CHECK(run_with(stmt, CN_TYPE_STRING, pad) == CN_OK && cn_stmt_close(stmt) == CN_OK);
+        CN_CHECK(run_with(stmt, CN_TYPE_STRING, pad) == CN_OK && strcmp(got.bytes, "8000;") == 0 &&
+                 cn_stmt_close(stmt) == CN_OK);
         CN_CHECK(api_db_delta(database, &bytes, &cap, &tasks) == CN_OK && bytes > cap);
         bool busy = true;
         for (uint32_t waited = 0; (bytes > cap || busy) && waited < 3000; waited++) {
@@ -760,17 +762,20 @@ CN_TEST(u_api_engine_open_small)
     cn_conn conn;
     cn_stmt stmt;
     static char pad[SMALL_PAD + 1];
-    static const char text[] = "MATCH (n:R) SET n.pad = $x";
+    // Exercise the drained edit pages even when the repeated value packs tightly.
+    static const char text[] = "MATCH (n:R) SET n.pad = $x RETURN count(n)";
     char want[128];
     uint64_t bytes = 0, cap = 0, tasks = 0, file_pages = 0, free_pages = 0;
     CN_CHECK(db_open(scratch_path("open_small"), 0, &database) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     snprintf(want, sizeof want, "UNWIND range(1, %u) AS i CREATE (:R {k: i})-[:N {w: i}]->(:S {k: i})", SMALL_NODES);
     S(conn, want, "");
+    snprintf(want, sizeof want, "%u;", SMALL_NODES);
     for (uint32_t cycle = 0; cycle < SMALL_CYCLES && *failed == 0; cycle++) {
         memset(pad, 'a' + (int)cycle, sizeof pad - 1);
         CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, &stmt, &last_error) == CN_OK);
-        CN_CHECK(run_with(stmt, CN_TYPE_STRING, pad) == CN_OK && cn_stmt_close(stmt) == CN_OK);
+        CN_CHECK(run_with(stmt, CN_TYPE_STRING, pad) == CN_OK && strcmp(got.bytes, want) == 0 &&
+                 cn_stmt_close(stmt) == CN_OK);
         CN_CHECK(api_db_delta(database, &bytes, &cap, &tasks) == CN_OK);
         for (uint32_t waited = 0; bytes > cap && waited < 6000; waited++) {
             Sleep(10);
@@ -1022,14 +1027,17 @@ cn_status api_stmt_plan_has(cn_stmt handle, uint16_t op, bool *out); /* api's te
 enum : uint16_t { OP_SEEK = 4 }; /* PLAN_OP_SEEK */
 
 /* The rows of n read through an index Seek on X.k equal those of a filter over every X node, and the Seek ran. */
-static bool seek_same(cn_conn conn, const char *where)
+static bool seek_same(cn_conn conn, const char *where, bool alias)
 {
     static char sought[512], oracle[512], m_where[256], want[TEXT_MAX];
     cn_stmt stmt;
     cn_result result;
     bool seeks = false;
     as_m(where, m_where, sizeof m_where);
-    snprintf(sought, sizeof sought, "MATCH (n:X) WHERE %s RETURN n.i", where);
+    if (alias)
+        snprintf(sought, sizeof sought, "MATCH (n:X) WITH n AS m WHERE %s RETURN m.i", m_where);
+    else
+        snprintf(sought, sizeof sought, "MATCH (n:X) WHERE %s RETURN n.i", where);
     snprintf(oracle, sizeof oracle, "MATCH (n:X) WITH collect(n) AS ns UNWIND ns AS m WITH m WHERE %s RETURN m.i",
              m_where);
     cn_status status = run(conn, oracle);
@@ -1054,7 +1062,7 @@ static bool seek_same(cn_conn conn, const char *where)
     return false;
 }
 
-#define K(conn, where) (*failed |= !seek_same(conn, where))
+#define K(conn, where) (*failed |= !seek_same(conn, where, false))
 
 static void seeks_all(cn_conn conn, int *failed)
 {
@@ -1075,6 +1083,7 @@ CN_TEST(u_api_engine_index_writes)
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     S(conn, "UNWIND range(1, 6000) AS i CREATE (:X {i: i, k: i % 1200})", "");
     S(conn, "CREATE INDEX x_k FOR (n:X) ON (n.k)", "");
+    CN_CHECK(seek_same(conn, "n.k = 5", true));
     seeks_all(conn, failed);
     S(conn, "UNWIND range(6001, 6300) AS i CREATE (:X {i: i, k: i % 1200})", "");
     S(conn, "CREATE (:X {i: 6301, k: 'w'}), (:Y {i: 6302, k: 3})", "");

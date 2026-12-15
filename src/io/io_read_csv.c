@@ -1,5 +1,5 @@
 /* The CSV, TSV and edge-list reader: a prelude from the source's start for the header and the sampled types, then the
- * rows of its range, each checked whole before its first cell goes into the batch. */
+ * rows of its range, each checked whole before the row is published. */
 #include "io_conv.h"
 #include "io_json.h"
 #include "io_read.h"
@@ -1613,7 +1613,7 @@ static cn_status sample(struct io_reader_state *reader)
     return CN_OK;
 }
 
-static cn_status check_field(void *ctx, cn_slice raw, uint32_t decoded_len, bool quoted)
+static cn_status set_field(void *ctx, cn_slice raw, uint32_t decoded_len, bool quoted)
 {
     struct field_walk *walk = ctx;
     struct io_reader_state *reader = walk->reader;
@@ -1625,19 +1625,7 @@ static cn_status check_field(void *ctx, cn_slice raw, uint32_t decoded_len, bool
     CN_TRY(tag_get(reader, walk->col, &tag));
     val_ref value;
     walk->code = field_value(reader, tag, raw, decoded_len, quoted, &value, &walk->reason);
-    if (walk->code == CN_OK) walk->col++;
-    return walk->code;
-}
-
-static cn_status set_field(void *ctx, cn_slice raw, uint32_t decoded_len, bool quoted)
-{
-    struct field_walk *walk = ctx;
-    struct io_reader_state *reader = walk->reader;
-    val_ref value;
-    const char *reason = nullptr;
-    uint8_t tag = 0;
-    CN_TRY(tag_get(reader, walk->col, &tag));
-    CN_TRY(field_value(reader, tag, raw, decoded_len, quoted, &value, &reason));
+    CN_TRY(walk->code);
     walk->col++;
     if (value.tag == FMT_TAG_STRING && decoded_len > FMT_INLINE_VALUE_MAX)
         return set_long(reader, walk->batch, walk->col, &(struct long_source){.raw = raw, .quoted = quoted});
@@ -1657,24 +1645,23 @@ static cn_status add_row(struct io_reader_state *reader, struct exec_batch *out,
         return is_jsonl(reader) ? jsonl_row(reader, out, &line, (cn_slice){bytes, len}, nullptr)
                                 : nt_row(reader, out, &line, (cn_slice){bytes, len}, nullptr);
     }
+    CN_TRY(exec_batch_row_begin(out));
+    val_ref sequence = {.tag = FMT_TAG_INTEGER, .u.i = (int64_t)row_of(reader, csv->record)};
+    CN_TRY(exec_batch_cell_set(reader->ctx, out, 0, &sequence));
     struct field_walk walk = {.reader = reader, .batch = out};
-    cn_status status = io_csv_fields(&csv->dialect, bytes, len, check_field, &walk);
+    cn_status status = io_csv_fields(&csv->dialect, bytes, len, set_field, &walk);
     if (status == CN_OK && walk.col < csv->n_cols) {
         walk.reason = "fewer fields than columns";
         status = walk.code = CN_ERR_IMPORT_CORRUPT;
     }
     if (status != CN_OK) {
+        exec_batch_row_abort(reader->ctx, out);
         if (walk.reason == nullptr) return status;
         CN_TRY(io_row_reject(reader, walk.code, row_of(reader, csv->record), walk.col + 1, csv->in_base + csv->rec_off, walk.reason,
                              (cn_slice){bytes, len}));
         reader->counts.rows_read++;
         return CN_OK;
     }
-    CN_TRY(exec_batch_row_begin(out));
-    val_ref sequence = {.tag = FMT_TAG_INTEGER, .u.i = (int64_t)row_of(reader, csv->record)};
-    CN_TRY(exec_batch_cell_set(reader->ctx, out, 0, &sequence));
-    walk.col = 0;
-    CN_TRY(io_csv_fields(&csv->dialect, bytes, len, set_field, &walk));
     status = exec_batch_row_end(reader->ctx, out);
     if (status == CN_PENDING && out->rows == 0)
         return io_row_error(reader, CN_ERR_IMPORT_LIMIT, row_of(reader, csv->record), 0, csv->in_base + csv->rec_off,
@@ -1812,6 +1799,108 @@ static cn_status prelude(struct io_reader_state *reader)
     return CN_OK;
 }
 
+enum : uint32_t { CSV_CHUNK = 16, CSV_COLUMNS = 32 };
+
+struct plain_rows {
+    uint64_t *seq;
+    struct exec_batch *out;
+    struct io_reader_state *reader;
+    uint32_t stride;
+    bool integers;
+    uint64_t *values[CSV_COLUMNS];
+    const uint8_t *input;
+    uint64_t first;
+    uint32_t rows;
+    uint32_t cols;
+    uint8_t delimiter;
+    bool bad[EXEC_BATCH_ROWS_MAX / CSV_CHUNK];
+};
+
+static void plain_chunk(void *state, uint32_t part)
+{
+    struct plain_rows *data = state;
+    uint32_t row = part * data->stride;
+    const uint8_t *at = data->input + data->seq[row];
+    for (; row < data->rows && row < (part + 1) * data->stride; row++) {
+        data->seq[row] = data->first + row;
+        for (uint32_t i = 0; i < data->cols; i++) {
+            const uint8_t *start = at;
+            uint8_t sep = i + 1 == data->cols ? '\n' : data->delimiter;
+            while (*at != data->delimiter && *at != '\n') at++;
+            uint64_t len = (uint64_t)(at - start);
+            if (sep == '\n' && len && at[-1] == '\r') len--;
+            if (*at != sep || !len) goto bad;
+            if (!data->integers && memchr(start, '\r', len)) goto bad;
+            if (data->integers) {
+                int64_t value;
+                if (!parse_int((cn_slice){start, len}, &value)) goto bad;
+                data->values[i][row] = (uint64_t)value;
+            } else {
+                if (len > FMT_INLINE_VALUE_MAX) goto bad;
+                val_ref value;
+                const char *reason = nullptr;
+                uint8_t tag = tags_of(data->reader)[i];
+                if (field_value(data->reader, tag, (cn_slice){start, len}, (uint32_t)len, false, &value,
+                                &reason) != CN_OK) goto bad;
+                struct exec_cell *cell = &exec_col_cells(data->out, i + 1)[row];
+                cell->tag = value.tag;
+                cell->heap_off = 0;
+                if (value.tag == FMT_TAG_STRING) {
+                    cell->heap_off = data->out->heap_start + (uint32_t)(start - data->input);
+                    cell->u.len = len;
+                } else {
+                    memcpy(cell->u.raw, value.u.raw, sizeof cell->u.raw);
+                }
+            }
+            at++;
+        }
+    }
+    return;
+bad:
+    data->bad[part] = true;
+}
+
+/* A chunk ends at a newline. A quoted field, blank, null or bad row leaves the cursor for the general parser. */
+static bool plain_rows(struct io_reader_state *reader, struct exec_batch *out, bool integers)
+{
+    struct io_read_csv *csv = csv_of(reader);
+    if (!csv->bom_checked || csv->header_left || csv->dialect.comment || reader->options->null_text.len ||
+        (csv->dialect.quote && csv->dialect.quote != '"') || csv->n_cols == 0 || csv->n_cols > CSV_COLUMNS) return false;
+    struct plain_rows data = {.out = out, .reader = reader, .integers = integers,
+                            .stride = integers ? 256 : CSV_CHUNK, .seq = exec_col_fixed(out, 0), .input = window_at(reader, WIN_INPUT) + csv->rec_off,
+                            .first = row_of(reader, csv->record), .cols = csv->n_cols, .delimiter = csv->dialect.delimiter};
+    uint32_t bytes = 0;
+    uint32_t avail = csv->in_len - csv->rec_off;
+    while (data.rows < out->capacity) {
+        const uint8_t *end = memchr(data.input + bytes, '\n', avail - bytes);
+        if (end == nullptr) break;
+        if (!integers && (uint32_t)(end - data.input) + 1 > MEM_SLAB_BYTES - out->heap_start) break;
+        data.seq[data.rows++] = bytes;
+        bytes = (uint32_t)(end - data.input) + 1;
+    }
+    if (data.rows < data.stride) return false;
+    if (!integers && csv->dialect.quote && memchr(data.input, csv->dialect.quote, bytes)) return false;
+    for (uint32_t i = 0; integers && i < data.cols; i++) data.values[i] = exec_col_fixed(out, i + 1);
+    uint32_t parts = (data.rows + data.stride - 1) / data.stride;
+    sch_parallel(reader->ctx->sch, parts, plain_chunk, &data);
+    for (uint32_t i = 0; i < parts; i++) if (data.bad[i]) return false;
+    for (uint32_t i = 0; i <= data.cols; i++) {
+        uint64_t *bits = exec_col_valid(out, i);
+        memset(bits, 0xff, data.rows / 64 * sizeof(*bits));
+        if (data.rows % 64) bits[data.rows / 64] = (1ull << (data.rows % 64)) - 1;
+    }
+    if (!integers) {
+        memcpy((uint8_t *)out + out->heap_start, data.input, bytes);
+        out->heap_used = bytes;
+    }
+    out->rows = (uint16_t)data.rows;
+    csv->rec_off += bytes;
+    csv->record += data.rows;
+    reader->counts.rows_read += data.rows;
+    reader->counts.rows_emitted += data.rows;
+    return true;
+}
+
 static cn_status csv_next(struct io_reader_state *reader, struct exec_batch *out)
 {
     struct io_read_csv *csv = csv_of(reader);
@@ -1820,7 +1909,13 @@ static cn_status csv_next(struct io_reader_state *reader, struct exec_batch *out
     struct exec_col_def *defs = (struct exec_col_def *)window_at(reader, WIN_DEFS);
     uint32_t n_defs = csv->n_cols + 1 > EXEC_COLS_MAX ? EXEC_COLS_MAX - 1 : csv->n_cols + 1;
     defs[0] = (struct exec_col_def){.kind = EXEC_COL_FIXED8, .flags = FMT_TAG_INTEGER << EXEC_COL_TAG_SHIFT};
-    for (uint32_t i = 1; i < n_defs; i++) defs[i] = (struct exec_col_def){.kind = EXEC_COL_CELL, .group = (uint16_t)i};
+    bool plain = (reader->format == IO_FMT_CSV || reader->format == IO_FMT_TSV) && csv->n_cols <= CSV_COLUMNS;
+    bool integers = plain;
+    for (uint32_t i = 1; integers && i < n_defs; i++) integers = tags_of(reader)[i - 1] == FMT_TAG_INTEGER;
+    for (uint32_t i = 1; i < n_defs; i++) {
+        defs[i] = integers ? defs[0] : (struct exec_col_def){.kind = EXEC_COL_CELL};
+        defs[i].group = (uint16_t)i;
+    }
     CN_TRY(exec_batch_init(out, defs, csv->n_cols + 1, reader->range.first_record, reader->batch_no));
     cn_status held = is_ttl(reader) && io_csv_ttl(reader)->is_held ? ttl_held(reader, out) : CN_OK;
     if (held != CN_PENDING) CN_TRY(held);
@@ -1837,6 +1932,7 @@ static cn_status csv_next(struct io_reader_state *reader, struct exec_batch *out
             break;
         }
         CN_TRY(status);
+        if (plain && !out->rows && plain_rows(reader, out, integers)) break;
         if (found == CSV_LONG) {
             // Its fields go through temp after the batch so far is out, so a full batch never cuts it.
             if (out->rows > 0) break;

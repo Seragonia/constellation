@@ -126,7 +126,7 @@ struct path_state {
     plan_ref bindings, bound_rels, types_ref;
     struct exec_inline *inl; /* the path predicate's subqueries */
     uint64_t graph, row_graph, k, gen, start, target, round, n_pairs, n_edges, n_queue, n_accepts, n_ends, ai, n_open,
-        depth, n_key_words, side_gen, walk_gen;
+        depth, n_key_words, side_gen, walk_gen, min_hops, max_hops;
     uint32_t from_col, to_col, path_col, n_out, n_bind, n_moves, start_state, path_pred, graph_pred;
     uint32_t pos, row, row_at, n_types, n_prog;
     uint8_t mode, selector, to_bound, rdf, phase, live, types_ready, typed, negated, graph_mode, graph_any;
@@ -440,6 +440,8 @@ static cn_status path_open(exec_op *oper, struct exec_ctx *ctx)
     if (n_bind > UINT32_MAX) return CN_ERR_INTERNAL;
     *state = (struct path_state){.graph = params.graph,
                                  .k = params.k,
+                                 .min_hops = params.min_hops,
+                                 .max_hops = params.max_hops ? params.max_hops : NONE,
                                  .from_col = params.from_col,
                                  .to_col = params.to_col,
                                  .path_col = params.path_col,
@@ -772,6 +774,7 @@ static cn_status adj_next(exec_op *oper, uint64_t node, uint32_t move, struct ad
             memcpy(cur->key, key.ptr, KEY_BYTES);
             cur->key[KEY_BYTES] = 0;
             cur->key_len = KEY_BYTES + 1;
+            if (!state->rdf) CN_TRY(exec_adj_key(key));
             if (!key_step(state, area, tag, key, def.direction, out)) continue;
             out->state = def.to;
             out->move = move + 1;
@@ -1668,7 +1671,7 @@ static cn_status bfs_run(exec_op *oper)
             if (entry.level != level) break;
             CN_TRY(expand_pair(oper, &entry, false, &steps));
         }
-        if (state->to_bound && !state->bfs_k_walk && state->n_accepts > 0) break;
+        if (level >= state->max_hops || (state->to_bound && !state->bfs_k_walk && state->n_accepts > 0)) break;
         uint64_t level_end = pos;
         if (back.end && !back.met) {
             for (pos = level_start; pos < level_end && !back.met; pos++) {
@@ -1865,7 +1868,7 @@ static cn_status dfs_run(exec_op *oper)
                 if (state->round == NONE || top.len == state->round) {
                     state->reached = 1;
                     struct path_view view = {arr, state->depth + 1, false};
-                    if (accepted) CN_TRY(offer(oper, &view, top.len));
+                    if (accepted && top.len >= state->min_hops) CN_TRY(offer(oper, &view, top.len));
                 }
                 top.entered = 1;
                 if (top.move == 0) CN_TRY(pc_array_get(&area->heads, top.step.state, &top.move));
@@ -1876,7 +1879,7 @@ static cn_status dfs_run(exec_op *oper)
                 CN_TRY(pc_array_get(&area->moves, top.move - 1, &def));
                 struct step step;
                 bool found = false;
-                if (def.direction == 0 || state->round == NONE || top.len < state->round)
+                if (def.direction == 0 || (top.len < state->max_hops && top.len < state->round))
                     CN_TRY(adj_next(oper, top.step.node, (uint32_t)(top.move - 1), &top.cur, &step, &found, false));
                 if (!found) {
                     range_end(state);
@@ -1900,7 +1903,7 @@ static cn_status dfs_run(exec_op *oper)
                 state->depth = state->depth == 0 ? NONE : state->depth - 1;
             }
         }
-        if (state->round == NONE || !state->reached || (state->known && state->n_open == 0)) return CN_OK;
+        if (state->round >= state->max_hops || !state->reached || (state->known && state->n_open == 0)) return CN_OK;
         state->round++;
     }
 }
@@ -2012,7 +2015,7 @@ static cn_status row_init(exec_op *oper, bool *live)
     bool shortest = state->selector == PLAN_SELECT_REACHABLE || state->selector == PLAN_SELECT_ANY_SHORTEST ||
                     state->selector == PLAN_SELECT_ALL_SHORTEST;
     state->bfs_k_walk = !shortest && walk;
-    if (state->selector == PLAN_SELECT_ALL || state->path_pred != 0 || (!shortest && !walk)) {
+    if (state->selector == PLAN_SELECT_ALL || state->path_pred != 0 || state->min_hops || (!shortest && !walk)) {
         state->phase = P_DFS;
         state->round = state->selector == PLAN_SELECT_ALL ? NONE : 0;
         if (state->to_bound && state->selector != PLAN_SELECT_ALL) {

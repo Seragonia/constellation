@@ -128,7 +128,7 @@ cn_status bt_meta_stage_run(struct bt_meta *meta, struct sm *map, struct sm_edit
     cn_status status = sm_claim_run(map, edit, n_pages, &first);
     if (status == CN_OK) {
         uint8_t key[STAGED_KEY], val[8];
-        pg_put64(val, n_pages);
+        base_put_le64(val, n_pages);
         status = bt_put(map->pool, map, edit, &meta->tree, staged_key(key, owner, build, first, 3), (cn_slice){val, 8},
                         BT_PUT_UPSERT, nullptr);
     }
@@ -161,7 +161,7 @@ static cn_status rows_read(struct bt_meta *meta, struct sm *map, cn_slice prefix
             break;
         }
         memcpy(out->keys[out->n], key.ptr, STAGED_KEY);
-        out->vals[out->n++] = pg_u64(val.ptr);
+        out->vals[out->n++] = base_le64(val.ptr);
         status = bt_next(&cursor);
     }
     bt_cursor_close(&cursor);
@@ -186,7 +186,7 @@ cn_status bt_meta_stage_trim(struct bt_meta *meta, struct sm *map, struct sm_edi
         status = row_del(meta, map, edit, staged);
     } else if (status == CN_OK) {
         uint8_t val[8];
-        pg_put64(val, used);
+        base_put_le64(val, used);
         status = bt_put(map->pool, map, edit, &meta->tree, staged, (cn_slice){val, 8}, BT_PUT_UPSERT, nullptr);
     }
     if (status == CN_OK) sm_clear_run(map, edit, first_page + used, n - used);

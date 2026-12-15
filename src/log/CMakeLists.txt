@@ -2,7 +2,7 @@ set(LOG_SOURCES log_scan.c log_write.c)
 add_library(log STATIC ${LOG_SOURCES})
 target_include_directories(log PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(log PUBLIC base os fmt mem sch)
-cn_trap_ubsan(log)
+cn_trap_ubsan(log DECODER)
 cn_unit_tests(log)
 
 # Fault, crash and schedule tests: mem, sch and log built again on the simulated OS, which mem and sch cannot pick.

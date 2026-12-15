@@ -297,20 +297,58 @@ static cn_status opt_below_project(struct opt_state *state, plan_ref ref, const 
     return opt_replace(state, child_ref, under, under_effects, 1);
 }
 
+struct aliases {
+    struct plan_arena *arena;
+    plan_ref items;
+    uint64_t kept;
+};
+
+static cn_status original_column(void *ctx, uint64_t col, uint64_t *out)
+{
+    const struct aliases *aliases = ctx;
+    *out = col;
+    if (col < aliases->kept) return CN_OK;
+    plan_ref ref = 0;
+    struct plan_expr item;
+    CN_TRY(plan_list_get(aliases->arena, aliases->items, col - aliases->kept, &ref));
+    CN_TRY(opt_read(aliases->arena, ref, &item, sizeof item));
+    *out = item.arg;
+    return CN_OK;
+}
+
 /* A named path adds path([start, relationships, end]) above the search. Keep a test of the original columns
  * in the search's segment so its start can be filtered before the walk. */
-static cn_status opt_path_filter(struct opt_state *state, plan_ref ref, const struct plan_node *node,
+static cn_status opt_project_filter(struct opt_state *state, plan_ref ref, const struct plan_node *node,
                                  plan_ref child_ref, const struct plan_node *child)
 {
     if (state->funcs == nullptr || child->child_count != 1 || opt_writes(child)) return CN_OK;
     struct plan_node below;
     plan_ref item = 0;
     CN_TRY(opt_child_node(state, child, 0, &item, &below));
-    if (below.op != PLAN_OP_PATH_SEARCH) return CN_OK;
     struct plan_project project;
     uint64_t n = 0;
     CN_TRY(opt_read(state->arena, child->params, &project, sizeof project));
     CN_TRY(plan_list_count(state->arena, project.items, &n));
+    bool aliases_only = n > 0;
+    for (uint64_t i = 0; i < n && aliases_only; i++) {
+        struct plan_expr expr;
+        CN_TRY(plan_list_get(state->arena, project.items, i, &item));
+        CN_TRY(opt_read(state->arena, item, &expr, sizeof expr));
+        aliases_only = expr.kind == PLAN_EXPR_COLUMN;
+    }
+    if (aliases_only) {
+        struct aliases aliases = {.arena = state->arena, .items = project.items};
+        if (project.keep_input) CN_TRY(plan_list_count(state->arena, below.columns, &aliases.kept));
+        const struct opt_col_map map = {.map = original_column, .ctx = &aliases};
+        struct plan_filter test;
+        struct plan_node moved = *node;
+        CN_TRY(opt_read(state->arena, node->params, &test, sizeof test));
+        if (test.predicate == 0) return CN_OK;
+        CN_TRY(opt_expr_copy(state->arena, test.predicate, &map, &test.predicate));
+        CN_TRY(opt_new(state->arena, &test, sizeof test, &moved.params));
+        return opt_below_project(state, ref, &moved, child_ref, *child, &below);
+    }
+    if (below.op != PLAN_OP_PATH_SEARCH) return CN_OK;
     if (!project.keep_input || n != 1) return CN_OK;
     struct plan_expr call, list;
     CN_TRY(plan_list_get(state->arena, project.items, 0, &item));
@@ -362,7 +400,7 @@ static cn_status opt_pushdown(struct opt_state *state, plan_ref ref, const struc
     struct plan_scan params;
     struct plan_filter filter;
     CN_TRY(opt_child_node(state, node, 0, &scan_ref, &scan));
-    if (scan.op == PLAN_OP_PROJECT) return opt_path_filter(state, ref, node, scan_ref, &scan);
+    if (scan.op == PLAN_OP_PROJECT) return opt_project_filter(state, ref, node, scan_ref, &scan);
     if (scan.op != PLAN_OP_SCAN || scan.child_count != 0 || opt_writes(&scan)) return CN_OK;
     CN_TRY(opt_read(state->arena, scan.params, &params, sizeof params));
     CN_TRY(opt_read(state->arena, node->params, &filter, sizeof filter));
@@ -882,6 +920,48 @@ static cn_status opt_optional(struct opt_state *state, plan_ref ref, const struc
     }
 }
 
+/* A boolean test on the neighbour, or equality of the same property on both endpoints. */
+static cn_status endpoint_key(struct opt_state *state, plan_ref ref, struct plan_expand *params)
+{
+    struct plan_expr expr;
+    CN_TRY(opt_read(state->arena, ref, &expr, sizeof expr));
+    if (expr.kind != PLAN_EXPR_COMPARE || expr.op != PLAN_CMP_EQ || expr.child_count != 2) return CN_OK;
+    struct opt_eq eq;
+    bool match = false;
+    CN_TRY(opt_eq_match(state, ref, params->to_col, &eq, &match));
+    if (match) {
+        struct plan_expr value;
+        CN_TRY(opt_read(state->arena, eq.value, &value, sizeof value));
+        if (value.kind != PLAN_EXPR_CONST || value.aux != 1 || (value.flags & PLAN_EXPR_CONST_LOB)) return CN_OK;
+        uint8_t tag;
+        CN_TRY(opt_read(state->arena, value.arg, &tag, 1));
+        if (tag != FMT_TAG_TRUE && tag != FMT_TAG_FALSE) return CN_OK;
+        params->far_tag = tag;
+        params->far_key = eq.key;
+        return CN_OK;
+    }
+    uint64_t keys[2], cols[2];
+    for (uint32_t i = 0; i < 2; i++) {
+        struct plan_expr prop, col;
+        plan_ref side = 0, owner = 0;
+        CN_TRY(plan_list_get(state->arena, expr.children, i, &side));
+        CN_TRY(opt_read(state->arena, side, &prop, sizeof prop));
+        if (prop.kind != PLAN_EXPR_PROP || prop.child_count != 1) return CN_OK;
+        CN_TRY(plan_list_get(state->arena, prop.children, 0, &owner));
+        CN_TRY(opt_read(state->arena, owner, &col, sizeof col));
+        if (col.kind != PLAN_EXPR_COLUMN) return CN_OK;
+        cols[i] = col.arg;
+        CN_TRY(opt_id_of(state, &prop, &keys[i]));
+    }
+    if (keys[0] == keys[1] && keys[0] != PLAN_ID_ANY &&
+        ((cols[0] == params->to_col && cols[1] == params->from_col) ||
+         (cols[1] == params->to_col && cols[0] == params->from_col))) {
+        params->far_key = keys[0];
+        params->far_tag = FMT_TAG_STRING;
+    }
+    return CN_OK;
+}
+
 /* Finishing pass, after the ordering made its Expands: a Filter's conjunct n:L on the node an Expand below binds,
  * with only UniqueRels between, becomes the Expand's far label, which a read-only statement answers from one scan of
  * the label (10-operators.md). A label test of a node cannot fail and UniqueRels only drops rows, so the test may
@@ -892,22 +972,39 @@ cn_status opt_far_label(struct opt_state *state, plan_ref ref, const struct plan
     struct plan_node below, expand, *pinned = nullptr;
     struct plan_filter filter;
     struct plan_expand params;
+    struct plan_multiway_expand multi;
     uint64_t n = 0;
-    if (node->op != PLAN_OP_FILTER || node->child_count != 1 || opt_writes(node)) return CN_OK;
-    CN_TRY(opt_read(state->arena, node->params, &filter, sizeof filter));
-    if (filter.predicate == 0) return CN_OK;
-    CN_TRY(opt_child_node(state, node, 0, &below_ref, &below));
-    for (expand = below, expand_ref = below_ref; expand.op == PLAN_OP_UNIQUE_RELS;) {
+    if (node->child_count != 1 || opt_writes(node)) return CN_OK;
+    bool optional = node->op == PLAN_OP_EXPAND;
+    if (optional) {
+        CN_TRY(opt_read(state->arena, node->params, &params, sizeof params));
+        if (!(params.flags & PLAN_PARAM_OPTIONAL) || !params.where || params.far_label) return CN_OK;
+        filter.predicate = params.where;
+        expand_ref = ref;
+        expand = *node;
+    } else {
+        if (node->op != PLAN_OP_FILTER) return CN_OK;
+        CN_TRY(opt_read(state->arena, node->params, &filter, sizeof filter));
+        if (filter.predicate == 0) return CN_OK;
+        CN_TRY(opt_child_node(state, node, 0, &below_ref, &below));
+        for (expand = below, expand_ref = below_ref; expand.op == PLAN_OP_UNIQUE_RELS;) {
+            if (expand.child_count != 1 || opt_writes(&expand)) return CN_OK;
+            const plan_ref children = expand.children;
+            CN_TRY(plan_list_get(state->arena, children, 0, &expand_ref));
+            CN_TRY(opt_node_read(state->arena, expand_ref, &expand));
+        }
         if (expand.child_count != 1 || opt_writes(&expand)) return CN_OK;
-        const plan_ref children = expand.children;
-        CN_TRY(plan_list_get(state->arena, children, 0, &expand_ref));
-        CN_TRY(opt_node_read(state->arena, expand_ref, &expand));
+        if (expand.op == PLAN_OP_MULTIWAY_EXPAND) {
+            CN_TRY(opt_read(state->arena, expand.params, &multi, sizeof multi));
+            if (multi.far_label) return CN_OK;
+            params = (struct plan_expand){.to_col = multi.to_col};
+        } else {
+            if (expand.op != PLAN_OP_EXPAND) return CN_OK;
+            CN_TRY(opt_read(state->arena, expand.params, &params, sizeof params));
+        }
+        if ((params.flags & PLAN_PARAM_OPTIONAL) || params.where) return CN_OK;
     }
-    if (expand.op != PLAN_OP_EXPAND || expand.child_count != 1 || opt_writes(&expand)) return CN_OK;
-    CN_TRY(opt_read(state->arena, expand.params, &params, sizeof params));
-    if ((params.flags & (PLAN_PARAM_TO_BOUND | PLAN_PARAM_OPTIONAL)) || params.far_label != 0 || params.where != 0 ||
-        params.to_col == PLAN_COL_NONE)
-        return CN_OK;
+    if ((params.flags & PLAN_PARAM_TO_BOUND) || params.to_col == PLAN_COL_NONE) return CN_OK;
     CN_TRY(opt_conjuncts(state, filter.predicate, &items));
     CN_TRY(plan_list_count(state->arena, items, &n));
     for (uint64_t at = 0; at < n; at++) {
@@ -915,7 +1012,7 @@ cn_status opt_far_label(struct opt_state *state, plan_ref ref, const struct plan
         struct plan_expr expr, subject = {0}, wanted = {0};
         CN_TRY(plan_list_get(state->arena, items, at, &item));
         CN_TRY(opt_read(state->arena, item, &expr, sizeof expr));
-        if (label == 0 && expr.kind == PLAN_EXPR_HAS_LABELS && expr.child_count == 2) {
+        if (!params.far_label && label == 0 && expr.kind == PLAN_EXPR_HAS_LABELS && expr.child_count == 2) {
             CN_TRY(plan_list_get(state->arena, expr.children, 0, &subject_ref));
             CN_TRY(plan_list_get(state->arena, expr.children, 1, &label_ref));
             CN_TRY(opt_read(state->arena, subject_ref, &subject, sizeof subject));
@@ -927,13 +1024,35 @@ cn_status opt_far_label(struct opt_state *state, plan_ref ref, const struct plan
         }
         CN_TRY(opt_and(state, kept, item, &kept));
     }
-    if (label == 0) return CN_OK;
+    if (!label && !kept) return CN_OK;
     bool writes = false;
     CN_TRY(opt_subtree_find(state->arena, state->root, opt_writes, &writes));
-    params.far_label = label;
-    if (!writes) params.flags |= PLAN_PARAM_FAR_CACHE;
+    if (expand.op == PLAN_OP_MULTIWAY_EXPAND && (writes || !label)) return CN_OK;
+    if (expand.op == PLAN_OP_EXPAND && !writes && kept) {
+        struct plan_sem sem;
+        CN_TRY(plan_sem_get(state->arena, &sem));
+        if (!sem.cmp_mode || sem.cmp_mode == VAL_CMP_CYPHER) CN_TRY(endpoint_key(state, kept, &params));
+    }
+    if (!params.far_tag && (optional || !label)) return CN_OK;
+    if (label) params.far_label = label;
+    if (!writes && params.far_label) params.flags |= PLAN_PARAM_FAR_CACHE;
+    if (params.far_tag) {
+        params.where = kept;
+        kept = 0;
+    }
     plan_ref params_ref = 0, filter_ref = 0;
-    CN_TRY(opt_new(state->arena, &params, sizeof params, &params_ref));
+    if (expand.op == PLAN_OP_MULTIWAY_EXPAND) {
+        multi.far_label = label;
+        CN_TRY(opt_new(state->arena, &multi, sizeof multi, &params_ref));
+    } else {
+        CN_TRY(opt_new(state->arena, &params, sizeof params, &params_ref));
+    }
+    if (optional) {
+        CN_TRY(plan_node_pin(state->arena, ref, &pinned));
+        pinned->params = params_ref;
+        plan_node_unpin(state->arena, ref);
+        return CN_OK;
+    }
     if (kept != 0) {
         const struct plan_filter rest = {.predicate = kept};
         CN_TRY(opt_new(state->arena, &rest, sizeof rest, &filter_ref));
@@ -951,10 +1070,8 @@ cn_status opt_far_label(struct opt_state *state, plan_ref ref, const struct plan
     return CN_OK;
 }
 
-/* An Expand of a statement that writes nothing, whose input is estimated at one row for every OPT_ADJ_SEEKS
- * relationships of the graph or more, may read from adjacency arrays built by one ordered scan (10-operators.md): a
- * range open costs about as much as that many relationships read in order. The estimate may be too high, so the
- * operator scans only once its ranges have cost one part in OPT_ADJ_SHARE of the scan. */
+/* A read-only Expand with enough inputs can merge an ordered scan or reuse source ranges.
+ * For random access, wait for observed range work to reach one part in OPT_ADJ_SHARE of a scan. */
 enum : uint32_t { OPT_ADJ_SEEKS = 16, OPT_ADJ_SHARE = 16 };
 cn_status opt_adjacency(struct opt_state *state, plan_ref ref)
 {
@@ -969,20 +1086,22 @@ cn_status opt_adjacency(struct opt_state *state, plan_ref ref)
     CN_TRY(opt_child_node(state, &node, 0, &child_ref, &child));
     if (child.physical == 0) return CN_OK;
     CN_TRY(opt_read(state->arena, child.physical, &below, sizeof below));
-    if (below.card.est * (double)OPT_ADJ_SEEKS < (double)state->rels_all) return CN_OK;
+    if (!multi) CN_TRY(opt_read(state->arena, node.params, &params, sizeof params));
+    // Labels and cycle intersections can severely underestimate the input. Let observed seeks decide there.
+    const uint32_t cost = !multi && params.far_tag ? 4 * OPT_ADJ_SEEKS : OPT_ADJ_SEEKS;
+    if (node.op == PLAN_OP_EXPAND && !params.far_label && below.card.est * cost < (double)state->rels_all) return CN_OK;
     CN_TRY(opt_subtree_find(state->arena, state->root, opt_writes, &writes));
     if (writes) return CN_OK;
     uint64_t after = (uint64_t)state->rels_all / OPT_ADJ_SHARE;
     if (multi) {
         struct plan_multiway_expand ranges;
         CN_TRY(opt_read(state->arena, node.params, &ranges, sizeof ranges));
-        ranges.adj_min_rows = 1 + after / OPT_ADJ_SEEKS;
+        ranges.adj_min_rows = 1;
         CN_TRY(opt_new(state->arena, &ranges, sizeof ranges, &params_ref));
     } else {
-        CN_TRY(opt_read(state->arena, node.params, &params, sizeof params));
         if (params.flags & PLAN_PARAM_ADJACENCY) return CN_OK;
         params.flags |= PLAN_PARAM_ADJACENCY;
-        params.adj_after = after;
+        params.adj_after = after * OPT_ADJ_SEEKS / cost;
         CN_TRY(opt_new(state->arena, &params, sizeof params, &params_ref));
     }
     CN_TRY(plan_node_pin(state->arena, ref, &pinned));
@@ -1030,6 +1149,15 @@ static cn_status opt_item_counts(struct opt_state *state, const struct plan_agg_
     if (entry == nullptr || item->distinct != 0 || item->order_by != 0 || item->filter != 0) return CN_OK;
     const uint8_t kind = exec_agg_counts(entry);
     CN_TRY(plan_list_count(state->arena, item->args, &n_args));
+    if (!kind && n_args == 1 && exec_agg_integer_sum(entry)) {
+        plan_ref arg;
+        bool found;
+        int64_t value;
+        CN_TRY(plan_list_get(state->arena, item->args, 0, &arg));
+        CN_TRY(opt_const_int(state, arg, &value, &found));
+        *counts = found && value == 1;
+        return CN_OK;
+    }
     if (kind == 0 || n_args > 1) return CN_OK;
     if (n_args == 1) {
         plan_ref arg = 0;
@@ -1081,14 +1209,15 @@ static cn_status opt_unique_list(struct opt_state *state, const struct plan_node
 /* The Aggregate's items as sums of column col, when each counts the rows of a source that binds the columns to and
  * rel and never leaves them null; *fits false otherwise. */
 static cn_status opt_count_items(struct opt_state *state, plan_ref functions, uint32_t to, uint32_t rel, uint64_t col,
-                                 plan_ref *items, bool *fits)
+                                 bool optional, plan_ref *items, bool *fits)
 {
-    plan_ref arg = 0;
+    plan_ref arg = 0, matched = 0;
     uint64_t n_items = 0;
     const struct func_entry *sum = exec_agg_row_sum();
     *fits = false;
     CN_TRY(plan_list_count(state->arena, functions, &n_items));
     CN_TRY(opt_expr_make(state->arena, PLAN_EXPR_COLUMN, 0, col, nullptr, 0, &arg));
+    if (optional) CN_TRY(opt_expr_make(state->arena, PLAN_EXPR_COLUMN, 0, col + 1, nullptr, 0, &matched));
     for (uint64_t at = 0; at < n_items; at++) {
         plan_ref item_ref = 0;
         struct plan_agg_item item;
@@ -1097,9 +1226,11 @@ static cn_status opt_count_items(struct opt_state *state, plan_ref functions, ui
         CN_TRY(opt_read(state->arena, item_ref, &item, sizeof item));
         CN_TRY(opt_item_counts(state, &item, to, rel, &counts));
         if (!counts) return CN_OK;
+        const bool bound = optional && item.args &&
+                           exec_agg_counts(exec_func_get(state->funcs, item.func)) == EXEC_COUNTS_VALUES;
         item.func = exec_func_id(state->funcs, sum);
         item.args = 0;
-        CN_TRY(plan_list_append(state->arena, &item.args, arg));
+        CN_TRY(plan_list_append(state->arena, &item.args, bound ? matched : arg));
         CN_TRY(opt_new(state->arena, &item, sizeof item, &item_ref));
         CN_TRY(plan_list_append(state->arena, items, item_ref));
     }
@@ -1154,7 +1285,7 @@ static cn_status opt_count_scan(struct opt_state *state, plan_ref ref, const str
     }
     CN_TRY(opt_subtree_find(state->arena, state->root, opt_writes, &writes));
     if (writes) return CN_OK;
-    CN_TRY(opt_count_items(state, agg->functions, params.out_col, PLAN_COL_NONE, 0, &items, &fits));
+    CN_TRY(opt_count_items(state, agg->functions, params.out_col, PLAN_COL_NONE, 0, false, &items, &fits));
     if (!fits) return CN_OK;
     params.count = 1;
     params.out_col = 0;
@@ -1175,7 +1306,7 @@ static cn_status opt_count_join(struct opt_state *state, plan_ref ref, const str
     CN_TRY(opt_read(state->arena, join->params, &params, sizeof params));
     CN_TRY(plan_list_count(state->arena, join->columns, &width));
     if (params.count != 0 || width + 1 >= EXEC_COLS_MAX) return CN_OK;
-    CN_TRY(opt_count_items(state, agg->functions, PLAN_COL_NONE, PLAN_COL_NONE, width, &items, &fits));
+    CN_TRY(opt_count_items(state, agg->functions, PLAN_COL_NONE, PLAN_COL_NONE, width, false, &items, &fits));
     if (!fits) return CN_OK;
     for (uint64_t at = 0; at < width; at++) {
         plan_ref column = 0;
@@ -1208,6 +1339,62 @@ static cn_status opt_pure_project(struct opt_state *state, struct plan_node *bel
     return CN_OK;
 }
 
+/* A scan emits each start once. For two equal directed types only a self-loop can reuse
+ * the first relationship. Leave all other uniqueness and midpoint tests in the row plan. */
+static cn_status opt_count_pair(struct opt_state *state, struct plan_node *expand, struct plan_expand *last)
+{
+    if (!last->unique || !last->types || last->direction == PLAN_DIR_BOTH || !(last->flags & PLAN_PARAM_ADJACENCY))
+        return CN_OK;
+    struct plan_node first, scan;
+    struct plan_expand edge;
+    plan_ref child = 0, col = 0;
+    uint64_t n = 0;
+    CN_TRY(opt_child_node(state, expand, 0, &child, &first));
+    if (first.op != PLAN_OP_EXPAND || first.child_count != 1) return CN_OK;
+    CN_TRY(opt_read(state->arena, first.params, &edge, sizeof edge));
+    if (!edge.types || edge.where || edge.graph != last->graph || edge.direction != last->direction ||
+        edge.to_col != last->from_col || !(edge.flags & PLAN_PARAM_ADJACENCY) ||
+        (edge.flags & (PLAN_PARAM_OPTIONAL | PLAN_PARAM_TO_BOUND | PLAN_PARAM_COUNT))) return CN_OK;
+    CN_TRY(plan_list_count(state->arena, last->unique, &n));
+    if (n != 1) return CN_OK;
+    CN_TRY(plan_list_get(state->arena, last->unique, 0, &col));
+    if (col != edge.rel_col) return CN_OK;
+    CN_TRY(opt_child_node(state, &first, 0, &child, &scan));
+    if (scan.op != PLAN_OP_SCAN || scan.child_count) return CN_OK;
+    struct plan_scan input;
+    CN_TRY(opt_read(state->arena, scan.params, &input, sizeof input));
+    if (input.element != PLAN_ELEMENT_NODE || input.count || input.out_col != edge.from_col ||
+        input.graph != edge.graph || input.predicate || input.props) return CN_OK;
+    struct plan_expr a, b;
+    uint64_t left, right;
+    CN_TRY(opt_read(state->arena, edge.types, &a, sizeof a));
+    CN_TRY(opt_read(state->arena, last->types, &b, sizeof b));
+    if (a.kind != PLAN_EXPR_LABEL || b.kind != PLAN_EXPR_LABEL) return CN_OK;
+    CN_TRY(opt_id_of(state, &a, &left));
+    CN_TRY(opt_id_of(state, &b, &right));
+    if (left == PLAN_ID_ANY || left != right) return CN_OK;
+    if (edge.far_label) {
+        if (!input.labels || !last->far_label) return CN_OK;
+        const plan_ref labels[] = {input.labels, edge.far_label, last->far_label};
+        uint64_t id = 0;
+        for (uint32_t i = 0; i < 3; i++) {
+            struct plan_expr label;
+            uint64_t current;
+            CN_TRY(opt_read(state->arena, labels[i], &label, sizeof label));
+            if (label.kind != PLAN_EXPR_LABEL) return CN_OK;
+            CN_TRY(opt_id_of(state, &label, &current));
+            if (current == PLAN_ID_ANY || (i && current != id)) return CN_OK;
+            id = current;
+        }
+        last->flags |= PLAN_PARAM_PAIR_SAME_LABEL;
+    }
+    expand->children = first.children;
+    last->from_col = edge.from_col;
+    last->flags |= PLAN_PARAM_COUNT_PAIR;
+    last->unique = 0;
+    return CN_OK;
+}
+
 /* After the finishing pass (10-operators.md, Expand, Scan and HashJoin): an Aggregate without keys whose items all
  * count the rows of the operator right below it takes the count in place of the rows. Over an Expand, or over a
  * UniqueRels of relationship columns above one, the Expand under PLAN_PARAM_COUNT gives one integer column, the items
@@ -1227,35 +1414,107 @@ cn_status opt_count_rows(struct opt_state *state, plan_ref ref)
     CN_TRY(plan_list_count(state->arena, agg.keys, &n_keys));
     if (n_keys != 0) return CN_OK;
     CN_TRY(opt_child_node(state, &node, 0, &below_ref, &below));
-    // A Scan's or a join's count reads no column, so a Project of columns alone between it and the Aggregate changes
-    // nothing; an Expand's items may name its columns, which such a Project renumbers.
+    // A column-only Project preserves row counts but may renumber an Expand's columns.
     struct plan_node under = below;
     plan_ref under_ref = below_ref;
     CN_TRY(opt_pure_project(state, &under, &under_ref));
     if (under.op == PLAN_OP_SCAN) return opt_count_scan(state, ref, &agg, &under);
     if (under.op == PLAN_OP_HASH_JOIN) return opt_count_join(state, ref, &agg, &under);
-    expand = below;
-    expand_ref = below_ref;
+    const bool projected = below.op == PLAN_OP_PROJECT && under.op == PLAN_OP_EXPAND;
+    expand = projected ? under : below;
+    expand_ref = projected ? under_ref : below_ref;
+    const bool sources = below.op == PLAN_OP_HASH_DISTINCT;
+    uint64_t source_col = 0;
+    if (sources) {
+        struct plan_project project;
+        struct plan_expr expr;
+        uint64_t n = 0;
+        plan_ref arg = 0;
+        if (below.child_count != 1 || below.params || opt_writes(&below)) return CN_OK;
+        CN_TRY(opt_child_node(state, &below, 0, &expand_ref, &expand));
+        if (expand.op != PLAN_OP_PROJECT || expand.child_count != 1 || opt_writes(&expand)) return CN_OK;
+        CN_TRY(opt_read(state->arena, expand.params, &project, sizeof project));
+        CN_TRY(plan_list_count(state->arena, project.items, &n));
+        if (n != 1) return CN_OK;
+        CN_TRY(plan_list_get(state->arena, project.items, 0, &arg));
+        CN_TRY(opt_read(state->arena, arg, &expr, sizeof expr));
+        if (expr.kind != PLAN_EXPR_COLUMN) return CN_OK;
+        source_col = expr.arg;
+        CN_TRY(opt_child_node(state, &expand, 0, &expand_ref, &expand));
+    }
     if (below.op == PLAN_OP_UNIQUE_RELS) {
         if (below.child_count != 1 || opt_writes(&below)) return CN_OK;
         CN_TRY(opt_child_node(state, &below, 0, &expand_ref, &expand));
     }
     if (expand.op != PLAN_OP_EXPAND || expand.child_count != 1 || opt_writes(&expand)) return CN_OK;
     CN_TRY(opt_read(state->arena, expand.params, &params, sizeof params));
-    if ((params.flags & (PLAN_PARAM_TO_BOUND | PLAN_PARAM_OPTIONAL | PLAN_PARAM_COUNT)) || params.where != 0)
+    const bool optional = (params.flags & PLAN_PARAM_OPTIONAL) != 0;
+    if ((params.flags & (PLAN_PARAM_TO_BOUND | PLAN_PARAM_COUNT)) || (params.where && !params.far_tag))
         return CN_OK;
+    if (optional || params.where || sources) {
+        if (params.direction == PLAN_DIR_BOTH || below.op == PLAN_OP_UNIQUE_RELS ||
+            !(params.flags & PLAN_PARAM_ADJACENCY)) return CN_OK;
+        if (sources) {
+            struct plan_node scan;
+            struct plan_scan input;
+            plan_ref child = 0;
+            if (optional || source_col != params.from_col) return CN_OK;
+            CN_TRY(opt_child_node(state, &expand, 0, &child, &scan));
+            if (scan.op != PLAN_OP_SCAN || scan.child_count || opt_writes(&scan)) return CN_OK;
+            CN_TRY(opt_read(state->arena, scan.params, &input, sizeof input));
+            if (input.element != PLAN_ELEMENT_NODE || input.graph != params.graph ||
+                input.out_col != source_col || input.count) return CN_OK;
+            params.count_sources = 1;
+        }
+    }
     params.unique = 0;
     if (below.op == PLAN_OP_UNIQUE_RELS) {
         CN_TRY(opt_unique_list(state, &below, &expand, params.rel_col, &params.unique, &fits));
         if (!fits) return CN_OK;
     }
-    CN_TRY(opt_count_items(state, agg.functions, params.to_col, params.rel_col, 0, &items, &fits));
+    CN_TRY(opt_count_items(state, agg.functions, sources ? 0 : projected ? PLAN_COL_NONE : params.to_col,
+                           sources ? 0 : projected ? PLAN_COL_NONE : params.rel_col,
+                           0, optional, &items, &fits));
     if (!fits) return CN_OK;
+    if (!optional && !sources && !params.where && !params.unique && !params.far_label && params.direction != PLAN_DIR_BOTH) {
+        struct plan_node scan;
+        plan_ref scan_ref = 0;
+        CN_TRY(opt_child_node(state, &expand, 0, &scan_ref, &scan));
+        if (scan.op == PLAN_OP_SCAN && !scan.child_count && !opt_writes(&scan)) {
+            struct plan_scan input;
+            CN_TRY(opt_read(state->arena, scan.params, &input, sizeof input));
+            bool simple = true, writes = false;
+            if (params.types) {
+                struct plan_expr type;
+                CN_TRY(opt_read(state->arena, params.types, &type, sizeof type));
+                simple = type.kind == PLAN_EXPR_LABEL;
+            }
+            if (simple && input.element == PLAN_ELEMENT_NODE && input.graph == params.graph &&
+                input.out_col == params.from_col && !input.labels && !input.predicate && !input.props &&
+                !input.count && !input.dataset && !input.quad) {
+                CN_TRY(opt_subtree_find(state->arena, state->root, opt_writes, &writes));
+                if (!writes) {
+                    const struct plan_scan edges = {.element = PLAN_ELEMENT_RELATIONSHIP, .count = 1,
+                                                    .graph = params.graph, .labels = params.types};
+                    CN_TRY(opt_new(state->arena, &edges, sizeof edges, &params_ref));
+                    return opt_count_install(state, ref, agg, items, &scan, params_ref, 0);
+                }
+            }
+        }
+    }
+    CN_TRY(opt_count_pair(state, &expand, &params));
     params.flags |= PLAN_PARAM_COUNT;
     params.to_col = 0;
     params.rel_col = PLAN_COL_NONE;
     CN_TRY(opt_new(state->arena, &params, sizeof params, &params_ref));
-    return opt_count_install(state, ref, agg, items, &expand, params_ref, 0);
+    plan_ref columns = 0;
+    if (optional) {
+        const struct plan_column rows = {.type = {.tags = 1u << FMT_TAG_INTEGER}, .kind = PLAN_COL_VALUE};
+        plan_ref column;
+        CN_TRY(opt_new(state->arena, &rows, sizeof rows, &column));
+        CN_TRY(plan_list_append(state->arena, &columns, column));
+    }
+    return opt_count_install(state, ref, agg, items, &expand, params_ref, columns);
 }
 
 cn_status opt_rewrite_one(struct opt_state *state, uint8_t rule, uint64_t index)

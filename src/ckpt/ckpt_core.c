@@ -16,12 +16,14 @@ static cn_status put_body(void *arg)
 {
     const struct put_job *job = arg;
     struct ckpt *ckp = job->ckp;
-    CN_TRY(bt_put(ckp->deps.buf, ckp->sm, job->edit, job->tree, job->key, job->val, job->flags, nullptr));
+    if (job->key.len)
+        CN_TRY(bt_put(ckp->deps.buf, ckp->sm, job->edit, job->tree, job->key, job->val, job->flags, nullptr));
     if (job->owner != 0) CN_TRY(bt_meta_publish(&ckp->meta, ckp->sm, job->edit, job->owner));
     return bt_meta_flush_frees(&ckp->meta, ckp->sm, job->edit);
 }
 
-static cn_status edit_run(struct ckpt *ckp, struct sm_edit *edit, uint8_t cls, mem_account account, struct put_job *job)
+static cn_status edit_run(struct ckpt *ckp, struct sm_edit *edit, uint8_t cls, mem_account account, struct put_job *job,
+                          const struct txn_old_run *run)
 {
     memset(edit, 0, sizeof *edit);
     struct sch_wait_desc wait = {0};
@@ -29,6 +31,7 @@ static cn_status edit_run(struct ckpt *ckp, struct sm_edit *edit, uint8_t cls, m
     if (sch_edit_begin(ckp->deps.sch, &ckp->gate, &wait) != CN_OK) return CN_ERR_INTERNAL;
     uint32_t pages = bt_op_pages(job->tree, ckp->sm) + 4 * bt_op_pages(&ckp->meta.tree, ckp->sm);
     cn_status status = sm_reserve_pages(ckp->sm, edit, pages, cls);
+    if (status == CN_OK && run) sm_free(edit, run->first.page_id, run->count, run->first.write_gen);
     if (status == CN_OK) status = buf_with_reserve(ckp->deps.buf, ckp->deps.db_slot, account, put_body, job);
     sm_unreserve_pages(ckp->sm, edit);
     if (status != CN_OK && edit->changed) ckpt_halt(ckp, status);
@@ -40,21 +43,27 @@ cn_status ckpt_edit_put(struct ckpt *ckp, struct sm_edit *edit, uint8_t cls, mem
                         cn_slice key, cn_slice val, uint32_t flags)
 {
     struct put_job job = {ckp, edit, tree, key, val, flags, 0};
-    return edit_run(ckp, edit, cls, account, &job);
+    return edit_run(ckp, edit, cls, account, &job, nullptr);
+}
+
+cn_status ckpt_retire_run(struct ckpt *ckp, mem_account account, const struct txn_old_run *run)
+{
+    struct put_job job = {.ckp = ckp, .edit = &ckp->lead_edit, .tree = &ckp->meta.tree};
+    return edit_run(ckp, job.edit, SM_MAINTENANCE, account, &job, run);
 }
 
 cn_status ckpt_edit_put_lob(struct ckpt *ckp, struct sm_edit *edit, mem_account account, bt_tree *tree, cn_slice key,
                             cn_slice val, uint64_t owner)
 {
     struct put_job job = {ckp, edit, tree, key, val, BT_PUT_LOB, owner};
-    return edit_run(ckp, edit, SM_RELEASE, account, &job);
+    return edit_run(ckp, edit, SM_RELEASE, account, &job, nullptr);
 }
 
 cn_status ckpt_edit_put_owned(struct ckpt *ckp, struct sm_edit *edit, mem_account account, bt_tree *tree,
                               cn_slice key, cn_slice val, uint64_t owner)
 {
     struct put_job job = {ckp, edit, tree, key, val, BT_PUT_UPSERT, owner};
-    return edit_run(ckp, edit, SM_MAINTENANCE, account, &job);
+    return edit_run(ckp, edit, SM_MAINTENANCE, account, &job, nullptr);
 }
 
 cn_status ckpt_status_put(struct ckpt *ckp, struct sm_edit *edit, mem_account account, uint64_t txn_id,

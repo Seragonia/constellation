@@ -1,4 +1,5 @@
 #include "exec_internal.h"
+#include "store_rebuild.h"
 
 /* One write of a row, made from the operator's parameters at open; a row runs its steps in order. */
 enum : uint8_t { W_NODE = 1, W_REL, W_PROP, W_LABEL_ADD, W_LABEL_DEL, W_DELETE, W_PROPS };
@@ -12,6 +13,7 @@ struct wstep {
     uint32_t to_col;
     uint32_t n_labels;
     uint32_t n_props;
+    bool independent;
     uint64_t key;      /* PROP: the key; LABEL: the label; REL: the type */
     plan_ref labels;   /* NODE: a list of label ids */
     plan_ref keys;     /* NODE, REL: a list of key ids, one per compiled value */
@@ -53,6 +55,8 @@ enum : uint32_t { NAME_KINDS = 3, NAME_CHUNK = 60 };
 enum : uint64_t { NAME_REF = 1ull << 63 };
 static_assert(NAME_CHUNK * (sizeof(val_ref) + sizeof(uint64_t) + FMT_INLINE_VALUE_MAX) <= MEM_SLAB_BYTES);
 
+enum : uint8_t { TARGET_COLLECT = 1, TARGET_REPLAY, TARGET_STREAM };
+
 struct write_state {
     struct store_wstate ws; /* the current change, zeroed before each */
     plan_ref steps;
@@ -61,6 +65,7 @@ struct write_state {
     uint64_t key_id; /* the property key a row names, kept across a wait */
     uint64_t parent_key, ordinal;
     bool gremlin, selected;
+    uint32_t assigned;
     plan_ref names[NAME_KINDS];
     plan_ref name_ids[NAME_KINDS];
     uint32_t n_names[NAME_KINDS];
@@ -72,6 +77,9 @@ struct write_state {
     mem_slab comb;    /* Merge: the row its writes read, the outer row then the match row */
     uint32_t n_steps;
     uint32_t pos;
+    uint32_t installed, detached;
+    bool prepared;
+    uint8_t collect;
     uint32_t step;
     uint32_t phase;
     uint32_t first, end; /* the steps of the current row */
@@ -301,6 +309,34 @@ static cn_status open_create(struct exec_ctx *ctx, struct write_state *state, pl
     return CN_OK;
 }
 
+/* Only expressions reading this row's target or constants may be evaluated before the previous row's install. */
+static cn_status independent_value(struct exec_ctx *ctx, plan_ref ref, uint32_t col, bool *ok)
+{
+    struct plan_expr root;
+    CN_TRY(expr_get(ctx, ref, &root));
+    // The property type check still runs when the full expression is evaluated.
+    if (root.kind == PLAN_EXPR_CALL && root.child_count == 1 && root.arg <= UINT32_MAX) {
+        const struct func_entry *entry = exec_func_get(ctx->funcs, (uint32_t)root.arg);
+        if (!entry || entry->name_len != 14 || memcmp(entry->name, "property:value", 14)) return CN_OK;
+        CN_TRY(plan_list_get(ctx->arena, root.children, 0, &ref));
+        CN_TRY(expr_get(ctx, ref, &root));
+    }
+    bool arith = root.kind == PLAN_EXPR_ARITH;
+    for (uint32_t i = 0; i < (arith ? root.child_count : 1); i++) {
+        plan_ref at = ref;
+        if (arith) CN_TRY(plan_list_get(ctx->arena, root.children, i, &at));
+        struct plan_expr part;
+        CN_TRY(expr_get(ctx, at, &part));
+        if (part.kind == PLAN_EXPR_CONST || part.kind == PLAN_EXPR_COLUMN) continue;
+        if (part.kind != PLAN_EXPR_PROP || part.child_count != 1) return CN_OK;
+        CN_TRY(plan_list_get(ctx->arena, part.children, 0, &at));
+        CN_TRY(expr_get(ctx, at, &part));
+        if (part.kind != PLAN_EXPR_COLUMN || part.arg != col) return CN_OK;
+    }
+    *ok = true;
+    return CN_OK;
+}
+
 static cn_status open_items(struct exec_ctx *ctx, struct write_state *state, plan_ref items, uint16_t kind)
 {
     uint64_t count = 0;
@@ -318,6 +354,8 @@ static cn_status open_items(struct exec_ctx *ctx, struct write_state *state, pla
             else if (item.key == PLAN_ID_ANY)
                 CN_TRY(name_add(ctx, state, item.name, FMT_NAME_PROPERTY, &step_def.key));
             if (kind != PLAN_OP_REMOVE_PROPERTY) CN_TRY(one_value(ctx, item.value, &step_def.values));
+            if (count == 1 && step_def.values && !step_def.key_expr && !state->gremlin)
+                CN_TRY(independent_value(ctx, item.value, step_def.col, &step_def.independent));
         } else if (item.op == PLAN_WRITE_LABEL) {
             if (item.key == PLAN_ID_ANY && item.key_expr != 0)
                 CN_TRY(one_value(ctx, item.key_expr, &step_def.key_expr));
@@ -342,8 +380,12 @@ static cn_status open_delete(struct exec_ctx *ctx, struct write_state *state, pl
     CN_TRY(plan_list_count(ctx->arena, targets, &count));
     for (uint64_t i = 0; i < count; i++) {
         plan_ref expr = 0;
-        struct wstep step_def = {.kind = W_DELETE, .detach = detach};
+        struct wstep step_def = {.kind = W_DELETE, .detach = detach, .col = PLAN_COL_NONE};
         CN_TRY(plan_list_get(ctx->arena, targets, i, &expr));
+        struct plan_expr target;
+        CN_TRY(expr_get(ctx, expr, &target));
+        if (detach && count == 1 && target.kind == PLAN_EXPR_COLUMN && target.arg < PLAN_COL_NONE)
+            step_def.col = (uint32_t)target.arg;
         CN_TRY(one_value(ctx, expr, &step_def.values));
         CN_TRY(step_add(ctx, state, &step_def));
     }
@@ -907,6 +949,37 @@ static cn_status delete_property(struct exec_ctx *ctx, struct write_state *state
     return store_prop_put(ctx->txn, &state->ws, ctx->wait, &owner, key, nullptr);
 }
 
+static cn_status detach_chunk(struct exec_ctx *ctx, struct write_state *state, struct exec_batch *batch,
+                              uint32_t col)
+{
+    struct store_detach *group = state->scratch.ptr;
+    static_assert(sizeof *group <= MORE_AT);
+    uint32_t n = exec_live_count(batch) - state->pos;
+    if (n > STORE_DETACH_NODES) n = STORE_DETACH_NODES;
+    for (uint32_t i = 0; i < n; i++) {
+        val_ref target;
+        exec_cell_get(batch, col, exec_live_row(batch, state->pos + i), &target);
+        if (target.tag != FMT_TAG_NODE || exec_u64_at(target.u.raw, 0) != state->graph) return CN_OK;
+        uint64_t node = exec_u64_at(target.u.raw, 1);
+        uint32_t j = i;
+        while (j && group->nodes[j - 1] > node) {
+            group->nodes[j] = group->nodes[j - 1];
+            j--;
+        }
+        group->nodes[j] = node;
+    }
+    if (n > 1) {
+        CN_TRY(store_detach_edges(ctx->txn, &state->ws, ctx->wait, state->graph, group, n));
+        if (group->complete) {
+            state->installed = state->pos + n;
+            CN_TRY(made_set(ctx, state, 0, &(struct made){.col = PLAN_COL_NONE}));
+        }
+    }
+    memset(&state->ws, 0, sizeof state->ws);
+    state->detached = state->pos + n;
+    return CN_OK;
+}
+
 static cn_status delete_step(exec_op *oper, struct write_state *state, const struct wstep *step_def,
                              const struct exec_batch *batch, uint32_t row)
 {
@@ -1233,9 +1306,21 @@ static cn_status row_write(exec_op *oper, struct write_state *self, const struct
         memset(&self->ws, 0, sizeof self->ws);
         self->phase = 0;
     }
+    if (self->collect == TARGET_REPLAY) {
+        self->built = 0;
+        return CN_OK;
+    }
     self->emitting = 1;
     CN_TRY(exec_row_begin_or_emit(oper, out));
-    cn_status status = self->merge ? merge_cells(ctx, self, out) : create_cells(ctx, self, batch, row, out);
+    cn_status status;
+    if (oper->kind == PLAN_OP_DELETE && out->n_cols == 1 && batch->n_cols > 1) {
+        // The extra predicate columns belong only to the scan.
+        val_ref node;
+        exec_cell_get(batch, 0, row, &node);
+        status = exec_batch_cell_set(ctx, out, 0, &node);
+    } else {
+        status = self->merge ? merge_cells(ctx, self, out) : create_cells(ctx, self, batch, row, out);
+    }
     if (status != CN_OK) return exec_row_fail(oper, out, status);
     CN_TRY(exec_row_end_or_emit(oper, out));
     self->emitting = 0;
@@ -1267,8 +1352,60 @@ static cn_status merge_build(exec_op *oper, struct write_state *state, const str
     return CN_OK;
 }
 
+static cn_status update_chunk(exec_op *oper, struct write_state *state, struct exec_batch *batch)
+{
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    uint32_t n = exec_live_count(batch) - state->pos;
+    if (n > STORE_UPDATE_ROWS) n = STORE_UPDATE_ROWS;
+    if (n < 2 || state->n_steps != 1 || state->merge) return CN_OK;
+    struct wstep step;
+    plan_ref ref;
+    CN_TRY(plan_list_get(ctx->arena, state->steps, 0, &ref));
+    CN_TRY(exec_object_get(ctx, ref, &step, sizeof step));
+    if (step.col >= exec_batch_direct(batch)) return CN_OK;
+    if (step.kind == W_DELETE) return detach_chunk(ctx, state, batch, step.col);
+    if (!step.independent) return CN_OK;
+    CN_TRY(names_resolve(oper, state));
+    uint64_t prop;
+    CN_TRY(id_of(ctx, state, step.key, &prop));
+    struct exec_update change = {0};
+    CN_TRY(exec_update_open(ctx, step.values, step.col, prop, &change));
+    struct store_update *updates = state->scratch.ptr;
+    static_assert(STORE_UPDATE_ROWS * sizeof(*updates) <= MORE_AT);
+    if (!state->prepared) {
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t row = exec_live_row(batch, state->pos + i);
+            val_ref target;
+            exec_cell_get(batch, step.col, row, &target);
+            if (target.tag != FMT_TAG_NODE || exec_u64_at(target.u.raw, 0) != state->graph) return CN_OK;
+            uint64_t node = exec_u64_at(target.u.raw, 1);
+            uint32_t j = i;
+            while (j && updates[j - 1].node > node) {
+                updates[j] = updates[j - 1];
+                j--;
+            }
+            if (j && updates[j - 1].node == node) return CN_OK;
+            updates[j].node = node;
+            if (change.enabled) continue;
+            CN_TRY(exec_exprs_eval(ctx, step.values, 0, batch, row, &updates[j].value));
+            if (updates[j].value.tag != FMT_TAG_INTEGER && updates[j].value.tag != FMT_TAG_FLOAT) return CN_OK;
+        }
+        state->prepared = true;
+    }
+    cn_status status = store_prop_updates(ctx->txn, &state->ws, ctx->wait, state->graph, prop, updates, n,
+                                          change.enabled ? exec_update_apply : nullptr, &change);
+    if (status != CN_EOF) CN_TRY(status);
+    state->prepared = false;
+    memset(&state->ws, 0, sizeof state->ws);
+    if (status == CN_OK) {
+        state->installed = state->pos + n;
+        CN_TRY(made_set(ctx, state, 0, &(struct made){.col = PLAN_COL_NONE}));
+    }
+    return CN_OK;
+}
+
 /* Each input row's writes in order, then the row with what Create made. Merge: each match row runs ON MATCH. */
-static cn_status write_push(exec_op *oper, struct exec_batch *batch)
+static cn_status write_rows(exec_op *oper, struct exec_batch *batch)
 {
     struct write_state *self = wstate_of(oper);
     for (; self->pos < exec_live_count(batch); self->pos++) {
@@ -1277,20 +1414,165 @@ static cn_status write_push(exec_op *oper, struct exec_batch *batch)
             CN_TRY(merge_build(oper, self, batch, row, self->on_match, self->n_steps));
             self->matched = 1;
         } else if (!self->built) {
-            self->first = self->step = 0;
+            self->first = self->step = self->assigned;
             self->end = self->n_steps;
+            if (self->pos == self->installed || self->pos == self->detached) CN_TRY(update_chunk(oper, self, batch));
+            if (self->pos < self->installed) self->step = self->end;
             self->built = 1;
         }
         CN_TRY(self->merge ? row_write(oper, self, self->comb.ptr, 0) : row_write(oper, self, batch, row));
     }
-    self->pos = 0;
+    self->pos = self->installed = self->detached = 0;
     return CN_OK;
+}
+
+struct targets {
+    uint32_t count, limit, next;
+    uint8_t bits[MEM_SLAB_BYTES - PROPS_AT - 12];
+};
+
+static struct targets *targets_of(struct write_state *state)
+{
+    return (void *)((uint8_t *)state->scratch.ptr + PROPS_AT);
+}
+
+// The terminal result discards all columns. Reuse its input batch to replay a sparse selection.
+static cn_status replay(exec_op *oper)
+{
+    struct write_state *state = wstate_of(oper);
+    struct targets *ids = targets_of(state);
+    struct exec_batch *batch = exec_out(oper);
+    while (ids->next < ids->limit || batch->rows) {
+        if (!batch->rows) {
+            while (ids->next < ids->limit && batch->rows < batch->capacity) {
+                uint32_t id = ids->next++;
+                if (!(ids->bits[id / 8] & (1u << (id % 8)))) continue;
+                val_ref node = exec_element(FMT_TAG_NODE, (uint64_t[]){state->graph, id}, 2);
+                CN_TRY(exec_row_append(exec_op_ctx(oper), batch, &node, 1));
+            }
+        }
+        CN_TRY(write_rows(oper, batch));
+        exec_batch_clear(batch);
+    }
+    state->collect = TARGET_STREAM;
+    return CN_OK;
+}
+
+static cn_status selection_open(exec_op *oper, struct write_state *state, const struct exec_batch *batch)
+{
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    if (state->merge || !state->n_steps || state->gremlin || state->keep_null || exec_out(oper)->n_cols != 1 ||
+        exec_live_count(batch) < 2) return CN_OK;
+    bool eligible;
+    CN_TRY(exec_node_write_only(oper, &eligible));
+    if (!eligible) return CN_OK;
+    for (uint32_t i = 0; i < state->n_steps; i++) {
+        struct wstep step;
+        plan_ref ref;
+        CN_TRY(plan_list_get(ctx->arena, state->steps, i, &ref));
+        CN_TRY(exec_object_get(ctx, ref, &step, sizeof step));
+        if (step.col) return CN_OK;
+        if (oper->kind == PLAN_OP_DELETE) {
+            if (state->n_steps != 1 || step.kind != W_DELETE || !step.detach) return CN_OK;
+        } else {
+            if (step.kind != W_PROP || step.key_expr || !step.values) return CN_OK;
+            CN_TRY(exec_row_local(ctx, step.values, &eligible));
+            if (!eligible) return CN_OK;
+        }
+    }
+    CN_TRY(names_resolve(oper, state));
+    memset(targets_of(state), 0, sizeof(struct targets));
+    state->collect = TARGET_COLLECT;
+    return CN_OK;
+}
+
+static cn_status write_push(exec_op *oper, struct exec_batch *batch)
+{
+    struct write_state *state = wstate_of(oper);
+    if (!state->collect) {
+        CN_TRY(selection_open(oper, state, batch));
+        if (!state->collect) state->collect = TARGET_STREAM;
+    }
+    if (state->collect == TARGET_COLLECT) {
+        struct targets *ids = targets_of(state);
+        for (uint32_t i = 0; i < exec_live_count(batch); i++) {
+            val_ref node;
+            exec_cell_get(batch, 0, exec_live_row(batch, i), &node);
+            uint64_t id = exec_u64_at(node.u.raw, 1);
+            if (node.tag != FMT_TAG_NODE || exec_u64_at(node.u.raw, 0) != state->graph ||
+                id >= 8 * sizeof ids->bits || id < ids->limit) {
+                state->collect = TARGET_REPLAY;
+                ids->count = i;
+                break;
+            }
+            ids->bits[id / 8] |= (uint8_t)(1u << (id % 8));
+            ids->limit = (uint32_t)id + 1;
+            ids->count++;
+        }
+        if (state->collect == TARGET_COLLECT) return CN_OK;
+    }
+    if (state->collect == TARGET_REPLAY) {
+        CN_TRY(replay(oper));
+        state->pos = targets_of(state)->count;
+    }
+    return write_rows(oper, batch);
+}
+
+struct assignment {
+    exec_op *oper;
+    plan_ref values;
+};
+
+static cn_status assign_value(void *arg, struct store_update *row, uint32_t n)
+{
+    CN_ASSERT(n == 1);
+    const struct assignment *a = arg;
+    struct exec_ctx *ctx = exec_op_ctx(a->oper);
+    struct exec_batch *batch = exec_out(a->oper);
+    val_ref node = exec_element(FMT_TAG_NODE, (uint64_t[]){wstate_of(a->oper)->graph, row->node}, 2);
+    CN_TRY(exec_row_append(ctx, batch, &node, 1));
+    cn_status status = exec_exprs_eval(ctx, a->values, 0, batch, 0, &row->value);
+    exec_batch_clear(batch);
+    return status;
+}
+
+static cn_status selection_finish(exec_op *oper, struct write_state *state)
+{
+    while (state->collect == TARGET_COLLECT && state->assigned < state->n_steps) {
+        struct exec_ctx *ctx = exec_op_ctx(oper);
+        struct exec_update change = {0};
+        struct assignment a = {.oper = oper};
+        uint32_t item = 0;
+        if (oper->kind != PLAN_OP_DELETE) {
+            struct wstep step;
+            plan_ref ref;
+            CN_TRY(plan_list_get(ctx->arena, state->steps, state->assigned, &ref));
+            CN_TRY(exec_object_get(ctx, ref, &step, sizeof step));
+            CN_TRY(id_of(ctx, state, step.key, &state->key_id));
+            if (state->n_steps == 1) CN_TRY(exec_update_open(ctx, step.values, 0, state->key_id, &change));
+            if (!change.enabled) {
+                item = state->assigned + 1;
+                a.values = step.values;
+            }
+        }
+        struct targets *ids = targets_of(state);
+        cn_status status = store_rebuild(ctx->txn, ctx->wait, state->graph, state->key_id, ids->bits,
+                                         ids->limit, ids->count, item ? assign_value : change.enabled ? exec_update_apply : nullptr,
+                                         item ? (void *)&a : (void *)&change, item);
+        if (status == CN_EOF) state->collect = TARGET_REPLAY;
+        else {
+            CN_TRY(status);
+            state->assigned++;
+        }
+    }
+    return state->collect == TARGET_REPLAY ? replay(oper) : CN_OK;
 }
 
 /* Merge without a match row creates its pattern and runs ON CREATE. */
 static cn_status write_finish(exec_op *oper)
 {
     struct write_state *state = wstate_of(oper);
+    CN_TRY(selection_finish(oper, state));
     if (state->merge && !state->matched) {
         if (!state->built) {
             CN_TRY(merge_build(oper, state, nullptr, 0, 0, state->on_match));

@@ -26,6 +26,7 @@ static uint64_t km_hash(const uint8_t *key, uint32_t len)
 static bool km_take(struct ld_state *st, mem_slab *out)
 {
     struct run_ctx *run = &st->exec->run;
+    if (st->km_slabs < st->rank_extra) return mem_slab_get(run->runtime, run->account, out) == CN_OK;
     if (!mem_grant_grow(run->runtime, run->account, 1)) return false;
     if (mem_slab_get(run->runtime, run->account, out) == CN_OK) return true;
     (void)mem_grant_shrink(run->runtime, run->account, 1);
@@ -38,7 +39,7 @@ static cn_status km_keep(struct ld_state *st, mem_slab slab)
     const cn_status status = ld_vec_put(&st->keymap, st->km_slabs, &slab);
     if (status != CN_OK) {
         mem_slab_put(run->runtime, run->account, slab);
-        (void)mem_grant_shrink(run->runtime, run->account, 1);
+        if (st->km_slabs >= st->rank_extra) (void)mem_grant_shrink(run->runtime, run->account, 1);
         return status;
     }
     st->km_slabs++;
@@ -50,6 +51,82 @@ static cn_status km_slot(struct ld_state *st, uint64_t index, struct km_slot **o
     mem_slab slab = {nullptr};
     CN_TRY(ld_vec_get(&st->keymap, index / KM_SLOTS_PER_SLAB, &slab));
     *out = (struct km_slot *)(void *)((uint8_t *)slab.ptr + (index % KM_SLOTS_PER_SLAB) * sizeof(struct km_slot));
+    return CN_OK;
+}
+
+struct rank_word {
+    uint64_t bits, before;
+};
+static_assert(sizeof(struct rank_word) == KM_SLOT_BYTES);
+
+/* Each set bit is one sorted integer key. Its rank within the label is its offset in the assigned node ids. */
+cn_status ld_rank_add(struct ld_state *st, const val_ref *key)
+{
+    struct ld_keylabel label;
+    CN_TRY(ld_vec_get(&st->keylabels, st->key_rank, &label));
+    if (st->append || label.arity != 1 || key->tag != FMT_TAG_INTEGER) goto fallback;
+    if (!label.count) {
+        label.first = key->u.i;
+        label.slot = st->km_cur;
+    } else if (key->u.i <= label.last ||
+               label.slot + (((uint64_t)label.last - (uint64_t)label.first) >> 6) + 1 != st->km_cur) goto fallback;
+    uint64_t offset = (uint64_t)key->u.i - (uint64_t)label.first;
+    if (offset / 64 > label.count + 8) goto fallback;
+    uint64_t index = label.slot + offset / 64;
+    if (!st->keymap.elem) CN_TRY(ld_vec_open(st, &st->keymap, sizeof(mem_slab)));
+    while (index / KM_SLOTS_PER_SLAB >= st->km_slabs) {
+        mem_slab slab = {nullptr};
+        if (!km_take(st, &slab)) goto fallback;
+        memset(slab.ptr, 0, MEM_SLAB_BYTES);
+        CN_TRY(km_keep(st, slab));
+    }
+    struct km_slot *slot = nullptr;
+    CN_TRY(km_slot(st, index, &slot));
+    struct rank_word *word = (struct rank_word *)(void *)slot;
+    if (!word->bits) word->before = label.count;
+    word->bits |= 1ull << (offset % 64);
+    label.count++;
+    label.last = key->u.i;
+    st->km_cur = index + 1;
+    return ld_vec_put(&st->keylabels, st->key_rank, &label);
+fallback:
+    st->rank_map = false;
+    ld_keymap_release(st);
+    return CN_OK;
+}
+
+cn_status ld_rank_start(struct ld_state *st)
+{
+    uint64_t count = 0;
+    for (uint64_t i = 0; i < st->n_keylabels; i++) {
+        struct ld_keylabel label;
+        CN_TRY(ld_vec_get(&st->keylabels, i, &label));
+        label.base = st->base_id + count;
+        count += label.count;
+        if (!label.count) st->rank_map = false;
+        CN_TRY(ld_vec_put(&st->keylabels, i, &label));
+    }
+    if (st->append || count != st->n_keys) st->rank_map = false;
+    if (!st->rank_map) ld_keymap_release(st);
+    return CN_OK;
+}
+
+cn_status ld_rank_lookup(struct ld_state *st, uint64_t rank, int64_t key, uint64_t *id)
+{
+    struct ld_keylabel label;
+    CN_TRY(ld_vec_get(&st->keylabels, rank, &label));
+    *id = UINT64_MAX;
+    if (key < label.first || key > label.last) return CN_OK;
+    uint64_t offset = (uint64_t)key - (uint64_t)label.first;
+    if (label.count - 1 == (uint64_t)label.last - (uint64_t)label.first) {
+        *id = label.base + offset;
+        return CN_OK;
+    }
+    struct km_slot *slot = nullptr;
+    CN_TRY(km_slot(st, label.slot + offset / 64, &slot));
+    const struct rank_word *word = (const struct rank_word *)(void *)slot;
+    uint64_t bit = 1ull << (offset % 64);
+    if (word->bits & bit) *id = label.base + word->before + (uint64_t)__builtin_popcountll(word->bits & (bit - 1));
     return CN_OK;
 }
 
@@ -164,7 +241,9 @@ void ld_keymap_release(struct ld_state *st)
         mem_slab slab = {nullptr};
         if (ld_vec_get(&st->keymap, i, &slab) == CN_OK) mem_slab_put(run->runtime, run->account, slab);
     }
-    if (st->km_slabs != 0) (void)mem_grant_shrink(run->runtime, run->account, (uint32_t)st->km_slabs);
+    uint32_t held = st->km_slabs > st->rank_extra ? (uint32_t)st->km_slabs : st->rank_extra;
+    if (held) (void)mem_grant_shrink(run->runtime, run->account, held);
+    st->rank_extra = 0;
     ld_vec_close(&st->keymap);
     st->km_slabs = 0;
     st->km_mask = 0;

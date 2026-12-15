@@ -374,6 +374,13 @@ static cn_status walk(struct expr *prog, struct insn *insns, struct walk_frame *
             if (arity(node.kind, node.op, node.child_count) == UINT32_MAX)
                 return unsupported(ctx, "expression not supported by the executor");
             if (top->parent_kind == PLAN_EXPR_MAP && node.kind != PLAN_EXPR_PROP) return CN_ERR_INTERNAL;
+            if (node.kind == PLAN_EXPR_SUBQUERY || node.kind == PLAN_EXPR_PARAM) ctx->serial = 1;
+            if (node.kind == PLAN_EXPR_CALL) {
+                const struct func_entry *f = exec_func_get(ctx->funcs, (uint32_t)node.arg);
+                if (!f || !(f->flags & FUNC_DETERMINISTIC) || (f->flags & (FUNC_HOSTED | FUNC_READS_RANDOM)) ||
+                    f->side_effect != FUNC_FX_NONE)
+                    ctx->serial = 1;
+            }
             top->child_count = node.child_count;
         }
         if (top->next_child < top->child_count) {
@@ -565,24 +572,28 @@ static val_ref truth(int8_t tri)
 }
 
 /* -1 null, 0 false, 1 true; CN_ERR_TYPE for a value that is not a boolean. */
-static cn_status as_tri(struct exec_ctx *ctx, const val_ref *src_value, int8_t *tri)
+static cn_status as_tri(const struct expr *prog, const val_ref *src_value, int8_t *tri)
 {
     if (is_null(src_value))
         *tri = -1;
     else if (src_value->tag == FMT_TAG_TRUE || src_value->tag == FMT_TAG_FALSE)
         *tri = (int8_t)(src_value->tag == FMT_TAG_TRUE);
-    else
-        return operand_type(ctx);
+    else if (prog->mode == VAL_CMP_SPARQL_VALUE) {
+        bool value = false, okay = false;
+        CN_TRY(fn_sparql_ebv(prog->ctx, src_value, &value, &okay));
+        *tri = okay ? (int8_t)value : -1;
+    } else
+        return operand_type(prog->ctx);
     return CN_OK;
 }
 
 /* Kleene AND, OR and XOR over argc operands. */
-static cn_status do_logic(struct exec_ctx *ctx, uint8_t kind, const val_ref *args, uint32_t argc, val_ref *out)
+static cn_status do_logic(const struct expr *prog, uint8_t kind, const val_ref *args, uint32_t argc, val_ref *out)
 {
     int8_t acc = kind == PLAN_EXPR_AND ? 1 : 0;
     for (uint32_t i = 0; i < argc; i++) {
         int8_t tri_t = 0;
-        CN_TRY(as_tri(ctx, &args[i], &tri_t));
+        CN_TRY(as_tri(prog, &args[i], &tri_t));
         if (kind == PLAN_EXPR_AND)
             acc = (int8_t)((acc == 0 || tri_t == 0) ? 0 : (acc < 0 || tri_t < 0) ? -1 : 1);
         else if (kind == PLAN_EXPR_OR)
@@ -609,6 +620,16 @@ static cn_status do_compare(struct expr *prog, uint8_t oper, const val_ref *src_
                               : oper == PLAN_CMP_GT ? lhs > rhs
                                                     : lhs >= rhs));
         return CN_OK;
+    }
+    val_ref dates[2];
+    if (prog->mode == VAL_CMP_SPARQL_VALUE &&
+        (fn_tag(src_value) == FMT_TAG_RDF_LITERAL || fn_tag(value) == FMT_TAG_RDF_LITERAL)) {
+        CN_TRY(fn_sparql_date(ctx, src_value, &dates[0]));
+        CN_TRY(fn_sparql_date(ctx, value, &dates[1]));
+        if (!fn_is_null(&dates[0]) && !fn_is_null(&dates[1])) {
+            src_value = &dates[0];
+            value = &dates[1];
+        }
     }
     if (oper == PLAN_CMP_EQ || oper == PLAN_CMP_NE) {
         CN_TRY(val_equal(src_value, value, prog->mode, ctx->vals, &tri));
@@ -720,6 +741,9 @@ static cn_status do_arith(struct expr *prog, uint8_t oper, const val_ref *args, 
         *out = (val_ref){.tag = FMT_TAG_NULL};
         return CN_OK;
     }
+    if (prog->mode == VAL_CMP_SPARQL_VALUE && oper == PLAN_ARITH_SUB &&
+        (fn_tag(src_value) == FMT_TAG_RDF_LITERAL || src_value->tag == FMT_TAG_DATE))
+        return fn_sparql_date_diff(prog->ctx, src_value, value, out);
     if (fn_tag(src_value) == FMT_TAG_DECIMAL || fn_tag(value) == FMT_TAG_DECIMAL) {
         static const val_ref zero = {.tag = FMT_TAG_INTEGER};
         if (oper == PLAN_ARITH_NEG) return fn_decimal(prog->ctx, VAL_DEC_SUB, &zero, value, 0, 0, out);
@@ -988,7 +1012,7 @@ static cn_status loop_step(struct eval *evaluator, const struct insn *insn)
 {
     struct loop *loop = evaluator->loop;
     int8_t tri = 0;
-    CN_TRY(as_tri(evaluator->x->ctx, &evaluator->stack[--evaluator->sp], &tri));
+    CN_TRY(as_tri(evaluator->x, &evaluator->stack[--evaluator->sp], &tri));
     loop->nulls = loop->nulls || tri < 0;
     loop->trues += tri > 0;
     loop->falses += tri == 0;
@@ -1071,7 +1095,7 @@ static cn_status control(struct eval *evaluator, struct insn *insn)
     if (insn->kind == X_CASE_TEST)
         CN_TRY(val_equal(&evaluator->stack[evaluator->sp - 1], &test, evaluator->x->mode, ctx->vals, &tri));
     else
-        CN_TRY(as_tri(ctx, &test, &tri));
+        CN_TRY(as_tri(evaluator->x, &test, &tri));
     evaluator->bytes_used = evaluator->marks[evaluator->sp];
     if (tri != 1) evaluator->next = (uint32_t)insn->extra;
     return CN_OK;
@@ -1111,10 +1135,10 @@ static cn_status step(struct eval *evaluator, struct insn *insn, const struct ex
     case PLAN_EXPR_LOCAL: CN_TRY(do_local(evaluator, insn, &out)); break;
     case PLAN_EXPR_AND:
     case PLAN_EXPR_OR:
-    case PLAN_EXPR_XOR: CN_TRY(do_logic(ctx, insn->kind, args, argc, &out)); break;
+    case PLAN_EXPR_XOR: CN_TRY(do_logic(prog, insn->kind, args, argc, &out)); break;
     case PLAN_EXPR_NOT: {
         int8_t tri = 0;
-        CN_TRY(as_tri(ctx, &args[0], &tri));
+        CN_TRY(as_tri(prog, &args[0], &tri));
         out = truth(tri < 0 ? -1 : (int8_t)!tri);
         break;
     }
@@ -1280,7 +1304,7 @@ cn_status exec_expr_test(struct exec_expr *expr, const struct exec_batch *input,
 {
     val_ref value;
     CN_TRY(exec_expr_eval(expr, input, row, &value));
-    return as_tri(state(expr)->ctx, &value, tri);
+    return as_tri(state(expr), &value, tri);
 }
 
 enum : uint8_t { VEC_CONST = 1, VEC_INT, VEC_NODE_ID };
@@ -1378,6 +1402,78 @@ static cn_status vprog_const(struct exec_ctx *ctx, const struct insn *insn, stru
         if (value.tag == FMT_TAG_INTEGER) memcpy(&step->bits, &value.u.i, sizeof step->bits);
     }
     plan_arena_unpin(ctx->arena, insn->arg);
+    return CN_OK;
+}
+
+/* The caller has already checked independence and the optional property validator. */
+cn_status exec_row_local(struct exec_ctx *ctx, plan_ref compiled, bool *ok)
+{
+    plan_ref ref;
+    struct exec_expr expr;
+    CN_TRY(plan_list_get(ctx->arena, compiled, 0, &ref));
+    CN_TRY(exec_object_get(ctx, ref, &expr, sizeof expr));
+    const struct expr *prog = state(&expr);
+    *ok = prog->mode == VAL_CMP_CYPHER;
+    for (uint32_t i = 0; *ok && i < prog->n_insn;) {
+        CN_TRY(plan_list_get(ctx->arena, prog->blocks, i / BLOCK_INSNS, &ref));
+        const struct insn *b = nullptr;
+        CN_TRY(plan_arena_pin(ctx->arena, ref, (void **)&b));
+        for (uint32_t j = 0; *ok && j < BLOCK_INSNS && i < prog->n_insn; j++, i++) {
+            if (b[j].kind == PLAN_EXPR_COLUMN) *ok = b[j].arg == 0;
+            if (b[j].kind == PLAN_EXPR_SUBQUERY) *ok = false;
+            if (b[j].kind == PLAN_EXPR_CALL) {
+                const struct func_entry *entry = exec_func_get(ctx->funcs, (uint32_t)b[j].arg);
+                *ok = entry && (entry->flags & FUNC_DETERMINISTIC) && !(entry->flags & (FUNC_READS_RANDOM | FUNC_READS_CLOCK));
+            }
+        }
+        plan_arena_unpin(ctx->arena, ref);
+    }
+    return CN_OK;
+}
+
+cn_status exec_update_open(struct exec_ctx *ctx, plan_ref compiled, uint32_t col, uint64_t prop, struct exec_update *out)
+{
+    plan_ref ref;
+    CN_TRY(plan_list_get(ctx->arena, compiled, 0, &ref));
+    CN_TRY(exec_object_get(ctx, ref, &out->program, sizeof out->program));
+    struct expr *prog = state(&out->program);
+    if (prog->mode != VAL_CMP_CYPHER || prog->n_insn != 5) return CN_OK;
+    struct insn *b = nullptr;
+    CN_TRY(plan_arena_pin(ctx->arena, prog->first, (void **)&b));
+    cn_status status = CN_OK;
+    if (b[1].kind == PLAN_EXPR_PROP && b[1].arg == PLAN_ID_ANY) {
+        bool found;
+        status = name_id(&(struct eval){.x = prog}, &b[1], FMT_NAME_PROPERTY, &found);
+    }
+    if (status == CN_OK && b[0].kind == PLAN_EXPR_COLUMN && b[0].arg == col && b[1].kind == PLAN_EXPR_PROP &&
+        b[1].arg == prop &&
+        b[2].kind == PLAN_EXPR_CONST && b[3].kind == PLAN_EXPR_ARITH && b[3].argc == 2 &&
+        b[4].kind == PLAN_EXPR_CALL && b[4].argc == 1) {
+        struct exec_vstep rhs = {0};
+        bool ok;
+        status = vprog_const(ctx, &b[2], &rhs, &ok);
+        if (status == CN_OK && ok && (rhs.tag == FMT_TAG_INTEGER || rhs.tag == FMT_TAG_FLOAT)) {
+            out->rhs.tag = rhs.tag;
+            memcpy(out->rhs.u.raw, &rhs.bits, sizeof rhs.bits);
+            out->op = b[3].op;
+            out->validator = b[4].arg;
+            out->enabled = true;
+        }
+    }
+    plan_arena_unpin(ctx->arena, prog->first);
+    return status;
+}
+
+cn_status exec_update_apply(void *arg, struct store_update *rows, uint32_t n)
+{
+    struct exec_update *update = arg;
+    struct expr *prog = state(&update->program);
+    for (uint32_t i = 0; i < n; i++) {
+        val_ref result;
+        const val_ref args[] = {rows[i].value, update->rhs};
+        CN_TRY(do_arith(prog, update->op, args, 2, &result));
+        CN_TRY(do_call(prog->ctx, update->validator, &result, 1, &rows[i].value));
+    }
     return CN_OK;
 }
 

@@ -227,7 +227,7 @@ cn_status store_iter_range(struct store_iter *iter, cn_slice low, cn_slice high)
     return CN_OK;
 }
 
-cn_status store_iter_next_block(struct store_iter *, struct fmt_block *)
+cn_status store_iter_next_column(struct store_iter *, struct fmt_block *, struct fmt_numbers *)
 {
     return CN_ERR_ARGUMENT; /* no packed keyspace here */
 }

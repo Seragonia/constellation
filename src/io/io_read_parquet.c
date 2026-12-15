@@ -526,7 +526,7 @@ cn_status pq_cell_ref(uint8_t tag, const uint8_t *body, uint32_t len, val_ref *v
     *value = (val_ref){.tag = tag};
     if (tag == FMT_TAG_INTEGER || tag == FMT_TAG_FLOAT) {
         uint64_t bits = 0;
-        for (uint32_t i = 0; i < 8; i++) bits |= (uint64_t)body[i] << (8 * i);
+        bits |= base_le64(body);
         if (tag == FMT_TAG_INTEGER)
             value->u.i = (int64_t)bits;
         else

@@ -269,6 +269,29 @@ struct run_ctx {
     struct base_events *events; /* the database's ring; nullptr: no emission */
 };
 
+/* Little-endian and big-endian integers at any address, one load or store each. Every platform is little-endian. */
+static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__);
+static inline uint64_t base_le64(const uint8_t *from)
+{
+    uint64_t value;
+    memcpy(&value, from, sizeof value);
+    return value;
+}
+static inline uint32_t base_le32(const uint8_t *from)
+{
+    uint32_t value;
+    memcpy(&value, from, sizeof value);
+    return value;
+}
+static inline uint64_t base_be64(const uint8_t *from)
+{
+    return __builtin_bswap64(base_le64(from));
+}
+static inline void base_put_le64(uint8_t *to, uint64_t value)
+{
+    memcpy(to, &value, sizeof value);
+}
+
 typedef struct base_cursor {
     const uint8_t *p;
     const uint8_t *end;
@@ -312,7 +335,7 @@ static inline size_t base_wcursor_remaining(const base_wcursor *cur)
 {
     *out = 0;
     if (base_cursor_remaining(cur) < 4) return false;
-    *out = (uint32_t)cur->p[0] | (uint32_t)cur->p[1] << 8 | (uint32_t)cur->p[2] << 16 | (uint32_t)cur->p[3] << 24;
+    *out = base_le32(cur->p);
     cur->p += 4;
     return true;
 }
@@ -321,7 +344,7 @@ static inline size_t base_wcursor_remaining(const base_wcursor *cur)
 {
     *out = 0;
     if (base_cursor_remaining(cur) < 4) return false;
-    *out = (uint32_t)cur->p[0] << 24 | (uint32_t)cur->p[1] << 16 | (uint32_t)cur->p[2] << 8 | (uint32_t)cur->p[3];
+    *out = __builtin_bswap32(base_le32(cur->p));
     cur->p += 4;
     return true;
 }
@@ -330,9 +353,7 @@ static inline size_t base_wcursor_remaining(const base_wcursor *cur)
 {
     *out = 0;
     if (base_cursor_remaining(cur) < 8) return false;
-    uint64_t value = 0;
-    for (uint32_t i = 0; i < 8; i++) value |= (uint64_t)cur->p[i] << (8 * i);
-    *out = value;
+    *out = base_le64(cur->p);
     cur->p += 8;
     return true;
 }
@@ -341,9 +362,7 @@ static inline size_t base_wcursor_remaining(const base_wcursor *cur)
 {
     *out = 0;
     if (base_cursor_remaining(cur) < 8) return false;
-    uint64_t value = 0;
-    for (uint32_t i = 0; i < 8; i++) value = value << 8 | cur->p[i];
-    *out = value;
+    *out = base_be64(cur->p);
     cur->p += 8;
     return true;
 }
@@ -403,7 +422,7 @@ static inline size_t base_wcursor_remaining(const base_wcursor *cur)
 [[nodiscard]] static inline bool base_wr_u32le(base_wcursor *cur, uint32_t value)
 {
     if (base_wcursor_remaining(cur) < 4) return false;
-    for (uint32_t i = 0; i < 4; i++) cur->p[i] = (uint8_t)(value >> (8 * i));
+    memcpy(cur->p, &value, sizeof value);
     cur->p += 4;
     return true;
 }
@@ -411,7 +430,8 @@ static inline size_t base_wcursor_remaining(const base_wcursor *cur)
 [[nodiscard]] static inline bool base_wr_u32be(base_wcursor *cur, uint32_t value)
 {
     if (base_wcursor_remaining(cur) < 4) return false;
-    for (uint32_t i = 0; i < 4; i++) cur->p[i] = (uint8_t)(value >> (24 - 8 * i));
+    value = __builtin_bswap32(value);
+    memcpy(cur->p, &value, sizeof value);
     cur->p += 4;
     return true;
 }
@@ -419,7 +439,7 @@ static inline size_t base_wcursor_remaining(const base_wcursor *cur)
 [[nodiscard]] static inline bool base_wr_u64le(base_wcursor *cur, uint64_t value)
 {
     if (base_wcursor_remaining(cur) < 8) return false;
-    for (uint32_t i = 0; i < 8; i++) cur->p[i] = (uint8_t)(value >> (8 * i));
+    base_put_le64(cur->p, value);
     cur->p += 8;
     return true;
 }
@@ -427,7 +447,7 @@ static inline size_t base_wcursor_remaining(const base_wcursor *cur)
 [[nodiscard]] static inline bool base_wr_u64be(base_wcursor *cur, uint64_t value)
 {
     if (base_wcursor_remaining(cur) < 8) return false;
-    for (uint32_t i = 0; i < 8; i++) cur->p[i] = (uint8_t)(value >> (56 - 8 * i));
+    base_put_le64(cur->p, __builtin_bswap64(value));
     cur->p += 8;
     return true;
 }
@@ -498,6 +518,8 @@ bool base_ucd_is_space(uint32_t code_point);
 bool base_ucd_is_alphabetic(uint32_t code_point);
 bool base_ucd_is_lowercase(uint32_t code_point);
 bool base_ucd_is_uppercase(uint32_t code_point);
+bool base_ucd_is_cased(uint32_t code_point);
+bool base_ucd_is_case_ignorable(uint32_t code_point);
 /* The simple case folding (statuses C and S); a code point without one folds to itself. Any thread. */
 uint32_t base_ucd_fold(uint32_t code_point);
 /* The full upper-case and lower-case mappings: writes 1 to 3 code points to out and returns how many; a code point

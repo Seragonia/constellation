@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "store_internal.h"
+#include "store_rebuild.h"
 
 /* A packed keyspace's rows gather in a block whose value bytes follow it in the slab. */
 struct build {
@@ -17,13 +18,19 @@ struct build {
     bool packed, open;
 };
 static_assert(sizeof(struct build) <= STORE_BUILD_BYTES);
-/* The slab: the block, the rows' summaries, then the value bytes. */
+/* The slab: the block, then the value bytes. */
 enum : uint32_t {
-    SUMS_AT = (sizeof(struct fmt_block) + 7) & ~7u,
-    BLOCK_BYTES = SUMS_AT + FMT_BLOCK_ROWS_MAX * sizeof(struct fmt_summary),
+    BLOCK_BYTES = sizeof(struct fmt_block),
     VALUE_ROOM = MEM_SLAB_BYTES - BLOCK_BYTES
 };
 static_assert(VALUE_ROOM >= STORE_DVAL_MAX);
+
+void store_tree_emit(struct store_tree_build *builder, void (*emit)(void *, const struct fmt_inner_cell *), void *ctx)
+{
+    struct build *build = (struct build *)builder->opaque;
+    build->bld.emit = emit;
+    build->bld.emit_ctx = ctx;
+}
 
 static struct fmt_block *block_of(const struct build *build)
 {
@@ -36,16 +43,59 @@ static cn_status wait_of(const struct build *build, cn_status status, struct sch
     return status;
 }
 
+cn_status store_tree_child(struct store_tree_build *builder, struct sch_wait_desc *wait, struct fmt_inner_cell cell)
+{
+    struct build *build = (struct build *)builder->opaque;
+    return wait_of(build, bt_build_child(&build->bld, cell), wait);
+}
+
+/* For like scalars, the key order is the signed, float or binary text order. Construct the
+ * canonical numeric keys only for the two endpoints. NaNs and other types use single rows. */
+cn_status store_bounds(const void *ctx, const struct fmt_value_ref *v, uint32_t *n, struct fmt_summary *out)
+{
+    uint32_t lo = 0, hi = 0, used = 0;
+    int64_t imin = 0, imax = 0;
+    double fmin = 0, fmax = 0;
+    cn_slice smin = {0}, smax = {0};
+    for (; used < *n && v[used].tag == v->tag; used++) {
+        cn_slice body = v[used].body;
+        if (v->tag == FMT_TAG_INTEGER && body.len == 8) {
+            int64_t i;
+            memcpy(&i, body.ptr, 8);
+            if (!used || i < imin) { imin = i; lo = used; }
+            if (!used || i > imax) { imax = i; hi = used; }
+        } else if (v->tag == FMT_TAG_FLOAT && body.len == 8) {
+            double f;
+            memcpy(&f, body.ptr, 8);
+            if (f != f) break;
+            if (!used || f < fmin) { fmin = f; lo = used; }
+            if (!used || f > fmax) { fmax = f; hi = used; }
+        } else if (v->tag == FMT_TAG_STRING) {
+            base_cursor cur = {body.ptr, body.ptr + body.len};
+            uint64_t len;
+            if (!base_rd_leb128(&cur, &len) || len != (uint64_t)(cur.end - cur.p)) return CN_ERR_CORRUPT_PAGE;
+            cn_slice text = {cur.p, len};
+            if (!used || store_key_cmp(text, smin) < 0) { smin = text; lo = used; }
+            if (!used || store_key_cmp(text, smax) > 0) { smax = text; hi = used; }
+        } else break;
+    }
+    *n = used ? used : 1;
+    CN_TRY(store_row_summary(ctx, &v[lo], out));
+    if (hi != lo) {
+        struct fmt_summary upper;
+        CN_TRY(store_row_summary(ctx, &v[hi], &upper));
+        out->max = upper.max;
+    }
+    return CN_OK;
+}
+
 /* Hands the gathered block to the builder; the block stays until it is taken whole. */
 static cn_status block_flush(struct build *build, struct sch_wait_desc *wait)
 {
     struct fmt_block *block = block_of(build);
     if (block->n_rows == 0) return CN_OK;
-    struct fmt_summary *sums = (struct fmt_summary *)((uint8_t *)build->slab.ptr + SUMS_AT);
-    const bool summed = fmt_keyspace(build->keyspace)->summary == 1;
-    for (uint32_t row = 0; summed && row < block->n_rows; row++)
-        CN_TRY(store_row_summary(txn_env(build->txn), &block->values[row], &sums[row]));
-    CN_TRY(wait_of(build, bt_build_add_block(&build->bld, block, summed ? sums : nullptr), wait));
+    bt_bounds_fn *bounds = fmt_keyspace(build->keyspace)->summary == 1 ? store_bounds : nullptr;
+    CN_TRY(wait_of(build, bt_build_packed(&build->bld, block, bounds, txn_env(build->txn), false), wait));
     block->n_rows = 0;
     build->used = 0;
     return CN_OK;
@@ -82,8 +132,6 @@ cn_status store_tree_build_abort(struct store_tree_build *builder, struct sch_wa
 cn_status store_tree_build_open(struct txn *txn, uint16_t keyspace, uint64_t graph, uint64_t sub_id,
                                 struct store_tree_build *builder)
 {
-    memset(builder, 0, sizeof *builder);
-    struct build *build = (struct build *)builder->opaque;
     const struct fmt_keyspace_info *info = fmt_keyspace(keyspace);
     if (info == nullptr || info->ks_class == FMT_KS_CLASS_M || (sub_id != 0) != info->per_index ||
         (store_base_prefix(keyspace) == 2 && graph != 0))
@@ -100,10 +148,20 @@ cn_status store_tree_build_open(struct txn *txn, uint16_t keyspace, uint64_t gra
         owner = txn_counter_next(((struct store *)env->store)->mgr, FMT_SEQ_STAGING_OWNER);
         CN_TRY(txn_publish_set(txn, owner, 0, nullptr, nullptr));
     }
-    *build = (struct build){.txn = txn, .ctx = stmt->ctx, .graph = graph, .sub_id = sub_id, .keyspace = keyspace};
+    uint64_t number = txn_counter_next(((struct store *)env->store)->mgr, FMT_SEQ_STAGING_OWNER);
+    return store_build_begin(txn, stmt->ctx, keyspace, graph, sub_id, owner, number, builder);
+}
+
+cn_status store_build_begin(struct txn *txn, const struct run_ctx *ctx, uint16_t keyspace, uint64_t graph,
+                            uint64_t sub_id, uint64_t owner, uint64_t number, struct store_tree_build *builder)
+{
+    const struct txn_env *env = txn_env(txn);
+    const struct fmt_keyspace_info *info = fmt_keyspace(keyspace);
+    struct build *build = (struct build *)builder->opaque;
+    *build = (struct build){.txn = txn, .ctx = ctx, .graph = graph, .sub_id = sub_id, .keyspace = keyspace};
     build->packed = info->leaf_kind == FMT_PAGE_LEAF_PACKED;
     if (build->packed) {
-        CN_TRY(mem_slab_get(stmt->ctx->runtime, stmt->ctx->account, &build->slab));
+        CN_TRY(mem_slab_get(ctx->runtime, ctx->account, &build->slab));
         build->open = true;
         struct fmt_block *block = block_of(build);
         block->n_rows = 0;
@@ -114,7 +172,7 @@ cn_status store_tree_build_open(struct txn *txn, uint16_t keyspace, uint64_t gra
     }
     struct store_key dir;
     store_key_treedir(&dir, keyspace, graph, sub_id);
-    cn_status status = bt_build_begin(&build->bld, stmt->ctx, env->meta, env->sm, owner, keyspace, info->leaf_kind,
+    cn_status status = bt_build_begin(&build->bld, ctx, env->meta, env->sm, owner, keyspace, info->leaf_kind,
                                       info->arity, info->key_cols, base_crc32c(0, dir.b, dir.len), false);
     build->open = true;
     if (status != CN_OK) {
@@ -123,7 +181,7 @@ cn_status store_tree_build_open(struct txn *txn, uint16_t keyspace, uint64_t gra
     }
     // A build of its own under the owner, so an abort frees its runs and leaves the transaction's other trees.
     build->owner = owner;
-    build->number = build->bld.build = txn_counter_next(((struct store *)env->store)->mgr, FMT_SEQ_STAGING_OWNER);
+    build->number = build->bld.build = number;
     return CN_OK;
 }
 
@@ -158,7 +216,7 @@ static cn_status block_row(struct build *build, cn_slice rest, cn_slice value, b
         return CN_ERR_ARGUMENT;
     for (uint32_t col = info->key_cols; col < info->arity; col++) {
         uint64_t val = 0;
-        for (uint32_t i = 0; i < 8; i++) val |= (uint64_t)value.ptr[(col - info->key_cols) * 8 + i] << (8 * i);
+        val |= base_le64(value.ptr + (col - info->key_cols) * 8);
         block->columns[col][row] = val;
     }
     if (info->has_value) {
@@ -187,7 +245,7 @@ static cn_status lob_copy(struct build *build, const lob_loc *src, struct sch_wa
     cn_status status = CN_OK;
     while (status == CN_OK && lob->pos < src->lob.len) {
         uint32_t n = 0;
-        status = lob_read(env->pool, nullptr, src, lob->pos, chunk, sizeof chunk, &n);
+        status = lob_read(env->pool, env->sm, src, lob->pos, chunk, sizeof chunk, &n);
         if (status == CN_OK) status = lob_write(&lob->writer, (cn_slice){chunk, n});
         if (status == CN_OK) lob->pos += n;
     }

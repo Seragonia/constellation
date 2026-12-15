@@ -86,8 +86,8 @@ static cn_status page_write(struct lob_writer *writer, bool index, const uint8_t
 static void entry_push(struct lob_writer *writer, uint32_t level, fmt_pref pref)
 {
     uint8_t *pos = slab_index(writer, level) + (size_t)writer->n_index[level]++ * 16;
-    pg_put64(pos, pref.page_id);
-    pg_put64(pos + 8, pref.write_gen);
+    base_put_le64(pos, pref.page_id);
+    base_put_le64(pos + 8, pref.write_gen);
 }
 
 static cn_status level_flush(struct lob_writer *writer, uint32_t level)
@@ -173,7 +173,7 @@ cn_status lob_write_end(struct lob_writer *writer, lob_loc *out)
         writer->run_pages[0] = writer->run_used[0];
     }
     const uint8_t *top = slab_index(writer, level);
-    out->lob = (struct fmt_lob){.root = {pg_u64(top), pg_u64(top + 8)},
+    out->lob = (struct fmt_lob){.root = {base_le64(top), base_le64(top + 8)},
                                 .len = writer->len,
                                 .depth = (uint8_t)level,
                                 .inner_tag = writer->inner_tag};
@@ -239,7 +239,7 @@ static cn_status lob_path(const struct walk *walk, const struct fmt_lob *lob, ui
                      pg_u16(page + HDR_FREE_AT) == FMT_PAGE_HDR_BYTES + n * 16 && pg_level(page) == 0;
         if (valid) {
             const uint8_t *pos = page + FMT_PAGE_HDR_BYTES + child * 16;
-            path[lob->depth - level + 1] = (fmt_pref){pg_u64(pos), pg_u64(pos + 8)};
+            path[lob->depth - level + 1] = (fmt_pref){base_le64(pos), base_le64(pos + 8)};
             valid = path[lob->depth - level + 1].page_id != 0 || walk->sm == nullptr;
         }
         buf_unfix(walk->pool, frame, BUF_SHARED);
@@ -276,7 +276,7 @@ static void lob_read_ahead(const struct walk *walk, const struct fmt_lob *lob, f
     uint32_t count = 0;
     for (uint64_t k = first; k < end && count < BUF_PREFETCH_MAX && k % FANOUT < pg_n(page); k++) {
         const uint8_t *pos = page + FMT_PAGE_HDR_BYTES + (k % FANOUT) * 16;
-        fmt_pref pref = {pg_u64(pos), pg_u64(pos + 8)};
+        fmt_pref pref = {base_le64(pos), base_le64(pos + 8)};
         if (pref.page_id == 0 && walk->sm != nullptr) break;
         uint32_t slot = count++;
         for (; slot > 0 && ahead[slot - 1].page_id > pref.page_id; slot--) ahead[slot] = ahead[slot - 1];
@@ -343,8 +343,8 @@ cn_status lob_release_plan(buf_pool *pool, struct sm *map, const struct fmt_lob 
         const uint8_t *page = buf_data(frame);
         for (uint64_t i = kid; i >= low && i <= kid; i--) {
             const uint8_t *pos = page + FMT_PAGE_HDR_BYTES + (i % FANOUT) * 16;
-            out->pages[out->n_pages] = pg_u64(pos);
-            out->gens[out->n_pages++] = pg_u64(pos + 8);
+            out->pages[out->n_pages] = base_le64(pos);
+            out->gens[out->n_pages++] = base_le64(pos + 8);
         }
         buf_unfix(pool, frame, BUF_SHARED);
     } else {
@@ -422,7 +422,7 @@ void lob_write_abort(struct lob_writer *writer)
         for (uint32_t level = FMT_LOB_DEPTH_MAX; level-- > 0;) {
             for (uint32_t i = 0; i < writer->n_index[level]; i++) {
                 const uint8_t *pos = slab_index(writer, level) + (size_t)i * 16;
-                fmt_pref pref = {pg_u64(pos), pg_u64(pos + 8)};
+                fmt_pref pref = {base_le64(pos), base_le64(pos + 8)};
                 if (level == 0) {
                     drop_page(&drop, false, pref.page_id);
                     continue;

@@ -27,6 +27,20 @@ CN_TEST(u_ckpt_create_default_graph)
     ck_stop(tst);
 }
 
+struct single_commit {
+    struct ck_commit_run run;
+    struct sch_owner *owner;
+    uint32_t turns;
+};
+
+static enum sch_turn_result single_turn(void *state, struct sch_wait_desc *wait, cn_status *status)
+{
+    struct single_commit *one = state;
+    one->turns++;
+    *status = ckpt_commit_owned(one->run.ckp, one->run.txn, wait, one->run.info, one->owner);
+    return *status == CN_WAIT ? SCH_WAIT : SCH_DONE;
+}
+
 CN_TEST(u_ckpt_commit_log_path)
 {
     struct ck_test *tst = &ck_test;
@@ -36,7 +50,14 @@ CN_TEST(u_ckpt_commit_log_path)
     struct cn_commit_info info[3];
     for (uint64_t key = 0; key < 3; key++) {
         struct txn *txn = ck_txn_put(tst, key, 20);
-        CN_CHECK(txn != nullptr && ck_commit(tst, txn, &info[key]) == CN_OK && info[key].csn == key + 2);
+        CN_CHECK(txn != nullptr);
+        struct single_commit one = {.run = {tst->ckp, txn, &info[key]}};
+        CN_CHECK(sch_owner_open(tst->base.sch, SCH_TICKETS_DEFAULT, nullptr, &one.owner) == CN_OK);
+        struct sch_request request = {.turn = single_turn, .state = &one, .owner = one.owner};
+        CN_CHECK(sch_request_run(tst->base.sch, &request, 0, nullptr, nullptr) == CN_OK);
+        sch_owner_close(tst->base.sch, one.owner);
+        txn_end(txn);
+        CN_CHECK(info[key].csn == key + 2 && one.turns == 1);
         CN_CHECK(info[key].struct_size == sizeof info[key] && info[key].log_bytes > 0);
     }
     uint64_t csn = 0;

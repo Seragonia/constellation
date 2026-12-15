@@ -216,6 +216,39 @@ static void rows_body(void *arg, uint32_t, int *failed)
     exec_cell_get(fix.batch.ptr, 1, 0, &value);
     CN_CHECK(value.tag == FMT_TAG_FLOAT && value.u.f == 1.0 && io_reader_next(&first, fix.batch.ptr) == CN_EOF);
     io_reader_close(&first);
+    for (uint32_t i = 0; i < 2048; i++) memcpy(g_file + i * 7, "12,-3\r\n", 7);
+    memcpy(g_file + 2048 * 7, "\"4\",7\n", 6);
+    memory = (struct memory_source){.bytes = g_file, .len = 2048 * 7 + 6, .test = test};
+    CN_CHECK(io_reader_open(&first, &fix.ctx, IO_FMT_CSV, &options, &src, nullptr) == CN_OK);
+    struct exec_batch *batch = fix.batch.ptr;
+    uint32_t seen = 0;
+    while (io_reader_next(&first, batch) == CN_OK) {
+        CN_CHECK(exec_col_kind_of(batch, 1) == EXEC_COL_FIXED8);
+        for (uint32_t i = 0; i < batch->rows; i++, seen++) {
+            exec_cell_get(batch, 1, i, &value);
+            CN_CHECK(value.tag == FMT_TAG_INTEGER && value.u.i == (seen == 2048 ? 4 : 12));
+            exec_cell_get(batch, 2, i, &value);
+            CN_CHECK(value.tag == FMT_TAG_INTEGER && value.u.i == (seen == 2048 ? 7 : -3));
+        }
+    }
+    CN_CHECK(seen == 2049);
+    io_reader_close(&first);
+    for (uint32_t i = 0; i < 2048; i++) memcpy(g_file + i * 10, "7,3.5,abc\n", 10);
+    memory = (struct memory_source){.bytes = g_file, .len = 2048 * 10, .test = test};
+    CN_CHECK(io_reader_open(&first, &fix.ctx, IO_FMT_CSV, &options, &src, nullptr) == CN_OK);
+    seen = 0;
+    while (io_reader_next(&first, batch) == CN_OK) {
+        for (uint32_t i = 0; i < batch->rows; i++, seen++) {
+            exec_cell_get(batch, 1, i, &value);
+            CN_CHECK(value.tag == FMT_TAG_INTEGER && value.u.i == 7);
+            exec_cell_get(batch, 2, i, &value);
+            CN_CHECK(value.tag == FMT_TAG_FLOAT && value.u.f == 3.5);
+            exec_cell_get(batch, 3, i, &value);
+            CN_CHECK(value.tag == FMT_TAG_STRING && value.u.s.len == 3 && !memcmp(value.u.s.ptr, "abc", 3));
+        }
+    }
+    CN_CHECK(seen == 2048);
+    io_reader_close(&first);
     fixture_close(&fix);
     CN_CHECK(tmp_test_balanced(&test->base, 0));
 }

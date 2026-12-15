@@ -2,7 +2,7 @@ set(FMT_SOURCES fmt_cell.c fmt_key.c fmt_keyspace.c fmt_log.c fmt_packed.c fmt_p
 add_library(fmt STATIC ${FMT_SOURCES})
 target_include_directories(fmt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(fmt PUBLIC base)
-cn_trap_ubsan(fmt)
+cn_trap_ubsan(fmt DECODER)
 cn_unit_tests(fmt)
 
 # libFuzzer targets z_fmt_*: the fmt sources built again with coverage, each target run for a short while by ctest,

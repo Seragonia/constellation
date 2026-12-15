@@ -20,9 +20,9 @@ bool store_claim_take(struct store_claim *table, uint32_t n, uint16_t tag, uint6
     atomic_store(&table[mine].state, CLAIM_HELD);
     for (uint32_t i = 0; i < n; i++) {
         if (i == mine || atomic_load(&table[i].state) != CLAIM_HELD) continue;
-        if (atomic_load_explicit(&table[i].tag, memory_order_relaxed) == tag &&
-            atomic_load_explicit(&table[i].graph, memory_order_relaxed) == graph &&
-            atomic_load_explicit(&table[i].index, memory_order_relaxed) == index) {
+        uint16_t other = atomic_load_explicit(&table[i].tag, memory_order_relaxed);
+        if (atomic_load_explicit(&table[i].graph, memory_order_relaxed) == graph &&
+            (!tag || !other || (other == tag && atomic_load_explicit(&table[i].index, memory_order_relaxed) == index))) {
             atomic_store(&table[mine].state, CLAIM_FREE);
             return false;
         }

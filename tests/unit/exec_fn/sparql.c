@@ -331,6 +331,13 @@ static void typed_aggregates_body(void *, uint32_t, int *failed)
     val_ref ints[] = {fn_i(4), fn_i(5)}, mixed[] = {fn_i(1), sp_dec("2.5")}, scales[] = {sp_dec("1.50"), fn_i(2)};
     CN_CHECK(sp_agg("SUM", 1, ints, 2, "9") && sp_agg("SUM", 1, mixed, 2, "3.5") &&
              sp_agg("SUM", 1, scales, 2, "3.50"));
+    const struct exec_agg_vtab *cy_sum = fn_find(1, "sum", 1)->impl;
+    val_ref price = sp_dec("1.25"), total;
+    cy_sum->init(&fixture.ctx, sp_state);
+    CN_CHECK(cy_sum->step(&fixture.ctx, sp_state, &price, 1) == CN_OK);
+    CN_CHECK(cy_sum->finalize(&fixture.ctx, sp_state, &total) == CN_OK && total.tag == FMT_TAG_DECIMAL &&
+             fn_is(&total, "1.25"));
+    cy_sum->close(&fixture.ctx, sp_state);
     val_ref floats[] = {fn_i(1), fn_f(0.5), sp_dec("0.25")};
     CN_CHECK(sp_agg("SUM", 1, floats, 2, "1.5") && sp_agg("SUM", 1, floats, 3, "1.75"));
     CN_CHECK(sp_agg("SUM", 1, ints, 0, "0") && sp_agg("SUM", 1, (val_ref[]){unbound, fn_i(4)}, 2, "4"));

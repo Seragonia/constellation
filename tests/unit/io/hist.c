@@ -50,6 +50,8 @@ static void hist_bounds_body(void *arg, uint32_t, int *failed)
     CN_CHECK(memcmp(piece, want, 300) == 0);
     CN_CHECK(io_hist_length(&hist) == total + 300);
     struct io_hist_cache cache = {.ctx = &test->base.ctx};
+    uint32_t grant = mem_grant_of(cache.ctx->runtime, cache.ctx->account);
+    uint32_t used = mem_used_of(cache.ctx->runtime, cache.ctx->account);
     struct io_hist_state *state = (struct io_hist_state *)hist.state;
     state->cache = &cache;
     for (uint32_t i = 0; i < 6; i++) {
@@ -59,6 +61,7 @@ static void hist_bounds_body(void *arg, uint32_t, int *failed)
         for (uint32_t k = 0; k < 8; k++) CN_CHECK(out[k] == tmp_test_byte(9, pos + k));
         if (i >= 2) CN_CHECK(state->stream.cache.ordinal == before);
     }
+    if (grant >= used + 12) CN_CHECK(mem_grant_of(cache.ctx->runtime, cache.ctx->account) == grant);
     io_hist_close(&hist);
     CN_CHECK(tmp_test_balanced(&test->base, 0));
 }

@@ -14,6 +14,14 @@ static bool opt_list_has(struct plan_arena *arena, plan_ref list, uint64_t value
     return false;
 }
 
+bool opt_starts_with(const struct opt_state *state, const struct plan_expr *expr)
+{
+    if (!state || !state->funcs || expr->kind != PLAN_EXPR_CALL || expr->child_count != 2 || expr->arg > UINT32_MAX)
+        return false;
+    const struct func_entry *entry = exec_func_get(state->funcs, (uint32_t)expr->arg);
+    return entry && entry->kind == FUNC_SCALAR && entry->name_len == 11 && !memcmp(entry->name, "starts_with", 11);
+}
+
 static uint8_t opt_kind_flags(const struct plan_expr *expr)
 {
     switch (expr->kind) {
@@ -90,7 +98,7 @@ static cn_status expr_scan(struct plan_arena *arena, plan_ref root, plan_ref *co
         CN_TRY(plan_list_get(arena, queue, index, &ref));
         CN_TRY(opt_read(arena, ref, &expr, sizeof expr));
         if (state && expr.kind == PLAN_EXPR_CALL) CN_TRY(fold_date(state, ref, &expr));
-        *flags |= opt_kind_flags(&expr);
+        if (!opt_starts_with(state, &expr)) *flags |= opt_kind_flags(&expr);
         if (expr.kind == PLAN_EXPR_COLUMN) {
             cn_status status = CN_OK;
             bool seen = opt_list_has(arena, *cols, expr.arg, &status);

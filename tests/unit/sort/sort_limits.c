@@ -145,11 +145,49 @@ CN_TEST(u_sort_turns)
     sort_test_stop(&test);
 }
 
+/* Short keys leave the tail cache available for record slots beyond the first directory. */
+static void short_run_body(void *arg, uint32_t, int *failed)
+{
+    struct sort_test *test = arg;
+    static uint8_t payload[40000];
+    struct sort_spec spec = sort_test_spec(4, 1);
+    struct sorter srt = {0};
+    CN_CHECK(sort_open(&srt, &test->base.ctx, &spec) == CN_OK);
+    uint8_t key = 1;
+    bool stored = false;
+    for (uint32_t i = 0; i <= SORT_RUN_SLABS_MAX; i++) {
+        memcpy(payload, &i, sizeof i);
+        CN_CHECK(sort_add(&srt, &key, 1, SORT_RUN_SLABS_MAX - i, payload, sizeof payload, &stored) == CN_OK);
+        if (!stored) break;
+    }
+    if (stored) {
+        CN_CHECK(sort_test_finish(&srt) == CN_OK);
+        cn_slice k, v;
+        for (uint32_t i = 0; i <= SORT_RUN_SLABS_MAX; i++) {
+            CN_CHECK(sort_next(&srt, &k, &v) == CN_OK && v.len == sizeof payload);
+            uint32_t row;
+            memcpy(&row, v.ptr, sizeof row);
+            CN_CHECK(row == SORT_RUN_SLABS_MAX - i);
+        }
+        CN_CHECK(sort_next(&srt, &k, &v) == CN_EOF);
+    }
+    sort_close(&srt);
+    CN_CHECK(stored && tmp_test_balanced(&test->base, 0));
+}
+
+CN_TEST(u_sort_short_run)
+{
+    static struct sort_test test;
+    CN_CHECK(sort_test_start(&test, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base.base, 1, short_run_body, &test));
+    sort_test_stop(&test);
+}
+
 /* Every run-area offset (slab index << 16 | offset) fits the entry's u32 at the largest run area. */
 // NOLINTNEXTLINE(readability-non-const-parameter): cn_test_fn takes a non-const failed
 CN_TEST(u_sort_offset_cap)
 {
-    static_assert((uint64_t)SORT_RUN_SLABS_MAX * MEM_SLAB_BYTES <= (1ull << 32));
+    static_assert(2ull * SORT_RUN_SLABS_MAX * MEM_SLAB_BYTES <= (1ull << 32));
     (void)failed;
 }
 

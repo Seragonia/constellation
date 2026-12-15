@@ -188,6 +188,7 @@ static cn_status tmp_release_to(struct tmp_stream *stream, uint64_t target)
 cn_status tmp_reader_open(struct tmp_stream *stream, struct tmp_reader *reader)
 {
     *reader = (struct tmp_reader){.stream = stream, .window = {.ordinal = TMP_NONE}, .pos = tmp_retained(stream)};
+    if (!stream->completed && stream->tail.ptr) return CN_OK;
     return tmp_slab_take(stream, &reader->window.slab);
 }
 

@@ -92,8 +92,12 @@ static plan_ref plan(void)
     /* A value index and a constraint store keeps itself; one full-text index, declared twice, registered once. */
     root = exec_test_node(&fixture, PLAN_OP_CREATE, root, &create, sizeof create, 5, tags);
     root = index_write(index_write(root, 0, INDEX), 1, CONSTRAINT);
-    root = writes(PLAN_OP_SET_PROPERTY, root, write_item(PLAN_WRITE_PROPERTY, 2, K_ID, exec_test_col(&fixture, 0)), 5,
-                  tags);
+    const struct func_entry *entry;
+    if (exec_func_find(fixture.ctx.funcs, 1, (cn_slice){(const uint8_t *)"property:value", 14}, 1, &entry) != CN_OK)
+        return 0;
+    plan_ref value = exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, exec_func_id(fixture.ctx.funcs, entry), 0, 1,
+                                    exec_test_col(&fixture, 0));
+    root = writes(PLAN_OP_SET_PROPERTY, root, write_item(PLAN_WRITE_PROPERTY, 2, K_ID, value), 5, tags);
     root = index_write(index_write(root, 0, FTS), 1, PLAN_ID_ANY); /* every index: names none to register */
     root = writes(PLAN_OP_SET_LABELS, root, write_item(PLAN_WRITE_LABEL, 3, L_SET, 0), 5, tags);
     if (store_dbl.second_fts_id) root = index_write(root, 0, store_dbl.second_fts_id);
@@ -151,6 +155,7 @@ static void run(bool wait, int *failed)
     CN_CHECK(status == CN_OK);
     CN_CHECK(strcmp(text, "1,a;2,b;") == 0 && batches == 1);
     CN_CHECK(wait == (store_dbl.waits > 0));
+    CN_CHECK(store_dbl.update_batches > 0);
     check_store(failed);
     CN_CHECK(exec_test_close(&fixture));
 }

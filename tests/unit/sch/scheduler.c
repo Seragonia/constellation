@@ -799,11 +799,19 @@ CN_TEST(u_sch_turn_watchdog)
 struct scratch_check {
     struct sch *sch;
     bool distinct;
+    uint32_t slots[64];
 };
+
+static void mark_slot(void *state, uint32_t index)
+{
+    struct scratch_check *check = state;
+    check->slots[index]++;
+}
 
 static enum sch_turn_result scratch_turn(void *state, struct sch_wait_desc *, cn_status *status)
 {
     struct scratch_check *check = state;
+    for (uint32_t i = 0; i < 100; i++) sch_parallel(check->sch, 64, mark_slot, check);
     mem_slab expression = sch_worker_scratch(check->sch, SCH_SCRATCH_EXPRESSION);
     mem_slab decode = sch_worker_scratch(check->sch, SCH_SCRATCH_DECODE);
     check->distinct = expression.ptr != nullptr && decode.ptr != nullptr && expression.ptr != decode.ptr;
@@ -825,6 +833,7 @@ CN_TEST(u_sch_worker_scratch)
     check.sch = test.sch;
     CN_CHECK(sch_owner_open(test.sch, SCH_TICKETS_DEFAULT, nullptr, &request.owner) == CN_OK);
     CN_CHECK(sch_request_run(test.sch, &request, 0, nullptr, nullptr) == CN_OK && check.distinct);
+    for (uint32_t i = 0; i < 64; i++) CN_CHECK(check.slots[i] == 100);
     sch_owner_close(test.sch, request.owner);
     sch_test_stop(&test);
 }

@@ -889,6 +889,48 @@ static plan_ref join_find(struct plan_test *test, plan_ref ref, uint16_t kind, s
     return 0;
 }
 
+static void sort_input_body(void *arg, uint32_t, int *failed)
+{
+    struct plan_test *test = arg;
+    base_counts();
+    for (uint32_t key = 0; key < 2; key++) {
+        plan_ref input = with_columns(test, ot_scan(test, ot_label(test, 1), 0), 1);
+        struct plan_project lower = {.keep_input = 1}, upper = {0};
+        struct plan_sort_key spec = {.expr = col(test, key)};
+        struct plan_sort order = {0};
+        struct plan_result result = {0};
+        CN_CHECK(plan_list_append(&test->arena, &lower.items, col(test, 0)) == CN_OK);
+        CN_CHECK(plan_list_append(&test->arena, &order.keys, OT_PARAMS(test, spec)) == CN_OK);
+        CN_CHECK(plan_list_append(&test->arena, &upper.items, col(test, 1)) == CN_OK);
+        CN_CHECK(plan_list_append(&test->arena, &result.columns, 0) == CN_OK);
+        plan_ref node = plan_test_node(test, PLAN_OP_PROJECT, 1, 0, input);
+        node = with_columns(test, ot_set(test, node, OT_PARAMS(test, lower), 0, 0), 2);
+        node = plan_test_node(test, PLAN_OP_SORT, 1, 0, node);
+        node = with_columns(test, ot_set(test, node, OT_PARAMS(test, order), 0, 0), 2);
+        node = plan_test_node(test, PLAN_OP_PROJECT, 1, 0, node);
+        node = with_columns(test, ot_set(test, node, OT_PARAMS(test, upper), 0, 0), 1);
+        node = plan_test_node(test, PLAN_OP_RESULT, 1, 0, node);
+        node = with_columns(test, ot_set(test, node, OT_PARAMS(test, result), 0, 0), 1);
+        plan_ref out = 0, ref = 0;
+        uint64_t width = 0;
+        struct plan_node sort;
+        struct plan_expr expr;
+        CN_CHECK(ot_compile(test, node, 0, &out, nullptr) == CN_OK);
+        CN_CHECK(join_find(test, out, PLAN_OP_SORT, &sort) != 0);
+        CN_CHECK(plan_list_count(&test->arena, sort.columns, &width) == CN_OK && width == 2 - key);
+        CN_CHECK(opt_read(&test->arena, sort.params, &order, sizeof order) == CN_OK &&
+                 plan_list_get(&test->arena, order.keys, 0, &ref) == CN_OK &&
+                 opt_read(&test->arena, ref, &spec, sizeof spec) == CN_OK &&
+                 opt_read(&test->arena, spec.expr, &expr, sizeof expr) == CN_OK && expr.arg == 0);
+    }
+    plan_arena_unpin_all(&test->arena);
+}
+
+CN_TEST(u_opt_sort_input)
+{
+    CN_CHECK(ot_run(sort_input_body));
+}
+
 /* Node columns of a scan or a filter: n of them, from group on, as the lowering gives them. */
 static plan_ref join_columns(struct plan_test *test, plan_ref node, uint32_t n, uint32_t group)
 {
@@ -1017,6 +1059,7 @@ static void far_label_body(void *arg, uint32_t, int *failed)
     CN_CHECK(ot_explain(test, out, &rows) && count_rows_op(&rows, PLAN_OP_FILTER) == 0);
     CN_CHECK(far_first_expand(test, out, &params) && params.far_label != 0 &&
              (params.flags & PLAN_PARAM_FAR_CACHE) != 0);
+    CN_CHECK(params.flags & PLAN_PARAM_ADJACENCY);
     CN_CHECK(ot_compile(test, far_label_plan(test, far_label_test(test)), OPT_REWRITES_OFF, &out, nullptr) == CN_OK);
     CN_CHECK(ot_explain(test, out, &rows) && count_rows_op(&rows, PLAN_OP_FILTER) == 1);
     CN_CHECK(far_first_expand(test, out, &params) && params.far_label == 0);
@@ -1057,11 +1100,11 @@ static plan_ref count_input(struct plan_test *test)
     return count_columns(test, ot_expand_at(test, scan, 0, 1, 2, 4, PLAN_DIR_OUT, 0), 3);
 }
 
-static plan_ref count_unique_input(struct plan_test *test)
+static plan_ref count_unique_input(struct plan_test *test, uint8_t direction, uint64_t type)
 {
-    plan_ref scan = count_columns(test, ot_scan(test, ot_label(test, 1), 0), 1);
-    plan_ref first = count_columns(test, ot_expand_at(test, scan, 0, 1, 2, 0, PLAN_DIR_BOTH, 0), 3);
-    plan_ref second = count_columns(test, ot_expand_at(test, first, 2, 3, 4, 0, PLAN_DIR_BOTH, 0), 5);
+    plan_ref scan = count_columns(test, ot_scan(test, 0, 0), 1);
+    plan_ref first = count_columns(test, ot_expand_at(test, scan, 0, 1, 2, type, direction, 0), 3);
+    plan_ref second = count_columns(test, ot_expand_at(test, first, 2, 3, 4, type, direction, 0), 5);
     struct plan_unique_rels params = {0};
     if (plan_list_append(&test->arena, &params.columns, 1) != CN_OK ||
         plan_list_append(&test->arena, &params.columns, 3) != CN_OK)
@@ -1170,19 +1213,31 @@ static void count_rows_body(void *arg, uint32_t, int *failed)
     CN_CHECK(
         count_compile(test, funcs, count_agg(test, count_input(test), 1, sum_of, col(test, 2), false), 0, &out, &rows));
     CN_CHECK(counted_expands(test, out) == 0 && agg_item(test, out, 0, &item) && item.func == sum_id);
+    for (uint8_t i = 1; i <= 2; i++) {
+        const uint8_t bytes[9] = {FMT_TAG_INTEGER, i};
+        plan_ref num = ot_expr(test, PLAN_EXPR_CONST, 0, ot_record(test, bytes, sizeof bytes), sizeof bytes, 0);
+        CN_CHECK(count_compile(test, funcs, count_agg(test, count_input(test), 1, sum_of, num, false), 0, &out, &rows));
+        CN_CHECK(counted_expands(test, out) == (i == 1));
+    }
 
     CN_CHECK(count_compile(test, funcs, count_agg(test, count_input(test), 2, two_stars, 0, false), 0, &out, &rows));
     CN_CHECK(counted_expands(test, out) == 1 && agg_item(test, out, 0, &item) && item.func == row_id &&
              agg_item(test, out, 1, &item) && item.func == row_id);
 
     CN_CHECK(
-        count_compile(test, funcs, count_agg(test, count_unique_input(test), 1, count_star, 0, false), 0, &out, &rows));
+        count_compile(test, funcs, count_agg(test, count_unique_input(test, PLAN_DIR_BOTH, 0), 1, count_star, 0, false), 0, &out, &rows));
     CN_CHECK(count_rows_op(&rows, PLAN_OP_UNIQUE_RELS) == 0 && counted_expands(test, out) == 1);
     CN_CHECK(join_find(test, out, PLAN_OP_EXPAND, &expand) != 0 &&
              opt_read(&test->arena, expand.params, &params, sizeof params) == CN_OK);
     CN_CHECK((params.flags & PLAN_PARAM_COUNT) != 0 && list_len(test, params.unique) == 1);
     plan_ref unique_col = 0;
     CN_CHECK(plan_list_get(&test->arena, params.unique, 0, &unique_col) == CN_OK && unique_col == 1);
+
+    plan_ref path = count_unique_input(test, PLAN_DIR_OUT, 4);
+    CN_CHECK(count_compile(test, funcs, count_agg(test, path, 1, count_star, 0, false), 0, &out, &rows));
+    CN_CHECK(count_rows_op(&rows, PLAN_OP_EXPAND) == 1 && join_find(test, out, PLAN_OP_EXPAND, &expand) != 0 &&
+             opt_read(&test->arena, expand.params, &params, sizeof params) == CN_OK &&
+             (params.flags & PLAN_PARAM_COUNT_PAIR) && params.from_col == 0);
 
     CN_CHECK(count_compile(test, funcs, count_agg(test, count_input(test), 1, count_star, 0, true), 0, &out, &rows));
     CN_CHECK(counted_expands(test, out) == 0);
@@ -1223,6 +1278,12 @@ static void count_scan_body(void *arg, uint32_t, int *failed)
     struct plan_scan params;
     struct plan_agg_item item;
 
+    plan_ref all = count_columns(test, ot_scan(test, 0, 0), 1);
+    plan_ref edges = count_columns(test, ot_expand_at(test, all, 0, 1, 2, 4, PLAN_DIR_IN, 0), 3);
+    CN_CHECK(count_compile(test, funcs, count_agg(test, edges, 1, count_star, 0, false), 0, &out, &rows));
+    CN_CHECK(scan_of(test, out, &scan, &params) && params.count == 1 &&
+             params.element == PLAN_ELEMENT_RELATIONSHIP && params.labels != 0);
+
     CN_CHECK(count_compile(test, funcs, count_agg(test, labelled_scan(test), 1, count_star, 0, false), 0, &out, &rows));
     CN_CHECK(scan_of(test, out, &scan, &params) && params.count == 1 && params.out_col == 0);
     CN_CHECK(list_len(test, scan.columns) == 1);
@@ -1256,6 +1317,7 @@ static void count_scan_body(void *arg, uint32_t, int *failed)
     plan_ref filtered = count_columns(test, ot_scan(test, ot_label(test, 1), compare), 1);
     CN_CHECK(count_compile(test, funcs, count_agg(test, filtered, 1, count_star, 0, false), 0, &out, &rows));
     CN_CHECK(scan_of(test, out, &scan, &params) && params.count == 0 && params.predicate != 0);
+    CN_CHECK(params.unused == 2);
 
     plan_ref both = ot_expr(test, PLAN_EXPR_AND, 0, 0, 0, 2, ot_label(test, 1), ot_label(test, 2));
     plan_ref two_labels = count_columns(test, ot_scan(test, both, 0), 1);
@@ -1541,9 +1603,9 @@ static void adjacency_body(void *arg, uint32_t, int *failed)
     CN_CHECK(ot_compile(test, adj_plan(test, 0, ADJ_ONE_HOP, false), OPT_REWRITES_OFF, &out, nullptr) == CN_OK);
     CN_CHECK(adj_expands(test, out) == 0);
     CN_CHECK(ot_compile(test, adj_plan(test, 0, ADJ_TO_BOUND, false), 0, &out, nullptr) == CN_OK);
-    CN_CHECK(adj_expands(test, out) == 0);
+    CN_CHECK(adj_expands(test, out) == 2);
     CN_CHECK(ot_compile(test, adj_plan(test, 0, ADJ_INTO, false), 0, &out, nullptr) == CN_OK);
-    CN_CHECK(adj_expands(test, out) == 0);
+    CN_CHECK(adj_expands(test, out) == 2);
     CN_CHECK(ot_compile(test, adj_plan(test, 0, ADJ_INTO_ANY, false), 0, &out, nullptr) == CN_OK);
     CN_CHECK(adj_expands(test, out) == 2);
     CN_CHECK(ot_compile(test, adj_plan(test, 0, ADJ_INTO_ANY, true), 0, &out, nullptr) == CN_OK);

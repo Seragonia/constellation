@@ -61,6 +61,8 @@ cn_status sort_park(struct sorter *sst);
 /* Reads the image back at slabs: at least SORT_SLABS_MIN, and 2 more than the parked merge's inputs (3 with long keys).
  */
 cn_status sort_unpark(struct sorter *sst, uint32_t slabs);
+/* Slabs of extra grant requested by this run area. */
+uint32_t sort_growth(const struct sorter *sst);
 /* Frees every run, key stream and slab; safe on a zeroed, failed or parked sorter. */
 void sort_close(struct sorter *sst);
 

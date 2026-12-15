@@ -56,6 +56,18 @@ CN_TEST(u_txn_begin_gate)
     _Atomic uint32_t cancel = 1;
     CN_CHECK(txn_begin(mgr, 0, &cancel, 1000, &txn) == CN_ERR_CANCELLED && txn == nullptr);
     txn_begin_gate_set(mgr, TXN_GATE_DELTA, false, CN_OK);
+    CN_CHECK(txn_begin(mgr, TXN_AUTOCOMMIT, nullptr, 1, &old) == CN_OK);
+    CN_CHECK(txn_rebuild_fence(old, false) == CN_OK);
+    struct sch_wait_desc wait = {0};
+    CN_CHECK(txn_begin_task(mgr, 0, 0, nullptr, &wait, &txn) == CN_WAIT && wait.word);
+    CN_CHECK(txn_begin(mgr, 0, nullptr, 1, &txn) == CN_ERR_BUSY);
+    CN_CHECK(txn_begin(mgr, 0, &cancel, 1000, &txn) == CN_ERR_CANCELLED);
+    CN_CHECK(txn_begin(mgr, TXN_READ_ONLY, nullptr, 1, &reader) == CN_OK);
+    txn_rollback(reader);
+    txn_rebuild_cancel(old);
+    CN_CHECK(txn_begin(mgr, 0, nullptr, 1, &txn) == CN_OK);
+    txn_rollback(txn);
+    txn_rollback(old);
     // A clear from a worker wakes a parked BEGIN.
     txn_begin_gate_set(mgr, TXN_GATE_CKPT, true, CN_OK);
     struct sch_owner *owner = nullptr;

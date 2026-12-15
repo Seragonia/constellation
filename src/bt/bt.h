@@ -80,8 +80,16 @@ cn_status bt_prev(bt_cursor *cur);
 cn_status bt_entry(bt_cursor *cur, cn_slice *key, cn_slice *val, bool *val_is_lob);
 /* Packed: decodes the current block into caller memory; its value bytes stay valid until the next bt_ call. */
 cn_status bt_block(bt_cursor *cur, struct fmt_block *out);
-/* Decode into caller memory. The body slices borrow from bytes, with no leaf pinned on return. */
-cn_status bt_block_copy(bt_cursor *cur, struct fmt_block *out, uint8_t bytes[FMT_PAGE_SIZE]);
+/* Two pages of the caller's, the same one twice when nothing borrows from it. The last block's bytes lie in bytes[at];
+ * a caller that keeps them past the next call sets next to the other page. parent, a page or null, holds the parent of
+ * a walk's leaves. */
+struct bt_copies {
+    uint8_t *bytes[2], *parent;
+    uint8_t at, next;
+};
+/* Decode into caller memory. The body slices borrow from copy, with no leaf pinned on return. A cursor that walks copies
+ * its leaf whole and steps through its blocks without fixing the page again. */
+cn_status bt_block_copy(bt_cursor *cur, struct fmt_block *out, struct bt_copies *copy, struct fmt_numbers *numbers);
 /* True if the zone map of the current leaf proves no row matches; the cursor then stands after that leaf. */
 bool bt_skip_child(bt_cursor *cur, const struct bt_pred *pred);
 void bt_cursor_close(bt_cursor *cur);
@@ -91,6 +99,8 @@ uint64_t bt_cursor_leaf(const bt_cursor *cur);
  * at the tree's end; borrowed until the next bt_ call) and whether the leaf is its level-1 parent's last child (true
  * for a root leaf). CN_ERR_ARGUMENT otherwise. */
 cn_status bt_cursor_leaf_span(const bt_cursor *cur, fmt_pref *leaf, cn_slice *upper, bool *last_in_parent);
+/* Lower bound under key guards, with the miss rules of bt_group_first. */
+cn_status bt_guard_seek(bt_cursor *cur, buf_pool *pool, struct sm *map, const bt_tree *tree, cn_slice key);
 /* Under the prefix's key guard: the group's entries in order. A page that is not resident is not read: no I/O starts,
  * nothing changes, and CN_MISS returns holding no pin; the caller releases its guards, calls bt_miss_wait holding
  * nothing, retakes them in order and calls again. */
@@ -112,6 +122,16 @@ cn_status bt_miss_wait(bt_cursor *cur);
  * sm_free_lob. bt_del returns CN_EOF when the key is absent. */
 cn_status bt_put(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_tree *tree, cn_slice key, cn_slice val,
                  uint32_t flags, bt_cursor *miss);
+struct bt_update {
+    cn_slice key, value;
+};
+/* Upsert a nonempty prefix of sorted inline entries on one leaf. A miss changes no entries.
+ * Nonzero aborted permits replacing inline delta versions of that rolled-back transaction. */
+cn_status bt_put_leaf(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_tree *tree,
+                      const struct bt_update *items, uint32_t count, uint64_t aborted, bt_cursor *miss, uint32_t *done);
+/* With writers fenced, delete the consecutive inline keys matching the start of items in one leaf. */
+cn_status bt_del_leaf(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_tree *tree,
+                      const struct bt_update *items, uint32_t count, uint32_t *done);
 cn_status bt_del(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_tree *tree, cn_slice key, bt_cursor *miss);
 /* Pages one bt_put or bt_del may take from the edit's reservation, copies of the space map included. */
 uint32_t bt_op_pages(const bt_tree *tree, const struct sm *map);
@@ -160,6 +180,8 @@ uint64_t bt_meta_freed_pages(const struct bt_meta *meta);
 /* Bulk build from sorted input into staged runs of owner: pages written once, full, bottom-up. In two slabs of ctx's
  * account; holds at most one pin. */
 struct bt_builder {
+    void (*emit)(void *, const struct fmt_inner_cell *);
+    void *emit_ctx;
     const struct run_ctx *ctx;
     struct bt_meta *meta;
     struct sm *sm;
@@ -192,6 +214,7 @@ cn_status bt_build_begin(struct bt_builder *bld, const struct run_ctx *ctx, stru
                          uint64_t owner, uint16_t keyspace, uint8_t leaf_kind, uint8_t arity, uint8_t key_cols,
                          uint32_t tree_id, bool leaves_only);
 cn_status bt_build_add(struct bt_builder *bld, cn_slice key, cn_slice val, bool val_is_lob);
+cn_status bt_build_child(struct bt_builder *bld, struct fmt_inner_cell cell);
 /* CN_WAIT while a freeze is pending, with part of the block taken: wait on b->wait and call again with the same block.
  * After any other error the builder only aborts. row_sums: one summary of kind 1-3 per row, or of kind 0 for a value
  * with no bounds, computed by the caller, for a keyspace with value summaries (KS_NPROP), else nullptr; the leaf's

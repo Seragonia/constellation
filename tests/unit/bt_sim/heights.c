@@ -91,8 +91,8 @@ static cn_status index_page(struct bt_test *test, const fmt_pref *kids, uint32_t
     CN_TRY(page_make(test, FMT_PAGE_LOB_INDEX, 0, &frame));
     uint8_t *page = buf_data(frame);
     for (uint32_t i = 0; i < n; i++) {
-        pg_put64(page + FMT_PAGE_HDR_BYTES + (size_t)16 * i, kids[i].page_id);
-        pg_put64(page + FMT_PAGE_HDR_BYTES + (size_t)16 * i + 8, kids[i].write_gen);
+        base_put_le64(page + FMT_PAGE_HDR_BYTES + (size_t)16 * i, kids[i].page_id);
+        base_put_le64(page + FMT_PAGE_HDR_BYTES + (size_t)16 * i + 8, kids[i].write_gen);
     }
     pg_put16(page + HDR_N_AT, n);
     pg_put16(page + HDR_FREE_AT, FMT_PAGE_HDR_BYTES + 16 * n);

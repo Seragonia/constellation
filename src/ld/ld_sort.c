@@ -31,23 +31,20 @@ cn_status ld_key_order(void *ctx, cn_slice a, cn_slice b, int *order)
     return CN_OK;
 }
 
-static void release_growth(struct ld_state *st, uint32_t keep)
-{
-    struct run_ctx *run = &st->exec->run;
-    const uint32_t grant = mem_grant_of(run->runtime, run->account);
-    if (grant > keep) (void)mem_grant_shrink(run->runtime, run->account, grant - keep);
-}
-
 static cn_status open_sort(struct ld_state *st, struct sort_spec spec)
 {
     struct run_ctx *run = &st->exec->run;
-    st->sort_grant = mem_grant_of(run->runtime, run->account);
+    st->sort_grant = 0;
     // Two slabs for work and output, then one per input up to 32. Long keys have a separate stream.
-    if (!spec.long_keys && mem_grant_grow(run->runtime, run->account, 32 + 2 - spec.slabs))
+    if (st->merge_extra)
+        spec.slabs += st->merge_extra;
+    else if (!spec.long_keys && mem_grant_grow(run->runtime, run->account, 32 + 2 - spec.slabs)) {
+        st->sort_grant = 32 + 2 - spec.slabs;
         spec.slabs = 32 + 2;
+    }
     const cn_status status = sort_open(&st->sorter, run, &spec);
     if (status != CN_OK) {
-        release_growth(st, st->sort_grant);
+        if (st->sort_grant) (void)mem_grant_shrink(run->runtime, run->account, st->sort_grant);
         return status;
     }
     st->sorter_open = true;
@@ -104,7 +101,13 @@ cn_status ld_sort_next(struct ld_state *st, cn_slice *key, cn_slice *payload, bo
 
 void ld_sort_close(struct ld_state *st)
 {
+    struct run_ctx *run = &st->exec->run;
+    if (st->radix) {
+        ld_radix_close(st);
+        return;
+    }
+    uint32_t extra = st->sort_grant + sort_growth(&st->sorter);
     sort_close(&st->sorter);
-    release_growth(st, st->sort_grant);
+    if (extra) (void)mem_grant_shrink(run->runtime, run->account, extra);
     st->sorter_open = false;
 }

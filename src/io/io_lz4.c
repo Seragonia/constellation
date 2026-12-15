@@ -234,7 +234,7 @@ static cn_status frame_rest(struct lz4_step *step)
     dec->content_size = UINT64_MAX;
     if (dec->flags & FLG_CONTENT_SIZE) {
         dec->content_size = 0;
-        for (uint32_t i = 0; i < 8; i++) dec->content_size |= (uint64_t)dec->field[2 + i] << (8 * i);
+        dec->content_size |= base_le64(dec->field + 2);
     }
     io_xxh32_init(&dec->content_xxh, 0);
     dec->frame_start = step->codec->produced;

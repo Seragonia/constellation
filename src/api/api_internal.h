@@ -77,6 +77,7 @@ struct api_conn {
     struct txn *txn;    /* the transaction cn_begin opened, or null: autocommit */
     uint64_t txn_seq;   /* counts cn_begin's transactions: a batch knows whether its own is still open */
     uint64_t snapshot_deadline_ns;
+    bool retry_edits;
     bool txn_read_only; /* that transaction's */
     bool dead;          /* a commit ended CN_COMMIT_UNKNOWN: only cn_disconnect is left */
     struct api_graph_name gql_graph;

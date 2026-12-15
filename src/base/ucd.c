@@ -48,6 +48,16 @@ bool base_ucd_is_uppercase(uint32_t code_point)
     return UCD_IN(ucd_uppercase, code_point);
 }
 
+bool base_ucd_is_cased(uint32_t code_point)
+{
+    return UCD_IN(ucd_cased, code_point);
+}
+
+bool base_ucd_is_case_ignorable(uint32_t code_point)
+{
+    return UCD_IN(ucd_case_ignorable, code_point);
+}
+
 static size_t ucd_case(const int32_t (*table)[4], size_t n, uint32_t code_point, uint32_t out[3])
 {
     size_t low = 0, high = n;

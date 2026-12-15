@@ -3,6 +3,7 @@ target_include_directories(lang PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(lang PRIVATE ${CMAKE_SOURCE_DIR}/src/exec)
 target_link_libraries(lang PRIVATE exec store txn val)
 target_link_libraries(lang PUBLIC plan bt)
+cn_trap_ubsan(lang DECODER)
 cn_unit_tests(lang)
 if(TARGET unit_lang)
   target_include_directories(unit_lang PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit/buf ${CMAKE_SOURCE_DIR}/src/tmp

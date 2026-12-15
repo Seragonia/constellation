@@ -198,10 +198,15 @@ uint8_t *sort_entry(struct sort_state *sst, uint32_t idx, uint32_t *offset)
     return entry;
 }
 
+static mem_slab *record_slab(struct sort_work *work, uint32_t i)
+{
+    return i < SORT_RUN_SLABS_MAX ? &work->rec[i] : &work->extra[i - SORT_RUN_SLABS_MAX];
+}
+
 uint8_t *sort_record_at(struct sort_state *sst, uint32_t off)
 {
     struct sort_work *work = sort_work_of(sst);
-    return (uint8_t *)work->rec[off >> 16].ptr + (off & 0xFFFF);
+    return (uint8_t *)record_slab(work, off >> 16)->ptr + (off & 0xFFFF);
 }
 
 /* Compares two area entries: the 16-byte prefix first, then the records. */
@@ -380,7 +385,7 @@ void sort_area_release(struct sort_state *sst)
 {
     struct sort_work *work = sort_work_of(sst);
     for (uint32_t idx = 0; idx < sst->rec_slabs; idx++)
-        mem_slab_put(sst->ctx->runtime, sst->ctx->account, work->rec[idx]);
+        mem_slab_put(sst->ctx->runtime, sst->ctx->account, *record_slab(work, idx));
     for (uint32_t idx = 0; idx < sst->ent_slabs; idx++)
         mem_slab_put(sst->ctx->runtime, sst->ctx->account, work->ent[idx]);
     sst->rec_slabs = 0;
@@ -451,8 +456,8 @@ cn_status sort_area_add(struct sort_state *sst, const uint8_t *key, uint32_t key
     bool need_rec = sst->rec_slabs == 0 || sst->rec_off + size > MEM_SLAB_BYTES;
     bool need_ent = sst->ent_n % SORT_ENTRIES_PER_SLAB == 0;
     uint32_t slabs_needed = sst->rec_slabs + sst->ent_slabs + (need_rec ? 1u : 0u) + (need_ent ? 1u : 0u);
-    bool caps =
-        (need_rec && sst->rec_slabs == SORT_RUN_SLABS_MAX) || (need_ent && sst->ent_slabs == SORT_RUN_SLABS_MAX);
+    uint32_t rec_limit = sst->spec.long_keys ? SORT_RUN_SLABS_MAX : 2 * SORT_RUN_SLABS_MAX;
+    bool caps = (need_rec && sst->rec_slabs == rec_limit) || (need_ent && sst->ent_slabs == SORT_RUN_SLABS_MAX);
     if (caps) {
         if (sst->ent_n == 0) return sort_fail(sst, CN_ERR_INTERNAL);
         return CN_OK;
@@ -469,8 +474,10 @@ cn_status sort_area_add(struct sort_state *sst, const uint8_t *key, uint32_t key
             const uint32_t past =
                 slabs_needed - ((need_rec ? 1u : 0u) + (need_ent ? 1u : 0u)) + k - sort_area_budget(sst);
             if (past < sst->spec.share) status = mem_slab_get(sst->ctx->runtime, sst->ctx->account, &got[n_got]);
-            if (status == CN_ERR_NO_GRANT && mem_grant_grow(sst->ctx->runtime, sst->ctx->account, 1))
+            if (status == CN_ERR_NO_GRANT && mem_grant_grow(sst->ctx->runtime, sst->ctx->account, 1)) {
+                sst->growth++;
                 status = mem_slab_get(sst->ctx->runtime, sst->ctx->account, &got[n_got]);
+            }
         }
         if (status != CN_OK) {
             // A slab taken for this record goes back on any failure: the area holds only placed slabs.
@@ -483,7 +490,7 @@ cn_status sort_area_add(struct sort_state *sst, const uint8_t *key, uint32_t key
     }
     n_got = 0;
     if (need_rec) {
-        work->rec[sst->rec_slabs++] = got[n_got++];
+        *record_slab(work, sst->rec_slabs++) = got[n_got++];
         sst->rec_off = 0;
     }
     if (need_ent) work->ent[sst->ent_slabs++] = got[n_got];
@@ -496,7 +503,7 @@ cn_status sort_area_add(struct sort_state *sst, const uint8_t *key, uint32_t key
         for (uint32_t idx = 0; idx < 4; idx++)
             stored_key[sst->spec.prefix_len + 8 + idx] = (uint8_t)(key_len >> (8 * idx));
     }
-    uint8_t *dst = (uint8_t *)work->rec[sst->rec_slabs - 1].ptr + sst->rec_off;
+    uint8_t *dst = (uint8_t *)record_slab(work, sst->rec_slabs - 1)->ptr + sst->rec_off;
     uint32_t written = sort_header_put(dst, stored_len, payload_len, seq);
     CN_ASSERT(written == header);
     memcpy(dst + header, stored_key, stored_len);
@@ -707,6 +714,11 @@ static void sort_close_parked(struct sort_state *sst)
         for (uint32_t idx = 0; idx < SORT_FAN_MAX; idx++) sort_work_of(sst)->inputs[idx].parked = false;
     }
     sst->parked = false;
+}
+
+uint32_t sort_growth(const struct sorter *sst)
+{
+    return ((const struct sort_state *)sst->state)->growth;
 }
 
 void sort_close(struct sorter *sst)

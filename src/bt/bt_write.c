@@ -114,6 +114,9 @@ struct wop {
     const struct fmt_inner_cell *cells;
     uint32_t n_cells;
     const struct bt_free_plan *plan;
+    const struct bt_update *items;
+    uint32_t count, done;
+    uint64_t aborted;
     uint8_t sep[KEY_BUF];
     uint32_t sep_len;
 };
@@ -183,7 +186,7 @@ static cn_status grow_root(struct wop *wop, struct held *held)
 
 static void set_rows(uint8_t *inner, uint32_t entry, uint64_t rows)
 {
-    pg_put64(inner + pg_u16(inner + INNER_SLOTS_AT + (size_t)2 * entry) + 4 + 16, rows);
+    base_put_le64(inner + pg_u16(inner + INNER_SLOTS_AT + (size_t)2 * entry) + 4 + 16, rows);
 }
 
 /* Splits the full inner node near its byte middle, each half keeping at least 3 children; the parent gains the
@@ -312,6 +315,28 @@ static cn_status split_leaf(struct wop *wop, struct held *held, uint32_t entry, 
     return CN_OK;
 }
 
+/* The lower bound is the only slot we may reuse: moving its suffix earlier cannot cross a separator or a live key. */
+static uint32_t reuse_aborted(struct wop *wop, uint8_t *leaf, uint32_t pos)
+{
+    uint32_t i = 0;
+    for (; i < wop->count && pos < pg_n(leaf); pos++) {
+        struct fmt_leaf_cell old;
+        if (!leaf_cell(leaf, pos, &old)) break;
+        cn_slice key = wop->items[i].key, value = wop->items[i].value;
+        if (key_cmp(old.key, key) < 0) continue;
+        if (old.value_is_lob || old.value.len != value.len || old.key.len != key.len ||
+            key.len < FMT_VERSION_SUFFIX_BYTES) break;
+        uint64_t prefix = key.len - FMT_VERSION_SUFFIX_BYTES;
+        base_cursor suffix = {old.key.ptr + prefix, old.key.ptr + key.len};
+        uint64_t writer;
+        if (memcmp(old.key.ptr, key.ptr, prefix) || !base_rd_u64be(&suffix, &writer) || ~writer != wop->aborted) break;
+        memcpy(leaf + (old.key.ptr - leaf) + prefix, key.ptr + prefix, FMT_VERSION_SUFFIX_BYTES);
+        if (value.len) memcpy(leaf + (old.value.ptr - leaf), value.ptr, value.len);
+        i++;
+    }
+    return i;
+}
+
 /* The change itself, on the latched current leaf: nothing after it can miss or fail. */
 static cn_status leaf_apply(struct wop *wop, struct held *held, uint32_t entry, bool pess)
 {
@@ -324,9 +349,14 @@ static cn_status leaf_apply(struct wop *wop, struct held *held, uint32_t entry, 
         held_drop(wop, held);
         return corrupt(&wop->fx, here);
     }
+    if (!wop->done && wop->aborted && !equal && (wop->done = reuse_aborted(wop, leaf, pos)) != 0) {
+        buf_mark_dirty(wop->fx.pool, held->node);
+        return CN_OK;
+    }
     struct fmt_lob old_lob = {0};
     bool free_old = false;
     if (equal && old.value_is_lob) {
+        if (wop->done) return BT_PESSIMISTIC;
         base_cursor cur = {old.value.ptr + old.value.len - LOB_BYTES, old.value.ptr + old.value.len};
         free_old = fmt_lob_decode(&cur, &old_lob);
         if (!free_old) {
@@ -336,21 +366,31 @@ static cn_status leaf_apply(struct wop *wop, struct held *held, uint32_t entry, 
     }
     if (wop->del) {
         if (!equal) return CN_EOF;
-        slot_remove(leaf, pos, false);
+        uint32_t removed = 1;
+        if (wop->items) {
+            while (!free_old && removed < wop->count && pos + removed < pg_n(leaf)) {
+                struct fmt_leaf_cell next;
+                if (!leaf_cell(leaf, pos + removed, &next) || next.value_is_lob ||
+                    key_cmp(next.key, wop->items[removed].key)) break;
+                removed++;
+            }
+            wop->done = removed;
+        }
+        for (uint32_t i = removed; i; i--) slot_remove(leaf, pos + i - 1, false);
         buf_mark_dirty(wop->fx.pool, held->node);
         if (free_old) sm_free_lob(wop->fx.edit, &old_lob);
-        atomic_fetch_sub_explicit(&wop->tree->n_entries, 1, memory_order_relaxed);
+        atomic_fetch_sub_explicit(&wop->tree->n_entries, removed, memory_order_relaxed);
         return CN_OK;
     }
     struct new_cell cell = {.val = wop->val, .lob = wop->flags == BT_PUT_LOB};
     if (wop->flags == BT_PUT_ADD && equal) {
         int64_t lhs = 0, rhs = 0, sum = 0;
         if (old.value_is_lob || old.value.len != 9 || old.value.ptr[0] != DELTA_ADD) return CN_ERR_ARGUMENT;
-        lhs = (int64_t)pg_u64(old.value.ptr + 1);
-        rhs = (int64_t)pg_u64(wop->val.ptr + 1);
+        lhs = (int64_t)base_le64(old.value.ptr + 1);
+        rhs = (int64_t)base_le64(wop->val.ptr + 1);
         if (ckd_add(&sum, lhs, rhs)) return CN_ERR_ARGUMENT;
         cell.sum[0] = DELTA_ADD;
-        pg_put64(cell.sum + 1, (uint64_t)sum);
+        base_put_le64(cell.sum + 1, (uint64_t)sum);
         cell.val = (cn_slice){cell.sum, 9};
     }
     uint32_t room = page_room(leaf, false);
@@ -361,6 +401,12 @@ static cn_status leaf_apply(struct wop *wop, struct held *held, uint32_t entry, 
     uint32_t freed = equal ? LEAF_CELL_HEAD + (uint32_t)old.key.len + (uint32_t)old.value.len + 2 : 0;
     bool fits = room + freed >= new_size(wop, &cell) + 2;
     if (!fits && !pess) return BT_PESSIMISTIC;
+    if (!pess && !equal && !wop->done && wop->count > 1 && pg_n(leaf) < SLOTS_MAX) {
+        wop->done = leaf_insert_sorted(leaf, pos, wop->items, wop->count, room);
+        buf_mark_dirty(wop->fx.pool, held->node);
+        atomic_fetch_add_explicit(&wop->tree->n_entries, wop->done, memory_order_relaxed);
+        return CN_OK;
+    }
     if (!fits && held->parent == nullptr) CN_TRY(grow_root(wop, held));
     if (fits) {
         if (equal) slot_remove(leaf, pos, false);
@@ -804,6 +850,14 @@ static cn_status write_try(struct wop *wop, bool pess)
             held_drop(wop, &held);
             return corrupt(fix, here);
         }
+        if (!pess && wop->count > 1 && entry + 1 < pg_n(node)) {
+            struct fmt_inner_cell next;
+            if (!inner_cell(node, entry + 1, &next)) {
+                held_drop(wop, &held);
+                return corrupt(fix, here);
+            }
+            while (wop->count > 1 && key_cmp(wop->items[wop->count - 1].key, next.key) >= 0) wop->count--;
+        }
         enum buf_mode mode = pess || level == wop->stop + 1 ? BUF_EXCLUSIVE : BUF_SHARED;
         buf_frame *child = nullptr;
         status = fix_resident(fix, cell.child, level - 1, mode, &child, &resident);
@@ -840,6 +894,20 @@ static cn_status write_try(struct wop *wop, bool pess)
             CN_ASSERT(found);
         }
         status = leaf_apply(wop, &held, entry, pess);
+        if (status == CN_OK && wop->items != nullptr && !wop->done) {
+            wop->done = 1;
+            while (!pess && wop->done < wop->count) {
+                wop->key = wop->items[wop->done].key;
+                wop->val = wop->items[wop->done].value;
+                status = leaf_apply(wop, &held, entry, false);
+                if (status == BT_PESSIMISTIC) {
+                    status = CN_OK;
+                    break;
+                }
+                if (status != CN_OK) break;
+                wop->done++;
+            }
+        }
     }
     if (held.node != nullptr || held.parent != nullptr || held.root_latch) held_drop(wop, &held);
     return status;
@@ -1010,6 +1078,34 @@ cn_status bt_put(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_tree *
                  uint32_t flags, bt_cursor *miss)
 {
     return bt_write(pool, map, edit, tree, key, val, flags, false, miss);
+}
+
+cn_status bt_put_leaf(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_tree *tree,
+                      const struct bt_update *items, uint32_t count, uint64_t aborted, bt_cursor *miss, uint32_t *done)
+{
+    *done = 0;
+    if (!count || tree->ref.leaf_kind != FMT_PAGE_LEAF_SLOTTED) return CN_ERR_ARGUMENT;
+    for (uint32_t i = 0; i < count; i++) {
+        if (!items[i].key.len || items[i].key.len > FMT_LEAF_KEY_MAX || items[i].value.len > VAL_MAX ||
+            (i && key_cmp(items[i - 1].key, items[i].key) >= 0)) return CN_ERR_ARGUMENT;
+    }
+    struct wop wop = {.fx = {.pool = pool, .sm = map, .tree = tree, .miss = miss, .edit = edit},
+                      .tree = tree, .key = items[0].key, .val = items[0].value, .flags = BT_PUT_UPSERT,
+                      .items = items, .count = count, .aborted = aborted};
+    CN_TRY(write_run(&wop, false));
+    *done = wop.done ? wop.done : 1;
+    return CN_OK;
+}
+
+cn_status bt_del_leaf(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_tree *tree,
+                      const struct bt_update *items, uint32_t count, uint32_t *done)
+{
+    CN_ASSERT(count && items && tree->ref.leaf_kind == FMT_PAGE_LEAF_SLOTTED);
+    struct wop wop = {.fx = {.pool = pool, .sm = map, .tree = tree, .edit = edit},
+                      .tree = tree, .key = items[0].key, .del = true, .items = items, .count = count};
+    CN_TRY(write_run(&wop, false));
+    *done = wop.done;
+    return CN_OK;
 }
 
 cn_status bt_del(buf_pool *pool, struct sm *map, struct sm_edit *edit, bt_tree *tree, cn_slice key, bt_cursor *miss)

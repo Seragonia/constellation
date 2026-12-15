@@ -97,6 +97,9 @@ struct stmt {
     bool props_full;
     struct store_wstate eval_ws;
     struct store_wstate commit_ws; /* the index flush of a commit point */
+    struct parallel *team;
+    uint32_t range, limit;
+    bool tried;
     bool commit_flushed;
 };
 static_assert(sizeof(struct stmt) <= EXEC_STMT_BYTES);
@@ -502,7 +505,7 @@ cn_status exec_chain_plan(struct plan_arena *arena, plan_ref root, uint32_t gran
 cn_status exec_stage_plan(struct plan_arena *arena, plan_ref physical_root, uint32_t grant_slabs, uint32_t n_workers,
                           plan_ref *stage_list)
 {
-    (void)n_workers; /* one instance per pipeline in this version */
+    (void)n_workers;
     struct exec_chain chain;
     *stage_list = 0;
     CN_TRY(exec_chain_plan(arena, physical_root, grant_slabs, &chain));
@@ -724,6 +727,7 @@ static bool input_ended(const struct runner *self, uint32_t first, uint32_t jdx)
 static void consume(struct runner *self, uint32_t first, uint32_t jdx, struct exec_batch *batch)
 {
     stats_at(self, jdx)->rows_in += exec_live_count(batch);
+    uint64_t next_batch = batch->batch + 1;
     if (self->passing) {
         /* the input's slab becomes the operator's full output, and its empty output the input slot */
         mem_slab *input = jdx == first ? &self->in : &self->out[jdx - 1];
@@ -731,12 +735,14 @@ static void consume(struct runner *self, uint32_t first, uint32_t jdx, struct ex
         stats_at(self, jdx)->rows_out += exec_live_count(batch);
         self->out[jdx] = *input;
         *input = empty;
+        batch = batch_of(empty);
         self->full[jdx] = 1;
         self->passing = 0;
     } else {
         exec_batch_unref(self->ctx->lobs, batch);
         exec_batch_clear(batch);
     }
+    batch->batch = next_batch;
     if (jdx == first)
         self->in_full = 0;
     else
@@ -788,6 +794,32 @@ static void input_stop(struct runner *self, uint32_t first)
     if (self->want == SWITCH_UP) self->want = SWITCH_NONE;
 }
 
+cn_status exec_node_write_only(exec_op *oper, bool *eligible)
+{
+    const struct runner *self = runner_of(oper);
+    const struct exec_chain *chain = &self->chain;
+    *eligible = false;
+    if (self->parent || chain->feed || !oper->id || oper->id + 2 != chain->n_ops) return CN_OK;
+    struct plan_node node;
+    CN_TRY(exec_node_get(self->ctx, chain->node[oper->id + 1], &node));
+    if (node.op != PLAN_OP_RESULT) return CN_OK;
+    struct plan_result result;
+    CN_TRY(exec_object_get(self->ctx, node.params, &result, sizeof result));
+    uint64_t n = 0;
+    if (result.columns) CN_TRY(plan_list_count(self->ctx->arena, result.columns, &n));
+    if (n || result.empty_rows || result.bulk) return CN_OK;
+    for (uint32_t i = 1; i < oper->id; i++) {
+        CN_TRY(exec_node_get(self->ctx, chain->node[i], &node));
+        if (node.op != PLAN_OP_FILTER) return CN_OK;
+    }
+    CN_TRY(exec_node_get(self->ctx, chain->node[0], &node));
+    if (node.op != PLAN_OP_SCAN) return CN_OK;
+    struct plan_scan scan;
+    CN_TRY(exec_object_get(self->ctx, node.params, &scan, sizeof scan));
+    *eligible = scan.element == PLAN_ELEMENT_NODE && !scan.out_col && !scan.count;
+    return CN_OK;
+}
+
 bool exec_op_ends_stage(exec_op *oper)
 {
     const struct runner *self = runner_of(oper);
@@ -795,6 +827,20 @@ bool exec_op_ends_stage(exec_op *oper)
     uint32_t last = 0;
     stage_bounds(self, self->stage, &first, &last);
     return oper->id == last;
+}
+
+exec_op *exec_consumer(exec_op *oper)
+{
+    struct runner *self = runner_of(oper);
+    uint32_t next = oper->id + 1;
+    if (next == self->chain.n_ops || self->chain.stage[next] != self->stage) return nullptr;
+    return op_at(self, next);
+}
+
+bool exec_single_stage(exec_op *oper)
+{
+    const struct runner *self = runner_of(oper);
+    return !self->parent && self->chain.n_stages == 1 && !self->chain.feed;
 }
 
 /* One call of operator j: push when its input is full, else finish. CN_CALL passes up with nothing consumed: the
@@ -1341,10 +1387,305 @@ static cn_status turn_step(struct stmt *self)
     return status;
 }
 
+_Atomic uint32_t exec_test_instances;
+_Atomic uint32_t exec_test_progress;
+
+struct instance {
+    struct exec_stmt stmt;
+    struct exec_ctx ctx;
+    struct val_ctx vals;
+    struct base_error error;
+    struct base_obs obs;
+    struct plan_arena arena;
+    struct parallel *team;
+    struct sch_task *task;
+    mem_slab slab;
+    cn_status status;
+    bool started;
+};
+static_assert(sizeof(struct instance) <= MEM_SLAB_BYTES);
+
+struct parallel {
+    mem_slab slab;
+    struct instance *workers[64], *ordered[64];
+    uint32_t n, sink, growth, ranges;
+    cn_status leader;
+    _Atomic uint32_t next, pending;
+    struct exec_adj_team adjacency;
+    uint64_t cuts[];
+};
+
+static void team_close(struct parallel *p, struct run_ctx *run)
+{
+    for (uint32_t i = 0; i < p->n; i++) {
+        struct instance *w = p->workers[i];
+        for (uint32_t j = 0; j < BASE_OBS_COUNTERS; j++) base_obs_add(j, atomic_load(&w->obs.n[j]));
+        exec_stmt_close(&w->stmt);
+        plan_arena_unpin_all(&w->arena);
+        exec_lobs_close(w->ctx.lobs);
+        mem_slab_put(run->runtime, run->account, w->slab);
+    }
+    (void)mem_grant_shrink(run->runtime, run->account, p->growth);
+    mem_slab_put(run->runtime, run->account, p->slab);
+}
+
+static void start_range(struct runner *r, struct parallel *p, uint32_t i)
+{
+    exec_scan_range(op_at(r, 0), p->cuts[i], p->cuts[i + 1]);
+    for (uint32_t j = 0; j < p->sink; j++) {
+        r->finished[j] = 0;
+        batch_of(r->out[j])->morsel = i;
+        batch_of(r->out[j])->batch = 0;
+    }
+}
+
+/* Claim adjacent morsels together. A partial can keep the first equal key or tied value. */
+static void claim_ranges(struct stmt *s, struct parallel *p, struct instance *w)
+{
+    uint32_t i = atomic_fetch_add(&p->next, 1);
+    if (i) p->ordered[i - 1] = w;
+    s->range = i * p->ranges / (p->n + 1);
+    s->limit = (i + 1) * p->ranges / (p->n + 1);
+    start_range(s->root, p, s->range);
+}
+
+static cn_status partial_work(struct stmt *s, struct parallel *p)
+{
+    s->yield = false;
+    cn_status status = CN_OK;
+    for (uint32_t i = 0; i < STEPS_PER_TURN && status == CN_OK && !s->yield; i++) {
+        if (sch_cancelled(s->ctx->owner)) return CN_ERR_CANCELLED;
+        if (input_ended(s->root, 0, p->sink)) {
+            if (++s->range >= s->limit) return CN_EOF;
+            start_range(s->root, p, s->range);
+        }
+        status = step(s->root);
+    }
+    return status == CN_ERR_NO_FRAME ? CN_OK : status;
+}
+
+static enum sch_turn_result instance_turn(void *arg, struct sch_wait_desc *wait, cn_status *out)
+{
+    struct instance *w = arg;
+    struct parallel *p = w->team;
+    struct stmt *s = state(&w->stmt);
+    struct sch *sch = w->ctx.sch;
+    if (!w->started) {
+        claim_ranges(s, p, w);
+        w->started = true;
+    }
+    struct base_obs *outer = base_obs_now;
+    base_obs_now = &w->obs;
+    w->ctx.wait = wait;
+    cn_status status = partial_work(s, p);
+    plan_arena_unpin_all(w->ctx.arena);
+    base_obs_now = outer;
+    if (status == CN_OK) {
+        if (!atomic_load(&exec_test_progress)) atomic_store(&exec_test_progress, 1);
+        return SCH_AGAIN;
+    }
+    if (status == CN_WAIT) return SCH_WAIT;
+    w->status = status;
+    *out = CN_OK;
+    if (atomic_fetch_sub(&p->pending, 1) == 1) sch_wake(sch, &p->pending);
+    return SCH_DONE;
+}
+
+static bool eligible(struct runner *r, uint64_t rows, uint32_t *sink)
+{
+    if (r->chain.feed || r->chain.n_stages != 1 || op_at(r, 0)->kind != PLAN_OP_SCAN) return false;
+    for (uint32_t i = 0; i < r->chain.n_ops; i++) {
+        exec_op *op = op_at(r, i);
+        struct plan_node node;
+        if (exec_node_get(r->ctx, op->node, &node) != CN_OK || node.row_order == PLAN_ROW_ORDER_SEQUENCE ||
+            node.child_count > 1 || !(exec_op_decl_get(op->kind)->flags & EXEC_OP_PARALLEL))
+            return false;
+        if (!i) continue;
+        switch (op->kind) {
+        case PLAN_OP_FILTER:
+        case PLAN_OP_PROJECT:
+        case PLAN_OP_UNIQUE_RELS:
+        case PLAN_OP_MULTIWAY_EXPAND:
+        case PLAN_OP_EXPAND_INTO: break;
+        case PLAN_OP_EXPAND:
+            if (!exec_expand_split(op, rows)) return false;
+            break;
+        case PLAN_OP_TOP_K:
+            *sink = i;
+            return !(node.flags & (PLAN_NODE_SORT_UNIQUE | PLAN_NODE_SORT_COMBINE));
+        case PLAN_OP_AGGREGATE:
+        case PLAN_OP_HASH_AGG:
+        case PLAN_OP_HASH_DISTINCT:
+            *sink = i;
+            return exec_partial_ok(op);
+        default: return false;
+        }
+    }
+    return false;
+}
+
+static void team_start(struct stmt *s)
+{
+    struct exec_ctx *ctx = s->ctx;
+    struct run_ctx *run = &ctx->run;
+    struct runner *r = s->root;
+    uint32_t sink;
+    if (!ctx->read_only || ctx->serial || !ctx->owner || !ctx->wait || ctx->n_workers < 2 ||
+        !ctx->txn || txn_can_write(ctx->txn) || op_at(r, 0)->kind != PLAN_OP_SCAN) return;
+    uint64_t rows = exec_scan_size(op_at(r, 0));
+    if (!eligible(r, rows, &sink)) return;
+    // Morsel boundaries depend on the snapshot alone, including when a grant admits fewer workers.
+    uint32_t ranges = 1;
+    const uint32_t capacity = (MEM_SLAB_BYTES - sizeof(struct parallel)) / sizeof(uint64_t) - 1;
+    while (ranges * 2 <= capacity && ranges * 2 <= rows / 16000) ranges *= 2;
+    if (ranges < 2) return;
+    uint32_t n = ctx->n_workers < ranges ? ctx->n_workers : ranges;
+    mem_slab slab;
+    if (mem_slab_get(run->runtime, run->account, &slab) != CN_OK) return;
+    struct parallel *p = slab.ptr;
+    memset(p, 0, sizeof *p);
+    p->slab = slab;
+    p->sink = sink;
+    const uint32_t grant = r->chain.peak + GRANT_FIXED + 4;
+    for (uint32_t i = 1; i < n; i++) {
+        if (!mem_grant_grow(run->runtime, run->account, grant)) break;
+        p->growth += grant;
+        mem_slab home;
+        if (mem_slab_get(run->runtime, run->account, &home) != CN_OK) break;
+        struct instance *w = home.ptr;
+        memset(w, 0, sizeof *w);
+        w->team = p;
+        w->slab = home;
+        w->ctx = *ctx;
+        w->vals.zones = ctx->vals->zones;
+        w->vals.pool = ctx->vals->pool;
+        w->ctx.vals = &w->vals;
+        w->ctx.run.error = &w->error;
+        w->ctx.n_workers = 1;
+        w->ctx.lobs = nullptr;
+        w->ctx.adj_cache = nullptr;
+        w->ctx.adj_team = &p->adjacency;
+        p->workers[p->n++] = w;
+        if (exec_lobs_open(&w->ctx.lobs, &w->ctx.run) != CN_OK ||
+            exec_stmt_open(&w->stmt, &w->ctx, r->chain.node[sink], grant) != CN_OK ||
+            state(&w->stmt)->root->chain.n_stages != 1) {
+            team_close(p, run);
+            return;
+        }
+    }
+    p->ranges = ranges;
+    if (!p->n || exec_scan_cuts(op_at(r, 0), rows, p->ranges, p->cuts) != CN_OK) {
+        team_close(p, run);
+        return;
+    }
+    claim_ranges(s, p, nullptr);
+    // Opens append expression programs. From this point the pages are immutable, with a pin cache per reader.
+    plan_arena_unpin_all(ctx->arena);
+    s->team = p;
+    ctx->adj_team = &p->adjacency;
+    atomic_store(&p->pending, p->n);
+    for (uint32_t i = 0; i < p->n; i++) {
+        struct instance *w = p->workers[i];
+        plan_arena_reader(&w->arena, ctx->arena, &w->ctx.run);
+        w->ctx.arena = &w->arena;
+        if (sch_task_spawn(ctx->sch, ctx->owner, SCH_CLASS_STATEMENT, instance_turn, w, &w->task) != CN_OK)
+            atomic_fetch_sub(&p->pending, 1);
+    }
+}
+
+static cn_status top_merge(exec_op *dest, exec_op *src)
+{
+    struct exec_batch *batch = exec_out(src);
+    for (;;) {
+        cn_status status = src->vt->finish(src);
+        if (status != CN_EOF && status != CN_PENDING) CN_TRY(status);
+        if (batch->rows) {
+            if (exec_lobs_live(exec_op_ctx(src)->lobs)) return CN_ERR_NO_GRANT;
+            CN_TRY(dest->vt->push(dest, batch));
+            exec_batch_unref(exec_op_ctx(src)->lobs, batch);
+            exec_batch_clear(batch);
+        }
+        if (status == CN_EOF) return CN_OK;
+        if (sch_cancelled(exec_op_ctx(dest)->owner)) return CN_ERR_CANCELLED;
+    }
+}
+
+static cn_status team_merge(struct runner *r, struct parallel *p)
+{
+    if (r->ctx->serial) return CN_ERR_NO_GRANT;
+    exec_op *dest = op_at(r, p->sink);
+    for (uint32_t i = 0; i < p->n; i++) {
+        struct instance *w = p->ordered[i];
+        if (!w || w->status != CN_EOF || w->ctx.serial || exec_lobs_live(w->ctx.lobs)) return CN_ERR_NO_GRANT;
+    }
+    // Source order keeps the first representative of a group and the serial tie order of a limited sort.
+    for (uint32_t i = 0; i < p->n; i++) {
+        struct runner *part = state(&p->ordered[i]->stmt)->root;
+        exec_op *src = op_at(part, p->sink);
+        if (dest->kind == PLAN_OP_TOP_K) CN_TRY(top_merge(dest, src));
+        else CN_TRY(exec_partial_merge(dest, src));
+        plan_arena_unpin_all(part->ctx->arena);
+        for (uint32_t j = 0; j <= p->sink; j++) {
+            struct op_stats *a = stats_at(r, j), *b = stats_at(part, j);
+            a->rows_in += b->rows_in;
+            a->rows_out += b->rows_out;
+            a->turns += b->turns;
+            a->cpu_ns += b->cpu_ns;
+            a->io_wait_ns += b->io_wait_ns;
+            a->temp_written += b->temp_written;
+            a->temp_read += b->temp_read;
+        }
+    }
+    atomic_store(&exec_test_instances, p->n + 1);
+    for (uint32_t i = 0; i < p->sink; i++) r->finished[i] = 1;
+    return CN_OK;
+}
+
+static cn_status team_turn(struct stmt *s)
+{
+    struct parallel *p = s->team;
+    struct exec_ctx *ctx = s->ctx;
+    if (p->leader == CN_OK) {
+        cn_status turn = partial_work(s, p);
+        if (turn == CN_OK || turn == CN_WAIT) return turn;
+        p->leader = turn;
+    }
+    uint32_t pending = atomic_load(&p->pending);
+    if (pending) {
+        sch_wait_arm(ctx->wait, &p->pending, pending);
+        return CN_WAIT;
+    }
+    uint64_t start = ctx->profile ? os_now_monotonic_ns() : 0;
+    cn_status status = sch_cancelled(ctx->owner) ? CN_ERR_CANCELLED :
+                       p->leader == CN_EOF ? team_merge(s->root, p) : p->leader;
+    if (ctx->profile) stats_at(s->root, p->sink)->cpu_ns += os_now_monotonic_ns() - start;
+    exec_adj_return(ctx);
+    team_close(p, &ctx->run);
+    s->team = nullptr;
+    if (status == CN_OK || status == CN_ERR_CANCELLED) return status;
+    // No output escaped. Replay on the same snapshot for the serial error identity or a refused extra slab.
+    plan_ref root = s->root->chain.node[s->root->chain.n_ops - 1];
+    struct exec_stmt *handle = ctx->stmt;
+    uint32_t grant = s->grant_slabs;
+    exec_stmt_close(handle);
+    ctx->serial = 1;
+    if (ctx->run.error) base_error_set(ctx->run.error, CN_OK, 0, nullptr);
+    return exec_stmt_open(handle, ctx, root, grant);
+}
+
 cn_status exec_stmt_turn(struct exec_stmt *stmt)
 {
     struct stmt *self = state(stmt);
     if (self->failed != CN_OK) return self->failed;
+    if (!self->tried) {
+        self->tried = true;
+        team_start(self);
+    }
+    if (self->team) {
+        cn_status joined = team_turn(self);
+        plan_arena_unpin_all(self->ctx->arena);
+        if (self->team || joined != CN_OK) return joined;
+    }
     if (self->root->done) return CN_EOF;
     if (self->root->result_ready) return CN_PENDING;
     cn_status status = CN_OK;

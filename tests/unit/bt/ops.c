@@ -1,12 +1,46 @@
 /* Point writes and cursors against a model, tree shape under adversarial orders, full-length separators, key groups,
  * restarts after misses, and cursors across same-epoch shifts and releases. */
 #include "bt_test.h"
+#include "bt_internal.h"
 
 #include <math.h>
 
 enum : uint32_t { OPS_IDS = 1500, TREE_ID = 77, KEY_BYTES = 600 };
 
 static struct bt_test ops_test;
+
+CN_TEST(u_bt_cell_overlap)
+{
+    static uint8_t page[FMT_PAGE_SIZE];
+    static const uint8_t bytes[187] = {1};
+    leaf_init(page);
+    cn_slice key = {bytes, 1};
+    leaf_insert(page, 0, key, (cn_slice){bytes, 59}, false);
+    leaf_insert(page, 0, key, (cn_slice){bytes, sizeof bytes}, false);
+    CN_CHECK(page_room(page, false) == FMT_PAGE_SIZE - LEAF_SLOTS_AT - 4 - 64 - 192);
+    // Extend the second allocation one byte into its neighbour.
+    pg_put16(page + pg_u16(page + LEAF_SLOTS_AT) + 2, sizeof bytes + 1);
+    CN_CHECK(page_room(page, false) == UINT32_MAX);
+}
+
+CN_TEST(u_bt_leaf_merge)
+{
+    static uint8_t page[FMT_PAGE_SIZE];
+    static const uint8_t bytes[1000] = {0};
+    static const uint8_t keys[] = {1, 2, 3, 4, 5};
+    leaf_init(page);
+    leaf_insert(page, 0, (cn_slice){keys + 1, 1}, (cn_slice){bytes, 1000}, false);
+    leaf_insert(page, 1, (cn_slice){keys + 3, 1}, (cn_slice){bytes, 1000}, false);
+    struct bt_update items[3];
+    for (uint32_t i = 0; i < 3; i++)
+        items[i] = (struct bt_update){{keys + 2 * i, 1}, {bytes, i == 2 ? 675 : 676}};
+    CN_CHECK(leaf_insert_sorted(page, 0, items, 3, page_room(page, false)) == 3);
+    CN_CHECK(page_room(page, false) == 0);
+    for (uint32_t i = 0; i < 5; i++) {
+        struct fmt_leaf_cell cell;
+        CN_CHECK(leaf_cell(page, i, &cell) && cell.key.len == 1 && cell.key.ptr[0] == keys[i]);
+    }
+}
 
 struct shape {
     uint64_t leaves, entries, pages;
@@ -604,6 +638,37 @@ static void guard_body(void *arg, uint32_t, int *failed)
         CN_CHECK(bt_test_put(test, &tree, bt_test_key(kbuf, 1077, 0, 0), (cn_slice){one, 1}, BT_PUT_UPSERT) == CN_OK);
     }
     CN_CHECK(atomic_load(&tree.n_entries) == entries + 1);
+    static uint8_t keys[8][KEY_BYTES];
+    struct bt_update items[8];
+    for (uint32_t i = 0; i < 8; i++)
+        items[i] = (struct bt_update){bt_test_key(keys[i], 1100 + i, 0, 0), {one, 1}};
+    uint32_t done = 0;
+    CN_CHECK(bt_test_begin(test, edit, &tree, 2) == CN_OK);
+    status = bt_put_leaf(bt_test_pool(test), test->s.sm, edit, &tree, items, 8, 0, &cur, &done);
+    CN_CHECK(bt_test_end(test, edit, status) == CN_OK && done == 8);
+    CN_CHECK(atomic_load(&tree.n_entries) == entries + 9);
+    // Retrying an aborted batch changes its suffix without growing the tree.
+    for (uint32_t i = 0; i < 8; i++) {
+        cn_slice logical = bt_test_key(keys[i], 1200 + i, 0, 0);
+        uint8_t *suffix = keys[i] + logical.len;
+        memset(suffix, 0xff, FMT_VERSION_SUFFIX_BYTES);
+        suffix[7] = 0xfa;
+        items[i].key = (cn_slice){keys[i], logical.len + FMT_VERSION_SUFFIX_BYTES};
+        CN_CHECK(bt_test_put(test, &tree, items[i].key, items[i].value, BT_PUT_UPSERT) == CN_OK);
+        suffix[7] = 0xf9;
+    }
+    CN_CHECK(bt_test_begin(test, edit, &tree, 2) == CN_OK);
+    status = bt_put_leaf(bt_test_pool(test), test->s.sm, edit, &tree, items, 8, 5, &cur, &done);
+    CN_CHECK(bt_test_end(test, edit, status) == CN_OK && done == 8);
+    CN_CHECK(atomic_load(&tree.n_entries) == entries + 17);
+    for (uint32_t i = 0; i < 8; i++) {
+        CN_CHECK(bt_seek(&cur, bt_test_pool(test), test->s.sm, &tree, items[i].key, BT_GE) == CN_OK);
+        cn_slice value;
+        bool lob;
+        CN_CHECK(bt_entry(&cur, &key, &value, &lob) == CN_OK && !lob && value.len == 1 && value.ptr[0] == 9);
+        CN_CHECK(key.len == items[i].key.len && memcmp(key.ptr, items[i].key.ptr, key.len) == 0);
+        bt_cursor_close(&cur);
+    }
 }
 
 CN_TEST(u_bt_guard_miss)
@@ -1151,7 +1216,7 @@ static bool spoil_find(const uint8_t *page, uint32_t *at, uint8_t *mask)
             const base_cursor bytes = {copy + off, copy + end};
             if (fmt_packed_block_decode(bytes, FMT_KS_LABEL, rows, 2, 2, false, &probe, nullptr) ==
                     CN_ERR_CORRUPT_PAGE &&
-                fmt_packed_block_decode_again(bytes, FMT_KS_LABEL, rows, 2, 2, false, &probe) == CN_OK) {
+                fmt_packed_block_decode_again(bytes, FMT_KS_LABEL, rows, 2, 2, false, &probe, nullptr) == CN_OK) {
                 *at = i;
                 *mask = (uint8_t)(1u << bit);
                 return true;

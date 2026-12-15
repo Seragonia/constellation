@@ -1,6 +1,7 @@
 /* The store calls the optimizer makes, until store's code lands: counts from a table, one fixed tree shape, a name
  * table of one name, a catalog of value indexes and KS_HIST rows. Every call may be made to fail. */
 #include "opt_test.h"
+#include "store_rebuild.h"
 
 #include <string.h>
 
@@ -111,7 +112,7 @@ cn_status store_iter_range(struct store_iter *iter, cn_slice low, cn_slice high)
     return store_iter_open(iter, nullptr, nullptr, FMT_KS_HIST, 7, 0, low, high, nullptr);
 }
 
-cn_status store_iter_next_block(struct store_iter *, struct fmt_block *)
+cn_status store_iter_next_column(struct store_iter *, struct fmt_block *, struct fmt_numbers *)
 {
     return CN_ERR_ARGUMENT; /* no packed keyspace here */
 }
@@ -170,6 +171,18 @@ cn_status store_pmeta_del(struct txn *, struct store_wstate *, struct sch_wait_d
     return CN_ERR_INTERNAL;
 }
 
+cn_status store_rebuild(struct txn *, struct sch_wait_desc *, uint64_t, uint64_t, const uint8_t *, uint32_t,
+                        uint32_t, store_update_fn *, void *, uint32_t)
+{
+    return CN_EOF;
+}
+
+cn_status store_prop_updates(struct txn *, struct store_wstate *, struct sch_wait_desc *, uint64_t, uint64_t,
+                             struct store_update *, uint32_t, store_update_fn *, void *)
+{
+    return CN_EOF;
+}
+
 cn_status store_prop_put(struct txn *, struct store_wstate *, struct sch_wait_desc *, const struct store_owner *,
                          uint64_t, const val_ref *)
 {
@@ -187,6 +200,13 @@ cn_status store_rel_create(struct txn *, struct store_wstate *, struct sch_wait_
     *rel_id = 0;
     return CN_ERR_INTERNAL;
 }
+cn_status store_detach_edges(struct txn *, struct store_wstate *, struct sch_wait_desc *, uint64_t,
+                             struct store_detach *group, uint32_t)
+{
+    group->complete = false;
+    return CN_OK;
+}
+
 cn_status store_node_delete(struct txn *, struct store_wstate *, struct sch_wait_desc *, uint64_t, uint64_t, bool)
 {
     return CN_ERR_INTERNAL;
@@ -334,6 +354,23 @@ cn_status store_element_prop(struct txn *txn, const struct store_owner *owner, u
     struct sd_one_prop one = {prop, val, len, is_lob, found};
     *found = false;
     return store_element_props(txn, owner, sd_one_prop_take, &one);
+}
+
+cn_status store_update_existing(struct txn *txn, uint64_t graph, uint64_t prop, struct store_update *rows,
+                                uint32_t n, bool read)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        struct store_owner owner = {.kind = FMT_TAG_NODE, .graph = graph, .node = rows[i].node};
+        uint8_t bytes[FMT_INLINE_VALUE_MAX + 64];
+        uint32_t len;
+        bool lob, found;
+        CN_TRY(store_element_prop(txn, &owner, prop, bytes, &len, &lob, &found));
+        if (!found || lob) return CN_EOF;
+        base_cursor cur = {bytes, bytes + len};
+        if (read && (!val_decode(&cur, &rows[i].value) ||
+                     (rows[i].value.tag != FMT_TAG_INTEGER && rows[i].value.tag != FMT_TAG_FLOAT))) return CN_EOF;
+    }
+    return CN_OK;
 }
 
 /* Index builds (exec_schema.c) never run against this double. */

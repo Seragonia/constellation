@@ -3,7 +3,7 @@ add_library(api STATIC api_admin.c api_builder.c api_check.c api_cli.c api_conn.
 target_include_directories(api PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
 target_compile_definitions(api PUBLIC CN_BUILDING)
 target_link_libraries(api PUBLIC lang lang_frontends opt exec alg io ld fts vec ckpt store txn tmp buf sch mem os base)
-cn_trap_ubsan(api)
+cn_trap_ubsan(api DECODER)
 cn_unit_tests(api)
 
 # The public headers as C11 -pedantic and as C++17 (u_api_header_c11_cxx17).

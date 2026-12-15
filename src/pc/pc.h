@@ -37,6 +37,13 @@ cn_status pc_array_set(struct pc_array *arr, uint64_t index, const void *src);
 /* Elements [first, first + n) to or from a buffer of n elements, each leaf page fixed once; holes read as zero.
  * A failed write may leave a prefix of the run written. */
 cn_status pc_array_read_run(struct pc_array *arr, uint64_t first, uint64_t n, void *dst);
+/* A run in one grant slab until the next mutation, park or close. Null for all other runs. */
+const void *pc_array_view(struct pc_array *arr, uint64_t first, uint64_t n);
+/* Resident elements only, in slabs of MEM_SLAB_BYTES / elem_size. Access existing indices only,
+ * until the next array operation that can change storage. Null for paged or empty arrays. */
+const mem_slab *pc_array_slabs(struct pc_array *arr);
+/* Copy a resident array into a separate grant. On refusal out remains closed. */
+bool pc_array_clone_resident(struct pc_array *out, struct run_ctx *ctx, struct pc_array *src);
 cn_status pc_array_write_run(struct pc_array *arr, uint64_t first, uint64_t n, const void *src);
 /* Moves in-grant contents to pages and gives the slabs back; idempotent. */
 cn_status pc_array_park(struct pc_array *arr);

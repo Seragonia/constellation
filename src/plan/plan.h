@@ -352,7 +352,9 @@ enum : uint8_t {
     PLAN_PARAM_FAR_CACHE = 4,
     PLAN_PARAM_ADJACENCY = 8,
     PLAN_PARAM_COUNT = 16,
-    PLAN_PARAM_LOOP_TWICE = 32
+    PLAN_PARAM_LOOP_TWICE = 32,
+    PLAN_PARAM_COUNT_PAIR = 64, /* same directed type twice, distinct relationships, scan input */
+    PLAN_PARAM_PAIR_SAME_LABEL = 128 /* all three nodes use the start scan's one label */
 };
 enum : uint32_t { PLAN_EXPAND_UNIQUE_MAX = 16 };
 
@@ -368,7 +370,7 @@ struct plan_quad {
  * with value, so its cursor may pass over base leaves whose zone maps prove that no value there does. */
 struct plan_scan_bound {
     uint32_t prop; /* the index in props */
-    uint8_t op;    /* plan_cmp_op: the property on the left */
+    uint8_t op;    /* plan_cmp_op with property on the left, or 0 for STARTS WITH */
     uint8_t pad[3];
     plan_ref value; /* a CONST or PARAM expression */
 };
@@ -387,6 +389,8 @@ struct plan_scan {
     plan_ref predicate;
     plan_ref props;
     plan_ref prop_bounds;
+    bool graph_names; /* place each visible named graph in quad column 3 */
+    uint16_t unused; /* leading columns from out_col unread by the direct consumer */
 };
 
 /* Seek: the rows of keyspace (or of index when not 0) whose key equals keys, a list of expressions, in graph (the
@@ -428,7 +432,7 @@ struct plan_procedure_call {
  * output row that a relationship must pass to count as a match (the optimizer's form of an OPTIONAL MATCH's WHERE).
  * A far_label under PLAN_PARAM_FAR_CACHE may be answered from a bitmap of the label's nodes, since a statement that
  * writes nothing sees the same labels throughout. Under PLAN_PARAM_COUNT the Expand gives no row per match: its output
- * is the one column to_col, an integer, and its rows together sum to the number of matches of its whole input, which
+ * is an integer to_col (optional also gives the non-null count after it), and its rows sum to the row count, which
  * the Aggregate above adds up; rel_col is PLAN_COL_NONE. unique, then, lists at most PLAN_EXPAND_UNIQUE_MAX input
  * columns (integers) that each hold one relationship or null, the UniqueRels the Expand stands for: a match equal to
  * one of them does not count, and a row that holds one relationship in two of them counts nothing. */
@@ -438,15 +442,16 @@ struct plan_expand {
     uint32_t rel_col;
     uint8_t direction;
     uint8_t flags;
-    uint8_t pad[2];
+    uint8_t far_tag; /* TRUE/FALSE for a neighbour comparison, STRING for equal endpoint properties */
+    uint8_t count_sources; /* count each scan node with at least one match once */
+    uint64_t far_key;
     uint64_t graph;
     plan_ref types;
     plan_ref where;
     /* 0, or a PLAN_EXPR_LABEL the far node must have (the optimizer's form of a label Filter above). */
     plan_ref far_label;
     plan_ref unique;
-    /* Under PLAN_PARAM_ADJACENCY: what the operator's ranges may cost, in relationships read in order, before it has
-     * the adjacency sets built. */
+    /* Observed range cost before reusing source spans, measured in sequential relationships. */
     uint64_t adj_after;
 };
 
@@ -458,6 +463,7 @@ struct plan_multiway_expand {
     uint64_t graph;
     plan_ref ranges;
     uint64_t adj_min_rows; /* first input row that builds adjacency sets, zero for ranges only */
+    plan_ref far_label;    /* label of the intersection node, read-only plans only */
 };
 
 /* One edge of a path automaton: from state to state over one relationship of types matching predicate, or, with
@@ -510,6 +516,7 @@ struct plan_path_search {
     plan_ref graph_expr;
     plan_ref dataset;
     plan_ref predicate;
+    uint64_t min_hops, max_hops; /* a single repeated relationship, zero maximum means unrestricted */
 };
 #define PLAN_PATH_BIND_ONE (1ull << 32)
 #define PLAN_PATH_BIND_POS (1ull << 33)
@@ -748,7 +755,7 @@ struct plan_update_quads {
     uint64_t graph;
 };
 
-/* Load: a document from source (an expression) in format, with options a MAP expression. */
+/* Load: a document from source (an expression) in format. CSV options are the header and delimiter expressions. */
 struct plan_load {
     plan_ref source;
     plan_ref options;
@@ -958,6 +965,8 @@ cn_status plan_arena_alloc(struct plan_arena *, uint32_t bytes,
 cn_status plan_arena_pin(struct plan_arena *, plan_ref,
                          void **out); /* valid until unpinned; at most PLAN_PIN_MAX at once */
 void plan_arena_unpin(struct plan_arena *, plan_ref);
+/* Borrow immutable pages from an unpinned arena. Release only the reader's pins, never its extents. */
+void plan_arena_reader(struct plan_arena *reader, const struct plan_arena *arena, struct run_ctx *ctx);
 void plan_arena_unpin_all(struct plan_arena *); /* at every turn end and after CN_ERR_NO_FRAME */
 
 /* An arena's content for a caller that keeps a plan: what the arena knows beside its data pages, and the pages'

@@ -88,6 +88,37 @@ static uint32_t round_trip(void)
         same = same && same_value(&back.values[i], &block.values[i]);
     same = same && fmt_packed_block_encode(&back, again, BLOCK_BYTES, &len_again) == CN_OK && len_again == len &&
            memcmp(encoded, again, len) == 0;
+    struct fmt_numbers v;
+    if (fmt_packed_block_decode_again(input, block.keyspace, block.n_rows, block.arity, block.key_cols, block.has_value,
+                                     &back, &v) != CN_OK) return 0;
+    for (uint32_t i = 0; !v.tag && block.has_value && i < block.n_rows; i++)
+        same = same && same_value(&back.values[i], &block.values[i]);
+    if (v.tag) {
+        uint64_t values[FMT_BLOCK_ROWS_MAX], picked[FMT_BLOCK_ROWS_MAX];
+        uint16_t sel[FMT_BLOCK_ROWS_MAX], odd[FMT_BLOCK_ROWS_MAX];
+        fmt_numbers_read(&v, 0, v.count, values);
+        for (uint32_t i = 0; i < v.count; i++) {
+            const struct fmt_value_ref value = fmt_value_at(&v, i);
+            same = same && same_value(&value, &block.values[i]);
+        }
+        v.first = v.count / 3;
+        const uint32_t rows = v.count - v.first;
+        const int64_t mid = (int64_t)values[v.count / 2], bounds[][2] = {{-1, 100}, {mid, mid}, {mid, INT64_MAX}, {1, 0}};
+        for (uint32_t b = 0; b < 4; b++) {
+            const int64_t low = bounds[b][0], high = bounds[b][1];
+            uint32_t n = fmt_numbers_select(&v, 0, rows, low, high, sel), k = 0, n_odd = 0, k_odd = 0;
+            for (uint32_t i = 1; i < rows; i += 2) odd[n_odd++] = (uint16_t)i;
+            fmt_numbers_pick(&v, 0, odd, n_odd, picked);
+            for (uint32_t i = 0; i < n_odd; i++) same = same && picked[i] == values[v.first + odd[i]];
+            n_odd = fmt_numbers_filter(&v, 0, n_odd, low, high, odd);
+            for (uint32_t i = 0; i < rows; i++) {
+                const int64_t value = (int64_t)values[v.first + i];
+                if (value < low || value > high) continue;
+                if (k >= n || sel[k++] != i || (i % 2 && (k_odd >= n_odd || odd[k_odd++] != i))) return 0;
+            }
+            same = same && k == n && k_odd == n_odd;
+        }
+    }
     return same ? len : 0;
 }
 
@@ -187,6 +218,7 @@ CN_TEST(u_fmt_roundtrip_packed)
         block.values[i] = (struct fmt_value_ref){string_body("a much longer repeated name", i % 3), 0, FMT_TAG_STRING};
     len = round_trip();
     CN_CHECK(len != 0 && chosen_venc(len) == FMT_VENC_DICT);
+    for (uint32_t i = 0; i < 64; i++) CN_CHECK(back.values[i].scalar == i % 3 + 1);
 
     // KS_ID2TERM: term; IRIs, literals and blank nodes in VAR or DICT.
     block_shape(30, FMT_KS_ID2TERM);
@@ -268,6 +300,8 @@ CN_TEST(u_fmt_packed_columns)
     block_shape(128, FMT_KS_IN);
     for (uint32_t i = 0; i < 128; i++) block.columns[0][i] = 10 + (uint64_t)i * 5;
     CN_CHECK(column_enc() == FMT_ENC_DFOR);
+    for (uint32_t i = 0; i < 128; i++) block.columns[0][i] = UINT64_MAX - (uint64_t)(127 - i) * 5;
+    CN_CHECK(column_enc() == FMT_ENC_DFOR && round_trip() != 0);
     // Packed widths 1, 63 and 64 round trip.
     static const uint64_t spans[] = {1, ((uint64_t)1 << 62) + 1, UINT64_MAX - 1};
     for (uint32_t j = 0; j < 3; j++) {

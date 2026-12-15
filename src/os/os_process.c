@@ -6,7 +6,7 @@
 
 uint32_t os_process_id(void)
 {
-    os_count(OS_CALL_OTHER);
+    // Read from the thread's own block, no system call, so it is not counted as one.
     return GetCurrentProcessId();
 }
 

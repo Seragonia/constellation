@@ -12,6 +12,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+cn_status check_rows(cn_conn conn, uint32_t level, uint32_t *rows);
+
 /* A fresh database path for this process; no file of the name is left from an earlier run. */
 static inline void scratch_path(char *out, size_t cap, const char *name)
 {

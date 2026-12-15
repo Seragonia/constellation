@@ -56,9 +56,15 @@ static cn_status hist_read(struct io_hist_state *state, uint64_t pos, uint8_t *d
     mem_slab *page = &cache->pages[i];
     if (page->ptr == nullptr) {
         struct run_ctx *ctx = cache->ctx;
-        if (!cache->full && mem_grant_grow(ctx->runtime, ctx->account, 1)) {
-            if (mem_slab_get(ctx->runtime, ctx->account, page) != CN_OK)
-                (void)mem_grant_shrink(ctx->runtime, ctx->account, 1);
+        // The cache lives only for zstd_pages. Leave room for the decoder and stream windows.
+        if (!cache->full) {
+            bool grow = mem_grant_of(ctx->runtime, ctx->account) <= mem_used_of(ctx->runtime, ctx->account) + 8;
+            if (!grow || mem_grant_grow(ctx->runtime, ctx->account, 1)) {
+                if (mem_slab_get(ctx->runtime, ctx->account, page) == CN_OK)
+                    cache->grown += grow;
+                else if (grow)
+                    (void)mem_grant_shrink(ctx->runtime, ctx->account, 1);
+            }
         }
         if (page->ptr == nullptr) {
             cache->full = true;
@@ -104,13 +110,11 @@ void io_hist_close(struct io_hist *hist)
     struct io_hist_cache *cache = state->cache;
     if (cache != nullptr) {
         struct run_ctx *ctx = cache->ctx;
-        uint32_t n = 0;
         for (uint32_t i = 0; i < sizeof cache->pages / sizeof cache->pages[0]; i++) {
             if (cache->pages[i].ptr == nullptr) continue;
             mem_slab_put(ctx->runtime, ctx->account, cache->pages[i]);
-            n++;
         }
-        if (n) (void)mem_grant_shrink(ctx->runtime, ctx->account, n);
+        if (cache->grown) (void)mem_grant_shrink(ctx->runtime, ctx->account, cache->grown);
     }
     *state = (struct io_hist_state){0};
 }

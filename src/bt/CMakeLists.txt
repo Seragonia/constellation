@@ -2,7 +2,7 @@ set(BT_SOURCES bt_page.c bt_write.c bt_cursor.c bt_meta.c bt_build.c bt_maint.c 
 add_library(bt STATIC ${BT_SOURCES})
 target_include_directories(bt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(bt PUBLIC base os fmt mem sch buf sm tmp)
-cn_trap_ubsan(bt)
+cn_trap_ubsan(bt DECODER)
 cn_unit_tests(bt)
 if(TARGET unit_bt)
   target_include_directories(unit_bt PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit/buf ${CMAKE_SOURCE_DIR}/tests/unit/sm

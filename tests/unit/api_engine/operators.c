@@ -571,6 +571,21 @@ CN_TEST(u_op_minus_merge)
     CN_CHECK(close_at(path, database, conn));
 }
 
+CN_TEST(u_op_batch_set)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    CN_CHECK(open_at("batch_set", 2, 256ull << 20, path, &database, &conn));
+    CN_CHECK(gives(conn, "UNWIND range(1,100) AS i CREATE (:N {k:i})", ""));
+    CN_CHECK(gives(conn, "MATCH (a:N) SET a.k = a.k + 1 RETURN sum(a.k)", "5150;"));
+    CN_CHECK(gives(conn, "MATCH (a:N) WITH a ORDER BY a.k DESC SET a.k = a.k - 1", ""));
+    CN_CHECK(gives(conn, "MATCH (a:N) RETURN sum(a.k)", "5050;"));
+    CN_CHECK(gives(conn, "MATCH (a:N {k: 1}) UNWIND [1,2] AS i SET a.k = a.k + 1", ""));
+    CN_CHECK(gives(conn, "MATCH (a:N) RETURN sum(a.k)", "5052;"));
+    CN_CHECK(close_at(path, database, conn));
+}
+
 CN_TEST(u_op_optional_columns)
 {
     char path[MAX_PATH];
@@ -584,6 +599,56 @@ CN_TEST(u_op_optional_columns)
     const char *scan = strstr(got, ",Scan,");
     CN_CHECK(scan != nullptr && strstr(scan, ",5,") != nullptr);
     CN_CHECK(gives(conn, query + 8, "2,1;"));
+    CN_CHECK(gives(conn, "CREATE (a:X {s:'', ok:false}), (b:X {s:'', ok:true}), (c:X {s:'x'}), "
+                         "(d:Y {s:'', ok:true}), (a)-[:R]->(b), (a)-[:R]->(b), (a)-[:R]->(c), (a)-[:R]->(d)", ""));
+    query = "EXPLAIN MATCH (a:X)-[:R]->(b:X) WHERE a.s = b.s RETURN count(*)";
+    CN_CHECK(run(conn, CN_LANG_OPENCYPHER, query) == CN_OK);
+    CN_CHECK(strstr(got, ",Expand,") && !strstr(got, ",Filter,"));
+    CN_CHECK(gives(conn, query + 8, "2;"));
+    CN_CHECK(gives(conn, "UNWIND range(1,100) AS i CREATE (:X {s:'z', ok:false})", ""));
+    const char *distinct = "EXPLAIN MATCH (a:X)-[:R]->(b:X) WHERE a.s = b.s RETURN count(DISTINCT a)";
+    CN_CHECK(run(conn, CN_LANG_OPENCYPHER, distinct) == CN_OK && !strstr(got, ",HashDistinct,"));
+    CN_CHECK(gives(conn, distinct + 8, "1;"));
+    CN_CHECK(gives(conn, query + 8, "2;"));
+    CN_CHECK(gives(conn, "MATCH (a:X) OPTIONAL MATCH (a)-[:R]->(b:X) WHERE b.ok = true RETURN count(*), count(b)",
+                   "104,2;"));
+    CN_CHECK(gives(conn, "CREATE (:X {s:4})-[:R]->(:X {s:4.0})", ""));
+    CN_CHECK(gives(conn, query + 8, "3;"));
+    CN_CHECK(gives(conn, distinct + 8, "2;"));
+    CN_CHECK(gives(conn, "CREATE (a:J)-[:P]->(a), (a)-[:P]->(a), (a)-[:P]->(b:J), (b)-[:P]->(:Y)", ""));
+    const char *pairs = "MATCH (:J)-[:P]->()-[:P]->(:J) RETURN count(*)";
+    CN_CHECK(gives(conn, pairs, "4;") && gives(conn, pairs, "4;"));
+    CN_CHECK(cn_begin(conn, 0, nullptr) == CN_OK);
+    CN_CHECK(gives(conn, "MATCH (a:J) CREATE (a)-[:P]->(a)", ""));
+    CN_CHECK(gives(conn, pairs, "10;"));
+    CN_CHECK(cn_rollback(conn) == CN_OK && gives(conn, pairs, "4;"));
+    CN_CHECK(gives(conn, "MATCH (a:J) CREATE (a)-[:P]->(a)", ""));
+    CN_CHECK(gives(conn, pairs, "10;") && gives(conn, pairs, "10;"));
+    CN_CHECK(gives(conn, "MATCH (a:X) WHERE a.ok = true OPTIONAL MATCH (a)-[r:R]->(b:X) WHERE b.ok = true "
+                         "RETURN count(b), count(*), count(r)", "0,1,0;"));
+    CN_CHECK(close_at(path, database, conn));
+}
+
+CN_TEST(u_op_ordered_edges)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    CN_CHECK(open_at("ordered_edges", 2, 32ull << 20, path, &database, &conn));
+    CN_CHECK(gives(conn, "CREATE (a:J)-[:P]->(b:J)-[:P]->(c:J), (a)-[:P]->(:K)-[:P]->(c)", ""));
+    const char *path_count = "MATCH (:J)-[:P]->(:J)-[:P]->(:J) RETURN count(*)";
+    CN_CHECK(gives(conn, path_count, "1;") && gives(conn, path_count, "1;"));
+    CN_CHECK(gives(conn, "MATCH (:J)-[:P]->()-[:P]->(:J) RETURN count(*)", "2;"));
+    CN_CHECK(gives(conn, "MATCH (:J)-[:P]->(:K)-[:P]->(:J) RETURN count(*)", "1;"));
+    CN_CHECK(gives(conn, "MATCH (:J)-[:P]->(:J) RETURN count(*)", "2;"));
+    CN_CHECK(gives(conn, "MATCH (a:J)-[:P]->(b) WHERE id(a) = 1 RETURN count(*)", "2;"));
+    CN_CHECK(gives(conn, "MATCH (:J)-[:P]->(b) RETURN count(*)", "3;"));
+    CN_CHECK(gives(conn, "MATCH (a:J)-[]->(b) RETURN sum(1)", "3;"));
+    CN_CHECK(gives(conn, "CREATE (:S)", ""));
+    CN_CHECK(gives(conn, "MATCH (s:S) UNWIND range(1,1100) AS i CREATE (s)-[:E]->(:T {v:i})", ""));
+    CN_CHECK(gives(conn, "MATCH (s:S)-[:E]->(t:T) RETURN sum(t.v)", "605550;"));
+    CN_CHECK(gives(conn, "MATCH (s:S)-[:E]->(t:T) RETURN count(*)", "1100;"));
+    CN_CHECK(gives(conn, "MATCH (t:T)<-[:E]-(s:S) RETURN count(*)", "1100;"));
     CN_CHECK(close_at(path, database, conn));
 }
 
@@ -600,6 +665,11 @@ CN_TEST(u_op_date_bounds)
     CN_CHECK(strstr(got, ",Scan,") != nullptr && strstr(got, ",Filter,") == nullptr);
     CN_CHECK(gives(conn, query + 8, "1;"));
     CN_CHECK(gives(conn, "MATCH (n:Empty) WHERE n.d < date('2021-02-29') RETURN count(*)", "0;"));
+    CN_CHECK(gives(conn, "CREATE (:D {s:'abc', k:1}), (:D {s:'abd', k:2}), (:D {s:'a', k:1})", ""));
+    query = "EXPLAIN MATCH (n:D) WHERE n.s STARTS WITH 'ab' AND n.k < 2 RETURN n.s";
+    CN_CHECK(run(conn, CN_LANG_OPENCYPHER, query) == CN_OK);
+    CN_CHECK(strstr(got, ",Scan,") != nullptr && strstr(got, ",Filter,") == nullptr);
+    CN_CHECK(gives(conn, query + 8, "abc;"));
     CN_CHECK(close_at(path, database, conn));
 }
 

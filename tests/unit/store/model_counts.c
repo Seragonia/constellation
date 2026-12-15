@@ -766,6 +766,15 @@ static uint32_t pmeta_rows(struct txn *txn, uint64_t node)
     return scan(txn, FMT_KS_PMETA, 0, count_pmeta, &seen) ? seen.n : UINT32_MAX;
 }
 
+static cn_status check_old(void *, struct store_update *rows, uint32_t n)
+{
+    if (n != 2 || rows[0].value.tag != FMT_TAG_INTEGER || rows[0].value.u.i != 7 ||
+        rows[1].value.tag != FMT_TAG_INTEGER || rows[1].value.u.i != 1) return CN_ERR_INTERNAL;
+    rows[0].value = (val_ref){.tag = FMT_TAG_FLOAT, .u.f = 2.5};
+    rows[1].value.u.i += 2;
+    return CN_OK;
+}
+
 static void prop_body(void *, uint32_t, int *failed)
 {
     CN_CHECK(setup());
@@ -810,13 +819,53 @@ static void prop_body(void *, uint32_t, int *failed)
     txn = begin_stmt();
     CN_CHECK(txn != nullptr && props_equal(txn, &owner, &ref) && props_equal(txn, &rowner, &rref));
     CN_CHECK(owned_rows(txn, FMT_KS_NPROP, 0, node) == 3 && owned_rows(txn, FMT_KS_EPROP, 0, rel) == 1);
+    static struct store_update updates[2];
+    updates[0] = (struct store_update){node, half};
+    updates[1] = (struct store_update){other, three};
+    struct store_wstate bulk = {0};
+    struct sch_wait_desc wait = {0};
+    CN_CHECK(store_prop_updates(txn, &bulk, &wait, G, names.p, updates, 2, nullptr, nullptr) == CN_EOF);
+    CN_CHECK(store_prop_updates(txn, &bulk, &wait, G, names.q, updates, 2, nullptr, nullptr) == CN_EOF);
+    struct store_owner second = {.kind = FMT_TAG_NODE, .graph = G, .node = other};
+    CN_CHECK(prop_set(txn, &second, names.q, &one) == CN_OK);
+    updates[1].node = other + 2;
+    CN_CHECK(store_prop_updates(txn, &bulk, &wait, G, names.q, updates, 2, nullptr, nullptr) == CN_EOF);
+    updates[1].node = other;
+    CN_CHECK(store_prop_updates(txn, &bulk, &wait, G, names.q, updates, 2, check_old, nullptr) == CN_OK);
+    ref.value[1] = half;
+    CN_CHECK(props_equal(txn, &owner, &ref));
+    struct ref_props check = {.key = {names.q}, .set = {true}, .value = {three}};
+    CN_CHECK(props_equal(txn, &second, &check));
+    for (uint32_t i = 0; i < 40; i++) {
+        uint64_t extra;
+        CN_CHECK(rel_create(txn, node, names.type[0], i % 2 ? other : node, &extra) == CN_OK);
+        if (i == 9) {
+            struct store_owner middle = rowner;
+            middle.rel_id = extra;
+            CN_CHECK(prop_set(txn, &middle, names.q, &one) == CN_OK);
+        }
+        CN_CHECK(rel_create(txn, other, names.type[0], node, &extra) == CN_OK);
+    }
+    static struct store_detach group;
+    group.nodes[0] = other;
+    group.nodes[1] = node;
+    struct store_wstate detach = {0};
+    CN_CHECK(store_detach_edges(txn, &detach, &wait, G, &group, 2) == CN_OK);
+    CN_CHECK(!group.complete && group.n == 79 && stat(txn, STAT_RELS, 0, 0) == 2);
+    CN_CHECK(props_equal(txn, &rowner, &rref));
     // The delete takes every property, index and meta-property entry of the node, and its relationship's.
     CN_CHECK(node_delete(txn, node, true) == CN_OK);
     struct seen_props seen = {0};
+    CN_CHECK(stat(txn, STAT_RELS, 0, 0) == 0);
     CN_CHECK(store_element_props(txn, &owner, see_prop, &seen) == CN_ERR_ENTITY_NOT_FOUND);
     CN_CHECK(store_element_props(txn, &rowner, see_prop, &seen) == CN_ERR_ENTITY_NOT_FOUND);
     CN_CHECK(owned_rows(txn, FMT_KS_NPROP, 0, node) == 0 && owned_rows(txn, FMT_KS_EPROP, 0, rel) == 0);
     CN_CHECK(owned_rows(txn, FMT_KS_KEY, KEY_VALUE, node) == 0 && pmeta_rows(txn, node) == 0);
+    CN_CHECK(node_create(txn, names.set[1], &group.nodes[0]) == CN_OK);
+    CN_CHECK(node_create(txn, names.set[1], &group.nodes[1]) == CN_OK);
+    memset(&detach, 0, sizeof detach);
+    CN_CHECK(store_detach_edges(txn, &detach, &wait, G, &group, 2) == CN_OK && group.complete);
+    CN_CHECK(node_delete(txn, group.nodes[1], true) == CN_ERR_ENTITY_NOT_FOUND);
     CN_CHECK(stat(txn, STAT_PROP_VALUES, names.p, 1) == 0 && stat(txn, STAT_PROP_VALUES, names.q, 2) == 0);
     CN_CHECK(end_commit(txn));
     struct txn *view = reader();

@@ -260,6 +260,12 @@ CN_TEST(u_exec_lang_sparql_bgp)
 CN_TEST(u_exec_lang_sparql_filter)
 {
     static const struct statement list[] = {
+        S("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT (IF(?v,1,2) AS ?i) "
+          "{ BIND('abc'^^xsd:integer AS ?v) FILTER(!?v && ('a' || 0)) }", "2;"),
+        S("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT (?a=?b AS ?eq) (STR(?a-?b) AS ?diff) "
+          "{ BIND('2020-01-01+14:00'^^xsd:date AS ?a) BIND('2019-12-31-10:00'^^xsd:date AS ?b) }", "true,PT0S;"),
+        S("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT (STR(xsd:date(?a)-?b) AS ?diff) "
+          "{ BIND(xsd:date('2020-01-02Z') AS ?a) BIND(xsd:date('2020-01-01+01:30') AS ?b) }", "P1DT1H30M;"),
         S("SELECT ?n WHERE { ?p <e:name> ?n FILTER (?n != 'Bob') }", "Ann;Cid;"),
         S("SELECT ?p WHERE { ?p <e:name> ?n FILTER STRSTARTS(?n, 'C') }", "<e:Cid>;"),
         S("SELECT ?p WHERE { ?p <e:age> ?a FILTER (?a > '26') }", "<e:Ann>;"),
@@ -603,6 +609,8 @@ CN_TEST(u_exec_lang_sparql_graphs)
         E("DROP GRAPH <e:g2>", CN_ERR_ENTITY_NOT_FOUND),
         S("CLEAR SILENT GRAPH <e:g2>", ""),
         S("CREATE GRAPH <e:g2>", ""),
+        S("SELECT ?g WHERE { GRAPH ?g {} }", "<e:g1>;<e:g2>;"),
+        S("ASK { GRAPH <e:g2> {} }", "true;"),
         E("CREATE GRAPH <e:g2>", CN_ERR_SEMANTIC),
         S("CREATE SILENT GRAPH <e:g2>", ""),
         S("INSERT DATA { GRAPH <e:g2> { <e:Ann> <e:knows> <e:Dan> } }", ""),
@@ -612,6 +620,7 @@ CN_TEST(u_exec_lang_sparql_graphs)
         S("DROP GRAPH <e:g2>", ""),
         E("DROP GRAPH <e:g2>", CN_ERR_ENTITY_NOT_FOUND),
         S("CLEAR GRAPH <e:g1>", ""),
+        S("SELECT ?g WHERE { GRAPH ?g {} }", ""),
         E("DROP GRAPH <e:g1>", CN_ERR_ENTITY_NOT_FOUND),
         S("CLEAR DEFAULT", ""),
         S("SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }", "0;"),

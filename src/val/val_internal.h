@@ -234,7 +234,7 @@ static inline void val_out_byte(struct val_out *out, uint8_t byte)
 static inline int64_t val_rd_i64(const uint8_t *bytes)
 {
     uint64_t value = 0;
-    for (uint32_t i = 0; i < 8; i++) value |= (uint64_t)bytes[i] << (8 * i);
+    value |= base_le64(bytes);
     return (int64_t)value;
 }
 

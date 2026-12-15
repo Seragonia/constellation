@@ -34,7 +34,7 @@ static cn_status check_once(cn_conn conn, uint32_t level, uint32_t *rows, bool *
 
 /* The rows of a check that ran over a database at rest: background work after an open or a write (a drain, a
  * checkpoint) moves pages, and a check that saw it says so in a row and is run again. */
-static cn_status check_rows(cn_conn conn, uint32_t level, uint32_t *rows)
+cn_status check_rows(cn_conn conn, uint32_t level, uint32_t *rows)
 {
     bool inexact = true;
     cn_status status = CN_OK;

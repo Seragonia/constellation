@@ -2,7 +2,7 @@ set(CKPT_SOURCES ckpt_commit.c ckpt_core.c ckpt_recover.c ckpt_root.c ckpt_run.c
 add_library(ckpt STATIC ${CKPT_SOURCES})
 target_include_directories(ckpt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(ckpt PUBLIC base os fmt mem sch buf sm bt tmp log txn val store)
-cn_trap_ubsan(ckpt)
+cn_trap_ubsan(ckpt DECODER)
 
 # Recovery, root and fault tests: every layer below built again on the simulated OS.
 file(GLOB sim_srcs CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/unit/ckpt_sim/*.c)

@@ -1,7 +1,7 @@
 add_library(val STATIC val_cmp.c val_decimal.c val_decode.c val_float.c val_io.c val_key.c val_large.c val_num.c val_temporal.c val_text.c val_tz.c val_walk.c val_xacc.c)
 target_include_directories(val PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(val PUBLIC base fmt tmp bt pc)
-cn_trap_ubsan(val)
+cn_trap_ubsan(val DECODER)
 cn_unit_tests(val)
 if(TARGET unit_val)
   target_include_directories(unit_val PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit/buf)

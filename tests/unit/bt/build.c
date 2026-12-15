@@ -210,23 +210,76 @@ static void packed_body(void *arg, uint32_t, int *failed)
     CN_CHECK(bt_test_publish_owner(test, owner) == CN_OK);
 }
 
-/* KS_SPOG leaves carry a signature of their predicates: a probe for an absent predicate skips the leaf. */
-static void skip_body(void *arg, uint32_t, int *failed)
+/* A walk that copies its leaves and their parents stands on the same leaves, in the same order, as one that descends
+ * for each. The second column is random, so that the leaves need several parents. */
+static void copied_body(void *arg, uint32_t, int *failed)
 {
     struct bt_test *test = arg;
+    static struct bt_builder bld;
+    static bt_cursor cur, copied;
+    static struct fmt_block block;
+    static uint8_t pages[2][FMT_PAGE_SIZE];
+    const uint64_t n = 128 * 1500;
+    const uint64_t owner = bt_test_owner(test);
+    CN_CHECK(bt_build_begin(&bld, &test->ctx, &test->meta, test->s.sm, owner, FMT_KS_LABEL, FMT_PAGE_LEAF_PACKED, 2, 2,
+                            TREE_ID, false) == CN_OK);
+    for (uint64_t id = 0; id < n; id += 128) {
+        label_block(&block, id, 128);
+        for (uint32_t row = 0; row < 128; row++) {
+            block.columns[0][row] = id + row;
+            block.columns[1][row] = (id + row) * 0x9E3779B97F4A7C15u >> 8;
+        }
+        CN_CHECK(bt_build_add_block(&bld, &block, nullptr) == CN_OK);
+    }
+    bt_tree tree;
+    CN_CHECK(bt_build_end(&bld, &tree) == CN_OK && tree.ref.height >= 3);
+    struct bt_copies copies = {.bytes = {pages[0], pages[0]}, .parent = pages[1]};
+    const uint8_t zero[16] = {0};
+    CN_CHECK(bt_seek(&cur, bt_test_pool(test), test->s.sm, &tree, (cn_slice){zero, 16}, BT_GE) == CN_OK);
+    CN_CHECK(bt_seek(&copied, bt_test_pool(test), test->s.sm, &tree, (cn_slice){zero, 16}, BT_GE) == CN_OK);
+    uint64_t id = 0;
+    for (cn_status status = CN_OK; status == CN_OK; status = bt_next(&copied)) {
+        fmt_pref want_leaf, got_leaf;
+        cn_slice want_upper, got_upper;
+        bool want_last = false, got_last = false;
+        CN_CHECK(bt_block_copy(&copied, &block, &copies, nullptr) == CN_OK);
+        for (uint32_t row = 0; row < block.n_rows; row++, id++) CN_CHECK(block.columns[0][row] == id);
+        CN_CHECK(bt_cursor_leaf_span(&cur, &want_leaf, &want_upper, &want_last) == CN_OK);
+        CN_CHECK(bt_cursor_leaf_span(&copied, &got_leaf, &got_upper, &got_last) == CN_OK);
+        CN_CHECK(want_leaf.page_id == got_leaf.page_id && want_last == got_last && want_upper.len == got_upper.len);
+        CN_CHECK(want_upper.len == 0 || memcmp(want_upper.ptr, got_upper.ptr, want_upper.len) == 0);
+        CN_CHECK(bt_next(&cur) == (id < n ? CN_OK : CN_EOF));
+    }
+    CN_CHECK(id == n);
+    bt_cursor_close(&cur);
+    bt_cursor_close(&copied);
+    CN_CHECK(bt_test_publish_owner(test, owner) == CN_OK);
+}
+
+CN_TEST(u_bt_walk_copied)
+{
+    struct bt_test *test = &build_test;
+    CN_CHECK(bt_test_start(test, 1, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test->s.base, 1, copied_body, test));
+    bt_test_stop(test);
+}
+
+static void check_signature(struct bt_test *test, uint16_t tag, int *failed)
+{
     static struct bt_builder bld;
     static bt_cursor cur;
     static struct fmt_block block;
     uint64_t owner = bt_test_owner(test);
-    CN_CHECK(bt_build_begin(&bld, &test->ctx, &test->meta, test->s.sm, owner, FMT_KS_SPOG, FMT_PAGE_LEAF_PACKED, 4, 4,
+    const uint8_t arity = fmt_keyspace(tag)->arity;
+    CN_CHECK(bt_build_begin(&bld, &test->ctx, &test->meta, test->s.sm, owner, tag, FMT_PAGE_LEAF_PACKED, arity, 4,
                             TREE_ID, false) == CN_OK);
     // Subject s has predicates 2s and 2s + 1 only, and spans a leaf or two.
     const uint64_t n = 200000;
     for (uint64_t id = 0; id < n; id += 100) {
         memset(&block, 0, sizeof block);
         block.n_rows = 100;
-        block.keyspace = FMT_KS_SPOG;
-        block.arity = 4;
+        block.keyspace = tag;
+        block.arity = arity;
         block.key_cols = 4;
         for (uint32_t row = 0; row < 100; row++) {
             uint64_t i = id + row, sum = i / 20000;
@@ -256,6 +309,13 @@ static void skip_body(void *arg, uint32_t, int *failed)
     CN_CHECK(skipped > 0 && kept > 0);
     bt_cursor_close(&cur);
     CN_CHECK(bt_test_publish_owner(test, owner) == CN_OK);
+}
+
+static void skip_body(void *arg, uint32_t, int *failed)
+{
+    check_signature(arg, FMT_KS_SPOG, failed);
+    check_signature(arg, FMT_KS_OUT, failed);
+    check_signature(arg, FMT_KS_IN, failed);
 }
 
 /* KS_NPROP rows: property 0 has kind 1 row summaries, 1 kind 3, 2 both in turn; values and node ids equal the row id.

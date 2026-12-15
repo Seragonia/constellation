@@ -392,6 +392,22 @@ static void vec_case_check(const struct vec_case *c, int *failed)
 static void vec_body(void *, uint32_t, int *failed)
 {
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    static char got[VEC_TEXT], want[VEC_TEXT];
+    const uint32_t fixed[] = {1u << FMT_TAG_INTEGER, 1u << FMT_TAG_INTEGER};
+    const uint32_t cells[] = {PLAN_TYPE_ANY_TAGS, PLAN_TYPE_ANY_TAGS};
+    for (int64_t i = 0; i < VEC_ROWS; i++) {
+        vec_cells[2 * i] = exec_test_int(&fixture, i % 23 - 11);
+        vec_cells[2 * i + 1] = exec_test_int(&fixture, i ? 2500 - i : INT64_MIN);
+    }
+    for (uint32_t n = 1; n <= 2; n++) {
+        uint32_t batches = 0;
+        plan_ref a = exec_test_values(&fixture, VEC_ROWS, 2, vec_cells, cells);
+        plan_ref b = exec_test_values(&fixture, VEC_ROWS, 2, vec_cells, fixed);
+        CN_CHECK(exec_test_rows(&fixture, vec_sort(a, 0, n, 1, 0, false, 2, cells), 64, want, sizeof want,
+                                &batches) == CN_OK);
+        CN_CHECK(exec_test_rows(&fixture, vec_sort(b, 0, n, 1, 0, false, 2, cells), 64, got, sizeof got,
+                                &batches) == CN_OK && batches > 1 && strcmp(want, got) == 0);
+    }
     for (uint32_t i = 0; i < sizeof vec_cases / sizeof vec_cases[0]; i++) vec_case_check(&vec_cases[i], failed);
     CN_CHECK(exec_test_close(&fixture));
 }

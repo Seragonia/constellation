@@ -174,18 +174,6 @@ static uint64_t an_be64(const uint8_t *src)
     return value;
 }
 
-static void an_put_le64(uint8_t *out, uint64_t value)
-{
-    for (uint32_t i = 0; i < 8; i++) out[i] = (uint8_t)(value >> (8 * i));
-}
-
-static uint64_t an_le64(const uint8_t *src)
-{
-    uint64_t value = 0;
-    for (uint32_t i = 0; i < 8; i++) value |= (uint64_t)src[i] << (8 * i);
-    return value;
-}
-
 /* The logical key of tag, graph and n id columns; returns its length. */
 static uint32_t an_key(uint8_t *out, uint16_t tag, uint64_t graph, const uint64_t *cols, uint32_t n)
 {
@@ -322,7 +310,7 @@ static void an_degree_merge(struct an_degree *acc, const struct an_degree *next)
 static cn_status an_degree_read(const uint8_t *bytes, uint64_t len, struct an_degree *out)
 {
     if (len == sizeof(struct an_hub)) {
-        an_degree_one(out, an_le64(bytes), an_le64(bytes + 8));
+        an_degree_one(out, base_le64(bytes), base_le64(bytes + 8));
         return CN_OK;
     }
     if (len != sizeof *out) return CN_ERR_CORRUPT_TEMP;
@@ -344,7 +332,7 @@ static cn_status an_degree_combine(void *, uint8_t *acc, uint32_t *acc_len, cons
 static cn_status an_count_combine(void *, uint8_t *acc, uint32_t *acc_len, const uint8_t *next, uint32_t next_len)
 {
     if (*acc_len != 8 || next_len != 8) return CN_ERR_CORRUPT_TEMP;
-    an_put_le64(acc, an_le64(acc) + an_le64(next));
+    base_put_le64(acc, base_le64(acc) + base_le64(next));
     *acc_len = 8;
     return CN_OK;
 }
@@ -734,8 +722,8 @@ static cn_status an_prop_emit(struct an_state *ana, bool *done)
                 const uint64_t subject[3] = {prop->element == PLAN_ELEMENT_NODE ? FMT_KS_NPROP : FMT_KS_EPROP,
                                              prop->prop, 0};
                 uint8_t bytes[16];
-                an_put_le64(bytes, prop->pairs);
-                an_put_le64(bytes + 8, prop->shared);
+                base_put_le64(bytes, prop->pairs);
+                base_put_le64(bytes + 8, prop->shared);
                 an_put_bytes(ana, HIST_CLUSTER, subject, 0, bytes, sizeof bytes);
             }
             *done = true;
@@ -810,7 +798,7 @@ static cn_status an_node_take(struct an_state *ana, struct exec_ctx *, const str
         return CN_OK;
     }
     if (row->key.len != AN_NODE_KEY || row->value.len != 16) return CN_ERR_CORRUPT_PAGE;
-    ana->window[ana->window_n++] = (struct an_node){.node = an_col(row->key, 0), .set = an_le64(row->value.ptr)};
+    ana->window[ana->window_n++] = (struct an_node){.node = an_col(row->key, 0), .set = base_le64(row->value.ptr)};
     return CN_OK;
 }
 
@@ -902,8 +890,8 @@ static void an_run_close(struct an_state *ana)
         an_put_be64(rec->key, i < node->n ? ana->pool[node->first + i] : 0);
         an_put_be64(rec->key + 8, ana->run_type);
         rec->key[16] = ana->win == AN_WIN_OUT ? 1 : 2;
-        an_put_le64(rec->payload, node->node);
-        an_put_le64(rec->payload + 8, ana->run_count);
+        base_put_le64(rec->payload, node->node);
+        base_put_le64(rec->payload + 8, ana->run_count);
     }
     ana->run_open = false;
 }
@@ -941,8 +929,8 @@ static cn_status an_triple_take(struct an_state *ana, struct exec_ctx *, const s
     for (uint32_t i = 0; i < node->n; i++) {
         struct an_rec *rec = an_stage(ana, 8, 16);
         an_put_be64(rec->key, dst);
-        an_put_le64(rec->payload, ana->pool[node->first + i]);
-        an_put_le64(rec->payload + 8, type);
+        base_put_le64(rec->payload, ana->pool[node->first + i]);
+        base_put_le64(rec->payload + 8, type);
     }
     return CN_OK;
 }
@@ -994,10 +982,10 @@ static cn_status an_degree_rows(struct an_state *ana, struct exec_ctx *ctx, cn_s
     an_put_be64(head.max, agg.max);
     CN_TRY(an_put_head(ana, HIST_DEGREE, subject, &head));
     uint8_t sketch[AN_DEGREE_SKETCH];
-    an_put_le64(sketch, agg.sum);
-    an_put_le64(sketch + 8, agg.nodes);
-    an_put_le64(sketch + 16, agg.max);
-    for (uint32_t i = 0; i < AN_LOG_BUCKETS; i++) an_put_le64(sketch + 24 + (size_t)8 * i, agg.log[i]);
+    base_put_le64(sketch, agg.sum);
+    base_put_le64(sketch + 8, agg.nodes);
+    base_put_le64(sketch + 16, agg.max);
+    for (uint32_t i = 0; i < AN_LOG_BUCKETS; i++) base_put_le64(sketch + 24 + (size_t)8 * i, agg.log[i]);
     an_put_bytes(ana, HIST_DEGREE, subject, OPT_HIST_SKETCH, sketch, sizeof sketch);
     for (uint32_t i = 0; i < agg.n_hubs; i++) {
         struct opt_hist_row row = {.rows_le = agg.hubs[i].degree, .distinct = 1};
@@ -1082,8 +1070,8 @@ static cn_status an_triple_seek(struct an_state *ana, struct exec_ctx *ctx)
             ana->dst_known = true;
         }
         uint8_t rec[AN_TRIPLE_KEY];
-        an_put_be64(rec, an_le64(payload.ptr));
-        an_put_be64(rec + 8, an_le64(payload.ptr + 8));
+        an_put_be64(rec, base_le64(payload.ptr));
+        an_put_be64(rec + 8, base_le64(payload.ptr + 8));
         for (uint32_t j = 0; j < ana->dst_n; j++) {
             an_put_be64(rec + 16, ana->pool[j]);
             CN_TRY(tmp_stream_append(&ana->stream, (cn_slice){rec, sizeof rec}));
@@ -1105,7 +1093,7 @@ static cn_status an_triple_emit(struct an_state *ana, struct exec_ctx *ctx, bool
         CN_TRY(status);
         if (key.len != AN_TRIPLE_KEY || payload.len != 8) return CN_ERR_CORRUPT_TEMP;
         const uint64_t subject[3] = {an_be64(key.ptr), an_be64(key.ptr + 8), an_be64(key.ptr + 16)};
-        uint64_t sampled = an_le64(payload.ptr), rels = 0, rows = sampled;
+        uint64_t sampled = base_le64(payload.ptr), rels = 0, rows = sampled;
         CN_TRY(an_stat(ana, ctx, STAT_RELS, subject[1], 0, &rels));
         // Scaled by the type's sampling rate.
         if (rels > OPT_SAMPLE_ROWS)
@@ -1139,7 +1127,7 @@ static cn_status an_triple_roll(struct an_state *ana, struct exec_ctx *ctx)
             }
             CN_TRY(status);
             if (n != AN_TRIPLE_KEY) return CN_ERR_CORRUPT_TEMP;
-            an_put_le64(rec->payload, 1);
+            base_put_le64(rec->payload, 1);
             CN_TRY(an_flush(ana));
         }
         return CN_OK;

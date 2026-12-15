@@ -258,6 +258,13 @@ static cn_status var_length(struct walk *walk, const struct lang_ast *rel, uint3
     if (!(walk->mode & CY_PF_REPEATABLE))
         CN_TRY(list_concat(bind, &search.bound_rels, walk->frame->keep[1])); // later relationships join keep[1]
     uint64_t last = upper < 0 ? (uint64_t)(lower > 0 ? lower : 1) : (uint64_t)upper;
+    if (last > 1) {
+        search.min_hops = (uint64_t)lower;
+        search.max_hops = upper < 0 ? 0 : (uint64_t)upper;
+        lower = 0;
+        upper = -1;
+        last = 0;
+    }
     *transition = 0;
     for (uint64_t state = 0; state < last || (upper < 0 && state == last); state++) {
         uint64_t next = state < last ? state + 1 : state;
@@ -1402,6 +1409,19 @@ static cn_status automaton_step(struct abuild *bld)
     plan_ref ref = 0;
     CN_TRY(telem_get(bld->bind, bld->srch->elems, bld->i, &ref, &tel));
     if (tel.kind == T_OPEN) {
+        // A single repeated hop can count distance in the search instead of allocating a state per hop.
+        if (bld->i == 0 && tel.close == 2 && (tel.upper > 1 || tel.lower > 1)) {
+            uint64_t count = 0;
+            CN_TRY(plan_list_count(bld->bind->arena, bld->srch->elems, &count));
+            if (count == 3 && (tel.upper < 0 || tel.lower <= tel.upper)) {
+                bld->params->max_hops = tel.upper < 0 ? 0 : (uint64_t)tel.upper;
+                if (tel.lower > 1) {
+                    bld->params->min_hops = (uint64_t)tel.lower;
+                    tel.lower = 0;
+                }
+                tel.upper = -1;
+            }
+        }
         CN_TRY(pc_stack_push(&bld->todo, &bld->grp));
         bld->grp = (struct gframe){
             .open = (uint32_t)bld->i, .close = tel.close, .lower = tel.lower, .upper = tel.upper, .skip = UINT32_MAX};

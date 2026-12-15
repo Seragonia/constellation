@@ -11,7 +11,7 @@ struct exec_ctx;
 struct sch_wait_desc;
 
 enum : uint32_t {
-    LD_JOB_BYTES = 18944,
+    LD_JOB_BYTES = 19400,
 };
 
 /* The names and texts of a spec are short or long. A long one, of more than LD_TEXT_SHORT_MAX bytes, is a temp large

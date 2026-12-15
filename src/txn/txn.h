@@ -21,6 +21,7 @@ enum : uint32_t {
     TXN_READ_ONLY = 1u << 0,
     TXN_SERIALIZABLE = 1u << 1,
     TXN_AUTOCOMMIT = 1u << 2,
+    TXN_EDIT_ONLY = 1u << 3,
     /* begin_gate bits */
     TXN_GATE_DELTA = 1u << 0,
     TXN_GATE_CKPT = 1u << 1,
@@ -145,7 +146,7 @@ void txn_begin_gate_set(struct txn_mgr *mgr, uint32_t bit, bool set, cn_status s
 [[nodiscard]] cn_status txn_stmt_begin(struct txn *txn, bool writes, uint32_t *stmt_seq);
 /* An error after the statement's first txn_redo_append makes the transaction abort-only; returns result. */
 cn_status txn_stmt_end(struct txn *txn, cn_status result);
-/* P1: seals the redo list; serializable: V = published_csn, then the ranges against (S, V]. CN_ERR_TXN_ABORTED when
+/* P1: closes the redo list to appends and seals spilled streams; serializable: V = published_csn, then the ranges against (S, V]. CN_ERR_TXN_ABORTED when
  * abort-only, CN_ERR_SERIALIZATION. */
 [[nodiscard]] cn_status txn_commit_prepare(struct txn *txn);
 /* Both commit paths, inside the queue: the ranges against (V, csn). */
@@ -173,6 +174,30 @@ typedef cn_status txn_tree_fn(void *ctx, uint64_t nth, uint16_t *tag, uint64_t *
                                         void *ctx);
 /* ckpt: what txn_publish_set recorded; n_trees 0 and owner 0 when nothing. */
 void txn_publish_get(const struct txn *txn, uint64_t *owner, uint64_t *n_trees, txn_tree_fn **tree, void **ctx);
+
+struct txn_old_run {
+    fmt_pref first;
+    uint64_t count;
+};
+struct txn_rebuild {
+    mem_account account;
+    uint32_t stmt, claim, n_runs, n_trees, n_lobs;
+    struct fmt_lob lobs[128];
+    uint64_t prop; /* nonzero for a single rebuilt NPROP column */
+    bool folded;
+    void (*release)(void *, uint32_t);
+    struct {
+        uint16_t tag;
+        uint64_t graph, index;
+        struct fmt_tree_ref ref;
+    } trees[16];
+    struct txn_old_run runs[2048];
+};
+struct txn_rebuild *txn_rebuild_get(const struct txn *txn);
+void txn_rebuild_set(struct txn *txn, struct txn_rebuild *build);
+/* Preflight may choose the edit path. Installation repeats the check and fences new starts until publication. */
+cn_status txn_rebuild_fence(struct txn *txn, bool install);
+void txn_rebuild_cancel(struct txn *txn);
 /* P6: published_csn becomes the group's last csn and each moves to the status cache; cannot fail. The transactions
  * stay allocated until txn_end. */
 void txn_publish(struct txn_mgr *mgr, struct txn *const *group, uint32_t n);
@@ -224,10 +249,16 @@ uint64_t txn_merge_horizon(struct txn_mgr *mgr);
  * CN_ERR_CONFLICT, or a read error. */
 [[nodiscard]] cn_status txn_install(struct txn *txn, struct sm_edit *edit, bt_cursor *miss, cn_slice logical_key,
                                     cn_slice delta_value, uint32_t bt_flags);
+/* Sorted versioned keys, all logical keys guarded. Installs the prefix fitting the first leaf. */
+[[nodiscard]] cn_status txn_install_leaf(struct txn *txn, struct sm_edit *edit, bt_cursor *miss, struct bt_update *items,
+                                        uint32_t count, uint32_t *done);
 /* Every delta version under prefix, after pos, under the prefix's guard. CN_OK at the end, CN_MISS with pos kept,
  * CN_ERR_CONFLICT, CN_ERR_CONSTRAINT (TXN_CHECK_EMPTY), or a read error. */
 [[nodiscard]] cn_status txn_group_check(struct txn *txn, bt_cursor *cur, cn_slice prefix, enum txn_check check,
                                         struct txn_group_pos *pos);
+
+/* The transaction will publish by checkpoint, including any earlier writes. */
+void txn_checkpoint_only(struct txn *txn);
 
 /* Before each install, holding no latch and no guard. Key and value bytes are copied; a large value's bytes are
  * copied through lob_read. Any failure makes the transaction abort-only. */
@@ -251,6 +282,9 @@ void txn_counter_raise(struct txn_mgr *mgr, uint16_t counter, uint64_t next);
 uint32_t txn_guard_index(const struct txn_mgr *mgr, cn_slice logical_key); /* endpoint prefix or whole key */
 void txn_key_guard(struct txn_mgr *mgr, cn_slice logical_key);
 void txn_key_unguard(struct txn_mgr *mgr, cn_slice logical_key);
+/* Exclude first-write registration through one edit when no writer can conflict. */
+bool txn_guard_solo(struct txn *txn, uint64_t *aborted);
+void txn_unguard_solo(struct txn_mgr *mgr);
 /* Ascending, a repeated index once; traps on another order. */
 void txn_key_guard_n(struct txn_mgr *mgr, const uint32_t *indexes, uint32_t n);
 void txn_key_unguard_n(struct txn_mgr *mgr, const uint32_t *indexes, uint32_t n);

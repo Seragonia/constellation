@@ -444,7 +444,7 @@ cn_status store_graph_resolve(struct txn *txn, const struct base_src *name, uint
     CN_TRY(store_catalog_get(txn, CAT_GRAPH, id, &entry));
     if (entry.len < STORE_GRAPH_DESC_BYTES) return CN_ERR_CORRUPT_PAGE;
     *graph = 0;
-    for (uint32_t i = 0; i < 8; i++) *graph |= (uint64_t)entry.body[8 + i] << (8 * i);
+    *graph |= base_le64(entry.body + 8);
     return CN_OK;
 }
 

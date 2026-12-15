@@ -30,6 +30,7 @@ enum : uint8_t {
 struct exec_schema {
     struct store_wstate ws;
     struct store_iter iter;
+    struct store_update values[STORE_ROWS_MAX];
     struct sorter sorter;
     struct store_tree_build build;
     struct store_tree_ref ref;
@@ -188,7 +189,8 @@ static void owner_text(const struct store_owner *owner, char *out, size_t cap)
 }
 
 /* One element of the scan: its entry, when it holds every property, goes to the sorter. */
-static cn_status scan_owner(struct exec_ctx *ctx, struct exec_schema *st, const struct store_owner *owner)
+static cn_status scan_owner(struct exec_ctx *ctx, struct exec_schema *st, const struct store_owner *owner,
+                            const val_ref *numeric)
 {
     bool present = false, cut = false;
     if (st->cat == CAT_CONSTRAINT && st->kind == CAT_CONSTRAINT_NOT_NULL) {
@@ -198,8 +200,18 @@ static cn_status scan_owner(struct exec_ctx *ctx, struct exec_schema *st, const 
         CN_TRY(store_element_prop(ctx->txn, owner, st->props[0], bytes, &len, &lob, &present));
         return present && (lob || (len && bytes[0] != FMT_TAG_NULL)) ? CN_OK : CN_ERR_CONSTRAINT;
     }
-    CN_TRY(store_key_entry(ctx->txn, st->key_index, st->props, st->n_props, owner, st->entry, &st->entry_len, &present,
-                           &cut));
+    if (numeric) {
+        uint32_t high_len;
+        CN_TRY(store_index_range(ctx->txn, st->graph, st->key_index, numeric, 1, st->entry, &st->entry_len,
+                                 st->row, &high_len));
+        base_wcursor tail = {st->entry + st->entry_len, st->entry + sizeof st->entry};
+        if (!base_wr_u64be(&tail, owner->node)) return CN_ERR_INTERNAL;
+        st->entry_len += 8;
+        present = true;
+    } else {
+        CN_TRY(store_key_entry(ctx->txn, st->key_index, st->props, st->n_props, owner, st->entry, &st->entry_len,
+                               &present, &cut));
+    }
     if (!present)
         return st->cat == CAT_CONSTRAINT && st->kind == CAT_CONSTRAINT_NODE_KEY ? CN_ERR_CONSTRAINT : CN_OK;
     st->n_cut += cut;
@@ -227,6 +239,15 @@ static cn_status scan(struct exec_ctx *ctx, struct exec_schema *st)
     const struct store_rows *rows = nullptr;
     cn_status status = store_iter_next_rows(&st->iter, &rows);
     for (; status == CN_OK; status = status == CN_OK ? store_iter_next_rows(&st->iter, &rows) : status) {
+        bool numeric = !rels && st->n_props == 1 && !(st->cat == CAT_CONSTRAINT && st->kind == CAT_CONSTRAINT_NOT_NULL);
+        if (numeric) {
+            for (uint32_t i = 0; i < rows->n; i++) st->values[i].node = exec_key_col(rows->row[i].key.ptr, 1);
+            status = store_update_existing(ctx->txn, st->graph, st->props[0], st->values, rows->n, true);
+            if (status == CN_EOF) {
+                numeric = false;
+                status = CN_OK;
+            }
+        }
         for (uint32_t i = 0; status == CN_OK && i < rows->n; i++) {
             const uint8_t *key = rows->row[i].key.ptr;
             struct store_owner owner = {.kind = rels ? FMT_TAG_RELATIONSHIP : FMT_TAG_NODE, .graph = st->graph};
@@ -239,7 +260,7 @@ static cn_status scan(struct exec_ctx *ctx, struct exec_schema *st)
                 owner.dst = exec_key_col(key, 2);
                 owner.rel_id = exec_key_col(key, 3);
             }
-            status = scan_owner(ctx, st, &owner);
+            status = scan_owner(ctx, st, &owner, numeric ? &st->values[i].value : nullptr);
         }
     }
     store_iter_close(&st->iter);

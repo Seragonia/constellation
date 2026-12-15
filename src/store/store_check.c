@@ -318,7 +318,7 @@ static uint64_t be64(const uint8_t *p)
 static int64_t le64(const uint8_t *p)
 {
     uint64_t val = 0;
-    for (uint32_t i = 0; i < 8; i++) val |= (uint64_t)p[i] << (8 * i);
+    val |= base_le64(p);
     return (int64_t)val;
 }
 

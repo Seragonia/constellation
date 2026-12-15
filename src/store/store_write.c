@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #include <string.h>
 
 #include "sch.h"
@@ -260,7 +261,7 @@ static cn_status graph_start(struct txn *txn, struct wstate *state, uint64_t gra
     CN_TRY(store_catalog_get(txn, CAT_GRAPH, row.catalog_id, &entry));
     if (entry.len < STORE_GRAPH_DESC_BYTES) return CN_ERR_CORRUPT_PAGE;
     state->catalog = row.catalog_id;
-    for (uint32_t i = 0; i < 8; i++) state->options |= (uint64_t)entry.body[16 + i] << (8 * i);
+    state->options |= base_le64(entry.body + 16);
     return CN_OK;
 }
 
@@ -798,34 +799,8 @@ static struct node_work *node_work(const struct txn *txn)
 static_assert(sizeof(struct node_work) <= STORE_WORK_BYTES / 2);
 static_assert(sizeof(struct scratch) <= MEM_SLAB_BYTES - STORE_WORK_BYTES);
 
-/* The first relationship of node visible in KS_OUT, else in KS_IN, as src, type, dst, rel_id. */
-static cn_status store_first_rel(struct txn *txn, uint64_t graph, uint64_t node, bool *found, uint64_t *rel)
-{
-    for (uint16_t tag = FMT_KS_OUT; tag <= FMT_KS_IN; tag++) {
-        struct store_key low, high, key;
-        store_key_ids(&low, tag, (const uint64_t[]){graph, node}, 2);
-        store_key_ids(&high, tag, (const uint64_t[]){graph, node + 1}, 2);
-        uint8_t val[STORE_DVAL_MAX];
-        uint32_t len = 0;
-        bool lob = false;
-        const cn_slice end = node == UINT64_MAX ? (cn_slice){nullptr, 0} : store_key_slice(&high);
-        CN_TRY(store_first_row(txn, tag, graph, 0, store_key_slice(&low), end, &key, val, &len, &lob, found));
-        if (!*found) continue;
-        if (key.len != 42) return CN_ERR_CORRUPT_PAGE;
-        uint64_t cols[4];
-        for (uint32_t i = 0; i < 4; i++) {
-            cols[i] = 0;
-            for (uint32_t byte = 0; byte < 8; byte++) cols[i] = cols[i] << 8 | key.b[10 + 8 * i + byte];
-        }
-        // KS_IN is (dst, type, src, rel_id).
-        rel[0] = tag == FMT_KS_OUT ? cols[0] : cols[2];
-        rel[1] = cols[1];
-        rel[2] = tag == FMT_KS_OUT ? cols[2] : cols[0];
-        rel[3] = cols[3];
-        return CN_OK;
-    }
-    return CN_OK;
-}
+static cn_status detach_batch(struct txn *txn, struct wstate *state, struct sch_wait_desc *wait, uint64_t graph,
+                              uint64_t node, bool *found);
 
 /* v[0] the node id. */
 cn_status store_node_create(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait, uint64_t graph,
@@ -1370,7 +1345,7 @@ cn_status store_stmt_check(struct txn *txn)
         if (status == CN_OK && n != len) status = CN_ERR_CORRUPT_TEMP;
         work->check_key.len = (uint16_t)len;
         uint64_t id = 0;
-        for (uint32_t i = 0; i < 8; i++) id |= (uint64_t)head[i] << (8 * i);
+        id |= base_le64(head);
         if (status == CN_OK && id == 0) {
             uint64_t broken = 0;
             status = endpoint_end(txn, &work->check_key, &broken);
@@ -1693,7 +1668,7 @@ static bool element_of(const uint8_t *val, uint32_t len, struct store_owner *out
     const bool rel = len == 41 && val[0] == FMT_TAG_RELATIONSHIP;
     if (!rel && (len != 17 || val[0] != FMT_TAG_NODE)) return false;
     for (uint32_t field = 0; field < (rel ? 5u : 2u); field++)
-        for (uint32_t i = 0; i < 8; i++) fields[field] |= (uint64_t)val[1 + 8 * field + i] << (8 * i);
+        fields[field] |= base_le64(val + 1 + 8 * field);
     *out = (struct store_owner){.kind = val[0], .graph = fields[0], .node = fields[1]};
     if (rel) out->type = fields[2], out->dst = fields[3], out->rel_id = fields[4];
     return true;
@@ -1990,6 +1965,19 @@ cn_status store_node_set_labels(struct txn *txn, struct store_wstate *wst, struc
     return defer_presence(txn, &owner);
 }
 
+static cn_status node_depart(struct txn *txn, struct wstate *state, struct sch_wait_desc *wait, uint64_t graph,
+                             uint64_t node, uint64_t labels)
+{
+    // The values leave with the install, so the indexes learn of the delete before it.
+    const struct store_owner owner = {.kind = FMT_TAG_NODE, .graph = graph, .node = node};
+    CN_TRY(coverage_notify(txn, state, wait, &owner, labels, UINT64_MAX, NOTIFY_SLOT));
+    const struct key_change chg_keys = {.owner = &owner, .before = labels, .after = UINT64_MAX};
+    CN_TRY(keys_change(txn, state, wait, &chg_keys, KEYS_SLOT));
+    CN_TRY(userid_change(txn, state, wait, &chg_keys, STEP_SLOT));
+    CN_TRY(pmeta_drop(txn, state, wait, &owner, STEP_SLOT));
+    return CN_OK;
+}
+
 /* v[0] the label set, v[1] the property set; flag: a detach is deleting relationship v[2..5], its change state in
  * v[7..10], v[13] and v[14]; v[NOTIFY_SLOT] and the word after it the index notification's place. */
 cn_status store_node_delete(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait, uint64_t graph,
@@ -2009,8 +1997,12 @@ cn_status store_node_delete(struct txn *txn, struct store_wstate *wst, struct sc
     while (detach && state->done == 0) {
         if (!state->flag) {
             bool found = false;
-            CN_TRY(store_first_rel(txn, graph, node, &found, state->v + 2));
+            CN_TRY(detach_batch(txn, state, wait, graph, node, &found));
             if (!found) break;
+            if (state->v[18]) {
+                state->v[18] = 0;
+                continue;
+            }
             state->flag = true;
             state->v[7] = state->v[8] = state->v[9] = state->v[10] = state->v[13] = state->v[14] = 0;
             state->v[15] = state->v[16] = state->v[17] = 0;
@@ -2038,15 +2030,7 @@ cn_status store_node_delete(struct txn *txn, struct store_wstate *wst, struct sc
         CN_TRY(status);
         state->flag = false;
     }
-    // The values leave with the install, so the indexes learn of the delete before it.
-    const struct store_owner owner = {.kind = FMT_TAG_NODE, .graph = graph, .node = node};
-    if (state->done == 0) {
-        CN_TRY(coverage_notify(txn, state, wait, &owner, state->v[0], UINT64_MAX, NOTIFY_SLOT));
-        const struct key_change chg_keys = {.owner = &owner, .before = state->v[0], .after = UINT64_MAX};
-        CN_TRY(keys_change(txn, state, wait, &chg_keys, KEYS_SLOT));
-        CN_TRY(userid_change(txn, state, wait, &chg_keys, STEP_SLOT));
-        CN_TRY(pmeta_drop(txn, state, wait, &owner, STEP_SLOT));
-    }
+    if (!state->done) CN_TRY(node_depart(txn, state, wait, graph, node, state->v[0]));
     struct node_work *work = node_work(txn);
     work->empty = (struct store_set){0};
     CN_TRY(store_set_open(txn, FMT_NAME_LABEL_SET, state->v[0], &work->a));
@@ -2325,8 +2309,8 @@ cn_status store_graph_replace(struct txn *txn, struct store_wstate *wst, struct 
         state->v[2] = STORE_MODEL_LPG;
         if (status == CN_OK) {
             if (entry.len < STORE_GRAPH_DESC_BYTES) return CN_ERR_CORRUPT_PAGE;
-            for (uint32_t i = 0; i < 8; i++) state->v[1] |= (uint64_t)entry.body[16 + i] << (8 * i);
-            for (uint32_t i = 0; i < 8; i++) state->v[3] |= (uint64_t)entry.body[8 + i] << (8 * i);
+            state->v[1] |= base_le64(entry.body + 16);
+            state->v[3] |= base_le64(entry.body + 8);
             state->v[2] = entry.body[24];
             if (state->v[3] == new_graph) state->v[3] = 0;
         }
@@ -2442,7 +2426,7 @@ cn_status store_check_row(struct txn *txn, const struct store_owner *owner, cons
     CN_TRY(src_read(after_image, 0, buf, 8, &got));
     if (got != 8) return CN_ERR_ARGUMENT;
     uint64_t labels = 0;
-    for (uint32_t i = 0; i < 8; i++) labels |= (uint64_t)buf[i] << (8 * i);
+    labels |= base_le64(buf);
     // A walk to past every key checks the whole image's order once.
     bool found = false;
     uint8_t tag = 0;
@@ -2762,6 +2746,431 @@ static cn_status prop_named(struct txn *txn, uint64_t graph, uint64_t prop, bool
     return *named || status == CN_EOF ? CN_OK : status;
 }
 
+struct install_batch {
+    struct bt_update items[STORE_UPDATE_ROWS];
+    uint8_t keys[STORE_UPDATE_ROWS][42 + FMT_VERSION_SUFFIX_BYTES];
+    uint8_t values[STORE_UPDATE_ROWS][10];
+};
+
+static struct install_batch *batch_of(struct txn *txn)
+{
+    static_assert(sizeof(struct scratch) + sizeof(struct install_batch) <= MEM_SLAB_BYTES - STORE_WORK_BYTES);
+    return (struct install_batch *)(scratch_of(txn) + 1);
+}
+
+static void batch_item(struct txn *txn, struct install_batch *batch, uint32_t i, const struct store_key *key,
+                       uint32_t bytes)
+{
+    CN_ASSERT(key->len <= 42);
+    memcpy(batch->keys[i], key->b, key->len);
+    txn_suffix(batch->keys[i] + key->len, txn_id(txn), txn_stmt(txn));
+    batch->items[i] = (struct bt_update){{batch->keys[i], key->len + FMT_VERSION_SUFFIX_BYTES},
+                                        {batch->values[i], bytes}};
+}
+
+static cn_status batch_install(struct txn *txn, struct wstate *state, struct sch_wait_desc *wait,
+                               struct install_batch *batch, uint32_t n)
+{
+    const struct txn_env *env = txn_env(txn);
+    struct txn_mgr *mgr = ((struct store *)env->store)->mgr;
+    struct scratch *scr = scratch_of(txn);
+    uint32_t guards[STORE_UPDATE_ROWS];
+    bool prepared = false;
+    for (uint32_t i = 0; i < n; i++) {
+        cn_slice key = batch->items[i].key, value = batch->items[i].value;
+        key.len -= FMT_VERSION_SUFFIX_BYTES;
+        if (state->appended == i) {
+            bool del = value.ptr[0] == FMT_DELTA_TOMBSTONE;
+            CN_TRY(txn_redo_append(txn, del ? FMT_REC_DEL : FMT_REC_PUT, key,
+                                   (cn_slice){value.ptr + 1, value.len - 1}, false, 0));
+            state->appended++;
+        }
+    }
+    while (state->done < n) {
+        CN_TRY(sch_edit_begin(env->sch, env->gate, wait));
+        memset(&scr->edit, 0, sizeof scr->edit);
+        uint32_t pages = bt_op_pages(txn_view(txn)->delta, env->sm), done = 0;
+        cn_status status = sm_reserve_pages(env->sm, &scr->edit, pages, SM_ORDINARY);
+        if (status == CN_OK) {
+            uint64_t aborted = 0;
+            bool solo = txn_guard_solo(txn, &aborted);
+            if (!solo) {
+                if (!prepared) {
+                    for (uint32_t i = 0; i < n; i++) {
+                        cn_slice key = batch->items[i].key;
+                        key.len -= FMT_VERSION_SUFFIX_BYTES;
+                        uint32_t guard = txn_guard_index(mgr, key), j = i;
+                        while (j && guard < guards[j - 1]) {
+                            guards[j] = guards[j - 1];
+                            j--;
+                        }
+                        guards[j] = guard;
+                    }
+                    prepared = true;
+                }
+                txn_key_guard_n(mgr, guards, n);
+            }
+            // An in-place leaf merge consumes no reservation. Keep the guards up to a split, COW or miss.
+            do {
+                struct bt_update *items = batch->items + state->done;
+                status = solo ? bt_put_leaf(env->pool, env->sm, &scr->edit, txn_view(txn)->delta, items,
+                                            n - state->done, aborted, &scr->cur, &done)
+                              : txn_install_leaf(txn, &scr->edit, &scr->cur, items, n - state->done, &done);
+                if (status != CN_OK) break;
+                state->done += done;
+            } while (state->done < n && !sm_pending_count(&scr->edit) &&
+                     scr->edit.reserved >= bt_op_pages(txn_view(txn)->delta, env->sm));
+            if (solo) txn_unguard_solo(mgr);
+            else txn_key_unguard_n(mgr, guards, n);
+            if (status == CN_OK && sm_pending_count(&scr->edit))
+                status = bt_meta_flush_frees(env->meta, env->sm, &scr->edit);
+        }
+        sm_unreserve_pages(env->sm, &scr->edit);
+        sch_edit_end(env->sch, env->gate);
+        if (status == CN_MISS) {
+            CN_TRY(txn_miss_wait(txn, &scr->cur));
+        } else {
+            bt_cursor_close(&scr->cur);
+            CN_TRY(status);
+        }
+    }
+    return CN_OK;
+}
+
+static cn_status plain_edges(struct txn *txn, uint64_t graph, const struct store_stmt *stmt, bool *eligible)
+{
+    *eligible = false;
+    for (uint32_t i = 0; i < stmt->n; i++)
+        if (stmt->entries[i].index->element == CAT_ELEM_REL) return CN_OK;
+    struct store_cat_cursor cur;
+    struct cat_entry entry;
+    store_constraints_open(txn, graph, &cur);
+    cn_status status;
+    while ((status = store_constraints_next(txn, &cur, &entry)) == CN_OK) {
+        struct key_def def;
+        bool keyed;
+        CN_TRY(key_def_of(&entry, &def, &keyed));
+        if (keyed && def.element == CAT_ELEM_REL) return CN_OK;
+    }
+    if (status != CN_EOF) return status;
+    *eligible = true;
+    return CN_OK;
+}
+
+static cn_status delete_index(struct txn *txn, struct wstate *state, struct sch_wait_desc *wait, uint64_t graph,
+                              const uint64_t (*rel)[4], uint32_t n, uint16_t tag)
+{
+    struct install_batch *batch = batch_of(txn);
+    for (uint32_t i = 0; i < n; i++) {
+        const uint64_t *r = rel[i];
+        struct store_key key;
+        if (tag == FMT_KS_OUT) store_key_ids(&key, tag, (const uint64_t[]){graph, r[0], r[1], r[2], r[3]}, 5);
+        if (tag == FMT_KS_IN) store_key_ids(&key, tag, (const uint64_t[]){graph, r[2], r[1], r[0], r[3]}, 5);
+        if (tag == FMT_KS_RTYPE) store_key_ids(&key, tag, (const uint64_t[]){graph, r[1], r[0], r[3]}, 4);
+        batch->values[i][0] = FMT_DELTA_TOMBSTONE;
+        batch_item(txn, batch, i, &key, 1);
+        struct bt_update item = batch->items[i];
+        uint32_t j = i;
+        while (j && memcmp(batch->items[j - 1].key.ptr, item.key.ptr, key.len) > 0) {
+            batch->items[j] = batch->items[j - 1];
+            j--;
+        }
+        batch->items[j] = item;
+    }
+    return batch_install(txn, state, wait, batch, n);
+}
+
+static cn_status detach_batch(struct txn *txn, struct wstate *state, struct sch_wait_desc *wait, uint64_t graph,
+                              uint64_t node, bool *found)
+{
+    struct store_stmt *stmt = *txn_stmt_state(txn);
+    struct store_incidents local;
+    struct store_incidents *group = stmt ? &stmt->incidents : &local;
+    uint64_t *after = state->v + 2;
+    if (!state->v[18]) {
+        CN_TRY(store_incidents(txn, graph, node, after, group));
+        if (!group->n) return CN_OK;
+        *found = true;
+        memcpy(after, group->rel[0], sizeof group->rel[0]);
+        if (!stmt || group->n < 2 || store_test_install_waits) return CN_OK;
+        bool eligible;
+        CN_TRY(plain_edges(txn, graph, stmt, &eligible));
+        if (!eligible) return CN_OK;
+        // The outgoing scan has already read the property sets. A nonempty one goes through the single-edge path.
+        for (uint32_t i = 0; after[4] == FMT_KS_IN && i < group->n; i++) {
+            uint64_t *r = group->rel[i];
+            struct store_owner owner = {.kind = FMT_TAG_RELATIONSHIP, .graph = graph, .node = r[0], .type = r[1],
+                                        .dst = r[2], .rel_id = r[3]};
+            uint64_t props;
+            bool visible;
+            CN_TRY(store_rel_props(txn, &owner, &visible, &props));
+            if (!visible || props) {
+                group->n = i;
+                break;
+            }
+        }
+        if (group->n < 2) return CN_OK;
+        memset(&group->change, 0, sizeof group->change);
+        state->v[18] = 1;
+    }
+    *found = true;
+    struct wstate *sub = (struct wstate *)group->change.opaque;
+    for (; group->phase < group->n; group->phase++) {
+        const uint64_t *r = group->rel[group->phase];
+        const struct store_owner owner = {.kind = FMT_TAG_RELATIONSHIP, .graph = graph, .node = r[0], .type = r[1],
+                                          .dst = r[2], .rel_id = r[3]};
+        CN_TRY(pmeta_drop(txn, sub, wait, &owner, STEP_SLOT));
+    }
+    static const uint16_t tags[] = {FMT_KS_OUT, FMT_KS_IN, FMT_KS_RTYPE};
+    for (; group->phase < group->n + 3; group->phase++) {
+        CN_TRY(delete_index(txn, sub, wait, graph, group->rel, group->n, tags[group->phase - group->n]));
+        memset(sub, 0, sizeof *sub);
+    }
+    struct scratch *scr = scratch_of(txn);
+    for (uint32_t i = sub->done; i < 2; i++) {
+        stat_key(&scr->step.key, graph, STAT_RELS, i ? 0 : group->rel[0][1], 0);
+        step_add(&scr->step, -(int64_t)group->n);
+        scr->step.lob = false;
+        CN_TRY(step_run(txn, sub, wait, scr, i));
+    }
+    memcpy(after, group->rel[group->n - 1], sizeof group->rel[0]);
+    return CN_OK;
+}
+
+static int edge_order(const void *left, const void *right, const uint8_t order[4])
+{
+    const uint64_t *a = left, *b = right;
+    for (uint32_t i = 0; i < 4; i++) {
+        uint8_t j = order[i];
+        if (a[j] != b[j]) return a[j] < b[j] ? -1 : 1;
+    }
+    return 0;
+}
+
+static int out_order(const void *a, const void *b) { return edge_order(a, b, (const uint8_t[]){0, 1, 2, 3}); }
+static int in_order(const void *a, const void *b) { return edge_order(a, b, (const uint8_t[]){2, 1, 0, 3}); }
+static int type_order(const void *a, const void *b) { return edge_order(a, b, (const uint8_t[]){1, 0, 3, 2}); }
+
+static cn_status collect_edges(struct txn *txn, uint64_t graph, struct store_detach *group, uint32_t nodes,
+                               struct store_incidents *run)
+{
+    const struct store_stmt *stmt = *txn_stmt_state(txn);
+    const uint8_t *bits = stmt->edge_filter && !stmt->n ? (const void *)stmt->entries : nullptr;
+    group->n = group->phase = group->pos = 0;
+    struct store_key low;
+    store_key_ids(&low, FMT_KS_EPROP, &graph, 1);
+    bool properties, lob;
+    uint32_t len;
+    CN_TRY(store_first_row(txn, FMT_KS_EPROP, graph, 0, store_key_slice(&low), (cn_slice){0}, nullptr,
+                           key_work(txn)->scan[0].val, &len, &lob, &properties));
+    for (uint32_t i = 0; i < nodes; i++) {
+        uint64_t after[5] = {0};
+        while (group->n < STORE_DETACH_RELS) {
+            CN_TRY(store_incidents(txn, graph, group->nodes[i], after, run));
+            if (!run->n) break;
+            for (uint32_t j = 0; j < run->n && group->n < STORE_DETACH_RELS; j++) {
+                const uint64_t *r = run->rel[j];
+                if (properties && (after[4] == FMT_KS_IN || run->n == 1) &&
+                    (!bits || (bits[r[3] / 8 % STORE_EDGE_BYTES] & (1u << (r[3] % 8))))) {
+                    const struct store_owner owner = {.kind = FMT_TAG_RELATIONSHIP, .graph = graph, .node = r[0],
+                                                       .type = r[1], .dst = r[2], .rel_id = r[3]};
+                    uint64_t props;
+                    bool found;
+                    CN_TRY(store_rel_props(txn, &owner, &found, &props));
+                    if (!found || props) {
+                        group->complete = false;
+                        continue;
+                    }
+                }
+                memcpy(group->rel[group->n++], r, sizeof group->rel[0]);
+            }
+            if (run->exhausted) {
+                if (after[4] == FMT_KS_IN) break;
+                // Start IN at the node prefix, without seeking past the last OUT again.
+                after[4] = FMT_KS_IN;
+                after[0] = after[1] = after[2] = after[3] = 0;
+            } else {
+                memcpy(after, run->rel[run->n - 1], sizeof run->rel[0]);
+            }
+        }
+    }
+    if (group->n == STORE_DETACH_RELS) group->complete = false;
+    // Both endpoints can be in this batch, including a self-loop.
+    qsort(group->rel, group->n, sizeof group->rel[0], out_order);
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < group->n; i++) {
+        if (i && !out_order(group->rel[i - 1], group->rel[i])) continue;
+        if (i != kept) memcpy(group->rel[kept], group->rel[i], sizeof group->rel[0]);
+        kept++;
+    }
+    group->n = kept;
+    return CN_OK;
+}
+
+cn_status store_detach_edges(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait, uint64_t graph,
+                             struct store_detach *group, uint32_t nodes)
+{
+    struct store_stmt *stmt = *txn_stmt_state(txn);
+    struct wstate *state = (struct wstate *)wst->opaque;
+    if (!nodes || nodes > STORE_DETACH_NODES) return CN_ERR_ARGUMENT;
+    if (!state->started) {
+        group->complete = false;
+        if (!stmt || store_test_install_waits) return CN_OK;
+        bool eligible;
+        CN_TRY(plain_edges(txn, graph, stmt, &eligible));
+        if (!eligible) return CN_OK;
+        group->complete = true;
+        CN_TRY(collect_edges(txn, graph, group, nodes, &stmt->incidents));
+        if (!group->n) {
+            group->phase = 3;
+            group->pos = 1;
+        }
+        // A metadata write also versions its owner's record, so the subsequent OUT install detects a racing writer.
+        struct store_key low, high;
+        store_key_ids(&low, FMT_KS_PMETA, &graph, 1);
+        store_key_u8(&low, FMT_TAG_RELATIONSHIP);
+        high = low;
+        high.b[high.len - 1]++;
+        bool found, lob;
+        uint32_t len;
+        CN_TRY(store_first_row(txn, FMT_KS_PMETA, graph, 0, store_key_slice(&low), store_key_slice(&high),
+                               nullptr, key_work(txn)->scan[0].val, &len, &lob, &found));
+        if (!found && group->n) group->phase = group->n;
+        state->started = true;
+    }
+    for (; group->phase < group->n; group->phase++) {
+        const uint64_t *r = group->rel[group->phase];
+        const struct store_owner owner = {.kind = FMT_TAG_RELATIONSHIP, .graph = graph, .node = r[0], .type = r[1],
+                                          .dst = r[2], .rel_id = r[3]};
+        CN_TRY(pmeta_drop(txn, state, wait, &owner, STEP_SLOT));
+    }
+    static const uint16_t tags[] = {FMT_KS_OUT, FMT_KS_IN, FMT_KS_RTYPE};
+    for (; group->phase < group->n + 3; group->phase++) {
+        uint16_t tag = tags[group->phase - group->n];
+        if (!group->pos && tag != FMT_KS_OUT)
+            qsort(group->rel, group->n, sizeof group->rel[0], tag == FMT_KS_IN ? in_order : type_order);
+        while (group->pos < group->n) {
+            uint32_t n = group->n - group->pos;
+            if (n > STORE_UPDATE_ROWS) n = STORE_UPDATE_ROWS;
+            CN_TRY(delete_index(txn, state, wait, graph, group->rel + group->pos, n, tag));
+            state->done = state->appended = 0;
+            group->pos += n;
+        }
+        group->pos = 0;
+    }
+    struct scratch *scr = scratch_of(txn);
+    while (group->pos <= group->n) {
+        bool total = group->pos == group->n;
+        uint64_t type = total ? 0 : group->rel[group->pos][1];
+        uint32_t end = group->pos + 1;
+        while (end < group->n && group->rel[end][1] == type) end++;
+        stat_key(&scr->step.key, graph, STAT_RELS, type, 0);
+        step_add(&scr->step, -(int64_t)(total ? group->n : end - group->pos));
+        scr->step.lob = false;
+        CN_TRY(step_run(txn, state, wait, scr, 0));
+        state->done = state->appended = 0;
+        group->pos = end;
+    }
+    if (!group->complete) return CN_OK;
+    // Uniform, increasing targets share the step schedule. Stage secondary maintenance before hiding their values.
+    if (!state->flag) {
+        for (uint32_t i = 0; i < nodes; i++) {
+            struct fmt_node_row row;
+            bool found;
+            CN_TRY(store_node_row(txn, graph, group->nodes[i], &found, &row));
+            if (!found || (i && (group->nodes[i - 1] >= group->nodes[i] || row.label_set != state->v[0] ||
+                                 row.prop_set != state->v[1]))) {
+                group->complete = false;
+                return CN_OK;
+            }
+            state->v[0] = row.label_set;
+            state->v[1] = row.prop_set;
+        }
+        CN_TRY(graph_start(txn, state, graph));
+        state->flag = true;
+    }
+    for (; state->v[2] < nodes; state->v[2]++) {
+        CN_TRY(node_depart(txn, state, wait, graph, group->nodes[state->v[2]], state->v[0]));
+        state->v[NOTIFY_SLOT] = state->v[NOTIFY_SLOT + 1] = state->v[KEYS_SLOT] = 0;
+        state->v[STEP_SLOT] = state->v[STEP_SLOT + 1] = 0;
+    }
+    struct node_work *work = node_work(txn);
+    work->empty = (struct store_set){0};
+    CN_TRY(store_set_open(txn, FMT_NAME_LABEL_SET, state->v[0], &work->a));
+    CN_TRY(store_set_open(txn, FMT_NAME_PROP_SET, state->v[1], &work->b));
+    struct node_change chg = {graph, group->nodes[0], {UINT64_MAX, 0}, &work->a, &work->empty, &work->b, true};
+    uint32_t steps;
+    CN_TRY(node_steps(&chg, &steps));
+    for (; state->v[3] < steps - 2; state->v[3]++) {
+        struct step *step = &scr->step;
+        step->lob = false;
+        CN_TRY(node_step(txn, state, &chg, (uint32_t)state->v[3], step));
+        if (step->rec == FMT_REC_ADD) {
+            step_add(step, -(int64_t)nodes);
+            CN_TRY(step_run(txn, state, wait, scr, 0));
+        } else {
+            struct install_batch *batch = batch_of(txn);
+            for (uint32_t i = 0; i < nodes; i++) {
+                step->key.len -= 8;
+                store_key_u64(&step->key, group->nodes[i]);
+                batch->values[i][0] = FMT_DELTA_TOMBSTONE;
+                batch_item(txn, batch, i, &step->key, 1);
+            }
+            CN_TRY(batch_install(txn, state, wait, batch, nodes));
+        }
+        state->done = state->appended = 0;
+    }
+    // Tombstones now protect the endpoints from new inserts. Check both directions for earlier racing inserts.
+    for (; state->v[4] < nodes; state->v[4]++) {
+        chg.node = group->nodes[state->v[4]];
+        if (!state->done) state->done = state->appended = steps - 2;
+        CN_TRY(run(txn, state, wait, node_step, &chg, steps));
+        state->done = state->appended = 0;
+    }
+    return CN_OK;
+}
+
+cn_status store_prop_updates(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait, uint64_t graph,
+                             uint64_t prop, struct store_update *rows, uint32_t n, store_update_fn *transform,
+                             void *arg)
+{
+    struct wstate *state = (struct wstate *)wst->opaque;
+    if (!n || n > STORE_UPDATE_ROWS) return CN_ERR_ARGUMENT;
+    if (!state->started) {
+        if (prop == FMT_PROP_USERID || store_test_install_waits) return CN_EOF;
+        bool named;
+        CN_TRY(prop_named(txn, graph, prop, &named));
+        if (named) return CN_EOF;
+        struct store_stmt *stmt = *txn_stmt_state(txn);
+        for (uint32_t i = 0; stmt && i < stmt->n; i++) {
+            const struct cat_index *index = stmt->entries[i].index;
+            if (index->graph == graph && has(index->props, index->n_props, prop)) return CN_EOF;
+        }
+        for (uint32_t i = 1; i < n; i++)
+            if (rows[i - 1].node >= rows[i].node) return CN_EOF;
+        CN_TRY(store_update_existing(txn, graph, prop, rows, n, transform != nullptr));
+        if (transform) CN_TRY(transform(arg, rows, n));
+        for (uint32_t i = 0; i < n; i++) {
+            if (rows[i].value.tag != FMT_TAG_INTEGER && rows[i].value.tag != FMT_TAG_FLOAT) return CN_EOF;
+            CN_TRY(val_check_property(txn_env(txn)->pool, &rows[i].value));
+        }
+        CN_TRY(graph_start(txn, state, graph));
+        state->started = true;
+    }
+    struct install_batch *batch = batch_of(txn);
+    for (uint32_t i = 0; i < n; i++) {
+        struct store_key key;
+        store_key_ids(&key, FMT_KS_NPROP, (const uint64_t[]){graph, prop, rows[i].node}, 3);
+        const val_ref *value = &rows[i].value;
+        batch->values[i][0] = FMT_DELTA_VALUE;
+        struct buf_sink buf = {{buf_write}, batch->values[i] + 1, 0, sizeof batch->values[i] - 1};
+        CN_TRY(val_encode(value, &buf.sink));
+        batch_item(txn, batch, i, &key, buf.len + 1);
+    }
+    CN_TRY(batch_install(txn, state, wait, batch, n));
+    return run(txn, state, wait, nullptr, nullptr, n);
+}
+
 /* Whether the registered index covers prop of the owner, whose label set is labels. */
 static cn_status covers(const struct txn *txn, const struct cat_index *def, const struct store_owner *owner,
                         uint64_t prop, const struct store_set *labels, bool *out)
@@ -2809,6 +3218,33 @@ static cn_status edit_read(const struct base_src *src, uint64_t off, uint8_t *ds
     return CN_OK;
 }
 
+cn_status store_change_set(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait, uint64_t props,
+                           uint64_t prop, bool add, uint64_t *out)
+{
+    struct store_set *keys = &node_work(txn)->a;
+    CN_TRY(store_set_open(txn, FMT_NAME_PROP_SET, props, keys));
+    struct set_edit edit = {txn, keys, prop, 0, add};
+    bool had = false;
+    CN_TRY(store_set_find(txn, keys, prop, &edit.pos, &had));
+    if (had == add) return CN_ERR_CORRUPT_PAGE;
+    const uint64_t count = add ? keys->n + 1 : keys->n - 1;
+    const struct store_name name = {.kind = FMT_NAME_PROP_SET, .count = count, .body = {count * 9, edit_read, &edit}};
+    *out = 0;
+    return count ? store_intern_name(txn, wst, wait, &name, out) : CN_OK;
+}
+
+cn_status store_build_value(struct txn *txn, struct store_tree_build *builder, struct sch_wait_desc *wait,
+                            cn_slice key, const val_ref *value)
+{
+    CN_TRY(val_check_property(txn_env(txn)->pool, value));
+    if (value->tag == FMT_TAG_LOB_REF)
+        return store_tree_build_add(builder, wait, key, (cn_slice){value->u.raw, sizeof(lob_loc)}, true);
+    uint8_t bytes[FMT_INLINE_VALUE_MAX];
+    struct buf_sink buf = {{buf_write}, bytes, 0, sizeof bytes};
+    CN_TRY(val_encode(value, &buf.sink));
+    return store_tree_build_add(builder, wait, key, (cn_slice){bytes, buf.len}, false);
+}
+
 cn_status store_prop_put(struct txn *txn, struct store_wstate *wst, struct sch_wait_desc *wait,
                          const struct store_owner *owner, uint64_t prop, const val_ref *value)
 {
@@ -2842,17 +3278,7 @@ cn_status store_prop_put(struct txn *txn, struct store_wstate *wst, struct sch_w
         if (!existed && value == nullptr) return CN_OK;
         uint64_t new_props = props;
         if (existed != (value != nullptr)) {
-            struct store_set *keys = &node_work(txn)->a;
-            CN_TRY(store_set_open(txn, FMT_NAME_PROP_SET, props, keys));
-            struct set_edit edit = {txn, keys, prop, 0, value != nullptr};
-            bool had = false;
-            CN_TRY(store_set_find(txn, keys, prop, &edit.pos, &had));
-            if (had == edit.add) return CN_ERR_CORRUPT_PAGE;
-            const uint64_t count = edit.add ? keys->n + 1 : keys->n - 1;
-            const struct store_name name = {
-                .kind = FMT_NAME_PROP_SET, .count = count, .body = {count * 9, edit_read, &edit}};
-            new_props = 0;
-            if (count != 0) CN_TRY(store_intern_name(txn, wst, wait, &name, &new_props));
+            CN_TRY(store_change_set(txn, wst, wait, props, prop, value != nullptr, &new_props));
         }
         bool named = false;
         CN_TRY(prop_named(txn, owner->graph, prop, &named));

@@ -174,6 +174,7 @@ void ckpt_seq_key(uint8_t out[12], uint16_t seq, uint64_t graph);
 [[nodiscard]] cn_status ckpt_edit_put_lob(struct ckpt *ckp, struct sm_edit *edit, mem_account account, bt_tree *tree,
                                           cn_slice key, cn_slice val, uint64_t owner);
 /* An upsert that publishes owner in the same edit: the last KS_TREEDIR row of a commit's built trees. */
+cn_status ckpt_retire_run(struct ckpt *ckp, mem_account account, const struct txn_old_run *run);
 [[nodiscard]] cn_status ckpt_edit_put_owned(struct ckpt *ckp, struct sm_edit *edit, mem_account account, bt_tree *tree,
                                             cn_slice key, cn_slice val, uint64_t owner);
 /* The KS_STATUS row of txn with csn, in an edit of its own. */

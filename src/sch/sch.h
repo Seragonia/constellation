@@ -120,6 +120,9 @@ void sch_owner_set_tickets(struct sch_owner *owner, uint32_t tickets);
 bool sch_cancelled(const struct sch_owner *owner);
 /* Whether the calling thread is one of the runtime's workers. */
 bool sch_on_worker(void);
+/* Split independent work with idle workers. Each index runs once before return. A callback can serve synchronous
+ * page I/O, but must return to the caller for task waits and never depend on another piece making progress. */
+void sch_parallel(struct sch *sch, uint32_t count, void (*piece)(void *, uint32_t), void *ctx);
 
 /* state and *out stay valid until the task returns SCH_DONE; CN_ERR_BUSY when the task table is full. */
 [[nodiscard]] cn_status sch_task_spawn(struct sch *sch, struct sch_owner *owner, uint8_t task_class, sch_turn_fn *turn,

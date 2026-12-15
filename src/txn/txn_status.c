@@ -162,7 +162,7 @@ cn_status txn_status_get(struct txn *txn, uint64_t id, bool guarded, struct txn_
 {
     struct txn_mgr *mgr = txn->mgr;
     *out = (struct txn_status){.state = TXN_ABORTED};
-    if (id == 0) return CN_OK;
+    if (id == 0 || id == atomic_load_explicit(&mgr->last_abort, memory_order_acquire)) return CN_OK;
     if (txn->rw != nullptr && id == txn->rw->id) {
         out->state = txn->state;
         out->csn = txn->rw->csn;
@@ -221,6 +221,80 @@ static cn_status conflict(struct txn *txn, cn_slice key, uint64_t other)
     return CN_ERR_CONFLICT;
 }
 
+static cn_status install_check(struct txn *txn, bt_cursor *miss, cn_slice key, bool resume, cn_slice *next,
+                               uint64_t *first_leaf)
+{
+    const struct txn_env *env = txn->mgr->env;
+    const struct txn_rw *part = txn->rw;
+    bt_tree *delta = &txn->mgr->delta;
+    bool same = false;
+    cn_status status = resume ? bt_seek_from(miss, key, BT_GE, &same)
+                              : bt_guard_seek(miss, env->pool, env->sm, delta, key);
+    if (next && status == CN_EOF) return CN_EOF;
+    // An all-aborted group can exhaust the cursor. Bound this check by its starting leaf even then.
+    if (first_leaf) *first_leaf = bt_cursor_leaf(miss);
+    for (; status == CN_OK; status = bt_group_next(miss, key)) {
+        cn_slice entry_key, entry_val;
+        bool lob = false;
+        status = bt_entry(miss, &entry_key, &entry_val, &lob);
+        if (status != CN_OK) break;
+        if (entry_key.len < key.len || memcmp(entry_key.ptr, key.ptr, key.len) != 0) {
+            if (next) *next = entry_key;
+            break;
+        }
+        if (entry_key.len != key.len + FMT_VERSION_SUFFIX_BYTES) {
+            status = CN_ERR_CORRUPT_PAGE;
+            break;
+        }
+        uint64_t writer;
+        uint32_t stmt;
+        txn_suffix_read(entry_key.ptr + key.len, &writer, &stmt);
+        if (writer == part->id) break;
+        struct txn_status outcome;
+        status = txn_status_get(txn, writer, true, &outcome);
+        if (status != CN_OK) break;
+        if (outcome.state == TXN_ABORTED) continue;
+        if (blocks(txn, &outcome)) status = conflict(txn, key, writer);
+        break;
+    }
+    if (status == CN_MISS && txn->miss_id == 0) return CN_MISS;
+    if (!next || (status != CN_OK && status != CN_EOF)) bt_cursor_close(miss);
+    if (status != CN_OK && status != CN_EOF) return status;
+    return CN_OK;
+}
+
+cn_status txn_install_leaf(struct txn *txn, struct sm_edit *edit, bt_cursor *miss, struct bt_update *items,
+                           uint32_t count, uint32_t *done)
+{
+    const struct txn_env *env = txn->mgr->env;
+    for (uint32_t i = 0; i < count; i++) {
+        cn_slice full = items[i].key;
+        if (full.len < 2 + FMT_VERSION_SUFFIX_BYTES || full.len > FMT_KEY_MAX + FMT_VERSION_SUFFIX_BYTES)
+            return CN_ERR_ARGUMENT;
+    }
+    // All keys stay guarded. A lower bound past several logical keys proves the whole gap empty.
+    cn_slice next = {0};
+    uint64_t leaf = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        cn_slice full = items[i].key;
+        cn_slice key = {full.ptr, full.len - FMT_VERSION_SUFFIX_BYTES};
+        if (i && full.len == items[i - 1].key.len && next.len >= key.len && memcmp(key.ptr, next.ptr, key.len) < 0)
+            continue;
+        next = (cn_slice){0};
+        uint64_t here;
+        cn_status status = install_check(txn, miss, key, i != 0, &next, &here);
+        if (status == CN_EOF) break; // No more delta entries under any of the remaining guards.
+        CN_TRY(status);
+        if (leaf && here != leaf) {
+            count = i;
+            break;
+        }
+        leaf = here;
+    }
+    if (count) bt_cursor_close(miss);
+    return bt_put_leaf(env->pool, env->sm, edit, &txn->mgr->delta, items, count, 0, miss, done);
+}
+
 cn_status txn_install(struct txn *txn, struct sm_edit *edit, bt_cursor *miss, cn_slice key, cn_slice value,
                       uint32_t bt_flags)
 {
@@ -237,30 +311,7 @@ cn_status txn_install(struct txn *txn, struct sm_edit *edit, bt_cursor *miss, cn
     txn_suffix(full + key.len, part->id, sum ? 0 : txn->stmt);
     cn_slice versioned = {full, key.len + FMT_VERSION_SUFFIX_BYTES};
     if (sum) return bt_put(env->pool, env->sm, edit, delta, versioned, value, bt_flags, nullptr);
-    cn_status status = bt_group_first(miss, env->pool, env->sm, delta, key);
-    for (; status == CN_OK; status = bt_group_next(miss, key)) {
-        cn_slice entry_key, entry_val;
-        bool lob = false;
-        status = bt_entry(miss, &entry_key, &entry_val, &lob);
-        if (status != CN_OK) break;
-        if (entry_key.len != versioned.len) {
-            status = CN_ERR_CORRUPT_PAGE;
-            break;
-        }
-        uint64_t writer;
-        uint32_t stmt;
-        txn_suffix_read(entry_key.ptr + key.len, &writer, &stmt);
-        if (writer == part->id) break;
-        struct txn_status outcome;
-        status = txn_status_get(txn, writer, true, &outcome);
-        if (status != CN_OK) break;
-        if (outcome.state == TXN_ABORTED) continue;
-        if (blocks(txn, &outcome)) status = conflict(txn, key, writer);
-        break;
-    }
-    if (status == CN_MISS && txn->miss_id == 0) return CN_MISS;
-    bt_cursor_close(miss);
-    if (status != CN_OK && status != CN_EOF) return status;
+    CN_TRY(install_check(txn, miss, key, false, nullptr, nullptr));
     return bt_put(env->pool, env->sm, edit, delta, versioned, value, bt_flags, miss);
 }
 

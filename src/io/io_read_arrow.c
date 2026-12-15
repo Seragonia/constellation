@@ -227,7 +227,7 @@ static cn_status cell(struct io_reader_state *reader, struct exec_batch *out, ui
         CN_TRY(bytes_at(reader, a->pos, 10, &p));
         const uint8_t tag = p[1];
         uint64_t len = 0;
-        for (uint32_t i = 0; i < 8; i++) len |= (uint64_t)p[2 + i] << (8 * i);
+        len |= base_le64(p + 2);
         if (len <= FMT_INLINE_VALUE_MAX) return corrupt(reader, start);
         a->pos += 10;
         return long_cell(reader, out, col, tag, len);

@@ -310,16 +310,27 @@ static void slab_drop(struct api_run *run, mem_slab *slab)
     slab->ptr = nullptr;
 }
 
-/* Gives back the slabs of the batches the host released. Worker, holding busy. */
-static void run_drain(struct api_run *run)
+static void lists_lock(struct api_run *run)
 {
     uint32_t idle = 0;
     while (!atomic_compare_exchange_weak_explicit(&run->released_lock, &idle, 1, memory_order_acquire,
                                                   memory_order_relaxed))
         idle = 0;
+}
+
+static void lists_unlock(struct api_run *run)
+{
+    atomic_store_explicit(&run->released_lock, 0, memory_order_release);
+}
+
+/* Gives back the slabs of the batches the host released. Worker, holding busy. */
+static void run_drain(struct api_run *run)
+{
+    lists_lock(run);
     struct api_batch *list = run->released;
     run->released = nullptr;
-    atomic_store_explicit(&run->released_lock, 0, memory_order_release);
+    run->n_released = 0;
+    lists_unlock(run);
     while (list != nullptr) {
         struct api_batch *batch = list;
         list = batch->next;
@@ -705,6 +716,12 @@ static cn_status run_access(struct api_run *run, bool read_only)
     run->streaming = run->own_txn && read_only && !run_profiling(run);
     run->plan_read_only = read_only;
     run->ctx.read_only = read_only;
+    run->ctx.adj_cache = nullptr;
+    if (read_only && run->read_only) {
+        run->ctx.adj_cache = &run->engine->adjacency;
+        run->ctx.adj_snapshot = txn_snapshot(run->txn);
+        run->ctx.adj_fold = atomic_load(txn_env(run->txn)->fold_gen);
+    }
     return CN_OK;
 }
 
@@ -1254,7 +1271,7 @@ static cn_status run_deliver(struct api_run *run, bool *done)
 /* Wraps ready in a batch object for the host. */
 static cn_status run_batch_out(struct api_run *run)
 {
-    if (run->outstanding >= run->credit)
+    if (run->outstanding >= run->credit + run->extra)
         return base_error_set(&run->error, CN_ERR_RESULT_CREDIT, 0, "release earlier batches of this result first");
     struct api_batch *batch = run->free_batches;
     if (batch != nullptr) {
@@ -1270,8 +1287,46 @@ static cn_status run_batch_out(struct api_run *run)
     run->ready.ptr = nullptr;
     run->outstanding++;
     atomic_fetch_add_explicit(&run->runtime->result_slabs, 1, memory_order_relaxed);
-    run->out_batch = batch;
+    lists_lock(run);
+    batch->next = nullptr;
+    struct api_batch **end = &run->ahead;
+    while (*end != nullptr) end = &(*end)->next;
+    *end = batch;
+    run->n_ahead++;
+    lists_unlock(run);
     return CN_OK;
+}
+
+/* Whether a request that has a batch for the host makes one more, so the next requests need no task. It doubles what a
+ * request makes, stops once the request has taken AHEAD_NS, and holds more than the credit only in memory nobody
+ * else asked for. */
+static bool run_more(struct api_run *run)
+{
+    enum : uint32_t { AHEAD_MAX = 8, AHEAD_NS = 200000 };
+    if (!run->streaming || run->finished || run->n_ahead >= run->ahead_want ||
+        os_now_monotonic_ns() - run->request_ns > AHEAD_NS) {
+        run->ahead_want = run->ahead_want < AHEAD_MAX ? 2 * run->ahead_want : AHEAD_MAX;
+        return false;
+    }
+    if (run->outstanding < run->credit + run->extra) return true;
+    if (!mem_grant_grow(run->runtime->mem, run->account, 1)) return false;
+    run->extra++;
+    return true;
+}
+
+/* The batches of one request. A failure after the first waits for the request that finds no batch left. */
+static cn_status run_next(struct api_run *run, bool *done)
+{
+    for (;;) {
+        cn_status status = run->late;
+        run->late = CN_OK;
+        if (status == CN_OK) status = run_deliver(run, done);
+        if (status == CN_OK && *done) status = run_batch_out(run);
+        if (run->n_ahead == 0 || status == CN_WAIT) return status;
+        if (status != CN_OK && status != CN_EOF) run->late = status;
+        *done = status != CN_OK || !run_more(run);
+        if (*done) return CN_OK;
+    }
 }
 
 static enum sch_turn_result run_turn_body(void *state, struct sch_wait_desc *wait, cn_status *out);
@@ -1318,8 +1373,7 @@ static enum sch_turn_result run_turn_body(void *state, struct sch_wait_desc *wai
         if (run->op == API_OP_EXECUTE && done && status == CN_EOF) status = CN_OK;
         break;
     case API_OP_NEXT:
-        status = run_deliver(run, &done);
-        if (status == CN_OK && done) status = run_batch_out(run);
+        status = run_next(run, &done);
         if (status == CN_EOF) run_event_end(run, CN_OK);
         break;
     case API_OP_DESTROY:
@@ -1417,7 +1471,7 @@ static cn_status run_task(struct api_run *run, uint8_t op, bool interruptible)
         request.provider_ctx = run;
     }
     run->op = op;
-    run->out_batch = nullptr;
+    run->request_ns = os_now_monotonic_ns();
     // A timeout polls at most every 10 ms, or at the host's period when that is shorter; cn_cancel reaches a long
     // turn through the poll within 50 ms.
     uint32_t period = conn->poll != nullptr ? conn->interrupt_ms : 50;
@@ -1473,6 +1527,10 @@ static cn_status run_admit(struct api_runtime *runtime, const struct api_conn *c
     struct mem_admission queue = {0};
     uint64_t waited_from = 0;
     uint32_t want = mem_admit_preview(runtime->mem, MEM_STATEMENT_MIN_SLABS, API_RUN_WANT);
+    if (want < API_RUN_WANT) {
+        exec_adj_evict(&conn_engine(runtime, conn)->adjacency);
+        want = mem_admit_preview(runtime->mem, MEM_STATEMENT_MIN_SLABS, API_RUN_WANT);
+    }
     if (want < MEM_STATEMENT_MIN_SLABS) want = MEM_STATEMENT_MIN_SLABS;
     for (;;) {
         cn_status status = mem_admit(runtime->mem, want, want, 0, &queue, account);
@@ -1536,6 +1594,7 @@ static cn_status run_new(struct api_runtime *runtime, struct api_stmt *stmt, str
     run->grant = grant;
     run->chunk = chunk;
     run->credit = api_stmt_credit(stmt);
+    run->ahead_want = 1;
     run->summary.struct_size = sizeof run->summary;
     base_error_set(&run->error, CN_OK, 0, nullptr);
     run->vals.zones = val_tz_table();
@@ -2117,10 +2176,12 @@ static cn_status execute_txn(struct api_run *run, struct api_stmt *stmt, struct 
     run->own_txn = conn->txn == nullptr;
     run->txn = conn->txn;
     if (run->own_txn) {
-        cn_status status =
-            txn_begin(ckpt_txn_mgr(run->engine->ckpt), TXN_AUTOCOMMIT | (run->read_only ? TXN_READ_ONLY : 0), nullptr,
-                      run->engine->busy_timeout_ms, &run->txn);
+        uint32_t flags = TXN_AUTOCOMMIT | (run->read_only ? TXN_READ_ONLY : 0);
+        if (!run->read_only && conn->retry_edits) flags |= TXN_EDIT_ONLY;
+        cn_status status = txn_begin(ckpt_txn_mgr(run->engine->ckpt), flags, &conn->cancel,
+                                     run->engine->busy_timeout_ms, &run->txn);
         if (status != CN_OK) return base_error_set(error, status, 0, "the statement's transaction could not begin");
+        if (flags & TXN_EDIT_ONLY) conn->retry_edits = false;
         // Its batches read elements at its view while they live (11-values-api.md, Batch lease).
         if (run->read_only) run->view = run->txn;
         if (run->read_only) run->snapshot_deadline_ns = snapshot_deadline(run->engine, true);
@@ -2291,27 +2352,49 @@ cn_status cn_execute(cn_stmt handle, cn_result *out, cn_error *err)
     return api_error_out(err, &error);
 }
 
-/* The batch an Arrow stream gave back, null when none. */
-static struct api_batch *run_take_resumed(struct api_run *run)
+/* The batch an Arrow stream gave back, else the next one made ahead; null when none. The credit bounds what the host
+ * holds, made ahead or not. */
+static struct api_batch *run_take(struct api_run *run, cn_status *status)
 {
-    uint32_t idle = 0;
-    while (!atomic_compare_exchange_weak_explicit(&run->released_lock, &idle, 1, memory_order_acquire,
-                                                  memory_order_relaxed))
-        idle = 0;
+    lists_lock(run);
     struct api_batch *batch = run->resumed;
     run->resumed = nullptr;
-    atomic_store_explicit(&run->released_lock, 0, memory_order_release);
+    if (batch == nullptr && run->ahead != nullptr) {
+        if (run->outstanding - run->n_ahead - run->n_released >= run->credit) {
+            *status = CN_ERR_RESULT_CREDIT;
+        } else {
+            batch = run->ahead;
+            run->ahead = batch->next;
+            run->n_ahead--;
+        }
+    }
+    lists_unlock(run);
     return batch;
+}
+
+/* The batches no host will take go back with the released ones. */
+static void run_drop_ahead(struct api_run *run)
+{
+    lists_lock(run);
+    if (run->resumed != nullptr) {
+        run->resumed->next = run->ahead;
+        run->ahead = run->resumed;
+        run->resumed = nullptr;
+    }
+    while (run->ahead != nullptr) {
+        struct api_batch *batch = run->ahead;
+        run->ahead = batch->next;
+        batch->next = run->released;
+        run->released = batch;
+    }
+    run->n_ahead = 0;
+    lists_unlock(run);
 }
 
 void api_result_destroy(struct api_runtime *, void *object)
 {
     struct api_run *run = object;
-    struct api_batch *resumed = run_take_resumed(run);
-    if (resumed != nullptr) {
-        resumed->next = run->released;
-        run->released = resumed;
-    }
+    run_drop_ahead(run);
     (void)run_task(run, API_OP_DESTROY, false);
     run_free(run);
 }
@@ -2319,6 +2402,10 @@ void api_result_destroy(struct api_runtime *, void *object)
 static void result_on_close(struct api_runtime *, void *object)
 {
     struct api_run *run = object;
+    lists_lock(run);
+    run->closing = true;
+    lists_unlock(run);
+    run_drop_ahead(run);
     // A task still running for this result ends at its next turn.
     atomic_store_explicit(&run->cancelled, 1, memory_order_release);
     (void)run_task(run, API_OP_CLOSE, false);
@@ -2353,10 +2440,16 @@ cn_status cn_result_next(cn_result handle, cn_batch *out, cn_error *err)
         call_end(&call);
         return api_error_out(err, &error);
     }
-    struct api_batch *resumed = run_take_resumed(run);
-    cn_status status = resumed != nullptr ? CN_OK : run_task(run, API_OP_NEXT, true);
+    cn_status status = CN_OK;
+    // A cancelled run answers through its task.
+    struct api_batch *batch = sch_cancelled(run->owner) ? nullptr : run_take(run, &status);
+    if (status == CN_OK && batch == nullptr) {
+        status = run_task(run, API_OP_NEXT, true);
+        if (status == CN_OK) batch = run_take(run, &status);
+    }
+    if (status == CN_ERR_RESULT_CREDIT)
+        base_error_set(&run->error, status, 0, "release earlier batches of this result first");
     if (status == CN_OK) {
-        struct api_batch *batch = resumed != nullptr ? resumed : run->out_batch;
         status = api_handle_new(call.runtime, CN_KIND_BATCH, batch, call.slot, &out->v);
         if (status != CN_OK) {
             base_error_set(&error, status, 0, "the handle table is full");
@@ -2376,20 +2469,20 @@ void api_batch_destroy(struct api_runtime *runtime, void *object)
 {
     struct api_batch *batch = object;
     struct api_run *run = batch->vc.run;
-    uint32_t idle = 0;
-    while (!atomic_compare_exchange_weak_explicit(&run->released_lock, &idle, 1, memory_order_acquire,
-                                                  memory_order_relaxed))
-        idle = 0;
+    lists_lock(run);
     if (batch->resume) {
         batch->resume = false;
         run->resumed = batch;
-        atomic_store_explicit(&run->released_lock, 0, memory_order_release);
+        lists_unlock(run);
         return;
     }
     batch->next = run->released;
     run->released = batch;
-    atomic_store_explicit(&run->released_lock, 0, memory_order_release);
-    if (!run_try_lock(run)) return;
+    run->n_released++;
+    const bool closing = run->closing;
+    lists_unlock(run);
+    // An open result's next request, or its close, gives the slab back: no task for it alone.
+    if (!closing || !run_try_lock(run)) return;
     struct sch_request request = {.turn = run_turn, .state = run, .owner = run->owner};
     run->op = API_OP_DRAIN;
     (void)sch_request_run(runtime->sch, &request, 0, nullptr, nullptr);
@@ -2522,6 +2615,7 @@ static cn_status conn_txn_end(struct api_runtime *runtime, struct api_conn *conn
     bool expired = commit && !conn->txn_read_only && snapshot_expired(conn->snapshot_deadline_ns);
     if (expired) commit = false;
     // A transaction without an id never wrote: it ends like a read-only one, with nothing to log.
+    bool rebuilt = commit && txn_rebuild_get(conn->txn);
     struct txn_end end = {.engine = conn_engine(runtime, conn),
                           .txn = conn->txn,
                           .commit = commit && !conn->txn_read_only && txn_id(conn->txn) != 0};
@@ -2533,6 +2627,7 @@ static cn_status conn_txn_end(struct api_runtime *runtime, struct api_conn *conn
                            ? sch_request_run(runtime->sch, &request, conn->interrupt_ms, conn_poll, conn)
                            : sch_request_run(runtime->sch, &request, 0, nullptr, nullptr);
     sch_owner_close(runtime->sch, request.owner);
+    if (rebuilt && status == CN_ERR_CONFLICT) conn->retry_edits = true;
     if (info != nullptr) *info = end.info;
     return expired && status == CN_OK ? CN_ERR_TXN_ABORTED : status;
 }
@@ -2559,8 +2654,10 @@ cn_status cn_begin(cn_conn handle, uint32_t flags, cn_error *err)
         const struct api_engine *engine = conn_engine(call.runtime, conn);
         uint32_t txn_flags =
             (flags & CN_TXN_READ_ONLY ? TXN_READ_ONLY : 0) | (flags & CN_TXN_SERIALIZABLE ? TXN_SERIALIZABLE : 0);
+        if (conn->retry_edits && !(txn_flags & TXN_READ_ONLY)) txn_flags |= TXN_EDIT_ONLY;
         cn_status status =
-            txn_begin(ckpt_txn_mgr(engine->ckpt), txn_flags, nullptr, engine->busy_timeout_ms, &conn->txn);
+            txn_begin(ckpt_txn_mgr(engine->ckpt), txn_flags, &conn->cancel, engine->busy_timeout_ms, &conn->txn);
+        if (status == CN_OK && (txn_flags & TXN_EDIT_ONLY)) conn->retry_edits = false;
         if (status != CN_OK) base_error_set(&error, status, 0, "the transaction could not begin");
         conn->txn_read_only = (flags & CN_TXN_READ_ONLY) != 0;
         conn->snapshot_deadline_ns = snapshot_deadline(engine, conn->txn_read_only);

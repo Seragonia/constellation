@@ -111,6 +111,7 @@ enum ld_stream_id : uint8_t {
     LD_S_TERMV,       /* the value encoding of each distinct RDF term, in NAMES order */
     LD_S_TIDS_SORTED, /* the type names' IDS_SORTED: with missing 'create' the type names are joined before the label ones are read */
     LD_S_ENDS,        /* missing 'create': each relationship end's key, then its key columns' value encodings */
+    LD_S_NODE_INDEX,
     LD_S_COUNT,
 };
 
@@ -126,6 +127,8 @@ struct ld_keylabel {
     uint64_t tags_at; /* its key columns' tags in keytags: 0 until a node key is read */
     uint64_t label_index; /* missing 'create': the label's index in labels, which a created node carries */
     bool node_source, key_only;
+    int64_t first, last;
+    uint64_t slot, count, base;
 };
 
 /* One stored column of the current node source: prop is its index in the load's property table. */
@@ -186,13 +189,21 @@ struct ld_state {
     struct io_reader reader;
     struct sorter sorter;
     uint32_t sort_grant;
+    uint8_t merge_extra, rank_extra;
     struct tmp_stream streams[LD_S_COUNT];
+    struct ld_chunk *staged[9];
+    struct ld_radix *pending[7];
+    uint32_t n_pending;
+    bool parallel;
+    struct ld_radix *radix;
     struct ld_reader readers[2];
     struct store_tree_build build;
     struct store_tree_ref refs[8]; /* KS_NODE, KS_NPROP, KS_LABEL, KS_STATDELTA, KS_OUT, KS_IN, KS_RTYPE, KS_EPROP */
     struct store_wstate wst;
     struct ld_vec positions;
     uint64_t n_positions;
+    uint64_t last_row;
+    uint32_t last_source;
     struct ld_vec keylabels;  /* the key labels of the load, sorted by name */
     struct ld_vec keytags;    /* the tag of each key column of each key label, as its node sources read it */
     struct ld_vec labels;     /* the labels of the load: id and node count */
@@ -292,6 +303,10 @@ struct ld_state {
     bool stream_open[LD_S_COUNT], wait_armed, rec_loaded, set_cached, rel_cached, lob_held;
     bool have_k;
     bool keymap_on;   /* the key map is built and the relationship ends are looked up in it */
+    bool rank_map;
+    bool missing_from;
+    uint64_t missing_seq, missing_rank;
+    int64_t missing_key;
     bool out_ordered;
     uint8_t last_out[24];
     bool keymap_used; /* every relationship end was resolved through the map: the source and target sorts are skipped */
@@ -353,6 +368,7 @@ cn_status ld_cell(struct ld_state *st, const struct exec_batch *batch, uint32_t 
 cn_status ld_cell2(struct ld_state *st, const struct exec_batch *batch, uint32_t col, uint32_t row, val_ref *out);
 void ld_position(uint8_t key[12], uint32_t source, uint64_t row);
 cn_status ld_seq(struct ld_state *st, uint64_t row, uint64_t *seq);
+cn_status ld_position_at(struct ld_state *st, uint64_t seq, uint8_t key[12]);
 cn_status ld_encode_value(struct ld_state *st, const val_ref *value, uint8_t *dst, uint32_t cap, uint32_t *len);
 /* A temp copy the loader owns of a large value of any type, which it drops once the value is stored. */
 cn_status ld_lob_copy(struct ld_state *st, const val_ref *value, lob_loc *out);
@@ -415,6 +431,13 @@ cn_status ld_prop_claim(struct ld_state *st, uint64_t id, uint64_t source, uint6
 cn_status ld_prop_index(struct ld_state *st, uint64_t id, uint64_t *index);
 
 /* ld_stream.c: the streams and their readers. Variable records are [key length u32][key][payload length u32][payload]. */
+void ld_queue_build(struct ld_state *st, uint16_t tag, uint32_t ref);
+void ld_radix_out(struct ld_state *st, uint64_t id, uint64_t props);
+void ld_runs_close(struct ld_state *st);
+cn_status ld_runs_build(struct ld_state *st);
+cn_status ld_radix_sort(struct ld_state *st, uint32_t which, uint32_t width);
+cn_status ld_radix_next(struct ld_state *st, uint32_t len);
+void ld_radix_close(struct ld_state *st);
 cn_status ld_stream_open(struct ld_state *st, uint32_t which);
 cn_status ld_stream_put(struct ld_state *st, uint32_t which, const uint8_t *bytes, uint32_t n);
 cn_status ld_stream_seal(struct ld_state *st, uint32_t which);
@@ -515,6 +538,9 @@ cn_status ld_pass_rejects(struct ld_state *st);
 
 /* The key map (ld_keymap.c): built from KEYS; keymap_on stays false when a grant is refused. */
 cn_status ld_pass_keymap(struct ld_state *st);
+cn_status ld_rank_add(struct ld_state *st, const val_ref *key);
+cn_status ld_rank_start(struct ld_state *st);
+cn_status ld_rank_lookup(struct ld_state *st, uint64_t rank, int64_t key, uint64_t *id);
 cn_status ld_keymap_find(struct ld_state *st, const uint8_t *key, uint32_t len, bool *found, uint64_t *id);
 void ld_keymap_release(struct ld_state *st);
 

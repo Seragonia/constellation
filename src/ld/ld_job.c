@@ -14,13 +14,36 @@ void ld_position(uint8_t key[12], uint32_t source, uint64_t row)
     put_u64be(key + 4, row);
 }
 
-/* The dense index preserves input order within each pass. Diagnostics recover the full pair. */
+struct position_run {
+    uint64_t seq, row;
+    uint32_t source;
+};
+
 cn_status ld_seq(struct ld_state *st, uint64_t row, uint64_t *seq)
 {
-    uint8_t key[12];
-    ld_position(key, st->src_index, row);
-    CN_TRY(ld_vec_put(&st->positions, st->n_positions, key));
+    if (st->n_positions == 1 || st->src_index != st->last_source || row != st->last_row + 1) {
+        struct position_run run = {st->n_positions, row, st->src_index};
+        CN_TRY(ld_vec_put(&st->positions, pc_array_size(&st->positions.arr), &run));
+        st->last_source = st->src_index;
+    }
+    st->last_row = row;
     *seq = st->n_positions++;
+    return CN_OK;
+}
+
+cn_status ld_position_at(struct ld_state *st, uint64_t seq, uint8_t key[12])
+{
+    uint64_t lo = 0, hi = pc_array_size(&st->positions.arr);
+    if (!seq || seq >= st->n_positions || !hi) return CN_ERR_CORRUPT_TEMP;
+    struct position_run run;
+    while (lo + 1 < hi) {
+        uint64_t mid = lo + (hi - lo) / 2;
+        CN_TRY(ld_vec_get(&st->positions, mid, &run));
+        if (run.seq > seq) hi = mid;
+        else lo = mid;
+    }
+    CN_TRY(ld_vec_get(&st->positions, lo, &run));
+    ld_position(key, run.source, run.row + (seq - run.seq));
     return CN_OK;
 }
 
@@ -111,7 +134,7 @@ cn_status ld_count_at(struct ld_vec *v, uint64_t index)
 cn_status ld_vec_open(struct ld_state *st, struct ld_vec *v, uint32_t elem)
 {
     v->elem = elem;
-    return pc_array_open(&v->arr, &st->exec->run, elem, 0);
+    return pc_array_open(&v->arr, &st->exec->run, elem, PC_HINT_GROW);
 }
 
 cn_status ld_vec_get(struct ld_vec *v, uint64_t i, void *out)
@@ -177,7 +200,7 @@ static cn_status job_init(struct ld_state *st)
     CN_TRY(ld_vec_open(st, &st->keylabels, sizeof(struct ld_keylabel)));
     CN_TRY(ld_vec_open(st, &st->keytags, sizeof(uint8_t)));
     st->n_positions = 1; // Existing nodes sort at sequence zero.
-    CN_TRY(ld_vec_open(st, &st->positions, 12));
+    CN_TRY(ld_vec_open(st, &st->positions, sizeof(struct position_run)));
     CN_TRY(ld_vec_open(st, &st->labels, sizeof(struct ld_count)));
     CN_TRY(ld_vec_open(st, &st->props, sizeof(struct ld_prop)));
     CN_TRY(ld_vec_open(st, &st->cols, sizeof(struct ld_col)));
@@ -203,9 +226,18 @@ static cn_status job_init(struct ld_state *st)
     if (st->batch.ptr == nullptr)
         CN_TRY(mem_slab_get(st->exec->run.runtime, st->exec->run.account, &st->batch));
     st->batch_open = true;
+    st->rank_map = true;
     CN_TRY(ld_spec_check(st));
     st->rels_early = st->spec.missing == LD_MISSING_CREATE && st->n_rel_sources != 0;
     st->synthetic = ld_test_synthetic.n != 0;
+    st->rank_map = st->rank_map && !st->synthetic && !st->rels_early && !st->spec.batch_rows && st->n_rel_sources != 0;
+    // Secure a working set before streaming large columns through the shared page cache.
+    struct run_ctx *run = &st->exec->run;
+    struct mem_stats stats;
+    mem_stats_read(run->runtime, &stats);
+    st->parallel = stats.limit > 32 * 1024 * 1024 && !st->synthetic;
+    if (st->rank_map && mem_grant_grow(run->runtime, run->account, 16)) st->rank_extra = 16;
+    if (mem_grant_grow(run->runtime, run->account, 30)) st->merge_extra = 30;
     return CN_OK;
 }
 
@@ -257,6 +289,7 @@ static cn_status open_phase(struct ld_state *st)
     }
     if (st->sub == 1) {
         CN_TRY(store_stmt_open(txn, &st->exec->run));
+        if (!st->append) txn_checkpoint_only(txn);
         st->stmt_open = true;
         st->sub = 2;
     }
@@ -334,6 +367,7 @@ cn_status ld_bulk_step(struct ld_job *job, bool *done)
             else if (st->phase == LD_PH_REL_PARSE)
                 st->phase = st->rels_parsed ? LD_PH_KEYMAP : LD_PH_STATS;
         }
+        if (ended == LD_PH_REL_PARSE && st->keymap_used) st->phase = LD_PH_REL_SORT_ORDER;
         // The relationship ends were resolved in the key map: the source and target sorts and merges are not needed.
         if (st->phase == LD_PH_REL_SORT_SRC && st->keymap_used)
             st->phase = LD_PH_REL_SORT_ORDER;
@@ -389,6 +423,7 @@ static void job_release(struct ld_state *st, bool keep_input)
     ld_keymap_release(st);
     if (st->sorter_open)
         ld_sort_close(st);
+    ld_runs_close(st);
     if (st->build_open) {
         struct sch_wait_desc wait = {0};
         (void)store_tree_build_abort(&st->build, &wait);
@@ -438,6 +473,7 @@ static void job_release(struct ld_state *st, bool keep_input)
     ld_vec_close(&st->tails);
     ld_vec_close(&st->kpidx);
     ld_vec_close(&st->nmap);
+    if (st->merge_extra) (void)mem_grant_shrink(run->runtime, run->account, st->merge_extra);
 }
 
 void ld_job_close(struct ld_job *job)

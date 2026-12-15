@@ -515,6 +515,27 @@ cn_status api_vc_task(const struct api_value_ctx *vc, sch_turn_fn *turn, void *s
 enum column_kind : uint32_t { COLUMN_INT64 = 1, COLUMN_DOUBLE, COLUMN_BOOL };
 
 /* A column as one array of its type and one validity byte per row, built once per batch in its aux slab. */
+/* A column of one 8-byte type, copied in one pass: false when the batch holds it in another form or of another type. */
+static bool column_copy(struct exec_batch *held, uint32_t first, uint32_t rows, uint32_t col, uint8_t tag, uint8_t *data,
+                        uint8_t *flags)
+{
+    if (exec_col_kind_of(held, col) != EXEC_COL_FIXED8 || exec_col_bound(held, col) != nullptr) return false;
+    const uint64_t *values = exec_col_fixed(held, col) + first;
+    const uint64_t *valid = exec_col_valid(held, col);
+    uint32_t seen = rows;
+    for (uint32_t row = 0; row < rows; row++) {
+        const uint32_t at = first + row;
+        flags[row] = valid[at / 64] >> (at % 64) & 1;
+        const uint64_t value = flags[row] ? values[row] : 0;
+        memcpy(data + 8 * (size_t)row, &value, sizeof value);
+        if (flags[row] && seen == rows) seen = row;
+    }
+    if (seen == rows) return true;
+    val_ref cell;
+    exec_cell_get(held, col, first + seen, &cell);
+    return cell.tag == tag;
+}
+
 static cn_status batch_column(cn_batch handle, uint32_t col, uint32_t kind, const void **data, const uint8_t **valid)
 {
     struct api_runtime *runtime = nullptr;
@@ -533,7 +554,7 @@ static cn_status batch_column(cn_batch handle, uint32_t col, uint32_t kind, cons
     uint32_t found = 0;
     while (found < batch->aux_cols && (batch->aux_col[found].col != col || batch->aux_col[found].kind != kind)) found++;
     if (found == batch->aux_cols) {
-        const struct exec_batch *held = batch->slab.ptr;
+        struct exec_batch *held = batch->slab.ptr;
         if (col >= held->n_cols) status = CN_ERR_ARGUMENT;
         if (status == CN_OK && batch->aux.ptr == nullptr &&
             mem_slab_get(runtime->mem, run->account, &batch->aux) != CN_OK)
@@ -541,7 +562,10 @@ static cn_status batch_column(cn_batch handle, uint32_t col, uint32_t kind, cons
         if (status == CN_OK && (found == API_AUX_COLS || need > MEM_SLAB_BYTES - batch->aux_used))
             status = CN_ERR_RESULT_CREDIT;
         uint8_t *base = status == CN_OK ? (uint8_t *)batch->aux.ptr + batch->aux_used : nullptr;
-        for (uint32_t row = 0; status == CN_OK && row < rows; row++) {
+        const bool copied = status == CN_OK && kind != COLUMN_BOOL &&
+                            column_copy(held, batch->first, rows, col,
+                                        kind == COLUMN_INT64 ? FMT_TAG_INTEGER : FMT_TAG_FLOAT, base, base + rows * width);
+        for (uint32_t row = 0; status == CN_OK && !copied && row < rows; row++) {
             uint8_t *flag = base + rows * width + row;
             status = batch_cell(batch, col, row, true, &cell);
             if (status != CN_OK) break;

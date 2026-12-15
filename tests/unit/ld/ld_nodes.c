@@ -19,6 +19,8 @@ static struct txn_test ld_test;
 /* Whether the last load that succeeded resolved its relationship ends through the key map. */
 static bool keymap_last;
 static bool direct_build_last, ordered_last;
+static uint64_t position_runs_last;
+static bool rank_map_last;
 static uint8_t phase_last; /* the phase the last run_load's job stopped in */
 static char csv_big[ROWS_BIG * 32];
 static char csv_long[NAME_LONG + 64];
@@ -241,6 +243,8 @@ static cn_status run_load(struct ld_spec *job_spec, uint64_t instance_seq_node, 
         ld_job_result(&job, result);
         const struct ld_state *state = (const struct ld_state *)(const void *)job.state;
         keymap_last = state->keymap_used;
+        position_runs_last = pc_array_size(&state->positions.arr);
+        rank_map_last = state->keymap_used && !state->stream_open[LD_S_KEYS];
         ordered_last = state->keymap_used && state->out_ordered;
         direct_build_last = !state->stream_open[LD_S_IN_SORTED] && !state->stream_open[LD_S_RTYPE_SORTED] &&
                             !state->stream_open[LD_S_PROPS_SORTED] && !state->stream_open[LD_S_EPROPS_SORTED] &&
@@ -579,6 +583,8 @@ static void rels_body(void *, uint32_t, int *failed)
              CN_OK);
     CN_CHECK(result.nodes_loaded == 2 && result.rels_loaded == 1);
     CN_CHECK(ordered_last);
+    CN_CHECK(position_runs_last == 2);
+    CN_CHECK(rank_map_last);
 
     struct txn *txn = nullptr;
     CN_CHECK(read_begin(&txn) == CN_OK);
@@ -621,7 +627,13 @@ static void rels_body(void *, uint32_t, int *failed)
     txn_rollback(txn);
 
     // A target that is no node fails the load, and the graph does not appear.
+    static const char sparse[] = "id,name,age\n1,Ann,34\n133,Bob,41\n";
+    static const char valid[] = "src,dst,since\n133,1,2020\n";
+    CN_CHECK(load_full(sparse, sizeof sparse - 1, valid, sizeof valid - 1, "s", 0, ld_test.b.ctx.account, &result) ==
+             CN_OK && result.rels_loaded == 1 && rank_map_last);
     static const char missing[] = "src,dst,since\n1,9,2020\n";
+    CN_CHECK(load_full(sparse, sizeof sparse - 1, missing, sizeof missing - 1, "gap", 0, ld_test.b.ctx.account,
+                       &result) == CN_ERR_CONSTRAINT);
     CN_CHECK(load_full(persons, sizeof persons - 1, missing, sizeof missing - 1, "h", 0, ld_test.b.ctx.account,
                        &result) == CN_ERR_CONSTRAINT);
     CN_CHECK(read_begin(&txn) == CN_OK);
@@ -687,13 +699,88 @@ static void sort_grant_body(void *, uint32_t, int *failed)
     const uint32_t grant = mem_grant_of(runtime, exec.run.account);
     ld_sort_close(&state);
     CN_CHECK(ld_key_sort_open(&state) == CN_OK);
+    state.rank_map = true;
+    struct ld_keylabel label = {.arity = 1};
+    CN_CHECK(ld_vec_open(&state, &state.keylabels, sizeof label) == CN_OK);
+    CN_CHECK(ld_vec_put(&state.keylabels, 0, &label) == CN_OK);
+    CN_CHECK(ld_rank_add(&state, &(val_ref){.tag = FMT_TAG_INTEGER, .u.i = 1}) == CN_OK && state.rank_map);
     static const uint8_t payload[32768];
     for (uint32_t i = 0; i < 16; i++)
         CN_CHECK(ld_sort_add(&state, payload, 16, i, payload, sizeof payload) == CN_OK);
     ld_sort_close(&state);
+    CN_CHECK(pc_array_park(&state.keylabels.arr) == CN_OK && pc_array_park(&state.keymap.arr) == CN_OK);
+    CN_CHECK(mem_grant_of(runtime, exec.run.account) == CAPPED_SLABS + 1);
+    ld_keymap_release(&state);
+    ld_vec_close(&state.keylabels);
     const uint32_t left = mem_grant_of(runtime, exec.run.account);
     mem_account_close(runtime, exec.run.account);
     CN_CHECK(grant > CAPPED_SLABS && left == CAPPED_SLABS);
+}
+
+static void vector_grant_body(void *, uint32_t, int *failed)
+{
+    static struct ld_state state;
+    struct exec_ctx exec = {.run = ld_test.b.ctx};
+    state.exec = &exec;
+    const uint32_t grant = mem_grant_of(exec.run.runtime, exec.run.account);
+    CN_CHECK(ld_sort_open(&state, 32) == CN_OK);
+    uint64_t id = 19;
+    CN_CHECK(ld_vec_open(&state, &state.prop_ids, sizeof id) == CN_OK);
+    CN_CHECK(ld_vec_put(&state.prop_ids, 0, &id) == CN_OK);
+    ld_sort_close(&state);
+    const uint32_t held = mem_grant_of(exec.run.runtime, exec.run.account);
+    ld_vec_close(&state.prop_ids);
+    CN_CHECK(held > grant && mem_grant_of(exec.run.runtime, exec.run.account) == grant);
+}
+
+static void staged_body(void *, uint32_t, int *failed)
+{
+    static struct ld_state state;
+    static uint8_t bytes[MEM_SLAB_BYTES], result[MEM_SLAB_BYTES];
+    struct exec_ctx exec = {.run = ld_test.b.ctx};
+    state.exec = &exec;
+    uint32_t grant = mem_grant_of(exec.run.runtime, exec.run.account);
+    CN_CHECK(ld_stream_open(&state, LD_S_IN) == CN_OK);
+    bytes[0] = 17;
+    CN_CHECK(ld_stream_put(&state, LD_S_IN, bytes, 2) == CN_OK);
+    CN_CHECK(ld_stream_put(&state, LD_S_IN, bytes, MEM_SLAB_BYTES - 16) == CN_OK);
+    CN_CHECK(state.streams[LD_S_IN].length == 0);
+    CN_CHECK(ld_stream_put(&state, LD_S_IN, bytes, sizeof bytes) == CN_OK);
+    CN_CHECK(ld_stream_seal(&state, LD_S_IN) == CN_OK && ld_reader_open(&state, 0, LD_S_IN) == CN_OK);
+    CN_CHECK(ld_read(&state, 0, result, sizeof result) == CN_OK);
+    CN_CHECK(result[0] == 17 && result[2] == 17 && result[MEM_SLAB_BYTES - 14] == 17);
+    CN_CHECK(ld_read(&state, 0, result, MEM_SLAB_BYTES - 14) == CN_OK && ld_read(&state, 0, result, 1) == CN_EOF);
+    ld_reader_close(&state, 0);
+    ld_stream_drop(&state, LD_S_IN);
+    CN_CHECK(ld_stream_open(&state, LD_S_IN) == CN_OK);
+    for (uint32_t i = 0; i < 18000; i++) {
+        uint8_t key[16], val[4];
+        put_u64be(key, i % 3);
+        put_u64be(key + 8, (i / 3) % 300);
+        put_u32le(val, i);
+        CN_CHECK(ld_put_var(&state, LD_S_IN, key, sizeof key, val, 4) == CN_OK);
+    }
+    CN_CHECK(ld_stream_seal(&state, LD_S_IN) == CN_OK);
+    CN_CHECK(ld_radix_sort(&state, LD_S_IN, 16) == CN_OK && state.radix);
+    state.work.ptr = bytes;
+    state.pay.ptr = result;
+    for (uint32_t i = 0; i < 18000; i++) {
+        CN_CHECK(ld_build_next(&state, 16) == CN_OK);
+        CN_CHECK(get_u32le(result) == i / 6000 + (i / 20 % 300) * 3 + i % 20 * 900);
+    }
+    CN_CHECK(ld_build_next(&state, 16) == CN_EOF);
+    ld_sort_close(&state);
+    CN_CHECK(mem_grant_of(exec.run.runtime, exec.run.account) == grant);
+}
+
+CN_TEST(u_ld_staged_stream)
+{
+    run_fixture(failed, staged_body);
+}
+
+CN_TEST(u_ld_vector_grant)
+{
+    run_fixture(failed, vector_grant_body);
 }
 
 CN_TEST(u_ld_sort_grant)

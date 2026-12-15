@@ -128,16 +128,9 @@ static cn_status owner_get(const uint8_t in[OWNER_BYTES], uint64_t graph, struct
     return CN_OK;
 }
 
-static uint64_t rd_u64(const uint8_t *src)
-{
-    uint64_t value = 0;
-    for (uint32_t i = 0; i < 8; i++) value |= (uint64_t)src[i] << (8 * i);
-    return value;
-}
-
 static double rd_f64(const uint8_t *src)
 {
-    const uint64_t bits = rd_u64(src);
+    const uint64_t bits = base_le64(src);
     double value;
     memcpy(&value, &bits, sizeof value);
     return value;
@@ -1239,7 +1232,7 @@ static cn_status trees_step(struct build_work *bld, struct sch_wait_desc *wait)
             CN_TRY(tree_add(bld, TREE_OWNER, wait, (cn_slice){bld->payload, FMT_VEC_OWNER_ROW_BYTES}, false));
         } else {
             if (!bld->out_ready) {
-                const uint64_t rec = rd_u64(bld->payload), cluster = key_u64(key, 18);
+                const uint64_t rec = base_le64(bld->payload), cluster = key_u64(key, 18);
                 uint8_t owner_bytes[OWNER_BYTES];
                 struct src x = rec_src(bld, rec), c = cent_src(bld, cluster);
                 CN_TRY(blob_read(&x.blob, rec * bld->rec_bytes, owner_bytes, OWNER_BYTES));
@@ -1980,9 +1973,9 @@ cn_status vec_probe_next(struct vec_probe *probe, struct store_owner *owner)
     const bool rel = work->index->element == CAT_ELEM_REL;
     *owner = rel ? (struct store_owner){.kind = FMT_TAG_RELATIONSHIP,
                                         .graph = work->index->graph,
-                                        .node = rd_u64(payload),
-                                        .type = rd_u64(payload + 8),
-                                        .dst = rd_u64(payload + 16),
+                                        .node = base_le64(payload),
+                                        .type = base_le64(payload + 8),
+                                        .dst = base_le64(payload + 16),
                                         .rel_id = id}
                  : (struct store_owner){.kind = FMT_TAG_NODE, .graph = work->index->graph, .node = id};
     return CN_OK;

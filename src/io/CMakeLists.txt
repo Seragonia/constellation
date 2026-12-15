@@ -4,7 +4,7 @@ set(IO_SOURCES io_check.c io_codec.c io_conv_arrow.c io_conv_graphml.c io_conv_j
 add_library(io STATIC ${IO_SOURCES})
 target_include_directories(io PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(io PUBLIC tmp mem exec PRIVATE cn_zlib cn_zstd)
-cn_trap_ubsan(io)
+cn_trap_ubsan(io DECODER)
 cn_unit_tests(io)
 if(TARGET unit_io)
   target_include_directories(unit_io PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit/buf ${CMAKE_CURRENT_SOURCE_DIR})

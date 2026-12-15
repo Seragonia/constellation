@@ -216,24 +216,47 @@ static uint32_t buf_clean_pick(buf_pool *pool, struct buf_request **batch, uint3
     *count = 0;
     if (limit == 0 || used == 0 || atomic_load_explicit(&pool->frames_dirty, memory_order_relaxed) == 0) return used;
     uint32_t start = pool->clean_hand % used, visited = 0;
-    for (; visited < used && *count < limit; visited++) {
-        buf_frame *frame = buf_frame_at(pool, (start + visited) % used);
-        uint32_t state = atomic_load_explicit(&frame->state, memory_order_acquire);
-        uint32_t file = atomic_load_explicit(&frame->file, memory_order_relaxed);
-        uint32_t bucket = 0;
-        if (buf_residency(state) != BUF_VALID || (state & (BUF_DIRTY | BUF_IO)) != BUF_DIRTY ||
-            atomic_load_explicit(&pool->slots[file].halted, memory_order_relaxed) != CN_OK ||
-            !buf_grab(pool, frame, &bucket))
-            continue;
-        os_mutex_unlock(buf_stripe(pool, bucket));
-        if (buf_clean_copy(pool, frame, *count)) {
-            batch[*count] = &pool->clean_reqs[*count];
-            (*count)++;
+    // Order the pins before making the copies, so adjacent pages also touch in the copy slab.
+    buf_frame *picked[BUF_BATCH];
+    while (visited < used && *count < limit) {
+        uint32_t n = 0;
+        for (; visited < used && n + *count < limit; visited++) {
+            buf_frame *frame = buf_frame_at(pool, (start + visited) % used);
+            uint32_t state = atomic_load_explicit(&frame->state, memory_order_acquire);
+            uint32_t file = atomic_load_explicit(&frame->file, memory_order_relaxed);
+            uint32_t bucket = 0;
+            if (buf_residency(state) != BUF_VALID || (state & (BUF_DIRTY | BUF_IO)) != BUF_DIRTY ||
+                atomic_load_explicit(&pool->slots[file].halted, memory_order_relaxed) != CN_OK ||
+                !buf_grab(pool, frame, &bucket))
+                continue;
+            os_mutex_unlock(buf_stripe(pool, bucket));
+            uint32_t pos = n++;
+            while (pos && buf_page_before(frame, picked[pos - 1])) {
+                picked[pos] = picked[pos - 1];
+                pos--;
+            }
+            picked[pos] = frame;
         }
-        buf_unpin(frame);
+        for (uint32_t i = 0; i < n; i++) {
+            buf_frame *frame = picked[i];
+            if (buf_clean_copy(pool, frame, *count)) {
+                batch[*count] = &pool->clean_reqs[*count];
+                (*count)++;
+            }
+            buf_unpin(frame);
+        }
     }
     pool->clean_hand = (start + visited) % used;
     return visited;
+}
+
+static void clean_extent_done(os_io *io)
+{
+    struct buf_request *first = buf_request_of(io);
+    for (uint32_t i = 0; i < io->len / FMT_PAGE_SIZE; i++) {
+        first[i].io.status = io->status;
+        buf_write_done(&first[i].io);
+    }
 }
 
 /* Picks a batch and submits it in page order from the copies. Caller holds the clean lock, with the previous batch's
@@ -243,13 +266,29 @@ static uint32_t buf_clean_submit(buf_pool *pool, uint32_t max_pages)
     struct buf_request *batch[BUF_BATCH];
     uint32_t count = 0;
     uint32_t examined = buf_clean_pick(pool, batch, max_pages < BUF_BATCH ? max_pages : BUF_BATCH, &count);
-    for (uint32_t i = 1; i < count; i++) {
-        struct buf_request *req = batch[i];
-        uint32_t slot = i;
-        for (; slot > 0 && buf_page_before(req->frame, batch[slot - 1]->frame); slot--) batch[slot] = batch[slot - 1];
-        batch[slot] = req;
+    // Consecutive pages in the cleaner's copy slab can share a write. The first request holds the slab.
+    uint32_t writes = 0;
+    for (uint32_t i = 0; i < count;) {
+        struct buf_request *first = batch[i++];
+        uint32_t n = 1;
+        while (i < count && batch[i]->io.file == first->io.file &&
+               batch[i]->io.offset == first->io.offset + n * FMT_PAGE_SIZE) {
+            n++;
+            i++;
+        }
+        if (n > 1) {
+            first->io.len = n * FMT_PAGE_SIZE;
+            first->io.complete = clean_extent_done;
+        }
+        // A refill after skipped latches can start below a previous extent.
+        uint32_t pos = writes++;
+        while (pos && buf_page_before(first->frame, batch[pos - 1]->frame)) {
+            batch[pos] = batch[pos - 1];
+            pos--;
+        }
+        batch[pos] = first;
     }
-    buf_submit(batch, count);
+    buf_submit(batch, writes);
     return examined;
 }
 
