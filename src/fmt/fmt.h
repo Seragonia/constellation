@@ -400,11 +400,15 @@ uint64_t fmt_number_at(const struct fmt_numbers *v, uint32_t row);
 /* Row's value as the decoded block would hold it; the entry of a one-based code. */
 struct fmt_value_ref fmt_value_at(const struct fmt_numbers *v, uint32_t row);
 struct fmt_value_ref fmt_entry_at(const struct fmt_numbers *v, uint32_t code);
+/* STRING: the one-based code of text in the dictionary, or zero when absent. */
+uint32_t fmt_string_code(const struct fmt_numbers *v, cn_slice text);
 void fmt_numbers_read(const struct fmt_numbers *v, uint32_t at, uint32_t n, uint64_t *out);
-uint32_t fmt_numbers_select(const struct fmt_numbers *v, uint32_t at, uint32_t n, int64_t lo, int64_t hi, uint16_t *sel);
-/* The same two over the rows at + sel[i]: the numbers there, and the entries of sel within the bounds, in place. */
+/* The numbers of the rows at + sel[i]. */
 void fmt_numbers_pick(const struct fmt_numbers *v, uint32_t at, const uint16_t *sel, uint32_t n, uint64_t *out);
-uint32_t fmt_numbers_filter(const struct fmt_numbers *v, uint32_t at, uint32_t n, int64_t lo, int64_t hi, uint16_t *sel);
+/* Bit i of mask is set when the number of row at + i, i < n, is within [lo, hi]; the other bits are clear. */
+enum : uint32_t { FMT_MASK_WORDS = FMT_BLOCK_ROWS_MAX / 64 };
+void fmt_numbers_mask(const struct fmt_numbers *v, uint32_t at, uint32_t n, int64_t lo, int64_t hi,
+                      uint64_t mask[FMT_MASK_WORDS]);
 
 /* One decoded packed block, in caller memory (too large for a stack frame). */
 struct fmt_block {

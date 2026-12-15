@@ -362,6 +362,26 @@ static cn_status batch_copy(cn_conn conn, const char *text, const char *people, 
     return status;
 }
 
+CN_TEST(u_api_packed_string_filter)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    cn_error error;
+    int64_t cells[7], count;
+    static char people[8192];
+    size_t used = (size_t)snprintf(people, sizeof people, "id,name\n");
+    for (int i = 0; i < 384; i++)
+        used += (size_t)snprintf(people + used, sizeof people - used, "%d,%s\n", i, i % 3 ? "board" : "bound");
+    scratch_path(path, sizeof path, "packed_string_filter");
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(batch_copy(conn, source_text, people, nullptr, cells, &error) == CN_OK && cells[0] == 384);
+    CN_CHECK(row_int(conn, "MATCH (n:P) WHERE n.name = 'bound' RETURN count(*)", 0, &count) && count == 128);
+    CN_CHECK(row_int(conn, "MATCH (n:P) WHERE n.name = 'bored' RETURN count(*)", 0, &count) && count == 0);
+    CN_CHECK(row_int(conn, "MATCH (n:P) WHERE n.name STARTS WITH 'bo' RETURN count(*)", 0, &count) && count == 384);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && cn_close(database) == CN_OK && DeleteFileA(path));
+}
+
 CN_TEST(u_api_copy_batch_rows)
 {
     static const char nodes_text[] = "COPY Person FROM $people {key: 'id', header: true} OPTIONS {batch_rows: 700}";

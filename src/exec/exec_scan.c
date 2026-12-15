@@ -65,6 +65,7 @@ struct scan_state {
     uint16_t n_props_read;                  /* plan_scan.props: a slab each, listed in prop_slab */
     mem_slab prop_slab;
     bool checked;
+    exec_op *counter; /* an Aggregate of nothing but count(*): it takes the number of rows kept */
     exec_op *consumer;
     uint32_t projected[2], n_projected, project_base;
 };
@@ -1081,13 +1082,15 @@ static cn_status prop_seek(struct exec_ctx *ctx, struct scan_state *state, uint3
             if (block->arity != 2 || !block->has_value || !block->n_rows || block->n_rows > FMT_BLOCK_ROWS_MAX)
                 return CN_ERR_CORRUPT_PAGE;
             if (!exec_ids_valid(block->columns[1], block->n_rows)) return CN_ERR_CORRUPT_PAGE;
-        }
-        uint64_t owner = block->columns[1][prop->at];
-        if (owner > node) return CN_OK;
-        if (owner < node) {
-            prop->at++;
             continue;
         }
+        const uint64_t *owners = block->columns[1];
+        // Ids increase by at least one a row: node is at most node - owner rows on, and exactly there in a dense run.
+        const uint64_t ahead = node - owners[prop->at];
+        if (owners[prop->at] < node && ahead < block->n_rows - prop->at && owners[prop->at + ahead] == node)
+            prop->at += (uint32_t)ahead;
+        while (owners[prop->at] < node) prop->at++; // the last owner is not below node
+        if (owners[prop->at] > node) return CN_OK;
         *out = prop_ref_at(prop, prop->at);
         return CN_OK;
     }
@@ -1162,6 +1165,15 @@ static bool fixed_bits(const struct fmt_value_ref *val, uint8_t tag, uint64_t *b
 static void bit_set(uint64_t *words, uint32_t idx)
 {
     words[idx / 64] |= 1ull << (idx % 64);
+}
+
+static void bits_set(uint64_t *words, uint32_t from, uint32_t n)
+{
+    for (uint32_t bit = from; bit < from + n;) {
+        const uint32_t take = 64 - bit % 64 < from + n - bit ? 64 - bit % 64 : from + n - bit;
+        words[bit / 64] |= (UINT64_MAX >> (64 - take)) << (bit % 64);
+        bit += take;
+    }
 }
 
 /* Running. */
@@ -1464,9 +1476,9 @@ static uint32_t dense_run(const struct scan_prop *prop, const uint64_t *ids, uin
     return n;
 }
 
-/* The property's test on its packed block, over the rows at + sel[i] (all n of them when full): the rows left in sel and
- * their count in *kept. False when the block's values are not of the test's kind, with sel unchanged. */
-static bool packed_test(const struct scan_prop *prop, uint32_t at, bool full, uint32_t n, uint16_t *sel, uint32_t *kept)
+/* The property's test on rows at + [0, n) of its packed block: one bit a row in mask. False when the block's values are
+ * not of the test's kind. */
+static bool packed_test(const struct scan_prop *prop, uint32_t at, uint32_t n, uint64_t *mask)
 {
     const struct fmt_numbers *v = &prop->numbers;
     int64_t low = prop->first, high = prop->last;
@@ -1474,10 +1486,14 @@ static bool packed_test(const struct scan_prop *prop, uint32_t at, bool full, ui
         low = high = prop->test == FMT_TAG_TRUE;
     } else if (!v->tag || v->tag != prop->test) {
         return false;
+    } else if (v->tag == FMT_TAG_STRING && !prop->prefix) {
+        high = fmt_string_code(v, (cn_slice){prop->text, prop->len});
+        low = high ? high : 1;
     } else if (v->tag == FMT_TAG_STRING) {
         uint8_t hits[FMT_BLOCK_ROWS_MAX + 1];
         uint32_t n_hits = 0;
         if (v->n_dict > FMT_BLOCK_ROWS_MAX) return false;
+        low = 1, high = 0;
         for (uint32_t code = 1; code <= v->n_dict; code++) {
             bool hit = false;
             if (!text_hit(prop, fmt_entry_at(v, code).body, &hit)) return false;
@@ -1485,73 +1501,86 @@ static bool packed_test(const struct scan_prop *prop, uint32_t at, bool full, ui
             if (!hit) continue;
             n_hits++;
             low = high = code;
-            if (!prop->prefix) break; // an entry occurs once
-        }
-        if (n_hits == 0) {
-            *kept = 0;
-            return true;
         }
         if (n_hits > 1) {
             uint64_t codes[FMT_BLOCK_ROWS_MAX];
-            uint32_t out = 0;
-            if (full) fmt_numbers_read(v, at, n, codes);
-            else fmt_numbers_pick(v, at, sel, n, codes);
-            for (uint32_t i = 0; i < n; i++) {
-                sel[out] = full ? (uint16_t)i : sel[i];
-                out += hits[codes[i]];
-            }
-            *kept = out;
+            fmt_numbers_read(v, at, n, codes);
+            memset(mask, 0, FMT_MASK_WORDS * sizeof *mask);
+            for (uint32_t i = 0; i < n; i++) mask[i / 64] |= (uint64_t)hits[codes[i]] << (i % 64);
             return true;
         }
     }
-    *kept = full ? fmt_numbers_select(v, at, n, low, high, sel) : fmt_numbers_filter(v, at, n, low, high, sel);
+    fmt_numbers_mask(v, at, n, low, high, mask);
     return true;
+}
+
+/* Keeps the rows below n; true when that drops one. */
+static bool mask_cut(uint64_t *mask, uint32_t n)
+{
+    bool cut = false;
+    for (uint32_t i = 0; i < FMT_MASK_WORDS; i++, n -= n < 64 ? n : 64) {
+        const uint64_t keep = n >= 64 ? UINT64_MAX : (1ull << n) - 1;
+        cut |= (mask[i] & ~keep) != 0;
+        mask[i] &= keep;
+    }
+    return cut;
+}
+
+/* The rows of mask in order. */
+static uint32_t mask_rows(const uint64_t *mask, uint16_t *sel)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < FMT_MASK_WORDS; i++)
+        for (uint64_t left = mask[i]; left; left &= left - 1)
+            sel[n++] = (uint16_t)(64 * i + (uint32_t)__builtin_ctzll(left));
+    return n;
 }
 
 /* Stop at the first predicate block boundary so every survivor is still in its cursor for projection. */
 static cn_status select_ids(struct exec_ctx *ctx, struct scan_state *state, const uint64_t *ids, uint32_t *span,
-                            uint16_t *sel, uint32_t *kept, bool *exact)
+                            uint64_t *rows, bool *exact)
 {
-    uint32_t n = *span;
-    for (uint32_t k = 0; k < n; k++) sel[k] = (uint16_t)k;
-    for (uint32_t i = 0; i < state->n_props_read && n; i++) {
+    static_assert(FMT_MASK_WORDS == 2);
+    rows[0] = rows[1] = UINT64_MAX;
+    mask_cut(rows, *span);
+    for (uint32_t i = 0; i < state->n_props_read && (rows[0] | rows[1]); i++) {
         struct scan_prop *prop = prop_of(state, i);
         if (!prop->test) continue;
+        const uint32_t first = (uint32_t)(rows[0] ? __builtin_ctzll(rows[0]) : 64 + __builtin_ctzll(rows[1]));
         const struct fmt_value_ref *val;
-        CN_TRY(prop_seek(ctx, state, i, ids[sel[0]], &val));
+        CN_TRY(prop_seek(ctx, state, i, ids[first], &val));
         const struct fmt_block *block = &prop->block;
-        uint32_t pos = prop->at, out = 0;
+        uint32_t pos = prop->at;
         if (prop->done) {
-            n = 0;
+            rows[0] = rows[1] = 0;
             break;
         }
-        // The survivors lie in one dense run of the block from the first of them on: their rows are known.
-        const uint32_t first = sel[0], run = prop->numbers.tag ? dense_run(prop, ids + first, *span - first) : 0;
-        if (run) {
-            uint32_t in = n;
-            while (sel[in - 1] >= first + run) in--;
-            for (uint32_t k = 0; first && k < in; k++) sel[k] = (uint16_t)(sel[k] - first);
-            const bool tested = packed_test(prop, pos, in == run, in, sel, &out);
-            for (uint32_t k = 0; first && k < (tested ? out : in); k++) sel[k] = (uint16_t)(sel[k] + first);
-            if (tested) {
-                if (in < n || first + run < *span) *span = first + run;
-                n = out;
-                continue;
-            }
-            out = 0;
+        // One dense run of the block holds the rows from the first one on: its mask is the block's moved up by first.
+        const uint32_t run = prop->numbers.tag ? dense_run(prop, ids + first, *span - first) : 0;
+        uint64_t hit[FMT_MASK_WORDS];
+        if (run && packed_test(prop, pos, run, hit)) {
+            if (mask_cut(rows, first + run)) *span = first + run;
+            const uint32_t by = first % 64;
+            if (first >= 64) hit[1] = hit[0], hit[0] = 0;
+            if (by) hit[1] = hit[1] << by | hit[0] >> (64 - by), hit[0] <<= by;
+            rows[0] &= hit[0];
+            rows[1] &= hit[1];
+            continue;
         }
+        uint16_t sel[FMT_BLOCK_ROWS_MAX];
+        const uint32_t n = mask_rows(rows, sel);
         for (uint32_t k = 0; k < n; k++) {
-            uint64_t id = ids[sel[k]];
+            const uint64_t id = ids[sel[k]], bit = 1ull << (sel[k] % 64);
             while (pos < block->n_rows && block->columns[1][pos] < id) pos++;
             if (pos == block->n_rows) {
                 *span = sel[k];
+                mask_cut(rows, *span);
                 break;
             }
-            if (block->columns[1][pos] == id && matches(prop, prop_ref_at(prop, pos), exact)) sel[out++] = sel[k];
+            if (block->columns[1][pos] != id || !matches(prop, prop_ref_at(prop, pos), exact))
+                rows[sel[k] / 64] &= ~bit;
         }
-        n = out;
     }
-    *kept = n;
     return CN_OK;
 }
 
@@ -1596,10 +1625,9 @@ static cn_status columns_bulk(struct exec_ctx *ctx, struct scan_state *state, st
         else
             memset(exec_col_cells(out, col) + base, 0, n * sizeof(struct exec_cell));
     }
-    for (uint32_t k = 0; !skip && k < n; k++) {
+    for (uint32_t k = 0; !skip && k < n; k++)
         nodes[base + k] = (struct exec_node){.graph = state->graph, .id = ids[sel ? sel[k] : k]};
-        bit_set(node_valid, base + k);
-    }
+    if (!skip) bits_set(node_valid, base, n);
     for (uint32_t i = skip ? skip - 1 : 0; i < state->n_props_read && n > 0; i++) {
         struct scan_prop *prop = prop_of(state, i);
         const uint32_t prop_col = state->out_col + 1 + i;
@@ -1617,7 +1645,7 @@ static cn_status columns_bulk(struct exec_ctx *ctx, struct scan_state *state, st
                 for (; run && k + in < n && sel[k + in] < first + run; in++) rows[in] = (uint16_t)(sel[k + in] - first);
                 if (in) {
                     fmt_numbers_pick(&prop->numbers, prop->at, rows, in, cells + base + k);
-                    for (uint32_t row = 0; row < in; row++) bit_set(valid, base + k + row);
+                    bits_set(valid, base + k, in);
                     prop->at += rows[in - 1] + 1u;
                     k += in - 1;
                     continue;
@@ -1627,12 +1655,7 @@ static cn_status columns_bulk(struct exec_ctx *ctx, struct scan_state *state, st
                 uint32_t run = dense_run(prop, ids + k, n - k);
                 if (run) {
                     fmt_numbers_read(&prop->numbers, prop->at, run, cells + base + k);
-                    for (uint32_t bit = base + k; bit < base + k + run;) {
-                        uint32_t take = 64 - bit % 64;
-                        if (take > base + k + run - bit) take = base + k + run - bit;
-                        valid[bit / 64] |= (UINT64_MAX >> (64 - take)) << (bit % 64);
-                        bit += take;
-                    }
+                    bits_set(valid, base + k, run);
                     prop->at += run;
                     k += run - 1;
                     continue;
@@ -1736,9 +1759,12 @@ static cn_status columns_rows(struct exec_ctx *ctx, struct scan_state *state, st
 static cn_status span_consumer(exec_op *oper, struct scan_state *state)
 {
     struct exec_ctx *ctx = exec_op_ctx(oper);
-    if (!ctx->read_only || ctx->profile || !exec_single_stage(oper) || state->has_pred || state->out_col ||
-        state->n_props_read == 0 || state->n_props_read > 2) return CN_OK;
+    if (!ctx->read_only || ctx->profile || !exec_single_stage(oper) || state->out_col || state->n_props_read == 0)
+        return CN_OK;
     exec_op *next = exec_consumer(oper);
+    if (state->early && state->exact && state->unused > state->n_props_read && next && exec_counts_rows(next))
+        state->counter = next;
+    if (state->has_pred || state->n_props_read > 2) return CN_OK;
     if (next && next->kind == PLAN_OP_PROJECT) {
         CN_TRY(exec_project_columns(next, state->projected, &state->n_projected));
         if (!state->n_projected) return CN_OK;
@@ -1815,7 +1841,9 @@ static cn_status top_select(struct exec_ctx *ctx, struct scan_state *state, cons
         if (prop->numbers.tag != FMT_TAG_INTEGER) return CN_OK;
         int64_t low = limit->descending ? limit->integer : INT64_MIN;
         int64_t high = limit->descending ? INT64_MAX : limit->integer;
-        *kept = fmt_numbers_select(&prop->numbers, prop->at, n, low, high, sel);
+        uint64_t mask[FMT_MASK_WORDS];
+        fmt_numbers_mask(&prop->numbers, prop->at, n, low, high, mask);
+        *kept = mask_rows(mask, sel);
     } else {
         if (prop->numbers.tag && prop->numbers.tag != FMT_TAG_STRING) return CN_OK;
         const struct exec_span texts = {&prop->numbers, value, prop->at};
@@ -1893,7 +1921,15 @@ static cn_status columns_run(exec_op *oper, struct scan_state *state)
             }
             if (state->early) {
                 bool exact = state->exact;
-                CN_TRY(select_ids(ctx, state, ids, &span, sel, &kept, &state->exact));
+                uint64_t rows[FMT_MASK_WORDS];
+                CN_TRY(select_ids(ctx, state, ids, &span, rows, &state->exact));
+                if (state->counter && state->exact) {
+                    const int n = __builtin_popcountll(rows[0]) + __builtin_popcountll(rows[1]);
+                    exec_count_add(state->counter, (uint64_t)n);
+                    at += span;
+                    continue;
+                }
+                kept = mask_rows(rows, sel);
                 // Earlier rows can lack the inputs of a residual comparison.
                 if (state->unused && exact && !state->exact && out->rows) {
                     state->pos = at;

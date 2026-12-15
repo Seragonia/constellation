@@ -1,6 +1,11 @@
 /* Packed leaf blocks: column bodies and value vectors, each written in its smallest exact encoding. */
 #include "fmt_cursor.h"
 
+#ifdef __x86_64__
+#include <cpuid.h>
+#include <immintrin.h>
+#endif
+
 enum : uint32_t { ROWS_MAX = FMT_BLOCK_ROWS_MAX, WIDTH_MAX = 64 };
 
 /* The loops over a packed array, whose size was checked when the block was read and whose rows are at most ROWS_MAX: the
@@ -48,36 +53,103 @@ PACKED_LOOP static uint64_t read_u64le_at(const uint8_t *bytes)
     return value;
 }
 
-/* bits_get for a packed array of size bytes: one 8-byte load wherever the array holds the 8 bytes. */
+/* The 8 bytes that hold the bits from bit on, moved down to bit 0. The array has at least 8 bytes: near its end they
+ * are its last 8, which hold every bit up to the end. */
+PACKED_LOOP static inline uint64_t word_at(const uint8_t *packed, uint64_t size, uint64_t bit)
+{
+    const uint64_t at = bit / 8 < size - 8 ? bit / 8 : size - 8;
+    return read_u64le_at(packed + at) >> (bit - 8 * at);
+}
+
+/* bits_get for a packed array of size bytes: one 8-byte load wherever one holds the entry. */
 PACKED_LOOP static inline uint64_t bits_at(const uint8_t *packed, uint64_t size, uint32_t index, uint32_t width)
 {
-    const uint64_t bit = (uint64_t)index * width;
-    if (width > 57 || bit / 8 + 8 > size) return bits_get(packed, index, width);
-    return read_u64le_at(packed + bit / 8) >> (bit % 8) & (((uint64_t)1 << width) - 1);
+    if (width > 57 || size < 8) return bits_get(packed, index, width);
+    return word_at(packed, size, (uint64_t)index * width) & (((uint64_t)1 << width) - 1);
 }
+
+#ifdef __x86_64__
+[[gnu::target("xsave")]] static bool avx2_found(void)
+{
+    uint32_t a = 0, b = 0, c = 0, d = 0;
+    if (!__get_cpuid(1, &a, &b, &c, &d) || !(c & bit_OSXSAVE) || !(c & bit_AVX) || (_xgetbv(0) & 6) != 6) return false;
+    return __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & bit_AVX2);
+}
+
+/* The CPU and the system both keep 256-bit registers. */
+static bool has_avx2(void)
+{
+    static _Atomic uint8_t known; // 1 no, 2 yes
+    uint8_t state = atomic_load_explicit(&known, memory_order_relaxed);
+    if (!state) {
+        state = avx2_found() ? 2 : 1;
+        atomic_store_explicit(&known, state, memory_order_relaxed);
+    }
+    return state == 2;
+}
+
+/* Entries [index, index + 4) of a packed array of at least 8 bytes and of width at most 57, or 64. */
+PACKED_LOOP [[gnu::target("avx2"), gnu::always_inline]] static inline __m256i four_at(const uint8_t *packed,
+                                                                                    uint64_t size, uint32_t index,
+                                                                                    uint32_t width)
+{
+    const uint64_t bit = (uint64_t)index * width;
+    if (width == WIDTH_MAX) return _mm256_loadu_si256((const __m256i *)(const void *)(packed + bit / 8));
+    const __m256i mask = _mm256_set1_epi64x((long long)((1ull << width) - 1));
+    // Four entries fit in one word even with seven leading bits.
+    if (4 * width <= 64 - 7) {
+        const __m256i shifts = _mm256_set_epi64x(3 * width, 2 * width, width, 0);
+        const __m256i word = _mm256_set1_epi64x((long long)word_at(packed, size, bit));
+        return _mm256_and_si256(_mm256_srlv_epi64(word, shifts), mask);
+    }
+    const __m256i words = _mm256_set_epi64x((long long)word_at(packed, size, bit + 3ull * width),
+                                            (long long)word_at(packed, size, bit + 2ull * width),
+                                            (long long)word_at(packed, size, bit + width),
+                                            (long long)word_at(packed, size, bit));
+    return _mm256_and_si256(words, mask);
+}
+
+/* unpack's first entries, a multiple of four; returns how many. */
+PACKED_LOOP [[gnu::target("avx2")]] static uint32_t unpack_fours(const uint8_t *packed, uint64_t size, uint32_t first,
+                                                                 uint32_t n, uint32_t width, uint64_t base,
+                                                                 uint64_t *out)
+{
+    const __m256i add = _mm256_set1_epi64x((long long)base);
+    uint32_t i = 0;
+    for (; i + 4 <= n; i += 4)
+        _mm256_storeu_si256((__m256i *)(void *)(out + i),
+                            _mm256_add_epi64(four_at(packed, size, first + i, width), add));
+    return i;
+}
+
+/* Sets mask's bit i for each entry first + i with entry - low <= range, for the first rows, a multiple of four; returns
+ * how many. */
+PACKED_LOOP [[gnu::target("avx2")]] static uint32_t mask_fours(const uint8_t *packed, uint64_t size, uint32_t first,
+                                                               uint32_t n, uint32_t width, uint64_t low, uint64_t range,
+                                                               uint64_t *mask)
+{
+    const __m256i sign = _mm256_set1_epi64x(INT64_MIN);
+    const __m256i from = _mm256_set1_epi64x((long long)(low ^ 1ull << 63));
+    const __m256i most = _mm256_xor_si256(_mm256_set1_epi64x((long long)range), sign);
+    uint32_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        // Subtracting low with its top bit flipped flips the difference's: unsigned order becomes signed order.
+        const __m256i off = _mm256_sub_epi64(four_at(packed, size, first + i, width), from);
+        const uint32_t above = (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpgt_epi64(off, most)));
+        mask[i / 64] |= (uint64_t)(above ^ 15) << (i % 64);
+    }
+    return i;
+}
+#endif
 
 /* Entries [first, first + n) of a packed array of size bytes, each added to base. */
 PACKED_LOOP static void unpack(const uint8_t *packed, uint64_t size, uint32_t first, uint32_t n, uint32_t width,
                                uint64_t base, uint64_t *out)
 {
     uint32_t i = 0;
-    const uint64_t mask = width < WIDTH_MAX ? (1ull << width) - 1 : UINT64_MAX;
-    // Four offsets fit in one word even with seven leading bits.
-    if (4 * width <= 64 - 7) {
-        for (; i + 4 <= n; i += 4) {
-            const uint32_t bit = (first + i) * width;
-            if (bit / 8 + 8 > size) break;
-            const uint64_t word = read_u64le_at(packed + bit / 8) >> (bit % 8);
-            for (uint32_t j = 0; j < 4; j++) out[i + j] = base + ((word >> (j * width)) & mask);
-        }
-    }
-    if (width <= 64 - 7) {
-        for (; i < n; i++) {
-            const uint32_t bit = (first + i) * width;
-            if (bit / 8 + 8 > size) break;
-            out[i] = base + ((read_u64le_at(packed + bit / 8) >> (bit % 8)) & mask);
-        }
-    }
+#ifdef __x86_64__
+    if (width <= 57 && size >= 8 && has_avx2()) i = unpack_fours(packed, size, first, n, width, base, out);
+#endif
     for (; i < n; i++) out[i] = base + bits_at(packed, size, first + i, width);
 }
 
@@ -98,6 +170,22 @@ PACKED_LOOP struct fmt_value_ref fmt_entry_at(const struct fmt_numbers *v, uint3
 {
     const uint16_t start = offset_at(v->offsets, code - 1), end = offset_at(v->offsets, code);
     return (struct fmt_value_ref){{v->entries + start + 1, (uint64_t)end - start - 1}, code, v->entries[start]};
+}
+
+PACKED_LOOP uint32_t fmt_string_code(const struct fmt_numbers *v, cn_slice text)
+{
+    // Validated strings use shortest LEB128 lengths, so the entry size determines the text size.
+    const uint32_t head = 1 + base_leb128_size(text.len);
+    uint32_t start = 0;
+    for (uint32_t code = 1; code <= v->n_dict; code++) {
+        const uint32_t end = offset_at(v->offsets, code);
+        if (end - start >= head && end - start - head == text.len &&
+            (!text.len || (v->entries[end - 1] == text.ptr[text.len - 1] &&
+                           !memcmp(v->entries + start + head, text.ptr, text.len))))
+            return code;
+        start = end;
+    }
+    return 0;
 }
 
 PACKED_LOOP struct fmt_value_ref fmt_value_at(const struct fmt_numbers *v, uint32_t row)
@@ -127,82 +215,34 @@ PACKED_LOOP void fmt_numbers_pick(const struct fmt_numbers *v, uint32_t at, cons
         for (uint32_t i = 0; i < n; i++) out[i] = read_u64le_at(v->data + 8 * (size_t)(v->first + at + sel[i]));
         return;
     }
+    // Rows picked densely: unpacking the whole stretch and taking the picked ones costs less than one load each.
+    const uint32_t span = n ? sel[n - 1] + 1u : 0;
+    if (span <= FMT_BLOCK_ROWS_MAX && 2 * n >= span) {
+        // Written before read: no zero fill on each call.
+        __attribute__((uninitialized)) uint64_t all[FMT_BLOCK_ROWS_MAX];
+        unpack(v->data, size, v->first + at, span, v->width, v->base, all);
+        for (uint32_t i = 0; i < n; i++) out[i] = all[sel[i]];
+        return;
+    }
     for (uint32_t i = 0; i < n; i++) out[i] = v->base + bits_at(v->data, size, v->first + at + sel[i], v->width);
 }
 
-/* The bounds as offsets from base, inclusive; false when no packed value is within them. */
-static bool packed_bounds(const struct fmt_numbers *v, int64_t lo, int64_t hi, uint64_t *low, uint64_t *high)
+PACKED_LOOP void fmt_numbers_mask(const struct fmt_numbers *v, uint32_t at, uint32_t n, int64_t lo, int64_t hi,
+                                  uint64_t mask[FMT_MASK_WORDS])
 {
-    const int64_t min = (int64_t)v->base;
-    const uint64_t mask = v->width == 64 ? UINT64_MAX : (1ull << v->width) - 1;
-    if (hi < min || lo > hi || (lo > min && (uint64_t)lo - v->base > mask)) return false;
-    *low = lo <= min ? 0 : (uint64_t)lo - v->base;
-    *high = (uint64_t)hi - v->base;
-    return true;
-}
-
-PACKED_LOOP uint32_t fmt_numbers_filter(const struct fmt_numbers *v, uint32_t at, uint32_t n, int64_t lo,
-                                        int64_t hi, uint16_t *sel)
-{
-    uint32_t kept = 0;
-    uint64_t low, high;
-    if (raw_words(v)) {
-        for (uint32_t i = 0; i < n; i++) {
-            const int64_t value = (int64_t)read_u64le_at(v->data + 8 * (size_t)(v->first + at + sel[i]));
-            sel[kept] = sel[i];
-            kept += value >= lo && value <= hi;
-        }
-        return kept;
-    }
-    if (!packed_bounds(v, lo, hi, &low, &high)) return 0;
-    const uint64_t size = packed_bytes(v->count, v->width);
-    for (uint32_t i = 0; i < n; i++) {
-        const uint64_t offset = bits_at(v->data, size, v->first + at + sel[i], v->width);
-        sel[kept] = sel[i];
-        kept += offset - low <= high - low;
-    }
-    return kept;
-}
-
-PACKED_LOOP uint32_t fmt_numbers_select(const struct fmt_numbers *v, uint32_t at, uint32_t n, int64_t lo,
-                                        int64_t hi, uint16_t *sel)
-{
-    uint32_t kept = 0;
-    if (raw_words(v)) {
-        for (uint32_t i = 0; i < n; i++) {
-            const int64_t value = (int64_t)read_u64le_at(v->data + 8 * (size_t)(v->first + at + i));
-            sel[kept] = (uint16_t)i;
-            kept += value >= lo && value <= hi;
-        }
-        return kept;
-    }
-    const uint64_t mask = v->width == 64 ? UINT64_MAX : (1ull << v->width) - 1;
-    uint64_t low, high;
-    if (!packed_bounds(v, lo, hi, &low, &high)) return 0;
-    if (!low && high >= mask) {
-        for (uint32_t i = 0; i < n; i++) sel[i] = (uint16_t)i;
-        return n;
-    }
-    const uint64_t size = packed_bytes(v->count, v->width);
+    memset(mask, 0, FMT_MASK_WORDS * sizeof *mask);
+    if (lo > hi) return;
+    // value - lo <= hi - lo, modulo 2^64, is lo <= value <= hi in signed order.
+    const uint64_t range = (uint64_t)hi - (uint64_t)lo;
     uint32_t i = 0;
-    if (v->width <= 14) {
-        for (; i + 4 <= n; i += 4) {
-            uint32_t bit = (v->first + at + i) * v->width;
-            if (bit / 8 + 8 > size) break;
-            uint64_t word = read_u64le_at(v->data + bit / 8) >> (bit % 8);
-            for (uint32_t j = 0; j < 4; j++) {
-                uint64_t offset = (word >> (j * v->width)) & mask;
-                sel[kept] = (uint16_t)(i + j);
-                kept += offset - low <= high - low;
-            }
-        }
-    }
-    for (; i < n; i++) {
-        uint64_t offset = bits_at(v->data, size, v->first + at + i, v->width);
-        sel[kept] = (uint16_t)i;
-        kept += offset - low <= high - low;
-    }
-    return kept;
+#ifdef __x86_64__
+    const uint32_t width = raw_words(v) ? WIDTH_MAX : v->width;
+    const uint64_t size = packed_bytes(v->count, width);
+    if ((width <= 57 || width == WIDTH_MAX) && size >= 8 && has_avx2())
+        i = mask_fours(v->data, size, v->first + at, n, width, (uint64_t)lo - (raw_words(v) ? 0 : v->base), range,
+                       mask);
+#endif
+    for (; i < n; i++) mask[i / 64] |= (uint64_t)(fmt_number_at(v, at + i) - (uint64_t)lo <= range) << (i % 64);
 }
 
 static void bits_put(uint8_t *packed, uint32_t index, uint32_t width, uint64_t value)

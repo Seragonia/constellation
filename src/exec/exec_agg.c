@@ -875,6 +875,27 @@ static cn_status agg_push(exec_op *oper, struct exec_batch *batch)
     return CN_OK;
 }
 
+bool exec_counts_rows(exec_op *oper)
+{
+    if (oper->kind != PLAN_OP_AGGREGATE) return false;
+    struct agg_priv *agg = priv_of(oper);
+    if (!agg->cached || agg->is_paged || agg->fanout || agg->n_keys || !agg->n_items) return false;
+    for (uint32_t i = 0; i < agg->n_items; i++) {
+        const struct agg_item *item = &cached_item(agg, i)->item;
+        if (exec_reduction_of(item->vt) != REDUCE_COUNT || item->n_args || item->distinct || item->has_filter)
+            return false;
+    }
+    return true;
+}
+
+void exec_count_add(exec_op *oper, uint64_t rows)
+{
+    struct agg_priv *agg = priv_of(oper);
+    for (uint32_t i = 0; i < agg->n_items; i++)
+        *(uint64_t *)(void *)((uint8_t *)agg->states.ptr + cached_item(agg, i)->item.state_off) += rows;
+    agg->rows += rows;
+}
+
 /* The last group's row; with no input row, the empty-aggregate row when there is no group key. */
 static cn_status agg_finish(exec_op *oper)
 {
@@ -1722,12 +1743,10 @@ static cn_status distinct_raw(exec_op *oper, const struct exec_span *span, uint3
         const cn_slice body = value.body;
         if (value.tag != FMT_TAG_STRING || !body.len || body.len > 8 || body.ptr[0] + 1u != body.len ||
             memchr(body.ptr + 1, 0, (size_t)body.len - 1)) return CN_OK;
-        uint64_t key[2] = {short_text(body), 0};
+        // The text is its own sort key: equal texts end up side by side without a hash.
         struct exec_pair *p = exec_pair_at(run, run->rows + i);
-        p->second = key[0];
-        uint8_t *bytes = (uint8_t *)key;
-        bytes[0] = FMT_RANK_STRING;
-        p->first = exec_hg_hash(bytes, (uint32_t)body.len + 2) & exec_hg_test_mask;
+        p->second = short_text(body);
+        p->first = p->second & exec_hg_test_mask;
     }
     run->rows += n;
     *taken = true;
@@ -1792,13 +1811,39 @@ cn_status exec_group_span(exec_op *oper, const struct exec_span *cols, uint32_t 
     uint8_t used[FMT_BLOCK_ROWS_MAX];
     uint8_t codes[FMT_BLOCK_ROWS_MAX];
     uint32_t size = 0;
+    const uint32_t key_max = grp->n_keys == 2 ? 7u : 8u;
+    // A packed block's dictionary holds each entry once, in first-use order: its codes run 1 to n_dict.
+    const uint32_t n_dict = packed ? strings->numbers->n_dict : 0;
+    if (n_dict > FMT_BLOCK_ROWS_MAX) return CN_OK;
+    for (uint32_t code = 1; code <= n_dict; code++) {
+        const cn_slice body = fmt_entry_at(strings->numbers, code).body;
+        if (body.len < 2 || body.len > key_max || body.ptr[0] != body.len - 1) return CN_OK;
+        text[code] = short_text(body);
+        used[size++] = (uint8_t)code;
+    }
+    if (packed && grp->n_keys == 1 && !ints && count_off == UINT32_MAX) {
+        // Keys alone: each entry the span's rows use, once.
+        uint64_t seen[FMT_MASK_WORDS + 1] = {0};
+        for (uint32_t i = 0; i < n; i++) {
+            if (!numbers[i] || numbers[i] > n_dict) return CN_OK;
+            seen[numbers[i] / 64] |= 1ull << numbers[i] % 64;
+        }
+        for (uint32_t w = 0; w <= FMT_MASK_WORDS; w++)
+            for (uint64_t bits = seen[w]; bits; bits &= bits - 1) {
+                struct exec_hg_rec *rec;
+                CN_TRY(span_record(oper, cache, text[64 * w + (uint32_t)__builtin_ctzll(bits)], 0, str, &rec));
+            }
+        *taken = true;
+        return CN_OK;
+    }
     for (uint32_t i = 0; i < n; i++) {
         const uint64_t code = packed ? numbers[i] : values[0].scalar ? values[i].scalar : i + 1;
-        if ((!packed && values[i].tag != FMT_TAG_STRING) || !code || code > FMT_BLOCK_ROWS_MAX) return CN_OK;
+        if ((!packed && values[i].tag != FMT_TAG_STRING) || !code || code > (packed ? n_dict : FMT_BLOCK_ROWS_MAX))
+            return CN_OK;
         codes[i] = (uint8_t)code;
-        if (text[code]) continue;
-        const cn_slice body = packed ? fmt_entry_at(strings->numbers, (uint32_t)code).body : values[i].body;
-        if (body.len < 2 || body.len > (grp->n_keys == 2 ? 7u : 8u) || body.ptr[0] != body.len - 1) return CN_OK;
+        if (packed || text[code]) continue;
+        const cn_slice body = values[i].body;
+        if (body.len < 2 || body.len > key_max || body.ptr[0] != body.len - 1) return CN_OK;
         text[code] = short_text(body);
         used[size++] = (uint8_t)code;
     }
@@ -1815,16 +1860,15 @@ cn_status exec_group_span(exec_op *oper, const struct exec_span *cols, uint32_t 
         struct bin { __int128 sum; uint32_t count; };
         struct bin *bins = (struct bin *)((uint8_t *)grp->buf.ptr + HGROUP_ARGS);
         static_assert((FMT_BLOCK_ROWS_MAX + 1) * sizeof(struct bin) <= HGROUP_ARGS_BYTES);
-        if (grp->n_items) {
-            for (uint32_t i = 0; i < size; i++) bins[used[i]] = (struct bin){0};
-            for (uint32_t i = 0; i < n; i++) {
-                struct bin *bin = &bins[codes[i]];
-                bin->count++;
-                if (ints) bin->sum += (int64_t)numbers[i];
-            }
+        for (uint32_t i = 0; i < size; i++) bins[used[i]] = (struct bin){0};
+        for (uint32_t i = 0; i < n; i++) {
+            struct bin *bin = &bins[codes[i]];
+            bin->count++;
+            if (ints) bin->sum += (int64_t)numbers[i];
         }
         for (uint32_t i = 0; i < size; i++) {
             uint32_t code = used[i];
+            if (!bins[code].count) continue; // an entry of rows the span leaves out
             struct exec_hg_rec *rec;
             CN_TRY(span_record(oper, cache, text[code], 0, str, &rec));
             uint8_t *body = exec_hg_body(rec);

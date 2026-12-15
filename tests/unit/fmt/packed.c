@@ -95,7 +95,7 @@ static uint32_t round_trip(void)
         same = same && same_value(&back.values[i], &block.values[i]);
     if (v.tag) {
         uint64_t values[FMT_BLOCK_ROWS_MAX], picked[FMT_BLOCK_ROWS_MAX];
-        uint16_t sel[FMT_BLOCK_ROWS_MAX], odd[FMT_BLOCK_ROWS_MAX];
+        uint16_t odd[FMT_BLOCK_ROWS_MAX];
         fmt_numbers_read(&v, 0, v.count, values);
         for (uint32_t i = 0; i < v.count; i++) {
             const struct fmt_value_ref value = fmt_value_at(&v, i);
@@ -106,17 +106,16 @@ static uint32_t round_trip(void)
         const int64_t mid = (int64_t)values[v.count / 2], bounds[][2] = {{-1, 100}, {mid, mid}, {mid, INT64_MAX}, {1, 0}};
         for (uint32_t b = 0; b < 4; b++) {
             const int64_t low = bounds[b][0], high = bounds[b][1];
-            uint32_t n = fmt_numbers_select(&v, 0, rows, low, high, sel), k = 0, n_odd = 0, k_odd = 0;
+            uint64_t mask[FMT_MASK_WORDS];
+            uint32_t n_odd = 0;
             for (uint32_t i = 1; i < rows; i += 2) odd[n_odd++] = (uint16_t)i;
             fmt_numbers_pick(&v, 0, odd, n_odd, picked);
             for (uint32_t i = 0; i < n_odd; i++) same = same && picked[i] == values[v.first + odd[i]];
-            n_odd = fmt_numbers_filter(&v, 0, n_odd, low, high, odd);
-            for (uint32_t i = 0; i < rows; i++) {
-                const int64_t value = (int64_t)values[v.first + i];
-                if (value < low || value > high) continue;
-                if (k >= n || sel[k++] != i || (i % 2 && (k_odd >= n_odd || odd[k_odd++] != i))) return 0;
+            fmt_numbers_mask(&v, 0, rows, low, high, mask);
+            for (uint32_t i = 0; i < FMT_BLOCK_ROWS_MAX; i++) {
+                const int64_t value = i < rows ? (int64_t)values[v.first + i] : 0;
+                same = same && (mask[i / 64] >> (i % 64) & 1) == (i < rows && value >= low && value <= high);
             }
-            same = same && k == n && k_odd == n_odd;
         }
     }
     return same ? len : 0;
@@ -159,6 +158,29 @@ static cn_slice literal_body(const char *text, uint32_t suffix)
     memset(bodies + bodies_used, 0, 10);
     bodies_used += 10;
     return (cn_slice){lexical.ptr, lexical.len + 10};
+}
+
+CN_TEST(u_fmt_string_code)
+{
+    uint8_t long_body[130] = {128, 1};
+    memset(long_body + 2, 'x', 128);
+    const cn_slice strings[] = {{(const uint8_t *)"\003abc", 4}, {(const uint8_t *)"\000", 1}, {long_body, 130}};
+    block_shape(128, FMT_KS_NPROP);
+    for (uint32_t i = 0; i < 128; i++) {
+        block.columns[0][i] = 1;
+        block.columns[1][i] = i;
+        block.values[i] = (struct fmt_value_ref){strings[i % 3], 0, FMT_TAG_STRING};
+    }
+    const uint32_t len = round_trip();
+    struct fmt_numbers v;
+    CN_CHECK(len && fmt_packed_block_decode_again((base_cursor){encoded, encoded + len}, block.keyspace, block.n_rows,
+                                                 block.arity, block.key_cols, true, &back, &v) == CN_OK);
+    CN_CHECK(v.tag == FMT_TAG_STRING && v.n_dict == 3);
+    CN_CHECK(fmt_string_code(&v, (cn_slice){(const uint8_t *)"abc", 3}) == 1);
+    CN_CHECK(fmt_string_code(&v, (cn_slice){0}) == 2);
+    CN_CHECK(fmt_string_code(&v, (cn_slice){long_body + 2, 128}) == 3);
+    CN_CHECK(fmt_string_code(&v, (cn_slice){(const uint8_t *)"axc", 3}) == 0);
+    CN_CHECK(fmt_string_code(&v, (cn_slice){long_body + 2, 127}) == 0);
 }
 
 CN_TEST(u_fmt_roundtrip_packed)

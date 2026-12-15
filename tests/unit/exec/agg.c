@@ -997,3 +997,61 @@ CN_TEST(u_exec_agg_fixed_step)
     exec_test_stop(&fixture);
     CN_CHECK(ok);
 }
+
+/* exec_reduce_dense on 1,024 floats against the row steps, state byte for state byte: wide exponents and subnormals,
+ * 1,024 of the largest significand at one exponent, a batch it refuses for an infinity, which must leave the states as
+ * they were, exponents within 10 of each other but for a few, as integers and one by one, then zeros of both signs and
+ * equal values, then zeros alone: the minimum and maximum keep the row steps' choice of bits. The last round puts the
+ * window's floor at a limb's top bit (exponent 1482), with the largest significands, both signs. */
+static void reduce_dense_body(void *, uint32_t, int *failed)
+{
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    static uint64_t values[1024];
+    static uint8_t dense[REDUCE_MAX + 1][STATE_CAP], rows[REDUCE_MAX + 1][STATE_CAP];
+    const char *names[] = {nullptr, "count", "sum", "avg", "min", "max"};
+    uint64_t seed = 7;
+    for (uint32_t round = 0; round < 7; round++) {
+        uint8_t *states[REDUCE_MAX + 1] = {0};
+        for (uint32_t k = REDUCE_COUNT; k <= REDUCE_MAX; k++) {
+            const struct exec_agg_vtab *vt = vtab_of(names[k], 1);
+            CN_CHECK(vt != nullptr);
+            memset(dense[k], 0, vt->state_bytes);
+            vt->init(&fixture.ctx, dense[k]);
+            memcpy(rows[k], dense[k], vt->state_bytes);
+            states[k] = dense[k];
+        }
+        for (uint32_t i = 0; i < 1024; i++) {
+            seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+            const uint64_t exponent = round == 1   ? 1500
+                                      : round == 3 ? 1020 + (seed >> 20) % 11 - (i % 100 == 0) * 40
+                                      : round == 6 ? 1482 - (i % 7 == 0) * (i % 30)
+                                                   : (seed >> 20) % 2047;
+            const uint64_t significand = round == 1 || round == 6 ? (1ull << 52) - 1 : seed >> 12;
+            values[i] = (seed & 1ull << 63) | exponent << 52 | significand;
+        }
+        if (round == 2) values[700] = bits_of(INFINITY);
+        const double ties[] = {0.0, -0.0, 1.5, -1.5};
+        for (uint32_t i = 0; (round == 4 || round == 5) && i < 1024; i++)
+            values[i] = bits_of(ties[(i * 7 + i / 3) % (round == 4 ? 4 : 2)]);
+        CN_CHECK(exec_reduce_dense(states, values, 1024, FMT_TAG_FLOAT) == (round != 2));
+        for (uint32_t k = REDUCE_COUNT; round != 2 && k <= REDUCE_MAX; k++) {
+            const struct exec_agg_vtab *vt = vtab_of(names[k], 1);
+            for (uint32_t i = 0; i < 1024; i++) {
+                val_ref arg = {.tag = FMT_TAG_FLOAT};
+                memcpy(&arg.u.f, &values[i], 8);
+                CN_CHECK(vt->step(&fixture.ctx, rows[k], &arg, 1) == CN_OK);
+            }
+        }
+        for (uint32_t k = REDUCE_COUNT; k <= REDUCE_MAX; k++)
+            CN_CHECK(memcmp(dense[k], rows[k], vtab_of(names[k], 1)->state_bytes) == 0);
+    }
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_exec_agg_reduce_dense)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, reduce_dense_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}

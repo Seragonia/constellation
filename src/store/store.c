@@ -342,7 +342,8 @@ static cn_status block_take(struct iter *state, struct fmt_block *out, uint32_t 
         // Keep this block's borrowed bodies alive while the merge reads its lookahead.
         state->m.copies.next = state->m.copies.at ^ 1;
     }
-    for (uint32_t col = 0; col < out->arity; col++)
+    // An open-ended scan can span properties, so its leading columns are not implicit.
+    for (uint32_t col = numbers && state->m.hi_len ? out->arity - 1 : 0; col < out->arity; col++)
         memcpy(out->columns[col], &blk->columns[col][first], (size_t)n * sizeof blk->columns[col][0]);
     out->n_rows = n;
     state->block_rows += n;

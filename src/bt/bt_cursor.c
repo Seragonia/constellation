@@ -385,12 +385,18 @@ static cn_status cur_step(struct bt_cur *cur, bool forward)
         }
         return cur_sibling(cur) ? CN_OK : cur_seek(cur, (cn_slice){cur->bound, cur->bound_len}, BT_GE);
     }
-    cn_slice last = {cur->key, cur->key_len};
     cur->stepped = true;
     if (cur->forward == forward && page_copied(cur)) {
         const int64_t pos = (int64_t)cur->pos + (forward ? 1 : -1);
-        if (pos >= 0 && pos < (int64_t)pg_n(cur->page) && cur_take(cur, cur->page, (uint32_t)pos)) return CN_OK;
+        if (pos >= 0 && pos < (int64_t)pg_n(cur->page)) {
+            // The checked copy retains the first key even across a release. Only a re-seek needs it.
+            cur->pos = (uint16_t)pos;
+            cur->key_len = 0;
+            return CN_OK;
+        }
     }
+    if (cur->page && !cur->key_len && !cur_take(cur, cur->page, cur->pos)) return CN_ERR_CORRUPT_PAGE;
+    cn_slice last = {cur->key, cur->key_len};
     buf_frame *frame = nullptr;
     bool same = cur->forward == forward && sm_release_gen(cur->sm) == cur->release_gen &&
                 buf_try_fix_resident(cur->pool, cur->sm->slot, cur->leaf, BUF_SHARED, &frame);
@@ -468,6 +474,7 @@ cn_status bt_block_copy(bt_cursor *cursor, struct fmt_block *out, struct bt_copi
         bool moved = sm_release_gen(cur->sm) != gen || gen != cur->release_gen;
         if (status == CN_OK && moved) buf_unfix(cur->pool, frame, BUF_PIN);
         if (moved && (status == CN_OK || status == CN_ERR_CORRUPT_PAGE)) {
+            if (cur->page && !cur->key_len && !cur_take(cur, cur->page, cur->pos)) return CN_ERR_CORRUPT_PAGE;
             CN_TRY(cur_seek(cur, (cn_slice){cur->key, cur->key_len}, BT_GE));
             continue;
         }

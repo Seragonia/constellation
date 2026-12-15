@@ -1082,6 +1082,54 @@ CN_TEST(u_store_block_rest)
     stop(test);
 }
 
+static void block_range_body(void *arg, uint32_t, int *failed)
+{
+    struct txn_test *test = arg;
+    static struct store_iter iter;
+    static struct fmt_block block;
+    CN_CHECK(make_graph(test, G, "g") && props_commit(test, 0) && drain_all() == CN_EOF);
+    struct txn *txn = begin_ro(test);
+    const struct store_key low = prop_key(37), high = prop_key(936);
+    CN_CHECK(txn && store_iter_open(&iter, txn, &test->b.ctx, FMT_KS_NPROP, G, 0, store_key_slice(&low),
+                                    store_key_slice(&high), nullptr) == CN_OK);
+    uint64_t next = 37;
+    cn_status status;
+    while ((status = store_iter_next_block(&iter, &block)) == CN_OK) {
+        for (uint32_t i = 0; i < block.n_rows; i++, next++)
+            CN_CHECK(block.columns[0][i] == next && block.columns[1][i] == 5 &&
+                     block.values[i].tag == FMT_TAG_INTEGER && block.values[i].scalar == 0);
+    }
+    CN_CHECK(status == CN_EOF && next == 936 && store_iter_block_rows(&iter) >= 6 * FMT_BLOCK_ROWS_MAX);
+    CN_CHECK(store_iter_range(&iter, store_key_slice(&low), store_key_slice(&high)) == CN_OK);
+    CN_CHECK(store_iter_next_block(&iter, &block) == CN_OK);
+    next = 37 + block.n_rows;
+    const struct store_rows *rows;
+    CN_CHECK(store_iter_next_rows(&iter, &rows) == CN_OK);
+    for (uint32_t i = 0; i < rows->n; i++, next++) {
+        const struct store_key want = prop_key(next);
+        CN_CHECK(store_key_cmp(rows->row[i].key, store_key_slice(&want)) == 0);
+    }
+    CN_CHECK(store_iter_next_block(&iter, &block) == CN_OK && block.columns[0][0] == next);
+    next += block.n_rows;
+    CN_CHECK(props_commit(test, 3) && drain_all() == CN_EOF);
+    while ((status = store_iter_next_block(&iter, &block)) == CN_OK) {
+        for (uint32_t i = 0; i < block.n_rows; i++, next++)
+            CN_CHECK(block.columns[0][i] == next && block.values[i].tag == FMT_TAG_INTEGER &&
+                     block.values[i].scalar == 0);
+    }
+    CN_CHECK(status == CN_EOF && next == 936);
+    store_iter_close(&iter);
+    txn_rollback(txn);
+}
+
+CN_TEST(u_store_block_range)
+{
+    struct txn_test *test = &drain_test;
+    CN_CHECK(start(test, 2));
+    CN_CHECK(buf_test_run(&test->b.s.base, 1, block_range_body, test));
+    stop(test);
+}
+
 /* ---- u_store_block_keyspaces ---- */
 
 enum : uint32_t { KB_NODES = 600, KB_RELS = 3000, KB_CHUNK = 500, KB_ROWS_MAX = 8192 };

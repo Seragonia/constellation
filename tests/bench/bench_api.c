@@ -169,8 +169,9 @@ static void sampler_report(void)
     SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
     SymInitialize(self, nullptr, TRUE);
     static struct symbol_count table[SYMBOLS_MAX];
+    static struct { uint32_t callee, caller, count; } calls[SYMBOLS_MAX];
     for (uint32_t phase = 0; phase < PHASES_MAX; phase++) {
-        uint32_t n_symbols = 0, n_samples = 0, idle = 0;
+        uint32_t n_symbols = 0, n_samples = 0, idle = 0, n_calls = 0;
         for (LONG s = 0; s < sample_count; s++) {
             const struct sample *one = &samples[s];
             if (one->phase != phase) continue;
@@ -201,6 +202,12 @@ static void sampler_report(void)
                     snprintf(table[at].name, sizeof table[at].name, "%s", name);
                 }
                 if (f == 0) table[at].self++;
+                if (f == 1) {
+                    uint32_t c = 0;
+                    while (c < n_calls && (calls[c].callee != seen[0] || calls[c].caller != at)) c++;
+                    if (c < SYMBOLS_MAX && c == n_calls) calls[n_calls++] = (typeof(calls[0])){seen[0], at, 0};
+                    if (c < SYMBOLS_MAX) calls[c].count++;
+                }
                 bool counted = false;
                 for (uint32_t k = 0; k < n_seen; k++) counted |= seen[k] == at;
                 if (!counted) {
@@ -214,9 +221,19 @@ static void sampler_report(void)
         if (n_samples + idle == 0) continue;
         printf("PROFILE\t%s\tbusy samples %u\twaiting samples %u\n", phase_name[phase], n_samples, idle);
         if (n_samples == 0) continue;
+        // The callers of the top functions, found by address: sorting the table moves the entries the calls point at.
+        static uint64_t address[SYMBOLS_MAX];
+        for (uint32_t i = 0; i < n_symbols; i++) address[i] = table[i].address;
         qsort(table, n_symbols, sizeof table[0], by_self);
-        for (uint32_t i = 0; i < TOP && i < n_symbols && table[i].self != 0; i++)
+        for (uint32_t i = 0; i < TOP && i < n_symbols && table[i].self != 0; i++) {
             printf("  self\t%5.1f%%\t%s\n", 100.0 * table[i].self / n_samples, table[i].name);
+            for (uint32_t c = 0; i < 5 && c < n_calls; c++) {
+                if (address[calls[c].callee] != table[i].address || 20 * calls[c].count < table[i].self) continue;
+                for (uint32_t k = 0; k < n_symbols; k++)
+                    if (table[k].address == address[calls[c].caller])
+                        printf("    from\t%5.1f%%\t%s\n", 100.0 * calls[c].count / n_samples, table[k].name);
+            }
+        }
         qsort(table, n_symbols, sizeof table[0], by_total);
         for (uint32_t i = 0; i < 2 * TOP && i < n_symbols; i++)
             printf("  total\t%5.1f%%\t%s\n", 100.0 * table[i].total / n_samples, table[i].name);
@@ -1243,6 +1260,7 @@ int main(int argc, char **argv)
         query_deadline = now() + 1.0e9;
         counts("before_writes");
         for (uint32_t w = 0; w < sizeof writes / sizeof writes[0]; w++) {
+            if (only != nullptr && strcmp(only, writes[w].name) != 0) continue;
             phase(writes[w].name);
             write_op_run(&writes[w]);
         }

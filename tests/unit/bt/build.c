@@ -242,6 +242,8 @@ static void copied_body(void *arg, uint32_t, int *failed)
         fmt_pref want_leaf, got_leaf;
         cn_slice want_upper, got_upper;
         bool want_last = false, got_last = false;
+        // A release between step and decode must re-seek to this block, not the last key from the descent.
+        if (id == 2 * 128) atomic_fetch_add(&test->s.sm->release_gen, 1);
         CN_CHECK(bt_block_copy(&copied, &block, &copies, nullptr) == CN_OK);
         for (uint32_t row = 0; row < block.n_rows; row++, id++) CN_CHECK(block.columns[0][row] == id);
         CN_CHECK(bt_cursor_leaf_span(&cur, &want_leaf, &want_upper, &want_last) == CN_OK);
@@ -249,6 +251,7 @@ static void copied_body(void *arg, uint32_t, int *failed)
         CN_CHECK(want_leaf.page_id == got_leaf.page_id && want_last == got_last && want_upper.len == got_upper.len);
         CN_CHECK(want_upper.len == 0 || memcmp(want_upper.ptr, got_upper.ptr, want_upper.len) == 0);
         CN_CHECK(bt_next(&cur) == (id < n ? CN_OK : CN_EOF));
+        if (id == 7 * 128) atomic_fetch_add(&test->s.sm->release_gen, 1);
     }
     CN_CHECK(id == n);
     bt_cursor_close(&cur);

@@ -2,6 +2,9 @@
 #include "sort.h"
 
 #include <math.h>
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 
 enum : uint32_t {
     CY = 1u << 1 | 1u << 2,
@@ -1529,18 +1532,59 @@ bool exec_reduce_dense(uint8_t **states, const uint64_t *values, uint32_t n, uin
         double low, high;
         memcpy(&low, &lo, 8);
         high = low;
-        for (uint32_t i = 0; i < n; i++) {
-            uint64_t bits = values[i];
-            uint32_t exponent = (uint32_t)(bits >> 52) & 2047u;
-            if (exponent == 2047) return false;
-            uint32_t bit = exponent ? exponent - 1 : 0;
-            uint64_t mantissa = (bits & ((1ull << 52) - 1)) | ((uint64_t)(exponent != 0) << 52);
-            __int128 term = (__int128)mantissa << (bit % 64);
-            lanes[bit / 64] += bits >> 63 ? -term : term;
+        uint32_t at = 0;
+#ifdef __SSE2__
+        __m128d least = _mm_set1_pd(low), most = least;
+        for (; at + 2 <= n; at += 2) {
+            const __m128d pair = _mm_loadu_pd((const double *)(const void *)(values + at));
+            least = _mm_min_pd(pair, least);
+            most = _mm_max_pd(pair, most);
+        }
+        low = _mm_cvtsd_f64(_mm_min_pd(least, _mm_unpackhi_pd(least, least)));
+        high = _mm_cvtsd_f64(_mm_max_pd(most, _mm_unpackhi_pd(most, most)));
+#endif
+        for (; at < n; at++) {
             double value;
-            memcpy(&value, &bits, 8);
-            if (value < low || (value == low && bits < lo)) low = value, lo = bits;
-            if (value > high || (value == high && bits > hi)) high = value, hi = bits;
+            memcpy(&value, &values[at], 8);
+            low = value < low ? value : low;
+            high = value > high ? value : high;
+        }
+        // Equal values differ in bits only as zeros: the smallest takes +0 if any, the largest -0 if any. A NaN or an
+        // infinity is refused below.
+        memcpy(&lo, &low, 8);
+        memcpy(&hi, &high, 8);
+        for (uint32_t k = 0; (low == 0 || high == 0) && k < n; k++) {
+            double value;
+            memcpy(&value, &values[k], 8);
+            if (value == low && values[k] < lo) lo = values[k];
+            if (value == high && values[k] > hi) hi = values[k];
+        }
+        uint32_t most_bit = (uint32_t)(((fabs(low) > fabs(high) ? lo : hi) >> 52) & 2047u);
+        most_bit = most_bit ? most_bit - 1 : 0;
+        // Values within 10 binary orders of the largest: each significand moved up to its place above the window's
+        // floor fits 63 bits, and the sums of their high and low 32-bit halves over a batch each fit an int64. The
+        // rarer smaller ones go to the limbs one by one.
+        const uint32_t floor = most_bit > 10 ? most_bit - 10 : 0;
+        int64_t upper = 0, lower = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            const uint64_t bits = values[i], sign = 0 - (bits >> 63);
+            const uint32_t exponent = (uint32_t)(bits >> 52) & 2047u, bit = exponent ? exponent - 1 : 0;
+            const uint64_t mantissa = (bits & ((1ull << 52) - 1)) | (uint64_t)(exponent != 0) << 52;
+            if (exponent == 2047) return false;
+            if (bit < floor) {
+                const __int128 term = (__int128)mantissa << (bit % 64);
+                lanes[bit / 64] += sign ? -term : term;
+                continue;
+            }
+            const int64_t term = (int64_t)(((mantissa << (bit - floor)) ^ sign) - sign);
+            upper += term >> 32;
+            lower += term & 0xFFFFFFFF;
+        }
+        // The window's sum goes in 32-bit pieces, so no limb takes more than 96 bits from it.
+        const __int128 sum = ((__int128)upper << 32) + lower;
+        for (uint32_t c = 0; c < 3; c++) {
+            const int64_t piece = c == 2 ? (int64_t)(sum >> 64) : (int64_t)((uint64_t)(sum >> (32 * c)) & 0xFFFFFFFF);
+            lanes[(floor + 32 * c) / 64] += (__int128)piece << ((floor + 32 * c) % 64);
         }
         __int128 carry = 0;
         for (uint32_t i = 0; i < VAL_XACC36_LIMBS; i++) {

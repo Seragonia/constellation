@@ -346,7 +346,8 @@ void store_constraints_open(struct txn *txn, uint64_t graph, struct store_cat_cu
  */
 [[nodiscard]] cn_status store_iter_range(struct store_iter *iter, cn_slice low, cn_slice high);
 /* Packed keyspaces; CN_EOF after the last row. Values follow fmt_value_ref, including scalar encodings.
- * The iterator owns the bodies until its next call. */
+ * The iterator owns the bodies until its next call. With numbers, a run of base rows fills only the last column, the
+ * owner: the others are the range's own. */
 [[nodiscard]] cn_status store_iter_next_column(struct store_iter *iter, struct fmt_block *out, struct fmt_numbers *numbers);
 static inline cn_status store_iter_next_block(struct store_iter *iter, struct fmt_block *out)
 {

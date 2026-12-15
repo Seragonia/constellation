@@ -305,6 +305,9 @@ cn_status exec_top_threshold(exec_op *oper, struct exec_threshold *limit);
 bool exec_span_numbers(const struct exec_span *span, uint32_t n, uint64_t *out);
 cn_status exec_group_span(exec_op *oper, const struct exec_span *cols, uint32_t n_cols, uint32_t n,
                           struct exec_group_slot **cache, bool *taken);
+/* Whether oper is an Aggregate of nothing but count(*), whose input rows exec_count_add may give it by number. */
+bool exec_counts_rows(exec_op *oper);
+void exec_count_add(exec_op *oper, uint64_t rows);
 enum exec_reduction { REDUCE_NONE, REDUCE_COUNT, REDUCE_SUM, REDUCE_AVG, REDUCE_MIN, REDUCE_MAX };
 /* Whether several instances may share the operator's input. Counts kept for the next statement are filled by one
  * operator over the whole scan, so they are given up when that many rows would not fit. */

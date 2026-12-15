@@ -217,27 +217,33 @@ CN_TEST(u_api_parallel_scan)
         "MATCH (n:P) RETURN n.id AS i, n.g AS g ORDER BY g LIMIT 13",
         "MATCH (n:P)-[:R]->(m:P) RETURN count(*)",
         "MATCH (n:P) OPTIONAL MATCH (n)-[:R]->(m:P) RETURN count(m)",
+        "MATCH (a:P)-[:C]->(b:P)-[:C]->(c:P)-[:C]->(a) RETURN count(*), sum(a.id + 2 * b.id + 3 * c.id)",
         "MATCH (n:P) WHERE n.id <= 5 RETURN collect(n.id)[2]",
         "MATCH (n:P) WHERE rand() < 1.0 RETURN count(*)",
         "MATCH (n:P) RETURN sum(CASE WHEN n.id < 1000 THEN 1 / (n.id % 997) ELSE 9223372036854775807 + n.id END)",
     };
     enum { NQ = sizeof queries / sizeof queries[0] };
     static char expected[NQ][TEXT_MAX];
-    char path[MAX_PATH], nodes[MAX_PATH], edges[MAX_PATH], copy[1024];
+    char path[MAX_PATH], nodes[MAX_PATH], edges[MAX_PATH], cycles[MAX_PATH], copy[2048];
     scratch_path(path, sizeof path, "parallel");
     scratch_path(nodes, sizeof nodes, "parallel_nodes");
     scratch_path(edges, sizeof edges, "parallel_edges");
-    FILE *a = fopen(nodes, "wb"), *b = fopen(edges, "wb");
-    CN_CHECK(a && b);
+    scratch_path(cycles, sizeof cycles, "parallel_cycles");
+    FILE *a = fopen(nodes, "wb"), *b = fopen(edges, "wb"), *c = fopen(cycles, "wb");
+    CN_CHECK(a && b && c);
     for (uint32_t i = 1; i <= 262144; i++) {
         fprintf(a, "%u,%u,%s\n", i, i % 13, i % 3 == 0 ? "1.0" : i % 3 == 1 ? "1e25" : "-1e25");
         if (!(i % 5)) fprintf(b, "%u,%u\n", i, i - 1);
+        // Three nodes in a row make a cycle, and each has a relationship that closes none.
+        fprintf(c, "%u,%u\n%u,%u\n", i, i % 3 ? i % 262144 + 1 : i - 2, i, (i + 8999) % 262144 + 1);
     }
-    CN_CHECK(fclose(a) == 0 && fclose(b) == 0);
+    CN_CHECK(fclose(a) == 0 && fclose(b) == 0 && fclose(c) == 0);
     snprintf(copy, sizeof copy,
              "COPY P FROM '%s' {format:'csv',key:'id',header:false,columns:['id','g','x']}, "
              "R FROM '%s' {format:'csv',from:'src',to:'dst',from_label:'P',to_label:'P',header:false,"
-             "columns:['src','dst']}", nodes, edges);
+             "columns:['src','dst']}, "
+             "C FROM '%s' {format:'csv',from:'src',to:'dst',from_label:'P',to_label:'P',header:false,"
+             "columns:['src','dst']}", nodes, edges, cycles);
     const uint32_t workers[] = {1, 4, 16, 4};
     for (uint32_t j = 0; j < 4; j++) {
         cn_db db;
@@ -252,7 +258,7 @@ CN_TEST(u_api_parallel_scan)
             cn_status loaded = run(conn, CN_LANG_OPENCYPHER, copy);
             if (loaded != CN_OK) printf("load %u %s\n", loaded, cn_error_message(&error));
             CN_CHECK(loaded == CN_OK);
-            CN_CHECK(DeleteFileA(nodes) && DeleteFileA(edges));
+            CN_CHECK(DeleteFileA(nodes) && DeleteFileA(edges) && DeleteFileA(cycles));
         }
         for (uint32_t i = 0; i < NQ; i++) {
             atomic_store(&exec_test_instances, 0);

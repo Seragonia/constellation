@@ -522,13 +522,18 @@ static bool column_copy(struct exec_batch *held, uint32_t first, uint32_t rows, 
     if (exec_col_kind_of(held, col) != EXEC_COL_FIXED8 || exec_col_bound(held, col) != nullptr) return false;
     const uint64_t *values = exec_col_fixed(held, col) + first;
     const uint64_t *valid = exec_col_valid(held, col);
-    uint32_t seen = rows;
+    memcpy(data, values, 8 * (size_t)rows);
+    uint8_t all = 1;
     for (uint32_t row = 0; row < rows; row++) {
         const uint32_t at = first + row;
         flags[row] = valid[at / 64] >> (at % 64) & 1;
-        const uint64_t value = flags[row] ? values[row] : 0;
-        memcpy(data + 8 * (size_t)row, &value, sizeof value);
-        if (flags[row] && seen == rows) seen = row;
+        all &= flags[row];
+    }
+    // The first valid row tells the column's type; a null row reads as zero.
+    uint32_t seen = all ? 0 : rows;
+    for (uint32_t row = 0; !all && row < rows; row++) {
+        if (!flags[row]) memset(data + 8 * (size_t)row, 0, 8);
+        else if (seen == rows) seen = row;
     }
     if (seen == rows) return true;
     val_ref cell;
