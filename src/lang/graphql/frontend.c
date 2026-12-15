@@ -59,6 +59,25 @@ static struct gql_names names_of(struct lang_compile *compile)
         .arena = lang_compile_arena(compile), .run = lang_compile_scanner(compile)->ctx, .lobs = compile->ctx->lobs};
 }
 
+/* The operation's variables are the statement's parameters, in definition order, so a host binds them by name. */
+static cn_status variable_names(struct lang_compile *compile, struct gql_state *state)
+{
+    struct plan_arena *arena = lang_compile_arena(compile);
+    struct gql_names names = names_of(compile);
+    struct gql_node op_node, def;
+    plan_ref list = 0;
+    CN_TRY(gql_node_get(arena, state->operation, &op_node));
+    for (plan_ref ref = op_node.first; ref != 0; ref = def.next) {
+        plan_ref name = 0;
+        CN_TRY(gql_node_get(arena, ref, &def));
+        if (def.kind != GQL_VARIABLE_DEFINITION) continue;
+        CN_TRY(gql_name_span(&names, lang_compile_scanner(compile), def.name, 0, &name));
+        CN_TRY(plan_list_append(arena, &list, name));
+    }
+    lang_compile_set_params(compile, list);
+    return CN_OK;
+}
+
 static cn_status read_schema(struct lang_compile *compile, struct gql_state *state)
 {
     struct run_ctx *run = lang_compile_scanner(compile)->ctx;
@@ -123,6 +142,7 @@ static cn_status gql_step(struct lang_compile *compile, bool *done)
         }
         cn_slice name = compile->graphql_operation;
         CN_TRY(gql_operation_select(&state->parser, name.ptr, name.len, &state->operation));
+        CN_TRY(variable_names(compile, state));
         CN_TRY(read_schema(compile, state));
         state->stage = GQL_STAGE_SCHEMA;
         return LANG_YIELD;
@@ -142,6 +162,7 @@ static cn_status gql_step(struct lang_compile *compile, bool *done)
                               state->operation, state->graph));
         state->lower.param = compile->ctx->param;
         state->lower.param_ctx = compile->ctx->param_ctx;
+        state->lower.params = compile->params;
         state->stage = GQL_STAGE_LOWER;
         return LANG_YIELD;
     }

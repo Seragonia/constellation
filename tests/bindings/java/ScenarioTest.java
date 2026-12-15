@@ -84,7 +84,7 @@ public final class ScenarioTest {
         Run(Path file) throws Exception {
             Files.deleteIfExists(file);
             this.file = file;
-            database = Database.open(file.toString(), new Database.Options().flags(Database.OPEN_CREATE));
+            database = Database.open(file.toString(), new Database.Options().flags(Database.OPEN_CREATE | Database.OPEN_ALLOW_UNVERIFIED_FS));
         }
 
         private <T extends AutoCloseable> T name(String name, T handle) {

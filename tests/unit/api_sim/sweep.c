@@ -7,6 +7,7 @@
 #include "sch.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum phase : uint32_t { FIRST_OPEN, LATER_OPEN, CONNECT, PREPARE, EXECUTE, NEXT, PHASES };
@@ -17,7 +18,11 @@ enum : uint32_t { CLASS_MEM = OS_SIM_CALLS, CLASS_SCH, CLASSES };
 
 static const char statement[] = "UNWIND range(1, 2000) AS i CREATE (:N {i: i}) RETURN i";
 
+static const char join[] = "MATCH (a:N), (b:N) WHERE b.i = a.i + 1 RETURN count(*)";
+
 struct run {
+    const char *query;
+    uint64_t limit;
     cn_db db[2];
     cn_conn conn;
     cn_stmt stmt;
@@ -69,7 +74,9 @@ static void disarm(void)
 static cn_status open_db(uint32_t i, struct run *run)
 {
     const char *path = i == 0 ? "C:\\a.cndb" : "C:\\b.cndb";
-    cn_status status = cn_open(path, strlen(path), &options, &run->db[i], nullptr);
+    cn_open_options opts = options;
+    opts.memory_limit = run->limit;
+    cn_status status = cn_open(path, strlen(path), &opts, &run->db[i], nullptr);
     run->opened[i] = status == CN_OK;
     return status;
 }
@@ -93,9 +100,23 @@ static cn_status call(enum phase phase, struct run *run)
     switch (phase) {
     case FIRST_OPEN: return open_db(0, run);
     case LATER_OPEN: return open_db(1, run);
-    case CONNECT: return made(cn_connect(run->db[0], &run->conn, nullptr), &run->connected);
+    case CONNECT: {
+        cn_status status = made(cn_connect(run->db[0], &run->conn, nullptr), &run->connected);
+        if (status != CN_OK || run->query != join) return status;
+        cn_stmt setup;
+        cn_result rows;
+        status = cn_prepare(run->conn, CN_LANG_OPENCYPHER, statement, strlen(statement), 0, &setup, nullptr);
+        if (status != CN_OK) return status;
+        status = cn_execute(setup, &rows, nullptr);
+        if (status == CN_OK) {
+            status = drain(rows);
+            cn_result_close(rows);
+        }
+        cn_stmt_close(setup);
+        return status;
+    }
     case PREPARE:
-        return made(cn_prepare(run->conn, CN_LANG_OPENCYPHER, statement, strlen(statement), 0, &run->stmt, nullptr),
+        return made(cn_prepare(run->conn, CN_LANG_OPENCYPHER, run->query, strlen(run->query), 0, &run->stmt, nullptr),
                     &run->prepared);
     case EXECUTE: return made(cn_execute(run->stmt, &run->result, nullptr), &run->executed);
     case NEXT: return drain(run->result);
@@ -129,7 +150,7 @@ static void close_all(struct run *run, int *failed)
     if (run->connected) CN_CHECK(cn_disconnect(run->conn) == CN_OK);
     for (uint32_t i = 2; i-- > 0;)
         if (run->opened[i]) CN_CHECK(cn_close(run->db[i]) == CN_OK);
-    *run = (struct run){0};
+    *run = (struct run){.query = run->query, .limit = run->limit};
 }
 
 /* After the call failed: a halted database is opened again, which recovers it, and the statement runs; a failed
@@ -157,12 +178,12 @@ static cn_status again(enum phase phase, struct run *run, int *failed)
 /* For each class and each position n in it, from 1 until the phase makes fewer than n calls of the class: reset, run
  * the phases before, fail call n of the class inside the phase, check what a failure left and that the call then
  * succeeds, and that the run closes clean. *fired counts the faults that fired. */
-static void sweep(enum phase phase, uint32_t *fired, int *failed)
+static void sweep(enum phase phase, const char *query, uint64_t limit, uint32_t *fired, int *failed)
 {
     *fired = 0;
     for (uint32_t call_class = 0; call_class < CLASSES; call_class++) {
         for (uint64_t n = 1;; n++) {
-            struct run run = {0};
+            struct run run = {.query = query, .limit = limit};
             os_sim_reset(n * CLASSES + call_class);
             const struct held start = held_now();
             for (enum phase p = FIRST_OPEN; p < phase; p++) {
@@ -187,6 +208,7 @@ static void sweep(enum phase phase, uint32_t *fired, int *failed)
                            (unsigned)phase, call_class, (unsigned long long)n, (unsigned)status, (unsigned)next,
                            (unsigned long long)after.files, after.dirs, (unsigned long long)after.committed,
                            after.live, (int)after.claimed);
+                if (!clean || next != CN_OK) close_all(&run, failed);
                 CN_CHECK(clean && next == CN_OK);
             }
             close_all(&run, failed);
@@ -203,7 +225,7 @@ CN_TEST(f_api_open_sweep)
 {
     uint32_t fired = 0;
     for (enum phase phase = FIRST_OPEN; phase <= LATER_OPEN && !*failed; phase++) {
-        sweep(phase, &fired, failed);
+        sweep(phase, statement, options.memory_limit, &fired, failed);
         CN_CHECK(fired > 0);
     }
 }
@@ -218,7 +240,73 @@ CN_TEST(f_api_call_sweep)
 #endif
     uint32_t fired = 0;
     for (enum phase phase = CONNECT; phase < PHASES && !*failed; phase++) {
-        sweep(phase, &fired, failed);
+        sweep(phase, statement, options.memory_limit, &fired, failed);
         CN_CHECK(fired > 0 || (!points && (phase == CONNECT || phase == NEXT)));
+    }
+}
+
+CN_TEST(f_api_check_after_recovery_crash)
+{
+    static const char create[] = "CREATE (:N)";
+    static const char count[] = "MATCH (n:N) RETURN count(n)";
+    const uint32_t classes[] = {OS_SIM_CALL_WRITE, OS_SIM_CALL_RESIZE, OS_SIM_CALL_SYNC};
+    for (uint32_t i = 0; i < 3; i++) {
+        for (uint64_t nth = 1;; nth++) {
+            os_sim_reset(51);
+            struct run run = {0};
+            CN_CHECK(open_db(0, &run) == CN_OK && call(CONNECT, &run) == CN_OK);
+            CN_CHECK(cn_prepare(run.conn, CN_LANG_OPENCYPHER, create, sizeof create - 1, 0, &run.stmt, nullptr) == CN_OK);
+            for (uint32_t row = 0; row < 50; row++) {
+                CN_CHECK(call(EXECUTE, &run) == CN_OK && drain(run.result) == CN_OK);
+                CN_CHECK(cn_result_close(run.result) == CN_OK);
+            }
+            CN_CHECK(cn_stmt_close(run.stmt) == CN_OK && cn_disconnect(run.conn) == CN_OK);
+            os_sim_crash(OS_SIM_CRASH_LOSE, 0);
+            (void)cn_close(run.db[0]);
+            uint64_t cut = os_sim_calls(classes[i]) + nth;
+            os_sim_crash_at(classes[i], cut, OS_SIM_CRASH_LOSE, 0);
+            cn_status status = open_db(0, &run);
+            bool crashed = os_sim_calls(classes[i]) >= cut;
+            os_sim_fail_clear();
+            if (crashed) {
+                if (status == CN_OK) (void)cn_close(run.db[0]);
+                status = open_db(0, &run);
+            }
+            CN_CHECK(status == CN_OK && call(CONNECT, &run) == CN_OK);
+            CN_CHECK(cn_prepare(run.conn, CN_LANG_OPENCYPHER, count, sizeof count - 1, 0, &run.stmt, nullptr) == CN_OK);
+            cn_batch batch;
+            cn_value value;
+            CN_CHECK(call(EXECUTE, &run) == CN_OK && cn_result_next(run.result, &batch, nullptr) == CN_OK);
+            CN_CHECK(cn_batch_value(batch, 0, 0, &value) == CN_OK && value.type == CN_TYPE_INT64 && value.u.i64 == 50);
+            CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(run.result) == CN_OK);
+            CN_CHECK(cn_stmt_close(run.stmt) == CN_OK);
+            CN_CHECK(cn_check(run.conn, CN_CHECK_FULL, &run.result, nullptr) == CN_OK);
+            CN_CHECK(cn_result_next(run.result, &batch, nullptr) == CN_EOF && cn_result_close(run.result) == CN_OK);
+            CN_CHECK(cn_disconnect(run.conn) == CN_OK && cn_close(run.db[0]) == CN_OK);
+            if (!crashed) break;
+        }
+    }
+}
+
+CN_TEST(f_api_spill_sweep)
+{
+    static const char *const queries[] = {
+        "UNWIND range(1, 20000) AS i RETURN i % 8000 AS g, count(*) ORDER BY g LIMIT 1",
+        join};
+    static cn_error error;
+    cn_db database;
+    cn_open_options opts = options;
+    opts.memory_limit = 1u << 20;
+    os_sim_reset(1);
+    CN_CHECK(cn_open("C:\\a.cndb", 9, &opts, &database, &error) == CN_ERR_LIMIT_TOO_SMALL);
+    const char *digits = strpbrk(cn_error_message(&error), "0123456789");
+    CN_CHECK(digits != nullptr);
+    const uint64_t limit = strtoull(digits, nullptr, 10);
+    for (uint32_t i = 0; i < 2 && !*failed; i++) {
+        uint32_t fired = 0;
+        sweep(EXECUTE, queries[i], limit, &fired, failed);
+        CN_CHECK(fired > 0);
+        if (*failed) return;
+        sweep(NEXT, queries[i], limit, &fired, failed);
     }
 }

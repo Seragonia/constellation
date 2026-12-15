@@ -212,7 +212,7 @@ static uint8_t sort_match(struct sort_state *sst, uint32_t node, uint8_t a, uint
     const struct sort_input *x = sort_input_at(work, a), *y = sort_input_at(work, b);
     bool wins = x->has_head;
     if (wins && y->has_head) {
-        if (sst->spec.prefix_len >= 8 && work->prefix[a] != work->prefix[b]) wins = work->prefix[a] < work->prefix[b];
+        if (!sst->spec.compare && sst->spec.prefix_len >= 8 && work->prefix[a] != work->prefix[b]) wins = work->prefix[a] < work->prefix[b];
         else wins = sort_compare(sst, x->key, x->key_len, x->seq, y->key, y->key_len, y->seq) < 0;
     }
     work->losers[node] = wins ? b : a;
@@ -257,7 +257,7 @@ cn_status sort_pull_one(struct sort_state *sst, struct tmp_stream *out, bool *pu
     if (view.len >= src.len && view.ptr && input->key_len <= sst->spec.prefix_len) {
         src.reader = nullptr;
         src.mem = view.ptr;
-        if (input->reader.pos % (TMP_EXTENT_BYTES - 16) >= input->key_len) key = view.ptr - input->key_len;
+        if (input->reader.pos % TMP_PAYLOAD_BYTES >= input->key_len) key = view.ptr - input->key_len;
         input->reader.pos += src.len;
     }
     CN_TRY(sort_push(sst, out, key, input->key_len, input->seq, src));

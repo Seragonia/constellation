@@ -264,6 +264,38 @@ CN_TEST(u_gql_refusals)
     CN_CHECK(run_on_worker(refusals_body));
 }
 
+/* Forms of the standard's grammar: doubled quotes, \U with six digits, words that are not reserved here, and
+ * statements it does not allow. */
+static void forms_body(struct plan_test *test, const struct exec_funcs *funcs, int *failed)
+{
+    static const char *const accepts[] = {
+        "RETURN 'it''s' AS s",
+        "RETURN \"say \"\"hi\"\"\" AS s",
+        "RETURN '\\U01F600AB' AS s",
+        "RETURN 1 = 1 IS TRUE AS b",
+        "RETURN NOT 1 = 2 IS TRUE AS b",
+        "RETURN true OR false AND false AS b",
+        "RETURN 5-3 AS n",
+        "RETURN 'a' || 'b' || 'c' AS s",
+        "MATCH (edge) RETURN edge",
+        "MATCH DIFFERENT EDGES (a)-[e]->(b) RETURN e",
+    };
+    static const char *const rejects[] = {
+        "RETURN 0X1F AS n", "RETURN '\\U1F600' AS s", "MATCH (n)", "MATCH (TEMP n) RETURN n", "RETURN NO BINDINGS",
+    };
+    for (size_t i = 0; i < sizeof accepts / sizeof accepts[0]; i++)
+        if (!accepted(test, funcs, accepts[i])) *failed = 1;
+    for (size_t i = 0; i < sizeof rejects / sizeof rejects[0]; i++)
+        if (!rejected(test, funcs, rejects[i])) *failed = 1;
+    if (!refused(test, funcs, "CREATE GRAPH TYPE t AS { }", "GG02")) *failed = 1;
+    if (!refused(test, funcs, "USE /a/b MATCH (n) RETURN n", "GC01")) *failed = 1;
+}
+
+CN_TEST(u_gql_forms)
+{
+    CN_CHECK(run_on_worker(forms_body));
+}
+
 static void features_body(struct plan_test *test, const struct exec_funcs *funcs, int *failed)
 {
     static const struct {
@@ -314,8 +346,11 @@ static void features_body(struct plan_test *test, const struct exec_funcs *funcs
         {"GS16", "SESSION RESET ALL CHARACTERISTICS", "SESSION RESET ALL"},
         {"GE07", "RETURN true XOR false AS x", "RETURN true XOR AS x"},
         {"GF12", "RETURN cardinality([1, 2]) AS n", "RETURN cardinality() AS n"},
+        {"GF13", "RETURN char_length('ab') AS n, path_length(null) AS p, stddev_samp(1) AS s", "RETURN char_length() AS n"},
         {"GL01", "RETURN 0x1F AS n", "RETURN 0xG AS n"},
+        {"GL01", "RETURN 0x1F AS n", "RETURN 0X1F AS n"},
         {"GL02", "RETURN 0o17 AS n", "RETURN 0o8 AS n"},
+        {"GL02", "RETURN 0o17 AS n", "RETURN 0O17 AS n"},
     };
     for (size_t i = 0; i < sizeof features / sizeof features[0]; i++) {
         if (!accepted(test, funcs, features[i].accept) || !rejected(test, funcs, features[i].reject)) {

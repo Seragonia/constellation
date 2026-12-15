@@ -73,6 +73,7 @@ struct os_sim_node {
 
 struct os_file {
     uint32_t node;
+    uint64_t lock_start, lock_end;
     uint32_t align; /* transfer alignment of an asynchronous file */
     bool readable, writable, deny_read, deny_write;
     bool direct, overlapped, write_through;
@@ -248,7 +249,8 @@ static inline bool os_sim_in_range(uint64_t offset, uint32_t len)
 /* Creates (create) or checks the file that found names, as an os_file_open or directory-relative open asks. */
 cn_status os_sim_file_place(struct os_sim_found *found, uint32_t flags, bool create);
 cn_status os_sim_file_adopt(uint32_t node, uint32_t flags, bool renamable, os_file **out);
-[[nodiscard]] cn_status os_sim_file_write(uint32_t node, uint64_t offset, const void *src, uint32_t len);
+[[nodiscard]] bool os_sim_locked(const os_file *file, uint64_t offset, uint32_t bytes);
+cn_status os_sim_file_write(uint32_t node, uint64_t offset, const void *src, uint32_t len);
 [[nodiscard]] cn_status os_sim_file_resized(uint32_t node, uint64_t new_size);
 /* Called when the last handle or request on node goes. */
 void os_sim_file_release(uint32_t node);

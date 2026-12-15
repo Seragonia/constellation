@@ -1,5 +1,6 @@
 /* The default busy timeout under a checkpoint, over the real engine. */
 #include "engine_test.h"
+#include "ckpt_internal.h"
 
 /* A zero-initialized options struct writes 48 MB, over 10,000 pages, through the 8 MiB log in transactions of 500
  * nodes with a 900-byte inline string each, so log checkpoints run while the writes go on: no statement gets
@@ -29,4 +30,34 @@ CN_TEST(u_api_busy_default)
     CN_CHECK(logged > 5 * (8ull << 20)); // the log was restarted by checkpoints several times
     CN_CHECK(cn_disconnect(conn) == CN_OK && cn_close(database) == CN_OK);
     DeleteFileA(path);
+}
+
+cn_status api_db_ckpt(cn_db handle, struct ckpt **out);
+
+CN_TEST(u_api_reader_across_checkpoints)
+{
+    char path[MAX_PATH];
+    scratch_path(path, sizeof path, "reader_checkpoints");
+    cn_open_options opts = {.struct_size = sizeof opts, .threads = 2, .memory_limit = 64ull << 20,
+                            .flags = CN_OPEN_ALLOW_UNVERIFIED_FS, .log_bytes = FMT_LOG_BYTES_MIN};
+    cn_db db;
+    cn_conn reader, writer;
+    CN_CHECK(cn_open(path, strlen(path), &opts, &db, nullptr) == CN_OK);
+    CN_CHECK(cn_connect(db, &reader, nullptr) == CN_OK && cn_connect(db, &writer, nullptr) == CN_OK);
+    struct ckpt *ckp;
+    CN_CHECK(api_db_ckpt(db, &ckp) == CN_OK);
+    const char *count = "MATCH (n:A) RETURN count(n)";
+    CN_CHECK(cn_begin(reader, CN_TXN_READ_ONLY, nullptr) == CN_OK && query_i64(reader, count) == 0);
+    uint64_t start = buf_epoch(ckp->deps.buf, ckp->deps.db_slot);
+    uint32_t writes = 20 * (FMT_LOG_BYTES_MIN / FMT_PAGE_SIZE);
+    for (uint32_t i = 0; i < writes; i++) CN_CHECK(exec_text(writer, "CREATE (:A)") == CN_OK);
+    CN_CHECK(buf_epoch(ckp->deps.buf, ckp->deps.db_slot) >= start + 20);
+    CN_CHECK(query_i64(reader, count) == 0 && query_i64(writer, count) == writes);
+    struct cn_memory_stats stats = {.struct_size = sizeof stats};
+    CN_CHECK(cn_memory_stats(db, &stats) == CN_OK && stats.oldest_view_age_ms > 0);
+    CN_CHECK(sm_file_pages(ckp->sm) * FMT_PAGE_SIZE < (32ull << 20));
+    CN_CHECK(cn_rollback(reader) == CN_OK && query_i64(reader, count) == writes);
+    CN_CHECK(cn_memory_stats(db, &stats) == CN_OK && stats.oldest_view_age_ms == 0);
+    CN_CHECK(cn_disconnect(reader) == CN_OK && cn_disconnect(writer) == CN_OK && cn_close(db) == CN_OK);
+    CN_CHECK(DeleteFileA(path));
 }

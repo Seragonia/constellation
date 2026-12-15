@@ -344,6 +344,7 @@ static cn_status tmp_window_load(struct tmp_stream *stream, struct tmp_window *w
         if (batch) {
             tmp_join(stream, batch);
             batch->first = TMP_NONE;
+            batch->filled = 0;
         }
         return base_error_set(stream->ctx.error, CN_ERR_CORRUPT_TEMP, 0, "temp extent failed its checksum");
     }

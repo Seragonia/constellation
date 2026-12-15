@@ -450,17 +450,33 @@ static cn_status text_const(struct sparql_lower *lower, uint32_t len, plan_ref *
     return string_expr(lower, 0, &src, out);
 }
 
-/* The integer text in l->text[0, len) (an optional sign, then digits): int64 when it fits, else an xsd:integer
- * literal of its canonical digits. */
+/* Whether l->text[0, len) is the canonical form of an xsd:integer: no '+', no leading zero, no "-0". */
+static bool canonical_integer(const uint8_t *bytes, uint32_t len)
+{
+    uint32_t i = bytes[0] == '-';
+    if (i == len || (bytes[i] == '0' && (len - i > 1 || i == 1))) return false;
+    for (; i < len; i++)
+        if (bytes[i] < '0' || bytes[i] > '9') return false;
+    return true;
+}
+
+/* STRDT(lexical, xsd:integer): the exact term of a form that is not canonical or does not fit int64. */
+static cn_status integer_literal(struct sparql_lower *lower, uint64_t pos, plan_ref lexical, plan_ref *out)
+{
+    plan_ref datatype = 0;
+    struct sparql_term datatype_term;
+    CN_TRY(sparql_iri_term(lower, (const uint8_t *)xsd_integer, sizeof xsd_integer - 1, &datatype));
+    CN_TRY(sparql_rec_read(lower, datatype, &datatype_term, sizeof datatype_term));
+    return literal_call(lower, pos, "STRDT", lexical, datatype_term.expr, out);
+}
+
+/* The canonical integer text in l->text[0, len): int64 when it fits, else an xsd:integer literal. */
 static cn_status integer_term(struct sparql_lower *lower, uint64_t pos, uint32_t len, plan_ref *out)
 {
-    uint32_t i = 0;
     bool negative = lower->text[0] == '-';
-    if (lower->text[0] == '-' || lower->text[0] == '+') i++;
-    while (i + 1 < len && lower->text[i] == '0') i++;
     uint64_t magnitude = 0, max = negative ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX;
     bool fits = true;
-    for (uint32_t j = i; j < len && fits; j++)
+    for (uint32_t j = negative ? 1 : 0; j < len && fits; j++)
         fits = !ckd_mul(&magnitude, magnitude, 10) &&
                !ckd_add(&magnitude, magnitude, (uint64_t)(lower->text[j] - '0')) && magnitude <= max;
     plan_ref expr = 0;
@@ -469,78 +485,30 @@ static cn_status integer_term(struct sparql_lower *lower, uint64_t pos, uint32_t
         CN_TRY(sparql_const(lower, &value, &expr));
         return const_term(lower, expr, out);
     }
-    uint32_t n = 0;
-    if (negative) lower->text[n++] = '-';
-    memmove(lower->text + n, lower->text + i, len - i);
-    plan_ref lexical = 0, datatype = 0;
-    struct sparql_term datatype_term;
-    CN_TRY(text_const(lower, n + len - i, &lexical));
-    CN_TRY(sparql_iri_term(lower, (const uint8_t *)xsd_integer, sizeof xsd_integer - 1, &datatype));
-    CN_TRY(sparql_rec_read(lower, datatype, &datatype_term, sizeof datatype_term));
-    return literal_call(lower, pos, "STRDT", lexical, datatype_term.expr, out);
+    CN_TRY(text_const(lower, len, &expr));
+    return integer_literal(lower, pos, expr, out);
 }
 
-/* A string constant of the digits [pos, pos + len) of the text, after a '-' when negative. */
-static cn_status digits_const(struct sparql_lower *lower, uint64_t pos, uint64_t len, bool negative, plan_ref *out)
-{
-    static const cn_slice minus_bytes = {(const uint8_t *)"-", 1};
-    const struct base_src minus = base_src_slice(&minus_bytes);
-    struct sparql_text text = {lower->parse->scanner, pos};
-    const struct base_src digits = sparql_text_src(&text, len);
-    struct sparql_cat cat = {.parts = {{&minus, 0, negative ? 1 : 0}, {&digits, 0, len}}, .n = 2};
-    const struct base_src src = sparql_cat_src(&cat);
-    return string_expr(lower, pos, &src, out);
-}
-
-/* An integer token longer than l->text: its sign and leading zeros are dropped as integer_term does; the digits that
- * remain go to integer_term when they fit l->text, else to an xsd:integer literal. */
-static cn_status long_integer(struct sparql_lower *lower, const struct sparql_item *token, plan_ref *out)
-{
-    uint64_t start = 0, len = token->c;
-    bool negative = false;
-    while (start + 1 < len) {
-        uint32_t want = len - start < SPARQL_NAME_MAX ? (uint32_t)(len - start) : SPARQL_NAME_MAX, got = 0;
-        CN_TRY(lang_scan_read(lower->parse->scanner, token->offset + start, lower->text, want, &got));
-        if (got == 0) return CN_ERR_IO;
-        uint32_t skip = 0;
-        if (start == 0 && (lower->text[0] == '-' || lower->text[0] == '+')) {
-            negative = lower->text[0] == '-';
-            skip = 1;
-        }
-        while (skip < got && start + skip + 1 < len && lower->text[skip] == '0') skip++;
-        start += skip;
-        if (skip < got) break;
-    }
-    uint64_t digits = len - start;
-    if (digits < SPARQL_NAME_MAX) {
-        uint32_t sign = negative ? 1 : 0, got = 0;
-        lower->text[0] = '-';
-        CN_TRY(
-            lang_scan_read(lower->parse->scanner, token->offset + start, lower->text + sign, (uint32_t)digits, &got));
-        return integer_term(lower, token->offset, sign + got, out);
-    }
-    plan_ref lexical = 0, datatype = 0;
-    struct sparql_term datatype_term;
-    CN_TRY(digits_const(lower, token->offset + start, digits, negative, &lexical));
-    CN_TRY(sparql_iri_term(lower, (const uint8_t *)xsd_integer, sizeof xsd_integer - 1, &datatype));
-    CN_TRY(sparql_rec_read(lower, datatype, &datatype_term, sizeof datatype_term));
-    return literal_call(lower, token->offset, "STRDT", lexical, datatype_term.expr, out);
-}
-
+/* A number token is the literal of its own text, so an integer is native only when its text is canonical. */
 static cn_status number_term(struct sparql_lower *lower, const struct sparql_item *token, plan_ref *out)
 {
     uint16_t token_kind = token->kind;
     bool integer = token_kind == LANG_TOK_INTEGER || token_kind == SPARQL_T_INTEGER_POSITIVE ||
                    token_kind == SPARQL_T_INTEGER_NEGATIVE;
-    if (integer && token->c > SPARQL_NAME_MAX) return long_integer(lower, token, out);
     struct sparql_text text = {lower->parse->scanner, token->offset};
     const struct base_src src = sparql_text_src(&text, token->c);
+    plan_ref expr = 0;
+    if (integer && token->c > SPARQL_NAME_MAX) {
+        CN_TRY(string_expr(lower, token->offset, &src, &expr));
+        return integer_literal(lower, token->offset, expr, out);
+    }
     if (integer) {
         uint32_t got = 0;
         CN_TRY(lang_scan_read(lower->parse->scanner, token->offset, lower->text, (uint32_t)token->c, &got));
-        return integer_term(lower, token->offset, got, out);
+        if (canonical_integer(lower->text, got)) return integer_term(lower, token->offset, got, out);
+        CN_TRY(text_const(lower, got, &expr));
+        return integer_literal(lower, token->offset, expr, out);
     }
-    plan_ref expr = 0;
     if (token_kind == SPARQL_T_DOUBLE || token_kind == SPARQL_T_DOUBLE_POSITIVE ||
         token_kind == SPARQL_T_DOUBLE_NEGATIVE) {
         val_ref value = {.tag = FMT_TAG_FLOAT};
@@ -567,16 +535,6 @@ static cn_status term_is(struct sparql_lower *lower, const struct sparql_term *t
     *out = memcmp(bytes, iri, len) == 0;
     plan_arena_unpin(lower->arena, term->bytes);
     return CN_OK;
-}
-
-/* Whether l->text[0, len) is the canonical form of an xsd:integer: no '+', no leading zero, no "-0". */
-static bool canonical_integer(const uint8_t *bytes, uint32_t len)
-{
-    uint32_t i = bytes[0] == '-';
-    if (i == len || (bytes[i] == '0' && (len - i > 1 || i == 1))) return false;
-    for (; i < len; i++)
-        if (bytes[i] < '0' || bytes[i] > '9') return false;
-    return true;
 }
 
 /* String ( LANGTAG | '^^' Iri )? */

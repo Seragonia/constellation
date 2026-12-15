@@ -64,7 +64,7 @@ struct write_state {
     uint64_t set_id; /* the label set interned for the current step, kept across a wait */
     uint64_t key_id; /* the property key a row names, kept across a wait */
     uint64_t parent_key, ordinal;
-    bool gremlin, selected;
+    bool gremlin, selected, check_properties;
     uint32_t assigned;
     plan_ref names[NAME_KINDS];
     plan_ref name_ids[NAME_KINDS];
@@ -314,13 +314,7 @@ static cn_status independent_value(struct exec_ctx *ctx, plan_ref ref, uint32_t 
 {
     struct plan_expr root;
     CN_TRY(expr_get(ctx, ref, &root));
-    // The property type check still runs when the full expression is evaluated.
-    if (root.kind == PLAN_EXPR_CALL && root.child_count == 1 && root.arg <= UINT32_MAX) {
-        const struct func_entry *entry = exec_func_get(ctx->funcs, (uint32_t)root.arg);
-        if (!entry || entry->name_len != 14 || memcmp(entry->name, "property:value", 14)) return CN_OK;
-        CN_TRY(plan_list_get(ctx->arena, root.children, 0, &ref));
-        CN_TRY(expr_get(ctx, ref, &root));
-    }
+
     bool arith = root.kind == PLAN_EXPR_ARITH;
     for (uint32_t i = 0; i < (arith ? root.child_count : 1); i++) {
         plan_ref at = ref;
@@ -459,6 +453,7 @@ static cn_status write_open(exec_op *oper, struct exec_ctx *ctx)
     CN_TRY(plan_sem_get(ctx->arena, &sem));
     state->keep_null = sem.cmp_mode == VAL_CMP_GREMLIN && !sem.drop_null_properties;
     state->gremlin = sem.cmp_mode == VAL_CMP_GREMLIN;
+    state->check_properties = sem.cmp_mode == VAL_CMP_CYPHER && sem.result_kind == PLAN_RESULT_BAG;
     struct write_plan plan;
     bool found = false;
     CN_TRY(exec_compiled_load(ctx, oper->node, &plan, sizeof plan, &found));
@@ -727,6 +722,83 @@ static cn_status label_step(exec_op *oper, struct write_state *state, const stru
     return store_node_set_labels(ctx->txn, &state->ws, ctx->wait, state->graph, owner->node, state->set_id);
 }
 
+static bool scalar_property(uint8_t tag)
+{
+    return tag != FMT_TAG_MAP && tag != FMT_TAG_NODE && tag != FMT_TAG_RELATIONSHIP && tag != FMT_TAG_PATH &&
+           tag != FMT_TAG_LIST && tag != FMT_TAG_SET && tag != FMT_TAG_VALUE_MAP && tag != FMT_TAG_OBJECT_PATH &&
+           tag != FMT_TAG_PROPERTY;
+}
+
+struct property_copy {
+    struct fn_out list;
+    val_ref value;
+};
+
+static void property_release(struct exec_ctx *ctx, struct property_copy *copy)
+{
+    if (copy->value.tag == FMT_TAG_LOB_REF)
+        exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)copy->value.u.raw);
+    copy->value.tag = FMT_TAG_NULL;
+}
+
+static cn_status property_value(struct exec_ctx *ctx, val_ref *value, struct property_copy *copy)
+{
+    uint8_t tag = fn_tag(value);
+    if (scalar_property(tag)) return CN_OK;
+    if (tag != FMT_TAG_LIST) return exec_error(ctx, CN_ERR_TYPE, EXEC_DETAIL_PROPERTY_TYPE, nullptr, 0);
+    struct fn_iter iter;
+    val_ref key, item;
+    CN_TRY(fn_iter_open(&iter, ctx, value));
+    uint32_t types = 0;
+    const uint32_t numbers = (1u << FMT_TAG_INTEGER) | (1u << FMT_TAG_FLOAT);
+    cn_status status;
+    while ((status = fn_iter_next(&iter, &key, &item)) == CN_OK) {
+        tag = fn_tag(&item);
+        if (item.tag == FMT_TAG_LOB_REF) exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)item.u.raw);
+        if (tag == FMT_TAG_FALSE) tag = FMT_TAG_TRUE;
+        types |= 1u << tag;
+        if (!scalar_property(tag) || fn_is_null(&item) || ((types & (types - 1)) && types != numbers)) {
+            status = exec_error(ctx, CN_ERR_TYPE, EXEC_DETAIL_PROPERTY_TYPE, nullptr, 0);
+            break;
+        }
+    }
+    fn_iter_close(&iter);
+    if (status != CN_EOF) return status;
+    if (types != numbers) return CN_OK;
+    struct fn_out *list = &copy->list;
+    CN_TRY(fn_iter_open(&iter, ctx, value));
+    fn_out_init(list, ctx, FMT_TAG_LIST);
+    while ((status = fn_iter_next(&iter, &key, &item)) == CN_OK) {
+        if (item.tag == FMT_TAG_INTEGER) item = (val_ref){.tag = FMT_TAG_FLOAT, .u.f = (double)item.u.i};
+        status = fn_out_item(list, &item);
+        if (status != CN_OK) break;
+    }
+    fn_iter_close(&iter);
+    if (status == CN_EOF) {
+        CN_TRY(fn_out_keep(list, value));
+        copy->value = *value;
+        return CN_OK;
+    }
+    fn_out_close(list);
+    return status;
+}
+
+static cn_status property_write(struct exec_ctx *ctx, struct write_state *state, const struct store_owner *owner,
+                                uint64_t key, const val_ref *value, bool set)
+{
+    struct property_copy copy = {0};
+    val_ref stored;
+    if (state->check_properties && value) {
+        stored = *value;
+        CN_TRY(property_value(ctx, &stored, &copy));
+        value = &stored;
+    }
+    cn_status status = set ? store_prop_set(ctx->txn, &state->ws, ctx->wait, owner, key, value)
+                           : store_prop_put(ctx->txn, &state->ws, ctx->wait, owner, key, value);
+    property_release(ctx, &copy);
+    return status;
+}
+
 /* The properties of a new element, phase first onwards. */
 static cn_status props_step(exec_op *oper, struct write_state *state, const struct wstep *step_def,
                             const struct exec_batch *batch, uint32_t row, const struct store_owner *owner,
@@ -744,7 +816,7 @@ static cn_status props_step(exec_op *oper, struct write_state *state, const stru
         if (null && state->merge && state->null_error)
             return exec_error(ctx, CN_ERR_SEMANTIC, EXEC_DETAIL_MERGE_NULL, nullptr, 0);
         if (!null || (state->keep_null && src_value.tag == FMT_TAG_NULL))
-            CN_TRY(store_prop_put(ctx->txn, &state->ws, ctx->wait, owner, key, &src_value));
+            CN_TRY(property_write(ctx, state, owner, key, &src_value, false));
         memset(&state->ws, 0, sizeof state->ws);
     }
     return CN_OK;
@@ -1037,7 +1109,7 @@ static cn_status prop_put(exec_op *oper, struct write_state *state, const struct
 {
     struct exec_ctx *ctx = exec_op_ctx(oper);
     if (value != nullptr && value->tag == FMT_TAG_NULL && !state->keep_null) value = nullptr;
-    CN_TRY(store_prop_put(ctx->txn, &state->ws, ctx->wait, owner, key, value));
+    CN_TRY(property_write(ctx, state, owner, key, value, false));
     memset(&state->ws, 0, sizeof state->ws);
     return CN_OK;
 }
@@ -1249,7 +1321,7 @@ static cn_status step_run(exec_op *oper, struct write_state *state, const struct
     if (state->keep_null && step_def.values != 0 && value.tag == FMT_TAG_NULL)
         return store_prop_put(ctx->txn, &state->ws, ctx->wait, &owner, key, &value);
     if (value.tag == FMT_TAG_UNBOUND) value.tag = FMT_TAG_NULL;
-    return store_prop_set(ctx->txn, &state->ws, ctx->wait, &owner, key, &value);
+    return property_write(ctx, state, &owner, key, &value, true);
 }
 
 /* The input row, then what Create made after it. */
@@ -1519,6 +1591,7 @@ static cn_status write_push(exec_op *oper, struct exec_batch *batch)
 }
 
 struct assignment {
+    struct property_copy copy;
     exec_op *oper;
     plan_ref values;
 };
@@ -1526,14 +1599,16 @@ struct assignment {
 static cn_status assign_value(void *arg, struct store_update *row, uint32_t n)
 {
     CN_ASSERT(n == 1);
-    const struct assignment *a = arg;
+    struct assignment *a = arg;
     struct exec_ctx *ctx = exec_op_ctx(a->oper);
+    property_release(ctx, &a->copy);
     struct exec_batch *batch = exec_out(a->oper);
     val_ref node = exec_element(FMT_TAG_NODE, (uint64_t[]){wstate_of(a->oper)->graph, row->node}, 2);
     CN_TRY(exec_row_append(ctx, batch, &node, 1));
     cn_status status = exec_exprs_eval(ctx, a->values, 0, batch, 0, &row->value);
     exec_batch_clear(batch);
-    return status;
+    CN_TRY(status);
+    return wstate_of(a->oper)->check_properties ? property_value(ctx, &row->value, &a->copy) : CN_OK;
 }
 
 static cn_status selection_finish(exec_op *oper, struct write_state *state)
@@ -1559,6 +1634,7 @@ static cn_status selection_finish(exec_op *oper, struct write_state *state)
         cn_status status = store_rebuild(ctx->txn, ctx->wait, state->graph, state->key_id, ids->bits,
                                          ids->limit, ids->count, item ? assign_value : change.enabled ? exec_update_apply : nullptr,
                                          item ? (void *)&a : (void *)&change, item);
+        property_release(ctx, &a.copy);
         if (status == CN_EOF) state->collect = TARGET_REPLAY;
         else {
             CN_TRY(status);

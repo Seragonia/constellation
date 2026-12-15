@@ -276,3 +276,32 @@ CN_TEST(u_ckpt_halt_first_wins)
     CN_CHECK(stats.halted == CN_ERR_IO);
     ck_stop(tst);
 }
+
+CN_TEST(f_recover_crash_in_recover)
+{
+    struct ck_test *tst = &ck_test;
+    const uint32_t classes[] = {OS_SIM_CALL_WRITE, OS_SIM_CALL_RESIZE, OS_SIM_CALL_SYNC};
+    for (uint32_t i = 0; i < 3; i++) {
+        for (uint64_t nth = 1;; nth++) {
+            bool verified;
+            CN_CHECK(ck_start(tst, 51, "C:\\ck.db") && ck_create(tst));
+            CN_CHECK(os_file_create_durable(tst->file, tst->path, &verified) == CN_OK && ck_recover(tst, 0) == CN_OK);
+            for (uint32_t row = 0; row < 50; row++) CN_CHECK(rl_load(tst, row, 1) == CN_OK);
+            os_sim_crash(OS_SIM_CRASH_LOSE, 0);
+            CN_CHECK(ck_temp_reopen(tst));
+            uint64_t cut = os_sim_calls(classes[i]) + nth;
+            os_sim_crash_at(classes[i], cut, OS_SIM_CRASH_LOSE, 0);
+            cn_status status = ck_recover(tst, 0);
+            bool crashed = os_sim_calls(classes[i]) >= cut;
+            os_sim_fail_clear();
+            if (crashed) {
+                CN_CHECK(ck_temp_reopen(tst) && ck_recover(tst, 0) == CN_OK);
+            } else {
+                CN_CHECK(status == CN_OK && tst->info.batches == 50);
+            }
+            CN_CHECK(rl_check_rows(tst, 50));
+            ck_stop(tst);
+            if (!crashed) break;
+        }
+    }
+}

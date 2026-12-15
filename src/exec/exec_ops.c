@@ -1313,7 +1313,7 @@ struct long_rows {
     bool sorter_done;
 };
 static_assert(LONG_AT + sizeof(struct long_rows) <= SIDE_BUF);
-static_assert(SIDE_BUF + SORT_PAYLOAD_ROOM <= MEM_SLAB_BYTES);
+static_assert(SIDE_BUF + SORT_PAYLOAD_ROOM + SORT_COMBINE_MAX <= MEM_SLAB_BYTES);
 
 struct sort_state {
     struct sorter sorter;
@@ -1479,6 +1479,14 @@ static cn_status sort_columns(exec_op *oper, const struct exec_batch *batch, str
     return CN_OK;
 }
 
+/* The heap's top key as plain text: a string rank with no escaped byte. */
+static bool heap_text(const uint8_t *top, cn_slice *text)
+{
+    if (top[0] < 3 || top[1] != FMT_RANK_STRING || memchr(top + 2, 0, top[0] - 3)) return false;
+    *text = (cn_slice){top + 2, top[0] - 3u};
+    return true;
+}
+
 cn_status exec_top_threshold(exec_op *oper, struct exec_threshold *limit)
 {
     const struct sort_state *state = PRIV(struct sort_state, oper);
@@ -1491,10 +1499,7 @@ cn_status exec_top_threshold(exec_op *oper, struct exec_threshold *limit)
     if (state->heap_fixed) {
         memcpy(&limit->integer, top + HEAP_SLOT - 8 * state->n_keys, 8);
         limit->descending = keys[0].descending != 0;
-    } else if (state->n_keys == 1 && !keys[0].descending && top[0] >= 3 && top[1] == FMT_RANK_STRING &&
-               !memchr(top + 2, 0, top[0] - 3)) {
-        limit->text = (cn_slice){top + 2, top[0] - 3u};
-    } else return CN_OK;
+    } else if (state->n_keys != 1 || keys[0].descending || !heap_text(top, &limit->text)) return CN_OK;
     limit->col = keys[0].col;
     return CN_OK;
 }
@@ -1574,7 +1579,6 @@ static cn_status key_put(struct key_sink *sink, const uint8_t *bytes, uint32_t n
         memcpy(sink->buf + sink->len, bytes, n);
         sink->len += n;
     } else {
-        if (state->combine) return CN_ERR_UNSUPPORTED;
         if (!sink->spilled) {
             CN_TRY(long_open(sink->oper));
             CN_TRY(tmp_stream_append(&long_of(state)->rows, (cn_slice){sink->buf, sink->len}));
@@ -1625,22 +1629,24 @@ static cn_status sort_key(exec_op *oper, const struct exec_batch *batch, uint32_
             CN_TRY(exec_exprs_eval(ctx, state->keys, i, batch, row, &value));
             sink.invert = spec.descending != 0;
         }
-        cn_status status = CN_OK;
         if (i == state->order_key) {
-            uint32_t taken = 0;
-            status = exec_value_bytes(ctx, &value, buf + sink.len, EXEC_KEY_WINDOW - sink.len, &taken);
-            if (status == CN_ERR_INTERNAL) status = CN_ERR_UNSUPPORTED; /* past the window */
-            if (status == CN_OK && sink.invert)
-                for (uint32_t byte = sink.len; byte < sink.len + taken; byte++) buf[byte] = (uint8_t)~buf[byte];
-            sink.len += taken;
-            sink.total += taken;
+            struct fn_text order;
+            CN_TRY(fn_text_open(&order, ctx, &value));
+            if (!order.large) {
+                CN_TRY(key_write(&sink.base, order.bytes, (uint32_t)order.len));
+            } else {
+                for (uint64_t at = 0; at < order.len;) {
+                    uint8_t bytes[2048];
+                    uint32_t n = order.len - at < sizeof bytes ? (uint32_t)(order.len - at) : sizeof bytes;
+                    CN_TRY(fn_text_at(&order, at, bytes, n));
+                    CN_TRY(key_write(&sink.base, bytes, n));
+                    at += n;
+                }
+            }
         } else {
             exec_mode_value(state->mode, &value);
-            status = val_key(&value, state->mode, ctx->run.pool, &sink.base);
+            CN_TRY(val_key(&value, state->mode, ctx->run.pool, &sink.base));
         }
-        if (status == CN_ERR_UNSUPPORTED && state->combine)
-            return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0, "sort key longer than 32,000 bytes");
-        CN_TRY(status);
     }
     *len = sink.total;
     return CN_OK;
@@ -1802,6 +1808,8 @@ static cn_status pending_first(struct sort_state *state, const struct long_rec *
     return CN_OK;
 }
 
+static cn_status combined_append(exec_op *oper, struct exec_batch *out, cn_slice payload);
+
 /* The output of a Sort with long rows: the sorter's records and the long rows, each in order, merged by key. A record
  * is decoded into out only while out has room for a row. */
 static cn_status merge_output(exec_op *oper)
@@ -1853,16 +1861,22 @@ static cn_status merge_output(exec_op *oper)
         if (lr->pending && have_long) CN_TRY(pending_first(state, &rec, &from_sorter));
         if (from_sorter) {
             cn_slice payload = {(uint8_t *)state->record.ptr + SORT_KEY_ROOM, lr->payload_len};
-            CN_TRY(exec_row_decode_append(ctx, out, payload));
+            if (state->combine) CN_TRY(combined_append(oper, out, payload));
+            else CN_TRY(exec_row_decode_append(ctx, out, payload));
             lr->pending = false;
         } else {
             uint8_t *buf = (uint8_t *)state->side.ptr + SIDE_BUF;
             if (rec.pay_len > SORT_PAYLOAD_ROOM) return CN_ERR_INTERNAL;
+            if (state->combine) {
+                if (rec.pay_len > SORT_COMBINE_MAX) return CN_ERR_CORRUPT_TEMP;
+                buf += SORT_PAYLOAD_ROOM;
+            }
             CN_TRY(stream_read(&lr->rows, rec.key_at + rec.key_len, buf, rec.pay_len));
-            CN_TRY(exec_row_decode_append(ctx, out, (cn_slice){buf, rec.pay_len}));
+            if (state->combine) CN_TRY(combined_append(oper, out, (cn_slice){buf, rec.pay_len}));
+            else CN_TRY(exec_row_decode_append(ctx, out, (cn_slice){buf, rec.pay_len}));
             lr->next++;
         }
-        if (!state->drops) payload_refs(ctx, out, out->rows - 1u, exec_batch_phys(out), false);
+        if (!state->combine && !state->drops) payload_refs(ctx, out, out->rows - 1u, exec_batch_phys(out), false);
         state->left--;
     }
     oper->phase = SORT_DONE;
@@ -2198,13 +2212,13 @@ static cn_status sort_rows(exec_op *oper, struct exec_batch *batch)
                 }
             }
         }
+        cn_slice top_text;
         if (plain && state->heap && state->heap_len == state->heap_cap && state->n_keys == 1 &&
-            !keys[0].descending && state->heap[0] >= 3 && state->heap[1] == FMT_RANK_STRING &&
-            !memchr(state->heap + 2, 0, state->heap[0] - 3)) {
+            !keys[0].descending && heap_text(state->heap, &top_text)) {
             val_ref value;
             exec_cell_get(batch, keys[0].col, row, &value);
             if (value.tag == FMT_TAG_STRING &&
-                key_order(value.u.s.ptr, (uint32_t)value.u.s.len, state->heap + 2, state->heap[0] - 3) >= 0) {
+                key_order(value.u.s.ptr, (uint32_t)value.u.s.len, top_text.ptr, (uint32_t)top_text.len) >= 0) {
                 state->seq++;
                 continue;
             }
@@ -2213,7 +2227,10 @@ static cn_status sort_rows(exec_op *oper, struct exec_batch *batch)
         if (key_len > EXEC_KEY_WINDOW) {
             // The key's window lies over the heap's slots in the record slab, so the heap ends here.
             heap_release(oper);
-            CN_TRY(exec_row_encode(batch, row, scratch + SORT_KEY_ROOM, SORT_PAYLOAD_ROOM, &payload_len));
+            if (state->combine)
+                CN_TRY(combine_payload(oper, batch, row, scratch + SORT_KEY_ROOM, &payload_len));
+            else
+                CN_TRY(exec_row_encode(batch, row, scratch + SORT_KEY_ROOM, SORT_PAYLOAD_ROOM, &payload_len));
             CN_TRY(long_add(oper, scratch + SORT_KEY_ROOM, payload_len, key_len));
         } else {
             const uint32_t short_len = (uint32_t)key_len;

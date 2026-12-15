@@ -17,6 +17,7 @@ struct cols {
     uint64_t base;  /* the columns passed through; what the operator adds comes after and is one group */
     uint64_t shift; /* Merge numbers its columns after the outer row, which its output leaves out */
     plan_ref same;  /* the list the row was started from, while nothing was added */
+    plan_ref prefix; /* the list holding the first base columns while out does not: most operators keep them */
     uint8_t flags;  /* of every new column's type */
     bool quads;
 };
@@ -54,6 +55,11 @@ static cn_status put(struct cols *row, uint64_t idx, const struct plan_column *c
         return base_error_set(row->err, CN_ERR_UNSUPPORTED, 0, "more than 65,535 columns in one row");
     plan_ref ref = 0;
     const plan_ref none = 0;
+    for (uint64_t i = 0; idx < row->base && row->prefix != 0 && i < row->base; i++) {
+        CN_TRY(plan_list_get(row->arena, row->prefix, i, &ref));
+        CN_TRY(pc_array_set(&row->out, i, &ref));
+    }
+    if (idx < row->base) row->prefix = 0;
     CN_TRY(col_new(row, col, &ref));
     for (; row->n < idx; row->n++) CN_TRY(pc_array_set(&row->out, row->n, &none));
     CN_TRY(pc_array_set(&row->out, idx, &ref));
@@ -80,18 +86,14 @@ static cn_status copy(struct cols *row, uint64_t idx, plan_ref ref, uint32_t gro
     return put(row, idx, &col);
 }
 
-/* Starts the row from the columns of list, which pass through. */
+/* Starts the row from the columns of list, which pass through; out takes them only when one is replaced, so an
+ * operator adding a column to a wide row copies the list a block at a time. */
 static cn_status base_of(struct cols *row, plan_ref list)
 {
     uint64_t count = 0;
     CN_TRY(plan_list_count(row->arena, list, &count));
-    for (uint64_t i = 0; i < count; i++) {
-        plan_ref ref = 0;
-        CN_TRY(plan_list_get(row->arena, list, i, &ref));
-        CN_TRY(pc_array_set(&row->out, i, &ref));
-    }
     row->n = row->base = count;
-    row->same = list;
+    row->same = row->prefix = list;
     return CN_OK;
 }
 
@@ -219,6 +221,43 @@ static cn_status pair_cols(struct cols *row, const struct plan_node *node)
     return CN_OK;
 }
 
+/* A Union whose maps start at their keys: each child gives the columns it covers that no earlier child gave, read in
+ * one pass over the maps; a column no child has is a value. */
+static cn_status ranged_cols(struct cols *row, const struct plan_node *node, const struct plan_set_op *params)
+{
+    uint64_t width = 0;
+    for (uint64_t branch = 0; branch < node->child_count; branch++) {
+        plan_ref map = 0, start = 0, list = 0;
+        uint64_t n_map = 0, n_child = 0;
+        CN_TRY(plan_list_get(row->arena, params->columns, branch, &map));
+        CN_TRY(plan_list_get(row->arena, params->keys, branch, &start));
+        CN_TRY(plan_list_count(row->arena, map, &n_map));
+        CN_TRY(child_cols(row->arena, node, branch, &list));
+        CN_TRY(plan_list_count(row->arena, list, &n_child));
+        if (start + n_map > width) width = start + n_map;
+        for (uint64_t j = 0; j < n_map; j++) {
+            plan_ref src = 0, ref = 0, held = 0;
+            struct plan_column col;
+            CN_TRY(plan_list_get(row->arena, map, j, &src));
+            if (start + j < row->n) CN_TRY(pc_array_get(&row->out, start + j, &held));
+            if (src == PLAN_COL_NONE || held != 0) continue;
+            if (src >= n_child) return bad(row, "a set operator column past its input");
+            CN_TRY(plan_list_get(row->arena, list, src, &ref));
+            CN_TRY(obj_get(row->arena, ref, &col, sizeof col));
+            col.type = (struct plan_type){.tags = ANY, .flags = row->flags};
+            col.group = 0;
+            CN_TRY(put(row, start + j, &col));
+        }
+    }
+    for (uint64_t i = 0; i < width; i++) {
+        plan_ref held = 0;
+        struct plan_column col = {.type = {.tags = ANY, .flags = row->flags}, .kind = PLAN_COL_VALUE};
+        if (i < row->n) CN_TRY(pc_array_get(&row->out, i, &held));
+        if (held == 0) CN_TRY(put(row, i, &col));
+    }
+    return CN_OK;
+}
+
 /* Union, Intersect, Except: output column i is a column of each child, or of none; the first child that has it gives
  * its kind and name. Without a map the children's columns match by position. */
 static cn_status set_op_cols(struct cols *row, const struct plan_node *node, plan_ref first)
@@ -226,6 +265,7 @@ static cn_status set_op_cols(struct cols *row, const struct plan_node *node, pla
     struct plan_set_op params;
     CN_TRY(obj_get(row->arena, node->params, &params, sizeof params));
     if (params.columns == 0) return base_of(row, first);
+    if (node->op == PLAN_OP_UNION && params.keys != 0) return ranged_cols(row, node, &params);
     plan_ref map = 0;
     uint64_t width = 0;
     CN_TRY(plan_list_get(row->arena, params.columns, 0, &map));
@@ -409,7 +449,12 @@ static cn_status node_cols(struct cols *row, const struct plan_node *node, plan_
 static cn_status finish(struct cols *row, plan_ref node_ref)
 {
     plan_ref list = row->same;
-    for (uint64_t i = 0; row->same == 0 && i < row->n; i++) {
+    uint64_t from = 0;
+    if (row->same == 0 && row->prefix != 0) {
+        CN_TRY(plan_list_copy(row->arena, row->prefix, row->base, &list));
+        from = row->base;
+    }
+    for (uint64_t i = from; row->same == 0 && i < row->n; i++) {
         plan_ref ref = 0;
         CN_TRY(pc_array_get(&row->out, i, &ref));
         // A front end may number a column past ones nothing fills (a sub-plan placed where the row is narrower than

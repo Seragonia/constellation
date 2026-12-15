@@ -51,7 +51,29 @@ static cn_status one_row(struct cy_bind *bind, plan_ref inner, plan_ref *out)
     return cy_node(bind, PLAN_OP_AGGREGATE, inner, &group, sizeof group, out);
 }
 
-/* CALL { query }: an Apply of the subquery, whose returned columns join the row. */
+/* CALL (scope) { query }: the variables the scope names must be defined; the subquery reads the row's variables as
+ * CALL { } does. */
+static cn_status scope_check(struct cy_bind *bind, plan_ref scope)
+{
+    struct lang_ast list;
+    uint64_t count = 0;
+    CN_TRY(cy_ast(bind, scope, &list));
+    CN_TRY(cy_count(bind, &list, &count));
+    for (uint64_t i = 0; i < count; i++) {
+        plan_ref ref = 0;
+        struct lang_ast var;
+        struct cy_var found_var;
+        bool found = false;
+        CN_TRY(cy_child(bind, &list, i, &ref));
+        CN_TRY(cy_ast(bind, ref, &var));
+        CN_TRY(cy_lookup(bind, &var, &found_var, &found));
+        if (!found) return cy_undefined(bind, &var, "variable not defined");
+    }
+    return CN_OK;
+}
+
+/* CALL { query }: an Apply of the subquery, whose returned columns join the row; OPTIONAL CALL keeps a row the
+ * subquery gives nothing for, with nulls. */
 static cn_status subquery_step(struct cy_bind *bind, struct cy_bind_frame *frame, plan_ref query)
 {
     if (frame->state == 0) {
@@ -67,7 +89,8 @@ static cn_status subquery_step(struct cy_bind *bind, struct cy_bind_frame *frame
     if (got.col == 0) CN_TRY(one_row(bind, inner, &inner));
     CN_TRY(cy_source(bind, &outer));
     uint32_t n_cols = bind->ctx.n_cols;
-    CN_TRY(cy_apply(bind, outer, inner, n_cols, PLAN_JOIN_INNER, PLAN_COL_NONE, &apply));
+    const uint8_t join = frame->node.flags & CY_FLAG_OPTIONAL ? PLAN_JOIN_LEFT : PLAN_JOIN_INNER;
+    CN_TRY(cy_apply(bind, outer, inner, n_cols, join, PLAN_COL_NONE, &apply));
     bind->ctx.plan = apply;
     for (uint32_t j = 0; j < got.col; j++) {
         plan_ref name = 0;
@@ -1060,6 +1083,11 @@ cn_status cy_clause_step(struct cy_bind *bind)
     struct lang_ast node;
     CN_TRY(cy_child(bind, &frame->node, 0, &target));
     CN_TRY(cy_ast(bind, target, &node));
+    if (node.kind == LANG_AST_LIST) {
+        if (frame->state == 0) CN_TRY(scope_check(bind, target));
+        CN_TRY(cy_child(bind, &frame->node, 1, &target));
+        return subquery_step(bind, frame, target);
+    }
     if (node.kind == CY_AST_QUERY) return subquery_step(bind, frame, target);
     return procedure_step(bind, frame, target);
 }

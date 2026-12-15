@@ -5,9 +5,11 @@ import datetime
 import decimal
 import gc
 import io
+import uuid
 
 import constellation as cn
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 # COPY runs only on the engine: the test stub refuses cn_bind_arrow_source.
@@ -144,6 +146,8 @@ TYPES = [
     (pa.array([{"y": "s", "x": 1}, None]), "{x: 1, y: 's'}", None),
     (union(dense=True), "5", "'s'"),
     (union(dense=False), "5", "'s'"),
+    (pa.nulls(2), None, None),
+    (pa.array([-1, None], pa.timestamp("ns")), "localdatetime('1969-12-31T23:59:59.999999999')", None),
 ]
 
 
@@ -158,6 +162,71 @@ def test_copy_each_arrow_type(db, array, first, second):
         query = f"MATCH (a:P {{id: 1}}), (b:P {{id: 2}}) RETURN a.v {same(first)}, b.v {same(second)}"
         params = {"d": decimal.Decimal("-123.45")} if first == "$d" else None
         assert fetched(conn, query, params) == [(True, True)]
+
+
+@engine_only
+def test_copy_an_arrow_uuid_column(db):
+    value = uuid.UUID(int=0x0123456789ABCDEF0123456789ABCDEF)
+    column = pa.ExtensionArray.from_storage(pa.uuid(), pa.array([value.bytes], pa.binary(16)))
+    with db.connect() as conn:
+        assert copied(conn, pa.table({"id": [1], "u": column})) == (1, 1, 0)
+        assert fetched(conn, "MATCH (p:P) RETURN p.u") == [(value,)]
+
+
+@engine_only
+def test_repeated_loads_stay_flat(db):
+    # Each load gives back what it held: the statement memory after 200 loads is what it was after the first.
+    def table(load):
+        ids = range(load * 100, load * 100 + 100)
+        return pa.table({"id": pa.array(ids, pa.int64()), "s": [f"v{i}" for i in ids]})
+
+    with db.connect() as conn:
+        assert copied(conn, table(0)) == (100, 100, 0)
+        first = db.memory_stats()["statement_bytes"]
+        for load in range(1, 201):
+            assert copied(conn, table(load)) == (100, 100, 0)
+        assert db.memory_stats()["statement_bytes"] == first
+
+
+@engine_only
+@pytest.mark.parametrize("codec", ["none", "snappy", "gzip"])
+def test_parquet_export_reads_in_pyarrow(db, codec):
+    # Every column class, a column of nulls only and a result of no rows, as pyarrow reads the file.
+    value = uuid.UUID(int=0x0123456789ABCDEF0123456789ABCDEF)
+    query = (
+        "UNWIND [1, 2] AS i RETURN 's' + toString(i) AS s, $b AS b, $u AS u, date('2024-02-29') AS d, "
+        "localtime('12:00:01.5') AS lt, time('12:00:01Z') AS t, localdatetime('1600-01-01T00:00') AS ldt, "
+        "datetime('2024-01-02T03:04:05Z') AS dt, CASE i WHEN 1 THEN $d1 ELSE $d2 END AS dec, null AS n"
+    )
+    params = {"b": b"\x00\x01", "u": value, "d1": decimal.Decimal("1.5"), "d2": decimal.Decimal("2.25")}
+    row = {
+        "s": "s1",
+        "b": b"\x00\x01",
+        "u": value,
+        "d": datetime.date(2024, 2, 29),
+        "lt": datetime.time(12, 0, 1, 500000),
+        "t": datetime.time(12, 0, 1),
+        "ldt": datetime.datetime(1600, 1, 1),
+        "dt": datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.UTC),
+        "dec": decimal.Decimal("1.50"),
+        "n": None,
+    }
+    cases = [
+        (query, params, [row, {**row, "s": "s2", "dec": decimal.Decimal("2.25")}]),
+        ("UNWIND [] AS i RETURN i", None, []),
+    ]
+    with db.connect() as conn:
+        for text, bound, expected in cases:
+            out = io.BytesIO()
+            with conn.prepare(f"COPY ({text}) TO $out {{format: 'parquet', outer_codec: '{codec}'}}") as stmt:
+                stmt.bind_sink("out", out)
+                stmt.execute(bound).close()
+            got = pq.read_table(io.BytesIO(out.getvalue())).to_pylist()
+            # pyarrow gives a UUID column as uuid.UUID or as its 16 bytes, by version.
+            for cells in got:
+                if isinstance(cells.get("u"), bytes):
+                    cells["u"] = uuid.UUID(bytes=cells["u"])
+            assert got == expected
 
 
 @engine_only

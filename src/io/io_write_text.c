@@ -13,7 +13,7 @@
 
 #define RDF_NS "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
 
-enum text_mode : uint8_t { TEXT_RAW, TEXT_CSV_QUOTED, TEXT_TSV, TEXT_NT_STRING, TEXT_NT_IRI, TEXT_XML, TEXT_JSON, TEXT_HEX };
+enum text_mode : uint8_t { TEXT_RAW, TEXT_CSV_QUOTED, TEXT_TSV, TEXT_CSV_MATCH, TEXT_NT_STRING, TEXT_NT_IRI, TEXT_XML, TEXT_JSON, TEXT_HEX };
 
 struct text_sink {
     struct val_sink base;
@@ -86,12 +86,14 @@ static cn_status text_write(struct val_sink *base, const uint8_t *bytes, uint32_
             CN_TRY(io_write_put(w, pair, 2));
         }
         return CN_OK;
+    case TEXT_CSV_MATCH:
     case TEXT_TSV:
         if (!sink->different) {
             bool same;
             CN_TRY(io_csv_match(&w->null_text, sink->n - n, (cn_slice){bytes, n}, &same));
             sink->different = !same;
         }
+        if (sink->mode == TEXT_CSV_MATCH) return CN_OK;
         for (uint32_t i = 0; i < n; i++)
             sink->bad |= bytes[i] == w->dialect.delimiter || bytes[i] == '\n' || bytes[i] == '\r';
         return io_write_put(w, bytes, n);
@@ -159,14 +161,23 @@ static cn_status csv_string(struct io_write_state *w, const val_ref *v)
     return put_byte(w, w->dialect.quote);
 }
 
-static cn_status csv_null(struct io_write_state *w)
+static cn_status csv_null(struct io_write_state *w, bool validate)
 {
     uint8_t buf[1024];
     for (uint64_t off = 0; off < w->null_text.len;) {
         uint32_t got = 0;
         CN_TRY(w->null_text.read_at(&w->null_text, off, buf, sizeof buf, &got));
         if (got == 0) return CN_ERR_INTERNAL;
-        CN_TRY(io_write_put(w, buf, got));
+        if (validate) {
+            for (uint32_t i = 0; i < got; i++) {
+                uint8_t c = buf[i];
+                if (c == w->dialect.delimiter || c == '\r' || c == '\n' ||
+                    (c && (c == w->dialect.quote || c == w->dialect.escape)))
+                    return base_error_set(w->ctx->run.error, CN_ERR_ARGUMENT, 0, "invalid CSV null_text");
+            }
+        } else {
+            CN_TRY(io_write_put(w, buf, got));
+        }
         off += got;
     }
     return CN_OK;
@@ -176,9 +187,9 @@ static cn_status csv_value(struct io_write_state *w, const val_ref *v)
 {
     switch (v->tag) {
     case FMT_TAG_NULL:
-    case FMT_TAG_UNBOUND: return csv_null(w);
-    case FMT_TAG_TRUE: return put_cstr(w, "true");
-    case FMT_TAG_FALSE: return put_cstr(w, "false");
+    case FMT_TAG_UNBOUND: return csv_null(w, false);
+    case FMT_TAG_TRUE:
+    case FMT_TAG_FALSE:
     case FMT_TAG_INTEGER:
     case FMT_TAG_FLOAT:
     case FMT_TAG_DATE:
@@ -186,7 +197,16 @@ static cn_status csv_value(struct io_write_state *w, const val_ref *v)
     case FMT_TAG_TIME:
     case FMT_TAG_LOCAL_DATETIME:
     case FMT_TAG_DATETIME:
-    case FMT_TAG_DURATION: return raw_text(w, v);
+    case FMT_TAG_DURATION: {
+        if (!w->null_text.len) return raw_text(w, v);
+        struct text_sink check = {.base.write = text_write, .w = w, .mode = TEXT_CSV_MATCH};
+        CN_TRY(val_text(v, VAL_TEXT_PLAIN, &check.base));
+        if (check.different || check.n != w->null_text.len) return raw_text(w, v);
+        if (!w->dialect.quote) return io_write_lossy(w, "holds a value that reads back as null");
+        CN_TRY(put_byte(w, w->dialect.quote));
+        CN_TRY(csv_null(w, false));
+        return put_byte(w, w->dialect.quote);
+    }
     case FMT_TAG_STRING: return csv_string(w, v);
     case FMT_TAG_LOB_REF:
         if (inner_tag(v) == FMT_TAG_STRING) return csv_string(w, v);
@@ -1056,7 +1076,7 @@ static cn_status graph_props_csv(struct io_write_state *w, const val_ref *map, u
         CN_TRY(graph_name_at(g, &at, &len));
         CN_TRY(put_byte(w, w->dialect.delimiter));
         if (!have || len != key_len || (len > 0 && memcmp(g->name, g->key, len) != 0)) {
-            CN_TRY(csv_null(w));
+            CN_TRY(csv_null(w, false));
             continue;
         }
         CN_TRY(graph_value(w, &value));
@@ -1083,7 +1103,7 @@ static cn_status graph_node(struct io_write_state *w, const struct exec_batch *b
     CN_TRY(exec_cell_read(w->ctx, batch, 2, row, buf, &v));
     if (xml) CN_TRY(graph_labels(w, &v, TEXT_XML, "<data key=\"labels\">", "</data>", &any));
     if (!xml) CN_TRY(graph_labels(w, &v, TEXT_CSV_QUOTED, quote, quote, &any));
-    if (!xml && !any) CN_TRY(csv_null(w));
+    if (!xml && !any) CN_TRY(csv_null(w, false));
     w->col = 5;
     CN_TRY(exec_cell_read(w->ctx, batch, 5, row, buf, &v));
     if (xml) {
@@ -1187,6 +1207,8 @@ uint32_t io_write_text_tags(uint8_t format)
 
 cn_status io_write_text_open(struct io_write_state *w)
 {
+    if (w->format == IO_FMT_CSV || w->format == IO_FMT_TSV || w->format == IO_FMT_CSV_PAIR)
+        CN_TRY(csv_null(w, true));
     switch (w->format) {
     case IO_FMT_CSV:
     case IO_FMT_TSV: return w->header ? csv_header(w) : CN_OK;

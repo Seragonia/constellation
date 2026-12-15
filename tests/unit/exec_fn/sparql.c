@@ -32,28 +32,13 @@ static val_ref sp_iri(const char *text)
     return (val_ref){.tag = FMT_TAG_IRI, .u.s = {(const uint8_t *)text, strlen(text)}};
 }
 
-static val_ref sp_dec(const char *text)
-{
-    static uint8_t slots[4][64];
-    static uint32_t next;
-    uint8_t *bytes = slots[next++ % 4];
-    const cn_slice slice = {(const uint8_t *)text, strlen(text)};
-    struct base_src src = base_src_slice(&slice);
-    /* the render sink keeps the encoding's bytes as they come */
-    struct fn_render render = {{fn_render_write}, (char *)bytes, 0, 64};
-    val_ref out = {.tag = FMT_TAG_NULL};
-    if (val_dec_parse(&src, &render.base) != CN_OK) return out;
-    base_cursor cur = {bytes, bytes + render.len};
-    return val_decode(&cur, &out) ? out : (val_ref){.tag = FMT_TAG_NULL};
-}
-
 static void terms_body(void *, uint32_t, int *failed)
 {
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
     const val_ref unbound = {.tag = FMT_TAG_UNBOUND}, yes = {.tag = FMT_TAG_TRUE};
     val_ref blank = {.tag = FMT_TAG_BLANK_NODE}, iri = sp_iri("http://example.org/a"), chat = sp_lang("chat", "fr");
     CN_CHECK(sp_gives("STR", &iri, 1, "'http://example.org/a'") && sp_gives("STR", &chat, 1, "'chat'"));
-    val_ref numbers[] = {fn_i(-7), fn_f(1500.0), fn_f(0.25), sp_dec("2"), sp_dec("-0.50")};
+    val_ref numbers[] = {fn_i(-7), fn_f(1500.0), fn_f(0.25), fn_dec("2"), fn_dec("-0.50")};
     CN_CHECK(sp_gives("STR", &numbers[0], 1, "'-7'") && sp_gives("STR", &numbers[1], 1, "'1.5E3'"));
     CN_CHECK(sp_gives("STR", &numbers[2], 1, "'2.5E-1'") && sp_gives("STR", &numbers[3], 1, "'2.0'"));
     CN_CHECK(sp_gives("STR", &numbers[4], 1, "'-0.50'") && sp_gives("STR", &yes, 1, "'true'"));
@@ -68,13 +53,13 @@ static void terms_body(void *, uint32_t, int *failed)
     CN_CHECK(sp_gives("ISLITERAL", &chat, 1, "true") && sp_gives("ISLITERAL", &blank, 1, "false"));
     CN_CHECK(sp_gives("ISNUMERIC", &numbers[4], 1, "true") && sp_gives("ISNUMERIC", &text, 1, "false"));
     CN_CHECK(sp_gives("ISIRI", &unbound, 1, "error") && sp_gives("BOUND", &unbound, 1, "false"));
-    val_ref same[] = {fn_i(1), sp_dec("1")}, twin[] = {sp_lang("a", "en"), sp_lang("a", "en")};
+    val_ref same[] = {fn_i(1), fn_dec("1")}, twin[] = {sp_lang("a", "en"), sp_lang("a", "en")};
     CN_CHECK(sp_gives("SAMETERM", same, 2, "false") && sp_gives("SAMETERM", twin, 2, "true"));
     val_ref firsts[] = {unbound, unbound, fn_i(3), fn_i(4)};
     CN_CHECK(sp_gives("COALESCE", firsts, 4, "3") && sp_gives("COALESCE", firsts, 2, "error"));
     val_ref branch[] = {fn_s(""), fn_i(1), fn_i(2)};
     CN_CHECK(sp_gives("IF", branch, 3, "2"));
-    branch[0] = sp_dec("0.5");
+    branch[0] = fn_dec("0.5");
     CN_CHECK(sp_gives("IF", branch, 3, "1"));
     branch[0] = iri;
     CN_CHECK(sp_gives("IF", branch, 3, "error"));
@@ -193,7 +178,7 @@ CN_TEST(u_fn_sparql_case)
 static void numbers_body(void *, uint32_t, int *failed)
 {
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
-    val_ref values[] = {fn_i(-2), fn_f(2.5), fn_f(-2.5), fn_f(-0.4), sp_dec("-2.5"), sp_dec("1.2"), sp_dec("-1.2")};
+    val_ref values[] = {fn_i(-2), fn_f(2.5), fn_f(-2.5), fn_f(-0.4), fn_dec("-2.5"), fn_dec("1.2"), fn_dec("-1.2")};
     CN_CHECK(sp_gives("ABS", &values[0], 1, "2") && sp_gives("ROUND", &values[1], 1, "3.0"));
     CN_CHECK(sp_gives("ROUND", &values[2], 1, "-2.0") && sp_gives("ROUND", &values[3], 1, "-0.0"));
     CN_CHECK(sp_gives("CEIL", &values[2], 1, "-2.0") && sp_gives("FLOOR", &values[2], 1, "-3.0"));
@@ -328,17 +313,17 @@ static void typed_aggregates_body(void *, uint32_t, int *failed)
     val_ref counted[] = {unbound, fn_i(4), fn_s("x")};
     CN_CHECK(sp_agg("COUNT", 1, counted, 3, "2") && sp_agg("COUNT", 0, counted, 3, "3"));
     CN_CHECK(sp_agg("COUNT", 1, counted, 0, "0"));
-    val_ref ints[] = {fn_i(4), fn_i(5)}, mixed[] = {fn_i(1), sp_dec("2.5")}, scales[] = {sp_dec("1.50"), fn_i(2)};
+    val_ref ints[] = {fn_i(4), fn_i(5)}, mixed[] = {fn_i(1), fn_dec("2.5")}, scales[] = {fn_dec("1.50"), fn_i(2)};
     CN_CHECK(sp_agg("SUM", 1, ints, 2, "9") && sp_agg("SUM", 1, mixed, 2, "3.5") &&
              sp_agg("SUM", 1, scales, 2, "3.50"));
     const struct exec_agg_vtab *cy_sum = fn_find(1, "sum", 1)->impl;
-    val_ref price = sp_dec("1.25"), total;
+    val_ref price = fn_dec("1.25"), total;
     cy_sum->init(&fixture.ctx, sp_state);
     CN_CHECK(cy_sum->step(&fixture.ctx, sp_state, &price, 1) == CN_OK);
     CN_CHECK(cy_sum->finalize(&fixture.ctx, sp_state, &total) == CN_OK && total.tag == FMT_TAG_DECIMAL &&
              fn_is(&total, "1.25"));
     cy_sum->close(&fixture.ctx, sp_state);
-    val_ref floats[] = {fn_i(1), fn_f(0.5), sp_dec("0.25")};
+    val_ref floats[] = {fn_i(1), fn_f(0.5), fn_dec("0.25")};
     CN_CHECK(sp_agg("SUM", 1, floats, 2, "1.5") && sp_agg("SUM", 1, floats, 3, "1.75"));
     CN_CHECK(sp_agg("SUM", 1, ints, 0, "0") && sp_agg("SUM", 1, (val_ref[]){unbound, fn_i(4)}, 2, "4"));
     CN_CHECK(sp_agg("SUM", 1, (val_ref[]){fn_i(1), fn_s("a")}, 2, "error"));
@@ -352,7 +337,7 @@ static void typed_aggregates_body(void *, uint32_t, int *failed)
     CN_CHECK(sp_agg("AVG", 1, texty, 2, "error"));
     /* two partial states merge: the integers of one join the decimal total of the other */
     const struct exec_agg_vtab *sum = fn_find(5, "SUM", 1)->impl;
-    val_ref left[] = {fn_i(1), sp_dec("0.5")}, right[] = {fn_i(2)}, merged;
+    val_ref left[] = {fn_i(1), fn_dec("0.5")}, right[] = {fn_i(2)}, merged;
     sum->init(&fixture.ctx, sp_state);
     sum->init(&fixture.ctx, sp_other);
     CN_CHECK(sum->step(&fixture.ctx, sp_state, &left[0], 1) == CN_OK);
@@ -360,7 +345,7 @@ static void typed_aggregates_body(void *, uint32_t, int *failed)
     CN_CHECK(sum->step(&fixture.ctx, sp_other, &right[0], 1) == CN_OK);
     CN_CHECK(sum->merge(&fixture.ctx, sp_state, sp_other) == CN_OK);
     CN_CHECK(sum->finalize(&fixture.ctx, sp_state, &merged) == CN_OK && fn_is(&merged, "3.5"));
-    val_ref order[] = {fn_i(3), sp_dec("2.5"), fn_f(2.75)};
+    val_ref order[] = {fn_i(3), fn_dec("2.5"), fn_f(2.75)};
     CN_CHECK(sp_agg("MIN", 1, order, 3, "2.5") && sp_agg("MAX", 1, order, 3, "3"));
     val_ref lone[] = {unbound};
     CN_CHECK(sp_agg("MIN", 1, order, 0, "error") && sp_agg("MAX", 1, lone, 1, "error"));
@@ -386,7 +371,7 @@ CN_TEST(u_fn_sparql_typed_aggregates)
 static void casts_body(void *, uint32_t, int *failed)
 {
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
-    val_ref values[] = {fn_i(3), fn_f(2.5), sp_dec("1.50"), fn_s("x"), sp_lang("a", "en"), sp_iri("http://a")};
+    val_ref values[] = {fn_i(3), fn_f(2.5), fn_dec("1.50"), fn_s("x"), sp_lang("a", "en"), sp_iri("http://a")};
     CN_CHECK(sp_gives("DATATYPE", &values[0], 1, "<" XSD "integer>") &&
              sp_gives("DATATYPE", &values[1], 1, "<" XSD "double>"));
     CN_CHECK(sp_gives("DATATYPE", &values[2], 1, "<" XSD "decimal>") &&

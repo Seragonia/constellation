@@ -145,7 +145,6 @@ struct base_error {
     cn_status code;
     uint32_t detail;
     uint32_t phase;
-    uint8_t retryable;
     uint8_t token[32];
     char language_code[BASE_LANGUAGE_CODE_BYTES]; /* the longest TCK name is 49 bytes */
     char message[BASE_ERROR_MESSAGE_BYTES];
@@ -154,7 +153,7 @@ struct base_error {
     uint8_t name_len;
     uint8_t suggestion_count;
     uint8_t suggestion_len[BASE_DIAG_SUGGESTIONS];
-    uint8_t pad[2];
+    uint8_t pad[3];
     uint8_t names[1 + BASE_DIAG_SUGGESTIONS][BASE_DIAG_NAME_BYTES];
 };
 static_assert(sizeof(struct base_error) == 792 && alignof(struct base_error) <= 8);
@@ -536,6 +535,13 @@ uint16_t base_ucd_block(uint32_t code_point);
 int base_ucd_category_find(const uint8_t *name, size_t len);
 int base_ucd_script_find(const uint8_t *name, size_t len);
 int base_ucd_block_find(const uint8_t *name, size_t len);
+/* Normalization: the canonical combining class; the full canonical, or with compat the compatibility, decomposition,
+ * Hangul syllables included, written to out with its length returned (the code point itself when it has none); the
+ * primary composite of two code points, 0 when they have none. Any thread. */
+enum : uint32_t { BASE_UCD_DECOMPOSITION_MAX = 18 };
+uint8_t base_ucd_class(uint32_t code_point);
+size_t base_ucd_decompose(uint32_t code_point, bool compat, uint32_t out[BASE_UCD_DECOMPOSITION_MAX]);
+uint32_t base_ucd_compose(uint32_t first, uint32_t second);
 
 typedef struct base_siphash {
     uint64_t v0, v1, v2, v3;

@@ -1,4 +1,4 @@
-/* Unicode code point classes, simple case folding and full case mappings over the generated tables. */
+/* Unicode code point classes, simple case folding, full case mappings and normalization over the generated tables. */
 #include "base.h"
 
 #include "ucd_table.h"
@@ -182,4 +182,69 @@ int base_ucd_block_find(const uint8_t *name, size_t len)
     for (size_t i = 0; i < sizeof ucd_block_names / sizeof ucd_block_names[0]; i++)
         if (ucd_loose_equal(name, len, ucd_block_names[i])) return (int)i;
     return -1;
+}
+
+static_assert(UCD_DECOMPOSITION_MAX == BASE_UCD_DECOMPOSITION_MAX);
+
+uint8_t base_ucd_class(uint32_t code_point)
+{
+    return (uint8_t)UCD_VALUE(ucd_class_runs, code_point, 0);
+}
+
+/* Hangul syllables, by the algorithm of chapter 3.12: 19 leading, 21 vowel and 28 trailing jamo. */
+enum : uint32_t {
+    HANGUL_S = 0xAC00,
+    HANGUL_L = 0x1100,
+    HANGUL_V = 0x1161,
+    HANGUL_T = 0x11A7,
+    HANGUL_V_COUNT = 21,
+    HANGUL_T_COUNT = 28,
+    HANGUL_N = HANGUL_V_COUNT * HANGUL_T_COUNT,
+    HANGUL_COUNT = 19 * HANGUL_N
+};
+
+size_t base_ucd_decompose(uint32_t code_point, bool compat, uint32_t out[BASE_UCD_DECOMPOSITION_MAX])
+{
+    if (code_point - HANGUL_S < HANGUL_COUNT) {
+        uint32_t index = code_point - HANGUL_S, trail = index % HANGUL_T_COUNT;
+        out[0] = HANGUL_L + index / HANGUL_N;
+        out[1] = HANGUL_V + index % HANGUL_N / HANGUL_T_COUNT;
+        out[2] = HANGUL_T + trail;
+        return trail == 0 ? 2 : 3;
+    }
+    size_t low = 0, high = sizeof ucd_decomposition / sizeof ucd_decomposition[0];
+    while (low < high) {
+        size_t mid = low + (high - low) / 2;
+        if (ucd_decomposition[mid][0] < code_point)
+            low = mid + 1;
+        else
+            high = mid;
+    }
+    const uint32_t *row = low < sizeof ucd_decomposition / sizeof ucd_decomposition[0] ? ucd_decomposition[low] : nullptr;
+    const uint32_t len = row != nullptr && row[0] == code_point ? row[compat ? 4 : 2] : 0;
+    if (len == 0) {
+        out[0] = code_point;
+        return 1;
+    }
+    for (uint32_t i = 0; i < len; i++) out[i] = ucd_decomposition_pool[row[compat ? 3 : 1] + i][0];
+    return len;
+}
+
+uint32_t base_ucd_compose(uint32_t first, uint32_t second)
+{
+    if (first - HANGUL_L < 19 && second - HANGUL_V < HANGUL_V_COUNT)
+        return HANGUL_S + ((first - HANGUL_L) * HANGUL_V_COUNT + second - HANGUL_V) * HANGUL_T_COUNT;
+    if (first - HANGUL_S < HANGUL_COUNT && (first - HANGUL_S) % HANGUL_T_COUNT == 0 && second - HANGUL_T - 1 < HANGUL_T_COUNT - 1)
+        return first + second - HANGUL_T;
+    size_t low = 0, high = sizeof ucd_composite / sizeof ucd_composite[0];
+    while (low < high) {
+        size_t mid = low + (high - low) / 2;
+        const uint32_t *row = ucd_composite[mid];
+        if (row[0] < first || (row[0] == first && row[1] < second))
+            low = mid + 1;
+        else
+            high = mid;
+    }
+    if (low == sizeof ucd_composite / sizeof ucd_composite[0]) return 0;
+    return ucd_composite[low][0] == first && ucd_composite[low][1] == second ? ucd_composite[low][2] : 0;
 }

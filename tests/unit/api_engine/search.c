@@ -178,6 +178,13 @@ CN_TEST(u_api_engine_search_fulltext_shapes)
                              "OPTIONS {indexConfig: {`fulltext.analyzer`: 'trigram'}}") == CN_OK);
     CN_CHECK(rows_are(conn, "CALL fts.search('notes', 'red', 10) YIELD node RETURN node.k ORDER BY node.k", "10;11;"));
     CN_CHECK(rows_are(conn, "CALL fts.search('notes', 'green', 10) YIELD node RETURN type(node), node.k", "R|10;"));
+    CN_CHECK(exec_text(conn, "CREATE ()-[:R {k:13, a:'blue', b:'blue'}]->()") == CN_OK);
+    CN_CHECK(rows_are(conn, "CALL fts.search('notes','blue',10) YIELD node RETURN node.k", "13;"));
+    CN_CHECK(rows_are(conn, "CALL fts.count('notes','blue') YIELD count AS c RETURN c", "1;"));
+    CN_CHECK(exec_text(conn, "CREATE (:Article {a:'blue', b:'red'})") == CN_OK);
+    CN_CHECK(exec_text(conn, "CREATE FULLTEXT INDEX articles FOR (n:Article) ON EACH [n.a, n.b]") == CN_OK);
+    CN_CHECK(rows_are(conn, "CALL fts.search('articles','blue',1) YIELD score AS s "
+                            "CALL fts.search('articles','blue red',10) YIELD score RETURN score = 2*s", "true;"));
     CN_CHECK(exec_text(conn, "CREATE (:Empty {t: 'Constellation'})") == CN_OK);
     CN_CHECK(
         rows_are(conn, "CALL fts.search('fulltext_Empty_t', 'tell', 10) YIELD node RETURN node.t", "Constellation;"));
@@ -205,6 +212,12 @@ CN_TEST(u_api_engine_search_vector)
     CN_CHECK(exec_text(conn, "CREATE VECTOR INDEX vecs FOR (n:V) ON n.v OPTIONS {indexConfig: "
                              "{`vector.dimensions`: 2, `vector.similarity_function`: 'euclidean'}}") == CN_OK);
     CN_CHECK(rows_are(conn, nearest, "1|0;3|0.5;2|2;"));
+    CN_CHECK(rows_are(conn, "CALL vector.search_exact('V', 'v', [1.0, 2.0], 0, 'l2') YIELD node RETURN node.k", ""));
+    CN_CHECK(fails_with(conn, "CALL vector.search_exact('V', 'v', [1.0, 2.0], -1, 'l2') YIELD node RETURN node",
+                        CN_ERR_ARGUMENT, "k must be nonnegative", nullptr));
+    CN_CHECK(fails_with(conn, "CALL vector.search_approx('vecs', [1.0, 2.0, 3.0], 1) YIELD node RETURN node",
+                        CN_ERR_ARGUMENT, "the query has 3 dimensions, the index 2", nullptr));
+    CN_CHECK(exec_text(conn, "CREATE (:V {v: [0.0/0.0, 1.0]})") == CN_ERR_ARGUMENT);
     CN_CHECK(rows_are(conn, "CALL vector.search_approx('vecs', [1.0, 0.0], 2, {nprobe: 4}) YIELD node RETURN node.k",
                       "1;3;"));
     CN_CHECK(
@@ -296,6 +309,16 @@ CN_TEST(u_api_engine_search_approx)
                              "2, `vector.similarity_function`: 'euclidean', `vector.approximate`: true}}") == CN_OK);
     CN_CHECK(exec_text(conn, "UNWIND range(1, 5) AS i CREATE (:B {k: i, v: vector([toFloat(i), 0.0])})") == CN_OK);
     CN_CHECK(rows_are(conn, "CALL vector.search_approx('grown', [4.2, 0.0], 3) YIELD node RETURN node.k", "4;5;3;"));
+    CN_CHECK(exec_text(conn, "CREATE (:B {k: 6})") == CN_OK);
+    CN_CHECK(exec_text(conn, "MATCH (n:B {k: 6}) SET n.v = vector([9.0, 0.0])") == CN_OK);
+    CN_CHECK(rows_are(conn, "CALL vector.search_approx('grown', [9.0, 0.0], 1) YIELD node RETURN node.k", "6;"));
+    CN_CHECK(exec_text(conn, "MATCH (n:B {k: 1}) SET n.v = null SET n.v = [1.0, 0.0]") == CN_OK);
+    CN_CHECK(rows_are(conn, "CALL vector.search_approx('grown', [1.0, 0.0], 6) YIELD node "
+                            "WITH node WHERE node.k = 1 RETURN count(*)", "1;"));
+    CN_CHECK(exec_text(conn, "DROP INDEX grown") == CN_OK);
+    CN_CHECK(exec_text(conn, "CREATE VECTOR INDEX dotidx FOR (n:B) ON n.v OPTIONS {indexConfig: {`vector.dimensions`: "
+                             "2, `vector.similarity_function`: 'ip', `vector.approximate`: true}}") == CN_OK);
+    CN_CHECK(rows_are(conn, "CALL vector.search_approx('dotidx', [1.0, 0.0], 1) YIELD node RETURN node.k", "6;"));
 
     // 2,001 identical vectors and one other: the split makes no progress, so they stay one leaf.
     CN_CHECK(exec_text(conn, "UNWIND range(1, 2001) AS i CREATE (:C {k: i, v: vector([1.0, 2.0])})") == CN_OK);

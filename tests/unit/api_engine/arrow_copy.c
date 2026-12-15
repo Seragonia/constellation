@@ -183,6 +183,47 @@ CN_TEST(u_api_engine_arrow_copy_types)
     CN_CHECK(DeleteFileA(path));
 }
 
+/* fixed_size_binary(16) with Arrow's own extension name arrow.uuid, and not ours, loads as a uuid. */
+CN_TEST(u_api_engine_arrow_copy_uuid)
+{
+    static const char key[] = "ARROW:extension:name", name[] = "arrow.uuid";
+    char metadata[4 + 4 + sizeof key - 1 + 4 + sizeof name - 1];
+    const int32_t parts[] = {1, (int32_t)sizeof key - 1, (int32_t)sizeof name - 1};
+    memcpy(metadata, &parts[0], 4);
+    memcpy(metadata + 4, &parts[1], 4);
+    memcpy(metadata + 8, key, sizeof key - 1);
+    memcpy(metadata + 8 + sizeof key - 1, &parts[2], 4);
+    memcpy(metadata + 12 + sizeof key - 1, name, sizeof name - 1);
+    const cn_value params[] = {{.type = CN_TYPE_UUID, .u.uuid = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}}};
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    cn_error error;
+    struct replay replay;
+    int64_t cells[2] = {0};
+    scratch_path(path, sizeof path, "arrow_copy_uuid");
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(exported(conn, "RETURN 1 AS id, $d AS u", params, 1, &replay) && replay.n == 1);
+    CN_CHECK(strcmp(replay.schema.children[1]->format, "w:16") == 0);
+    replay.schema.children[1]->metadata = metadata;
+    struct ArrowArrayStream stream = replay_stream(&replay);
+    const cn_status status = copy_arrow(conn, &stream, cells, &error);
+    if (status != CN_OK) printf("  copy: %d %s\n", status, cn_error_message(&error));
+    CN_CHECK(status == CN_OK && cells[1] == 1);
+    cn_stmt stmt;
+    cn_result result;
+    cn_batch batch;
+    cn_value value = {0};
+    static const char check[] = "MATCH (p:P) RETURN p.u";
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, check, strlen(check), 0, &stmt, nullptr) == CN_OK);
+    CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK && cn_result_next(result, &batch, nullptr) == CN_OK);
+    CN_CHECK(cn_batch_value(batch, 0, 0, &value) == CN_OK && value.type == CN_TYPE_UUID &&
+             memcmp(value.u.uuid, params[0].u.uuid, 16) == 0);
+    CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK && cn_stmt_close(stmt) == CN_OK);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path));
+}
+
 /* A producer whose schema or next batch fails, a column of an Arrow type the engine has no form for, and an array shorter
  * than its rows: each fails the COPY with its message, loads nothing, and releases the stream. */
 CN_TEST(u_api_engine_arrow_copy_failures)

@@ -30,6 +30,9 @@ struct ck_test {
 };
 
 static struct ck_test ck_test;
+cn_status rl_load(struct ck_test *tst, uint64_t first, uint64_t n);
+cn_status rl_put(struct ck_test *tst, uint64_t first, uint64_t n, struct txn **out);
+bool rl_check_rows(struct ck_test *tst, uint64_t n);
 static const uint8_t ck_db_id[16] = {0x31, 0x32, 0x33, 0x34, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
 
 static inline uint64_t ck_fixed_bytes(uint32_t, uint32_t n_workers, uint32_t, void *)

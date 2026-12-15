@@ -57,7 +57,7 @@ cn_status ld_key_declare(struct ld_state *st)
     for (uint64_t i = 0; i < st->n_cols; i++) {
         struct ld_col col = {0};
         CN_TRY(ld_vec_get(&st->cols, i, &col));
-        if (col.role == LD_COL_KEY)
+        if (col.key)
             stored++;
     }
     if (stored < st->n_keycols) {
@@ -71,7 +71,7 @@ cn_status ld_key_declare(struct ld_state *st)
     for (uint64_t i = 0; i < st->n_cols; i++) {
         struct ld_col col = {0};
         CN_TRY(ld_vec_get(&st->cols, i, &col));
-        if (col.role != LD_COL_KEY)
+        if (!col.key)
             continue;
         struct ld_prop prop = {0};
         CN_TRY(ld_vec_get(&st->props, col.prop, &prop));

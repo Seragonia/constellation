@@ -29,7 +29,7 @@ CN_TEST(u_base_error_set)
     memset(&err, 0xAB, sizeof err);
     CN_CHECK(base_error_set(&err, CN_ERR_CORRUPT_PAGE, 7, "bad crc") == CN_ERR_CORRUPT_PAGE);
     CN_CHECK(err.code == CN_ERR_CORRUPT_PAGE && err.detail == 7 && err.phase == 0 && err.os_error == 0);
-    CN_CHECK(err.position == UINT64_MAX && err.retryable == 0 && strcmp(err.message, "bad crc") == 0);
+    CN_CHECK(err.position == UINT64_MAX && err.token[0] == 0 && strcmp(err.message, "bad crc") == 0);
     CN_CHECK(base_error_set(nullptr, CN_ERR_IO, 0, "ignored") == CN_ERR_IO);
     CN_CHECK(base_error_set(&err, CN_ERR_BUSY, 0, nullptr) == CN_ERR_BUSY && err.message[0] == 0);
 }

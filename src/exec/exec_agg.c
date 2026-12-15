@@ -17,6 +17,7 @@ struct agg_item {
     plan_ref args; /* compiled argument expressions */
     struct exec_expr filter;
     uint32_t n_args;
+    uint32_t n_value; /* the arguments a fanout row's VALUE holds; the constants after them are evaluated again */
     uint32_t state_off; /* bytes into the state slab, or chunks into the paged states */
     uint32_t prev_col;  /* the first column of its arguments in the previous row, for DISTINCT */
     uint32_t fixed_off; /* bytes into a fanout row's STATE; UINT32_MAX for a collecting item */
@@ -215,6 +216,15 @@ static cn_status item_compile(struct exec_ctx *ctx, plan_ref spec_ref, struct ag
     item->entry = entry;
     if (item->vt->state_bytes > SORT_COMBINE_MAX) return CN_ERR_INTERNAL;
     CN_TRY(exec_exprs_open(ctx, spec.args, &item->args, &item->n_args));
+    // A constant after the first argument, such as GROUP_CONCAT's separator, stays out of VALUE, so the value a
+    // DISTINCT item's rows are sorted and compared on is the first argument's alone.
+    for (item->n_value = item->n_args; item->n_value > 1; item->n_value--) {
+        plan_ref ref = 0;
+        struct plan_expr arg;
+        CN_TRY(plan_list_get(ctx->arena, spec.args, item->n_value - 1, &ref));
+        CN_TRY(exec_object_get(ctx, ref, &arg, sizeof arg));
+        if (arg.kind != PLAN_EXPR_CONST) break;
+    }
     if (spec.filter != 0) {
         CN_TRY(exec_expr_open(&item->filter, ctx, spec.filter));
         item->has_filter = 1;
@@ -566,8 +576,8 @@ static cn_status fanout_large_args(exec_op *oper, const struct agg_item *item, c
     uint32_t used = 0, n = 0;
     struct fn_iter iter;
     CN_TRY(fn_iter_open(&iter, ctx, value));
-    cn_status status = iter.count == item->n_args ? CN_OK : CN_ERR_CORRUPT_TEMP;
-    for (; status == CN_OK && n < item->n_args; n++) {
+    cn_status status = iter.count == item->n_value ? CN_OK : CN_ERR_CORRUPT_TEMP;
+    for (; status == CN_OK && n < item->n_value; n++) {
         val_ref key;
         status = fn_iter_next(&iter, &key, &values[n]);
         if (status != CN_OK) break;
@@ -590,34 +600,57 @@ static cn_status fanout_large_args(exec_op *oper, const struct agg_item *item, c
     return CN_OK;
 }
 
-/* A fanout row's arguments: none, its value, or the items of its value's list. */
+/* The constant arguments past VALUE's, evaluated with no row; their bytes go between the values and the list's. */
+static cn_status fanout_consts(struct exec_ctx *ctx, const struct agg_item *item, val_ref *values)
+{
+    uint8_t *bytes = (uint8_t *)(values + item->n_args);
+    const uint32_t room = MEM_SLAB_BYTES / 2 - item->n_args * (uint32_t)sizeof *values;
+    uint32_t used = 0;
+    for (uint32_t i = item->n_value; i < item->n_args; i++) {
+        CN_TRY(exec_exprs_eval(ctx, item->args, i, nullptr, 0, &values[i]));
+        values[i].pad[0] = 0;
+        if (exec_tag_body(values[i].tag) != EXEC_BODY_BYTES) continue;
+        if (values[i].u.s.len > room - used)
+            return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0, "aggregate argument too long");
+        memmove(bytes + used, values[i].u.s.ptr, values[i].u.s.len);
+        values[i].u.s.ptr = bytes + used;
+        used += (uint32_t)values[i].u.s.len;
+    }
+    return CN_OK;
+}
+
+/* A fanout row's arguments: none, its value, or the items of its value's list; then the constants. */
 static cn_status fanout_args(exec_op *oper, const struct agg_item *item, const val_ref *value)
 {
     struct agg_priv *agg = priv_of(oper);
     struct exec_ctx *ctx = exec_op_ctx(oper);
     val_ref *values = agg->args.ptr;
-    if (item->n_args <= 1) {
+    if (item->n_value <= 1) {
         values[0] = *value;
         values[0].pad[0] = 0;
-        return CN_OK;
+        return fanout_consts(ctx, item, values);
     }
     uint8_t *bytes = (uint8_t *)agg->args.ptr + MEM_SLAB_BYTES / 2;
     uint32_t len = 0;
     struct fmt_value_head head;
-    if (value->tag == FMT_TAG_LOB_REF) return fanout_large_args(oper, item, value);
+    if (value->tag == FMT_TAG_LOB_REF) {
+        CN_TRY(fanout_large_args(oper, item, value));
+        return fanout_consts(ctx, item, values);
+    }
     if (value->tag != FMT_TAG_LIST) return CN_ERR_INTERNAL;
     bytes[0] = FMT_TAG_LIST;
     CN_TRY(exec_value_bytes(ctx, value, bytes + 1, MEM_SLAB_BYTES / 2 - 1, &len));
     base_cursor cur = {bytes, bytes + 1 + len};
-    if (!fmt_value_head_decode(&cur, &head) || head.tag != FMT_TAG_LIST || head.count != item->n_args ||
+    if (!fmt_value_head_decode(&cur, &head) || head.tag != FMT_TAG_LIST || head.count != item->n_value ||
         head.byte_len != (uint64_t)(cur.end - cur.p))
         return base_error_set(ctx->run.error, CN_ERR_CORRUPT_TEMP, 0, "fanout value");
-    for (uint32_t i = 0; i < item->n_args; i++) {
+    for (uint32_t i = 0; i < item->n_value; i++) {
         if (!val_decode(&cur, &values[i]))
             return base_error_set(ctx->run.error, CN_ERR_CORRUPT_TEMP, 0, "fanout value");
         values[i].pad[0] = 0;
     }
-    return cur.p == cur.end ? CN_OK : base_error_set(ctx->run.error, CN_ERR_CORRUPT_TEMP, 0, "fanout value");
+    if (cur.p != cur.end) return base_error_set(ctx->run.error, CN_ERR_CORRUPT_TEMP, 0, "fanout value");
+    return fanout_consts(ctx, item, values);
 }
 
 /* A HashAggregate's row has, after the fixed states, one value per choosing item: each is stepped once, and the
@@ -669,13 +702,17 @@ static cn_status step_fanout(exec_op *oper, const struct exec_batch *batch, uint
             uint8_t *state = nullptr;
             CN_TRY(item_get(ctx, agg, i, &item));
             if (item.fixed_off == UINT32_MAX) continue;
-            if (item.fixed_off > len || item.vt->state_bytes > len - item.fixed_off) return CN_ERR_INTERNAL;
+            uint32_t end = item.fixed_off + item.vt->state_bytes;
+            if (end > len) {
+                memset(bytes + len, 0, end - len);
+                len = end;
+            }
             memcpy(agg->args.ptr, bytes + item.fixed_off, item.vt->state_bytes); /* aligned for merge */
             CN_TRY(state_load(agg, &item, &state));
             ctx->entry = item.entry;
             CN_TRY(item.vt->merge(ctx, state, agg->args.ptr));
             CN_TRY(state_store(agg, &item, state));
-            fixed_end = item.fixed_off + item.vt->state_bytes;
+            fixed_end = end;
         }
         return len > fixed_end ? step_chosen(oper, bytes + fixed_end, bytes + len) : CN_OK;
     }
@@ -1107,8 +1144,7 @@ cn_status exec_agg_merge(struct exec_ctx *ctx, plan_ref items, uint32_t n_items,
     return CN_OK;
 }
 
-/* AggFanout: per input row, one row per collecting item that passes its filter, then one row of the fixed items'
- * partial states. Its one slab: packed states, one aligned state, the order key, then argument copies. */
+/* Without grouping, all live rows of a batch contribute to the same fixed states. */
 enum : uint32_t {
     FAN_PACKED = 0,
     FAN_ALIGNED = SORT_COMBINE_MAX,
@@ -1172,16 +1208,44 @@ static cn_status fanout_open(exec_op *oper, struct exec_ctx *ctx)
     return exec_op_slab(oper, &fan->buf);
 }
 
+struct order_sink {
+    struct val_sink base;
+    uint8_t *buf;
+    uint32_t len;
+    struct fn_hash *hash;
+    struct fn_out *order;
+    bool invert;
+};
+
 static cn_status order_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
 {
-    struct order_sink {
-        struct val_sink base;
-        uint8_t *buf;
-        uint32_t len;
-    } *key = (struct order_sink *)(void *)sink;
-    if (n > EXEC_KEY_WINDOW - key->len) return CN_ERR_UNSUPPORTED;
-    memcpy(key->buf + key->len, bytes, n);
-    key->len += n;
+    struct order_sink *key = (struct order_sink *)sink;
+    if (key->order) {
+        if (!key->invert) return fn_out_add(key->order, bytes, n);
+        for (uint32_t i = 0; i < n;) {
+            uint8_t part[512];
+            uint32_t size = n - i < sizeof part ? n - i : sizeof part;
+            for (uint32_t j = 0; j < size; j++) part[j] = (uint8_t)~bytes[i++];
+            CN_TRY(fn_out_add(key->order, part, size));
+        }
+        return CN_OK;
+    }
+    if (key->len <= EXEC_KEY_WINDOW) {
+        uint32_t room = EXEC_KEY_WINDOW - key->len;
+        if (n <= room) {
+            memcpy(key->buf + key->len, bytes, n);
+            key->len += n;
+            return CN_OK;
+        }
+        if (!key->hash) return CN_ERR_UNSUPPORTED;
+        memcpy(key->buf + key->len, bytes, room);
+        fn_hash_init(key->hash, FN_MD5);
+        fn_hash_add(key->hash, key->buf, EXEC_KEY_WINDOW);
+        key->len = EXEC_KEY_WINDOW + 16;
+        bytes += room;
+        n -= room;
+    }
+    fn_hash_add(key->hash, bytes, n);
     return CN_OK;
 }
 
@@ -1204,36 +1268,32 @@ static cn_status order_key(exec_op *oper, const struct agg_item *item, const str
 {
     struct fanout_priv *fan = (struct fanout_priv *)(void *)oper->priv;
     struct exec_ctx *ctx = exec_op_ctx(oper);
-    struct {
-        struct val_sink base;
-        uint8_t *buf;
-        uint32_t len;
-    } sink = {{order_write}, (uint8_t *)fan->buf.ptr + FAN_KEY, 0};
+    struct fn_out *order = (struct fn_out *)(void *)((uint8_t *)fan->buf.ptr + FAN_KEY);
+    if (item->n_order) fn_out_init(order, ctx, FMT_TAG_BYTES);
+    struct order_sink sink = {.base = {order_write}, .order = order};
     for (uint32_t i = 0; i < item->n_order; i++) {
         plan_ref ref = 0;
         struct plan_sort_key spec;
         val_ref value;
-        CN_TRY(plan_list_get(ctx->arena, item->order_specs, i, &ref));
-        CN_TRY(exec_object_get(ctx, ref, &spec, sizeof spec));
-        CN_TRY(exec_exprs_eval(ctx, item->order, i, batch, row, &value));
-        uint32_t start = sink.len;
-        exec_mode_value(fan->mode, &value);
-        cn_status status = val_key(&value, fan->mode, ctx->run.pool, &sink.base);
-        if (status == CN_ERR_UNSUPPORTED)
-            return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0, "sort key longer than 32,000 bytes");
-        CN_TRY(status);
-        if (spec.descending)
-            for (uint32_t byte = start; byte < sink.len; byte++) sink.buf[byte] = (uint8_t)~sink.buf[byte];
+        cn_status status = plan_list_get(ctx->arena, item->order_specs, i, &ref);
+        if (status == CN_OK) status = exec_object_get(ctx, ref, &spec, sizeof spec);
+        if (status == CN_OK) status = exec_exprs_eval(ctx, item->order, i, batch, row, &value);
+        if (status == CN_OK) {
+            exec_mode_value(fan->mode, &value);
+            sink.invert = spec.descending;
+            status = val_key(&value, fan->mode, ctx->run.pool, &sink.base);
+        }
+        if (status != CN_OK) {
+            fn_out_close(order);
+            return status;
+        }
     }
-    if (item->n_order == 0 && !item->distinct)
-        for (uint32_t byte = 0; byte < 8; byte++) sink.buf[sink.len++] = (uint8_t)(fan->seq >> (56 - 8 * byte));
-    *out = (val_ref){.tag = FMT_TAG_BYTES, .u.s = {sink.buf, sink.len}};
+    if (item->n_order) return fn_out_keep(order, out);
+    uint8_t *buf = (uint8_t *)fan->buf.ptr + FAN_KEY;
+    if (!item->distinct)
+        for (uint32_t byte = 0; byte < 8; byte++) buf[byte] = (uint8_t)(fan->seq >> (56 - 8 * byte));
+    *out = (val_ref){.tag = FMT_TAG_BYTES, .u.s = {buf, item->distinct ? 0 : 8}};
     return CN_OK;
-}
-
-static cn_status list_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
-{
-    return order_write(sink, bytes, n);
 }
 
 /* The list of a fanout_value that holds a large argument or passes the key room: the n arguments encoded so far, then
@@ -1247,7 +1307,7 @@ static cn_status fanout_large_value(exec_op *oper, const struct agg_item *item, 
     fn_out_init(&list, ctx, FMT_TAG_LIST);
     cn_status status = fn_out_add(&list, done, done_len);
     list.count = n;
-    for (uint32_t i = n; status == CN_OK && i < item->n_args; i++) {
+    for (uint32_t i = n; status == CN_OK && i < item->n_value; i++) {
         if (i > n) status = exec_exprs_eval(ctx, item->args, i, batch, row, &value);
         if (status == CN_OK) status = fn_out_item(&list, &value);
     }
@@ -1269,14 +1329,10 @@ static cn_status fanout_value(exec_op *oper, const struct agg_item *item, const 
     struct exec_ctx *ctx = exec_op_ctx(oper);
     *out = (val_ref){.tag = FMT_TAG_NULL};
     *handed = false;
-    if (item->n_args == 1) return exec_exprs_eval(ctx, item->args, 0, batch, row, out);
-    if (item->n_args == 0) return CN_OK;
-    struct {
-        struct val_sink base;
-        uint8_t *buf;
-        uint32_t len;
-    } sink = {{list_write}, (uint8_t *)fan->buf.ptr + FAN_KEY + FAN_HEAD, 0};
-    for (uint32_t i = 0; i < item->n_args; i++) {
+    if (item->n_value == 1) return exec_exprs_eval(ctx, item->args, 0, batch, row, out);
+    if (item->n_value == 0) return CN_OK;
+    struct order_sink sink = {.base = {order_write}, .buf = (uint8_t *)fan->buf.ptr + FAN_KEY + FAN_HEAD};
+    for (uint32_t i = 0; i < item->n_value; i++) {
         val_ref value;
         CN_TRY(exec_exprs_eval(ctx, item->args, i, batch, row, &value));
         const uint32_t before = sink.len;
@@ -1290,7 +1346,7 @@ static cn_status fanout_value(exec_op *oper, const struct agg_item *item, const 
     uint8_t head[FAN_HEAD];
     base_wcursor cur = {head, head + sizeof head};
     if (!fmt_value_head_encode(
-            &(struct fmt_value_head){.count = item->n_args, .byte_len = sink.len, .tag = FMT_TAG_LIST}, &cur))
+            &(struct fmt_value_head){.count = item->n_value, .byte_len = sink.len, .tag = FMT_TAG_LIST}, &cur))
         return CN_ERR_INTERNAL;
     uint32_t head_len = (uint32_t)(cur.p - head) - 1; /* the body starts after the tag */
     memcpy(sink.buf - head_len, head + 1, head_len);
@@ -1321,7 +1377,9 @@ static cn_status collect_row(exec_op *oper, const struct agg_item *item, const s
     value = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = fan->next};
     CN_TRY(exec_batch_cell_set(ctx, out, base_col + PLAN_FANOUT_ORDINAL, &value));
     CN_TRY(order_key(oper, item, batch, row, &value));
-    CN_TRY(exec_cell_put(ctx, out, base_col + PLAN_FANOUT_ORDER, &value));
+    cn_status put = exec_cell_put(ctx, out, base_col + PLAN_FANOUT_ORDER, &value);
+    handed_drop(ctx, &value);
+    CN_TRY(put);
     bool handed = false;
     CN_TRY(fanout_value(oper, item, batch, row, &value, &handed));
     cn_status status = exec_cell_put(ctx, out, base_col + PLAN_FANOUT_VALUE, &value);
@@ -1333,7 +1391,7 @@ static cn_status collect_row(exec_op *oper, const struct agg_item *item, const s
     return exec_batch_cell_set(ctx, out, base_col + PLAN_FANOUT_STATE, &value);
 }
 
-/* The fixed items' states from init, stepped by this row, packed in functions order. */
+/* Without grouping, all fixed items in a batch share one state row. */
 static cn_status fixed_row(exec_op *oper, const struct exec_batch *batch, uint32_t row, struct exec_batch *out)
 {
     struct fanout_priv *fan = (struct fanout_priv *)(void *)oper->priv;
@@ -1347,7 +1405,8 @@ static cn_status fixed_row(exec_op *oper, const struct exec_batch *batch, uint32
         if (item.fixed_off == UINT32_MAX) continue;
         uint8_t *state = buf + FAN_ALIGNED;
         ctx->entry = item.entry;
-        item.vt->init(ctx, state);
+        if (fan->n_keys || !fan->pos) item.vt->init(ctx, state);
+        else memcpy(state, buf + FAN_PACKED + item.fixed_off, item.vt->state_bytes);
         int8_t tri = 1;
         if (item.has_filter) CN_TRY(exec_expr_test(&item.filter, batch, row, &tri));
         if (tri == 1) {
@@ -1359,6 +1418,7 @@ static cn_status fixed_row(exec_op *oper, const struct exec_batch *batch, uint32
         }
         memcpy(buf + FAN_PACKED + item.fixed_off, state, item.vt->state_bytes);
     }
+    if (!out) return CN_OK;
     uint32_t base_col = fan->n_keys;
     CN_TRY(fanout_keys(oper, batch, row, out));
     val_ref value = {.tag = FMT_TAG_INTEGER, .u.i = fan->n_items};
@@ -1391,6 +1451,9 @@ static cn_status fanout_push(exec_op *oper, struct exec_batch *batch)
                 int8_t tri = 1;
                 if (item.has_filter) CN_TRY(exec_expr_test(&item.filter, batch, row, &tri));
                 if (tri != 1) continue;
+            } else if (!fan->n_keys && fan->pos + 1 < exec_live_count(batch)) {
+                CN_TRY(fixed_row(oper, batch, row, nullptr));
+                continue;
             }
             CN_TRY(exec_row_begin_or_emit(oper, out));
             cn_status status = fixed ? fixed_row(oper, batch, row, out) : collect_row(oper, &item, batch, row, out);
@@ -1418,7 +1481,7 @@ enum : uint32_t {
     HGROUP_KEYS_MAX = 16,
     HGROUP_ITEM_ARGS_MAX = 8,
     HGROUP_KEY = 0,
-    HGROUP_VALS = EXEC_KEY_WINDOW,
+    HGROUP_VALS = EXEC_KEY_WINDOW + 16,
     HGROUP_VALS_BYTES = HGROUP_KEYS_MAX * 1040, /* one value's bytes: its tag and length, then FMT_INLINE_VALUE_MAX */
     HGROUP_ARGS = HGROUP_VALS + HGROUP_VALS_BYTES,
     HGROUP_ARGS_BYTES = MEM_SLAB_BYTES - HGROUP_ARGS,
@@ -1617,11 +1680,8 @@ static cn_status hgroup_keys(exec_op *oper, const struct exec_batch *batch, uint
     struct exec_ctx *ctx = exec_op_ctx(oper);
     uint8_t *buf = grp->buf.ptr;
     base_wcursor vals = {buf + HGROUP_VALS, buf + HGROUP_VALS + HGROUP_VALS_BYTES};
-    struct {
-        struct val_sink base;
-        uint8_t *buf;
-        uint32_t len;
-    } sink = {{order_write}, buf + HGROUP_KEY, 0};
+    struct fn_hash hash;
+    struct order_sink sink = {.base = {order_write}, .buf = buf + HGROUP_KEY, .hash = &hash};
     for (uint32_t i = 0; i < grp->n_keys; i++) {
         uint8_t small[FMT_INLINE_VALUE_MAX];
         val_ref value;
@@ -1631,13 +1691,35 @@ static cn_status hgroup_keys(exec_op *oper, const struct exec_batch *batch, uint
         if (!build_key) continue;
         val_ref keyed = value;
         exec_mode_value(grp->mode, &keyed);
-        cn_status status = val_key(&keyed, grp->mode, ctx->run.pool, &sink.base);
-        if (status == CN_ERR_UNSUPPORTED)
-            return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0, "sort key longer than 32,000 bytes");
-        CN_TRY(status);
+        CN_TRY(val_key(&keyed, grp->mode, ctx->run.pool, &sink.base));
     }
-    if (build_key) *key_len = sink.len;
+    if (build_key) {
+        *key_len = sink.len;
+        if (sink.len > EXEC_KEY_WINDOW) (void)fn_hash_end(&hash, sink.buf + EXEC_KEY_WINDOW);
+    }
     *vals_len = (uint32_t)(vals.p - (buf + HGROUP_VALS));
+    return CN_OK;
+}
+
+/* The record already owns the full values, including the references to spilled bodies. */
+static cn_status hgroup_equal(void *arg, struct exec_hg_rec *rec, cn_slice values, bool *same)
+{
+    exec_op *oper = arg;
+    struct hgroup_priv *grp = hgroup_of(oper);
+    struct exec_ctx *ctx = exec_op_ctx(oper);
+    uint8_t *body = exec_hg_body(rec);
+    base_cursor a = {body + grp->states_len, body + rec->body_len}, b = {values.ptr, values.ptr + values.len};
+    *same = true;
+    for (uint32_t i = 0; i < grp->n_keys && *same; i++) {
+        val_ref x, y;
+        int8_t ord;
+        uint8_t rel;
+        if (!exec_value_read(&a, &x) || !exec_value_read(&b, &y)) return CN_ERR_CORRUPT_TEMP;
+        exec_mode_value(grp->mode, &x);
+        exec_mode_value(grp->mode, &y);
+        CN_TRY(val_compare(&x, &y, grp->mode, ctx->vals, &ord, &rel));
+        *same = ord == 0;
+    }
     return CN_OK;
 }
 
@@ -1653,9 +1735,12 @@ static cn_status hgroup_lookup(exec_op *oper, struct exec_batch *batch, uint32_t
     CN_TRY(hgroup_keys(oper, batch, row, direct, true, !grp->keys_plain, &key_len, &vals_len));
     const uint64_t hash = exec_hg_hash(buf + HGROUP_KEY, key_len);
     struct exec_hg_rec *rec = nullptr;
-    CN_TRY(exec_hg_find(grp->hg, hash, buf + HGROUP_KEY, key_len, &rec));
+    if (grp->keys_plain && key_len > EXEC_KEY_WINDOW)
+        CN_TRY(hgroup_keys(oper, batch, row, direct, false, true, &key_len, &vals_len));
+    CN_TRY(exec_hg_find(grp->hg, hash, buf + HGROUP_KEY, key_len, (cn_slice){buf + HGROUP_VALS, vals_len}, &rec));
     if (rec == nullptr) {
-        if (grp->keys_plain) CN_TRY(hgroup_keys(oper, batch, row, direct, false, true, &key_len, &vals_len));
+        if (grp->keys_plain && key_len <= EXEC_KEY_WINDOW)
+            CN_TRY(hgroup_keys(oper, batch, row, direct, false, true, &key_len, &vals_len));
         CN_TRY(hgroup_insert(oper, hash, key_len, vals_len, &rec));
     }
     *out = rec;
@@ -1873,7 +1958,8 @@ cn_status exec_group_span(exec_op *oper, const struct exec_span *cols, uint32_t 
             CN_TRY(span_record(oper, cache, text[code], 0, str, &rec));
             uint8_t *body = exec_hg_body(rec);
             if (count_off != UINT32_MAX) *(uint64_t *)(void *)(body + count_off) += bins[code].count;
-            if (avg_off != UINT32_MAX) exec_sum_ints(body + avg_off, bins[code].sum, bins[code].count);
+            if (avg_off != UINT32_MAX && !exec_sum_ints(body + avg_off, bins[code].sum, bins[code].count))
+                return fn_type_error(exec_op_ctx(oper));
         }
     }
     *taken = true;
@@ -1948,7 +2034,11 @@ static cn_status hgroup_fanout(exec_op *oper, struct exec_batch *out, uint8_t *b
     CN_TRY(exec_batch_cell_set(ctx, out, base_col + PLAN_FANOUT_VALUE, &value));
     value = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = 0};
     CN_TRY(exec_batch_cell_set(ctx, out, base_col + PLAN_FANOUT_IDENTITY, &value));
-    value = (val_ref){.tag = FMT_TAG_BYTES, .u.s = {packed, (uint32_t)(chosen.p - packed)}};
+    // An unused decimal accumulator would otherwise take a separate temp large value per group.
+    uint32_t bytes = (uint32_t)(chosen.p - packed);
+    if (bytes == grp->fixed_len && bytes > FMT_INLINE_VALUE_MAX)
+        while (bytes && packed[bytes - 1] == 0) bytes--;
+    value = (val_ref){.tag = FMT_TAG_BYTES, .u.s = {packed, bytes}};
     return exec_cell_put(ctx, out, base_col + PLAN_FANOUT_STATE, &value);
 }
 
@@ -2107,7 +2197,7 @@ static cn_status hgroup_open(exec_op *oper, struct exec_ctx *ctx)
         &grp->hg, &ctx->run,
         &(struct exec_hg_spec){
             .min_slabs = EXEC_HG_MIN_SLABS, .extra_slabs = oper->slabs_extra, .state_bytes = grp->states_len,
-            .merge = hgroup_merge, .ctx = oper});
+            .merge = hgroup_merge, .equal = hgroup_equal, .ctx = oper});
 }
 
 bool exec_partial_ok(exec_op *oper)
@@ -2169,7 +2259,8 @@ cn_status exec_partial_merge(exec_op *dest, exec_op *src)
         if (status == CN_EOF) return CN_OK;
         CN_TRY(status);
         if (sch_cancelled(ctx->owner)) return CN_ERR_CANCELLED;
-        CN_TRY(exec_hg_find(a->hg, rec->hash, exec_hg_key(rec), rec->key_len, &acc));
+        CN_TRY(exec_hg_find(a->hg, rec->hash, exec_hg_key(rec), rec->key_len,
+                            (cn_slice){exec_hg_body(rec) + b->states_len, rec->body_len - b->states_len}, &acc));
         if (acc) {
             CN_TRY(hgroup_merge(dest, acc, rec));
         } else {

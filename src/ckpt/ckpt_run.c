@@ -31,10 +31,16 @@ static cn_status c1_clean(struct ckpt *ckp)
     while (status == CN_OK && file.dirty > CKPT_DIRTY_MAX && file.written - start < pool.frames_resident) {
         status = buf_clean_step(ckp->deps.buf, CLEAN_PAGES);
         buf_file_stats(ckp->deps.buf, ckp->deps.db_slot, &file);
-        if (file.halted != CN_OK) {
-            ckpt_halt(ckp, file.halted);
-            status = file.halted;
-        }
+        if (file.halted != CN_OK) break;
+    }
+    // Dirty counts fall on submission. Finish the last batch before handing the file to C2.
+    if (gate && status == CN_OK && file.halted == CN_OK) {
+        status = buf_clean_step(ckp->deps.buf, 0);
+        buf_file_stats(ckp->deps.buf, ckp->deps.db_slot, &file);
+    }
+    if (file.halted != CN_OK) {
+        ckpt_halt(ckp, file.halted);
+        status = file.halted;
     }
     // A halt keeps the bit set with its status, so new writers fail rather than wait.
     if (gate && ckpt_halted(ckp) == CN_OK) txn_begin_gate_set(ckp->txn, TXN_GATE_CKPT, false, CN_OK);

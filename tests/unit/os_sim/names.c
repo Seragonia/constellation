@@ -332,3 +332,25 @@ CN_TEST(u_os_sim_clear)
     os_dir_close(top);
     os_dir_close(root);
 }
+
+CN_TEST(u_os_removable_read)
+{
+    const UINT types[] = {DRIVE_REMOVABLE, DRIVE_CDROM, DRIVE_REMOTE};
+    for (uint32_t i = 0; i < 3; i++) {
+        os_sim_reset(14);
+        CN_CHECK(os_sim_volume_add('E', &(struct os_sim_volume){.drive_type = types[i]}) == CN_OK);
+        os_file *file = nullptr;
+        const char *path = "E:\\db";
+        cn_status status = os_file_open(path, OS_CREATE_NEW | OS_READ | OS_WRITE, &file, nullptr);
+        if (types[i] == DRIVE_REMOTE) {
+            CN_CHECK(status == CN_ERR_NOT_LOCAL);
+            continue;
+        }
+        CN_CHECK(status == CN_OK);
+        os_file_close(file);
+        CN_CHECK(os_file_open(path, OS_READ, &file, nullptr) == CN_OK);
+        os_file_close(file);
+        CN_CHECK(os_file_open("\\\\?\\E:\\db", OS_READ | OS_REGULAR, &file, nullptr) == CN_OK);
+        os_file_close(file);
+    }
+}

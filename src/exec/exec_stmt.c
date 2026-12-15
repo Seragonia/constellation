@@ -43,6 +43,7 @@ struct runner {
     struct exec_spool *sink; /* where a sub-plan's rows go; nullptr for the root, whose rows are the result */
     mem_slab in;             /* the current stage's input batch, read from its spool */
     struct pc_array saved;
+    struct pc_array in_cache;
     uint16_t offsets[3 * EXEC_CHAIN_MAX + 2]; /* input, outputs, two write slabs per operator and registrations */
     uint16_t n_saved;
     struct exec_chain chain;
@@ -109,6 +110,11 @@ static struct stmt *state(struct exec_stmt *handle)
     return (struct stmt *)(void *)handle->state;
 }
 
+struct pc_array *exec_in_cache(struct exec_stmt *stmt)
+{
+    return &state(stmt)->root->in_cache;
+}
+
 /* An operator's stmt field names its runner, which only this file reads. */
 static struct runner *runner_of(const exec_op *oper)
 {
@@ -118,6 +124,11 @@ static struct runner *runner_of(const exec_op *oper)
 static exec_op *op_at(struct runner *self, uint32_t idx)
 {
     return (exec_op *)(void *)((uint8_t *)self->ctrl.ptr + CTRL_OPS + (size_t)idx * EXEC_CTRL_BYTES);
+}
+
+exec_op *exec_stmt_source(struct exec_stmt *stmt)
+{
+    return op_at(state(stmt)->root, 0);
 }
 
 /* The spool between stage s - 1 and stage s. */
@@ -1244,6 +1255,7 @@ static void runner_close(struct runner *self)
         mem_slab_put(ctx->run.runtime, ctx->run.account, self->in);
     }
     if (self->n_saved != 0) pc_array_close(&self->saved);
+    pc_array_close(&self->in_cache);
     mem_slab_put(ctx->run.runtime, ctx->run.account, self->ctrl);
 }
 
@@ -1574,7 +1586,7 @@ static void team_start(struct stmt *s)
         }
     }
     p->ranges = ranges;
-    if (!p->n || exec_scan_cuts(op_at(r, 0), rows, p->ranges, p->cuts) != CN_OK) {
+    if (!p->n || exec_scan_cuts(exec_stmt_source(ctx->stmt), p->ranges, p->cuts) != CN_OK) {
         team_close(p, run);
         return;
     }

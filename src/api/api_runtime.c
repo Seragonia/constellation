@@ -11,7 +11,7 @@ static bool g_cli_mode; /* set by api_runtime_cli_enable; the runtime then has t
 static _Atomic(struct api_runtime *) g_live;
 static _Atomic uint32_t g_calls;
 static _Atomic uint32_t g_open_lock, g_open_next; /* the ticket served, the next ticket */
-uint64_t api_gen_floor;
+_Atomic uint64_t api_gen_floor;
 static thread_local bool t_ends_runtime;
 thread_local uint32_t api_t_callback_depth;
 
@@ -426,6 +426,7 @@ cn_status cn_open(const char *path, uint64_t path_len, const cn_open_options *op
     // timeout, outside the lock so that they can close meanwhile.
     uint64_t deadline = os_now_monotonic_ns() + (uint64_t)resolved.busy_timeout_ms * 1000000;
     bool alias = false;
+    uint32_t backoff = 25;
     while (status == CN_OK) {
         api_open_lock();
         const struct api_runtime *runtime = atomic_load_explicit(&g_live, memory_order_relaxed);
@@ -435,11 +436,21 @@ cn_status cn_open(const char *path, uint64_t path_len, const cn_open_options *op
             api_open_locked(in_memory ? nullptr : path, in_memory ? 0 : path_len, &resolved, out, &alias, &error);
         bool others = runtime != nullptr && runtime->db_count != 0;
         api_open_unlock();
-        if (error.code != CN_ERR_MEMORY_LIMIT || !others ||
-            (resolved.busy_timeout_ms != UINT32_MAX && os_now_monotonic_ns() >= deadline))
+        uint32_t delay = 1;
+        if (error.code == CN_ERR_LOCKED || error.code == CN_ERR_FILE_ACCESS_DENIED) {
+            delay = backoff;
+            if (backoff < 250) backoff += 25;
+        } else if (error.code != CN_ERR_MEMORY_LIMIT || !others) {
             break;
+        }
+        if (resolved.busy_timeout_ms != UINT32_MAX) {
+            uint64_t now = os_now_monotonic_ns();
+            if (now >= deadline) break;
+            uint64_t left = (deadline - now + 999999) / 1000000;
+            if (delay > left) delay = (uint32_t)left;
+        }
         _Atomic uint32_t never = 0;
-        os_park(&never, 0, 1);
+        os_park(&never, 0, delay);
         base_error_set(&error, CN_OK, 0, nullptr);
     }
     struct api_runtime *runtime = nullptr;
@@ -672,6 +683,14 @@ cn_status cn_memory_stats(cn_db handle, struct cn_memory_stats *out)
         tmp_space_stats(database->engine->temp, &temp);
         filled.temp_bytes = temp.extents_used * TMP_EXTENT_BYTES + temp.database_bytes;
         filled.temp_max_bytes = temp.max_bytes;
+    }
+    if (database->engine->ckpt != nullptr) {
+        struct txn_ages ages;
+        txn_ages(ckpt_txn_mgr(database->engine->ckpt), &ages);
+        filled.oldest_view_age_ms = ages.view_ns / 1000000;
+        filled.oldest_view_held_bytes = ages.view_freed_pages * FMT_PAGE_SIZE;
+        filled.oldest_txn_age_ms = ages.rw_ns / 1000000;
+        filled.durable_pins = ages.pins;
     }
     for (mem_account account = MEM_ACC_RES_COMMIT; account < MEM_ACC_PLANCACHE; account++)
         filled.reserve_bytes += (uint64_t)stats.used_slabs[account] * MEM_SLAB_BYTES;

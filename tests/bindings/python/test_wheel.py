@@ -1,9 +1,11 @@
-"""The abi3 wheel: a valid RECORD, and the 3.11 build imports and runs in a newer Python."""
+"""The abi3 wheel: a valid RECORD, no DLL beyond Windows and Python, and the 3.11 build runs in a newer Python."""
 
 import base64
 import hashlib
 import importlib.util
+import os
 import shutil
+import struct
 import subprocess
 import sys
 import zipfile
@@ -44,6 +46,64 @@ def newer_python():
             if done.returncode == 0:
                 return command
     return None
+
+
+def pe_imports(data):
+    """The lower-case DLL names in a PE file's import and delay-import tables."""
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    sections, optional_size = struct.unpack_from("<H12xH", data, pe + 6)
+    optional = pe + 24
+    directories = optional + (112 if struct.unpack_from("<H", data, optional)[0] == 0x20B else 96)
+    table = optional + optional_size
+
+    def offset(rva):
+        for i in range(sections):
+            size, address, _, raw = struct.unpack_from("<IIII", data, table + 40 * i + 8)
+            if address <= rva < address + size:
+                return rva - address + raw
+        raise ValueError(rva)
+
+    def name(rva):
+        at = offset(rva)
+        return data[at : data.index(b"\0", at)].decode("ascii").lower()
+
+    names = []
+    for index, stride, field in ((1, 20, 12), (13, 32, 4)):
+        rva = struct.unpack_from("<I", data, directories + 8 * index)[0]
+        if rva == 0:
+            continue
+        at = offset(rva)
+        while struct.unpack_from("<I", data, at + field)[0] != 0:
+            names.append(name(struct.unpack_from("<I", data, at + field)[0]))
+            at += stride
+    return names
+
+
+def extra_dlls(path, host):
+    allowed = {"kernel32.dll", "bcrypt.dll", "ntdll.dll", *host}
+    return [n for n in pe_imports(Path(path).read_bytes()) if n not in allowed and not n.startswith("api-ms-win-")]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the PE import table")
+def test_extension_needs_no_extra_dll(wheel, tmp_path):
+    folder = tmp_path / "é"
+    with zipfile.ZipFile(wheel) as z:
+        z.extractall(folder)
+    [module] = (folder / "constellation").glob("_constellation*.pyd")
+    assert extra_dlls(module, {"python3.dll"}) == []
+    jni = os.environ.get("CN_JNI_LIBRARY")
+    if jni:
+        assert extra_dlls(jni, set()) == []
+    command = newer_python() or [sys.executable]
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1]); import constellation as cn\n"
+        "with cn.open() as db, db.connect() as c, c.execute('RETURN $a', {'a': 1}) as r:\n"
+        "    assert r.fetchall() == [(1,)], r\n"
+    )
+    done = subprocess.run(  # noqa: S603
+        [*command, "-I", "-c", code, str(folder)], capture_output=True, text=True, timeout=60, check=False
+    )
+    assert done.returncode == 0, done.stderr
 
 
 def test_wheel_imports_in_python_313(wheel, tmp_path):

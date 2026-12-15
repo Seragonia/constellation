@@ -1222,8 +1222,18 @@ cn_status sparql_lower_step(struct sparql_lower *lower)
         plan_ref graph = frame->graph;
         if (frame->kind == SPARQL_P_GRAPHGRAPHPATTERN && ast.kind == SPARQL_P_GROUPGRAPHPATTERN) {
             struct sparql_item name;
+            struct sparql_term term;
             CN_TRY(sparql_item_get(lower, frame->base + 1, &name));
+            CN_TRY(sparql_rec_read(lower, name.a, &term, sizeof term));
             graph = name.a;
+            // The group reads its graph into a hidden column: ?g is bound only once the group is joined with the
+            // graph names (18.6), so the group itself never sees it.
+            if (term.kind != TERM_IRI) {
+                CN_TRY(sparql_hidden_term(lower, &name.b));
+                graph = name.b;
+            }
+            name.c = lower->scans;
+            CN_TRY(pc_array_set(&lower->items, frame->base + 1, &name));
         }
         if (ast.kind == SPARQL_P_UPDATE1) lower->from = lower->from_named = lower->with = 0;
         struct sparql_lower_frame child;

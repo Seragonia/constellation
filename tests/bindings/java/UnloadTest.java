@@ -13,6 +13,9 @@ public final class UnloadTest {
     // CN_TEST(u_java_unload)
     public static void main(String[] args) throws Exception {
         System.clearProperty("constellation.library.path");
+        // A non-ASCII cache directory: the library loads from a path that is not in the ANSI code page.
+        System.setProperty("constellation.cache.dir",
+                Paths.get(System.getProperty("constellation.cache.dir"), "é").toString());
         URL jar = new File(System.getProperty("constellation.jar")).toURI().toURL();
         WeakReference<ClassLoader> first = use(jar);
         long deadline = System.nanoTime() + 60_000_000_000L;

@@ -1,5 +1,13 @@
 /* The simulated namespace: volumes, directories, files and links, and the local walk over them. */
 #include "os_sim_internal.h"
+#include "os_drive.h"
+
+cn_status os_temp_root(char *out, uint32_t cap)
+{
+    if (cap < 4) return CN_ERR_ARGUMENT;
+    memcpy(out, "C:\\", 4);
+    return CN_OK;
+}
 
 static bool os_sim_sep(char character)
 {
@@ -202,7 +210,9 @@ static cn_status os_sim_anchor(const char *text, uint32_t *dir, size_t *start)
         *start = os_sim_sep(text[2]) ? 3 : 2;
     }
     struct os_sim_volume_state *state = &os_sim.volumes[volume];
-    if (!state->present || state->config.remote) return CN_ERR_NOT_LOCAL; // only a fixed local drive passes
+    if (!state->present || state->config.remote ||
+        (state->config.drive_type && !os_local_drive(state->config.drive_type)))
+        return CN_ERR_NOT_LOCAL;
     state->walks++;
     *dir = state->root;
     return CN_OK;
@@ -339,6 +349,7 @@ cn_status os_sim_walk(const char *utf8_path, uint32_t mode, struct os_sim_found 
     found->parent = OS_SIM_NONE;
     found->node = OS_SIM_NONE;
     found->leaf[0] = 0;
+    utf8_path = os_drive_path(utf8_path);
     size_t len = strnlen(utf8_path, OS_SIM_PATH);
     if (len == 0 || len == OS_SIM_PATH || base_utf8_check((const uint8_t *)utf8_path, len) != len)
         return CN_ERR_ARGUMENT;

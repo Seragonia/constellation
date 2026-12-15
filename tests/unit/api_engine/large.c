@@ -1,6 +1,7 @@
 /* Large values through the value reader: long lists, maps and nested containers, and the lob of each long string or key
  * they hold. The 2 MiB string is 16 digits repeated, so a wrong offset in any read is caught. */
 #include "engine_test.h"
+#include "os.h"
 
 #include <stdlib.h>
 
@@ -601,6 +602,58 @@ static bool gremlin_float(cn_conn conn, const char *format, double want)
     return query_close(&q) && ok;
 }
 
+CN_TEST(u_api_engine_large_list_literal)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    struct query q;
+    cn_stmt_builder builder;
+    static char chunk[4096 + 16] = "RETURN size([";
+    size_t used = strlen(chunk);
+    scratch_path(path, sizeof path, "large_list_literal");
+    uint64_t before, peak;
+    CN_CHECK(os_process_memory(&before, &peak) == CN_OK);
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS, .struct_size = sizeof options,
+                               .memory_limit = api_minimum_memory(1), .threads = 1, .temp_max_bytes = 256ull << 20};
+    CN_CHECK(options.memory_limit && cn_open(path, strlen(path), &options, &database, nullptr) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(cn_prepare_begin(conn, CN_LANG_OPENCYPHER, 0, &builder, nullptr) == CN_OK);
+    for (uint32_t i = 0; i < 2000000; i++) {
+        used += (size_t)snprintf(chunk + used, sizeof chunk - used, "%u%s", i, i == 1999999 ? "])" : ",");
+        if (used >= 4096) {
+            CN_CHECK(cn_prepare_append(builder, chunk, 4096, nullptr) == CN_OK);
+            used -= 4096;
+            memmove(chunk, chunk + 4096, used);
+        }
+    }
+    CN_CHECK(cn_prepare_append(builder, chunk, used, nullptr) == CN_OK);
+    static cn_error error;
+    cn_status status = cn_prepare_end(builder, &q.stmt, &error);
+    if (status != CN_OK && status != CN_ERR_TEMP_FULL) printf("  prepare: %s\n", cn_error_message(&error));
+    if (status == CN_OK) {
+        status = cn_execute(q.stmt, &q.result, nullptr);
+        if (status == CN_OK) {
+            cn_value value;
+            CN_CHECK(cn_result_next(q.result, &q.batch, nullptr) == CN_OK);
+            CN_CHECK(cn_batch_value(q.batch, 0, 0, &value) == CN_OK && value.type == CN_TYPE_INT64 &&
+                     value.u.i64 == 2000000 && query_close(&q));
+        } else CN_CHECK(cn_stmt_close(q.stmt) == CN_OK);
+    }
+    struct cn_memory_stats stats = {.struct_size = sizeof stats};
+    CN_CHECK(cn_memory_stats(database, &stats) == CN_OK);
+    // The executable's static fixtures and earlier tests contribute to the lifetime process peak.
+    const bool process_ok = stats.process_peak_bytes <= peak || stats.process_peak_bytes <= before + stats.limit;
+    const bool engine_ok = (status == CN_OK || status == CN_ERR_TEMP_FULL) && stats.engine_peak <= stats.limit;
+    if (!process_ok || !engine_ok)
+        printf("  list status %u, engine peak %llu of %llu bytes, process peak %llu, starting private %llu\n", status,
+               (unsigned long long)stats.engine_peak, (unsigned long long)stats.limit,
+               (unsigned long long)stats.process_peak_bytes, (unsigned long long)before);
+    CN_CHECK(process_ok && engine_ok);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK && DeleteFileA(path));
+}
+
 /* A 100,000-byte map key and list item written as literals (the CLI prints such values through the reader); Gremlin
  * literals of 100,000 and 2,000 bytes; math() over a 100,000-byte expression and label, and over 20 variables. */
 CN_TEST(u_api_engine_large_literals)
@@ -1111,6 +1164,64 @@ CN_TEST(u_api_engine_many_writes)
     CN_CHECK(cypher_int(conn, "MATCH (n:W) RETURN count(n)", 2800));
     CN_CHECK(cypher_int(conn, "MATCH (:W)-[r:R]->(:W) RETURN count(r)", 2796));
     free(text);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path) != 0);
+}
+
+/* format's %s is a 512 KiB string of 'x' and %r an 8,193-byte string of 'y'; the statement's one integer, or -1. */
+static int64_t int_over_4g(cn_conn conn, uint32_t lang, const char *format)
+{
+    enum : size_t { S = 512u << 10, R = 8193 };
+    char *text = malloc(strlen(format) + S + R);
+    if (text == nullptr) return -1;
+    size_t n = 0;
+    for (const char *at = format; *at != 0; at++) {
+        if (at[0] == '%' && (at[1] == 's' || at[1] == 'r')) {
+            const size_t len = at[1] == 's' ? S : R;
+            memset(text + n, at[1] == 's' ? 'x' : 'y', len);
+            n += len;
+            at++;
+        } else {
+            text[n++] = *at;
+        }
+    }
+    cn_error err;
+    struct query q;
+    cn_value value = {0};
+    uint32_t rows = 0;
+    cn_status status = cn_prepare(conn, lang, text, n, 0, &q.stmt, &err);
+    free(text);
+    if (status != CN_OK) {
+        printf("  lang %u prepare: %u %s\n", lang, status, cn_error_message(&err));
+        return -1;
+    }
+    status = cn_execute(q.stmt, &q.result, &err);
+    const bool executed = status == CN_OK;
+    if (executed) status = cn_result_next(q.result, &q.batch, &err);
+    if (status != CN_OK) {
+        printf("  lang %u: %u %s\n", lang, status, cn_error_message(&err));
+        if (executed) (void)cn_result_close(q.result);
+        (void)cn_stmt_close(q.stmt);
+        return -1;
+    }
+    bool ok = cn_batch_rows(q.batch, &rows) == CN_OK && rows == 1 && cn_batch_value(q.batch, 0, 0, &value) == CN_OK &&
+              value.type == CN_TYPE_INT64;
+    return query_close(&q) && ok ? value.u.i64 : -1;
+}
+
+/* A string result just over 4 GiB keeps its 64-bit length in every language that builds it. */
+CN_TEST(x_api_engine_string_4g)
+{
+    static const int64_t want = (int64_t)(512u << 10) * 8193;
+    if (getenv("CN_STRING_4G") == nullptr) return; // its own ctest entry, x_api_engine_string_4g
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    scratch_path(path, sizeof path, "string_4g");
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(int_over_4g(conn, CN_LANG_OPENCYPHER, "RETURN size(replace('%s', 'x', '%r'))") == want);
+    CN_CHECK(int_over_4g(conn, CN_LANG_GREMLIN, "g.inject('%s').replace('x', '%r').length()") == want);
+    CN_CHECK(int_over_4g(conn, CN_LANG_SPARQL, "SELECT (STRLEN(REPLACE(\"%s\", \"x\", \"%r\")) AS ?n) {}") == want);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path) != 0);
 }

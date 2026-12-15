@@ -19,7 +19,6 @@ static const struct {
     {"path_length", "length"},
     {"stddev_pop", "stDevP"},
     {"stddev_samp", "stDev"},
-    {"timestamp", "datetime"},
     {"upper", "toUpper"},
     {"zoned_datetime", "datetime"},
     {"zoned_time", "time"},
@@ -31,7 +30,11 @@ const char *cy_gql_alias(const char *name, uint32_t len)
         const char *gql = aliases[i].gql;
         if (strlen(gql) != len) continue;
         uint32_t at = 0;
-        while (at < len && (name[at] | 0x20) == gql[at]) at++;
+        for (; at < len; at++) {
+            char c = name[at];
+            if (c >= 'A' && c <= 'Z') c |= 0x20;
+            if (c != gql[at]) break;
+        }
         if (at == len) return aliases[i].cypher;
     }
     return nullptr;

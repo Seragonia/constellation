@@ -26,12 +26,43 @@ cn_status gql_doc_classify(struct gql_parser *parser, uint8_t *kind)
     return CN_OK;
 }
 
+/* Operation names are unique and an anonymous operation is the only one, whichever operation runs. */
+static cn_status operations_check(struct gql_parser *parser, plan_ref first)
+{
+    struct gql_names names = {.arena = parser->arena, .run = parser->syntax->scanner->ctx};
+    struct gql_node def, other;
+    uint64_t count = 0;
+    plan_ref anonymous = 0;
+    for (plan_ref ref = first; ref != 0; ref = def.next) {
+        CN_TRY(gql_node_get(parser->arena, ref, &def));
+        if (def.kind != GQL_OPERATION) continue;
+        count++;
+        if (def.name.len == 0 && anonymous == 0) anonymous = ref;
+        struct gql_source own = gql_source_span(parser->syntax->scanner, def.name);
+        for (plan_ref at = def.next; def.name.len != 0 && at != 0; at = other.next) {
+            bool same = false;
+            CN_TRY(gql_node_get(parser->arena, at, &other));
+            struct gql_source theirs = gql_source_span(parser->syntax->scanner, other.name);
+            if (other.kind == GQL_OPERATION && other.name.len == def.name.len)
+                CN_TRY(gql_same(&names, &own, &theirs, &same));
+            if (same)
+                return gql_fail(&names, CN_ERR_SEMANTIC, CN_DIAG_OTHER, other.offset,
+                                "There can be only one operation named \"%s\".", &own, nullptr);
+        }
+    }
+    if (anonymous == 0 || count == 1) return CN_OK;
+    CN_TRY(gql_node_get(parser->arena, anonymous, &def));
+    return gql_error(names.run, CN_ERR_SEMANTIC, CN_DIAG_OTHER, def.offset,
+                     "This anonymous operation must be the only defined operation.");
+}
+
 cn_status gql_operation_select(struct gql_parser *parser, const uint8_t *name, uint64_t len, plan_ref *operation)
 {
     struct gql_node doc;
     CN_TRY(gql_node_get(parser->arena, parser->doc, &doc));
     struct lang_scanner *scanner = parser->syntax->scanner;
     *operation = 0;
+    CN_TRY(operations_check(parser, doc.first));
     uint64_t count = 0;
     for (plan_ref ref = doc.first; ref != 0;) {
         struct gql_node def;

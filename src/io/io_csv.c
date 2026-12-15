@@ -25,15 +25,14 @@ enum csv_state : uint8_t {
     CSV_AFTER_QUOTE,
 };
 
-cn_status io_csv_dialect_from(const struct io_options *options, bool tsv, struct io_csv_dialect *out,
+cn_status io_csv_dialect_from(const struct io_options *options, uint8_t format, struct io_csv_dialect *out,
                               struct base_error *err)
 {
-    // 0 takes the default: a comma for CSV and a tab for TSV; no quote with a tab, so a splitter that knows only the
-    // options agrees with the reader; else the double quote; the doubled quote as escape.
+    bool tsv = format == IO_FMT_TSV || format == IO_FMT_EDGES;
     uint32_t delimiter = options->delimiter != 0 ? options->delimiter : tsv ? '\t' : ',';
     uint32_t quote = options->quote != 0 ? options->quote : delimiter == '\t' ? 0 : '"';
     uint32_t escape = options->escape != 0 ? options->escape : quote;
-    uint32_t comment = options->comment;
+    uint32_t comment = options->comment != 0 ? options->comment : format == IO_FMT_EDGES ? '#' : 0;
     if (delimiter > 0x7F || quote > 0x7F || escape > 0x7F || comment > 0x7F)
         return base_error_set(err, CN_ERR_ARGUMENT, 0, "CSV delimiter, quote, escape and comment must be ASCII");
     bool clash = delimiter == quote || delimiter == escape || delimiter == comment || delimiter == '\n' ||
@@ -194,13 +193,15 @@ static cn_status feed_flush(struct csv_feed *feed, uint32_t pos)
     if (feed->run == UINT32_MAX) return CN_OK;
     uint32_t begin = feed->run;
     feed->run = UINT32_MAX;
-    return feed->piece(feed->ctx, (cn_slice){feed->bytes + begin, pos - begin});
+    uint32_t n = pos - begin;
+    if ((uint64_t)feed->stream->decoded + n >= IO_CSV_QUOTED_BIT) return CN_ERR_IMPORT_LIMIT;
+    feed->stream->decoded += n;
+    return feed->piece(feed->ctx, (cn_slice){feed->bytes + begin, n});
 }
 
 static void feed_keep(struct csv_feed *feed, uint32_t pos)
 {
     if (feed->run == UINT32_MAX) feed->run = pos;
-    feed->stream->decoded++;
 }
 
 static cn_status feed_field_end(struct csv_feed *feed, uint32_t pos)
@@ -259,18 +260,18 @@ cn_status io_csv_stream_feed(const struct io_csv_dialect *dialect, struct io_csv
         }
         if (byte == dialect->delimiter) {
             CN_TRY(feed_field_end(&feed, i));
-        } else if (stream->state == CSV_AFTER_QUOTE || stream->state == CSV_QUOTE_SEEN) {
-            *used = i;
-            *found = IO_CSV_BAD;
-            *reason = "text after a closing quote";
-            return feed_flush(&feed, i);
-        } else if (dialect->quote != 0 && byte == dialect->quote) {
-            if (stream->state != CSV_FIELD_START) {
+        } else if (stream->state == CSV_AFTER_QUOTE || stream->state == CSV_QUOTE_SEEN ||
+                   (dialect->quote && byte == dialect->quote && stream->state != CSV_FIELD_START)) {
+            const char *error = stream->state == CSV_UNQUOTED ? "quote inside an unquoted field" : "text after a closing quote";
+            if (!stream->recover) {
                 *used = i;
                 *found = IO_CSV_BAD;
-                *reason = "quote inside an unquoted field";
+                *reason = error;
                 return feed_flush(&feed, i);
             }
+            if (!stream->rejected) stream->rejected = error;
+            stream->state = CSV_UNQUOTED;
+        } else if (dialect->quote != 0 && byte == dialect->quote) {
             stream->quoted = true;
             stream->state = CSV_QUOTED;
         } else {

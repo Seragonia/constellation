@@ -29,11 +29,14 @@ cn_status txn_stmt_begin(struct txn *txn, bool writes, uint32_t *stmt_seq)
         base_siphash_update(&sip, bytes, sizeof bytes);
         sch_latch_shared(&txn->mgr->registration, OS_RANK_KEY_GUARD);
         os_mutex_lock(&txn->mgr->mutex);
-        part->id = id;
-        part->nonce = base_siphash_final(&sip, nullptr);
-        txn_index_insert(txn->mgr, txn);
+        if (!txn->view) {
+            part->id = id;
+            part->nonce = base_siphash_final(&sip, nullptr);
+            txn_index_insert(txn->mgr, txn);
+        }
         os_mutex_unlock(&txn->mgr->mutex);
         sch_latch_release_shared(&txn->mgr->registration, OS_RANK_KEY_GUARD);
+        if (!part->id) return CN_ERR_CONFLICT;
     }
     if (part != nullptr) part->stmt_wrote = false;
     *stmt_seq = ++txn->stmt;

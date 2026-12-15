@@ -2,6 +2,8 @@
 #include "engine_test.h"
 
 #include "ckpt.h"
+#include "tmp.h"
+#include <stdlib.h>
 #include "os_internal.h"
 
 /* The number of entries in dir, "." and ".." aside. */
@@ -17,25 +19,6 @@ static uint32_t entries(const char *dir)
     while (FindNextFileA(find, &found));
     FindClose(find);
     return n;
-}
-
-static int64_t count_of(cn_conn conn, const char *text)
-{
-    cn_stmt stmt;
-    cn_result result;
-    cn_batch batch;
-    cn_value value;
-    int64_t got = -1;
-    if (cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, &stmt, nullptr) != CN_OK) return -1;
-    if (cn_execute(stmt, &result, nullptr) == CN_OK) {
-        if (cn_result_next(result, &batch, nullptr) == CN_OK) {
-            if (cn_batch_value(batch, 0, 0, &value) == CN_OK && value.type == CN_TYPE_INT64) got = value.u.i64;
-            cn_batch_release(batch);
-        }
-        cn_result_close(result);
-    }
-    cn_stmt_close(stmt);
-    return got;
 }
 
 /* Creates n nodes, each with a string of its number then 900 bytes, in one statement. Strings this short stay inline,
@@ -102,7 +85,7 @@ CN_TEST(u_api_in_memory)
     }
     CN_CHECK(GetFileAttributesA(dead) == INVALID_FILE_ATTRIBUTES); // the first open swept it
     CN_CHECK(entries(dir) == 3);
-    for (uint32_t i = 0; i < 3; i++) CN_CHECK(count_of(conn[i], "MATCH (a:A) RETURN count(a)") == i + 1);
+    for (uint32_t i = 0; i < 3; i++) CN_CHECK(query_i64(conn[i], "MATCH (a:A) RETURN count(a)") == i + 1);
 
     // Ten times the memory limit: 36 loads of 10,000 nodes of about 900 bytes, read back.
     for (uint32_t i = 0; i < 36; i++) {
@@ -110,8 +93,8 @@ CN_TEST(u_api_in_memory)
         if (loaded != CN_OK) printf("  load %u of 10,000 nodes: status %u\n", i, (unsigned)loaded);
         CN_CHECK(loaded == CN_OK);
     }
-    CN_CHECK(count_of(conn[0], "MATCH (n:N) RETURN count(n)") == 360000);
-    CN_CHECK(count_of(conn[0], "MATCH (n:N) WHERE n.i = 777 RETURN sum(size(n.s))") == 36 * 903);
+    CN_CHECK(query_i64(conn[0], "MATCH (n:N) RETURN count(n)") == 360000);
+    CN_CHECK(query_i64(conn[0], "MATCH (n:N) WHERE n.i = 777 RETURN sum(size(n.s))") == 36 * 903);
     os_counters_read(&after);
     CN_CHECK(after.calls[OS_CALL_SYNC] == before.calls[OS_CALL_SYNC]); // nothing of an in-memory database is synced
     for (uint32_t i = 0; i < 3; i++) {
@@ -135,8 +118,55 @@ CN_TEST(u_api_in_memory)
     CN_CHECK(cn_memory_stats(db[0], &stats) == CN_OK);
     CN_CHECK(stats.temp_bytes <= options.temp_max_bytes && stats.temp_bytes >= options.temp_max_bytes / 2);
 #endif
-    CN_CHECK(count_of(conn[0], "MATCH (n:N) RETURN count(n)") >= 0);
+    CN_CHECK(query_i64(conn[0], "MATCH (n:N) RETURN count(n)") >= 0);
     CN_CHECK(cn_disconnect(conn[0]) == CN_OK && cn_close(db[0]) == CN_OK);
     CN_CHECK(entries(dir) == 0);
     RemoveDirectoryA(dir);
+}
+
+CN_TEST(u_api_in_memory_cwd)
+{
+    char old[MAX_PATH], dir[MAX_PATH];
+    CN_CHECK(GetCurrentDirectoryA(MAX_PATH, old) > 0);
+    scratch_path(dir, sizeof dir, "cwd");
+    CN_CHECK(CreateDirectoryA(dir, nullptr) && SetCurrentDirectoryA(dir));
+    cn_open_options opts = {.struct_size = sizeof opts, .memory_limit = 64ull << 20, .threads = 2};
+    cn_db db;
+    cn_conn conn;
+    bool ok = cn_open(nullptr, 0, &opts, &db, nullptr) == CN_OK && cn_connect(db, &conn, nullptr) == CN_OK &&
+              exec_text(conn, "CREATE (:A)") == CN_OK && entries(".") == 0;
+    CN_CHECK(SetCurrentDirectoryA(old));
+    CN_CHECK(cn_close(db) == CN_OK && RemoveDirectoryA(dir) && ok);
+}
+
+CN_TEST(u_api_temp_cap_floor)
+{
+    char path[MAX_PATH];
+    scratch_path(path, sizeof path, "cap_floor");
+    cn_db db;
+    cn_error error;
+    cn_open_options opts = {.struct_size = sizeof opts, .threads = 2, .memory_limit = 64ull << 20,
+                            .flags = CN_OPEN_ALLOW_UNVERIFIED_FS, .temp_max_bytes = 100000};
+    CN_CHECK(cn_open(path, strlen(path), &opts, &db, &error) == CN_ERR_ARGUMENT);
+    const char *msg = cn_error_message(&error);
+    CN_CHECK(strstr(msg, "temp_max_bytes") && strstr(msg, "minimum"));
+    opts.temp_max_bytes = strtoull(msg + strcspn(msg, "0123456789"), nullptr, 10);
+    CN_CHECK(opts.temp_max_bytes >= 8 * TMP_EXTENT_BYTES && opts.temp_max_bytes % (2 * TMP_EXTENT_BYTES) == 0);
+    CN_CHECK(cn_open(path, strlen(path), &opts, &db, &error) == CN_OK);
+    cn_conn conn[4];
+    cn_stmt stmt[4];
+    cn_result result[4];
+    for (uint32_t i = 0; i < 4; i++) {
+        CN_CHECK(cn_connect(db, &conn[i], nullptr) == CN_OK);
+        CN_CHECK(cn_prepare(conn[i], CN_LANG_OPENCYPHER, "RETURN 1", 8, 0, &stmt[i], nullptr) == CN_OK);
+        CN_CHECK(cn_execute(stmt[i], &result[i], nullptr) == CN_OK);
+    }
+    for (uint32_t i = 0; i < 4; i++) {
+        cn_batch batch;
+        cn_value value;
+        CN_CHECK(cn_result_next(result[i], &batch, nullptr) == CN_OK);
+        CN_CHECK(cn_batch_value(batch, 0, 0, &value) == CN_OK && value.u.i64 == 1 && cn_batch_release(batch) == CN_OK);
+        CN_CHECK(cn_result_close(result[i]) == CN_OK && cn_stmt_close(stmt[i]) == CN_OK && cn_disconnect(conn[i]) == CN_OK);
+    }
+    CN_CHECK(cn_close(db) == CN_OK && DeleteFileA(path));
 }

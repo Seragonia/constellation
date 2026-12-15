@@ -368,6 +368,39 @@ CN_TEST(u_exec_scan_props)
     CN_CHECK(ok);
 }
 
+static void cuts_body(void *, uint32_t, int *failed)
+{
+    sd_reset();
+    for (uint64_t id = 1; id <= 2400; id++) {
+        sd_node_add(GRAPH, id);
+        if (!(id % 3)) sd_node_labels(GRAPH, id, (const uint64_t[]){L_A}, 1);
+    }
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    fixture.ctx.txn = (struct txn *)(void *)&fake_txn;
+    struct exec_stmt stmt;
+    plan_ref root = scan(0, 0, PLAN_ELEMENT_NODE, label(L_A), 0);
+    CN_CHECK(exec_stmt_open(&stmt, &fixture.ctx, root, 40) == CN_OK);
+    uint64_t cuts[5];
+    CN_CHECK(exec_scan_cuts(exec_stmt_source(&stmt), 4, cuts) == CN_OK);
+    exec_stmt_close(&stmt);
+    CN_CHECK(exec_test_close(&fixture));
+    for (uint32_t i = 0; i < 4; i++) {
+        uint32_t rows = 0;
+        for (uint64_t id = 3; id <= 2400; id += 3)
+            rows += id >= cuts[i] && (!cuts[i + 1] || id < cuts[i + 1]);
+        if (rows < 198 || rows > 202) printf("range %u got %u rows\n", i, rows);
+        CN_CHECK(rows >= 198 && rows <= 202);
+    }
+}
+
+CN_TEST(u_exec_scan_sparse_cuts)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, cuts_body);
+    exec_test_stop(&fixture);
+    CN_CHECK(ok);
+}
+
 static void scan_body(void *, uint32_t, int *failed)
 {
     graph();

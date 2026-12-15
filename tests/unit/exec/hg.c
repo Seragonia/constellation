@@ -91,7 +91,7 @@ static cn_status model_feed(struct exec_hg *hg, uint32_t keys, uint32_t ops, uin
         uint32_t len = key_bytes(k, buf);
         uint64_t hash = exec_hg_hash(buf, len);
         struct exec_hg_rec *rec = nullptr;
-        CN_TRY(exec_hg_find(hg, hash, buf, len, &rec));
+        CN_TRY(exec_hg_find(hg, hash, buf, len, (cn_slice){0}, &rec));
         if (rec == nullptr) CN_TRY(exec_hg_insert(hg, hash, buf, len, 16, &rec));
         uint64_t *body = (uint64_t *)(void *)exec_hg_body(rec);
         body[0]++;
@@ -184,6 +184,43 @@ static void model_body(void *, uint32_t, int *failed)
                out_a[i].hash == out_b[i].hash;
     CN_CHECK(same);
     CN_CHECK(exec_test_close(&fixture));
+}
+
+static void cancel_body(void *, uint32_t, int *failed)
+{
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    _Atomic uint32_t stop = 0;
+    fixture.ctx.run.cancel = &stop;
+    exec_hg_test_fixed = true;
+    for (int multi = 0; multi <= 1; multi++) {
+        struct exec_hg *hg = nullptr;
+        struct exec_hg_spec spec = {.min_slabs = EXEC_HG_MIN_SLABS, .multi = multi, .merge = multi ? nullptr : hg_merge};
+        CN_CHECK(exec_hg_open(&hg, &fixture.ctx.run, &spec) == CN_OK);
+        for (uint64_t k = 0; k < 60000; k++) {
+            struct exec_hg_rec *rec;
+            const uint8_t *key = (const uint8_t *)&k;
+            CN_CHECK(exec_hg_insert(hg, exec_hg_hash(key, sizeof k), key, sizeof k, 16, &rec) == CN_OK);
+        }
+        bool spilled;
+        if (multi) CN_CHECK(exec_hg_built(hg, &spilled) == CN_OK && spilled);
+        CN_CHECK(exec_hg_spills(hg) > 0 && exec_hg_finish(hg) == CN_OK);
+        atomic_store(&stop, 1);
+        struct exec_hg_rec *rec;
+        cn_status status = multi ? exec_hg_next_probe(hg, &rec) : exec_hg_next(hg, &rec);
+        atomic_store(&stop, 0);
+        exec_hg_close(hg);
+        *failed |= status != CN_ERR_CANCELLED;
+    }
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_exec_hg_cancel)
+{
+    CN_CHECK(exec_test_start(&fixture, 0) == CN_OK);
+    bool ok = exec_test_run(&fixture, cancel_body);
+    exec_test_stop(&fixture);
+    exec_hg_test_fixed = false;
+    CN_CHECK(ok);
 }
 
 CN_TEST(u_exec_hg_model)

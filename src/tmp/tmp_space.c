@@ -303,14 +303,26 @@ void tmp_extent_give(struct tmp_space *space, uint64_t extent)
 {
     os_mutex_lock(&space->lock);
     CN_ASSERT(extent < space->high_water && space->used > 0);
-    space->used--;
     for (;;) {
         uint32_t state = atomic_load_explicit(&space->trunk_state, memory_order_acquire);
         if (state == TMP_TRUNK_DONE) {
             (void)tmp_trunk_finish(space);
             continue;
         }
+        if (space->used == 1) {
+            if (state == TMP_TRUNK_BUSY) {
+                tmp_trunk_wait(space);
+                continue;
+            }
+            space->ram_count = 0;
+            space->disk_free = 0;
+            space->disk_head = TMP_NONE;
+            space->high_water = space->sized = space->used = 0;
+            (void)os_file_resize(space->file, 0);
+            break;
+        }
         if (space->ram_count < TMP_RAM_IDS) {
+            space->used--;
             space->ram[space->ram_count++] = extent;
             break;
         }
@@ -318,6 +330,7 @@ void tmp_extent_give(struct tmp_space *space, uint64_t extent)
             tmp_trunk_wait(space);
             continue;
         }
+        space->used--;
         tmp_trunk_spill(space, extent);
         if (atomic_load_explicit(&space->trunk_state, memory_order_acquire) == TMP_TRUNK_DONE)
             (void)tmp_trunk_finish(space);

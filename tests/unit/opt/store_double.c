@@ -112,6 +112,11 @@ cn_status store_iter_range(struct store_iter *iter, cn_slice low, cn_slice high)
     return store_iter_open(iter, nullptr, nullptr, FMT_KS_HIST, 7, 0, low, high, nullptr);
 }
 
+cn_status store_iter_node_end(struct store_iter *, cn_slice, uint64_t *)
+{
+    return CN_ERR_ARGUMENT; /* no packed keyspace here */
+}
+
 cn_status store_iter_next_column(struct store_iter *, struct fmt_block *, struct fmt_numbers *)
 {
     return CN_ERR_ARGUMENT; /* no packed keyspace here */

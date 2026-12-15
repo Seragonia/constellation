@@ -534,6 +534,10 @@ static const struct ok_case remote_cases[] = {
      "<" E "a> <" E "p> \"1\" .\n<" E "a> <" E "s> \"2\" .\n", nullptr},
     {"{\"@context\":{\"@import\":\"http://ctx/i\",\"q\":\"" E "q2\"},\"@id\":\"" E "a\",\"p\":\"1\",\"q\":\"2\"}",
      "<" E "a> <" E "p> \"1\" .\n<" E "a> <" E "q2> \"2\" .\n", nullptr},
+    /* A relative @vocab resolves against @base; aliases of @id and @type act as the keywords. */
+    {"{\"@context\":{\"@base\":\"http://e/doc\",\"@vocab\":\"#\",\"id\":\"@id\",\"type\":\"@type\"},\"id\":\"x\","
+     "\"type\":\"T\",\"name\":\"Ann\"}",
+     "<http://e/x> <" RDF "type> <http://e/doc#T> .\n<http://e/x> <http://e/doc#name> \"Ann\" .\n", nullptr},
 };
 
 static void contexts_body(void *arg, uint32_t, int *failed)

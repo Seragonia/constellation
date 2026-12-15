@@ -299,6 +299,14 @@ CN_TEST(u_exec_lang_sparql_optional)
           "<e:Ann>,false;<e:Bob>,false;<e:Cid>,true;"),
         S("SELECT ?p (COALESCE(?a, 'none') AS ?x) WHERE { ?p a <e:Person> OPTIONAL { ?p <e:age> ?a } }",
           "<e:Ann>,30;<e:Bob>,25;<e:Cid>,none;"),
+        /* An unmatched OPTIONAL leaves ?a unbound: a comparison with it is an error, which a FILTER drops and a
+         * projection leaves unbound. */
+        S("SELECT ?p WHERE { ?p a <e:Person> OPTIONAL { ?p <e:age> ?a } FILTER (?a > '26') }", "<e:Ann>;"),
+        S("SELECT ?p WHERE { ?p a <e:Person> OPTIONAL { ?p <e:age> ?a } FILTER (?a = ?a) }", "<e:Ann>;<e:Bob>;"),
+        S("SELECT ?p (?a = 'x' AS ?t) WHERE { ?p a <e:Person> OPTIONAL { ?p <e:age> ?a } }",
+          "<e:Ann>,false;<e:Bob>,false;<e:Cid>,-;"),
+        S("SELECT ?p ?a WHERE { ?p a <e:Person> OPTIONAL { { ?p <e:age> ?a } FILTER (?a > '26') } }",
+          "<e:Ann>,30;<e:Bob>,-;<e:Cid>,-;"),
     };
     RUN(list);
 }
@@ -332,6 +340,9 @@ CN_TEST(u_exec_lang_sparql_construct)
         S("DESCRIBE * WHERE { <e:Ann> <e:knows> <e:Bob> }", ""),
         S("DESCRIBE * WHERE { ?p <e:name> 'Cid' }",
           "<e:Cid>,<e:name>,Cid;<e:Cid>,<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>,<e:Person>;"),
+        /* A CONSTRUCT result is a set: one triple from three solutions. */
+        S("CONSTRUCT { <e:x> a <e:Person> } WHERE { ?p a <e:Person> }",
+          "<e:x>,<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>,<e:Person>;"),
     };
     RUN(list);
 }
@@ -376,6 +387,9 @@ CN_TEST(u_exec_lang_sparql_distinct)
           "<e:Ann>,<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>;<e:Bob>,<e:age>;<e:Bob>,<e:knows>;"
           "<e:Bob>,<e:name>;<e:Bob>,<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>;<e:Cid>,<e:name>;"
           "<e:Cid>,<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>;"),
+        /* 1.0 and 1.00 are one value but two terms. */
+        S("SELECT DISTINCT ?x WHERE { VALUES ?x { 1.0 1.00 } }", "1.0;1.00;"),
+        S("SELECT (COUNT(DISTINCT ?x) AS ?c) WHERE { VALUES ?x { 1.0 1.00 } }", "2;"),
     };
     RUN(list);
 }
@@ -412,6 +426,18 @@ CN_TEST(u_exec_lang_sparql_aggregate)
         S("SELECT ?s (COUNT(?o) AS ?c) WHERE { ?s ?p ?o } GROUP BY ?s HAVING (COUNT(?o) > 2)", "<e:Ann>,4;<e:Bob>,4;"),
         S("SELECT ?p ?c WHERE { { SELECT ?p (COUNT(?o) AS ?c) WHERE { ?p <e:knows> ?o } GROUP BY ?p } }",
           "<e:Ann>,1;<e:Bob>,1;"),
+        /* A separator beside a DISTINCT item, and in one. */
+        S("SELECT ?s (COUNT(DISTINCT ?x) AS ?d) (GROUP_CONCAT(?x; SEPARATOR = '|') AS ?t) WHERE { VALUES (?s ?x) "
+          "{ (1 'a') (1 'a') (1 'b') (2 'c') } } GROUP BY ?s",
+          "1,2,a|a|b;2,1,c;"),
+        S("SELECT ?s (GROUP_CONCAT(DISTINCT ?x; SEPARATOR = '|') AS ?t) WHERE { VALUES (?s ?x) "
+          "{ (1 'a') (1 'a') (1 'b') (2 'c') } } GROUP BY ?s",
+          "1,a|b;2,c;"),
+        /* COUNT skips the solution whose expression is an error (STR of unbound ?a for Cid). */
+        S("SELECT (COUNT(STR(?a)) AS ?c) WHERE { ?p a <e:Person> OPTIONAL { ?p <e:age> ?a } }", "2;"),
+        /* GROUP_CONCAT of no row is the empty string; of IRIs, an error. */
+        S("SELECT (GROUP_CONCAT(?n) AS ?all) WHERE { ?p <e:none> ?n }", ";"),
+        S("SELECT (GROUP_CONCAT(?p) AS ?all) WHERE { ?p a <e:Person> }", "-;"),
     };
     RUN(list);
 }
@@ -447,6 +473,9 @@ CN_TEST(u_exec_lang_sparql_path)
         S("SELECT ?o WHERE { <e:Dan> <e:knows>+ ?o }", ""),
         S("SELECT ?s WHERE { ?s <e:knows>+ <e:Cid> }", "<e:Ann>;<e:Bob>;"),
         S("SELECT ?s ?o WHERE { ?s <e:knows>* ?o FILTER (?s = <e:Cid>) }", "<e:Cid>,<e:Cid>;"),
+        /* A constant end in no triple, or only a predicate, still reaches itself in zero steps. */
+        S("SELECT ?x WHERE { ?x <e:knows>* <e:Zed> }", "<e:Zed>;"),
+        S("SELECT ?x WHERE { ?x <e:knows>* <e:knows> }", "<e:knows>;"),
     };
     RUN(list);
 }
@@ -479,6 +508,9 @@ CN_TEST(u_exec_lang_sparql_minus)
          * stay, and the FILTER of the outer group drops Cid. */
         S("SELECT ?p ?n WHERE { ?p <e:name> ?n MINUS { ?p <e:knows> ?q FILTER (?q = <e:Cid>) } FILTER (?n != 'Cid') }",
           "<e:Ann>,Ann;"),
+        /* VALUES on the left, a subquery on the right. */
+        S("SELECT ?x WHERE { VALUES ?x { <e:Ann> <e:Bob> } MINUS { SELECT ?x WHERE { ?x <e:age> '25' } } }",
+          "<e:Ann>;"),
     };
     RUN(list);
 }
@@ -500,6 +532,14 @@ CN_TEST(u_exec_lang_sparql_graph)
         S("ASK { <e:Cid> <e:knows> ?x }", "false;"),
         S("ASK { <e:Dan> <e:knows> <e:Ann> }", "false;"),
         S("ASK { GRAPH <e:g2> { ?s ?p ?o } }", "false;"),
+        /* ?g is bound only once the inner group is joined with the graph names; a group without triples binds it. */
+        S("SELECT ?g WHERE { GRAPH ?g { ?s ?p ?o FILTER (BOUND(?g)) } }", ""),
+        S("SELECT ?g ?x WHERE { GRAPH ?g { BIND (1 AS ?x) } }", "<e:g1>,1;"),
+        S("SELECT ?g ?t WHERE { GRAPH ?g { VALUES (?g ?t) { (UNDEF 'a') (<e:g1> 'b') (<e:g2> 'c') } } }",
+          "<e:g1>,a;<e:g1>,b;"),
+        /* A group that reads no quad still needs its graph. */
+        S("SELECT ?x WHERE { GRAPH <e:nope> { BIND (1 AS ?x) } }", ""),
+        S("SELECT ?o WHERE { GRAPH <e:nope> { <e:Ann> <e:knows>* ?o } }", ""),
     };
     RUN(list);
 }
@@ -529,6 +569,21 @@ CN_TEST(u_exec_lang_sparql_functions)
         S("SELECT (IRI('e:Bob') AS ?x) WHERE {}", "<e:Bob>;"),
         S("SELECT (STR(3) AS ?x) WHERE {}", "3;"),
         S("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT (ROUND('-0.4'^^xsd:double) AS ?x) {}", "-0.0;"),
+        /* A derived integer type keeps its datatype, and compares by value. */
+        S("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT (DATATYPE(STRDT('5', xsd:int)) AS ?d) {}",
+          "<http://www.w3.org/2001/XMLSchema#int>;"),
+        S("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ASK { FILTER (sameTerm(STRDT('5', xsd:int), 5)) }",
+          "false;"),
+        S("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT (STRDT('5', xsd:int) = 5 AS ?e) {}", "true;"),
+        /* An integer token keeps its lexical form. */
+        S("SELECT (STR(01) AS ?s) {}", "01;"),
+        S("SELECT (01 = 1 AS ?e) {}", "true;"),
+        /* Literals of other lexical forms take part in comparisons and casts by value. */
+        S("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT ('1'^^xsd:boolean = true AS ?b) "
+          "(xsd:boolean('0'^^xsd:boolean) AS ?c) (xsd:integer('1E0'^^xsd:double) AS ?i) {}",
+          "true,false,1;"),
+        /* '-' and '/' group from the left; "1 -2" is 1 plus the signed -2. */
+        S("SELECT (10 - 2 - 3 AS ?a) (24 / 4 / 2 AS ?b) (1 -2 AS ?c) {}", "5,3,-1;"),
     };
     RUN(list);
 }
@@ -644,31 +699,6 @@ CN_TEST(u_exec_lang_sparql_bnode_insert)
         S("INSERT { _:n <e:made> ?s } WHERE { ?s a <e:Person> }", ""),
         S("SELECT (COUNT(*) AS ?c) WHERE { ?n <e:made> ?s }", "3;"),
         S("SELECT (COUNT(DISTINCT ?n) AS ?c) WHERE { ?n <e:made> ?s }", "3;"),
-    };
-    RUN(list);
-}
-
-/* Statements the run does not pass yet, with what the run showed (status code and CN_ERR_ name, or the rows). Run with
- * CN_E2E_PENDING set. */
-CN_TEST(u_exec_lang_sparql_pending)
-{
-    if (getenv("CN_E2E_PENDING") == nullptr) return;
-    static const struct statement list[] = {
-        /* COUNT(DISTINCT) next to GROUP_CONCAT with SEPARATOR: 403 CN_ERR_TYPE, the list of GROUP_CONCAT's arguments is
-         * the AggFanout VALUE that the distinct item keys. */
-        S("SELECT ?s (COUNT(DISTINCT ?x) AS ?d) (GROUP_CONCAT(?x; SEPARATOR = '|') AS ?t) WHERE { VALUES (?s ?x) "
-          "{ (1 'a') (1 'a') (1 'b') (2 'c') } } GROUP BY ?s",
-          "1,2,a|a|b;2,1,c;"),
-        /* GROUP_CONCAT DISTINCT with SEPARATOR: 403 CN_ERR_TYPE, the same list as the sort key. */
-        S("SELECT ?s (GROUP_CONCAT(DISTINCT ?x; SEPARATOR = '|') AS ?t) WHERE { VALUES (?s ?x) "
-          "{ (1 'a') (1 'a') (1 'b') (2 'c') } } GROUP BY ?s",
-          "1,a|b;2,c;"),
-        /* OPTIONAL's unmatched row leaves ?a as NULL, not UNBOUND (exec_batch row_begin sets the bound bits to null,
-         * and LEFT padding writes nothing): a comparison on NULL is 403 CN_ERR_TYPE, from rank 0 in val_key.c. */
-        S("SELECT ?p ?a WHERE { ?p a <e:Person> OPTIONAL { ?p <e:age> ?a } FILTER (?a > '26') }", "<e:Ann>,30;"),
-        S("SELECT ?p WHERE { ?p a <e:Person> OPTIONAL { ?p <e:age> ?a } FILTER (?a = ?a) }", "<e:Ann>;<e:Bob>;"),
-        S("SELECT ?p (?a = 'x' AS ?t) WHERE { ?p a <e:Person> OPTIONAL { ?p <e:age> ?a } }",
-          "<e:Ann>,false;<e:Bob>,false;<e:Cid>,-;"),
     };
     RUN(list);
 }

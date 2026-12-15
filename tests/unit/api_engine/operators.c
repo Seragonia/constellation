@@ -98,20 +98,6 @@ static bool close_at(const char *path, cn_db database, cn_conn conn)
     return cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK && DeleteFileA(path);
 }
 
-/* The smallest limit cn_open accepts at N workers, read from the refusal of a smaller one. */
-static uint64_t smallest_limit(uint32_t threads)
-{
-    char path[MAX_PATH];
-    cn_db database;
-    scratch_path(path, sizeof path, "operators_smallest");
-    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
-                               .struct_size = sizeof options, .memory_limit = 1u << 20, .threads = threads};
-    if (cn_open(path, strlen(path), &options, &database, &error) != CN_ERR_LIMIT_TOO_SMALL) return 0;
-    const char *digits = strpbrk(cn_error_message(&error), "0123456789");
-    DeleteFileA(path);
-    return digits == nullptr ? 0 : strtoull(digits, nullptr, 10);
-}
-
 static const uint32_t every_n[] = {1, 4, 16};
 
 /* A statement's own writes and the reads before them: TCK Create3[3, 4], Merge1[14], List12[1, 2]. */
@@ -252,7 +238,7 @@ CN_TEST(u_op_float_order)
             char path[MAX_PATH];
             cn_db database;
             cn_conn conn;
-            const uint64_t limit = l == 0 ? 1ull << 30 : smallest_limit(every_n[i]);
+            const uint64_t limit = l == 0 ? 1ull << 30 : api_minimum_memory(every_n[i]);
             CN_CHECK(limit != 0 && open_at("float_order", every_n[i], limit, path, &database, &conn));
             CN_CHECK(float_sums_exact(conn));
             CN_CHECK(close_at(path, database, conn));
@@ -425,7 +411,7 @@ CN_TEST(u_op_aggregate_grant_independent)
 {
     enum : uint32_t { STATEMENTS = sizeof grant_statements / sizeof grant_statements[0] };
     static char first[STATEMENTS][256];
-    const uint64_t limits[] = {smallest_limit(2), 4ull << 30};
+    const uint64_t limits[] = {api_minimum_memory(2), 4ull << 30};
     CN_CHECK(limits[0] != 0);
     for (uint32_t l = 0; l < 2; l++) {
         char path[MAX_PATH];
@@ -462,6 +448,22 @@ static bool temp_written(cn_db database, uint64_t *bytes)
     return false;
 }
 
+CN_TEST(u_op_hagg_temp_volume)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    uint64_t bytes = 0;
+    CN_CHECK(open_at("hagg_volume", 1, api_minimum_memory(1), path, &database, &conn));
+    temp_written(database, &bytes);
+    CN_CHECK(gives(conn, "UNWIND range(1, 2000000) AS i RETURN i % 1000000 AS g, count(*), sum(i) "
+                         "ORDER BY g LIMIT 1", "0,2,3000000;"));
+    CN_CHECK(temp_written(database, &bytes));
+    printf("  hash aggregate wrote %llu temp bytes\n", (unsigned long long)bytes);
+    CN_CHECK(bytes > 0 && bytes <= 12ull * 2000000 * 48);
+    CN_CHECK(close_at(path, database, conn));
+}
+
 /* Ungrouped aggregates and a count grouped on ordered input stream without temp; an unordered grouping sorts. */
 CN_TEST(u_op_aggregate_stream)
 {
@@ -472,7 +474,7 @@ CN_TEST(u_op_aggregate_stream)
     scratch_path(path, sizeof path, "aggregate_stream");
     cn_open_options options = {
         .flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
-        .struct_size = sizeof options, .memory_limit = smallest_limit(2), .threads = 2, .temp_max_bytes = 64ull << 20};
+        .struct_size = sizeof options, .memory_limit = api_minimum_memory(2), .threads = 2, .temp_max_bytes = 64ull << 20};
     CN_CHECK(options.memory_limit != 0 && cn_open(path, strlen(path), &options, &database, &error) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     temp_written(database, &bytes); // drops the events of the open
@@ -513,8 +515,8 @@ CN_TEST(u_op_update_quads_swap)
             char path[MAX_PATH];
             cn_db database;
             cn_conn conn;
-            // Read before the open: smallest_limit opens a database of its own.
-            const uint64_t limit = l == 0 ? smallest_limit(every_n[i]) : 256ull << 20;
+            // Read before the open: api_minimum_memory opens a database of its own.
+            const uint64_t limit = l == 0 ? api_minimum_memory(every_n[i]) : 256ull << 20;
             CN_CHECK(open_at("quads_swap", every_n[i], 256ull << 20, path, &database, &conn));
             CN_CHECK(gives_in(conn, CN_LANG_SPARQL,
                               "PREFIX x: <http://x/> INSERT DATA { x:a x:p x:b . x:b x:p x:a }", ""));
@@ -568,6 +570,28 @@ CN_TEST(u_op_minus_merge)
                       "-,4;3,-;"));
     CN_CHECK(gives_in(conn, CN_LANG_SPARQL,
                       "SELECT ?x WHERE { VALUES ?x { 1 2 } MINUS { VALUES ?y { 1 2 } } } ORDER BY ?x", "1;2;"));
+    CN_CHECK(close_at(path, database, conn));
+}
+
+CN_TEST(u_op_in_long_list)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    CN_CHECK(open_at("in_long", 2, 256ull << 20, path, &database, &conn));
+    CN_CHECK(gives(conn, "UNWIND range(1,100000) AS i CREATE (:N {k:i})", ""));
+    static char q[800000];
+    size_t len = (size_t)snprintf(q, sizeof q, "MATCH (n:N) WHERE n.k IN [");
+    for (uint32_t i = 0; i < 100000; i++)
+        len += (size_t)snprintf(q + len, sizeof q - len, "%u,", i * 2);
+    snprintf(q + len - 1, sizeof q - len + 1, "] RETURN count(*)");
+    for (int indexed = 0; indexed <= 1; indexed++) {
+        if (indexed) CN_CHECK(gives(conn, "CREATE INDEX FOR (n:N) ON (n.k)", ""));
+        ULONGLONG start = GetTickCount64();
+        CN_CHECK(gives(conn, q, "50000;"));
+        CN_CHECK(GetTickCount64() - start < 10000);
+        CN_CHECK(gives(conn, "MATCH (n:N) WHERE n.k = 3 AND NOT n.k IN [1,null] RETURN count(*)", "0;"));
+    }
     CN_CHECK(close_at(path, database, conn));
 }
 
@@ -745,7 +769,7 @@ CN_TEST(u_exec_lob_refcount)
     scratch_path(path, sizeof path, "lob_refcount");
     cn_open_options options = {
         .flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
-        .struct_size = sizeof options, .memory_limit = 256ull << 20, .threads = 4, .temp_max_bytes = 16ull << 20};
+        .struct_size = sizeof options, .memory_limit = 96ull << 20, .threads = 4, .temp_max_bytes = 64ull << 20};
     CN_CHECK(cn_open(path, strlen(path), &options, &database, &error) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     CN_CHECK(gives(conn,

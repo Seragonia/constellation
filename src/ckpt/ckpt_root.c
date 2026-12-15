@@ -4,6 +4,34 @@
 
 static const uint64_t slot_offset[2] = {FMT_SLOT_A_OFFSET, FMT_SLOT_B_OFFSET};
 
+cn_status ckpt_read_id(struct sch *sch, os_file *file, uint8_t db_id[16], bool *empty)
+{
+    uint8_t *buf = sch_worker_scratch(sch, SCH_SCRATCH_DECODE).ptr;
+    uint64_t size = 0;
+    CN_TRY(os_file_size(file, &size));
+    bool zero = size <= FMT_LOG_RUN_OFFSET + FMT_LOG_BYTES_MAX;
+    *empty = false;
+    for (uint32_t slot = 0; slot < 2; slot++) {
+        if (size <= slot_offset[slot]) break;
+        os_io req = {.file = file, .offset = slot_offset[slot], .buf = buf, .len = FMT_SLOT_SPAN, .op = OS_IO_READ};
+        os_io *one = &req;
+        CN_TRY(os_io_submit(&one, 1));
+        sch_wait_io(sch, &req);
+        if (req.status != CN_OK && req.status != CN_ERR_CORRUPT_TRUNCATED) return req.status;
+        uint64_t available = size - req.offset;
+        if (req.done_len != (available < req.len ? available : req.len)) return CN_ERR_IO;
+        struct fmt_prologue prologue;
+        if (req.done_len >= FMT_PROLOGUE_BYTES &&
+            fmt_prologue_check((base_cursor){buf, buf + FMT_PROLOGUE_BYTES}, &prologue) == CN_OK) {
+            memcpy(db_id, prologue.db_id, sizeof prologue.db_id);
+            return CN_OK;
+        }
+        for (uint32_t i = 0; zero && i < req.done_len; i++) zero = buf[i] == 0;
+    }
+    *empty = zero;
+    return zero ? CN_OK : CN_ERR_CORRUPT_ROOT;
+}
+
 cn_status ckpt_slot_bytes(os_file *file, uint32_t *out)
 {
     uint32_t logical = 0, physical = 0;

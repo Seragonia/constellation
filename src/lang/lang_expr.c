@@ -13,7 +13,7 @@ struct expr_operand {
 
 struct expr_op {
     plan_ref node; /* OPK_FRAME: the node that takes the next item */
-    uint64_t offset;
+    uint64_t offset; /* OPK_FRAME: the parser's groups count outside the frame */
     uint16_t token;
     uint8_t kind;
     uint8_t prec;
@@ -188,6 +188,15 @@ static cn_status reduce_until(struct lang_parser *parser, uint8_t prec, bool rig
     }
 }
 
+cn_status lang_expr_reduce_above(struct lang_parser *parser, uint8_t prec, plan_ref *operand)
+{
+    struct expr_operand top = {0};
+    CN_TRY(reduce_until(parser, prec, true, false));
+    CN_TRY(pop_operand(parser, &top));
+    *operand = top.ast;
+    return push_operand(parser, top.ast, top.chain_prec);
+}
+
 static cn_status leaf(struct lang_parser *parser, uint16_t kind, const struct lang_token *token)
 {
     plan_ref node = 0;
@@ -217,7 +226,8 @@ static cn_status operand_step(struct lang_parser *parser, const struct lang_opta
             return push_operand(parser, act.ast, 0);
         }
         if (act.step == LANG_EXPR_OPEN) {
-            struct expr_op frame = {.node = act.ast, .kind = OPK_FRAME};
+            struct expr_op frame = {.node = act.ast, .offset = parser->groups, .kind = OPK_FRAME};
+            parser->groups = 0;
             return pc_stack_push(&parser->ops, &frame);
         }
     }
@@ -247,6 +257,7 @@ static cn_status operand_step(struct lang_parser *parser, const struct lang_opta
         if (punct->kind == token->kind && strcmp(punct->text, "(") == 0 && token->paren != LANG_PAREN_PATTERN) {
             struct expr_op group = {.offset = token->offset, .token = token->kind, .kind = OPK_GROUP};
             CN_TRY(pc_stack_push(&parser->ops, &group));
+            parser->groups++;
             return lang_parser_advance(parser);
         }
     }
@@ -281,7 +292,8 @@ static cn_status operator_step(struct lang_parser *parser, const struct lang_opt
         } else if (act.step != LANG_EXPR_NONE) {
             CN_TRY(pop_operand(parser, &top));
             if (act.step == LANG_EXPR_LEAF) return push_operand(parser, act.ast, 0);
-            struct expr_op frame = {.node = act.ast, .kind = OPK_FRAME};
+            struct expr_op frame = {.node = act.ast, .offset = parser->groups, .kind = OPK_FRAME};
+            parser->groups = 0;
             parser->state = EXPR_OPERAND;
             return pc_stack_push(&parser->ops, &frame);
         }
@@ -329,6 +341,7 @@ static cn_status operator_step(struct lang_parser *parser, const struct lang_opt
     if (top.kind == OPK_GROUP) {
         if (!is_close_paren(parser, token->kind)) return lang_parser_error(parser, "expected )");
         CN_TRY(pc_stack_pop(&parser->ops, &top));
+        parser->groups--;
         CN_TRY(pop_operand(parser, &item));
         CN_TRY(push_operand(parser, item.ast, 0));
         return lang_parser_advance(parser);
@@ -345,6 +358,7 @@ static cn_status operator_step(struct lang_parser *parser, const struct lang_opt
         parser->state = EXPR_OPERAND;
         return pc_stack_push(&parser->ops, &top);
     }
+    parser->groups = top.offset;
     return push_operand(parser, act.ast, 0);
 }
 

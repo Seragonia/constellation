@@ -38,6 +38,8 @@ cn_status os_file_canonical(os_file *file, char *out, uint32_t cap); /* final pa
 cn_status os_file_under(os_file *file, const char *dir_canonical, uint32_t len, bool *under);
 cn_status os_file_size(os_file *file, uint64_t *out);
 cn_status os_file_resize(os_file *file, uint64_t new_size);
+cn_status os_file_lock_range(os_file *file, uint32_t offset, uint32_t bytes);
+cn_status os_temp_root(char *out, uint32_t cap);
 cn_status os_file_sync(os_file *file); /* documented durable call; blocks the caller */
 /* Only for an overwrite-safe file after syncing the fixed log run. Close the returned handle if distinct.
  * A failed reopen returns file and keeps the ordinary sync. */

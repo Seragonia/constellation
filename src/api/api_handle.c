@@ -99,6 +99,14 @@ cn_status api_handle_new(struct api_runtime *runtime, uint8_t kind, void *object
 {
     *out = 0;
     os_mutex_lock(&runtime->lock);
+    if (parent != UINT32_MAX) {
+        struct api_slot *root = api_slot_at(runtime, parent);
+        while (root->parent != UINT32_MAX) root = api_slot_at(runtime, root->parent);
+        if (atomic_load_explicit(&root->state, memory_order_acquire) & API_CLOSING) {
+            os_mutex_unlock(&runtime->lock);
+            return CN_ERR_HANDLE_CLOSED;
+        }
+    }
     uint32_t slot = runtime->free_head;
     if (slot == UINT32_MAX) {
         os_mutex_unlock(&runtime->lock);
@@ -109,8 +117,6 @@ cn_status api_handle_new(struct api_runtime *runtime, uint8_t kind, void *object
     if (runtime->free_head == UINT32_MAX) runtime->free_tail = UINT32_MAX;
     uint64_t gen = api_state_gen(atomic_load_explicit(&entry->state, memory_order_relaxed)) + 1;
     if (gen > runtime->gen_max) runtime->gen_max = gen;
-    os_mutex_unlock(&runtime->lock);
-
     if (parent != UINT32_MAX)
         atomic_fetch_add_explicit(&api_slot_at(runtime, parent)->state, API_REF, memory_order_relaxed);
     entry->object = object;
@@ -118,6 +124,7 @@ cn_status api_handle_new(struct api_runtime *runtime, uint8_t kind, void *object
     entry->parent = parent;
     atomic_store_explicit(&entry->state, gen << 24 | API_REF, memory_order_release);
     *out = API_HANDLE(slot, kind, gen);
+    os_mutex_unlock(&runtime->lock);
     return CN_OK;
 }
 
@@ -174,10 +181,16 @@ void api_release(struct api_runtime *runtime, uint32_t slot)
     }
 }
 
+static void close_children(struct api_runtime *runtime, uint32_t database);
+
 cn_status api_handle_close(uint64_t handle, uint8_t kind, void (*on_close)(struct api_runtime *runtime, void *object))
 {
     struct api_runtime *runtime = nullptr;
-    CN_TRY(api_enter(&runtime));
+    cn_status entered = api_enter(&runtime);
+    if (entered == CN_ERR_HANDLE_CLOSED && (handle >> API_SLOT_BITS & 15) == kind &&
+        api_handle_gen(handle) != 0 && api_handle_gen(handle) <= api_gen_floor)
+        return CN_OK;
+    CN_TRY(entered);
     void *object = nullptr;
     cn_status status = api_acquire(runtime, handle, kind, &object);
     if (status != CN_OK) {
@@ -195,6 +208,7 @@ cn_status api_handle_close(uint64_t handle, uint8_t kind, void (*on_close)(struc
     struct api_slot *entry = api_slot_at(runtime, api_slot_of(handle));
     uint64_t prior = atomic_fetch_or_explicit(&entry->state, API_CLOSING, memory_order_acq_rel);
     if (!(prior & API_CLOSING)) {
+        if (kind == CN_KIND_DB) close_children(runtime, api_slot_of(handle));
         if (on_close != nullptr) on_close(runtime, object);
         api_release(runtime, api_slot_of(handle));
     }
@@ -203,37 +217,53 @@ cn_status api_handle_close(uint64_t handle, uint8_t kind, void (*on_close)(struc
     return CN_OK;
 }
 
-/* Test harness only: closes every live handle, leaves before their parents, so a test that failed half way leaves no
- * database open with options the next test's open would have to match. */
+static void close_handle(uint8_t kind, uint64_t handle)
+{
+    switch (kind) {
+    case CN_KIND_LOB: (void)cn_lob_close((cn_lob){handle}); break;
+    case CN_KIND_VALUE_READER: (void)cn_value_reader_close((cn_value_reader){handle}); break;
+    case CN_KIND_VALUE_WRITER: (void)cn_value_writer_close((cn_value_writer){handle}); break;
+    case CN_KIND_BATCH: (void)cn_batch_release((cn_batch){handle}); break;
+    case CN_KIND_RESULT: (void)cn_result_close((cn_result){handle}); break;
+    case CN_KIND_STMT_BUILDER: (void)cn_stmt_builder_abort((cn_stmt_builder){handle}); break;
+    case CN_KIND_STMT: (void)cn_stmt_close((cn_stmt){handle}); break;
+    case CN_KIND_CONN: (void)cn_disconnect((cn_conn){handle}); break;
+    default: (void)cn_close((cn_db){handle}); break;
+    }
+}
+
+static void close_children(struct api_runtime *runtime, uint32_t database)
+{
+    // Publication shares this lock. A child either appears here or sees its root closing.
+    os_mutex_lock(&runtime->lock);
+    for (uint32_t slot = 0; slot < runtime->slot_count; slot++) {
+        const struct api_slot *entry = api_slot_at(runtime, slot);
+        uint64_t state = atomic_load_explicit(&entry->state, memory_order_acquire);
+        if (!(state & API_REFS) || (state & API_CLOSING) || entry->parent == UINT32_MAX) continue;
+        uint32_t root = entry->parent;
+        while (api_slot_at(runtime, root)->parent != UINT32_MAX) root = api_slot_at(runtime, root)->parent;
+        if (root != database) continue;
+        uint8_t kind = entry->kind;
+        uint64_t handle = API_HANDLE(slot, kind, api_state_gen(state));
+        os_mutex_unlock(&runtime->lock);
+        close_handle(kind, handle);
+        os_mutex_lock(&runtime->lock);
+    }
+    os_mutex_unlock(&runtime->lock);
+}
+
 void api_test_close_all(void)
 {
-    static const uint8_t order[] = {CN_KIND_LOB,          CN_KIND_VALUE_READER, CN_KIND_VALUE_WRITER,
-                                    CN_KIND_BATCH,        CN_KIND_RESULT,       CN_KIND_STMT_BUILDER,
-                                    CN_KIND_STMT,         CN_KIND_CONN,         CN_KIND_DB};
-    for (uint32_t k = 0; k < sizeof order; k++) {
-        struct api_runtime *runtime = nullptr;
+    struct api_runtime *runtime;
+    if (api_enter(&runtime) != CN_OK) return;
+    uint32_t count = runtime->slot_count;
+    api_leave();
+    for (uint32_t slot = 0; slot < count; slot++) {
         if (api_enter(&runtime) != CN_OK) return;
-        const uint32_t count = runtime->slot_count;
+        const struct api_slot *entry = api_slot_at(runtime, slot);
+        uint64_t state = atomic_load(&entry->state);
+        bool db = (state & API_REFS) && !(state & API_CLOSING) && entry->kind == CN_KIND_DB;
         api_leave();
-        for (uint32_t slot = 0; slot < count; slot++) {
-            if (api_enter(&runtime) != CN_OK) return;
-            const struct api_slot *entry = api_slot_at(runtime, slot);
-            const uint64_t state = atomic_load_explicit(&entry->state, memory_order_acquire);
-            const bool live = (state & API_REFS) != 0 && !(state & API_CLOSING) && entry->kind == order[k];
-            const uint64_t handle = API_HANDLE(slot, order[k], api_state_gen(state));
-            api_leave();
-            if (!live) continue;
-            switch (order[k]) {
-            case CN_KIND_LOB: (void)cn_lob_close((cn_lob){handle}); break;
-            case CN_KIND_VALUE_READER: (void)cn_value_reader_close((cn_value_reader){handle}); break;
-            case CN_KIND_VALUE_WRITER: (void)cn_value_writer_close((cn_value_writer){handle}); break;
-            case CN_KIND_BATCH: (void)cn_batch_release((cn_batch){handle}); break;
-            case CN_KIND_RESULT: (void)cn_result_close((cn_result){handle}); break;
-            case CN_KIND_STMT_BUILDER: (void)cn_stmt_builder_abort((cn_stmt_builder){handle}); break;
-            case CN_KIND_STMT: (void)cn_stmt_close((cn_stmt){handle}); break;
-            case CN_KIND_CONN: (void)cn_disconnect((cn_conn){handle}); break;
-            default: (void)cn_close((cn_db){handle}); break;
-            }
-        }
+        if (db) (void)cn_close((cn_db){API_HANDLE(slot, CN_KIND_DB, api_state_gen(state))});
     }
 }

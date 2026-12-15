@@ -178,6 +178,7 @@ struct opt_index {
     uint8_t pad[7];
 };
 
+enum : uint8_t { OPT_WRITES_NO = 1, OPT_WRITES_YES };
 struct opt_state {
     struct plan_arena *arena;
     struct txn *txn;
@@ -191,7 +192,8 @@ struct opt_state {
     uint8_t rule;   /* rewrite rule of the pass in progress */
     bool changed;   /* the pass changed the plan */
     bool seg_reset; /* the ordering ran out of frames: it starts over from the segment root */
-    uint8_t pad[6];
+    uint8_t root_writes; /* whether the plan writes: 0 not known yet, else OPT_WRITES_NO or OPT_WRITES_YES */
+    uint8_t pad[5];
     plan_ref logical_root;
     plan_ref root;       /* the working root: the copy, rewritten, then built in place */
     plan_ref entries;    /* list of opt_rec of the current walk, root first, breadth first */

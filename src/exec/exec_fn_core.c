@@ -122,26 +122,6 @@ static cn_status list_end(struct exec_ctx *ctx, const val_ref *list, bool last, 
     return status;
 }
 
-/* openCypher's SET of a property: a map, or a list holding a map, is an InvalidPropertyType. Nested lists are stored,
- * as CREATE stores them. */
-static cn_status fn_property_value(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
-{
-    const uint8_t tag = fn_tag(&args[0]);
-    bool storable = tag != FMT_TAG_MAP;
-    if (tag == FMT_TAG_LIST) {
-        struct fn_iter iter;
-        val_ref key, item;
-        CN_TRY(fn_iter_open(&iter, ctx, &args[0]));
-        cn_status status = CN_OK;
-        while (storable && (status = fn_iter_next(&iter, &key, &item)) == CN_OK)
-            storable = fn_tag(&item) != FMT_TAG_MAP;
-        fn_iter_close(&iter);
-        if (status != CN_OK && status != CN_EOF) return status;
-    }
-    if (!storable) return exec_error(ctx, CN_ERR_TYPE, EXEC_DETAIL_PROPERTY_TYPE, nullptr, 0);
-    *out = args[0];
-    return CN_OK;
-}
 
 static cn_status fn_head(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
@@ -563,19 +543,43 @@ static cn_status fn_to_lower(struct exec_ctx *ctx, const val_ref *args, uint32_t
 
 enum : uint8_t { TRIM_LEFT = 1, TRIM_RIGHT = 2 };
 
-static cn_status trim(struct exec_ctx *ctx, const val_ref *value, uint8_t sides, val_ref *out)
+/* Whether the code point is one of the trim characters, or white space when there are none. */
+static cn_status trimmed(const struct fn_text *chars, uint32_t code_point, bool *out)
 {
-    struct fn_text text;
+    *out = chars == nullptr && base_ucd_is_space(code_point);
+    if (chars == nullptr) return CN_OK;
+    struct fn_cps cps;
+    uint32_t each = 0, len = 0;
+    cn_status status = CN_OK;
+    fn_cps_open(&cps, chars, 0);
+    while (!*out && (status = fn_cps_next(&cps, &each, &len)) == CN_OK) *out = each == code_point;
+    return status == CN_EOF ? CN_OK : status;
+}
+
+/* The string without the trim characters on the sides given; chars nullptr trims white space. */
+static cn_status trim(struct exec_ctx *ctx, const val_ref *value, const val_ref *chars, uint8_t sides, val_ref *out)
+{
+    struct fn_text text, set;
     struct fn_cps cps;
     uint32_t code_point = 0, len = 0;
     cn_status status = CN_OK;
     if (fn_tag(value) != FMT_TAG_STRING) return fn_type_error(ctx);
+    if (chars != nullptr) {
+        if (fn_is_null(chars)) {
+            *out = null_value();
+            return CN_OK;
+        }
+        if (fn_tag(chars) != FMT_TAG_STRING) return fn_type_error(ctx);
+        CN_TRY(fn_text_open(&set, ctx, chars));
+    }
     CN_TRY(fn_text_open(&text, ctx, value));
     uint64_t from = text.len, upto = 0;
     bool seen = false;
     fn_cps_open(&cps, &text, 0);
     for (uint64_t pos = 0; (status = fn_cps_next(&cps, &code_point, &len)) == CN_OK; pos = cps.pos) {
-        if (base_ucd_is_space(code_point)) continue;
+        bool skip = false;
+        CN_TRY(trimmed(chars != nullptr ? &set : nullptr, code_point, &skip));
+        if (skip) continue;
         if (!seen) from = pos;
         seen = true;
         upto = cps.pos;
@@ -587,19 +591,19 @@ static cn_status trim(struct exec_ctx *ctx, const val_ref *value, uint8_t sides,
     return fn_text_piece(ctx, &text, from, upto, out);
 }
 
-static cn_status fn_trim(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+static cn_status fn_trim(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
 {
-    return trim(ctx, &args[0], TRIM_LEFT | TRIM_RIGHT, out);
+    return trim(ctx, &args[0], n > 1 ? &args[1] : nullptr, TRIM_LEFT | TRIM_RIGHT, out);
 }
 
-static cn_status fn_ltrim(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+static cn_status fn_ltrim(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
 {
-    return trim(ctx, &args[0], TRIM_LEFT, out);
+    return trim(ctx, &args[0], n > 1 ? &args[1] : nullptr, TRIM_LEFT, out);
 }
 
-static cn_status fn_rtrim(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+static cn_status fn_rtrim(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
 {
-    return trim(ctx, &args[0], TRIM_RIGHT, out);
+    return trim(ctx, &args[0], n > 1 ? &args[1] : nullptr, TRIM_RIGHT, out);
 }
 
 static cn_status fn_replace(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
@@ -770,6 +774,17 @@ MATH1(fn_radians, radians_of, -INFINITY, INFINITY)
 MATH1(fn_haversin, haversin_of, -INFINITY, INFINITY)
 MATH1(fn_floor, floor, -INFINITY, INFINITY)
 MATH1(fn_ceil, ceil, -INFINITY, INFINITY)
+MATH1(fn_sinh, sinh, -INFINITY, INFINITY)
+MATH1(fn_cosh, cosh, -INFINITY, INFINITY)
+MATH1(fn_tanh, tanh, -INFINITY, INFINITY)
+
+static cn_status fn_coth(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+{
+    double value = 0;
+    if (!fn_number(&args[0], &value)) return fn_type_error(ctx);
+    *out = value == 0 ? null_value() : float_value(1.0 / tanh(value));
+    return CN_OK;
+}
 
 static cn_status fn_cot(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
@@ -1305,6 +1320,549 @@ static cn_status fn_vector(struct exec_ctx *ctx, const val_ref *args, uint32_t n
     return status;
 }
 
+/* Neo4j's checks and lenient conversions */
+
+static cn_status fn_is_empty(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+{
+    uint64_t count = 0;
+    uint8_t tag = fn_tag(&args[0]);
+    if (tag == FMT_TAG_LIST || tag == FMT_TAG_MAP) {
+        CN_TRY(item_count(ctx, &args[0], &count));
+    } else if (tag == FMT_TAG_STRING) {
+        struct fn_text text;
+        CN_TRY(fn_text_open(&text, ctx, &args[0]));
+        count = text.len;
+    } else {
+        return fn_type_error(ctx);
+    }
+    *out = bool_value(count == 0);
+    return CN_OK;
+}
+
+static cn_status fn_is_nan(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+{
+    double value = 0;
+    if (!fn_number(&args[0], &value)) return fn_type_error(ctx);
+    *out = bool_value(isnan(value));
+    return CN_OK;
+}
+
+static cn_status fn_null_if(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+{
+    int8_t equal = -1;
+    CN_TRY(val_equal(&args[0], &args[1], VAL_CMP_CYPHER, ctx->vals, &equal));
+    *out = equal == 1 ? null_value() : args[0];
+    return CN_OK;
+}
+
+/* The conversion, or null where it fails on the value: an unconvertible type or a number out of range. */
+static cn_status or_null(cn_status status, val_ref *out)
+{
+    if (status == CN_ERR_TYPE || status == CN_ERR_ARGUMENT) {
+        *out = null_value();
+        return CN_OK;
+    }
+    return status;
+}
+
+static cn_status fn_to_string_or_null(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
+{
+    return or_null(fn_to_string(ctx, args, n, out), out);
+}
+
+static cn_status fn_to_integer_or_null(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
+{
+    return or_null(fn_to_integer(ctx, args, n, out), out);
+}
+
+static cn_status fn_to_float_or_null(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
+{
+    return or_null(fn_to_float(ctx, args, n, out), out);
+}
+
+static cn_status fn_to_boolean_or_null(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
+{
+    return or_null(fn_to_boolean(ctx, args, n, out), out);
+}
+
+/* toIntegerList and the others: each item converted, null where it does not convert. */
+static cn_status convert_list(struct exec_ctx *ctx, const val_ref *list, exec_func_fn *convert, val_ref *out)
+{
+    struct fn_iter iter;
+    struct fn_out result;
+    val_ref key, item, converted;
+    if (fn_tag(list) != FMT_TAG_LIST) return fn_type_error(ctx);
+    CN_TRY(fn_iter_open(&iter, ctx, list));
+    fn_out_init(&result, ctx, FMT_TAG_LIST);
+    cn_status status = CN_OK;
+    while (status == CN_OK && (status = fn_iter_next(&iter, &key, &item)) == CN_OK) {
+        converted = null_value();
+        if (!fn_is_null(&item)) status = or_null(convert(ctx, &item, 1, &converted), &converted);
+        if (status == CN_OK) status = fn_out_item(&result, &converted);
+    }
+    fn_iter_close(&iter);
+    if (status == CN_EOF) return fn_out_end(&result, out);
+    fn_out_close(&result);
+    return status;
+}
+
+static cn_status fn_to_string_list(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+{
+    return convert_list(ctx, &args[0], fn_to_string, out);
+}
+
+static cn_status fn_to_integer_list(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+{
+    return convert_list(ctx, &args[0], fn_to_integer, out);
+}
+
+static cn_status fn_to_float_list(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+{
+    return convert_list(ctx, &args[0], fn_to_float, out);
+}
+
+static cn_status fn_to_boolean_list(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+{
+    return convert_list(ctx, &args[0], fn_to_boolean, out);
+}
+
+/* Value types: valueType() and the type predicate x IS :: T. Kinds in the order Neo4j writes a union; each has the
+ * code letter the binder writes a type in. */
+static const struct {
+    uint8_t tag;
+    char code;
+    const char *name;
+} value_kinds[] = {
+    {FMT_TAG_TRUE, 'B', "BOOLEAN"},
+    {FMT_TAG_STRING, 'S', "STRING"},
+    {FMT_TAG_INTEGER, 'I', "INTEGER"},
+    {FMT_TAG_FLOAT, 'F', "FLOAT"},
+    {FMT_TAG_DECIMAL, 'd', "DECIMAL"},
+    {FMT_TAG_DATE, 'D', "DATE"},
+    {FMT_TAG_LOCAL_TIME, 't', "LOCAL TIME"},
+    {FMT_TAG_TIME, 'T', "ZONED TIME"},
+    {FMT_TAG_LOCAL_DATETIME, 'l', "LOCAL DATETIME"},
+    {FMT_TAG_DATETIME, 'Z', "ZONED DATETIME"},
+    {FMT_TAG_DURATION, 'U', "DURATION"},
+    {FMT_TAG_BYTES, 'Y', "BYTES"},
+    {FMT_TAG_VECTOR, 'v', "VECTOR"},
+    {FMT_TAG_NODE, 'n', "NODE"},
+    {FMT_TAG_RELATIONSHIP, 'r', "RELATIONSHIP"},
+    {FMT_TAG_MAP, 'M', "MAP"},
+    {FMT_TAG_LIST, 'L', "LIST"},
+    {FMT_TAG_PATH, 'p', "PATH"},
+};
+enum : uint32_t {
+    KIND_COUNT = sizeof value_kinds / sizeof value_kinds[0],
+    KIND_OTHER = KIND_COUNT, /* any other value: ANY */
+    KIND_NULL_BIT = 1u << 30,
+};
+
+static uint32_t kind_of(const val_ref *value)
+{
+    uint8_t tag = fn_tag(value);
+    if (tag == FMT_TAG_FALSE) tag = FMT_TAG_TRUE;
+    if (tag == FMT_TAG_VALUE_MAP) tag = FMT_TAG_MAP;
+    for (uint32_t i = 0; i < KIND_COUNT; i++)
+        if (value_kinds[i].tag == tag) return i;
+    return KIND_OTHER;
+}
+
+static uint32_t list_kind(void)
+{
+    uint32_t i = 0;
+    while (value_kinds[i].tag != FMT_TAG_LIST) i++;
+    return i;
+}
+
+/* The members of one level of a valueType union, from kind first up to past; *more when one was written before. */
+static cn_status members_text(struct fn_out *text, uint32_t kinds, uint32_t first, uint32_t past, bool *more)
+{
+    const bool nullable = (kinds & KIND_NULL_BIT) != 0;
+    for (uint32_t i = first; i < past && i <= KIND_OTHER; i++) {
+        if (!(kinds & 1u << i)) continue;
+        const char *name = i == KIND_OTHER ? "ANY" : value_kinds[i].name;
+        if (*more) CN_TRY(fn_out_add(text, (const uint8_t *)" | ", 3));
+        CN_TRY(fn_out_add(text, (const uint8_t *)name, strlen(name)));
+        if (i == list_kind()) CN_TRY(fn_out_add(text, (const uint8_t *)"<", 1));
+        if (!nullable && i != list_kind()) CN_TRY(fn_out_add(text, (const uint8_t *)" NOT NULL", 9));
+        *more = true;
+    }
+    return CN_OK;
+}
+
+/* valueType(): the kinds met at each depth of the value are merged, so a list's element type is the union of what its
+ * items hold, nested lists included, and each depth is written once on the way down and closed on the way up. */
+static cn_status fn_value_type(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+{
+    struct pc_array levels;
+    struct pc_stack walks;
+    struct fn_iter iter = {0};
+    struct fn_out text;
+    uint64_t depth = 0, deepest = 0;
+    val_ref key, item = args[0];
+    const uint32_t list = list_kind();
+    CN_TRY(pc_array_open(&levels, &ctx->run, sizeof(uint32_t), PC_HINT_GROW));
+    cn_status status = pc_stack_open(&walks, &ctx->run, sizeof iter);
+    bool walks_open = status == CN_OK, open = false;
+    for (bool have = true; status == CN_OK;) {
+        if (have) {
+            uint32_t kinds = 0;
+            status = pc_array_get(&levels, depth, &kinds);
+            kinds |= fn_is_null(&item) ? KIND_NULL_BIT : 1u << kind_of(&item);
+            if (status == CN_OK) status = pc_array_set(&levels, depth, &kinds);
+            if (depth > deepest) deepest = depth;
+            if (status == CN_OK && !fn_is_null(&item) && kind_of(&item) == list) {
+                if (open) status = pc_stack_push(&walks, &iter);
+                if (status == CN_OK) status = fn_iter_open(&iter, ctx, &item);
+                open = status == CN_OK;
+                depth++;
+            }
+        }
+        if (status != CN_OK || !open) break;
+        status = fn_iter_next(&iter, &key, &item);
+        have = status == CN_OK;
+        if (status != CN_EOF) continue;
+        fn_iter_close(&iter);
+        depth--;
+        status = depth == 0 ? CN_OK : pc_stack_pop(&walks, &iter);
+        open = depth > 0 && status == CN_OK;
+        if (depth == 0) break;
+    }
+    if (open) fn_iter_close(&iter);
+    while (walks_open && status != CN_OK && pc_stack_pop(&walks, &iter) == CN_OK) fn_iter_close(&iter);
+    if (walks_open) pc_stack_close(&walks);
+    fn_out_init(&text, ctx, FMT_TAG_STRING);
+    // Down: each level's members up to LIST<; at the bottom the rest; up: '>', the list's nullability, the rest.
+    for (uint64_t level = 0; status == CN_OK && level <= deepest + 1; level++) {
+        uint32_t kinds = 0;
+        bool more = false;
+        status = pc_array_get(&levels, level, &kinds);
+        if (status != CN_OK) break;
+        if (kinds == KIND_NULL_BIT) {
+            status = fn_out_add(&text, (const uint8_t *)"NULL", 4);
+            deepest = level;
+            break;
+        }
+        if (kinds == 0) {
+            status = fn_out_add(&text, (const uint8_t *)"NOTHING", 7);
+            deepest = level;
+            break;
+        }
+        status = members_text(&text, kinds, 0, (kinds & 1u << list) ? list + 1 : KIND_OTHER + 1, &more);
+        if (!(kinds & 1u << list)) {
+            deepest = level;
+            break;
+        }
+    }
+    for (uint64_t level = deepest; status == CN_OK && level-- > 0;) {
+        uint32_t kinds = 0, below = 0;
+        bool more = true;
+        status = pc_array_get(&levels, level, &kinds);
+        if (status == CN_OK) status = pc_array_get(&levels, level + 1, &below);
+        if (status == CN_OK) status = fn_out_add(&text, (const uint8_t *)">", 1);
+        if (status == CN_OK && !(kinds & KIND_NULL_BIT)) status = fn_out_add(&text, (const uint8_t *)" NOT NULL", 9);
+        if (status == CN_OK) status = members_text(&text, kinds, list + 1, KIND_OTHER + 1, &more);
+    }
+    pc_array_close(&levels);
+    if (status == CN_OK) return fn_out_end(&text, out);
+    fn_out_close(&text);
+    return status;
+}
+
+/* x IS :: T. T comes as codes: a union is 'O', its members, then ';'; a member is a kind's code letter or one of 'A'
+ * (any value), 'N' (NULL), 'X' (NOTHING), 'V' (a property value), followed by '1' when NOT NULL, else '0'; a list is 'L',
+ * its element union, then its flag. */
+struct type_frame {
+    struct fn_iter iter; /* a list frame's items */
+    val_ref value;       /* a union frame's value */
+    uint64_t pos;        /* a union frame's next member; a list frame's element union */
+    bool list;
+};
+
+static cn_status code_at(const struct fn_text *codes, uint64_t pos, uint8_t *out)
+{
+    if (pos >= codes->len) return CN_ERR_INTERNAL;
+    return fn_text_at(codes, pos, out, 1);
+}
+
+/* The position past the member at pos. */
+static cn_status member_end(const struct fn_text *codes, uint64_t pos, uint64_t *end)
+{
+    uint64_t lists = 0;
+    for (;;) {
+        uint8_t code = 0;
+        CN_TRY(code_at(codes, pos, &code));
+        pos += 2; // a code and its flag, 'L' and the 'O' of its union, or ';' and the list's flag
+        if (code == 'L') lists++;
+        if (code == ';') lists--;
+        if (lists == 0) break;
+    }
+    *end = pos;
+    return CN_OK;
+}
+
+/* A property value: a simple value, or a list of them without null. */
+static cn_status property_value(struct exec_ctx *ctx, const val_ref *value, bool *out)
+{
+    static const uint32_t simple = 1u << FMT_TAG_TRUE | 1u << FMT_TAG_FALSE | 1u << FMT_TAG_INTEGER |
+                                   1u << FMT_TAG_FLOAT | 1u << FMT_TAG_STRING | 1u << FMT_TAG_DATE |
+                                   1u << FMT_TAG_LOCAL_TIME | 1u << FMT_TAG_TIME | 1u << FMT_TAG_LOCAL_DATETIME |
+                                   1u << FMT_TAG_DATETIME | 1u << FMT_TAG_DURATION | 1u << FMT_TAG_DECIMAL |
+                                   1u << FMT_TAG_BYTES | 1u << FMT_TAG_VECTOR;
+    uint8_t tag = fn_tag(value);
+    *out = tag < 32 && (simple & 1u << tag);
+    if (tag != FMT_TAG_LIST) return CN_OK;
+    struct fn_iter iter;
+    val_ref key, item;
+    cn_status status = CN_OK;
+    CN_TRY(fn_iter_open(&iter, ctx, value));
+    *out = true;
+    while (*out && (status = fn_iter_next(&iter, &key, &item)) == CN_OK) {
+        uint8_t inner = fn_tag(&item);
+        *out = inner < 32 && (simple & 1u << inner);
+    }
+    fn_iter_close(&iter);
+    return status == CN_EOF || status == CN_OK ? CN_OK : status;
+}
+
+static cn_status atom_holds(struct exec_ctx *ctx, uint8_t code, const val_ref *value, bool *out)
+{
+    *out = false;
+    switch (code) {
+    case 'A': *out = true; return CN_OK;
+    case 'N':
+    case 'X': return CN_OK;
+    case 'V': return property_value(ctx, value, out);
+    default: break;
+    }
+    uint32_t kind = kind_of(value);
+    *out = kind < KIND_COUNT && value_kinds[kind].code == (char)code;
+    return CN_OK;
+}
+
+/* Walks the type and the value together: a union frame tries its members in turn on one value, a list frame its
+ * items against the element union. A frame's result goes to the frame under it. */
+static cn_status type_holds(struct exec_ctx *ctx, const val_ref *value, const struct fn_text *codes, bool *out)
+{
+    struct pc_stack frames;
+    struct type_frame top = {.value = *value, .pos = 1};
+    uint64_t depth = 0;
+    bool result = false, done = false;
+    CN_TRY(pc_stack_open(&frames, &ctx->run, sizeof top));
+    cn_status status = CN_OK;
+    while (status == CN_OK) {
+        if (done) {
+            if (top.list) fn_iter_close(&top.iter);
+            if (depth == 0) break;
+            status = pc_stack_pop(&frames, &top);
+            depth--;
+            if (status != CN_OK) break;
+            done = top.list ? !result : result;
+            continue;
+        }
+        if (top.list) {
+            val_ref key, item;
+            status = fn_iter_next(&top.iter, &key, &item);
+            if (status == CN_EOF) {
+                status = CN_OK;
+                result = done = true;
+                continue;
+            }
+            if (status == CN_OK) status = pc_stack_push(&frames, &top);
+            if (status != CN_OK) break;
+            depth++;
+            top = (struct type_frame){.value = item, .pos = top.pos + 1};
+            continue;
+        }
+        uint8_t code = 0, flag = 0;
+        uint64_t end = 0;
+        status = code_at(codes, top.pos, &code);
+        if (status == CN_OK && code == ';') {
+            result = false;
+            done = true;
+            continue;
+        }
+        if (status == CN_OK) status = member_end(codes, top.pos, &end);
+        if (status == CN_OK) status = code_at(codes, end - 1, &flag);
+        if (status != CN_OK) break;
+        const uint64_t member = top.pos;
+        top.pos = end;
+        if (fn_is_null(&top.value)) {
+            done = result = code == 'N' || (flag == '0' && code != 'X');
+            continue;
+        }
+        if (code != 'L') {
+            status = atom_holds(ctx, code, &top.value, &result);
+            done = result;
+            continue;
+        }
+        if (fn_tag(&top.value) != FMT_TAG_LIST) continue;
+        struct type_frame list = {.pos = member + 1, .list = true};
+        status = fn_iter_open(&list.iter, ctx, &top.value);
+        if (status != CN_OK) break;
+        status = pc_stack_push(&frames, &top);
+        if (status != CN_OK) {
+            fn_iter_close(&list.iter);
+            break;
+        }
+        depth++;
+        top = list;
+    }
+    if (status != CN_OK) {
+        if (top.list) fn_iter_close(&top.iter);
+        while (depth-- > 0 && pc_stack_pop(&frames, &top) == CN_OK)
+            if (top.list) fn_iter_close(&top.iter);
+    }
+    pc_stack_close(&frames);
+    *out = result;
+    return status;
+}
+
+static cn_status fn_type_is(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+{
+    struct fn_text codes;
+    bool holds = false;
+    CN_TRY(fn_text_open(&codes, ctx, &args[1]));
+    CN_TRY(type_holds(ctx, &args[0], &codes, &holds));
+    *out = bool_value(holds);
+    return CN_OK;
+}
+
+/* Unicode normalization of a string, in four steps over its code points in an array: the full decompositions,
+ * canonical order (a stable sort by combining class of each run of non-starters), for NFC and NFKC the canonical
+ * composition, then the UTF-8. */
+enum : uint8_t { FORM_COMPOSE = 1, FORM_COMPAT = 2 };
+
+/* Sorts the run [from, upto) of non-starters by class, keeping the order of equal classes: insertion for a short
+ * run, a counting sort through spare beyond the end of the array for a long one; kept out of line for its frame. */
+[[gnu::noinline]] static cn_status order_run(struct pc_array *cps, uint64_t from, uint64_t upto, uint64_t spare)
+{
+    uint32_t local[32];
+    if (upto - from <= 32) {
+        const uint32_t n = (uint32_t)(upto - from);
+        CN_TRY(pc_array_read_run(cps, from, n, local));
+        for (uint32_t i = 1; i < n; i++) {
+            const uint32_t each = local[i];
+            uint32_t at = i;
+            for (; at > 0 && base_ucd_class(local[at - 1]) > base_ucd_class(each); at--) local[at] = local[at - 1];
+            local[at] = each;
+        }
+        return pc_array_write_run(cps, from, n, local);
+    }
+    uint64_t start[257] = {0};
+    for (uint64_t at = from; at < upto; at++) {
+        uint32_t each = 0;
+        CN_TRY(pc_array_get(cps, at, &each));
+        start[base_ucd_class(each) + 1]++;
+    }
+    for (uint32_t c = 1; c < 257; c++) start[c] += start[c - 1];
+    for (uint64_t at = from; at < upto; at++) {
+        uint32_t each = 0;
+        CN_TRY(pc_array_get(cps, at, &each));
+        CN_TRY(pc_array_set(cps, spare + start[base_ucd_class(each)]++, &each));
+    }
+    for (uint64_t at = from; at < upto; at++) {
+        uint32_t each = 0;
+        CN_TRY(pc_array_get(cps, spare + at - from, &each));
+        CN_TRY(pc_array_set(cps, at, &each));
+    }
+    return CN_OK;
+}
+
+/* Canonical composition in place over [0, n): each code point joins the last starter when nothing between them
+ * blocks it; *kept is the length left. */
+static cn_status compose(struct pc_array *cps, uint64_t n, uint64_t *kept)
+{
+    uint64_t write = 0, starter_at = 0;
+    uint32_t starter = 0;
+    int last_class = -1; // no starter yet
+    for (uint64_t read = 0; read < n; read++) {
+        uint32_t each = 0;
+        CN_TRY(pc_array_get(cps, read, &each));
+        const int each_class = base_ucd_class(each);
+        const uint32_t composite = last_class >= 0 ? base_ucd_compose(starter, each) : 0;
+        if (composite != 0 && (last_class < each_class || last_class == 0)) {
+            starter = composite;
+            CN_TRY(pc_array_set(cps, starter_at, &starter));
+            continue;
+        }
+        if (each_class == 0) {
+            starter_at = write;
+            starter = each;
+        }
+        if (each_class == 0 || last_class >= 0) last_class = each_class;
+        CN_TRY(pc_array_set(cps, write++, &each));
+    }
+    *kept = write;
+    return CN_OK;
+}
+
+static cn_status normalize_into(const struct fn_text *text, uint8_t form, struct pc_array *cps, struct fn_out *result)
+{
+    struct fn_cps walk;
+    uint32_t code_point = 0, len = 0, parts[BASE_UCD_DECOMPOSITION_MAX];
+    uint64_t n = 0, run = 0;
+    cn_status status = CN_OK;
+    fn_cps_open(&walk, text, 0);
+    while ((status = fn_cps_next(&walk, &code_point, &len)) == CN_OK) {
+        const size_t count = base_ucd_decompose(code_point, (form & FORM_COMPAT) != 0, parts);
+        CN_TRY(pc_array_write_run(cps, n, count, parts));
+        n += count;
+    }
+    if (status != CN_EOF) return status;
+    for (uint64_t at = 0; at <= n; at++) {
+        uint32_t each = 0;
+        if (at < n) CN_TRY(pc_array_get(cps, at, &each));
+        if (at < n && base_ucd_class(each) != 0) continue;
+        if (at - run > 1) CN_TRY(order_run(cps, run, at, n));
+        run = at + 1;
+    }
+    if (form & FORM_COMPOSE) CN_TRY(compose(cps, n, &n));
+    for (uint64_t at = 0; at < n; at++) {
+        uint8_t enc[4];
+        CN_TRY(pc_array_get(cps, at, &code_point));
+        CN_TRY(fn_out_add(result, enc, base_utf8_put(code_point, enc)));
+    }
+    return CN_OK;
+}
+
+static cn_status normalize(struct exec_ctx *ctx, const val_ref *value, uint8_t form, val_ref *out)
+{
+    struct fn_text text;
+    struct pc_array cps;
+    struct fn_out result;
+    if (fn_tag(value) != FMT_TAG_STRING) return fn_type_error(ctx);
+    CN_TRY(fn_text_open(&text, ctx, value));
+    CN_TRY(pc_array_open(&cps, &ctx->run, sizeof(uint32_t), PC_HINT_GROW));
+    fn_out_init(&result, ctx, FMT_TAG_STRING);
+    cn_status status = normalize_into(&text, form, &cps, &result);
+    pc_array_close(&cps);
+    if (status == CN_OK) return fn_out_end(&result, out);
+    fn_out_close(&result);
+    return status;
+}
+
+static cn_status fn_nfc(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+{
+    return normalize(ctx, &args[0], FORM_COMPOSE, out);
+}
+
+static cn_status fn_nfd(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+{
+    return normalize(ctx, &args[0], 0, out);
+}
+
+static cn_status fn_nfkc(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+{
+    return normalize(ctx, &args[0], FORM_COMPOSE | FORM_COMPAT, out);
+}
+
+static cn_status fn_nfkd(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+{
+    return normalize(ctx, &args[0], FORM_COMPAT, out);
+}
+
 #define LROW(langs_, fname, fn, low, high, arg0, result, extra)                                                        \
     {.name = (fname),                                                                                                  \
      .impl = (const void *)(uintptr_t)(fn), /* NOLINT(performance-no-int-to-ptr): a function pointer by contract */    \
@@ -1346,6 +1904,19 @@ static const struct func_entry rows[] = {
     ROW("toInteger", fn_to_integer, 1, 1, T_NUM | T_STR, T_INT, NN),
     ROW("toFloat", fn_to_float, 1, 1, T_NUM | T_STR, T_FLOAT, NN),
     ROW("toBoolean", fn_to_boolean, 1, 1, T_BOOL | T_STR, T_BOOL, NN),
+    ROW("toStringOrNull", fn_to_string_or_null, 1, 1, T_ANY, T_STR, NN),
+    ROW("toIntegerOrNull", fn_to_integer_or_null, 1, 1, T_ANY, T_INT, NN),
+    ROW("toFloatOrNull", fn_to_float_or_null, 1, 1, T_ANY, T_FLOAT, NN),
+    ROW("toBooleanOrNull", fn_to_boolean_or_null, 1, 1, T_ANY, T_BOOL, NN),
+    ROW("toStringList", fn_to_string_list, 1, 1, T_LIST, T_LIST, NN),
+    ROW("toIntegerList", fn_to_integer_list, 1, 1, T_LIST, T_LIST, NN),
+    ROW("toFloatList", fn_to_float_list, 1, 1, T_LIST, T_LIST, NN),
+    ROW("toBooleanList", fn_to_boolean_list, 1, 1, T_LIST, T_LIST, NN),
+    ROW("isEmpty", fn_is_empty, 1, 1, T_LIST | T_MAP | T_STR, T_BOOL, NN),
+    ROW("isNaN", fn_is_nan, 1, 1, T_NUM, T_BOOL, NN),
+    ROW("nullIf", fn_null_if, 2, 2, T_ANY, T_ANY, 0),
+    ROW("valueType", fn_value_type, 1, 1, T_ANY, T_STR, 0),
+    ROW("type:is", fn_type_is, 2, 2, T_ANY, T_BOOL, 0),
     ROW("starts_with", fn_starts_with, 2, 2, T_ANY, T_BOOL, NN),
     ROW("ends_with", fn_ends_with, 2, 2, T_ANY, T_BOOL, NN),
     ROW("contains", fn_contains, 2, 2, T_ANY, T_BOOL, NN),
@@ -1353,12 +1924,21 @@ static const struct func_entry rows[] = {
     ROW("substring", fn_substring, 2, 3, T_STR, T_STR, NN),
     ROW("left", fn_left, 2, 2, T_STR, T_STR, 0),
     ROW("right", fn_right, 2, 2, T_STR, T_STR, 0),
-    ROW("trim", fn_trim, 1, 1, T_STR, T_STR, NN),
-    ROW("ltrim", fn_ltrim, 1, 1, T_STR, T_STR, NN),
-    ROW("rtrim", fn_rtrim, 1, 1, T_STR, T_STR, NN),
+    ROW("trim", fn_trim, 1, 2, T_STR, T_STR, NN),
+    ROW("ltrim", fn_ltrim, 1, 2, T_STR, T_STR, NN),
+    ROW("rtrim", fn_rtrim, 1, 2, T_STR, T_STR, NN),
+    ROW("btrim", fn_trim, 1, 2, T_STR, T_STR, NN),
+    ROW("normalize", fn_nfc, 1, 1, T_STR, T_STR, NN),
+    ROW("normalize:nfd", fn_nfd, 1, 1, T_STR, T_STR, NN),
+    ROW("normalize:nfkc", fn_nfkc, 1, 1, T_STR, T_STR, NN),
+    ROW("normalize:nfkd", fn_nfkd, 1, 1, T_STR, T_STR, NN),
     ROW("replace", fn_replace, 3, 3, T_STR, T_STR, NN),
     ROW("toUpper", fn_to_upper, 1, 1, T_STR, T_STR, NN),
     ROW("toLower", fn_to_lower, 1, 1, T_STR, T_STR, NN),
+    ROW("upper", fn_to_upper, 1, 1, T_STR, T_STR, NN),
+    ROW("lower", fn_to_lower, 1, 1, T_STR, T_STR, NN),
+    ROW("char_length", fn_size, 1, 1, T_STR, T_INT, NN),
+    ROW("character_length", fn_size, 1, 1, T_STR, T_INT, NN),
     ROW("split", fn_split, 2, 2, T_STR, T_LIST, NN),
     ROW("sqrt", fn_sqrt, 1, 1, T_NUM, T_FLOAT, NN),
     ROW("exp", fn_exp, 1, 1, T_NUM, T_FLOAT, NN),
@@ -1368,6 +1948,10 @@ static const struct func_entry rows[] = {
     ROW("cos", fn_cos, 1, 1, T_NUM, T_FLOAT, NN),
     ROW("tan", fn_tan, 1, 1, T_NUM, T_FLOAT, NN),
     ROW("cot", fn_cot, 1, 1, T_NUM, T_FLOAT, NN),
+    ROW("sinh", fn_sinh, 1, 1, T_NUM, T_FLOAT, NN),
+    ROW("cosh", fn_cosh, 1, 1, T_NUM, T_FLOAT, NN),
+    ROW("tanh", fn_tanh, 1, 1, T_NUM, T_FLOAT, NN),
+    ROW("coth", fn_coth, 1, 1, T_NUM, T_FLOAT, NN),
     ROW("asin", fn_asin, 1, 1, T_NUM, T_FLOAT, NN),
     ROW("acos", fn_acos, 1, 1, T_NUM, T_FLOAT, NN),
     ROW("atan", fn_atan, 1, 1, T_NUM, T_FLOAT, NN),
@@ -1413,7 +1997,6 @@ static const struct func_entry rows[] = {
     ROW("relationships", fn_relationships, 1, 1, T_PATH, T_LIST, NN),
     ROW("path", fn_path, 1, 1, T_LIST, T_PATH, NN),
     ROW("delete:items", fn_delete_items, 1, 1, T_ANY, T_LIST, 0),
-    ROW("property:value", fn_property_value, 1, 1, T_ANY, T_ANY, NN),
 };
 
 const struct func_entry *exec_fn_core_rows(uint32_t *n)

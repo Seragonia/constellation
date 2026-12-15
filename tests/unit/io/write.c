@@ -3,6 +3,7 @@
  * value after the first and the sink sees finish(false). */
 #include "exec.h"
 #include "io_test.h"
+#include "io_thrift.h"
 
 enum : uint32_t { OUT_MAX = 32u << 20, LONG_BYTES = 5000, MANY_ROWS = 1000050, N_COLS_MAX = 16 };
 static uint8_t g_out[OUT_MAX];
@@ -120,8 +121,8 @@ static cn_status cell_put(struct fixture *fix, struct io_writer *writer, struct 
     return row_put(fix, writer, batch, cells, 4);
 }
 
-/* Writes rows of n_cols cells each through a batch of any-typed columns, for Parquet and Arrow transposed into one group; the
- * status of the first failing step, and of close with commit when every step passed. */
+/* Writes rows of n_cols cells each through a batch of any-typed columns, for Parquet and Arrow transposed into one group
+ * after the columns' notes; the status of the first failing step, and of close with commit when every step passed. */
 static cn_status write_rows(struct fixture *fix, uint8_t format, const struct io_options *options,
                             const struct table *table, const val_ref *cells, uint32_t rows, struct mem_sink *sink)
 {
@@ -136,6 +137,12 @@ static cn_status write_rows(struct fixture *fix, uint8_t format, const struct io
     CN_ASSERT(exec_batch_init(batch, defs, width, 0, 0) == CN_OK);
     struct io_writer writer;
     cn_status status = io_writer_open(&writer, &fix->ctx, format, options, &io_sink, &schema);
+    for (uint32_t col = 0; columnar && col < table->n_cols && status == CN_OK; col++) {
+        uint64_t note = 0;
+        for (uint32_t row = 0; row < rows; row++) note = io_columnar_note(note, cells + row * table->n_cols + col);
+        const val_ref value = {.tag = FMT_TAG_INTEGER, .u.i = (int64_t)note};
+        if (note != 0) status = cell_put(fix, &writer, batch, -1, col, 0, value);
+    }
     if (columnar && status == CN_OK && rows > 0)
         status = cell_put(fix, &writer, batch, 0, -1, rows, (val_ref){.tag = FMT_TAG_NULL});
     for (uint32_t col = 0; columnar && col < table->n_cols; col++)
@@ -380,6 +387,182 @@ static void parquet(struct fixture *fix, int *failed)
     exec_lob_unref(fix->ctx.lobs, (const lob_loc *)(const void *)cells[28].u.raw);
 }
 
+/* A SchemaElement of a written footer: its name, ConvertedType (-1 when absent), scale, precision, and the TimeUnit of
+ * its TIME or TIMESTAMP logical type (1 millis, 2 micros, 3 nanos, 0 none). */
+struct pq_field {
+    char name[16];
+    int32_t converted, scale, precision, unit;
+};
+
+// cppcheck-suppress constParameterCallback ; io_thrift_fetch fixes the signature
+static cn_status out_fetch(void *ctx, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    const struct mem_sink *sink = ctx;
+    *n = 0;
+    if (off >= sink->len) return CN_EOF;
+    *n = sink->len - off < cap ? (uint32_t)(sink->len - off) : cap;
+    memcpy(dst, g_out + off, *n);
+    return CN_OK;
+}
+
+static cn_status logical_unit(struct io_thrift_reader *r, int32_t *unit)
+{
+    int16_t id = 0, inner = 0;
+    uint8_t type = 0, kind = 0;
+    CN_TRY(io_thrift_struct_begin(r));
+    for (;;) {
+        CN_TRY(io_thrift_field(r, &id, &type));
+        if (type == IO_THRIFT_STOP) return CN_OK;
+        if ((id != 7 && id != 8) || type != IO_THRIFT_STRUCT) {
+            CN_TRY(io_thrift_skip(r, type));
+            continue;
+        }
+        CN_TRY(io_thrift_struct_begin(r));
+        for (;;) {
+            CN_TRY(io_thrift_field(r, &inner, &kind));
+            if (kind == IO_THRIFT_STOP) break;
+            if (inner != 2 || kind != IO_THRIFT_STRUCT) {
+                CN_TRY(io_thrift_skip(r, kind));
+                continue;
+            }
+            CN_TRY(io_thrift_struct_begin(r));
+            CN_TRY(io_thrift_field(r, &inner, &kind));
+            *unit = inner;
+            CN_TRY(io_thrift_skip(r, kind));
+            CN_TRY(io_thrift_field(r, &inner, &kind));
+        }
+    }
+}
+
+/* The footer's schema elements after the root, at most cap. */
+static bool footer_fields(struct fixture *fix, const struct mem_sink *sink, struct pq_field *out, uint32_t cap,
+                          uint32_t *n)
+{
+    static uint8_t buf[64];
+    uint32_t footer = 0;
+    for (uint32_t i = 0; i < 4; i++) footer |= (uint32_t)g_out[sink->len - 8 + i] << (8 * i);
+    struct io_thrift_reader r;
+    io_thrift_reader_init(&r, &fix->ctx.run, out_fetch, (void *)sink, sink->len - 8 - footer, sink->len - 8, buf,
+                          sizeof buf);
+    int16_t id = 0;
+    uint8_t type = 0, elem = 0;
+    uint32_t count = 0;
+    *n = 0;
+    if (io_thrift_struct_begin(&r) != CN_OK) return false;
+    for (;;) {
+        if (io_thrift_field(&r, &id, &type) != CN_OK || type == IO_THRIFT_STOP) return false;
+        if (id == 2) break;
+        if (io_thrift_skip(&r, type) != CN_OK) return false;
+    }
+    if (io_thrift_list(&r, type, &elem, &count) != CN_OK || count == 0 || count - 1 > cap) return false;
+    for (uint32_t i = 0; i < count; i++) {
+        struct pq_field field = {.converted = -1};
+        if (io_thrift_struct_begin(&r) != CN_OK) return false;
+        for (;;) {
+            uint64_t off = 0;
+            uint32_t len = 0;
+            cn_status status = io_thrift_field(&r, &id, &type);
+            if (status != CN_OK) return false;
+            if (type == IO_THRIFT_STOP) break;
+            if (id == 4) {
+                status = io_thrift_binary(&r, type, &off, &len);
+                memcpy(field.name, g_out + off, len < sizeof field.name - 1 ? len : sizeof field.name - 1);
+            } else if (id == 6) status = io_thrift_i32(&r, type, &field.converted);
+            else if (id == 7) status = io_thrift_i32(&r, type, &field.scale);
+            else if (id == 8) status = io_thrift_i32(&r, type, &field.precision);
+            else if (id == 10) status = logical_unit(&r, &field.unit);
+            else status = io_thrift_skip(&r, type);
+            if (status != CN_OK) return false;
+        }
+        if (i > 0) out[(*n)++] = field;
+    }
+    return true;
+}
+
+/* The footer's field of that name, or one named "?" when none. */
+static struct pq_field field_named(const struct pq_field *fields, uint32_t n, const char *name)
+{
+    for (uint32_t i = 0; i < n; i++)
+        if (strcmp(fields[i].name, name) == 0) return fields[i];
+    return (struct pq_field){.name = "?"};
+}
+
+/* The ConvertedType of each column class for older readers, with a decimal's scale and precision. */
+static void parquet_footer(struct fixture *fix, int *failed)
+{
+    static const char *const names[] = {"s", "dec", "d", "t", "ts", "u", "lt", "lts"};
+    static const uint8_t tags[] = {FMT_TAG_STRING, FMT_TAG_DECIMAL, FMT_TAG_DATE,       FMT_TAG_TIME,
+                                   FMT_TAG_DATETIME, FMT_TAG_UUID,  FMT_TAG_LOCAL_TIME, FMT_TAG_LOCAL_DATETIME};
+    const struct table table = {.n_cols = 8, .names = names, .tags = tags};
+    static uint8_t body[64];
+    val_ref uuid = {.tag = FMT_TAG_UUID};
+    const val_ref cells[] = {str("a"),
+                             decimal(body, "125", 2, false),
+                             fixed(FMT_TAG_DATE, 19723, 0, 0),
+                             fixed(FMT_TAG_TIME, 3000, 0, 0),
+                             fixed(FMT_TAG_DATETIME, 1, 2000, 0),
+                             uuid,
+                             fixed(FMT_TAG_LOCAL_TIME, 3000, 0, 0),
+                             fixed(FMT_TAG_LOCAL_DATETIME, 1, 2000, 0)};
+    struct io_options options = {0};
+    struct mem_sink sink;
+    struct pq_field fields[8];
+    uint32_t n = 0;
+    CN_CHECK(write_rows(fix, IO_FMT_PARQUET, &options, &table, cells, 1, &sink) == CN_OK);
+    CN_CHECK(read_back(fix, IO_FMT_PARQUET, &options, &sink, cells, 8, 1));
+    CN_CHECK(footer_fields(fix, &sink, fields, 8, &n) && n == 8);
+    CN_CHECK(field_named(fields, n, "s").converted == 0);
+    const struct pq_field dec = field_named(fields, n, "dec");
+    CN_CHECK(dec.converted == 5 && dec.scale == 2 && dec.precision == 3);
+    CN_CHECK(field_named(fields, n, "d").converted == 6);
+    CN_CHECK(field_named(fields, n, "t").converted == 8 && field_named(fields, n, "t").unit == 2);
+    CN_CHECK(field_named(fields, n, "ts").converted == 10 && field_named(fields, n, "ts").unit == 2);
+    // A UUID has no converted type, and the converted time types would read a local time as UTC.
+    CN_CHECK(field_named(fields, n, "u").converted == -1);
+    CN_CHECK(field_named(fields, n, "lt").converted == -1 && field_named(fields, n, "lt").unit == 2);
+    CN_CHECK(field_named(fields, n, "lts").converted == -1 && field_named(fields, n, "lts").unit == 2);
+}
+
+/* One column of decimals of three scales, a negative one included, is written at the largest, exactly; a datetime
+ * before 1677 is written in microseconds, and a column with a part finer than a microsecond in nanoseconds. */
+static void parquet_notes(struct fixture *fix, int *failed)
+{
+    static const char *const names[] = {"x"};
+    static const uint8_t any_tags[] = {FMT_TAG_NULL};
+    const struct table one = {.n_cols = 1, .names = names, .tags = any_tags};
+    static uint8_t bodies[6][64];
+    const val_ref mixed[] = {decimal(bodies[0], "15", 1, false), decimal(bodies[1], "225", 2, true),
+                             decimal(bodies[2], "1", -3, false)};
+    const val_ref want[] = {decimal(bodies[3], "150", 2, false), decimal(bodies[4], "225", 2, true),
+                            decimal(bodies[5], "100000", 2, false)};
+    struct io_options options = {0};
+    struct mem_sink sink;
+    static const uint8_t formats[] = {IO_FMT_PARQUET, IO_FMT_ARROW_FILE};
+    for (uint32_t i = 0; i < sizeof formats; i++) {
+        CN_CHECK(write_rows(fix, formats[i], &options, &one, mixed, 3, &sink) == CN_OK);
+        CN_CHECK(read_back(fix, formats[i], &options, &sink, want, 1, 3));
+    }
+    static const char *const two_names[] = {"old", "fine"};
+    static const uint8_t two_tags[] = {FMT_TAG_LOCAL_DATETIME, FMT_TAG_LOCAL_DATETIME};
+    const struct table two = {.n_cols = 2, .names = two_names, .tags = two_tags};
+    const val_ref times[] = {fixed(FMT_TAG_LOCAL_DATETIME, -14831769600, 0, 0),
+                             fixed(FMT_TAG_LOCAL_DATETIME, 0, 123, 0)};
+    struct pq_field fields[4];
+    uint32_t n = 0;
+    CN_CHECK(write_rows(fix, IO_FMT_PARQUET, &options, &two, times, 1, &sink) == CN_OK);
+    CN_CHECK(read_back(fix, IO_FMT_PARQUET, &options, &sink, times, 2, 1));
+    CN_CHECK(footer_fields(fix, &sink, fields, 4, &n) && n == 2);
+    CN_CHECK(field_named(fields, n, "old").unit == 2 && field_named(fields, n, "fine").unit == 3);
+    CN_CHECK(write_rows(fix, IO_FMT_ARROW_FILE, &options, &two, times, 1, &sink) == CN_OK);
+    CN_CHECK(read_back(fix, IO_FMT_ARROW_FILE, &options, &sink, times, 2, 1));
+    // Nanoseconds needed and outside their range: no Parquet unit holds both.
+    const val_ref both[] = {fixed(FMT_TAG_LOCAL_DATETIME, -14831769600, 0, 0),
+                            fixed(FMT_TAG_LOCAL_DATETIME, 0, 123, 0)};
+    CN_CHECK(write_rows(fix, IO_FMT_PARQUET, &options, &one, both, 2, &sink) == CN_ERR_EXPORT_LOSSY);
+    CN_CHECK(strcmp(fix->test->base.error.message, "column 'x' holds a datetime beyond Parquet's nanosecond range") ==
+             0);
+}
+
 /* Two row groups, many pages, nulls every third row. */
 static void parquet_many(struct fixture *fix, int *failed)
 {
@@ -503,6 +686,8 @@ static void write_body(void *arg, uint32_t, int *failed)
     fixture_open(&fix, test);
     text_formats(&fix, failed);
     parquet(&fix, failed);
+    parquet_notes(&fix, failed);
+    parquet_footer(&fix, failed);
     ntriples(&fix, failed);
     fixture_close(&fix);
     CN_CHECK(tmp_test_balanced(&test->base, 0));

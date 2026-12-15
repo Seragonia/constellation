@@ -1,6 +1,8 @@
 #include "cn_test.h"
 #include "exec_test.h"
 
+#include <stdlib.h>
+
 static struct exec_test fixture;
 
 static plan_ref null_v(void)
@@ -89,6 +91,9 @@ static void arith(int *failed)
                    EXEC_DETAIL_INT_OVERFLOW));
     CN_CHECK(fails(exec_test_expr(&fixture, PLAN_EXPR_ARITH, PLAN_ARITH_NEG, 0, 0, 1, min), CN_ERR_ARGUMENT,
                    EXEC_DETAIL_INT_OVERFLOW));
+    const plan_ref div_zero = two(PLAN_EXPR_ARITH, PLAN_ARITH_DIV, seven, zero);
+    CN_CHECK(is_tag(two(PLAN_EXPR_AND, 0, bool_v(false), div_zero), FMT_TAG_FALSE));
+    CN_CHECK(is_tag(two(PLAN_EXPR_OR, 0, bool_v(true), div_zero), FMT_TAG_TRUE));
     CN_CHECK(fails(two(PLAN_EXPR_ARITH, PLAN_ARITH_DIV, seven, zero), CN_ERR_ARGUMENT, EXEC_DETAIL_DIV_ZERO));
     CN_CHECK(fails(two(PLAN_EXPR_ARITH, PLAN_ARITH_MOD, seven, zero), CN_ERR_ARGUMENT, EXEC_DETAIL_DIV_ZERO));
 }
@@ -368,6 +373,87 @@ static plan_ref size_of(plan_ref value)
     return exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, vec_func("size", 1), 0, 1, value);
 }
 
+/* The encoding of expr_ref's value, inline or large, in a buffer of the caller's to free; nullptr on an error. */
+static uint8_t *encoding_of(plan_ref expr_ref, uint64_t *n)
+{
+    struct exec_expr compiled;
+    val_ref value;
+    uint8_t *bytes = nullptr;
+    if (exec_expr_open(&compiled, &fixture.ctx, expr_ref) != CN_OK) return nullptr;
+    if (exec_expr_eval(&compiled, nullptr, 0, &value) == CN_OK && value.tag == FMT_TAG_LOB_REF) {
+        const lob_loc *loc = (const lob_loc *)(const void *)value.u.raw;
+        *n = 1 + loc->lob.len;
+        bytes = malloc(*n);
+        if (bytes) bytes[0] = loc->lob.inner_tag;
+        for (uint64_t off = 0; bytes && off < loc->lob.len;) {
+            uint32_t got = 0;
+            if (lob_read(fixture.ctx.run.pool, nullptr, loc, off, bytes + 1 + off, 1u << 20, &got) != CN_OK || !got) {
+                free(bytes);
+                bytes = nullptr;
+            }
+            off += got;
+        }
+    } else if (value.tag == FMT_TAG_LIST) {
+        *n = 1 + value.u.s.len;
+        bytes = malloc(*n);
+        if (bytes) {
+            bytes[0] = value.tag;
+            memcpy(bytes + 1, value.u.s.ptr, value.u.s.len);
+        }
+    }
+    exec_expr_close(&compiled);
+    return bytes;
+}
+
+/* inner, wrapped in depth lists of one item as plan nodes, encodes as inner's encoding with a list head put in front
+ * of it depth times. */
+static bool wraps_as(plan_ref inner, uint32_t depth)
+{
+    uint64_t n = 0, got_n = 0;
+    uint8_t *want = encoding_of(inner, &n);
+    plan_ref nest = inner;
+    for (uint32_t i = 0; i < depth; i++) nest = exec_test_expr(&fixture, PLAN_EXPR_LIST, 0, 0, 0, 1, nest);
+    uint8_t *got = encoding_of(nest, &got_n);
+    for (uint32_t i = 0; want && i < depth; i++) {
+        uint8_t head[24] = {FMT_TAG_LIST};
+        base_wcursor cur = {head + 1, head + sizeof head};
+        if (!base_wr_leb128(&cur, 1) || !base_wr_leb128(&cur, n)) break;
+        uint64_t head_n = (uint64_t)(cur.p - head);
+        uint8_t *more = realloc(want, n + head_n);
+        if (!more) break;
+        want = more;
+        memmove(want + head_n, want, n);
+        memcpy(want, head, head_n);
+        n += head_n;
+    }
+    bool same = want && got && n == got_n && memcmp(want, got, n) == 0;
+    free(want);
+    free(got);
+    return same;
+}
+
+static plan_ref null_at(uint32_t)
+{
+    return null_v();
+}
+
+/* A list of one list of one list... is written outward in at once: the same bytes as built a level at a time, inline,
+ * past an inline value, and around items that are themselves large. */
+static void nested_lists(int *failed)
+{
+    CN_CHECK(wraps_as(wide(PLAN_EXPR_LIST, 1, int_at), 1));
+    CN_CHECK(wraps_as(wide(PLAN_EXPR_LIST, 1, int_at), 2));
+    CN_CHECK(wraps_as(wide(PLAN_EXPR_LIST, 2, text_at), 300));
+    CN_CHECK(wraps_as(wide(PLAN_EXPR_LIST, 8, int_at), 3000));
+    CN_CHECK(wraps_as(wide(PLAN_EXPR_LIST, 3, null_at), 40));
+    CN_CHECK(wraps_as(wide(PLAN_EXPR_LIST, 0, int_at), 5));
+    /* Around a long list, a large value: the levels over the one that holds it are one step. */
+    CN_CHECK(wraps_as(exec_test_expr(&fixture, PLAN_EXPR_LIST, 0, 0, 0, 1, wide(PLAN_EXPR_LIST, 9, text_at)), 200));
+    CN_CHECK(wraps_as(exec_test_expr(&fixture, PLAN_EXPR_LIST, 0, 0, 0, 2, wide(PLAN_EXPR_LIST, 9, text_at),
+                                     exec_test_int(&fixture, 7)),
+                      20));
+}
+
 /* An expression has no depth or width limit: the compile walk and the value stack continue in paged stacks, a long
  * list adds its items one by one, and each step gives back the bytes of what it popped. */
 static void deep_body(void *, uint32_t, int *failed)
@@ -394,6 +480,7 @@ static void deep_body(void *, uint32_t, int *failed)
     CN_CHECK(is_int(two(PLAN_EXPR_INDEX, 0, wide(PLAN_EXPR_LIST, 9, int_at), exec_test_int(&fixture, 8)), 8));
     plan_ref rows = exec_test_expr(&fixture, PLAN_EXPR_LIST, 0, 0, 0, 2, numbers, wide(PLAN_EXPR_LIST, TEXTS, text_at));
     CN_CHECK(is_int(size_of(two(PLAN_EXPR_INDEX, 0, rows, exec_test_int(&fixture, 1))), TEXTS));
+    nested_lists(failed);
     CN_CHECK(exec_test_close(&fixture));
 }
 

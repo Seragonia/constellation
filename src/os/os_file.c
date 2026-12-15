@@ -173,6 +173,21 @@ cn_status os_file_resize(os_file *file, uint64_t new_size)
     return CN_OK;
 }
 
+cn_status os_file_lock_range(os_file *file, uint32_t offset, uint32_t bytes)
+{
+    HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (event == nullptr) return CN_ERR_IO;
+    // The low bit keeps this stack OVERLAPPED off the shared completion port.
+    OVERLAPPED at = {.Offset = offset, .hEvent = (HANDLE)((uintptr_t)event | 1)};
+    DWORD done;
+    BOOL locked = LockFileEx(file->handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, bytes, 0, &at);
+    if (!locked && GetLastError() == ERROR_IO_PENDING)
+        locked = GetOverlappedResult(file->handle, &at, &done, TRUE);
+    cn_status status = locked ? CN_OK : os_open_status(GetLastError());
+    CloseHandle(event);
+    return status;
+}
+
 cn_status os_file_sync(os_file *file)
 {
     if (file->temp) return CN_OK;
@@ -202,8 +217,7 @@ os_file *os_file_log_writer(os_file *file)
 
 cn_status os_file_log_sync(os_file *writer)
 {
-    if (!writer->write_through) return os_file_sync(writer);
-    return os_fault(OS_FAULT_SYNC) ? CN_ERR_IO : CN_OK;
+    return os_file_sync(writer);
 }
 
 cn_status os_file_io_geometry(os_file *file, uint32_t *logical_sector, uint32_t *physical_sector, bool *direct)

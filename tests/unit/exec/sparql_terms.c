@@ -258,8 +258,9 @@ static void literals_body(void *, uint32_t, int *failed)
     CN_CHECK(
         gives(call2("STRDT", str("9223372036854775808"), xsd("integer")), "\"9223372036854775808\"^^<" XSD "integer>"));
     CN_CHECK(fails(call2("STRDT", str("300"), xsd("byte"))) && fails(call2("STRDT", str("-5"), xsd("unsignedInt"))));
-    CN_CHECK(gives(call2("STRDT", str("200"), xsd("unsignedByte")), "200"));
-    CN_CHECK(gives(call2("STRDT", str("9223372036854775807"), xsd("unsignedLong")), "9223372036854775807"));
+    CN_CHECK(gives(call2("STRDT", str("200"), xsd("unsignedByte")), "\"200\"^^<" XSD "unsignedByte>"));
+    CN_CHECK(gives(call2("STRDT", str("9223372036854775807"), xsd("unsignedLong")),
+                   "\"9223372036854775807\"^^<" XSD "unsignedLong>"));
     CN_CHECK(gives(call2("STRDT", str("9223372036854775808"), xsd("unsignedLong")),
                    "\"9223372036854775808\"^^<" XSD "unsignedLong>"));
     CN_CHECK(gives(call2("STRDT", str("18446744073709551615"), xsd("unsignedLong")),
@@ -404,8 +405,9 @@ static void derived_ints_body(void *, uint32_t, int *failed)
               "\"1234567890123456789012345678901234567890\"^^<" XSD "integer>"));
     CN_CHECK(gives(call1(XSD "integer", call2("STRDT", str(forty), xsd("nonNegativeInteger"))),
                    "\"1234567890123456789012345678901234567890\"^^<" XSD "integer>"));
-    CN_CHECK(gives(call2("STRDT", str("-0"), xsd("nonPositiveInteger")), "0"));
-    CN_CHECK(gives(call2("STRDT", str("-0"), xsd("nonNegativeInteger")), "0"));
+    CN_CHECK(gives(call2("STRDT", str("-0"), xsd("nonPositiveInteger")), "\"-0\"^^<" XSD "nonPositiveInteger>"));
+    CN_CHECK(gives(call2("STRDT", str("-0"), xsd("nonNegativeInteger")), "\"-0\"^^<" XSD "nonNegativeInteger>"));
+    CN_CHECK(gives(call2("STRDT", str("5"), xsd("int")), "\"5\"^^<" XSD "int>"));
     CN_CHECK(fails(call2("STRDT", str("-0"), xsd("positiveInteger"))));
     CN_CHECK(fails(call2("STRDT", str("+0"), xsd("positiveInteger"))));
     CN_CHECK(fails(call2("STRDT", str("-0"), xsd("negativeInteger"))));

@@ -67,6 +67,7 @@ CN_TEST(u_api_engine_gql_graphs)
     cn_conn conn;
     scratch_path(path, sizeof path, "gql_graphs");
     CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(gives(conn, "RETURN ABS(DURATION('-P1D')).days AS d", 1));
     CN_CHECK(gives(conn, "INSERT (:P {k: 1}), (:P {k: 2})", -1));
     CN_CHECK(gives(conn, "CREATE GRAPH g ANY", -1) && last_rows == 0);
     CN_CHECK(fails(conn, "CREATE GRAPH g ANY", CN_ERR_SEMANTIC, "42000"));

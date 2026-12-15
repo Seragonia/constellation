@@ -54,13 +54,14 @@ CN_TEST(u_io_csv_records)
     struct base_error error = {0};
     struct io_options options = {0};
     struct io_csv_dialect csv;
-    CN_CHECK(io_csv_dialect_from(&options, false, &csv, &error) == CN_OK);
+    CN_CHECK(io_csv_dialect_from(&options, IO_FMT_CSV, &csv, &error) == CN_OK);
     CN_CHECK(record_is(&csv, "a,b\nc", false, IO_CSV_RECORD, 4, "[a][b]"));
     CN_CHECK(record_is(&csv, "a,b\r\nc", false, IO_CSV_RECORD, 5, "[a][b]"));
     CN_CHECK(record_is(&csv, "a\rb", false, IO_CSV_RECORD, 2, "[a]"));
     CN_CHECK(record_is(&csv, "a,b\r", false, IO_CSV_MORE, 0, nullptr)); // the next byte may be the LF
     CN_CHECK(record_is(&csv, "a,b\r", true, IO_CSV_RECORD, 4, "[a][b]"));
     CN_CHECK(record_is(&csv, "\"x\"\"y\",\"\",,\"l1\nl2\"\n", false, IO_CSV_RECORD, 19, "\"x\"y\"\"\"[]\"l1\nl2\""));
+    CN_CHECK(record_is(&csv, "\"a\rb\",c\nd", false, IO_CSV_RECORD, 8, "\"a\rb\"[c]"));
     CN_CHECK(record_is(&csv, "\n", false, IO_CSV_RECORD, 1, "[]"));
     CN_CHECK(record_is(&csv, "a,b", false, IO_CSV_MORE, 0, nullptr));
     CN_CHECK(record_is(&csv, "a,b", true, IO_CSV_RECORD, 3, "[a][b]"));
@@ -75,20 +76,20 @@ CN_TEST(u_io_csv_records)
     // A backslash escape, a semicolon and comment lines.
     options = (struct io_options){.delimiter = ';', .escape = '\\', .comment = '#'};
     struct io_csv_dialect other;
-    CN_CHECK(io_csv_dialect_from(&options, false, &other, &error) == CN_OK);
+    CN_CHECK(io_csv_dialect_from(&options, IO_FMT_CSV, &other, &error) == CN_OK);
     CN_CHECK(record_is(&other, "\"a\\\"b\\\\\";c\n", false, IO_CSV_RECORD, 11, "\"a\"b\\\"[c]"));
     CN_CHECK(record_is(&other, "# note, \"x\r\nnext", false, IO_CSV_COMMENT, 12, nullptr));
     CN_CHECK(record_is(&other, "a#b;c\n", false, IO_CSV_RECORD, 6, "[a#b][c]"));
     // TSV: a tab and no quote, so quotes are content.
     struct io_csv_dialect tsv;
     options = (struct io_options){0};
-    CN_CHECK(io_csv_dialect_from(&options, true, &tsv, &error) == CN_OK);
+    CN_CHECK(io_csv_dialect_from(&options, IO_FMT_TSV, &tsv, &error) == CN_OK);
     CN_CHECK(record_is(&tsv, "a\"b\t\"c\"\n", false, IO_CSV_RECORD, 8, "[a\"b][\"c\"]"));
     // Refused options: two roles on one byte, a delimiter above ASCII.
     options = (struct io_options){.delimiter = '"'};
-    CN_CHECK(io_csv_dialect_from(&options, false, &other, &error) == CN_ERR_ARGUMENT);
+    CN_CHECK(io_csv_dialect_from(&options, IO_FMT_CSV, &other, &error) == CN_ERR_ARGUMENT);
     options = (struct io_options){.delimiter = 0xE9};
-    CN_CHECK(io_csv_dialect_from(&options, false, &other, &error) == CN_ERR_ARGUMENT);
+    CN_CHECK(io_csv_dialect_from(&options, IO_FMT_CSV, &other, &error) == CN_ERR_ARGUMENT);
 }
 
 enum : uint32_t { CSV_TEXT_MAX = 400000 };
@@ -123,7 +124,8 @@ static cn_status memory_size(void *ctx, uint64_t *bytes)
 static uint32_t record_starts(const struct io_csv_dialect *dialect, uint32_t len, uint32_t *starts, uint32_t max)
 {
     uint32_t count = 0;
-    for (uint32_t pos = 3; pos < len && count < max;) { // after the BOM
+    uint32_t first = len >= 3 && !memcmp(g_text, "\xEF\xBB\xBF", 3) ? 3 : 0;
+    for (uint32_t pos = first; pos < len && count < max;) {
         uint32_t rec = 0;
         const char *reason = nullptr;
         uint8_t found = io_csv_find(dialect, g_text + pos, len - pos, true, &rec, &reason);
@@ -150,13 +152,13 @@ static void split_body(void *arg, uint32_t, int *failed)
     static uint32_t starts[40000];
     struct io_options options = {.comment = '#'};
     struct io_csv_dialect dialect;
-    CN_CHECK(io_csv_dialect_from(&options, false, &dialect, &test->base.error) == CN_OK);
+    CN_CHECK(io_csv_dialect_from(&options, IO_FMT_CSV, &dialect, &test->base.error) == CN_OK);
     uint32_t n_records = record_starts(&dialect, len, starts, 40000);
     struct memory_source memory = {g_text, len};
     struct io_source src = {.read_at = memory_read_at, .size = memory_size, .ctx = &memory};
+    struct io_splitter splitter;
     for (uint32_t range_bytes = 1; range_bytes <= 100000; range_bytes *= 10) {
-        struct io_splitter splitter;
-        CN_CHECK(io_split_open(&splitter, &test->base.ctx, &options, &src, range_bytes) == CN_OK);
+        CN_CHECK(io_split_open(&splitter, &test->base.ctx, IO_FMT_CSV, &options, &src, range_bytes) == CN_OK);
         struct io_range range;
         uint64_t expect_begin = 0;
         uint64_t records = 0;
@@ -171,15 +173,42 @@ static void split_body(void *arg, uint32_t, int *failed)
         CN_CHECK(status == CN_EOF && expect_begin == len && records == n_records);
         io_split_close(&splitter);
     }
+    static const char tabs[] = "a\tsay \"hi\"\nb\t\"two\nc\t3\n";
+    memcpy(g_text, tabs, sizeof tabs - 1);
+    memory.len = sizeof tabs - 1;
+    options = (struct io_options){0};
+    CN_CHECK(io_csv_dialect_from(&options, IO_FMT_TSV, &dialect, &test->base.error) == CN_OK);
+    n_records = record_starts(&dialect, (uint32_t)memory.len, starts, 40000);
+    CN_CHECK(n_records == 3);
+    for (uint32_t size = 1; size <= 100; size++) {
+        struct io_range part;
+        CN_CHECK(io_split_open(&splitter, &test->base.ctx, IO_FMT_TSV, &options, &src, size) == CN_OK);
+        uint32_t seen = 0;
+        cn_status status;
+        while ((status = io_split_next(&splitter, &part)) == CN_OK) {
+            CN_CHECK(seen < n_records && part.first_record == seen && part.begin == starts[seen]);
+            while (seen < n_records && starts[seen] < part.end) seen++;
+        }
+        io_split_close(&splitter);
+        CN_CHECK(status == CN_EOF && seen == n_records);
+    }
+    static const char edges[] = "# graph\n1\t2\n2\t3\n";
+    memcpy(g_text, edges, sizeof edges - 1);
+    memory.len = sizeof edges - 1;
+    struct io_range edge;
+    CN_CHECK(io_split_open(&splitter, &test->base.ctx, IO_FMT_EDGES, &options, &src, 1) == CN_OK);
+    CN_CHECK(io_split_next(&splitter, &edge) == CN_OK && edge.end == 8);
+    CN_CHECK(io_split_next(&splitter, &edge) == CN_OK && edge.first_record == 0);
+    CN_CHECK(io_split_next(&splitter, &edge) == CN_OK && edge.first_record == 1);
+    io_split_close(&splitter);
     // A record longer than the window: the rest of the source is one range.
     memset(g_text, 'x', CSV_TEXT_MAX);
     static const uint8_t two[] = {'a', '\n', 'b', '\n'};
     memcpy(g_text, two, sizeof(two));
     g_text[CSV_TEXT_MAX - 1] = '\n';
     memory.len = CSV_TEXT_MAX;
-    struct io_splitter splitter;
     struct io_range range;
-    CN_CHECK(io_split_open(&splitter, &test->base.ctx, &options, &src, 2) == CN_OK);
+    CN_CHECK(io_split_open(&splitter, &test->base.ctx, IO_FMT_CSV, &options, &src, 2) == CN_OK);
     CN_CHECK(io_split_next(&splitter, &range) == CN_OK && range.begin == 0 && range.end == 2);
     CN_CHECK(io_split_next(&splitter, &range) == CN_OK && range.begin == 2 && range.end == 4);
     CN_CHECK(io_split_next(&splitter, &range) == CN_OK && range.begin == 4 && range.end == CSV_TEXT_MAX);
@@ -190,7 +219,7 @@ static void split_body(void *arg, uint32_t, int *failed)
     memcpy(g_text, open_quote, sizeof(open_quote));
     // cppcheck-suppress redundantAssignment ; the splitter reads memory through src
     memory.len = 5;
-    CN_CHECK(io_split_open(&splitter, &test->base.ctx, &options, &src, 1) == CN_OK);
+    CN_CHECK(io_split_open(&splitter, &test->base.ctx, IO_FMT_CSV, &options, &src, 1) == CN_OK);
     CN_CHECK(io_split_next(&splitter, &range) == CN_OK);
     CN_CHECK(io_split_next(&splitter, &range) == CN_ERR_IMPORT_CORRUPT && test->base.error.position == 5);
     io_split_close(&splitter);

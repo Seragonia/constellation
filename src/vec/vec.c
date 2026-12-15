@@ -11,10 +11,9 @@ static const uint8_t elem_bytes[] = {[VEC_F16] = 2, [VEC_F32] = 4, [VEC_F64] = 8
 
 static bool spec_valid(const struct vec_spec *spec)
 {
-    // The approximate index ranks by squared L2, cosine or inner product; L1 is for exact scans only.
     return spec->dims > 0 && spec->elem >= VEC_F16 && spec->elem <= VEC_I8 &&
            (spec->metric == VEC_L2SQ || spec->metric == VEC_COSINE || spec->metric == VEC_NEG_IP) &&
-           (spec->flags & ~VEC_SPEC_APPROX) == 0 && (!(spec->flags & VEC_SPEC_APPROX) || spec->metric == VEC_L2SQ);
+           (spec->flags & ~VEC_SPEC_APPROX) == 0 && (!(spec->flags & VEC_SPEC_APPROX) || spec->metric != VEC_COSINE);
 }
 
 cn_status vec_spec_encode(const struct vec_spec *spec, uint8_t out[VEC_SPEC_BYTES])
@@ -50,29 +49,39 @@ static bool head_valid(uint8_t elem, uint32_t dims, uint64_t rest)
 
 cn_status vec_body_of(const val_ref *value, const struct run_ctx *run, struct vec_body *out)
 {
-    out->window_first = out->window_n = 0;
     out->large = value->tag == FMT_TAG_LOB_REF;
-    if (!out->large) {
-        if (value->tag != FMT_TAG_VECTOR) return CN_ERR_TYPE;
-        base_cursor cur = {value->u.s.ptr, value->u.s.ptr + value->u.s.len};
-        CN_ASSERT(base_rd_u8(&cur, &out->elem) && base_rd_u32le(&cur, &out->dims));
-        CN_ASSERT(head_valid(out->elem, out->dims, base_cursor_remaining(&cur)));
-        out->values = cur.p;
-        return CN_OK;
-    }
-    memcpy(&out->loc, value->u.raw, sizeof out->loc);
-    if (out->loc.lob.inner_tag != FMT_TAG_VECTOR) return CN_ERR_TYPE;
-    CN_ASSERT(run != nullptr);
-    out->run = run;
-    memset(out->window, 0, sizeof out->window);
-    uint8_t head[HEAD_BYTES] = {0};
+    out->window_first = out->window_n = 0;
+    uint8_t head[21];
     uint32_t got = 0;
-    cn_status status = lob_read(run->pool, nullptr, &out->loc, 0, head, HEAD_BYTES, &got);
-    if (status != CN_OK && status != CN_EOF) return status;
-    base_cursor cur = {head, head + got};
-    if (!base_rd_u8(&cur, &out->elem) || !base_rd_u32le(&cur, &out->dims) ||
-        !head_valid(out->elem, out->dims, out->loc.lob.len - HEAD_BYTES))
-        return CN_ERR_CORRUPT_PAGE;
+    base_cursor cur;
+    uint8_t tag = value->tag;
+    uint64_t len;
+    if (out->large) {
+        memcpy(&out->loc, value->u.raw, sizeof out->loc);
+        tag = out->loc.lob.inner_tag;
+        if (tag != FMT_TAG_VECTOR && tag != FMT_TAG_LIST) return CN_ERR_TYPE;
+        out->run = run;
+        len = out->loc.lob.len;
+        CN_TRY(lob_read(run->pool, nullptr, &out->loc, 0, head, sizeof head, &got));
+        cur = (base_cursor){head, head + got};
+    } else {
+        if (tag != FMT_TAG_VECTOR && tag != FMT_TAG_LIST) return CN_ERR_TYPE;
+        len = value->u.s.len;
+        cur = (base_cursor){value->u.s.ptr, value->u.s.ptr + len};
+    }
+    const uint8_t *start = cur.p;
+    out->list = tag == FMT_TAG_LIST;
+    if (out->list) {
+        uint64_t count, bytes;
+        if (!base_rd_leb128(&cur, &count) || !base_rd_leb128(&cur, &bytes)) return CN_ERR_CORRUPT_PAGE;
+        if (!count || count > UINT32_MAX || bytes != count * 9 || cur.p == cur.end ||
+            (*cur.p != FMT_TAG_INTEGER && *cur.p != FMT_TAG_FLOAT)) return CN_ERR_TYPE;
+        out->elem = VEC_F64;
+        out->dims = (uint32_t)count;
+    } else if (!base_rd_u8(&cur, &out->elem) || !base_rd_u32le(&cur, &out->dims) ||
+               !head_valid(out->elem, out->dims, len - HEAD_BYTES)) return CN_ERR_CORRUPT_PAGE;
+    out->header = (uint8_t)(cur.p - start);
+    if (!out->large) out->values = cur.p;
     return CN_OK;
 }
 
@@ -111,22 +120,27 @@ static double widen(uint8_t elem, const uint8_t *src)
 
 cn_status vec_body_at(struct vec_body *body, uint32_t index, double *out)
 {
-    uint32_t size = elem_bytes[body->elem];
-    if (!body->large) {
-        *out = widen(body->elem, body->values + (size_t)index * size);
-        return CN_OK;
-    }
-    if (index < body->window_first || index - body->window_first >= body->window_n) {
+    uint32_t size = body->list ? 9 : elem_bytes[body->elem];
+    const uint8_t *p;
+    if (body->large && (index < body->window_first || index - body->window_first >= body->window_n)) {
         uint32_t want =
             body->dims - index < sizeof body->window / size ? body->dims - index : sizeof body->window / size;
         uint32_t got = 0;
-        CN_TRY(lob_read(body->run->pool, nullptr, &body->loc, HEAD_BYTES + (uint64_t)index * size, body->window,
+        CN_TRY(lob_read(body->run->pool, nullptr, &body->loc, body->header + (uint64_t)index * size, body->window,
                         want * size, &got));
         if (got != want * size) return CN_ERR_CORRUPT_PAGE;
         body->window_first = index;
         body->window_n = want;
     }
-    *out = widen(body->elem, body->window + (size_t)(index - body->window_first) * size);
+    p = body->large ? body->window + (size_t)(index - body->window_first) * size : body->values + (size_t)index * size;
+    if (body->list) {
+        if (*p == FMT_TAG_INTEGER) {
+            *out = (double)(int64_t)base_le64(p + 1);
+            return CN_OK;
+        }
+        if (*p++ != FMT_TAG_FLOAT) return CN_ERR_TYPE;
+    }
+    *out = widen(body->elem, p);
     return CN_OK;
 }
 

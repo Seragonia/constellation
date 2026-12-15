@@ -112,7 +112,7 @@ struct ckpt {
     _Atomic uint32_t queue_word;
     _Atomic uint32_t ended;
     _Atomic uint32_t c1_ended;
-    cn_status ended_status;
+    _Atomic cn_status ended_status;
     uint32_t n_pin_ops;
     uint32_t ckpt_reasons;
     bool read_only;

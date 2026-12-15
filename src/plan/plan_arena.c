@@ -181,6 +181,21 @@ void plan_arena_unpin_all(struct plan_arena *arena)
         if (state->pins[i].frame != nullptr) plan_pin_release(state, i);
 }
 
+/* A failed write can leave the only copy of the directory in a lost frame. Its children still need dropping. */
+static bool plan_drop_entry(struct plan_arena_state *state, uint64_t page, uint64_t slot, uint64_t *value)
+{
+    buf_frame *frame = nullptr;
+    for (uint32_t tries = 0; tries < 2; tries++) {
+        if (plan_fix(state, page, FMT_PAGE_TEMP_INDEX, BUF_PIN, &frame) == CN_OK ||
+            buf_fix_lost(state->ctx->pool, plan_slot(state), page, &frame)) {
+            *value = base_le64(buf_data(frame) + FMT_PAGE_HDR_BYTES + 8 * slot);
+            buf_unfix(state->ctx->pool, frame, BUF_PIN);
+            return true;
+        }
+    }
+    return false;
+}
+
 void plan_arena_close(struct plan_arena *arena)
 {
     struct plan_arena_state *state = plan_state(arena);
@@ -208,7 +223,7 @@ void plan_arena_close(struct plan_arena *arena)
         }
         uint64_t value = 0;
         // An unreadable entry leaves what it names counted as used.
-        if (plan_dir_read(state, node[level], slot[level], &value) != CN_OK || value == 0) {
+        if (!plan_drop_entry(state, node[level], slot[level], &value) || value == 0) {
             slot[level]++;
             continue;
         }
@@ -423,16 +438,12 @@ static cn_status plan_head_write(struct plan_arena *arena, plan_ref list, const 
     return CN_OK;
 }
 
-/* Sets index, growing the tree; the head names each new top block as soon as it links the old root. */
-static cn_status plan_list_put(struct plan_arena *arena, plan_ref list, uint64_t index, plan_ref item)
+/* The block holding index, counted past the inline items, made with the blocks above it when absent; the head names
+ * each new top block as soon as it links the old root. */
+static cn_status plan_list_leaf(struct plan_arena *arena, plan_ref list, uint64_t index, plan_ref *leaf)
 {
     struct plan_list_head head;
     CN_TRY(plan_head_read(arena, list, &head));
-    if (index < PLAN_LIST_INLINE) {
-        head.items[index] = item;
-        return plan_head_write(arena, list, &head);
-    }
-    index -= PLAN_LIST_INLINE;
     if (head.root == 0) {
         CN_TRY(plan_arena_alloc(arena, PLAN_OBJECT_MAX, &head.root));
         CN_TRY(plan_head_write(arena, list, &head));
@@ -456,7 +467,53 @@ static cn_status plan_list_put(struct plan_arena *arena, plan_ref list, uint64_t
         }
         node = child;
     }
-    return plan_ref_write(arena, node, plan_list_digit(index, 0), item);
+    *leaf = node;
+    return CN_OK;
+}
+
+/* Sets index, growing the tree. */
+static cn_status plan_list_put(struct plan_arena *arena, plan_ref list, uint64_t index, plan_ref item)
+{
+    plan_ref leaf = 0;
+    if (index < PLAN_LIST_INLINE) {
+        struct plan_list_head head;
+        CN_TRY(plan_head_read(arena, list, &head));
+        head.items[index] = item;
+        return plan_head_write(arena, list, &head);
+    }
+    CN_TRY(plan_list_leaf(arena, list, index - PLAN_LIST_INLINE, &leaf));
+    return plan_ref_write(arena, leaf, plan_list_digit(index - PLAN_LIST_INLINE, 0), item);
+}
+
+cn_status plan_list_copy(struct plan_arena *arena, plan_ref list, uint64_t n, plan_ref *out)
+{
+    struct plan_list_head head = {0}, copy = {0};
+    *out = 0;
+    if (n == 0) return CN_OK;
+    CN_TRY(plan_head_read(arena, list, &head));
+    CN_ASSERT(n <= head.count);
+    for (uint64_t i = 0; i < n && i < PLAN_LIST_INLINE; i++) copy.items[i] = head.items[i];
+    CN_TRY(plan_arena_alloc(arena, sizeof copy, out));
+    CN_TRY(plan_head_write(arena, *out, &copy));
+    for (uint64_t index = 0; index + PLAN_LIST_INLINE < n;) {
+        const uint64_t slot = plan_list_digit(index, 0), left = n - PLAN_LIST_INLINE - index;
+        const uint64_t run = left < PLAN_LIST_FANOUT - slot ? left : PLAN_LIST_FANOUT - slot;
+        plan_ref from = head.root, to = 0;
+        for (uint32_t level = head.height; level > 0; level--)
+            CN_TRY(plan_ref_read(arena, from, plan_list_digit(index, level), &from));
+        CN_TRY(plan_list_leaf(arena, *out, index, &to));
+        uint8_t *source = nullptr, *target = nullptr;
+        CN_TRY(plan_arena_pin(arena, from, (void **)&source));
+        cn_status status = plan_arena_pin(arena, to, (void **)&target);
+        if (status == CN_OK) memcpy(target + 8 * slot, source + 8 * slot, 8 * run);
+        if (status == CN_OK) plan_arena_unpin(arena, to);
+        plan_arena_unpin(arena, from);
+        CN_TRY(status);
+        index += run;
+    }
+    CN_TRY(plan_head_read(arena, *out, &copy));
+    copy.count = n;
+    return plan_head_write(arena, *out, &copy);
 }
 
 cn_status plan_list_append(struct plan_arena *arena, plan_ref *list, plan_ref item)

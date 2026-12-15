@@ -198,6 +198,61 @@ static void null_propagation(int *failed)
         CN_CHECK(runs(root1, 40,
                       "{\"data\":null,\"errors\":[{\"message\":\"Cannot return null for non-nullable field.\","
                       "\"path\":[\"one\",\"name\"]}]};"));
+    /* An item of a [Person!] list that fails nulls the list: [Person!]! then nulls Ann, [Person!] only the list. */
+    plan_ref null_cell = exec_test_const(&fixture, &(val_ref){.tag = FMT_TAG_NULL});
+    plan_ref in2 = exec_test_values(&fixture, 2, 4,
+                                    (plan_ref[]){exec_test_int(&fixture, 1), exec_test_str(&fixture, "Ann"),
+                                                 exec_test_int(&fixture, 10), exec_test_str(&fixture, "Bob"),
+                                                 exec_test_int(&fixture, 1), exec_test_str(&fixture, "Ann"),
+                                                 exec_test_int(&fixture, 11), null_cell},
+                                    any4);
+    for (uint32_t non_null = 0; non_null < 2; non_null++) {
+        plan_ref friend_name = field("name", exec_test_col(&fixture, 3), PLAN_TREE_FIELD_NON_NULL, 0, 0, 0);
+        plan_ref person_children[2];
+        person_children[0] = field("name", exec_test_col(&fixture, 1), 0, 0, 0, 0);
+        person_children[1] = field("friends", exec_test_col(&fixture, 2),
+                                   PLAN_TREE_FIELD_LIST | PLAN_TREE_FIELD_ITEM_NON_NULL |
+                                       (non_null ? PLAN_TREE_FIELD_NON_NULL : 0),
+                                   exec_test_list(&fixture, 1, &friend_name), key_of(1, (uint32_t[]){2}), 0);
+        plan_ref person = field("person", exec_test_col(&fixture, 0), PLAN_TREE_FIELD_LIST,
+                                exec_test_list(&fixture, 2, person_children), key_of(1, (uint32_t[]){0}), 0);
+        plan_ref root2 = tree(in2, 1, &person);
+        CN_CHECK(root2 != 0);
+        if (*failed) return;
+        CN_CHECK(runs(root2, 40,
+                      non_null ? "{\"data\":{\"person\":[null]},\"errors\":[{\"message\":\"Cannot return null for "
+                                 "non-nullable field.\",\"path\":[\"person\",0,\"friends\",1,\"name\"]}]};"
+                               : "{\"data\":{\"person\":[{\"name\":\"Ann\",\"friends\":null}]},\"errors\":[{"
+                                 "\"message\":\"Cannot return null for non-nullable field.\",\"path\":[\"person\",0,"
+                                 "\"friends\",1,\"name\"]}]};"));
+    }
+    /* The same items with no ITEM_NON_NULL keep the list and null only the item. */
+    plan_ref plain_name = field("name", exec_test_col(&fixture, 3), PLAN_TREE_FIELD_NON_NULL, 0, 0, 0);
+    plan_ref plain_friends = field("friends", exec_test_col(&fixture, 2), PLAN_TREE_FIELD_LIST,
+                                   exec_test_list(&fixture, 1, &plain_name), key_of(1, (uint32_t[]){2}), 0);
+    plan_ref plain = field("person", exec_test_col(&fixture, 0), PLAN_TREE_FIELD_LIST,
+                           exec_test_list(&fixture, 1, &plain_friends), key_of(1, (uint32_t[]){0}), 0);
+    plan_ref root3 = tree(in2, 1, &plain);
+    CN_CHECK(root3 != 0);
+    if (!*failed)
+        CN_CHECK(runs(root3, 40,
+                      "{\"data\":{\"person\":[{\"friends\":[{\"name\":\"Bob\"},null]}]},\"errors\":[{\"message\":"
+                      "\"Cannot return null for non-nullable field.\",\"path\":[\"person\",0,\"friends\",1,"
+                      "\"name\"]}]};"));
+    /* An alias is the response key, so the error path names it: { p: person { n: name } }. */
+    plan_ref alias_name = field("n", exec_test_col(&fixture, 3), PLAN_TREE_FIELD_NON_NULL, 0, 0, 0);
+    plan_ref in4 = exec_test_values(&fixture, 1, 4,
+                                    (plan_ref[]){exec_test_int(&fixture, 1), exec_test_str(&fixture, "Ann"),
+                                                 exec_test_int(&fixture, 11), null_cell},
+                                    any4);
+    plan_ref alias = field("p", exec_test_col(&fixture, 0), PLAN_TREE_FIELD_LIST,
+                           exec_test_list(&fixture, 1, &alias_name), key_of(1, (uint32_t[]){0}), 0);
+    plan_ref root4 = tree(in4, 1, &alias);
+    CN_CHECK(root4 != 0);
+    if (!*failed)
+        CN_CHECK(runs(root4, 40,
+                      "{\"data\":{\"p\":[null]},\"errors\":[{\"message\":\"Cannot return null for non-nullable "
+                      "field.\",\"path\":[\"p\",0,\"n\"]}]};"));
 }
 
 static void escaping_and_floats(int *failed)

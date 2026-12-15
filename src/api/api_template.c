@@ -343,7 +343,7 @@ static cn_status tmpl_add(struct api_runtime *runtime, struct api_engine *engine
         struct api_conn check = {.db_slot = db_slot};
         struct api_text source = {.bytes = text};
         struct api_stmt *stmt = nullptr;
-        status = api_stmt_compile(runtime, &check, 0, lang, 0, len, api_text_copy, &source, &stmt, error);
+        status = api_stmt_compile(runtime, &check, 0, lang, 0, len, api_text_copy, &source, nullptr, &stmt, error);
         if (status == CN_OK && !stmt->read_only)
             status = base_error_set(error, CN_ERR_NOT_ALLOWED, 0, "a template must be read-only");
         if (stmt != nullptr) api_stmt_destroy(runtime, stmt);
@@ -429,7 +429,7 @@ static cn_status tmpl_builder_end(struct api_runtime *runtime, struct api_builde
         api_pieces_cursor_init(&cursor, &b->text);
         struct api_conn check = {.db_slot = b->parent};
         struct api_stmt *stmt = nullptr;
-        status = api_stmt_compile(runtime, &check, 0, b->lang, 0, b->text.len, api_pieces_fill, &cursor, &stmt, error);
+        status = api_stmt_compile(runtime, &check, 0, b->lang, 0, b->text.len, api_pieces_fill, &cursor, nullptr, &stmt, error);
         if (status == CN_OK && !stmt->read_only)
             status = base_error_set(error, CN_ERR_NOT_ALLOWED, 0, "a template must be read-only");
         if (stmt != nullptr) api_stmt_destroy(runtime, stmt);
@@ -634,7 +634,7 @@ static cn_status tmpl_prepare_on(struct api_runtime *runtime, struct api_conn *c
     status = tmpl_run(&load);
     if (status != CN_OK) return status;
     struct api_stmt *stmt = nullptr;
-    status = api_stmt_compile(runtime, conn, conn_slot, rec->lang, 0, rec->text_len, tmpl_fill, &text, &stmt, error);
+    status = api_stmt_compile(runtime, conn, conn_slot, rec->lang, 0, rec->text_len, tmpl_fill, &text, nullptr, &stmt, error);
     tmpl_fill_release(&text, error);
     if (status != CN_OK) return status;
     stmt->from_template = true;
@@ -748,7 +748,7 @@ static cn_status tmpl_list_prepare(cn_conn handle, cn_stmt *stmt, struct api_eng
         struct api_text source = {.bytes = tmpl_list_text};
         struct api_stmt *object_stmt = nullptr;
         status = api_stmt_compile(runtime, conn, api_slot_of(handle.v), CN_LANG_OPENCYPHER, 0,
-                                  sizeof tmpl_list_text - 1, api_text_copy, &source, &object_stmt, error);
+                                  sizeof tmpl_list_text - 1, api_text_copy, &source, nullptr, &object_stmt, error);
         if (status == CN_OK) {
             status = api_handle_new(runtime, CN_KIND_STMT, object_stmt, api_slot_of(handle.v), &stmt->v);
             if (status != CN_OK) {

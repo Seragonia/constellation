@@ -277,6 +277,54 @@ def uuid_file():
         raise SystemExit("pq_uuid.parquet reads back differently")
 
 
+JULIAN_EPOCH = 2440588  # the Julian day of 1970-01-01
+DAY_NANOS = 86400 * 10**9
+WKB_POINTS = [struct.pack("<BIdd", 1, 1, 1.0, 2.0), struct.pack("<BIdd", 1, 1, -3.5, 0.25)]
+
+
+def byte_array_page(values):
+    return b"".join(struct.pack("<I", len(value)) + value for value in values)
+
+
+def edge_files():
+    """Columns other writers make: GEOMETRY and a logical type newer than the reader (union id 40) over WKB bytes;
+    INT96 timestamps far in the past with nanoseconds, and one whose time is outside the day; TIMESTAMP(MILLIS) at
+    the ends of int64. Each with the cells the C test renders."""
+    wkb = byte_array_page(WKB_POINTS)
+    want = "".join(f"b{value.hex()}\n" for value in WKB_POINTS).encode()
+    for name, union_id in (("pq_geometry", 17), ("pq_logical_new", 40)):
+        leaf = [(1, "i32", 6), (3, "i32", 0), (4, "str", b"v"), (10, "struct", thrift([(union_id, "struct", thrift([]))]))]
+        one_page_file(f"{name}.parquet", leaf, len(WKB_POINTS), wkb, (0, wkb))
+        (DATA / f"{name}.expect").write_bytes(want)
+    if pq.read_table(DATA / "pq_geometry.parquet").column(0).to_pylist() != WKB_POINTS:
+        raise SystemExit("pq_geometry.parquet reads back differently")
+    epoch = datetime.date(1970, 1, 1)
+    days = [(datetime.date(1500, 1, 1) - epoch).days, 0, (datetime.date(2262, 4, 11) - epoch).days]
+    nanos = [1, 0, 0]
+    int96 = b"".join(struct.pack("<qi", n, JULIAN_EPOCH + d) for n, d in zip(nanos, days, strict=True))
+    leaf = [(1, "i32", 3), (3, "i32", 0), (4, "str", b"v")]
+    one_page_file("pq_int96.parquet", leaf, len(days), int96, (0, int96))
+    (DATA / "pq_int96.expect").write_bytes(
+        "".join(f"L{d * 86400 + n // 10**9}.{n % 10**9}\n" for n, d in zip(nanos, days, strict=True)).encode()
+    )
+    back = pq.read_table(DATA / "pq_int96.parquet", coerce_int96_timestamp_unit="us").column(0).to_pylist()
+    if [value.date() for value in back] != [epoch + datetime.timedelta(days=d) for d in days]:
+        raise SystemExit("pq_int96.parquet reads back differently")
+    bad = struct.pack("<qi", DAY_NANOS, JULIAN_EPOCH)
+    one_page_file("pq_int96_bad.parquet", leaf, 1, bad, (0, bad))
+    millis = [2**63 - 1, -(2**63)]
+    page = struct.pack("<2q", *millis)
+    unit = thrift([(1, "struct", thrift([]))])
+    timestamp = thrift([(1, "bool", False), (2, "struct", unit)])
+    leaf = [(1, "i32", 2), (3, "i32", 0), (4, "str", b"v"), (10, "struct", thrift([(8, "struct", timestamp)]))]
+    one_page_file("pq_ts_edge.parquet", leaf, len(millis), page, (0, page))
+    if pq.read_table(DATA / "pq_ts_edge.parquet").column(0).cast(pa.int64()).to_pylist() != millis:
+        raise SystemExit("pq_ts_edge.parquet reads back differently")
+    (DATA / "pq_ts_edge.expect").write_bytes(
+        "".join(f"L{m // 1000}.{m % 1000 * 10**6}\n" for m in millis).encode()
+    )
+
+
 def one_page_file(name, leaf, count, plain_page, page, *, repeat=False):  # noqa: PLR0913 - the file's parts
     """A file of one required column (leaf: its SchemaElement fields) in one PLAIN data page v1; page: (codec, body);
     repeat: the footer lists its schema a second time, after the row groups."""
@@ -452,6 +500,7 @@ def main():
     lz4_files()
     uuid_file()
     broken_footer_files()
+    edge_files()
     parquet_seeds()
     gen_variant.write(DATA, thrift, pq, DATA.parent / "fuzz" / "seeds" / "reader_parquet")
     gen_nested.write(DATA, thrift, pq, DATA.parent / "fuzz" / "seeds" / "reader_parquet")

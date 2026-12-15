@@ -280,6 +280,41 @@ CN_TEST(u_api_copy_host_source)
     CN_CHECK(DeleteFileA(path));
 }
 
+CN_TEST(u_api_copy_reexecute)
+{
+    char path[MAX_PATH], file[MAX_PATH], text[512];
+    cn_db database;
+    cn_conn conn;
+    cn_stmt stmt;
+    scratch_path(path, sizeof path, "reexecute");
+    snprintf(file, sizeof file, "%s/reexecute_%lu.csv", CN_SCRATCH_DIR, GetCurrentProcessId());
+    FILE *csv = fopen(file, "wb");
+    CN_CHECK(csv && fputs("id\n1\n2\n", csv) >= 0 && fclose(csv) == 0);
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS, .struct_size = sizeof options,
+                               .memory_limit = 64ull << 20, .threads = 2, .file_access = CN_FS_GRANTED_ONLY};
+    CN_CHECK(cn_open(path, strlen(path), &options, &database, nullptr) == CN_OK);
+    CN_CHECK(cn_fs_grant(database, CN_SCRATCH_DIR, strlen(CN_SCRATCH_DIR), CN_FS_READ, nullptr) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    snprintf(text, sizeof text, "COPY P FROM '%s' {header: true} OPTIONS {bulk: false}", file);
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, &stmt, nullptr) == CN_OK);
+    for (int i = 0; i < 3; i++) {
+        cn_result result;
+        cn_batch batch;
+        cn_value value;
+        uint32_t rows;
+        CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK && cn_result_next(result, &batch, nullptr) == CN_OK);
+        CN_CHECK(cn_batch_rows(batch, &rows) == CN_OK && rows == 1);
+        CN_CHECK(cn_batch_value(batch, 0, 0, &value) == CN_OK && value.type == CN_TYPE_INT64 && value.u.i64 == 2);
+        cn_batch_release(batch);
+        CN_CHECK(cn_result_next(result, &batch, nullptr) == CN_EOF && cn_result_close(result) == CN_OK);
+    }
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK);
+    int64_t count;
+    CN_CHECK(row_int(conn, "MATCH (p:P) RETURN count(p)", 0, &count) && count == 6);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path) && DeleteFileA(file));
+}
+
 /* Row-wise COPY (u_api_copy_rowwise): bulk: false writes the rows as ordinary versions into the empty graph, from a
  * host source; the nodes and relationships read back, and a second row-wise COPY appends and resolves ends against the
  * nodes already in the graph. */

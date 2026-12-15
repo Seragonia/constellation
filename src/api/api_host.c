@@ -574,6 +574,10 @@ static cn_status call_result(struct exec_ctx *ctx, struct cn_fn_ctx *fn, cn_stat
         status = fn_out_end(&fn->out, out);
         fn->appending = false;
     } else if (status == CN_OK) {
+        // Text is stored and returned as it is: a string that is not UTF-8 would fail later, far from its cause.
+        if (result->type == CN_TYPE_STRING && result->u.bytes.ptr != nullptr &&
+            base_utf8_check(result->u.bytes.ptr, result->u.bytes.len) != result->u.bytes.len)
+            return call_error(ctx, nullptr, CN_ERR_ARGUMENT, "the function returned a string that is not UTF-8");
         status = result_value(ctx, result, out);
         if (status != CN_OK && status != CN_WAIT)
             return call_error(ctx, nullptr, status, "the function returned a value the engine does not take");

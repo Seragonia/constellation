@@ -221,3 +221,24 @@ CN_TEST(x_api_ownership)
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
     DeleteFileA(path);
 }
+
+CN_TEST(u_api_close_releases_file)
+{
+    char path[MAX_PATH];
+    scratch_path(path, sizeof path, "release");
+    cn_db db;
+    cn_conn conn;
+    cn_stmt stmt;
+    cn_result result;
+    cn_batch batch;
+    cn_value value;
+    CN_CHECK(db_open_at(path, &db) == CN_OK && cn_connect(db, &conn, nullptr) == CN_OK);
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, "RETURN 1", 8, 0, &stmt, nullptr) == CN_OK);
+    CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK && cn_result_next(result, &batch, nullptr) == CN_OK);
+    CN_CHECK(cn_close(db) == CN_OK);
+    HANDLE file = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    CN_CHECK(file != INVALID_HANDLE_VALUE && CloseHandle(file));
+    CN_CHECK(cn_batch_value(batch, 0, 0, &value) == CN_ERR_HANDLE_CLOSED);
+    CN_CHECK(cn_batch_release(batch) == CN_OK && cn_result_close(result) == CN_OK);
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK && cn_disconnect(conn) == CN_OK && DeleteFileA(path));
+}

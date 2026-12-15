@@ -426,11 +426,14 @@ static cn_status chain_operand(struct cy_bind *bind, struct cy_bind_frame *frame
 static cn_status callee(struct cy_bind *bind, const struct lang_ast *call, char *text, uint32_t cap, bool lower,
                         uint32_t *len)
 {
+    static const char *const forms[] = {"ltrim", "rtrim", "btrim", "normalize", "normalize:nfd", "normalize:nfkc",
+                                        "normalize:nfkd"};
     uint32_t n = 0;
     uint64_t want = call->len < cap - 1 ? call->len : cap - 1;
     CN_TRY(lang_scan_read(bind->parser->scanner, call->offset, (uint8_t *)text, (uint32_t)want, &n));
     text[n] = 0;
     const char *alias = bind->gql ? cy_gql_alias(text, n) : nullptr;
+    if (call->op >= CY_CALL_LTRIM && call->op <= CY_CALL_NFKD) alias = forms[call->op - CY_CALL_LTRIM];
     if (alias != nullptr && strlen(alias) < cap) {
         n = (uint32_t)strlen(alias);
         memcpy(text, alias, n + 1);
@@ -744,10 +747,41 @@ static cn_status label_test_done(struct cy_bind *bind, struct cy_bind_frame *fra
     return deliver(bind, out, type_of(CY_BOOL | CY_NULL, 0), frame->vflags & ~CY_V_CONST);
 }
 
+/* x IS [NOT] :: T: a registry call over the value and the type's codes, as a string constant. */
+static cn_status type_test_done(struct cy_bind *bind, struct cy_bind_frame *frame)
+{
+    struct val_builder builder = {0};
+    plan_ref codes = 0, out = 0;
+    uint64_t count = 0;
+    uint8_t piece[256];
+    uint32_t used = 0;
+    CN_TRY(plan_list_count(bind->arena, (plan_ref)frame->node.token, &count));
+    cn_status status = val_builder_init(&builder, bind->run, FMT_TAG_STRING);
+    for (uint64_t i = 0; status == CN_OK && i < count; i++) {
+        plan_ref code = 0;
+        status = cy_get(bind, (plan_ref)frame->node.token, i, &code);
+        piece[used++] = (uint8_t)code;
+        if (status == CN_OK && (used == sizeof piece || i + 1 == count)) {
+            status = val_builder_append(&builder, (cn_slice){piece, used});
+            used = 0;
+        }
+    }
+    if (status != CN_OK) {
+        val_builder_close(&builder);
+        return status;
+    }
+    CN_TRY(cy_const_built(bind, frame->node.offset, &builder, count, &codes));
+    plan_ref args[2] = {frame->keep[0], codes};
+    CN_TRY(cy_call(bind, frame->node.offset, "type:is", args, 2, true, &out));
+    if (frame->node.op == CY_KW_NOT) CN_TRY(cy_expr2(bind, PLAN_EXPR_NOT, 0, out, 0, &out));
+    return deliver(bind, out, type_of(CY_BOOL, 0), frame->vflags);
+}
+
 /* Builds the node once its expression children have all arrived. */
 static cn_status finish(struct cy_bind *bind, struct cy_bind_frame *frame)
 {
     switch (frame->node.kind) {
+    case CY_AST_TYPE_TEST: return type_test_done(bind, frame);
     case LANG_AST_LIST: return deliver(bind, frame->out, type_of(LIST_T, frame->type.elem), frame->vflags);
     case LANG_AST_MAP: return deliver(bind, frame->out, type_of(MAP_T, 0), frame->vflags);
     case LANG_AST_CHAIN: return deliver(bind, frame->out, type_of(CY_BOOL | CY_NULL, 0), frame->vflags);

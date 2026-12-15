@@ -179,13 +179,23 @@ static uint32_t view_index(const struct txn_mgr *mgr, const struct view *view)
 static void view_unpin(struct txn_mgr *mgr, struct view *view)
 {
     CN_ASSERT(view->refs > 0);
-    if (--view->refs != 0 || !view->frozen) return;
+    if (--view->refs == (view->pin ? 1u : 0u)) view->since_ns = 0;
+    if (view->refs != 0 || !view->frozen) return;
     uint32_t index = view_index(mgr, view);
     *view = (struct view){.refs = mgr->free_view};
     mgr->free_view = index + 1;
 }
 
-static void head_init(struct txn_mgr *mgr, struct txn *txn, struct txn_rw *part, uint32_t flags)
+/* Under the mutex: a transaction's reference, taken at now (read before the mutex: a clock read may switch threads). */
+static void view_take(struct txn_mgr *mgr, struct view *view, uint64_t now)
+{
+    if (view->refs++ == (view->pin ? 1u : 0u)) {
+        view->since_ns = now;
+        view->freed_mark = bt_meta_freed_pages(mgr->env->meta);
+    }
+}
+
+static void head_init(struct txn_mgr *mgr, struct txn *txn, struct txn_rw *part, uint32_t flags, uint64_t now)
 {
     *txn = (struct txn){.mgr = mgr,
                         .rw = part,
@@ -195,10 +205,11 @@ static void head_init(struct txn_mgr *mgr, struct txn *txn, struct txn_rw *part,
                         .flags = (uint8_t)flags};
     if (part == nullptr) {
         txn->view = view_at(mgr, mgr->current_view);
-        txn->view->refs++;
+        view_take(mgr, txn->view, now);
         return;
     }
     part->reg = ++mgr->reg_counter;
+    part->begin_ns = now;
     part->log_bytes = FMT_TXN_BEGIN_BYTES + FMT_TXN_COMMIT_BYTES;
     part->ctx =
         (struct run_ctx){.runtime = mgr->runtime, .account = part->account, .temp = mgr->temp, .pool = mgr->env->pool};
@@ -206,7 +217,7 @@ static void head_init(struct txn_mgr *mgr, struct txn *txn, struct txn_rw *part,
 }
 
 /* Under the mutex: an entry, or nullptr when the table is full. */
-static struct txn *take_entry(struct txn_mgr *mgr, uint32_t flags, mem_account account)
+static struct txn *take_entry(struct txn_mgr *mgr, uint32_t flags, mem_account account, uint64_t now)
 {
     bool read_only = (flags & TXN_READ_ONLY) != 0;
     if (mgr->switching || (!read_only && mgr->bulk_writer)) return nullptr;
@@ -224,7 +235,7 @@ static struct txn *take_entry(struct txn_mgr *mgr, uint32_t flags, mem_account a
         memset(part, 0, sizeof *part);
         part->account = account;
     }
-    head_init(mgr, txn, part, flags);
+    head_init(mgr, txn, part, flags, now);
     return txn;
 }
 
@@ -237,8 +248,9 @@ static cn_status gate_state(struct txn_mgr *mgr)
     return bits != 0 ? CN_WAIT : CN_OK;
 }
 
-cn_status txn_begin_task(struct txn_mgr *mgr, uint32_t flags, mem_account account, const _Atomic uint32_t *cancel,
-                         struct sch_wait_desc *wait, struct txn **out)
+/* txn_begin_task with the begin time the caller read: a clock read may switch threads, so it is read once per begin. */
+static cn_status begin_at(struct txn_mgr *mgr, uint32_t flags, mem_account account, const _Atomic uint32_t *cancel,
+                          struct sch_wait_desc *wait, struct txn **out, uint64_t now)
 {
     *out = nullptr;
     if (cancel != nullptr && atomic_load_explicit(cancel, memory_order_acquire) != 0) return CN_ERR_CANCELLED;
@@ -247,13 +259,19 @@ cn_status txn_begin_task(struct txn_mgr *mgr, uint32_t flags, mem_account accoun
     cn_status status = (flags & TXN_READ_ONLY) != 0 ? CN_OK : gate_state(mgr);
     if (status == CN_OK) {
         os_mutex_lock(&mgr->mutex);
-        *out = take_entry(mgr, flags, account);
+        *out = take_entry(mgr, flags, account, now);
         os_mutex_unlock(&mgr->mutex);
         if (*out != nullptr) return CN_OK;
         status = CN_WAIT;
     }
     if (status == CN_WAIT) sch_wait_arm(wait, &mgr->wake_word, seen);
     return status;
+}
+
+cn_status txn_begin_task(struct txn_mgr *mgr, uint32_t flags, mem_account account, const _Atomic uint32_t *cancel,
+                         struct sch_wait_desc *wait, struct txn **out)
+{
+    return begin_at(mgr, flags, account, cancel, wait, out, os_now_monotonic_ns());
 }
 
 cn_status txn_begin(struct txn_mgr *mgr, uint32_t flags, const _Atomic uint32_t *cancel, uint32_t busy_timeout_ms,
@@ -263,7 +281,8 @@ cn_status txn_begin(struct txn_mgr *mgr, uint32_t flags, const _Atomic uint32_t 
     bool read_only = (flags & TXN_READ_ONLY) != 0;
     uint32_t slabs = (flags & TXN_SERIALIZABLE) != 0 ? TXN_RW_SLABS_SERIALIZABLE : TXN_RW_SLABS;
     uint64_t timeout_ms = busy_timeout_ms == 0 ? TXN_BUSY_DEFAULT_MS : busy_timeout_ms;
-    uint64_t deadline = busy_timeout_ms == UINT32_MAX ? UINT64_MAX : os_now_monotonic_ns() + timeout_ms * 1000000;
+    const uint64_t start = os_now_monotonic_ns();
+    uint64_t deadline = busy_timeout_ms == UINT32_MAX ? UINT64_MAX : start + timeout_ms * 1000000;
     struct mem_admission queue = {0};
     mem_account account = 0;
     bool admitted = read_only;
@@ -281,7 +300,7 @@ cn_status txn_begin(struct txn_mgr *mgr, uint32_t flags, const _Atomic uint32_t 
             admitted = status == CN_OK;
             if (status == CN_WAIT) sch_wait_arm(&wait, queue.word, queue.value);
         }
-        if (status == CN_OK) status = txn_begin_task(mgr, flags, account, nullptr, &wait, out);
+        if (status == CN_OK) status = begin_at(mgr, flags, account, nullptr, &wait, out, start);
         if (status == CN_OK) {
             if (!read_only) (*out)->rw->own_account = true;
             return CN_OK;
@@ -333,11 +352,10 @@ static void entry_free(struct txn *txn)
     }
     if (part != nullptr) txn_rw_release(mgr, part);
     os_mutex_lock(&mgr->mutex);
-    if (part == nullptr) {
-        view_unpin(mgr, txn->view);
-    } else if (system) {
+    if (txn->view) view_unpin(mgr, txn->view);
+    if (system) {
         mgr->system_busy = false;
-    } else {
+    } else if (part) {
         mem_pool_put(&mgr->rws, part);
     }
     if (!system) mem_pool_put(&mgr->heads, txn);
@@ -501,9 +519,9 @@ uint64_t txn_catalog_current(struct txn_mgr *mgr)
 
 struct view *txn_view(struct txn *txn)
 {
-    if (txn->view != nullptr) return txn->view;
+    if (!txn->rw) return txn->view;
     os_mutex_lock(&txn->mgr->mutex);
-    struct view *view = view_at(txn->mgr, txn->mgr->current_view);
+    struct view *view = txn->view ? txn->view : view_at(txn->mgr, txn->mgr->current_view);
     os_mutex_unlock(&txn->mgr->mutex);
     return view;
 }
@@ -552,7 +570,7 @@ struct view *txn_view_pin(struct txn_mgr *mgr, uint64_t epoch, const struct fmt_
     CN_ASSERT(mgr->free_view != 0);
     struct view *view = view_at(mgr, mgr->free_view - 1);
     mgr->free_view = view->refs;
-    *view = (struct view){.epoch = epoch, .frozen = true, .refs = 1};
+    *view = (struct view){.epoch = epoch, .frozen = true, .pin = true, .refs = 1};
     bt_tree_init(&view->meta_copy, meta, mgr->env->meta->tree.tree_id, mgr->env->meta->tree.keyspace);
     bt_tree_init(&view->delta_copy, delta, mgr->delta.tree_id, mgr->delta.keyspace);
     view->meta = &view->meta_copy;
@@ -563,10 +581,11 @@ struct view *txn_view_pin(struct txn_mgr *mgr, uint64_t epoch, const struct fmt_
 
 static void view_attach(struct txn_mgr *mgr, struct txn *txn, struct view *view, uint64_t snapshot)
 {
+    const uint64_t now = os_now_monotonic_ns();
     os_mutex_lock(&mgr->mutex);
     view_unpin(mgr, txn->view);
     txn->view = view;
-    view->refs++;
+    view_take(mgr, view, now);
     txn->snapshot = snapshot;
     os_mutex_unlock(&mgr->mutex);
 }
@@ -590,6 +609,8 @@ cn_status txn_begin_view(struct txn_mgr *mgr, struct view *view, uint64_t snapsh
 void txn_view_drop(struct txn_mgr *mgr, struct view *view)
 {
     os_mutex_lock(&mgr->mutex);
+    CN_ASSERT(view->pin);
+    view->pin = false;
     view_unpin(mgr, view);
     os_mutex_unlock(&mgr->mutex);
 }
@@ -608,6 +629,32 @@ uint32_t txn_view_epochs(struct txn_mgr *mgr, uint64_t *out, uint32_t max)
     }
     os_mutex_unlock(&mgr->mutex);
     return n;
+}
+
+void txn_ages(struct txn_mgr *mgr, struct txn_ages *out)
+{
+    *out = (struct txn_ages){0};
+    uint64_t now = os_now_monotonic_ns(), since = UINT64_MAX, mark = 0, begin = UINT64_MAX;
+    os_mutex_lock(&mgr->mutex);
+    for (uint32_t i = 0; i < mgr->views_max; i++) {
+        const struct view *view = view_at(mgr, i);
+        if (!view->frozen && i != mgr->current_view) continue;
+        out->pins += view->pin;
+        if (view->since_ns != 0 && view->since_ns < since) {
+            since = view->since_ns;
+            mark = view->freed_mark;
+        }
+    }
+    for (uint32_t i = 0; i < mgr->n_heads; i++) {
+        const struct txn_rw *part = (*heads_slot(mgr, i))->rw;
+        if (!part->system && part->begin_ns < begin) begin = part->begin_ns;
+    }
+    os_mutex_unlock(&mgr->mutex);
+    if (since != UINT64_MAX) {
+        out->view_ns = now > since ? now - since : 1;
+        out->view_freed_pages = bt_meta_freed_pages(mgr->env->meta) - mark;
+    }
+    if (begin != UINT64_MAX) out->rw_ns = now > begin ? now - begin : 1;
 }
 
 void txn_ckpt_capture(struct txn_mgr *mgr, uint64_t *txn_id_bound, uint64_t *oldest_active_txn)
@@ -838,7 +885,7 @@ cn_status txn_system_begin(struct txn_mgr *mgr, struct txn **out)
         memset(&mgr->system_rw, 0, sizeof mgr->system_rw);
         mgr->system_rw.account = MEM_ACC_RES_SYSTXN;
         mgr->system_rw.system = true;
-        head_init(mgr, &mgr->system_head, &mgr->system_rw, 0);
+        head_init(mgr, &mgr->system_head, &mgr->system_rw, 0, 0);
         *out = &mgr->system_head;
     }
     os_mutex_unlock(&mgr->mutex);
@@ -862,6 +909,7 @@ cn_status txn_begin_load(struct txn_mgr *mgr, uint64_t graph, mem_account accoun
     *out = nullptr;
     if (cancel != nullptr && atomic_load_explicit(cancel, memory_order_acquire) != 0) return CN_ERR_CANCELLED;
     cn_status status = CN_ERR_BUSY;
+    const uint64_t now = os_now_monotonic_ns();
     os_mutex_lock(&mgr->mutex);
     if (mgr->bulk_writer) {
         sch_wait_arm(wait, &mgr->wake_word, atomic_load(&mgr->wake_word));
@@ -874,7 +922,7 @@ cn_status txn_begin_load(struct txn_mgr *mgr, uint64_t graph, mem_account accoun
         status = CN_WAIT;
     }
     if (status != CN_WAIT) {
-        *out = take_entry(mgr, 0, account);
+        *out = take_entry(mgr, 0, account, now);
         if (*out != nullptr) status = CN_OK;
     }
     os_mutex_unlock(&mgr->mutex);
@@ -907,11 +955,26 @@ void txn_rebuild_set(struct txn *txn, struct txn_rebuild *build)
 cn_status txn_rebuild_fence(struct txn *txn, bool install)
 {
     struct txn_mgr *mgr = txn->mgr;
+    const uint64_t now = install ? os_now_monotonic_ns() : 0;
     os_mutex_lock(&mgr->mutex);
     // Interning a new property name or set changes only the dictionary.
-    bool alone = !(txn->flags & TXN_EDIT_ONLY) && mgr->n_heads == 1 && txn->snapshot >= mgr->data_csn;
+    bool alone = !(txn->flags & TXN_EDIT_ONLY) && txn->snapshot >= mgr->data_csn;
+    for (uint32_t i = 0; alone && i < mgr->n_heads; i++) {
+        const struct txn *other = *heads_slot(mgr, i);
+        if (other != txn && (other->rw->id || other->rw->system || ((txn->flags | other->flags) & TXN_AUTOCOMMIT)))
+            alone = false;
+    }
     if (alone && !install && (txn->flags & TXN_AUTOCOMMIT)) mgr->bulk_writer = txn;
-    if (alone && install) mgr->switching = true;
+    if (alone && install) {
+        mgr->switching = true;
+        // The replacement has no delta versions from which an older snapshot could recover the old rows.
+        for (uint32_t i = 0; i < mgr->n_heads; i++) {
+            struct txn *other = *heads_slot(mgr, i);
+            if (other == txn || other->view) continue;
+            other->view = view_at(mgr, mgr->current_view);
+            view_take(mgr, other->view, now);
+        }
+    }
     os_mutex_unlock(&mgr->mutex);
     return alone ? CN_OK : CN_ERR_CONFLICT;
 }

@@ -306,11 +306,24 @@ static void create_any_body(void *arg, uint32_t, int *)
     tst->status = ckpt_create(&tst->deps, &opts, &tst->err);
 }
 
+static void resume_creation(void *arg, uint32_t, int *failed)
+{
+    struct ck_test *tst = arg;
+    bool empty;
+    uint8_t id[16];
+    CN_CHECK(ckpt_read_id(tst->base.sch, tst->file, id, &empty) == CN_OK);
+    if (empty) {
+        CN_CHECK(os_file_resize(tst->file, 0) == CN_OK);
+        create_body(tst, 0, failed);
+        CN_CHECK(tst->status == CN_OK);
+    }
+}
+
 CN_TEST(f_ckpt_create_crash)
 {
     struct ck_test *tst = &ck_test;
     static const uint32_t classes[3] = {OS_SIM_CALL_RESIZE, OS_SIM_CALL_WRITE, OS_SIM_CALL_SYNC};
-    uint32_t opened = 0, refused = 0;
+    uint32_t opened = 0;
     for (uint32_t cls = 0; cls < 3; cls++) {
         for (uint64_t nth = 1;; nth++) {
             CN_CHECK(ck_start(tst, 45 + nth, "C:\\ck.db") && ck_attach(tst, true) == CN_OK);
@@ -326,19 +339,58 @@ CN_TEST(f_ckpt_create_crash)
                 break;
             }
             CN_CHECK(ck_temp_reopen(tst));
-            // Torn unsynced writes (even nth) or all kept (odd): before the default graph's first root the file is
-            // gone or holds no valid slot; after it, a database that has the default graph.
-            cn_status status = ck_recover(tst, 0);
-            CN_CHECK(status == CN_OK || status == CN_ERR_CORRUPT_ROOT || status == CN_ERR_NOT_FOUND);
-            opened += status == CN_OK;
-            refused += status == CN_ERR_CORRUPT_ROOT;
-            if (status == CN_OK) {
-                struct ck_default ask = {.ckp = tst->ckp};
-                CN_CHECK(buf_test_run(&tst->base, 1, default_body, &ask) && ask.status == CN_OK && ask.graph == 1);
-                CN_CHECK(tst->ckp->root.generation == 2 && tst->ckp->root.ckpt_csn == 1);
-            }
+            cn_status status = ck_attach(tst, false);
+            if (status == CN_ERR_NOT_FOUND)
+                CN_CHECK(ck_create(tst));
+            else
+                CN_CHECK(status == CN_OK && buf_test_run(&tst->base, 1, resume_creation, tst));
+            CN_CHECK(ck_recover(tst, 0) == CN_OK);
+            struct ck_default ask = {.ckp = tst->ckp};
+            CN_CHECK(buf_test_run(&tst->base, 1, default_body, &ask) && ask.status == CN_OK && ask.graph == 1);
+            CN_CHECK(tst->ckp->root.generation == 2 && tst->ckp->root.ckpt_csn == 1);
+            opened++;
             ck_stop(tst);
         }
     }
-    CN_CHECK(opened > 0 && refused > 0);
+    CN_CHECK(opened > 0);
+}
+
+static void wait_for_log(void *arg, uint32_t, int *failed)
+{
+    struct ck_many *many = arg;
+    for (uint32_t i = 0; i < 8; i++) {
+        struct sch_wait_desc wait = {0};
+        CN_CHECK(ckpt_commit(many[i].ckp, many[i].txn, &wait, &many[i].info) == CN_WAIT);
+    }
+}
+
+CN_TEST(f_ckpt_log_full_many)
+{
+    struct ck_test *tst = &ck_test;
+    for (uint32_t seed = 1; seed <= 20; seed++) {
+        CN_CHECK(ck_start(tst, seed, "C:\\ck.db"));
+        tst->log_bytes = FMT_LOG_BYTES_MIN;
+        CN_CHECK(ck_create(tst) && ck_recover(tst, 0) == CN_OK);
+        struct ck_many many[8] = {0};
+        for (uint32_t i = 0; i < 8; i++) {
+            many[i].ckp = tst->ckp;
+            CN_CHECK(rl_put(tst, i, 1, &many[i].txn) == CN_OK);
+            uint64_t room = tst->ckp->batch_payload_max - txn_log_bytes(many[i].txn);
+            struct ck_put pad = {.txn = many[i].txn, .n = i, .value_len = (uint32_t)room - 15};
+            CN_CHECK(buf_test_run(&tst->base, 1, put_body, &pad) && pad.status == CN_OK);
+            CN_CHECK(txn_log_bytes(many[i].txn) == tst->ckp->batch_payload_max);
+        }
+        // All eight wait for the same restart, which has room for only four.
+        struct log *log = &tst->ckp->log;
+        uint32_t tag;
+        for (uint32_t left = log->log_blocks; left > 0; left -= log->batch_blocks_max)
+            CN_CHECK(log_reserve(log, log->batch_blocks_max, &tag) == CN_OK);
+        ckpt_test_hold(tst->ckp, true);
+        CN_CHECK(buf_test_run(&tst->base, 1, wait_for_log, many));
+        ckpt_test_hold(tst->ckp, false);
+        CN_CHECK(ck_commit_many(tst, many, 8, false));
+        for (uint32_t i = 0; i < 8; i++) CN_CHECK(many[i].status == CN_OK);
+        CN_CHECK(ck_recover(tst, 0) == CN_OK && rl_check_rows(tst, 8));
+        ck_stop(tst);
+    }
 }

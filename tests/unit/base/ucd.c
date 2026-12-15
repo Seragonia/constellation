@@ -108,3 +108,20 @@ CN_TEST(u_base_error_diag)
     base_error_set_diag(nullptr, CN_DIAG_SYNTAX, (cn_slice){long_name, 1});
     base_error_suggest(nullptr, (cn_slice){long_name, 1});
 }
+
+CN_TEST(u_base_ucd_normalization)
+{
+    uint32_t out[BASE_UCD_DECOMPOSITION_MAX];
+    CN_CHECK(base_ucd_class('a') == 0 && base_ucd_class(0x0301) == 230 && base_ucd_class(0x0323) == 220);
+    CN_CHECK(base_ucd_decompose('a', false, out) == 1 && out[0] == 'a');
+    CN_CHECK(base_ucd_decompose(0xE9, false, out) == 2 && out[0] == 'e' && out[1] == 0x0301);
+    CN_CHECK(base_ucd_decompose(0x1E69, false, out) == 3 && out[0] == 's' && out[1] == 0x0323 && out[2] == 0x0307);
+    CN_CHECK(base_ucd_decompose(0xFB01, false, out) == 1 && out[0] == 0xFB01);
+    CN_CHECK(base_ucd_decompose(0xFB01, true, out) == 2 && out[0] == 'f' && out[1] == 'i');
+    CN_CHECK(base_ucd_decompose(0xAC01, false, out) == 3 && out[0] == 0x1100 && out[1] == 0x1161 && out[2] == 0x11A8);
+    CN_CHECK(base_ucd_decompose(0x320E, true, out) == 4 && out[1] == 0x1100 && out[2] == 0x1161);
+    CN_CHECK(base_ucd_decompose(0xFDFA, true, out) == BASE_UCD_DECOMPOSITION_MAX);
+    CN_CHECK(base_ucd_compose('e', 0x0301) == 0xE9 && base_ucd_compose('e', 'e') == 0);
+    CN_CHECK(base_ucd_compose(0x1100, 0x1161) == 0xAC00 && base_ucd_compose(0xAC00, 0x11A8) == 0xAC01);
+    CN_CHECK(base_ucd_compose(0xAC01, 0x11A8) == 0 && base_ucd_compose(0x0915, 0x093C) == 0);
+}

@@ -22,20 +22,6 @@ const struct lang_punct cy_puncts[] = {
 const uint32_t cy_punct_count = sizeof cy_puncts / sizeof cy_puncts[0];
 static_assert(sizeof cy_puncts / sizeof cy_puncts[0] == CY_PUNCT_COUNT);
 
-/* Precedence from the CIP of 2021-08-10: OR, XOR, AND, NOT, comparisons (chained), string, list and null predicates,
- * + -, * / %, ^ (left), unary + -. Implementations are resolved by name when the exec registry lands. */
-enum : uint8_t {
-    CY_PREC_OR = 1,
-    CY_PREC_XOR,
-    CY_PREC_AND,
-    CY_PREC_NOT,
-    CY_PREC_COMPARE,
-    CY_PREC_PREDICATE,
-    CY_PREC_ADD,
-    CY_PREC_MUL,
-    CY_PREC_POW,
-    CY_PREC_UNARY
-};
 #define CY_OP(tok, arity, prec, chain) {tok, arity, prec, 0, chain, {0}, 0}
 const struct lang_op cy_ops[] = {
     CY_OP(CY_KW_OR, 2, CY_PREC_OR, 0),

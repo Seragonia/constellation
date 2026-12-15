@@ -195,7 +195,7 @@ typedef struct cn_open_options {
     uint64_t memory_limit; /* 0 = 1/4 of physical RAM, at least the minimum */
     uint32_t threads;      /* 0 = physical cores; at most 64 */
     uint32_t limit_scope;  /* CN_LIMIT_* */
-    const char *temp_dir;  /* null = the database's directory */
+    const char *temp_dir;  /* null = automatic temp directory */
     uint64_t temp_dir_len;
     uint64_t temp_max_bytes;        /* 0 = the disk */
     uint64_t max_file_bytes;        /* 0 = no limit */

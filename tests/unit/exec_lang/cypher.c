@@ -294,8 +294,8 @@ CN_TEST(u_exec_lang_return)
         S("RETURN 'a' + 'b', toUpper('x'), size('abc'), toString(12), toInteger('7')", "ab,X,3,12,7;"),
         S("RETURN null IS NULL, 1 = 1, 1 <> 2, null = 1, true AND null, false AND null, true OR null",
           "t,t,t,-,-,f,t;"),
-        E("RETURN CASE WHEN true OR 1/0 > 0 THEN 1 ELSE 0 END AS x", CN_ERR_ARGUMENT),
-        E("UNWIND [0] AS i WITH i WHERE false AND 1/i > 0 RETURN i", CN_ERR_ARGUMENT),
+        S("RETURN CASE WHEN true OR 1/0 > 0 THEN 1 ELSE 0 END AS x", "1;"),
+        S("UNWIND [0] AS i WITH i WHERE false AND 1/i > 0 RETURN i", ""),
         S("RETURN 1 < 2, 'a' < 'b', 1 <= 1.0, coalesce(null, 3), abs(-2)", "t,t,t,3,2;"),
         O("MATCH (n:P) RETURN n.name AS who ORDER BY who", "Ann;Bob;Cid;"),
         O("MATCH (n:P) RETURN n.name ORDER BY n.age DESC", "Cid;Ann;Bob;"),
@@ -324,6 +324,10 @@ CN_TEST(u_exec_lang_return)
 CN_TEST(u_exec_lang_aggregate)
 {
     static const struct statement list[] = {
+        S("UNWIND range(1, 3000) AS i WITH toString(i % 3) AS s, i ORDER BY s, i DESC "
+          "WITH collect(i) AS l RETURN l[0], l[999], l[1000]", "3000,3,2998;"),
+        S("UNWIND range(1, 3000) AS i WITH toString(i % 3) AS s, i ORDER BY s, i DESC LIMIT 2 "
+          "RETURN collect(i)", "[3000,2997];"),
         S("MATCH (n:P) RETURN count(n), sum(n.age), avg(n.age), min(n.age), max(n.age)", "3,90,30.0,25,35;"),
         S("MATCH (n) RETURN count(n.age), count(*)", "3,4;"),
         S("MATCH (n:P) WITH n ORDER BY n.name RETURN collect(n.name)", "[Ann,Bob,Cid];"),
@@ -357,6 +361,12 @@ CN_TEST(u_exec_lang_count_rows)
         S("MATCH (a)-[:K]-(b) RETURN count(*)", "4;"),
         S("MATCH (a:P)-[:K]->(b:Q) RETURN sum(1)", "1;"),
         S("MATCH (a:P)-[:K]->(b:Q) RETURN count(*)", "1;"),
+        S("MATCH (a:P)-[:K*1..1]->(b:Q) RETURN count(*)", "1;"),
+        S("MATCH (a:P)-[:K*1..1]->(b:Q) RETURN sum(1)", "1;"),
+        S("MATCH (a)-[:K|L*1..1]->(b:Q) RETURN count(*)", "2;"),
+        S("MATCH (a)-[:K|L*1..1]->(b:Q) RETURN sum(1)", "2;"),
+        S("MATCH (n {name: 'Ann'})-[]->() RETURN count(*)", "2;"),
+        S("MATCH (n {name: 'Ann'})-[]->() RETURN sum(1)", "2;"),
         S("MATCH (a)-[]->(b:Q) RETURN sum(1)", "2;"),
         S("MATCH (a)-[]->(b:Q) RETURN count(*)", "2;"),
         S("MATCH (a)-[:K|L]->(b) RETURN sum(1)", "3;"),
@@ -380,6 +390,9 @@ CN_TEST(u_exec_lang_count_rows)
         S("MATCH (a:Zzz)-[]->(b) RETURN sum(1)", "0;"),
         S("MATCH (a:Zzz)-[]->(b) RETURN count(*)", "0;"),
         S("MATCH ()-[:Missing]->() RETURN count(*)", "0;"),
+        S("CREATE (a:U {k: 0})-[:E]->(b:U {k: 1}), (a)-[:E]->(b), (b)-[:E]->(a)", ""),
+        S("MATCH (a:U)-[r1:E]-(b:U)-[r2:E]-(c:U) WHERE a.k = 1 AND b.k = 0 AND c.k = 1 RETURN count(*)", "6;"),
+        S("MATCH (a:U)-[r1:E]-(b:U)-[r2:E]-(c:U) WHERE a.k = 1 AND b.k = 0 AND c.k = 1 RETURN sum(1)", "6;"),
         S("CREATE (a:X)-[:T]->(a), (a)-[:T]->(a), (a)-[:T]->(b:X), (b)-[:T]->(:Y)", ""),
         S("MATCH ()-[r:T]->() RETURN count(r)", "4;"),
         S("MATCH (:X)-[:T]->()-[:T]->(:X) RETURN count(*)", "4;"),
@@ -437,6 +450,9 @@ CN_TEST(u_exec_lang_with)
 {
     static const struct statement list[] = {
         O("MATCH (n:P) WITH n.age AS age WHERE age > 26 RETURN age ORDER BY age", "30;35;"),
+        S("MATCH (n:P) WITH DISTINCT n.age AS a WITH DISTINCT CASE WHEN a > 26 THEN a ELSE 0 END AS v "
+          "RETURN v", "0;30;35;"),
+        S("MATCH (n:P) WITH n ORDER BY n.age DESC LIMIT 2 RETURN collect(n.name), sum(n.age)", "[Cid,Ann],65;"),
         S("MATCH (n:P) WITH count(n) AS c, max(n.age) AS m RETURN c + m", "38;"),
         S("MATCH (n:P) WITH n ORDER BY n.age LIMIT 2 MATCH (n)-[:K]->(m) RETURN n.name, m.name", "Ann,Bob;Bob,Cid;"),
         S("WITH 1 AS a, 2 AS b WITH a + b AS c, a RETURN c, a", "3,1;"),
@@ -510,6 +526,8 @@ CN_TEST(u_exec_lang_subquery)
 {
     static const struct statement list[] = {
         S("MATCH (n:P) WHERE EXISTS { (n)-[:K]->() } RETURN n.name", "Ann;Bob;"),
+        S("MATCH (m) WHERE EXISTS { MATCH (n) WHERE n.age = m.age } RETURN m.name", "Ann;Bob;Cid;"),
+        S("MATCH (m) WHERE NOT EXISTS { MATCH (n) WHERE n.age = m.age } RETURN m.name", "Dan;"),
         S("MATCH (n:P) WHERE NOT EXISTS { MATCH (n)-[:K]->(m) WHERE m.age > 30 } RETURN n.name", "Ann;Cid;"),
         S("MATCH (n:P) WHERE (n)-[:L]->() RETURN n.name", "Ann;"),
         S("MATCH (n:P) RETURN n.name, COUNT { (n)-->() }", "Ann,2;Bob,1;Cid,0;"),
@@ -584,7 +602,7 @@ CN_TEST(u_exec_lang_delete)
         S("MATCH (n:D) RETURN count(n)", "0;"),
         E("MATCH (n {name: 'Bob'}) SET n.k = [{a: 1}]", CN_ERR_TYPE),
         E("MATCH (n {name: 'Bob'}) SET n.k = {a: 1}", CN_ERR_TYPE),
-        S("MATCH (n {name: 'Bob'}) SET n.k = [[1], [2, 3]] RETURN n.k[1][0]", "2;"),
+        E("MATCH (n {name: 'Bob'}) SET n.k = [[1], [2, 3]] RETURN n.k[1][0]", CN_ERR_TYPE),
         S("CREATE (a:D)-[:T]->(b:D)", ""),
         E("MATCH (a:D)-->() DELETE a", CN_ERR_CONSTRAINT),
     };
@@ -630,6 +648,10 @@ CN_TEST(u_exec_lang_merge)
           "21,22;21,22;"),
         S("MERGE (n:M {k: 22}) ON CREATE SET n.c = COUNT { (n)-->() } + 1 RETURN n.c", "1;"),
         S("MERGE (n:M {k: 22}) ON MATCH SET n.c = n.c + COUNT { (n)-->() } + 10 RETURN n.c", "11;"),
+        S("CREATE (:S {k: 1})", ""),
+        S("MATCH (a:S) MERGE (a)-[r:R {w: 1}]->(a) RETURN r.w", "1;"),
+        S("MATCH (a:S) MERGE (a)-[r:R {w: 1}]->(a) RETURN r.w", "1;"),
+        S("MATCH (a:S)-[r:R]->(b) RETURN count(r), a = b", "1,t;"),
     };
     RUN(list, GRAPH_EMPTY);
 }
@@ -642,6 +664,11 @@ CN_TEST(u_exec_lang_paths)
         S("MATCH (a)-[*4294967297]->(b) WHERE id(a)=1 RETURN b", ""),
         S("MATCH (a)-[*2]->(b) WHERE id(a) = 1 RETURN b", "n3;n5;n6;"),
         S("MATCH p = (a)-[*1..2]->(b) WHERE id(a) = 1 RETURN length(p), b", "1,n2;1,n4;2,n3;2,n5;2,n6;"),
+        S("MATCH p = (a)-[*1..2]->(b) WHERE id(a) = 1 WITH p RETURN length(p)", "1;1;2;2;2;"),
+        S("MATCH p = (a)-[*0..1]->(b) WHERE id(a) = 6 WITH p AS q RETURN length(q)", "0;"),
+        S("MATCH p = allShortestPaths((a)-[*]->(b)) WHERE id(a) = 6 "
+          "MATCH q = allShortestPaths((b)-[*]->(c)) RETURN count(*)", "0;"),
+        S("MATCH p = allShortestPaths((a)-[*]->(b)) WHERE id(a) = 6 RETURN count(*)", "0;"),
         S("MATCH p = shortestPath((a)-[*]->(b)) WHERE id(a) = 1 RETURN b, length(p)", "n2,1;n3,2;n4,1;n5,2;n6,2;"),
         S("MATCH (x)-[q]->(a)-[*]->(b)-[r]->(c) WHERE id(x) = 1 RETURN a, b, c", "n2,n3,n6;n2,n4,n6;n2,n5,n4;"),
         S("MATCH SHORTEST 2 GROUPS (a)-->{1,3}(b) WHERE id(a) = 1 RETURN b", "n2;n3;n4;n4;n5;n6;n6;"),

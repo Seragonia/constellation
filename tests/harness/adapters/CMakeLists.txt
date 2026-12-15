@@ -95,4 +95,14 @@ if(WIN32 AND TARGET api)
   endif()
   cn_add_test(u_api_exports COMMAND ${CMAKE_COMMAND} -DNM=${CMAKE_NM} -DLIBRARY=$<TARGET_LINKER_FILE:constellation_dll>
               -DINCLUDE=${CMAKE_SOURCE_DIR}/include -P ${CMAKE_SOURCE_DIR}/tests/harness/api_exports.cmake)
+  # The W3C SPARQL query evaluation cases through the DLL; the ones listed in w3c_eval_known.txt are expected to fail.
+  file(GLOB rdf_tests LIST_DIRECTORIES true ${CMAKE_SOURCE_DIR}/downloads/rdf-tests-c68f2340/rdf-tests-c68f2340*/sparql)
+  list(FILTER rdf_tests EXCLUDE REGEX "\.zip$")
+  list(TRANSFORM rdf_tests REPLACE "/sparql$" "")
+  if(rdf_tests)
+    cn_add_test(c_sparql_w3c_eval COMMAND ${Python3_EXECUTABLE} -I ${CN_ADAPTERS}/w3c.py run ${rdf_tests}
+                $<TARGET_FILE:constellation_dll>)
+    set_tests_properties(c_sparql_w3c_eval PROPERTIES TIMEOUT 1800
+                         ENVIRONMENT "CN_SANITIZER_DLL_DIR=${CN_SANITIZER_DLL_DIR}")
+  endif()
 endif()

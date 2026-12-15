@@ -230,6 +230,8 @@ def encode(value):  # noqa: PLR0911, PLR0912 - one branch per type
         return _temporal_record(TIME, 0, _time_nanos(value), _fixed_offset(value))
     if isinstance(value, Duration):
         return struct.pack("<IIqqqi", DURATION, 0, *value)
+    if isinstance(value, dt.timedelta):
+        return struct.pack("<IIqqqi", DURATION, 0, 0, value.days, value.seconds, value.microseconds * 1000)
     if isinstance(value, uuid.UUID):
         return struct.pack("<II", UUID, 0) + value.bytes
     if isinstance(value, Vector):

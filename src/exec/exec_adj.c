@@ -149,7 +149,9 @@ static bool team_take(struct exec_ctx *ctx, const struct exec_adj *adj)
             atomic_store(&team->slots[i].state, ADJ_READING);
             return true;
         }
-        if (state == ADJ_TAKEN) return false;
+        if (state == ADJ_TAKEN ||
+            (state >= ADJ_READING && set_is(&team->slots[i].set, adj->graph, adj->side, adj->types, adj->n_types)))
+            return false;
     }
     return false;
 }

@@ -1,6 +1,4 @@
-/* The pieces of a statement or template under construction: each append copies its bytes into pieces of the builder's
- * chunk, and the list is read back in order. The builder holds no temp space, so an unended builder costs its chunk
- * only, given back with its handle. */
+/* A prepared text keeps its first piece for EXPLAIN and PROFILE. Its tail can outlive the builder. */
 #include <string.h>
 
 #include "api_builder.h"
@@ -39,11 +37,60 @@ cn_status api_builder_new(struct api_runtime *runtime, struct api_engine *engine
                           "no memory for the builder");
 }
 
+struct text_append {
+    struct tmp_stream *stream;
+    cn_slice bytes;
+};
+
+static enum sch_turn_result append_turn(void *state, struct sch_wait_desc *, cn_status *status)
+{
+    struct text_append *job = state;
+    *status = tmp_stream_append(job->stream, job->bytes);
+    return SCH_DONE;
+}
+
+static enum sch_turn_result drop_turn(void *state, struct sch_wait_desc *, cn_status *status)
+{
+    tmp_stream_drop(state);
+    *status = CN_OK;
+    return SCH_DONE;
+}
+
+void api_text_drop(struct api_engine *engine, struct tmp_stream *tail)
+{
+    if (!tail->ctx.temp) return;
+    cn_status status;
+    do status = api_task_run(engine->sch, drop_turn, tail);
+    while (status == CN_ERR_BUSY);
+    CN_ASSERT(status == CN_OK);
+}
+
 cn_status api_builder_append(struct api_builder *b, struct api_pieces *list, const uint8_t *bytes, uint64_t len,
                              struct base_error *error)
 {
     for (uint64_t at = 0; at < len;) {
         uint32_t n = len - at < API_TEXT_PIECE ? (uint32_t)(len - at) : API_TEXT_PIECE;
+        if (b->kind == API_BUILDER_PREPARE) {
+            if (list->len == API_TEXT_PIECE) {
+                struct tmp_stream *stream = &b->tail;
+                if (!stream->ctx.temp) {
+                    static const _Atomic uint32_t never;
+                    struct run_ctx run = {.runtime = b->engine->mem, .account = b->account, .temp = b->engine->temp,
+                                          .pool = b->engine->pool, .cancel = &never};
+                    CN_TRY(tmp_stream_create(&run, TMP_REWINDABLE, stream));
+                }
+                struct text_append job = {stream, {bytes + at, len - at}};
+                stream->ctx.error = error;
+                cn_status status;
+                do status = api_task_run(b->engine->sch, append_turn, &job);
+                while (status == CN_ERR_NO_GRANT && mem_grant_grow(b->engine->mem, b->account, 1));
+                stream->ctx.error = nullptr;
+                b->failed = status != CN_OK;
+                if (status == CN_ERR_NO_GRANT) return base_error_set(error, CN_ERR_MEMORY_LIMIT, 0, "no text buffer");
+                return status;
+            }
+            if (n > API_TEXT_PIECE - list->len) n = (uint32_t)(API_TEXT_PIECE - list->len);
+        }
         void *object = nullptr;
         cn_status status =
             builder_alloc(b->engine, b->account, &b->chunk, (uint32_t)sizeof(struct api_piece) + n, &object);
@@ -143,6 +190,7 @@ cn_status api_pieces_fill(void *ctx, uint64_t offset, uint8_t *dst, uint32_t n)
 void api_builder_destroy(struct api_runtime *runtime, void *object)
 {
     struct api_builder *b = object;
+    api_text_drop(b->engine, &b->tail);
     mem_account account = b->account;
     mem_chunk chunk = b->chunk;
     mem_chunk_deinit(&chunk);

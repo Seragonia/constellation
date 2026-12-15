@@ -525,7 +525,7 @@ cn_status sort_area_add(struct sort_state *sst, const uint8_t *key, uint32_t key
         mem_slab **page = idx < SORT_INLINE ? nullptr : &dir->pages[(idx - SORT_INLINE) / SORT_DIR];
         for (;;) {
             uint32_t used = held + n_got;
-            uint32_t required = used + (used >= 128 ? TMP_DEPTH : 0);
+            uint32_t required = used + (used >= SORT_BUFFERED_SLABS ? TMP_DEPTH : 0);
             mem_runtime *rt = sst->ctx->runtime;
             mem_account account = sst->ctx->account;
             cn_status status = CN_ERR_NO_GRANT;
@@ -661,7 +661,7 @@ cn_status sort_spill_advance(struct sort_state *sst, bool *done)
             return CN_OK;
         }
         CN_TRY(sort_fail(sst, tmp_stream_create(sst->ctx, TMP_FORWARD, &work->out_stream)));
-        if (sst->rec_slabs + sst->ent_slabs + work->dirs > 128) tmp_stream_buffer(&work->out_stream);
+        if (sst->rec_slabs + sst->ent_slabs + work->dirs > SORT_BUFFERED_SLABS) tmp_stream_buffer(&work->out_stream);
         if (sst->phase == SORT_PH_OPEN && work->lists[sst->cur].runs == 0) sort_spill_event(sst);
         sst->out_open = true;
         sst->write_pos = 0;

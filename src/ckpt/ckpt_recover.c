@@ -361,6 +361,8 @@ static cn_status recover_open(struct recovery *rcv, uint32_t flags, bool fresh, 
         os_file *file = ckp->deps.file;
         if (!fresh && safe) file = os_file_log_writer(file);
         log_open(&ckp->log, ckp->deps.sch, file, &ckp->root, ckp->buffers);
+        if (!fresh && !ckp->deps.temp_shares_file)
+            CN_TRY(os_file_lock_range(file, FMT_LOG_RUN_OFFSET, log_blocks * FMT_PAGE_SIZE));
         status = fresh ? CN_OK : ckpt_tasks_start(ckp);
         if (status != CN_OK) return fail(rcv->err, status, "ckpt: the commit tasks could not start");
     }

@@ -42,8 +42,8 @@ struct vec_body {
     uint32_t dims;
     uint32_t window_first; /* the element at window[0] */
     uint32_t window_n;
-    uint8_t elem;
-    bool large;
+    uint8_t elem, header;
+    bool large, list;
     uint8_t window[256];
 };
 /* CN_ERR_TYPE for a value that is not a vector. */

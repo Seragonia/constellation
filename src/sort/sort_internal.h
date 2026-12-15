@@ -13,6 +13,7 @@ enum : uint32_t {
     SORT_SEG_RUNS_MAX = 35,
     SORT_SEG_HEAD = 117,
     SORT_FAN_MAX = 32,
+    SORT_BUFFERED_SLABS = 128, /* an area this large reserves and uses a batched output stream */
     SORT_FAN_WIDE = 128,
     SORT_INLINE = 256,
     SORT_DIR = MEM_SLAB_BYTES / sizeof(mem_slab),

@@ -142,12 +142,14 @@ static void put_span(struct val_out *out, const struct val_span *text)
     val_out_put(out, end, sizeof end);
 }
 
-/* Gremlin keeps the numeric type after the value, so 1 and 1.0 are not equivalent; a term keeps -0.0 apart. */
+/* Gremlin keeps the numeric type after the value, so 1 and 1.0 are not equivalent; a term keeps -0.0 apart, and a
+ * decimal's scale. */
 static void put_number(struct val_out *out, uint8_t mode, const val_ref *value, const struct val_num *num)
 {
     val_num_key(num, out);
     if (mode == VAL_CMP_GREMLIN) val_out_byte(out, value->tag);
     if (mode == VAL_CMP_SPARQL_TERM && value->tag == FMT_TAG_FLOAT) val_out_byte(out, !val_negative_zero(value));
+    if (mode == VAL_CMP_SPARQL_TERM && value->tag == FMT_TAG_DECIMAL) put_i64(out, num->scale);
 }
 
 static void put_duration(struct val_out *out, const uint8_t *raw)

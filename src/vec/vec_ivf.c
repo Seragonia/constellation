@@ -239,14 +239,15 @@ static cn_status src_value(const val_ref *value, const struct run_ctx *run, stru
     return vec_body_of(value, run, &out->body);
 }
 
-static cn_status dist2(struct src *a, struct src *b, uint32_t dims, struct scratch *s, double *out)
+static cn_status centroid_distance(struct src *a, struct src *b, uint32_t dims, struct scratch *s, bool ip, double *out)
 {
     double sum = 0;
     for (uint32_t first = 0; first < dims; first += CHUNK) {
         const uint32_t n = dims - first < CHUNK ? dims - first : CHUNK;
         CN_TRY(src_read(a, first, n, s->x, s->raw));
         CN_TRY(src_read(b, first, n, s->y, s->raw));
-        for (uint32_t i = 0; i < n; i++) sum += (s->x[i] - s->y[i]) * (s->x[i] - s->y[i]);
+        for (uint32_t i = 0; i < n; i++)
+            sum += ip ? -s->x[i] * s->y[i] : (s->x[i] - s->y[i]) * (s->x[i] - s->y[i]);
     }
     *out = sum;
     return CN_OK;
@@ -466,7 +467,7 @@ static cn_status descend(struct change_work *work, struct txn *txn, const struct
                 if (status == CN_OK) status = cent_check(&blob, dims);
                 struct src c = src_blob(&blob, CENT_HEAD);
                 double d = 0;
-                if (status == CN_OK) status = dist2(o, &c, dims, &work->s, &d);
+                if (status == CN_OK) status = centroid_distance(o, &c, dims, &work->s, false, &d);
                 if (status == CN_OK && (!any || d < best_d)) {
                     any = true;
                     best_d = d;
@@ -1487,7 +1488,7 @@ static cn_status pick_step(struct build_work *bld)
             status = blob_of_row(bld->txn, &bld->run, &rows->row[i], &blob);
             if (status == CN_OK) status = cent_check(&blob, bld->spec.dims);
             struct src c = src_blob(&blob, CENT_HEAD), t = cent_src(bld, 1);
-            if (status == CN_OK) status = dist2(&c, &t, bld->spec.dims, &bld->s, &d);
+            if (status == CN_OK) status = centroid_distance(&c, &t, bld->spec.dims, &bld->s, false, &d);
             if (status == CN_OK) status = pc_array_set(&bld->perm2, n, &id);
             if (status == CN_OK) status = pc_array_set(&bld->tdist, n++, &d);
         }
@@ -1769,7 +1770,7 @@ struct probe_work {
     uint64_t k, nprobe, lists, entries, rerank;
     uint32_t dims;
     uint8_t phase;
-    bool front_open, cands_open, resid_open, exhausted;
+    bool front_open, cands_open, resid_open, exhausted, ip;
 };
 static_assert(sizeof(struct probe_work) <= MEM_SLAB_BYTES);
 
@@ -1799,7 +1800,7 @@ static cn_status push_children(struct probe_work *work, uint8_t level, uint64_t 
             status = blob_of_row(work->txn, work->run, &rows->row[i], &blob);
             if (status == CN_OK) status = cent_check(&blob, work->dims);
             struct src c = src_blob(&blob, CENT_HEAD);
-            if (status == CN_OK) status = dist2(&work->q, &c, work->dims, &work->s, &d);
+            if (status == CN_OK) status = centroid_distance(&work->q, &c, work->dims, &work->s, work->ip, &d);
             uint8_t entry[FRONT_BYTES];
             front_entry(entry, d, key_u64(rows->row[i].key, prefix.len), level, parent);
             if (status == CN_OK) status = pc_pq_push(&work->front, entry);
@@ -1827,8 +1828,11 @@ static cn_status resid_set(struct probe_work *work, uint8_t level, uint64_t pare
         status = src_read(&work->q, first, n, work->s.x, work->s.raw);
         if (status == CN_OK) status = src_read(&c, first, n, work->s.y, work->s.raw);
         for (uint32_t i = 0; status == CN_OK && i < n; i++) {
-            work->s.x[i] -= work->s.y[i];
-            sum += work->s.x[i] * work->s.x[i];
+            if (work->ip) sum -= work->s.x[i] * work->s.y[i];
+            else {
+                work->s.x[i] -= work->s.y[i];
+                sum += work->s.x[i] * work->s.x[i];
+            }
         }
         if (status == CN_OK) status = pc_array_write_run(&work->resid, first, n, work->s.x);
     }
@@ -1851,7 +1855,8 @@ static cn_status estimate(struct probe_work *work, const struct blob *entry, dou
         for (uint32_t i = 0; i < n; i++) dot += (work->s.raw[i / 8] >> (i % 8) & 1) ? work->s.x[i] : -work->s.x[i];
     }
     dot /= sqrt((double)work->dims);
-    *out = norm * norm + qc2 - (factor > 0 ? 2 * norm * dot / factor : 0);
+    *out = work->ip ? qc2 - (factor > 0 ? norm * dot / factor : 0)
+                    : norm * norm + qc2 - (factor > 0 ? 2 * norm * dot / factor : 0);
     return CN_OK;
 }
 
@@ -1908,6 +1913,7 @@ cn_status vec_probe_open(struct vec_probe *probe, struct txn *txn, struct run_ct
     work->k = k;
     work->nprobe = nprobe;
     work->dims = query->dims;
+    work->ip = query->metric == VEC_NEG_IP;
     probe->work = work;
     work->rerank = k > RERANK_MIN / 4 ? 4 * k : RERANK_MIN;
     cn_status status = src_value(&query->vector, run, &work->q);

@@ -11,17 +11,18 @@ if(TARGET unit_io)
   target_compile_definitions(unit_io PRIVATE IO_TEST_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/unit/io/data")
 endif()
 
-# W3C Turtle and TriG cases, listed at configure time by the harness's own manifest reader.
+# W3C Turtle, TriG, RDF/XML, N-Triples and N-Quads cases, listed at configure time by the harness's own manifest reader.
 file(GLOB CN_RDF11_TESTS LIST_DIRECTORIES true ${CMAKE_SOURCE_DIR}/downloads/rdf-tests-c68f2340/rdf-tests-c68f2340*/rdf/rdf11)
 if(TARGET unit_io AND CN_RDF11_TESTS)
   find_program(CN_PYTHON NAMES python python3 REQUIRED)
-  foreach(suite turtle trig xml)
+  foreach(suite turtle trig xml n-triples n-quads)
     set(list_${suite} ${CMAKE_CURRENT_BINARY_DIR}/w3c_${suite}.tsv)
     execute_process(COMMAND ${CN_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/harness/adapters/w3c.py rdf
                             ${CN_RDF11_TESTS}/rdf-${suite}/manifest.ttl ${list_${suite}} COMMAND_ERROR_IS_FATAL ANY OUTPUT_QUIET)
   endforeach()
   target_compile_definitions(unit_io PRIVATE CN_W3C_TURTLE_LIST="${list_turtle}" CN_W3C_TRIG_LIST="${list_trig}"
-                                             CN_W3C_RDFXML_LIST="${list_xml}")
+                                             CN_W3C_RDFXML_LIST="${list_xml}" CN_W3C_NTRIPLES_LIST="${list_n-triples}"
+                                             CN_W3C_NQUADS_LIST="${list_n-quads}")
 endif()
 
 # z_io_*: each decoder under libFuzzer, run briefly by ctest from its seeds in tests/unit/io/fuzz/seeds/<target without z_io_>.

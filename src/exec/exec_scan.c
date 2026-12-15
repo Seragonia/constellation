@@ -14,7 +14,15 @@ enum : uint32_t { GRAPHS_MAX = 256, TERM_BYTES = FMT_INLINE_VALUE_MAX + 1 };
 struct scan_area {
     struct store_iter iter;
     struct store_iter side;
-    uint64_t types[TYPES_MAX];
+    union {
+        uint64_t types[TYPES_MAX];
+        struct {
+            struct fn_iter each_iter;
+            struct pc_array seen;
+            val_ref each_list;
+            uint8_t each_bytes[FMT_INLINE_VALUE_MAX];
+        };
+    };
     union {
         struct exec_label_insn prog[PROG_MAX]; /* a label program: a Scan with one has no column batches */
         struct fmt_block block;                /* a column Scan's element block: no label program is compiled */
@@ -48,13 +56,14 @@ struct scan_state {
     uint32_t n_prog;
     uint32_t n_types;
     uint32_t pos;
-    uint32_t range;
+    uint64_t range;
     uint32_t n_labels;
     uint16_t tag; /* the keyspace a SRC_SEEK reads */
     uint16_t low_len, high_len, resume_len;
     uint32_t n_graphs;
     uint8_t kind, element, n_props, has_pred, has_child, iter_open, range_ready, emitted_once;
     uint8_t bound, graph_mode, merge, none; /* quads: s, p, o bits; none when a constant term is absent */
+    bool each_open;
     uint8_t each;                           /* PLAN_NODE_SEEK_EACH: range is the position in the key's list */
     uint8_t count;                          /* plan_scan.count */
     uint8_t columns;                        /* 0 undecided, 1 the column path, 2 the row path */
@@ -427,6 +436,7 @@ static cn_status seek_open(exec_op *oper, struct exec_ctx *ctx)
                                  .tag = (uint16_t)params.keyspace,
                                  .each = (node.flags & PLAN_NODE_SEEK_EACH) != 0};
     CN_TRY(exec_op_slab(oper, &state->slab));
+    area_of(state)->seen = (struct pc_array){0};
     CN_TRY(exec_exprs_open(ctx, params.keys, &state->keys, &state->n_keys));
     if (state->each && state->n_keys != 1) return CN_ERR_INTERNAL;
     struct plan_sem sem;
@@ -507,8 +517,7 @@ static uint16_t node_bound(const struct scan_state *s, uint8_t *key, uint64_t id
                                    s->kind == SRC_NODES ? 1 : 2);
 }
 
-/* Round a cut up to the end of the visible block. The final range is open even for sparse IDs. */
-cn_status exec_scan_cuts(exec_op *oper, uint64_t rows, uint32_t n, uint64_t *cuts)
+cn_status exec_scan_cuts(exec_op *oper, uint32_t n, uint64_t *cuts)
 {
     struct scan_state *s = scan_of(oper);
     struct scan_area *area = area_of(s);
@@ -516,21 +525,20 @@ cn_status exec_scan_cuts(exec_op *oper, uint64_t rows, uint32_t n, uint64_t *cut
     const bool label = s->kind == SRC_LABEL;
     range_prefix(s, label ? FMT_KS_LABEL : FMT_KS_NODE, &s->label, label);
     cuts[0] = cuts[n] = 0;
-    uint64_t first = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        uint16_t len = node_bound(s, area->low, first + rows / n * i);
-        CN_TRY(store_iter_open(&area->side, ctx->txn, &ctx->run, s->tag, s->graph, 0,
-                               (cn_slice){area->low, len}, (cn_slice){area->high, s->high_len}, nullptr));
-        cn_status status = store_iter_next_block(&area->side, &area->block);
-        store_iter_close(&area->side);
-        CN_TRY(status);
-        if (!i) {
-            first = area->block.columns[label][0];
-            continue;
-        }
-        cuts[i] = area->block.columns[label][area->block.n_rows - 1] + 1;
-        if (cuts[i] <= cuts[i - 1]) return CN_EOF;
+    cn_slice prefix = {area->low, s->low_len};
+    CN_TRY(store_iter_open(&area->side, ctx->txn, &ctx->run, s->tag, s->graph, 0, prefix,
+                           (cn_slice){area->high, s->high_len}, nullptr));
+    cn_status status = store_iter_next_block(&area->side, &area->block);
+    uint64_t last = 0;
+    if (status == CN_OK) {
+        last = area->block.columns[label][area->block.n_rows - 1];
+        status = store_iter_node_end(&area->side, prefix, &last);
     }
+    store_iter_close(&area->side);
+    CN_TRY(status);
+    const uint64_t first = area->block.columns[label][0], step = (last - first) / n;
+    if (!step) return CN_EOF;
+    for (uint32_t i = 1; i < n; i++) cuts[i] = first + step * i;
     return CN_OK;
 }
 
@@ -641,50 +649,56 @@ static cn_status probe_values(struct exec_ctx *ctx, struct scan_state *state, co
     return CN_OK;
 }
 
-/* SEEK_EACH: from position state->range on, the first non-null item of the row's list that no later position repeats,
- * copied into the probe, so each distinct item is sought once; have false past the end. */
+static void each_close(struct exec_ctx *ctx, struct scan_state *state)
+{
+    if (!state->each_open) return;
+    struct scan_area *area = area_of(state);
+    pc_array_close(&area->seen);
+    fn_iter_close(&area->each_iter);
+    if (area->each_list.tag == FMT_TAG_LOB_REF && exec_lob_is_temp(&ctx->run, &area->each_list))
+        exec_lob_unref(ctx->lobs, (const lob_loc *)(const void *)area->each_list.u.raw);
+    state->each_open = false;
+}
+
 static cn_status each_item(struct exec_ctx *ctx, struct scan_state *state, const struct exec_batch *batch, uint32_t row,
                            bool *have)
 {
     struct scan_area *area = area_of(state);
-    val_ref list, key, item;
-    struct fn_iter iter;
     *have = false;
-    CN_TRY(exec_exprs_eval(ctx, state->keys, 0, batch, row, &list));
-    if (list.tag == FMT_TAG_NULL || list.tag == FMT_TAG_UNBOUND) return CN_OK;
-    if (list.tag != FMT_TAG_LIST && list.tag != FMT_TAG_LOB_REF)
-        return exec_error(ctx, CN_ERR_TYPE, EXEC_DETAIL_OPERAND_TYPE, nullptr, 0);
-    CN_TRY(fn_iter_open(&iter, ctx, &list));
-    // shortcut: one walk of the list per position, quadratic in its length; IN lists are short.
-    cn_status status = CN_OK;
-    for (uint32_t pos = 0; status == CN_OK; pos++) {
-        status = fn_iter_next(&iter, &key, &item);
-        if (status != CN_OK || pos < state->range) continue;
-        if (!*have && item.tag == FMT_TAG_NULL) {
-            state->range++;
-            continue;
+    if (!state->each_open) {
+        val_ref *list = &area->each_list;
+        CN_TRY(exec_exprs_eval(ctx, state->keys, 0, batch, row, list));
+        if (fn_is_null(list)) return CN_OK;
+        if (fn_tag(list) != FMT_TAG_LIST)
+            return exec_error(ctx, CN_ERR_TYPE, EXEC_DETAIL_OPERAND_TYPE, nullptr, 0);
+        if (list->tag == FMT_TAG_LIST) {
+            if (list->u.s.len > sizeof area->each_bytes) return CN_ERR_INTERNAL;
+            memcpy(area->each_bytes, list->u.s.ptr, list->u.s.len);
+            list->u.s.ptr = area->each_bytes;
         }
-        if (!*have) {
-            struct probe_sink sink = {{probe_sink_write}, area->probe_bytes[0], 0};
-            status = val_encode(&item, &sink.base);
-            base_cursor cursor = {area->probe_bytes[0], area->probe_bytes[0] + sink.len};
-            if (status == CN_OK && !val_decode(&cursor, &area->probe[0])) status = CN_ERR_INTERNAL;
-            *have = true;
-            continue;
-        }
-        int8_t tri = 0;
-        status = val_equal(&area->probe[0], &item, VAL_CMP_CYPHER, ctx->vals, &tri);
-        if (status == CN_OK && tri == 1) {
-            // A later position holds the same item: this one is skipped, and the walk starts again past it.
-            *have = false;
-            state->range++;
-            fn_iter_close(&iter);
-            CN_TRY(fn_iter_open(&iter, ctx, &list));
-            pos = UINT32_MAX;
-        }
+        CN_TRY(fn_iter_open(&area->each_iter, ctx, list));
+        state->each_open = true;
+        CN_TRY(pc_array_open(&area->seen, &ctx->run, sizeof(struct in_slot), PC_HINT_GROW));
     }
-    fn_iter_close(&iter);
-    return status == CN_EOF ? CN_OK : status;
+    for (;;) {
+        val_ref key, item;
+        cn_status status = fn_iter_next(&area->each_iter, &key, &item);
+        if (status == CN_EOF) {
+            each_close(ctx, state);
+            return CN_OK;
+        }
+        CN_TRY(status);
+        if (fn_is_null(&item)) continue;
+        bool seen;
+        CN_TRY(exec_in_probe(ctx, &area->seen, 0, area->each_iter.count, VAL_CMP_CYPHER, &item, true, &seen));
+        if (seen) continue;
+        struct probe_sink sink = {{probe_sink_write}, area->probe_bytes[0], 0};
+        CN_TRY(val_encode(&item, &sink.base));
+        base_cursor cursor = {area->probe_bytes[0], area->probe_bytes[0] + sink.len};
+        if (!val_decode(&cursor, &area->probe[0])) return CN_ERR_INTERNAL;
+        *have = true;
+        return CN_OK;
+    }
 }
 
 /* Lays out the next range of the row; false when the row has none left. */
@@ -2017,6 +2031,7 @@ static void scan_close(exec_op *oper)
     if (state->has_pred) exec_expr_close(&state->pred);
     state->has_pred = 0;
     if (state->slab.ptr == nullptr) return;
+    each_close(exec_op_ctx(oper), state);
     iter_end(state);
     exec_op_slab_put(oper, state->slab);
     state->slab = (mem_slab){0};

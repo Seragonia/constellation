@@ -325,6 +325,14 @@ static cn_status fn_properties(struct exec_ctx *ctx, const val_ref *args, uint32
     return fn_element_props(ctx, &args[0], true, out);
 }
 
+/* subject {.*, explicit...}: the subject's properties overlaid with the explicit entries, which win on a shared key. */
+static cn_status fn_projection_all(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
+{
+    val_ref props;
+    CN_TRY(fn_properties(ctx, args, 1, &props));
+    return exec_value_map_join(ctx, &props, &args[1], out);
+}
+
 #define ROW(fname, fn, arg0, result)                                                                                   \
     {.name = (fname),                                                                                                  \
      .impl = (const void *)(uintptr_t)(fn), /* NOLINT(performance-no-int-to-ptr): a function pointer by contract */    \
@@ -343,6 +351,18 @@ static const struct func_entry rows[] = {
     ROW("labels", fn_labels, T_NODE, T_LIST),
     ROW("type", fn_type, T_REL, T_STR),
     ROW("properties", fn_properties, T_MAP | T_NODE | T_REL, T_MAP),
+    {.name = "projection:all",
+     .impl = (const void *)(uintptr_t)fn_projection_all, /* NOLINT(performance-no-int-to-ptr): a function pointer */
+     .name_len = sizeof("projection:all") - 1,
+     .langs = CY,
+     .arg_types = {T_MAP | T_NODE | T_REL, T_MAP},
+     .result_types = T_MAP | T_NULL,
+     .argc_min = 2,
+     .argc_max = 2,
+     .kind = FUNC_SCALAR,
+     .error_rule = FUNC_ERR_ON_ARGUMENT,
+     .side_effect = FUNC_FX_READS,
+     .flags = FUNC_DETERMINISTIC},
 };
 
 const struct func_entry *exec_fn_element_rows(uint32_t *n)

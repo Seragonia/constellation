@@ -497,12 +497,13 @@ static void gremlin_mode(int *failed)
     CN_CHECK(status_in(VAL_CMP_GREMLIN, "unbound", "1") == CN_ERR_TYPE);
 }
 
-/* SPARQL terms: one term per datatype and canonical value; blank nodes, IRIs and literals in ORDER BY's order. */
+/* SPARQL terms: one term per datatype and lexical form; blank nodes, IRIs and literals in ORDER BY's order. */
 static void sparql_term_mode(int *failed)
 {
     static const struct mode_case cases[] = {
         {"1", "d1", 0, LT},
-        {"d1.0", "d1.00", 1, EQ},
+        {"d1.0", "d1.00", 0, LT},
+        {"d1.0", "d1.0", 1, EQ},
         {"-0.0", "0.0", 0, LT},
         {"NaN", "NaN", 1, EQ},
         {"'a'", "L('a',5,'en',0)", 0, LT},

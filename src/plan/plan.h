@@ -643,7 +643,9 @@ struct plan_apply {
 
 /* Union, Intersect, Except, Minus (all unless PLAN_NODE_DISTINCT): by_name is plan_union_columns; columns a list per
  * child of integer lists mapping each output column to the child's column or PLAN_COL_NONE; Minus keys on keys, the
- * shared columns as integers. */
+ * shared columns as integers. A Union with keys lists per child the first output column its map covers: output column
+ * start + j is the child's column map[j] and the others are unbound, so many narrow branches side by side take their
+ * total width, not width times branches. */
 struct plan_set_op {
     plan_ref columns;
     plan_ref keys;
@@ -854,13 +856,15 @@ struct plan_tree_field {
 };
 /* PER_ROW: the key is left out of an object when its value is unbound in that row (a type-conditioned field of an
  * interface or union). NULL_ON_UNBOUND: a LIST field whose value is unbound in its parent's row is null, not []. ID: a
- * scalar read as an ID, written as a JSON string. */
+ * scalar read as an ID, written as a JSON string. ITEM_NON_NULL: a LIST field whose item that fails makes the whole
+ * list null. */
 enum plan_tree_field_flag : uint32_t {
     PLAN_TREE_FIELD_LIST = 1,
     PLAN_TREE_FIELD_NON_NULL = 2,
     PLAN_TREE_FIELD_NULL_ON_UNBOUND = 4,
     PLAN_TREE_FIELD_ID = 8,
-    PLAN_TREE_FIELD_PER_ROW = 16
+    PLAN_TREE_FIELD_PER_ROW = 16,
+    PLAN_TREE_FIELD_ITEM_NON_NULL = 32
 };
 struct plan_construct_tree {
     plan_ref fields;
@@ -989,6 +993,8 @@ cn_status plan_list_set(struct plan_arena *arena, plan_ref list, uint64_t index,
 cn_status plan_list_append(struct plan_arena *, plan_ref *list,
                            plan_ref item); /* chained blocks of references, any length */
 cn_status plan_list_get(struct plan_arena *, plan_ref list, uint64_t index, plan_ref *out);
+/* A new list of the first n items of list, n at most its count, copied a block at a time; 0 when n is 0. */
+cn_status plan_list_copy(struct plan_arena *, plan_ref list, uint64_t n, plan_ref *out);
 cn_status plan_node_new(struct plan_arena *, uint16_t oper, plan_ref *out);
 cn_status plan_node_child_add(struct plan_arena *, plan_ref parent, plan_ref child);
 cn_status plan_node_pin(struct plan_arena *, plan_ref, struct plan_node **out);

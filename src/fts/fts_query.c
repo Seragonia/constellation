@@ -16,7 +16,7 @@ enum : uint32_t {
     SORT_KEY = 17, /* doc, kind, position */
 };
 enum : uint8_t { OP_WORD = 1, OP_PHRASE, OP_NEAR_BEGIN, OP_NEAR_END, OP_ALL, OP_AND, OP_OR, OP_NOT };
-enum : uint8_t { PHASE_COMPILE, PHASE_EVAL, PHASE_READY };
+enum : uint8_t { PHASE_COMPILE, PHASE_EVAL, PHASE_OWNERS, PHASE_READY };
 enum : uint8_t { SORT_DOC = 0, SORT_POS = 1 };
 
 /* An operand on the evaluation stack: its documents and, inside NEAR, its phrase's start positions. */
@@ -638,7 +638,7 @@ static cn_status term_postings(struct qwork *work, uint64_t term_id, bool sorted
 // NOLINTNEXTLINE(readability-non-const-parameter): sort_combine_fn takes non-const acc and acc_len
 static cn_status combine_scores(void *, uint8_t *acc, uint32_t *acc_len, const uint8_t *next, uint32_t next_len)
 {
-    if (*acc_len != VAL_XACC36_BYTES || next_len != VAL_XACC36_BYTES) return CN_OK;
+    if (*acc_len < VAL_XACC36_BYTES || next_len != *acc_len) return CN_OK;
     struct val_xacc36 sum, other;
     val_xacc_decode(acc, &sum);
     val_xacc_decode(next, &other);
@@ -1108,7 +1108,13 @@ static cn_status eval_step(struct qwork *work)
             if (entry.or_run) CN_TRY(or_drain(work, &entry));
         }
         CN_TRY(reader_open(work, &work->result, entry.docs, DOC_REC));
-        work->phase = PHASE_READY;
+        if (work->index.n_props > 1) {
+            const struct sort_spec spec = {
+                .slabs = SORT_SLABS_MIN, .prefix_len = 8, .limit = UINT64_MAX, .combine = combine_scores};
+            CN_TRY(sort_open(&work->or_sorter, &work->run, &spec));
+            work->or_open = true;
+            work->phase = PHASE_OWNERS;
+        } else work->phase = PHASE_READY;
         return CN_OK;
     }
     uint8_t rec[17];
@@ -1198,6 +1204,39 @@ cn_status fts_query_open(struct fts_query *query, struct exec_ctx *exec, const s
     return status;
 }
 
+static cn_status hit_owner(struct qwork *work, struct fts_hit *hit)
+{
+    uint8_t key[FTS_KEY_MAX];
+    uint32_t len = 0;
+    bool found = false;
+    uint64_t tokens;
+    CN_TRY(fts_point_read(&work->point, work->txn, &work->run, FMT_KS_FT_DOC, &work->index,
+                          fts_key_doc(key, &work->index, hit->doc), work->value, sizeof work->value, &len, &found));
+    if (!found) return CN_ERR_CORRUPT_PAGE;
+    return fts_doc_decode(work->value, len, &hit->element, &hit->owner, &tokens);
+}
+
+/* Different properties of one owner can have nonconsecutive document ids after an update. */
+static cn_status owner_step(struct qwork *work)
+{
+    for (uint32_t i = 0; i < 256 && !work->result.eof; i++) {
+        struct fts_hit hit = {.doc = rec_u64(work->result.rec, 0)};
+        CN_TRY(hit_owner(work, &hit));
+        uint8_t key[8], data[VAL_XACC36_BYTES + sizeof hit];
+        put_u64(key, 0, hit.owner);
+        memcpy(data, work->result.rec + 8, VAL_XACC36_BYTES);
+        memcpy(data + VAL_XACC36_BYTES, &hit, sizeof hit);
+        CN_TRY(sort_put(work, &work->or_sorter, key, sizeof key, data, sizeof data));
+        CN_TRY(reader_next(&work->result));
+    }
+    if (work->result.eof) {
+        bool ready;
+        CN_TRY(sort_finish_step(&work->or_sorter, &ready));
+        if (ready) work->phase = PHASE_READY;
+    }
+    return CN_OK;
+}
+
 cn_status fts_query_step(struct fts_query *query, struct sch_wait_desc *, bool *ready)
 {
     struct qwork *work = work_of(query);
@@ -1205,6 +1244,7 @@ cn_status fts_query_step(struct fts_query *query, struct sch_wait_desc *, bool *
     if (*ready) return CN_OK;
     if (work->run.cancel != nullptr && atomic_load_explicit(work->run.cancel, memory_order_relaxed) != 0)
         return CN_ERR_CANCELLED;
+    if (work->phase == PHASE_OWNERS) return owner_step(work);
     return work->phase == PHASE_COMPILE ? compile_step(work) : eval_step(work);
 }
 
@@ -1212,20 +1252,22 @@ cn_status fts_query_next(struct fts_query *query, struct sch_wait_desc *, struct
 {
     struct qwork *work = work_of(query);
     CN_ASSERT(work->phase == PHASE_READY);
-    if (work->result.eof) return CN_EOF;
-    const uint64_t doc = rec_u64(work->result.rec, 0);
-    uint8_t key[FTS_KEY_MAX];
-    uint32_t len = 0;
-    bool found = false;
-    uint64_t tokens = 0;
-    CN_TRY(fts_point_read(&work->point, work->txn, &work->run, FMT_KS_FT_DOC, &work->index,
-                          fts_key_doc(key, &work->index, doc), work->value, sizeof work->value, &len, &found));
-    if (!found) return CN_ERR_CORRUPT_PAGE;
     struct val_xacc36 sum;
-    val_xacc_decode(work->result.rec + 8, &sum);
-    *out = (struct fts_hit){.doc = doc, .score = val_xacc_round(&sum)};
-    CN_TRY(fts_doc_decode(work->value, len, &out->element, &out->owner, &tokens));
-    return reader_next(&work->result);
+    if (work->or_open) {
+        cn_slice key, payload;
+        CN_TRY(sort_next(&work->or_sorter, &key, &payload));
+        if (payload.len != VAL_XACC36_BYTES + sizeof *out) return CN_ERR_CORRUPT_TEMP;
+        memcpy(out, payload.ptr + VAL_XACC36_BYTES, sizeof *out);
+        val_xacc_decode(payload.ptr, &sum);
+    } else {
+        if (work->result.eof) return CN_EOF;
+        *out = (struct fts_hit){.doc = rec_u64(work->result.rec, 0)};
+        CN_TRY(hit_owner(work, out));
+        val_xacc_decode(work->result.rec + 8, &sum);
+        CN_TRY(reader_next(&work->result));
+    }
+    out->score = val_xacc_round(&sum);
+    return CN_OK;
 }
 
 void fts_query_close(struct fts_query *query)

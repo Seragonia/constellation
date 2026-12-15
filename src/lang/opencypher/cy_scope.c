@@ -231,7 +231,7 @@ static cn_status projection_step(struct cy_bind *bind, struct cy_bind_frame *fra
     plan_ref result = frame->out, test = 0, null_value = 0, out = 0;
     if (frame->extra) {
         plan_ref args[2] = {frame->keep[0], frame->out};
-        CN_TRY(cy_call(bind, frame->node.offset, "map_project_all", args, 2, true, &result));
+        CN_TRY(cy_call(bind, frame->node.offset, "projection:all", args, 2, true, &result));
     }
     val_ref null_val = {.tag = FMT_TAG_NULL};
     CN_TRY(cy_expr2(bind, PLAN_EXPR_IS_NULL, 0, frame->keep[0], 0, &test));

@@ -265,9 +265,42 @@ CN_TEST(u_api_export_formats)
         CN_CHECK(same_rows(conn, label));
         file_remove(cases[i].file);
     }
+    const char *dialects[] = {"quote: \"'\"", "escape: '\\\\'"};
+    for (uint32_t i = 0; i < 2; i++) {
+        char target[MAX_PATH];
+        file_path(target, "quotes.csv");
+        snprintf(text, sizeof text, "COPY (RETURN 'a\"b,c' AS v, \"it's\" AS w, 'a\\\\b' AS x) TO '%s' {%s}",
+                 target, dialects[i]);
+        CN_CHECK(run_one(conn, text, false, &rows) == CN_OK && rows == 1);
+        snprintf(text, sizeof text, "COPY Q%u FROM '%s' {header: true, %s}", i, target, dialects[i]);
+        CN_CHECK(exec_text(conn, text) == CN_OK);
+        snprintf(text, sizeof text, "MATCH (n:Q%u) WHERE n.v = 'a\"b,c' AND n.w = \"it's\" AND n.x = 'a\\\\b' RETURN count(n)", i);
+        CN_CHECK(count_of(conn, text, &rows) == CN_OK && rows == 1);
+        file_remove("quotes.csv");
+    }
     CN_CHECK(stray_files() == 0);
     CN_CHECK(close_granted(path, database, conn));
     RemoveDirectoryA(dir);
+}
+
+CN_TEST(u_api_export_numeric_text)
+{
+    char path[MAX_PATH], text[512], target[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    int64_t rows = 0;
+    dir_make("numeric_text");
+    CN_CHECK(open_granted("numeric_text", path, &database, &conn));
+    file_path(target, "t.csv");
+    snprintf(text, sizeof text, "COPY (RETURN '02134' AS zip, 'true' AS b, '42' AS n) TO '%s'", target);
+    CN_CHECK(run_one(conn, text, false, &rows) == CN_OK && rows == 1);
+    snprintf(text, sizeof text, "COPY X FROM '%s' {header: true}", target);
+    CN_CHECK(exec_text(conn, text) == CN_OK);
+    CN_CHECK(count_of(conn, "MATCH (x:X) WHERE x.zip = '02134' AND x.b = true AND x.n = 42 RETURN count(x)",
+                      &rows) == CN_OK && rows == 1);
+    file_remove("t.csv");
+    CN_CHECK(close_granted(path, database, conn));
+    CN_CHECK(RemoveDirectoryA(dir));
 }
 
 /* The exact text of a small CSV and N-Quads export, and the default format with a header. */
@@ -289,6 +322,43 @@ CN_TEST(u_api_export_text)
     CN_CHECK(len == sizeof csv - 1 && memcmp(bytes, csv, len) == 0);
     if (len != sizeof csv - 1) printf("  csv %u: %.*s\n", len, (int)(len == UINT32_MAX ? 0 : len), (const char *)bytes);
     file_remove("t.csv");
+    snprintf(text, sizeof text, "COPY (UNWIND [1.5, 0.0/0.0, 1.0/0.0] AS f RETURN f) TO '%s'", target);
+    CN_CHECK(run_one(conn, text, false, &rows) == CN_OK && rows == 3);
+    snprintf(text, sizeof text, "COPY X FROM '%s' {header: true}", target);
+    CN_CHECK(exec_text(conn, text) == CN_OK);
+    const char *query_floats = "MATCH (n:X) RETURN n.f";
+    cn_stmt stmt;
+    cn_result result;
+    cn_batch batch;
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, query_floats, strlen(query_floats), 0, &stmt, &error) == CN_OK);
+    CN_CHECK(cn_execute(stmt, &result, &error) == CN_OK);
+    uint32_t seen = 0;
+    cn_status status;
+    while ((status = cn_result_next(result, &batch, &error)) == CN_OK) {
+        uint32_t n = 0;
+        CN_CHECK(cn_batch_rows(batch, &n) == CN_OK);
+        for (uint32_t i = 0; i < n; i++) {
+            cn_value value;
+            CN_CHECK(cn_batch_value(batch, 0, i, &value) == CN_OK);
+            CN_CHECK(value.type == CN_TYPE_FLOAT64);
+            if (value.u.f64 == 1.5) seen |= 1;
+            if (__builtin_isnan(value.u.f64)) seen |= 2;
+            if (value.u.f64 == __builtin_inf()) seen |= 4;
+        }
+        cn_batch_release(batch);
+    }
+    CN_CHECK(status == CN_EOF && seen == 7);
+    cn_result_close(result);
+    cn_stmt_close(stmt);
+    file_remove("t.csv");
+    sink_reset(0);
+    CN_CHECK(run_one(conn, "COPY (RETURN 0 AS n) TO $out {null_text: '0'}", true, &rows) == CN_OK);
+    CN_CHECK(sink_state.len == 8 && memcmp(sink_state.bytes, "\"n\"\n\"0\"\n", 8) == 0);
+    sink_reset(0);
+    CN_CHECK(run_one(conn, "COPY (RETURN null AS n) TO $out {null_text: 'a,b'}", true, &rows) == CN_ERR_ARGUMENT);
+    sink_reset(0);
+    CN_CHECK(run_one(conn, "COPY (RETURN true AS n) TO $out {format: 'tsv', null_text: 'true'}", true, &rows) ==
+          CN_ERR_EXPORT_LOSSY);
     sink_reset(0);
     CN_CHECK(run_one(conn, "COPY (RETURN 'a\tb' AS s) TO $out {format: 'tsv'}", true, &rows) == CN_ERR_EXPORT_LOSSY);
     CN_CHECK(sink_state.finishes == 1 && sink_state.commit == 0);

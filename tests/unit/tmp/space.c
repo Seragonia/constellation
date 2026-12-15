@@ -20,9 +20,9 @@ static void free_list_body(void *arg, uint32_t, int *failed)
     uint8_t *image = test->base.scratch;
     // Freed past what ram holds, the stack goes to trunks on disk and comes back whole.
     CN_CHECK(space_take_all(test, extents, SPACE_EXTENTS));
-    for (uint32_t i = 0; i < SPACE_EXTENTS; i++) tmp_extent_give(space, extents[i]);
-    CN_CHECK(tmp_test_balanced(test, 0) && space->disk_free == (uint64_t)SPACE_EXTENTS / TMP_RAM_IDS * TMP_RAM_IDS);
-    CN_CHECK(space_take_all(test, extents, SPACE_EXTENTS));
+    for (uint32_t i = 0; i < SPACE_EXTENTS - 1; i++) tmp_extent_give(space, extents[i]);
+    CN_CHECK(tmp_test_balanced(test, 1) && space->disk_free == (SPACE_EXTENTS - 1ull) / TMP_RAM_IDS * TMP_RAM_IDS);
+    CN_CHECK(space_take_all(test, extents, SPACE_EXTENTS - 1));
     for (uint32_t i = 0; i < SPACE_EXTENTS; i++) {
         CN_CHECK(extents[i] < SPACE_EXTENTS && !seen[extents[i]]);
         seen[extents[i]] = true;
@@ -253,4 +253,29 @@ CN_TEST(u_tmp_concurrent)
     CN_CHECK(tmp_test_balanced(&run.test, 0) && run.test.space->trunk_seq > 0);
     for (uint32_t i = 0; i < (1u << 16); i++) CN_CHECK(atomic_load(&run.owner[i]) == 0);
     tmp_test_stop(&run.test);
+}
+
+static void shrink_body(void *arg, uint32_t, int *failed)
+{
+    struct tmp_test *test = arg;
+    static uint8_t buf[TMP_EXTENT_BYTES];
+    const uint32_t sizes[] = {200, TMP_RAM_IDS + 100, 2};
+    for (uint32_t i = 0; i < 3; i++) {
+        struct tmp_stream stream;
+        CN_CHECK(tmp_stream_create(&test->ctx, TMP_FORWARD, &stream) == CN_OK);
+        CN_CHECK(tmp_test_append(&stream, 1, (uint64_t)sizes[i] * TMP_PAYLOAD_BYTES, sizeof buf, buf) == CN_OK);
+        CN_CHECK(tmp_stream_seal(&stream) == CN_OK);
+        if (i == 2) CN_CHECK(tmp_test_read_all(&stream, 1, sizeof buf, buf));
+        tmp_stream_drop(&stream);
+        uint64_t bytes;
+        CN_CHECK(tmp_test_stats(test).file_extents == 0 && os_file_size(test->file, &bytes) == CN_OK && bytes == 0);
+    }
+}
+
+CN_TEST(u_tmp_shrink_idle)
+{
+    static struct tmp_test test;
+    CN_CHECK(tmp_test_start(&test, 1, 0) == CN_OK);
+    CN_CHECK(buf_test_run(&test.base, 1, shrink_body, &test));
+    tmp_test_stop(&test);
 }

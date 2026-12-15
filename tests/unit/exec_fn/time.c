@@ -354,6 +354,12 @@ static const struct row construct_rows[] = {
     {"'1977-07-15T14:34:33.987+01:00[Europe/Stockholm]'",
      "datetime|{epochMillis: 237821673987, timezone: 'Europe/Stockholm'}"},
     {"'1969-12-31T23:59:59.999Z'", "datetime.fromepochmillis|-1"},
+    {"'1969-12-31T23:59:58.5Z'", "datetime.fromepochmillis|-1500"},
+    {"-500", "datetime|'1969-12-31T23:59:59.5Z';.epochMillis|$0"},
+    {"'2021-02-28'", "date|'2020-02-29';date|{date: $0, year: 2021}"},
+    {"'2020-12-28'", "date|'2020-W53-1'"},
+    {"!arg", "date|'2021-W53-1'"},
+    {"!arg", "datetime|{epochSeconds: 9223372036854775807}"},
     {"null", "date|null"},
     {"null", "datetime.truncate|'day'|null"},
     {"null", "duration.between|null|null"},
@@ -720,6 +726,8 @@ CN_TEST(u_fn_temporal_fields)
 }
 
 static const struct row arith_rows[] = {
+    {"'-PT1H'", "duration|'-PT2H';/|$0|2"},
+    {"'-PT30M'", "duration|'-PT1H';/|$0|2"},
     {"'1997-03-25'", "date|{year: 1984, month: 10, day: 11};duration|{years: 12, months: 5, days: 14, hours: 16, "
                      "minutes: 12, seconds: 70, nanoseconds: 2};+|$0|$1"},
     {"'1972-04-27'", "date|{year: 1984, month: 10, day: 11};duration|{years: 12, months: 5, days: 14, hours: 16, "
@@ -887,6 +895,7 @@ CN_TEST(u_fn_temporal_arith)
 }
 
 static const struct row duration_rows[] = {
+    {"!arg", "duration|{hours: 9223372036854775807, minutes: 1.5}"},
     {"'P14DT16H12M'", "duration|{days: 14, hours: 16, minutes: 12}"},
     {"'P17DT12H'", "duration|{weeks: 2.5}"},
     {"'P14DT1M10.001S'", "duration|{days: 14, seconds: 70, milliseconds: 1}"},

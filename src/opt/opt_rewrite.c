@@ -255,6 +255,18 @@ cn_status opt_copy_one(struct opt_state *state, uint64_t index)
     return opt_write(state->arena, rec_ref, &rec, sizeof rec);
 }
 
+/* Whether the plan writes, found once: rewrites move operators but never add or drop a write, so the answer holds
+ * for every rule of every pass, which a walk of the whole plan per node would make quadratic. */
+static cn_status opt_root_writes(struct opt_state *state, bool *writes)
+{
+    if (state->root_writes == 0) {
+        CN_TRY(opt_subtree_find(state->arena, state->root, opt_writes, writes));
+        state->root_writes = *writes ? OPT_WRITES_YES : OPT_WRITES_NO;
+    }
+    *writes = state->root_writes == OPT_WRITES_YES;
+    return CN_OK;
+}
+
 static cn_status opt_child_node(struct opt_state *state, const struct plan_node *node, uint32_t slot, plan_ref *ref,
                                 struct plan_node *out)
 {
@@ -1026,7 +1038,7 @@ cn_status opt_far_label(struct opt_state *state, plan_ref ref, const struct plan
     }
     if (!label && !kept) return CN_OK;
     bool writes = false;
-    CN_TRY(opt_subtree_find(state->arena, state->root, opt_writes, &writes));
+    CN_TRY(opt_root_writes(state, &writes));
     if (expand.op == PLAN_OP_MULTIWAY_EXPAND && (writes || !label)) return CN_OK;
     if (expand.op == PLAN_OP_EXPAND && !writes && kept) {
         struct plan_sem sem;
@@ -1090,7 +1102,7 @@ cn_status opt_adjacency(struct opt_state *state, plan_ref ref)
     // Labels and cycle intersections can severely underestimate the input. Let observed seeks decide there.
     const uint32_t cost = !multi && params.far_tag ? 4 * OPT_ADJ_SEEKS : OPT_ADJ_SEEKS;
     if (node.op == PLAN_OP_EXPAND && !params.far_label && below.card.est * cost < (double)state->rels_all) return CN_OK;
-    CN_TRY(opt_subtree_find(state->arena, state->root, opt_writes, &writes));
+    CN_TRY(opt_root_writes(state, &writes));
     if (writes) return CN_OK;
     uint64_t after = (uint64_t)state->rels_all / OPT_ADJ_SHARE;
     if (multi) {
@@ -1283,7 +1295,7 @@ static cn_status opt_count_scan(struct opt_state *state, plan_ref ref, const str
         CN_TRY(opt_read(state->arena, params.labels, &label, sizeof label));
         if (label.kind != PLAN_EXPR_LABEL) return CN_OK;
     }
-    CN_TRY(opt_subtree_find(state->arena, state->root, opt_writes, &writes));
+    CN_TRY(opt_root_writes(state, &writes));
     if (writes) return CN_OK;
     CN_TRY(opt_count_items(state, agg->functions, params.out_col, PLAN_COL_NONE, 0, false, &items, &fits));
     if (!fits) return CN_OK;
@@ -1492,7 +1504,7 @@ cn_status opt_count_rows(struct opt_state *state, plan_ref ref)
             if (simple && input.element == PLAN_ELEMENT_NODE && input.graph == params.graph &&
                 input.out_col == params.from_col && !input.labels && !input.predicate && !input.props &&
                 !input.count && !input.dataset && !input.quad) {
-                CN_TRY(opt_subtree_find(state->arena, state->root, opt_writes, &writes));
+                CN_TRY(opt_root_writes(state, &writes));
                 if (!writes) {
                     const struct plan_scan edges = {.element = PLAN_ELEMENT_RELATIONSHIP, .count = 1,
                                                     .graph = params.graph, .labels = params.types};

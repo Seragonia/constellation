@@ -39,6 +39,7 @@ struct hg_elem {
     uint8_t saved[TMP_SAVED_BYTES];
     uint8_t shift;
     uint8_t same;
+    uint16_t remaining;
 };
 
 struct hg_rec_in {
@@ -63,6 +64,7 @@ struct exec_hg {
     uint64_t n_records;
     uint64_t next_seq;
     uint64_t spills;
+    uint32_t read_count;
     uint64_t scan_at;
     uint32_t rec_used;
     uint8_t w_shift;
@@ -82,6 +84,8 @@ struct exec_hg {
     bool load_same;
     uint8_t load_shift;
     void *read_slab;
+    struct hg_elem piece;
+    uint16_t pos;
     struct pc_stack stack;
     struct tmp_reader reader;
     struct hg_part writers[HG_FANOUT_MAX];
@@ -277,20 +281,30 @@ static bool hg_key_eq(struct exec_hg_rec *rec, const uint8_t *key, uint32_t len)
 }
 
 /* The record of the key among the cluster of hash, nullptr when it has none. */
-static struct exec_hg_rec *hg_find(struct exec_hg *hg, uint64_t hash, const uint8_t *key, uint32_t len)
+static cn_status hg_find(struct exec_hg *hg, uint64_t hash, const uint8_t *key, uint32_t len,
+                         cn_slice values, struct exec_hg_rec **out)
 {
+    *out = nullptr;
     uint64_t n = hg_slots(hg);
-    if (n == 0) return nullptr;
+    if (n == 0) return CN_OK;
     hash = hg_placed(hg, hash);
     // A partition arrives in sorted stretches. Even a sparse table can have a long cluster in that range.
     uint64_t i = hg->t_shift || hg->grow_refused ? hg_lower(hg, hash, 0) : hg_home(hash, n);
     while (i < n && *hg_slot(&hg->segs, i) != 0 && hg_cmp_hash(hg, *hg_slot(&hg->segs, i), hash) < 0) i++;
     while (i < n && *hg_slot(&hg->segs, i) != 0 && hg_cmp_hash(hg, *hg_slot(&hg->segs, i), hash) == 0) {
         struct exec_hg_rec *rec = hg_rec_at(hg, (uint32_t)*hg_slot(&hg->segs, i));
-        if (hg_key_eq(rec, key, len)) return rec;
+        if (hg_key_eq(rec, key, len)) {
+            bool same = true;
+            if (len > EXEC_KEY_WINDOW && hg->spec.equal)
+                CN_TRY(hg->spec.equal(hg->spec.ctx, rec, values, &same));
+            if (same) {
+                *out = rec;
+                break;
+            }
+        }
         i++;
     }
-    return nullptr;
+    return CN_OK;
 }
 
 /* Doubles the table: the new segments come first, then the old slots go over in order, each at the first place at
@@ -451,6 +465,22 @@ static void hg_part_drop(struct exec_hg *hg, struct hg_part *part)
 static cn_status hg_part_push(struct exec_hg *hg, struct hg_part *part, uint8_t shift, uint8_t same)
 {
     struct hg_elem elem = {.shift = shift, .same = same};
+    // A small partition shares the stack's pages instead of writing a mostly empty extent.
+    if (!hg->spec.multi && part->stream.length <= TMP_PAYLOAD_BYTES) {
+        uint32_t length = (uint32_t)part->stream.length;
+        for (uint32_t end = length; end;) {
+            uint32_t start = (end - 1) / TMP_SAVED_BYTES * TMP_SAVED_BYTES;
+            uint32_t got;
+            CN_TRY(tmp_stream_read_at(&part->stream, start, elem.saved, end - start, &got));
+            if (got != end - start) return CN_ERR_INTERNAL;
+            elem.remaining = (uint16_t)(length - start);
+            CN_TRY(pc_stack_push(&hg->stack, &elem));
+            end = start;
+        }
+        hg_part_drop(hg, part);
+        return CN_OK;
+    }
+    CN_TRY(hg_part_seal(hg, part));
     tmp_stream_save(&part->stream, elem.saved);
     *part = (struct hg_part){0};
     return hg_stack_push(hg, &elem);
@@ -514,6 +544,22 @@ static cn_status hg_clear(struct exec_hg *hg)
     return CN_OK;
 }
 
+/* Short aggregate records are mostly zero bytes, even after trimming the accumulator. One mask per eight
+ * bytes keeps their cost small through repeated splits. The key determines the hash. */
+static uint8_t *hg_pack(uint8_t *dst, const uint8_t *src, uint32_t n)
+{
+    while (n) {
+        uint8_t *mask = dst++;
+        *mask = 0;
+        for (uint32_t i = 0; i < 8 && n; i++, n--, src++) {
+            *dst = *src;
+            *mask |= (uint8_t)((*src != 0) << i);
+            dst += *src != 0;
+        }
+    }
+    return dst;
+}
+
 static cn_status hg_writer_add(struct exec_hg *hg, struct hg_part *part, struct exec_hg_rec *rec)
 {
     if (!part->seen) {
@@ -537,6 +583,21 @@ static cn_status hg_writer_add(struct exec_hg *hg, struct hg_part *part, struct 
     const uint8_t *bytes = (const uint8_t *)rec;
     while (kept >= 16 && !memcmp(exec_hg_body(rec) + kept - 16, zeros, 16)) kept -= 16;
     rec->omitted = hg->spec.state_bytes - kept;
+    const uint32_t values = rec->body_len - hg->spec.state_bytes;
+    if (!hg->spec.multi && !rec->flags && rec->key_len + kept + values <= 192 &&
+        rec->hash == (exec_hg_hash(exec_hg_key(rec), rec->key_len) & exec_hg_test_mask)) {
+        uint8_t packed[256];
+        base_wcursor cur = {packed + 4, packed + sizeof packed};
+        CN_ASSERT(base_wr_leb128(&cur, rec->seq));
+        uint8_t *p = hg_pack(cur.p, exec_hg_key(rec), rec->key_len);
+        p = hg_pack(p, exec_hg_body(rec), kept);
+        p = hg_pack(p, exec_hg_body(rec) + hg->spec.state_bytes, values);
+        packed[0] = (uint8_t)rec->key_len;
+        packed[1] = (uint8_t)values;
+        packed[2] = (uint8_t)kept;
+        packed[3] = (uint8_t)(p - packed - 4);
+        return hg_part_append(hg, part, packed, (uint32_t)(p - packed));
+    }
     if (!rec->omitted) return hg_part_append(hg, part, bytes, size);
     CN_TRY(hg_part_append(hg, part, bytes, end - rec->omitted));
     return hg_part_append(hg, part, bytes + end, size - end);
@@ -566,7 +627,6 @@ static cn_status hg_writers_end(struct exec_hg *hg)
 {
     for (uint32_t k = 1u << hg->w_bits; k-- > 0;) {
         struct hg_part *part = &hg->writers[k];
-        CN_TRY(hg_part_seal(hg, part));
         if (part->stream.length == 0)
             hg_part_drop(hg, part);
         else
@@ -612,7 +672,11 @@ static cn_status hg_load_put(struct exec_hg *hg, struct exec_hg_rec *rec, uint8_
 static cn_status hg_pass_record(struct exec_hg *hg, struct exec_hg_rec *rec, uint8_t shift, bool same)
 {
     if (hg->spec.multi) return hg_load_put(hg, rec, shift, same);
-    struct exec_hg_rec *found = hg_find(hg, rec->hash, exec_hg_key(rec), rec->key_len);
+    struct exec_hg_rec *found;
+    uint32_t off = hg->spec.state_bytes;
+    if (off > rec->body_len) return CN_ERR_CORRUPT_TEMP;
+    CN_TRY(hg_find(hg, rec->hash, exec_hg_key(rec), rec->key_len,
+                   (cn_slice){exec_hg_body(rec) + off, rec->body_len - off}, &found));
     if (found != nullptr) {
         CN_ASSERT(found->seq <= rec->seq);
         return hg->spec.merge(hg->spec.ctx, found, rec);
@@ -620,8 +684,32 @@ static cn_status hg_pass_record(struct exec_hg *hg, struct exec_hg_rec *rec, uin
     return hg_load_put(hg, rec, shift, same);
 }
 
+static cn_status hg_corrupt(struct exec_hg *hg)
+{
+    return base_error_set(hg->run->error, CN_ERR_CORRUPT_TEMP, 0, "hash group record size");
+}
+
 static cn_status hg_read_exact(struct exec_hg *hg, uint8_t *dst, uint32_t n)
 {
+    if (hg->piece.remaining) {
+        if (hg->pos == hg->piece.remaining) return CN_EOF;
+        if (n > (uint32_t)(hg->piece.remaining - hg->pos)) return hg_corrupt(hg);
+        while (n) {
+            if (hg->pos == TMP_SAVED_BYTES) {
+                uint32_t left = hg->piece.remaining - hg->pos;
+                CN_TRY(pc_stack_pop(&hg->stack, &hg->piece));
+                if (hg->piece.remaining != left) return hg_corrupt(hg);
+                hg->pos = 0;
+            }
+            uint32_t take = TMP_SAVED_BYTES - hg->pos;
+            if (take > n) take = n;
+            memcpy(dst, hg->piece.saved + hg->pos, take);
+            hg->pos += (uint16_t)take;
+            dst += take;
+            n -= take;
+        }
+        return CN_OK;
+    }
     for (uint32_t done = 0; done < n;) {
         uint32_t got = 0;
         cn_status status = tmp_stream_read(&hg->reader, dst + done, n - done, &got);
@@ -633,20 +721,53 @@ static cn_status hg_read_exact(struct exec_hg *hg, uint8_t *dst, uint32_t n)
     return CN_OK;
 }
 
-static cn_status hg_corrupt(struct exec_hg *hg)
+static bool hg_unpack(base_cursor *cur, uint8_t *dst, uint32_t n)
 {
-    return base_error_set(hg->run->error, CN_ERR_CORRUPT_TEMP, 0, "hash group record size");
+    while (n) {
+        uint8_t mask;
+        if (!base_rd_u8(cur, &mask)) return false;
+        for (uint32_t i = 0; i < 8 && n; i++, n--, dst++) {
+            if (!(mask & (1u << i))) *dst = 0;
+            else if (!base_rd_u8(cur, dst)) return false;
+        }
+    }
+    return true;
 }
 
 /* The next record of the open reader, read into the read slab; *rec is nullptr at the end of the stream. */
 static cn_status hg_read_one(struct exec_hg *hg, struct exec_hg_rec **rec)
 {
+    if ((hg->read_count++ & 4095u) == 0 && hg->run->cancel && atomic_load(hg->run->cancel))
+        return base_error_set(hg->run->error, CN_ERR_CANCELLED, 0, "statement cancelled");
     uint8_t *slab = hg->read_slab;
     *rec = nullptr;
-    cn_status status = hg_read_exact(hg, slab, EXEC_HG_REC_BYTES);
+    cn_status status = hg_read_exact(hg, slab, 4);
     if (status == CN_EOF) return CN_OK;
     CN_TRY(status);
     struct exec_hg_rec *head = (struct exec_hg_rec *)(void *)slab;
+    if (slab[3]) {
+        uint8_t packed[256];
+        const uint32_t len = slab[3], kept = slab[2], values = slab[1], key_len = slab[0];
+        const uint32_t states = hg->spec.state_bytes;
+        if (hg->spec.multi || kept > states || exec_hg_record_bytes(key_len, states + values) > EXEC_HG_RECORD_MAX)
+            return hg_corrupt(hg);
+        status = hg_read_exact(hg, packed, len);
+        if (status == CN_EOF) return hg_corrupt(hg);
+        CN_TRY(status);
+        *head = (struct exec_hg_rec){.key_len = key_len, .body_len = states + values};
+        base_cursor cur = {packed, packed + len};
+        uint8_t *body = exec_hg_body(head);
+        if (!base_rd_leb128(&cur, &head->seq) || !hg_unpack(&cur, exec_hg_key(head), key_len) ||
+            !hg_unpack(&cur, body, kept) || !hg_unpack(&cur, body + states, values) || cur.p != cur.end)
+            return hg_corrupt(hg);
+        memset(body + kept, 0, states - kept);
+        head->hash = exec_hg_hash(exec_hg_key(head), key_len) & exec_hg_test_mask;
+        *rec = head;
+        return CN_OK;
+    }
+    status = hg_read_exact(hg, slab + 4, EXEC_HG_REC_BYTES - 4);
+    if (status == CN_EOF) return hg_corrupt(hg);
+    CN_TRY(status);
     if (head->key_len > EXEC_HG_RECORD_MAX || head->body_len > EXEC_HG_RECORD_MAX) return hg_corrupt(hg);
     uint32_t size = exec_hg_record_bytes(head->key_len, head->body_len);
     if (size > EXEC_HG_RECORD_MAX || hg->spec.state_bytes > head->body_len || head->omitted > hg->spec.state_bytes)
@@ -710,7 +831,6 @@ static cn_status hg_pass_end(struct exec_hg *hg, uint8_t shift)
         return hg_writers_end(hg);
     }
     if (hg->rest_used) {
-        CN_TRY(hg_part_seal(hg, &hg->rest));
         CN_TRY(hg_part_push(hg, &hg->rest, shift, 1));
         hg->rest_used = false;
     }
@@ -721,9 +841,17 @@ static cn_status hg_pass_end(struct exec_hg *hg, uint8_t shift)
 
 static cn_status hg_load(struct exec_hg *hg, const struct hg_elem *elem)
 {
-    CN_TRY(tmp_stream_load(hg->run, elem->saved, &hg->load.stream));
-    cn_status status = hg_reader_open(hg, &hg->load.stream);
+    cn_status status;
+    if (elem->remaining) {
+        hg->piece = *elem;
+        hg->pos = 0;
+        status = hg_take_scratch(hg, &hg->read_slab);
+    } else {
+        CN_TRY(tmp_stream_load(hg->run, elem->saved, &hg->load.stream));
+        status = hg_reader_open(hg, &hg->load.stream);
+    }
     if (status == CN_OK) status = hg_read_loop(hg, elem->shift, elem->same);
+    hg->piece.remaining = 0;
     hg_reader_close(hg);
     hg_part_drop(hg, &hg->load);
     CN_TRY(status);
@@ -790,11 +918,10 @@ cn_status exec_hg_open(struct exec_hg **out, struct run_ctx *run, const struct e
 }
 
 cn_status exec_hg_find(struct exec_hg *hg, uint64_t hash, const uint8_t *key, uint32_t key_len,
-                       struct exec_hg_rec **rec)
+                       cn_slice values, struct exec_hg_rec **rec)
 {
     CN_ASSERT(!hg->finished);
-    *rec = hg_find(hg, hash & exec_hg_test_mask, key, key_len);
-    return CN_OK;
+    return hg_find(hg, hash & exec_hg_test_mask, key, key_len, values, rec);
 }
 
 cn_status exec_hg_insert(struct exec_hg *hg, uint64_t hash, const uint8_t *key, uint32_t key_len, uint32_t body_len,
@@ -872,7 +999,8 @@ void exec_hg_close(struct exec_hg *hg)
     hg_part_drop(hg, &hg->load);
     if (hg->stack_open) {
         struct hg_elem elem;
-        while (pc_stack_pop(&hg->stack, &elem) == CN_OK) drop_saved(hg, elem.saved);
+        while (pc_stack_pop(&hg->stack, &elem) == CN_OK)
+            if (!elem.remaining) drop_saved(hg, elem.saved);
         pc_stack_close(&hg->stack);
     }
     hg_vec_truncate(hg, &hg->spare, 0);
@@ -963,7 +1091,6 @@ static cn_status hg_probe_pass_end(struct exec_hg *hg)
         return hg_writers_end(hg);
     }
     if (hg->rest_used) {
-        CN_TRY(hg_part_seal(hg, &hg->rest));
         CN_TRY(hg_part_push(hg, &hg->rest, hg->load_shift, 1));
         hg->rest_used = false;
     }

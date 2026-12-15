@@ -263,6 +263,50 @@ CN_TEST(u_api_e2e_snapshot_repeatable)
     CN_CHECK(close_at(path, database, reader));
 }
 
+/* cn_memory_stats names the oldest reader's age and the bytes it keeps allocated, and the oldest writer's age. */
+CN_TEST(u_api_e2e_long_reader_reported)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn reader, writer;
+    CN_CHECK(open_at("e2e_long_reader", 2, 256ull << 20, path, &database, &reader));
+    CN_CHECK(cn_connect(database, &writer, nullptr) == CN_OK);
+    CN_CHECK(gives(writer, "UNWIND range(1, 1000) AS i CREATE (:A {i: i, v: 0})", ""));
+    struct cn_memory_stats s = {.struct_size = sizeof s};
+    CN_CHECK(cn_memory_stats(database, &s) == CN_OK);
+    CN_CHECK(s.oldest_view_age_ms == 0 && s.oldest_view_held_bytes == 0 && s.oldest_txn_age_ms == 0);
+
+    CN_CHECK(cn_begin(reader, CN_TXN_READ_ONLY, &error) == CN_OK);
+    CN_CHECK(gives(reader, "MATCH (a:A) RETURN sum(a.v)", "0;"));
+    Sleep(30);
+    // Pages are freed once checkpoints move the page epoch past the reader's view: about 1 MB of log a round.
+    uint32_t rounds = 0;
+    do {
+        CN_CHECK(gives(writer,
+                       "MATCH (a:A) SET a.v = a.v + 1, "
+                       "a.p = reduce(s = '', x IN range(1, 100) | s + toString(x % 10) + 'bcdefghij')",
+                       ""));
+        CN_CHECK(cn_memory_stats(database, &s) == CN_OK);
+    } while (++rounds < 200 && s.oldest_view_held_bytes == 0);
+    CN_CHECK(cn_begin(writer, 0, &error) == CN_OK);
+    Sleep(20);
+    CN_CHECK(cn_memory_stats(database, &s) == CN_OK);
+    if (s.oldest_view_age_ms < 30 || s.oldest_view_held_bytes == 0 || s.oldest_txn_age_ms < 20)
+        printf("  %u rounds: view age %llu ms, held %llu bytes, txn age %llu ms\n", rounds,
+               (unsigned long long)s.oldest_view_age_ms,
+               (unsigned long long)s.oldest_view_held_bytes, (unsigned long long)s.oldest_txn_age_ms);
+    CN_CHECK(s.oldest_view_age_ms >= 30 && s.oldest_view_held_bytes > 0 && s.oldest_txn_age_ms >= 20);
+
+    CN_CHECK(cn_rollback(reader) == CN_OK && cn_rollback(writer) == CN_OK);
+    CN_CHECK(cn_memory_stats(database, &s) == CN_OK);
+    CN_CHECK(s.oldest_view_age_ms == 0 && s.oldest_view_held_bytes == 0 && s.oldest_txn_age_ms == 0);
+    char sum[32];
+    snprintf(sum, sizeof sum, "%u;", rounds * 1000);
+    CN_CHECK(gives(reader, "MATCH (a:A) RETURN sum(a.v)", sum));
+    CN_CHECK(cn_disconnect(writer) == CN_OK);
+    CN_CHECK(close_at(path, database, reader));
+}
+
 /* Of two transactions that write one node from the same snapshot, the second to write gets CN_ERR_CONFLICT, at its write
  * or at its commit, and the first's value stays. */
 CN_TEST(u_api_e2e_write_conflict)

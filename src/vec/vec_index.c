@@ -226,9 +226,9 @@ static cn_status vec_kind_spec(struct exec_ctx *ctx, const val_ref *options, uin
     struct vec_options opts = {.ctx = ctx, .spec = {.elem = VEC_F32, .metric = VEC_COSINE}};
     CN_TRY(fts_options_read(ctx, options, vec_option, &opts));
     if (opts.spec.dims == 0) return fts_option_error(ctx, (cn_slice){0}, "a vector index needs vector.dimensions");
-    if ((opts.spec.flags & VEC_SPEC_APPROX) && opts.spec.metric != VEC_L2SQ)
+    if ((opts.spec.flags & VEC_SPEC_APPROX) && opts.spec.metric != VEC_L2SQ && opts.spec.metric != VEC_NEG_IP)
         return fts_option_error(ctx, (cn_slice){0},
-                                "vector.approximate needs vector.similarity_function 'euclidean' or 'l2'");
+                                "vector.approximate needs vector.similarity_function 'euclidean' or 'l2' or 'ip'");
     if (cap < VEC_SPEC_BYTES) return CN_ERR_INTERNAL;
     *len = VEC_SPEC_BYTES;
     return vec_spec_encode(&opts.spec, out);

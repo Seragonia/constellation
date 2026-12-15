@@ -55,6 +55,22 @@ static cn_status text_read(const struct base_src *src, uint64_t off, uint8_t *ds
     return CN_OK;
 }
 
+static cn_status spilled_read(const struct base_src *src, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    struct api_stmt *stmt = src->ctx;
+    *n = 0;
+    if (off < API_TEXT_PIECE) {
+        uint32_t left = API_TEXT_PIECE - (uint32_t)off;
+        *n = cap < left ? cap : left;
+        memcpy(dst, stmt->pieces[0] + off, *n);
+        if (*n == cap) return CN_OK;
+    }
+    uint32_t got = 0;
+    CN_TRY(tmp_stream_read_at(&stmt->tail, off + *n - API_TEXT_PIECE, dst + *n, cap - *n, &got));
+    *n += got;
+    return CN_OK;
+}
+
 /* The run's error for status: what the failing layer wrote, or a plain sentence when it wrote none. */
 static cn_status run_error(struct api_run *run, cn_status status, uint32_t phase)
 {
@@ -686,7 +702,14 @@ static cn_status phase_open(struct api_run *run)
         CN_TRY(mem_chunk_alloc(&run->chunk, sizeof(struct lang_compile), 16, &compile));
         run->compile = compile;
     }
-    const struct base_src text = {.len = run->stmt->text_len, .read_at = text_read, .ctx = run->stmt->pieces};
+    struct base_src text = {.len = run->stmt->text_len, .read_at = text_read, .ctx = run->stmt->pieces};
+    struct tmp_stream *tail = &run->stmt->tail;
+    if (tail->ctx.temp) {
+        tail->ctx.error = &run->error;
+        tail->ctx.account = run->account;
+        text.read_at = spilled_read;
+        text.ctx = run->stmt;
+    }
     if (run->op == API_OP_PREPARE) run->ctx.param = nullptr; // a prepare has no values: front ends that need them defer
     CN_TRY(lang_compile_open(run->compile, &run->ctx, run->stmt->lang, &text,
                              run->op == API_OP_EXECUTE ? &run->types : nullptr, run->stmt->flags));
@@ -1085,7 +1108,7 @@ static cn_status phase_fresh(struct api_run *run)
 static cn_status phase_start(struct api_run *run)
 {
     uint32_t stmt_seq = 0;
-    CN_TRY(txn_stmt_begin(run->txn, !run->read_only, &stmt_seq));
+    CN_TRY(txn_stmt_begin(run->txn, !(run->own_txn ? run->read_only : run->plan_read_only), &stmt_seq));
     run->stmt_begun = true;
     CN_TRY(exec_stmt_open(&run->exec, &run->ctx, run->physical, run->grant - API_RUN_OVERHEAD));
     run->exec_open = true;
@@ -1557,6 +1580,14 @@ static void run_free(struct api_run *run)
     mem_account account = run->account;
     mem_chunk chunk = run->chunk;
     const bool retired = run->retired;
+    if (run->stmt->tail.ctx.temp) {
+        struct tmp_stream *tail = &run->stmt->tail;
+        struct run_ctx ctx = tail->ctx;
+        ctx.error = nullptr;
+        uint8_t saved[TMP_SAVED_BYTES];
+        tmp_stream_save(tail, saved);
+        CN_ASSERT(tmp_stream_load(&ctx, saved, tail) == CN_OK);
+    }
     api_graph_clear(runtime, &run->gql_set);
     api_arrow_in_close(run);
     run_sink_abandon(run);
@@ -1649,6 +1680,9 @@ static cn_status run_params_snapshot(struct api_run *run)
         API_PARAM(run, i) = API_PARAM(stmt, i);
         // The run takes a bound Arrow stream: it is read once.
         if (API_PARAM(stmt, i).host_kind == API_HOST_ARROW) API_PARAM(run->stmt, i).host.arrow.release = nullptr;
+        // Parameter i has entry i; an unbound one has no type.
+        *(struct lang_param *)api_table_at(&run->param_types, i) = (struct lang_param){0};
+        run->types.n = i + 1;
         if (API_PARAM(stmt, i).value == nullptr) continue;
         void *copy = nullptr;
         CN_TRY(api_chunk_alloc(mem, &run->chunk, API_PARAM(stmt, i).value_len, &copy));
@@ -1657,7 +1691,7 @@ static cn_status run_params_snapshot(struct api_run *run)
         uint8_t tag = API_PARAM(stmt, i).value[0];
         uint32_t tags =
             tag == FMT_TAG_TRUE || tag == FMT_TAG_FALSE ? 1u << FMT_TAG_TRUE | 1u << FMT_TAG_FALSE : 1u << tag;
-        *(struct lang_param *)api_table_at(&run->param_types, run->types.n++) = (struct lang_param){.types = tags};
+        *(struct lang_param *)api_table_at(&run->param_types, i) = (struct lang_param){.types = tags};
     }
     run->types.pages = (const struct lang_param *const *)run->param_types.pages;
     run->types.per_page = run->param_types.per_page;
@@ -1713,11 +1747,11 @@ cn_status api_text_copy(void *ctx, uint64_t offset, uint8_t *dst, uint32_t n)
 }
 
 cn_status api_stmt_compile(struct api_runtime *runtime, struct api_conn *conn, uint32_t conn_slot, uint32_t lang,
-                           uint32_t flags, uint64_t len, api_text_fill_fn *fill, void *fill_ctx, struct api_stmt **out,
-                           struct base_error *error)
+                           uint32_t flags, uint64_t len, api_text_fill_fn *fill, void *fill_ctx, struct tmp_stream *tail,
+                           struct api_stmt **out, struct base_error *error)
 {
     *out = nullptr;
-    uint64_t pieces = (len + API_TEXT_PIECE - 1) / API_TEXT_PIECE;
+    uint64_t pieces = tail ? 1 : (len + API_TEXT_PIECE - 1) / API_TEXT_PIECE;
     mem_account account = 0;
     mem_chunk chunk = {0};
     struct api_stmt *stmt = nullptr;
@@ -1760,6 +1794,10 @@ cn_status api_stmt_compile(struct api_runtime *runtime, struct api_conn *conn, u
                                     "no memory for the statement");
     }
     if (status == CN_OK) {
+        if (tail) {
+            stmt->tail = *tail;
+            *tail = (struct tmp_stream){0};
+        }
         stmt->chunk = chunk;
         status = run_new(runtime, stmt, &run, error);
     }
@@ -1786,6 +1824,7 @@ cn_status api_stmt_compile(struct api_runtime *runtime, struct api_conn *conn, u
     if (status == CN_OK) {
         *out = stmt;
     } else if (account != 0) {
+        if (stmt) api_text_drop(stmt->engine, &stmt->tail);
         if (chunk.first != nullptr) mem_chunk_deinit(&chunk);
         mem_account_close(runtime->mem, account);
     }
@@ -1819,7 +1858,7 @@ cn_status cn_prepare(cn_conn handle, uint32_t lang, const char *text, uint64_t l
     struct api_stmt *stmt = nullptr;
     struct api_text source = {.bytes = text};
     if (status == CN_OK)
-        status = api_stmt_compile(runtime, conn, call.slot, lang, flags, len, api_text_copy, &source, &stmt, &error);
+        status = api_stmt_compile(runtime, conn, call.slot, lang, flags, len, api_text_copy, &source, nullptr, &stmt, &error);
     if (status == CN_OK) {
         status = api_handle_new(runtime, CN_KIND_STMT, stmt, call.slot, &out->v);
         if (status != CN_OK) {
@@ -1836,6 +1875,7 @@ void api_stmt_destroy(struct api_runtime *runtime, void *object)
     struct api_stmt *stmt = object;
     mem_account account = stmt->account;
     mem_chunk chunk = stmt->chunk;
+    api_text_drop(stmt->engine, &stmt->tail);
     api_writer_stmt_destroy(runtime, stmt);
     for (uint32_t i = 0; i < stmt->n_params; i++)
         if (API_PARAM(stmt, i).host_kind == API_HOST_ARROW && API_PARAM(stmt, i).host.arrow.release != nullptr)

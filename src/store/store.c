@@ -113,7 +113,7 @@ cn_status store_base_lookup(struct txn *txn, const bt_tree *meta, bt_cursor *cur
     // then has a private directory for the rest of its snapshot. Retry against that copy.
     *found = false;
     cn_status status = bt_seek(cur, env->pool, env->sm, meta, store_key_slice(&kbuf), BT_GE);
-    if (!txn_can_write(txn)) {
+    if (!txn_id(txn)) {
         sch_gate_shared(env->gate);
         const bt_tree *pinned = txn_view(txn)->meta;
         sch_gate_release(env->gate);
@@ -178,8 +178,7 @@ static cn_status vis_d(void *ctx, uint64_t writer, uint32_t stmt, bool *visible,
 static cn_status iter_rebase(void *ctx, const bt_tree **base)
 {
     struct iter *iter = ctx;
-    // A read-only transaction's view that a freeze passed keeps the trees of its snapshot, while the live ones may
-    // since fold versions above it: the scan goes on in the frozen trees.
+    // The live trees may have folded versions above a pinned snapshot.
     const struct txn_env *env = txn_env(iter->txn);
     sch_gate_shared(env->gate);
     const struct view *view = txn_view(iter->txn);
@@ -221,8 +220,7 @@ static cn_status iter_start(struct iter *iter, struct txn *txn, uint16_t tag, ui
     const bt_tree *delta = view->delta;
     iter->meta = view->meta;
     sch_gate_release(env->gate);
-    // On the current view a base read before fold_gen could be one a drain has since replaced and trimmed. A read-write
-    // transaction keeps the live delta after a freeze, so its base comes from the live meta too (iter_rebase).
+    // On the current view a base read before fold_gen could be one a drain has since replaced and trimmed.
     if (frozen) CN_TRY(store_base_lookup(txn, iter->meta, &iter->m.base, tag, graph, index, &iter->base, &found));
     CN_TRY(store_merge_open(&iter->m, env->pool, env->sm, delta, found ? &iter->base : nullptr, block, low, high,
                             info->merge_sum, pred, vis_d, iter, frozen ? nullptr : env->fold_gen,
@@ -256,6 +254,43 @@ cn_status store_iter_open(struct store_iter *iter, struct txn *txn, const struct
     if (state->block && info->has_value) state->m.copies.bytes[1] = state->bytes + state->cap + FMT_PAGE_SIZE;
     if (status != CN_OK) store_iter_close(iter);
     return status;
+}
+
+cn_status store_iter_node_end(struct store_iter *iter, cn_slice prefix, uint64_t *last)
+{
+    struct store_merge *m = &((struct iter *)iter->opaque)->m;
+    const bool label = m->tag == FMT_KS_LABEL;
+    struct store_key high = {0};
+    store_key_bytes(&high, prefix);
+    store_key_u64(&high, UINT64_MAX);
+    if (!m->b_eof) {
+        bt_cursor_close(&m->base);
+        cn_slice end = {high.b + m->prefix_len, high.len - m->prefix_len};
+        cn_status status = bt_seek(&m->base, m->pool, m->sm, m->base_tree, end, BT_LE);
+        if (status == CN_OK) {
+            CN_TRY(bt_block(&m->base, m->block));
+            for (uint32_t i = m->block->n_rows; i-- > 0;) {
+                if (label && m->block->columns[0][i] != base_be64(end.ptr)) continue;
+                uint64_t id = m->block->columns[label][i];
+                if (id > *last) *last = id;
+                break;
+            }
+        } else if (status != CN_EOF) return status;
+    }
+    if (m->d_eof) return CN_OK;
+    store_key_suffix(&high, 0, 0);
+    bt_cursor_close(&m->delta);
+    cn_status status = bt_seek(&m->delta, m->pool, m->sm, m->delta_tree, store_key_slice(&high), BT_LE);
+    if (status == CN_EOF) return CN_OK;
+    CN_TRY(status);
+    cn_slice key, val;
+    bool lob;
+    CN_TRY(bt_entry(&m->delta, &key, &val, &lob));
+    if (key.len == high.len && !memcmp(key.ptr, prefix.ptr, prefix.len)) {
+        uint64_t id = base_be64(key.ptr + prefix.len);
+        if (id > *last) *last = id;
+    }
+    return CN_OK;
 }
 
 cn_status store_iter_range(struct store_iter *iter, cn_slice low, cn_slice high)

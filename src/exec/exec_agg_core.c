@@ -10,7 +10,8 @@ enum : uint32_t {
     CY = 1u << 1 | 1u << 2,
     SP = 1u << 5,
     GR = 1u << 4,
-    T_NUM = 1u << FMT_TAG_INTEGER | 1u << FMT_TAG_FLOAT,
+    T_NUM = 1u << FMT_TAG_INTEGER | 1u << FMT_TAG_FLOAT | 1u << FMT_TAG_DECIMAL,
+    T_DURATION = 1u << FMT_TAG_DURATION,
     T_ANY = PLAN_TYPE_ANY_TAGS,
     BEST_BYTES = 1 + 2 + FMT_INLINE_VALUE_MAX + 40,
 };
@@ -99,8 +100,12 @@ struct sum_state {
     int64_t hi;
     uint64_t count;
     uint8_t floats;
-    uint8_t pad[7];
-    struct val_xacc36 acc;
+    bool duration;
+    uint8_t pad[6];
+    union {
+        struct val_xacc36 acc;
+        val_ref span;
+    };
 };
 
 static void sum_init(struct exec_ctx *, uint8_t *state)
@@ -115,14 +120,28 @@ static void sum_add_int(struct sum_state *sum, int64_t value)
     sum->lo = low;
 }
 
+static cn_status sum_duration(struct exec_ctx *ctx, struct sum_state *sum, const val_ref *span, uint64_t count)
+{
+    if (!sum->count) sum->span = *span;
+    else if (!sum->duration) return fn_type_error(ctx);
+    else CN_TRY(fn_temporal_add(ctx, &sum->span, span, &sum->span));
+    sum->duration = true;
+    sum->count += count;
+    return CN_OK;
+}
+
 static cn_status sum_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *args, uint32_t)
 {
     struct sum_state *sum = (struct sum_state *)(void *)state;
     if (fn_is_null(&args[0])) return CN_OK;
+    if (args->tag == FMT_TAG_DURATION) return sum_duration(ctx, sum, args, 1);
+    if (sum->duration) return fn_type_error(ctx);
     if (args[0].tag == FMT_TAG_INTEGER) {
         sum_add_int(sum, args[0].u.i);
-    } else if (args[0].tag == FMT_TAG_FLOAT) {
-        val_xacc_add(&sum->acc, args[0].u.f);
+    } else if (args->tag == FMT_TAG_FLOAT || fn_tag(args) == FMT_TAG_DECIMAL) {
+        double value;
+        if (!fn_number_of(ctx, args, &value)) return fn_type_error(ctx);
+        val_xacc_add(&sum->acc, value);
         sum->floats = 1;
     } else {
         return fn_type_error(ctx);
@@ -144,11 +163,7 @@ static bool sum_step_fixed(uint8_t *state, const uint64_t *values, const uint64_
                            uint32_t n, uint8_t tag)
 {
     struct sum_state *sum = (struct sum_state *)(void *)state;
-    if (dense_int(valid, rows, n, tag)) {
-        for (uint32_t i = 0; i < n; i++) sum_add_int(sum, (int64_t)values[i]);
-        sum->count += n;
-        return true;
-    }
+    if (sum->duration) return false;
     for (uint32_t i = 0; i < n; i++) {
         const uint32_t row = fixed_row(rows, i);
         if (fixed_bit(valid, row) == 0) continue;
@@ -165,10 +180,12 @@ static bool sum_step_fixed(uint8_t *state, const uint64_t *values, const uint64_
     return true;
 }
 
-static cn_status sum_merge(struct exec_ctx *, uint8_t *state, const uint8_t *other_bytes)
+static cn_status sum_merge(struct exec_ctx *ctx, uint8_t *state, const uint8_t *other_bytes)
 {
     struct sum_state *sum = (struct sum_state *)(void *)state;
     const struct sum_state *other = (const struct sum_state *)(const void *)other_bytes;
+    if (other->duration) return sum_duration(ctx, sum, &other->span, other->count);
+    if (sum->duration) return other->count ? fn_type_error(ctx) : CN_OK;
     uint64_t low = sum->lo + other->lo;
     sum->hi += other->hi + (int64_t)(low < sum->lo);
     sum->lo = low;
@@ -202,6 +219,10 @@ static double sum_total(const struct sum_state *sum, double extra, uint64_t divi
 static cn_status sum_finalize(struct exec_ctx *ctx, const uint8_t *state, val_ref *out)
 {
     const struct sum_state *sum = (const struct sum_state *)(const void *)state;
+    if (sum->duration) {
+        *out = sum->span;
+        return CN_OK;
+    }
     if (sum->floats) {
         *out = (val_ref){.tag = FMT_TAG_FLOAT, .u.f = sum_total(sum, 0, 1)};
         return CN_OK;
@@ -212,10 +233,12 @@ static cn_status sum_finalize(struct exec_ctx *ctx, const uint8_t *state, val_re
     return CN_OK;
 }
 
-static cn_status avg_finalize(struct exec_ctx *, const uint8_t *state, val_ref *out)
+static cn_status avg_finalize(struct exec_ctx *ctx, const uint8_t *state, val_ref *out)
 {
     const struct sum_state *sum = (const struct sum_state *)(const void *)state;
     *out = (val_ref){.tag = FMT_TAG_NULL};
+    if (sum->duration)
+        return fn_duration_div(ctx, &sum->span, &(val_ref){.tag = FMT_TAG_INTEGER, .u.i = (int64_t)sum->count}, out);
     if (sum->count > 0) *out = (val_ref){.tag = FMT_TAG_FLOAT, .u.f = sum_total(sum, 0, sum->count)};
     return CN_OK;
 }
@@ -293,6 +316,7 @@ static cn_status sp_merge(struct exec_ctx *ctx, uint8_t *state, const uint8_t *o
 {
     struct sp_sum *sum = (struct sp_sum *)(void *)state;
     const struct sp_sum *other = (const struct sp_sum *)(const void *)other_bytes;
+    if (sum->num.duration || other->num.duration) return sum_merge(ctx, state, other_bytes);
     struct sum_state rest = other->num;
     sum->error = sum->error || other->error;
     if (other->decimal) {
@@ -700,7 +724,7 @@ static cn_status dev_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *a
     struct dev_state *dev = (struct dev_state *)(void *)state;
     double value = 0;
     if (fn_is_null(&args[0])) return CN_OK;
-    if (!fn_number(&args[0], &value)) return fn_type_error(ctx);
+    if (!fn_number_of(ctx, &args[0], &value)) return fn_type_error(ctx);
     val_xacc_add(&dev->sum, value);
     if (isfinite(value)) val_xacc_add_product(&dev->squares, value, value);
     dev->count++;
@@ -780,13 +804,15 @@ static cn_status pct_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *a
     double value = 0;
     if (pct->list.ctx == nullptr) fn_out_init(&pct->list, ctx, FMT_TAG_LIST);
     if (!fn_is_null(&args[1])) {
-        if (!fn_number(&args[1], &value)) return fn_type_error(ctx);
+        if (!fn_number_of(ctx, &args[1], &value)) return fn_type_error(ctx);
         if (!(value >= 0 && value <= 1))
             return exec_error(ctx, CN_ERR_ARGUMENT, EXEC_DETAIL_NUMBER_OUT_OF_RANGE, nullptr, 0);
         pct->pct = value;
     }
     if (fn_is_null(&args[0])) return CN_OK;
-    if (!fn_number(&args[0], &value)) return fn_type_error(ctx);
+    if (!fn_number_of(ctx, &args[0], &value)) return fn_type_error(ctx);
+    if (fn_tag(args) == FMT_TAG_DECIMAL)
+        return fn_out_item(&pct->list, &(val_ref){.tag = FMT_TAG_FLOAT, .u.f = value});
     return fn_out_item(&pct->list, &args[0]);
 }
 
@@ -926,6 +952,9 @@ static const struct exec_agg_vtab count_vt = {sizeof(uint64_t), count_init, coun
 static cn_status numeric_sum_step(struct exec_ctx *ctx, uint8_t *state, const val_ref *args, uint32_t n)
 {
     uint8_t tag = fn_tag(&args[0]);
+    struct sum_state *sum = (struct sum_state *)(void *)state;
+    if (tag == FMT_TAG_DURATION) return sum_duration(ctx, sum, args, 1);
+    if (sum->duration && !fn_is_null(args)) return fn_type_error(ctx);
     if (!fn_is_null(&args[0]) && tag != FMT_TAG_INTEGER && tag != FMT_TAG_FLOAT && tag != FMT_TAG_DECIMAL)
         return fn_type_error(ctx);
     // A decimal conversion can fail at an intermediate integer total. Replay in row order.
@@ -1454,8 +1483,8 @@ static const struct exec_agg_vtab group_vt = {sizeof(struct group_state),
 
 static const struct func_entry rows[] = {
     AGG("count", count_vt, 0, 1, FUNC_AGGREGATE, T_ANY, 1u << FMT_TAG_INTEGER),
-    AGG("sum", sum_vt, 1, 1, FUNC_AGGREGATE, T_NUM | 1u << FMT_TAG_DECIMAL, T_NUM | 1u << FMT_TAG_DECIMAL),
-    AGG("avg", avg_vt, 1, 1, FUNC_AGGREGATE, T_NUM, 1u << FMT_TAG_FLOAT | 1u << FMT_TAG_NULL),
+    AGG("sum", sum_vt, 1, 1, FUNC_AGGREGATE, T_NUM | T_DURATION, T_NUM | T_DURATION),
+    AGG("avg", avg_vt, 1, 1, FUNC_AGGREGATE, T_NUM | T_DURATION, T_DURATION | 1u << FMT_TAG_FLOAT | 1u << FMT_TAG_NULL),
     AGG("min", min_vt, 1, 1, FUNC_AGGREGATE, T_ANY, T_ANY),
     AGG("max", max_vt, 1, 1, FUNC_AGGREGATE, T_ANY, T_ANY),
     AGG("collect", collect_vt, 1, 1, FUNC_AGGREGATE_COLLECTING, T_ANY, 1u << FMT_TAG_LIST),
@@ -1473,7 +1502,7 @@ static const struct func_entry rows[] = {
     LAGG(SP, "MAX", sp_max_vt, 1, 1, FUNC_AGGREGATE, T_ANY, T_ANY),
     LAGG(SP, "AVG", sp_avg_vt, 1, 1, FUNC_AGGREGATE, T_ANY, T_ANY),
     LAGG(GR, "count", gremlin_count_vt, 1, 1, FUNC_AGGREGATE, T_ANY, 1u << FMT_TAG_INTEGER),
-    LAGG(GR, "sum", gremlin_sum_vt, 1, 1, FUNC_AGGREGATE, T_NUM | 1u << FMT_TAG_DECIMAL, T_NUM | 1u << FMT_TAG_DECIMAL),
+    LAGG(GR, "sum", gremlin_sum_vt, 1, 1, FUNC_AGGREGATE, T_NUM, T_NUM),
     LAGG(GR, "mean", avg_vt, 1, 1, FUNC_AGGREGATE, T_NUM, 1u << FMT_TAG_FLOAT | 1u << FMT_TAG_NULL),
     LAGG(GR, "min", min_vt, 1, 1, FUNC_AGGREGATE, T_ANY, T_ANY),
     LAGG(GR, "max", max_vt, 1, 1, FUNC_AGGREGATE, T_ANY, T_ANY),
@@ -1497,13 +1526,15 @@ enum exec_reduction exec_reduction_of(const struct exec_agg_vtab *vt)
     return REDUCE_NONE;
 }
 
-void exec_sum_ints(uint8_t *state, __int128 total, uint32_t count)
+bool exec_sum_ints(uint8_t *state, __int128 total, uint32_t count)
 {
     struct sum_state *sum = (struct sum_state *)(void *)state;
+    if (sum->duration) return false;
     uint64_t low = sum->lo + (uint64_t)total;
     sum->hi += (int64_t)(total >> 64) + (low < sum->lo);
     sum->lo = low;
     sum->count += count;
+    return true;
 }
 
 /* One signed lane per 64-bit limb of the exact accumulator. A 53-bit significand shifted by at most
@@ -1511,6 +1542,8 @@ void exec_sum_ints(uint8_t *state, __int128 total, uint32_t count)
 bool exec_reduce_dense(uint8_t **states, const uint64_t *values, uint32_t n, uint8_t tag)
 {
     static_assert(EXEC_BATCH_ROWS_MAX <= 1024);
+    if ((states[REDUCE_SUM] && ((struct sum_state *)(void *)states[REDUCE_SUM])->duration) ||
+        (states[REDUCE_AVG] && ((struct sum_state *)(void *)states[REDUCE_AVG])->duration)) return false;
     if (states[REDUCE_SUM] && ((struct sp_sum *)(void *)states[REDUCE_SUM])->decimal) return false;
     for (unsigned k = REDUCE_MIN; k <= REDUCE_MAX; k++) {
         val_ref old;

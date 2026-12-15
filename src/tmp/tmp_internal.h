@@ -11,8 +11,6 @@
 /* An extent of a stream is crc u32, zero u32, next extent u64, then the payload;
  * a trunk is crc u32, zero u32, next trunk u64, its sequence u64, then TMP_TRUNK_IDS free extents. */
 enum : uint32_t {
-    TMP_HEADER_BYTES = 16,
-    TMP_PAYLOAD_BYTES = TMP_EXTENT_BYTES - TMP_HEADER_BYTES,
     TMP_TRUNK_BYTES = FMT_PAGE_SIZE,
     TMP_GROW_EXTENTS = 64, /* the step the temp file grows by: 4 MiB */
     TMP_TRUNK_IDS = (TMP_TRUNK_BYTES - 24) / 8,

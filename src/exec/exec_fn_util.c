@@ -38,6 +38,7 @@ void fn_out_init(struct fn_out *out, struct exec_ctx *ctx, uint8_t tag)
     out->len = 0;
     out->tag = tag;
     out->large = false;
+    out->raw = false;
     out->builder = (struct val_builder){0};
     out->lob = (struct lob_writer){0};
 }
@@ -48,7 +49,7 @@ static bool raw_body(uint8_t tag)
     return tag == FMT_TAG_PATH || tag == FMT_TAG_VECTOR || tag == FMT_TAG_RDF_LITERAL || tag == FMT_TAG_DECIMAL;
 }
 
-cn_status fn_out_add(struct fn_out *out, const uint8_t *bytes, uint64_t n)
+static cn_status out_add(struct fn_out *out, const uint8_t *bytes, uint64_t n)
 {
     if (!out->large && n <= INLINE_ROOM - out->len) {
         if (n > 0) memcpy(out->buf + out->len, bytes, (size_t)n);
@@ -75,9 +76,15 @@ cn_status fn_out_add(struct fn_out *out, const uint8_t *bytes, uint64_t n)
     return path ? lob_write(&out->lob, (cn_slice){bytes, n}) : val_builder_append(&out->builder, (cn_slice){bytes, n});
 }
 
+cn_status fn_out_add(struct fn_out *out, const uint8_t *bytes, uint64_t n)
+{
+    out->raw = true;
+    return out_add(out, bytes, n);
+}
+
 static cn_status out_sink_write(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
 {
-    return fn_out_add(*(struct fn_out **)(void *)(sink + 1), bytes, n);
+    return out_add(*(struct fn_out **)(void *)(sink + 1), bytes, n);
 }
 
 /* A large value's encoding is its tag, then the temp or database large value's bytes. */
@@ -85,12 +92,12 @@ static cn_status lob_copy(struct fn_out *out, const val_ref *value)
 {
     const lob_loc *loc = (const lob_loc *)(const void *)value->u.raw;
     uint8_t window[2048];
-    CN_TRY(fn_out_add(out, &loc->lob.inner_tag, 1));
+    CN_TRY(out_add(out, &loc->lob.inner_tag, 1));
     for (uint64_t off = 0; off < loc->lob.len;) {
         uint32_t got = 0;
         CN_TRY(lob_read(out->ctx->run.pool, nullptr, loc, off, window, sizeof window, &got));
         if (got == 0) return CN_ERR_CORRUPT_TEMP;
-        CN_TRY(fn_out_add(out, window, got));
+        CN_TRY(out_add(out, window, got));
         off += got;
     }
     return CN_OK;
@@ -108,6 +115,68 @@ cn_status fn_out_item(struct fn_out *out, const val_ref *value)
     val_ref item = *value;
     if (item.tag == FMT_TAG_UNBOUND) item.tag = FMT_TAG_NULL;
     return val_encode(&item, &sink.sink);
+}
+
+static cn_status count_write(struct val_sink *sink, const uint8_t *, uint32_t n)
+{
+    *(uint64_t *)(void *)(sink + 1) += n;
+    return CN_OK;
+}
+
+/* The length of the encoding fn_out_item writes for value. */
+static cn_status item_size(const val_ref *value, uint64_t *size)
+{
+    if (value->tag == FMT_TAG_LOB_REF) {
+        *size = 1 + ((const lob_loc *)(const void *)value->u.raw)->lob.len;
+        return CN_OK;
+    }
+    struct {
+        struct val_sink sink;
+        // cppcheck-suppress unusedStructMember ; count_write adds to it through the sink
+        uint64_t n;
+    } sink = {{count_write}, 0};
+    val_ref item = *value;
+    if (item.tag == FMT_TAG_UNBOUND) item.tag = FMT_TAG_NULL;
+    CN_TRY(val_encode(&item, &sink.sink));
+    *size = sink.n;
+    return CN_OK;
+}
+
+static cn_status list_head(struct fn_out *out, uint64_t count, uint64_t len)
+{
+    uint8_t head[24];
+    base_wcursor cur = {head, head + sizeof head};
+    if (!fmt_value_head_encode(&(struct fmt_value_head){.count = count, .byte_len = len, .tag = FMT_TAG_LIST}, &cur))
+        return CN_ERR_INTERNAL;
+    return out_add(out, head, (uint64_t)(cur.p - head));
+}
+
+cn_status fn_out_nested(struct fn_out *out, const val_ref *items, uint32_t n, uint64_t levels)
+{
+    // Built bottom up, each level would copy the one inside it: the sizes come first, then the bytes outward in.
+    uint64_t body = 0, size = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        CN_TRY(item_size(&items[i], &size));
+        body += size;
+    }
+    uint64_t whole = 1 + base_leb128_size(n) + base_leb128_size(body) + body;
+    for (uint64_t k = 0; k < levels; k++) whole += 2 + base_leb128_size(whole);
+    for (uint64_t k = 0; k < levels; k++) {
+        // A level's body is the one x whose size x + 2 + its LEB128 size is the level's: that sum grows with x.
+        uint64_t len = 0;
+        for (uint32_t lead = 1; lead <= 10; lead++) {
+            len = whole - 2 - lead;
+            if (base_leb128_size(len) == lead) break;
+        }
+        CN_TRY(list_head(out, 1, len));
+        whole = len;
+    }
+    CN_TRY(list_head(out, n, body));
+    const uint64_t count = out->count;
+    cn_status status = CN_OK;
+    for (uint32_t i = 0; i < n && status == CN_OK; i++) status = fn_out_item(out, &items[i]);
+    out->count = count + 1;
+    return status;
 }
 
 cn_status fn_out_key(struct fn_out *out, const uint8_t *key, uint64_t n)
@@ -171,7 +240,11 @@ static cn_status out_end(struct fn_out *out, val_ref *result, bool keep)
         out->large = false;
         memcpy(built.u.raw, &loc, sizeof loc);
     } else {
-        status = val_builder_finish(&out->builder, &built);
+        // Items an expression made were checked when made; walking them again at each level of a nested list is
+        // quadratic.
+        status = out->raw || out->builder.tag != FMT_TAG_LIST
+                     ? val_builder_finish(&out->builder, &built)
+                     : val_builder_finish_items(&out->builder, out->count, &built);
         if (status == CN_OK && out->tag == FMT_TAG_SET) {
             if (built.tag == FMT_TAG_LOB_REF)
                 ((lob_loc *)(void *)built.u.raw)->lob.inner_tag = FMT_TAG_SET;

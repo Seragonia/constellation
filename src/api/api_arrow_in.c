@@ -412,7 +412,9 @@ static cn_status node_build(struct api_arrow_in *ai, uint32_t index, const struc
     }
     if (f[0] == 'w' && f[1] == ':') {
         n->width = (uint32_t)strtoul(f + 2, nullptr, 10);
-        n->kind = n->width == 16 && slice_is(type, "uuid") ? AI_UUID : AI_FIXED_BYTES;
+        const bool uuid = slice_is(type, "uuid") ||
+                          slice_is(metadata_find(schema->metadata, "ARROW:extension:name"), "arrow.uuid");
+        n->kind = n->width == 16 && uuid ? AI_UUID : AI_FIXED_BYTES;
         return CN_OK;
     }
     if (f[0] == 'd' && f[1] == ':') {

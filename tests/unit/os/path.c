@@ -169,13 +169,27 @@ CN_TEST(u_os_identity_alias)
     os_test_remove(dir);
 }
 
+CN_TEST(u_os_long_prefix)
+{
+    char dir[OS_TEST_PATH], path[OS_TEST_PATH], extended[OS_TEST_PATH + 4];
+    os_test_dir("prefix", dir);
+    os_test_join(path, dir, "x.db");
+    os_file *file = nullptr;
+    CN_CHECK(os_file_open(path, OS_WRITE | OS_CREATE_NEW, &file, nullptr) == CN_OK);
+    os_file_close(file);
+    snprintf(extended, sizeof extended, "\\\\?\\%s", path);
+    os_file_id id;
+    CN_CHECK(os_path_identity(path, &id) == CN_OK && identity_is(extended, &id));
+    os_test_remove(dir);
+}
+
 CN_TEST(u_os_not_local)
 {
     os_file_id id;
     os_file *file = nullptr;
     os_dir *dir_handle = nullptr;
     const char *refused[] = {
-        "\\\\server\\share\\x.db", "//server/share/x.db",   "\\\\?\\C:\\x.db",
+        "\\\\server\\share\\x.db", "//server/share/x.db",
         "\\\\.\\PhysicalDrive0",   "\\\\?\\UNC\\server\\x", "\\\\127.0.0.1\\c$\\x.db",
     };
     for (uint32_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {

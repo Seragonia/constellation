@@ -167,6 +167,7 @@ struct val_num {
     uint64_t exp_abs;
     uint64_t n_digits;
     uint64_t n_base100;
+    int64_t scale; /* a decimal's digits after the point: 1.0 and 1.00 are one value but two SPARQL terms */
     uint32_t top_digits;
     uint32_t shift;
     uint8_t number_class;

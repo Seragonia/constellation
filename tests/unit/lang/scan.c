@@ -295,6 +295,16 @@ static void graphql_body(void *arg, uint32_t, int *failed)
     CN_CHECK(scan_is(test, "\"\\uD83D\"", graphql, LANG_IDENT_ASCII, "!4@1"));
     CN_CHECK(scan_is(test, "\"\\u{110000}\"", graphql, LANG_IDENT_ASCII, "!4@1"));
     CN_CHECK(scan_is(test, "\"\\U00000041\"", graphql, LANG_IDENT_ASCII, "!2@1"));
+    CN_CHECK(scan_is(test, "\"\\'\"", graphql, LANG_IDENT_ASCII, "!2@1"));
+    // Numbers: an integer part without a leading zero, and nothing that reads on as a number.
+    uint32_t numbers = graphql | LANG_SCAN_NUMBER_GRAPHQL;
+    CN_CHECK(scan_is(test, "0 10 0.5 1.5e3", numbers, LANG_IDENT_ASCII, "4:0 4:10 5:0.5 5:1.5e3"));
+    // A number never starts at '.': here the table's '.' and 5; GraphQL has no '.' token, so its parser refuses it.
+    CN_CHECK(scan_is(test, ".5", numbers, LANG_IDENT_ASCII, "44:. 4:5"));
+    CN_CHECK(scan_is(test, "01", numbers, LANG_IDENT_ASCII, "!3@0"));
+    CN_CHECK(scan_is(test, "01.5", numbers, LANG_IDENT_ASCII, "!3@0"));
+    CN_CHECK(scan_is(test, "1.", numbers, LANG_IDENT_ASCII, "!3@0"));
+    CN_CHECK(scan_is(test, "1.5.", numbers, LANG_IDENT_ASCII, "!3@0"));
     // Block strings: common indent removed, blank first and last lines dropped, \""" kept as """, no other escape.
     CN_CHECK(scan_is(test, "\"\"\"\n    Hello,\n      World!\n\n    Yours,\n      \\\"\"\" \\n\n  \"\"\"", graphql,
                      LANG_IDENT_ASCII, "6:Hello,\n  World!\n\nYours,\n  \"\"\" \\n"));

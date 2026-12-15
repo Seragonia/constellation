@@ -3,8 +3,10 @@ downloads/ucd-17.0.0: XID_Start, XID_Continue, Alphabetic, Lowercase and Upperca
 White_Space (PropList.txt), the
 simple case folding (statuses C and S of CaseFolding.txt), the full upper and lower case mappings (UnicodeData.txt
 simple mappings, replaced by the unconditional SpecialCasing.txt ones), the general category (UnicodeData.txt), the
-script (Scripts.txt, with the names of PropertyValueAliases.txt) and the block (Blocks.txt). With --check it writes
-nothing and fails when the checked-in file differs from what it would write.
+script (Scripts.txt, with the names of PropertyValueAliases.txt), the block (Blocks.txt), and for normalization the
+canonical combining classes, the full canonical and compatibility decompositions and the primary composites
+(UnicodeData.txt, less the composition exclusions below). With --check it writes nothing and fails when the checked-in
+file differs from what it would write.
 """
 
 import re
@@ -19,6 +21,16 @@ PROPERTY_LINE = re.compile(r"^([0-9A-F]{4,6})(?:\.\.([0-9A-F]{4,6}))?\s*;\s*(\w+
 FOLD_LINE = re.compile(r"^([0-9A-F]{4,6});\s*([CS]);\s*([0-9A-F]{4,6});")
 BLOCK_LINE = re.compile(r"^([0-9A-F]{4,6})\.\.([0-9A-F]{4,6});\s*(.+?)\s*$")
 PER_LINE = 6
+# The script-specific and post-composition-version exclusions of CompositionExclusions.txt, which downloads/ lacks;
+# singletons and non-starter decompositions, the rest of Full_Composition_Exclusion, are derived from UnicodeData.txt.
+COMPOSITION_EXCLUSIONS = (
+    (0x0958, 0x095F), (0x09DC, 0x09DD), (0x09DF, 0x09DF), (0x0A33, 0x0A33), (0x0A36, 0x0A36), (0x0A59, 0x0A5B),
+    (0x0A5E, 0x0A5E), (0x0B5C, 0x0B5D), (0x0F43, 0x0F43), (0x0F4D, 0x0F4D), (0x0F52, 0x0F52), (0x0F57, 0x0F57),
+    (0x0F5C, 0x0F5C), (0x0F69, 0x0F69), (0x0F76, 0x0F76), (0x0F78, 0x0F78), (0x0F93, 0x0F93), (0x0F9D, 0x0F9D),
+    (0x0FA2, 0x0FA2), (0x0FA7, 0x0FA7), (0x0FAC, 0x0FAC), (0x0FB9, 0x0FB9), (0xFB1D, 0xFB1D), (0xFB1F, 0xFB1F),
+    (0xFB2A, 0xFB36), (0xFB38, 0xFB3C), (0xFB3E, 0xFB3E), (0xFB40, 0xFB41), (0xFB43, 0xFB44), (0xFB46, 0xFB4E),
+    (0x2ADC, 0x2ADC), (0x1D15E, 0x1D164), (0x1D1BB, 0x1D1C0),
+)
 CASE_SEQUENCE = 3
 CATEGORY_ORDER = (
     "Lu", "Ll", "Lt", "Lm", "Lo", "Mn", "Mc", "Me", "Nd", "Nl", "No", "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po",
@@ -113,6 +125,59 @@ def categories_of(path):
         else:
             entries.append((point, point, fields[2]))
     return entries
+
+
+def normalization_of(path):
+    """(combining class runs, decomposition rows, sequence pool, longest decomposition, composite rows): each row
+    (code point, canonical offset, canonical length, compatibility offset, compatibility length) into the pool of
+    fully decomposed sequences; each composite row (first, second, composite), sorted. Hangul syllables are left to
+    the algorithm, but decomposed where a compatibility decomposition gives one."""
+    classes, raw = {}, {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        fields = line.split(";")
+        point = int(fields[0], 16)
+        if fields[3] != "0":
+            classes[point] = int(fields[3])
+        if fields[5]:
+            parts = fields[5].split()
+            compat = parts[0].startswith("<")
+            raw[point] = (compat, tuple(int(part, 16) for part in parts[1 if compat else 0 :]))
+
+    def full(point, compat):
+        out, todo = [], [point]
+        while todo:
+            each = todo.pop()
+            entry = raw.get(each)
+            if 0xAC00 <= each < 0xAC00 + 11172:
+                index = each - 0xAC00
+                jamo = [0x1100 + index // 588, 0x1161 + index % 588 // 28, 0x11A7 + index % 28]
+                out += jamo if jamo[2] != 0x11A7 else jamo[:2]
+            elif entry is None or (entry[0] and not compat):
+                out.append(each)
+            else:
+                todo.extend(reversed(entry[1]))
+        return out
+
+    rows, pool, longest = [], [], 0
+    for point in sorted(raw):
+        cells = [point]
+        for compat in (False, True):
+            sequence = full(point, compat)
+            longest = max(longest, len(sequence))
+            if sequence == [point]:
+                cells += [0, 0]
+            else:
+                cells += [len(pool), len(sequence)]
+                pool += sequence
+        rows.append(cells)
+    excluded = {point for first, last in COMPOSITION_EXCLUSIONS for point in range(first, last + 1)}
+    composites = []
+    for point, (compat, parts) in raw.items():
+        if compat or len(parts) != 2 or point in excluded or classes.get(point, 0) or classes.get(parts[0], 0):
+            continue
+        composites.append((parts[0], parts[1], point))
+    class_runs = runs_of([(point, point, value) for point, value in classes.items()])
+    return class_runs, rows, pool, longest, sorted(composites)
 
 
 def scripts_of(path):
@@ -228,6 +293,14 @@ def render():
     block_runs = runs_of(block_entries)
     lines += array("ucd_block_runs", "uint32_t", [(f"0x{a:06X}", f"0x{b:06X}", str(v)) for a, b, v in block_runs])
     lines += strings("ucd_block_names", block_names)
+
+    class_runs, decompositions, pool, longest, composites = normalization_of(UCD_DIR / "UnicodeData.txt")
+    lines += array("ucd_class_runs", "uint32_t", [(f"0x{a:06X}", f"0x{b:06X}", str(v)) for a, b, v in class_runs])
+    decomposition_rows = [(f"0x{row[0]:06X}",) + tuple(str(cell) for cell in row[1:]) for row in decompositions]
+    lines += array("ucd_decomposition", "uint32_t", decomposition_rows)
+    lines += array("ucd_decomposition_pool", "uint32_t", [(f"0x{point:06X}",) for point in pool])
+    lines += array("ucd_composite", "uint32_t", [tuple(f"0x{c:06X}" for c in row) for row in composites])
+    lines.append(f"#define UCD_DECOMPOSITION_MAX {longest}")
     lines.append("// clang-format on")
     return "\n".join(lines) + "\n"
 

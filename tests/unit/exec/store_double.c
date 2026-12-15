@@ -540,6 +540,15 @@ cn_status store_iter_open(struct store_iter *iter, struct txn *, const struct ru
     return CN_OK;
 }
 
+cn_status store_iter_node_end(struct store_iter *iter, cn_slice prefix, uint64_t *last)
+{
+    const struct store_rows *rows;
+    cn_status status;
+    while ((status = store_iter_next_rows(iter, &rows)) == CN_OK)
+        *last = base_be64(rows->row[rows->n - 1].key.ptr + prefix.len);
+    return status == CN_EOF ? CN_OK : status;
+}
+
 cn_status store_iter_range(struct store_iter *iter, cn_slice low, cn_slice high)
 {
     const struct sd_iter *state = (const struct sd_iter *)iter->opaque;

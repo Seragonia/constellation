@@ -7,6 +7,7 @@
 #include "constellation.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define WIN32_LEAN_AND_MEAN
@@ -20,6 +21,21 @@ static inline void scratch_path(char *out, size_t cap, const char *name)
     CreateDirectoryA(CN_SCRATCH_DIR, nullptr);
     snprintf(out, cap, "%s/%s_%lu.cndb", CN_SCRATCH_DIR, name, GetCurrentProcessId());
     DeleteFileA(out);
+}
+
+/* The smallest limit cn_open accepts at N workers, read from the refusal of a smaller one. */
+static inline uint64_t api_minimum_memory(uint32_t threads)
+{
+    char path[MAX_PATH];
+    cn_error error;
+    cn_db database;
+    scratch_path(path, sizeof path, "operators_smallest");
+    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
+                               .struct_size = sizeof options, .memory_limit = 1u << 20, .threads = threads};
+    if (cn_open(path, strlen(path), &options, &database, &error) != CN_ERR_LIMIT_TOO_SMALL) return 0;
+    const char *digits = strpbrk(cn_error_message(&error), "0123456789");
+    DeleteFileA(path);
+    return digits == nullptr ? 0 : strtoull(digits, nullptr, 10);
 }
 
 static inline cn_status db_open_at(const char *path, cn_db *out)
@@ -37,6 +53,25 @@ static inline bool all_closed(cn_db database)
     for (uint32_t kind = CN_KIND_CONN; kind < CN_KINDS; kind++)
         if (counts[kind] != 0) return false;
     return true;
+}
+
+static inline int64_t query_i64(cn_conn conn, const char *text)
+{
+    cn_stmt stmt;
+    cn_result result;
+    cn_batch batch;
+    cn_value value;
+    int64_t got = -1;
+    if (cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, &stmt, nullptr) != CN_OK) return -1;
+    if (cn_execute(stmt, &result, nullptr) == CN_OK) {
+        if (cn_result_next(result, &batch, nullptr) == CN_OK) {
+            if (cn_batch_value(batch, 0, 0, &value) == CN_OK && value.type == CN_TYPE_INT64) got = value.u.i64;
+            cn_batch_release(batch);
+        }
+        cn_result_close(result);
+    }
+    cn_stmt_close(stmt);
+    return got;
 }
 
 /* Runs one statement to its end and closes it: the status of the first call that failed. */

@@ -16,7 +16,7 @@ extern const struct lang_production gq_grammar[GQ_PRODUCTION_COUNT];
      .flags = LANG_SCAN_KEYWORDS_FOLD | LANG_SCAN_PAREN_DECIDE | LANG_SCAN_COMMENT_SLASH | LANG_SCAN_COMMENT_DASH |   \
               LANG_SCAN_QUOTE_SINGLE | LANG_SCAN_QUOTE_DOUBLE | LANG_SCAN_QUOTE_BACKTICK | LANG_SCAN_NUMBER_HEX |      \
               LANG_SCAN_NUMBER_OCTAL_0O | LANG_SCAN_NUMBER_UNDERSCORE | LANG_SCAN_NUMBER_SUFFIX |                      \
-              LANG_SCAN_NUMBER_WORDS | LANG_SCAN_PARAM_DOLLAR | LANG_SCAN_NO_DOUBLED_QUOTE,                            \
+              LANG_SCAN_NUMBER_WORDS | LANG_SCAN_PARAM_DOLLAR | LANG_SCAN_GQL_FORMS,                                   \
      .puncts = gq_puncts,                                                                                              \
      .punct_count = GQ_PUNCT_COUNT,                                                                                    \
      .ident_class = LANG_IDENT_XID}

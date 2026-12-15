@@ -344,6 +344,11 @@ file(WRITE ${script} ".format csv\n.open ${other}\nMATCH (n:O) RETURN count(*) A
 run_stdin(${script} ${common} ${db})
 expect(".open" 0 "c\n1\nc\n2\n")
 
+file(WRITE ${script} ".format csv\nRETURN 1 AS one;\nCREATE (:Q {x: 1}),\n")
+run_stdin(${script} ${common} ${db})
+expect("input that ends inside a statement" 1 "one\n1\n")
+expect_err("input that ends inside a statement" "error 401: ")
+
 file(WRITE ${script} ".nosuch\n.format csv\nRETURN 3 AS three;\n")
 run_stdin(${script} --continue-on-error ${common} ${db})
 expect("an unknown dot command" 1 "three\n3\n")

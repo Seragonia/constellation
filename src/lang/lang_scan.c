@@ -346,7 +346,7 @@ static cn_status scan_escape(struct lang_scanner *scan, uint64_t pos, uint32_t *
     static const char simple[] = "\\\\''\"\"b\bf\fn\nr\rt\t";
     *span = 2;
     for (uint32_t i = 0; next > 0 && simple[i] != 0; i += 2) {
-        if (simple[i] == next) {
+        if (simple[i] == next && !(graphql && next == '\'')) {
             *code_point = (uint8_t)simple[i + 1];
             return CN_OK;
         }
@@ -374,7 +374,8 @@ static cn_status scan_escape(struct lang_scanner *scan, uint64_t pos, uint32_t *
         *code_point = value;
         return CN_OK;
     }
-    uint32_t digits = next == 'u' ? 4 : next == 'U' && !java && !graphql ? 8 : 0;
+    const bool gql = scan_flag(scan, LANG_SCAN_GQL_FORMS);
+    uint32_t digits = next == 'u' ? 4 : next == 'U' && !java && !graphql ? (gql ? 6 : 8) : 0;
     if (digits == 0) return scan_error(scan, LANG_DETAIL_UNEXPECTED_SYNTAX, pos, "invalid escape sequence");
     uint64_t first = pos + 2;
     // Java allows any number of u before the four digits.
@@ -503,8 +504,9 @@ static cn_status scan_number(struct lang_scanner *scan, struct lang_token *token
     CN_TRY(scan_at(scan, scan->pos + 1, &next));
     uint32_t count = 0;
     token->kind = LANG_TOK_INTEGER;
-    bool hex = (next == 'x' || next == 'X') && scan_flag(scan, LANG_SCAN_NUMBER_HEX);
-    bool octal_o = (next == 'o' || next == 'O') && scan_flag(scan, LANG_SCAN_NUMBER_OCTAL_0O);
+    const bool lower_only = scan_flag(scan, LANG_SCAN_GQL_FORMS);
+    bool hex = (next == 'x' || (next == 'X' && !lower_only)) && scan_flag(scan, LANG_SCAN_NUMBER_HEX);
+    bool octal_o = (next == 'o' || (next == 'O' && !lower_only)) && scan_flag(scan, LANG_SCAN_NUMBER_OCTAL_0O);
     bool leading_zero = false;
     if (chr == '0' && (hex || octal_o)) {
         token->flags = hex ? LANG_NUM_HEX : LANG_NUM_OCTAL;
@@ -542,6 +544,8 @@ static cn_status scan_number(struct lang_scanner *scan, struct lang_token *token
         if (is_float_suffix(chr)) token->kind = LANG_TOK_FLOAT;
         CN_TRY(scan_advance(scan, 1));
     }
+    if (scan_flag(scan, LANG_SCAN_NUMBER_GRAPHQL) && (leading_zero || chr == '.'))
+        return scan_error(scan, LANG_DETAIL_INVALID_NUMBER_LITERAL, start, "invalid number literal");
     if (leading_zero && token->kind == LANG_TOK_INTEGER) {
         if (!scan_flag(scan, LANG_SCAN_NUMBER_OCTAL_0))
             return scan_error(scan, LANG_DETAIL_INVALID_NUMBER_LITERAL, start, "a decimal literal starts with 0");
@@ -715,7 +719,8 @@ static cn_status scan_token(struct lang_scanner *scan, struct lang_token *out, c
     } else if (chr == '`' && scan_flag(scan, LANG_SCAN_QUOTE_BACKTICK)) {
         out->kind = LANG_TOK_QUOTED_NAME;
         CN_TRY(scan_quoted(scan, '`', start));
-    } else if ((chr >= '0' && chr <= '9') || (chr == '.' && next >= '0' && next <= '9')) {
+    } else if ((chr >= '0' && chr <= '9') ||
+               (chr == '.' && next >= '0' && next <= '9' && !scan_flag(scan, LANG_SCAN_NUMBER_GRAPHQL))) {
         CN_TRY(scan_number(scan, out));
     } else if ((chr == '\'' && scan_flag(scan, LANG_SCAN_QUOTE_SINGLE)) ||
                (chr == '"' && scan_flag(scan, LANG_SCAN_QUOTE_DOUBLE))) {

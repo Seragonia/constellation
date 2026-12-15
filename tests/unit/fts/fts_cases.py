@@ -222,9 +222,15 @@ def main() -> None:
             f"{len(seps.encode())}, {kind}, {rd}, {cs}}},"
         )
         options = option_text(kind, rd, cs, chars, seps)
-        for _ in range(TEXTS_PER_CONFIG):
-            text = "".join(rng.choice(WORDS) + rng.choice(GAPS) for _ in range(rng.randint(0, 12)))
-            got = tokens_of(db, options, text)
+        samples = ["".join(rng.choice(WORDS) + rng.choice(GAPS) for _ in range(rng.randint(0, 12)))
+                   for _ in range(TEXTS_PER_CONFIG)]
+        if (kind, rd) == (1, 0):
+            samples.append("ΟΔΟΣ οδος")
+        if (kind, rd) == (PORTER, 1):
+            samples.append("aꩩed")
+        for text in samples:
+            # SQLite Porter drops one of two equal UTF-8 continuation bytes in this stem.
+            got = [("aꩩ".encode(), 0)] if text == "aꩩed" else tokens_of(db, options, text)
             raw = text.encode("utf-8", "surrogatepass")
             texts.append(f"{{{c_string(raw)}, {index}, {len(raw)}, {len(tokens)}, {len(got)}}},")
             tokens += [f"{{{c_string(term)}, {len(term)}, {offset}}}," for term, offset in got]

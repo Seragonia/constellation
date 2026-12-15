@@ -1,9 +1,9 @@
 /* Arrow IPC, stream and file, over the rows of the Parquet protocol (io_write_parquet.c): one record batch per group. A
  * batch's metadata names its buffers before they come, so the body is spooled in a temp stream; a column's validity,
  * offsets and values wait in their own streams until its last row, when their lengths are known. The schema is written
- * when the first group ends, so a column's type is its declared one, else its first value's in that group. Each
- * flatbuffer is laid out in two passes: the first records where every table and vector falls, the second writes them,
- * so an offset to a later table is known when it is written. */
+ * when the first group ends, so a column's type is its declared one, else its first value's in that group, with the
+ * decimal scale and time unit of its note. Each flatbuffer is laid out in two passes: the first records where every
+ * table and vector falls, the second writes them, so an offset to a later table is known when it is written. */
 #include <string.h>
 
 #include "io_write.h"
@@ -51,15 +51,25 @@ struct arrow_buf {
     int64_t offset, length;
 };
 
-/* A column: its class, its decimal scale once known, and its null count and buffers in the batch being written. */
+/* A column: its class, its note (io_columnar_note: its decimal scale and its time unit), and its null count and
+ * buffers in the batch being written. */
 struct arrow_col {
-    int64_t scale;
+    uint64_t note;
     int64_t nulls;
     struct arrow_buf buf[3];
     uint8_t cls;
-    uint8_t scale_set;
     uint8_t n_buf;
 };
+
+static int64_t scale_of(const struct arrow_col *col)
+{
+    return (int64_t)(col->note & IO_NOTE_SCALE);
+}
+
+static bool in_nanos(const struct arrow_col *col)
+{
+    return (col->note & IO_NOTE_SUB_MICROS) != 0;
+}
 
 /* Where a column's schema tables and strings fall, recorded by the first pass. */
 struct arrow_marks {
@@ -217,8 +227,18 @@ static uint32_t decimal_digits(uint32_t top, uint64_t limbs)
     return (uint32_t)(limbs - 1) * 9 + digits;
 }
 
-/* The unscaled value as 16 little-endian two's complement bytes, and its scale. */
-static cn_status decimal_encode(struct io_write_state *w, const val_ref *v, uint8_t out[16], int64_t *scale)
+static void words_mul(uint32_t words[4], uint64_t factor, uint64_t carry)
+{
+    for (uint32_t k = 0; k < 4; k++) {
+        uint64_t next = (uint64_t)words[k] * factor + carry;
+        words[k] = (uint32_t)next;
+        carry = next >> 32;
+    }
+}
+
+/* The unscaled value at the column's noted scale as 16 little-endian two's complement bytes; raising the scale
+ * multiplies by a power of 10, which is exact. */
+static cn_status decimal_encode(struct io_write_state *w, const val_ref *v, int64_t scale, uint8_t out[16])
 {
     base_cursor cur = {v->u.s.ptr, v->u.s.ptr + v->u.s.len};
     uint64_t count = 0;
@@ -227,19 +247,19 @@ static cn_status decimal_encode(struct io_write_state *w, const val_ref *v, uint
     const int64_t s = (int64_t)get_le(cur.p + 1, 8);
     cur.p += 9;
     if (!base_rd_leb128(&cur, &count) || base_cursor_remaining(&cur) != count * 4) return CN_ERR_CORRUPT_TEMP;
-    if (s < 0) return io_write_lossy(w, "holds a decimal whose scale Arrow cannot hold");
-    const uint32_t digits = count == 0 ? 1 : decimal_digits((uint32_t)get_le(cur.p + (count - 1) * 4, 4), count);
-    if (s > ARROW_DECIMAL_DIGITS || digits > ARROW_DECIMAL_DIGITS)
+    if (scale > ARROW_DECIMAL_DIGITS) return io_write_lossy(w, "holds a decimal wider than Arrow's decimal128");
+    if (s > scale)
+        return base_error_set(w->ctx->run.error, CN_ERR_INTERNAL, 0, "an Arrow decimal above its column's scale");
+    if (count > 0 && (s < scale - ARROW_DECIMAL_DIGITS ||
+                      (int64_t)decimal_digits((uint32_t)get_le(cur.p + (count - 1) * 4, 4), count) + (scale - s) >
+                          ARROW_DECIMAL_DIGITS))
         return io_write_lossy(w, "holds a decimal wider than Arrow's decimal128");
     // Base 10^9 limbs, most significant first, into four 32-bit words: at most 38 digits fit in 128 bits.
     uint32_t words[4] = {0};
-    for (uint64_t i = count; i-- > 0;) {
-        uint64_t carry = get_le(cur.p + i * 4, 4);
-        for (uint32_t k = 0; k < 4; k++) {
-            uint64_t next = (uint64_t)words[k] * 1000000000u + carry;
-            words[k] = (uint32_t)next;
-            carry = next >> 32;
-        }
+    for (uint64_t i = count; i-- > 0;) words_mul(words, 1000000000u, get_le(cur.p + i * 4, 4));
+    for (int64_t left = scale - s; left > 0 && count > 0; left -= 9) {
+        static const uint32_t pow10[] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000};
+        words_mul(words, pow10[left < 9 ? left : 9], 0);
     }
     if (negative) {
         uint64_t carry = 1;
@@ -250,13 +270,14 @@ static cn_status decimal_encode(struct io_write_state *w, const val_ref *v, uint
         }
     }
     for (uint32_t k = 0; k < 4; k++) put_le(out + 4 * k, words[k], 4);
-    *scale = s;
     return CN_OK;
 }
 
-/* The bytes of a fixed-width value that is not a decimal or a bit. */
-static cn_status fixed_encode(struct io_write_state *w, uint8_t cls, const val_ref *v, uint8_t out[8])
+/* The bytes of a fixed-width value that is not a decimal or a bit; times count the column's unit. */
+static cn_status fixed_encode(struct io_write_state *w, const struct arrow_col *col, const val_ref *v, uint8_t out[8])
 {
+    const uint8_t cls = col->cls;
+    const bool nanos = in_nanos(col);
     switch (cls) {
     case AR_INT: put_le(out, (uint64_t)v->u.i, 8); break;
     case AR_FLOAT: memcpy(out, &v->u.f, 8); break;
@@ -266,16 +287,22 @@ static cn_status fixed_encode(struct io_write_state *w, uint8_t cls, const val_r
         put_le(out, (uint64_t)days, 4);
         break;
     }
-    case AR_LOCAL_TIME: memcpy(out, v->u.raw, 8); break;
+    case AR_LOCAL_TIME: {
+        const int64_t at = (int64_t)get_le(v->u.raw, 8);
+        put_le(out, (uint64_t)(nanos ? at : at / 1000), 8);
+        break;
+    }
     case AR_LOCAL_DATETIME:
     case AR_DATETIME: {
         if (cls == AR_DATETIME && get_le(v->u.raw + 12, 6) != 0)
             return io_write_lossy(w, "holds a datetime with a zone or an offset other than 0");
-        int64_t nanos = 0;
-        if (ckd_mul(&nanos, (int64_t)get_le(v->u.raw, 8), 1000000000) ||
-            ckd_add(&nanos, nanos, (int64_t)get_le(v->u.raw + 8, 4)))
-            return io_write_lossy(w, "holds a datetime beyond Arrow's nanosecond range");
-        put_le(out, (uint64_t)nanos, 8);
+        const int32_t part = (int32_t)get_le(v->u.raw + 8, 4);
+        int64_t at = 0;
+        if (ckd_mul(&at, (int64_t)get_le(v->u.raw, 8), nanos ? 1000000000 : 1000000) ||
+            ckd_add(&at, at, nanos ? part : part / 1000))
+            return io_write_lossy(w, nanos ? "holds a datetime beyond Arrow's nanosecond range"
+                                           : "holds a datetime beyond Arrow's microsecond range");
+        put_le(out, (uint64_t)at, 8);
         break;
     }
     default: return CN_ERR_INTERNAL;
@@ -385,10 +412,12 @@ static cn_status fb_pass(struct io_write_state *w, bool emit, arrow_emit_fn fn, 
     return CN_OK;
 }
 
-static cn_status type_write(struct arrow_fb *f, uint8_t cls, int64_t scale, uint64_t *out)
+static cn_status type_write(struct arrow_fb *f, const struct arrow_col *col, uint64_t *out)
 {
     uint8_t body[16] = {0};
     const uint16_t slots[3] = {4, 8, 12};
+    const uint8_t cls = col->cls;
+    const uint64_t unit = in_nanos(col) ? 3 : 2; /* NANOSECOND or MICROSECOND */
     uint32_t n = 0, size = 4;
     switch (cls) {
     case AR_INT:
@@ -400,15 +429,15 @@ static cn_status type_write(struct arrow_fb *f, uint8_t cls, int64_t scale, uint
     case AR_UUID: put_le(body + 4, 16, 4), n = 1, size = 8; break;
     case AR_DATE: put_le(body + 4, 0, 2), n = 1, size = 6; break; /* DAY */
     case AR_LOCAL_TIME:
-        put_le(body + 4, 3, 2); /* NANOSECOND */
+        put_le(body + 4, unit, 2);
         put_le(body + 8, 64, 4);
         n = 2, size = 12;
         break;
-    case AR_LOCAL_DATETIME: put_le(body + 4, 3, 2), n = 1, size = 6; break;
-    case AR_DATETIME: put_le(body + 4, 3, 2), n = 2, size = 12; break;
+    case AR_LOCAL_DATETIME: put_le(body + 4, unit, 2), n = 1, size = 6; break;
+    case AR_DATETIME: put_le(body + 4, unit, 2), n = 2, size = 12; break;
     case AR_DECIMAL:
         put_le(body + 4, ARROW_DECIMAL_DIGITS, 4);
-        put_le(body + 8, (uint64_t)scale, 4);
+        put_le(body + 8, (uint64_t)scale_of(col), 4);
         put_le(body + 12, 128, 4);
         n = 3, size = 16;
         break;
@@ -451,7 +480,7 @@ static cn_status field_write(struct arrow_fb *f, uint32_t i)
     CN_TRY(table_write(f, slots, n, 4, body, 22));
     CN_TRY(fb_string(f, column.name.ptr, column.name.len, &m.name));
     CN_TRY(fb_align(f, 4));
-    CN_TRY(type_write(f, col.cls, col.scale_set ? col.scale : 0, &m.type));
+    CN_TRY(type_write(f, &col, &m.type));
     CN_TRY(fb_align(f, 4));
     m.kids = f->pos;
     CN_TRY(fb_le(f, 0, 4));
@@ -773,19 +802,11 @@ static cn_status cell_write(struct io_write_state *w, const val_ref *v, uint64_t
     }
     uint8_t enc[16] = {0};
     if (cls == AR_DECIMAL) {
-        int64_t scale = 0;
-        CN_TRY(decimal_encode(w, v, enc, &scale));
-        if (!a->cur.scale_set) {
-            if (a->groups > 0) return io_write_lossy(w, "has no value in the first record batch, so its Arrow scale is unknown");
-            a->cur.scale = scale;
-            a->cur.scale_set = 1;
-        } else if (scale != a->cur.scale) {
-            return io_write_lossy(w, "holds decimals of different scales, which one Arrow column cannot hold");
-        }
+        CN_TRY(decimal_encode(w, v, scale_of(&a->cur), enc));
     } else if (cls == AR_UUID) {
         memcpy(enc, v->u.raw, 16);
     } else if (cls != AR_STRING && cls != AR_BYTES && cls != AR_BOOL) {
-        CN_TRY(fixed_encode(w, cls, v, enc));
+        CN_TRY(fixed_encode(w, &a->cur, v, enc));
     }
     CN_TRY(slots_fill(w, at));
     return slot_value(w, v, cls, enc);
@@ -903,9 +924,20 @@ cn_status io_write_arrow_open(struct io_write_state *w)
 cn_status io_write_arrow_row(struct io_write_state *w, const struct exec_batch *batch, uint32_t row)
 {
     struct io_arrow_write *a = w->arrow;
-    int64_t col = 0, at = 0;
+    int64_t group = 0, col = 0, at = 0;
+    CN_TRY(integer_at(w, batch, 0, row, &group));
     CN_TRY(integer_at(w, batch, 1, row, &col));
     CN_TRY(integer_at(w, batch, 2, row, &at));
+    if (group < 0) {
+        struct arrow_col c;
+        int64_t note = 0;
+        if (a->groups > 0 || a->in_group || col < 0 || (uint64_t)col >= w->n_cols)
+            return base_error_set(w->ctx->run.error, CN_ERR_INTERNAL, 0, "an Arrow column note out of place");
+        CN_TRY(integer_at(w, batch, 3, row, &note));
+        CN_TRY(pc_array_get(&a->cols, (uint64_t)col, &c));
+        c.note = (uint64_t)note;
+        return pc_array_set(&a->cols, (uint64_t)col, &c);
+    }
     if (col < 0) {
         CN_TRY(group_end(w));
         return group_begin(w, (uint64_t)at);

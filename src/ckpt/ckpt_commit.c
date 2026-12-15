@@ -255,8 +255,12 @@ static void lead_batch(struct ckpt *ckp)
             cn_status status = log_reserve(&ckp->log, rec->blocks, &rec->epoch_tag);
             if (status != CN_OK) {
                 if (taken > 0) break;
-                if (rec->ticket == 0 && ckpt_request(ckp, CKPT_REASON_LOG, &rec->ticket) == CN_OK) break;
-                rec->status = ckp->ended_status != CN_OK ? ckp->ended_status : status;
+                if (rec->ticket != 0 && ckp->ended_status != CN_OK)
+                    status = ckp->ended_status;
+                else
+                    status = ckpt_request(ckp, CKPT_REASON_LOG, &rec->ticket);
+                if (status == CN_OK) break;
+                rec->status = status;
                 continue;
             }
         }
@@ -450,6 +454,7 @@ static struct ckpt_commit *commit_of(struct ckpt *ckp, struct txn *txn)
 
 static cn_status commit_end(struct ckpt *ckp, struct ckpt_commit *rec, cn_status status, struct cn_commit_info *out)
 {
+    CN_ASSERT(status < 800 || status >= 900);
     if (out != nullptr && status == CN_OK) {
         out->csn = rec->csn;
         out->log_bytes = rec->ckpt_path ? 0 : txn_log_bytes(rec->txn);
@@ -464,8 +469,7 @@ static cn_status commit_end(struct ckpt *ckp, struct ckpt_commit *rec, cn_status
     return status;
 }
 
-/* P1: a pending repair first, then the path, then on the log path the blocks; a full run asks for a checkpoint and
- * waits for it once. */
+/* P1: a pending repair first, then the path, then on the log path the blocks; a full run asks for a checkpoint. */
 static cn_status choose_path(struct ckpt *ckp, struct ckpt_commit *rec)
 {
     if (rec->phase == PHASE_NEW && atomic_load(&ckp->repair_pending)) {
@@ -544,10 +548,16 @@ cn_status ckpt_commit_owned(struct ckpt *ckp, struct txn *txn, struct sch_wait_d
         rec->phase = PHASE_QUEUED;
         enqueue(ckp, rec, owner != nullptr);
     }
-    if (rec->phase == PHASE_LOG_FULL) {
+    while (rec->phase == PHASE_LOG_FULL) {
         CN_TRY(await(&ckp->ended, rec->ticket, wait));
+        if (owner != nullptr && sch_cancelled(owner)) return commit_end(ckp, rec, CN_ERR_CANCELLED, out);
+        if (ckpt_halted(ckp) != CN_OK) return commit_end(ckp, rec, CN_ERR_IO_HALTED, out);
         cn_status status = log_reserve(&ckp->log, rec->blocks, &rec->epoch_tag);
-        if (status != CN_OK && ckp->ended_status != CN_OK) status = ckp->ended_status;
+        if (status == CN_ERR_LOG_FULL) {
+            status = ckp->ended_status;
+            if (status == CN_OK) status = ckpt_request(ckp, CKPT_REASON_LOG, &rec->ticket);
+            if (status == CN_OK) continue;
+        }
         if (status != CN_OK) return commit_end(ckp, rec, status, out);
         rec->phase = PHASE_QUEUED;
         enqueue(ckp, rec, owner != nullptr);

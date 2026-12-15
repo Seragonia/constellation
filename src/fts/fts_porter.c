@@ -144,7 +144,8 @@ void fts_porter_stem(uint8_t *buf, uint32_t *len)
     const struct porter_rule *removed = apply(buf, &n, step1b);
     if (removed != nullptr && removed->output[0] == 0 && apply(buf, &n, step1b2) == nullptr) {
         uint8_t last = buf[n - 1];
-        if (!is_vowel(last, false) && last != 'l' && last != 's' && last != 'z' && n > 1 && last == buf[n - 2])
+        if (last < 0x80 && !is_vowel(last, false) && last != 'l' && last != 's' && last != 'z' && n > 1 &&
+            last == buf[n - 2])
             n--;
         else if (m_eq1(buf, n) && o_star(buf, n))
             buf[n++] = 'e';

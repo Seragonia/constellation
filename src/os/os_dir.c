@@ -169,6 +169,13 @@ static cn_status os_dir_flush(const os_dir *dir)
     return status;
 }
 
+static bool retry_sharing(cn_status status, DWORD attempt)
+{
+    if (attempt >= 9 || (status != CN_ERR_LOCKED && status != CN_ERR_FILE_ACCESS_DENIED)) return false;
+    Sleep(25 * (attempt + 1));
+    return true;
+}
+
 cn_status os_dir_publish(const os_dir *dir, os_file *staged, const char *final_name, bool *published)
 {
     *published = false;
@@ -180,11 +187,15 @@ cn_status os_dir_publish(const os_dir *dir, os_file *staged, const char *final_n
     rename->RootDirectory = dir->handle;
     rename->FileNameLength = (DWORD)(chars * sizeof(wchar_t));
     IO_STATUS_BLOCK io_status;
-    os_count(OS_CALL_OTHER);
-    NTSTATUS status =
-        NtSetInformationFile(staged->handle, &io_status, buffer, sizeof(buffer), OS_FILE_RENAME_INFORMATION);
-    DWORD os_err = 0;
-    if (!NT_SUCCESS(status)) return os_nt_status(status, &os_err);
+    for (DWORD attempt = 0;; attempt++) {
+        os_count(OS_CALL_OTHER);
+        NTSTATUS status =
+            NtSetInformationFile(staged->handle, &io_status, buffer, sizeof(buffer), OS_FILE_RENAME_INFORMATION);
+        if (NT_SUCCESS(status)) break;
+        DWORD os_err = 0;
+        cn_status error = os_nt_status(status, &os_err);
+        if (!retry_sharing(error, attempt)) return error;
+    }
     *published = true;
     return os_dir_flush(dir);
 }
@@ -260,7 +271,7 @@ cn_status os_dir_next(const os_dir *dir, bool restart, char *name, uint32_t cap,
     }
 }
 
-cn_status os_dir_clear(const os_dir *dir)
+static cn_status clear_once(const os_dir *dir)
 {
     // A stack of open subdirectories: the deepest is emptied, then removed, and its parent scanned again.
     HANDLE open[OS_CLEAR_DEPTH + 1] = {dir->handle};
@@ -306,6 +317,15 @@ cn_status os_dir_clear(const os_dir *dir)
     return status;
 }
 
+cn_status os_dir_clear(const os_dir *dir)
+{
+    cn_status status;
+    DWORD attempt = 0;
+    do status = clear_once(dir);
+    while (retry_sharing(status, attempt++));
+    return status;
+}
+
 cn_status os_dir_remove(const os_dir *dir, const char *name)
 {
     const struct os_open_request req = {
@@ -316,9 +336,15 @@ cn_status os_dir_remove(const os_dir *dir, const char *name)
     };
     HANDLE handle = nullptr;
     DWORD os_err = 0;
-    CN_TRY(os_dir_name_open(dir, name, true, &req, &handle, &os_err));
-    cn_status status = os_handle_dispose(handle);
-    CloseHandle(handle);
+    cn_status status;
+    DWORD attempt = 0;
+    do {
+        status = os_dir_name_open(dir, name, true, &req, &handle, &os_err);
+        if (status == CN_OK) {
+            status = os_handle_dispose(handle);
+            CloseHandle(handle);
+        }
+    } while (retry_sharing(status, attempt++));
     return status;
 }
 

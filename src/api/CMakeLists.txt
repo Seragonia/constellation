@@ -25,8 +25,13 @@ if(CN_API_ENGINE_TESTS)
   target_include_directories(unit_api_engine PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit ${CMAKE_SOURCE_DIR}/bindings/common)
   target_compile_definitions(unit_api_engine PRIVATE CN_SCRATCH_DIR="${CMAKE_SOURCE_DIR}/out/api_scratch")
   target_compile_definitions(unit_api_engine PRIVATE IO_TEST_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/unit/io/data")
-  target_link_libraries(unit_api_engine PRIVATE api)
+  target_link_libraries(unit_api_engine PRIVATE api advapi32)
   cn_add_test(unit_api_engine)
+  # The whole engine suite on real files runs past 300 s in release alone.
+  set_tests_properties(unit_api_engine PROPERTIES TIMEOUT 1500)
+  # The 4 GiB string results run alone, with the time they need; the whole-suite run skips them.
+  cn_add_test(x_api_engine_string_4g COMMAND unit_api_engine x_api_engine_string_4g)
+  set_tests_properties(x_api_engine_string_4g PROPERTIES TIMEOUT 1800 ENVIRONMENT CN_STRING_4G=1)
 endif()
 
 # f_api_open_sweep, f_api_call_sweep: the api and every library under it that reaches the OS, compiled again for
@@ -111,6 +116,8 @@ if(CN_API_SIM_TESTS AND TARGET os_sim)
   target_compile_definitions(unit_api_sim PRIVATE CN_BUILDING MEM_TEST_FAULTS SCH_TEST_FAULTS)
   target_link_libraries(unit_api_sim PRIVATE ${sim_plain} os_sim)
   cn_add_test(unit_api_sim)
+  # The call and spill sweeps run past 300 s in release on a loaded machine, and the simulator further in debug.
+  set_tests_properties(unit_api_sim PROPERTIES TIMEOUT 1500)
 endif()
 
 # The benchmark program of docs/bench/first-numbers.md: built with the tree, run by hand, not a test.

@@ -94,7 +94,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                                  .delimiter = (data[0] & 4) != 0 ? '\t' : 0};
     struct io_csv_dialect dialect;
     struct base_error error = {0};
-    CN_ASSERT(io_csv_dialect_from(&options, false, &dialect, &error) == CN_OK);
+    CN_ASSERT(io_csv_dialect_from(&options, IO_FMT_CSV, &dialect, &error) == CN_OK);
     uint32_t n = (uint32_t)size - 1;
     memcpy(bytes, data + 1, n);
     for (uint32_t pos = 0; pos < n;) {

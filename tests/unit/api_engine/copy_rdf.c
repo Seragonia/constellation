@@ -106,7 +106,12 @@ CN_TEST(u_api_copy_rdf)
     CN_CHECK(copy_run(conn, "COPY _ FROM $data {format: 'nquads'}", quads, cells) == CN_OK);
     CN_CHECK(cells[0] == 4 && cells[3] == 3 && cells[5] == 1);
     CN_CHECK(sparql_rows(conn, "SELECT * WHERE { GRAPH <http://ex/g1> { ?s ?p ?o } }") == 3);
-    CN_CHECK(sparql_rows(conn, "SELECT ?s WHERE { GRAPH <http://ex/g1> { ?s <http://ex/score> 7 } }") == 1);
+    // "7"^^xsd:int keeps its datatype: another term than 7, one value with it.
+    CN_CHECK(sparql_rows(conn, "SELECT ?s WHERE { GRAPH <http://ex/g1> { ?s <http://ex/score> 7 } }") == 0);
+    CN_CHECK(sparql_rows(conn, "SELECT ?s WHERE { GRAPH <http://ex/g1> { ?s <http://ex/score> "
+                               "\"7\"^^<http://www.w3.org/2001/XMLSchema#int> } }") == 1);
+    CN_CHECK(sparql_rows(conn, "SELECT ?s WHERE { GRAPH <http://ex/g1> { ?s <http://ex/score> ?v FILTER (?v = 7) } }") ==
+             1);
     // _:b1 of the second source is another blank node than the first's.
     CN_CHECK(sparql_rows(conn, "SELECT ?x WHERE { <http://ex/alice> <http://ex/knows> ?x . "
                                "GRAPH <http://ex/g1> { ?x <http://ex/name> \"Dan\" } }") == 0);
@@ -448,6 +453,7 @@ CN_TEST(u_sparql_silent_scope)
     CN_CHECK(sparql_rows(conn, "SELECT ?s WHERE { ?s ?p ?o }") == 0);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
 
+    options.memory_limit = api_minimum_memory(2);
     options.temp_max_bytes = 1ull << 20;
     CN_CHECK(cn_open(path, strlen(path), &options, &database, nullptr) == CN_OK);
     CN_CHECK(cn_fs_grant(database, dir, strlen(dir), CN_FS_READ, nullptr) == CN_OK);

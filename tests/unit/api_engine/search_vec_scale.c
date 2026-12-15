@@ -101,6 +101,41 @@ CN_TEST(u_vec_update_cycle)
     CN_CHECK(DeleteFileA(path));
 }
 
+CN_TEST(u_vec_recall_after_churn)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    for (uint32_t empty = 0; empty < 2; empty++) {
+        scratch_path(path, sizeof path, "vec_churn");
+        CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+        if (!empty) CN_CHECK(create_cycle_nodes(conn));
+        CN_CHECK(exec_text(conn, "CREATE VECTOR INDEX uidx FOR (n:U) ON n.v OPTIONS {indexConfig: {`vector.dimensions`: "
+                                 "2, `vector.similarity_function`: 'l2', `vector.approximate`: true}}") == CN_OK);
+        if (empty) CN_CHECK(create_cycle_nodes(conn));
+        for (uint32_t pass = 0; pass < 2; pass++) {
+            if (pass) {
+                CN_CHECK(exec_text(conn, "MATCH (n:U) WHERE n.k <= 1800 DETACH DELETE n") == CN_OK);
+                CN_CHECK(exec_text(conn, "UNWIND range(1, 1800) AS i CREATE (:U {k: i, v: vector([1000.0 + i % 97, "
+                                         "1000.0 + (i * 7) % 89], 'f32')})") == CN_OK);
+            }
+            for (uint32_t i = 0; i < 5; i++) {
+                char query[384], approx[128], exact[128];
+                uint32_t x = pass * 1000 + i * 19, y = pass * 1000 + i * 13;
+                snprintf(query, sizeof query, "CALL vector.search_approx('uidx', [%u.2, %u.4], 10) "
+                                              "YIELD node RETURN node.k", x, y);
+                CN_CHECK(search_rows(conn, query, nullptr, approx, sizeof approx) == CN_OK);
+                snprintf(query, sizeof query, "CALL vector.search_exact('U', 'v', [%u.2, %u.4], 10, 'l2') "
+                                              "YIELD node RETURN node.k", x, y);
+                CN_CHECK(search_rows(conn, query, nullptr, exact, sizeof exact) == CN_OK);
+                CN_CHECK(exact[0] && !strcmp(approx, exact));
+            }
+        }
+        CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+        CN_CHECK(cn_close(database) == CN_OK && DeleteFileA(path));
+    }
+}
+
 enum { BIG_QUERIES = 5 };
 
 /* Approximate search equals the exact one for one query of the build: every list is probed and k = 1,250 reranks

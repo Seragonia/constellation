@@ -491,9 +491,11 @@ static void export_close(exec_op *oper)
 struct transpose_state {
     uint64_t group, group_rows, group_bytes;
     uint32_t n_cols;
-    uint32_t pos; /* the live row of the input being cut */
-    uint32_t col; /* its next column */
-    bool header_due;
+    uint32_t pos;      /* the live row of the input being cut */
+    uint32_t col;      /* its next column */
+    uint32_t note_col; /* at the end, the next column whose note is given */
+    bool header_due, notes_open;
+    struct pc_array notes; /* io_columnar_note of each column */
 };
 static_assert(sizeof(struct transpose_state) <= sizeof(((exec_op *)nullptr)->priv));
 
@@ -509,14 +511,16 @@ static cn_status transpose_open(exec_op *oper, struct exec_ctx *ctx)
     if (rec.names != 0) CN_TRY(plan_list_count(ctx->arena, rec.names, &n));
     if (n > UINT32_MAX) return CN_ERR_INTERNAL;
     st->n_cols = (uint32_t)n;
+    CN_TRY(pc_array_open(&st->notes, &ctx->run, sizeof(uint64_t), n));
+    st->notes_open = true;
     return CN_OK;
 }
 
-static cn_status transpose_row(exec_op *oper, uint64_t group, int64_t col, uint64_t row, const val_ref *value)
+static cn_status transpose_row(exec_op *oper, int64_t group, int64_t col, uint64_t row, const val_ref *value)
 {
     struct exec_ctx *ctx = exec_op_ctx(oper);
     struct exec_batch *out = exec_out(oper);
-    const val_ref head[3] = {{.tag = FMT_TAG_INTEGER, .u.i = (int64_t)group},
+    const val_ref head[3] = {{.tag = FMT_TAG_INTEGER, .u.i = group},
                              {.tag = FMT_TAG_INTEGER, .u.i = col},
                              {.tag = FMT_TAG_INTEGER, .u.i = (int64_t)row}};
     CN_TRY(exec_row_begin_or_emit(oper, out));
@@ -531,7 +535,7 @@ static cn_status transpose_row(exec_op *oper, uint64_t group, int64_t col, uint6
 static cn_status transpose_header(exec_op *oper, struct transpose_state *st)
 {
     const val_ref null = {.tag = FMT_TAG_NULL};
-    CN_TRY(transpose_row(oper, st->group, -1, st->group_rows, &null));
+    CN_TRY(transpose_row(oper, (int64_t)st->group, -1, st->group_rows, &null));
     st->group++;
     st->group_rows = st->group_bytes = 0;
     st->header_due = false;
@@ -542,6 +546,17 @@ static uint64_t cell_bytes(const val_ref *value)
 {
     if (value->tag == FMT_TAG_LOB_REF) return ((const lob_loc *)(const void *)value->u.raw)->lob.len;
     return exec_tag_body(value->tag) == EXEC_BODY_BYTES ? value->u.s.len : 16;
+}
+
+static cn_status transpose_note(struct transpose_state *st, const val_ref *value)
+{
+    if (value->tag != FMT_TAG_DECIMAL && value->tag != FMT_TAG_LOCAL_TIME && value->tag != FMT_TAG_TIME &&
+        value->tag != FMT_TAG_LOCAL_DATETIME && value->tag != FMT_TAG_DATETIME)
+        return CN_OK;
+    uint64_t note = 0;
+    CN_TRY(pc_array_get(&st->notes, st->col, &note));
+    const uint64_t next = io_columnar_note(note, value);
+    return next == note ? CN_OK : pc_array_set(&st->notes, st->col, &next);
 }
 
 static cn_status transpose_push(exec_op *oper, struct exec_batch *input)
@@ -556,7 +571,8 @@ static cn_status transpose_push(exec_op *oper, struct exec_batch *input)
                 val_ref value;
                 CN_TRY(exec_cell_read(ctx, input, st->col, row, buf, &value));
                 if (value.tag == FMT_TAG_NULL || value.tag == FMT_TAG_UNBOUND) continue;
-                CN_TRY(transpose_row(oper, st->group, st->col, st->group_rows, &value));
+                CN_TRY(transpose_note(st, &value));
+                CN_TRY(transpose_row(oper, (int64_t)st->group, st->col, st->group_rows, &value));
                 st->group_bytes += cell_bytes(&value);
             }
             st->col = 0;
@@ -573,21 +589,41 @@ static cn_status transpose_finish(exec_op *oper)
 {
     struct transpose_state *st = (struct transpose_state *)(void *)oper->priv;
     if (st->group_rows > 0) CN_TRY(transpose_header(oper, st));
+    for (; st->note_col < st->n_cols; st->note_col++) {
+        uint64_t note = 0;
+        CN_TRY(pc_array_get(&st->notes, st->note_col, &note));
+        const val_ref value = {.tag = FMT_TAG_INTEGER, .u.i = (int64_t)note};
+        if (note != 0) CN_TRY(transpose_row(oper, -1, st->note_col, 0, &value));
+    }
     return CN_EOF;
+}
+
+static cn_status transpose_park(exec_op *oper)
+{
+    struct transpose_state *st = (struct transpose_state *)(void *)oper->priv;
+    return st->notes_open ? pc_array_park(&st->notes) : CN_OK;
+}
+
+static void transpose_close(exec_op *oper)
+{
+    struct transpose_state *st = (struct transpose_state *)(void *)oper->priv;
+    if (st->notes_open) pc_array_close(&st->notes);
+    st->notes_open = false;
 }
 
 cn_status ld_export_register(void)
 {
     static const exec_vtab vtab = {export_open,  export_push,    export_finish_op, exec_no_park,
                                    exec_no_park, exec_no_shrink, export_close};
-    static const exec_vtab transpose_vtab = {transpose_open, transpose_push, transpose_finish, exec_no_park,
-                                             exec_no_park,   exec_no_shrink, exec_no_close};
+    static const exec_vtab transpose_vtab = {transpose_open, transpose_push, transpose_finish, transpose_park,
+                                             exec_no_park,   exec_no_shrink, transpose_close};
     // A text writer holds the state, its buffer, the codec's output and the spool's tail, and for a whole graph or JSON
     // its own state; Parquet's adds its own state, the page codec's output and the values, packed page and footer
-    // streams; Arrow's its own state and its body, validity, values and offsets streams.
+    // streams; Arrow's its own state and its body, validity, values and offsets streams. A transpose holds its output
+    // and its columns' notes.
     const struct exec_op_decl text = {.min_slabs = 5, .want_slabs = 5, .flags = EXEC_OP_WRITES | EXEC_OP_BLOCKING};
     const struct exec_op_decl parquet = {.min_slabs = 8, .want_slabs = 8, .flags = EXEC_OP_WRITES | EXEC_OP_BLOCKING};
-    const struct exec_op_decl transpose = {.min_slabs = 1, .want_slabs = 1,
+    const struct exec_op_decl transpose = {.min_slabs = 2, .want_slabs = 2,
                                            .flags = EXEC_OP_KEEPS_ORDER | EXEC_OP_PARK_INPUT};
     CN_TRY(exec_op_register(PLAN_OP_FILE_WRITE, &vtab, &text));
     CN_TRY(exec_op_register(PLAN_OP_PARQUET_WRITE, &vtab, &parquet));

@@ -41,7 +41,7 @@ public final class EngineTest {
         // Named by the process id: a random name would seed SecureRandom, which -Xcheck:jni reports on.
         Path dir = Files.createDirectories(
                 Paths.get(System.getProperty("java.io.tmpdir"), "cn-engine-" + ProcessHandle.current().pid()));
-        Path file = dir.resolve("engine.cndb");
+        Path file = dir.resolve("été.cndb");
         Database.Options create = new Database.Options().flags(Database.OPEN_CREATE | Database.OPEN_ALLOW_UNVERIFIED_FS);
         try (Database db = Database.open(file.toString(), create); Connection conn = db.connect()) {
             parameters(conn);
@@ -233,17 +233,24 @@ public final class EngineTest {
     private static void cancel(Connection conn) throws InterruptedException {
         String endless = "UNWIND range(1, 5000) AS a UNWIND range(1, 5000) AS b UNWIND range(1, 5000) AS c "
                 + "RETURN count(*)";
+        int[] second = {0};
         Thread canceller = new Thread(() -> {
             try {
                 Thread.sleep(300);
             } catch (InterruptedException e) {
                 return;
             }
+            try {
+                echo(conn, 1L);
+            } catch (ConstellationException e) {
+                second[0] = e.code();
+            }
             conn.cancel();
         });
         canceller.start();
         Check.fails(ConstellationException.ERR_CANCELLED, () -> conn.execute(endless).close());
         canceller.join();
-        Check.equal(1L, echo(conn, 1L));
+        Check.equal(ConstellationException.ERR_BUSY_CONNECTION, second[0]);
+        Check.equal(2L, echo(conn, 2L));
     }
 }

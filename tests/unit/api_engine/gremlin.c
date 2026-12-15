@@ -105,8 +105,9 @@ CN_TEST(u_api_engine_gremlin_call)
     CN_CHECK(DeleteFileA(path) != 0);
 }
 
-/* The GraphQL response of text in out, or the first failing status. */
-static cn_status graphql_text(cn_conn conn, const char *text, char *out, size_t cap)
+/* The GraphQL response of text in out, or the first failing status; the variable name is bound to value when given. */
+static cn_status graphql_bound(cn_conn conn, const char *text, const char *name, const cn_value *value, char *out,
+                               size_t cap)
 {
     cn_stmt stmt;
     cn_result result;
@@ -116,7 +117,8 @@ static cn_status graphql_text(cn_conn conn, const char *text, char *out, size_t 
     cn_status status = cn_prepare(conn, CN_LANG_GRAPHQL, text, strlen(text), 0, &stmt, nullptr);
     if (status != CN_OK) return status;
     uint32_t columns = 0;
-    status = cn_execute(stmt, &result, nullptr);
+    if (value != nullptr) status = cn_bind_value(stmt, name, strlen(name), value);
+    if (status == CN_OK) status = cn_execute(stmt, &result, nullptr);
     if (status == CN_OK) {
         status = cn_result_column_count(result, &columns);
         if (status == CN_OK && columns != 0) status = cn_result_next(result, &batch, nullptr);
@@ -135,6 +137,39 @@ static cn_status graphql_text(cn_conn conn, const char *text, char *out, size_t 
     return status;
 }
 
+static cn_status graphql_text(cn_conn conn, const char *text, char *out, size_t cap)
+{
+    return graphql_bound(conn, text, nullptr, nullptr, out, cap);
+}
+
+/* GraphQL variables bound by name: an unbound one takes its default, an Int out of 32 bits is refused, and one value
+ * where a list is wanted is a list of it. */
+CN_TEST(u_api_engine_graphql_variables)
+{
+    static char got[2048];
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    scratch_path(path, sizeof path, "graphql_variables");
+    CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    CN_CHECK(graphql_text(conn, "type P @node(label: \"P\") { name: String age: Int }", got, sizeof got) == CN_OK);
+    CN_CHECK(exec_text(conn, "CREATE (:P {name: 'Ann', age: 30}), (:P {name: 'Bob', age: 25})") == CN_OK);
+    static const char by_age[] = "query ($a: Int = 30) { p(where: {age: {eq: $a}}) { name } }";
+    cn_value age = {.type = CN_TYPE_INT64, .u.i64 = 25};
+    CN_CHECK(graphql_text(conn, by_age, got, sizeof got) == CN_OK);
+    CN_CHECK(strcmp(got, "{\"data\":{\"p\":[{\"name\":\"Ann\"}]}}") == 0);
+    CN_CHECK(graphql_bound(conn, by_age, "a", &age, got, sizeof got) == CN_OK);
+    CN_CHECK(strcmp(got, "{\"data\":{\"p\":[{\"name\":\"Bob\"}]}}") == 0);
+    age.u.i64 = 3000000000;
+    CN_CHECK(graphql_bound(conn, by_age, "a", &age, got, sizeof got) == CN_ERR_SEMANTIC);
+    cn_value ann = {.type = CN_TYPE_STRING, .u.bytes = {(const uint8_t *)"Ann", 3}};
+    CN_CHECK(graphql_bound(conn, "query ($n: [String]) { p(where: {name: {in: $n}}) { name } }", "n", &ann, got,
+                           sizeof got) == CN_OK);
+    CN_CHECK(strcmp(got, "{\"data\":{\"p\":[{\"name\":\"Ann\"}]}}") == 0);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path) != 0);
+}
+
 /* GraphQL nested values: a list of lists and a custom scalar written, returned as JSON and filtered; a list or object
  * where a String is wanted refused; a float literal longer than 63 bytes; a list of lists in introspection. */
 CN_TEST(u_api_engine_graphql_nested_values)
@@ -145,10 +180,11 @@ CN_TEST(u_api_engine_graphql_nested_values)
     cn_conn conn;
     scratch_path(path, sizeof path, "graphql_nested");
     CN_CHECK(db_open_at(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
-    CN_CHECK(graphql_text(conn, "scalar J type P @node(label: \"P\") { name: String age: Int g: [[Int!]] d: J }", got,
-                          sizeof got) == CN_OK);
     CN_CHECK(graphql_text(conn,
-                          "mutation { createP(input: {name: \"Eve\", age: 25, g: [[1, 2], [3]], "
+                          "scalar J type P @node(label: \"P\") { name: String age: Int s: Float g: [[Int!]] d: J }",
+                          got, sizeof got) == CN_OK);
+    CN_CHECK(graphql_text(conn,
+                          "mutation { createP(input: {name: \"Eve\", age: 25, s: 25, g: [[1, 2], [3]], "
                           "d: {a: [1, {b: \"x\\\"\"}], c: [], e: {}}}) { name g d } }",
                           got, sizeof got) == CN_OK);
     CN_CHECK(strcmp(got, "{\"data\":{\"createP\":[{\"name\":\"Eve\",\"g\":[[1,2],[3]],"
@@ -159,7 +195,7 @@ CN_TEST(u_api_engine_graphql_nested_values)
                           sizeof got) == CN_OK);
     CN_CHECK(strcmp(got, "{\"data\":{\"p\":[{\"name\":\"Eve\"}]}}") == 0);
     CN_CHECK(graphql_text(conn,
-                          "{ p(where: {age: {lt: 25.0000000000000000000000000000000000000000000000000000000000000001}"
+                          "{ p(where: {s: {lt: 25.0000000000000000000000000000000000000000000000000000000000000001}"
                           "}) { name } }",
                           got, sizeof got) == CN_OK);
     CN_CHECK(strcmp(got, "{\"data\":{\"p\":[]}}") == 0);

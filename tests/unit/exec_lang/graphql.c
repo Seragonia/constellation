@@ -81,7 +81,8 @@ static const char people[] = "CREATE (a:P {name: 'Ann', age: 30}), (b:P {name: '
 /* The schema of the people graph: P and Q nodes, K and L relationships; the id field is the node id. */
 static const char sdl[] = "type P @node(label: \"P\") { id: ID! @id name: String age: Int "
                           "knows: [P] @relationship(type: \"K\") likes: [Q] @relationship(type: \"L\") } "
-                          "type Q @node(label: \"Q\") { id: ID! @id name: String }";
+                          "type Q @node(label: \"Q\") { id: ID! @id name: String old: String @deprecated(reason: "
+                          "\"use name\") } scalar Url @specifiedBy(url: \"https://u\")";
 
 static void statements_body(void *, uint32_t, int *failed)
 {
@@ -183,6 +184,9 @@ CN_TEST(u_exec_lang_graphql_directives)
         S("query($min: Int!, $who: String!, $v: Boolean!) { p(where: {age: {gt: $min}, name: {ne: $who}}) "
           "{ name age @skip(if: $v) } }",
           "{\"data\":{\"p\":[{\"name\":\"Cid\"}]}};"),
+        /* Both directives must keep a field. */
+        S("{ p(where: {name: {eq: \"Ann\"}}) { name @skip(if: false) @include(if: false) age } }",
+          "{\"data\":{\"p\":[{\"age\":30}]}};"),
     };
     RUN(list);
 }
@@ -204,6 +208,16 @@ CN_TEST(u_exec_lang_graphql_introspection)
         S("{ __type(name: \"P\") { name kind } }", "{\"data\":{\"__type\":{\"name\":\"P\",\"kind\":\"OBJECT\"}}};"),
         S("{ __schema { queryType { name } } }", "{\"data\":{\"__schema\":{\"queryType\":{\"name\":\"Query\"}}}};"),
         S("{ p(where: {name: {eq: \"Ann\"}}) { __typename } }", "{\"data\":{\"p\":[{\"__typename\":\"P\"}]}};"),
+        S("{ __type(name: \"Nope\") { name } }", "{\"data\":{\"__type\":null}};"),
+        S("{ __type(name: \"Q\") { fields { name } } }",
+          "{\"data\":{\"__type\":{\"fields\":[{\"name\":\"id\"},{\"name\":\"name\"},{\"name\":\"_cursor\"}]}}};"),
+        S("{ __type(name: \"Q\") { fields(includeDeprecated: true) { name isDeprecated deprecationReason } } }",
+          "{\"data\":{\"__type\":{\"fields\":[{\"name\":\"id\",\"isDeprecated\":false,\"deprecationReason\":null},"
+          "{\"name\":\"name\",\"isDeprecated\":false,\"deprecationReason\":null},{\"name\":\"old\","
+          "\"isDeprecated\":true,\"deprecationReason\":\"use name\"},{\"name\":\"_cursor\",\"isDeprecated\":false,"
+          "\"deprecationReason\":null}]}}};"),
+        S("{ __type(name: \"Url\") { specifiedByURL } }",
+          "{\"data\":{\"__type\":{\"specifiedByURL\":\"https://u\"}}};"),
     };
     RUN(list);
 }

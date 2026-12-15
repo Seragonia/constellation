@@ -109,13 +109,13 @@ void txn_status_row(uint8_t key[TXN_STATUS_KEY_BYTES], uint8_t val[FMT_STATUS_RO
     CN_ASSERT(ok);
 }
 
-/* The meta tree of the reader's view: the live one for read-write transactions. */
+/* Registered writers always use the live meta tree. */
 static const bt_tree *status_tree(struct txn *txn)
 {
     const struct txn_env *env = txn->mgr->env;
-    if (txn->view == nullptr) return &env->meta->tree;
+    if (txn_id(txn)) return &env->meta->tree;
     sch_gate_shared(env->gate);
-    const bt_tree *tree = txn->view->meta;
+    const bt_tree *tree = txn_view(txn)->meta;
     sch_gate_release(env->gate);
     return tree;
 }

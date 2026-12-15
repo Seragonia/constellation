@@ -4,6 +4,7 @@ import datetime as dt
 import decimal
 import io
 import math
+import os
 import uuid
 
 import constellation as cn
@@ -57,6 +58,7 @@ def same_value(got, want):
         1.5,
         "",
         "été",
+        "a\x00b\U0001f600",
         b"\x00\xff",
         decimal.Decimal("-12.340"),
         decimal.Decimal("0"),
@@ -85,6 +87,18 @@ def same_value(got, want):
 def test_values_round_trip(conn, value):
     # CN_TEST(x_api_roundtrip)
     assert same_value(echo(conn, value), value)
+
+
+@pytest.mark.skipif(ON_STUB, reason="needs the engine")
+def test_decimal_aggregates(conn):
+    xs = [decimal.Decimal("1.5"), decimal.Decimal("2.5")]
+    with conn.execute("UNWIND $xs AS x RETURN sum(x), avg(x)", {"xs": xs}) as result:
+        assert result.fetchall() == [(decimal.Decimal("4.0"), 2.0)]
+
+
+def test_timedelta_binds_as_a_duration(conn):
+    assert echo(conn, dt.timedelta(days=-1, seconds=5, microseconds=7)) == cn.Duration(0, -1, 5, 7000)
+    assert echo(conn, [dt.timedelta(0)]) == [cn.Duration(0, 0, 0, 0)]
 
 
 def test_zoned_datetime_keeps_zone(conn):
@@ -149,6 +163,13 @@ def test_writer_refuses_bad_keys(conn):
         w.value({1: 2})
 
 
+def test_lone_surrogate_refused(conn):
+    with pytest.raises(UnicodeEncodeError):
+        echo(conn, "a\ud800")
+    with pytest.raises(UnicodeEncodeError):
+        echo(conn, ["a\ud800"])
+
+
 def test_unknown_python_type(conn):
     with pytest.raises(TypeError):
         echo(conn, object())
@@ -178,6 +199,21 @@ def test_syntax_error_fields(conn):
     assert error.language_code == "SyntaxError.UnexpectedSyntax"
     assert str(error).startswith("CN_ERR_SYNTAX: ")
     assert not error.retryable
+
+
+@pytest.mark.skipif(ON_STUB, reason="the stub has no write conflicts")
+def test_conflict_is_retryable():
+    with cn.open() as db, db.connect() as one, db.connect() as two:
+        one.execute("CREATE CONSTRAINT u_v FOR (n:U) REQUIRE n.v IS UNIQUE").close()
+        one.begin()
+        two.begin()
+        one.execute("CREATE (:U {v: 6})").close()
+        with pytest.raises(cn.Error) as raised:
+            two.execute("CREATE (:U {v: 6})").close()
+        assert raised.value.code == cn.ERR_CONFLICT
+        assert raised.value.retryable
+        two.rollback()
+        one.rollback()
 
 
 def test_unbound_parameter(conn):
@@ -237,11 +273,33 @@ def test_execute_result_owns_statement(conn):
     assert statement.closed
 
 
-def test_close_order_and_twice():
+def test_database_closed_under_live_children():
     db = cn.open()
+    conn = db.connect()
+    result = conn.execute("UNWIND range(1, 3000) AS i RETURN i")
+    big = "z" * 5000
+    with conn.execute("RETURN $a", {"a": big}) as small, next(small) as batch:
+        lob = batch.open(0, 0)
+    db.close()
+    conn.close()
+    assert lob.read() == big.encode()
+    lob.close()
+    assert sum(len(b) for b in result) == 3000
+    assert result.next_batch() is None
+    result.close()
+    with pytest.raises(cn.Error) as raised:
+        result.next_batch()
+    assert raised.value.code == cn.ERR_HANDLE_CLOSED
+
+
+def test_close_order_and_twice(tmp_path):
+    path = tmp_path / "close.db"
+    db = cn.open(str(path), flags=cn.OPEN_ALLOW_UNVERIFIED_FS)
     conn = db.connect()
     stmt = conn.prepare("RETURN $a")
     db.close()
+    if not ON_STUB:
+        os.remove(path)
     db.close()
     stmt.close()
     conn.close()

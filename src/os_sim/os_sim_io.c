@@ -73,7 +73,7 @@ cn_status os_io_submit(os_io **reqs, uint32_t n)
             .fault_status = os_sim_fault_status(fault),
             .fault = os_sim_fault_kind(fault),
             .readable = file->readable,
-            .writable = file->writable,
+            .writable = file->writable && (read || !os_sim_locked(file, req->offset, req->len)),
             .write_through = file->write_through,
             .dead = file->dead,
         };
@@ -126,7 +126,7 @@ static void os_sim_complete_write(os_io *req, const struct os_sim_request *sim, 
     req->done_len = want;
     if (want != req->len)
         req->status = CN_ERR_IO;
-    else if (sim->write_through)
+    else if (sim->write_through && !os_sim.volumes[os_sim.nodes[sim->node].volume].config.volatile_cache)
         os_sim_store_persist(sim->node, target, want);
 }
 

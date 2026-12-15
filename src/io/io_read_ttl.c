@@ -726,7 +726,7 @@ static struct frame level(uint8_t open, struct ttl_term node)
 static cn_status blank(struct ttl *t, struct ttl_term *out)
 {
     struct io_nt_term label;
-    CN_TRY(io_nt_blank(&t->cur, &label, false));
+    CN_TRY(io_nt_blank(&t->cur, &label));
     *out = (struct ttl_term){.kind = TK_SPAN, .sub = IO_NT_BLANK, .tag = FMT_TAG_BYTES, .begin = label.begin,
                              .end = label.end, .len = label.decoded};
     return CN_OK;

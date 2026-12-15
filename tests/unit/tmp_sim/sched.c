@@ -59,6 +59,8 @@ static void ping_body(void *arg, uint32_t index, int *failed)
     struct tmp_test *test = arg;
     static uint64_t held[PING_TASKS][TMP_RAM_IDS + 1];
     uint64_t *mine = held[index];
+    uint64_t anchor;
+    CN_CHECK(tmp_extent_take(test->space, &test->error, &anchor) == CN_OK);
     uint32_t setup = index == 0 ? TMP_RAM_IDS + 1 : 0;
     for (uint32_t i = 0; i < setup; i++) CN_CHECK(tmp_extent_take(test->space, &test->error, &mine[i]) == CN_OK);
     for (uint32_t i = 0; i < setup; i++) tmp_extent_give(test->space, mine[i]);
@@ -66,6 +68,7 @@ static void ping_body(void *arg, uint32_t index, int *failed)
         for (uint32_t i = 0; i < 2; i++) CN_CHECK(tmp_extent_take(test->space, &test->error, &mine[i]) == CN_OK);
         for (uint32_t i = 0; i < 2; i++) tmp_extent_give(test->space, mine[i]);
     }
+    tmp_extent_give(test->space, anchor);
 }
 
 /* A transfer starts as soon as the last one's handler ran, while its collector may still hold the request. */

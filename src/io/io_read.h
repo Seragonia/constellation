@@ -200,8 +200,8 @@ bool io_nt_char(struct io_nt_line *line, uint64_t pos, uint32_t *cp, uint32_t *l
 bool io_nt_unit(struct io_nt_line *line, uint8_t kind, uint64_t pos, uint32_t *cp, uint32_t *len);
 /* The IRI from the '<' at cur->pos; *absolute when it has a scheme. */
 cn_status io_nt_iri(struct io_nt_cursor *cur, struct io_nt_term *term, bool *absolute);
-/* The blank node label from the "_:" at cur->pos; colon: ':' is a label character, as in N-Triples. */
-cn_status io_nt_blank(struct io_nt_cursor *cur, struct io_nt_term *term, bool colon);
+/* The blank node label from the "_:" at cur->pos. */
+cn_status io_nt_blank(struct io_nt_cursor *cur, struct io_nt_term *term);
 /* The language tag from the '@' at cur->pos. */
 cn_status io_nt_lang(struct io_nt_cursor *cur, struct io_nt_term *lang);
 cn_status io_nt_decode(struct io_nt_line *line, const struct io_nt_term *term, uint8_t *buf, uint32_t cap,

@@ -245,6 +245,42 @@ static bool read_uuid(struct fixture *fix)
     return same && status == CN_EOF && rows == 2;
 }
 
+/* name's one column, rendered as render does, line for line against the file expect. */
+static bool read_lines(struct fixture *fix, const char *name, const char *expect)
+{
+    uint32_t expect_len = io_test_file(expect, g_expect, FILE_MAX);
+    uint32_t len = io_test_file(name, g_file, FILE_MAX);
+    if (len == UINT32_MAX || expect_len == UINT32_MAX) return false;
+    struct memory_source memory = {.bytes = g_file, .len = len, .test = fix->test};
+    struct io_source src = {.read_at = memory_read_at, .size = memory_size, .ctx = &memory, .ordinal = SOURCE_ORDINAL};
+    struct io_options options = {0};
+    struct io_reader reader;
+    static char line[LINE_MAX];
+    uint64_t where = 0;
+    bool same = true;
+    cn_status status = io_reader_open(&reader, &fix->ctx, IO_FMT_PARQUET, &options, &src, nullptr);
+    while (status == CN_OK && (status = io_reader_next(&reader, fix->batch.ptr)) == CN_OK) {
+        const struct exec_batch *batch = fix->batch.ptr;
+        for (uint32_t row = 0; row < batch->rows; row++) {
+            size_t n = 0;
+            val_ref value;
+            exec_cell_get(batch, 1, row, &value);
+            render(fix, &value, line, &n);
+            const uint8_t *end = where < expect_len ? memchr(g_expect + where, '\n', expect_len - where) : nullptr;
+            uint64_t want = end == nullptr ? 0 : (uint64_t)(end - (g_expect + where));
+            if (end == nullptr || want != n || memcmp(line, g_expect + where, n) != 0) {
+                printf("  %s: got %.120s\n", name, line);
+                same = false;
+            }
+            where += want + 1;
+        }
+        exec_batch_unref(fix->ctx.lobs, fix->batch.ptr);
+    }
+    io_reader_close(&reader);
+    if (status != CN_EOF) printf("  %s: status %d %s\n", name, status, fix->test->base.error.message);
+    return same && status == CN_EOF && where == expect_len;
+}
+
 static void fixture_open(struct fixture *fix, struct io_test *test)
 {
     *fix = (struct fixture){.test = test, .ctx = {.run = test->base.ctx}};
@@ -273,6 +309,12 @@ static void read_body(void *arg, uint32_t, int *failed)
         CN_CHECK(peak + 1 <= 6);
     }
     CN_CHECK(read_uuid(&fix));
+    // GEOMETRY and a logical type newer than the reader read as their bytes; INT96 keeps its nanoseconds before 1677;
+    // TIMESTAMP(MILLIS) at both ends of int64.
+    CN_CHECK(read_lines(&fix, "pq_geometry.parquet", "pq_geometry.expect"));
+    CN_CHECK(read_lines(&fix, "pq_logical_new.parquet", "pq_logical_new.expect"));
+    CN_CHECK(read_lines(&fix, "pq_int96.parquet", "pq_int96.expect"));
+    CN_CHECK(read_lines(&fix, "pq_ts_edge.parquet", "pq_ts_edge.expect"));
     fixture_close(&fix);
     CN_CHECK(tmp_test_balanced(&test->base, 0));
 }
@@ -387,6 +429,8 @@ static void refuse_body(void *arg, uint32_t, int *failed)
     // A TIME(MICROS) value that wraps once scaled to nanoseconds.
     len = io_test_file("pq_time_wrap.parquet", g_file, FILE_MAX);
     CN_CHECK(refused(&fix, nullptr, g_file, len, true, CN_ERR_IMPORT_CORRUPT, "time outside the day"));
+    len = io_test_file("pq_int96_bad.parquet", g_file, FILE_MAX);
+    CN_CHECK(refused(&fix, nullptr, g_file, len, true, CN_ERR_IMPORT_CORRUPT, "INT96 time outside the day"));
     static const uint8_t text[] = "a,b\n1,2\n3,4\n";
     CN_CHECK(refused(&fix, nullptr, text, sizeof(text) - 1, true, CN_ERR_IMPORT_CORRUPT, "not a Parquet file"));
     fixture_close(&fix);

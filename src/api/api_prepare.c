@@ -3,6 +3,12 @@
  * the template builder; each end refuses the other kind. */
 #include "api_builder.h"
 
+static enum sch_turn_result seal_turn(void *state, struct sch_wait_desc *, cn_status *status)
+{
+    *status = tmp_stream_seal(state);
+    return SCH_DONE;
+}
+
 static cn_status prepare_begin_on(struct api_runtime *runtime, struct api_conn *conn, uint32_t conn_slot,
                                   uint64_t conn_handle, uint32_t lang, uint32_t flags, cn_stmt_builder *out,
                                   struct base_error *error)
@@ -110,8 +116,15 @@ static cn_status prepare_end_on(struct api_runtime *runtime, struct api_builder 
         struct api_pieces_cursor cursor;
         api_pieces_cursor_init(&cursor, &b->text);
         struct api_stmt *stmt = nullptr;
-        status = api_stmt_compile(runtime, conn, conn_slot, b->lang, b->flags, b->text.len, api_pieces_fill, &cursor,
-                                  &stmt, error);
+        if (b->tail.length) {
+            b->tail.ctx.error = error;
+            status = api_task_run(b->engine->sch, seal_turn, &b->tail);
+            b->tail.ctx.error = nullptr;
+            mem_grant_shrink(b->engine->mem, b->account, 1);
+        }
+        if (status == CN_OK)
+            status = api_stmt_compile(runtime, conn, conn_slot, b->lang, b->flags, b->text.len + b->tail.length,
+                                      api_pieces_fill, &cursor, b->tail.length ? &b->tail : nullptr, &stmt, error);
         if (status == CN_OK) {
             status = api_handle_new(runtime, CN_KIND_STMT, stmt, conn_slot, &out->v);
             if (status != CN_OK) {

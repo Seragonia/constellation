@@ -40,7 +40,7 @@ CN_TEST(u_os_log_writer)
     os_io req = request(writer, OS_IO_WRITE, 0, slab, len);
     os_io *one = &req, *done = nullptr;
     CN_CHECK(os_io_submit(&one, 1) == CN_OK && os_test_collect(&done, 1) && req.status == CN_OK);
-    CN_CHECK(os_file_log_sync(writer) == CN_OK && os_test_calls(OS_CALL_SYNC) == syncs + 1);
+    CN_CHECK(os_file_log_sync(writer) == CN_OK && os_test_calls(OS_CALL_SYNC) == syncs + 2);
     memset(slab, 0, len);
     req = request(file, OS_IO_READ, 0, slab, len);
     CN_CHECK(os_io_submit(&one, 1) == CN_OK && os_test_collect(&done, 1) && req.status == CN_OK);

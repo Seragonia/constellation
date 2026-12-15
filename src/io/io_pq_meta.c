@@ -126,7 +126,9 @@ static cn_status logical_type(struct io_thrift_reader *thrift, struct element *e
             CN_TRY(io_thrift_skip(thrift, type));
             continue;
         }
-        element->logical = id;
+        // A logical type newer than this reader is left out, so the column reads by its converted type, else by its
+        // physical type, as other readers do.
+        if (id >= 1 && id <= LT_GEOGRAPHY && id != 9) element->logical = id;
         if (id == LT_DECIMAL || id == LT_TIME || id == LT_TIMESTAMP || id == LT_INTEGER)
             CN_TRY(logical_params(thrift, element));
         else
@@ -194,6 +196,7 @@ static void from_converted(struct element *element)
 static const char *classify(struct element *element, struct pq_leaf *leaf)
 {
     if (element->logical == 0) from_converted(element);
+    if (element->logical == -2) element->logical = 0; /* a converted type newer than this reader */
     int32_t physical = element->type;
     *leaf = (struct pq_leaf){.name_off = element->name_off,
                              .name_len = element->name_len,
@@ -223,6 +226,8 @@ static const char *classify(struct element *element, struct pq_leaf *leaf)
         fits = bytes;
         break;
     case LT_BSON:
+    case LT_GEOMETRY:
+    case LT_GEOGRAPHY: /* WKB */
         leaf->kind = PQ_K_BYTES;
         fits = bytes;
         break;
@@ -275,8 +280,6 @@ static const char *classify(struct element *element, struct pq_leaf *leaf)
     case LT_MAP:
     case LT_LIST: return "Parquet LIST or MAP annotation on a primitive column";
     case LT_VARIANT: return "Parquet VARIANT annotation on a primitive column";
-    case LT_GEOMETRY: return "Parquet logical type GEOMETRY";
-    case LT_GEOGRAPHY: return "Parquet logical type GEOGRAPHY";
     default: return "unknown Parquet logical type";
     }
     return fits ? nullptr : "Parquet logical type on a physical type it does not fit";

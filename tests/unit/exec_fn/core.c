@@ -83,6 +83,15 @@ static void strings_body(void *, uint32_t, int *failed)
     CN_CHECK(fn_gives("replace", (val_ref[]){fn_s("ab"), fn_s(""), fn_s("-")}, 3, "'-a-b-'"));
     CN_CHECK(fn_gives("split", (val_ref[]){fn_s("a,b,,c"), fn_s(",")}, 2, "['a', 'b', '', 'c']"));
     CN_CHECK(fn_gives("split", (val_ref[]){fn_s("ab"), fn_s("")}, 2, "['a', 'b']"));
+    val_ref emoji = fn_s("a\xF0\x9F\x98\x80" "b");
+    CN_CHECK(fn_gives("split", (val_ref[]){emoji, fn_s("")}, 2, "['a', '\xF0\x9F\x98\x80', 'b']"));
+    CN_CHECK(fn_gives("replace", (val_ref[]){emoji, fn_s(""), fn_s("-")}, 3, "'-a-\xF0\x9F\x98\x80-b-'"));
+    CN_CHECK(fn_gives("size", (val_ref[]){fn_s("\xF0\x9F\x98\x80")}, 1, "1"));
+    CN_CHECK(fn_gives("reverse", (val_ref[]){fn_s("a\xF0\x9F\x98\x80")}, 1, "'\xF0\x9F\x98\x80" "a'"));
+    CN_CHECK(fn_gives("left", (val_ref[]){fn_s("abc"), fn_i(INT64_MAX)}, 2, "'abc'"));
+    CN_CHECK(fn_fails("substring", (val_ref[]){args[0], fn_i(0), fn_i(INT64_MIN)}, 3, CN_ERR_ARGUMENT));
+    CN_CHECK(fn_fails("substring", (val_ref[]){args[0], fn_i(-1)}, 2, CN_ERR_ARGUMENT));
+    CN_CHECK(fn_fails("left", (val_ref[]){args[0], fn_i(-1)}, 2, CN_ERR_ARGUMENT));
     CN_CHECK(fn_gives("starts_with", (val_ref[]){fn_s("abc"), fn_s("ab")}, 2, "true"));
     CN_CHECK(fn_gives("ends_with", (val_ref[]){fn_s("abc"), fn_s("ab")}, 2, "false"));
     CN_CHECK(fn_gives("contains", (val_ref[]){fn_s("abc"), fn_s("")}, 2, "true"));
@@ -99,6 +108,11 @@ static void strings_body(void *, uint32_t, int *failed)
     fn_drop(&piece);
     CN_CHECK(fn_call("split", (val_ref[]){big, fn_s("\xC3\xA9")}, 2, &piece) == CN_OK);
     CN_CHECK(fn_gives("size", &piece, 1, "751"));
+    fn_drop(&piece);
+    fn_drop(&big);
+    CN_CHECK(fn_long_string("a", 10u << 20, &big) == CN_OK);
+    CN_CHECK(fn_call("split", (val_ref[]){big, fn_s(",")}, 2, &piece) == CN_OK);
+    CN_CHECK(fn_gives("size", &piece, 1, "1"));
     fn_drop(&piece);
     fn_drop(&big);
     CN_CHECK(exec_lobs_live(fixture.ctx.lobs) == 0);
@@ -167,6 +181,10 @@ static void convert_body(void *, uint32_t, int *failed)
     CN_CHECK(fn_gives("toInteger", (val_ref[]){fn_f(-3.9)}, 1, "-3"));
     CN_CHECK(fn_fails("toInteger", &yes, 1, CN_ERR_TYPE));
     CN_CHECK(fn_fails("toInteger", (val_ref[]){fn_f(1e19)}, 1, CN_ERR_ARGUMENT));
+    CN_CHECK(fn_fails("toInteger", (val_ref[]){fn_f(NAN)}, 1, CN_ERR_ARGUMENT));
+    CN_CHECK(fn_fails("toInteger", (val_ref[]){fn_f(1e30)}, 1, CN_ERR_ARGUMENT));
+    CN_CHECK(fn_gives("toInteger", (val_ref[]){fn_s("9223372036854775808")}, 1, "null"));
+    CN_CHECK(fn_gives("toFloat", (val_ref[]){fn_s("1e400")}, 1, "null"));
     CN_CHECK(fn_gives("toFloat", (val_ref[]){fn_s("1e3")}, 1, "1000.0"));
     CN_CHECK(fn_gives("toFloat", (val_ref[]){fn_s("one")}, 1, "null"));
     CN_CHECK(fn_gives("toBoolean", (val_ref[]){fn_s("TRUE")}, 1, "true"));
@@ -185,6 +203,12 @@ CN_TEST(u_fn_convert)
 static void math_body(void *, uint32_t, int *failed)
 {
     CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    val_ref negative;
+    CN_CHECK(fn_call("duration", (val_ref[]){fn_s("-P1M")}, 1, &negative) == CN_OK);
+    CN_CHECK(fn_gives("abs", &negative, 1, "P1M"));
+    CN_CHECK(fn_fails("abs", (val_ref[]){fn_i(INT64_MIN)}, 1, CN_ERR_ARGUMENT));
+    CN_CHECK(fn_fails("sign", (val_ref[]){fn_f(NAN)}, 1, CN_ERR_ARGUMENT));
+    CN_CHECK(fn_gives("round", (val_ref[]){fn_f(9.3e18)}, 1, "9.3E18"));
     CN_CHECK(fn_gives("sqrt", (val_ref[]){fn_i(-1)}, 1, "null") && fn_gives("sqrt", (val_ref[]){fn_i(16)}, 1, "4.0"));
     CN_CHECK(fn_gives("log", (val_ref[]){fn_i(0)}, 1, "null") && fn_gives("log10", (val_ref[]){fn_i(100)}, 1, "2.0"));
     CN_CHECK(fn_gives("acos", (val_ref[]){fn_i(2)}, 1, "null") && fn_gives("cot", (val_ref[]){fn_i(0)}, 1, "null"));
@@ -428,4 +452,84 @@ static void vector_body(void *, uint32_t, int *failed)
 CN_TEST(u_fn_vector)
 {
     CN_CHECK(fn_run(vector_body));
+}
+
+static void checks_body(void *, uint32_t, int *failed)
+{
+    CN_CHECK(exec_test_open(&fixture) == CN_OK);
+    val_ref nothing = {.tag = FMT_TAG_NULL}, yes = {.tag = FMT_TAG_TRUE}, empty, mixed, words;
+    CN_CHECK(list_of(nullptr, 0, &empty) == CN_OK);
+    CN_CHECK(list_of((val_ref[]){fn_i(1), nothing}, 2, &mixed) == CN_OK);
+    CN_CHECK(list_of((val_ref[]){fn_s("1"), fn_s("x"), fn_f(2.5), yes}, 4, &words) == CN_OK);
+    CN_CHECK(fn_gives("isEmpty", &empty, 1, "true") && fn_gives("isEmpty", (val_ref[]){fn_s("a")}, 1, "false"));
+    CN_CHECK(fn_gives("isEmpty", &nothing, 1, "null"));
+    CN_CHECK(fn_gives("isNaN", (val_ref[]){fn_f(0.0 / 0.0)}, 1, "true") && fn_gives("isNaN", (val_ref[]){fn_i(1)}, 1, "false"));
+    CN_CHECK(fn_gives("nullIf", (val_ref[]){fn_i(1), fn_i(1)}, 2, "null"));
+    CN_CHECK(fn_gives("nullIf", (val_ref[]){fn_i(1), fn_f(2)}, 2, "1"));
+    CN_CHECK(fn_gives("nullIf", (val_ref[]){nothing, fn_i(1)}, 2, "null"));
+    CN_CHECK(fn_gives("toIntegerOrNull", (val_ref[]){fn_s("x")}, 1, "null"));
+    CN_CHECK(fn_gives("toIntegerOrNull", (val_ref[]){fn_s("12")}, 1, "12"));
+    CN_CHECK(fn_gives("toIntegerOrNull", &yes, 1, "null") && fn_gives("toIntegerOrNull", &empty, 1, "null"));
+    CN_CHECK(fn_gives("toFloatOrNull", &mixed, 1, "null") && fn_gives("toFloatOrNull", (val_ref[]){fn_i(2)}, 1, "2.0"));
+    CN_CHECK(fn_gives("toBooleanOrNull", (val_ref[]){fn_i(5)}, 1, "null"));
+    CN_CHECK(fn_gives("toBooleanOrNull", (val_ref[]){fn_s("true")}, 1, "true"));
+    CN_CHECK(fn_gives("toStringOrNull", &empty, 1, "null") && fn_gives("toStringOrNull", (val_ref[]){fn_i(3)}, 1, "'3'"));
+    CN_CHECK(fn_gives("toIntegerList", &words, 1, "[1, null, 2, null]"));
+    CN_CHECK(fn_gives("toFloatList", &words, 1, "[1.0, null, 2.5, null]"));
+    CN_CHECK(fn_gives("toStringList", &mixed, 1, "['1', null]"));
+    CN_CHECK(fn_gives("toBooleanList", &words, 1, "[null, null, null, true]"));
+    CN_CHECK(fn_gives("toIntegerList", &nothing, 1, "null"));
+    CN_CHECK(fn_gives("valueType", (val_ref[]){fn_i(1)}, 1, "'INTEGER NOT NULL'"));
+    CN_CHECK(fn_gives("valueType", &mixed, 1, "'LIST<INTEGER> NOT NULL'"));
+    CN_CHECK(fn_gives("valueType", &words, 1, "'LIST<BOOLEAN NOT NULL | STRING NOT NULL | FLOAT NOT NULL> NOT NULL'"));
+    CN_CHECK(fn_gives("valueType", &empty, 1, "'LIST<NOTHING> NOT NULL'") && fn_gives("valueType", &nothing, 1, "'NULL'"));
+    /* the codes x IS :: T compiles to: 'O' members ';', each a code letter and '1' for NOT NULL */
+    CN_CHECK(fn_gives("type:is", (val_ref[]){fn_i(1), fn_s("OI0;")}, 2, "true"));
+    CN_CHECK(fn_gives("type:is", (val_ref[]){nothing, fn_s("OI1;")}, 2, "false"));
+    CN_CHECK(fn_gives("type:is", (val_ref[]){nothing, fn_s("OI0;")}, 2, "true"));
+    CN_CHECK(fn_gives("type:is", (val_ref[]){mixed, fn_s("OLOI1;0;")}, 2, "false"));
+    CN_CHECK(fn_gives("type:is", (val_ref[]){mixed, fn_s("OLOI0;0;")}, 2, "true"));
+    CN_CHECK(fn_gives("type:is", (val_ref[]){fn_s("a"), fn_s("OI0S0;")}, 2, "true"));
+    CN_CHECK(fn_gives("cosh", (val_ref[]){fn_i(0)}, 1, "1.0") && fn_gives("sinh", (val_ref[]){fn_i(0)}, 1, "0.0"));
+    CN_CHECK(fn_gives("tanh", (val_ref[]){fn_i(0)}, 1, "0.0") && fn_gives("coth", (val_ref[]){fn_i(0)}, 1, "null"));
+    CN_CHECK(fn_gives("lower", (val_ref[]){fn_s("AB")}, 1, "'ab'") && fn_gives("upper", (val_ref[]){fn_s("ab")}, 1, "'AB'"));
+    CN_CHECK(fn_gives("char_length", (val_ref[]){fn_s("h\xC3\xA9")}, 1, "2"));
+    CN_CHECK(fn_gives("btrim", (val_ref[]){fn_s("xxaxx"), fn_s("x")}, 2, "'a'"));
+    CN_CHECK(fn_gives("ltrim", (val_ref[]){fn_s("xyaxy"), fn_s("yx")}, 2, "'axy'"));
+    CN_CHECK(fn_gives("rtrim", (val_ref[]){fn_s("xyaxy"), fn_s("yx")}, 2, "'xya'"));
+    CN_CHECK(fn_gives("trim", (val_ref[]){fn_s("xa"), nothing}, 2, "null"));
+    CN_CHECK(fn_gives("normalize", (val_ref[]){fn_s("e\xCC\x81")}, 1, "'\xC3\xA9'"));
+    CN_CHECK(fn_gives("normalize:nfd", (val_ref[]){fn_s("\xC3\xA9")}, 1, "'e\xCC\x81'"));
+    CN_CHECK(fn_gives("normalize:nfkc", (val_ref[]){fn_s("\xEF\xAC\x81")}, 1, "'fi'"));
+    CN_CHECK(fn_gives("normalize:nfkd", (val_ref[]){fn_s("\xE2\x84\xAB")}, 1, "'A\xCC\x8A'"));
+    /* s with dot below and dot above, the marks in either order: one canonical form */
+    CN_CHECK(fn_gives("normalize", (val_ref[]){fn_s("s\xCC\x87\xCC\xA3")}, 1, "'\xE1\xB9\xA9'"));
+    CN_CHECK(fn_gives("normalize:nfd", (val_ref[]){fn_s("\xE1\xB9\xA9")}, 1, "'s\xCC\xA3\xCC\x87'"));
+    /* 40 marks of two classes, past the short-run sort, stay in class order */
+    CN_CHECK(fn_gives("size", (val_ref[]){fn_s("a\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3"
+                                                "\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3"
+                                                "\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3"
+                                                "\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3")},
+                      1, "41"));
+    val_ref marks, sorted;
+    CN_CHECK(fn_call("normalize:nfd",
+                     (val_ref[]){fn_s("a\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3"
+                                      "\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3"
+                                      "\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3"
+                                      "\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3\xCC\x81\xCC\xA3")},
+                     1, &marks) == CN_OK);
+    CN_CHECK(fn_call("substring", (val_ref[]){marks, fn_i(20), fn_i(2)}, 3, &sorted) == CN_OK);
+    CN_CHECK(fn_is(&sorted, "'\xCC\xA3\xCC\x81'"));
+    fn_drop(&sorted);
+    fn_drop(&marks);
+    CN_CHECK(fn_gives("normalize", &nothing, 1, "null") && fn_fails("normalize", (val_ref[]){fn_i(1)}, 1, CN_ERR_TYPE));
+    fn_drop(&words);
+    fn_drop(&mixed);
+    fn_drop(&empty);
+    CN_CHECK(exec_test_close(&fixture));
+}
+
+CN_TEST(u_fn_neo4j_checks)
+{
+    CN_CHECK(fn_run(checks_body));
 }

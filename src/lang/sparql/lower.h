@@ -148,6 +148,7 @@ struct sparql_lower {
     plan_ref with;             /* WITH: the IRI term of the update's default graph */
     uint64_t graph;            /* the statement's bound graph, read or written by each Scan, PathSearch, UpdateQuads */
     uint64_t hidden;           /* names given to anonymous blank nodes and path joints */
+    uint64_t scans;            /* quad scans lowered so far */
     plan_ref root;             /* the plan, once lowered */
     uint8_t result_kind;       /* PLAN_RESULT_BAG, or SET for CONSTRUCT and DESCRIBE */
     bool frames_open, scratch_open, items_open, started;

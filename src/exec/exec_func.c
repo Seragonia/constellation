@@ -11,6 +11,15 @@ enum : uint32_t {
 static cn_status fn_abs(struct exec_ctx *ctx, const val_ref *args, uint32_t n, val_ref *out)
 {
     (void)n;
+    if (args[0].tag == FMT_TAG_DURATION) {
+        const val_ref zero = {.tag = FMT_TAG_DURATION};
+        int8_t ord;
+        uint8_t rel;
+        CN_TRY(val_compare(args, &zero, VAL_CMP_CYPHER, ctx->vals, &ord, &rel));
+        if (ord < 0) return fn_temporal_sub(ctx, &zero, args, out);
+        *out = *args;
+        return CN_OK;
+    }
     if (args[0].tag == FMT_TAG_FLOAT) {
         *out = (val_ref){.tag = FMT_TAG_FLOAT, .u.f = args[0].u.f < 0 ? -args[0].u.f : args[0].u.f};
         return CN_OK;
@@ -67,7 +76,8 @@ static const struct func_column list_args[] = {{"service", 7, 1u << FMT_TAG_STRI
 static const struct func_column list_outputs[] = {{"name", 4, 1u << FMT_TAG_STRING}};
 
 static const struct func_entry builtins[] = {
-    SCALAR("abs", fn_abs, 1, 1, NUMBERS | 1u, NUMBERS | 1u, FUNC_NULL_IN_NULL_OUT),
+    SCALAR("abs", fn_abs, 1, 1, NUMBERS | 1u | 1u << FMT_TAG_DURATION, NUMBERS | 1u | 1u << FMT_TAG_DURATION,
+           FUNC_NULL_IN_NULL_OUT),
     SCALAR("coalesce", fn_coalesce, 1, UINT16_MAX, PLAN_TYPE_ANY_TAGS, PLAN_TYPE_ANY_TAGS, 0),
     /* CALL --list(service): the procedure names of the host, the Gremlin call() that names no service. */
     {.name = "--list",

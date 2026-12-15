@@ -17,6 +17,9 @@ enum : uint32_t {
     LOG_BYTES = 262144,
 };
 
+enum { PLAIN, INDEXES, FULLTEXT, BUILD };
+static const char env_schema[] = "CN_E2E_SCHEMA";
+static const char fulltext[] = "CREATE FULLTEXT INDEX pads FOR (n:T) ON EACH [n.pad]";
 static const char env_child[] = "CN_E2E_CRASH_CHILD";
 static const char env_kill_after[] = "CN_E2E_CRASH_KILL_AFTER";
 static const char env_timed_ms[] = "CN_E2E_CRASH_TIMED_MS";
@@ -117,6 +120,11 @@ static uint32_t env_u32(const char *name)
     abort();
 }
 
+static uint32_t kill_build(void *)
+{
+    child_exit(CRASH_EXIT);
+}
+
 static uint32_t timed_ms;
 static HANDLE fifth_commit;
 
@@ -137,8 +145,24 @@ static DWORD WINAPI kill_mid_commit(void *)
     done_path_of(done, sizeof done, path);
     cn_db database;
     cn_conn conn;
-    if (open_db(path, LOG_BYTES, &database) != CN_OK || cn_connect(database, &conn, nullptr) != CN_OK)
+    uint32_t schema = env_u32(env_schema);
+    if (open_db(path, schema ? 0 : LOG_BYTES, &database) != CN_OK || cn_connect(database, &conn, nullptr) != CN_OK)
         child_exit(CHILD_ERROR_EXIT);
+    if (schema == BUILD) {
+        if (!query_ok(conn, "UNWIND range(1, 10000) AS i CREATE (:T {pad: 'word' + i})") ||
+            cn_conn_set_interrupt(conn, 1, kill_build, nullptr) != CN_OK)
+            child_exit(CHILD_ERROR_EXIT);
+        (void)query_ok(conn, fulltext);
+        child_exit(CHILD_ERROR_EXIT);
+    }
+    if (schema == INDEXES) {
+        // With only 500 rows a label scan costs less than a seek.
+        if (!query_ok(conn, "UNWIND range(1, 5500) AS i CREATE (:T {k: -i})") ||
+            !query_ok(conn, "CREATE INDEX k_idx FOR (n:T) ON (n.k)") ||
+            !query_ok(conn, "CREATE CONSTRAINT unique_k FOR (n:T) REQUIRE n.k IS UNIQUE"))
+            child_exit(CHILD_ERROR_EXIT);
+    }
+    if (schema && !query_ok(conn, fulltext)) child_exit(CHILD_ERROR_EXIT);
     HANDLE file = CreateFileA(done, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) child_exit(CHILD_ERROR_EXIT);
     if (timed_ms != 0) {
@@ -153,6 +177,7 @@ static DWORD WINAPI kill_mid_commit(void *)
     pad[PAD] = 0;
     char text[PAD + 64], line[16];
     for (uint32_t k = 1;; k++) {
+        if (schema) snprintf(pad, sizeof pad, "w%u common été", k);
         snprintf(text, sizeof text, "CREATE (:T {k: %u, pad: '%s'})", k, pad);
         if (exec_text(conn, text) != CN_OK) child_exit(CHILD_ERROR_EXIT);
         const int n = snprintf(line, sizeof line, "%u\n", k);
@@ -160,7 +185,11 @@ static DWORD WINAPI kill_mid_commit(void *)
         if (!WriteFile(file, line, (DWORD)n, &put_bytes, nullptr) || put_bytes != (DWORD)n || !FlushFileBuffers(file))
             child_exit(CHILD_ERROR_EXIT);
         if (k == 5 && fifth_commit != nullptr) SetEvent(fifth_commit);
-        if (kill_after != 0 && k == kill_after) child_exit(CRASH_EXIT);
+        if (kill_after != 0 && k == kill_after) {
+            if (schema && query_i64(conn, "CALL fts.count('pads', 'été') YIELD count RETURN count") != k)
+                child_exit(CHILD_ERROR_EXIT);
+            child_exit(CRASH_EXIT);
+        }
     }
 }
 
@@ -359,4 +388,62 @@ CN_TEST(u_api_e2e_crash_commits)
         CN_CHECK(close_at(path, database, conn));
         CN_CHECK(DeleteFileA(done));
     }
+}
+
+static bool crash_schema(const char *path, uint32_t schema, uint32_t commits)
+{
+    char value[16], done[MAX_PATH + 8];
+    snprintf(value, sizeof value, "%u", schema);
+    SetEnvironmentVariableA(env_schema, value);
+    DWORD code;
+    bool ok = run_child(path, commits, 0, &code) && code == CRASH_EXIT;
+    SetEnvironmentVariableA(env_schema, nullptr);
+    if (!ok || schema == BUILD) return ok;
+    done_path_of(done, sizeof done, path);
+    uint64_t count;
+    return acknowledged(done, &count) && count == commits && DeleteFileA(done);
+}
+
+CN_TEST(u_api_e2e_crash_indexes)
+{
+    char path[MAX_PATH];
+    scratch_path(path, sizeof path, "crash_indexes");
+    CN_CHECK(crash_schema(path, INDEXES, 500));
+    for (uint32_t pass = 0; pass < 2; pass++) {
+        cn_db db;
+        cn_conn conn;
+        CN_CHECK(open_db(path, 0, &db) == CN_OK && cn_connect(db, &conn, nullptr) == CN_OK);
+        struct cn_recovery_info info = {.struct_size = sizeof info};
+        CN_CHECK(cn_db_recovery_info(db, &info) == CN_OK && (pass ? info.txns == 0 : info.txns > 0));
+        CN_CHECK(query_ok(conn, "EXPLAIN MATCH (n:T {k: 250}) RETURN count(n)"));
+        CN_CHECK(strstr(got, ",Seek,"));
+        CN_CHECK(query_i64(conn, "MATCH (n:T {k: 250}) RETURN count(n)") == 1);
+        CN_CHECK(exec_text(conn, "CREATE (:T {k: 250})") == CN_ERR_CONSTRAINT);
+        CN_CHECK(query_i64(conn, "CALL fts.count('pads', 'w250') YIELD count RETURN count") == 1);
+        bool ok;
+        CN_CHECK(check_problems(conn, &ok) == 0 && ok);
+        CN_CHECK(cn_disconnect(conn) == CN_OK && cn_close(db) == CN_OK);
+    }
+    CN_CHECK(DeleteFileA(path));
+}
+
+CN_TEST(u_api_e2e_crash_fulltext)
+{
+    char path[MAX_PATH];
+    scratch_path(path, sizeof path, "crash_fulltext");
+    CN_CHECK(crash_schema(path, FULLTEXT, 50));
+    cn_db db;
+    cn_conn conn;
+    CN_CHECK(open_db(path, 0, &db) == CN_OK && cn_connect(db, &conn, nullptr) == CN_OK);
+    const char *count = "CALL fts.count('pads', 'common') YIELD count RETURN count";
+    CN_CHECK(query_i64(conn, count) == 50);
+    CN_CHECK(query_i64(conn, "CALL fts.count('pads', 'été') YIELD count RETURN count") == 50);
+    CN_CHECK(query_ok(conn, "MATCH (n:T {k: 10}) DETACH DELETE n") && query_i64(conn, count) == 49);
+    CN_CHECK(close_at(path, db, conn));
+
+    CN_CHECK(crash_schema(path, BUILD, 0));
+    CN_CHECK(open_db(path, 0, &db) == CN_OK && cn_connect(db, &conn, nullptr) == CN_OK);
+    CN_CHECK(query_ok(conn, fulltext));
+    CN_CHECK(query_i64(conn, "CALL fts.count('pads', 'word250') YIELD count RETURN count") == 1);
+    CN_CHECK(close_at(path, db, conn));
 }

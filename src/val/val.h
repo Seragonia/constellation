@@ -86,6 +86,8 @@ struct val_builder {
     bool open;
     bool large;
     bool encoded; /* appends are the value's encoding after its tag, head included */
+    bool checked; /* the body is items whole items of checked values */
+    uint64_t items;
     struct lob_writer lob;
 };
 
@@ -113,6 +115,9 @@ struct val_reader {
  * out of order), also in items longer than an inline value. CN_ERR_CANCELLED when ctx->cancel is set while a large
  * value's content is copied behind its head. Finish once. */
 [[nodiscard]] cn_status val_builder_finish(struct val_builder *builder, val_ref *out);
+/* As val_builder_finish, for a list body the caller wrote as items whole encodings of values already checked, such as
+ * values an expression made: a large one is not walked again, so nesting a value costs its copy only. */
+[[nodiscard]] cn_status val_builder_finish_items(struct val_builder *builder, uint64_t items, val_ref *out);
 /* Unpins and frees the page and a large value not yet finished; safe on a zeroed or failed builder. */
 void val_builder_close(struct val_builder *builder);
 /* For a value kept past the turn: an inline out of val_builder_finish is copied into bytes and its page unpinned, as a

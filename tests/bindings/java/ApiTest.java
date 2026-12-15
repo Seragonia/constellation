@@ -69,8 +69,8 @@ public final class ApiTest {
         Map<String, Object> map = new LinkedHashMap<>();
         map.put("k", Arrays.asList(1L, "two", null));
         map.put("", Collections.emptyMap());
-        Object[] same = {null, true, Long.MIN_VALUE, Long.MAX_VALUE, 1.5, "", "été", new BigDecimal("-12.340"),
-            BigDecimal.ZERO, LocalDate.of(2024, 2, 29), LocalTime.of(23, 59, 59, 999_999_999),
+        Object[] same = {null, true, Long.MIN_VALUE, Long.MAX_VALUE, 1.5, "", "été", "a\u0000b😀",
+            new BigDecimal("-12.340"), BigDecimal.ZERO, LocalDate.of(2024, 2, 29), LocalTime.of(23, 59, 59, 999_999_999),
             OffsetTime.of(1, 2, 0, 1, ZoneOffset.ofHours(-5)), LocalDateTime.of(-50_000, 1, 1, 0, 0),
             OffsetDateTime.of(2024, 3, 31, 2, 30, 0, 0, ZoneOffset.ofHours(2)),
             ZonedDateTime.ofLocal(LocalDateTime.of(2024, 10, 27, 2, 30), ZoneId.of("Europe/Paris"), ZoneOffset.ofHours(1)),
@@ -80,11 +80,13 @@ public final class ApiTest {
         Check.that(Arrays.equals(new byte[] {0, -1}, (byte[]) echo(conn, new byte[] {0, -1})), "bytes");
         Check.equal(7L, echo(conn, 7));
         Check.equal(new BigDecimal(BigInteger.TEN.pow(30)), echo(conn, BigInteger.TEN.pow(30)));
-        try {
-            echo(conn, new Object());
-            throw new AssertionError("an Object was bound");
-        } catch (IllegalArgumentException expected) {
-            // no engine type for it
+        for (Object refused : new Object[] {new Object(), "a\uD800"}) {
+            try {
+                echo(conn, refused);
+                throw new AssertionError("bound: " + refused);
+            } catch (IllegalArgumentException expected) {
+                // no engine type for it, or a lone surrogate
+            }
         }
     }
 

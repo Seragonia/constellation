@@ -92,11 +92,7 @@ static plan_ref plan(void)
     /* A value index and a constraint store keeps itself; one full-text index, declared twice, registered once. */
     root = exec_test_node(&fixture, PLAN_OP_CREATE, root, &create, sizeof create, 5, tags);
     root = index_write(index_write(root, 0, INDEX), 1, CONSTRAINT);
-    const struct func_entry *entry;
-    if (exec_func_find(fixture.ctx.funcs, 1, (cn_slice){(const uint8_t *)"property:value", 14}, 1, &entry) != CN_OK)
-        return 0;
-    plan_ref value = exec_test_expr(&fixture, PLAN_EXPR_CALL, 0, exec_func_id(fixture.ctx.funcs, entry), 0, 1,
-                                    exec_test_col(&fixture, 0));
+    plan_ref value = exec_test_col(&fixture, 0);
     root = writes(PLAN_OP_SET_PROPERTY, root, write_item(PLAN_WRITE_PROPERTY, 2, K_ID, value), 5, tags);
     root = index_write(index_write(root, 0, FTS), 1, PLAN_ID_ANY); /* every index: names none to register */
     root = writes(PLAN_OP_SET_LABELS, root, write_item(PLAN_WRITE_LABEL, 3, L_SET, 0), 5, tags);

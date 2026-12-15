@@ -2,6 +2,7 @@
  * readers, commits, rollbacks and recovery after a reopen. Files live under out/api_scratch and are deleted. */
 #include "cn_test.h"
 #include "constellation.h"
+#include "fmt.h"
 
 #include <ctype.h>
 #include <stdlib.h>
@@ -197,6 +198,7 @@ static cn_status result_text(cn_result result, struct text *out)
 }
 
 static struct text got;
+static uint32_t run_lang = CN_LANG_OPENCYPHER; // the language run prepares in
 
 /* Runs one statement and collects its rows in got; the status of the first call that failed. */
 static cn_status run(cn_conn conn, const char *text)
@@ -205,7 +207,7 @@ static cn_status run(cn_conn conn, const char *text)
     cn_result result;
     got.len = 0;
     got.bytes[0] = 0;
-    cn_status status = cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, &stmt, &last_error);
+    cn_status status = cn_prepare(conn, run_lang, text, strlen(text), 0, &stmt, &last_error);
     if (status != CN_OK) return status;
     status = cn_execute(stmt, &result, &last_error);
     if (status == CN_OK) {
@@ -284,6 +286,22 @@ CN_TEST(u_api_engine_statements)
     S(conn, "UNWIND [3, 1, 3, 2] AS x RETURN x > 0 AS k, collect(DISTINCT x), count(x)", "t,[1,2,3],4;");
     // A string and a number join with the number as its text; null stays null.
     S(conn, "RETURN 'a' + 1, 1 + 'a', 'x' + 2.5, 'a' + null, null + 1", "a1,1a,x2.5,-,-;");
+    S(conn, "RETURN (-9223372036854775807 - 1) % -1", "0;");
+    S(conn, "UNWIND range(1, 200) AS i WITH collect(i) + [null] AS l RETURN 500 IN l, 5 IN l", "-,t;");
+    S(conn, "UNWIND range(1, 100000) AS i WITH collect(i) + [null] AS l RETURN 100001 IN l, 5 IN l", "-,t;");
+    S(conn, "CREATE (:A {k: 1})", "");
+    S(conn, "MATCH (a:A) OPTIONAL MATCH (a)-->(b) WHERE COUNT { (b)-->() } = 0 "
+            "OPTIONAL MATCH (a)-[:X]->(c) RETURN a.k, b, c", "1,-,-;");
+    S(conn, "MATCH (a:A) OPTIONAL MATCH (a)-->(b) WHERE NOT EXISTS { (b)-->() } "
+            "OPTIONAL MATCH (a)-[:X]->(c) RETURN a.k, b, c", "1,-,-;");
+    S(conn, "MATCH (a:A) OPTIONAL MATCH (a)-->(b) WHERE EXISTS { (b)-->() } "
+            "OPTIONAL MATCH (b)-->(c) RETURN a.k, b, c", "1,-,-;");
+    S(conn, "MERGE (n:A {k: 0/0.0})", "");
+    S(conn, "MERGE (n:A {k: 0/0.0})", "");
+    S(conn, "MERGE (:A {k: 1}) MERGE (m:A {k: 1.0})", "");
+    S(conn, "MATCH (n:A) RETURN count(*)", "3;");
+    CN_CHECK(run(conn, "MERGE (n:A {k: null})") == CN_ERR_SEMANTIC);
+    CN_CHECK(run(conn, "OPTIONAL MATCH (x:Nope) MERGE (x)-[:R]->(:B)") == CN_ERR_ARGUMENT);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(db_path));
@@ -406,12 +424,31 @@ CN_TEST(u_api_engine_open_rules)
     CN_CHECK(db_open(path, CN_OPEN_MUST_EXIST, &database) == CN_OK && cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(path));
 
+    for (uint32_t i = 0; i < 4; i++) {
+        HANDLE empty = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CN_CHECK(empty != INVALID_HANDLE_VALUE);
+        if (i & 1) CN_CHECK(SetFilePointer(empty, 1 << 20, nullptr, FILE_BEGIN) == 1 << 20 && SetEndOfFile(empty));
+        CN_CHECK(CloseHandle(empty));
+        CN_CHECK(db_open(path, CN_OPEN_READ_ONLY, &database) == CN_ERR_CORRUPT_ROOT);
+        CN_CHECK(db_open(path, i < 2 ? 0 : CN_OPEN_CREATE, &database) == CN_OK);
+        CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+        S(conn, "MATCH (n) RETURN count(n)", "0;");
+        CN_CHECK(cn_disconnect(conn) == CN_OK && cn_close(database) == CN_OK && DeleteFileA(path));
+    }
+
     HANDLE junk = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     DWORD written = 0;
     CN_CHECK(junk != INVALID_HANDLE_VALUE && WriteFile(junk, "junk", 4, &written, nullptr) && CloseHandle(junk));
     CN_CHECK(db_open(path, 0, &database) == CN_ERR_CORRUPT_ROOT && database.v == 0);
     WIN32_FILE_ATTRIBUTE_DATA kept;
     CN_CHECK(GetFileAttributesExA(path, GetFileExInfoStandard, &kept) && kept.nFileSizeLow == 4);
+    junk = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD last = FMT_SLOT_B_OFFSET + FMT_SLOT_SPAN - 1;
+    CN_CHECK(junk != INVALID_HANDLE_VALUE && SetFilePointer(junk, (LONG)last, nullptr, FILE_BEGIN) == last);
+    CN_CHECK(WriteFile(junk, "x", 1, &written, nullptr) && CloseHandle(junk));
+    CN_CHECK(db_open(path, 0, &database) == CN_ERR_CORRUPT_ROOT);
+    CN_CHECK(db_open(path, CN_OPEN_CREATE, &database) == CN_ERR_FILE_EXISTS);
+    CN_CHECK(GetFileAttributesExA(path, GetFileExInfoStandard, &kept) && kept.nFileSizeLow == last + 1);
     CN_CHECK(DeleteFileA(path));
 }
 
@@ -711,7 +748,7 @@ enum : uint32_t { REUSE_CYCLES = 6 };
 
 /* The same nodes rewritten past the delta's cap and drained, cycle after cycle: each maintenance task ends with a
  * checkpoint over its frees and gives the pages back, so after the second rewrite the file stops growing. */
-CN_TEST(u_api_engine_release_reuse)
+static void release_reuse(bool hold, int *failed)
 {
     cn_db database;
     cn_conn conn;
@@ -724,7 +761,16 @@ CN_TEST(u_api_engine_release_reuse)
     CN_CHECK(db_open(scratch_path("reuse"), 0, &database) == CN_OK);
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     S(conn, "UNWIND range(1, 8000) AS i CREATE (:R {k: i})", "");
+    cn_conn reader;
+    if (hold) {
+        CN_CHECK(cn_connect(database, &reader, nullptr) == CN_OK && cn_begin(reader, CN_TXN_READ_ONLY, nullptr) == CN_OK);
+        S(reader, "MATCH (n:R) RETURN count(n.pad)", "0;");
+    }
     for (uint32_t cycle = 0; cycle < REUSE_CYCLES && *failed == 0; cycle++) {
+        if (hold && cycle == 3) {
+            S(reader, "MATCH (n:R) RETURN count(n.pad)", "0;");
+            CN_CHECK(cn_rollback(reader) == CN_OK && cn_disconnect(reader) == CN_OK);
+        }
         memset(pad, 'a' + (int)cycle, sizeof pad - 1);
         CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, &stmt, &last_error) == CN_OK);
         CN_CHECK(run_with(stmt, CN_TYPE_STRING, pad) == CN_OK && strcmp(got.bytes, "8000;") == 0 &&
@@ -740,15 +786,26 @@ CN_TEST(u_api_engine_release_reuse)
         snprintf(check, sizeof check, "MATCH (n:R) WHERE substring(n.pad, 0, 1) = '%c' RETURN count(n)",
                  'a' + (int)cycle);
         S(conn, check, "8000;");
-        if (cycle >= 2 && pages[cycle] > pages[1]) {
+        if (!hold && cycle >= 2 && pages[cycle] > pages[1]) {
             printf("  cycle %u: %llu pages, %llu after the first rewrite\n", cycle, (unsigned long long)pages[cycle],
                    (unsigned long long)pages[1]);
             *failed = 1;
         }
     }
+    if (hold) CN_CHECK(pages[5] <= pages[3]);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(db_path));
+}
+
+CN_TEST(u_api_engine_release_reuse)
+{
+    release_reuse(false, failed);
+}
+
+CN_TEST(u_api_engine_reuse_after_reader)
+{
+    release_reuse(true, failed);
 }
 
 enum : uint32_t { SMALL_NODES = 13000, SMALL_CYCLES = 4, SMALL_PAD = 900 };
@@ -859,6 +916,79 @@ static bool refuses(cn_conn conn, const char *text, cn_status code, const char *
     return false;
 }
 #define F(conn, text, code, name) (*failed |= !refuses(conn, text, code, name))
+
+CN_TEST(u_api_engine_guards)
+{
+    cn_db database;
+    cn_conn conn;
+    CN_CHECK(db_open(scratch_path("guards"), 0, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    O(conn, "UNWIND [0,5] AS x WITH x WHERE x <> 0 AND 10 / x > 1 RETURN x", "5;");
+    O(conn, "UNWIND [0,5] AS x WITH x WHERE x = 0 OR 10 / x > 1 RETURN x", "0;5;");
+    S(conn, "RETURN false AND 1/0 = 1, true OR 1/0 = 1, coalesce(1,1/0)", "f,t,1;");
+    S(conn, "UNWIND range(0,2999) AS x WITH x WHERE x = 0 OR 10 / x > 1 RETURN count(*)", "6;");
+    S(conn, "UNWIND range(0,2999) AS x RETURN count(false AND 1/x = 1), count(true OR 1/x = 1), "
+            "sum(coalesce(1,1/x))", "3000,3000,3000;");
+    S(conn, "RETURN null AND false AND 1/0 = 1, null OR true OR 1/0 = 1, coalesce(null,null)", "f,t,-;");
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK && DeleteFileA(db_path));
+}
+
+CN_TEST(u_api_engine_reduce_append)
+{
+    cn_db database;
+    cn_conn conn;
+    CN_CHECK(db_open(scratch_path("reduce_append"), 0, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    ULONGLONG start = GetTickCount64();
+    S(conn, "RETURN size(reduce(a = [], i IN range(1,100000) | a + [i]))", "100000;");
+    CN_CHECK(GetTickCount64() - start < 2000);
+    start = GetTickCount64();
+    S(conn, "RETURN size(reduce(a = [], i IN range(1,100000) | a + ['x' + i]))", "100000;");
+    CN_CHECK(GetTickCount64() - start < 2000);
+    S(conn, "RETURN reduce(a = [0], i IN range(1,3) | a + [size(a), i])", "[0,1,1,3,2,5,3];");
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK && DeleteFileA(db_path));
+}
+
+CN_TEST(u_api_engine_durations)
+{
+    cn_db database;
+    cn_conn conn;
+    CN_CHECK(db_open(scratch_path("durations"), 0, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    S(conn, "UNWIND [duration('P1D'),duration('PT1H')] AS v RETURN sum(v), avg(v), -duration('P1D')",
+            "P1DT1H,PT12H30M,P-1D;");
+    F(conn, "UNWIND [1,duration('P1D')] AS v RETURN avg(v)", CN_ERR_TYPE, nullptr);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK && DeleteFileA(db_path));
+}
+
+CN_TEST(u_api_engine_property_types)
+{
+    cn_db database;
+    cn_conn conn;
+    CN_CHECK(db_open(scratch_path("property_types"), 0, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    F(conn, "CREATE (m:B) CREATE (:A {p: m})", CN_ERR_TYPE, nullptr);
+    F(conn, "CREATE (n:A)-[r:R]->(:B) SET n.p = r", CN_ERR_TYPE, nullptr);
+    F(conn, "CREATE p = (n:A)-[:R]->(:B) SET n.p = p", CN_ERR_TYPE, nullptr);
+    F(conn, "CREATE (:A {p: {x: 1}})", CN_ERR_TYPE, nullptr);
+    F(conn, "CREATE (n:A) SET n += {p: {x: 1}}", CN_ERR_TYPE, nullptr);
+    F(conn, "CREATE (m:B) MERGE (:A {p: m})", CN_ERR_TYPE, nullptr);
+    F(conn, "CREATE (n:A) SET n = {p: n}", CN_ERR_TYPE, nullptr);
+    F(conn, "CREATE (n:A) SET n.l = [1, 'a']", CN_ERR_TYPE, nullptr);
+    F(conn, "CREATE (n:A) SET n.l = [1, null]", CN_ERR_TYPE, nullptr);
+    F(conn, "CREATE (n:A) SET n['k' + 'x'] = [1, null]", CN_ERR_TYPE, nullptr);
+    S(conn, "CREATE (n:A) SET n['k' + 'x'] = 1 RETURN n.kx", "1;");
+    F(conn, "CREATE (n:A) SET n.l = [[1]]", CN_ERR_TYPE, nullptr);
+    F(conn, "CREATE (n:A) SET n.l = [n]", CN_ERR_TYPE, nullptr);
+    F(conn, "CREATE (n:A) SET n.l = [date('2020-01-01'),1]", CN_ERR_TYPE, nullptr);
+    S(conn, "CREATE (n:A) SET n.l = [1, 2.5] RETURN n.l", "[1.0,2.5];");
+    S(conn, "CREATE (n:B) SET n.l = range(1, 2000) + [2.5] RETURN n.l[0], size(n.l)", "1.0,2001;");
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK && DeleteFileA(db_path));
+}
 
 /* Indexes and constraints declared, built over existing rows, refused, enforced and dropped: names given or made,
  * IF NOT EXISTS and IF EXISTS, a build inside an explicit transaction, a uniqueness build that meets two owners of one
@@ -1137,6 +1267,9 @@ CN_TEST(u_api_engine_index_plan)
     S(conn, "DROP INDEX p_age", "");
     CN_CHECK(run_with(stmt, CN_TYPE_INT64, "30") == CN_OK && strcmp(got.bytes, "p30;") == 0);
     CN_CHECK(compiles_of(stmt) == 3 && api_stmt_plan_has(stmt, OP_SEEK, &seeks) == CN_OK && !seeks);
+    S(conn, "CREATE (a:Person {name: 'Ann'})-[:K]->(), (a)-[:K]->()", "");
+    S(conn, "CREATE INDEX person_name FOR (n:Person) ON (n.name)", "");
+    S(conn, "MATCH (n:Person {name: 'Ann'})-[]->() RETURN count(*)", "2;");
     CN_CHECK(cn_stmt_close(stmt) == CN_OK);
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
@@ -1461,8 +1594,10 @@ CN_TEST(u_api_engine_unique_writers)
     // The other writer's version is active: a conflict (07-mvcc.md, the KS_KEY rule); its retry after the commit
     // meets the committed value.
     F(two, "CREATE (:U {v: 6})", CN_ERR_CONFLICT, nullptr);
+    CN_CHECK(cn_error_retryable(&last_error) == 1);
     CN_CHECK(cn_rollback(two) == CN_OK && cn_commit(one, nullptr, &last_error) == CN_OK);
     F(two, "CREATE (:U {v: 6})", CN_ERR_CONSTRAINT, "u_v");
+    CN_CHECK(cn_error_retryable(&last_error) == 0);
     S(one, "MATCH (n:U) RETURN n.v", "4;5;6;");
     CN_CHECK(cn_disconnect(one) == CN_OK && cn_disconnect(two) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
@@ -1494,6 +1629,134 @@ static bool gives_seek(cn_conn conn, const char *text, const char *rows)
 }
 
 #define G(conn, text, rows) (*failed |= !gives_seek(conn, text, rows))
+
+CN_TEST(u_api_engine_index_agrees)
+{
+    cn_db database;
+    cn_conn conn;
+    CN_CHECK(db_open(scratch_path("index_agrees"), 0, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    S(conn, "UNWIND [0.0, -0.0, 0, 0/0.0, 9007199254740993, -9223372036854775807 - 1, [1,2], [], 1.0, 1] "
+            "AS v CREATE (:A {v: v})", "");
+    S(conn, "UNWIND range(1, 6000) AS i CREATE (:A)", "");
+    static const char *const predicates[][2] = {
+        {"= 0", "3;"}, {"= 0.0", "3;"}, {"= 1", "2;"}, {"= 9007199254740992.0", "0;"},
+        {"< -9223372036854775806", "1;"}, {"= 0/0.0", "0;"}, {"IN [[1, null]]", "0;"}, {"> []", "1;"}, {">= 0", "6;"}};
+    for (uint32_t pass = 0; pass < 2; pass++) {
+        if (pass) S(conn, "CREATE INDEX a_v FOR (n:A) ON (n.v)", "");
+        for (size_t i = 0; i < sizeof predicates / sizeof predicates[0]; i++) {
+            char query[160];
+            snprintf(query, sizeof query, "MATCH (n:A) WHERE n.v %s RETURN count(*)", predicates[i][0]);
+            if (pass && i < 4) G(conn, query, predicates[i][1]);
+            else S(conn, query, predicates[i][1]);
+        }
+    }
+    G(conn, "MATCH (n:A {v: 1}) RETURN n.v", "1;1.0;");
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK && DeleteFileA(db_path));
+}
+
+
+CN_TEST(u_api_engine_path_edges)
+{
+    cn_db database;
+    cn_conn conn;
+    CN_CHECK(db_open(scratch_path("path_edges"), 0, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    S(conn, "CREATE ({id: 1})-[:R]->({id: 2}), (c {id: 3})-[:R]->(c)", "");
+    S(conn, "MATCH ()-[r]->() WITH r MATCH (x)-[r]-(x) RETURN count(*)", "1;");
+    S(conn, "MATCH (a)-[*4294967297]->(b) RETURN count(*)", "0;");
+    S(conn, "MATCH p = shortestPath((a {id:1})-[*0..]-(b {id:1})) RETURN length(p)", "0;");
+    S(conn, "MATCH p = shortestPath((a {id:1})-[*]-(b {id:1})) RETURN length(p)", "");
+    S(conn, "MATCH (n {id:3})-[r*]-(m) RETURN count(*)", "1;");
+    S(conn, "MATCH (a {id:1}), (b {id:2}) CREATE (a)-[:X]->()-[:X]->(b)", "");
+    S(conn, "MATCH p = shortestPath((a {id:1})-[*]->(b {id:2})) WHERE length(p) > 1 RETURN length(p)", "2;");
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK && DeleteFileA(db_path));
+}
+
+
+CN_TEST(u_api_engine_rerun_fresh)
+{
+    cn_db database;
+    cn_conn conn;
+    CN_CHECK(db_open(scratch_path("rerun_fresh"), 0, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    cn_stmt stmt;
+    cn_result result;
+    const char *query = "UNWIND range(1, 5) AS i RETURN i ORDER BY i SKIP $x LIMIT 2";
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, query, strlen(query), 0, &stmt, nullptr) == CN_OK);
+    CN_CHECK(run_with(stmt, CN_TYPE_INT64, "0") == CN_OK && !strcmp(got.bytes, "1;2;"));
+    CN_CHECK(run_with(stmt, CN_TYPE_INT64, "3") == CN_OK && !strcmp(got.bytes, "4;5;"));
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK);
+    S(conn, "WITH rand() AS a, rand() AS b RETURN a <> b", "t;");
+    query = "RETURN toString(datetime()), datetime() = datetime()";
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, query, strlen(query), 0, &stmt, nullptr) == CN_OK);
+    char first[128];
+    for (uint32_t i = 0; i < 2; i++) {
+        CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK && result_text(result, &got) == CN_OK);
+        CN_CHECK(cn_result_close(result) == CN_OK && strstr(got.bytes, ",t;") && got.len < sizeof first);
+        if (i) CN_CHECK(strcmp(first, got.bytes) != 0);
+        else {
+            memcpy(first, got.bytes, got.len + 1);
+            Sleep(2);
+        }
+    }
+    CN_CHECK(cn_stmt_close(stmt) == CN_OK);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK && DeleteFileA(db_path));
+}
+
+
+CN_TEST(u_api_engine_unique_merge)
+{
+    cn_db database;
+    cn_conn one, two;
+    CN_CHECK(db_open(scratch_path("unique_merge"), 0, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &one, nullptr) == CN_OK && cn_connect(database, &two, nullptr) == CN_OK);
+    S(one, "CREATE CONSTRAINT u_v FOR (n:U) REQUIRE n.v IS UNIQUE", "");
+    S(one, "CREATE CONSTRAINT u_ab FOR (n:U) REQUIRE (n.a, n.b) IS UNIQUE", "");
+    for (uint32_t i = 0; i < 2; i++) {
+        const char *merge = i ? "MERGE (:U {a: 1, b: 2})" : "MERGE (:U {v: 7})";
+        CN_CHECK(cn_begin(one, 0, nullptr) == CN_OK);
+        S(one, merge, "");
+        CN_CHECK(cn_begin(two, 0, nullptr) == CN_OK);
+        F(two, merge, CN_ERR_CONFLICT, nullptr);
+        CN_CHECK(cn_rollback(two) == CN_OK && cn_commit(one, nullptr, nullptr) == CN_OK);
+        S(two, merge, "");
+    }
+    S(one, "MATCH (n:U {v: 7}) RETURN count(n)", "1;");
+    S(one, "MATCH (n:U {a: 1, b: 2}) RETURN count(n)", "1;");
+    CN_CHECK(cn_disconnect(one) == CN_OK && cn_disconnect(two) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK && DeleteFileA(db_path));
+}
+
+CN_TEST(u_api_engine_in_parameters)
+{
+    cn_db database;
+    cn_conn conn;
+    CN_CHECK(db_open(scratch_path("in_parameters"), 0, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    S(conn, "CREATE (:L {v: 5}), (:L {v: 100001})", "");
+    S(conn, "CREATE INDEX l_v FOR (n:L) ON (n.v)", "");
+    static char list[700010];
+    static const char *const queries[] = {"RETURN 100001 IN $x, 5 IN $x",
+                                         "MATCH (n:L) WHERE n.v IN $x RETURN n.v"};
+    for (uint32_t i = 0; i < 2; i++) {
+        cn_stmt stmt;
+        CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, queries[i], strlen(queries[i]), 0, &stmt, nullptr) == CN_OK);
+        for (uint32_t n = 200; n <= 100000; n *= 500) {
+            size_t len = 1;
+            list[0] = '[';
+            for (uint32_t j = 1; j <= n; j++) len += (size_t)snprintf(list + len, sizeof list - len, "%u,", j);
+            memcpy(list + len, "null]", 6);
+            CN_CHECK(run_with(stmt, CN_TYPE_JSON, list) == CN_OK && !strcmp(got.bytes, i ? "5;" : "-,t;"));
+        }
+        CN_CHECK(cn_stmt_close(stmt) == CN_OK);
+    }
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK && DeleteFileA(db_path));
+}
 
 /* id(n) IN a list and elementId(n) = a value read nodes with a Seek on KS_NODE (u_api_engine_id_seek): repeated, null,
  * float, string and missing items, a label the node lacks, an element id of another graph or malformed, a parameter,
@@ -1841,20 +2104,170 @@ CN_TEST(u_api_engine_two_databases)
 CN_TEST(u_api_engine_many_databases)
 {
     enum { HELD = 32 };
-    static cn_conn held[HELD];
+    cn_db held[HELD], extra;
+    cn_conn conn;
     const cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
                                      .struct_size = sizeof options};
-    // Closed databases a connection still holds keep their files, two each in the buffer pool's 64.
-    uint32_t opened = 0;
-    for (cn_db db; opened < HELD && cn_open(nullptr, 0, &options, &db, &last_error) == CN_OK; opened++) {
-        CN_CHECK(cn_connect(db, &held[opened], nullptr) == CN_OK && cn_close(db) == CN_OK);
-    }
-    cn_db extra = {0};
-    cn_status full = cn_open(nullptr, 0, &options, &extra, &last_error);
-    bool said = strstr(cn_error_message(&last_error), "close a database first") != nullptr;
-    S(held[HELD - 1], "RETURN 1", "1;");
-    CN_CHECK(cn_disconnect(held[0]) == CN_OK && cn_open(nullptr, 0, &options, &extra, &last_error) == CN_OK);
+    for (uint32_t i = 0; i < HELD; i++)
+        CN_CHECK(cn_open(nullptr, 0, &options, &held[i], &last_error) == CN_OK);
+    CN_CHECK(cn_connect(held[HELD - 1], &conn, nullptr) == CN_OK);
+    CN_CHECK(cn_open(nullptr, 0, &options, &extra, &last_error) == CN_ERR_BUSY);
+    CN_CHECK(strstr(cn_error_message(&last_error), "close a database first") != nullptr);
+    S(conn, "RETURN 1", "1;");
+    CN_CHECK(cn_close(held[0]) == CN_OK && cn_open(nullptr, 0, &options, &extra, &last_error) == CN_OK);
     CN_CHECK(cn_close(extra) == CN_OK);
-    for (uint32_t i = 1; i < opened; i++) CN_CHECK(cn_disconnect(held[i]) == CN_OK);
-    CN_CHECK(opened == HELD && full == CN_ERR_BUSY && said);
+    for (uint32_t i = 1; i < HELD; i++) CN_CHECK(cn_close(held[i]) == CN_OK);
+    CN_CHECK(cn_disconnect(conn) == CN_OK);
+}
+
+CN_TEST(u_api_database_write_lock)
+{
+    const char *path = scratch_path("write_lock");
+    cn_db db;
+    cn_conn conn;
+    CN_CHECK(db_open(path, 0, &db) == CN_OK);
+    HANDLE other = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    CN_CHECK(other != INVALID_HANDLE_VALUE);
+    static const DWORD offsets[] = {FMT_SLOT_A_OFFSET, FMT_SLOT_B_OFFSET, FMT_LOG_RUN_OFFSET,
+                                    FMT_LOG_RUN_OFFSET + (8u << 20) - FMT_PAGE_SIZE};
+    static const uint8_t bytes[FMT_PAGE_SIZE] = {0};
+    bool blocked = true;
+    for (uint32_t i = 0; i < 4; i++) {
+        OVERLAPPED at = {.Offset = offsets[i]};
+        DWORD put = 0;
+        blocked &= !WriteFile(other, bytes, sizeof bytes, &put, &at) && GetLastError() == ERROR_LOCK_VIOLATION;
+    }
+    CN_CHECK(CloseHandle(other) && blocked);
+    CN_CHECK(cn_connect(db, &conn, nullptr) == CN_OK);
+    S(conn, "CREATE (:Locked)", "");
+    CN_CHECK(cn_disconnect(conn) == CN_OK && cn_close(db) == CN_OK);
+    CN_CHECK(db_open(path, CN_OPEN_READ_ONLY, &db) == CN_OK && cn_connect(db, &conn, nullptr) == CN_OK);
+    S(conn, "MATCH (n:Locked) RETURN count(n)", "1;");
+    CN_CHECK(cn_disconnect(conn) == CN_OK && cn_close(db) == CN_OK && DeleteFileA(path));
+}
+
+static DWORD WINAPI scanner_close(void *handle)
+{
+    Sleep(200);
+    CloseHandle(handle);
+    return 0;
+}
+
+CN_TEST(u_api_open_waits_for_scanner)
+{
+    const char *path = scratch_path("scanner");
+    cn_db db;
+    CN_CHECK(db_open(path, 0, &db) == CN_OK && cn_close(db) == CN_OK);
+    HANDLE scan = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    CN_CHECK(scan != INVALID_HANDLE_VALUE);
+    cn_open_options opts = {.struct_size = sizeof opts, .threads = 2, .memory_limit = 64ull << 20, .busy_timeout_ms = 50};
+    CN_CHECK(cn_open(path, strlen(path), &opts, &db, &last_error) == CN_ERR_LOCKED);
+    CN_CHECK(strstr(cn_error_message(&last_error), path) != nullptr);
+    HANDLE thread = CreateThread(nullptr, 0, scanner_close, scan, 0, nullptr);
+    CN_CHECK(thread != nullptr);
+    opts.busy_timeout_ms = 2000;
+    cn_status status = cn_open(path, strlen(path), &opts, &db, &last_error);
+    CN_CHECK(WaitForSingleObject(thread, 3000) == WAIT_OBJECT_0 && CloseHandle(thread));
+    CN_CHECK(status == CN_OK && cn_close(db) == CN_OK && DeleteFileA(path));
+}
+
+CN_TEST(u_api_engine_open_keeps_format)
+{
+    const char *path = scratch_path("format");
+    static struct fmt_root roots[2][2];
+    static uint8_t bytes[FMT_PAGE_SIZE];
+    const DWORD offsets[] = {FMT_SLOT_A_OFFSET, FMT_SLOT_B_OFFSET};
+    for (uint32_t pass = 0; pass < 2; pass++) {
+        cn_db db;
+        cn_conn conn;
+        CN_CHECK(db_open(path, pass ? CN_OPEN_MUST_EXIST : CN_OPEN_CREATE, &db) == CN_OK);
+        CN_CHECK(cn_connect(db, &conn, nullptr) == CN_OK);
+        if (pass) S(conn, "MATCH (n) RETURN count(n)", "0;");
+        CN_CHECK(cn_disconnect(conn) == CN_OK && cn_close(db) == CN_OK);
+        HANDLE file = CreateFileA(path, GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        LARGE_INTEGER size;
+        CN_CHECK(file != INVALID_HANDLE_VALUE && GetFileSizeEx(file, &size));
+        for (uint32_t slot = 0; slot < 2; slot++) {
+            OVERLAPPED at = {.Offset = offsets[slot]};
+            DWORD n;
+            CN_CHECK(ReadFile(file, bytes, sizeof bytes, &n, &at) && n == sizeof bytes);
+            CN_CHECK(fmt_root_decode((base_cursor){bytes, bytes + n}, (uint64_t)size.QuadPart,
+                                     &roots[pass][slot], nullptr) == CN_OK);
+        }
+        CN_CHECK(CloseHandle(file));
+    }
+    for (uint32_t slot = 0; slot < 2; slot++) {
+        const struct fmt_root *a = &roots[0][slot], *b = &roots[1][slot];
+        CN_CHECK(memcmp(&a->prologue, &b->prologue, sizeof a->prologue) == 0);
+        CN_CHECK(memcmp(a->writer_version, b->writer_version, sizeof a->writer_version) == 0);
+    }
+    CN_CHECK(DeleteFileA(path));
+}
+
+/* Forms of the Neo4j manual: map projection with .*, dynamic property keys, label expressions with |, timestamp(),
+ * CALL with a scope, OPTIONAL CALL, IN TRANSACTIONS, type predicates, trim and normalize forms, and GQL names. */
+CN_TEST(u_api_engine_neo4j_forms)
+{
+    cn_db database;
+    cn_conn conn;
+    CN_CHECK(db_open(scratch_path("neo4j_forms"), 0, &database) == CN_OK);
+    CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+    S(conn, "CREATE (n:M {k: 1, j: 2}) RETURN n {.*} AS m", "{j:2,k:1};");
+    S(conn, "MATCH (n:M) RETURN n {.*, k: 9, x: 1} AS m", "{j:2,k:9,x:1};");
+    S(conn, "WITH {a: 1} AS m RETURN m {.*} AS x", "{a:1};");
+    S(conn, "WITH null AS n RETURN n {.*} AS x", "-;");
+    S(conn, "CREATE (n:D {k: 1}) SET n['k'] = 2, n['j'] = n.k RETURN n.k, n.j", "2,2;");
+    S(conn, "MATCH (n:D) WITH n, 'k' AS key SET n[key] = 3 RETURN n.k", "3;");
+    F(conn, "MATCH (n:D) SET n[5] = 1", CN_ERR_SEMANTIC, nullptr);
+    S(conn, "MATCH (n:D) REMOVE n['k'] RETURN n.k, keys(n)", "-,[j];");
+    S(conn, "UNWIND [1, 2] AS i WITH timestamp() AS t RETURN count(DISTINCT t), t = datetime.statement().epochMillis",
+      "1,t;");
+    S(conn, "MATCH (n) DETACH DELETE n", "");
+    S(conn, "CREATE (:A {k: 1}), (:A:C {k: 2}), (:B {k: 3}), (:C)", "");
+    S(conn, "MATCH (n) WHERE n:A|B RETURN count(n)", "3;");
+    S(conn, "MATCH (n) WHERE n:(A|B)&!C RETURN count(n)", "2;");
+    S(conn, "MATCH (n) WHERE n:A|B AND n.k > 1 RETURN n.k", "2;3;");
+    S(conn, "MATCH (n:B) RETURN n:A|B AS l", "t;");
+    S(conn, "RETURN [x IN [1] WHERE true | x] AS l", "[1];");
+    S(conn, "MATCH (n:A|B) RETURN [m IN [n] WHERE m:A | 1] AS l", "[1];[1];[];");
+    S(conn, "MATCH (n:A|B) RETURN [m IN [n] WHERE m:(A|B) | m.k] AS l", "[1];[2];[3];");
+    S(conn, "MATCH (a:A) CALL (a) { MATCH (b:A) WHERE b.k > a.k RETURN b.k AS k } RETURN a.k, k", "1,2;");
+    S(conn, "UNWIND [1, 2] AS x CALL (x) { RETURN x * 10 AS y } RETURN x, y", "1,10;2,20;");
+    S(conn, "UNWIND [1, 2] AS x CALL (*) { RETURN x * 10 AS y } RETURN x, y", "1,10;2,20;");
+    S(conn, "UNWIND [1, 2] AS x CALL () { RETURN 5 AS y } RETURN x, y", "1,5;2,5;");
+    S(conn, "UNWIND [1, 2] AS x OPTIONAL CALL (x) { MATCH (n:Nope) RETURN n } RETURN x, n", "1,-;2,-;");
+    S(conn, "UNWIND [1, 2] AS x OPTIONAL CALL (x) { WITH x WHERE x > 1 RETURN x * 10 AS y } RETURN x, y", "1,-;2,20;");
+    F(conn, "WITH 1 AS x CALL (z) { RETURN 5 AS y } RETURN y", CN_ERR_SEMANTIC, nullptr);
+    F(conn, "UNWIND range(1, 5) AS i CALL (i) { CREATE (:N {i: i}) } IN TRANSACTIONS OF 2 ROWS", CN_ERR_UNSUPPORTED,
+      nullptr);
+    CN_CHECK(strstr(cn_error_message(&last_error), "IN TRANSACTIONS") != nullptr);
+    S(conn, "MATCH (n:N) RETURN count(n)", "0;");
+    S(conn, "RETURN 1 IS :: INTEGER, null IS :: INTEGER NOT NULL, [1, null] IS :: LIST<INTEGER NOT NULL>", "t,f,f;");
+    S(conn, "RETURN 'a' IS NOT :: STRING, 1 + 1 :: INTEGER, 1.5 IS TYPED INTEGER | FLOAT, null IS :: NULL",
+      "f,t,t,t;");
+    S(conn, "RETURN [1, 'a'] IS :: LIST<ANY<INTEGER | STRING>>, {a: 1} IS :: MAP NOT NULL, date() IS :: DATE", "t,t,t;");
+    S(conn, "MATCH (n:B) RETURN n IS :: NODE, n.k IS :: PROPERTY VALUE, [n] IS :: LIST<PROPERTY VALUE>", "t,t,f;");
+    S(conn, "UNWIND [1, 'a', null] AS v RETURN v IS :: ANY<INTEGER | STRING> NOT NULL", "f;t;t;");
+    S(conn, "RETURN [x IN [1, 'a'] WHERE x IS :: STRING | x] AS l", "[a];");
+    S(conn, "RETURN trim(BOTH 'x' FROM 'xax'), trim(LEADING 'x' FROM 'xax'), trim(TRAILING FROM ' a '), trim('x' FROM 'xa')",
+      "a,ax, a,a;");
+    S(conn, "WITH 'x' AS both RETURN trim(`both`)", "x;");
+    S(conn, "RETURN normalize('e\u0301') = '\u00e9', normalize('\u00e9', NFD) = 'e\u0301', normalize('\ufb01', NFKC)",
+      "t,t,fi;");
+    F(conn, "RETURN normalize('a', NFX)", CN_ERR_SYNTAX, nullptr);
+    S(conn, "RETURN size(randomUUID()), randomUUID() <> randomUUID(), lower('A'), upper('a'), char_length('ab')",
+      "36,t,a,A,2;");
+    S(conn, "RETURN isEmpty([]), toIntegerOrNull('x'), toBooleanOrNull(5), valueType(1), nullIf(1, 1)",
+      "t,-,-,INTEGER NOT NULL,-;");
+    run_lang = CN_LANG_GQL;
+    S(conn, "RETURN char_length('ab') AS n, path_length(null) AS p, CHAR_LENGTH('abc') AS u", "2,-,3;");
+    S(conn, "RETURN 1 = 1 IS TRUE AS a, NOT 1 = 2 IS TRUE AS b, NOT true IS TRUE AS c, 1 IS TYPED INT AS d", "t,t,f,t;");
+    S(conn, "RETURN 'it''s' AS a, TIMESTAMP() > 0 AS b, TRIM(LEADING 'x' FROM 'xa') AS c", "it's,t,a;");
+    S(conn, "RETURN \"say \"\"hi\"\"\" AS a, char_length('\\U01F600AB') AS b, '\\U01F600' AS c",
+      "say \"hi\",3,\xF0\x9F\x98\x80;");
+    S(conn, "RETURN true OR false AND false AS a, 5-3 AS b, 'a' || 'b' || 'c' AS c", "t,2,abc;");
+    run_lang = CN_LANG_OPENCYPHER;
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
+    CN_CHECK(cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(db_path));
 }

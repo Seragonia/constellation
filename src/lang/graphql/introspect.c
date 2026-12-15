@@ -282,7 +282,7 @@ struct type_row {
     const char *kind;
     const struct gql_source *name;
     uint64_t id, of_type;
-    plan_ref interfaces, possible, description;
+    plan_ref interfaces, possible, description, specified_by;
     uint64_t interface_count, possible_count;
 };
 
@@ -306,7 +306,7 @@ static cn_status type_row(struct gql_lower *lower, const struct type_row *type)
     CN_TRY(type->name != nullptr ? cell_text(&lower->names, &row, type->name) : cell_nulls(arena, &row, 1));
     CN_TRY(cell_description(lower, &row, type->description));
     CN_TRY(cell_id(arena, &row, type->of_type));
-    CN_TRY(cell_nulls(arena, &row, 1));
+    CN_TRY(cell_description(lower, &row, type->specified_by));
     CN_TRY(cell_ids(arena, &row, type->interfaces, type->interface_count, object || interface));
     CN_TRY(cell_ids(arena, &row, type->possible, type->possible_count, abstract));
     CN_TRY(strcmp(type->kind, "INPUT_OBJECT") == 0 ? cell_false(arena, &row) : cell_nulls(arena, &row, 1));
@@ -382,8 +382,20 @@ static cn_status type_text(struct gql_lower *lower, const char *text, uint64_t *
     return type_ref(lower, named, list, item_non_null, non_null, id);
 }
 
+/* isDeprecated and deprecationReason: the model's @deprecated reason, false and null when there is none. */
+static cn_status cell_deprecation(struct gql_lower *lower, plan_ref *row, plan_ref reason)
+{
+    if (reason == 0) {
+        CN_TRY(cell_false(lower->names.arena, row));
+        return cell_nulls(lower->names.arena, row, 1);
+    }
+    val_ref deprecated = {.tag = FMT_TAG_TRUE};
+    CN_TRY(cell_value(lower->names.arena, row, &deprecated));
+    return cell_description(lower, row, reason);
+}
+
 static cn_status field_row(struct gql_lower *lower, uint64_t owner, const struct gql_source *name, uint64_t type,
-                           plan_ref description, uint64_t *id)
+                           plan_ref description, plan_ref deprecation, uint64_t *id)
 {
     struct plan_arena *arena = lower->names.arena;
     plan_ref row = 0;
@@ -393,14 +405,13 @@ static cn_status field_row(struct gql_lower *lower, uint64_t owner, const struct
     CN_TRY(cell_text(&lower->names, &row, name));
     CN_TRY(cell_description(lower, &row, description));
     CN_TRY(cell_id(arena, &row, type));
-    CN_TRY(cell_false(arena, &row));
-    CN_TRY(cell_nulls(arena, &row, 1));
+    CN_TRY(cell_deprecation(lower, &row, deprecation));
     return row_add(lower, GQL_IN_FIELD, row);
 }
 
 /* An argument or input field; default_value is its default written as GraphQL, or null. */
 static cn_status input_row(struct gql_lower *lower, uint64_t owner, const struct gql_source *name, uint64_t type,
-                           plan_ref description, const struct gql_source *default_value)
+                           plan_ref description, const struct gql_source *default_value, plan_ref deprecation)
 {
     struct plan_arena *arena = lower->names.arena;
     plan_ref row = 0;
@@ -409,26 +420,25 @@ static cn_status input_row(struct gql_lower *lower, uint64_t owner, const struct
     CN_TRY(cell_description(lower, &row, description));
     CN_TRY(cell_id(arena, &row, type));
     CN_TRY(default_value != nullptr ? cell_text(&lower->names, &row, default_value) : cell_nulls(arena, &row, 1));
-    CN_TRY(cell_false(arena, &row));
-    CN_TRY(cell_nulls(arena, &row, 1));
+    CN_TRY(cell_deprecation(lower, &row, deprecation));
     return row_add(lower, GQL_IN_INPUT, row);
 }
 
 static cn_status input_text(struct gql_lower *lower, uint64_t owner, const char *name, uint64_t type)
 {
     struct gql_source src = gql_source_text(name);
-    return input_row(lower, owner, &src, type, 0, nullptr);
+    return input_row(lower, owner, &src, type, 0, nullptr, 0);
 }
 
-static cn_status enum_row(struct gql_lower *lower, uint64_t owner, const struct gql_source *name, plan_ref description)
+static cn_status enum_row(struct gql_lower *lower, uint64_t owner, const struct gql_source *name, plan_ref description,
+                          plan_ref deprecation)
 {
     struct plan_arena *arena = lower->names.arena;
     plan_ref row = 0;
     CN_TRY(cell_id(arena, &row, owner));
     CN_TRY(cell_text(&lower->names, &row, name));
     CN_TRY(cell_description(lower, &row, description));
-    CN_TRY(cell_false(arena, &row));
-    CN_TRY(cell_nulls(arena, &row, 1));
+    CN_TRY(cell_deprecation(lower, &row, deprecation));
     return row_add(lower, GQL_IN_ENUM, row);
 }
 
@@ -449,7 +459,7 @@ static cn_status static_arguments(struct gql_lower *lower, uint64_t owner, const
         struct gql_source src = gql_source_text(name), written = gql_source_text(value);
         uint64_t type_id = 0;
         CN_TRY(type_text(lower, type, &type_id));
-        CN_TRY(input_row(lower, owner, &src, type_id, 0, equals != nullptr ? &written : nullptr));
+        CN_TRY(input_row(lower, owner, &src, type_id, 0, equals != nullptr ? &written : nullptr, 0));
         text += item + (comma != nullptr ? 1 : 0);
         len -= item + (comma != nullptr ? 1 : 0);
     }
@@ -471,17 +481,17 @@ static cn_status emit_static(struct gql_lower *lower, const struct static_type *
         uint64_t member_type = 0, field = 0;
         if (colon == nullptr) {
             struct gql_source value = gql_source_text(*member);
-            CN_TRY(enum_row(lower, id, &value, 0));
+            CN_TRY(enum_row(lower, id, &value, 0, 0));
             continue;
         }
         memcpy(member_name, *member, (size_t)((open != nullptr ? open : colon) - *member));
         struct gql_source src = gql_source_text(member_name);
         CN_TRY(type_text(lower, colon + 1, &member_type));
         if (input) {
-            CN_TRY(input_row(lower, id, &src, member_type, 0, nullptr));
+            CN_TRY(input_row(lower, id, &src, member_type, 0, nullptr, 0));
             continue;
         }
-        CN_TRY(field_row(lower, id, &src, member_type, 0, &field));
+        CN_TRY(field_row(lower, id, &src, member_type, 0, 0, &field));
         if (open != nullptr) CN_TRY(static_arguments(lower, field, open + 1, (size_t)(close - open - 1)));
     }
     return CN_OK;
@@ -649,8 +659,8 @@ static cn_status emit_generated(struct gql_lower *lower, const struct gql_mtype 
         CN_TRY(gql_rec_get(arena, ref, &field, sizeof field));
         CN_TRY(gql_source_of(&lower->names, field.name, &field_name));
         CN_TRY(field_named(lower, &field, &named, &filter));
-        CN_TRY(input_row(lower, where, &field_name, filter, 0, nullptr));
-        if (field.scalar < GQL_SC_OBJECT) CN_TRY(input_row(lower, order, &field_name, direction, 0, nullptr));
+        CN_TRY(input_row(lower, where, &field_name, filter, 0, nullptr, 0));
+        if (field.scalar < GQL_SC_OBJECT) CN_TRY(input_row(lower, order, &field_name, direction, 0, nullptr, 0));
         if (field.map == GQL_MAP_ID) continue;
         if (field.scalar >= GQL_SC_OBJECT) {
             struct gql_mtype target;
@@ -659,7 +669,7 @@ static cn_status emit_generated(struct gql_lower *lower, const struct gql_mtype 
         } else {
             CN_TRY(field_ref(lower, named, &field, false, &value));
         }
-        CN_TRY(input_row(lower, input, &field_name, value, field.description, nullptr));
+        CN_TRY(input_row(lower, input, &field_name, value, field.description, nullptr, 0));
     }
     return CN_OK;
 }
@@ -675,7 +685,8 @@ static cn_status emit_leaf(struct gql_lower *lower, const struct gql_mtype *type
     struct type_row row = {.kind = type->kind == GQL_ENUM_TYPE ? "ENUM" : "SCALAR",
                            .name = name,
                            .id = id,
-                           .description = type->description};
+                           .description = type->description,
+                           .specified_by = type->specified_by};
     CN_TRY(type_row(lower, &row));
     CN_TRY(name_id(lower, &filter_name, &filter));
     CN_TRY(named_row(lower, "INPUT_OBJECT", &filter_name, filter));
@@ -685,12 +696,13 @@ static cn_status emit_leaf(struct gql_lower *lower, const struct gql_mtype *type
     CN_TRY(type_text(lower, "Boolean", &boolean));
     CN_TRY(input_text(lower, filter, "isNull", boolean));
     for (uint64_t i = 0; type->kind == GQL_ENUM_TYPE && i < type->member_count; i++) {
-        plan_ref value = 0, description = 0;
+        plan_ref value = 0, description = 0, deprecation = 0;
         struct gql_source value_name;
         CN_TRY(plan_list_get(arena, type->members, i, &value));
         CN_TRY(plan_list_get(arena, type->value_descriptions, i, &description));
+        CN_TRY(plan_list_get(arena, type->value_deprecations, i, &deprecation));
         CN_TRY(gql_source_of(&lower->names, value, &value_name));
-        CN_TRY(enum_row(lower, id, &value_name, description));
+        CN_TRY(enum_row(lower, id, &value_name, description, deprecation));
     }
     return CN_OK;
 }
@@ -705,9 +717,9 @@ static cn_status emit_node_roots(struct gql_lower *lower, const struct gql_mtype
     CN_TRY(gql_source_of(&lower->names, type->label, &label));
     struct gql_source root = gql_source_join(&label, "", true), by_id = gql_source_join(&label, "ById", true);
     CN_TRY(type_ref(lower, id, true, true, true, &list));
-    CN_TRY(field_row(lower, lower->intro.query_id, &root, list, 0, &field));
+    CN_TRY(field_row(lower, lower->intro.query_id, &root, list, 0, 0, &field));
     CN_TRY(list_arguments(lower, field, type->name));
-    CN_TRY(field_row(lower, lower->intro.query_id, &by_id, id, 0, &field));
+    CN_TRY(field_row(lower, lower->intro.query_id, &by_id, id, 0, 0, &field));
     CN_TRY(type_text(lower, "ID!", &id_type));
     CN_TRY(input_text(lower, field, "id", id_type));
     CN_TRY(suffix_id(lower, type->name, "_Input", &input));
@@ -716,7 +728,7 @@ static cn_status emit_node_roots(struct gql_lower *lower, const struct gql_mtype
     for (size_t i = 0; i < 3; i++) {
         struct gql_source mutation = gql_source_after(verbs[i], name);
         CN_TRY(type_ref(lower, id, true, true, true, &list));
-        CN_TRY(field_row(lower, lower->intro.mutation_id, &mutation, list, 0, &field));
+        CN_TRY(field_row(lower, lower->intro.mutation_id, &mutation, list, 0, 0, &field));
         if (i != 0) CN_TRY(input_text(lower, field, "where", where));
         if (i != 2) CN_TRY(input_text(lower, field, i == 0 ? "input" : "set", input));
     }
@@ -748,7 +760,7 @@ static cn_status emit_input_type(struct gql_lower *lower, const struct gql_mtype
         if (field.default_value != 0) CN_TRY(gql_source_of(&lower->names, field.default_value, &written));
         CN_TRY(field_ref(lower, value, &field, field.non_null, &value));
         CN_TRY(input_row(lower, row->id, &field_name, value, field.description,
-                         field.default_value != 0 ? &written : nullptr));
+                         field.default_value != 0 ? &written : nullptr, field.deprecation));
     }
     return CN_OK;
 }
@@ -784,7 +796,7 @@ static cn_status emit_type(struct gql_lower *lower, const struct gql_mtype *type
         CN_TRY(gql_source_of(&lower->names, field.name, &field_name));
         CN_TRY(field_named(lower, &field, &named, &filter));
         CN_TRY(field_ref(lower, named, &field, field.non_null, &value));
-        CN_TRY(field_row(lower, id, &field_name, value, field.description, &field_id));
+        CN_TRY(field_row(lower, id, &field_name, value, field.description, field.deprecation, &field_id));
         if (field.scalar >= GQL_SC_OBJECT && field.list) {
             struct gql_mtype target;
             CN_TRY(gql_rec_get(arena, field.target, &target, sizeof target));
@@ -795,7 +807,7 @@ static cn_status emit_type(struct gql_lower *lower, const struct gql_mtype *type
     uint64_t text = 0, cursor = 0;
     struct gql_source cursor_name = gql_source_text("_cursor");
     CN_TRY(type_text(lower, "String", &text));
-    CN_TRY(field_row(lower, id, &cursor_name, text, 0, &cursor));
+    CN_TRY(field_row(lower, id, &cursor_name, text, 0, 0, &cursor));
     return emit_node_roots(lower, type, &name, id);
 }
 

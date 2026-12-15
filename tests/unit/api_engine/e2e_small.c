@@ -60,7 +60,7 @@ static cn_status run(cn_conn conn, uint32_t lang, const char *text)
     return status;
 }
 
-/* A fresh database at N workers, this limit and a 16 MiB temp cap, with one connection. */
+/* A fresh database at N workers, this limit and a 16 MiB temp cap at the smallest limit, with one connection. */
 static bool open_capped(const char *name, uint32_t threads, uint64_t limit, char *path, cn_db *database, cn_conn *conn)
 {
     char tagged[64];
@@ -68,7 +68,7 @@ static bool open_capped(const char *name, uint32_t threads, uint64_t limit, char
     scratch_path(path, MAX_PATH, tagged);
     cn_open_options options = {
         .flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
-        .struct_size = sizeof options, .memory_limit = limit, .threads = threads, .temp_max_bytes = 16ull << 20};
+        .struct_size = sizeof options, .memory_limit = limit, .threads = threads, .temp_max_bytes = limit == (256ull << 20) ? 0 : 16ull << 20};
     if (cn_open(path, strlen(path), &options, database, &error) != CN_OK) {
         printf("  open %s at N=%u: %s\n", tagged, threads, cn_error_message(&error));
         return false;
@@ -82,20 +82,6 @@ static bool open_capped(const char *name, uint32_t threads, uint64_t limit, char
 static bool close_at(const char *path, cn_db database, cn_conn conn)
 {
     return cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK && DeleteFileA(path);
-}
-
-/* The smallest limit cn_open accepts at N workers, read from the refusal of a smaller one. */
-static uint64_t smallest_limit(uint32_t threads)
-{
-    char path[MAX_PATH];
-    cn_db database;
-    scratch_path(path, sizeof path, "operators_smallest");
-    cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
-                               .struct_size = sizeof options, .memory_limit = 1u << 20, .threads = threads};
-    if (cn_open(path, strlen(path), &options, &database, &error) != CN_ERR_LIMIT_TOO_SMALL) return 0;
-    const char *digits = strpbrk(cn_error_message(&error), "0123456789");
-    DeleteFileA(path);
-    return digits == nullptr ? 0 : strtoull(digits, nullptr, 10);
 }
 
 struct step {
@@ -121,6 +107,8 @@ static const struct step workload[] = {
     {CN_LANG_OPENCYPHER, "MATCH (p:P {t: true}) RETURN count(*)", "2000;"},
     {CN_LANG_OPENCYPHER, "MATCH (p:P) WHERE p.i > 19000 DETACH DELETE p", ""},
     {CN_LANG_OPENCYPHER, "MATCH (p:P) RETURN count(*)", "19000;"},
+    {CN_LANG_OPENCYPHER, "MATCH (p:P) RETURN count(DISTINCT p.i % 1000), sum(p.i), count(DISTINCT p.s)",
+     "1000,180509500,19000;"},
     {CN_LANG_OPENCYPHER, "MERGE (x:M {k: 1}) ON CREATE SET x.n = 1 ON MATCH SET x.n = x.n + 1 RETURN x.n", "1;"},
     {CN_LANG_OPENCYPHER, "MERGE (x:M {k: 1}) ON CREATE SET x.n = 1 ON MATCH SET x.n = x.n + 1 RETURN x.n", "2;"},
     {CN_LANG_OPENCYPHER, "CALL { MATCH (p:P) RETURN max(p.i) AS m } RETURN m", "19000;"},
@@ -156,7 +144,7 @@ static bool run_workload(uint32_t side, uint32_t threads, uint64_t limit)
  * databases of one limit at a time, so the two run one after the other. */
 static bool compare_at(uint32_t threads)
 {
-    const uint64_t small = smallest_limit(threads);
+    const uint64_t small = api_minimum_memory(threads);
     if (small == 0) {
         printf("  no smallest limit at N=%u\n", threads);
         return false;
@@ -176,6 +164,42 @@ static bool compare_at(uint32_t threads)
     return ok;
 }
 
+CN_TEST(u_api_e2e_limit_sweep)
+{
+    const uint64_t min = api_minimum_memory(1);
+    CN_CHECK(min && min <= (64ull << 20));
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    CN_CHECK(open_capped("sweep", 1, min, path, &database, &conn));
+    CN_CHECK(run(conn, workload[0].lang, workload[0].text) == CN_OK);
+    for (uint64_t limit = min;;) {
+        if (limit != min) {
+            cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS, .struct_size = sizeof options,
+                                       .memory_limit = limit, .threads = 1, .temp_max_bytes = 16ull << 20};
+            cn_status opened = cn_open(path, strlen(path), &options, &database, &error);
+            // Larger limits admit more statements, whose temp floor can pass 16 MiB: take the floor then.
+            if (opened == CN_ERR_ARGUMENT && strstr(cn_error_message(&error), "temp_max_bytes") != nullptr) {
+                options.temp_max_bytes = strtoull(strpbrk(cn_error_message(&error), "0123456789"), nullptr, 10);
+                opened = cn_open(path, strlen(path), &options, &database, &error);
+            }
+            CN_CHECK(opened == CN_OK);
+            CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
+        }
+        cn_status status = run(conn, CN_LANG_OPENCYPHER,
+                               "MATCH (a:P), (b:P) WHERE b.i = a.i + 1 WITH a.s AS s, b.g AS g "
+                               "ORDER BY s DESC RETURN count(*), min(s), max(g)");
+        if (status != CN_OK || strcmp(got, "19999,p1,99;"))
+            printf("  limit %llu: %u %s\n", (unsigned long long)limit, status, got);
+        CN_CHECK(status == CN_OK && !strcmp(got, "19999,p1,99;"));
+        CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+        if (limit == (64ull << 20)) break;
+        limit += 2ull << 20;
+        if (limit > (64ull << 20)) limit = 64ull << 20;
+    }
+    CN_CHECK(DeleteFileA(path));
+}
+
 /* At the smallest limit every statement succeeds with the rows it gives at 256 MiB, at 1 and 4 workers. */
 CN_TEST(u_api_e2e_smallest_limit)
 {
@@ -189,7 +213,7 @@ CN_TEST(u_api_e2e_sparse_sum_spill)
     char path[MAX_PATH];
     cn_db database;
     cn_conn conn;
-    CN_CHECK(open_capped("sparse_sum", 1, smallest_limit(1), path, &database, &conn));
+    CN_CHECK(open_capped("sparse_sum", 1, api_minimum_memory(1), path, &database, &conn));
     cn_status status = run(conn, CN_LANG_OPENCYPHER,
                            "UNWIND range(1, 20000) AS i RETURN i % 100 AS g, count(*) AS c, sum(i) AS s "
                            "ORDER BY g LIMIT 2");

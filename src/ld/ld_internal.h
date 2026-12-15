@@ -135,8 +135,7 @@ struct ld_keylabel {
 struct ld_col {
     uint64_t prop;
     uint32_t column; /* index in the reader's schema */
-    uint8_t role;
-    uint8_t pad[3];
+    uint32_t key;    /* key column index + 1, or zero for an ordinary property */
 };
 static_assert(sizeof(struct ld_col) == 16);
 
@@ -160,6 +159,7 @@ static_assert(sizeof(struct ld_rcol) == 12);
 struct ld_count {
     uint64_t id;
     uint64_t count;
+    uint64_t source; /* last relationship source that named this property */
 };
 
 /* A paged array of fixed-size elements, in a pc_array: any count, read and written whole. */
@@ -345,6 +345,7 @@ static_assert(sizeof(struct ld_state) <= LD_JOB_BYTES);
 cn_status ld_vec_open(struct ld_state *st, struct ld_vec *v, uint32_t elem);
 /* The keytags entry of key column k of the key label at rank. */
 cn_status ld_key_tag_at(struct ld_state *st, uint64_t rank, uint32_t k, uint64_t *at);
+cn_status ld_key_cast(struct ld_state *st, uint64_t rank, uint32_t k, uint64_t ordinal, val_ref *value, char *buf);
 cn_status ld_vec_get(struct ld_vec *v, uint64_t i, void *out);
 cn_status ld_vec_put(struct ld_vec *v, uint64_t i, const void *in);
 cn_status ld_vec_read(struct ld_vec *v, uint64_t first, uint64_t n, void *dst);

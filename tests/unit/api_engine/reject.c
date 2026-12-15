@@ -355,6 +355,24 @@ CN_TEST(u_ld_constraints_equal_rowwise)
     rej_files_remove();
 }
 
+CN_TEST(u_api_copy_jsonl_empty_list)
+{
+    cn_db database;
+    cn_conn conn;
+    char path[MAX_PATH], file[MAX_PATH], text[512];
+    CN_CHECK(rej_files());
+    snprintf(file, sizeof file, "%s/list.jsonl", rej_granted);
+    CN_CHECK(rej_write(file, "{\"id\":1,\"t\":[]}\n"));
+    scratch_path(path, sizeof path, "empty_list");
+    CN_CHECK(rej_open(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    snprintf(text, sizeof text, "COPY P FROM '%s' {key: 'id', format: 'jsonl'}", file);
+    CN_CHECK(exec_text(conn, text) == CN_OK);
+    CN_CHECK(rej_count(conn, "MATCH (p:P) RETURN size(p.t)", "0,"));
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path) && DeleteFileA(file));
+    rej_files_remove();
+}
+
 /* JSON Lines nodes and relationships: keys name the columns, values keep their JSON types, a declared type rejects a
  * value that does not fit. */
 CN_TEST(u_api_copy_jsonl)
@@ -625,6 +643,33 @@ CN_TEST(u_api_copy_reject_sink)
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(DeleteFileA(db_path));
     DeleteFileA(ok);
+    rej_files_remove();
+}
+
+CN_TEST(u_api_copy_failed_releases_temp)
+{
+    cn_db database;
+    cn_conn conn;
+    char path[MAX_PATH], text[512], row[256];
+    CN_CHECK(rej_files());
+    scratch_path(path, sizeof path, "failed_copy");
+    CN_CHECK(rej_open(path, &database) == CN_OK && cn_connect(database, &conn, nullptr) == CN_OK);
+    struct cn_memory_stats stats = {.struct_size = sizeof stats};
+    CN_CHECK(cn_memory_stats(database, &stats) == CN_OK);
+    uint64_t base = stats.statement_bytes;
+    snprintf(text, sizeof text, "COPY P FROM ['%s/persons.csv','%s/persons.csv'] "
+                                "{key: 'id', header: true, on_error: 'skip'}", rej_granted, rej_granted);
+    CN_CHECK(exec_text(conn, text) == CN_ERR_CONSTRAINT);
+    CN_CHECK(cn_memory_stats(database, &stats) == CN_OK && !stats.temp_bytes && stats.statement_bytes == base);
+    CN_CHECK(rej_copy(conn, "missing: 'error'", row, sizeof row) == CN_ERR_CONSTRAINT);
+    CN_CHECK(cn_memory_stats(database, &stats) == CN_OK && !stats.temp_bytes && stats.statement_bytes == base);
+    memset(&rsk, 0, sizeof rsk);
+    rsk.fail_at = 1;
+    CN_CHECK(rsk_copy(conn, "missing: 'reject', reject: $rej", rsk_bind_sink, row, sizeof row) == CN_ERR_IO);
+    CN_CHECK(rsk.finishes == 1 && !rsk.commit);
+    CN_CHECK(cn_memory_stats(database, &stats) == CN_OK && !stats.temp_bytes && stats.statement_bytes == base);
+    CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database) && cn_close(database) == CN_OK);
+    CN_CHECK(DeleteFileA(path));
     rej_files_remove();
 }
 

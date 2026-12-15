@@ -41,6 +41,37 @@ cn_status io_write_lossy(struct io_write_state *w, const char *why)
     return lossy(w->ctx->run.error, w->schema, w->col, why);
 }
 
+static int64_t le_at(const uint8_t *src, uint32_t n)
+{
+    uint64_t value = 0;
+    for (uint32_t i = 0; i < n; i++) value |= (uint64_t)src[i] << (8 * i);
+    return n == 8 ? (int64_t)value : (int64_t)(int32_t)value;
+}
+
+uint64_t io_columnar_note(uint64_t note, const val_ref *value)
+{
+    switch (value->tag) {
+    case FMT_TAG_DECIMAL: {
+        if (value->u.s.len < 9) return note;
+        const int64_t scale = le_at(value->u.s.ptr + 1, 8);
+        const uint64_t kept = scale < 0 ? 0 : scale > (int64_t)IO_NOTE_SCALE ? IO_NOTE_SCALE : (uint64_t)scale;
+        return kept > (note & IO_NOTE_SCALE) ? (note & ~IO_NOTE_SCALE) | kept : note;
+    }
+    case FMT_TAG_LOCAL_TIME:
+    case FMT_TAG_TIME: return le_at(value->u.raw, 8) % 1000 != 0 ? note | IO_NOTE_SUB_MICROS : note;
+    case FMT_TAG_LOCAL_DATETIME:
+    case FMT_TAG_DATETIME: {
+        const int64_t seconds = le_at(value->u.raw, 8), nanos = le_at(value->u.raw + 8, 4);
+        int64_t at = 0;
+        if (nanos % 1000 != 0) note |= IO_NOTE_SUB_MICROS;
+        if (ckd_mul(&at, seconds, 1000000000) || ckd_add(&at, at, nanos)) note |= IO_NOTE_PAST_NANOS;
+        if (ckd_mul(&at, seconds, 1000000) || ckd_add(&at, at, nanos / 1000)) note |= IO_NOTE_PAST_MICROS;
+        return note;
+    }
+    default: return note;
+    }
+}
+
 static bool format_arrow(uint8_t format)
 {
     return format == IO_FMT_ARROW_STREAM || format == IO_FMT_ARROW_FILE;
@@ -125,7 +156,7 @@ static cn_status writer_start(struct io_write_state *w, const struct io_options 
         w->codec_open = true;
     }
     if (format == IO_FMT_CSV || format == IO_FMT_TSV || format == IO_FMT_CSV_PAIR)
-        CN_TRY(io_csv_dialect_from(options, format == IO_FMT_TSV, &w->dialect, ctx->run.error));
+        CN_TRY(io_csv_dialect_from(options, format, &w->dialect, ctx->run.error));
     return format_json(format) ? io_write_json_open(w) : io_write_text_open(w);
 }
 

@@ -46,8 +46,12 @@ struct view {
     bt_tree *delta;
     uint64_t epoch;
     bool frozen;
-    uint8_t pad[3];
+    bool pin; /* holds a reference for a durable pin of the root */
+    uint8_t pad[2];
     uint32_t refs; /* txn's, under the snapshot-table mutex */
+    /* Since a transaction first took it, and bt_meta_freed_pages then; 0 while only a pin holds it. */
+    uint64_t since_ns;
+    uint64_t freed_mark;
     bt_tree meta_copy;
     bt_tree delta_copy;
 };
@@ -239,7 +243,7 @@ bool txn_visible(const struct txn *txn, uint64_t writer, uint32_t stmt, const st
 /* Holding nothing, after CN_MISS from txn_status_get, txn_install or txn_group_check: reads the page that missed. */
 [[nodiscard]] cn_status txn_miss_wait(struct txn *txn, bt_cursor *cur);
 [[nodiscard]] cn_status txn_read_range(struct txn *txn, uint16_t keyspace, cn_slice lo_key, cn_slice hi_key);
-/* A read-write transaction's is always the current view. */
+/* A registered writer always uses the current view. */
 struct view *txn_view(struct txn *txn);
 uint64_t txn_merge_horizon(struct txn_mgr *mgr);
 
@@ -304,6 +308,14 @@ void txn_view_drop(struct txn_mgr *mgr, struct view *view);
                                             struct txn **out);
 /* Sorted epochs of referenced views; the count, at most max. */
 uint32_t txn_view_epochs(struct txn_mgr *mgr, uint64_t *out, uint32_t max);
+/* For cn_memory_stats; any thread. Ages are 0 when nothing is held. */
+struct txn_ages {
+    uint64_t view_ns;          /* the oldest view a transaction holds, since it was first taken */
+    uint64_t view_freed_pages; /* pages freed since then, which that view keeps allocated */
+    uint64_t rw_ns;            /* the oldest read-write transaction, since its begin */
+    uint32_t pins;             /* views held for durable pins */
+};
+void txn_ages(struct txn_mgr *mgr, struct txn_ages *out);
 /* C3, under the exclusive freeze gate. */
 void txn_ckpt_capture(struct txn_mgr *mgr, uint64_t *txn_id_bound, uint64_t *oldest_active_txn);
 struct fmt_tree_ref txn_delta_ref(struct txn_mgr *mgr);

@@ -179,29 +179,18 @@ bool io_pn_chars(uint32_t c)
            (c >= 0x203F && c <= 0x2040);
 }
 
-/* N-Triples lets a label hold ':', Turtle does not. */
-static bool pn_u(uint32_t c, bool colon)
-{
-    return io_pn_u(c) || (colon && c == ':');
-}
-
-static bool pn_chars(uint32_t c, bool colon)
-{
-    return io_pn_chars(c) || (colon && c == ':');
-}
-
-cn_status io_nt_blank(struct io_nt_cursor *cur, struct io_nt_term *term, bool colon)
+cn_status io_nt_blank(struct io_nt_cursor *cur, struct io_nt_term *term)
 {
     struct io_nt_line *line = cur->line;
     uint64_t pos = cur->pos + 2;
     *term = (struct io_nt_term){.kind = IO_NT_BLANK, .begin = pos};
     uint32_t cp = 0;
     uint32_t len = 0;
-    if (!io_nt_char(line, pos, &cp, &len) || !(pn_u(cp, colon) || (cp >= '0' && cp <= '9')))
+    if (!io_nt_char(line, pos, &cp, &len) || !(io_pn_u(cp) || (cp >= '0' && cp <= '9')))
         return fail(cur, "bad blank node label");
     pos += len;
     uint64_t last = pos;
-    while (io_nt_char(line, pos, &cp, &len) && (pn_chars(cp, colon) || cp == '.')) {
+    while (io_nt_char(line, pos, &cp, &len) && (io_pn_chars(cp) || cp == '.')) {
         pos += len;
         if (cp != '.') last = pos;
     }
@@ -279,7 +268,7 @@ static cn_status nt_node(struct io_nt_cursor *cur, struct io_nt_term *term, cons
     int next = io_nt_at(cur->line, cur->pos + 1);
     if (byte == '<' && next == '<') return refuse(cur, "RDF 1.2 triple terms are not available");
     if (byte == '<') return nt_iri(cur, term);
-    if (byte == '_' && next == ':') return io_nt_blank(cur, term, true);
+    if (byte == '_' && next == ':') return io_nt_blank(cur, term);
     return fail(cur, what);
 }
 

@@ -213,7 +213,6 @@ cn_status exec_exprs_eval(struct exec_ctx *ctx, plan_ref compiled, uint32_t idx,
 struct exec_update {
     struct exec_expr program;
     val_ref rhs;
-    uint64_t validator;
     uint8_t op;
     bool enabled;
 };
@@ -312,14 +311,15 @@ enum exec_reduction { REDUCE_NONE, REDUCE_COUNT, REDUCE_SUM, REDUCE_AVG, REDUCE_
 /* Whether several instances may share the operator's input. Counts kept for the next statement are filled by one
  * operator over the whole scan, so they are given up when that many rows would not fit. */
 bool exec_expand_split(exec_op *oper, uint64_t rows);
+exec_op *exec_stmt_source(struct exec_stmt *stmt);
 uint64_t exec_scan_size(exec_op *oper);
-cn_status exec_scan_cuts(exec_op *oper, uint64_t rows, uint32_t n, uint64_t *cuts);
+cn_status exec_scan_cuts(exec_op *oper, uint32_t n, uint64_t *cuts);
 void exec_scan_range(exec_op *oper, uint64_t low, uint64_t high);
 bool exec_partial_ok(exec_op *oper);
 cn_status exec_partial_merge(exec_op *dest, exec_op *src);
 
 enum exec_reduction exec_reduction_of(const struct exec_agg_vtab *vt);
-void exec_sum_ints(uint8_t *state, __int128 total, uint32_t count);
+bool exec_sum_ints(uint8_t *state, __int128 total, uint32_t count);
 bool exec_reduce_dense(uint8_t **states, const uint64_t *values, uint32_t n, uint8_t tag);
 cn_status exec_node_write_only(exec_op *oper, bool *eligible);
 /* The definitions of a batch's columns as laid out, for a batch that is not wide: an operator that gives a column
@@ -458,10 +458,10 @@ enum : uint64_t { EXEC_HG_FIRST = UINT64_MAX };
 /* A record's head. The key follows, then the body at the next multiple of 16 from the record's start; records start
  * on 16 bytes, in memory and when read back. */
 struct exec_hg_rec {
-    uint64_t hash;
-    uint64_t seq;
     uint32_t key_len;
     uint32_t body_len;
+    uint64_t hash;
+    uint64_t seq;
     uint32_t flags;
     uint32_t omitted;
 };
@@ -473,6 +473,7 @@ struct exec_hg_spec {
     /* A record read back from a partition meets the record of its key: next folds into acc, whose seq is already the
      * smaller of the two. Their body lengths are equal. */
     cn_status (*merge)(void *ctx, struct exec_hg_rec *acc, const struct exec_hg_rec *next);
+    cn_status (*equal)(void *ctx, struct exec_hg_rec *rec, cn_slice values, bool *same);
     void *ctx;
     bool multi; /* a join's build side: every insert is a record of its own, no find, no merge */
     bool outer; /* multi: a probe record is given even when its pass holds no build record */
@@ -493,7 +494,7 @@ static inline uint32_t exec_hg_record_bytes(uint32_t key_len, uint32_t body_len)
 cn_status exec_hg_open(struct exec_hg **out, struct run_ctx *run, const struct exec_hg_spec *spec);
 /* The record of the key, nullptr when it has none. A record pointer holds until the next exec_hg call. */
 cn_status exec_hg_find(struct exec_hg *hg, uint64_t hash, const uint8_t *key, uint32_t key_len,
-                       struct exec_hg_rec **rec);
+                       cn_slice values, struct exec_hg_rec **rec);
 /* A new record after a find that gave nullptr, its body zeroed, its seq the next arrival number. A record of more than
  * EXEC_HG_RECORD_MAX bytes is CN_ERR_INTERNAL. */
 cn_status exec_hg_insert(struct exec_hg *hg, uint64_t hash, const uint8_t *key, uint32_t key_len, uint32_t body_len,
@@ -560,7 +561,15 @@ cn_status exec_value_get(struct exec_ctx *ctx, const val_ref *map, const val_ref
 cn_status exec_value_map(struct exec_ctx *ctx, val_ref *pairs, uint32_t n, val_ref *out);
 /* The union of two maps; for a key in both, the entry of upper. */
 cn_status exec_value_map_join(struct exec_ctx *ctx, const val_ref *lower, const val_ref *upper, val_ref *out);
-cn_status exec_value_list(struct exec_ctx *ctx, const val_ref *items, uint32_t n, val_ref *out);
+/* The n items in a list, inside wraps more lists of one item each. */
+cn_status exec_value_list(struct exec_ctx *ctx, const val_ref *items, uint32_t n, uint64_t wraps, val_ref *out);
+struct in_slot {
+    uint64_t len, tail;
+    uint8_t bytes[16];
+};
+struct pc_array *exec_in_cache(struct exec_stmt *stmt);
+cn_status exec_in_probe(struct exec_ctx *ctx, struct pc_array *array, uint64_t base, uint64_t count,
+                        uint8_t mode, const val_ref *value, bool insert, bool *found);
 cn_status exec_value_in(struct exec_ctx *ctx, uint8_t mode, const val_ref *item, const val_ref *list, val_ref *out);
 cn_status exec_value_index(struct exec_ctx *ctx, const val_ref *subject, const val_ref *index, val_ref *out);
 /* from and upto are nullptr for a bound the slice leaves out. */
@@ -684,6 +693,9 @@ const struct func_entry *exec_fn_graphql_rows(uint32_t *n);
 const struct func_entry *exec_fn_sparql_rows(uint32_t *n);
 cn_status fn_sparql_ebv(struct exec_ctx *ctx, const val_ref *value, bool *truth, bool *okay);
 cn_status fn_sparql_date(struct exec_ctx *ctx, const val_ref *value, val_ref *midnight);
+/* The native value of an RDF literal of a numeric XSD type or xsd:boolean whose lexical form is valid; any other value
+ * as it is. */
+cn_status fn_sparql_native(struct exec_ctx *ctx, const val_ref *value, val_ref *out);
 cn_status fn_sparql_date_diff(struct exec_ctx *ctx, const val_ref *left, const val_ref *right, val_ref *out);
 const struct func_entry *exec_fn_gremlin_rows(uint32_t *n);
 const struct func_entry *exec_fn_element_rows(uint32_t *n);
@@ -760,14 +772,18 @@ struct fn_out {
     uint32_t len;
     uint8_t tag;
     bool large;
-    uint8_t pad[2];
+    bool raw; /* bytes were added other than as whole items */
+    uint8_t pad;
     struct val_builder builder;
     struct lob_writer lob; /* a large path */
     uint8_t buf[FMT_INLINE_VALUE_MAX];
 };
 void fn_out_init(struct fn_out *out, struct exec_ctx *ctx, uint8_t tag);
 cn_status fn_out_add(struct fn_out *out, const uint8_t *bytes, uint64_t n);
+cn_status fn_out_list(struct fn_out *out, const val_ref *value);
 cn_status fn_out_item(struct fn_out *out, const val_ref *value);
+/* One item: the n items in a list, inside levels more lists of one item each. */
+cn_status fn_out_nested(struct fn_out *out, const val_ref *items, uint32_t n, uint64_t levels);
 cn_status fn_out_key(struct fn_out *out, const uint8_t *key, uint64_t n);
 cn_status fn_out_end(struct fn_out *out, val_ref *result); /* closes out */
 /* fn_out_end for an out in an aggregate state: an inline result lives in out until it is used again. */

@@ -21,13 +21,13 @@ static struct io_split_state *split_state(struct io_splitter *splitter)
     return (struct io_split_state *)splitter->state;
 }
 
-cn_status io_split_open(struct io_splitter *splitter, struct run_ctx *ctx, const struct io_options *options,
+cn_status io_split_open(struct io_splitter *splitter, struct run_ctx *ctx, uint8_t format, const struct io_options *options,
                         struct io_source *src, uint64_t range_bytes)
 {
     struct io_split_state *state = split_state(splitter);
     *state = (struct io_split_state){.ctx = ctx, .src = src, .range_bytes = range_bytes > 0 ? range_bytes : 1};
     CN_ASSERT(src->read_at != nullptr && src->size != nullptr);
-    CN_TRY(io_csv_dialect_from(options, false, &state->dialect, ctx->error));
+    CN_TRY(io_csv_dialect_from(options, format, &state->dialect, ctx->error));
     state->whole = options->encoding == IO_ENC_UTF16LE || options->encoding == IO_ENC_UTF16BE;
     CN_TRY(src->size(src->ctx, &state->size));
     return mem_slab_get(ctx->runtime, ctx->account, &state->window);

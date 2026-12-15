@@ -342,9 +342,16 @@ static cn_status set_item(struct cy_bind *bind, struct cy_update *rec, plan_ref 
         CN_TRY(property_write(bind, rec, &node, item));
         return write_add(bind, rec, action, item);
     }
+    if (remove && node.kind == LANG_AST_INDEX) {
+        plan_ref subject = 0;
+        CN_TRY(cy_child(bind, &node, 0, &subject));
+        CN_TRY(cy_child(bind, &node, 1, &asts[1]));
+        *item = (struct plan_write_item){.op = PLAN_WRITE_PROPERTY, .key = PLAN_ID_ANY};
+        return target_col(bind, rec, subject, &item->target_col);
+    }
     if (remove || node.kind != CY_AST_SET_ITEM)
         return syntax(bind, node.offset,
-                      remove ? "REMOVE takes n.key or n:Label" : "SET takes n.key = value or n:Label");
+                      remove ? "REMOVE takes n.key, n[key] or n:Label" : "SET takes n.key = value or n:Label");
     bool merge = node.op == CY_P_PLUS_EQ;
     CN_TRY(cy_child(bind, &node, 0, &lhs_ref));
     CN_TRY(cy_child(bind, &node, 1, &asts[0]));
@@ -367,7 +374,7 @@ static cn_status item_subject(struct cy_bind *bind, plan_ref ref, plan_ref *subj
     struct lang_ast node, lhs;
     *subject = 0;
     CN_TRY(cy_ast(bind, ref, &node));
-    if (node.kind == CY_AST_LABEL_TEST || node.kind == LANG_AST_PROPERTY)
+    if (node.kind == CY_AST_LABEL_TEST || node.kind == LANG_AST_PROPERTY || node.kind == LANG_AST_INDEX)
         return cy_child(bind, &node, 0, subject);
     if (node.kind != CY_AST_SET_ITEM) return CN_OK;
     CN_TRY(cy_child(bind, &node, 0, subject));
@@ -855,18 +862,15 @@ static cn_status update_absorb(struct cy_bind *bind, struct cy_bind_frame *frame
             return cy_fail(bind, CN_ERR_SEMANTIC, CY_DETAIL_INVALID_ARGUMENT_TYPE, key.offset,
                            "a property key must be a string");
         item.key_expr = got.expr;
-        return cy_write(bind, frame->keep[0], &item, sizeof item);
+        if (frame->kind != CY_F_REMOVE) return cy_write(bind, frame->keep[0], &item, sizeof item);
+        frame->state = U_ITEM;
+        frame->extra++;
+        return write_add(bind, rec, frame->keep[1], &item);
     }
     case U_ITEM: {
         struct plan_write_item item;
         CN_TRY(cy_read(bind, frame->keep[0], &item, sizeof item));
         item.value = got.expr;
-        // A property holds a simple value or a list of them: anything else is a TypeError when the value is known.
-        const uint32_t nested = CY_BIT(FMT_TAG_LIST) | CY_BIT(FMT_TAG_MAP);
-        bool may_nest = !cy_type_known(got.type) || (got.type.tags & CY_BIT(FMT_TAG_MAP)) ||
-                        ((got.type.tags & CY_BIT(FMT_TAG_LIST)) && (got.type.elem == 0 || (got.type.elem & nested)));
-        if (item.op == PLAN_WRITE_PROPERTY && may_nest)
-            CN_TRY(cy_call(bind, 0, "property:value", &got.expr, 1, true, &item.value));
         frame->extra++;
         return write_add(bind, rec, frame->keep[1], &item);
     }
@@ -915,7 +919,7 @@ static cn_status update_next(struct cy_bind *bind, struct cy_bind_frame *frame, 
         struct lang_ast node;
         CN_TRY(cy_get(bind, rec->sets, 2 * (uint64_t)frame->extra, &ast));
         CN_TRY(cy_ast(bind, ast, &node));
-        CN_TRY(cy_child(bind, &node, 2, &value));
+        CN_TRY(cy_child(bind, &node, 1, &value));
         frame->state = U_ITEM;
         return cy_push_expr(bind, value, 0);
     }
@@ -927,7 +931,7 @@ static cn_status update_next(struct cy_bind *bind, struct cy_bind_frame *frame, 
         CN_TRY(cy_get(bind, rec->sets, 2 * (uint64_t)frame->extra + 1, &action));
         if (rec->after) action = ON_NONE; // its subject column already picks the rows
         CN_TRY(set_item(bind, rec, ast, action, frame->kind == CY_F_REMOVE, &item, asts));
-        if (asts[0] == 0) {
+        if (asts[0] == 0 && asts[1] == 0) {
             frame->extra++;
             continue;
         }

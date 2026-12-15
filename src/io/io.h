@@ -61,7 +61,7 @@ enum io_codec_id : uint8_t {
 };
 
 enum io_on_error : uint8_t { IO_ON_ERROR_STOP = 0, IO_ON_ERROR_SKIP = 1 };
-enum io_text_encoding : uint8_t { IO_ENC_UTF8 = 0, IO_ENC_UTF16LE, IO_ENC_UTF16BE, IO_ENC_LATIN1 };
+enum io_text_encoding : uint8_t { IO_ENC_UTF8 = 0, IO_ENC_UTF16LE, IO_ENC_UTF16BE, IO_ENC_LATIN1, IO_ENC_CP1252 };
 enum : uint8_t { IO_COL_NOT_NULL = 1u << 0, IO_COL_RAW_BYTES = 1u << 1 };
 
 /* read: CN_EOF with *n 0 only at the end. read_at and size are null for streams. close is called once and never
@@ -220,7 +220,7 @@ cn_status io_codec_run(struct io_codec *handle, cn_slice input, bool in_end, uin
 void io_codec_close(struct io_codec *handle);
 
 /* CSV and TSV over a seekable uncompressed source: record-aligned ranges in order, CN_EOF after the last. */
-cn_status io_split_open(struct io_splitter *splitter, struct run_ctx *ctx, const struct io_options *options,
+cn_status io_split_open(struct io_splitter *splitter, struct run_ctx *ctx, uint8_t format, const struct io_options *options,
                         struct io_source *src, uint64_t range_bytes);
 cn_status io_split_next(struct io_splitter *splitter, struct io_range *out);
 void io_split_close(struct io_splitter *splitter);
@@ -261,6 +261,18 @@ void io_writer_pair(struct io_writer *writer, struct io_sink *relationships);
 /* Rows written so far: the rows pushed, for Parquet the rows of the groups begun, for a whole graph its nodes and
  * relationships. */
 uint64_t io_writer_rows(const struct io_writer *writer);
+
+/* What Parquet and Arrow IPC must know of a column's values before its first byte: the largest decimal scale (a
+ * negative one as 0) in the low 32 bits, and the flags below for its times and datetimes. A ParquetTranspose folds
+ * every non-null cell in with io_columnar_note and gives a column's note as the row (-1, column, 0, note), which the
+ * Sort puts before every group. */
+enum : uint64_t {
+    IO_NOTE_SCALE = 0xFFFFFFFFu,
+    IO_NOTE_SUB_MICROS = 1ull << 32, /* a time or datetime with a part finer than a microsecond */
+    IO_NOTE_PAST_NANOS = 1ull << 33, /* a datetime outside int64 nanoseconds */
+    IO_NOTE_PAST_MICROS = 1ull << 34, /* a datetime outside int64 microseconds */
+};
+uint64_t io_columnar_note(uint64_t note, const struct val_ref *value);
 
 
 #endif

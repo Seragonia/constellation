@@ -247,6 +247,28 @@ static cn_status os_sim_file_flush(os_file *file, bool *settled)
     return CN_OK;
 }
 
+bool os_sim_locked(const os_file *file, uint64_t offset, uint32_t bytes)
+{
+    if (os_sim.nodes[file->node].writers < 2) return false;
+    for (uint64_t used = os_sim.files_used; used; used &= used - 1) {
+        const os_file *other = &os_sim.files[__builtin_ctzll(used)];
+        if (other != file && !other->dead && other->node == file->node && other->lock_end > offset &&
+            other->lock_start < offset + bytes)
+            return true;
+    }
+    return false;
+}
+
+cn_status os_file_lock_range(os_file *file, uint32_t offset, uint32_t bytes)
+{
+    if (file->dead) return CN_ERR_IO;
+    if (os_sim_locked(file, offset, bytes)) return CN_ERR_LOCKED;
+    CN_ASSERT(file->lock_end == 0 || file->lock_end == offset);
+    if (!file->lock_end) file->lock_start = offset;
+    file->lock_end = (uint64_t)offset + bytes;
+    return CN_OK;
+}
+
 cn_status os_file_sync(os_file *file)
 {
     bool settled = false;
@@ -265,11 +287,7 @@ os_file *os_file_log_writer(os_file *file)
 
 cn_status os_file_log_sync(os_file *writer)
 {
-    if (!writer->write_through) return os_file_sync(writer);
-    // Keep the batch's fault point without settling unrelated writes.
-    const struct os_sim_fault_slot *fault = os_sim_fault_take(OS_SIM_CALL_SYNC);
-    if (writer->dead) return CN_ERR_IO;
-    return fault == nullptr ? CN_OK : fault->status;
+    return os_file_sync(writer);
 }
 
 cn_status os_file_io_geometry(os_file *file, uint32_t *logical_sector, uint32_t *physical_sector, bool *direct)
@@ -349,6 +367,7 @@ cn_status os_file_write_at(os_file *file, uint64_t offset, const void *buf, uint
     os_sim_step(OS_SIM_KIND_WRITE, offset, true);
     CN_ASSERT(!file->overlapped && len <= OS_SIM_SYNC_IO_MAX);
     if (file->dead || !file->writable || !os_sim_in_range(offset, len)) return CN_ERR_IO;
+    if (os_sim_locked(file, offset, len)) return CN_ERR_LOCKED;
     const struct os_sim_fault_slot *fault = os_sim_fault_take(OS_SIM_CALL_WRITE);
     if (file->dead) return CN_ERR_IO;
     CN_TRY(os_sim_fault_status(fault));

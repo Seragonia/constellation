@@ -113,7 +113,7 @@ def test_transactions(db, conn):
 
 
 def test_reopen(tmp_path):
-    path = str(tmp_path / "reopen.cndb")
+    path = str(tmp_path / "été.cndb")
     with cn.open(path, create=True, flags=cn.OPEN_ALLOW_UNVERIFIED_FS) as d, d.connect() as c:
         c.execute("CREATE (:K {v: 'kept'})").close()
     with cn.open(path, must_exist=True, flags=cn.OPEN_ALLOW_UNVERIFIED_FS) as d, d.connect() as c, c.execute("MATCH (k:K) RETURN k.v") as result:

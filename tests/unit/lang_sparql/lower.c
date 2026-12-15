@@ -2,8 +2,10 @@
  * the registry lacks is refused naming it, and turns into its shape check when the function lands.
  * u_sparql_update_request: the operations of one update request are the ordered branches of one Union, in text order.
  * u_sparql_refusals: SERVICE without SILENT, SPARQL 1.2 syntax, closures outside the default graph, EXISTS in an
- * OPTIONAL filter and LIMIT beyond int64 are refused by name; '<' before an IRI stays SPARQL 1.1.
- * u_sparql_big_integer_token: an integer beyond int64, and one of 10,000 digits, compile to an xsd:integer literal.
+ * OPTIONAL filter, LIMIT beyond int64, a BIND to a variable already in scope and a blank node label in two groups are
+ * refused by name; '<' before an IRI stays SPARQL 1.1.
+ * u_sparql_big_integer_token: an integer beyond int64, one of 10,000 digits and one with 2,000 leading zeros compile
+ * to an xsd:integer literal of the token.
  * u_sparql_escape_prepass: \u escapes in names and IRIs, and error offsets in the original bytes.
  * u_sparql_lang_case: "a"@en and "a"@EN compile to one plan.
  * u_sparql_iri_base: IRI() and URI() take the BASE IRI as a second argument when the query declares one; a BASE
@@ -67,7 +69,8 @@ static void shapes_body(void *arg, uint32_t, int *failed)
          "8Scan"},
         {"SELECT ?s { GRAPH ?g { ?s <p>* ?o } }", "0Result 1Project 2PathSearch 3Distinct 4Union 5Scan 5Scan"},
         {"SELECT ?o { GRAPH ?g { <a> <p>+ ?o } }", "0Result 1Project 2PathSearch 3Distinct 4Project 5Scan"},
-        {"SELECT ?o { GRAPH <g> { <a> <p>* ?o } }", "0Result 1Project 2PathSearch 3Values"},
+        {"SELECT ?o { GRAPH <g> { <a> <p>* ?o } }",
+         "0Result 1Project 2Project 3Join 4PathSearch 5Values 4Distinct 5Project 6Scan"},
         {"SELECT ?s FROM <g> { ?s <p>* ?o }", "0Result 1Project 2PathSearch 3Distinct 4Union 5Scan 5Scan"},
         {"SELECT ?s FROM NAMED <g> { GRAPH <g> { ?s <p>* ?o } }", "0Result 1Project 2PathSearch 3Distinct 4Union 5Scan 5Scan"},
         {"COPY <a> TO <a>", "0Result 1Values"},
@@ -136,6 +139,8 @@ static void refusals_body(void *arg, uint32_t, int *failed)
         {"SELECT * { ?s <p> ?o } LIMIT 9223372036854775808", CN_ERR_UNSUPPORTED, "LIMIT and OFFSET above"},
         {"SELECT * { VALUES (?x $x) { (1 2) } }", CN_ERR_SEMANTIC, "twice in the VALUES header"},
         {"SELECT * {} VALUES (?x ?x) { (1 2) }", CN_ERR_SEMANTIC, "twice in the VALUES header"},
+        {"SELECT * { ?s <e:p> ?o BIND (1 AS ?o) }", CN_ERR_SEMANTIC, "?o is already in scope"},
+        {"SELECT * { { _:b <e:p> ?o } UNION { _:b <e:q> ?o } }", CN_ERR_SEMANTIC, "already used in another graph"},
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         plan_ref root = 0;
@@ -203,12 +208,12 @@ static void big_integer_body(void *arg, uint32_t, int *failed)
     size_t n = (size_t)snprintf(digits, sizeof digits, "SELECT (");
     for (uint32_t i = 0; i < 10000; i++) digits[n++] = (char)('1' + i % 9);
     (void)snprintf(digits + n, sizeof digits - n, " AS ?n) WHERE {}");
-    // Leading zeros past one text buffer still leave an int64.
+    // Leading zeros keep the token as its lexical form, past one text buffer too.
     n = (size_t)snprintf(zeros, sizeof zeros, "SELECT (-");
     for (uint32_t i = 0; i < 2000; i++) zeros[n++] = '0';
     (void)snprintf(zeros + n, sizeof zeros - n, "42 AS ?n) WHERE {}");
     const char *texts[] = {"SELECT (9223372036854775808 AS ?n) WHERE {}", digits, zeros};
-    const uint8_t tags[] = {FMT_TAG_STRING, FMT_TAG_LOB_REF, FMT_TAG_INTEGER};
+    const uint8_t tags[] = {FMT_TAG_STRING, FMT_TAG_LOB_REF, FMT_TAG_LOB_REF};
     for (uint32_t i = 0; i < 3; i++) {
         plan_ref root = 0;
         uint32_t stubs = 0;

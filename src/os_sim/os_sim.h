@@ -56,10 +56,12 @@ struct os_sim_volume {
     uint32_t physical_sector;
     /* A walk onto it gives CN_ERR_NOT_LOCAL. */
     bool remote;
+    uint32_t drive_type;
     /* OS_DIRECT opens fall back to buffered I/O. */
     bool direct_refused;
     /* os_file_overwrite_ok is false and a full disk refuses writes in place too. */
     bool overwrite_unsafe;
+    bool volatile_cache;
 };
 
 /* Starts a run: only volume C:, no faults, clock, trace and files empty, entropy and schedule from seed. The caller

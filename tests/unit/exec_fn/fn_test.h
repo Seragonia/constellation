@@ -132,6 +132,21 @@ static inline cn_status fn_render_write(struct val_sink *sink, const uint8_t *by
     return CN_OK;
 }
 
+static inline val_ref fn_dec(const char *text)
+{
+    static uint8_t slots[4][64];
+    static uint32_t next;
+    uint8_t *bytes = slots[next++ % 4];
+    const cn_slice slice = {(const uint8_t *)text, strlen(text)};
+    struct base_src src = base_src_slice(&slice);
+    /* the render sink keeps the encoding's bytes as they come */
+    struct fn_render render = {{fn_render_write}, (char *)bytes, 0, 64};
+    val_ref out = {.tag = FMT_TAG_NULL};
+    if (val_dec_parse(&src, &render.base) != CN_OK) return out;
+    base_cursor cur = {bytes, bytes + render.len};
+    return val_decode(&cur, &out) ? out : (val_ref){.tag = FMT_TAG_NULL};
+}
+
 static inline void fn_put(struct fn_render *render, const char *text)
 {
     (void)fn_render_write(&render->base, (const uint8_t *)text, (uint32_t)strlen(text));

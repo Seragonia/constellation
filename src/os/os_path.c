@@ -1,5 +1,6 @@
 /* The local walk: every path is opened one component at a time from a local anchor, links substituted. */
 #include "os_internal.h"
+#include "os_drive.h"
 
 enum { OS_LINKS_MAX = 40, OS_ROOT_CHARS = 64, OS_NT_PREFIX = 4, OS_FS_DEVICE_INFORMATION = 4 };
 
@@ -58,7 +59,7 @@ static bool os_local_volume(HANDLE root)
     if (!NT_SUCCESS(queried) || (device.characteristics & OS_REMOTE_DEVICE) != 0 ||
         device.device_type == OS_DEVICE_NETWORK_FILE_SYSTEM)
         return false;
-    static const wchar_t *const local[] = {L"NTFS", L"ReFS", L"FAT", L"FAT32", L"exFAT"};
+    static const wchar_t *const local[] = {L"NTFS", L"ReFS", L"FAT", L"FAT32", L"exFAT", L"UDF", L"CDFS"};
     wchar_t name[MAX_PATH + 1];
     os_count(OS_CALL_OTHER);
     if (!GetVolumeInformationByHandleW(root, nullptr, 0, nullptr, nullptr, nullptr, name, MAX_PATH + 1)) return false;
@@ -67,7 +68,7 @@ static bool os_local_volume(HANDLE root)
     return false;
 }
 
-/* Opens the anchor of path after checking that its drive is fixed and its volume local. */
+/* Opens the anchor of path after checking that its drive and volume are local. */
 static cn_status os_open_anchor(const wchar_t *path, size_t anchor, HANDLE *out, DWORD *os_err)
 {
     wchar_t root[OS_ROOT_CHARS];
@@ -75,7 +76,7 @@ static cn_status os_open_anchor(const wchar_t *path, size_t anchor, HANDLE *out,
     wmemcpy(root, path, anchor);
     root[anchor] = 0;
     os_count(OS_CALL_OTHER);
-    if (GetDriveTypeW(root) != DRIVE_FIXED) return CN_ERR_NOT_LOCAL;
+    if (!os_local_drive(GetDriveTypeW(root))) return CN_ERR_NOT_LOCAL;
     // The NT name of "C:\" is "\??\C:\"; a volume path "\\?\Volume{...}\" becomes "\??\Volume{...}\".
     wchar_t nt_name[OS_ROOT_CHARS];
     size_t skip = path[0] == L'\\' ? OS_NT_PREFIX : 0;
@@ -294,14 +295,24 @@ static cn_status os_walk(struct os_path_slot *slot, const struct os_open_request
     return CN_ERR_ARGUMENT;
 }
 
+cn_status os_temp_root(char *out, uint32_t cap)
+{
+    struct os_path_slot *slot = os_path_slot_take();
+    wchar_t *wide = slot->path[0];
+    DWORD n = GetTempPathW(OS_PATH_CHARS, wide);
+    bool ok = n && n < OS_PATH_CHARS &&
+              WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, out, (int)cap, nullptr, nullptr);
+    os_path_slot_give(slot);
+    return ok ? CN_OK : CN_ERR_IO;
+}
+
 cn_status os_path_open(const char *utf8_path, const struct os_open_request *req, HANDLE *out, DWORD *os_err)
 {
     *out = nullptr;
     *os_err = 0;
     struct os_path_slot *slot = os_path_slot_take();
     cn_status status = CN_ERR_ARGUMENT;
-    int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8_path, -1, slot->path[0], OS_PATH_CHARS);
-    // UNC (\\server\share) and device (\\?\, \\.\) paths are refused before anything is opened.
+    int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, os_drive_path(utf8_path), -1, slot->path[0], OS_PATH_CHARS);
     if (chars > 1 && !(os_is_sep(slot->path[0][0]) && os_is_sep(slot->path[0][1]))) {
         // A drive with no medium would otherwise raise the "No disk" box inside the host; the mode is per thread.
         DWORD old_mode = 0;

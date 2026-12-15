@@ -71,9 +71,10 @@ void ckpt_corruption_clear(struct ckpt *ckp, uint64_t mark);
 
 /* Bytes of the fixed state at this arena, for 01-memory.md's T. */
 uint64_t ckpt_fixed_bytes(uint64_t arena_bytes);
-/* A new file of the root slots and the log run holding the default graph, both slots at generation 2 and synced. No
- * slot is written before that graph's checkpoint, so a crash before it leaves a file that opens as
- * CN_ERR_CORRUPT_ROOT. CN_ERR_ARGUMENT for a log size outside its limits, the I/O errors, CN_ERR_DISK_FULL,
+/* An interrupted creation has only zero bytes in the slot spans and fits the initial layout. */
+[[nodiscard]] cn_status ckpt_read_id(struct sch *sch, os_file *file, uint8_t db_id[16], bool *empty);
+/* A new file of the root slots and the log run holding the default graph, both slots at generation 2 and synced.
+ * CN_ERR_ARGUMENT for a log size outside its limits, the I/O errors, CN_ERR_DISK_FULL,
  * CN_ERR_UNSUPPORTED_DEVICE. */
 [[nodiscard]] cn_status ckpt_create(const struct ckpt_deps *deps, const struct ckpt_create_opts *opts,
                                     struct base_error *err);

@@ -333,6 +333,9 @@ static void index_read_body(void *, uint32_t, int *failed)
     CN_CHECK(tmp_stream_read(&reader, fault_bytes, TMP_PAYLOAD_BYTES, &n) == CN_OK && n == TMP_PAYLOAD_BYTES);
     CN_CHECK(os_sim_calls(OS_SIM_CALL_READ) == reads + 1 && tmp_test_holds(fault_bytes, 1, TMP_PAYLOAD_BYTES, n));
     tmp_reader_close(&reader);
+    // Keep the file live while testing reuse of stale pages.
+    uint64_t anchor;
+    CN_CHECK(tmp_extent_take(test->space, &test->error, &anchor) == CN_OK);
     tmp_stream_drop(&stream);
     // The disk holds the dropped stream's index page: another tree.
     CN_CHECK(index_stale(test, page));
@@ -346,6 +349,7 @@ static void index_read_body(void *, uint32_t, int *failed)
     page_clean(test);
     tmp_pages_free(&test->ctx, first, 1);
     CN_CHECK(index_stale(test, first / TMP_EXTENT_PAGES));
+    tmp_extent_give(test->space, anchor);
     // A forward stream past five extents whose index page loses its write: the disk shows the five freed entries
     // again, and the drop frees only the four the stream still owns, its page and its tail.
     CN_CHECK(page_stream(test, &stream, TMP_FORWARD));
@@ -552,7 +556,7 @@ static void sweep_body(void *, uint32_t, int *failed)
     struct tmp_test *test = &faults;
     uint8_t slot = tmp_space_slot(test->space);
     uint64_t extent = 0;
-    for (uint64_t i = 0; i < TMP_RAM_IDS + 10; i++)
+    for (uint64_t i = 0; i < TMP_RAM_IDS + 11; i++)
         CN_CHECK(tmp_extent_take(test->space, &test->error, &extent) == CN_OK);
     for (uint64_t i = 0; i < TMP_RAM_IDS + 10; i++) tmp_extent_give(test->space, i);
     uint64_t armed = os_sim_calls(OS_SIM_CALL_READ) + sweep_k;
@@ -585,6 +589,7 @@ static void sweep_body(void *, uint32_t, int *failed)
     page_clean(test);
     CN_CHECK(buf_pages_detach(test->base.pool, slot, (other.root[0] - 1) * TMP_EXTENT_PAGES, 1));
     tmp_stream_drop(&other);
+    tmp_extent_give(test->space, extent);
     CN_CHECK(tmp_test_balanced(test, 0));
     sweep_fired = os_sim_calls(OS_SIM_CALL_READ) >= armed;
 }
@@ -623,10 +628,12 @@ static void index_wrap_body(void *, uint32_t, int *failed)
     atomic_store(&test->space->next_stream, (1ull << 32) - 2);
     CN_CHECK(page_stream(test, &stream, TMP_REWINDABLE));
     page_clean(test);
-    uint64_t page = stream.root[0] - 1, id = stream.id;
+    uint64_t page = stream.root[0] - 1, id = stream.id, anchor;
+    CN_CHECK(tmp_extent_take(test->space, &test->error, &anchor) == CN_OK);
     tmp_stream_drop(&stream);
     atomic_store(&test->space->next_stream, id + (1ull << 32));
     CN_CHECK(index_stale(test, page));
+    tmp_extent_give(test->space, anchor);
 }
 
 CN_TEST(f_tmp_index_wrap)

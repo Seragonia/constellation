@@ -145,6 +145,7 @@ cn_status os_open_status(DWORD err)
     case ERROR_LOCK_VIOLATION: return CN_ERR_LOCKED;
     case ERROR_FILE_EXISTS:
     case ERROR_ALREADY_EXISTS: return CN_ERR_FILE_EXISTS;
+    case ERROR_WRITE_PROTECT:
     case ERROR_ACCESS_DENIED:
     case ERROR_CANT_ACCESS_FILE: return CN_ERR_FILE_ACCESS_DENIED;
     case ERROR_DIR_NOT_EMPTY: return CN_ERR_BUSY;

@@ -231,6 +231,8 @@ bool exec_expand_split(exec_op *oper, uint64_t rows)
 {
     struct expand_state *state = expand_of(oper);
     struct expand_area *area = area_of(state);
+    // A pair count needs every start and midpoint of the scan in one operator.
+    if (state->pair) return false;
     if (area->cache == nullptr) return true;
     if (!state->collecting || rows < state->cache_bytes / sizeof(uint64_t)) return false;
     pc_array_close(&area->degrees);

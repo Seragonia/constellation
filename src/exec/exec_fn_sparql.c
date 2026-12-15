@@ -220,17 +220,11 @@ static bool canonical_int64(const uint8_t *canon, uint32_t n, int64_t *whole);
 
 static cn_status fn_isnumeric(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
-    uint8_t tag = fn_tag(&args[0]);
-    double num = 0;
-    bool float_lit = false, integer_lit = false;
-    val_ref whole;
+    val_ref number;
     if (fn_is_null(&args[0])) return error_value(out);
-    if (tag == FMT_TAG_RDF_LITERAL) {
-        CN_TRY(float_of(ctx, &args[0], &num, &float_lit, nullptr));
-        if (!float_lit) CN_TRY(derived_integer(ctx, &args[0], &whole, &integer_lit));
-    }
-    return boolean(float_lit || integer_lit || tag == FMT_TAG_INTEGER || tag == FMT_TAG_FLOAT || tag == FMT_TAG_DECIMAL,
-                   out);
+    CN_TRY(fn_sparql_native(ctx, &args[0], &number));
+    const uint8_t tag = fn_tag(&number);
+    return boolean(tag == FMT_TAG_INTEGER || tag == FMT_TAG_FLOAT || tag == FMT_TAG_DECIMAL, out);
 }
 
 static cn_status fn_bound(struct exec_ctx *, const val_ref *args, uint32_t, val_ref *out)
@@ -1422,8 +1416,14 @@ static cn_status derived_integer(struct exec_ctx *ctx, const val_ref *value, val
 
 static cn_status cast_integer(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
-    const val_ref *value = &args[0];
     bool okay = false;
+    if (fn_tag(&args[0]) == FMT_TAG_RDF_LITERAL) {
+        CN_TRY(derived_integer(ctx, &args[0], out, &okay));
+        if (okay) return CN_OK;
+    }
+    val_ref native;
+    CN_TRY(fn_sparql_native(ctx, &args[0], &native));
+    const val_ref *value = &native;
     int64_t whole = 0;
     switch (fn_tag(value)) {
     case FMT_TAG_INTEGER: *out = *value; return CN_OK;
@@ -1445,15 +1445,6 @@ static cn_status cast_integer(struct exec_ctx *ctx, const val_ref *args, uint32_
         CN_TRY(dec_to_int(ctx, &parsed, &whole, &okay));
         break;
     }
-    case FMT_TAG_RDF_LITERAL: {
-        double num = 0;
-        CN_TRY(float_of(ctx, value, &num, &okay, nullptr));
-        if (okay)
-            return isnan(num) || num < -int64_edge || num >= int64_edge ? error_value(out)
-                                                                        : integer((int64_t)trunc(num), out);
-        CN_TRY(derived_integer(ctx, value, out, &okay));
-        return okay ? CN_OK : error_value(out);
-    }
     default: return error_value(out);
     }
     return okay ? integer(whole, out) : error_value(out);
@@ -1461,7 +1452,9 @@ static cn_status cast_integer(struct exec_ctx *ctx, const val_ref *args, uint32_
 
 static cn_status cast_decimal(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
-    const val_ref *value = &args[0];
+    val_ref native;
+    CN_TRY(fn_sparql_native(ctx, &args[0], &native));
+    const val_ref *value = &native;
     char chars[40];
     switch (fn_tag(value)) {
     case FMT_TAG_DECIMAL: *out = *value; return CN_OK;
@@ -1619,6 +1612,47 @@ static cn_status float_of(struct exec_ctx *ctx, const val_ref *value, double *nu
     return double_from_text(&lit.lex, num, okay);
 }
 
+cn_status fn_sparql_native(struct exec_ctx *ctx, const val_ref *value, val_ref *out)
+{
+    struct lit lit = {0};
+    struct fn_enc_sink enc = {{fn_enc_write}, 0, {0}};
+    val_ref iri;
+    bool okay = false;
+    *out = *value;
+    if (fn_tag(value) != FMT_TAG_RDF_LITERAL) return CN_OK;
+    CN_TRY(lit_open(ctx, value, &lit));
+    if (lit.tagged) return CN_OK;
+    CN_TRY(datatype_iri(ctx, lit.datatype, &enc, &iri));
+    if (is_xsd(&iri, "boolean")) {
+        const struct fn_text one = {.bytes = (const uint8_t *)"1", .len = 1};
+        const struct fn_text zero = {.bytes = (const uint8_t *)"0", .len = 1};
+        bool truth = false, falsity = false;
+        CN_TRY(texts_equal(&lit.lex, &one, &truth));
+        CN_TRY(texts_equal(&lit.lex, &zero, &falsity));
+        return truth || falsity ? boolean(truth, out) : CN_OK;
+    }
+    if (is_xsd(&iri, "double") || is_xsd(&iri, "float")) {
+        double num = 0;
+        CN_TRY(double_from_text(&lit.lex, &num, &okay));
+        if (okay) *out = (val_ref){.tag = FMT_TAG_FLOAT, .u.f = is_xsd(&iri, "float") ? (double)(float)num : num};
+        return CN_OK;
+    }
+    if (is_xsd(&iri, "decimal")) {
+        CN_TRY(digits_only(&lit.lex, true, &okay));
+        return okay ? dec_from_text(ctx, &lit.lex, out) : CN_OK;
+    }
+    const struct int_type *type = int_type_of(&iri);
+    if (type == nullptr && !is_xsd(&iri, "integer")) return CN_OK;
+    uint8_t *canon = nullptr;
+    uint32_t n = 0;
+    int64_t whole = 0;
+    CN_TRY(int_canonical(ctx, &lit.lex, &canon, &n, &okay));
+    if (!okay || (type != nullptr && !canonical_in_type(type, canon, n))) return CN_OK;
+    if (canonical_int64(canon, n, &whole)) return integer(whole, out);
+    const struct fn_text digits = {.ctx = ctx, .bytes = canon, .len = n};
+    return dec_from_text(ctx, &digits, out);
+}
+
 /* An xsd:float literal of value, rounded to single precision and in its canonical form. */
 static cn_status float_out(struct exec_ctx *ctx, double value, val_ref *out)
 {
@@ -1629,7 +1663,9 @@ static cn_status float_out(struct exec_ctx *ctx, double value, val_ref *out)
 
 static cn_status cast_float(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
-    const val_ref *value = &args[0];
+    val_ref native;
+    CN_TRY(fn_sparql_native(ctx, &args[0], &native));
+    const val_ref *value = &native;
     double num = 0;
     bool okay = fn_number_of(ctx, value, &num);
     if (value->tag == FMT_TAG_TRUE || value->tag == FMT_TAG_FALSE) {
@@ -1639,8 +1675,6 @@ static cn_status cast_float(struct exec_ctx *ctx, const val_ref *args, uint32_t,
         struct fn_text text = {0};
         CN_TRY(cast_text(ctx, value, &text, &okay));
         CN_TRY(double_from_text(&text, &num, &okay));
-    } else if (fn_tag(value) == FMT_TAG_RDF_LITERAL) {
-        CN_TRY(float_of(ctx, value, &num, &okay, nullptr));
     }
     if (!okay) return error_value(out);
     return float_out(ctx, num, out);
@@ -1648,7 +1682,9 @@ static cn_status cast_float(struct exec_ctx *ctx, const val_ref *args, uint32_t,
 
 static cn_status cast_double(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
-    const val_ref *value = &args[0];
+    val_ref native;
+    CN_TRY(fn_sparql_native(ctx, &args[0], &native));
+    const val_ref *value = &native;
     double num = 0;
     bool okay = fn_number_of(ctx, value, &num);
     if (value->tag == FMT_TAG_TRUE || value->tag == FMT_TAG_FALSE) {
@@ -1666,7 +1702,9 @@ static cn_status cast_double(struct exec_ctx *ctx, const val_ref *args, uint32_t
 
 static cn_status cast_boolean(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
-    const val_ref *value = &args[0];
+    val_ref native;
+    CN_TRY(fn_sparql_native(ctx, &args[0], &native));
+    const val_ref *value = &native;
     double num = 0;
     if (value->tag == FMT_TAG_TRUE || value->tag == FMT_TAG_FALSE) {
         *out = *value;
@@ -1811,7 +1849,8 @@ static cn_status canonical_native(struct exec_ctx *ctx, const val_ref *lex, cons
 }
 
 /* STRDT(lexical, datatype): the native value when the datatype is one we store and the lexical form is its canonical
- * one; an error for a derived integer type's value out of range; else an RDF literal with the datatype's id. */
+ * one; an error for a derived integer type's value out of range; else an RDF literal with the datatype's id, so a
+ * derived integer type keeps its datatype and lexical form. */
 static cn_status fn_strdt(struct exec_ctx *ctx, const val_ref *args, uint32_t, val_ref *out)
 {
     const uint8_t *lex = nullptr, *iri_bytes = nullptr;
@@ -1836,19 +1875,7 @@ static cn_status fn_strdt(struct exec_ctx *ctx, const val_ref *args, uint32_t, v
         uint32_t n = 0;
         bool syntax = false;
         CN_TRY(int_canonical(ctx, &text, &canon, &n, &syntax));
-        if (syntax) {
-            int64_t whole = 0;
-            bool fits = canonical_int64(canon, n, &whole);
-            if (!canonical_in_type(type, canon, n)) return error_value(out);
-            if (!fits && (type->open || type->wide)) return fn_xsd_out(ctx, type->local, canon, n, out);
-            if (fits && type->open) return integer(whole, out);
-            if (fits) {
-                const struct fn_text want = {.ctx = ctx, .bytes = canon, .len = n};
-                bool same = false;
-                CN_TRY(texts_equal(&text, &want, &same));
-                if (same) return integer(whole, out);
-            }
-        }
+        if (syntax && !canonical_in_type(type, canon, n)) return error_value(out);
     }
     // The datatype as given: a large IRI is interned from its large value.
     return fn_literal_out(ctx, &args[1], lex, len, nullptr, 0, out);
@@ -1972,6 +1999,16 @@ static const struct func_entry rows[] = {
     SROW("TZ", fn_tz, 1, 1, DET),
     SROW("UUID", fn_uuid, 0, 0, RANDOM),
     SROW("STRUUID", fn_struuid, 0, 0, RANDOM),
+    /* openCypher's randomUUID() is the same text */
+    {.name = "randomUUID",
+     .impl = (const void *)(uintptr_t)fn_struuid, /* NOLINT(performance-no-int-to-ptr): a function pointer */
+     .name_len = sizeof("randomUUID") - 1,
+     .langs = 1u << 1 | 1u << 2,
+     .arg_types = {T_ANY},
+     .result_types = 1u << FMT_TAG_STRING,
+     .kind = FUNC_SCALAR,
+     .error_rule = FUNC_ERR_NEVER,
+     .flags = RANDOM},
     SROW("MD5", fn_md5, 1, 1, DET),
     SROW("SHA1", fn_sha1, 1, 1, DET),
     SROW("SHA256", fn_sha256, 1, 1, DET),

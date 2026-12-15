@@ -77,15 +77,15 @@ static cn_status find_or_add(struct ld_vec *v, uint32_t *count, uint64_t id, uin
     return CN_OK;
 }
 
-/* An end's key value cast to the type its key label's node keys have (stage 3): through its text, as a declared text
- * column reads it. A value that does not cast fails the row. The value may borrow buf, 32 bytes. */
-static cn_status end_cast(struct ld_state *st, uint64_t rank, uint32_t k, uint64_t ordinal, val_ref *value, char *buf)
+/* A key component borrows buf when cast to text. The first node sets the type for the whole label. */
+cn_status ld_key_cast(struct ld_state *st, uint64_t rank, uint32_t k, uint64_t ordinal, val_ref *value, char *buf)
 {
     uint64_t at = 0;
     uint8_t want = 0;
     CN_TRY(ld_key_tag_at(st, rank, k, &at));
     CN_TRY(ld_vec_get(&st->keytags, at, &want));
     const uint8_t have = value->tag == FMT_TAG_FALSE ? FMT_TAG_TRUE : ld_value_tag(value);
+    if (!want && st->src.kind == LD_NODES) return ld_vec_put(&st->keytags, at, &have);
     if (want == 0 || have == want)
         return CN_OK;
     cn_slice text = {nullptr, 0};
@@ -103,7 +103,9 @@ static cn_status end_cast(struct ld_state *st, uint64_t rank, uint32_t k, uint64
     if (text.ptr != nullptr && io_text_cast(want, text, value) == CN_OK)
         return CN_OK;
     char message[128];
-    snprintf(message, sizeof message, "relationship row %llu has an end key that does not cast to its key label's type",
+    snprintf(message, sizeof message, st->src.kind == LD_NODES
+                 ? "node row %llu has a key that does not cast to its key label's type"
+                 : "relationship row %llu has an end key that does not cast to its key label's type",
              (unsigned long long)ordinal);
     return ld_fail(st, CN_ERR_CONSTRAINT, message);
 }
@@ -129,7 +131,7 @@ static cn_status end_key(struct ld_state *st, const struct exec_batch *batch, ui
             return ld_fail(st, CN_ERR_CONSTRAINT, message);
         }
         char buf[32];
-        CN_TRY(end_cast(st, rank, k, ordinal, &value, buf));
+        CN_TRY(ld_key_cast(st, rank, k, ordinal, &value, buf));
         if (st->rank_map) {
             uint64_t id;
             CN_TRY(ld_rank_lookup(st, rank, value.u.i, &id));
@@ -417,6 +419,12 @@ cn_status ld_pass_rel_parse(struct ld_state *st)
                 CN_TRY(ld_intern_name(st, FMT_NAME_PROPERTY, name, &id));
                 uint32_t p = 0;
                 CN_TRY(find_or_add(&st->rprops, &st->rel_props, id, &p));
+                struct ld_count prop;
+                CN_TRY(ld_vec_get(&st->rprops, p, &prop));
+                if (prop.source == st->cur_source)
+                    return ld_fail(st, CN_ERR_ARGUMENT, "two columns of the relationship source name one property");
+                prop.source = st->cur_source;
+                CN_TRY(ld_vec_put(&st->rprops, p, &prop));
                 col.prop = p;
                 CN_TRY(ld_vec_put(&st->rcols, st->at, &col));
             }

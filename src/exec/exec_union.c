@@ -2,14 +2,16 @@
 
 /* Union (UNION ALL): the branches are sub-plans of one chain and run in order, each with the frame's Argument. A
  * branch's rows go to a rewindable spool and leave through its column map: output column i is the branch's column
- * map[i], or unbound when the entry is PLAN_COL_NONE. Without maps the rows pass through. */
+ * map[i], or unbound when the entry is PLAN_COL_NONE; with starts, map[i - start] from the branch's start on and unbound
+ * outside it. Without maps the rows pass through. */
 
 struct union_state {
     struct exec_spool spool; /* the running branch's rows */
     struct exec_cursor cur;
     mem_slab batch; /* the cursor's batch */
-    plan_ref columns;
-    plan_ref map; /* the running branch's column map */
+    plan_ref columns, starts;
+    plan_ref map;            /* the running branch's column map */
+    uint32_t start, n_map;   /* the output columns it covers */
     uint32_t branch, n_branches, n_out;
     uint8_t spool_open, calling, parked;
 };
@@ -43,8 +45,10 @@ static cn_status union_open(exec_op *oper, struct exec_ctx *ctx)
         return base_error_set(ctx->run.error, CN_ERR_UNSUPPORTED, 0, "a distinct Union reached the executor");
     CN_TRY(plan_list_count(ctx->arena, node.columns, &n_out));
     if (params.columns != 0) {
+        uint64_t n_starts = 0;
         CN_TRY(plan_list_count(ctx->arena, params.columns, &n_maps));
-        if (n_maps != node.child_count) return CN_ERR_INTERNAL;
+        if (params.keys != 0) CN_TRY(plan_list_count(ctx->arena, params.keys, &n_starts));
+        if (n_maps != node.child_count || (params.keys != 0 && n_starts != n_maps)) return CN_ERR_INTERNAL;
     }
     struct union_priv *priv = (struct union_priv *)(void *)oper->priv;
     CN_TRY(exec_op_slab(oper, &priv->state));
@@ -53,6 +57,7 @@ static cn_status union_open(exec_op *oper, struct exec_ctx *ctx)
     state->n_branches = node.child_count;
     state->n_out = (uint32_t)n_out;
     state->columns = params.columns;
+    state->starts = params.keys;
     return batch_take(oper);
 }
 
@@ -64,9 +69,10 @@ static cn_status mapped_cells(exec_op *oper, const struct exec_batch *in, uint32
     struct exec_row_reader reader;
     reader.open = false;
     for (uint32_t col = 0; col < state->n_out; col++) {
-        plan_ref src = 0;
+        plan_ref src = PLAN_COL_NONE;
         val_ref value = {.tag = FMT_TAG_UNBOUND};
-        CN_TRY(plan_list_get(ctx->arena, state->map, col, &src));
+        if (col >= state->start && col - state->start < state->n_map)
+            CN_TRY(plan_list_get(ctx->arena, state->map, col - state->start, &src));
         if (src != PLAN_COL_NONE) {
             if (src >= in->n_cols)
                 return base_error_set(ctx->run.error, CN_ERR_INTERNAL, 0, "union column past its branch");
@@ -110,9 +116,14 @@ static cn_status branch_call(exec_op *oper, struct exec_spool *arg)
     struct exec_ctx *ctx = exec_op_ctx(oper);
     if (state->columns != 0) {
         uint64_t n_map = 0;
+        plan_ref start = 0;
         CN_TRY(plan_list_get(ctx->arena, state->columns, state->branch, &state->map));
         CN_TRY(plan_list_count(ctx->arena, state->map, &n_map));
-        if (n_map < state->n_out) return CN_ERR_INTERNAL;
+        if (state->starts != 0) CN_TRY(plan_list_get(ctx->arena, state->starts, state->branch, &start));
+        if (state->starts != 0 ? start > state->n_out || n_map > state->n_out - start : n_map < state->n_out)
+            return CN_ERR_INTERNAL;
+        state->start = (uint32_t)start;
+        state->n_map = state->starts != 0 ? (uint32_t)n_map : state->n_out;
     }
     CN_TRY(exec_spool_open(&state->spool, ctx, TMP_REWINDABLE));
     state->spool_open = 1;

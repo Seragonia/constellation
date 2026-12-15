@@ -40,6 +40,32 @@ static bool is_number(const val_ref *value)
     return value->tag == FMT_TAG_INTEGER || value->tag == FMT_TAG_FLOAT;
 }
 
+cn_status fn_out_list(struct fn_out *out, const val_ref *value)
+{
+    uint8_t head[20];
+    base_cursor cur;
+    const lob_loc *loc = value->tag == FMT_TAG_LOB_REF ? (const lob_loc *)(const void *)value->u.raw : nullptr;
+    if (loc) {
+        uint32_t got;
+        CN_TRY(lob_read(out->ctx->run.pool, nullptr, loc, 0, head, sizeof head, &got));
+        cur = (base_cursor){head, head + got};
+    } else cur = (base_cursor){value->u.s.ptr, value->u.s.ptr + value->u.s.len};
+    uint64_t count, bytes;
+    if (!base_rd_leb128(&cur, &count) || !base_rd_leb128(&cur, &bytes)) return CN_ERR_INTERNAL;
+    out->count += count;
+    CN_TRY(fn_out_add(out, cur.p, base_cursor_remaining(&cur)));
+    if (loc) {
+        uint8_t chunk[2048];
+        for (uint64_t at = sizeof head; at < loc->lob.len;) {
+            uint32_t got;
+            CN_TRY(lob_read(out->ctx->run.pool, nullptr, loc, at, chunk, sizeof chunk, &got));
+            at += got;
+            CN_TRY(fn_out_add(out, chunk, got));
+        }
+    }
+    return CN_OK;
+}
+
 /* Cypher's + on two values that are not both numbers: with a list on either side the other's items or the other
  * value follow in order, two strings join, a string and a number join with the number as its text, and the rest is a
  * temporal sum. */
@@ -64,13 +90,7 @@ cn_status exec_value_add(struct exec_ctx *ctx, const val_ref *left, const val_re
         } else if (fn_tag(sides[side]) != FMT_TAG_LIST) {
             status = fn_out_item(&result, sides[side]);
         } else {
-            struct fn_iter iter;
-            val_ref key, item;
-            status = fn_iter_open(&iter, ctx, sides[side]);
-            if (status != CN_OK) break;
-            while ((status = fn_iter_next(&iter, &key, &item)) == CN_OK) status = fn_out_item(&result, &item);
-            fn_iter_close(&iter);
-            if (status == CN_EOF) status = CN_OK;
+            status = fn_out_list(&result, sides[side]);
         }
     }
     if (status == CN_OK) return fn_out_end(&result, out);
@@ -280,12 +300,15 @@ cn_status exec_value_map_join(struct exec_ctx *ctx, const val_ref *lower, const 
 
 /* Lists */
 
-cn_status exec_value_list(struct exec_ctx *ctx, const val_ref *items, uint32_t n, val_ref *out)
+cn_status exec_value_list(struct exec_ctx *ctx, const val_ref *items, uint32_t n, uint64_t wraps, val_ref *out)
 {
     struct fn_out list;
     fn_out_init(&list, ctx, FMT_TAG_LIST);
     cn_status status = CN_OK;
-    for (uint32_t i = 0; i < n && status == CN_OK; i++) status = fn_out_item(&list, &items[i]);
+    if (wraps > 0)
+        status = fn_out_nested(&list, items, n, wraps - 1);
+    else
+        for (uint32_t i = 0; i < n && status == CN_OK; i++) status = fn_out_item(&list, &items[i]);
     if (status == CN_OK) return fn_out_end(&list, out);
     fn_out_close(&list);
     return status;
@@ -297,6 +320,89 @@ static cn_status list_open(struct fn_iter *iter, struct exec_ctx *ctx, const val
     if (fn_is_null(list)) return CN_EOF;
     if (fn_tag(list) != FMT_TAG_LIST) return type_error(ctx, EXEC_DETAIL_OPERAND_TYPE);
     return fn_iter_open(iter, ctx, list);
+}
+
+struct in_key {
+    struct val_sink sink;
+    struct in_slot slot;
+    uint64_t hash;
+    struct pc_array *array;
+    uint64_t at;
+    bool insert, different;
+};
+
+static cn_status in_bytes(struct val_sink *sink, const uint8_t *bytes, uint32_t n)
+{
+    struct in_key *key = (struct in_key *)sink;
+    if (!key->array) {
+        uint64_t used = key->slot.len;
+        for (uint32_t i = 0; i < n; i++) {
+            if (used + i < sizeof key->slot.bytes) key->slot.bytes[used + i] = bytes[i];
+            key->hash = (key->hash ^ bytes[i]) * 1099511628211ull;
+        }
+        key->slot.len += n;
+        return CN_OK;
+    }
+    while (n) {
+        uint8_t *buf = (uint8_t *)&key->slot;
+        uint32_t pos = (uint32_t)(key->at % sizeof key->slot);
+        uint32_t take = sizeof key->slot - pos;
+        if (take > n) take = n;
+        uint64_t index = key->at / sizeof key->slot;
+        if (key->insert) {
+            memcpy(buf + pos, bytes, take);
+            if (pos + take == sizeof key->slot) CN_TRY(pc_array_set(key->array, index, buf));
+        } else {
+            if (!pos) CN_TRY(pc_array_get(key->array, index, buf));
+            if (memcmp(buf + pos, bytes, take)) key->different = true;
+        }
+        bytes += take;
+        n -= take;
+        key->at += take;
+    }
+    return CN_OK;
+}
+
+static cn_status in_encode(struct exec_ctx *ctx, uint8_t mode, const val_ref *value, struct in_key *key)
+{
+    // Gremlin orders equal numbers by type, but within() compares them by value.
+    uint8_t tag = fn_tag(value);
+    if (mode == VAL_CMP_GREMLIN && (tag == FMT_TAG_INTEGER || tag == FMT_TAG_FLOAT || tag == FMT_TAG_DECIMAL)) {
+        CN_TRY(in_bytes(&key->sink, (const uint8_t[]){0}, 1));
+        mode = VAL_CMP_CYPHER;
+    }
+    return val_key(value, mode, ctx->run.pool, &key->sink);
+}
+
+cn_status exec_in_probe(struct exec_ctx *ctx, struct pc_array *array, uint64_t base, uint64_t count,
+                        uint8_t mode, const val_ref *value, bool insert, bool *found)
+{
+    struct in_key key = {.sink = {in_bytes}};
+    CN_TRY(in_encode(ctx, mode, value, &key));
+    uint64_t slots = 2 * count + 1;
+    uint64_t pos = exec_hg_hash((const uint8_t *)&key.hash, sizeof key.hash) % slots;
+    for (;;) {
+        struct in_slot slot;
+        CN_TRY(pc_array_get(array, base + pos, &slot));
+        *found = slot.len != 0;
+        if (!*found && !insert) return CN_OK;
+        if (!*found || (slot.len == key.slot.len && !memcmp(slot.bytes, key.slot.bytes, sizeof slot.bytes))) {
+            if (key.slot.len > sizeof slot.bytes) {
+                uint64_t tail = *found ? slot.tail : pc_array_size(array);
+                if (tail < base + slots) tail = base + slots;
+                struct in_key full = {.sink = {in_bytes}, .array = array, .at = tail * sizeof slot, .insert = !*found};
+                CN_TRY(in_encode(ctx, mode, value, &full));
+                if (full.insert && full.at % sizeof slot) CN_TRY(pc_array_set(array, full.at / sizeof slot, &full.slot));
+                key.slot.tail = tail;
+                if (full.different) {
+                    pos = (pos + 1) % slots;
+                    continue;
+                }
+            }
+            return *found ? CN_OK : pc_array_set(array, base + pos, &key.slot);
+        }
+        pos = (pos + 1) % slots;
+    }
 }
 
 cn_status exec_value_in(struct exec_ctx *ctx, uint8_t mode, const val_ref *item, const val_ref *list, val_ref *out)

@@ -278,7 +278,8 @@ struct vec_case {
 };
 static const struct vec_case vec_cases[] = {
     {VEC_TIES, 1, 0, false}, {VEC_TIES, 1, 1, false},  {VEC_FEW, 2, 1, false},   {VEC_FEW, 3, 2, false},
-    {VEC_EDGE, 2, 1, false}, {VEC_NULLS, 2, 2, false}, {VEC_EQUAL, 2, 1, false}, {VEC_ASC, 1, 0, false},
+    {VEC_EDGE, 2, 1, false}, {VEC_NULLS, 2, 2, false}, {VEC_NULLS, 2, 1, false},
+    {VEC_NULLS, 1, 1, false}, {VEC_EQUAL, 2, 1, false}, {VEC_ASC, 1, 0, false},
     {VEC_DESC, 1, 0, false}, {VEC_TIES, 2, 2, true},
 };
 static plan_ref vec_cells[VEC_ROWS * VEC_COLS];

@@ -54,19 +54,24 @@ static void remove_file(const char *name)
 }
 
 /* A database at N workers whose statements may read the scratch directory. */
-static bool open_granted(const char *name, uint32_t threads, char *path, cn_db *database, cn_conn *conn)
+static bool open_limit(const char *name, uint32_t threads, uint64_t limit, char *path, cn_db *database, cn_conn *conn)
 {
     char tagged[64];
     snprintf(tagged, sizeof tagged, "%s_%u", name, threads);
     scratch_path(path, MAX_PATH, tagged);
     cn_open_options options = {.flags = CN_OPEN_ALLOW_UNVERIFIED_FS,
                                .struct_size = sizeof options,
-                               .memory_limit = 256ull << 20,
+                               .memory_limit = limit,
                                .threads = threads,
                                .file_access = CN_FS_GRANTED_ONLY};
     return cn_open(path, strlen(path), &options, database, &error) == CN_OK &&
            cn_fs_grant(*database, dir, strlen(dir), CN_FS_READ, &error) == CN_OK &&
            cn_connect(*database, conn, nullptr) == CN_OK;
+}
+
+static bool open_granted(const char *name, uint32_t threads, char *path, cn_db *database, cn_conn *conn)
+{
+    return open_limit(name, threads, 256ull << 20, path, database, conn);
 }
 
 static bool close_granted(const char *path, cn_db database, cn_conn conn)
@@ -82,6 +87,160 @@ static void dir_make(const char *name)
 }
 
 static const uint32_t every_n[] = {1, 4, 16};
+
+CN_TEST(u_api_copy_header_names)
+{
+    char path[MAX_PATH], text[512];
+    cn_db database;
+    cn_conn conn;
+    dir_make("copy_headers");
+    CN_CHECK(open_granted("headers", 1, path, &database, &conn));
+    const char *files[] = {"id,name,name\n1,a,b\n", "id,,b\n1,a,b\n", "id,a,b\n1,a,b\n"};
+    for (uint32_t i = 0; i < 3; i++) {
+        CN_CHECK(write_file("h.csv", files[i], strlen(files[i])));
+        snprintf(text, sizeof text, "COPY N FROM '%s/h.csv' {header: true%s}", dir,
+                 i == 2 ? ", properties: {a: 'b'}" : "");
+        CN_CHECK(exec_text(conn, text) == CN_ERR_ARGUMENT);
+        if (i == 0) {
+            snprintf(text, sizeof text, "LOAD CSV WITH HEADERS FROM '%s/h.csv' AS row RETURN row", dir);
+            CN_CHECK(exec_text(conn, text) == CN_ERR_ARGUMENT);
+        }
+    }
+    CN_CHECK(close_granted(path, database, conn));
+    remove_file("h.csv");
+    CN_CHECK(RemoveDirectoryA(dir));
+}
+
+static bool header_rejected(cn_conn conn, const char *text, const char *message)
+{
+    cn_stmt stmt;
+    cn_result result;
+    cn_batch batch;
+    if (cn_prepare(conn, CN_LANG_OPENCYPHER, text, strlen(text), 0, &stmt, &error) != CN_OK) return false;
+    cn_status status = cn_execute(stmt, &result, &error);
+    if (status == CN_OK) {
+        while ((status = cn_result_next(result, &batch, &error)) == CN_OK) cn_batch_release(batch);
+        cn_result_close(result);
+    }
+    cn_stmt_close(stmt);
+    return status == CN_ERR_ARGUMENT && strstr(cn_error_message(&error), message) != nullptr;
+}
+
+CN_TEST(u_ld_header_repeats)
+{
+    char path[MAX_PATH], text[1024];
+    cn_db database;
+    cn_conn conn;
+    dir_make("headers_repeat");
+    CN_CHECK(open_granted("headers_repeat", 1, path, &database, &conn));
+    CN_CHECK(write_file("h.csv", "a,a\n1,2\n", 8));
+    snprintf(text, sizeof text, "COPY N FROM '%s/h.csv' {header: true}", dir);
+    CN_CHECK(header_rejected(conn, text, "two columns of the node source name one property"));
+    snprintf(text, sizeof text, "LOAD CSV WITH HEADERS FROM '%s/h.csv' AS row RETURN row", dir);
+    CN_CHECK(header_rejected(conn, text, "duplicate CSV header"));
+    snprintf(text, sizeof text, "COPY N FROM '%s/h.csv' {header: true, skip: ['a']}", dir);
+    CN_CHECK(header_rejected(conn, text, "duplicate CSV header"));
+    CN_CHECK(write_file("h.csv", "id\n1\n2\n", 7));
+    static const char rel[] = "src,dst,w,w\n1,2,,7\n";
+    CN_CHECK(write_file("r.csv", rel, sizeof rel - 1));
+    snprintf(text, sizeof text, "COPY N FROM '%s/h.csv' {header: true, key: 'id'}, R FROM '%s/r.csv' "
+                                "{header: true, from: 'src', to: 'dst', from_label: 'N', to_label: 'N'}", dir, dir);
+    CN_CHECK(header_rejected(conn, text, "two columns of the relationship source name one property"));
+    CN_CHECK(close_granted(path, database, conn));
+    remove_file("h.csv");
+    remove_file("r.csv");
+    CN_CHECK(RemoveDirectoryA(dir));
+}
+
+CN_TEST(u_ld_key_properties)
+{
+    char path[MAX_PATH], text[1024];
+    cn_db database;
+    cn_conn conn;
+    int64_t n;
+    dir_make("key_properties");
+    CN_CHECK(open_granted("key_properties", 1, path, &database, &conn));
+    CN_CHECK(write_file("a.csv", "id\n1\n2\n", 7));
+    CN_CHECK(write_file("b.csv", "id\n2\n3\n", 7));
+    snprintf(text, sizeof text, "COPY A FROM '%s/a.csv' {header: true, key: 'id'}, "
+                                "A FROM '%s/b.csv' {header: true, key: 'id', all_text: true} OPTIONS {duplicates: 'first'}",
+             dir, dir);
+    CN_CHECK(exec_text(conn, text) == CN_OK);
+    CN_CHECK(one_int(conn, "MATCH (n:A) RETURN sum(n.id)", &n) && n == 6);
+    CN_CHECK(close_granted(path, database, conn));
+    remove_file("a.csv");
+    remove_file("b.csv");
+    CN_CHECK(RemoveDirectoryA(dir));
+}
+
+CN_TEST(u_ld_header_unset)
+{
+    char path[MAX_PATH], text[512];
+    cn_db database;
+    cn_conn conn;
+    int64_t n;
+    dir_make("header_unset");
+    CN_CHECK(write_file("h.csv", "id,name\n1,a\n", 12));
+    CN_CHECK(open_granted("header_unset", 1, path, &database, &conn));
+    snprintf(text, sizeof text, "COPY N FROM '%s/h.csv'", dir);
+    CN_CHECK(exec_text(conn, text) == CN_OK);
+    CN_CHECK(one_int(conn, "MATCH (n:N) RETURN count(n)", &n) && n == 2);
+    CN_CHECK(one_int(conn, "MATCH (n:N) WHERE n.column1 = 'id' AND n.column2 = 'name' RETURN count(n)", &n) && n == 1);
+    CN_CHECK(close_granted(path, database, conn));
+    remove_file("h.csv");
+    CN_CHECK(RemoveDirectoryA(dir));
+}
+
+CN_TEST(u_ld_header_names)
+{
+    char path[MAX_PATH], text[512];
+    cn_db database;
+    cn_conn conn;
+    int64_t n;
+    dir_make("header_names");
+    static const char names[] = "\"first name\",\"a\"\"b\",order\nAnn,x,1\n";
+    CN_CHECK(write_file("h.csv", names, sizeof names - 1));
+    CN_CHECK(open_granted("header_names", 1, path, &database, &conn));
+    snprintf(text, sizeof text, "COPY N FROM '%s/h.csv' {header: true}", dir);
+    CN_CHECK(exec_text(conn, text) == CN_OK);
+    CN_CHECK(one_int(conn, "MATCH (n:N) WHERE n.`first name` = 'Ann' AND n.`a\"b` = 'x' AND n.order = 1 RETURN count(n)",
+                     &n) && n == 1);
+    CN_CHECK(write_file("h.csv", "s\n\x80\x92\x96\n", 6));
+    const char *encodings[] = {"cp1252", "windows-1252"};
+    for (uint32_t i = 0; i < 2; i++) {
+        snprintf(text, sizeof text, "COPY W FROM '%s/h.csv' {header: true, encoding: '%s'}", dir, encodings[i]);
+        CN_CHECK(exec_text(conn, text) == CN_OK);
+    }
+    CN_CHECK(one_int(conn, "MATCH (n:W) WHERE n.s = '\xE2\x82\xAC\xE2\x80\x99\xE2\x80\x93' RETURN count(n)", &n) && n == 2);
+    CN_CHECK(close_granted(path, database, conn));
+    remove_file("h.csv");
+    CN_CHECK(RemoveDirectoryA(dir));
+}
+
+CN_TEST(u_ld_quoted_lines_every_n)
+{
+    static char data[600000] = "id,t\r\n";
+    size_t len = 6;
+    for (uint32_t i = 1; i <= 20000; i++)
+        len += (size_t)snprintf(data + len, sizeof data - len, "%u,%s\r\n", i,
+                               i % 5 ? "x" : "\"multi\nline, \"\"q\"\"\"");
+    char path[MAX_PATH], text[512];
+    dir_make("ld_qlines");
+    CN_CHECK(write_file("q.csv", data, len));
+    snprintf(text, sizeof text, "COPY Q FROM '%s/q.csv' {key: 'id', header: true}", dir);
+    for (size_t i = 0; i < sizeof every_n / sizeof every_n[0]; i++) {
+        cn_db database;
+        cn_conn conn;
+        int64_t got;
+        CN_CHECK(open_granted("ld_qlines", every_n[i], path, &database, &conn));
+        CN_CHECK(exec_text(conn, text) == CN_OK);
+        CN_CHECK(one_int(conn, "MATCH (n:Q) RETURN count(n)", &got) && got == 20000);
+        CN_CHECK(one_int(conn, "MATCH (n:Q) RETURN sum(size(n.t))", &got) && got == 16000 + 4000 * 15);
+        CN_CHECK(close_granted(path, database, conn));
+    }
+    remove_file("q.csv");
+    CN_CHECK(RemoveDirectoryA(dir));
+}
 
 CN_TEST(u_ld_empty_source)
 {
@@ -99,6 +258,54 @@ CN_TEST(u_ld_empty_source)
     CN_CHECK(one_int(conn, "MATCH (n) RETURN count(n)", &rows) && rows == 0);
     CN_CHECK(close_granted(path, database, conn));
     remove_file("empty.csv");
+    CN_CHECK(RemoveDirectoryA(dir));
+}
+
+CN_TEST(u_ld_load_csv_smallest)
+{
+    static const uint32_t workers[] = {1, 4, 16};
+    static char nodes[3000000] = "\"x\"\n", rels[4500000] = "\"src\",\"dst\",\"w\"\n";
+    size_t n = strlen(nodes), m = strlen(rels);
+    dir_make("csv_smallest");
+    for (uint32_t i = 1; i <= 200000; i++) {
+        n += (size_t)snprintf(nodes + n, sizeof nodes - n, "%u\n", i);
+        m += (size_t)snprintf(rels + m, sizeof rels - m, "%u,%u,%u\n", i, i % 200000 + 1, i);
+    }
+    CN_CHECK(write_file("nodes.csv", nodes, n) && write_file("rels.csv", rels, m));
+    for (uint32_t i = 0; i < 3; i++) {
+        char path[MAX_PATH], text[768], target[MAX_PATH];
+        cn_db database;
+        cn_conn conn;
+        int64_t value;
+        const uint64_t limit = api_minimum_memory(workers[i]);
+        CN_CHECK(limit && open_limit("csv_small", workers[i], limit, path, &database, &conn));
+        CN_CHECK(cn_fs_grant(database, dir, strlen(dir), CN_FS_WRITE, &error) == CN_OK);
+        snprintf(text, sizeof text,
+                 "COPY P FROM '%s/nodes.csv' {key: 'x', header: true}, "
+                 "R FROM '%s/rels.csv' {from: 'src', to: 'dst', from_label: 'P', to_label: 'P', header: true}",
+                 dir, dir);
+        CN_CHECK(exec_text(conn, text) == CN_OK);
+        CN_CHECK(one_int(conn, "MATCH (n:P) RETURN count(*)", &value) && value == 200000);
+        CN_CHECK(one_int(conn, "MATCH (n:P) RETURN sum(n.x)", &value) && value == 20000100000);
+        CN_CHECK(one_int(conn, "MATCH ()-[r:R]->() RETURN count(*)", &value) && value == 200000);
+        CN_CHECK(one_int(conn, "MATCH ()-[r:R]->() RETURN sum(r.w)", &value) && value == 20000100000);
+        snprintf(target, sizeof target, "%s/out.csv", dir);
+        for (uint32_t j = 0; j < 2; j++) {
+            const char *query = j ? "MATCH (a)-[r:R]->(b) RETURN a.x AS src, b.x AS dst, r.w AS w ORDER BY w"
+                                  : "MATCH (n:P) RETURN n.x AS x ORDER BY x";
+            snprintf(text, sizeof text, "COPY (%s) TO '%s'", query, target);
+            CN_CHECK(exec_text(conn, text) == CN_OK);
+            FILE *file = fopen(target, "rb");
+            CN_CHECK(file != nullptr);
+            const char *want = j ? rels : nodes;
+            for (size_t k = 0; k < (j ? m : n); k++) CN_CHECK(fgetc(file) == want[k]);
+            CN_CHECK(fgetc(file) == EOF && !ferror(file) && !fclose(file));
+            remove_file("out.csv");
+        }
+        CN_CHECK(close_granted(path, database, conn));
+    }
+    remove_file("nodes.csv");
+    remove_file("rels.csv");
     CN_CHECK(RemoveDirectoryA(dir));
 }
 
@@ -487,6 +694,38 @@ static bool count_is(cn_conn conn, const char *text, int64_t want)
     return got == want;
 }
 
+CN_TEST(u_ld_copy_rollback_beside_writer)
+{
+    char path[MAX_PATH], text[512];
+    cn_db database;
+    cn_conn conn, other;
+    dir_make("copy_rollback");
+    CN_CHECK(open_granted("copy_rollback", 2, path, &database, &conn));
+    CN_CHECK(cn_connect(database, &other, nullptr) == CN_OK);
+    snprintf(text, sizeof text, "COPY P FROM '%s/more.csv' {key: 'id', header: true}", dir);
+    CN_CHECK(write_file("more.csv", "id\n1\n", 5));
+    CN_CHECK(exec_text(conn, text) == CN_OK);
+    CN_CHECK(write_file("more.csv", "id\n2\n3\n", 7));
+    CN_CHECK(cn_begin(conn, 0, nullptr) == CN_OK);
+    CN_CHECK(exec_text(conn, text) == CN_OK);
+    CN_CHECK(count_is(conn, "MATCH (p:P) RETURN count(p)", 3));
+    CN_CHECK(exec_text(other, "CREATE (:Q)") == CN_OK);
+    CN_CHECK(cn_rollback(conn) == CN_OK);
+    for (int i = 0; i < 2; i++) {
+        if (i) {
+            CN_CHECK(write_file("more.csv", "id\n2\n3\n2\n4\n5\n", 13));
+            CN_CHECK(exec_text(conn, text) == CN_ERR_CONSTRAINT);
+        }
+        CN_CHECK(count_is(conn, "MATCH (p:P) RETURN count(p)", 1));
+        CN_CHECK(count_is(conn, "MATCH (p:P {id: 1}) RETURN count(p)", 1));
+        CN_CHECK(count_is(conn, "MATCH (q:Q) RETURN count(q)", 1));
+    }
+    CN_CHECK(cn_disconnect(other) == CN_OK);
+    CN_CHECK(close_granted(path, database, conn));
+    remove_file("more.csv");
+    CN_CHECK(RemoveDirectoryA(dir));
+}
+
 /* The one row of a COPY result, its n cells read as integers. */
 static bool copy_row(cn_conn conn, const char *text, int64_t *cells, uint32_t n)
 {
@@ -631,7 +870,7 @@ CN_TEST(u_ld_rebuild)
         ld_child_exit(LD_CHILD_ERROR);
     }
     dir_make("ld_rebuild");
-    static char csv[160000] = "id,v\n";
+    static char csv[600000] = "id,v\n";
     size_t used = 5;
     for (int i = 1; i <= 8000; i++)
         used += (size_t)snprintf(csv + used, sizeof csv - used, "%d,%d\n", i, i * 7919 % 100003);
@@ -659,6 +898,19 @@ CN_TEST(u_ld_rebuild)
     CN_CHECK(cn_rollback(other) == CN_OK);
     CN_CHECK(one_int(other, total_v, &got) && got == before + 8000);
     CN_CHECK(cn_begin(conn, 0, nullptr) == CN_OK);
+    store_rebuild_test_leaf = count_leaf;
+    CN_CHECK(exec_text(conn, increment) == CN_OK);
+    store_rebuild_test_leaf = nullptr;
+    CN_CHECK(atomic_exchange(&leaves, 0) > 0);
+    CN_CHECK(cn_begin(other, 0, nullptr) == CN_OK);
+    cn_commit_info info = {.struct_size = sizeof info};
+    CN_CHECK(cn_commit(conn, &info, nullptr) == CN_OK && info.log_bytes == 0);
+    CN_CHECK(one_int(other, total_v, &got) && got == before + 8000);
+    CN_CHECK(exec_text(other, "MATCH (n:P {id: 1}) SET n.v = 0") == CN_ERR_CONFLICT);
+    CN_CHECK(cn_rollback(other) == CN_OK);
+    before += 8000;
+    CN_CHECK(one_int(conn, total_v, &got) && got == before + 8000);
+    CN_CHECK(cn_begin(conn, 0, nullptr) == CN_OK);
     const char *detach = "MATCH (n:P) WHERE n.id > 5000 DETACH DELETE n";
     CN_CHECK(exec_text(conn, detach) == CN_OK);
     CN_CHECK(one_int(conn, "MATCH (n:P) RETURN count(n)", &got) && got == 5000);
@@ -683,7 +935,6 @@ CN_TEST(u_ld_rebuild)
     CN_CHECK(cn_begin(conn, 0, nullptr) == CN_OK);
     CN_CHECK(exec_text(conn, increment) == CN_OK);
     CN_CHECK(exec_text(other, "MATCH (n:P {id: 1}) SET n.v = n.v + 9") == CN_OK);
-    cn_commit_info info = {.struct_size = sizeof info};
     CN_CHECK(cn_commit(conn, &info, nullptr) == CN_ERR_CONFLICT);
     store_rebuild_test_leaf = count_leaf;
     CN_CHECK(cn_begin(conn, 0, nullptr) == CN_OK);
@@ -723,6 +974,38 @@ CN_TEST(u_ld_rebuild)
     CN_CHECK(close_keep(database, conn));
     CN_CHECK(open_path(path, 4, &database, &conn));
     CN_CHECK(one_int(conn, total_v, &got) && got == before + 9);
+    CN_CHECK(check_rows(conn, CN_CHECK_FULL, &rows) == CN_OK && rows == 0);
+    CN_CHECK(close_granted(path, database, conn));
+
+    used = (size_t)snprintf(csv, sizeof csv, "id,v,payload\n1,7919,%01500d\n", 1);
+    before = 7919;
+    for (int i = 2; i <= 40000; i++) {
+        int v = i * 7919 % 100003;
+        before += v;
+        used += (size_t)snprintf(csv + used, sizeof csv - used, "%d,%d,\n", i, v);
+    }
+    CN_CHECK(write_file("nodes.csv", csv, used));
+    CN_CHECK(open_granted("ld_sparse", 3, path, &database, &conn));
+    snprintf(text, sizeof text,
+             "COPY P FROM '%s/nodes.csv' {header: true, types: {id: 'INTEGER', v: 'INTEGER', payload: 'STRING'}}", dir);
+    CN_CHECK(exec_text(conn, text) == CN_OK);
+    atomic_store(&leaves, 0);
+    store_rebuild_test_leaf = count_leaf;
+    CN_CHECK(cn_begin(conn, 0, nullptr) == CN_OK);
+    CN_CHECK(exec_text(conn, increment) == CN_OK);
+    CN_CHECK(cn_rollback(conn) == CN_OK);
+    uint32_t full = atomic_exchange(&leaves, 0);
+    CN_CHECK(exec_text(conn, "MATCH (n:P) WHERE n.id <= 2000 SET n.v = n.v + 1") == CN_OK);
+    store_rebuild_test_leaf = nullptr;
+    CN_CHECK(atomic_load(&leaves) > 0 && atomic_load(&leaves) < full);
+    CN_CHECK(one_int(conn, total_v, &got) && got == before + 2000);
+    CN_CHECK(check_rows(conn, CN_CHECK_FULL, &rows) == CN_OK && rows == 0);
+    CN_CHECK(cn_begin(conn, 0, nullptr) == CN_OK);
+    CN_CHECK(exec_text(conn, "MATCH (n:P) WHERE n.id % 50 = 0 DETACH DELETE n") == CN_OK);
+    CN_CHECK(cn_commit(conn, &info, nullptr) == CN_OK);
+    CN_CHECK(info.log_bytes == 0);
+    CN_CHECK(one_int(conn, "MATCH (n:P) RETURN count(n)", &got) && got == 39200);
+    CN_CHECK(one_int(conn, "MATCH (n:P {id: 1}) RETURN size(n.payload)", &got) && got == 1500);
     CN_CHECK(check_rows(conn, CN_CHECK_FULL, &rows) == CN_OK && rows == 0);
     CN_CHECK(close_granted(path, database, conn));
     remove_file("nodes.csv");

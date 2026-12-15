@@ -55,7 +55,8 @@ extern const struct lang_punct gql_puncts[GQL_PUNCT_COUNT];
     {.keywords = gql_keywords,                                                                                         \
      .keyword_count = GQL_KEYWORD_COUNT,                                                                               \
      .flags = LANG_SCAN_COMMENT_HASH | LANG_SCAN_QUOTE_DOUBLE | LANG_SCAN_QUOTE_TRIPLE | LANG_SCAN_ESCAPE_GRAPHQL |    \
-              LANG_SCAN_NO_DOUBLED_QUOTE | LANG_SCAN_SPACE_GRAPHQL | LANG_SCAN_BOM | LANG_SCAN_BLANK_LINE_END,         \
+              LANG_SCAN_NO_DOUBLED_QUOTE | LANG_SCAN_SPACE_GRAPHQL | LANG_SCAN_BOM | LANG_SCAN_BLANK_LINE_END |        \
+              LANG_SCAN_NUMBER_GRAPHQL,                                                                                \
      .puncts = gql_puncts,                                                                                             \
      .punct_count = GQL_PUNCT_COUNT,                                                                                   \
      .ident_class = LANG_IDENT_ASCII}
@@ -86,7 +87,7 @@ enum gql_kind : uint8_t {
     GQL_OBJECT_FIELD,
     /* A scalar leaf of a variable's value, read from the parameter when the statement runs: mark is the value's tag,
      * aux.offset the list of steps from the parameter (name records and GQL_STEP_INDEX positions), aux.len the
-     * parameter index, name the variable's name. */
+     * parameter index, name a short string's bytes, child_count an integer's value. */
     GQL_BOUND,
     /* Type system: every kind from here on is a constant context. */
     GQL_SCHEMA,
@@ -283,6 +284,7 @@ struct gql_mfield {
     plan_ref description;   /* name record of its description, 0 when none */
     plan_ref default_value; /* an input field's default as written in the schema, 0 when none */
     plan_ref inner;         /* a list of lists: the schema's node of its item type, itself a list type; else 0 */
+    plan_ref deprecation;   /* name record of its @deprecated reason, 0 when not deprecated */
 };
 /* Two list item types of the schema with the same nesting, own's levels non-null wherever wanted's are. */
 cn_status gql_shape_fits(struct plan_arena *arena, plan_ref own, plan_ref wanted, bool *fits);
@@ -300,6 +302,8 @@ struct gql_mtype {
     uint64_t interface_count;
     plan_ref description;        /* name record, 0 when none */
     plan_ref value_descriptions; /* an enum's, one per value in member order, each 0 when none */
+    plan_ref value_deprecations; /* an enum's, one per value in member order, like gql_mfield.deprecation */
+    plan_ref specified_by;       /* a custom scalar's @specifiedBy url as a name record, 0 when none */
 };
 struct gql_model {
     plan_ref types;
@@ -390,6 +394,8 @@ struct gql_lower {
     /* Parameter values, null at prepare: a variable of input object type is then left for the execute's compile. */
     cn_status (*param)(void *param_ctx, uint32_t index, val_ref *out);
     void *param_ctx;
+    /* Which parameters the execute binds, null when not known: an unbound variable then takes its default. */
+    const struct lang_param_types *params;
     bool checked;
     bool deferred;    /* a variable's value was needed and param is null */
     bool value_keyed; /* the plan holds the shape of a variable's value */

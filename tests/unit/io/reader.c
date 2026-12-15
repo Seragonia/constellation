@@ -4,6 +4,9 @@
 #include "io_read.h"
 #include "io_test.h"
 #include "wide_check.h"
+#include "io_csv.h"
+
+#include <locale.h>
 
 enum : uint32_t { FILE_MAX = 1u << 20, SOURCE_ORDINAL = 3, TEXT_MAX = 4096 };
 static uint8_t g_file[FILE_MAX];
@@ -194,7 +197,7 @@ static void rows_body(void *arg, uint32_t, int *failed)
     struct io_splitter splitter;
     struct io_range range;
     uint32_t ranges = 0;
-    CN_CHECK(io_split_open(&splitter, &test->base.ctx, &options, &src, 50000) == CN_OK);
+    CN_CHECK(io_split_open(&splitter, &test->base.ctx, IO_FMT_CSV, &options, &src, 50000) == CN_OK);
     while (io_split_next(&splitter, &range) == CN_OK) {
         CN_CHECK(read_rows(&fix, &options, &src, &range, &totals) == CN_OK);
         ranges++;
@@ -206,7 +209,7 @@ static void rows_body(void *arg, uint32_t, int *failed)
     // cppcheck-suppress redundantAssignment ; src reads memory through its pointer
     memory = (struct memory_source){.bytes = floats, .len = sizeof(floats), .test = test};
     options.header = false;
-    CN_CHECK(io_split_open(&splitter, &test->base.ctx, &options, &src, 1) == CN_OK);
+    CN_CHECK(io_split_open(&splitter, &test->base.ctx, IO_FMT_CSV, &options, &src, 1) == CN_OK);
     CN_CHECK(io_split_next(&splitter, &range) == CN_OK && range.end == 2);
     io_split_close(&splitter);
     struct io_reader first;
@@ -396,6 +399,15 @@ static void malformed_body(void *arg, uint32_t, int *failed)
         CN_CHECK(read_text(&fix, cases[i].format, &options, cases[i].cut, true) == CN_ERR_IMPORT_CORRUPT);
         CN_CHECK(read_text(&fix, cases[i].format, &options, cases[i].bad, true) == CN_ERR_IMPORT_CORRUPT);
     }
+    options.header = true;
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "caf\xE9,b\n1,2\n", true) == CN_ERR_IMPORT_CORRUPT);
+    CN_CHECK(strstr(test->base.error.message, ":0:1: invalid UTF-8") != nullptr);
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "a\xff,b\n1,2\n", true) == CN_ERR_IMPORT_CORRUPT);
+    memset(g_file, 'a', 50000);
+    for (uint32_t i = 4999; i < 50000; i += 5000) g_file[i] = ',';
+    memcpy(g_file + 50000, "\"\xff\"\n", 4);
+    CN_CHECK(read_bytes(&fix, IO_FMT_CSV, &options, g_file, 50004, true) == CN_ERR_IMPORT_CORRUPT);
+    CN_CHECK(strstr(test->base.error.message, ":0:11: invalid UTF-8") != nullptr);
     static char deep[50000];
     memcpy(deep, "{\"v\":", 5);
     memset(deep + 5, '[', sizeof deep - 6);
@@ -519,13 +531,67 @@ static cn_status declared_column(void *ctx, uint64_t index, struct io_column *ou
     return CN_OK;
 }
 
+static cn_status discard_piece(void *, cn_slice)
+{
+    return CN_OK;
+}
+
+static cn_status unexpected_end(void *, uint32_t, bool)
+{
+    return CN_ERR_INTERNAL;
+}
+
+static cn_status giant_read_at(void *, uint64_t off, uint8_t *dst, uint32_t cap, uint32_t *n)
+{
+    const uint64_t end = (1ull << 31) + 10;
+    if (off < end) {
+        *n = end - off < cap ? (uint32_t)(end - off) : cap;
+        memset(dst, 'x', *n);
+    } else {
+        memcpy(dst, ",7\n", 3);
+        *n = 3;
+    }
+    return CN_OK;
+}
+
+static cn_status giant_field(void)
+{
+    struct io_source src = {.read_at = giant_read_at};
+    struct io_csv_dialect dialect = {.delimiter = ',', .quote = '"', .escape = '"'};
+    struct io_csv_stream stream = {0};
+    uint8_t found = IO_CSV_MORE;
+    const char *reason = nullptr;
+    for (uint64_t off = 0; found == IO_CSV_MORE;) {
+        uint32_t n = 0, used = 0;
+        CN_TRY(src.read_at(nullptr, off, g_file, sizeof g_file, &n));
+        CN_TRY(io_csv_stream_feed(&dialect, &stream, g_file, n, false, discard_piece, unexpected_end, nullptr, &used,
+                                  &found, &reason));
+        off += used;
+    }
+    return CN_OK;
+}
+
 static void errors_body(void *arg, uint32_t, int *failed)
 {
     struct io_test *test = arg;
     struct fixture fix;
     fixture_open(&fix, test);
-    static char big[60000];
+    static char big[71000];
     struct io_options options = {.header = true};
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "a\nNA\n", true) == CN_OK && text_is("NA;"));
+    static const char bom[] = "\xEF\xBB\xBF\"a,\",b\n1,2\n";
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, bom, true) == CN_OK && text_is("1,2;"));
+    struct memory_source header = {.bytes = (const uint8_t *)bom, .len = sizeof bom - 1, .test = test};
+    struct io_source input = source_of(&header, true);
+    static struct io_reader reader;
+    struct io_schema names;
+    struct io_column first;
+    CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_CSV, &options, &input, nullptr) == CN_OK);
+    CN_CHECK(io_reader_next(&reader, fix.batch.ptr) == CN_OK && io_reader_schema(&reader, &names) == CN_OK);
+    CN_CHECK(names.n_columns == 2 && names.column(names.ctx, 0, &first) == CN_OK && first.name.len == 2 &&
+             !memcmp(first.name.ptr, "a,", 2));
+    exec_batch_unref(fix.ctx.lobs, fix.batch.ptr);
+    io_reader_close(&reader);
     // Quoted empty against null, null_text, booleans in any case, edge lists with comments.
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "v\n\"\"\n\n", true) == CN_OK && text_is(";-;"));
     CN_CHECK(read_text(&fix, IO_FMT_TSV, &options, "v\r\n\r\nx\r\n", true) == CN_OK && text_is("-;x;"));
@@ -533,7 +599,26 @@ static void errors_body(void *arg, uint32_t, int *failed)
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "a,b,c\n\"\",NA,TRUE\n,\"NA\",false\n", true) == CN_OK);
     CN_CHECK(text_is(",-,t;-,NA,f;"));
     options = (struct io_options){0};
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "\"a\rb\",c\nd,e\n", true) == CN_OK && text_is("a\rb,c;d,e;"));
     CN_CHECK(read_text(&fix, IO_FMT_EDGES, &options, "# graph\n1\t2\n2\t3\n", true) == CN_OK && text_is("1,2;2,3;"));
+    static const char decimals[] = "3.5\n2.25\n1.0000000000000000000000000000000000000000000000000000000000000000000000\n";
+    struct memory_source decimal_src = {.bytes = (const uint8_t *)decimals, .len = sizeof decimals - 1, .test = test};
+    struct io_source decimal_input = source_of(&decimal_src, true);
+    CN_CHECK(setlocale(LC_NUMERIC, "de-DE") != nullptr);
+    cn_status status = io_reader_open(&reader, &fix.ctx, IO_FMT_CSV, &options, &decimal_input, nullptr);
+    if (status == CN_OK) status = io_reader_next(&reader, fix.batch.ptr);
+    CN_CHECK(setlocale(LC_NUMERIC, "C") != nullptr);
+    CN_CHECK(status == CN_OK);
+    const double expected[] = {3.5, 2.25, 1.0};
+    for (uint32_t i = 0; i < 3; i++) {
+        val_ref value;
+        exec_cell_get(fix.batch.ptr, 1, i, &value);
+        CN_CHECK(value.tag == FMT_TAG_FLOAT && value.u.f == expected[i]);
+    }
+    exec_batch_unref(fix.ctx.lobs, fix.batch.ptr);
+    io_reader_close(&reader);
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "02134\n10001\n", true) == CN_OK && text_is("02134;10001;"));
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "\"+007\"\n-001\n", true) == CN_OK && text_is("+007;-001;"));
     // Integers and floats sampled together are floats; all_text keeps the text.
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "1,x\n2.5,y\n", true) == CN_OK && text_is("1,x;2.5,y;"));
     options.all_text = true;
@@ -554,6 +639,9 @@ static void errors_body(void *arg, uint32_t, int *failed)
     snprintf(big + pos, sizeof(big) - pos, "x\n");
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, big, true) == CN_ERR_IMPORT_CORRUPT);
     CN_CHECK(message_is(test, "source #3:1101:1: not an integer at byte 4392: \"x\\x0A\"", 4392));
+    memcpy(big + pos, "007\n", 5);
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, big, true) == CN_ERR_IMPORT_CORRUPT);
+    CN_CHECK(strstr(test->base.error.message, "not an integer") != nullptr);
     // Skipped rows go to the reject sink, up to the limit.
     static struct memory_sink rejects;
     struct io_sink sink = {.write = memory_write, .ctx = &rejects};
@@ -562,6 +650,19 @@ static void errors_body(void *arg, uint32_t, int *failed)
     CN_CHECK(strcmp(rejects.text, "3,2,8,\"fewer fields than columns\",\"3\n\"\n") == 0);
     options.reject_limit = 0;
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "a,b\n1,2\n3\n4,5\n", true) == CN_ERR_IMPORT_LIMIT);
+    memset(&rejects, 0, sizeof rejects);
+    options.reject_limit = 5;
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "h,w\nBob,5'11\"\nAnn,6\n", true) == CN_OK && text_is("Ann,6;"));
+    CN_CHECK(strstr(rejects.text, "quote inside an unquoted field") != nullptr);
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "h,w\n\"ab\"c,\"a\nb\"\r\nAnn,6\n", true) == CN_OK && text_is("Ann,6;"));
+    CN_CHECK(strstr(rejects.text, "text after a closing quote") != nullptr);
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "h,w\nAnn,\"6\n", true) == CN_ERR_IMPORT_CORRUPT);
+    memcpy(big, "1,a\n2,\"", 7);
+    memset(big + 7, 'a', 70000);
+    big[70007] = 0;
+    options.header = false;
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, big, true) == CN_ERR_IMPORT_CORRUPT);
+    CN_CHECK(strstr(test->base.error.message, "quoted field not closed") != nullptr);
     // A quote left open.
     options = (struct io_options){0};
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "a\n\"x\n", true) == CN_ERR_IMPORT_CORRUPT);
@@ -589,6 +690,7 @@ static void errors_body(void *arg, uint32_t, int *failed)
     struct declared numbers = {{FMT_TAG_INTEGER, FMT_TAG_INTEGER}};
     struct io_schema typed = {.n_columns = 2, .column = declared_column, .ctx = &numbers};
     options = (struct io_options){.schema = &typed};
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "007,-001\n", true) == CN_OK && text_is("7,-1;"));
     memset(big + 2, '7', 59000);
     memcpy(big, "1,", 2);
     memcpy(big + 59002, "\n", 2);
@@ -616,7 +718,6 @@ static void errors_body(void *arg, uint32_t, int *failed)
     static const char rows[] = "1,x\n2,\n";
     struct memory_source memory = {.bytes = (const uint8_t *)rows, .len = sizeof(rows) - 1, .test = test};
     struct io_source stream = source_of(&memory, false);
-    struct io_reader reader;
     options = (struct io_options){.schema = &schema, .all_text = true};
     CN_CHECK(io_reader_open(&reader, &fix.ctx, IO_FMT_CSV, &options, &stream, nullptr) == CN_OK);
     CN_CHECK(io_reader_park(&reader) == CN_ERR_ARGUMENT);
@@ -644,6 +745,17 @@ static void errors_body(void *arg, uint32_t, int *failed)
     CN_CHECK(read_bytes(&fix, IO_FMT_CSV, &options, lone, sizeof(lone), true) == CN_ERR_IMPORT_CORRUPT);
     options = (struct io_options){.encoding = IO_ENC_LATIN1};
     CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "1,caf\xE9\n", true) == CN_OK && text_is("1,caf\xC3\xA9;"));
+    options.encoding = IO_ENC_CP1252;
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "1,\x80\x93x\x94\n", true) == CN_OK &&
+             text_is("1,\xE2\x82\xAC\xE2\x80\x9Cx\xE2\x80\x9D;"));
+    CN_CHECK(read_text(&fix, IO_FMT_CSV, &options, "1,\x81\n", true) == CN_ERR_IMPORT_CORRUPT);
+    CN_CHECK(giant_field() == CN_ERR_IMPORT_LIMIT);
+    struct io_csv_stream near_wrap = {.decoded = UINT32_MAX - 1, .started = true};
+    uint32_t used = 0;
+    uint8_t found = 0;
+    const char *reason = nullptr;
+    CN_CHECK(io_csv_stream_feed(&(struct io_csv_dialect){.delimiter = ','}, &near_wrap, (const uint8_t *)"xxxxx,7\n", 8,
+                                true, discard_piece, unexpected_end, nullptr, &used, &found, &reason) == CN_ERR_IMPORT_LIMIT);
     // Refused by name: a format this build does not read.
     options = (struct io_options){0};
     CN_CHECK(read_text(&fix, 200, &options, "{}\n", true) == CN_ERR_UNSUPPORTED);
@@ -731,6 +843,14 @@ static void temporal_body(void *arg, uint32_t, int *failed)
     CN_CHECK(read_bytes(&fix, IO_FMT_CSV, &options, (const uint8_t *)bad, sizeof(bad) - 1, true) ==
              CN_ERR_IMPORT_CORRUPT);
     CN_CHECK(strstr(test->base.error.message, "not a date") != nullptr);
+    static struct memory_sink rejects;
+    struct io_sink sink = {.write = memory_write, .ctx = &rejects};
+    options.on_error = IO_ON_ERROR_SKIP;
+    options.reject = &sink;
+    options.reject_limit = 5;
+    static const char invalid[] = "id,born,at,span\n1,2024-02-30,,\n2,,,P99999999999999999Y\n3,,,P999999999999999999Y\n";
+    CN_CHECK(read_bytes(&fix, IO_FMT_CSV, &options, (const uint8_t *)invalid, sizeof invalid - 1, true) == CN_OK);
+    CN_CHECK(text_is("2,-,-,-;") && strstr(rejects.text, "not a date") && strstr(rejects.text, "not a duration"));
     fixture_close(&fix);
     CN_CHECK(tmp_test_balanced(&test->base, 0));
 }
@@ -784,6 +904,15 @@ static size_t wide_text(struct wide_case wide)
     return n;
 }
 
+static cn_status padded_column(void *, uint64_t index, struct io_column *out)
+{
+    static char name[32];
+    int n = snprintf(name, sizeof name, "c%llu", (unsigned long long)index + 1);
+    *out = (struct io_column){.name = {(const uint8_t *)name, (uint64_t)n},
+                              .tag = index == WIDE_TEXT_COL ? FMT_TAG_NULL : FMT_TAG_INTEGER};
+    return CN_OK;
+}
+
 /* The file read park and unpark before every batch, under a grant of the case's slabs: the window and the per-column
  * tables are all the reader holds, as for a narrow file. */
 static bool wide_read(struct fixture *fix, struct wide_case wide)
@@ -791,7 +920,8 @@ static bool wide_read(struct fixture *fix, struct wide_case wide)
     size_t len = wide_text(wide);
     struct memory_source memory = {.bytes = (const uint8_t *)g_wide, .len = len, .test = fix->test};
     struct io_source src = source_of(&memory, true);
-    struct io_options options = {.header = true};
+    struct io_schema padded = {.n_columns = wide.shape.cols, .column = padded_column};
+    struct io_options options = {.header = true, .schema = wide.pad ? &padded : nullptr};
     mem_account small = 0;
     if (mem_account_open(fix->test->base.ctx.runtime, wide.slabs, wide.slabs, &small) != CN_OK) return false;
     fix->ctx.run.account = small;
@@ -1404,6 +1534,8 @@ static void ttl_w3c(struct io_test *, struct fixture *fix, int *failed)
 #ifdef CN_W3C_TURTLE_LIST
     CN_CHECK(w3c_suite(fix, CN_W3C_TURTLE_LIST, IO_FMT_TURTLE, IO_FMT_NTRIPLES) == 0);
     CN_CHECK(w3c_suite(fix, CN_W3C_TRIG_LIST, IO_FMT_TRIG, IO_FMT_NQUADS) == 0);
+    CN_CHECK(w3c_suite(fix, CN_W3C_NTRIPLES_LIST, IO_FMT_NTRIPLES, IO_FMT_NTRIPLES) == 0);
+    CN_CHECK(w3c_suite(fix, CN_W3C_NQUADS_LIST, IO_FMT_NQUADS, IO_FMT_NQUADS) == 0);
 #else
     (void)fix;
     (void)failed;

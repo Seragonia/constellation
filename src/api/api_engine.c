@@ -7,6 +7,8 @@
 #include "store.h"
 #include "vec.h"
 
+#include <stdio.h>
+
 enum : uint64_t { ENGINE_LOG_BYTES = 8ull << 20 };
 enum : uint32_t { ENGINE_ACCOUNT_MIN = 3 };
 #define ENGINE_FILES_FULL "the buffer pool serves 64 files, two per open database: close a database first"
@@ -20,6 +22,7 @@ struct engine_step {
     struct cn_recovery_info *recovery;
     struct base_error *error;
     uint8_t *db_id;
+    bool empty;
     uint32_t open_flags;
     uint8_t op;
 };
@@ -27,36 +30,13 @@ struct engine_step {
 static cn_status maint_open(struct api_engine *engine);
 static void maint_close(struct api_engine *engine);
 
-/* The db_id of an existing file, from the first root slot whose prologue is whole. Recovery judges the rest. */
-static cn_status engine_read_id(struct engine_step *step)
-{
-    struct api_engine *engine = step->engine;
-    uint8_t *buf = sch_worker_scratch(engine->sch, SCH_SCRATCH_DECODE).ptr;
-    static const uint64_t offsets[2] = {FMT_SLOT_A_OFFSET, FMT_SLOT_B_OFFSET};
-    for (uint32_t slot = 0; slot < 2; slot++) {
-        os_io req = {.file = engine->file, .offset = offsets[slot], .buf = buf, .len = FMT_PAGE_SIZE, .op = OS_IO_READ};
-        os_io *one = &req;
-        CN_TRY(os_io_submit(&one, 1));
-        sch_wait_io(engine->sch, &req);
-        // A short read is a file that ends before the slot: no prologue there, which is not an I/O error.
-        if (req.status != CN_OK && req.status != CN_ERR_CORRUPT_TRUNCATED) return req.status;
-        struct fmt_prologue prologue;
-        if (req.done_len >= FMT_PROLOGUE_BYTES &&
-            fmt_prologue_check((base_cursor){buf, buf + FMT_PROLOGUE_BYTES}, &prologue) == CN_OK) {
-            memcpy(step->db_id, prologue.db_id, sizeof prologue.db_id);
-            return CN_OK;
-        }
-    }
-    return base_error_set(step->error, CN_ERR_CORRUPT_ROOT, 0, "the file holds no root record of a database");
-}
-
 static enum sch_turn_result engine_turn(void *state, struct sch_wait_desc *, cn_status *status)
 {
     struct engine_step *step = state;
     struct api_engine *engine = step->engine;
     *status = CN_OK;
     switch (step->op) {
-    case ENGINE_READ_ID: *status = engine_read_id(step); break;
+    case ENGINE_READ_ID: *status = ckpt_read_id(engine->sch, engine->file, step->db_id, &step->empty); break;
     case ENGINE_CREATE: *status = ckpt_create(step->deps, step->create, step->error); break;
     case ENGINE_RECOVER:
         *status = ckpt_recover(step->deps, step->open_flags, step->recovery, &engine->ckpt, step->error);
@@ -142,11 +122,23 @@ static cn_status engine_temp_open(struct api_engine *engine, const char *dir, co
     engine->temp_name[35] = '-';
     hex(engine->temp_name + 36, random, 16);
     engine->temp_name[68] = '\0';
-    cn_status found = os_dir_open(dir, &engine->temp_parent, error);
-    if (found == CN_ERR_NOT_FOUND) return base_error_set(error, CN_ERR_IO, 0, "the temp directory does not exist");
-    CN_TRY(found);
-    engine_temp_sweep(engine, scratch, in_memory ? 3 : 36);
-    CN_TRY(os_dir_create_dir(engine->temp_parent, engine->temp_name, &engine->temp_dir, error));
+    bool fallback = engine->read_only && !in_memory && engine->options.temp_dir == nullptr;
+    for (;;) {
+        cn_status status = os_dir_open(dir, &engine->temp_parent, error);
+        if (status == CN_ERR_NOT_FOUND) return base_error_set(error, CN_ERR_IO, 0, "the temp directory does not exist");
+        if (status == CN_OK) {
+            engine_temp_sweep(engine, scratch, in_memory ? 3 : 36);
+            status = os_dir_create_dir(engine->temp_parent, engine->temp_name, &engine->temp_dir, error);
+        }
+        if (status == CN_OK) break;
+        if (!fallback || status != CN_ERR_FILE_ACCESS_DENIED) return status;
+        os_dir_close(engine->temp_parent);
+        engine->temp_parent = nullptr;
+        fallback = false;
+        CN_TRY(os_temp_root(scratch, ENGINE_PATH_MAX));
+        dir = scratch;
+        base_error_set(error, CN_OK, 0, nullptr);
+    }
     CN_TRY(engine_temp_owner(engine, db_id, random, error));
     CN_TRY(os_dir_canonical(engine->temp_dir, scratch, ENGINE_PATH_MAX - 8));
     size_t len = strlen(scratch);
@@ -195,10 +187,17 @@ static cn_status engine_file_open(struct api_engine *engine, char *scratch, cons
     scratch[path_len] = '\0';
     status = os_file_open(scratch, mode | OS_CREATE_NEW, &engine->file, error);
     *created = status == CN_OK;
-    if (status == CN_ERR_FILE_EXISTS) base_error_set(error, status, 0, "the database file already exists");
+
     if (!*created) {
         os_dir_close(engine->made_dir);
         engine->made_dir = nullptr;
+        if (status == CN_ERR_FILE_EXISTS) {
+            if ((flags & CN_OPEN_CREATE) && !engine->read_only) {
+                status = os_file_open(scratch, mode, &engine->file, error);
+                if (status != CN_ERR_LOCKED) return status;
+            }
+            return base_error_set(error, CN_ERR_FILE_EXISTS, 0, "the database file already exists");
+        }
     }
     return status;
 }
@@ -244,6 +243,12 @@ static cn_status engine_registries(struct api_engine *engine)
 static cn_status engine_open(struct api_engine *engine, const char *path, uint64_t path_len,
                              const cn_open_options *options, struct cn_recovery_info *recovery, struct base_error *error)
 {
+    uint64_t minimum = 2ull * mem_statements_max(engine->mem) * TMP_EXTENT_BYTES;
+    if (options->temp_max_bytes && options->temp_max_bytes < minimum) {
+        char message[96];
+        snprintf(message, sizeof message, "temp_max_bytes below the minimum of %llu bytes", (unsigned long long)minimum);
+        return base_error_set(error, CN_ERR_ARGUMENT, 0, message);
+    }
     void *scratch_mem = nullptr;
     CN_TRY(mem_chunk_alloc(&engine->chunk, ENGINE_PATH_MAX, 1, &scratch_mem));
     char *scratch = scratch_mem;
@@ -258,12 +263,19 @@ static cn_status engine_open(struct api_engine *engine, const char *path, uint64
         memcpy(scratch, path, path_len);
         scratch[path_len] = '\0';
         CN_TRY(engine_file_open(engine, scratch, path, path_len, options->flags, &created, error));
-        if (!created) engine->creation_unverified = os_file_created_since_boot(engine->file);
+        if (!engine->read_only) CN_TRY(os_file_lock_range(engine->file, 0, FMT_LOG_RUN_OFFSET));
+        if (!created) {
+            cn_status status = engine_run(engine, &step, ENGINE_READ_ID);
+            if ((options->flags & CN_OPEN_CREATE) && !step.empty && (status == CN_OK || status == CN_ERR_CORRUPT_ROOT))
+                return base_error_set(error, CN_ERR_FILE_EXISTS, 0, "the database file already exists");
+            if (status == CN_ERR_CORRUPT_ROOT || (step.empty && engine->read_only))
+                return base_error_set(error, CN_ERR_CORRUPT_ROOT, 0, "the file holds no root record of a database");
+            CN_TRY(status);
+            created = step.empty;
+            if (!created) engine->creation_unverified = os_file_created_since_boot(engine->file);
+        }
     }
-    if (created)
-        CN_TRY(os_random(db_id, sizeof db_id));
-    else
-        CN_TRY(engine_run(engine, &step, ENGINE_READ_ID));
+    if (created) CN_TRY(os_random(db_id, sizeof db_id));
     memcpy(engine->db_id, db_id, sizeof db_id);
 
     engine->options.temp_dir = nullptr;
@@ -276,7 +288,7 @@ static cn_status engine_open(struct api_engine *engine, const char *path, uint64
         memcpy(scratch, options->temp_dir, options->temp_dir_len);
         scratch[options->temp_dir_len] = '\0';
     } else if (in_memory) {
-        memcpy(scratch, ".", 2);
+        CN_TRY(os_temp_root(scratch, ENGINE_PATH_MAX));
     } else {
         engine_dir_of(scratch, path, path_len);
     }
@@ -305,6 +317,7 @@ static cn_status engine_open(struct api_engine *engine, const char *path, uint64
         struct ckpt_create_opts create = {.log_bytes = options->log_bytes != 0 ? options->log_bytes : ENGINE_LOG_BYTES,
                                           .wall_ns = os_now_wall_ns()};
         memcpy(create.db_id, db_id, sizeof db_id);
+        if (step.empty) CN_TRY(os_file_resize(engine->file, 0));
         step.create = &create;
         CN_TRY(engine_run(engine, &step, ENGINE_CREATE));
         if (!in_memory) {

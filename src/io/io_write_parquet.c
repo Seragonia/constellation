@@ -1,8 +1,9 @@
-/* Parquet: the rows come column-major from a ParquetTranspose through a Sort: (group, -1, rows in the group, null),
- * then each non-null cell of the group as (group, column, row, value). Each column becomes data pages (v1, PLAIN
- * values, RLE definition levels); each page is staged in temp, through the codec, before its header and bytes reach
- * the sink. The chunk and group records are spooled and become the footer at the end. A column takes the type of its
- * first value. */
+/* Parquet: the rows come column-major from a ParquetTranspose through a Sort: first each column's note as (-1, column,
+ * 0, note), then per group (group, -1, rows in the group, null) and each non-null cell of the group as (group, column,
+ * row, value). Each column becomes data pages (v1, PLAIN values, RLE definition levels); each page is staged in temp,
+ * through the codec, before its header and bytes reach the sink. The chunk and group records are spooled and become
+ * the footer at the end. A column takes the type of its first value; its note gives its decimal scale and whether its
+ * times count microseconds or nanoseconds. */
 #include <string.h>
 
 #include "io_thrift.h"
@@ -37,7 +38,13 @@ struct pq_col {
     uint8_t pad[3];
     uint32_t precision;
     int64_t scale;
+    uint64_t note; /* io_columnar_note of all its values */
 };
+
+static bool in_nanos(const struct pq_col *col)
+{
+    return (col->note & IO_NOTE_SUB_MICROS) != 0;
+}
 
 struct pq_chunk_rec {
     uint64_t offset, raw, stored, values;
@@ -165,7 +172,22 @@ static uint32_t decimal_digits(uint32_t top, uint64_t limbs)
     return (uint32_t)(limbs - 1) * 9 + digits;
 }
 
-/* The unscaled value as minimal big-endian two's complement, the form Parquet's DECIMAL takes. */
+/* words times factor, in place; false when the product needs more than cap words. */
+static bool words_mul(uint32_t *words, uint32_t *n_words, uint32_t cap, uint64_t factor, uint64_t carry)
+{
+    for (uint32_t k = 0; k < *n_words; k++) {
+        uint64_t next = (uint64_t)words[k] * factor + carry;
+        words[k] = (uint32_t)next;
+        carry = next >> 32;
+    }
+    if (carry == 0) return true;
+    if (*n_words == cap) return false;
+    words[(*n_words)++] = (uint32_t)carry;
+    return true;
+}
+
+/* The unscaled value at the column's noted scale, as minimal big-endian two's complement, the form Parquet's DECIMAL
+ * takes; raising the scale multiplies by a power of 10, which is exact. */
 static cn_status decimal_record(struct io_write_state *w, struct pq_col *col, const val_ref *v, uint8_t *dst,
                                 uint32_t *len)
 {
@@ -176,21 +198,21 @@ static cn_status decimal_record(struct io_write_state *w, struct pq_col *col, co
     int64_t scale = (int64_t)get_le(cur.p + 1, 8);
     cur.p += 9;
     if (!base_rd_leb128(&cur, &count) || base_cursor_remaining(&cur) != count * 4) return CN_ERR_CORRUPT_TEMP;
-    if (scale < 0 || scale > INT32_MAX) return io_write_lossy(w, "holds a decimal whose scale Parquet cannot hold");
-    if (col->precision != 0 && scale != col->scale)
-        return io_write_lossy(w, "holds decimals of different scales, which one Parquet column cannot hold");
+    if (scale > INT32_MAX) return io_write_lossy(w, "holds a decimal whose scale Parquet cannot hold");
+    const int64_t target = (int64_t)(col->note & IO_NOTE_SCALE);
+    if (target > INT32_MAX) return io_write_lossy(w, "holds a decimal whose scale Parquet cannot hold");
+    if (scale > target)
+        return base_error_set(w->ctx->run.error, CN_ERR_INTERNAL, 0, "a Parquet decimal above its column's scale");
     // Base 10^9 limbs, least significant first, into 32-bit words by Horner's rule from the top.
     uint32_t words[(FMT_INLINE_VALUE_MAX / 4) + 2] = {0};
+    static_assert(sizeof words > PQ_DECIMAL_BYTES_MAX);
+    const uint32_t cap = sizeof words / sizeof words[0];
     uint32_t n_words = 0;
-    for (uint64_t i = count; i-- > 0;) {
-        uint64_t carry = get_le(cur.p + i * 4, 4);
-        for (uint32_t k = 0; k < n_words; k++) {
-            uint64_t next = (uint64_t)words[k] * 1000000000u + carry;
-            words[k] = (uint32_t)next;
-            carry = next >> 32;
-        }
-        if (carry != 0) words[n_words++] = (uint32_t)carry;
-    }
+    for (uint64_t i = count; i-- > 0;) (void)words_mul(words, &n_words, cap, 1000000000u, get_le(cur.p + i * 4, 4));
+    static const uint32_t pow10[] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000};
+    for (int64_t left = target - scale; left > 0 && n_words > 0; left -= 9)
+        if (!words_mul(words, &n_words, cap, pow10[left < 9 ? left : 9], 0))
+            return io_write_lossy(w, "holds a decimal too wide for Parquet");
     uint32_t n = 0;
     uint8_t mag[sizeof words + 1];
     mag[n++] = 0;
@@ -210,10 +232,11 @@ static cn_status decimal_record(struct io_write_state *w, struct pq_col *col, co
     if (n - start > PQ_DECIMAL_BYTES_MAX) return io_write_lossy(w, "holds a decimal too wide for Parquet");
     memcpy(dst, mag + start, n - start);
     *len = n - start;
-    uint32_t digits = count == 0 ? 1 : decimal_digits((uint32_t)get_le(cur.p + (count - 1) * 4, 4), count);
-    if (digits < (uint64_t)scale) digits = (uint32_t)scale;
-    col->scale = scale;
-    if (digits > col->precision) col->precision = digits;
+    uint64_t digits = count == 0 ? 1 : decimal_digits((uint32_t)get_le(cur.p + (count - 1) * 4, 4), count);
+    if (count != 0) digits += (uint64_t)(target - scale);
+    if (digits < (uint64_t)target) digits = (uint64_t)target;
+    col->scale = target;
+    if (digits > col->precision) col->precision = (uint32_t)digits;
     return CN_OK;
 }
 
@@ -259,20 +282,26 @@ static cn_status cell_record(struct io_write_state *w, uint32_t index, const val
             n = 4;
             break;
         }
-        case PC_LOCAL_TIME: memcpy(body, v->u.raw, 8); break;
-        case PC_TIME:
-            if (get_le(v->u.raw + 8, 4) != 0) return io_write_lossy(w, "holds a time whose offset is not 0");
-            memcpy(body, v->u.raw, 8);
+        case PC_LOCAL_TIME:
+        case PC_TIME: {
+            if (cls == PC_TIME && get_le(v->u.raw + 8, 4) != 0)
+                return io_write_lossy(w, "holds a time whose offset is not 0");
+            const int64_t nanos = (int64_t)get_le(v->u.raw, 8);
+            put_le(body, (uint64_t)(in_nanos(&col) ? nanos : nanos / 1000), 8);
             break;
+        }
         case PC_LOCAL_DATETIME:
         case PC_DATETIME: {
             if (cls == PC_DATETIME && get_le(v->u.raw + 12, 6) != 0)
                 return io_write_lossy(w, "holds a datetime with a zone or an offset other than 0");
-            int64_t nanos = 0;
-            if (ckd_mul(&nanos, (int64_t)get_le(v->u.raw, 8), 1000000000) ||
-                ckd_add(&nanos, nanos, (int64_t)get_le(v->u.raw + 8, 4)))
-                return io_write_lossy(w, "holds a datetime beyond Parquet's nanosecond range");
-            put_le(body, (uint64_t)nanos, 8);
+            const bool nanos = in_nanos(&col);
+            const int32_t part = (int32_t)get_le(v->u.raw + 8, 4);
+            int64_t at = 0;
+            if (ckd_mul(&at, (int64_t)get_le(v->u.raw, 8), nanos ? 1000000000 : 1000000) ||
+                ckd_add(&at, at, nanos ? part : part / 1000))
+                return io_write_lossy(w, nanos ? "holds a datetime beyond Parquet's nanosecond range"
+                                               : "holds a datetime beyond Parquet's microsecond range");
+            put_le(body, (uint64_t)at, 8);
             break;
         }
         case PC_DECIMAL: CN_TRY(decimal_record(w, &col, v, body, &n)); changed = true; break;
@@ -564,9 +593,20 @@ static cn_status integer_at(struct io_write_state *w, const struct exec_batch *b
 cn_status io_write_pq_row(struct io_write_state *w, const struct exec_batch *batch, uint32_t row)
 {
     struct io_pq_write *pq = w->pq;
-    int64_t col = 0, at = 0;
+    int64_t group = 0, col = 0, at = 0;
+    CN_TRY(integer_at(w, batch, 0, row, &group));
     CN_TRY(integer_at(w, batch, 1, row, &col));
     CN_TRY(integer_at(w, batch, 2, row, &at));
+    if (group < 0) {
+        struct pq_col info;
+        int64_t note = 0;
+        if (pq->groups > 0 || pq->in_group || col < 0 || (uint64_t)col >= w->n_cols)
+            return base_error_set(w->ctx->run.error, CN_ERR_INTERNAL, 0, "a Parquet column note out of place");
+        CN_TRY(integer_at(w, batch, 3, row, &note));
+        CN_TRY(pc_array_get(&pq->cols, (uint64_t)col, &info));
+        info.note = (uint64_t)note;
+        return pc_array_set(&pq->cols, (uint64_t)col, &info);
+    }
     if (col < 0) {
         CN_TRY(group_end(w));
         pq->group_rows = (uint64_t)at;
@@ -653,12 +693,33 @@ static cn_status logical_type(struct io_thrift_writer *t, const struct pq_col *c
         CN_TRY(io_thrift_write_bool_field(t, 1, cls == PC_TIME || cls == PC_DATETIME));
         CN_TRY(io_thrift_write_field(t, 2, IO_THRIFT_STRUCT));
         CN_TRY(io_thrift_write_struct_begin(t));
-        CN_TRY(empty_struct_field(t, 3)); /* NANOS */
+        CN_TRY(empty_struct_field(t, in_nanos(col) ? 3 : 2)); /* NANOS or MICROS */
         CN_TRY(io_thrift_write_struct_end(t));
         CN_TRY(io_thrift_write_struct_end(t));
     }
     }
     return io_thrift_write_struct_end(t);
+}
+
+/* The older ConvertedType, with a decimal's scale and precision, for readers that predate LogicalType; none where it
+ * has no equivalent: nanoseconds, UUID, a column without a value, and local times and datetimes, since the converted
+ * time types mean UTC. */
+static cn_status converted_type(struct io_thrift_writer *t, const struct pq_col *col)
+{
+    int32_t converted = -1;
+    switch (col->cls) {
+    case PC_STRING: converted = 0; break; /* UTF8 */
+    case PC_DECIMAL: converted = 5; break;
+    case PC_DATE: converted = 6; break;
+    case PC_TIME: converted = in_nanos(col) ? -1 : 8; break;      /* TIME_MICROS */
+    case PC_DATETIME: converted = in_nanos(col) ? -1 : 10; break; /* TIMESTAMP_MICROS */
+    default: break;
+    }
+    if (converted < 0) return CN_OK;
+    CN_TRY(write_i32_field(t, 6, converted));
+    if (col->cls != PC_DECIMAL) return CN_OK;
+    CN_TRY(write_i32_field(t, 7, (int32_t)col->scale));
+    return write_i32_field(t, 8, (int32_t)(col->precision > INT32_MAX ? INT32_MAX : col->precision));
 }
 
 static cn_status column_name(struct io_write_state *w, uint32_t index, cn_slice *name)
@@ -690,6 +751,7 @@ static cn_status schema_list(struct io_write_state *w)
         CN_TRY(column_name(w, i, &name));
         CN_TRY(io_thrift_write_field(t, 4, IO_THRIFT_BINARY));
         CN_TRY(io_thrift_write_binary(t, name));
+        CN_TRY(converted_type(t, &col));
         CN_TRY(logical_type(t, &col));
         CN_TRY(io_thrift_write_struct_end(t));
     }

@@ -188,7 +188,8 @@ static cn_status node_columns(struct ld_state *st)
         case LD_COL_SKIP: break;
         case LD_COL_PROPERTY:
         case LD_COL_KEY:
-            CN_TRY(ld_vec_put(&st->cols, st->n_cols++, &(struct ld_col){.column = i, .role = lc.role}));
+            CN_TRY(ld_vec_put(&st->cols, st->n_cols++, &(struct ld_col){
+                .column = i, .key = lc.role == LD_COL_KEY ? st->n_keycols + 1 : 0}));
             if (lc.role == LD_COL_KEY)
                 CN_TRY(ld_vec_put(&st->keycols, st->n_keycols++, &i));
             break;
@@ -212,6 +213,7 @@ static cn_status parse_row(struct ld_state *st, const struct exec_batch *batch, 
     uint8_t *work = st->work.ptr;
     uint8_t *pay = st->pay.ptr;
     uint32_t key_len = 0;
+    bool cast = false;
     if (st->n_keycols != 0) {
         put_u64be(work, st->key_rank);
         key_len = 8;
@@ -225,15 +227,10 @@ static cn_status parse_row(struct ld_state *st, const struct exec_batch *batch, 
                 snprintf(message, sizeof message, "row %llu of the node source has no key", (unsigned long long)ordinal.u.i);
                 return ld_fail(st, CN_ERR_CONSTRAINT, message);
             }
-            // The first node key of each column gives the type relationship ends are cast to.
-            uint64_t at = 0;
-            uint8_t tag = 0;
-            CN_TRY(ld_key_tag_at(st, st->key_rank, k, &at));
-            CN_TRY(ld_vec_get(&st->keytags, at, &tag));
-            if (tag == 0) {
-                tag = key.tag == FMT_TAG_FALSE ? FMT_TAG_TRUE : ld_value_tag(&key);
-                CN_TRY(ld_vec_put(&st->keytags, at, &tag));
-            }
+            char buf[32];
+            uint8_t before = key.tag;
+            CN_TRY(ld_key_cast(st, st->key_rank, k, (uint64_t)ordinal.u.i, &key, buf));
+            cast |= key.tag != before;
             if (st->rank_map) CN_TRY(ld_rank_add(st, &key));
             CN_TRY(ld_encode_key(st, &key, work, &key_len));
         }
@@ -285,6 +282,9 @@ static cn_status parse_row(struct ld_state *st, const struct exec_batch *batch, 
             CN_TRY(ld_cell(st, batch, chunk[j].column + 1, row, &value));
             if (value.tag == FMT_TAG_NULL)
                 continue;
+            char buf[32];
+            if (cast && chunk[j].key)
+                CN_TRY(ld_key_cast(st, st->key_rank, chunk[j].key - 1, (uint64_t)ordinal.u.i, &value, buf));
             if (sizeof fields - used < 12 + FMT_INLINE_VALUE_MAX) {
                 CN_TRY(ld_append_bytes(st, fields, used));
                 used = 0;

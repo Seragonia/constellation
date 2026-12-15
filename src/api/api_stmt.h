@@ -112,7 +112,8 @@ struct api_stmt {
     uint32_t flags;
     mem_account account;
     mem_chunk chunk;
-    uint8_t **pieces; /* the text, API_TEXT_PIECE bytes each */
+    uint8_t **pieces; /* API_TEXT_PIECE bytes each, just the first for a spilled text */
+    struct tmp_stream tail;
     uint64_t text_len;
     struct api_table params; /* struct api_param */
     uint32_t n_params;
@@ -403,7 +404,9 @@ cn_status api_text_copy(void *ctx, uint64_t offset, uint8_t *dst, uint32_t n);
  * to a handle of conn_slot. */
 [[nodiscard]] cn_status api_stmt_compile(struct api_runtime *runtime, struct api_conn *conn, uint32_t conn_slot,
                                          uint32_t lang, uint32_t flags, uint64_t len, api_text_fill_fn *fill,
-                                         void *fill_ctx, struct api_stmt **out, struct base_error *error);
+                                         void *fill_ctx, struct tmp_stream *tail, struct api_stmt **out,
+                                         struct base_error *error);
+void api_text_drop(struct api_engine *engine, struct tmp_stream *tail);
 
 /* Test hook: how many executions of the statement compiled their plan, the others having reused the kept one. */
 cn_status api_stmt_compiles(cn_stmt handle, uint64_t *out);

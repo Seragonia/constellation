@@ -409,6 +409,12 @@ static void query_body(void *, uint32_t, int *failed)
     CN_CHECK(hits.score[0] == 0.0 && !signbit(hits.score[0]));
     CN_CHECK(query_run(txn, "dutch-made", true, &hits) == CN_OK && hits_are(&hits, (const uint32_t[]){2}, 1));
     CN_CHECK(query_run(txn, "zebra", false, &hits) == CN_OK && hits.n == 0);
+    CN_CHECK(set_text(txn, nodes[0], prop, "a b a b c", 9));
+    CN_CHECK(end_commit(txn));
+    txn = begin_stmt();
+    CN_CHECK(query_run(txn, "\"a b a\"", false, &hits) == CN_OK && hits_are(&hits, (const uint32_t[]){0}, 1));
+    CN_CHECK(query_run(txn, "\"a a\"", false, &hits) == CN_OK && hits.n == 0);
+    CN_CHECK(query_run(txn, "!!!", true, &hits) == CN_OK && hits.n == 0);
     CN_CHECK(end_commit(txn));
 }
 

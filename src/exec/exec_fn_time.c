@@ -861,6 +861,13 @@ static cn_status clock_call(struct exec_ctx *ctx, uint8_t tag, const val_ref *ar
     return clock_value(ctx, tag, zone, realtime, out);
 }
 
+/* timestamp(): the statement's clock in milliseconds since the epoch. */
+static cn_status fn_timestamp(struct exec_ctx *ctx, const val_ref *, uint32_t, val_ref *out)
+{
+    *out = (val_ref){.tag = FMT_TAG_INTEGER, .u.i = floor_div(ctx->clock_utc_ns, 1000000)};
+    return CN_OK;
+}
+
 /* Truncation */
 
 enum unit : uint8_t {
@@ -1745,6 +1752,7 @@ static const struct func_entry rows[] = {
     TYPE_ROWS("time", time, T_TIME),
     TYPE_ROWS("localdatetime", local_datetime, T_LDT),
     TYPE_ROWS("datetime", datetime, T_DT),
+    ROW("timestamp", fn_timestamp, 0, 0, T_INT, FUNC_DETERMINISTIC | FUNC_READS_CLOCK, 0),
     ROW("datetime.fromepoch", fn_from_epoch, 2, 2, T_DT, PURE, T_INT, T_INT),
     ROW("datetime.fromepochmillis", fn_from_epoch_millis, 1, 1, T_DT, PURE, T_INT),
     ROW("duration", fn_duration, 1, 1, T_DUR, PURE, T_STR | T_MAP | T_DUR),

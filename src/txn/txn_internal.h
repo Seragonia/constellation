@@ -66,6 +66,7 @@ struct txn_rw {
     uint64_t conflict_txn;
     uint64_t publish_owner;
     uint64_t publish_trees;
+    uint64_t begin_ns;
     uint16_t conflict_keyspace;
     uint8_t n_recent;
     uint8_t recent_next;
@@ -99,7 +100,7 @@ static_assert(sizeof(struct txn_rw) <= 1152);
 struct txn {
     struct txn_mgr *mgr;
     struct txn_rw *rw;
-    struct view *view; /* read-only: its pinned view */
+    struct view *view; /* pinned at read-only begin or by a concurrent rebuild */
     uint64_t snapshot;
     uint64_t catalog_version;
     uint64_t miss_id; /* a status lookup that missed under a guard */

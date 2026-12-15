@@ -22,3 +22,6 @@ foreach(t IN LISTS CN_PY_TESTS)
   set_property(TEST py_${name} APPEND PROPERTY ENVIRONMENT
                "PYTHONPATH=${CMAKE_CURRENT_BINARY_DIR}" "PYTHONDONTWRITEBYTECODE=1")
 endforeach()
+if(TARGET constellation_jni AND TEST py_test_wheel)
+  set_property(TEST py_test_wheel APPEND PROPERTY ENVIRONMENT "CN_JNI_LIBRARY=$<TARGET_FILE:constellation_jni>")
+endif()

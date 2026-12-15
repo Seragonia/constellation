@@ -371,6 +371,7 @@ cn_status sparql_scan(struct sparql_lower *lower, plan_ref subject, plan_ref pre
         CN_TRY(position(lower, object, &quad.o, &syms[2]));
     }
     CN_TRY(graph_of(lower, graph, &ctx));
+    lower->scans++;
     quad.g = ctx.g;
     syms[3] = ctx.sym;
     struct plan_scan record = {.element = PLAN_ELEMENT_QUAD, .graph = lower->graph, .dataset = ctx.dataset,
@@ -714,6 +715,17 @@ static cn_status closure_start(struct sparql_lower *lower, plan_ref graph, plan_
 static cn_status path_search(struct sparql_lower *lower, plan_ref path, plan_ref subject, plan_ref object,
                              plan_ref graph, uint64_t pos, struct sparql_item *out)
 {
+    // A variable subject and a constant object walk back from the object, which then reaches itself in zero steps
+    // even when no triple holds it (18.4 ZeroLengthPath).
+    struct sparql_term ends[2];
+    CN_TRY(sparql_rec_read(lower, subject, &ends[0], sizeof ends[0]));
+    CN_TRY(sparql_rec_read(lower, object, &ends[1], sizeof ends[1]));
+    bool var_subject = ends[0].kind == TERM_VAR || ends[0].kind == TERM_LABEL;
+    if (var_subject && ends[1].kind != TERM_VAR && ends[1].kind != TERM_LABEL) {
+        plan_ref inverse = 0;
+        CN_TRY(path_new(lower, PATH_INV, path, 0, &inverse));
+        return path_search(lower, inverse, object, subject, graph, pos, out);
+    }
     struct automaton autom = {0};
     CN_TRY(pc_array_open(&autom.positions, lower->parse->ctx, sizeof(struct position), 0));
     cn_status status = pc_array_open(&autom.follows, lower->parse->ctx, 2 * sizeof(uint64_t), 0);
@@ -1388,6 +1400,34 @@ static cn_status triples_exit(struct sparql_lower *lower, uint16_t kind, uint64_
     }
 }
 
+/* GRAPH ?g after its group: the hidden graph column becomes ?g, or the group is joined with every graph name as ?g
+ * when it kept no quad's graph; a group that binds ?g itself keeps the rows where both agree. */
+static cn_status graph_var(struct sparql_lower *lower, struct sparql_item name, struct sparql_item *out)
+{
+    struct sparql_term var, hidden;
+    CN_TRY(sparql_rec_read(lower, name.a, &var, sizeof var));
+    CN_TRY(sparql_rec_read(lower, name.b, &hidden, sizeof hidden));
+    uint32_t col = SPARQL_COLS_NONE, own = SPARQL_COLS_NONE;
+    CN_TRY(sparql_column(lower, out->b, hidden.sym, &col));
+    if (col == SPARQL_COLS_NONE) {
+        struct sparql_item graphs;
+        CN_TRY(subject_graphs(lower, name.b, 0, name.offset, &graphs));
+        graphs.b = 0;
+        CN_TRY(plan_list_append(lower->arena, &graphs.b, var.sym));
+        return sparql_join(lower, out, &graphs, PLAN_JOIN_INNER, 0);
+    }
+    CN_TRY(sparql_column(lower, out->b, var.sym, &own));
+    if (own != SPARQL_COLS_NONE) return same_term(lower, out, own, col, 0);
+    plan_ref vars = 0;
+    for (uint32_t i = 0; i < out->n; i++) {
+        plan_ref sym = 0;
+        CN_TRY(column_sym(lower, out, i, &sym));
+        CN_TRY(plan_list_append(lower->arena, &vars, i == col ? (sym & SPARQL_MAYBE) | var.sym : sym));
+    }
+    out->b = vars;
+    return CN_OK;
+}
+
 cn_status sparql_pattern_exit(struct sparql_lower *lower, uint16_t kind, uint64_t base, struct sparql_item *out)
 {
     struct sparql_item first = {0}, last = {0};
@@ -1404,12 +1444,18 @@ cn_status sparql_pattern_exit(struct sparql_lower *lower, uint16_t kind, uint64_
     case SPARQL_P_OPTIONALGRAPHPATTERN:
     case SPARQL_P_MINUSGRAPHPATTERN: return pass(lower, base, kind, out);
     case SPARQL_P_GRAPHGRAPHPATTERN: {
+        struct sparql_item name;
+        CN_TRY(sparql_item_get(lower, base + 1, &name));
         CN_TRY(pass(lower, base + 2, kind, out));
-        if (out->flags & ITEM_UNIT) {
-            struct sparql_item name;
-            CN_TRY(sparql_item_get(lower, base + 1, &name));
-            CN_TRY(subject_graphs(lower, name.a, 0, name.offset, &name));
-            CN_TRY(sparql_join(lower, out, &name, PLAN_JOIN_INNER, 0));
+        if (name.b != 0) {
+            CN_TRY(sparql_finish_group(lower, out));
+            return graph_var(lower, name, out);
+        }
+        // A group that read no quad of the graph still needs the graph in the dataset.
+        if (lower->scans == name.c) {
+            struct sparql_item graphs;
+            CN_TRY(subject_graphs(lower, name.a, 0, name.offset, &graphs));
+            CN_TRY(sparql_join(lower, out, &graphs, PLAN_JOIN_INNER, 0));
         }
         return sparql_finish_group(lower, out);
     }

@@ -68,9 +68,10 @@ CN_TEST(u_sim_log_fallback)
 
 CN_TEST(u_sim_log_write_through)
 {
-    for (uint32_t complete = 0; complete <= 1; complete++) {
+    for (uint32_t complete = 0; complete <= 3; complete++) {
         os_sim_reset(42);
-        const char *path = "log.db";
+        const char *path = complete >= 2 ? "V:\\log.db" : "log.db";
+        CN_CHECK(os_sim_volume_add('V', &(struct os_sim_volume){.volatile_cache = true}) == CN_OK);
         CN_CHECK(put(path, true, 4096, 1, true));
         os_file *file = nullptr, *other = nullptr;
         uint32_t mode = OS_READ | OS_WRITE | OS_DIRECT | OS_LOCK_DATABASE;
@@ -86,8 +87,12 @@ CN_TEST(u_sim_log_write_through)
         CN_CHECK(submit_write(&req, writer, slab, 0, 3));
         if (complete) {
             CN_CHECK(collect_one() && req.status == CN_OK);
-            os_sim_fail_nth(OS_SIM_CALL_SYNC, os_sim_calls(OS_SIM_CALL_SYNC) + 1, OS_SIM_FAIL, CN_ERR_IO, false);
-            CN_CHECK(os_file_log_sync(writer) == CN_ERR_IO);
+            if (complete == 3) {
+                CN_CHECK(os_file_log_sync(writer) == CN_OK);
+            } else {
+                os_sim_fail_nth(OS_SIM_CALL_SYNC, os_sim_calls(OS_SIM_CALL_SYNC) + 1, OS_SIM_FAIL, CN_ERR_IO, false);
+                CN_CHECK(os_file_log_sync(writer) == CN_ERR_IO);
+            }
         }
         os_sim_crash(OS_SIM_CRASH_LOSE, 0);
         if (!complete) CN_CHECK(collect_one() && req.status == CN_ERR_IO);
@@ -95,8 +100,8 @@ CN_TEST(u_sim_log_write_through)
         os_file_close(file);
         os_mem_release(slab, SIM_TEST_SLAB);
         uint64_t size = 0;
-        CN_CHECK(sectors_equal(path, 3, &size) == complete * 8 && size == 8192);
-        CN_CHECK(sectors_equal(path, 1, &size) == 8);
+        CN_CHECK(sectors_equal(path, 3, &size) == (complete == 1 || complete == 3 ? 8u : 0u) && size == 8192);
+        CN_CHECK(sectors_equal(path, 1, &size) == (complete == 3 ? 0u : 8u));
     }
 }
 

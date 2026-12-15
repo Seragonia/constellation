@@ -99,6 +99,10 @@ static const struct error_case error_cases[] = {
     {"\"d\" { a }", 4, "expected a definition"},
     {"type T { \"d\" }", 13, "a description must be followed by a definition"},
     {"{ a }}", 5, "expected a definition"},
+    {"{ a(x: .5) }", 7, "unexpected character"},
+    {"{ a(x: 01) }", 7, "invalid number literal"},
+    {"{ a(x: 1.) }", 7, "invalid number literal"},
+    {"{ a(x: \"\\'\") }", 8, "invalid escape sequence"},
 };
 
 static void errors_body(void *arg, uint32_t, int *failed)
@@ -203,6 +207,21 @@ static void kinds_body(void *arg, uint32_t, int *failed)
 
     CN_CHECK(gql_test_parse(&gql, test, "{ a } fragment F on T { c }") == CN_OK);
     CN_CHECK(gql_operation_select(&gql.parser, nullptr, 0, &operation) == CN_OK && operation != 0);
+    gql_test_end(&gql);
+
+    // Names are unique and an anonymous operation stands alone, even when another operation is chosen.
+    CN_CHECK(gql_test_parse(&gql, test, "query A { a } query A { b }") == CN_OK);
+    CN_CHECK(gql_operation_select(&gql.parser, (const uint8_t *)"A", 1, &operation) == CN_ERR_SEMANTIC);
+    CN_CHECK(strstr(test->base.error.message, "There can be only one operation named \"A\".") != nullptr);
+    gql_test_end(&gql);
+    CN_CHECK(gql_test_parse(&gql, test, "{ a } query B { b }") == CN_OK);
+    CN_CHECK(gql_operation_select(&gql.parser, (const uint8_t *)"B", 1, &operation) == CN_ERR_SEMANTIC);
+    CN_CHECK(strstr(test->base.error.message, "This anonymous operation must be the only defined operation.") !=
+             nullptr);
+    gql_test_end(&gql);
+    CN_CHECK(gql_test_parse(&gql, test, "query { a } query { b }") == CN_OK);
+    CN_CHECK(gql_operation_select(&gql.parser, nullptr, 0, &operation) == CN_ERR_SEMANTIC);
+    CN_CHECK(strstr(test->base.error.message, "anonymous operation must be the only") != nullptr);
     gql_test_end(&gql);
 }
 

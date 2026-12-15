@@ -341,6 +341,8 @@ void store_constraints_open(struct txn *txn, uint64_t graph, struct store_cat_cu
 [[nodiscard]] cn_status store_iter_open(struct store_iter *iter, struct txn *txn, const struct run_ctx *ctx,
                                         uint16_t keyspace, uint64_t graph, uint64_t index, cn_slice low, cn_slice high,
                                         const struct bt_pred *pred);
+/* Consumes a node or label scan. Raises last to the greatest physical id under prefix, including tombstones. */
+[[nodiscard]] cn_status store_iter_node_end(struct store_iter *iter, cn_slice prefix, uint64_t *last);
 /* Another range [low, high) of the open iterator's keyspace, graph and index, within the turn that opened it: the rows
  * a close and store_iter_open would give, read from the iterator's place when the range lies in the base leaf it is on.
  */

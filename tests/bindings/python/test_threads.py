@@ -91,6 +91,34 @@ def test_ctrl_c_during_a_commit_with_unknown_outcome(conn):
     assert conn.parent.commit_outcome(error.token)[0] == 1
 
 
+@pytest.mark.skipif(cn.version().startswith("constellation-stub"), reason="the stub has no busy connection")
+def test_a_second_thread_on_a_busy_connection(conn):
+    started, outcome = threading.Event(), []
+
+    def first():
+        started.set()
+        try:
+            run_long(conn)
+        except cn.Error as error:
+            outcome.append(error.code)
+
+    worker = threading.Thread(target=first)
+    worker.start()
+    started.wait()
+    busy, deadline = None, time.monotonic() + 5
+    while busy is None and time.monotonic() < deadline:
+        try:
+            conn.execute("RETURN $a", {"a": 1}).close()
+        except cn.Error as error:
+            busy = error.code
+    conn.cancel()
+    worker.join()
+    assert busy == cn.ERR_BUSY_CONNECTION
+    assert outcome == [cn.ERR_CANCELLED]
+    with conn.execute("RETURN $a", {"a": 2}) as result:
+        assert result.fetchall() == [(2,)]
+
+
 def test_close_from_another_thread_during_a_query(conn):
     later(0.3, conn.cancel)
     with pytest.raises(cn.Error):

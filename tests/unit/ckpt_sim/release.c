@@ -66,7 +66,7 @@ static void put_rows_body(void *arg, uint32_t, int *)
 }
 
 /* Host thread: properties first.. in one transaction, and its commit's status. */
-static cn_status rl_load(struct ck_test *tst, uint64_t first, uint64_t n)
+cn_status rl_put(struct ck_test *tst, uint64_t first, uint64_t n, struct txn **out)
 {
     struct rl_job job = {.tst = tst, .first = first, .n = n};
     CN_TRY(txn_begin(ckpt_txn_mgr(tst->ckp), 0, nullptr, 0, &job.txn));
@@ -74,7 +74,15 @@ static cn_status rl_load(struct ck_test *tst, uint64_t first, uint64_t n)
         txn_rollback(job.txn);
         return job.status != CN_OK ? job.status : CN_ERR_INTERNAL;
     }
-    return ck_commit(tst, job.txn, nullptr);
+    *out = job.txn;
+    return CN_OK;
+}
+
+cn_status rl_load(struct ck_test *tst, uint64_t first, uint64_t n)
+{
+    struct txn *txn = nullptr;
+    CN_TRY(rl_put(tst, first, n, &txn));
+    return ck_commit(tst, txn, nullptr);
 }
 
 /* Worker: drain steps until a pass folds nothing, or with first 1 release steps until the pass ends. */
@@ -228,6 +236,13 @@ static bool rl_block(const struct rl_check *check, uint64_t first, uint64_t n, b
     return found == (want ? n : 0) || (maybe && (found == 0 || found == n));
 }
 
+bool rl_check_rows(struct ck_test *tst, uint64_t n)
+{
+    struct rl_check check = {.tst = tst};
+    return buf_test_run(&tst->base, 1, check_body, &check) && check.status == CN_OK &&
+           rl_block(&check, 0, n, true, false);
+}
+
 /* After a crash or a close: the recovered root's free pages are overwritten, the file opened again, and every row of
  * a commit that returned CN_OK reads back whole. */
 static void rl_verify(struct ck_test *tst, const struct rl_run *run, int *failed)
@@ -248,7 +263,8 @@ CN_TEST(f_ckpt_log_write_through)
     struct ck_test *tst = &ck_test;
     for (uint32_t cut = 0; cut < 3; cut++) {
         bool verified = false;
-        CN_CHECK(ck_start(tst, 97, "C:\\ck.db") && ck_create(tst));
+        CN_CHECK(ck_start(tst, 97, "V:\\ck.db"));
+        CN_CHECK(os_sim_volume_add('V', &(struct os_sim_volume){.volatile_cache = true}) == CN_OK && ck_create(tst));
         CN_CHECK(os_file_create_durable(tst->file, tst->path, &verified) == CN_OK && ck_recover(tst, 0) == CN_OK);
         struct log *log = &tst->ckp->log;
         CN_CHECK(log->file != tst->file);

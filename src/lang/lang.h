@@ -85,6 +85,8 @@ enum : uint32_t {
     LANG_SCAN_ESCAPE_GRAPHQL = 1u << 25,   /* \/ and \u{...}, surrogate pairs; triple-quoted block strings */
     LANG_SCAN_SPACE_GRAPHQL = 1u << 26,    /* white space is tab, space, LF, CR and the insignificant comma */
     LANG_SCAN_BOM = 1u << 27,              /* a U+FEFF at the start of the text is skipped */
+    LANG_SCAN_GQL_FORMS = 1u << 28,        /* 0x and 0o in lower case only; \U takes six hex digits */
+    LANG_SCAN_NUMBER_GRAPHQL = 1u << 29,   /* an integer part with no leading zero, and no '.' after a number */
 };
 
 struct lang_keyword {
@@ -362,6 +364,7 @@ struct lang_parser {
     uint8_t stacks_open;
     uint8_t pad;
     uint32_t budget; /* loop steps left in this turn, set by the caller; 0 never yields */
+    uint64_t groups; /* grouping parentheses open since the innermost frame */
     struct pc_stack operands;
     struct pc_stack ops;
 };
@@ -410,6 +413,9 @@ cn_status lang_ast_child_add(struct lang_parser *parser, plan_ref node, plan_ref
  * expression ends before the first token that continues nothing; that token is not consumed. Every hook may consume
  * any number of tokens. LANG_YIELD when budget runs out: call again with the same arguments to resume; a hook that
  * returned is never called again for the same step. Hooks never call lang_expr_parse. */
+/* For a postfix hook whose form binds looser than some operators: reduces the pending operators of precedence above
+ * prec down to the nearest group or frame, and gives the operand the form then applies to. */
+cn_status lang_expr_reduce_above(struct lang_parser *parser, uint8_t prec, plan_ref *operand);
 cn_status lang_expr_parse(struct lang_parser *, const struct lang_optable *, const struct lang_expr_hooks *,
                           plan_ref *ast_out);
 

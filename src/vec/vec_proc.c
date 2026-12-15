@@ -132,7 +132,7 @@ static cn_status metric_of(struct exec_ctx *ctx, const val_ref *name, uint8_t *m
 static cn_status limit_of(struct exec_ctx *ctx, const val_ref *limit, uint64_t *out)
 {
     if (limit->tag != FMT_TAG_INTEGER) return exec_error(ctx, CN_ERR_TYPE, EXEC_DETAIL_ARG_TYPE, nullptr, 0);
-    if (limit->u.i < 0) return exec_error(ctx, CN_ERR_ARGUMENT, EXEC_DETAIL_ARG_VALUE, nullptr, 0);
+    if (limit->u.i < 0) return base_error_set(ctx->run.error, CN_ERR_ARGUMENT, 0, "k must be nonnegative");
     *out = (uint64_t)limit->u.i;
     return CN_OK;
 }

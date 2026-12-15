@@ -105,7 +105,8 @@ struct opt_seg {
     bool cand_cross; /* this step offers cross products: nothing connected is left */
     uint8_t pad[3];
     plan_ref vars, edges, conds, uniqs, inputs, queue, cands, force, free_conds;
-    uint64_t n_queue, cursor, sub_cursor, n_cands, n_force, left, n_scans;
+    plan_ref frontier, next_frontier; /* the edges a bound var touches that may still be a step; the next step's */
+    uint64_t n_queue, cursor, sub_cursor, n_cands, n_force, left, n_scans, n_frontier, n_next_frontier;
     struct opt_pick_run pick;
     plan_ref top;
     struct plan_card top_card;
@@ -543,11 +544,7 @@ static cn_status opt_columns_extend(struct opt_state *state, const struct opt_se
     if (!seg->with_columns) return CN_OK;
     uint64_t count = 0;
     CN_TRY(plan_list_count(state->arena, base, &count));
-    for (uint64_t index = 0; index < count; index++) {
-        plan_ref col = 0;
-        CN_TRY(plan_list_get(state->arena, base, index, &col));
-        CN_TRY(plan_list_append(state->arena, out, col));
-    }
+    CN_TRY(plan_list_copy(state->arena, base, count, out));
     for (uint32_t index = 0; index < n; index++) {
         plan_ref col = 0;
         if (pos[index] == UINT64_MAX) continue;
@@ -582,6 +579,14 @@ static cn_status opt_bind(struct opt_state *state, struct opt_seg *seg, const ui
         CN_TRY(opt_write(state->arena, ref, &var, sizeof var));
         CN_TRY(plan_list_append(state->arena, &seg->force, pos[index]));
         seg->n_force++;
+        uint64_t n_edges = 0;
+        CN_TRY(plan_list_count(state->arena, var.links[OPT_EDGES], &n_edges));
+        for (uint64_t at = 0; at < n_edges; at++) {
+            plan_ref edge = 0;
+            CN_TRY(plan_list_get(state->arena, var.links[OPT_EDGES], at, &edge));
+            CN_TRY(plan_list_append(state->arena, &seg->frontier, edge));
+            seg->n_frontier++;
+        }
     }
     return CN_OK;
 }
@@ -752,16 +757,20 @@ static cn_status opt_cand_add(struct opt_state *state, struct opt_seg *seg, cons
 }
 
 /* Candidates through one edge from the current top: an expansion, a path, or the MultiwayExpand of its target. */
-static cn_status opt_edge_cands(struct opt_state *state, struct opt_seg *seg, uint64_t index)
+/* The candidates of the edge at index; *live is whether it may give one at a later step, so it stays in the
+ * frontier. */
+static cn_status opt_edge_cands(struct opt_state *state, struct opt_seg *seg, uint64_t index, bool *live)
 {
     struct opt_edge edge;
     struct opt_var from, dest;
     plan_ref ref = 0;
+    *live = false;
     CN_TRY(opt_get(state, seg->edges, index, &edge, sizeof edge, &ref));
     if (edge.applied) return CN_OK;
     CN_TRY(opt_var_get(state, seg, edge.from, &from, &ref));
     dest = (struct opt_var){0};
     if (edge.to != UINT64_MAX) CN_TRY(opt_var_get(state, seg, edge.to, &dest, &ref));
+    *live = !(from.bound && dest.bound);
     struct plan_card top = seg->top_card;
     if (edge.kind == OPT_EDGE_PATH) {
         bool ready = false;
@@ -875,24 +884,36 @@ static cn_status opt_start_cand(struct opt_state *state, struct opt_seg *seg, ui
     return opt_cand_add(state, seg, &cand);
 }
 
-/* Lists this step's candidates; the cursor runs over edges, then inputs, then vars. */
+/* Lists this step's candidates; the cursor runs over the frontier's edges, then inputs, then vars. The edges still
+ * live go to the next frontier, so a step reads only edges at the bound part and a chain orders in linear time. */
 static cn_status opt_cands_step(struct opt_state *state, struct opt_seg *seg, uint32_t *budget, bool *done)
 {
-    uint64_t n_edges = 0, n_inputs = 0;
+    uint64_t n_inputs = 0;
     *done = false;
-    CN_TRY(plan_list_count(state->arena, seg->edges, &n_edges));
     CN_TRY(plan_list_count(state->arena, seg->inputs, &n_inputs));
     // Before the start: inputs when there are any (an Argument or a bound subtree), else node Scans. After it: edges
     // from the bound part; only when none is left, cross products.
     while (*budget > 0) {
         uint64_t pos = seg->cursor;
         if (seg->started && !seg->cand_cross) {
-            if (pos < n_edges) {
-                CN_TRY(opt_edge_cands(state, seg, pos));
-            } else if (seg->n_cands > 0) {
-                *done = true;
-                return CN_OK;
+            if (pos < seg->n_frontier) {
+                plan_ref index = 0;
+                bool live = false;
+                CN_TRY(plan_list_get(state->arena, seg->frontier, pos, &index));
+                CN_TRY(opt_edge_cands(state, seg, index, &live));
+                if (live) CN_TRY(plan_list_append(state->arena, &seg->next_frontier, index));
+                seg->n_next_frontier += live;
             } else {
+                if (pos == seg->n_frontier) {
+                    seg->frontier = seg->next_frontier;
+                    seg->n_frontier = seg->n_next_frontier;
+                    seg->next_frontier = 0;
+                    seg->n_next_frontier = 0;
+                }
+                if (seg->n_cands > 0) {
+                    *done = true;
+                    return CN_OK;
+                }
                 seg->cand_cross = true;
                 seg->cursor = 0;
                 continue;

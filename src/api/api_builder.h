@@ -1,6 +1,4 @@
-/* Builders of statements and of templates added in pieces (20-c-api.md). A builder keeps its pieces in its own chunk
- * until its end, so a text of any size is added piece by piece: the pieces need not be contiguous, and the compile
- * reads them in order through api_pieces_fill. Private to api/. */
+/* Statement and template builders (20-c-api.md). */
 #ifndef CN_API_BUILDER_H
 #define CN_API_BUILDER_H
 
@@ -20,6 +18,7 @@ struct api_builder {
     mem_chunk chunk;
     struct api_pieces name; /* template builders only */
     struct api_pieces text;
+    struct tmp_stream tail;
     uint64_t conn;   /* prepare builders: the handle of their connection */
     uint32_t parent; /* the slot the builder hangs from: its connection, or the database of a template */
     uint32_t kind;

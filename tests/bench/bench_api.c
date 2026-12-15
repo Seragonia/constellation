@@ -1260,7 +1260,7 @@ int main(int argc, char **argv)
         query_deadline = now() + 1.0e9;
         counts("before_writes");
         for (uint32_t w = 0; w < sizeof writes / sizeof writes[0]; w++) {
-            if (only != nullptr && strcmp(only, writes[w].name) != 0) continue;
+            if (only != nullptr && strcmp(only, "none") != 0 && strcmp(only, writes[w].name) != 0) continue;
             phase(writes[w].name);
             write_op_run(&writes[w]);
         }

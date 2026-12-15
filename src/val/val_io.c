@@ -289,6 +289,8 @@ static cn_status body_copy(struct val_builder *builder, const val_ref *items, lo
     val_large_init(&large, builder->ctx->pool, items);
     if (content_tag(builder->tag))
         count = large.loc.lob.len;
+    else if (builder->checked)
+        count = builder->items;
     else
         CN_TRY(items_count(&large, builder->tag == FMT_TAG_MAP, &count));
     if (builder->tag == FMT_TAG_VALUE_MAP) {
@@ -326,7 +328,7 @@ static cn_status finish_large(struct val_builder *builder, val_ref *out)
         lob_drop_temp(ctx, &body);
         if (status != CN_OK) return status;
     }
-    status = large_check(ctx, &value);
+    if (!builder->checked) status = large_check(ctx, &value);
     if (status != CN_OK) {
         lob_drop_temp(ctx, loc);
         return status;
@@ -356,6 +358,14 @@ static cn_status finish_encoded(struct val_builder *builder, val_ref *out)
         return builder->status = CN_ERR_ARGUMENT;
     }
     return CN_OK;
+}
+
+cn_status val_builder_finish_items(struct val_builder *builder, uint64_t items, val_ref *out)
+{
+    CN_ASSERT(builder->tag == FMT_TAG_LIST && !builder->encoded);
+    builder->checked = builder->large;
+    builder->items = items;
+    return val_builder_finish(builder, out);
 }
 
 /* The head goes right before the body, so an inline encoding is one run of bytes in the pinned page. */

@@ -8,7 +8,6 @@
 #include "mem.h"
 #include "val.h"
 
-#include <stdlib.h>
 #include <string.h>
 
 enum : uint8_t { ARGS_DONE = 0, ARGS_READ, ARGS_WHERE, ARGS_REST, ARGS_INPUT, ARGS_LINK_WHERE };
@@ -22,10 +21,13 @@ struct gql_walk {
     plan_ref fragment, previous;
 };
 
-/* The fields of a frame by response key; sets holds the selection sets of every field merged under the key. */
+/* The fields of a frame by response key; sets holds the selection sets of every field merged under the key. chain is
+ * the next field of the key's hash bucket, in the order the fields were added. */
 struct gql_cfield {
     struct gql_span key;
     plan_ref field, sets, condition, row_type;
+    uint64_t hash;
+    plan_ref chain;
 };
 
 /* An open selection set: type 0 is the query root. Its own plan has width columns from abs_start in the final row,
@@ -35,7 +37,8 @@ struct gql_frame {
     plan_ref below, type, sets, walk, fragments, cfields, plan, children, widths, tree_fields, tree_field;
     plan_ref field_node, where_top, where_value, order_value, first_value, after_value;
     plan_ref input_value, input_next, entry_next, write_field, saved_plan, saved_type, projections;
-    uint64_t n_cfields, next, n_children;
+    plan_ref buckets; /* the cfields by the hash of their response key: n_buckets first fields of a chain, 0 for none */
+    uint64_t n_cfields, next, n_children, n_buckets;
     uint32_t abs_start, width, elem_col, child_width, saved_elem, saved_width;
     uint8_t started, arg_stage, list, by_id, mode, write_kind, intro;
 };
@@ -247,44 +250,144 @@ static cn_status check_variable(struct gql_lower *lower, const struct gql_node *
                 "Variable \"$%s\" is used in a position expecting type \"%s\".", &variable_name, &expect->name);
 }
 
-static cn_status variable_expr(struct gql_lower *lower, const struct gql_node *node, const struct gql_expect *expect,
-                               plan_ref *out)
+/* Whether the execute binds no value to parameter index; false when that is not known (a prepare). */
+static bool variable_absent(const struct gql_lower *lower, uint64_t index)
 {
-    uint64_t index = 0;
-    CN_TRY(variable_index(lower, node, &index));
-    if (expect != nullptr) CN_TRY(check_variable(lower, node, expect));
-    return expr_new(arena_of(lower), PLAN_EXPR_PARAM, 0, index, 0, out);
+    const struct lang_param_types *params = lower->params;
+    if (params == nullptr) return false;
+    return index >= params->n || params->pages[index / params->per_page][index % params->per_page].types == 0;
 }
 
-/* A leaf of a variable's value where expect is wanted: null only where null is allowed, else a value of the type. */
-static cn_status bound_check(struct gql_lower *lower, const struct gql_node *node, const struct gql_expect *expect)
+/* The default value of a variable's definition, 0 when it has none. */
+static cn_status variable_default(struct gql_lower *lower, const struct gql_node *variable, plan_ref *out)
+{
+    struct plan_arena *arena = arena_of(lower);
+    struct gql_node child;
+    plan_ref def = 0;
+    uint64_t index = 0;
+    *out = 0;
+    CN_TRY(gql_variable_definition(&lower->names, lower->query, lower->operation, variable->name, &def, &index));
+    if (def == 0) return CN_OK;
+    CN_TRY(gql_node_get(arena, def, &child));
+    for (plan_ref ref = child.first; ref != 0; ref = child.next) {
+        CN_TRY(gql_node_get(arena, ref, &child));
+        if (child.kind >= GQL_VARIABLE && child.kind <= GQL_OBJECT) *out = ref;
+    }
+    return CN_OK;
+}
+
+
+/* What a leaf value is checked against: a built-in scalar, an enum of the model, or anything (a custom scalar, an
+ * input object or a type the model does not hold). */
+enum : uint8_t { LEAF_ANY = 0, LEAF_INT, LEAF_FLOAT, LEAF_STRING, LEAF_BOOLEAN, LEAF_ID, LEAF_ENUM };
+
+static cn_status leaf_kind(struct gql_lower *lower, const struct gql_expect *expect, uint8_t *kind, plan_ref *enum_ref)
 {
     static const char *const builtins[] = {"Int", "Float", "String", "Boolean", "ID"};
-    uint8_t tag = (uint8_t)node->mark;
-    bool text = tag == FMT_TAG_STRING, fits = !expect->non_null;
-    if (tag != FMT_TAG_NULL) {
-        size_t which = 0;
+    *enum_ref = 0;
+    for (uint8_t which = 0; which < 5; which++) {
+        struct gql_source builtin = gql_source_text(builtins[which]);
         bool equal = false;
-        for (; which < 5 && !equal; which++) {
-            struct gql_source builtin = gql_source_text(builtins[which]);
-            CN_TRY(gql_same(&lower->names, &expect->name, &builtin, &equal));
-        }
-        plan_ref type_ref = 0;
-        struct gql_mtype type = {0};
-        if (!equal) CN_TRY(gql_model_type(&lower->names, &lower->model, &expect->name, &type_ref));
-        if (type_ref != 0) CN_TRY(gql_rec_get(arena_of(lower), type_ref, &type, sizeof type));
-        switch (equal ? which : 0) {
-        case 1: fits = tag == FMT_TAG_INTEGER; break;
-        case 2: fits = tag == FMT_TAG_INTEGER || tag == FMT_TAG_FLOAT; break;
-        case 3: fits = text; break;
-        case 4: fits = tag == FMT_TAG_TRUE || tag == FMT_TAG_FALSE; break;
-        case 5: fits = text || tag == FMT_TAG_INTEGER; break;
-        default: fits = type.kind != GQL_ENUM_TYPE || text; break;
+        CN_TRY(gql_same(&lower->names, &expect->name, &builtin, &equal));
+        if (equal) {
+            *kind = LEAF_INT + which;
+            return CN_OK;
         }
     }
-    if (fits) return CN_OK;
-    return fail(lower, CN_ERR_SEMANTIC, CN_DIAG_TYPE, node->offset, "A variable's value is not a valid \"%s\".",
-                &expect->name, nullptr);
+    plan_ref type_ref = 0;
+    struct gql_mtype type = {0};
+    CN_TRY(gql_model_type(&lower->names, &lower->model, &expect->name, &type_ref));
+    if (type_ref != 0) CN_TRY(gql_rec_get(arena_of(lower), type_ref, &type, sizeof type));
+    *kind = type.kind == GQL_ENUM_TYPE ? LEAF_ENUM : LEAF_ANY;
+    if (*kind == LEAF_ENUM) *enum_ref = type_ref;
+    return CN_OK;
+}
+
+/* Whether an enum of the model has the value named by src. */
+static cn_status enum_has(struct gql_lower *lower, plan_ref enum_ref, const struct gql_source *src, bool *found)
+{
+    struct gql_mtype type;
+    CN_TRY(gql_rec_get(arena_of(lower), enum_ref, &type, sizeof type));
+    *found = false;
+    for (uint64_t i = 0; i < type.member_count && !*found; i++) {
+        plan_ref value = 0;
+        CN_TRY(plan_list_get(arena_of(lower), type.members, i, &value));
+        CN_TRY(gql_record_is(&lower->names, value, src, found));
+    }
+    return CN_OK;
+}
+
+/* Input coercion of one scalar leaf, a literal or a variable's value: kind is the value's leaf kind, integer the value
+ * of an Int and name the text of a string or enum value. */
+static cn_status leaf_check(struct gql_lower *lower, uint64_t pos, uint8_t kind, int64_t integer,
+                            const struct gql_source *name, const struct gql_expect *expect, bool variable)
+{
+    uint8_t want = LEAF_ANY;
+    plan_ref enum_ref = 0;
+    CN_TRY(leaf_kind(lower, expect, &want, &enum_ref));
+    const char *message = nullptr;
+    bool found = false;
+    bool fits = want == LEAF_ANY || kind == want || (want == LEAF_FLOAT && kind == LEAF_INT) ||
+                (want == LEAF_ID && (kind == LEAF_STRING || kind == LEAF_INT));
+    if (variable && !fits)
+        return fail(lower, CN_ERR_SEMANTIC, CN_DIAG_TYPE, pos, "A variable's value is not a valid \"%s\".",
+                    &expect->name, nullptr);
+    switch (want) {
+    case LEAF_INT:
+        if (kind != LEAF_INT) message = "Int cannot represent non-integer value.";
+        else if (integer < INT32_MIN || integer > INT32_MAX)
+            message = "Int cannot represent non 32-bit signed integer value.";
+        break;
+    case LEAF_FLOAT:
+        if (kind != LEAF_INT && kind != LEAF_FLOAT) message = "Float cannot represent non numeric value.";
+        break;
+    case LEAF_STRING:
+        if (kind != LEAF_STRING) message = "String cannot represent a non string value.";
+        break;
+    case LEAF_BOOLEAN:
+        if (kind != LEAF_BOOLEAN) message = "Boolean cannot represent a non boolean value.";
+        break;
+    case LEAF_ID:
+        if (kind != LEAF_STRING && kind != LEAF_INT) message = "ID cannot represent a non string or integer value.";
+        break;
+    case LEAF_ENUM:
+        if (kind != LEAF_ENUM)
+            return fail(lower, CN_ERR_SEMANTIC, CN_DIAG_TYPE, pos, "Enum \"%s\" cannot represent non-enum value.",
+                        &expect->name, nullptr);
+        CN_TRY(enum_has(lower, enum_ref, name, &found));
+        if (!found)
+            return fail(lower, CN_ERR_SEMANTIC, CN_DIAG_TYPE, pos, "Value \"%s\" does not exist in \"%s\" enum.", name,
+                        &expect->name);
+        break;
+    default: break;
+    }
+    return message == nullptr ? CN_OK : gql_error(scanner_of(lower)->ctx, CN_ERR_SEMANTIC, CN_DIAG_TYPE, pos, message);
+}
+
+/* A leaf of a variable's value where expect is wanted: null only where null is allowed, else a value of the type. A
+ * string stands for an enum value, as JSON writes one. */
+static cn_status bound_check(struct gql_lower *lower, const struct gql_node *node, const struct gql_expect *expect)
+{
+    uint8_t tag = (uint8_t)node->mark;
+    if (tag == FMT_TAG_NULL) {
+        if (!expect->non_null) return CN_OK;
+        return fail(lower, CN_ERR_SEMANTIC, CN_DIAG_TYPE, node->offset, "A variable's value is not a valid \"%s\".",
+                    &expect->name, nullptr);
+    }
+    uint8_t want = LEAF_ANY, kind = LEAF_ANY;
+    plan_ref enum_ref = 0;
+    CN_TRY(leaf_kind(lower, expect, &want, &enum_ref));
+    struct gql_source text = span_src(lower, node->name);
+    if (tag == FMT_TAG_STRING) {
+        kind = want == LEAF_ENUM ? LEAF_ENUM : LEAF_STRING;
+    } else if (tag == FMT_TAG_INTEGER) {
+        kind = LEAF_INT;
+    } else if (tag == FMT_TAG_FLOAT) {
+        kind = LEAF_FLOAT;
+    } else if (tag == FMT_TAG_TRUE || tag == FMT_TAG_FALSE) {
+        kind = LEAF_BOOLEAN;
+    }
+    return leaf_check(lower, node->offset, kind, (int64_t)node->child_count, &text, expect, true);
 }
 
 /* A leaf of a variable's value as the parameter indexed by each step of its path. */
@@ -318,6 +421,49 @@ static uint8_t value_kind(const val_ref *value)
     return lob.inner_tag;
 }
 
+static cn_status value_expr(struct gql_lower *lower, plan_ref ref, const struct gql_expect *expect, plan_ref *out);
+
+/* A variable as the parameter it reads. A variable the execute leaves unbound takes its definition's default. An Int
+ * or enum value is checked against its type here, so such a plan is kept per value. */
+static cn_status variable_expr(struct gql_lower *lower, const struct gql_node *node, const struct gql_expect *expect,
+                               plan_ref *out)
+{
+    uint64_t index = 0;
+    plan_ref fallback = 0;
+    CN_TRY(variable_index(lower, node, &index));
+    if (expect != nullptr) CN_TRY(check_variable(lower, node, expect));
+    bool absent = variable_absent(lower, index);
+    if (expect != nullptr && absent) {
+        CN_TRY(variable_default(lower, node, &fallback));
+        if (fallback != 0) return value_expr(lower, fallback, expect, out);
+    }
+    uint8_t want = LEAF_ANY;
+    plan_ref enum_ref = 0;
+    if (expect != nullptr && !expect->list && lower->param != nullptr && !absent)
+        CN_TRY(leaf_kind(lower, expect, &want, &enum_ref));
+    val_ref value = {.tag = FMT_TAG_NULL};
+    if (want == LEAF_INT || want == LEAF_ENUM || (expect != nullptr && expect->list && lower->param != nullptr && !absent))
+        CN_TRY(lower->param(lower->param_ctx, (uint32_t)index, &value));
+    uint8_t tag = value_kind(&value);
+    if (want == LEAF_INT || want == LEAF_ENUM) {
+        lower->value_keyed = true;
+        uint8_t kind = LEAF_ANY;
+        struct gql_source text = gql_source_text("");
+        if (tag == FMT_TAG_STRING) kind = want == LEAF_ENUM ? LEAF_ENUM : LEAF_STRING;
+        if (tag == FMT_TAG_INTEGER) kind = LEAF_INT;
+        if (value.tag == FMT_TAG_STRING && value.u.s.ptr != nullptr)
+            text = (struct gql_source){.len = value.u.s.len, .text = (const char *)value.u.s.ptr};
+        if (tag != FMT_TAG_NULL) CN_TRY(leaf_check(lower, node->offset, kind, value.u.i, &text, expect, true));
+    }
+    CN_TRY(expr_new(arena_of(lower), PLAN_EXPR_PARAM, 0, index, 0, out));
+    if (expect == nullptr || !expect->list || tag == FMT_TAG_NULL || tag == FMT_TAG_LIST || tag == FMT_TAG_SET)
+        return CN_OK;
+    // One value where a list is wanted is a list of it; the bound value's type keys the plan.
+    plan_ref param = *out;
+    CN_TRY(expr_new(arena_of(lower), PLAN_EXPR_LIST, 0, 0, 0, out));
+    return expr_child(arena_of(lower), *out, param);
+}
+
 /* Writes at ref the node of one value at path: a map an object and a list a list, both read next, and anything else a
  * leaf. */
 static cn_status value_node(struct gql_lower *lower, const struct gql_node *variable, uint64_t index,
@@ -332,6 +478,7 @@ static cn_status value_node(struct gql_lower *lower, const struct gql_node *vari
         node->mark = kind;
         node->aux = (struct gql_span){path, index};
         node->name = (struct gql_span){0, GQL_SPAN_ARENA};
+        if (kind == FMT_TAG_INTEGER) node->child_count = (uint64_t)value->u.i;
         if (value->tag == FMT_TAG_STRING && value->u.s.ptr != nullptr && value->u.s.len <= 255) {
             // A short string is kept for what must be known when compiling, such as an orderBy direction.
             CN_TRY(plan_arena_alloc(arena, value->u.s.len == 0 ? 1 : (uint32_t)value->u.s.len, &node->name.offset));
@@ -493,20 +640,16 @@ static cn_status unroll(struct gql_lower *lower, plan_ref ref, const struct gql_
         lower->deferred = true;
         return CN_PENDING;
     }
-    val_ref value;
-    CN_TRY(lower->param(lower->param_ctx, (uint32_t)index, &value));
+    val_ref value = {.tag = FMT_TAG_NULL};
+    CN_TRY(variable_default(lower, &variable, &def));
+    if (def == 0 || !variable_absent(lower, index)) CN_TRY(lower->param(lower->param_ctx, (uint32_t)index, &value));
     lower->value_keyed = true;
     struct gql_node node = {.parent = variable.parent, .next = variable.next};
-    if (value.tag == FMT_TAG_NULL) {
-        CN_TRY(gql_variable_definition(&lower->names, lower->query, lower->operation, variable.name, &def, &index));
+    if (value.tag == FMT_TAG_NULL && def != 0) {
         CN_TRY(gql_node_get(arena, def, &child));
-        for (plan_ref ref_default = child.first; ref_default != 0; ref_default = child.next) {
-            CN_TRY(gql_node_get(arena, ref_default, &child));
-            if (child.kind < GQL_VARIABLE || child.kind > GQL_OBJECT) continue;
-            child.parent = variable.parent;
-            child.next = variable.next;
-            return gql_node_put(arena, ref, &child);
-        }
+        child.parent = variable.parent;
+        child.next = variable.next;
+        return gql_node_put(arena, ref, &child);
     }
     if (expect->list && value_kind(&value) == FMT_TAG_MAP) {
         struct gql_node inner = {.parent = ref};
@@ -530,30 +673,13 @@ static cn_status unroll(struct gql_lower *lower, plan_ref ref, const struct gql_
     return status;
 }
 
-/* A float literal of any length: a long one is read into the arena. */
 static cn_status float_value(struct gql_lower *lower, const struct gql_node *node, double *out)
 {
-    struct plan_arena *arena = arena_of(lower);
-    char text[64];
-    uint64_t len = 0;
-    CN_TRY(gql_span_text(scanner_of(lower), node->name, (uint8_t *)text, sizeof text - 1, &len));
-    if (len < sizeof text) {
-        text[len] = 0;
-        *out = strtod(text, nullptr);
-        return CN_OK;
-    }
-    plan_ref bytes = 0;
-    void *ptr = nullptr;
-    if (len >= UINT32_MAX) return CN_ERR_MEMORY_LIMIT; // more than the plan arena holds
-    CN_TRY(plan_arena_alloc(arena, (uint32_t)len + 1, &bytes));
-    CN_TRY(plan_arena_pin(arena, bytes, &ptr));
-    cn_status status = gql_span_text(scanner_of(lower), node->name, ptr, (uint32_t)len, &len);
-    if (status == CN_OK) {
-        ((char *)ptr)[len] = 0;
-        *out = strtod(ptr, nullptr);
-    }
-    plan_arena_unpin(arena, bytes);
-    return status;
+    struct lang_token token = {.offset = node->name.offset, .len = node->name.len};
+    struct lang_digits digits;
+    struct base_src src;
+    CN_TRY(bind_digits(scanner_of(lower), &token, false, &digits, &src));
+    return val_float_parse(&src, out);
 }
 
 /* The expected type named by a model type and a suffix, such as T_Where or T_Input. */
@@ -690,6 +816,16 @@ static cn_status literal_expr(struct gql_lower *lower, plan_ref ref, const struc
     val_ref value = {.tag = FMT_TAG_NULL};
     uint8_t text[64];
     uint64_t len = 0;
+    if (node.kind >= GQL_INT && node.kind <= GQL_ENUM && node.kind != GQL_NULL) {
+        static const uint8_t kinds[] = {[GQL_INT - GQL_INT] = LEAF_INT,
+                                        [GQL_FLOAT - GQL_INT] = LEAF_FLOAT,
+                                        [GQL_STRING - GQL_INT] = LEAF_STRING,
+                                        [GQL_BOOLEAN - GQL_INT] = LEAF_BOOLEAN,
+                                        [GQL_ENUM - GQL_INT] = LEAF_ENUM};
+        struct gql_source name = span_src(lower, node.name);
+        if (node.kind == GQL_INT) CN_TRY(integer_value(lower, &node, &value.u.i));
+        CN_TRY(leaf_check(lower, node.offset, kinds[node.kind - GQL_INT], value.u.i, &name, expect, false));
+    }
     switch (node.kind) {
     case GQL_VARIABLE: return variable_expr(lower, &node, expect, out);
     case GQL_BOUND:
@@ -734,10 +870,17 @@ static cn_status value_expr(struct gql_lower *lower, plan_ref ref, const struct 
     struct plan_arena *arena = arena_of(lower);
     struct gql_node node, item;
     CN_TRY(gql_node_get(arena, ref, &node));
-    if (node.kind != GQL_LIST) return literal_expr(lower, ref, expect, out);
+    bool single = expect->list && node.kind != GQL_LIST && node.kind != GQL_NULL && node.kind != GQL_VARIABLE;
+    if (node.kind != GQL_LIST && !single) return literal_expr(lower, ref, expect, out);
     struct gql_expect item_expect = *expect;
     item_expect.list = false;
     CN_TRY(expr_new(arena, PLAN_EXPR_LIST, 0, 0, 0, out));
+    // Input coercion makes one value where a list is wanted a list of it.
+    if (single) {
+        plan_ref element = 0;
+        CN_TRY(literal_expr(lower, ref, &item_expect, &element));
+        return expr_child(arena, *out, element);
+    }
     for (plan_ref child = node.first; child != 0; child = item.next) {
         plan_ref element = 0;
         CN_TRY(gql_node_get(arena, child, &item));
@@ -1200,13 +1343,18 @@ static cn_status order_by(struct gql_lower *lower, plan_ref value_ref, plan_ref 
             if (found == 0 || field.scalar >= GQL_SC_OBJECT)
                 return fail(lower, CN_ERR_SEMANTIC, CN_DIAG_UNKNOWN_NAME, item.offset,
                             "\"%s\" is not a scalar field of type \"%s\".", &name, &type_name);
-            if (direction.kind == GQL_ENUM || (direction.kind == GQL_BOUND && direction.mark == FMT_TAG_STRING)) {
+            bool named = direction.kind == GQL_ENUM || (direction.kind == GQL_BOUND && direction.mark == FMT_TAG_STRING);
+            if (named) {
                 CN_TRY(gql_span_is(scanner, direction.name, "ASC", &asc));
                 CN_TRY(gql_span_is(scanner, direction.name, "DESC", &desc));
             }
+            struct gql_source value_name = span_src(lower, direction.name);
+            if (named && !asc && !desc)
+                return fail(lower, CN_ERR_SEMANTIC, CN_DIAG_TYPE, direction.offset,
+                            "Value \"%s\" does not exist in \"SortDirection\" enum.", &value_name, nullptr);
             if (!asc && !desc)
                 return gql_error(scanner->ctx, CN_ERR_SEMANTIC, CN_DIAG_TYPE, direction.offset,
-                                 "an orderBy direction is ASC or DESC");
+                                 "Enum \"SortDirection\" cannot represent non-enum value.");
             struct plan_sort_key key = {.descending = desc};
             plan_ref key_ref = 0;
             CN_TRY(subject_expr(lower, item.offset, &field, elem, &key.expr));
@@ -1472,7 +1620,105 @@ static cn_status condition_holds(struct gql_lower *lower, const struct gql_frame
     return CN_OK;
 }
 
-/* Adds a field under its response key, merging the selection sets of a key selected again. */
+/* The model field a selection reads on type_ref, *found false for none (such as __typename). */
+static cn_status selected_field(struct gql_lower *lower, plan_ref type_ref, const struct gql_node *field,
+                                struct gql_mfield *out, bool *found)
+{
+    struct gql_mtype type;
+    plan_ref ref = 0;
+    *found = false;
+    if (type_ref == 0) return CN_OK;
+    CN_TRY(gql_rec_get(arena_of(lower), type_ref, &type, sizeof type));
+    struct gql_source name = span_src(lower, field->name);
+    CN_TRY(type_field(lower, &type, &name, &ref, out));
+    *found = ref != 0;
+    return CN_OK;
+}
+
+/* A field's return type as written, such as [Int!]!. */
+static cn_status return_type_src(struct gql_lower *lower, const struct gql_mfield *field, struct gql_source *out)
+{
+    static const char *const builtins[] = {"Int", "Float", "String", "Boolean", "ID"};
+    static const char *const tails[] = {"", "!", "]", "!]", "]!", "!]!"};
+    struct gql_source named;
+    if (field->scalar >= GQL_SC_INT && field->scalar <= GQL_SC_ID) {
+        named = gql_source_text(builtins[field->scalar - GQL_SC_INT]);
+    } else {
+        struct gql_mtype type;
+        CN_TRY(gql_rec_get(arena_of(lower), field->target, &type, sizeof type));
+        CN_TRY(record_src(lower, type.name, &named));
+    }
+    uint32_t tail = field->list ? 2 + (field->item_non_null ? 1 : 0) + (field->non_null ? 2 : 0) : field->non_null;
+    *out = gql_source_join(&named, tails[tail], false);
+    if (field->list) *out = gql_source_after("[", out);
+    return CN_OK;
+}
+
+/* Fields of one response key read on two object types return the same shape: leaves of one type and the same
+ * wrappers. Composite results are compared by their own selections. */
+static cn_status same_shape(struct gql_lower *lower, const struct gql_frame *frame, const struct gql_cfield *seen,
+                            const struct gql_node *field, plan_ref row_type, const struct gql_source *key)
+{
+    struct gql_mfield own, other;
+    bool own_found = false, other_found = false;
+    struct gql_node seen_node;
+    CN_TRY(gql_node_get(arena_of(lower), seen->field, &seen_node));
+    CN_TRY(selected_field(lower, row_type != 0 ? row_type : frame->type, field, &own, &own_found));
+    CN_TRY(selected_field(lower, seen->row_type, &seen_node, &other, &other_found));
+    if (!own_found || !other_found) return CN_OK;
+    bool own_leaf = own.scalar < GQL_SC_OBJECT, other_leaf = other.scalar < GQL_SC_OBJECT;
+    bool same = own.list == other.list && own.non_null == other.non_null && own_leaf == other_leaf &&
+                (!own.list || own.item_non_null == other.item_non_null);
+    if (same && own_leaf)
+        same = own.scalar == other.scalar && (own.scalar < GQL_SC_CUSTOM || own.target == other.target);
+    if (same) return CN_OK;
+    struct gql_source first, second;
+    char format[480];
+    CN_TRY(return_type_src(lower, &other, &first));
+    CN_TRY(return_type_src(lower, &own, &second));
+    CN_TRY(gql_message(&lower->names, format, sizeof format,
+                       "Fields \"%s\" conflict because they return conflicting types \"%s\" and \"%s\".", key, &first));
+    return fail(lower, CN_ERR_SEMANTIC, CN_DIAG_OTHER, field->offset, format, &second, nullptr);
+}
+
+/* FNV-1a of a response key, read in pieces. */
+static cn_status key_hash(struct gql_lower *lower, const struct gql_source *key, uint64_t *hash)
+{
+    uint8_t piece[64];
+    *hash = 0xcbf29ce484222325ull;
+    for (uint64_t off = 0; off < key->len;) {
+        uint32_t n = 0;
+        CN_TRY(gql_source_read(&lower->names, key, off, piece, sizeof piece, &n));
+        if (n == 0) return CN_ERR_INTERNAL;
+        for (uint32_t i = 0; i < n; i++) *hash = (*hash ^ piece[i]) * 0x100000001b3ull;
+        off += n;
+    }
+    return CN_OK;
+}
+
+/* Builds the frame's buckets anew, four for each field and at least 16, each chain in the order fields were added. */
+static cn_status buckets_grow(struct gql_lower *lower, struct gql_frame *frame)
+{
+    struct plan_arena *arena = arena_of(lower);
+    uint64_t count = 16;
+    while (count < 4 * (frame->n_cfields + 1)) count *= 2;
+    frame->buckets = 0;
+    frame->n_buckets = count;
+    for (uint64_t i = 0; i < count; i++) CN_TRY(plan_list_append(arena, &frame->buckets, 0));
+    for (uint64_t i = frame->n_cfields; i-- > 0;) {
+        plan_ref ref = 0;
+        struct gql_cfield cfield;
+        CN_TRY(plan_list_get(arena, frame->cfields, i, &ref));
+        CN_TRY(gql_rec_get(arena, ref, &cfield, sizeof cfield));
+        CN_TRY(plan_list_get(arena, frame->buckets, cfield.hash & (count - 1), &cfield.chain));
+        CN_TRY(gql_rec_put(arena, ref, &cfield, sizeof cfield));
+        CN_TRY(plan_list_set(arena, frame->buckets, cfield.hash & (count - 1), ref));
+    }
+    return CN_OK;
+}
+
+/* Adds a field under its response key, merging the selection sets of a key selected again. The fields of the key are
+ * found through its hash bucket, so a selection of any number of fields is read in linear time. */
 static cn_status add_field(struct gql_lower *lower, struct gql_frame *frame, plan_ref field_ref, plan_ref condition,
                            plan_ref row_type)
 {
@@ -1481,18 +1727,26 @@ static cn_status add_field(struct gql_lower *lower, struct gql_frame *frame, pla
     CN_TRY(gql_node_get(arena, field_ref, &field));
     struct gql_span key_span = field.aux.len != 0 ? field.aux : field.name;
     struct gql_source key = span_src(lower, key_span);
-    plan_ref set = 0;
+    plan_ref set = 0, last = 0, first = 0;
+    uint64_t hash = 0;
     CN_TRY(find_child(arena, field.first, GQL_SELECTION_SET, &set));
-    for (uint64_t i = 0; i < frame->n_cfields; i++) {
-        plan_ref ref = 0;
+    CN_TRY(key_hash(lower, &key, &hash));
+    if (4 * (frame->n_cfields + 1) > frame->n_buckets) CN_TRY(buckets_grow(lower, frame));
+    CN_TRY(plan_list_get(arena, frame->buckets, hash & (frame->n_buckets - 1), &first));
+    for (plan_ref ref = first, next = 0; ref != 0; ref = next) {
         struct gql_cfield seen;
         struct gql_node other;
         bool same = false;
-        CN_TRY(plan_list_get(arena, frame->cfields, i, &ref));
         CN_TRY(gql_rec_get(arena, ref, &seen, sizeof seen));
-        CN_TRY(spans_equal(lower, seen.key, key_span, &same));
+        last = ref;
+        next = seen.chain;
+        if (seen.hash == hash) CN_TRY(spans_equal(lower, seen.key, key_span, &same));
+        if (!same) continue;
         // A field read on every element covers the same field read on some.
-        if (!same || (seen.row_type != row_type && seen.row_type != 0)) continue;
+        if (seen.row_type != row_type && seen.row_type != 0) {
+            if (frame->intro == 0) CN_TRY(same_shape(lower, frame, &seen, &field, row_type, &key));
+            continue;
+        }
         CN_TRY(gql_node_get(arena, seen.field, &other));
         CN_TRY(spans_equal(lower, field.name, other.name, &same));
         if (!same)
@@ -1510,13 +1764,18 @@ static cn_status add_field(struct gql_lower *lower, struct gql_frame *frame, pla
         if (set != 0) CN_TRY(plan_list_append(arena, &seen.sets, set));
         return gql_rec_put(arena, ref, &seen, sizeof seen);
     }
-    struct gql_cfield added = {.key = key_span, .field = field_ref, .condition = condition, .row_type = row_type};
+    struct gql_cfield added = {
+        .key = key_span, .field = field_ref, .condition = condition, .row_type = row_type, .hash = hash};
     plan_ref ref = 0;
     if (set != 0) CN_TRY(plan_list_append(arena, &added.sets, set));
     CN_TRY(gql_rec_new(arena, &added, sizeof added, &ref));
     CN_TRY(plan_list_append(arena, &frame->cfields, ref));
     frame->n_cfields++;
-    return CN_OK;
+    if (last == 0) return plan_list_set(arena, frame->buckets, hash & (frame->n_buckets - 1), ref);
+    struct gql_cfield tail;
+    CN_TRY(gql_rec_get(arena, last, &tail, sizeof tail));
+    tail.chain = ref;
+    return gql_rec_put(arena, last, &tail, sizeof tail);
 }
 
 static cn_status walk_push(struct plan_arena *arena, struct gql_frame *frame, plan_ref set, plan_ref fragment,
@@ -2157,7 +2416,6 @@ static cn_status intro_field(struct gql_lower *lower, plan_ref frame_ref, struct
                     "Cannot query field \"%s\" on type \"%s\".", name, &owner);
     uint32_t flags = (field->list ? PLAN_TREE_FIELD_LIST : 0) | (field->non_null ? PLAN_TREE_FIELD_NON_NULL : 0);
     plan_ref value = 0, tree = 0;
-    // Nothing is deprecated, so includeDeprecated is checked and changes nothing.
     bool listed = field->list && field->link == GQL_LINK_OWNER;
     CN_TRY(intro_argument(lower, node, name, listed ? "includeDeprecated" : nullptr, &value));
     if (value != 0) {
@@ -2192,6 +2450,19 @@ static cn_status intro_field(struct gql_lower *lower, plan_ref frame_ref, struct
         CN_TRY(column_expr(arena, field->col, &linked));
         CN_TRY(field->link == GQL_LINK_IN ? expr_of(arena, PLAN_EXPR_IN, 0, own, linked, &test)
                                           : expr_of(arena, PLAN_EXPR_COMPARE, PLAN_CMP_EQ, own, linked, &test));
+    }
+    struct gql_source deprecated_name = gql_source_text("isDeprecated");
+    const struct gql_intro_field *deprecated =
+        listed ? gql_intro_field(field->target, &lower->names, &deprecated_name, &status) : nullptr;
+    CN_TRY(status);
+    if (deprecated != nullptr) {
+        // A deprecated row is listed only when includeDeprecated is true; it is false when not given.
+        plan_ref column = 0, kept = 0;
+        CN_TRY(column_expr(arena, parent_width + deprecated->col, &column));
+        CN_TRY(expr_of(arena, PLAN_EXPR_NOT, 0, column, 0, &kept));
+        if (value != 0) CN_TRY(expr_of(arena, PLAN_EXPR_OR, 0, value, kept, &kept));
+        if (test != 0) CN_TRY(expr_of(arena, PLAN_EXPR_AND, 0, test, kept, &kept));
+        test = kept;
     }
     if (test != 0) {
         struct plan_filter filter = {.predicate = test};
@@ -2256,7 +2527,8 @@ static cn_status lower_field(struct gql_lower *lower, plan_ref frame_ref, struct
     if (found == 0)
         return fail(lower, CN_ERR_SEMANTIC, CN_DIAG_UNKNOWN_NAME, node.offset,
                     "Cannot query field \"%s\" on type \"%s\".", &name, &type_name);
-    uint32_t flags = (field.list ? PLAN_TREE_FIELD_LIST : 0) | (field.non_null ? PLAN_TREE_FIELD_NON_NULL : 0);
+    uint32_t flags = (field.list ? PLAN_TREE_FIELD_LIST : 0) | (field.non_null ? PLAN_TREE_FIELD_NON_NULL : 0) |
+                     (field.list && field.item_non_null ? PLAN_TREE_FIELD_ITEM_NON_NULL : 0);
     if (field.scalar < GQL_SC_OBJECT) {
         if (cfield.sets != 0)
             return fail(lower, CN_ERR_SEMANTIC, CN_DIAG_OTHER, node.offset,
@@ -2314,7 +2586,7 @@ static cn_status lower_field(struct gql_lower *lower, plan_ref frame_ref, struct
 }
 
 /* The children of a frame side by side: the one child, or an ordered Union whose branches fill their own columns
- * and leave the others unbound. */
+ * from their start and leave the others unbound. */
 static cn_status children_plan(struct plan_arena *arena, const struct gql_frame *frame, plan_ref *out, uint32_t *width)
 {
     *width = frame->child_width;
@@ -2324,11 +2596,9 @@ static cn_status children_plan(struct plan_arena *arena, const struct gql_frame 
     for (uint64_t i = 0; i < frame->n_children; i++) {
         plan_ref branch = 0, child_width = 0, columns = 0;
         CN_TRY(plan_list_get(arena, frame->widths, i, &child_width));
-        for (uint32_t col = 0; col < *width; col++) {
-            bool own = col >= start && col < start + child_width;
-            CN_TRY(plan_list_append(arena, &columns, own ? col - start : PLAN_COL_NONE));
-        }
+        for (uint32_t col = 0; col < child_width; col++) CN_TRY(plan_list_append(arena, &columns, col));
         CN_TRY(plan_list_append(arena, &set_op.columns, columns));
+        CN_TRY(plan_list_append(arena, &set_op.keys, start));
         start += (uint32_t)child_width;
         CN_TRY(plan_list_get(arena, frame->children, i, &branch));
         if (i == 0) {

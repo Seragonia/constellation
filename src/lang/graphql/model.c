@@ -287,6 +287,21 @@ static cn_status describe(struct gql_names *names, struct lang_scanner *scanner,
     return gql_name_from(names, &text, 0, out);
 }
 
+/* The reason of a definition's @deprecated as a name record, "No longer supported" when it gives none; 0 when the
+ * definition is not deprecated. */
+static cn_status deprecation(struct gql_names *names, struct gql_parser *sdl, const struct gql_node *def, plan_ref *out)
+{
+    struct gql_node directive, value;
+    struct gql_source reason = gql_source_text("No longer supported");
+    bool found = false;
+    *out = 0;
+    CN_TRY(find_directive(sdl, def->first, "deprecated", &directive, &found));
+    if (!found) return CN_OK;
+    CN_TRY(find_argument(sdl, &directive, "reason", &value, &found));
+    if (found) CN_TRY(string_value(names, sdl->syntax->scanner, &value, &reason));
+    return gql_name_from(names, &reason, 0, out);
+}
+
 /* An input field's default value as written: from its first byte through its last token and the brackets that close
  * after it, read past white space, commas and comments. */
 static cn_status default_text(struct gql_names *names, struct gql_parser *sdl, const struct gql_node *value,
@@ -389,6 +404,7 @@ static cn_status read_definition(struct gql_names *names, struct gql_parser *sdl
             else
                 CN_TRY(read_input_field(names, sdl, model, type, &child, &field));
             CN_TRY(describe(names, scanner, &child, &field.description));
+            CN_TRY(deprecation(names, sdl, &child, &field.deprecation));
             CN_TRY(gql_rec_new(arena, &field, sizeof field, &added));
             CN_TRY(list_add(arena, &type->fields, &type->field_count, added));
         } else if (child.kind == GQL_NAMED_TYPE && def->kind == GQL_UNION_TYPE) {
@@ -405,9 +421,19 @@ static cn_status read_definition(struct gql_names *names, struct gql_parser *sdl
             CN_TRY(list_add(arena, &type->members, &type->member_count, added));
             CN_TRY(describe(names, scanner, &child, &description));
             CN_TRY(plan_list_append(arena, &type->value_descriptions, description));
+            CN_TRY(deprecation(names, sdl, &child, &description));
+            CN_TRY(plan_list_append(arena, &type->value_deprecations, description));
         }
     }
-    return CN_OK;
+    if (def->kind != GQL_SCALAR_TYPE) return CN_OK;
+    struct gql_node directive, url;
+    struct gql_source text;
+    bool found = false;
+    CN_TRY(find_directive(sdl, def->first, "specifiedBy", &directive, &found));
+    if (found) CN_TRY(find_argument(sdl, &directive, "url", &url, &found));
+    if (!found) return CN_OK;
+    CN_TRY(string_value(names, scanner, &url, &text));
+    return gql_name_from(names, &text, 0, &type->specified_by);
 }
 
 /* An implementing type defines every field of the interface with the same type and the same mapping, so a field read

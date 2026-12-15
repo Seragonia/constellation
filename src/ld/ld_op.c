@@ -100,7 +100,7 @@ static const struct copy_word copy_formats[] = {{"csv", IO_FMT_CSV},         {"t
 static const struct copy_word copy_encodings[] = {
     {"utf8", IO_ENC_UTF8},       {"utf-8", IO_ENC_UTF8},       {"utf16le", IO_ENC_UTF16LE},
     {"utf-16le", IO_ENC_UTF16LE}, {"utf16be", IO_ENC_UTF16BE}, {"utf-16be", IO_ENC_UTF16BE},
-    {"latin1", IO_ENC_LATIN1}};
+    {"latin1", IO_ENC_LATIN1},    {"windows-1252", IO_ENC_CP1252}, {"cp1252", IO_ENC_CP1252}};
 static const struct copy_word copy_codecs[] = {{"none", IO_CODEC_NONE}, {"gzip", IO_CODEC_GZIP}, {"zstd", IO_CODEC_ZSTD}};
 
 struct copy_type {
@@ -990,11 +990,11 @@ static bool keyed_format(uint8_t format)
     return format == IO_FMT_JSONL || format == IO_FMT_JSON || format == IO_FMT_GRAPHML;
 }
 
-/* The source names its own columns: a header, a Parquet or Arrow schema, or the keys of its rows. */
+/* The reader supplies the column names unless the item lists them. */
 static bool prepass_needed(const struct copy_item *it)
 {
     return it->format == IO_FMT_PARQUET || arrow_format(it->format) || keyed_format(it->format) ||
-           it->options.header;
+           it->options.header || !it->has_columns;
 }
 
 static bool rdf_format(uint8_t format)
@@ -1108,14 +1108,8 @@ static cn_status item_build(struct copy_state *st, plan_ref ref)
         if (!it->has_key && it->has_key_label)
             return key_missing(st, "key");
     }
-    // An RDF item's columns are the reader's.
-    const bool columned = it->kind != LD_QUADS;
-    if (columned && prepass_needed(it)) {
-        if (it->has_columns)
-            return key_error(st, (cn_slice){(const uint8_t *)"columns", 7});
-    } else if (columned && !it->has_columns) {
-        return key_missing(st, "columns");
-    }
+    if (it->kind != LD_QUADS && it->has_columns && prepass_needed(it))
+        return key_error(st, (cn_slice){(const uint8_t *)"columns", 7});
 
     // A host source is a parameter, alone or as an item of a list literal; the other items are paths.
     bool host = false;
@@ -1283,10 +1277,10 @@ static cn_status list_has(struct copy_state *st, uint64_t at, uint64_t n, cn_sli
     return CN_OK;
 }
 
-static cn_status name_listed(struct copy_state *st, const struct copy_source *src, cn_slice name, bool *found)
+static cn_status name_listed(struct copy_state *st, const struct copy_source *src, uint64_t count, cn_slice name, bool *found)
 {
     *found = false;
-    for (uint64_t i = 0; i < src->n_cols && !*found; i++) {
+    for (uint64_t i = 0; i < count && !*found; i++) {
         cn_slice column = {nullptr, 0};
         CN_TRY(pc_array_get(&st->names, src->cols_at + i, &column));
         CN_TRY(text_eq(st, column, name, found));
@@ -1302,7 +1296,7 @@ static cn_status check_listed(struct copy_state *st, const struct copy_source *s
         cn_slice entry = {nullptr, 0};
         bool found = false;
         CN_TRY(pc_array_get(&st->lists, at + j * stride, &entry));
-        CN_TRY(name_listed(st, src, entry, &found));
+        CN_TRY(name_listed(st, src, src->n_cols, entry, &found));
         if (!found)
             return name_error(st, entry);
     }
@@ -1343,6 +1337,7 @@ static cn_status copy_roles(struct copy_state *st, const struct copy_source *src
     for (uint64_t i = 0; i < src->n_cols; i++) {
         cn_slice name = {nullptr, 0};
         CN_TRY(pc_array_get(&st->names, src->cols_at + i, &name));
+        if (it->options.header && !name.len) return copy_fail(st, CN_ERR_ARGUMENT, "empty CSV header");
         bool key = false, from = false, to = false, skip = false, label = false, type = false;
         CN_TRY(list_has(st, it->key_at, it->key_n, name, &key));
         CN_TRY(list_has(st, it->from_at, it->from_n, name, &from));
@@ -1371,8 +1366,15 @@ static cn_status copy_roles(struct copy_state *st, const struct copy_source *src
             column.role = LD_COL_LABEL;
         else if (type)
             column.role = LD_COL_TYPE;
-        if (column.role == LD_COL_PROPERTY || column.role == LD_COL_KEY)
+        if (column.role == LD_COL_PROPERTY || column.role == LD_COL_KEY) {
             CN_TRY(rename_of(st, it, name, &column.property));
+            if (!column.property.len) return copy_fail(st, CN_ERR_ARGUMENT, "empty COPY property name");
+        } else if (it->options.header) {
+            // These columns never reach the property collision check.
+            bool repeated;
+            CN_TRY(name_listed(st, src, i, name, &repeated));
+            if (repeated) return copy_fail(st, CN_ERR_ARGUMENT, "duplicate CSV header");
+        }
         CN_TRY(pc_array_set(&st->cols, src->cols_at + i, &column));
     }
     CN_TRY(check_listed(st, src, it->key_at, it->key_n, 1));
@@ -1907,6 +1909,7 @@ static cn_status load_header(struct copy_state *st, struct load_priv *load)
         struct io_column col;
         CN_TRY(schema->column(schema->ctx, i, &col));
         uint64_t n = col.name.len;
+        if (!n) return copy_fail(st, CN_ERR_ARGUMENT, "empty CSV header");
         if (n > cap) {
             cap = n * 2;
             CN_TRY(store_alloc(st, cap, &key));

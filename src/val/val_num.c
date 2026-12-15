@@ -140,7 +140,8 @@ bool val_num_from_ref(const val_ref *value, struct val_num *num)
         bool ok = base_rd_leb128(&body, &num->n_limbs);
         CN_ASSERT(ok && base_cursor_remaining(&body) == 4 * num->n_limbs);
         num->limb_bytes = body.p;
-        num_finish(num, value->u.s.ptr[0] != 0, 0 - val_rd_i64(value->u.s.ptr + 1));
+        num->scale = val_rd_i64(value->u.s.ptr + 1);
+        num_finish(num, value->u.s.ptr[0] != 0, 0 - num->scale);
         return true;
     }
     default: return false;
@@ -164,6 +165,7 @@ bool val_num_from_span(const struct val_span *body, struct val_num *num)
     large->cache_n = 0;
     int64_t scale = val_rd_i64(head + 1);
     if (scale == INT64_MIN || num->n_limbs == 0 || limb_at(num, num->n_limbs - 1) == 0) return val_large_fail(large);
+    num->scale = scale;
     num_finish(num, head[0] != 0, 0 - scale);
     return large->status == CN_OK;
 }

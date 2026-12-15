@@ -504,7 +504,8 @@ static cn_status put_int(struct decoder *dec, int64_t value, bool is_int32)
     case PQ_K_TIMESTAMP: {
         int64_t per = per_second[leaf->unit];
         int64_t seconds = floor_div(value, per);
-        int64_t rest = value - seconds * per;
+        // From the remainder: seconds * per leaves int64 at INT64_MIN.
+        int64_t rest = value % per < 0 ? value % per + per : value % per;
         return put_instant(dec, leaf->tag, seconds, (uint32_t)(rest * (1000000000 / per)));
     }
     case PQ_K_DECIMAL: return put_decimal_i64(dec, value, false);

@@ -19,6 +19,10 @@ if(WIN32)
   # Clang targets the MSVC runtime; the C runtime warnings are about MSVC's own "secure" variants.
   list(APPEND CN_WARN -D_CRT_SECURE_NO_WARNINGS)
   set(CN_LINK -fuse-ld=lld)
+  # The static runtime, so a binding module needs no DLL beyond Windows and its host; ASan supports only the DLL one.
+  if(NOT CN_SANITIZE STREQUAL "asan")
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  endif()
 else()
   set(CN_LINK "")
 endif()

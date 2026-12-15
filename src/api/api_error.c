@@ -55,9 +55,8 @@ int64_t cn_error_os(const cn_error *err)
 
 uint32_t cn_error_retryable(const cn_error *err)
 {
-    uint8_t retryable = 0;
-    if (err != nullptr) API_FIELD(err, retryable, retryable);
-    return retryable;
+    uint32_t code = cn_error_code(err);
+    return code == CN_ERR_CONFLICT || code == CN_ERR_SERIALIZATION || code == CN_ERR_BUSY;
 }
 
 uint32_t cn_error_kind(const cn_error *err)

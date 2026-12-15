@@ -106,7 +106,7 @@ struct api_runtime {
 };
 
 /* The highest generation any runtime of this process issued; the next table starts above it. */
-extern uint64_t api_gen_floor;
+extern _Atomic uint64_t api_gen_floor;
 
 /* Nonzero while the calling thread runs a host callback (provider, allocator, poll): every entry point refuses. */
 extern thread_local uint32_t api_t_callback_depth;

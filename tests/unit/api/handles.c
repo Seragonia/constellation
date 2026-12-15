@@ -91,11 +91,11 @@ CN_TEST(u_api_deferred_close)
     CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
     CN_CHECK(cn_close(database) == CN_OK);
     CN_CHECK(cn_close(database) == CN_OK);
-    // Closing: no new child, the open child keeps the database alive.
+    // Closing invalidates existing children and refuses new ones.
     cn_conn refused = {0};
     CN_CHECK(cn_connect(database, &refused, nullptr) == CN_ERR_HANDLE_CLOSED && refused.v == 0);
-    CN_CHECK(api_double.engines_open == 1 && api_test_runtime() != nullptr);
-    CN_CHECK(cn_cancel(conn) == CN_OK);
+    CN_CHECK(api_double.engines_open == 0 && api_test_runtime() == nullptr);
+    CN_CHECK(cn_cancel(conn) == CN_ERR_HANDLE_CLOSED);
     CN_CHECK(cn_disconnect(conn) == CN_OK);
     CN_CHECK(api_double.engines_open == 0 && api_test_runtime() == nullptr);
     CN_CHECK(api_test_runtime() == nullptr);
@@ -107,7 +107,7 @@ static int api_test_disconnect(void *arg)
     return (int)cn_disconnect(*(cn_conn *)arg);
 }
 
-/* The last release on a thread that never called the API before closes the database and ends the runtime. */
+/* A stale child can also be released on a thread that never called the API. */
 static void api_test_foreign_close(int *failed)
 {
     cn_db database = {0};

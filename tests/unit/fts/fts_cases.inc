@@ -51,326 +51,328 @@
     {"Th\303\251!x-ray!catsactivate\343\200\200conformabli\042sensitiviti(rate. roll'42\011analogousli. feudalism!\352\231\256\342\200\224", 0, 93, 220, 12}, \
     {"airliner. \342\205\253inference(adjustment\011hopeful\343\200\200allowance\011", 0, 54, 232, 5}, \
     {"\303\211COLE\302\240e\314\201t\314\201e, generalizations!operator\302\240caresses effective!\357\254\201neoperator\012happy!", 0, 82, 237, 8}, \
-    {"ponies!callousness - agreed)homologou cats\342\200\224", 1, 45, 245, 5}, \
-    {"electriciti/\316\221\316\230\316\227\316\235\316\221\302\240revival)generalizations  analogousli\302\240", 1, 62, 250, 5}, \
-    {"plastered \363\260\200\200\012", 1, 15, 255, 2}, \
-    {"goodness\302\240adoption\012\342\205\267!conditional(e\314\201t\314\201e'\303\274ber\342\200\224", 1, 51, 257, 6}, \
-    {"Stra\303\237e/\320\234\320\276\321\201\320\272\320\262\320\260!\303\234n\303\257c\303\266d\303\251\011airliner!xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx(motoring(", 1, 122, 263, 6}, \
-    {"angulariti\042goodness)\320\234\320\276\321\201\320\272\320\262\320\260  feed\012differentligoodness'", 1, 59, 269, 5}, \
-    {"angulariti\343\200\200gyroscopicmaximdifferentli\011agreed\342\200\224\315\270\302\240decisiveness'caresses(\363\260\200\200 cats/", 1, 85, 274, 8}, \
-    {"", 1, 0, 282, 0}, \
-    {"failing)", 1, 8, 282, 1}, \
-    {"activatefalling  formaliti - \357\254\201ne  bowdlerize - hopping!a\342\200\224\314\201lead\012\360\237\230\200\342\200\224rate'xylophone(", 1, 90, 283, 9}, \
-    {"", 1, 0, 292, 0}, \
-    {"\346\227\245\346\234\254\350\252\236 - electrical - dot.ted\302\240ponies\012conflated - \342\205\267)radicalli homologou decisiveness/", 1, 90, 292, 10}, \
-    {"maxim(\342\205\260\342\205\261  homologou", 1, 23, 302, 3}, \
-    {"relational(goodness!\303\211COLE\012hissing!sky\343\200\200\346\227\245\346\234\254\350\252\236/is  conformabli poniesairliner\042defensible\011rational\011", 1, 102, 305, 11}, \
-    {"probate - angulariti\011conditional(angulariti!caresses \307\205emal\011\357\277\276\302\240", 1, 65, 316, 6}, \
-    {"bowdlerize. cease/cats. sensitiviti/rate, x\302\262\011bowdlerize(defensible\342\200\224", 1, 70, 322, 8}, \
-    {"failing - ties\343\200\200triplicate\343\200\200digitizer\302\24042/angulariti)", 1, 55, 330, 6}, \
-    {"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx - gyroscopic\342\200\224caress rate(vietnamization. allowance\342\200\2243.14\012happy\042formaliti'relational\011", 1, 158, 336, 11}, \
-    {"operator)a\011\342\221\240\342\221\241'hopeful, failing!homologous, \302\275. ", 1, 51, 347, 7}, \
-    {"electriciti\011motoring, hoppingairliner\302\240maxim, xylophone\011angulariti - ", 1, 69, 354, 6}, \
-    {"42. \352\231\256\012roll\343\200\200hesitanci. roll \342\205\260\342\205\261)dependent!be. sensibiliti'", 1, 64, 360, 9}, \
-    {"vietnamization)", 1, 15, 369, 1}, \
-    {"\360\235\237\230\011adjustable\011\303\211t\303\251\012\307\205emal'valenci\342\200\224defensiblecontroll\302\240vileli - \360\237\230\200 conformabli\342\200\224", 1, 87, 370, 8}, \
-    {"\303\234n\303\257c\303\266d\303\251)", 1, 12, 378, 1}, \
-    {"probate(\307\205emal)activate - agreed\011sized(hopefulness\042\303\234n\303\257c\303\266d\303\251\342\200\224airliner(ponies, operator)rational(", 1, 100, 379, 11}, \
-    {"feudalism  replacement\042hesitanci'", 1, 33, 390, 3}, \
-    {"", 1, 0, 393, 0}, \
-    {"\342\205\260\342\205\261/\342\205\260\342\205\261\342\200\224callousness\302\240sized\011\303\274ber(\363\260\200\200)maxim electriciti  defensible'generalizations\302\240troubled  ", 1, 103, 393, 11}, \
-    {"hesitanci  ", 1, 11, 404, 1}, \
-    {"valenci'hesitanci\042electrical\302\240homologou\302\240bled\042\342\205\253\011conformabli(hissing\012Th\303\251 - agreed. dependent. ", 1, 96, 405, 11}, \
-    {"electriciti happy(revival!hopeful, hopefulness!tanned!electriciti\343\200\200caresses(feudalism\012\304\260stanbul\342\200\224rational(\363\260\200\200, ", 1, 114, 416, 12}, \
-    {"agreed  ", 1, 8, 428, 1}, \
-    {"filing\302\240\303\211COLE\302\240", 1, 16, 429, 2}, \
-    {"feed\343\200\200sky 42  ", 1, 15, 431, 3}, \
-    {"hopeful - sing. differentli\342\200\224xylophone'abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij'", 1, 111, 434, 5}, \
-    {"hissing)cease\302\240", 1, 15, 439, 2}, \
-    {"\352\231\256\302\240radicalli!gyroscopic\342\200\224electriciti!\342\205\260\342\205\261\343\200\200rational\342\200\224", 1, 60, 441, 6}, \
-    {"conditional!", 1, 12, 447, 1}, \
-    {"bowdlerize\302\240\303\211t\303\251. \316\221\316\230\316\227\316\235\316\221  abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij!electriciti adjustable\042irritant", 1, 133, 448, 7}, \
-    {"\363\260\200\200, ", 1, 6, 455, 1}, \
-    {"sensibiliti  ", 2, 13, 456, 1}, \
-    {"conditional\011\360\235\237\230\011radicalli\342\200\224cats'irritant)bled\343\200\200analogousli  valenci\342\200\224plastered\342\200\224angulariti\042ponies", 2, 102, 457, 11}, \
-    {"3.14. hopping\042\302\275\302\240", 2, 18, 468, 4}, \
-    {"ponies \316\221\316\230\316\227\316\235\316\221. \363\260\200\200. triplicate\302\240ties!triplicate sky, \303\274ber'", 2, 64, 472, 8}, \
-    {"airliner - plastered\342\200\224", 2, 23, 480, 2}, \
-    {"revival\343\200\200sing \320\234\320\276\321\201\320\272\320\262\320\260\042plastered\302\240ties'agreed\343\200\200x-ray\011Th\303\251(homologou gyroscopic\011probate\343\200\200\303\211t\303\251/", 2, 101, 482, 13}, \
-    {"a\360\237\230\200b/\303\211t\303\251 ", 2, 13, 495, 3}, \
-    {"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij, falling 3.14 - irritant!valenci\012formaliti\012a\360\237\230\200b, x\302\262(\307\205emal\012\363\260\200\200\343\200\200predication)roll, ", 2, 158, 498, 14}, \
-    {"\303\234n\303\257c\303\266d\303\251\042predication homologou\042radicalli!conformabli\302\240angulariti\343\200\200bled  activate!dependent)", 2, 95, 512, 9}, \
-    {"a  ", 2, 3, 521, 1}, \
-    {"airliner\302\240\316\221\316\230\316\227\316\235\316\221!adoption/relational\042xylophone. goodness - rational)motoring!3.14'adjustment)dot.ted'communism\343\200\200", 2, 117, 522, 14}, \
-    {"relationalabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijoscillators\011filing\011communism \342\205\267 sensitiviti!feudalism\012\360\235\237\230 activate\012e\314\201t\314\201e, \303\274ber, ", 2, 165, 536, 10}, \
-    {"electrical\302\240fizzed'decisiveness. conditional/abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij/", 2, 116, 546, 5}, \
-    {"\363\260\200\200\360\235\237\230/\357\254\201ne/goodness generalizations!differentli, ", 2, 53, 551, 5}, \
-    {"replacement. analogousli(tanned(\303\234n\303\257c\303\266d\303\251\012replacement", 2, 55, 556, 5}, \
-    {"\303\211COLE\042\342\205\260\342\205\261!operator'\320\234\320\276\321\201\320\272\320\262\320\260)conditional, x\302\262\302\240", 2, 54, 561, 6}, \
-    {"controllgeneralizationscease \355\225\234\352\265\255\354\226\264!hissing. hesitanci/filing/failing'homologous'hesitanci\011fizzed\011", 2, 101, 567, 9}, \
-    {"42(angulariti)relational(", 2, 25, 576, 3}, \
-    {"conditional!allowanceinference\302\240snake_case\042digitizer'x\302\262\343\200\200x\302\262(\304\260stanbul\012", 2, 73, 579, 8}, \
-    {"hopefulness\343\200\200falling\012sensitiviti\012\303\211t\303\251. adjustable'", 2, 52, 587, 5}, \
-    {"dependent/\303\211COLE  \357\277\277z)\303\211COLE)", 2, 30, 592, 4}, \
-    {"\314\201lead)maxim\302\240replacement is/\316\221\316\230\316\227\316\235\316\221, \314\201lead)feed. \357\277\277z, gyroscopic. dot.ted - ", 2, 82, 596, 11}, \
-    {"hissing/", 2, 8, 607, 1}, \
-    {"replacement, ", 2, 13, 608, 1}, \
-    {"conditional'\357\277\277z\342\200\224", 2, 19, 609, 2}, \
-    {"", 2, 0, 611, 0}, \
-    {"communism\011electrical\343\200\200happy\011replacement\042vietnamization!conditional  adoption)allowance(goodness, ", 2, 98, 611, 9}, \
-    {"electricalabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij(adjustablesensibiliti/adjustment\343\200\200hissing\012homologou\302\240valenci\342\200\224", 2, 145, 620, 6}, \
-    {"dot.ted, 42. dot.ted'tanned\012airliner, feudalism!dependent)ponies'\342\205\253. revival\342\200\224bled(filing. ", 2, 93, 626, 14}, \
-    {"\303\211t\303\251)\355\225\234\352\265\255\354\226\264, gyroscopic  irritant\343\200\200defensible - \303\234n\303\257c\303\266d\303\251  ", 2, 66, 640, 6}, \
-    {"\342\205\260\342\205\261\012sensibilitifalling\042fizzed(angularitiadjustment(maxim\012", 2, 60, 646, 5}, \
-    {"communism\302\240gyroscopic\042plasteredbled - a\302\240", 2, 41, 651, 4}, \
-    {"airliner ", 2, 9, 655, 1}, \
-    {"oscillators hissing\302\240dot.ted/irritant, \315\270\042", 2, 42, 656, 6}, \
-    {"vietnamization  filing)ties\011\315\270/maxim!replacement\012airliner\302\240cease\302\240\303\211t\303\251\012operator ", 2, 81, 662, 10}, \
-    {"42/fizzedvietnamization(replacement \303\211t\303\251!valenci, allowance\011\302\275)\360\235\237\230\302\240generalizations\042\342\221\240\342\221\241\302\240motoring(", 2, 103, 672, 11}, \
-    {"maxim!Th\303\251(maxim'", 2, 17, 683, 3}, \
-    {"conditional\012defensible. probate\011\352\231\256'x-ray(", 2, 42, 686, 6}, \
-    {"probate\343\200\200xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\307\205emal. radicalli!troubled'", 2, 107, 692, 4}, \
-    {"sing\342\200\224effective)angulariti\302\240triplicate\303\234n\303\257c\303\266d\303\251\302\240", 2, 52, 696, 4}, \
-    {"triplicate, sky. triplicate caresses. ", 3, 38, 700, 4}, \
-    {"Stra\303\237ee\314\201t\314\201e(electriciti!adjustment/adoption\342\200\224gyroscopic\042rational  conflated\011falling  ", 3, 89, 704, 8}, \
-    {"electriciti\011gyroscopic, valenci \303\211COLE - conformablielectrical!sized!\314\201lead. \355\225\234\352\265\255\354\226\264)", 3, 87, 712, 9}, \
-    {"decisiveness)\303\234n\303\257c\303\266d\303\251 - ponies'ponies!electrical\343\200\200effective/motoring\012differentli\011\303\274ber!", 3, 91, 721, 10}, \
-    {"feed\042", 3, 5, 731, 1}, \
-    {"\302\275\011feed. hesitanci(revival\012", 3, 27, 732, 4}, \
-    {"caresses, caress  \355\225\234\352\265\255\354\226\264, \360\235\237\230\342\200\224hopefulness\343\200\200replacement\343\200\200is'", 3, 67, 736, 7}, \
-    {"gyroscopichissing - sing\012conditional, happy'3.14 - failing(\342\205\253)valenci'abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij\011\303\211COLE  xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'", 3, 221, 743, 13}, \
-    {"bowdlerize\011", 3, 11, 756, 1}, \
-    {"", 3, 0, 757, 0}, \
-    {"roll\343\200\200analogousli\342\200\224\314\201lead(\303\234n\303\257c\303\266d\303\251\302\240", 3, 41, 757, 4}, \
-    {"sized - sized/is\342\200\224communism\012\315\270, dependent\011\315\270\012\355\225\234\352\265\255\354\226\264\343\200\200happy\011predication \303\274ber, ", 3, 83, 761, 12}, \
-    {"vileli\042dot.ted)goodness(electrical\012agreed/\314\201lead  predication\011rational\343\200\200\315\270 - ", 3, 78, 773, 11}, \
-    {"generalizations\342\200\224hissing\04242  sing. \303\211t\303\251\011adjustment\302\240defensible/sensitiviti\302\275\011na\303\257ve\343\200\200triplicate\012falling\012", 3, 107, 784, 11}, \
-    {"electriciti  na\303\257ve!", 3, 20, 795, 2}, \
-    {"revival\343\200\200vileli)decisiveness/decisiveness\360\237\230\200\011\342\221\240\342\221\241'goodness'sensitiviti(\355\225\234\352\265\255\354\226\264\012", 3, 85, 797, 8}, \
-    {"", 3, 0, 805, 0}, \
-    {"homologouhissing. \342\205\267\343\200\200communism  callousness'", 3, 47, 805, 4}, \
-    {"\342\205\260\342\205\261'sing\343\200\200", 3, 14, 809, 2}, \
-    {"communism/\303\274ber\342\200\224is\011x\302\262\012", 3, 25, 811, 4}, \
-    {"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij!sing\343\200\200analogousli. tanned\042replacement/be\303\211t\303\251/", 3, 118, 815, 6}, \
-    {"\302\275\342\200\224", 3, 5, 821, 1}, \
-    {"\355\225\234\352\265\255\354\226\264\012abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij)Stra\303\237ehappy formalize\342\200\224replacement  \342\205\260\342\205\261\042callousness/x\302\262  \303\211t\303\251/electriciti\011hissing", 3, 168, 822, 11}, \
-    {"\357\277\276(oscillators!agreed'hopping\302\240defensible)falling\011tanned. rate)digitizer. failing, ", 3, 84, 833, 9}, \
-    {"happy - ponies'a\360\237\230\200b\012hopefulness\343\200\200communism!gyroscopic!x\302\262\042\357\277\277z'", 3, 66, 842, 10}, \
-    {"airliner\011sized\302\240\342\221\240\342\221\241, operator\011valenci homologou decisiveness'formaliti\012\360\235\237\230 sensitivitibe/be  ", 3, 97, 852, 11}, \
-    {"\303\274ber - sensibiliti  \303\274ber  na\303\257ve\012cats  ties ", 3, 46, 863, 7}, \
-    {"\363\260\200\200\011revival\011maxim(\303\211t\303\251\042", 3, 25, 870, 5}, \
-    {"\303\211COLE ", 3, 7, 875, 1}, \
-    {"revival\343\200\200happy\012formalize)generalizations!sing. inference\302\240", 3, 59, 876, 6}, \
-    {"analogousli\011x-raysensitiviti - cats - ", 3, 38, 882, 5}, \
-    {"probate\342\200\224bled, \357\277\277z\042falling - x\302\262  \303\274ber\343\200\200", 3, 44, 887, 7}, \
-    {"agreed. callousness  \342\205\253\342\200\2243.14\042\357\277\276\012", 3, 36, 894, 5}, \
-    {"electriciti rational\342\200\224allowance, communism\342\200\224bowdlerize'valenci\042\303\211COLE\343\200\200xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\042", 3, 145, 899, 7}, \
-    {"\346\227\245\346\234\254\350\252\236. sized'feed/valenci, ponies  conditional", 3, 50, 906, 6}, \
-    {"feed\011filing\042angulariti - hesitanci!formalize - ", 3, 47, 912, 7}, \
-    {"", 3, 0, 919, 0}, \
-    {"\314\201lead electrical)\320\234\320\276\321\201\320\272\320\262\320\260!\360\237\230\200 bowdlerize\302\240irritant, is. \315\270 - sized\012irritant, adjustable\342\200\224", 3, 96, 919, 11}, \
-    {"", 3, 0, 930, 0}, \
-    {"", 3, 0, 930, 0}, \
-    {"42\343\200\200electrical, relational\352\231\256(\342\205\253\012caresses/dot.ted. \315\270, replacement. 3.14\342\200\224", 4, 77, 930, 9}, \
-    {"troubled  \357\254\201ne)sensibiliti\012\304\260stanbul\343\200\200\342\205\253conflated, \357\277\276  adoption, communism adjustable\042hopeful, ", 4, 99, 939, 9}, \
-    {"\303\211t\303\251(electrical  analogousli. \303\211COLE\343\200\200conformabli\042effective/conditional(", 4, 74, 948, 7}, \
-    {"homologou - ", 4, 12, 955, 1}, \
-    {"skyanalogousli)falling\343\200\200", 4, 25, 956, 2}, \
-    {"ties\342\200\224airliner)electrical'cats\343\200\200analogousli!gyroscopic adjustment\012\342\221\240\342\221\241'\303\211t\303\251snake_case\011digitizer  \316\221\316\230\316\227\316\235\316\221/", 4, 113, 958, 12}, \
-    {"adjustment\343\200\200", 4, 13, 970, 1}, \
-    {"", 4, 0, 971, 0}, \
-    {"adjustable(falling  radicallifalling\343\200\200revival\343\200\200a\360\237\230\200b \316\221\316\230\316\227\316\235\316\221, ponies\011is\042fizzed\342\205\260\342\205\261", 4, 90, 971, 10}, \
-    {"conditional\011a\360\237\230\200b\302\240\352\231\256\042formaliti!roll!electriciti. xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/tanned\342\200\224activate  \314\201lead\042", 4, 149, 981, 11}, \
-    {"\316\221\316\230\316\227\316\235\316\221/dependent, goodness  a\360\237\230\200b)dependent - \342\205\260\342\205\261. a  effective - \357\277\276\302\240", 4, 79, 992, 9}, \
-    {"bowdlerize\342\200\224\304\260stanbul  tanned'dot.ted, controll!operator\012callousnessangulariti\343\200\200troubled(ties\012Stra\303\237e/", 4, 104, 1001, 10}, \
-    {"gyroscopic(airliner'\315\270, ", 4, 24, 1011, 3}, \
-    {"inference\011sensitiviti  sensibiliti - a!caress(be, goodness!digitizer\343\200\200", 4, 71, 1014, 8}, \
-    {"relational  tieshomologou  ", 4, 27, 1022, 2}, \
-    {"motoring\302\240plastered abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij'Th\303\251'electrical!\342\205\253)bled!feudalism\011conformabli(bled\342\200\224relational\343\200\200", 4, 158, 1024, 11}, \
-    {"\303\274ber\042replacement\342\200\224\360\237\230\200  fizzed, \303\211t\303\251\011adoption\342\200\224hesitanci\343\200\200", 4, 63, 1035, 6}, \
-    {"radicalli'differentli(gyroscopic\343\200\200x\302\262 dependent  skyadoption'", 4, 62, 1041, 6}, \
-    {"feed  xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx)callousness\042", 4, 89, 1047, 3}, \
-    {"caresses'tanned\012", 4, 16, 1050, 2}, \
-    {"controll\343\200\200Stra\303\237e\012sing(cats'", 4, 29, 1052, 4}, \
-    {"motoring(motoring - irritant\343\200\200relational\042na\303\257ve)feudalisma\360\237\230\200b Stra\303\237e\011rational  \342\205\260\342\205\261/", 4, 90, 1056, 10}, \
-    {"airliner. callousness'formalize, electriciti \360\235\237\230. agreed\042happy/x\302\262\011Stra\303\237e\012", 4, 76, 1066, 9}, \
-    {"\304\260stanbul. x\302\262 - troubled. ", 4, 27, 1075, 3}, \
-    {"hopefulness - allowance  electrical\343\200\200troubled  feed\011\320\234\320\276\321\201\320\272\320\262\320\260\302\240caresses, conditional\343\200\200effective!plastered'defensible'e\314\201t\314\201e\011", 4, 130, 1078, 12}, \
-    {"homologou)\352\231\256!activate  electrical!falling\343\200\200tanned)caresses(callousness\343\200\200communism/", 4, 85, 1090, 9}, \
-    {"\352\231\256'triplicate  homologou'", 4, 26, 1099, 3}, \
-    {"a, digitizer\042na\303\257ve)xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxcallousness, predication)", 4, 115, 1102, 5}, \
-    {"\307\205emal\042revival. roll/triplicate'analogousli\042\302\275\343\200\200plastered\343\200\200\307\205emal'\357\277\277z, 42, \352\231\256. relational ", 4, 94, 1107, 12}, \
-    {"electrical  hopping(\357\277\277z\342\200\224\357\277\277z\012Th\303\251!caress\012", 4, 44, 1119, 6}, \
-    {"dependent\011vileli  ", 4, 18, 1125, 2}, \
-    {"\360\237\230\200. oscillators. communism\042", 4, 29, 1127, 3}, \
-    {"allowance\343\200\200agreed, \303\211COLE\011troubled\342\200\224feed\363\260\200\200!\363\260\200\200\042airliner, ", 4, 62, 1130, 7}, \
-    {"formalize\342\200\224callousness)analogousli, communism formative'\357\277\276  conformabli(\342\205\253\302\240\342\205\267. \303\211COLE\302\240\307\205emal\012communism\342\200\224", 4, 111, 1137, 11}, \
-    {"cats!", 4, 5, 1148, 1}, \
-    {"formative, inference  controll\342\200\224", 4, 33, 1149, 3}, \
-    {"", 4, 0, 1152, 0}, \
-    {"inference)filingabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij ", 4, 87, 1152, 2}, \
-    {"irritant)effective!adoption!defensible!e\314\201t\314\201e\342\205\267/ties\343\200\200homologou  \357\277\276  hissing\011x-ray(hopeful\302\240", 4, 96, 1154, 11}, \
-    {"sky\011sensibilitireplacement - sing\011effective)communism\342\200\224conditional. falling\343\200\200", 4, 79, 1165, 7}, \
-    {"probate)\342\205\260\342\205\261\042vileli\0123.14/effective  goodness. feed\342\200\224", 5, 55, 1172, 8}, \
-    {"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij - x\302\262\342\200\224hopping, hesitanci, ", 5, 99, 1180, 4}, \
-    {"\304\260stanbul\011rational)x\302\262)\360\235\237\230(plastered!", 5, 38, 1184, 5}, \
-    {"airliner)gyroscopic(\352\231\256\012", 5, 24, 1189, 3}, \
-    {"allowance\011homologou 3.14, ponies\012differentli(abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij\302\240agreed)\303\211COLE. conflated\012\315\270\343\200\200conditional, Th\303\251", 5, 164, 1192, 13}, \
-    {"x-ray\012digitizer\011\303\211COLE\042\314\201lead\302\240be(e\314\201t\314\201e'dot.ted  ", 5, 51, 1205, 9}, \
-    {"hopeful'\302\275, ", 5, 12, 1214, 2}, \
-    {"oscillators(adjustable/hesitanci\011controll\342\221\240\342\221\241  valencixxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx!is  irritant)rational)plastered\342\200\224rational\342\200\224", 5, 172, 1216, 10}, \
-    {"sky - vileli\012\352\231\256(be'e\314\201t\314\201e'\346\227\245\346\234\254\350\252\236!formative  \315\270\342\200\224hissing\343\200\200analogousli/", 5, 76, 1226, 10}, \
-    {"\357\254\201ne\342\200\224roll, effective, failing - ", 5, 35, 1236, 4}, \
-    {"bled\042", 5, 5, 1240, 1}, \
-    {"\346\227\245\346\234\254\350\252\236)cease/", 5, 16, 1241, 2}, \
-    {"adjustment(bled!gyroscopic - sensitiviti inference!communism \357\254\201ne\302\240Th\303\251'beconditional)allowance'", 5, 97, 1243, 10}, \
-    {"", 5, 0, 1253, 0}, \
-    {"adjustment\302\240sky  allowance\342\200\224oscillators\042caresses\302\240adoption, operator!irritant\343\200\200triplicate/rate/relational\012x\302\262\302\240", 5, 113, 1253, 12}, \
-    {"adjustment\302\240defensible)hissing  \303\211COLE\042effective  \304\260stanbul\042allowance. troubled!", 5, 80, 1265, 8}, \
-    {"Stra\303\237e\012\357\254\201ne/rational/\303\274ber\343\200\200", 5, 31, 1273, 4}, \
-    {"goodness, 42angulariti!filing\012", 5, 30, 1277, 3}, \
-    {"\360\237\230\200)airliner/homologou sing\303\211COLE oscillators ", 5, 47, 1280, 4}, \
-    {"vileli'conditional. \360\235\237\230 feudalism(\304\260stanbul!", 5, 45, 1284, 5}, \
-    {"", 5, 0, 1289, 0}, \
-    {"xylophone - hesitanci'", 5, 22, 1289, 2}, \
-    {"inference  tanned\042\357\277\277z!conformabli  \352\231\256\012bowdlerize(", 5, 51, 1291, 6}, \
-    {"\342\205\267  na\303\257ve\011feed\012sensibiliti(defensible \342\205\253\343\200\200\357\277\276. \302\275)hoppingreplacement\042\342\205\267, rational ", 5, 87, 1297, 10}, \
-    {"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij  revival. failing(", 5, 89, 1307, 3}, \
-    {"happy/generalizations\343\200\200gyroscopic \355\225\234\352\265\255\354\226\264!filing(replacement\0123.14\042electriciti/electrical, ", 5, 93, 1310, 10}, \
-    {"42'bowdlerize'is\011motoringreplacement. \303\274ber\343\200\200\342\205\253)replacement\011happy\302\240maxim, ", 5, 76, 1320, 9}, \
-    {"triplicate(\360\237\230\200\342\200\224bled. feudalism - generalizations(vietnamization. formative xylophone\012airliner!\357\277\277z!\357\254\201ne a\360\237\230\200b\042", 5, 115, 1329, 12}, \
-    {"angulariti  \360\237\230\200, communism\011", 5, 28, 1341, 2}, \
-    {"tanned\343\200\200conformabli sing(dependent\342\200\224\363\260\200\200'", 5, 43, 1343, 5}, \
-    {"\303\211t\303\251\042", 5, 6, 1348, 1}, \
-    {"\342\205\260\342\205\261\012\342\221\240\342\221\241!relational!hopeful, \303\234n\303\257c\303\266d\303\251\011electriciti\302\240Th\303\251(hopefulness\042feudalism\012vietnamization\012", 5, 101, 1349, 10}, \
-    {"3.14a'homologous\011vietnamization  radicalli - revival/adjustable\342\200\224", 5, 66, 1359, 7}, \
-    {"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij\342\200\224vietnamization, ", 5, 89, 1366, 2}, \
-    {"valenci(gyroscopic\011replacement, ", 5, 32, 1368, 3}, \
-    {"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij\302\240happy\343\200\200sensitiviti\042\363\260\200\200\302\240allowance\302\240revival!be!sky(\303\211COLE\342\200\224", 5, 133, 1371, 9}, \
-    {"", 5, 0, 1380, 0}, \
-    {"hopefulness, gyroscopic(controll  \355\225\234\352\265\255\354\226\264\302\240\302\275!formalize\342\200\224bowdlerize(predicationconflated\012", 5, 92, 1380, 8}, \
-    {"\357\254\201ne\011communism3.14(electriciti\302\240cats. digitizer'bled\343\200\200", 5, 56, 1388, 7}, \
-    {"\355\225\234\352\265\255\354\226\264'communism, \342\205\267\343\200\200\315\270\302\240conformabli  \315\270", 5, 46, 1395, 6}, \
-    {"ties\302\240feudalism\342\200\224angulariti  \316\221\316\230\316\227\316\235\316\221)Stra\303\237e'oscillators  \363\260\200\200(na\303\257ve\343\200\200failing. ", 6, 85, 1401, 9}, \
-    {"communismadoption. replacement\042inference!Th\303\251'3.14\302\240\363\260\200\200, dependent!activate\343\200\200tanned, generalizations. hopefulness - ", 6, 118, 1410, 12}, \
-    {"failing  \303\274ber \304\260stanbul(\303\211t\303\251!relational\042\342\205\267\042\360\235\237\230)", 6, 51, 1422, 7}, \
-    {"\303\234n\303\257c\303\266d\303\251\012\303\274ber\012xylophone\302\240", 6, 29, 1429, 3}, \
-    {"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij\042e\314\201t\314\201e  a. \357\277\277z/defensible, radicalli\042inference\012Stra\303\237e\342\200\224\360\235\237\230\342\200\224controll\302\240\304\260stanbul\011motoring\012", 6, 166, 1432, 12}, \
-    {"\342\205\260\342\205\261. airliner\302\240", 6, 18, 1444, 2}, \
-    {"skyx\302\262\012tanned(conditional\012conflated(e\314\201t\314\201e\342\200\224feed!xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\303\274ber\342\200\224\316\221\316\230\316\227\316\235\316\221/is/\315\270\011", 6, 146, 1446, 10}, \
-    {"\303\234n\303\257c\303\266d\303\251\303\234n\303\257c\303\266d\303\251\343\200\200conditional. formative'\360\235\237\230, hopeful. is\302\240\342\205\260\342\205\261/communism, ", 6, 85, 1456, 8}, \
-    {"\303\234n\303\257c\303\266d\303\251\042revival. adjustable\011\357\277\276\042controll'predication  \360\237\230\200\012\303\274ber\302\240adjustment dependent\011bled  fizzed\012", 6, 104, 1464, 10}, \
-    {"happyroll(\307\205emal/\303\234n\303\257c\303\266d\303\251, communism. ", 6, 41, 1474, 4}, \
-    {"Stra\303\237e'probate'irritant!controll  ", 6, 35, 1478, 4}, \
-    {"\355\225\234\352\265\255\354\226\264\342\200\224a\343\200\200dependent. adjustment", 6, 37, 1482, 4}, \
-    {"sensitiviti hesitanci)conditional\012falling\342\200\224controll, electriciti xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\042", 6, 137, 1486, 7}, \
-    {"x\302\262ponies  rational'maxim, ", 6, 27, 1493, 3}, \
-    {"", 6, 0, 1496, 0}, \
-    {"\357\277\276\343\200\200revival/vileli!x\302\262 dot.ted\012be roll", 6, 40, 1496, 7}, \
-    {"formalize'hesitanci'", 6, 20, 1503, 2}, \
-    {"controllties!\360\237\230\200 adjustment happy\302\240valenci\343\200\200abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijrational/activate homologou", 6, 143, 1505, 7}, \
-    {"", 6, 0, 1512, 0}, \
-    {"falling. 3.14 - hopeful\343\200\200conflated/\360\237\230\200/a\012", 6, 43, 1512, 6}, \
-    {"formative/predication\302\240ceasecontroll(\357\277\276\302\240", 6, 42, 1518, 3}, \
-    {"\357\277\277z(bled - hopeful)sensitiviti!differentlivalenci, adjustment)allowance homologou", 6, 82, 1521, 8}, \
-    {"formalize\302\240motoring'\342\221\240\342\221\241'\346\227\245\346\234\254\350\252\236)hopping. irritant\042sensitiviti\302\240radicalli\011sing\012controll - roll)generalizations\012", 6, 115, 1529, 12}, \
-    {"replacement\011revival'ponies\302\240\342\221\240\342\221\241\343\200\200\360\237\230\200\342\200\224\315\270", 6, 46, 1541, 5}, \
-    {"x-ray'radicalli  hopeful  ", 6, 26, 1546, 4}, \
-    {"3.14  \342\221\240\342\221\241\042xylophone  \357\254\201ne)\357\254\201ne\342\200\224\303\211COLE - ", 6, 47, 1550, 7}, \
-    {"\316\221\316\230\316\227\316\235\316\221\343\200\200vileli\042revival)rational defensible\342\200\224be  ", 6, 54, 1557, 6}, \
-    {"tanned!\342\205\260\342\205\261\011happy\011hopeful/\363\260\200\200 homologous)decisiveness\302\240replacement, \303\211COLE!motoring. \307\205emal)", 6, 95, 1563, 11}, \
-    {"conflated\343\200\200a\343\200\200falling\302\240roll)revival", 6, 37, 1574, 5}, \
-    {"electrical\011operator!effective\042e\314\201t\314\201e Th\303\251!callousness!", 6, 55, 1579, 6}, \
-    {"snake_case\343\200\200adjustable, plastered, oscillators\302\240", 6, 49, 1585, 5}, \
-    {"maxim\011hissing\302\240\303\234n\303\257c\303\266d\303\251(\303\211COLE\343\200\200probate\042oscillators\343\200\200x\302\262\343\200\200\360\237\230\200\302\240\363\260\200\200\302\240na\303\257ve\302\240", 6, 84, 1590, 9}, \
-    {"", 6, 0, 1599, 0}, \
-    {"\302\275'3.14 plastered. hesitanci\343\200\200conflateda\360\237\230\200b)", 6, 47, 1599, 7}, \
-    {"revival)\342\205\253effective\011sensibiliti\342\200\224plastered\012", 6, 45, 1606, 4}, \
-    {"hopeful\011snake_case/inference\343\200\200\316\221\316\230\316\227\316\235\316\221!communism \357\254\201ne(caresses'snake_case\012\314\201lead'callousness\343\200\200cease\343\200\200be/", 6, 110, 1610, 14}, \
-    {"\307\205emal/\357\254\201ne, abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij", 6, 84, 1624, 3}, \
-    {"hopefulness)\315\270\042callousness, cats\011roll\042motoring - maxim, \355\225\234\352\265\255\354\226\264motoring, ", 6, 75, 1627, 8}, \
-    {"", 6, 0, 1635, 0}, \
-    {"dependent\012maxim - sky decisiveness, be\012roll)predication - \320\234\320\276\321\201\320\272\320\262\320\260, allowance\012", 6, 82, 1635, 9}, \
-    {"\346\227\245\346\234\254\350\252\236probate  hopping\011adoption - \357\277\277z(probate\011", 7, 50, 1644, 40}, \
-    {"\357\254\201ne!predication/decisiveness'ties, goodness\042", 7, 46, 1684, 42}, \
-    {"\307\205emal/revival\342\200\224\357\254\201ne x-ray!xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\042", 7, 100, 1726, 93}, \
-    {"e\314\201t\314\201e\0113.14\012analogousli'hissing'\360\237\230\200\042hopefulfiling. is\342\200\224", 7, 58, 1819, 49}, \
-    {"predication(roll/\355\225\234\352\265\255\354\226\264\342\200\224be\011caress\343\200\200airliner. analogousli\342\200\224homologou ", 7, 75, 1868, 61}, \
-    {"airlinerroll - \316\221\316\230\316\227\316\235\316\221\011is\042\357\254\201ne  conditional\042conditional\342\200\224triplicate \320\234\320\276\321\201\320\272\320\262\320\260\343\200\200homologous\012gyroscopic(", 7, 110, 1929, 91}, \
-    {"", 7, 0, 2020, 0}, \
-    {"\360\235\237\230. ", 7, 6, 2020, 1}, \
-    {"homologous\343\200\200abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij\343\200\200\355\225\234\352\265\255\354\226\264(motoring/sensitiviti\042replacement. Stra\303\237e, ", 7, 139, 2021, 126}, \
-    {"gyroscopic)predication  \303\211COLE. differentli\343\200\200motoring'\303\211t\303\251\343\200\200", 7, 63, 2147, 54}, \
-    {"\357\277\277z/goodness\042failing rolldot.ted\342\200\224", 7, 36, 2201, 30}, \
-    {"filing\342\200\224ponies)xylophone\012troubled cats - is/3.14 fizzed!", 7, 57, 2231, 53}, \
-    {"sensibiliti\011\357\254\201ne - generalizations. 42\302\240motoring\302\240hopeful\343\200\200xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx)electriciti\042dependent. conformabli\012xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/\355\225\234\352\265\255\354\226\264!", 7, 248, 2284, 234}, \
-    {"hopping(failing/hopeful na\303\257ve\342\200\224replacement \342\205\260\342\205\261", 7, 51, 2518, 42}, \
-    {"goodness. Th\303\251\042formaliti/angulariti\342\200\224xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxsensibiliti", 7, 119, 2560, 114}, \
-    {"\360\237\230\200\342\200\224formaliti predication\342\200\224adjustment - agreed(formalize - aelectriciti\042digitizer!", 7, 86, 2674, 77}, \
-    {"falling  caresses  e\314\201t\314\201e. \352\231\256/snake_case troubled, agreed. probate \315\270\042", 7, 72, 2751, 65}, \
-    {"", 7, 0, 2816, 0}, \
-    {"hesitanci  happy'failing, \346\227\245\346\234\254\350\252\236\011\360\237\230\200 - bled\302\240\342\205\253\343\200\200", 7, 55, 2816, 39}, \
-    {"replacement\342\200\224ponies!ceasedecisiveness'roll!adoption  adoption - \303\211COLE\042rate\042\360\235\237\230(", 7, 82, 2855, 74}, \
-    {"callousness - electrical\042angulariti happy\012fizzed - hopeful!hopefulness\042", 7, 71, 2929, 69}, \
-    {"analogousli\343\200\200adjustment\011falling\012", 7, 33, 2998, 29}, \
-    {"sky, revival\343\200\200formative\011replacement analogousli)adjustment - ", 7, 62, 3027, 58}, \
-    {"defensible/electrical'filing - activate\343\200\200rate\342\200\224", 7, 49, 3085, 43}, \
-    {"", 7, 0, 3128, 0}, \
-    {"Th\303\251\342\200\224vietnamization 3.14\011hissing\01242, rate - revival", 7, 53, 3128, 48}, \
-    {"cease\342\200\224maxim\342\200\224happy\343\200\200sensibiliti  electriciti, ", 7, 50, 3176, 42}, \
-    {"sensitiviti\042digitizer\302\240\303\211COLE\302\240xylophone. feed, dependent\042tiesvietnamization\011", 7, 77, 3218, 72}, \
-    {"formaliti\012\302\275(activate/cats - \352\231\256\343\200\200is\012gyroscopic/", 7, 49, 3290, 42}, \
-    {"falling - radicalli\342\200\224airlinerties\011adjustment \307\205emal. abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij istroubled)", 7, 136, 3332, 131}, \
-    {"motoringrelational'e\314\201t\314\201e\042radicalli\342\200\224", 7, 39, 3463, 33}, \
-    {"goodness!", 7, 9, 3496, 7}, \
-    {"ponies!hopeful!sensitiviti'\357\254\201ne\302\240agreed!\357\254\201ne!3.14(vietnamization\011feed)caress\342\200\224predication, ", 7, 94, 3503, 85}, \
-    {"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij\342\205\260\342\205\261hopefulness(agreed \357\277\276\0113.14(", 7, 104, 3588, 96}, \
-    {"dot.ted - bled\012sensitiviti, ", 7, 28, 3684, 26}, \
-    {"\357\277\277z  sing(radicalli\011effective\343\200\200ties. relational, hesitanci\042caresseshopefulness  \303\234n\303\257c\303\266d\303\251 - \316\221\316\230\316\227\316\235\316\221!", 7, 107, 3710, 92}, \
-    {"\363\260\200\200'agreed\042falling\343\200\200snake_case\011controll\342\200\224", 7, 44, 3802, 35}, \
-    {"operator\042oscillators!\303\211t\303\251\342\200\224digitizer - ", 7, 41, 3837, 35}, \
-    {"rational\011electrical\012callousness\011sized\011snake_case\011ponies, bowdlerize/agreed!triplicate!goodness\012\304\260stanbul ", 7, 105, 3872, 102}, \
-    {"\355\225\234\352\265\255\354\226\264\011plastered", 7, 19, 3974, 11}, \
-    {"oscillators'sky\011valenci(formalize  radicalli. analogousli(effective\302\240failing. is. \342\221\240\342\221\241\343\200\200\315\270)tanned/", 8, 101, 3985, 91}, \
-    {"conflated xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\302\240activate\012\303\211COLE\042relational\342\200\224electrical. feudalism, ", 8, 134, 4076, 128}, \
-    {"defensible - radicalli'sized\011hesitanci \303\211COLE)hesitanci)gyroscopic'ties/x-ray - revival\343\200\200", 8, 90, 4204, 85}, \
-    {"caress\011sensibiliti\012filing'activate(", 8, 35, 4289, 33}, \
-    {"revival'\314\201lead - radicalli\042\363\260\200\200  cats - failing/oscillators\042\302\275/roll\343\200\200\307\205emal\011agreed\011", 8, 84, 4322, 74}, \
-    {"feed\012adjustable\302\240\363\260\200\200  agreed - communism(", 8, 42, 4396, 36}, \
-    {"effective\011conditional\042caress. adjustable!decisiveness, ", 8, 55, 4432, 53}, \
-    {"agreed  operator'goodness - formalize \342\205\267\302\240snake_case", 8, 53, 4485, 48}, \
-    {"snake_case\012xylophone\011\316\221\316\230\316\227\316\235\316\221\011generalizations'caresses xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx(oscillators - formative/probate(", 8, 160, 4533, 153}, \
-    {"roll)x\302\262'motoring, relational\342\200\224activate. sensibiliti\343\200\200callousness, inference\011na\303\257ve. ", 8, 87, 4686, 79}, \
-    {"sky\011airliner\302\240", 8, 14, 4765, 11}, \
-    {"sized\012\316\221\316\230\316\227\316\235\316\221\011feed(hopeful'", 8, 30, 4776, 23}, \
-    {"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij bebowdlerize\302\240effective. falling(goodness. rate\343\200\20042)\342\205\253 - xylophone\012predication  ", 8, 153, 4799, 146}, \
-    {"bled\011adoption  x\302\262\357\254\201ne'probate\012", 8, 32, 4945, 27}, \
-    {"rational\343\200\200a(digitizer\011predication'\360\235\237\230gyroscopic\302\240vietnamization\011digitizer!hopping  irritant)hesitanci\012bowdlerize\342\200\224", 8, 117, 4972, 107}, \
-    {"irritant\042", 8, 9, 5079, 7}, \
-    {"na\303\257ve/be\302\240roll  adjustable\012", 8, 28, 5086, 24}, \
-    {"feudalism\342\200\224sensitiviti(\314\201lead\342\200\224", 8, 33, 5110, 26}, \
-    {"ties\012\303\211COLE)xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\302\240adjustable\042\357\277\276\011probate - ties\343\200\200a\360\237\230\200b(\303\274ber\011operator, activate)adjustable\042", 8, 159, 5136, 147}, \
-    {"roll \346\227\245\346\234\254\350\252\236\302\240xylophone'\307\205emalcease  \355\225\234\352\265\255\354\226\264\342\200\224feudalism!failing(\357\277\276 filing\011adjustable(", 8, 91, 5283, 71}, \
-    {"relational'callousness sensitiviti\302\240agreed\302\240cease\012\304\260stanbulformaliti)\316\221\316\230\316\227\316\235\316\221'troubled ", 8, 89, 5354, 79}, \
-    {"\320\234\320\276\321\201\320\272\320\262\320\260!\357\277\276\343\200\200", 8, 19, 5433, 7}, \
-    {"rate\343\200\200oscillators\012maxim  fizzed\343\200\200angulariti\302\240hissing(triplicate\342\200\224\302\275(\346\227\245\346\234\254\350\252\236\012homologou(hopping\343\200\200effective. ", 8, 112, 5440, 94}, \
-    {"ponies\343\200\200revival!rate!", 8, 22, 5534, 18}, \
-    {"\304\260stanbul'", 8, 10, 5552, 7}, \
-    {"conflated'dot.ted\011\316\221\316\230\316\227\316\235\316\221/maxim\012", 8, 35, 5559, 28}, \
-    {"e\314\201t\314\201e - analogouslioscillators)goodness\011motoring abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij. xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  analogousli!allowance irritant\342\200\224predication. dependent\042", 8, 251, 5587, 245}, \
-    {"electriciti'sensitiviticaresses(cease!\352\231\256\011conflated!plastered. ", 8, 63, 5832, 59}, \
-    {"revival)rational", 8, 16, 5891, 14}, \
-    {"e\314\201t\314\201e\012\357\254\201ne  sensitiviti\042", 8, 27, 5905, 21}, \
-    {"42, inference)vietnamization  communism\012falling!be/caresses!sized(", 8, 66, 5926, 64}, \
-    {"\363\260\200\200 - 3.14 tanned(motoring is\302\240triplicatefalling\342\200\224maxim  3.14(bowdlerize!digitizer)decisiveness'", 8, 98, 5990, 90}, \
-    {"angulariti/\342\205\267!angularitidot.ted\343\200\200failing'vietnamization  rational'", 8, 68, 6080, 62}, \
-    {"hopefulness, Stra\303\237e - ", 8, 23, 6142, 20}, \
-    {"", 8, 0, 6162, 0}, \
-    {"", 8, 0, 6162, 0}, \
-    {"electriciti\343\200\200plastered(a(homologou)irritant)filing\042angulariti. ", 8, 64, 6162, 60}, \
-    {"42/", 8, 3, 6222, 1}, \
-    {"vietnamization\042goodness  ponies(failing\042digitizer\012", 8, 50, 6223, 48}, \
-    {"motoring\343\200\200oscillators/\360\237\230\200\012sensitiviti xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 8, 110, 6271, 103}, \
+    {"\316\237\316\224\316\237\316\243 \316\277\316\264\316\277\317\202", 0, 17, 245, 2}, \
+    {"ponies!callousness - agreed)homologou cats\342\200\224", 1, 45, 247, 5}, \
+    {"electriciti/\316\221\316\230\316\227\316\235\316\221\302\240revival)generalizations  analogousli\302\240", 1, 62, 252, 5}, \
+    {"plastered \363\260\200\200\012", 1, 15, 257, 2}, \
+    {"goodness\302\240adoption\012\342\205\267!conditional(e\314\201t\314\201e'\303\274ber\342\200\224", 1, 51, 259, 6}, \
+    {"Stra\303\237e/\320\234\320\276\321\201\320\272\320\262\320\260!\303\234n\303\257c\303\266d\303\251\011airliner!xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx(motoring(", 1, 122, 265, 6}, \
+    {"angulariti\042goodness)\320\234\320\276\321\201\320\272\320\262\320\260  feed\012differentligoodness'", 1, 59, 271, 5}, \
+    {"angulariti\343\200\200gyroscopicmaximdifferentli\011agreed\342\200\224\315\270\302\240decisiveness'caresses(\363\260\200\200 cats/", 1, 85, 276, 8}, \
+    {"", 1, 0, 284, 0}, \
+    {"failing)", 1, 8, 284, 1}, \
+    {"activatefalling  formaliti - \357\254\201ne  bowdlerize - hopping!a\342\200\224\314\201lead\012\360\237\230\200\342\200\224rate'xylophone(", 1, 90, 285, 9}, \
+    {"", 1, 0, 294, 0}, \
+    {"\346\227\245\346\234\254\350\252\236 - electrical - dot.ted\302\240ponies\012conflated - \342\205\267)radicalli homologou decisiveness/", 1, 90, 294, 10}, \
+    {"maxim(\342\205\260\342\205\261  homologou", 1, 23, 304, 3}, \
+    {"relational(goodness!\303\211COLE\012hissing!sky\343\200\200\346\227\245\346\234\254\350\252\236/is  conformabli poniesairliner\042defensible\011rational\011", 1, 102, 307, 11}, \
+    {"probate - angulariti\011conditional(angulariti!caresses \307\205emal\011\357\277\276\302\240", 1, 65, 318, 6}, \
+    {"bowdlerize. cease/cats. sensitiviti/rate, x\302\262\011bowdlerize(defensible\342\200\224", 1, 70, 324, 8}, \
+    {"failing - ties\343\200\200triplicate\343\200\200digitizer\302\24042/angulariti)", 1, 55, 332, 6}, \
+    {"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx - gyroscopic\342\200\224caress rate(vietnamization. allowance\342\200\2243.14\012happy\042formaliti'relational\011", 1, 158, 338, 11}, \
+    {"operator)a\011\342\221\240\342\221\241'hopeful, failing!homologous, \302\275. ", 1, 51, 349, 7}, \
+    {"electriciti\011motoring, hoppingairliner\302\240maxim, xylophone\011angulariti - ", 1, 69, 356, 6}, \
+    {"42. \352\231\256\012roll\343\200\200hesitanci. roll \342\205\260\342\205\261)dependent!be. sensibiliti'", 1, 64, 362, 9}, \
+    {"vietnamization)", 1, 15, 371, 1}, \
+    {"\360\235\237\230\011adjustable\011\303\211t\303\251\012\307\205emal'valenci\342\200\224defensiblecontroll\302\240vileli - \360\237\230\200 conformabli\342\200\224", 1, 87, 372, 8}, \
+    {"\303\234n\303\257c\303\266d\303\251)", 1, 12, 380, 1}, \
+    {"probate(\307\205emal)activate - agreed\011sized(hopefulness\042\303\234n\303\257c\303\266d\303\251\342\200\224airliner(ponies, operator)rational(", 1, 100, 381, 11}, \
+    {"feudalism  replacement\042hesitanci'", 1, 33, 392, 3}, \
+    {"", 1, 0, 395, 0}, \
+    {"\342\205\260\342\205\261/\342\205\260\342\205\261\342\200\224callousness\302\240sized\011\303\274ber(\363\260\200\200)maxim electriciti  defensible'generalizations\302\240troubled  ", 1, 103, 395, 11}, \
+    {"hesitanci  ", 1, 11, 406, 1}, \
+    {"valenci'hesitanci\042electrical\302\240homologou\302\240bled\042\342\205\253\011conformabli(hissing\012Th\303\251 - agreed. dependent. ", 1, 96, 407, 11}, \
+    {"electriciti happy(revival!hopeful, hopefulness!tanned!electriciti\343\200\200caresses(feudalism\012\304\260stanbul\342\200\224rational(\363\260\200\200, ", 1, 114, 418, 12}, \
+    {"agreed  ", 1, 8, 430, 1}, \
+    {"filing\302\240\303\211COLE\302\240", 1, 16, 431, 2}, \
+    {"feed\343\200\200sky 42  ", 1, 15, 433, 3}, \
+    {"hopeful - sing. differentli\342\200\224xylophone'abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij'", 1, 111, 436, 5}, \
+    {"hissing)cease\302\240", 1, 15, 441, 2}, \
+    {"\352\231\256\302\240radicalli!gyroscopic\342\200\224electriciti!\342\205\260\342\205\261\343\200\200rational\342\200\224", 1, 60, 443, 6}, \
+    {"conditional!", 1, 12, 449, 1}, \
+    {"bowdlerize\302\240\303\211t\303\251. \316\221\316\230\316\227\316\235\316\221  abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij!electriciti adjustable\042irritant", 1, 133, 450, 7}, \
+    {"\363\260\200\200, ", 1, 6, 457, 1}, \
+    {"sensibiliti  ", 2, 13, 458, 1}, \
+    {"conditional\011\360\235\237\230\011radicalli\342\200\224cats'irritant)bled\343\200\200analogousli  valenci\342\200\224plastered\342\200\224angulariti\042ponies", 2, 102, 459, 11}, \
+    {"3.14. hopping\042\302\275\302\240", 2, 18, 470, 4}, \
+    {"ponies \316\221\316\230\316\227\316\235\316\221. \363\260\200\200. triplicate\302\240ties!triplicate sky, \303\274ber'", 2, 64, 474, 8}, \
+    {"airliner - plastered\342\200\224", 2, 23, 482, 2}, \
+    {"revival\343\200\200sing \320\234\320\276\321\201\320\272\320\262\320\260\042plastered\302\240ties'agreed\343\200\200x-ray\011Th\303\251(homologou gyroscopic\011probate\343\200\200\303\211t\303\251/", 2, 101, 484, 13}, \
+    {"a\360\237\230\200b/\303\211t\303\251 ", 2, 13, 497, 3}, \
+    {"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij, falling 3.14 - irritant!valenci\012formaliti\012a\360\237\230\200b, x\302\262(\307\205emal\012\363\260\200\200\343\200\200predication)roll, ", 2, 158, 500, 14}, \
+    {"\303\234n\303\257c\303\266d\303\251\042predication homologou\042radicalli!conformabli\302\240angulariti\343\200\200bled  activate!dependent)", 2, 95, 514, 9}, \
+    {"a  ", 2, 3, 523, 1}, \
+    {"airliner\302\240\316\221\316\230\316\227\316\235\316\221!adoption/relational\042xylophone. goodness - rational)motoring!3.14'adjustment)dot.ted'communism\343\200\200", 2, 117, 524, 14}, \
+    {"relationalabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijoscillators\011filing\011communism \342\205\267 sensitiviti!feudalism\012\360\235\237\230 activate\012e\314\201t\314\201e, \303\274ber, ", 2, 165, 538, 10}, \
+    {"electrical\302\240fizzed'decisiveness. conditional/abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij/", 2, 116, 548, 5}, \
+    {"\363\260\200\200\360\235\237\230/\357\254\201ne/goodness generalizations!differentli, ", 2, 53, 553, 5}, \
+    {"replacement. analogousli(tanned(\303\234n\303\257c\303\266d\303\251\012replacement", 2, 55, 558, 5}, \
+    {"\303\211COLE\042\342\205\260\342\205\261!operator'\320\234\320\276\321\201\320\272\320\262\320\260)conditional, x\302\262\302\240", 2, 54, 563, 6}, \
+    {"controllgeneralizationscease \355\225\234\352\265\255\354\226\264!hissing. hesitanci/filing/failing'homologous'hesitanci\011fizzed\011", 2, 101, 569, 9}, \
+    {"42(angulariti)relational(", 2, 25, 578, 3}, \
+    {"conditional!allowanceinference\302\240snake_case\042digitizer'x\302\262\343\200\200x\302\262(\304\260stanbul\012", 2, 73, 581, 8}, \
+    {"hopefulness\343\200\200falling\012sensitiviti\012\303\211t\303\251. adjustable'", 2, 52, 589, 5}, \
+    {"dependent/\303\211COLE  \357\277\277z)\303\211COLE)", 2, 30, 594, 4}, \
+    {"\314\201lead)maxim\302\240replacement is/\316\221\316\230\316\227\316\235\316\221, \314\201lead)feed. \357\277\277z, gyroscopic. dot.ted - ", 2, 82, 598, 11}, \
+    {"hissing/", 2, 8, 609, 1}, \
+    {"replacement, ", 2, 13, 610, 1}, \
+    {"conditional'\357\277\277z\342\200\224", 2, 19, 611, 2}, \
+    {"", 2, 0, 613, 0}, \
+    {"communism\011electrical\343\200\200happy\011replacement\042vietnamization!conditional  adoption)allowance(goodness, ", 2, 98, 613, 9}, \
+    {"electricalabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij(adjustablesensibiliti/adjustment\343\200\200hissing\012homologou\302\240valenci\342\200\224", 2, 145, 622, 6}, \
+    {"dot.ted, 42. dot.ted'tanned\012airliner, feudalism!dependent)ponies'\342\205\253. revival\342\200\224bled(filing. ", 2, 93, 628, 14}, \
+    {"\303\211t\303\251)\355\225\234\352\265\255\354\226\264, gyroscopic  irritant\343\200\200defensible - \303\234n\303\257c\303\266d\303\251  ", 2, 66, 642, 6}, \
+    {"\342\205\260\342\205\261\012sensibilitifalling\042fizzed(angularitiadjustment(maxim\012", 2, 60, 648, 5}, \
+    {"communism\302\240gyroscopic\042plasteredbled - a\302\240", 2, 41, 653, 4}, \
+    {"airliner ", 2, 9, 657, 1}, \
+    {"oscillators hissing\302\240dot.ted/irritant, \315\270\042", 2, 42, 658, 6}, \
+    {"vietnamization  filing)ties\011\315\270/maxim!replacement\012airliner\302\240cease\302\240\303\211t\303\251\012operator ", 2, 81, 664, 10}, \
+    {"42/fizzedvietnamization(replacement \303\211t\303\251!valenci, allowance\011\302\275)\360\235\237\230\302\240generalizations\042\342\221\240\342\221\241\302\240motoring(", 2, 103, 674, 11}, \
+    {"maxim!Th\303\251(maxim'", 2, 17, 685, 3}, \
+    {"conditional\012defensible. probate\011\352\231\256'x-ray(", 2, 42, 688, 6}, \
+    {"probate\343\200\200xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\307\205emal. radicalli!troubled'", 2, 107, 694, 4}, \
+    {"sing\342\200\224effective)angulariti\302\240triplicate\303\234n\303\257c\303\266d\303\251\302\240", 2, 52, 698, 4}, \
+    {"triplicate, sky. triplicate caresses. ", 3, 38, 702, 4}, \
+    {"Stra\303\237ee\314\201t\314\201e(electriciti!adjustment/adoption\342\200\224gyroscopic\042rational  conflated\011falling  ", 3, 89, 706, 8}, \
+    {"electriciti\011gyroscopic, valenci \303\211COLE - conformablielectrical!sized!\314\201lead. \355\225\234\352\265\255\354\226\264)", 3, 87, 714, 9}, \
+    {"decisiveness)\303\234n\303\257c\303\266d\303\251 - ponies'ponies!electrical\343\200\200effective/motoring\012differentli\011\303\274ber!", 3, 91, 723, 10}, \
+    {"feed\042", 3, 5, 733, 1}, \
+    {"\302\275\011feed. hesitanci(revival\012", 3, 27, 734, 4}, \
+    {"caresses, caress  \355\225\234\352\265\255\354\226\264, \360\235\237\230\342\200\224hopefulness\343\200\200replacement\343\200\200is'", 3, 67, 738, 7}, \
+    {"gyroscopichissing - sing\012conditional, happy'3.14 - failing(\342\205\253)valenci'abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij\011\303\211COLE  xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'", 3, 221, 745, 13}, \
+    {"bowdlerize\011", 3, 11, 758, 1}, \
+    {"", 3, 0, 759, 0}, \
+    {"roll\343\200\200analogousli\342\200\224\314\201lead(\303\234n\303\257c\303\266d\303\251\302\240", 3, 41, 759, 4}, \
+    {"sized - sized/is\342\200\224communism\012\315\270, dependent\011\315\270\012\355\225\234\352\265\255\354\226\264\343\200\200happy\011predication \303\274ber, ", 3, 83, 763, 12}, \
+    {"vileli\042dot.ted)goodness(electrical\012agreed/\314\201lead  predication\011rational\343\200\200\315\270 - ", 3, 78, 775, 11}, \
+    {"generalizations\342\200\224hissing\04242  sing. \303\211t\303\251\011adjustment\302\240defensible/sensitiviti\302\275\011na\303\257ve\343\200\200triplicate\012falling\012", 3, 107, 786, 11}, \
+    {"electriciti  na\303\257ve!", 3, 20, 797, 2}, \
+    {"revival\343\200\200vileli)decisiveness/decisiveness\360\237\230\200\011\342\221\240\342\221\241'goodness'sensitiviti(\355\225\234\352\265\255\354\226\264\012", 3, 85, 799, 8}, \
+    {"", 3, 0, 807, 0}, \
+    {"homologouhissing. \342\205\267\343\200\200communism  callousness'", 3, 47, 807, 4}, \
+    {"\342\205\260\342\205\261'sing\343\200\200", 3, 14, 811, 2}, \
+    {"communism/\303\274ber\342\200\224is\011x\302\262\012", 3, 25, 813, 4}, \
+    {"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij!sing\343\200\200analogousli. tanned\042replacement/be\303\211t\303\251/", 3, 118, 817, 6}, \
+    {"\302\275\342\200\224", 3, 5, 823, 1}, \
+    {"\355\225\234\352\265\255\354\226\264\012abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij)Stra\303\237ehappy formalize\342\200\224replacement  \342\205\260\342\205\261\042callousness/x\302\262  \303\211t\303\251/electriciti\011hissing", 3, 168, 824, 11}, \
+    {"\357\277\276(oscillators!agreed'hopping\302\240defensible)falling\011tanned. rate)digitizer. failing, ", 3, 84, 835, 9}, \
+    {"happy - ponies'a\360\237\230\200b\012hopefulness\343\200\200communism!gyroscopic!x\302\262\042\357\277\277z'", 3, 66, 844, 10}, \
+    {"airliner\011sized\302\240\342\221\240\342\221\241, operator\011valenci homologou decisiveness'formaliti\012\360\235\237\230 sensitivitibe/be  ", 3, 97, 854, 11}, \
+    {"\303\274ber - sensibiliti  \303\274ber  na\303\257ve\012cats  ties ", 3, 46, 865, 7}, \
+    {"\363\260\200\200\011revival\011maxim(\303\211t\303\251\042", 3, 25, 872, 5}, \
+    {"\303\211COLE ", 3, 7, 877, 1}, \
+    {"revival\343\200\200happy\012formalize)generalizations!sing. inference\302\240", 3, 59, 878, 6}, \
+    {"analogousli\011x-raysensitiviti - cats - ", 3, 38, 884, 5}, \
+    {"probate\342\200\224bled, \357\277\277z\042falling - x\302\262  \303\274ber\343\200\200", 3, 44, 889, 7}, \
+    {"agreed. callousness  \342\205\253\342\200\2243.14\042\357\277\276\012", 3, 36, 896, 5}, \
+    {"electriciti rational\342\200\224allowance, communism\342\200\224bowdlerize'valenci\042\303\211COLE\343\200\200xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\042", 3, 145, 901, 7}, \
+    {"\346\227\245\346\234\254\350\252\236. sized'feed/valenci, ponies  conditional", 3, 50, 908, 6}, \
+    {"feed\011filing\042angulariti - hesitanci!formalize - ", 3, 47, 914, 7}, \
+    {"", 3, 0, 921, 0}, \
+    {"\314\201lead electrical)\320\234\320\276\321\201\320\272\320\262\320\260!\360\237\230\200 bowdlerize\302\240irritant, is. \315\270 - sized\012irritant, adjustable\342\200\224", 3, 96, 921, 11}, \
+    {"", 3, 0, 932, 0}, \
+    {"", 3, 0, 932, 0}, \
+    {"42\343\200\200electrical, relational\352\231\256(\342\205\253\012caresses/dot.ted. \315\270, replacement. 3.14\342\200\224", 4, 77, 932, 9}, \
+    {"troubled  \357\254\201ne)sensibiliti\012\304\260stanbul\343\200\200\342\205\253conflated, \357\277\276  adoption, communism adjustable\042hopeful, ", 4, 99, 941, 9}, \
+    {"\303\211t\303\251(electrical  analogousli. \303\211COLE\343\200\200conformabli\042effective/conditional(", 4, 74, 950, 7}, \
+    {"homologou - ", 4, 12, 957, 1}, \
+    {"skyanalogousli)falling\343\200\200", 4, 25, 958, 2}, \
+    {"ties\342\200\224airliner)electrical'cats\343\200\200analogousli!gyroscopic adjustment\012\342\221\240\342\221\241'\303\211t\303\251snake_case\011digitizer  \316\221\316\230\316\227\316\235\316\221/", 4, 113, 960, 12}, \
+    {"adjustment\343\200\200", 4, 13, 972, 1}, \
+    {"", 4, 0, 973, 0}, \
+    {"adjustable(falling  radicallifalling\343\200\200revival\343\200\200a\360\237\230\200b \316\221\316\230\316\227\316\235\316\221, ponies\011is\042fizzed\342\205\260\342\205\261", 4, 90, 973, 10}, \
+    {"conditional\011a\360\237\230\200b\302\240\352\231\256\042formaliti!roll!electriciti. xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/tanned\342\200\224activate  \314\201lead\042", 4, 149, 983, 11}, \
+    {"\316\221\316\230\316\227\316\235\316\221/dependent, goodness  a\360\237\230\200b)dependent - \342\205\260\342\205\261. a  effective - \357\277\276\302\240", 4, 79, 994, 9}, \
+    {"bowdlerize\342\200\224\304\260stanbul  tanned'dot.ted, controll!operator\012callousnessangulariti\343\200\200troubled(ties\012Stra\303\237e/", 4, 104, 1003, 10}, \
+    {"gyroscopic(airliner'\315\270, ", 4, 24, 1013, 3}, \
+    {"inference\011sensitiviti  sensibiliti - a!caress(be, goodness!digitizer\343\200\200", 4, 71, 1016, 8}, \
+    {"relational  tieshomologou  ", 4, 27, 1024, 2}, \
+    {"motoring\302\240plastered abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij'Th\303\251'electrical!\342\205\253)bled!feudalism\011conformabli(bled\342\200\224relational\343\200\200", 4, 158, 1026, 11}, \
+    {"\303\274ber\042replacement\342\200\224\360\237\230\200  fizzed, \303\211t\303\251\011adoption\342\200\224hesitanci\343\200\200", 4, 63, 1037, 6}, \
+    {"radicalli'differentli(gyroscopic\343\200\200x\302\262 dependent  skyadoption'", 4, 62, 1043, 6}, \
+    {"feed  xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx)callousness\042", 4, 89, 1049, 3}, \
+    {"caresses'tanned\012", 4, 16, 1052, 2}, \
+    {"controll\343\200\200Stra\303\237e\012sing(cats'", 4, 29, 1054, 4}, \
+    {"motoring(motoring - irritant\343\200\200relational\042na\303\257ve)feudalisma\360\237\230\200b Stra\303\237e\011rational  \342\205\260\342\205\261/", 4, 90, 1058, 10}, \
+    {"airliner. callousness'formalize, electriciti \360\235\237\230. agreed\042happy/x\302\262\011Stra\303\237e\012", 4, 76, 1068, 9}, \
+    {"\304\260stanbul. x\302\262 - troubled. ", 4, 27, 1077, 3}, \
+    {"hopefulness - allowance  electrical\343\200\200troubled  feed\011\320\234\320\276\321\201\320\272\320\262\320\260\302\240caresses, conditional\343\200\200effective!plastered'defensible'e\314\201t\314\201e\011", 4, 130, 1080, 12}, \
+    {"homologou)\352\231\256!activate  electrical!falling\343\200\200tanned)caresses(callousness\343\200\200communism/", 4, 85, 1092, 9}, \
+    {"\352\231\256'triplicate  homologou'", 4, 26, 1101, 3}, \
+    {"a, digitizer\042na\303\257ve)xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxcallousness, predication)", 4, 115, 1104, 5}, \
+    {"\307\205emal\042revival. roll/triplicate'analogousli\042\302\275\343\200\200plastered\343\200\200\307\205emal'\357\277\277z, 42, \352\231\256. relational ", 4, 94, 1109, 12}, \
+    {"electrical  hopping(\357\277\277z\342\200\224\357\277\277z\012Th\303\251!caress\012", 4, 44, 1121, 6}, \
+    {"dependent\011vileli  ", 4, 18, 1127, 2}, \
+    {"\360\237\230\200. oscillators. communism\042", 4, 29, 1129, 3}, \
+    {"allowance\343\200\200agreed, \303\211COLE\011troubled\342\200\224feed\363\260\200\200!\363\260\200\200\042airliner, ", 4, 62, 1132, 7}, \
+    {"formalize\342\200\224callousness)analogousli, communism formative'\357\277\276  conformabli(\342\205\253\302\240\342\205\267. \303\211COLE\302\240\307\205emal\012communism\342\200\224", 4, 111, 1139, 11}, \
+    {"cats!", 4, 5, 1150, 1}, \
+    {"formative, inference  controll\342\200\224", 4, 33, 1151, 3}, \
+    {"", 4, 0, 1154, 0}, \
+    {"inference)filingabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij ", 4, 87, 1154, 2}, \
+    {"irritant)effective!adoption!defensible!e\314\201t\314\201e\342\205\267/ties\343\200\200homologou  \357\277\276  hissing\011x-ray(hopeful\302\240", 4, 96, 1156, 11}, \
+    {"sky\011sensibilitireplacement - sing\011effective)communism\342\200\224conditional. falling\343\200\200", 4, 79, 1167, 7}, \
+    {"probate)\342\205\260\342\205\261\042vileli\0123.14/effective  goodness. feed\342\200\224", 5, 55, 1174, 8}, \
+    {"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij - x\302\262\342\200\224hopping, hesitanci, ", 5, 99, 1182, 4}, \
+    {"\304\260stanbul\011rational)x\302\262)\360\235\237\230(plastered!", 5, 38, 1186, 5}, \
+    {"airliner)gyroscopic(\352\231\256\012", 5, 24, 1191, 3}, \
+    {"allowance\011homologou 3.14, ponies\012differentli(abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij\302\240agreed)\303\211COLE. conflated\012\315\270\343\200\200conditional, Th\303\251", 5, 164, 1194, 13}, \
+    {"x-ray\012digitizer\011\303\211COLE\042\314\201lead\302\240be(e\314\201t\314\201e'dot.ted  ", 5, 51, 1207, 9}, \
+    {"hopeful'\302\275, ", 5, 12, 1216, 2}, \
+    {"oscillators(adjustable/hesitanci\011controll\342\221\240\342\221\241  valencixxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx!is  irritant)rational)plastered\342\200\224rational\342\200\224", 5, 172, 1218, 10}, \
+    {"sky - vileli\012\352\231\256(be'e\314\201t\314\201e'\346\227\245\346\234\254\350\252\236!formative  \315\270\342\200\224hissing\343\200\200analogousli/", 5, 76, 1228, 10}, \
+    {"\357\254\201ne\342\200\224roll, effective, failing - ", 5, 35, 1238, 4}, \
+    {"bled\042", 5, 5, 1242, 1}, \
+    {"\346\227\245\346\234\254\350\252\236)cease/", 5, 16, 1243, 2}, \
+    {"adjustment(bled!gyroscopic - sensitiviti inference!communism \357\254\201ne\302\240Th\303\251'beconditional)allowance'", 5, 97, 1245, 10}, \
+    {"", 5, 0, 1255, 0}, \
+    {"adjustment\302\240sky  allowance\342\200\224oscillators\042caresses\302\240adoption, operator!irritant\343\200\200triplicate/rate/relational\012x\302\262\302\240", 5, 113, 1255, 12}, \
+    {"adjustment\302\240defensible)hissing  \303\211COLE\042effective  \304\260stanbul\042allowance. troubled!", 5, 80, 1267, 8}, \
+    {"Stra\303\237e\012\357\254\201ne/rational/\303\274ber\343\200\200", 5, 31, 1275, 4}, \
+    {"goodness, 42angulariti!filing\012", 5, 30, 1279, 3}, \
+    {"\360\237\230\200)airliner/homologou sing\303\211COLE oscillators ", 5, 47, 1282, 4}, \
+    {"vileli'conditional. \360\235\237\230 feudalism(\304\260stanbul!", 5, 45, 1286, 5}, \
+    {"", 5, 0, 1291, 0}, \
+    {"xylophone - hesitanci'", 5, 22, 1291, 2}, \
+    {"inference  tanned\042\357\277\277z!conformabli  \352\231\256\012bowdlerize(", 5, 51, 1293, 6}, \
+    {"\342\205\267  na\303\257ve\011feed\012sensibiliti(defensible \342\205\253\343\200\200\357\277\276. \302\275)hoppingreplacement\042\342\205\267, rational ", 5, 87, 1299, 10}, \
+    {"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij  revival. failing(", 5, 89, 1309, 3}, \
+    {"happy/generalizations\343\200\200gyroscopic \355\225\234\352\265\255\354\226\264!filing(replacement\0123.14\042electriciti/electrical, ", 5, 93, 1312, 10}, \
+    {"42'bowdlerize'is\011motoringreplacement. \303\274ber\343\200\200\342\205\253)replacement\011happy\302\240maxim, ", 5, 76, 1322, 9}, \
+    {"triplicate(\360\237\230\200\342\200\224bled. feudalism - generalizations(vietnamization. formative xylophone\012airliner!\357\277\277z!\357\254\201ne a\360\237\230\200b\042", 5, 115, 1331, 12}, \
+    {"angulariti  \360\237\230\200, communism\011", 5, 28, 1343, 2}, \
+    {"tanned\343\200\200conformabli sing(dependent\342\200\224\363\260\200\200'", 5, 43, 1345, 5}, \
+    {"\303\211t\303\251\042", 5, 6, 1350, 1}, \
+    {"\342\205\260\342\205\261\012\342\221\240\342\221\241!relational!hopeful, \303\234n\303\257c\303\266d\303\251\011electriciti\302\240Th\303\251(hopefulness\042feudalism\012vietnamization\012", 5, 101, 1351, 10}, \
+    {"3.14a'homologous\011vietnamization  radicalli - revival/adjustable\342\200\224", 5, 66, 1361, 7}, \
+    {"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij\342\200\224vietnamization, ", 5, 89, 1368, 2}, \
+    {"valenci(gyroscopic\011replacement, ", 5, 32, 1370, 3}, \
+    {"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij\302\240happy\343\200\200sensitiviti\042\363\260\200\200\302\240allowance\302\240revival!be!sky(\303\211COLE\342\200\224", 5, 133, 1373, 9}, \
+    {"", 5, 0, 1382, 0}, \
+    {"hopefulness, gyroscopic(controll  \355\225\234\352\265\255\354\226\264\302\240\302\275!formalize\342\200\224bowdlerize(predicationconflated\012", 5, 92, 1382, 8}, \
+    {"\357\254\201ne\011communism3.14(electriciti\302\240cats. digitizer'bled\343\200\200", 5, 56, 1390, 7}, \
+    {"\355\225\234\352\265\255\354\226\264'communism, \342\205\267\343\200\200\315\270\302\240conformabli  \315\270", 5, 46, 1397, 6}, \
+    {"a\352\251\251ed", 5, 6, 1403, 1}, \
+    {"ties\302\240feudalism\342\200\224angulariti  \316\221\316\230\316\227\316\235\316\221)Stra\303\237e'oscillators  \363\260\200\200(na\303\257ve\343\200\200failing. ", 6, 85, 1404, 9}, \
+    {"communismadoption. replacement\042inference!Th\303\251'3.14\302\240\363\260\200\200, dependent!activate\343\200\200tanned, generalizations. hopefulness - ", 6, 118, 1413, 12}, \
+    {"failing  \303\274ber \304\260stanbul(\303\211t\303\251!relational\042\342\205\267\042\360\235\237\230)", 6, 51, 1425, 7}, \
+    {"\303\234n\303\257c\303\266d\303\251\012\303\274ber\012xylophone\302\240", 6, 29, 1432, 3}, \
+    {"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij\042e\314\201t\314\201e  a. \357\277\277z/defensible, radicalli\042inference\012Stra\303\237e\342\200\224\360\235\237\230\342\200\224controll\302\240\304\260stanbul\011motoring\012", 6, 166, 1435, 12}, \
+    {"\342\205\260\342\205\261. airliner\302\240", 6, 18, 1447, 2}, \
+    {"skyx\302\262\012tanned(conditional\012conflated(e\314\201t\314\201e\342\200\224feed!xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\303\274ber\342\200\224\316\221\316\230\316\227\316\235\316\221/is/\315\270\011", 6, 146, 1449, 10}, \
+    {"\303\234n\303\257c\303\266d\303\251\303\234n\303\257c\303\266d\303\251\343\200\200conditional. formative'\360\235\237\230, hopeful. is\302\240\342\205\260\342\205\261/communism, ", 6, 85, 1459, 8}, \
+    {"\303\234n\303\257c\303\266d\303\251\042revival. adjustable\011\357\277\276\042controll'predication  \360\237\230\200\012\303\274ber\302\240adjustment dependent\011bled  fizzed\012", 6, 104, 1467, 10}, \
+    {"happyroll(\307\205emal/\303\234n\303\257c\303\266d\303\251, communism. ", 6, 41, 1477, 4}, \
+    {"Stra\303\237e'probate'irritant!controll  ", 6, 35, 1481, 4}, \
+    {"\355\225\234\352\265\255\354\226\264\342\200\224a\343\200\200dependent. adjustment", 6, 37, 1485, 4}, \
+    {"sensitiviti hesitanci)conditional\012falling\342\200\224controll, electriciti xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\042", 6, 137, 1489, 7}, \
+    {"x\302\262ponies  rational'maxim, ", 6, 27, 1496, 3}, \
+    {"", 6, 0, 1499, 0}, \
+    {"\357\277\276\343\200\200revival/vileli!x\302\262 dot.ted\012be roll", 6, 40, 1499, 7}, \
+    {"formalize'hesitanci'", 6, 20, 1506, 2}, \
+    {"controllties!\360\237\230\200 adjustment happy\302\240valenci\343\200\200abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijrational/activate homologou", 6, 143, 1508, 7}, \
+    {"", 6, 0, 1515, 0}, \
+    {"falling. 3.14 - hopeful\343\200\200conflated/\360\237\230\200/a\012", 6, 43, 1515, 6}, \
+    {"formative/predication\302\240ceasecontroll(\357\277\276\302\240", 6, 42, 1521, 3}, \
+    {"\357\277\277z(bled - hopeful)sensitiviti!differentlivalenci, adjustment)allowance homologou", 6, 82, 1524, 8}, \
+    {"formalize\302\240motoring'\342\221\240\342\221\241'\346\227\245\346\234\254\350\252\236)hopping. irritant\042sensitiviti\302\240radicalli\011sing\012controll - roll)generalizations\012", 6, 115, 1532, 12}, \
+    {"replacement\011revival'ponies\302\240\342\221\240\342\221\241\343\200\200\360\237\230\200\342\200\224\315\270", 6, 46, 1544, 5}, \
+    {"x-ray'radicalli  hopeful  ", 6, 26, 1549, 4}, \
+    {"3.14  \342\221\240\342\221\241\042xylophone  \357\254\201ne)\357\254\201ne\342\200\224\303\211COLE - ", 6, 47, 1553, 7}, \
+    {"\316\221\316\230\316\227\316\235\316\221\343\200\200vileli\042revival)rational defensible\342\200\224be  ", 6, 54, 1560, 6}, \
+    {"tanned!\342\205\260\342\205\261\011happy\011hopeful/\363\260\200\200 homologous)decisiveness\302\240replacement, \303\211COLE!motoring. \307\205emal)", 6, 95, 1566, 11}, \
+    {"conflated\343\200\200a\343\200\200falling\302\240roll)revival", 6, 37, 1577, 5}, \
+    {"electrical\011operator!effective\042e\314\201t\314\201e Th\303\251!callousness!", 6, 55, 1582, 6}, \
+    {"snake_case\343\200\200adjustable, plastered, oscillators\302\240", 6, 49, 1588, 5}, \
+    {"maxim\011hissing\302\240\303\234n\303\257c\303\266d\303\251(\303\211COLE\343\200\200probate\042oscillators\343\200\200x\302\262\343\200\200\360\237\230\200\302\240\363\260\200\200\302\240na\303\257ve\302\240", 6, 84, 1593, 9}, \
+    {"", 6, 0, 1602, 0}, \
+    {"\302\275'3.14 plastered. hesitanci\343\200\200conflateda\360\237\230\200b)", 6, 47, 1602, 7}, \
+    {"revival)\342\205\253effective\011sensibiliti\342\200\224plastered\012", 6, 45, 1609, 4}, \
+    {"hopeful\011snake_case/inference\343\200\200\316\221\316\230\316\227\316\235\316\221!communism \357\254\201ne(caresses'snake_case\012\314\201lead'callousness\343\200\200cease\343\200\200be/", 6, 110, 1613, 14}, \
+    {"\307\205emal/\357\254\201ne, abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij", 6, 84, 1627, 3}, \
+    {"hopefulness)\315\270\042callousness, cats\011roll\042motoring - maxim, \355\225\234\352\265\255\354\226\264motoring, ", 6, 75, 1630, 8}, \
+    {"", 6, 0, 1638, 0}, \
+    {"dependent\012maxim - sky decisiveness, be\012roll)predication - \320\234\320\276\321\201\320\272\320\262\320\260, allowance\012", 6, 82, 1638, 9}, \
+    {"\346\227\245\346\234\254\350\252\236probate  hopping\011adoption - \357\277\277z(probate\011", 7, 50, 1647, 40}, \
+    {"\357\254\201ne!predication/decisiveness'ties, goodness\042", 7, 46, 1687, 42}, \
+    {"\307\205emal/revival\342\200\224\357\254\201ne x-ray!xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\042", 7, 100, 1729, 93}, \
+    {"e\314\201t\314\201e\0113.14\012analogousli'hissing'\360\237\230\200\042hopefulfiling. is\342\200\224", 7, 58, 1822, 49}, \
+    {"predication(roll/\355\225\234\352\265\255\354\226\264\342\200\224be\011caress\343\200\200airliner. analogousli\342\200\224homologou ", 7, 75, 1871, 61}, \
+    {"airlinerroll - \316\221\316\230\316\227\316\235\316\221\011is\042\357\254\201ne  conditional\042conditional\342\200\224triplicate \320\234\320\276\321\201\320\272\320\262\320\260\343\200\200homologous\012gyroscopic(", 7, 110, 1932, 91}, \
+    {"", 7, 0, 2023, 0}, \
+    {"\360\235\237\230. ", 7, 6, 2023, 1}, \
+    {"homologous\343\200\200abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij\343\200\200\355\225\234\352\265\255\354\226\264(motoring/sensitiviti\042replacement. Stra\303\237e, ", 7, 139, 2024, 126}, \
+    {"gyroscopic)predication  \303\211COLE. differentli\343\200\200motoring'\303\211t\303\251\343\200\200", 7, 63, 2150, 54}, \
+    {"\357\277\277z/goodness\042failing rolldot.ted\342\200\224", 7, 36, 2204, 30}, \
+    {"filing\342\200\224ponies)xylophone\012troubled cats - is/3.14 fizzed!", 7, 57, 2234, 53}, \
+    {"sensibiliti\011\357\254\201ne - generalizations. 42\302\240motoring\302\240hopeful\343\200\200xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx)electriciti\042dependent. conformabli\012xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/\355\225\234\352\265\255\354\226\264!", 7, 248, 2287, 234}, \
+    {"hopping(failing/hopeful na\303\257ve\342\200\224replacement \342\205\260\342\205\261", 7, 51, 2521, 42}, \
+    {"goodness. Th\303\251\042formaliti/angulariti\342\200\224xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxsensibiliti", 7, 119, 2563, 114}, \
+    {"\360\237\230\200\342\200\224formaliti predication\342\200\224adjustment - agreed(formalize - aelectriciti\042digitizer!", 7, 86, 2677, 77}, \
+    {"falling  caresses  e\314\201t\314\201e. \352\231\256/snake_case troubled, agreed. probate \315\270\042", 7, 72, 2754, 65}, \
+    {"", 7, 0, 2819, 0}, \
+    {"hesitanci  happy'failing, \346\227\245\346\234\254\350\252\236\011\360\237\230\200 - bled\302\240\342\205\253\343\200\200", 7, 55, 2819, 39}, \
+    {"replacement\342\200\224ponies!ceasedecisiveness'roll!adoption  adoption - \303\211COLE\042rate\042\360\235\237\230(", 7, 82, 2858, 74}, \
+    {"callousness - electrical\042angulariti happy\012fizzed - hopeful!hopefulness\042", 7, 71, 2932, 69}, \
+    {"analogousli\343\200\200adjustment\011falling\012", 7, 33, 3001, 29}, \
+    {"sky, revival\343\200\200formative\011replacement analogousli)adjustment - ", 7, 62, 3030, 58}, \
+    {"defensible/electrical'filing - activate\343\200\200rate\342\200\224", 7, 49, 3088, 43}, \
+    {"", 7, 0, 3131, 0}, \
+    {"Th\303\251\342\200\224vietnamization 3.14\011hissing\01242, rate - revival", 7, 53, 3131, 48}, \
+    {"cease\342\200\224maxim\342\200\224happy\343\200\200sensibiliti  electriciti, ", 7, 50, 3179, 42}, \
+    {"sensitiviti\042digitizer\302\240\303\211COLE\302\240xylophone. feed, dependent\042tiesvietnamization\011", 7, 77, 3221, 72}, \
+    {"formaliti\012\302\275(activate/cats - \352\231\256\343\200\200is\012gyroscopic/", 7, 49, 3293, 42}, \
+    {"falling - radicalli\342\200\224airlinerties\011adjustment \307\205emal. abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij istroubled)", 7, 136, 3335, 131}, \
+    {"motoringrelational'e\314\201t\314\201e\042radicalli\342\200\224", 7, 39, 3466, 33}, \
+    {"goodness!", 7, 9, 3499, 7}, \
+    {"ponies!hopeful!sensitiviti'\357\254\201ne\302\240agreed!\357\254\201ne!3.14(vietnamization\011feed)caress\342\200\224predication, ", 7, 94, 3506, 85}, \
+    {"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij\342\205\260\342\205\261hopefulness(agreed \357\277\276\0113.14(", 7, 104, 3591, 96}, \
+    {"dot.ted - bled\012sensitiviti, ", 7, 28, 3687, 26}, \
+    {"\357\277\277z  sing(radicalli\011effective\343\200\200ties. relational, hesitanci\042caresseshopefulness  \303\234n\303\257c\303\266d\303\251 - \316\221\316\230\316\227\316\235\316\221!", 7, 107, 3713, 92}, \
+    {"\363\260\200\200'agreed\042falling\343\200\200snake_case\011controll\342\200\224", 7, 44, 3805, 35}, \
+    {"operator\042oscillators!\303\211t\303\251\342\200\224digitizer - ", 7, 41, 3840, 35}, \
+    {"rational\011electrical\012callousness\011sized\011snake_case\011ponies, bowdlerize/agreed!triplicate!goodness\012\304\260stanbul ", 7, 105, 3875, 102}, \
+    {"\355\225\234\352\265\255\354\226\264\011plastered", 7, 19, 3977, 11}, \
+    {"oscillators'sky\011valenci(formalize  radicalli. analogousli(effective\302\240failing. is. \342\221\240\342\221\241\343\200\200\315\270)tanned/", 8, 101, 3988, 91}, \
+    {"conflated xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\302\240activate\012\303\211COLE\042relational\342\200\224electrical. feudalism, ", 8, 134, 4079, 128}, \
+    {"defensible - radicalli'sized\011hesitanci \303\211COLE)hesitanci)gyroscopic'ties/x-ray - revival\343\200\200", 8, 90, 4207, 85}, \
+    {"caress\011sensibiliti\012filing'activate(", 8, 35, 4292, 33}, \
+    {"revival'\314\201lead - radicalli\042\363\260\200\200  cats - failing/oscillators\042\302\275/roll\343\200\200\307\205emal\011agreed\011", 8, 84, 4325, 74}, \
+    {"feed\012adjustable\302\240\363\260\200\200  agreed - communism(", 8, 42, 4399, 36}, \
+    {"effective\011conditional\042caress. adjustable!decisiveness, ", 8, 55, 4435, 53}, \
+    {"agreed  operator'goodness - formalize \342\205\267\302\240snake_case", 8, 53, 4488, 48}, \
+    {"snake_case\012xylophone\011\316\221\316\230\316\227\316\235\316\221\011generalizations'caresses xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx(oscillators - formative/probate(", 8, 160, 4536, 153}, \
+    {"roll)x\302\262'motoring, relational\342\200\224activate. sensibiliti\343\200\200callousness, inference\011na\303\257ve. ", 8, 87, 4689, 79}, \
+    {"sky\011airliner\302\240", 8, 14, 4768, 11}, \
+    {"sized\012\316\221\316\230\316\227\316\235\316\221\011feed(hopeful'", 8, 30, 4779, 23}, \
+    {"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij bebowdlerize\302\240effective. falling(goodness. rate\343\200\20042)\342\205\253 - xylophone\012predication  ", 8, 153, 4802, 146}, \
+    {"bled\011adoption  x\302\262\357\254\201ne'probate\012", 8, 32, 4948, 27}, \
+    {"rational\343\200\200a(digitizer\011predication'\360\235\237\230gyroscopic\302\240vietnamization\011digitizer!hopping  irritant)hesitanci\012bowdlerize\342\200\224", 8, 117, 4975, 107}, \
+    {"irritant\042", 8, 9, 5082, 7}, \
+    {"na\303\257ve/be\302\240roll  adjustable\012", 8, 28, 5089, 24}, \
+    {"feudalism\342\200\224sensitiviti(\314\201lead\342\200\224", 8, 33, 5113, 26}, \
+    {"ties\012\303\211COLE)xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\302\240adjustable\042\357\277\276\011probate - ties\343\200\200a\360\237\230\200b(\303\274ber\011operator, activate)adjustable\042", 8, 159, 5139, 147}, \
+    {"roll \346\227\245\346\234\254\350\252\236\302\240xylophone'\307\205emalcease  \355\225\234\352\265\255\354\226\264\342\200\224feudalism!failing(\357\277\276 filing\011adjustable(", 8, 91, 5286, 71}, \
+    {"relational'callousness sensitiviti\302\240agreed\302\240cease\012\304\260stanbulformaliti)\316\221\316\230\316\227\316\235\316\221'troubled ", 8, 89, 5357, 79}, \
+    {"\320\234\320\276\321\201\320\272\320\262\320\260!\357\277\276\343\200\200", 8, 19, 5436, 7}, \
+    {"rate\343\200\200oscillators\012maxim  fizzed\343\200\200angulariti\302\240hissing(triplicate\342\200\224\302\275(\346\227\245\346\234\254\350\252\236\012homologou(hopping\343\200\200effective. ", 8, 112, 5443, 94}, \
+    {"ponies\343\200\200revival!rate!", 8, 22, 5537, 18}, \
+    {"\304\260stanbul'", 8, 10, 5555, 7}, \
+    {"conflated'dot.ted\011\316\221\316\230\316\227\316\235\316\221/maxim\012", 8, 35, 5562, 28}, \
+    {"e\314\201t\314\201e - analogouslioscillators)goodness\011motoring abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij. xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  analogousli!allowance irritant\342\200\224predication. dependent\042", 8, 251, 5590, 245}, \
+    {"electriciti'sensitiviticaresses(cease!\352\231\256\011conflated!plastered. ", 8, 63, 5835, 59}, \
+    {"revival)rational", 8, 16, 5894, 14}, \
+    {"e\314\201t\314\201e\012\357\254\201ne  sensitiviti\042", 8, 27, 5908, 21}, \
+    {"42, inference)vietnamization  communism\012falling!be/caresses!sized(", 8, 66, 5929, 64}, \
+    {"\363\260\200\200 - 3.14 tanned(motoring is\302\240triplicatefalling\342\200\224maxim  3.14(bowdlerize!digitizer)decisiveness'", 8, 98, 5993, 90}, \
+    {"angulariti/\342\205\267!angularitidot.ted\343\200\200failing'vietnamization  rational'", 8, 68, 6083, 62}, \
+    {"hopefulness, Stra\303\237e - ", 8, 23, 6145, 20}, \
+    {"", 8, 0, 6165, 0}, \
+    {"", 8, 0, 6165, 0}, \
+    {"electriciti\343\200\200plastered(a(homologou)irritant)filing\042angulariti. ", 8, 64, 6165, 60}, \
+    {"42/", 8, 3, 6225, 1}, \
+    {"vietnamization\042goodness  ponies(failing\042digitizer\012", 8, 50, 6226, 48}, \
+    {"motoring\343\200\200oscillators/\360\237\230\200\012sensitiviti xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 8, 110, 6274, 103}, \
 
 #define FTS_TOKENS \
     {"stra\303\237e", 7, 0}, \
@@ -618,6 +620,8 @@
     {"effective", 9, 5}, \
     {"\357\254\201neoperator", 13, 6}, \
     {"happy", 5, 7}, \
+    {"\316\277\316\264\316\277\317\203", 8, 0}, \
+    {"\316\277\316\264\316\277\317\203", 8, 1}, \
     {"ponies", 6, 0}, \
     {"callousness", 11, 1}, \
     {"agreed", 6, 2}, \
@@ -1774,6 +1778,7 @@
     {"\315\270", 2, 3}, \
     {"conform", 7, 4}, \
     {"\315\270", 2, 5}, \
+    {"a\352\251\251", 4, 0}, \
     {"ti", 2, 0}, \
     {"feudal", 6, 1}, \
     {"angular", 7, 2}, \

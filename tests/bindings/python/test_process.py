@@ -35,6 +35,33 @@ def test_exit_with_open_handles():
     assert (done.returncode, done.stdout.strip(), done.stderr) == (0, "ok", "")
 
 
+def test_exit_while_a_thread_queries():
+    done = run(
+        """
+        import sys, threading, time
+        import constellation as cn
+        conn = cn.open().connect()
+        LONG = "UNWIND range(1, 1000000000) AS i RETURN count(i)"
+        threading.Thread(target=lambda: conn.execute(LONG).fetchall(), daemon=True).start()
+        time.sleep(0.3)
+        sys.exit(0)
+        """
+    )
+    assert (done.returncode, done.stderr) == (0, "")
+
+
+def test_exit_with_an_open_result():
+    done = run(
+        """
+        import constellation as cn
+        result = cn.open().connect().execute("UNWIND range(1, 3000) AS i RETURN i")
+        print(len(result.next_batch()))
+        """
+    )
+    assert (done.returncode, done.stderr) == (0, "")
+    assert int(done.stdout) > 0
+
+
 def echo_in_child(value):
     import constellation as cn
 

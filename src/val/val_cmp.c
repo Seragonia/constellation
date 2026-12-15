@@ -231,6 +231,8 @@ static struct outcome number_pair(uint8_t mode, const val_ref *left, const val_r
     int tie = 0;
     if (mode == VAL_CMP_GREMLIN) tie = val_sign(left->tag, right->tag);
     if (mode == VAL_CMP_SPARQL_TERM) tie = val_sign(!val_negative_zero(left), !val_negative_zero(right));
+    if (mode == VAL_CMP_SPARQL_TERM && tie == 0 && left->tag == FMT_TAG_DECIMAL && right->tag == FMT_TAG_DECIMAL)
+        tie = val_sign(left_num.scale, right_num.scale);
     if (mode == VAL_CMP_SQL || mode == VAL_CMP_SPARQL_TERM) return ordered(order != 0 ? order : tie);
     if (nan) return outcome_of(EQ_FALSE, VAL_REL_UNORDERED, order);
     // XPath's op:numeric-equal and op:numeric-less-than promote an integer or decimal to double against a double.

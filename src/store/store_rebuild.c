@@ -114,7 +114,7 @@ static cn_status filter_block(struct rewrite *w)
             break;
         default: return CN_ERR_INTERNAL;
         }
-        if (b->has_value && b->values[i].tag == FMT_TAG_LOB_REF) return CN_EOF;
+        if ((drop || w->merging) && b->has_value && b->values[i].tag == FMT_TAG_LOB_REF) return CN_EOF;
         if (drop) continue;
         if (dst != i) {
             for (uint32_t col = 0; col < b->arity; col++) b->columns[col][dst] = b->columns[col][i];

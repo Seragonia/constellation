@@ -158,7 +158,10 @@ enum cy_ast : uint16_t {
                          the label or type, each property's variable and key, then OPTIONS' expression when
                          CY_SCHEMA_OPTIONS; flags CY_SCHEMA_* */
     CY_AST_COPY_ITEM, /* COPY's item: the names (a list), the source expression, then the item map or 0 */
+    CY_AST_TYPE_TEST, /* x IS [NOT] :: T: the value; op CY_KW_NOT when negated; token the list of the type's codes */
 };
+/* A LANG_AST_CALL's op when trim's or normalize's own argument form named the function it stands for. */
+enum : uint16_t { CY_CALL_LTRIM = 1, CY_CALL_RTRIM, CY_CALL_BTRIM, CY_CALL_NFC, CY_CALL_NFD, CY_CALL_NFKC, CY_CALL_NFKD };
 enum : uint32_t {
     CY_RANGE_STAR = 1,          /* written with * */
     CY_RANGE_DOTS = 2,          /* .. or a comma present: a range, not one count */
@@ -228,6 +231,21 @@ struct cy_state {
     uint8_t pad[5];
 };
 static_assert(sizeof(struct cy_state) <= LANG_FRONTEND_STATE_MAX);
+
+/* Precedence from the CIP of 2021-08-10: OR, XOR, AND, NOT, comparisons (chained), string, list and null predicates,
+ * + -, * / %, ^ (left), unary + -. Implementations are resolved by name when the exec registry lands. */
+enum : uint8_t {
+    CY_PREC_OR = 1,
+    CY_PREC_XOR,
+    CY_PREC_AND,
+    CY_PREC_NOT,
+    CY_PREC_COMPARE,
+    CY_PREC_PREDICATE,
+    CY_PREC_ADD,
+    CY_PREC_MUL,
+    CY_PREC_POW,
+    CY_PREC_UNARY
+};
 
 enum : uint32_t {
     CY_KEYWORD_COUNT = (uint32_t)CY_KW_PAST_LAST - (uint32_t)LANG_TOK_KEYWORD,

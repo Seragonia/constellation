@@ -27,7 +27,7 @@ enum io_csv_found : uint8_t {
 typedef cn_status io_csv_field_fn(void *ctx, cn_slice content, uint32_t decoded_len, bool quoted);
 
 /* CSV options as a dialect; CN_ERR_ARGUMENT for a code point above ASCII or two roles on one byte. */
-cn_status io_csv_dialect_from(const struct io_options *options, bool tsv, struct io_csv_dialect *out,
+cn_status io_csv_dialect_from(const struct io_options *options, uint8_t format, struct io_csv_dialect *out,
                               struct base_error *err);
 
 /* The record starting at bytes[0]; at_end: no byte follows these. */
@@ -41,6 +41,8 @@ cn_status io_csv_fields(const struct io_csv_dialect *dialect, const uint8_t *byt
 /* A quoted field's raw bytes unescaped into dst, which holds the decoded_len io_csv_fields gave. */
 void io_csv_unescape(const struct io_csv_dialect *dialect, cn_slice raw, uint8_t *dst);
 
+enum : uint32_t { IO_CSV_QUOTED_BIT = 1u << 31 };
+
 /* One record fed in pieces, for a record longer than any buffer: its fields' content comes out unescaped, in runs. */
 struct io_csv_stream {
     uint32_t decoded; /* of the open field */
@@ -48,6 +50,8 @@ struct io_csv_stream {
     bool started;
     bool comment;
     bool quoted;
+    bool recover;
+    const char *rejected;
 };
 typedef cn_status io_csv_piece_fn(void *ctx, cn_slice content);
 typedef cn_status io_csv_end_fn(void *ctx, uint32_t decoded_len, bool quoted);

@@ -2708,6 +2708,56 @@ CN_TEST(u_ld_reject_big)
     run_fixture(failed, reject_big_body);
 }
 
+static void key_types_body(void *, uint32_t, int *failed)
+{
+    static struct src_desc descs[2];
+    const char *texts[] = {"id\n1\n2\n", "id\n2\nabc\n"};
+    const uint32_t both[] = {0, 1};
+    for (uint32_t i = 0; i < 2; i++) {
+        desc_init(&descs[i], texts[i], strlen(texts[i]));
+        descs[i].kind = LD_NODES;
+        desc_labels(&descs[i], "A", nullptr);
+        descs[i].key_label = text_of("A");
+        desc_roles(&descs[i], (const uint8_t[]){LD_COL_KEY}, 1);
+    }
+    struct ld_result result = {0};
+    CN_CHECK(load_list(descs, both, 2, "kt", ld_test.b.ctx.account, &result) == CN_ERR_CONSTRAINT);
+    desc_init(&descs[1], "id\n2\n3\n", 7);
+    descs[1].options.all_text = true;
+    CN_CHECK(policy_load(descs, both, 2, "kt_first", LD_DUP_FIRST, 0, &result) == CN_OK);
+    CN_CHECK(result.nodes_loaded == 3 && result.duplicates_dropped == 1);
+}
+
+CN_TEST(u_ld_key_types_across_sources)
+{
+    run_fixture(failed, key_types_body);
+}
+
+static void rel_columns_body(void *, uint32_t, int *failed)
+{
+    static struct src_desc descs[2];
+    static const char edges[] = "src,dst,w,w\n1,2,5,6\n";
+    const uint32_t both[] = {0, 1};
+    desc_init(&descs[0], "id\n1\n2\n3\n", 9);
+    descs[0].kind = LD_NODES;
+    desc_labels(&descs[0], "A", nullptr);
+    descs[0].key_label = text_of("A");
+    desc_roles(&descs[0], (const uint8_t[]){LD_COL_KEY}, 1);
+    desc_init(&descs[1], edges, sizeof edges - 1);
+    descs[1].kind = LD_RELS;
+    descs[1].type = text_of("R");
+    descs[1].src_label = descs[1].dst_label = text_of("A");
+    desc_roles(&descs[1], (const uint8_t[]){LD_COL_SRC_KEY, LD_COL_DST_KEY, LD_COL_PROPERTY, LD_COL_PROPERTY}, 4);
+    struct ld_result result = {0};
+    CN_CHECK(load_list(descs, both, 2, "rr", ld_test.b.ctx.account, &result) == CN_ERR_ARGUMENT);
+    CN_CHECK(strstr(ld_test.b.ctx.error->message, "name one property") != nullptr);
+}
+
+CN_TEST(u_ld_rel_columns_repeat)
+{
+    run_fixture(failed, rel_columns_body);
+}
+
 /* Key labels: a node labelled {A} and one labelled {A, B}, both of key label A, share A's ID space, so the same key in
  * both is a duplicate; with distinct keys an end (A, 1) matches the one node of key 1. Ends read as text cast to A's
  * integer keys: '1' and '2' match, and an end 'x' that does not cast fails the load. */

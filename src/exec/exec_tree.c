@@ -23,7 +23,9 @@ struct tree_frame {
     uint64_t n_fields, pos, items, members, index;
     val_ref key[TREE_KEY_MAX];
     uint8_t n_key, started, child_open, child_skip, failed;
+    uint8_t list_open, list_failed; /* the open child list is ITEM_NON_NULL: its items wait in list */
     struct val_builder out;
+    struct val_builder list;
     struct val_builder scalars;
     val_ref scalar_text;
     uint64_t scan_pos, scan_base, scan_len;
@@ -270,11 +272,15 @@ static void json_pop(struct exec_ctx *ctx, struct json_slab **top, uint64_t *use
 static cn_status put_value(struct exec_ctx *ctx, struct val_builder *out, const val_ref *value, bool as_id);
 
 /* A list, set or map as JSON to any depth, or with out null only whether JSON holds every item. */
-static cn_status put_container(struct exec_ctx *ctx, struct val_builder *out, const val_ref *value, bool *fits)
+/* Writes a list or map as JSON, or with out null only checks that JSON holds it; *null_item tells whether an item of
+ * the outer list is null. */
+static cn_status put_container(struct exec_ctx *ctx, struct val_builder *out, const val_ref *value, bool *fits,
+                               bool *null_item)
 {
     struct json_slab *top = nullptr;
     uint64_t used = 0;
     *fits = true;
+    *null_item = false;
     cn_status status = json_push(ctx, &top, &used, value, out);
     while (status == CN_OK && top != nullptr) {
         struct json_level *level = &top->levels[used - 1];
@@ -294,6 +300,7 @@ static cn_status put_container(struct exec_ctx *ctx, struct val_builder *out, co
         }
         level->first = 0;
         if (status != CN_OK) break;
+        if (used == 1 && item.tag == FMT_TAG_NULL) *null_item = true;
         if (is_container(&item)) {
             status = json_push(ctx, &top, &used, &item, out);
         } else if (!json_holds(&item) || (item.tag == FMT_TAG_FLOAT && !isfinite(item.u.f))) {
@@ -309,8 +316,8 @@ static cn_status put_container(struct exec_ctx *ctx, struct val_builder *out, co
 
 static cn_status put_value(struct exec_ctx *ctx, struct val_builder *out, const val_ref *value, bool as_id)
 {
-    bool fits = true;
-    if (is_container(value)) return put_container(ctx, out, value, &fits);
+    bool fits = true, null_item = false;
+    if (is_container(value)) return put_container(ctx, out, value, &fits, &null_item);
     if (value->tag == FMT_TAG_STRING || value->tag == FMT_TAG_LOB_REF) return put_json_string(ctx, out, value);
     struct tree_sink sink = {{tree_sink_write}, out};
     if (as_id && value->tag == FMT_TAG_INTEGER) {
@@ -332,6 +339,8 @@ static void frame_release(struct exec_ctx *ctx, struct tree_frame *f)
     text_release(ctx, &f->scalar_text);
     val_builder_close(&f->scalars);
     val_builder_close(&f->out);
+    if (f->list_open) val_builder_close(&f->list);
+    f->list_open = 0;
 }
 
 static cn_status eval_expr(struct exec_ctx *ctx, plan_ref expr, const struct exec_batch *batch, uint32_t row,
@@ -506,9 +515,10 @@ static cn_status scalar_entry(struct exec_ctx *ctx, struct tree_state *st, struc
         error = msg_float;
     } else if (is_container(&value)) {
         // Checked whole first, so a value JSON cannot hold leaves no part written.
-        bool fits = true;
-        CN_TRY(put_container(ctx, nullptr, &value, &fits));
+        bool fits = true, null_item = false;
+        CN_TRY(put_container(ctx, nullptr, &value, &fits, &null_item));
         if (!fits) error = msg_value;
+        if (fits && null_item && (fld->flags & PLAN_TREE_FIELD_ITEM_NON_NULL) != 0) error = msg_null;
     } else if (!json_holds(&value)) {
         error = msg_value;
     }
@@ -586,7 +596,38 @@ static cn_status member_open(struct exec_ctx *ctx, struct tree_frame *f, const s
     f->members++;
     CN_TRY(put_name_string(ctx, &f->out, fld->name));
     CN_TRY(put_char(&f->out, ':'));
-    return (fld->flags & PLAN_TREE_FIELD_LIST) != 0 ? put_char(&f->out, '[') : CN_OK;
+    if ((fld->flags & PLAN_TREE_FIELD_LIST) == 0) return CN_OK;
+    if ((fld->flags & PLAN_TREE_FIELD_ITEM_NON_NULL) == 0) return put_char(&f->out, '[');
+    // A failed item nulls the whole list, so the items wait until the list ends.
+    CN_TRY(val_builder_init(&f->list, &ctx->run, FMT_TAG_STRING));
+    f->list_open = 1;
+    f->list_failed = 0;
+    return put_char(&f->list, '[');
+}
+
+/* Ends the open child list: null when an item failed under ITEM_NON_NULL, which fails this frame too when the list
+ * is NON_NULL. */
+static cn_status list_close(struct exec_ctx *ctx, struct tree_state *st, struct tree_frame *f,
+                            const struct plan_tree_field *fld)
+{
+    if (!f->list_open) return put_char(&f->out, ']');
+    if (f->list_failed) {
+        if ((fld->flags & PLAN_TREE_FIELD_NON_NULL) != 0) f->failed = 1;
+        val_builder_close(&f->list);
+        f->list_open = 0;
+        return put_text(&f->out, "null");
+    }
+    val_ref text = {0};
+    cn_status status = put_char(&f->list, ']');
+    if (status == CN_OK) status = val_builder_finish(&f->list, &text);
+    if (status == CN_OK) {
+        val_builder_keep(&f->list, &text, st->cell);
+        status = put_content(ctx, &f->out, &text, false);
+        text_release(ctx, &text);
+    }
+    val_builder_close(&f->list);
+    f->list_open = 0;
+    return status;
 }
 
 static cn_status member_empty(struct exec_ctx *ctx, struct tree_state *st, struct tree_frame *f,
@@ -612,7 +653,7 @@ static cn_status frame_finish(struct exec_ctx *ctx, struct tree_state *st, struc
         plan_ref ref = 0;
         struct plan_tree_field fld;
         CN_TRY(field_at(ctx, f, f->pos, &ref, &fld));
-        if (!f->child_skip && (fld.flags & PLAN_TREE_FIELD_LIST) != 0) CN_TRY(put_char(&f->out, ']'));
+        if (!f->child_skip && (fld.flags & PLAN_TREE_FIELD_LIST) != 0) CN_TRY(list_close(ctx, st, f, &fld));
         f->child_open = 0;
         f->child_skip = 0;
         f->pos++;
@@ -643,15 +684,17 @@ static cn_status frame_close(struct exec_ctx *ctx, struct tree_state *st)
     bool non_null = (fld.flags & PLAN_TREE_FIELD_NON_NULL) != 0;
     CN_TRY(frame_finish(ctx, st, f));
     CN_TRY(put_char(&f->out, '}'));
-    if (list && f->index > 0) CN_TRY(put_char(&parent->out, ','));
+    struct val_builder *into = list && parent->list_open ? &parent->list : &parent->out;
+    if (list && f->index > 0) CN_TRY(put_char(into, ','));
     if (f->failed) {
         if (non_null && !list) parent->failed = 1;
-        CN_TRY(put_text(&parent->out, "null"));
+        if (list && parent->list_open) parent->list_failed = 1;
+        CN_TRY(put_text(into, "null"));
     } else {
         val_ref text = {0};
         CN_TRY(val_builder_finish(&f->out, &text));
         val_builder_keep(&f->out, &text, st->cell);
-        cn_status status = put_content(ctx, &parent->out, &text, false);
+        cn_status status = put_content(ctx, into, &text, false);
         text_release(ctx, &text);
         CN_TRY(status);
     }
@@ -688,7 +731,7 @@ static cn_status walk(struct exec_ctx *ctx, struct tree_state *st, const struct 
         }
         if (f->child_open) {
             if (!present) {
-                if (list) CN_TRY(put_char(&f->out, ']'));
+                if (list) CN_TRY(list_close(ctx, st, f, &fld));
                 f->child_open = 0;
                 f->pos++;
                 continue;

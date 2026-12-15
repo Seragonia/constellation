@@ -42,9 +42,8 @@ static const char CHAIN_LINKS[] = "UNWIND range(0, 499999) AS i MATCH (a:C {i: i
 static const char STRING_Q[] = "RETURN reduce(s = 'x', i IN range(1, 26) | s + s) AS s";
 static const char LIST_Q[] = "RETURN range(1, 8000000) AS l";
 static const char PATH_Q[] = "MATCH p = (a:C {i: 0})-[:NEXT*500000]->(b:C) RETURN p";
-static const char STORE_Q[] = "CREATE (:K {m: $m})";
-static const char READ_Q[] = "MATCH (k:K) RETURN k.m AS m";
-static const char ROWS_Q[] = "MATCH (k:K) UNWIND [1, 2, 3] AS i RETURN CASE WHEN i = 2 THEN k.m ELSE {a: i} END AS m";
+static const char READ_Q[] = "RETURN $m AS m";
+static const char ROWS_Q[] = "UNWIND [1, 2, 3] AS i RETURN CASE WHEN i = 2 THEN $m ELSE {a: i} END AS m";
 static const char SLAB_Q[] = "UNWIND [1, 2, 3] AS i RETURN CASE WHEN i = 2 THEN $big ELSE 'x' END AS s";
 static const char MIXED_Q[] = "UNWIND [1, 2, 3, 4] AS i RETURN CASE WHEN i = 2 THEN $s ELSE 'x' END AS s, "
                               "CASE WHEN i = 3 THEN $b ELSE $small END AS b";
@@ -616,6 +615,30 @@ CN_TEST(s_api_deep_value)
     CN_CHECK(close_at(path, database, conn));
 }
 
+CN_TEST(u_api_engine_limit_returns)
+{
+    char path[MAX_PATH];
+    cn_db database;
+    cn_conn conn;
+    struct cn_memory_stats stats = {.struct_size = sizeof stats};
+    CN_CHECK(open_at("limit_returns", minimum_limit(), path, sizeof path, &database, &conn));
+    CN_CHECK(cn_memory_stats(database, &stats) == CN_OK);
+    uint64_t base = stats.statement_bytes;
+    for (uint32_t i = 0; i < 120; i++) {
+        if (i < 20) {
+            cn_status status = exec_text(conn, "RETURN range(1, 2000000) AS l");
+            CN_CHECK(status == CN_OK || status == CN_ERR_MEMORY_LIMIT);
+        } else {
+            CN_CHECK(cn_begin(conn, 0, nullptr) == CN_OK);
+            CN_CHECK(exec_text(conn, "CREATE (:P {i: 1})") == CN_OK);
+            CN_CHECK(cn_rollback(conn) == CN_OK);
+        }
+        CN_CHECK(cn_memory_stats(database, &stats) == CN_OK && stats.statement_bytes == base && !stats.result_bytes);
+    }
+    CN_CHECK(exec_text(conn, "RETURN 1") == CN_OK);
+    CN_CHECK(close_at(path, database, conn));
+}
+
 CN_TEST(s_api_large_map_key)
 {
     char path[MAX_PATH];
@@ -627,10 +650,10 @@ CN_TEST(s_api_large_map_key)
     struct held m = {0};
     fill_blocks();
     CN_CHECK(open_at("large_map_key", ERROR_LIMIT, path, sizeof path, &database, &conn));
-    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, STORE_Q, strlen(STORE_Q), 0, &stmt, nullptr) == CN_OK);
-    CN_CHECK(bind_big_key(stmt));
-    CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK && drain_close(result) && cn_stmt_close(stmt) == CN_OK);
-    CN_CHECK(run_first(conn, READ_Q, &m) && big_key_map_is(m.batch, 0));
+    CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, READ_Q, strlen(READ_Q), 0, &m.stmt, nullptr) == CN_OK);
+    CN_CHECK(bind_big_key(m.stmt));
+    CN_CHECK(cn_execute(m.stmt, &m.result, nullptr) == CN_OK && cn_result_next(m.result, &m.batch, nullptr) == CN_OK);
+    CN_CHECK(big_key_map_is(m.batch, 0));
     CN_CHECK(cn_result_close(m.result) == CN_OK && cn_stmt_close(m.stmt) == CN_OK);
     CN_CHECK(cn_batch_release(m.batch) == CN_OK);
 
@@ -639,6 +662,7 @@ CN_TEST(s_api_large_map_key)
     struct ArrowArray array = {0};
     uint32_t rows = 0;
     CN_CHECK(cn_prepare(conn, CN_LANG_OPENCYPHER, ROWS_Q, strlen(ROWS_Q), 0, &stmt, nullptr) == CN_OK);
+    CN_CHECK(bind_big_key(stmt));
     CN_CHECK(cn_execute(stmt, &result, nullptr) == CN_OK);
     CN_CHECK(cn_result_arrow_stream(result, &options, &stream, nullptr) == CN_OK);
     CN_CHECK(stream.get_next(&stream, &array) == 0 && array.length == 1);

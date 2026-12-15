@@ -250,7 +250,8 @@ def hand_file(path, thrift, schema, leaves, rows):
 
 def legacy_file(path, thrift):
     """The backward-compatibility layouts: 2-level lists of a primitive, of a group named array or <list>_tuple, of a
-    two-field group, a bare repeated field, a MAP of MAP_KEY_VALUE, and a 3-level list with null items."""
+    two-field group, a bare repeated field, a MAP of MAP_KEY_VALUE, a 3-level list with null items, and a map whose
+    outer group carries MAP_KEY_VALUE."""
     # (element fields, top-level column?)
     schema = [
         (element("a", OPTIONAL, children=1, converted=LIST), True),
@@ -273,6 +274,10 @@ def legacy_file(path, thrift):
         (element("g", OPTIONAL, children=1, converted=LIST), True),
         (element("list", REPEATED, children=1), False),
         (element("element", OPTIONAL, INT32), False),
+        (element("h", OPTIONAL, children=1, converted=MAP_KEY_VALUE), True),
+        (element("map", REPEATED, children=2), False),
+        (element("key", REQUIRED, BYTE_ARRAY, converted=UTF8), False),
+        (element("value", OPTIONAL, INT32), False),
     ]
     leaves = [
         (["a", "array"], INT32, 2, 1, [(2, 0, 1), (2, 1, 2), (1, 0, 0), (0, 0, 0), (2, 0, 3)]),
@@ -284,13 +289,16 @@ def legacy_file(path, thrift):
         (["f", "map", "key"], BYTE_ARRAY, 2, 1, [(2, 0, "b"), (2, 1, "a"), (1, 0, ""), (0, 0, ""), (2, 0, "z")]),
         (["f", "map", "value"], INT32, 3, 1, [(3, 0, 1), (2, 1, 0), (1, 0, 0), (0, 0, 0), (3, 0, 2)]),
         (["g", "list", "element"], INT32, 3, 1, [(3, 0, 1), (2, 1, 0), (1, 0, 0), (0, 0, 0), (2, 0, 0)]),
+        (["h", "map", "key"], BYTE_ARRAY, 2, 1, [(2, 0, "k"), (0, 0, ""), (1, 0, ""), (2, 0, "j"), (2, 1, "i")]),
+        (["h", "map", "value"], INT32, 3, 1, [(3, 0, 4), (0, 0, 0), (1, 0, 0), (2, 0, 0), (3, 1, 5)]),
     ]
     hand_file(path, thrift, schema, leaves, 4)
     return [
-        [[1, 2], [Struct(x=1)], [Struct(y=5)], [Struct(z=1, w=2)], [7, 8], Map([("b", 1), ("a", None)]), [1, None]],
-        [[], None, [], [Struct(z=3, w=4), Struct(z=5, w=6)], [], Map(), []],
-        [None, [], [Struct(y=6)], [], [9], None, None],
-        [[3], [Struct(x=2), Struct(x=3)], None, None, [], Map([("z", 2)]), [None]],
+        [[1, 2], [Struct(x=1)], [Struct(y=5)], [Struct(z=1, w=2)], [7, 8], Map([("b", 1), ("a", None)]), [1, None],
+         Map([("k", 4)])],
+        [[], None, [], [Struct(z=3, w=4), Struct(z=5, w=6)], [], Map(), [], None],
+        [None, [], [Struct(y=6)], [], [9], None, None, Map()],
+        [[3], [Struct(x=2), Struct(x=3)], None, None, [], Map([("z", 2)]), [None], Map([("j", None), ("i", 5)])],
     ]
 
 
