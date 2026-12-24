@@ -34,7 +34,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - run: python -m pip install pytest pyarrow==20.0.0 numpy==2.4.4
+      - run: python -m pip install pytest pyarrow==20.0.0 numpy==2.4.4 pandas==3.0.1 tzdata
       - name: Test inputs
         run: python build/inputs.py
       - uses: actions/cache@v4
