@@ -41,3 +41,9 @@ jobs:
       - name: Test
         # These three move gigabytes through temp files, more than a hosted machine has room and time for.
         run: ctest --test-dir out/release --output-on-failure -E "^(x_cli_formats|u_cli_os_calls|x_api_engine_string_4g)$"
+        env:
+          PYTHONFAULTHANDLER: "1"
+      - name: Crash reports
+        if: failure()
+        run: |
+          find ~/Library/Logs/DiagnosticReports -name "*.ips" -exec head -c 20000 {} \;

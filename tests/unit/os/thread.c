@@ -166,8 +166,9 @@ CN_TEST(u_os_thread_count)
         atomic_store_explicit(&state.word, 1, memory_order_release);
         os_unpark_all(&state.word);
         os_thread_join(THREAD_INDEX);
-        uint32_t after = os_thread_count();
-        exact = during == before + 1 && after == before;
+        // macOS may list a thread for a moment after its join.
+        for (uint32_t i = 0; i < 100 && os_thread_count() > before; i++) cn_test_sleep(10);
+        exact = during == before + 1 && os_thread_count() == before;
     }
     CN_CHECK(exact);
     // The stack is committed when the thread starts.
