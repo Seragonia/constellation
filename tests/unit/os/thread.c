@@ -130,9 +130,15 @@ static void park_until_set(void *arg)
 CN_TEST(u_os_park)
 {
     _Atomic uint32_t word = 0;
-    uint64_t start = os_now_monotonic_ns();
-    os_park(&word, 0, 30);
-    CN_CHECK(os_now_monotonic_ns() - start >= 20000000ull);
+    // A park may return early, so one of several has to last until its timeout.
+    uint64_t longest = 0;
+    for (uint32_t i = 0; i < 10 && longest < 20000000ull; i++) {
+        uint64_t start = os_now_monotonic_ns();
+        os_park(&word, 0, 30);
+        uint64_t waited = os_now_monotonic_ns() - start;
+        if (waited > longest) longest = waited;
+    }
+    CN_CHECK(longest >= 20000000ull);
     struct parker state = {0};
     for (uint32_t i = 0; i < 3; i++)
         CN_CHECK(os_thread_start(THREAD_INDEX + i, park_until_set, &state, STACK) == CN_OK);
