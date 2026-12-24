@@ -33,9 +33,23 @@ jobs:
         run: python build/inputs.py
       - name: Toolchain
         # Homebrew's LLVM: Apple Clang lacks C23 #embed.
+        if: matrix.os == 'macos-15'
         run: |
           brew install llvm ninja
           echo "CC=$(brew --prefix llvm)/bin/clang" >> "$GITHUB_ENV"
+      - uses: mamba-org/setup-micromamba@v3
+        id: conda
+        if: matrix.os == 'macos-15-intel'
+        with:
+          environment-name: clang
+          create-args: --override-channels -c conda-forge clang=23.1.7=default_nocfg*
+          init-shell: none
+      - name: Toolchain (Intel)
+        # Homebrew would compile LLVM for hours here.
+        if: matrix.os == 'macos-15-intel'
+        run: |
+          echo "CC=${{ steps.conda.outputs.environment-path }}/bin/clang" >> "$GITHUB_ENV"
+          echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
       - name: Build
         run: sh build.sh release
       - name: Test

@@ -34,7 +34,7 @@ build.cmd release test
 out\release\src\cli\constellation.exe --memory 64m :memory: "RETURN 1 + 1 AS two"
 ```
 
-On Linux and macOS: CMake 3.28 or later, Ninja, and Clang 19 or later or GCC 15 or later; Apple's own Clang does not compile the engine, Homebrew's `llvm` does. `CC` names the compiler, the newest `clang-NN` on the path without it. The presets are the same, and the build goes to `out/<preset>`:
+On Linux and macOS: CMake 3.28 or later, Ninja, and Clang 19 or later or GCC 15 or later; Apple's own Clang does not compile the engine, Homebrew's `llvm` does, or conda-forge's `clang` on an Intel Mac, where Homebrew has no ready build. `CC` names the compiler, the newest `clang-NN` on the path without it. The presets are the same, and the build goes to `out/<preset>`:
 
 ```sh
 sh build.sh release test
