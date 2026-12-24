@@ -23,5 +23,5 @@ if [ "$1" = "lint" ]; then
   exit 0
 fi
 cmake --preset "posix-$PRESET" -B "$OUT" >/dev/null
-cmake --build "$OUT"
+cmake --build "$OUT" -- -k 0
 if [ "$2" = "test" ]; then ctest --test-dir "$OUT" --output-on-failure; fi

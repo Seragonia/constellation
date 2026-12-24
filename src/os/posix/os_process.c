@@ -28,7 +28,7 @@ cn_status os_process_memory(uint64_t *private_bytes, uint64_t *peak_bytes)
     os_count(OS_CALL_OTHER);
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return CN_ERR_IO;
     *private_bytes = info.phys_footprint;
-    *peak_bytes = info.ledger_phys_footprint_peak;
+    *peak_bytes = (uint64_t)info.ledger_phys_footprint_peak;
     return CN_OK;
 }
 
