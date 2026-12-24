@@ -267,7 +267,8 @@ CN_TEST(u_os_temp_dirs)
     CN_CHECK(bad != INVALID_HANDLE_VALUE);
     CloseHandle(bad);
 #else
-    CN_CHECK(raw_create(path, "bad\xff") || errno == EILSEQ); // APFS takes no such name
+    const bool made = raw_create(path, "bad\xff");
+    CN_CHECK(made || errno == EILSEQ); // APFS takes no such name
 #endif
     os_dir *fresh = nullptr;
     CN_CHECK(os_dir_open_dir(temp, "crowd", &fresh) == CN_OK);
@@ -302,7 +303,7 @@ CN_TEST(u_os_temp_dirs)
     CN_CHECK(DeleteFileW(wide));
 #else
     os_test_join(path, root, "crowd/bad\xff");
-    CN_CHECK(cn_test_remove(path));
+    CN_CHECK(cn_test_remove(path) == made);
 #endif
     for (uint32_t i = 2; i < MANY; i++) {
         snprintf(name, sizeof(name), "f%u", i);
