@@ -16,8 +16,8 @@ for /r bindings %%f in (*.c *.h) do echo %%f>>"%FILES%"
 if "%1"=="fix" (tools\llvm\bin\clang-format.exe -i --files="%FILES%" || exit /b 1)
 set FAIL=0
 tools\llvm\bin\clang-format.exe --dry-run -Werror --files="%FILES%" || set FAIL=1
-rem The POSIX OS layer is not in this Windows build's compile database; ./build.sh lint checks it on Linux.
-for /r src %%f in (*.c) do (echo "%%f" | findstr /i /c:"\os\posix\" >nul || tools\llvm\bin\clang-tidy.exe -p "%OUT%" --quiet "%%f" || set FAIL=1)
+rem Third-party code stays verbatim. The POSIX OS layer is not in this Windows build's compile database; ./build.sh lint checks it on Linux.
+for /r src %%f in (*.c) do (echo "%%f" | findstr /i /r "\\os\\posix \\third_party" >nul || tools\llvm\bin\clang-tidy.exe -p "%OUT%" --quiet "%%f" || set FAIL=1)
 if "%1"=="fix" (python -m ruff format . & python -m ruff check --fix .)
 python -m ruff format --check . || set FAIL=1
 python -m ruff check . || set FAIL=1

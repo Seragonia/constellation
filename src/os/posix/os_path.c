@@ -19,7 +19,7 @@ enum { OS_PROBE = AT_SYMLINK_NOFOLLOW };
 
 #ifdef O_PATH
 enum { OS_TRAVERSE = O_PATH | O_DIRECTORY }; /* passes through a directory with search permission alone */
-#elif defined(O_SEARCH)
+#elifdef O_SEARCH
 enum { OS_TRAVERSE = O_SEARCH | O_DIRECTORY };
 #else
 enum { OS_TRAVERSE = O_RDONLY | O_DIRECTORY };

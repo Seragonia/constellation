@@ -475,8 +475,10 @@ static const struct os_case os_cases[] = {
     OS_CASE_WIN32_ID("nul device with dots and spaces", "sub\\NUL . ", CN_ERR_NOT_LOCAL),
     OS_CASE_WIN32_ID("nul device with a colon", "sub\\nul:", CN_ERR_NOT_LOCAL),
     OS_CASE_ID("nul as a directory", "sub\\nul\\x", CN_ERR_NOT_FOUND),
-    OS_CASE_ID("con is a plain name in a full path", "sub\\con", CN_ERR_NOT_FOUND),
-    OS_CASE_WIN32_ID("con with a colon", "sub\\con:", CN_ERR_ARGUMENT),
+    // Windows before 11 takes con in a full path for the device, so only the simulated machine has one answer.
+    {"con is a plain name in a full path", OS_CASE_SIM_ONLY, os_case_identity, "sub\\con", 0, CN_ERR_NOT_FOUND,
+     nullptr},
+    {"con with a colon", OS_CASE_SIM_ONLY, os_case_identity, "sub\\con:", 0, CN_ERR_ARGUMENT, nullptr},
     OS_CASE_WIN32_ID("stream name", "sub\\big:", CN_ERR_ARGUMENT),
     OS_CASE_WIN32_ID("default data stream", "sub\\big::$DATA", CN_ERR_ARGUMENT),
     OS_CASE_WIN32_ID("colon after a missing directory", "nodir\\f:s", CN_ERR_ARGUMENT),

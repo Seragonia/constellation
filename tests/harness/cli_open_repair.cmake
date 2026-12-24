@@ -8,7 +8,13 @@ run(${common} ${db} "CREATE (:Q)")
 expect("create" 0 "-")
 # The second statement never ends; the timeout, far above the time the first one takes to commit, kills the process
 # before the checkpoint that empties the log 60 s after the commit.
-execute_process(COMMAND ${CLI} ${common} -f ${script} ${db} TIMEOUT 20 RESULT_VARIABLE run_code OUTPUT_QUIET ERROR_QUIET)
+if(WIN32)
+  execute_process(COMMAND ${CLI} ${common} -f ${script} ${db} TIMEOUT 20 RESULT_VARIABLE run_code OUTPUT_QUIET ERROR_QUIET)
+else()
+  # The TIMEOUT of some CMake versions leaves the process running here; 137 is the status of a killed one.
+  execute_process(COMMAND sh -c "\"$0\" \"$@\" & sleep 20; kill -9 $!; wait $!; test $? -ne 137" ${CLI} ${common} -f ${script} ${db}
+                  RESULT_VARIABLE run_code OUTPUT_QUIET ERROR_QUIET)
+endif()
 if(run_code EQUAL 0)
   message(SEND_ERROR "the long statement ended before the timeout")
 endif()

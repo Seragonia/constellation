@@ -34,7 +34,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - run: python -m pip install pytest
+      - run: python -m pip install pytest pyarrow==20.0.0 numpy==2.4.4
       - name: Test inputs
         run: python build/inputs.py
       - uses: actions/cache@v4
@@ -75,6 +75,9 @@ jobs:
       - name: Build (Linux, macOS)
         if: runner.os != 'Windows'
         run: sh build.sh ${{ matrix.preset }}
+      - name: clang-tidy of the POSIX OS layer
+        if: runner.os == 'Linux'
+        run: sh build.sh lint
       - name: Test (Windows)
         if: runner.os == 'Windows'
         shell: cmd
@@ -85,9 +88,6 @@ jobs:
       - name: Test (Linux, macOS)
         if: runner.os != 'Windows'
         run: ctest --test-dir out/${{ matrix.preset }} --output-on-failure -E "^(x_cli_formats|u_cli_os_calls|x_api_engine_string_4g)$"
-      - name: clang-tidy of the POSIX OS layer
-        if: runner.os == 'Linux'
-        run: sh build.sh lint
 
   conformance:
     name: Conformance (openCypher, openGQL, Gremlin, W3C SPARQL)
@@ -118,7 +118,7 @@ jobs:
         shell: cmd
         run: >-
           tools\cmake\cmake-4.5.1-windows-x86_64\bin\ctest.exe --test-dir out\conformance --output-on-failure
-          -R "^(c_cypher_tck_|c_gql_tck_|c_gremlin_features_|c_sparql_w3c_eval$)"
+          -R "^(c_cypher_tck_|c_gql_tck_|c_gremlin_features_|c_sparql_w3c_eval$|x_harness_gremlin_values$)"
 
   lint:
     name: Lint

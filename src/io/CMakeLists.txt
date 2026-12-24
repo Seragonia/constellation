@@ -37,7 +37,7 @@ if(CN_FUZZ)
   file(GLOB io_fuzz_srcs CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/unit/io/fuzz/z_*.c)
   foreach(src IN LISTS io_fuzz_srcs)
     get_filename_component(name ${src} NAME_WE)
-    add_executable(${name} ${src} ${IO_SOURCES} $<TARGET_OBJECTS:io_fuzz_zstd>)
+    add_executable(${name} ${src} ${CMAKE_SOURCE_DIR}/tests/unit/cn_test_os.c ${IO_SOURCES} $<TARGET_OBJECTS:io_fuzz_zstd>)
     target_include_directories(${name} PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit ${CMAKE_SOURCE_DIR}/tests/unit/buf
                                                ${CMAKE_SOURCE_DIR}/tests/unit/io ${CMAKE_CURRENT_SOURCE_DIR})
     target_include_directories(${name} SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/src/third_party/zstd)

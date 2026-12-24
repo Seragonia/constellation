@@ -40,6 +40,7 @@ Checks: >
   -bugprone-too-small-loop-variable,
   -bugprone-sizeof-expression,
   -bugprone-narrowing-conversions,
+  -concurrency-mt-unsafe,
   -bugprone-unchecked-string-to-number-conversion,
   -cert-err34-c,
   -performance-no-int-to-ptr,

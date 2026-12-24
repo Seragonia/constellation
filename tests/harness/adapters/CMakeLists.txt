@@ -16,7 +16,10 @@ if(WIN32 AND CMAKE_BUILD_TYPE STREQUAL "Release")
   cn_add_test(x_stackcheck COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/tools/stackcheck.py ${CMAKE_BINARY_DIR})
 endif()
 
-cn_add_test(x_harness_gremlin_values COMMAND ${Python3_EXECUTABLE} -I ${CN_ADAPTERS}/test_gremlin.py)
+# It reads the TinkerPop files that build/inputs.py fetches with --conformance.
+if(EXISTS ${CMAKE_SOURCE_DIR}/downloads/apache-tinkerpop-3.8.3-src)
+  cn_add_test(x_harness_gremlin_values COMMAND ${Python3_EXECUTABLE} -I ${CN_ADAPTERS}/test_gremlin.py)
+endif()
 
 # x_harness_no_popup: broken_dep imports from broken_missing, whose library is deleted once nothing needs it to link:
 # on Windows right after it links, as the import library stays for broken_dep's link; elsewhere after broken_dep links.

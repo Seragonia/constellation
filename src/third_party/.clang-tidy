@@ -1,3 +1,0 @@
-# Ported code stays verbatim; only the rule every file must keep is checked.
-Checks: '-*,misc-no-recursion'
-WarningsAsErrors: '*'

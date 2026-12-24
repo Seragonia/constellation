@@ -363,7 +363,7 @@ def render():
 def main(argv):
     text = render()
     if argv[1:] == ["--check"]:
-        if OUTPUT.read_bytes() != text.encode("utf-8"):
+        if OUTPUT.read_text(encoding="utf-8") != text:
             print(f"{OUTPUT} differs from what tools/ucd_gen.py writes")
             return 1
         return 0
