@@ -1074,7 +1074,7 @@ CN_TEST(u_api_engine_commit_after_drain)
     CN_CHECK(cn_test_remove(db_path));
 }
 
-enum : uint32_t { SMALL_NODES = 13000, SMALL_CYCLES = 4, SMALL_PAD = 900 };
+enum : uint32_t { SMALL_NODES = 13000, SMALL_CYCLES = 4, SMALL_PAD = 900, SMALL_FILLS = 100, SMALL_IN_USE = 80u << 20 };
 
 /* A database whose pages in use outgrow the smallest limit. It is rewritten past the delta's cap so that the cache
  * fills the arena between statements, then closed and opened again at exactly that limit with one worker. Every account
@@ -1105,7 +1105,15 @@ CN_TEST(u_api_engine_open_small)
             CN_CHECK(api_db_delta(database, &bytes, &cap, &tasks) == CN_OK);
         }
     }
-    CN_CHECK(api_db_pages(database, &file_pages, &free_pages) == CN_OK);
+    // How much the drains leave in use depends on their timing, so text that does not pack makes up the rest.
+    for (uint32_t fill = 0; fill < SMALL_FILLS && *failed == 0; fill++) {
+        CN_CHECK(api_db_pages(database, &file_pages, &free_pages) == CN_OK);
+        if ((file_pages - free_pages) * 4096 > SMALL_IN_USE) break;
+        S(conn,
+          "UNWIND range(1, 5000) AS i "
+          "CREATE (:F {s: reduce(s = '', j IN range(1, 40) | s + toString(rand()))})",
+          "");
+    }
     CN_CHECK(cn_disconnect(conn) == CN_OK && all_closed(database));
     CN_CHECK(cn_close(database) == CN_OK);
 

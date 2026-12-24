@@ -1,6 +1,7 @@
 /* Directory handles: a pinned directory, exclusive create, and publish without replacing. */
 #include "os_test.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -266,7 +267,7 @@ CN_TEST(u_os_temp_dirs)
     CN_CHECK(bad != INVALID_HANDLE_VALUE);
     CloseHandle(bad);
 #else
-    CN_CHECK(raw_create(path, "bad\xff"));
+    CN_CHECK(raw_create(path, "bad\xff") || errno == EILSEQ); // APFS takes no such name
 #endif
     os_dir *fresh = nullptr;
     CN_CHECK(os_dir_open_dir(temp, "crowd", &fresh) == CN_OK);

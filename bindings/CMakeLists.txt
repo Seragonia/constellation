@@ -24,6 +24,11 @@ if(Python_Interpreter_FOUND)
   cn_add_test(bindings_api_surface COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/check_api.py)
 endif()
 
+# On Windows, java.exe and python.exe load the sanitizer runtime too late: it then meets memory it did not allocate.
+if(WIN32 AND CN_SANITIZE)
+  return()
+endif()
+
 find_package(Java 11 COMPONENTS Development)
 find_package(JNI COMPONENTS JVM)
 if(Java_FOUND AND JNI_FOUND)

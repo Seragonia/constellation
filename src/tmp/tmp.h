@@ -60,8 +60,8 @@ struct tmp_reader {
 };
 
 /* file is open for direct reads and writes. It is attached to pool here, and the space takes one slab of account. A
- * temp_max_bytes of 0 means the largest file. CN_ERR_SECTOR_SIZE for a sector above FMT_PAGE_SIZE, CN_ERR_BUSY when the
- * pool has no slot left. */
+ * temp_max_bytes of 0 means the largest file. CN_ERR_SECTOR_SIZE for a logical sector above FMT_PAGE_SIZE, CN_ERR_BUSY
+ * when the pool has no slot left. */
 [[nodiscard]] cn_status tmp_space_open(mem_runtime *runtime, mem_account account, struct sch *sch, buf_pool *pool,
                                        os_file *file, uint64_t temp_max_bytes, struct tmp_space **out);
 /* Called after every stream was dropped and every page freed. Detaches the file, which the caller then closes. */

@@ -4,22 +4,28 @@
 #include <stdlib.h>
 #include <string.h>
 
-const char *cn_test_env(const char *name)
-{
-    const char *value = getenv(name);
-    return value == nullptr ? "" : value;
-}
-
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
 #include <aclapi.h>
 
+/* The process block alone, which a child gets: under ASan the C runtime may free its own copy, made before ASan took
+ * over free. A value stays until the eighth call after it. */
+const char *cn_test_env(const char *name)
+{
+    static char values[8][CN_TEST_PATH];
+    static uint32_t next;
+    char *value = values[next++ % 8];
+    DWORD len = GetEnvironmentVariableA(name, value, CN_TEST_PATH);
+    if (len >= CN_TEST_PATH) abort();
+    value[len] = 0;
+    return value;
+}
+
 void cn_test_set_env(const char *name, const char *value)
 {
-    // The C runtime copy and the process block both change, so getenv here and children see the value.
-    (void)_putenv_s(name, value == nullptr ? "" : value);
+    (void)SetEnvironmentVariableA(name, value);
 }
 
 unsigned long cn_test_pid(void)
@@ -274,6 +280,12 @@ void cn_test_event_free(cn_test_event *event)
 #include <sys/socket.h>
 #include <sys/un.h>
 #endif
+
+const char *cn_test_env(const char *name)
+{
+    const char *value = getenv(name);
+    return value == nullptr ? "" : value;
+}
 
 void cn_test_set_env(const char *name, const char *value)
 {

@@ -51,7 +51,9 @@ cn_status os_sim_file_adopt(uint32_t node, uint32_t flags, bool renamable, os_fi
     os_sim.files_used |= 1ull << index;
     const struct os_sim_volume *volume = &os_sim.volumes[entry->volume].config;
     bool overlapped = (flags & (OS_DIRECT | OS_TEMP)) != 0;
-    uint32_t align = volume->physical_sector > OS_SIM_ALIGN_MIN ? volume->physical_sector : OS_SIM_ALIGN_MIN;
+    bool temp = (flags & OS_TEMP) != 0;
+    uint32_t sector = temp ? volume->logical_sector : volume->physical_sector;
+    uint32_t align = sector > OS_SIM_ALIGN_MIN ? sector : OS_SIM_ALIGN_MIN;
     os_sim.files[index] = (struct os_file){
         .node = node,
         .align = overlapped ? align : 0,
@@ -62,6 +64,7 @@ cn_status os_sim_file_adopt(uint32_t node, uint32_t flags, bool renamable, os_fi
         .direct = (flags & OS_DIRECT) != 0 && !volume->direct_refused,
         .overlapped = overlapped,
         .renamable = renamable,
+        .temp = temp,
     };
     entry->handles++;
     entry->readers += readable;
@@ -291,7 +294,7 @@ cn_status os_file_io_geometry(os_file *file, uint32_t *logical_sector, uint32_t 
     CN_TRY(os_sim_query(file, OS_SIM_CALL_INFO));
     const struct os_sim_volume *volume = &os_sim.volumes[os_sim.nodes[file->node].volume].config;
     *logical_sector = volume->logical_sector;
-    *physical_sector = volume->physical_sector;
+    *physical_sector = file->temp ? volume->logical_sector : volume->physical_sector;
     *direct = file->direct;
     return CN_OK;
 }

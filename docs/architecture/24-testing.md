@@ -121,7 +121,7 @@ Each model is a C program: a state struct, an `enabled actions` function, an `ap
 
 | Tool | Where | Runs on |
 |---|---|---|
-| ASan + UBSan | The `asan` preset on Windows, in CI; `posix-asan` for Linux and macOS | Every test |
+| ASan + UBSan | The `asan` preset on Windows, in CI; `posix-asan` for Linux and macOS | Every test, but on Windows not those of the Java and Python bindings |
 | Leak check | Accounts, OS handle count and private bytes after `x_api_cycles` | Windows |
 | libFuzzer | The `z_` tests of the `asan` build, with seeds in the `fuzz/` folder beside each target | Each run starts from the checked-in seeds |
 | `clang-format`, `clang-tidy`, `ruff` | `build\lint.cmd`; `build.sh lint` for the POSIX part of `os` | Every change, in CI |
