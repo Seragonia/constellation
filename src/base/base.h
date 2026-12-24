@@ -20,24 +20,24 @@ typedef uint32_t cn_status;
 /* exec-private: an operator asked for one of its sub-plans. It never leaves exec. */
 #define CN_CALL 5u
 
-#define CN_ERR_LOCKED             101u
-#define CN_ERR_ALREADY_OPEN       102u
-#define CN_ERR_RUNTIME_MISMATCH   103u
-#define CN_ERR_NOT_LOCAL          104u
-#define CN_ERR_FS_UNVERIFIED      105u
-#define CN_ERR_SECTOR_SIZE        106u
-#define CN_ERR_FORMAT_VERSION     108u
-#define CN_ERR_FORMAT_FEATURE     109u
-#define CN_ERR_CORRUPT_ROOT       110u
-#define CN_ERR_CORRUPT_LOG        111u
-#define CN_ERR_CORRUPT_PAGE       112u
-#define CN_ERR_CORRUPT_TRUNCATED  113u
-#define CN_ERR_RECOVERY_REQUIRED  114u
-#define CN_ERR_LIMIT_TOO_SMALL    115u
-#define CN_ERR_OS_COMMIT          116u
-#define CN_ERR_NO_ENTROPY         117u
-#define CN_ERR_IO                 118u
-#define CN_ERR_FILE_EXISTS        119u
+#define CN_ERR_LOCKED            101u
+#define CN_ERR_ALREADY_OPEN      102u
+#define CN_ERR_RUNTIME_MISMATCH  103u
+#define CN_ERR_NOT_LOCAL         104u
+#define CN_ERR_FS_UNVERIFIED     105u
+#define CN_ERR_SECTOR_SIZE       106u
+#define CN_ERR_FORMAT_VERSION    108u
+#define CN_ERR_FORMAT_FEATURE    109u
+#define CN_ERR_CORRUPT_ROOT      110u
+#define CN_ERR_CORRUPT_LOG       111u
+#define CN_ERR_CORRUPT_PAGE      112u
+#define CN_ERR_CORRUPT_TRUNCATED 113u
+#define CN_ERR_RECOVERY_REQUIRED 114u
+#define CN_ERR_LIMIT_TOO_SMALL   115u
+#define CN_ERR_OS_COMMIT         116u
+#define CN_ERR_NO_ENTROPY        117u
+#define CN_ERR_IO                118u
+#define CN_ERR_FILE_EXISTS       119u
 
 #define CN_ERR_MEMORY_LIMIT  201u
 #define CN_ERR_TEMP_FULL     202u
