@@ -169,8 +169,10 @@ if(CN_FUZZ)
     target_compile_options(${name} PRIVATE -fsanitize=fuzzer)
     target_link_options(${name} PRIVATE -fsanitize=fuzzer)
     if(WIN32)
-      # libFuzzer links the static CRT; these two, imported by the api's objects, are used by nothing that pulls them in.
-      target_link_options(${name} PRIVATE -Wl,/include:__stdio_common_vsscanf -Wl,/include:_fdclass)
+      # libFuzzer links the static CRT; nothing else pulls in these functions, which the objects import.
+      foreach(function __stdio_common_vsscanf _fdclass cbrt ferror nextafter strspn)
+        target_link_options(${name} PRIVATE -Wl,/include:${function})
+      endforeach()
     endif()
     string(REPLACE "z_" "" corpus ${name})
     # A call sequence runs statements, about 170 inputs a second under asan, so it gets a tenth of the runs.

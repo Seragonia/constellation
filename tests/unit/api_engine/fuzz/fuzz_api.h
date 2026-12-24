@@ -31,6 +31,7 @@ static inline bool fuzz_public(cn_status s)
 /* The error of a failed call names its status and carries a NUL-terminated message. */
 static inline void fuzz_error_check(cn_status s, const cn_error *err)
 {
+    if (!fuzz_public(s)) fprintf(stderr, "error %u: %s\n", (unsigned)s, cn_error_message(err));
     FUZZ_CHECK(fuzz_public(s));
     if (s <= CN_EOF) return;
     FUZZ_CHECK(cn_error_code(err) == s);

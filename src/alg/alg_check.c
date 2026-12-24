@@ -5,7 +5,7 @@
 
 #include "alg_internal.h"
 
-enum : uint32_t { CHECK_LEVEL_PAGES = 1, CHECK_LEVEL_FULL = 2, CHECK_DETAIL_BYTES = 1408 };
+enum : uint32_t { CHECK_LEVEL_PAGES = 1, CHECK_LEVEL_FULL = 2, CHECK_DETAIL_BYTES = FMT_INLINE_VALUE_MAX };
 
 struct check_op {
     struct store_check_pages pages;
@@ -62,11 +62,18 @@ static cn_status check_row(void *ctx, const struct store_check_problem *problem)
         (unsigned long long)problem->graph, (unsigned long long)problem->subject, (unsigned)problem->stat,
         (long long)problem->expected, (long long)problem->found, (int)problem->status);
     const size_t head = (size_t)prefix;
-    for (size_t i = 0; i < problem->key.len; i++) {
+    // A result cell holds FMT_INLINE_VALUE_MAX bytes, less than the longest key takes in hex.
+    const size_t fits = (sizeof op->detail - head - 3) / 2;
+    const size_t shown = problem->key.len < fits ? problem->key.len : fits;
+    for (size_t i = 0; i < shown; i++) {
         op->detail[head + 2 * i] = check_hex[problem->key.ptr[i] >> 4];
         op->detail[head + 2 * i + 1] = check_hex[problem->key.ptr[i] & 15];
     }
-    const size_t len = head + 2 * problem->key.len;
+    size_t len = head + 2 * shown;
+    if (shown < problem->key.len) {
+        memcpy(op->detail + len, "...", 3);
+        len += 3;
+    }
     const val_ref row[] = {
         {.tag = FMT_TAG_STRING, .u.s = {(const uint8_t *)"error", 5}},
         {.tag = FMT_TAG_STRING,

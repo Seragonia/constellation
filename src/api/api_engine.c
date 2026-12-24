@@ -668,7 +668,10 @@ cn_status api_engine_open(struct mem_runtime *mem, struct sch *sch, buf_pool *po
     if (status == CN_ERR_NO_GRANT || status == CN_ERR_NO_FRAME)
         status = base_error_set(error, CN_ERR_MEMORY_LIMIT, 0, "memory_limit leaves no room to open this database");
     if (error->code != status) {
-        const char *message = "the database could not be opened";
+        char other[64];
+        snprintf(other, sizeof other, "the database could not be opened (error %u)", (unsigned)status);
+        const char *message = other;
+        if (status == CN_ERR_SECTOR_SIZE) message = "the disk's sector is larger than 4,096 bytes";
         if (status == CN_ERR_CORRUPT_PAGE) message = "a database page is corrupt";
         if (status == CN_ERR_CORRUPT_LOG) message = "the database log is corrupt";
         if (status == CN_ERR_FORMAT_VERSION) message = "unsupported database format version";

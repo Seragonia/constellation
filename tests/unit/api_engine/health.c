@@ -98,7 +98,7 @@ CN_TEST(u_api_health)
         cn_error error;
         cn_status opened = cn_open(path, strlen(path), &options, &database, &error);
         if (opened == CN_ERR_CORRUPT_PAGE || opened == CN_ERR_CORRUPT_LOG)
-            CN_CHECK(strcmp(cn_error_message(&error), "the database could not be opened") != 0);
+            CN_CHECK(strstr(cn_error_message(&error), "could not be opened") == nullptr);
         if (opened == CN_OK) {
             CN_CHECK(cn_connect(database, &conn, nullptr) == CN_OK);
             recorded = exec_text(conn, "MATCH (n:N) RETURN count(size(n.s))") == CN_ERR_CORRUPT_PAGE;

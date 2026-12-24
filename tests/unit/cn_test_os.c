@@ -610,7 +610,6 @@ bool cn_test_copy(const char *from, const char *to)
     FILE *out = fopen(to, "wbx");
     bool ok = out != nullptr;
     for (size_t n; ok && (n = fread(bytes, 1, sizeof bytes, in)) > 0;) ok = fwrite(bytes, 1, n, out) == n;
-    ok = ok && !ferror(in);
     fclose(in);
     return out != nullptr && fclose(out) == 0 && ok;
 }
