@@ -1097,10 +1097,9 @@ static cn_status has_rels(struct stmt *owner, uint64_t graph, uint64_t node, boo
                                (cn_slice){high, high_len}, nullptr));
         const struct store_rows *rows = nullptr;
         cn_status status = store_iter_next_rows(iter, &rows);
+        *found = status == CN_OK && rows->n > 0; // the close frees rows
         store_iter_close(iter);
-        if (status == CN_EOF) continue;
-        CN_TRY(status);
-        *found = rows->n > 0;
+        if (status != CN_EOF) CN_TRY(status);
     }
     return CN_OK;
 }

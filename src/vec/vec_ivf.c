@@ -1492,9 +1492,8 @@ static cn_status is_leaf(struct build_work *bld, uint64_t id, bool *leaf)
                            bld->index->key_index, prefix, prefix_end(prefix, high), nullptr));
     const struct store_rows *rows = nullptr;
     const cn_status status = store_iter_next_rows(&bld->rows_iter, &rows);
+    *leaf = status == CN_EOF || (status == CN_OK && rows->n == 0); // the close frees rows
     store_iter_close(&bld->rows_iter);
-    if (status == CN_EOF) *leaf = true;
-    if (status == CN_OK) *leaf = rows->n == 0;
     return status == CN_EOF ? CN_OK : status;
 }
 
